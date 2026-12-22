@@ -119,6 +119,9 @@ const RUNTIME_PROBED_IDS: &[&str] = &[
     "automations.power_gate",
     "lsp.manager",
     "lsp.bridge",
+    "providers.anthropic_messages",
+    "providers.openai_responses",
+    "providers.google_generate_content",
 ];
 
 const BUILT_PROBES: &[(&str, &str, &str)] = &[
@@ -1040,8 +1043,17 @@ async fn af_incident_publish_is_announced_without_intercepting_routes() {
 }
 
 #[tokio::test]
-async fn t8_direct_api_runtime_capabilities_are_always_disabled() {
+async fn t8_direct_api_runtime_capabilities_track_dependencies_and_vault() {
     let h = Harness::start("t8").await;
+    let items = h.snapshot_items().await;
+    for id in [
+        "providers.anthropic_messages",
+        "providers.openai_responses",
+        "providers.google_generate_content",
+    ] {
+        assert_eq!(items[id], json!({ "state": "available" }), "{id}");
+    }
+    h.server.set_test_direct_api_vault_accessible(Some(false));
     let items = h.snapshot_items().await;
     for id in [
         "providers.anthropic_messages",
@@ -1050,10 +1062,42 @@ async fn t8_direct_api_runtime_capabilities_are_always_disabled() {
     ] {
         assert_eq!(
             items[id],
-            json!({ "state": "unavailable", "reason": "disabled" }),
+            json!({ "state": "unavailable", "reason": "missing_dependency" }),
             "{id}"
         );
     }
+    h.server.set_test_direct_api_vault_accessible(None);
+    h.server.set_test_direct_api_schema_ready(Some(false));
+    let items = h.snapshot_items().await;
+    for id in [
+        "providers.anthropic_messages",
+        "providers.openai_responses",
+        "providers.google_generate_content",
+    ] {
+        assert_eq!(
+            items[id],
+            json!({ "state": "unavailable", "reason": "missing_dependency" }),
+            "{id}"
+        );
+    }
+    h.server.set_test_direct_api_schema_ready(None);
+    h.server.set_test_direct_api_runtime_enabled(
+        af_desk_server::direct_api::DirectApiRuntime::OpenaiResponses,
+        false,
+    );
+    let items = h.snapshot_items().await;
+    assert_eq!(
+        items["providers.openai_responses"],
+        json!({ "state": "unavailable", "reason": "disabled" })
+    );
+    assert_eq!(
+        items["providers.anthropic_messages"],
+        json!({ "state": "available" })
+    );
+    assert_eq!(
+        items["providers.google_generate_content"],
+        json!({ "state": "available" })
+    );
     assert!(
         rows()
             .filter(

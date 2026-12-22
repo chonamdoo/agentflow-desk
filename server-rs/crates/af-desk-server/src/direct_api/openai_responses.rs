@@ -17,6 +17,26 @@ pub(crate) fn build_target(
     validate_target(DirectApiRuntime::OpenaiResponses, &url, allowed_hosts)
 }
 
+fn is_reasoning_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.starts_with("gpt-5")
+}
+
+fn has_reasoning_item(messages: &[DirectApiMessage]) -> bool {
+    messages.iter().any(|msg| match msg {
+        DirectApiMessage::Assistant {
+            provider_payload: Some(Value::Array(items)),
+            ..
+        } => items
+            .iter()
+            .any(|item| item.get("type").and_then(Value::as_str) == Some("reasoning")),
+        _ => false,
+    })
+}
+
 pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, DirectApiError> {
     let model = request.model.trim();
     if model.is_empty() || model.eq_ignore_ascii_case("default") {
@@ -86,9 +106,11 @@ pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, Dire
         "store": false,
         "stream": false,
         "max_output_tokens": request.max_output_tokens,
-        "include": ["reasoning.encrypted_content"],
         "input": input_items,
     });
+    if is_reasoning_model(model) || has_reasoning_item(&request.messages) {
+        body["include"] = json!(["reasoning.encrypted_content"]);
+    }
     if let Some(system) = request.system.as_deref().filter(|s| !s.is_empty()) {
         body["instructions"] = Value::String(system.to_string());
     }

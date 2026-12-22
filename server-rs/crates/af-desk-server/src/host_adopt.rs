@@ -2343,6 +2343,16 @@ fn sanitize_p45_tables(
         )
         .map_err(sqlite_stage_err)?;
     }
+    if tables.contains("direct_api_budgets") {
+        let updated_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ctx.now_ms)
+            .unwrap_or_else(chrono::Utc::now)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "UPDATE direct_api_budgets SET active = 0, updated_at = ?1 WHERE active != 0",
+            params![updated_at],
+        )
+        .map_err(sqlite_stage_err)?;
+    }
     if tables.contains("bot_external_effects") {
         let mut stmt = conn
             .prepare(

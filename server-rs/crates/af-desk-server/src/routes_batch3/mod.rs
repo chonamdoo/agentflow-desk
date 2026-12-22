@@ -162,6 +162,7 @@ pub struct Batch3State {
     #[cfg(any(test, feature = "test-support"))]
     pub test_webhook_wake_runner:
         Mutex<Option<Arc<dyn crate::workflow_runtime::WebhookWakeRunner>>>,
+    pub(crate) direct_api: Arc<crate::direct_api::DirectApiRuntimeState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

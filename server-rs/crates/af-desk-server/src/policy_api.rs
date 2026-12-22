@@ -50,10 +50,10 @@ impl Surface {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Target {
-    provider: String,
+    pub(crate) provider: String,
     surface: Surface,
     model: Option<String>,
-    account_id: Option<String>,
+    pub(crate) account_id: Option<String>,
     autonomy: Option<String>,
     project_id: Option<String>,
     write_target: Option<PathBuf>,
@@ -72,7 +72,7 @@ pub(crate) enum Evaluation {
 
 enum Runtime {
     Installed(SupportedProvider),
-    DirectApi(Capability, Reason),
+    DirectApi(Capability),
 }
 
 impl Runtime {
@@ -80,8 +80,8 @@ impl Runtime {
         if let Ok(provider) = SupportedProvider::from_id(raw) {
             return Ok(Self::Installed(provider));
         }
-        if let Some((capability, reason)) = capability::direct_api_runtime_unavailable(raw) {
-            return Ok(Self::DirectApi(capability, reason));
+        if let Some(capability) = Capability::for_direct_api_runtime(raw) {
+            return Ok(Self::DirectApi(capability));
         }
         Err(DbError::InvalidInput {
             code: "unknown_provider",
@@ -92,9 +92,7 @@ impl Runtime {
     fn id(&self) -> &'static str {
         match self {
             Self::Installed(provider) => provider.id(),
-            Self::DirectApi(capability, _) => {
-                capability.direct_api_runtime_id().unwrap_or_default()
-            }
+            Self::DirectApi(capability) => capability.direct_api_runtime_id().unwrap_or_default(),
         }
     }
 
@@ -107,7 +105,7 @@ impl Runtime {
             Self::Installed(provider) => {
                 policy_shadow::provider_contract_input_on_db(db, provider.id(), account)
             }
-            Self::DirectApi(..) => af_policy::ProviderContractInput::default(),
+            Self::DirectApi(_) => af_policy::ProviderContractInput::default(),
         }
     }
 
@@ -119,6 +117,7 @@ impl Runtime {
             Self::Installed(provider) if read_only_support[provider.ordinal()] => {
                 PolicyModelTarget::Provider
             }
+            Self::DirectApi(_) => PolicyModelTarget::Provider,
             _ => PolicyModelTarget::ProviderWithoutReadOnly,
         }
     }
@@ -131,6 +130,8 @@ struct Context<'a> {
     read_only_support: [bool; SupportedProvider::ALL.len()],
     stop: StopInput,
     grant: ElevationGrant,
+    direct_api_probe: Option<capability::DirectApiCapabilityProbe>,
+    direct_api_account_ready: bool,
 }
 
 impl Context<'_> {
@@ -255,6 +256,10 @@ impl Context<'_> {
             ..self.stop
         };
         let model_target = runtime.model_target(&self.read_only_support);
+        let account_ready = match runtime {
+            Runtime::Installed(_) => true,
+            Runtime::DirectApi(_) => self.direct_api_account_ready,
+        };
         let input = policy_shadow::provider_policy_input(
             self.settings,
             ProviderPolicyStopParams {
@@ -265,7 +270,7 @@ impl Context<'_> {
                 requested_provider: runtime.id(),
                 requested_model: body["model"].as_str(),
                 requested_account: body["accountId"].as_str(),
-                account_ready: true,
+                account_ready,
                 backup_accounts: Vec::new(),
                 write_targets,
                 autonomy,
@@ -273,17 +278,50 @@ impl Context<'_> {
             model_target,
         );
         let decision = af_policy::effective_policy(&input);
-        if let Runtime::DirectApi(capability, reason) = runtime {
-            return Ok(match decision {
-                PolicyDecision::Deny(
-                    deny @ (PolicyDenyReason::HostBootHold
-                    | PolicyDenyReason::EstopActive
-                    | PolicyDenyReason::ScopePaused
-                    | PolicyDenyReason::ProjectPaused
-                    | PolicyDenyReason::ProviderDisabled),
-                ) => Evaluation::Slot(deny_slot(deny)),
-                _ => Evaluation::CapabilityUnavailable(capability, reason),
-            });
+        if let Runtime::DirectApi(capability) = runtime {
+            if let PolicyDecision::Deny(
+                deny @ (PolicyDenyReason::HostBootHold
+                | PolicyDenyReason::EstopActive
+                | PolicyDenyReason::ScopePaused
+                | PolicyDenyReason::ProjectPaused
+                | PolicyDenyReason::ProviderDisabled),
+            ) = decision
+            {
+                return Ok(Evaluation::Slot(deny_slot(deny)));
+            }
+            let probe = match self.direct_api_probe {
+                Some(data) => capability::ProbeCtx::default().with_direct_api(data),
+                None => capability::ProbeCtx::default(),
+            };
+            if let capability::State::Unavailable(reason) =
+                capability::capability_state(capability, &probe)
+            {
+                return Ok(Evaluation::CapabilityUnavailable(capability, reason));
+            }
+            let runtime_id = capability.direct_api_runtime_id().unwrap_or_default();
+            if !af_desk_db::direct_api_binding::direct_api_host_allowed(
+                Some(self.data_dir),
+                runtime_id,
+            ) {
+                return Ok(Evaluation::Slot(json!({
+                    "allowed": false,
+                    "code": af_desk_db::direct_api_binding::DIRECT_API_HOST_NOT_ALLOWED,
+                    "reason": "Direct API runtime host is not in providers.httpEndpointHosts",
+                    "effectiveAutonomy": null
+                })));
+            }
+            let model_clean = body["model"]
+                .as_str()
+                .map(str::trim)
+                .filter(|m| !m.is_empty());
+            if model_clean.is_none_or(|m| m.eq_ignore_ascii_case("default")) {
+                return Ok(Evaluation::Slot(json!({
+                    "allowed": false,
+                    "code": af_desk_db::direct_api_binding::DIRECT_MODEL_REQUIRED,
+                    "reason": "Direct API calls require an explicit model",
+                    "effectiveAutonomy": null
+                })));
+            }
         }
         Ok(Evaluation::Slot(match decision {
             PolicyDecision::Allow { autonomy, .. } => {
@@ -304,6 +342,8 @@ fn context<'a>(
     settings: &'a Value,
     mode: HostMode,
     grant: ElevationGrant,
+    direct_api_probe: Option<capability::DirectApiCapabilityProbe>,
+    direct_api_account_ready: bool,
 ) -> Context<'a> {
     Context {
         db,
@@ -322,6 +362,8 @@ fn context<'a>(
             ..StopInput::default()
         },
         grant,
+        direct_api_probe,
+        direct_api_account_ready,
     }
 }
 
@@ -332,7 +374,7 @@ pub(crate) fn execution_matrix(
     mode: HostMode,
     grant: ElevationGrant,
 ) -> Result<Value, DbError> {
-    let ctx = context(db, data_dir, settings, mode, grant);
+    let ctx = context(db, data_dir, settings, mode, grant, None, false);
     let mut matrix = BTreeMap::new();
     for provider in SupportedProvider::ALL {
         let id = provider.descriptor().id;
@@ -362,13 +404,24 @@ pub(crate) fn execution_matrix(
     Ok(serde_json::to_value(matrix)?)
 }
 
-pub(crate) fn evaluate(
+pub(crate) fn evaluate_with_direct_api(
     db: &DeskDb,
     data_dir: &Path,
     mode: HostMode,
     grant: ElevationGrant,
     target: &Target,
+    direct_api_probe: Option<capability::DirectApiCapabilityProbe>,
+    direct_api_account_ready: bool,
 ) -> Result<Evaluation, DbError> {
     let settings = settings::try_read_settings_json(data_dir)?;
-    context(db, data_dir, &settings, mode, grant).evaluate(target)
+    context(
+        db,
+        data_dir,
+        &settings,
+        mode,
+        grant,
+        direct_api_probe,
+        direct_api_account_ready,
+    )
+    .evaluate(target)
 }

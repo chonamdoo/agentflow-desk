@@ -152,14 +152,11 @@ async fn evaluate_raw(fx: &SandboxHarness, provider: &str, surface: &str) -> (St
 #[tokio::test]
 async fn direct_api_runtimes_close_at_capability_after_stop_and_provider_disabled() {
     let fx = SandboxHarness::start("policy-direct-api").await;
-    for (runtime, capability) in DIRECT_API_RUNTIMES {
-        for surface in ["session", "bot", "automation"] {
-            let (status, body) = evaluate_raw(&fx, runtime, surface).await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{runtime}: {body}");
-            assert_eq!(body["error"]["code"], "capability_unavailable", "{body}");
-            assert_eq!(body["error"]["capability"], capability, "{body}");
-            assert_eq!(body["error"]["reason"], "disabled", "{body}");
-        }
+    for (runtime, _) in DIRECT_API_RUNTIMES {
+        let (status, body) = evaluate_raw(&fx, runtime, "session").await;
+        assert_eq!(status, StatusCode::OK, "{runtime}: {body}");
+        assert_eq!(body["allowed"], false, "{runtime}: {body}");
+        assert_eq!(body["code"], "direct_api_host_not_allowed", "{body}");
     }
     let (status, unknown) = evaluate_raw(&fx, "mystery-runtime", "session").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{unknown}");
@@ -169,7 +166,15 @@ async fn direct_api_runtimes_close_at_capability_after_stop_and_provider_disable
         .request(
             Method::PATCH,
             "/api/settings",
-            Some(json!({"providers": {"disabled": ["openai-responses"]}})),
+            Some(json!({"providers": {
+                "httpEndpointHosts": ["api.anthropic.com", "api.openai.com"],
+                "disabled": ["openai-responses"],
+                "allowlist": [{
+                    "provider": "anthropic-messages",
+                    "model": "claude-test-model",
+                    "account": "acc-missing"
+                }]
+            }})),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -177,8 +182,31 @@ async fn direct_api_runtimes_close_at_capability_after_stop_and_provider_disable
     assert_eq!(status, StatusCode::OK, "{disabled}");
     assert_eq!(disabled["allowed"], false);
     assert_eq!(disabled["code"], "provider_disabled", "{disabled}");
-    let (status, other) = evaluate_raw(&fx, "anthropic-messages", "session").await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{other}");
+    let (status, missing_model) = evaluate_raw(&fx, "anthropic-messages", "session").await;
+    assert_eq!(status, StatusCode::OK, "{missing_model}");
+    assert_eq!(missing_model["allowed"], false, "{missing_model}");
+    assert_eq!(
+        missing_model["code"], "direct_model_required",
+        "{missing_model}"
+    );
+    let (status, unready_account) = fx
+        .request(
+            Method::POST,
+            "/api/policy/evaluate",
+            Some(json!({
+                "provider": "anthropic-messages",
+                "surface": "bot",
+                "model": "claude-test-model",
+                "accountId": "acc-missing"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{unready_account}");
+    assert_eq!(unready_account["allowed"], false, "{unready_account}");
+    assert_eq!(
+        unready_account["code"], "account_unavailable",
+        "{unready_account}"
+    );
 
     let (status, snapshot) = fx.request(Method::GET, "/api/snapshot", None).await;
     assert_eq!(status, StatusCode::OK, "{snapshot}");

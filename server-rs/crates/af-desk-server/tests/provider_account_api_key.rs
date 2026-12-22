@@ -1762,19 +1762,22 @@ async fn direct_api_account_outside_the_key_file_is_missing_key_and_reads_the_fi
 }
 
 #[tokio::test]
-async fn direct_api_accounts_stay_unprobeable() {
-    let srv = TestServer::start("direct-probe-closed", |_| {}).await;
-    let (status, resp) = create_direct(&srv, "closed", DIRECT_KEY_A).await;
+async fn direct_api_accounts_probe_checks_only_keystore_readiness() {
+    let srv = TestServer::start("direct-probe-ready", |_| {}).await;
+    let (status, resp) = create_direct(&srv, "ready-probe", DIRECT_KEY_A).await;
     assert_eq!(status, StatusCode::CREATED, "{resp}");
+    let reads_before = srv.keystore.operation_counts().0;
     let (status, resp) = srv
         .send(
             "POST",
-            "/api/provider-accounts/closed/probe",
+            "/api/provider-accounts/ready-probe/probe",
             Some(&json!({"refresh": true})),
         )
         .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{resp}");
-    assert_eq!(resp["error"]["capability"], "providers.openai_responses");
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["status"]["authState"], "ready", "{resp}");
+    assert!(srv.keystore.operation_counts().0 > reads_before);
     assert_key_is_plaintext_nowhere(&srv, DIRECT_KEY_A);
     srv.shutdown();
 }

@@ -184,7 +184,7 @@ pub struct Batch2State {
     remote_access_lock: Mutex<()>,
     pub(crate) secrets_lock: Mutex<()>,
     pub(crate) direct_api_lock: Arc<tokio::sync::Mutex<()>>,
-    direct_api_keystore: Mutex<Option<Arc<dyn af_vault::keystore::MasterKeyStore>>>,
+    pub(crate) direct_api: Arc<crate::direct_api::DirectApiRuntimeState>,
     pub mcp_install_intents: crate::mcp_marketplace_runtime::McpInstallIntentStore,
     pub mcp_remote_catalog: crate::mcp_marketplace_runtime::McpRemoteCatalogCache,
     pub claude_sdk: Mutex<smalls::ClaudeSdkRuntimeState>,
@@ -192,16 +192,6 @@ pub struct Batch2State {
     pub image_test_overrides: Mutex<smalls::ImageTestOverrides>,
     #[cfg(any(test, feature = "test-support"))]
     material_ref_guard_disabled: std::sync::atomic::AtomicBool,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn default_direct_api_keystore() -> Arc<dyn af_vault::keystore::MasterKeyStore> {
-    Arc::new(af_vault::keystore::InMemoryKeyStore::new())
-}
-
-#[cfg(not(any(test, feature = "test-support")))]
-fn default_direct_api_keystore() -> Arc<dyn af_vault::keystore::MasterKeyStore> {
-    Arc::new(af_vault::os_keystore::OsKeyringMasterKeyStore::new())
 }
 
 pub(crate) struct AccountLogoutInProgressGuard {
@@ -241,11 +231,7 @@ impl Batch2State {
     }
 
     pub(crate) fn direct_api_keystore(&self) -> Arc<dyn af_vault::keystore::MasterKeyStore> {
-        let mut slot = self
-            .direct_api_keystore
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Arc::clone(slot.get_or_insert_with(|| default_direct_api_keystore()))
+        self.direct_api.keystore()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -253,10 +239,7 @@ impl Batch2State {
         &self,
         keystore: Arc<dyn af_vault::keystore::MasterKeyStore>,
     ) {
-        *self
-            .direct_api_keystore
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(keystore);
+        self.direct_api.set_keystore(keystore);
     }
 
     pub fn issue_remote_image_grant(&self, url: String) -> (String, String) {
@@ -1382,8 +1365,34 @@ async fn evaluate_policy(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let data_dir = ctx.data_dir.to_path_buf();
     let grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
     let mode = ctx.host_state.current_mode();
+    let direct_api = Arc::clone(&ctx.state.direct_api);
+    let keystore = ctx.state.direct_api_keystore();
     let res = crate::routes_batch1::run_db(ctx.db, move |db| {
-        crate::policy_api::evaluate(db, &data_dir, mode, grant, &target)
+        let direct_api_probe =
+            direct_api.probe_snapshot(Some(db), Some(&data_dir), Some(Arc::clone(&keystore)));
+        let direct_api_account_ready = crate::capability::Capability::for_direct_api_runtime(
+            &target.provider,
+        )
+        .is_some_and(|cap| {
+            cap.direct_api_runtime_id().is_some_and(|runtime_id| {
+                direct_api.is_account_ready(
+                    db,
+                    &data_dir,
+                    runtime_id,
+                    target.account_id.as_deref(),
+                    Arc::clone(&keystore),
+                )
+            })
+        });
+        crate::policy_api::evaluate_with_direct_api(
+            db,
+            &data_dir,
+            mode,
+            grant,
+            &target,
+            Some(direct_api_probe),
+            direct_api_account_ready,
+        )
     })
     .await;
     match res {

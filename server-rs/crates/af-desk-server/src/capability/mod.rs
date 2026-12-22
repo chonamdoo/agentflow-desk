@@ -124,6 +124,19 @@ type PersonalConnectorProbe<'a> = (
     &'a af_desk_db::bot_workflows::personal::WorkflowServer,
 );
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DirectApiCapabilityProbe {
+    pub(crate) anthropic_impl_ready: bool,
+    pub(crate) openai_impl_ready: bool,
+    pub(crate) google_impl_ready: bool,
+    pub(crate) schema_ready: bool,
+    pub(crate) boot_reconciled: bool,
+    pub(crate) vault_accessible: bool,
+    pub(crate) anthropic_disabled_override: bool,
+    pub(crate) openai_disabled_override: bool,
+    pub(crate) google_disabled_override: bool,
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct ProbeCtx<'a> {
     data_dir: Option<&'a std::path::Path>,
@@ -138,6 +151,7 @@ pub struct ProbeCtx<'a> {
     personal_device_query: Option<State>,
     cli_auto_update: Option<State>,
     af_cli_capabilities: Option<AfCliCapabilitySummary>,
+    direct_api: Option<DirectApiCapabilityProbe>,
 }
 
 impl<'a> ProbeCtx<'a> {
@@ -155,7 +169,19 @@ impl<'a> ProbeCtx<'a> {
             personal_device_query: None,
             cli_auto_update: None,
             af_cli_capabilities: None,
+            direct_api: None,
         }
+    }
+
+    pub(crate) fn with_direct_api(self, direct_api: DirectApiCapabilityProbe) -> Self {
+        Self {
+            direct_api: Some(direct_api),
+            ..self
+        }
+    }
+
+    pub(crate) fn direct_api_probe(&self) -> Option<DirectApiCapabilityProbe> {
+        self.direct_api
     }
 
     pub(crate) fn with_data_dir(self, data_dir: Option<&'a std::path::Path>) -> Self {
@@ -438,14 +464,12 @@ pub(crate) fn capability_state(capability: Capability, probe: &ProbeCtx<'_>) -> 
         })
 }
 
-pub(crate) fn direct_api_runtime_unavailable(raw: &str) -> Option<(Capability, Reason)> {
+pub(crate) fn direct_api_runtime_unavailable_with_probe(
+    raw: &str,
+    probe: &ProbeCtx<'_>,
+) -> Option<(Capability, Reason)> {
     let capability = Capability::for_direct_api_runtime(raw)?;
-    let state = rows()
-        .find(|row| row.capability == capability)
-        .map_or(State::Unavailable(Reason::Disabled), |row| {
-            (row.state)(&ProbeCtx::default())
-        });
-    match state {
+    match capability_state(capability, probe) {
         State::Available => None,
         State::Unavailable(reason) => Some((capability, reason)),
     }

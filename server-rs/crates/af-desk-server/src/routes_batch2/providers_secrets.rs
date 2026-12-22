@@ -59,7 +59,12 @@ fn direct_api_account_rejection(
     if owner_only {
         return None;
     }
-    let (capability, reason) = crate::capability::direct_api_runtime_unavailable(raw)?;
+    let (capability, reason) = ctx.state.direct_api.runtime_unavailable(
+        raw,
+        Some(ctx.db.as_ref()),
+        Some(ctx.data_dir),
+        Some(ctx.state.direct_api_keystore()),
+    )?;
     Some(crate::capability::unavailable_response(
         capability,
         reason,
@@ -73,7 +78,12 @@ fn direct_api_account_probe_rejection(
     ctx: &Batch2Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let kind = account["providerKind"].as_str()?;
-    let (capability, reason) = crate::capability::direct_api_runtime_unavailable(kind)?;
+    let (capability, reason) = ctx.state.direct_api.runtime_unavailable(
+        kind,
+        Some(ctx.db.as_ref()),
+        Some(ctx.data_dir),
+        Some(ctx.state.direct_api_keystore()),
+    )?;
     Some(crate::capability::unavailable_response(
         capability,
         reason,
@@ -1069,6 +1079,23 @@ pub async fn handle(
                         Ok(acc) => {
                             if let Some(rejection) = direct_api_account_probe_rejection(&acc, ctx) {
                                 return Some(rejection);
+                            }
+                            if is_direct_api_account(&acc) {
+                                let ready_ids = direct_api::ready_account_ids(ctx).await;
+                                let ok = direct_api::key_ready(&acc, &ready_ids).unwrap_or(false);
+                                let status_ctx =
+                                    load_account_status_context_with_ready(ctx, ready_ids).await;
+                                let mut wrapped =
+                                    wrap_provider_account_with_status(acc, &status_ctx);
+                                if let Some(obj) = wrapped.as_object_mut() {
+                                    obj.insert("ok".to_string(), Value::Bool(ok));
+                                }
+                                return Some(json_response_opts(
+                                    StatusCode::OK,
+                                    &wrapped,
+                                    ctx.csp_host,
+                                    ctx.skip_csp,
+                                ));
                             }
                             let acc_id = acc
                                 .get("id")

@@ -580,7 +580,7 @@ fn header_value<'a>(req: &'a RecordedRequest, name: &str) -> Option<&'a str> {
 }
 
 #[test]
-fn direct_api_production_capabilities_remain_disabled() {
+fn direct_api_production_capabilities_fail_closed_without_probe_and_open_when_ready() {
     let gate = ProductionCapabilityGate;
     for runtime in [
         DirectApiRuntime::AnthropicMessages,
@@ -589,10 +589,140 @@ fn direct_api_production_capabilities_remain_disabled() {
     ] {
         assert!(
             !gate.is_runtime_available(runtime),
-            "{} must remain disabled in #2420",
+            "{} must fail closed without a live probe",
             runtime.as_str()
         );
     }
+    let state = super::DirectApiRuntimeState::default();
+    let dir = temp_dir("cap-state");
+    let db = DeskDb::open(
+        &dir.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
+    let ks: Arc<dyn MasterKeyStore> = Arc::new(InMemoryKeyStore::new());
+    let before = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
+    let before_ctx = crate::capability::ProbeCtx::default().with_direct_api(before);
+    for runtime in [
+        DirectApiRuntime::AnthropicMessages,
+        DirectApiRuntime::OpenaiResponses,
+        DirectApiRuntime::GoogleGenerateContent,
+    ] {
+        assert_eq!(
+            crate::capability::capability_state(runtime.capability(), &before_ctx),
+            crate::capability::State::Unavailable(crate::capability::Reason::MissingDependency)
+        );
+    }
+    state.mark_boot_reconciled(true);
+    state.refresh_schema_ready(&db);
+    let ready = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
+    let ready_ctx = crate::capability::ProbeCtx::default().with_direct_api(ready);
+    for runtime in [
+        DirectApiRuntime::AnthropicMessages,
+        DirectApiRuntime::OpenaiResponses,
+        DirectApiRuntime::GoogleGenerateContent,
+    ] {
+        assert_eq!(
+            crate::capability::capability_state(runtime.capability(), &ready_ctx),
+            crate::capability::State::Available
+        );
+    }
+    state.set_test_runtime_enabled(DirectApiRuntime::OpenaiResponses, false);
+    let one_off = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
+    let one_off_ctx = crate::capability::ProbeCtx::default().with_direct_api(one_off);
+    assert_eq!(
+        crate::capability::capability_state(
+            DirectApiRuntime::OpenaiResponses.capability(),
+            &one_off_ctx
+        ),
+        crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+    );
+    assert_eq!(
+        crate::capability::capability_state(
+            DirectApiRuntime::AnthropicMessages.capability(),
+            &one_off_ctx
+        ),
+        crate::capability::State::Available
+    );
+    assert_eq!(
+        crate::capability::capability_state(
+            DirectApiRuntime::GoogleGenerateContent.capability(),
+            &one_off_ctx
+        ),
+        crate::capability::State::Available
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn openai_responses_include_encrypted_reasoning_only_when_needed() {
+    let non_reasoning = DirectApiRequest {
+        model: "gpt-4.1".to_string(),
+        system: None,
+        messages: vec![DirectApiMessage::UserText("hello".to_string())],
+        tools: Vec::new(),
+        max_output_tokens: 64,
+        max_input_tokens: None,
+    };
+    let encoded: Value =
+        serde_json::from_slice(&super::openai_responses::encode_request(&non_reasoning).unwrap())
+            .expect("json");
+    assert!(encoded.get("include").is_none(), "{encoded}");
+
+    let reasoning_model = DirectApiRequest {
+        model: "gpt-5-mini".to_string(),
+        ..non_reasoning.clone()
+    };
+    let encoded: Value =
+        serde_json::from_slice(&super::openai_responses::encode_request(&reasoning_model).unwrap())
+            .expect("json");
+    assert_eq!(encoded["include"], json!(["reasoning.encrypted_content"]));
+
+    let with_reasoning_item = DirectApiRequest {
+        model: "gpt-4.1".to_string(),
+        messages: vec![
+            DirectApiMessage::UserText("hello".to_string()),
+            DirectApiMessage::Assistant {
+                text: String::new(),
+                tool_calls: Vec::new(),
+                provider_payload: Some(json!([{
+                    "type": "reasoning",
+                    "encrypted_content": "enc-blob"
+                }])),
+            },
+        ],
+        ..non_reasoning
+    };
+    let encoded: Value = serde_json::from_slice(
+        &super::openai_responses::encode_request(&with_reasoning_item).unwrap(),
+    )
+    .expect("json");
+    assert_eq!(encoded["include"], json!(["reasoning.encrypted_content"]));
+}
+
+#[test]
+fn policy_shadow_blocks_default_model_and_backups_for_direct_api() {
+    let settings = json!({
+        "providers": {
+            "defaultModels": { "openai-responses": "gpt-5-mini" },
+            "failover": { "openai-responses": { "autoSwitch": true } },
+            "allowlist": [{ "provider": "openai-responses", "model": "gpt-5", "account": "acc-1" }]
+        }
+    });
+    let input = crate::policy_shadow::build_model_resolution_input(
+        &settings,
+        "openai-responses",
+        None,
+        Some("acc-1"),
+        false,
+        vec![af_policy::AccountCandidate {
+            account: "acc-backup".to_string(),
+            ready: true,
+        }],
+    );
+    assert_eq!(input.default_model, None);
+    assert!(!input.backup_switch_enabled);
+    assert!(input.backup_accounts.is_empty());
 }
 
 #[test]
@@ -739,7 +869,7 @@ async fn direct_api_all_three_adapters_reserve_dispatch_and_settle_exact_micro_u
                     Some(format!("Bearer {sentinel}").as_str())
                 );
                 assert_eq!(sent.body["store"], false);
-                assert_eq!(sent.body["include"], json!(["reasoning.encrypted_content"]));
+                assert!(sent.body.get("include").is_none(), "{}", sent.body);
             }
             DirectApiRuntime::GoogleGenerateContent => {
                 assert_eq!(
@@ -1915,4 +2045,49 @@ async fn direct_api_call0_order_account_unavailable_and_google_max_tokens_bounds
         .expect("explicit candidatesTokenCount settles");
     assert_eq!(parsed.usage.input_tokens, 9);
     assert_eq!(parsed.usage.output_tokens, 0);
+}
+
+#[test]
+fn backup_restore_sanitization_disables_direct_api_budgets() {
+    let dir = temp_dir("restore-budget");
+    let db_path = dir.join("agentflow.db");
+    let db =
+        DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
+    db.create_bot(&json!({
+        "botId": "bot-restore-budget",
+        "slug": "bot-restore-budget",
+        "displayName": "Restore Budget Bot"
+    }))
+    .expect("create bot");
+    db.set_direct_api_budget("bot-restore-budget", 500_000, true, 0)
+        .expect("set budget");
+    assert!(
+        db.direct_api_budget("bot-restore-budget")
+            .expect("budget")
+            .active
+    );
+    db.close().expect("close db");
+    drop(db);
+
+    let epochs = std::collections::BTreeMap::new();
+    let _report = crate::host_adopt::sanitize_and_verify_restored_desk_db(
+        &db_path,
+        &epochs,
+        false,
+        0,
+        1_700_000_000_000,
+    )
+    .expect("sanitize restored db");
+
+    let reopened = DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir()))
+        .expect("reopen db");
+    let after = reopened
+        .direct_api_budget("bot-restore-budget")
+        .expect("budget after restore");
+    assert!(
+        !after.active,
+        "restored direct API budgets must be inactive"
+    );
+    assert_eq!(after.cap_micro_usd, 500_000);
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -242,8 +242,37 @@ pub async fn handle_bot_workflows_subroute(
         let data_dir_stop = ctx.data_dir.to_path_buf();
         let actor_grant_stop = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
         let provider_update_stop = std::sync::Arc::clone(&ctx.state.provider_update);
+        let direct_api_stop = std::sync::Arc::clone(&ctx.state.direct_api);
         let stop_check = run_db(ctx.db, move |db| {
             let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bid_stop);
+            let probe_data = direct_api_stop.probe_snapshot(
+                Some(db),
+                Some(&data_dir_stop),
+                Some(direct_api_stop.keystore()),
+            );
+            let probe = crate::capability::ProbeCtx::default().with_direct_api(probe_data);
+            match crate::bot_chat_runner::direct_api_selection_gate_with_probe(
+                db, &bid_stop, None, &probe,
+            )? {
+                crate::bot_chat_runner::BotSelectionGate::DirectApi(_) => {
+                    return Err(crate::bot_chat_runner::direct_api_owner_only_error());
+                }
+                crate::bot_chat_runner::BotSelectionGate::InstalledConflict => {
+                    return Err(crate::bot_chat_runner::binding_selection_conflict_error());
+                }
+                crate::bot_chat_runner::BotSelectionGate::Unavailable(capability, reason) => {
+                    return Err(af_desk_db::DbError::CapabilityUnavailable {
+                        capability,
+                        reason,
+                        message: format!(
+                            "Direct API runtime {} is unavailable ({})",
+                            capability.id(),
+                            reason.as_str()
+                        ),
+                    });
+                }
+                crate::bot_chat_runner::BotSelectionGate::Unchanged => {}
+            }
             let (req_provider, pref_model, pref_account) =
                 crate::bot_chat_runner::resolve_bot_provider_target(db, &bid_stop)?;
             let settings_stop = af_desk_db::read_settings_json(&data_dir_stop);
