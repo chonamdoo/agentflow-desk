@@ -149,6 +149,12 @@ impl FakeAf {
         Self { bin, state }
     }
 
+    fn project_knob(&self, project: &str, name: &str, value: &str) {
+        let dir = self.state.join("projects").join(project);
+        fs::create_dir_all(&dir).expect("create fake project");
+        fs::write(dir.join(name), value).expect("write project knob");
+    }
+
     fn knob(&self, name: &str, value: &str) {
         fs::write(self.state.join(name), value).expect("write fake af knob");
     }
@@ -3054,6 +3060,7 @@ async fn attach_codex_ask_for_approval_placement_and_claude_permission_gate() {
         &make_script(&codex_rec),
     )
     .await;
+    fx.af.project_knob("fake", "max_live_runs", "0");
 
     let bare_accept = fx.start_fake_run(
         "card:bareaccept",
@@ -5608,6 +5615,7 @@ async fn attach_suppressed_by_estop_and_kill_switch() {
         .await;
     assert_eq!(st, StatusCode::OK, "{estop_on}");
 
+    fx.af.project_knob("fake", "max_live_runs", "0");
     let run_bot = fx.start_fake_run(
         "bot:b1",
         Some(FAKE_HOST_ID),
@@ -5759,19 +5767,13 @@ impl CapacityFixture {
             self.fx
                 .start_fake_run(&format!("card:{card}"), Some(FAKE_HOST_ID), provider, args);
         self.set_run_file(&run, "project", project);
-        self.project_knob(project, "registered", "1");
+        self.fx.af.project_knob(project, "registered", "1");
         run
     }
 
     fn set_run_file(&self, run: &str, name: &str, value: &str) {
         fs::write(self.fx.af.state.join("runs").join(run).join(name), value)
             .expect("write run file");
-    }
-
-    fn project_knob(&self, project: &str, name: &str, value: &str) {
-        let dir = self.fx.af.state.join("projects").join(project);
-        fs::create_dir_all(&dir).expect("create fake project");
-        fs::write(dir.join(name), value).expect("write project knob");
     }
 
     fn make_readable(&self, project: &str) {
@@ -5859,7 +5861,7 @@ async fn capacity_waiting_run_frees_its_slot_and_is_checked_again_after_the_answ
         "a live worker keeps its slot while its run waits"
     );
     cx.end_worker(&asks).await;
-    assert_eq!(cx.tick().await, [third.clone()]);
+    assert_eq!(cx.tick().await, std::slice::from_ref(&third));
     assert!(cx.blocked_codes().await.is_empty());
 
     cx.set_run_file(&asks, "waiting_kind", "");
@@ -5869,7 +5871,7 @@ async fn capacity_waiting_run_frees_its_slot_and_is_checked_again_after_the_answ
         [(asks.clone(), "at_capacity".to_string())]
     );
     cx.end_worker(&works).await;
-    assert_eq!(cx.tick().await, [asks.clone()]);
+    assert_eq!(cx.tick().await, std::slice::from_ref(&asks));
     assert_eq!(cx.worker_starts(&asks), 2);
     cx.finish().await;
 }
@@ -5898,7 +5900,7 @@ async fn capacity_counts_workers_of_an_unreadable_project_toward_the_global_limi
     let (left_out, _) = refused.first().expect("one refused run").clone();
     assert!(!attached.contains(&left_out));
 
-    cx.project_knob("p1", "unreadable", "1");
+    cx.fx.af.project_knob("p1", "unreadable", "1");
     assert_eq!(cx.tick().await, Vec::<String>::new());
     let ended = attached
         .iter()
@@ -5923,7 +5925,7 @@ async fn capacity_counts_workers_of_an_unreadable_project_toward_the_global_limi
 async fn capacity_unknown_blocks_new_workers_until_the_project_is_read() {
     let cx = CapacityFixture::start("cap-unknown").await;
     let run = cx.run_in("fake", "ready", "claude");
-    cx.project_knob("broken", "unreadable", "1");
+    cx.fx.af.project_knob("broken", "unreadable", "1");
     assert_eq!(cx.tick().await, Vec::<String>::new());
     assert_eq!(
         cx.blocked_codes().await,
@@ -5932,7 +5934,7 @@ async fn capacity_unknown_blocks_new_workers_until_the_project_is_read() {
     assert_eq!(cx.worker_starts(&run), 0);
 
     cx.make_readable("broken");
-    assert_eq!(cx.tick().await, [run.clone()]);
+    assert_eq!(cx.tick().await, std::slice::from_ref(&run));
     assert_eq!(cx.worker_starts(&run), 1);
     assert!(cx.blocked_codes().await.is_empty());
     cx.finish().await;
@@ -5949,7 +5951,7 @@ async fn capacity_gives_the_last_provider_slot_to_the_project_without_a_worker()
     assert_eq!(cx.tick().await.len(), 5);
     let busy_second = cx.run_in("a-busy", "a2", "claude");
     let newcomer = cx.run_in("z-new", "z1", "claude");
-    assert_eq!(cx.tick().await, [newcomer.clone()]);
+    assert_eq!(cx.tick().await, std::slice::from_ref(&newcomer));
     assert_eq!(
         cx.blocked_codes().await,
         [(busy_second.clone(), "at_capacity".to_string())]
@@ -5972,12 +5974,15 @@ async fn capacity_lowered_limit_keeps_live_workers_and_takes_turns_inside_a_proj
     cx.fx.af.knob("next_refusal", "busy");
     assert_eq!(cx.tick().await, [second.clone(), third.clone()]);
 
-    cx.project_knob("fake", "max_live_runs", "1");
+    cx.fx.af.project_knob("fake", "max_live_runs", "1");
     cx.end_worker(&second).await;
     assert_eq!(cx.tick().await, Vec::<String>::new());
-    assert_eq!(cx.attach.attach_status().active_runs, [third.clone()]);
+    assert_eq!(
+        cx.attach.attach_status().active_runs,
+        std::slice::from_ref(&third)
+    );
     cx.end_worker(&third).await;
-    assert_eq!(cx.tick().await, [first.clone()]);
+    assert_eq!(cx.tick().await, std::slice::from_ref(&first));
     assert_eq!(cx.worker_starts(&first), 2);
     cx.finish().await;
 }

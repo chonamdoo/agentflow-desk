@@ -1280,6 +1280,9 @@ async fn pm_turn_serves_five_tools_with_real_effects_and_strict_arguments() {
 async fn concurrent_start_session_in_one_user_turn_starts_exactly_one_worker() {
     let fx = Fx::start("conc", &[]).await;
     let seeded = fx.seed().await;
+    fx.write_board(vec![
+        json!({"id": seeded.project_id, "path": "/tmp", "cards": [], "runs": []}),
+    ]);
     let record = fx.pm_turn(&seeded, "concurrent", "start two workers").await;
     let a = pm_entry(&record, "start_a");
     let b = pm_entry(&record, "start_b");
@@ -1840,7 +1843,6 @@ async fn pm_start_is_deferred_and_names_the_project_that_was_never_read() {
 async fn pm_start_in_progress_holds_the_last_slot_against_another_project() {
     let fx = Fx::start("cap-race", &[]).await;
     let alpha = fx.seed().await;
-    let (alpha_path, alpha_body) = proposed_batch(&fx, &alpha).await;
     let beta = Seeded {
         project_id: alpha.other_id.clone(),
         other_id: alpha.project_id.clone(),
@@ -1848,6 +1850,7 @@ async fn pm_start_in_progress_holds_the_last_slot_against_another_project() {
         same_session: alpha.same_session.clone(),
         provider: "claude".to_string(),
     };
+    let (alpha_path, alpha_body) = proposed_batch(&fx, &alpha).await;
     let ctx_path = fx.sub("logs").join("ctx.json");
     let mut ctx: Value =
         serde_json::from_str(&fs::read_to_string(&ctx_path).expect("ctx")).expect("ctx json");

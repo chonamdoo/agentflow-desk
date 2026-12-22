@@ -22,7 +22,8 @@ rmdir "$st/calls.lock"
 
 read_file() {
   if [ -f "$1" ]; then
-    val=$(cat "$1")
+    val=""
+    IFS= read -r val < "$1" || :
     if [ -n "$val" ]; then
       printf '%s' "$val"
     else
@@ -103,7 +104,7 @@ card_json() {
 
 all_runs() {
   for d in "$st/runs"/*; do
-    [ -d "$d" ] && basename "$d"
+    [ -d "$d" ] && printf '%s\n' "${d##*/}"
   done
 }
 
@@ -119,7 +120,7 @@ join_json() {
 all_projects() {
   printf 'fake\n'
   for d in "$st/projects"/*; do
-    [ -d "$d" ] && [ "$(basename "$d")" != fake ] && basename "$d"
+    [ -d "$d" ] && [ "${d##*/}" != fake ] && printf '%s\n' "${d##*/}"
   done
 }
 
@@ -131,7 +132,9 @@ project_json() {
   fi
   runs=""
   for d in $(all_runs); do
-    [ "$(read_file "$st/runs/$d/project" fake)" = "$1" ] && runs="$runs $d"
+    owner=fake
+    [ -f "$st/runs/$d/project" ] && IFS= read -r owner < "$st/runs/$d/project"
+    [ "$owner" = "$1" ] && runs="$runs $d"
   done
   capacity=""
   if [ -f "$pd/max_live_runs" ]; then
