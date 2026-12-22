@@ -2295,35 +2295,6 @@ mod tests {
     }
 
     #[test]
-    fn login_store_is_rejected_by_name_without_reading_its_identity() {
-        let root =
-            std::env::temp_dir().join(format!("af-material-login-store-{}", uuid::Uuid::new_v4()));
-        let data_dir = root.join("data");
-        let home = root.join("home");
-        let settings_dir = home.join(".synthetic");
-        let store_dir = home.join(".synthetic-store");
-        for dir in [&data_dir, &settings_dir, &store_dir] {
-            fs::create_dir_all(dir).expect("create dir");
-        }
-        let scope = ProtectedScope::for_data_dir_and_home(&data_dir, home.to_str());
-        let known = |dir: &std::path::Path| {
-            super::dir_identity_for_existing_path(dir)
-                .is_some_and(|id| scope.is_dir_identity_protected(id))
-        };
-        assert!(known(&settings_dir));
-        assert!(!known(&store_dir));
-        for rejected in [store_dir.clone(), store_dir.join("missing")] {
-            assert_eq!(
-                pin_project_root(&rejected, &scope).err(),
-                Some(MaterialFsError::PermissionDenied),
-                "{}",
-                rejected.display()
-            );
-        }
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn protected_scope_blocks_every_registered_provider_settings_dir_under_home() {
         for name in crate::providers::registered_descriptors()
             .flat_map(crate::providers::ProviderDescriptor::credential_file_names)
@@ -2340,7 +2311,11 @@ mod tests {
         let data_dir = root.join("data");
         let home_path = root.join("home");
         fs::create_dir_all(&data_dir).expect("create data_dir");
-        fs::create_dir_all(&home_path).expect("create home");
+        let settings_dir = home_path.join(".synthetic");
+        let store_dir = home_path.join(".synthetic-store");
+        for dir in [&settings_dir, &store_dir] {
+            fs::create_dir_all(dir).expect("create home dir");
+        }
         let scope = ProtectedScope::for_data_dir_and_home(&data_dir, home_path.to_str());
         let login_dirs = crate::policy_shadow::collect_protected_login_dirs_with_home(
             &data_dir,
@@ -2378,6 +2353,20 @@ mod tests {
                     sibling.display()
                 );
             }
+        }
+        let known = |dir: &std::path::Path| {
+            super::dir_identity_for_existing_path(dir)
+                .is_some_and(|id| scope.is_dir_identity_protected(id))
+        };
+        assert!(known(&settings_dir));
+        assert!(!known(&store_dir));
+        for rejected in [store_dir.clone(), store_dir.join("missing")] {
+            assert_eq!(
+                pin_project_root(&rejected, &scope).err(),
+                Some(MaterialFsError::PermissionDenied),
+                "{}",
+                rejected.display()
+            );
         }
         let _ = fs::remove_dir_all(&root);
     }
