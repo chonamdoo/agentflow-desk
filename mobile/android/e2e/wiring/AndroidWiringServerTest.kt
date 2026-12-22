@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
@@ -480,6 +481,44 @@ class AndroidWiringServerTest {
         assertEquals(PersonalActionState.OUTCOME_UNCERTAIN, stored().effectiveState)
         val attempts = call("GET", "/api/personal-connections/actions/$actionId/audit").toString()
         assertEquals(attempts, 1, Regex("\"dispatch_attempted\"").findAll(attempts).count())
+    }
+
+    @Test
+    fun severalRealAnswersAreCheckedAndSentTogether() {
+        File(root, "bin/claude").apply { writeText(readText().replace("\"multiSelect\":false", "\"multiSelect\":true")) }
+        val sessionId = createSession("배포")
+        call("POST", "/api/sessions/$sessionId/messages", """{"text":"배포해 줘"}""")
+        val owner = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        fun load(): ProjectSessionDetail = runBlocking { owner.sessions.loadSession(sessionId).getOrThrow() }
+        await { load().messages.any { it.userQuestion != null } }
+        val detail = load()
+        val vm = SessionParityViewModel(owner.parity).apply { bind(owner.host, sessionId) }
+        compose.setContent {
+            val parity by vm.state.collectAsState()
+            AgentFlowTheme {
+                ProjectSessionScreen(
+                    state = ProjectSessionUiState(sessionId = sessionId, session = detail.session, messages = detail.messages),
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                    parityState = parity,
+                    onAnswerQuestion = { requestId, values -> vm.answerQuestion(requestId, values) {} },
+                )
+            }
+        }
+        listOf("q0_o0", "q0_o1").forEach { option ->
+            compose.onNodeWithTag("session-question-option-req-1-$option").performScrollTo().performClick().assertIsOn()
+        }
+        compose.onNodeWithTag("session-question-submit-req-1").performScrollTo().performClick()
+        waitForFile("replies.log")
+        val delivered = File(root, "replies.log").readLines().single()
+        assertTrue(delivered, "\"어디에 배포할까요?\":\"개발, 운영\"" in delivered)
     }
 
     @Test
