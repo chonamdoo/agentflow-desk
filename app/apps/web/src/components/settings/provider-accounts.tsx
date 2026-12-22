@@ -68,8 +68,9 @@ import {
   validateAccountAlias,
 } from "@/lib/api/provider-accounts-api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
-import { useI18n } from "@/lib/i18n";
+import { t as translateNow, useI18n } from "@/lib/i18n";
 import { snapshotKey, useOptionalSnapshotData } from "@/lib/queries";
+import { describeErrorCode, describeRequestError, type ErrorMessages } from "@/lib/request-error";
 import { AddAccountDialog } from "./add-account-dialog";
 import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
 
@@ -215,38 +216,29 @@ function usageUnavailableLabel(reason: string | null | undefined): string {
   }
 }
 
+const ACCOUNT_ERRORS: ErrorMessages = {
+  direct_api_owner_only_chat_required: "providers.err.directApiOwnerOnly",
+  subscription_owner_only_required: "providers.err.subscriptionOwnerOnly",
+  account_alias_conflict: "providers.err.aliasConflict",
+  account_logout_unsupported: "providers.err.logoutUnsupported",
+};
+
+const SWITCH_BLOCKS: ErrorMessages = {
+  turn_running: "providers.err.turnRunning",
+  approval_pending: "providers.err.approvalPending",
+  provider_update_in_progress: "providers.err.updateInProgress",
+  switch_conflict: "providers.err.switchConflict",
+};
+
 export function formatProviderAccountMutationError(error: unknown, fallback: string): string {
-  if (error instanceof ApiRequestError) {
-    if (error.code === "direct_api_owner_only_chat_required") {
-      const botSuffix = error.botId ? ` (봇: ${error.botId})` : "";
-      return `직접 API 봇의 소유자 전용 대화 설정 때문에 계정을 변경할 수 없습니다${botSuffix}.`;
-    }
-    if (error.code === "subscription_owner_only_required") {
-      const botSuffix = error.botId ? ` (봇: ${error.botId})` : "";
-      return `구독 로그인 또는 손상된 설정을 가진 봇의 소유자 전용 대화 설정 때문에 계정을 변경할 수 없습니다${botSuffix}.`;
-    }
-    if (error.code === "account_alias_conflict") {
-      return "이 서비스에서 다른 계정과 겹치지 않는 별칭을 입력하세요.";
-    }
-    if (error.code === "account_logout_unsupported") {
-      return "이 서비스는 공식 개별 로그아웃을 지원하지 않습니다. 전체 로그아웃을 대신 실행하지 않았습니다.";
-    }
-    if (error.code === "account_switch_blocked") {
-      if (error.blockReason === "turn_running") {
-        return "실행 중인 작업이 끝난 뒤 다시 시도하세요.";
-      }
-      if (error.blockReason === "approval_pending") {
-        return "승인 대기 중인 요청을 처리한 뒤 다시 시도하세요.";
-      }
-      if (error.blockReason === "provider_update_in_progress") {
-        return "CLI 업데이트가 끝난 뒤 다시 시도하세요.";
-      }
-      if (error.blockReason === "switch_conflict") {
-        return "다른 변경이 먼저 처리되었습니다. 최신 상태를 확인한 뒤 다시 시도하세요.";
-      }
-    }
+  if (!(error instanceof ApiRequestError)) return fallback;
+  const blocked = error.code === "account_switch_blocked" ? error.blockReason : undefined;
+  if (blocked && Object.hasOwn(SWITCH_BLOCKS, blocked)) {
+    return describeErrorCode(blocked, translateNow, SWITCH_BLOCKS);
   }
-  return error instanceof Error ? error.message : fallback;
+  const detail = describeRequestError(error, translateNow, ACCOUNT_ERRORS);
+  if (!Object.hasOwn(ACCOUNT_ERRORS, error.code)) return `${fallback} ${detail}`;
+  return error.botId ? `${detail} (${error.botId})` : detail;
 }
 
 function ModelSettingsRow() {
@@ -439,7 +431,7 @@ export function ProviderAccountsSettings({
       ]);
     },
     onError: (err) => {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = formatProviderAccountMutationError(err, t("providers.probeAllFailed"));
       setProbeAllSummary(message);
       toast.error(message);
     },
@@ -605,7 +597,7 @@ export function ProviderAccountsSettings({
       await client.providerAccounts.update(item.account.id, { enabled });
       refresh();
     } catch (error) {
-      toast.error(formatProviderAccountMutationError(error, "계정 상태를 바꾸지 못했습니다."));
+      toast.error(formatProviderAccountMutationError(error, t("providers.toggleFailed")));
     }
   };
 
@@ -616,7 +608,7 @@ export function ProviderAccountsSettings({
       refresh();
       toast.success("계정 상태를 확인했습니다.");
     } catch (error) {
-      toast.error(formatProviderAccountMutationError(error, "상태를 확인하지 못했습니다."));
+      toast.error(formatProviderAccountMutationError(error, t("providers.probeFailed")));
     } finally {
       setProbingId(null);
     }
@@ -627,7 +619,7 @@ export function ProviderAccountsSettings({
       const info = await client.providerAccounts.loginCommand(id);
       setLoginInfo(info);
     } catch (error) {
-      toast.error(formatProviderAccountMutationError(error, "로그인 안내를 가져오지 못했습니다."));
+      toast.error(formatProviderAccountMutationError(error, t("providers.loginGuideFailed")));
     }
   };
 
@@ -645,9 +637,7 @@ export function ProviderAccountsSettings({
         `${providerLabel(providerKey)} · ${effectiveAccountDisplayName(item, accountsByProvider(providerKey))} 계정을 프로젝트 기본으로 설정했습니다.`,
       );
     } catch (error) {
-      toast.error(
-        formatProviderAccountMutationError(error, "프로젝트 기본 계정을 저장하지 못했습니다."),
-      );
+      toast.error(formatProviderAccountMutationError(error, t("providers.projectDefaultFailed")));
     }
   };
 
@@ -679,7 +669,7 @@ export function ProviderAccountsSettings({
       setRenameError(null);
       toast.success(`표시 이름을 ‘${validation.resolvedDisplay}’으로 저장했습니다.`);
     } catch (error) {
-      const message = formatProviderAccountMutationError(error, "별칭을 저장하지 못했습니다.");
+      const message = formatProviderAccountMutationError(error, t("providers.renameFailed"));
       setRenameError(message);
     } finally {
       setRenameBusy(false);
@@ -702,7 +692,7 @@ export function ProviderAccountsSettings({
       if (impactRequestSeqRef.current !== requestSeq) {
         return;
       }
-      setImpactError(formatProviderAccountMutationError(error, "영향 범위를 불러오지 못했습니다."));
+      setImpactError(formatProviderAccountMutationError(error, t("providers.impactFailed")));
     } finally {
       if (impactRequestSeqRef.current === requestSeq) {
         setImpactLoading(false);
@@ -750,9 +740,7 @@ export function ProviderAccountsSettings({
       toast.error(
         formatProviderAccountMutationError(
           error,
-          mode === "logout"
-            ? "계정 로그아웃을 완료하지 못했습니다."
-            : "계정 연결을 해제하지 못했습니다.",
+          mode === "logout" ? t("providers.logoutFailed") : t("providers.disconnectFailed"),
         ),
       );
     } finally {

@@ -1,6 +1,6 @@
 import { AfIncidentOwnerRepo } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
-import { type FormEvent, useId, useState } from "react";
+import { type FormEvent, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -35,21 +35,20 @@ export function AfIncidentReportDialog({
   const client = useClient();
   const { t } = useI18n();
   const id = useId();
-  const [idempotencyKey] = useState(() => `web-${crypto.randomUUID()}`);
+  const keys = useRef(new Map<string, string>());
   const [title, setTitle] = useState("");
   const [summary, setSummary] = useState("");
   const [ownerRepo, setOwnerRepo] = useState<AfIncidentOwnerRepo>("desk");
   const [sensitive, setSensitive] = useState(false);
   const report = useMutation({
     networkMode: "always",
-    mutationFn: () =>
-      client.incidents.report({
-        title: title.trim(),
-        summary: summary.trim(),
-        ownerRepo,
-        sensitive,
-        idempotencyKey,
-      }),
+    mutationFn: () => {
+      const draft = { title: title.trim(), summary: summary.trim(), ownerRepo, sensitive };
+      const content = JSON.stringify(draft);
+      const idempotencyKey = keys.current.get(content) ?? `web-${crypto.randomUUID()}`;
+      keys.current.set(content, idempotencyKey);
+      return client.incidents.report({ ...draft, idempotencyKey });
+    },
     onSuccess: (created) => onCreated(created.id),
   });
   const blocked = !title.trim() || !summary.trim() || report.isPending;

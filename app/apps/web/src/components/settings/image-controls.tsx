@@ -29,13 +29,13 @@ export function EngineSelect({
   label: string;
 }) {
   const { t } = useI18n();
-  const selectable = engines.flatMap((engine) => {
-    const id = ImageEngineSetting.safeParse(engine.id);
-    return id.success ? [{ value: id.data, label: engine.label }] : [];
-  });
-  const options: { value: ImageEngineSetting; label: string }[] = [
+  const options: { value: string; label: string; disabled?: boolean }[] = [
     { value: "auto", label: t("settings.images.engineAuto") },
-    ...selectable,
+    ...engines.map(({ id, label }) =>
+      ImageEngineSetting.safeParse(id).success
+        ? { value: id, label }
+        : { value: id, label: t("settings.images.engineUnsupported", { label }), disabled: true },
+    ),
     { value: "none", label: t("settings.images.engineNone") },
   ];
   if (value !== "inherit" && !options.some((option) => option.value === value)) {
@@ -49,7 +49,7 @@ export function EngineSelect({
       <SelectContent>
         {inherit && <SelectItem value="inherit">{t("settings.images.engineInherit")}</SelectItem>}
         {options.map((o) => (
-          <SelectItem key={o.value} value={o.value}>
+          <SelectItem key={o.value} value={o.value} disabled={o.disabled}>
             {o.label}
           </SelectItem>
         ))}
@@ -60,11 +60,13 @@ export function EngineSelect({
 
 export function TestResult({
   result,
+  failure,
   engineLabel,
   pending,
   onTest,
 }: {
-  result: ImageTestResponse | null;
+  result: ImageTestResponse | undefined;
+  failure: string | null;
   engineLabel: string;
   pending: boolean;
   onTest: () => void;
@@ -76,9 +78,9 @@ export function TestResult({
       <Button size="sm" variant="outline" onClick={onTest} disabled={pending}>
         <FlaskConical /> {pending ? t("settings.images.testRunning") : t("settings.images.test")}
       </Button>
-      {result && !result.ok && (
+      {failure && (
         <p role="alert" className="text-2xs text-status-failed">
-          {result.error?.message ?? t("settings.images.testFailed")}
+          {failure}
         </p>
       )}
       {result?.ok && (

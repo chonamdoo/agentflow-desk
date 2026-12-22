@@ -482,6 +482,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "mcp.remote.digestMismatch": "목록이 입력한 SHA-256과 달라서 불러오지 않았어요.",
   "mcp.remote.hostRefused":
     "이 서버는 settings.mcp.remoteRegistryHosts에 있는 호스트만 허용해요. 이 주소는 목록에 없어요.",
+  "mcp.remote.urlInvalid": "쓸 수 없는 주소예요. https://로 시작하는 전체 주소를 입력하세요.",
+  "mcp.remote.fetchFailed": "서버가 이 주소에서 목록을 받지 못했어요.",
+  "mcp.remote.catalogInvalid": "이 주소의 파일은 서버가 읽을 수 있는 목록이 아니에요.",
   "mcp.remote.cancel": "취소",
   "mcp.remote.submit": "불러오기",
   "mcp.remote.loading": "불러오는 중…",
@@ -525,7 +528,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "oncall.run.node": "QA 노드",
   "oncall.run.device": "기기",
   "oncall.run.commit": "커밋",
-  "oncall.run.code": "이유",
+  "oncall.run.code": "오류 코드",
   "oncall.run.project": "프로젝트",
   "oncall.run.noProject": "프로젝트 없음",
   "oncall.run.noNodeShort": "노드 없음",
@@ -541,6 +544,79 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "oncall.run.cleanupBody":
     "진행 중인 시도를 취소하고 이 계획의 파일을 지워요. 정리한 계획은 다시 실행할 수 없어요.",
   "oncall.run.keep": "그대로 두기",
+  "oncall.run.unknownNode": "알 수 없는 노드",
+  "oncall.run.unknownState": "상태를 알 수 없음",
+  "studio.err.capability_unavailable":
+    "현재 확장 기능이 비활성화되어 온콜 자동 재현을 사용할 수 없습니다.",
+  "studio.err.host_boot_hold":
+    "호스트가 대기 잠금 상태입니다. 잠금을 해제한 뒤 다시 시도해 주세요.",
+  "studio.err.owner_approval_required":
+    "데스크톱 소유자 세션에서만 승인, 거절, 재현 실행과 정리, 스킬 개선 실행을 처리할 수 있습니다.",
+  "studio.err.repro_not_approved": "승인된 재현 계획만 실행할 수 있습니다.",
+  "studio.err.plan_already_cleaned":
+    "정리한 계획은 다시 실행할 수 없습니다. 새 계획을 만들어 주세요.",
+  "studio.err.lease_already_active":
+    "이미 실행 중인 재현이 있습니다. 새로고침해 상태를 확인해 주세요.",
+  "studio.err.repro_already_completed":
+    "이 계획은 재현 결과가 이미 나왔습니다. 새 계획을 만들어 주세요.",
+  "studio.err.qa_request_not_active":
+    "실행 요청이 닫혀 다시 실행할 수 없습니다. 새 계획을 만들어 주세요.",
+  "studio.err.repro_ref_unresolved": "고른 프로젝트 저장소에서 비교 대상 커밋을 찾지 못했습니다.",
+  "studio.err.repro_project_mismatch":
+    "처음 실행한 프로젝트와 다릅니다. 같은 프로젝트로 다시 실행해 주세요.",
+  "studio.err.repro_platform_mismatch": "처음 실행한 플랫폼과 다릅니다. 새 계획을 만들어 주세요.",
+  "studio.err.qa_node_unauthorized": "등록되지 않은 QA 노드입니다. 노드 목록을 새로고침해 주세요.",
+  "studio.err.qa_node_revoked": "사용이 끝난 QA 노드입니다. 다른 노드를 골라 주세요.",
+  "studio.err.qa_node_scope_mismatch": "이 QA 노드는 고른 프로젝트나 플랫폼을 맡지 않습니다.",
+  "studio.err.qa_db_unavailable":
+    "QA 저장소를 쓸 수 없어 아무것도 바꾸지 않았습니다. 잠시 후 다시 시도해 주세요.",
+  "studio.err.qa_request_id_conflict":
+    "같은 이름의 QA 요청이 이미 있습니다. 새 계획을 만들어 주세요.",
+  "studio.err.invalid_node_id": "QA 노드 ID 형식이 올바르지 않습니다.",
+  "studio.err.invalid_project_id": "프로젝트 ID 형식이 올바르지 않습니다.",
+  "studio.err.invalid_git_ref": "기준 커밋 또는 비교 대상 이름 형식이 올바르지 않습니다.",
+  "studio.err.invalid_target_url":
+    "허용되지 않거나 올바르지 않은 URL입니다. 로컬 또는 공개 http/https 주소만 입력해 주세요.",
+  "studio.err.empty_incident": "장애 제목, 요약, 오류 로그 중 하나 이상을 입력해 주세요.",
+  "studio.err.payload_too_large":
+    "입력 내용이 허용 크기(32KB)를 넘었습니다. 핵심 로그만 추려 다시 입력해 주세요.",
+  "studio.err.already_decided": "이미 승인 또는 거절 처리가 끝난 계획입니다.",
+  "studio.err.plan_not_found":
+    "요청한 재현 계획을 찾지 못했습니다. 새로고침해 목록을 확인해 주세요.",
+  "studio.err.invalid_plan_id": "재현 계획 ID 형식이 올바르지 않습니다.",
+  "studio.err.repro_queue_full":
+    "승인 대기 중인 계획이 최대치에 도달했습니다. 기존 계획을 먼저 처리해 주세요.",
+  "studio.err.invalid_window_days": "집계 기간은 1일에서 90일 사이로 선택해 주세요.",
+  "studio.err.invalid_limit": "조회 개수 설정이 올바르지 않습니다.",
+  "studio.err.invalid_json": "요청 데이터 형식이 올바르지 않습니다.",
+  "studio.err.invalid_request":
+    "요청 입력값이 올바르지 않습니다. 입력 내용을 확인한 뒤 다시 시도해 주세요.",
+  "studio.err.method_not_allowed": "지원하지 않는 요청 방식입니다.",
+  "studio.err.secret_redaction_failed": "민감 정보가 남아 있어 안전을 위해 요청을 차단했습니다.",
+  "studio.err.skill_eval_runner_unavailable":
+    "오프라인 스킬 평가 실행 파일을 찾지 못했습니다. 서버 설치 구성을 확인해 주세요.",
+  "studio.err.missing_hill_climb_inputs":
+    "스킬 파일과 봉인된 기준 파일 경로를 모두 지정해야 시험을 실행할 수 있습니다.",
+  "studio.err.offline_layer_zero_required":
+    "스킬 자동 개선은 유료 호출이 없는 오프라인 기본 모드로만 실행할 수 있습니다.",
+  "studio.err.invalid_max_rounds": "반복 횟수는 1회에서 3회 사이로만 지정할 수 있습니다.",
+  "studio.err.invalid_candidates":
+    "후보 스킬 경로는 최대 3개까지 비어 있지 않은 문자열로 입력해 주세요.",
+  "studio.err.invalid_skill_id": "스킬 ID에 사용할 수 없는 문자가 들어 있습니다.",
+  "studio.err.invalid_skill_path": "스킬 파일 경로 형식이 올바르지 않습니다.",
+  "studio.err.invalid_seal_path": "기준 봉인 파일 경로 형식이 올바르지 않습니다.",
+  "studio.err.invalid_traces_path": "실행 추적 파일 경로 형식이 올바르지 않습니다.",
+  "studio.err.hill_climb_read_failed":
+    "스킬 개선 시험 기록을 읽지 못했습니다. 데이터 폴더 상태를 확인해 주세요.",
+  "studio.err.hill_climb_exec_failed":
+    "스킬 개선 시험 실행 중 오류가 발생했습니다. 입력 파일을 확인한 뒤 다시 시도해 주세요.",
+  "studio.err.path_escape": "허용된 작업 폴더 바깥 경로에는 접근할 수 없습니다.",
+  "studio.err.symlink_rejected": "보안을 위해 심볼릭 링크 경로는 허용되지 않습니다.",
+  "studio.err.task_join_failed":
+    "요청 처리 중 내부 작업이 중단되었습니다. 잠시 후 다시 시도해 주세요.",
+  "studio.err.unauthorized": "인증이 필요합니다. 데스크톱에서 다시 연결해 주세요.",
+  "studio.err.forbidden": "이 작업을 수행할 권한이 없습니다.",
+  "studio.err.invalid_response": "서버 응답 형식이 올바르지 않습니다.",
   "improve.title": "자기 개선",
   "improve.description":
     "끝난 작업에서 모은 제안과 교훈이에요. 규칙, 스킬, 실행 중인 작업을 스스로 바꾸지 않아요.",

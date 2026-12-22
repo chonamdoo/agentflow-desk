@@ -236,6 +236,11 @@ describe("McpMarketplaceView & McpInstallDrawer", () => {
 
   it.each([
     [403, "remote_registry_host_not_allowlisted", "settings.mcp.remoteRegistryHosts"],
+    [400, "invalid_url", "This address can't be used"],
+    [502, "remote_catalog_fetch_failed", "couldn't get the list"],
+    [502, "invalid_remote_catalog", "isn't a list this server can read"],
+    [403, "owner_required", "Only the owner can do this"],
+    [500, "unseen_code", "The request didn't go through. Try again. (unseen_code)"],
     [0, "network", "Couldn't reach the server"],
   ])("keeps the address when the remote list is refused (%s %s)", async (status, code, shown) => {
     const { client } = setupMockClient();
@@ -248,7 +253,9 @@ describe("McpMarketplaceView & McpInstallDrawer", () => {
       target: { value: "https://other.example.com/list.json" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Load" }));
-    expect((await screen.findByRole("alert")).textContent).toContain(shown);
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain(shown);
+    expect(alert.textContent).not.toContain("raw server text");
     expect(screen.getByLabelText("List address")).toHaveProperty(
       "value",
       "https://other.example.com/list.json",

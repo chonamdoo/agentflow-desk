@@ -62,8 +62,13 @@ describe("image generation settings", () => {
     expect(screen.getAllByRole("option").map((item) => item.textContent)).toEqual([
       "Auto",
       "Server label G",
+      "Unseen Engine (this version can't save it)",
       "None (turn off)",
     ]);
+    const unseen = screen.getByRole("option", { name: /Unseen Engine/ });
+    expect(unseen.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(unseen);
+    expect(updateSettings).not.toHaveBeenCalled();
     fireEvent.keyDown(option, { key: "Enter" });
     await waitFor(() =>
       expect(updateSettings).toHaveBeenCalledExactlyOnceWith({
@@ -83,13 +88,32 @@ describe("image generation settings", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("shows why the test image was refused", async () => {
-    const test = vi.fn(async () => {
-      throw new ApiRequestError(429, "daily_cap", "Daily cap reached");
-    });
+  const refused = (code: string) => async () => ({
+    ok: false,
+    engine: null,
+    durationMs: 1,
+    error: { code, message: "raw server text" },
+  });
+
+  it.each([
+    ["an answer", refused("daily_cap_exceeded"), "Today's image limit is used up."],
+    [
+      "an answer",
+      refused("unseen_code"),
+      "The request didn't go through. Try again. (unseen_code)",
+    ],
+    [
+      "an error",
+      async () => {
+        throw new ApiRequestError(500, "unseen_code", "raw server text");
+      },
+      "The request didn't go through. Try again. (unseen_code)",
+    ],
+  ])("shows why the test image was refused in %s", async (_kind, reply, text) => {
+    const test = vi.fn(reply);
     setup({ test });
     fireEvent.click(await screen.findByRole("button", { name: "Generate a test image" }));
-    expect((await screen.findByRole("alert")).textContent).toBe("Daily cap reached");
+    expect((await screen.findByRole("alert")).textContent).toBe(`The test image failed. ${text}`);
     expect(test).toHaveBeenCalledOnce();
   });
 });

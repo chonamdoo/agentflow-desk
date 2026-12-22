@@ -979,6 +979,42 @@ describe("new incident draft", () => {
     expect(calls[1]).toEqual(calls[0]);
   });
 
+  it.each(["summary", "sensitive"] as const)(
+    "sends a changed %s as a new draft after a lost reply",
+    async (changed) => {
+      const overview = makeOverview();
+      const saved = new Map<string, { id: string; body: Record<string, unknown> }>();
+      const report = vi.fn(async (body: Record<string, unknown>) => {
+        const key = String(body.idempotencyKey);
+        const known = saved.get(key);
+        if (known) return { id: known.id, duplicate: true };
+        saved.set(key, { id: `new-${saved.size + 1}`, body });
+        if (saved.size === 1) throw new ApiRequestError(0, "network", "raw");
+        return { id: `new-${saved.size}`, duplicate: false };
+      });
+      const client = createMockClient();
+      Object.assign(client.incidents, { getOverview: vi.fn(async () => overview), report });
+      renderWithClient(<IncidentsPage />, client);
+      fireEvent.click(await screen.findByRole("button", { name: "New draft" }));
+      fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Board stays" } });
+      fireEvent.change(screen.getByLabelText("What happened"), { target: { value: "First" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
+      expect((await screen.findByRole("alert")).textContent).toContain("Couldn't reach the server");
+
+      if (changed === "sensitive") fireEvent.click(screen.getByLabelText("Sensitive"));
+      else
+        fireEvent.change(screen.getByLabelText("What happened"), { target: { value: "Edited" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(saved.size).toBe(2);
+      expect([...saved.values()][1]?.body).toMatchObject({
+        title: "Board stays",
+        summary: changed === "summary" ? "Edited" : "First",
+        sensitive: changed === "sensitive",
+      });
+    },
+  );
+
   it("says a view-only device cannot save", async () => {
     const client = createMockClient();
     Object.assign(client.incidents, {

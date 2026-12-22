@@ -148,6 +148,7 @@ export const QaNodeListResponse = z.object({
       platforms: z.array(QaPlatform),
       projectIds: z.array(z.string().min(1)),
       online: z.boolean(),
+      state: z.string().optional(),
     }),
   ),
   anyOnline: z.boolean(),

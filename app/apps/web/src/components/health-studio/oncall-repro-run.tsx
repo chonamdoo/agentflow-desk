@@ -27,9 +27,9 @@ import { useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
-import { describeRequestError } from "@/lib/request-error";
 import {
   cleanupOncallReproRun,
+  describeStudioError,
   isReproAttemptOpen,
   type OncallReproPlan,
   startOncallReproRun,
@@ -78,7 +78,7 @@ export function OncallReproRun({
     refetchOnReconnect: "always",
     queryKey: ["qa", "nodes", "oncall-repro"],
     queryFn: ({ signal }) => client.qa.listNodes({ signal }),
-    enabled: runnable,
+    enabled: canLease && mobile && (runnable || lease !== null),
     retry: false,
   });
   const start = useMutation({
@@ -106,6 +106,7 @@ export function OncallReproRun({
   const projectId = lease?.projectId || pickedProject || activeProjects[0]?.id || "";
   const nodes = (nodesQuery.data?.nodes ?? []).filter(
     (node) =>
+      node.state !== "revoked" &&
       node.platforms.some((platform) => platform === plan.surface) &&
       node.projectIds.includes(projectId),
   );
@@ -113,7 +114,8 @@ export function OncallReproRun({
     ? pickedNode
     : ((nodes.find((node) => node.online) ?? nodes[0])?.nodeId ?? "");
   const nodeName = (value: string | null) =>
-    nodesQuery.data?.nodes.find((node) => node.nodeId === value)?.label ?? value ?? "—";
+    nodesQuery.data?.nodes.find((node) => node.nodeId === value)?.label ??
+    (value ? t("oncall.run.unknownNode") : "—");
   const reassignable = lease?.attemptState === "queued" || lease?.attemptState === "leased";
   const showPicker = runnable && (!open || reassignable);
   const pending = start.isPending || cleanup.isPending;
@@ -122,18 +124,21 @@ export function OncallReproRun({
     : lease?.attemptState
       ? ATTEMPT[lease.attemptState]
       : undefined;
+  const attempted = Boolean(result ?? lease?.attemptState);
   const failure = start.error ?? cleanup.error ?? nodesQuery.error;
 
   return (
     <Well className="space-y-3 border border-line" data-testid="oncall-run">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-xs font-semibold text-fg">{t("oncall.run.title")}</h3>
-        <Badge tone={plan.cleanupReceipt ? "idle" : (status?.tone ?? "idle")}>
+        <Badge
+          tone={plan.cleanupReceipt ? "idle" : (status?.tone ?? (attempted ? "needs" : "idle"))}
+        >
           {plan.cleanupReceipt
             ? t("oncall.run.cleaned")
             : status
               ? t(status.key)
-              : (result?.outcome ?? lease?.attemptState ?? t("oncall.run.notStarted"))}
+              : t(attempted ? "oncall.run.unknownState" : "oncall.run.notStarted")}
         </Badge>
       </div>
       <p className="text-2xs text-fg3">{t("oncall.run.notDone")}</p>
@@ -199,7 +204,7 @@ export function OncallReproRun({
 
       {failure && (
         <p role="alert" className="text-xs break-words text-failed">
-          {describeRequestError(failure, t)}
+          {describeStudioError(failure, t)}
         </p>
       )}
 

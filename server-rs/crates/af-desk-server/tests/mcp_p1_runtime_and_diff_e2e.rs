@@ -1143,10 +1143,26 @@ async fn remote_catalog_refresh_honors_stored_registry_hosts() {
     assert_eq!(fetches.load(Ordering::SeqCst), 0);
 
     let stored = fs::read(&settings_path).expect("stored settings");
-    fs::write(&settings_path, b"{ broken").expect("break settings");
-    let (status, body) = refresh().await;
-    assert!(status.is_server_error(), "{status} {body:?}");
-    assert_eq!(fetches.load(Ordering::SeqCst), 0);
+    let stored_json: Value = serde_json::from_slice(&stored).expect("settings json");
+    let with_mcp = |mcp: Value| {
+        let mut settings = stored_json.clone();
+        settings["mcp"] = mcp;
+        settings.to_string().into_bytes()
+    };
+    for broken in [
+        b"{ broken".to_vec(),
+        with_mcp(json!({ "remoteRegistryHosts": ["Registry.Example.com"] })),
+        with_mcp(json!({ "remoteRegistryHosts": ["registry.example.com", "*.example.com"] })),
+        with_mcp(json!({ "remoteRegistryHosts": "registry.example.com" })),
+        with_mcp(json!({ "remoteRegistryHosts": null })),
+        with_mcp(json!("registry.example.com")),
+    ] {
+        fs::write(&settings_path, &broken).expect("break settings");
+        let (status, body) = refresh().await;
+        let shown = String::from_utf8_lossy(&broken);
+        assert!(status.is_server_error(), "{status} {body:?} {shown}");
+        assert_eq!(fetches.load(Ordering::SeqCst), 0, "{shown}");
+    }
     fs::write(&settings_path, stored).expect("restore settings");
 
     let (cleared, body) = srv

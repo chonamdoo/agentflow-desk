@@ -16,6 +16,7 @@ import { useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
+import { describeRequestError } from "@/lib/request-error";
 import { PageHeader } from "./page-header";
 
 export function IncidentsPage() {
@@ -56,11 +57,11 @@ export function IncidentsPage() {
           : (allDrafts[0]?.draft_id ?? null),
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describeRequestError(err, t));
     } finally {
       setLoading(false);
     }
-  }, [client]);
+  }, [client, t]);
 
   useEffect(() => {
     void load();
@@ -79,7 +80,7 @@ export function IncidentsPage() {
       await client.incidents.forwardDiagnostic({ diagnosticDraftId });
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describeRequestError(err, t));
     } finally {
       setForwardingId(null);
     }

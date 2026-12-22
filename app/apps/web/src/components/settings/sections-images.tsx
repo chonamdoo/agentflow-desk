@@ -1,4 +1,4 @@
-import type { ImageGenerationOverride, ImageTestResponse, SettingsPatch } from "@codeden/contracts";
+import type { ImageGenerationOverride, SettingsPatch } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { NumberField } from "@/components/common/number-field";
@@ -14,10 +14,15 @@ import {
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
-import { describeRequestError } from "@/lib/request-error";
+import { describeErrorCode, describeRequestError, type ErrorMessages } from "@/lib/request-error";
 import { EngineSelect, TestResult } from "./image-controls";
 import { SecretField } from "./secret-field";
 import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
+
+const TEST_ERRORS: ErrorMessages = {
+  daily_cap_exceeded: "settings.images.capReached",
+  no_image_engine: "settings.images.engineHidden",
+};
 
 /** Image generation settings (§12.5): engines, the active one, caps, overrides, keys, test. */
 export function ImageSettings() {
@@ -35,23 +40,17 @@ export function ImageSettings() {
     queryFn: () => client.images.engines(projectId || null),
   });
   const recheck = () => void queryClient.invalidateQueries({ queryKey: ["image-engines"] });
-  const [result, setResult] = useState<ImageTestResponse | null>(null);
   const test = useMutation({
     networkMode: "always",
     mutationFn: () => client.images.test({ projectId: projectId || undefined }),
-    onMutate: () => setResult(null),
-    onSuccess: (r) => {
-      setResult(r);
-      recheck();
-    },
-    onError: (e) =>
-      setResult({
-        ok: false,
-        engine: null,
-        durationMs: 0,
-        error: { code: "error", message: describeRequestError(e, t) },
-      }),
+    onSuccess: recheck,
   });
+  const result = test.data;
+  const testFailure = test.error
+    ? describeRequestError(test.error, t, TEST_ERRORS)
+    : result && !result.ok
+      ? describeErrorCode(result.error?.code, t, TEST_ERRORS)
+      : null;
   const override: ImageGenerationOverride | undefined = projectId
     ? ig.projects[projectId]
     : undefined;
@@ -167,6 +166,7 @@ export function ImageSettings() {
         >
           <TestResult
             result={result}
+            failure={testFailure && `${t("settings.images.testFailed")} ${testFailure}`}
             engineLabel={result?.engine ? engineLabel(result.engine) : ""}
             pending={test.isPending}
             onTest={() => test.mutate()}

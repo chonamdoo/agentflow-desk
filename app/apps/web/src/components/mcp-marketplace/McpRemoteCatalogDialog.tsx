@@ -104,6 +104,9 @@ export function McpRemoteCatalogDialog({
               {describeRequestError(refresh.error, t, {
                 remote_registry_host_not_allowlisted: "mcp.remote.hostRefused",
                 remote_catalog_hash_mismatch: "mcp.remote.digestMismatch",
+                invalid_url: "mcp.remote.urlInvalid",
+                remote_catalog_fetch_failed: "mcp.remote.fetchFailed",
+                invalid_remote_catalog: "mcp.remote.catalogInvalid",
               })}
             </p>
           )}

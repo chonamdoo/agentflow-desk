@@ -1,7 +1,10 @@
+import { QaNodeListResponse } from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HealthStudioPage, type OncallReproPlan } from "@/components/health-studio";
 import { createMockClient } from "@/lib/api/mock";
+import { type MessageKey, translate } from "@/lib/i18n";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 const PLAN: OncallReproPlan = {
@@ -56,29 +59,38 @@ afterEach(() => vi.unstubAllGlobals());
 
 async function setup(
   planOf: (projectId: string) => OncallReproPlan,
-  opts: { lease?: boolean; nodes?: boolean; refuse?: { status: number; code: string } } = {},
+  opts: {
+    lease?: boolean;
+    nodes?: "ios-only" | "revoked-first" | "revoked-only";
+    refuse?: { status: number; code: string };
+  } = {},
 ) {
   const base = createMockClient();
   const snapshot = await base.getSnapshot();
   const projectId = snapshot.projects.find((project) => !project.archivedAt)?.id ?? "";
   expect(projectId).not.toBe("");
-  const node = (nodeId: string, platform: string, online: boolean) => ({
+  const node = (nodeId: string, platform: string, online: boolean, state = "active") => ({
     nodeId,
     label: `${nodeId}-${platform}-${"x".repeat(80)}`,
     platforms: [platform],
     projectIds: [projectId],
     online,
+    state,
   });
-  const listNodes = vi.fn(async () => ({
-    nodes:
-      opts.nodes === false
-        ? [node("node-ios", "ios", true)]
-        : [
-            node("node-off", "android", false),
-            node("node-a", "android", true),
-            node("node-ios", "ios", true),
-          ],
-  }));
+  const revoked = node("node-gone", "android", false, "revoked");
+  const listed = {
+    all: [
+      node("node-off", "android", false),
+      node("node-a", "android", true),
+      node("node-ios", "ios", true),
+    ],
+    "ios-only": [node("node-ios", "ios", true)],
+    "revoked-first": [revoked, node("node-off", "android", false)],
+    "revoked-only": [revoked],
+  }[opts.nodes ?? "all"];
+  const listNodes = vi.fn(async () =>
+    QaNodeListResponse.parse({ nodes: listed, anyOnline: listed.some((item) => item.online) }),
+  );
   const client = {
     ...base,
     qa: { ...base.qa, listNodes },
@@ -105,6 +117,7 @@ async function setup(
       const url = new URL(String(input), "http://127.0.0.1").pathname;
       if (init?.method === "POST") {
         posts.push({ url, body: JSON.parse(String(init.body)) });
+        if (opts.refuse?.status === 0) throw new TypeError("Failed to fetch");
         if (opts.refuse) {
           return Response.json(
             { error: { code: opts.refuse.code, message: "raw" } },
@@ -172,9 +185,34 @@ describe("running an approved on-call plan", () => {
   );
 
   it("keeps Run off when no node covers the platform", async () => {
-    await setup(() => PLAN, { nodes: false });
+    await setup(() => PLAN, { nodes: "ios-only" });
     expect(await screen.findByTestId("oncall-run-no-node")).toBeTruthy();
     expect(((await button("Run")) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("keeps Run off when every node that covers the platform was revoked", async () => {
+    await setup(() => PLAN, { nodes: "revoked-only" });
+    expect(await screen.findByTestId("oncall-run-no-node")).toBeTruthy();
+    expect(((await button("Run")) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("picks an active offline node over an earlier revoked one", async () => {
+    const { posts, projectId } = await setup(() => PLAN, { nodes: "revoked-first" });
+    const run = await button("Run");
+    await waitFor(() => expect((run as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(run);
+    await waitFor(() => expect(posts[0]?.body).toEqual({ nodeId: "node-off", projectId }));
+  });
+
+  it("names a node and a state this client does not know without raw values", async () => {
+    await setup((id) => ({
+      ...PLAN,
+      activeLease: { ...lease("lease_lost_v2", id), targetNodeId: "node-raw-77" },
+    }));
+    const card = await screen.findByTestId("oncall-run");
+    await within(card).findByText("Unknown node");
+    expect(within(card).getByText("State unknown")).toBeTruthy();
+    expect(card.textContent).not.toMatch(/lease_lost_v2|node-raw-77/);
   });
 
   it("asks the server to move an attempt that has not started", async () => {
@@ -197,13 +235,23 @@ describe("running an approved on-call plan", () => {
     expect(await button("Clean up")).toBeTruthy();
   });
 
-  it("explains a refused run and stays on the same state", async () => {
-    await setup(() => PLAN, { refuse: { status: 403, code: "owner_approval_required" } });
-    const run = await button("Run");
+  it.each([
+    ["en", 403, "owner_approval_required", "Only the desktop owner session"],
+    ["ko", 403, "owner_approval_required", "소유자 세션에서만"],
+    ["en", 409, "unseen_code", "The request didn't go through. Try again. (unseen_code)"],
+    ["en", 0, "network", "Couldn't reach the server"],
+    ["ko", 0, "network", "서버에 연결하지 못했어요"],
+  ] as const)("explains a refused run (%s %s %s)", async (language, status, code, text) => {
+    useLocaleStore.setState({ language });
+    const say = (key: MessageKey) => translate(language, key);
+    await setup(() => PLAN, { refuse: { status, code } });
+    const run = await button(say("oncall.run.start"));
     await waitFor(() => expect((run as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(run);
-    expect((await screen.findByRole("alert")).textContent).toContain("소유자 세션에서만");
-    expect(screen.getByText("Not started")).toBeTruthy();
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain(text);
+    expect(alert.textContent).not.toMatch(/raw|Failed to fetch/);
+    expect(screen.getByText(say("oncall.run.notStarted"))).toBeTruthy();
   });
 });
 

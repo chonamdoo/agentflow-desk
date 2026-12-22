@@ -22,6 +22,7 @@ import { LiveEffects } from "@/components/shell/live-effects";
 import { UnauthorizedScreen } from "@/components/shell/unauthorized";
 import { ClientProvider } from "@/lib/api";
 import type { Fetcher } from "@/lib/api/http";
+import { ApiRequestError } from "@/lib/api/http";
 import { httpSessionConflictApi } from "@/lib/api/http-orchestration";
 import { createMockClient } from "@/lib/api/mock";
 import {
@@ -327,15 +328,21 @@ describe("account order", () => {
     },
   );
 
-  it("keeps the saved order and reports a refused move", async () => {
+  it.each([
+    [403, "owner_required", "Could not change the account order. Only the owner can do this."],
+    [500, "unseen_code", "Could not change the account order. The request didn't go through."],
+    [0, "network", "Could not change the account order. Couldn't reach the server."],
+  ])("keeps the saved order and reports a refused move (%s %s)", async (status, code, text) => {
     const { reorder } = renderAccounts([
       makeAccount("first", "codex", 1),
       makeAccount("second", "codex", 2),
     ]);
-    reorder.mockRejectedValueOnce(new Error("Only the Desk owner can manage accounts."));
+    reorder.mockRejectedValueOnce(new ApiRequestError(status, code, "raw server text"));
     const group = within(await screen.findByTestId("provider-account-group-codex"));
     fireEvent.click(group.getAllByRole("button", { name: /아래로|down$/ })[0] as HTMLButtonElement);
-    expect(await screen.findByText("Only the Desk owner can manage accounts.")).toBeTruthy();
+    const shown = await screen.findByText((content) => content.startsWith(text));
+    expect(shown.textContent?.includes(`(${code})`)).toBe(code === "unseen_code");
+    expect(screen.queryByText(/raw server text/)).toBeNull();
     expect(reorder).toHaveBeenCalledTimes(1);
     expect(rowIds("codex")).toEqual(["first", "second"]);
   });

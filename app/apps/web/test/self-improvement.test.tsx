@@ -130,6 +130,15 @@ describe("self-improvement drafts and lessons", () => {
     });
   });
 
+  it.each([
+    ["A", "Kind of part: A: permanent core"],
+    ["class-from-later", "Kind of part: Not sure"],
+  ])("shows the recorded kind %s in words", async (deviceClass, text) => {
+    setup({ ...STATE, proposals: [{ ...PROPOSAL, deviceClass }] });
+    expect(await screen.findByText(text)).toBeTruthy();
+    expect(screen.queryByText(/class-from-later/)).toBeNull();
+  });
+
   it("explains a refused review and keeps the answers", async () => {
     setup(STATE, {
       review: vi.fn(async () => {

@@ -103,6 +103,7 @@ function ProposalRow({
   });
   const dismissed = proposal.status === "dismissed";
   const recorded = SelfImprovementDecision.safeParse(proposal.payload.lastReview?.decision);
+  const deviceClass = SelfImprovementClass.safeParse(proposal.deviceClass);
   const pending = review.isPending || dismiss.isPending || copyDraft.isPending;
 
   return (
@@ -129,7 +130,11 @@ function ProposalRow({
           ))}
           <li>{t("improve.removeWhen", { when: proposal.removeWhen || "—" })}</li>
           <li>{t("improve.model", { model: proposal.modelObserved ?? "—" })}</li>
-          <li>{t("improve.class", { name: proposal.deviceClass })}</li>
+          <li>
+            {t("improve.class", {
+              name: t(`improve.class.${deviceClass.success ? deviceClass.data : "unknown"}`),
+            })}
+          </li>
         </ul>
       </details>
 

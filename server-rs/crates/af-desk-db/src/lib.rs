@@ -204,7 +204,7 @@ pub use settings::{
     parse_session_auto_compact_override, read_account_failover_settings,
     read_account_failover_settings_from_dir, read_automations_enabled, read_blackbox_models,
     read_disabled_providers, read_global_auto_compact_threshold_percent, read_http_endpoint_hosts,
-    read_mcp_remote_registry_hosts, read_mobile_allow_conversation_account_switch,
+    read_mobile_allow_conversation_account_switch,
     read_mobile_allow_conversation_account_switch_from_dir, read_owner_autonomy_cap,
     read_project_settings_entry, read_provider_allowlist, read_provider_cli_auto_update_enabled,
     read_provider_cli_auto_update_map, read_provider_default_model, read_provider_default_models,
@@ -213,6 +213,7 @@ pub use settings::{
     read_unattended_autonomy_cap, read_worktrees_settings, resolve_default_provider_for_kind,
     resolve_effective_compaction_threshold, resolve_enabled_provider,
     resolve_known_model_context_window, resolve_session_body_with_enabled_provider,
+    try_read_mcp_remote_registry_hosts,
 };
 pub use starter_issues::{
     DEFAULT_STARTER_ISSUES_LIMIT, DEFAULT_STARTER_ISSUES_STALE_AFTER_SEC,

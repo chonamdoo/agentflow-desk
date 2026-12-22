@@ -804,7 +804,7 @@ fn validate_af_contract(val: &Value, allow_map_null_deletes: bool) -> Result<(),
     Ok(())
 }
 
-fn validate_mcp_contract(val: &Value) -> Result<(), DbError> {
+pub(crate) fn validate_mcp_contract(val: &Value) -> Result<(), DbError> {
     let obj = require_object(val, "mcp")?;
     if let Some(hosts) = obj.get("remoteRegistryHosts") {
         let Some(arr) = hosts.as_array() else {

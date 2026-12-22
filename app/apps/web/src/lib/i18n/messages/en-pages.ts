@@ -485,6 +485,9 @@ export const enPages = {
     "The list does not match the SHA-256 you entered, so it was not loaded.",
   "mcp.remote.hostRefused":
     "This server only accepts the hosts in settings.mcp.remoteRegistryHosts, and this address is not one of them.",
+  "mcp.remote.urlInvalid": "This address can't be used. Enter a full https:// address.",
+  "mcp.remote.fetchFailed": "The server couldn't get the list from this address.",
+  "mcp.remote.catalogInvalid": "The file at this address isn't a list this server can read.",
   "mcp.remote.cancel": "Cancel",
   "mcp.remote.submit": "Load",
   "mcp.remote.loading": "Loading…",
@@ -528,7 +531,7 @@ export const enPages = {
   "oncall.run.node": "QA node",
   "oncall.run.device": "Device",
   "oncall.run.commit": "Commit",
-  "oncall.run.code": "Reason",
+  "oncall.run.code": "Error code",
   "oncall.run.project": "Project",
   "oncall.run.noProject": "No project",
   "oncall.run.noNodeShort": "No node",
@@ -544,6 +547,75 @@ export const enPages = {
   "oncall.run.cleanupBody":
     "Cancels the current attempt and deletes this plan's files. A cleaned plan can't run again.",
   "oncall.run.keep": "Keep it",
+  "oncall.run.unknownNode": "Unknown node",
+  "oncall.run.unknownState": "State unknown",
+  "studio.err.capability_unavailable":
+    "This feature is turned off, so on-call reproduction can't be used.",
+  "studio.err.host_boot_hold": "The host is on hold. Release it, then try again.",
+  "studio.err.owner_approval_required":
+    "Only the desktop owner session can approve, reject, run or clean up a reproduction, or run skill improvement.",
+  "studio.err.repro_not_approved": "Only an approved plan can run.",
+  "studio.err.plan_already_cleaned":
+    "This plan was cleaned up and can't run again. Make a new plan.",
+  "studio.err.lease_already_active":
+    "A reproduction is already running. Refresh to check its state.",
+  "studio.err.repro_already_completed": "This plan already has a result. Make a new plan.",
+  "studio.err.qa_request_not_active":
+    "The run request is closed and can't run again. Make a new plan.",
+  "studio.err.repro_ref_unresolved":
+    "The commit to compare wasn't found in the selected project's repository.",
+  "studio.err.repro_project_mismatch":
+    "This differs from the project of the first run. Run it again with the same project.",
+  "studio.err.repro_platform_mismatch":
+    "This differs from the platform of the first run. Make a new plan.",
+  "studio.err.qa_node_unauthorized": "This QA node isn't registered. Refresh the node list.",
+  "studio.err.qa_node_revoked": "This QA node is no longer in use. Choose another one.",
+  "studio.err.qa_node_scope_mismatch":
+    "This QA node doesn't cover the selected project or platform.",
+  "studio.err.qa_db_unavailable":
+    "The QA store can't be used, so nothing was changed. Try again shortly.",
+  "studio.err.qa_request_id_conflict":
+    "A QA request with the same name already exists. Make a new plan.",
+  "studio.err.invalid_node_id": "The QA node ID isn't valid.",
+  "studio.err.invalid_project_id": "The project ID isn't valid.",
+  "studio.err.invalid_git_ref": "The base commit or the name to compare isn't valid.",
+  "studio.err.invalid_target_url":
+    "This address isn't valid or allowed. Enter a local or public http/https address.",
+  "studio.err.empty_incident": "Enter at least one of the title, the summary and the error log.",
+  "studio.err.payload_too_large": "The input is over the 32 KB limit. Keep only the key log lines.",
+  "studio.err.already_decided": "This plan was already approved or rejected.",
+  "studio.err.plan_not_found": "The plan wasn't found. Refresh the list.",
+  "studio.err.invalid_plan_id": "The plan ID isn't valid.",
+  "studio.err.repro_queue_full": "Too many plans are waiting for approval. Handle those first.",
+  "studio.err.invalid_window_days": "Choose a period from 1 to 90 days.",
+  "studio.err.invalid_limit": "The number of items to load isn't valid.",
+  "studio.err.invalid_json": "The request data isn't valid.",
+  "studio.err.invalid_request": "The input isn't valid. Check it and try again.",
+  "studio.err.method_not_allowed": "This kind of request isn't supported.",
+  "studio.err.secret_redaction_failed":
+    "The request was blocked because it still contains sensitive information.",
+  "studio.err.skill_eval_runner_unavailable":
+    "The offline skill evaluation program wasn't found. Check the server installation.",
+  "studio.err.missing_hill_climb_inputs":
+    "Set both the skill file and the sealed baseline file to run the test.",
+  "studio.err.offline_layer_zero_required":
+    "Skill improvement only runs in the offline mode, which makes no paid calls.",
+  "studio.err.invalid_max_rounds": "Choose from 1 to 3 rounds.",
+  "studio.err.invalid_candidates": "Enter up to 3 candidate skill paths. They can't be empty.",
+  "studio.err.invalid_skill_id": "The skill ID contains characters that aren't allowed.",
+  "studio.err.invalid_skill_path": "The skill file path isn't valid.",
+  "studio.err.invalid_seal_path": "The sealed baseline file path isn't valid.",
+  "studio.err.invalid_traces_path": "The trace file path isn't valid.",
+  "studio.err.hill_climb_read_failed":
+    "The skill improvement records couldn't be read. Check the data folder.",
+  "studio.err.hill_climb_exec_failed":
+    "The skill improvement test failed. Check the input files and try again.",
+  "studio.err.path_escape": "Paths outside the allowed work folder can't be used.",
+  "studio.err.symlink_rejected": "Symbolic links aren't allowed, for safety.",
+  "studio.err.task_join_failed": "The work stopped inside the server. Try again shortly.",
+  "studio.err.unauthorized": "Sign-in is needed. Connect again from the desktop.",
+  "studio.err.forbidden": "You don't have permission to do this.",
+  "studio.err.invalid_response": "The server's reply isn't in the expected format.",
   "improve.title": "Self-improvement",
   "improve.description":
     "Drafts and lessons gathered from finished work. Nothing here changes rules, skills, or running work by itself.",
