@@ -311,7 +311,7 @@ class UsageRepositoryImpl @Inject constructor(
         val body = report.body()
         if (!report.isSuccessful || body == null) {
             val err = parseApiError(report.errorBody()?.string())
-            val invalidDate = mapInvalidDateTimeError(err?.code, err?.message)
+            val invalidDate = mapInvalidDateTimeError(err?.code)
             throw IllegalStateException(invalidDate ?: "사용량 조회 실패 (HTTP ${report.code()})")
         }
         val limits = runCatching { api.getUsageLimits() }.getOrNull()?.body()
@@ -528,7 +528,7 @@ class SessionRecoveryRepositoryImpl @Inject constructor(
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
             throw IllegalStateException(
-                mapInvalidDateTimeError(err?.code, err?.message)
+                mapInvalidDateTimeError(err?.code)
                     ?: err?.message?.takeIf { it.isNotBlank() }
                     ?: "중단된 대화 목록을 불러오지 못했습니다 (HTTP ${response.code()})",
             )
@@ -548,7 +548,7 @@ class SessionRecoveryRepositoryImpl @Inject constructor(
             val err = parseApiError(response.errorBody()?.string())
             val code = err?.code
             throw IllegalStateException(
-                mapInvalidDateTimeError(code, err?.message)
+                mapInvalidDateTimeError(code)
                     ?: when (code) {
                         "mobile_scope_denied", "mobile_readonly", "mobile_forbidden" ->
                             "거부 — 보기만 권한에서는 대화를 재개할 수 없습니다 ($code)"

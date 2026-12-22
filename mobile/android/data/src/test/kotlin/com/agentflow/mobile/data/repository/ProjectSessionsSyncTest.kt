@@ -710,7 +710,7 @@ class ProjectSessionsSyncTest {
         assertFalse(detail.session.isActiveTurn)
         assertEquals(5, detail.messages.size)
         assertEquals(5, detail.messages.map { it.messageId }.toSet().size)
-        assertEquals("Turn timed out after 600s", detail.messages[0].content)
+        assertEquals("정해진 시간 안에 끝나지 않아 멈췄습니다.", detail.messages[0].content)
         assertTrue(detail.messages[0].isError)
         assertEquals("dup-id", detail.messages[1].messageId)
         assertEquals("첫 중복 항목", detail.messages[1].content)

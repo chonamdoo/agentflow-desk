@@ -485,7 +485,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
         code: String?,
         serverMessage: String?,
         fallback: String,
-    ): String = mapInvalidDateTimeError(code, serverMessage) ?: when (code) {
+    ): String = mapInvalidDateTimeError(code) ?: when (code) {
         "mobile_scope_denied", "mobile_readonly", "mobile_forbidden" ->
             "거부 — 보기만 권한에서는 변경할 수 없습니다 ($code)"
         "desktop_owner_required" ->
