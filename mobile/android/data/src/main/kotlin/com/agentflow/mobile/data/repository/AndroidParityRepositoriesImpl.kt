@@ -20,6 +20,7 @@ import com.agentflow.mobile.core.model.ReviewFloorOutcome
 import com.agentflow.mobile.core.model.ReviewFloorValue
 import com.agentflow.mobile.core.model.SessionCompactReceipt
 import com.agentflow.mobile.core.model.SessionToolApproval
+import com.agentflow.mobile.core.model.serverErrorMessageKo
 import com.agentflow.mobile.core.network.api.BotParityApi
 import com.agentflow.mobile.core.network.dto.ChecklistPatchRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardConfirmRequestDto
@@ -33,6 +34,8 @@ import com.agentflow.mobile.core.network.dto.MemoryCreateRequestDto
 import com.agentflow.mobile.core.network.dto.MemoryUpdateRequestDto
 import com.agentflow.mobile.core.network.dto.ProjectAddRequestDto
 import com.agentflow.mobile.core.network.dto.ReviewFloorRequestDto
+import com.agentflow.mobile.core.network.dto.SessionQuestionAnswerDto
+import com.agentflow.mobile.core.network.dto.SessionQuestionResponseRequestDto
 import com.agentflow.mobile.core.network.dto.ToolDecisionRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
@@ -135,9 +138,9 @@ private class ParityRequestGuard(
         val code = (errObj?.get("code") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
             ?: (parsed?.get("code") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
             ?: "http_$httpStatus"
-        val message = (errObj?.get("message") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            ?: (parsed?.get("message") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            ?: "$fallbackMessage (HTTP $httpStatus)"
+        val serverMessage = (errObj?.get("message") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: (parsed?.get("message") as? JsonPrimitive)?.contentOrNull
+        val message = serverErrorMessageKo(code, serverMessage) ?: "$fallbackMessage (HTTP $httpStatus)"
         val isCapabilityUnavailable = (httpStatus == 501 || httpStatus == 503) && code == "capability_unavailable"
         return ParityFailureException(
             code = code,
@@ -636,6 +639,26 @@ class SessionParityRepositoryImpl @Inject constructor(
         val approvalDto = body.approval
             ?: throw ParityFailureException("invalid_response", "결정 응답에 approval이 없습니다.")
         AndroidParityMappers.mapToolApproval(approvalDto, cleanSession)
+    }
+
+    override suspend fun respondToQuestion(
+        host: HostProfile,
+        sessionId: String,
+        requestId: String,
+        answers: Map<String, List<String>>,
+    ): Result<Unit> = guard.execute(host, write = true) { binding ->
+        val cleanSession = requireCleanId(sessionId, "세션")
+        val receipt = guard.unwrap(
+            api.respondToQuestion(
+                binding,
+                cleanSession,
+                SessionQuestionResponseRequestDto(requestId, SessionQuestionAnswerDto(answers = answers)),
+            ),
+            "질문에 답하지 못했습니다",
+        )
+        if (receipt.ok != true || receipt.requestId != requestId) {
+            throw ParityFailureException("invalid_response", "답변 결과를 확인할 수 없습니다. 다시 불러오세요.")
+        }
     }
 }
 

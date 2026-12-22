@@ -164,6 +164,9 @@ data class RoomSummary(
     val isHaltedLoop: Boolean
         get() = state.equals("HALTED_LOOP", ignoreCase = true)
 
+    val isManualHalt: Boolean
+        get() = isHaltedLoop && isManualRoomHalt(haltReason)
+
     val isEstopped: Boolean
         get() = state.equals("ESTOPPED", ignoreCase = true)
 
@@ -205,6 +208,7 @@ data class RoomSummary(
             isRunning -> "진행 중"
             isCompleted -> "완료"
             isHaltedBudget -> "예산 중단"
+            isManualHalt -> "직접 멈춤"
             isHaltedLoop -> "반복 중단"
             isHalted -> "멈춤"
             isArchived -> "보관됨"
@@ -213,6 +217,7 @@ data class RoomSummary(
 
     val stateTone: StatusTone
         get() = when {
+            isManualHalt -> StatusTone.IDLE
             isHalted -> StatusTone.FAILED
             isArchived -> StatusTone.IDLE
             else -> StatusTone.DONE

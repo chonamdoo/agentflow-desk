@@ -35,29 +35,33 @@ pub(crate) fn parse_json_str(raw: &str, fallback: Value) -> Value {
     serde_json::from_str(raw).unwrap_or(fallback)
 }
 
-fn merge_qa_evidence_row(
-    evidence_id: String,
-    record_json: &str,
-    host_cli: String,
-    external_manual_handoff: i64,
-    submitted_by: String,
-    submitted_at: String,
-    verdict_status: Option<String>,
-) -> Value {
-    let mut value = parse_json_str(record_json, json!({}));
+const QA_EVIDENCE_SELECT: &str = "SELECT evidence_id, project_id, run_id, layer, host_cli, \
+     external_manual_handoff, submitted_by, submitted_at, verdict_status, record_json \
+     FROM qa_evidence_records";
+const MAX_QA_EVIDENCE_LIST: usize = 500;
+
+fn qa_evidence_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let mut value = parse_json_str(&r.get::<_, String>("record_json")?, json!({}));
     if !value.is_object() {
         value = json!({});
     }
     if let Some(obj) = value.as_object_mut() {
-        obj.insert("evidenceId".to_string(), Value::String(evidence_id));
-        obj.insert("hostCli".to_string(), Value::String(host_cli));
+        for (key, column) in [
+            ("evidenceId", "evidence_id"),
+            ("projectId", "project_id"),
+            ("runId", "run_id"),
+            ("layer", "layer"),
+            ("hostCli", "host_cli"),
+            ("submittedBy", "submitted_by"),
+            ("submittedAt", "submitted_at"),
+        ] {
+            obj.insert(key.to_string(), json!(r.get::<_, Option<String>>(column)?));
+        }
         obj.insert(
             "externalManualHandoff".to_string(),
-            Value::Bool(external_manual_handoff != 0),
+            Value::Bool(r.get::<_, i64>("external_manual_handoff")? != 0),
         );
-        obj.insert("submittedBy".to_string(), Value::String(submitted_by));
-        obj.insert("submittedAt".to_string(), Value::String(submitted_at));
-        if let Some(status) = verdict_status {
+        if let Some(status) = r.get::<_, Option<String>>("verdict_status")? {
             let verdict = obj
                 .entry("verdict".to_string())
                 .or_insert_with(|| json!({}));
@@ -66,7 +70,7 @@ fn merge_qa_evidence_row(
             }
         }
     }
-    value
+    Ok(value)
 }
 
 fn row_to_bot_page_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -2185,37 +2189,26 @@ impl DeskDb {
         project_id: Option<&str>,
         run_id: Option<&str>,
         layer: Option<&str>,
+        project_visible: impl Fn(&str) -> bool,
     ) -> Result<Vec<Value>, DbError> {
-        let pid = project_id.map(ToString::to_string);
-        let rid = run_id.map(ToString::to_string);
-        let lyr = layer.map(ToString::to_string);
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT evidence_id, record_json, host_cli, external_manual_handoff, \
-                 submitted_by, submitted_at, verdict_status \
-                 FROM qa_evidence_records \
+            let mut stmt = conn.prepare(&format!(
+                "{QA_EVIDENCE_SELECT} \
                  WHERE (?1 IS NULL OR project_id = ?1) \
                  AND (?2 IS NULL OR run_id = ?2) \
                  AND (?3 IS NULL OR layer = ?3) \
-                 ORDER BY created_seq DESC LIMIT 500",
-            )?;
-            let rows = stmt
-                .query_map(
-                    params![pid.as_deref(), rid.as_deref(), lyr.as_deref()],
-                    |r| {
-                        Ok(merge_qa_evidence_row(
-                            r.get::<_, String>(0)?,
-                            &r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, i64>(3)?,
-                            r.get::<_, String>(4)?,
-                            r.get::<_, String>(5)?,
-                            r.get::<_, Option<String>>(6)?,
-                        ))
-                    },
-                )?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
+                 ORDER BY created_seq DESC"
+            ))?;
+            let mut rows = stmt.query(params![project_id, run_id, layer])?;
+            let mut records = Vec::new();
+            while records.len() < MAX_QA_EVIDENCE_LIST
+                && let Some(row) = rows.next()?
+            {
+                if project_visible(&row.get::<_, String>("project_id")?) {
+                    records.push(qa_evidence_from_row(row)?);
+                }
+            }
+            Ok(records)
         })
     }
 
@@ -2236,51 +2229,15 @@ impl DeskDb {
         })
     }
 
-    pub fn get_qa_evidence(&self, evidence_id: &str) -> Result<Value, DbError> {
+    pub fn get_qa_evidence(&self, evidence_id: &str) -> Result<Option<Value>, DbError> {
         self.with_conn(|conn| {
-            let row = conn
+            Ok(conn
                 .query_row(
-                    "SELECT evidence_id, record_json, host_cli, external_manual_handoff, \
-                     submitted_by, submitted_at, verdict_status \
-                     FROM qa_evidence_records WHERE evidence_id = ?1 LIMIT 1",
+                    &format!("{QA_EVIDENCE_SELECT} WHERE evidence_id = ?1"),
                     [evidence_id],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, i64>(3)?,
-                            r.get::<_, String>(4)?,
-                            r.get::<_, String>(5)?,
-                            r.get::<_, Option<String>>(6)?,
-                        ))
-                    },
+                    qa_evidence_from_row,
                 )
-                .optional()?;
-            let Some((
-                row_evidence_id,
-                raw,
-                host_cli,
-                external_manual_handoff,
-                submitted_by,
-                submitted_at,
-                verdict_status,
-            )) = row
-            else {
-                return Err(DbError::NotFound {
-                    code: "evidence_not_found",
-                    message: format!("QA evidence not found: {evidence_id}"),
-                });
-            };
-            Ok(merge_qa_evidence_row(
-                row_evidence_id,
-                &raw,
-                host_cli,
-                external_manual_handoff,
-                submitted_by,
-                submitted_at,
-                verdict_status,
-            ))
+                .optional()?)
         })
     }
 
