@@ -299,8 +299,8 @@ describe("BB-5 Web Bot Browser UI", () => {
     expect(screen.queryByTestId("bot-browser-screenshot-lightbox")).toBeNull();
   });
 
-  it("renders CAPTCHA wall banner with zero bypass affordance and dispatches finish/later cleanly", () => {
-    const onResolveWall = vi.fn();
+  it("renders CAPTCHA wall banner with zero bypass affordance and sends a request only for stop", () => {
+    const onStopWall = vi.fn();
     let state = createEmptyBotBrowserState();
     state = applyBotBrowserWall(state, {
       botId: "bot-wall-1",
@@ -315,21 +315,56 @@ describe("BB-5 Web Bot Browser UI", () => {
       at: "2026-11-27T00:01:00Z",
     });
 
-    render(<BotBrowserCard botId="bot-wall-1" state={state} onResolveWall={onResolveWall} />);
+    render(<BotBrowserCard botId="bot-wall-1" state={state} onStopWall={onStopWall} />);
 
     const wallCard = screen.getByTestId("bot-browser-wall-card");
     expect(wallCard.textContent).toContain("보안 확인이 필요해 브라우저 작업을 멈췄습니다");
     expect(wallCard.textContent).toContain("https://auth.example.com/challenge");
 
     const buttons = within(wallCard).getAllByRole("button");
-    expect(buttons.map((b) => b.textContent?.trim())).toEqual(["작업 끝내기", "나중에"]);
+    expect(buttons.map((b) => b.textContent?.trim())).toEqual(["나중에", "그만두기"]);
     expect(wallCard.textContent).not.toMatch(/bypass|solve|자동\s*통과|캡차\s*해결/i);
 
-    fireEvent.click(screen.getByTestId("bot-browser-wall-finish-btn"));
-    expect(onResolveWall).toHaveBeenCalledWith("finish", "run-wall-9");
-
     fireEvent.click(screen.getByTestId("bot-browser-wall-later-btn"));
-    expect(onResolveWall).toHaveBeenCalledWith("abort", "run-wall-9");
+    expect(onStopWall).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("bot-browser-wall-card")).toBeNull();
+    expect(screen.getByTestId("bot-browser-status-pill").textContent).toContain("확인 필요");
+
+    const folded = screen.getByTestId("bot-browser-wall-later-note");
+    expect(folded.textContent).toContain("확인 필요");
+    fireEvent.click(folded);
+    expect(screen.getByTestId("bot-browser-wall-card")).toBeTruthy();
+    expect(onStopWall).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("bot-browser-wall-abort-btn"));
+    expect(onStopWall.mock.calls).toEqual([["run-wall-9"]]);
+  });
+
+  it("keeps the wall card for a run that still waits after a reload", () => {
+    const onStopWall = vi.fn();
+    const { rerender } = render(
+      <BotBrowserCard
+        botId="bot-wall-1"
+        state={createEmptyBotBrowserState()}
+        waitingWallRunId="run-wall-9"
+        onStopWall={onStopWall}
+      />,
+    );
+    expect(screen.queryByTestId("bot-browser-card")).toBeNull();
+    fireEvent.click(screen.getByTestId("bot-browser-wall-later-btn"));
+    expect(screen.getByTestId("bot-browser-wall-later-note")).toBeTruthy();
+
+    rerender(
+      <BotBrowserCard
+        botId="bot-wall-1"
+        state={createEmptyBotBrowserState()}
+        waitingWallRunId="run-wall-10"
+        onStopWall={onStopWall}
+      />,
+    );
+    expect(screen.queryByTestId("bot-browser-wall-error")).toBeNull();
+    fireEvent.click(screen.getByTestId("bot-browser-wall-abort-btn"));
+    expect(onStopWall.mock.calls).toEqual([["run-wall-10"]]);
   });
 
   it("dispatches mutating browser step 승인 and 거절 cleanly", () => {
