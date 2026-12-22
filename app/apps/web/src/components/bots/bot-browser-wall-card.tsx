@@ -2,11 +2,11 @@ import type { BotBrowserWallEvent, BotBrowserWallKind } from "@codeden/contracts
 import { useState } from "react";
 import { AF_BTN_SECONDARY, ToneBadge } from "./bot-design-tokens";
 
-const WALL_KIND_LABELS: Record<BotBrowserWallKind, string> = {
-  captcha: "보안 확인",
-  two_factor: "2단계 인증",
-  sign_in: "로그인 확인",
-  interstitial: "사람 확인",
+const WALL_TEXT: Record<BotBrowserWallKind, { need: string; after: string; other: string }> = {
+  captcha: { need: "보안 확인이", after: "보안 확인을 마친", other: "보안 확인이" },
+  two_factor: { need: "2단계 인증이", after: "인증한", other: "인증이" },
+  sign_in: { need: "로그인이", after: "로그인한", other: "로그인이" },
+  interstitial: { need: "사람 확인이", after: "확인한", other: "확인이" },
 };
 
 export interface BotBrowserWallCardProps {
@@ -30,6 +30,7 @@ export function BotBrowserWallCard({
   const runId = wall?.runId ?? waitingRunId;
   const wallKey = runId ?? wall?.at ?? null;
   if (wallKey === null) return null;
+  const text = WALL_TEXT[wall?.wallKind ?? "interstitial"];
 
   if (laterWall === wallKey) {
     return (
@@ -44,9 +45,9 @@ export function BotBrowserWallCard({
           확인 필요
         </ToneBadge>
         <span className="min-w-0 flex-1 break-keep">
-          나중에 하기로 했어요. 봇은 멈춘 채로 기다려요.
+          {text.need} 필요해요. 봇은 멈춘 채로 기다려요.
         </span>
-        <span className="font-semibold">다시 보기</span>
+        <span className="font-semibold">펼치기</span>
       </button>
     );
   }
@@ -61,23 +62,18 @@ export function BotBrowserWallCard({
       }}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <ToneBadge tone="needs" glyph="lock" testId="bot-browser-wall-badge">
-            확인 필요
-          </ToneBadge>
-          <span className="font-semibold">
-            {wall ? WALL_KIND_LABELS[wall.wallKind] : "사람 확인"}
-          </span>
-        </div>
+        <ToneBadge tone="needs" glyph="lock" testId="bot-browser-wall-badge">
+          확인 필요
+        </ToneBadge>
         {wall ? (
           <span className="font-mono text-3xs text-muted-foreground">{wall.siteEtld1}</span>
         ) : null}
       </div>
 
-      <p className="mt-2 text-xs font-semibold">보안 확인이 필요해 브라우저 작업을 멈췄습니다</p>
+      <p className="mt-2 text-xs font-semibold break-keep">{text.need} 필요해서 멈췄어요</p>
       <p className="mt-1 text-2xs leading-relaxed break-keep text-muted-foreground">
-        직접 확인이 필요합니다. 보안 확인이나 로그인 화면에서는 봇이 자동으로 우회하거나 계속
-        진행하지 않습니다.
+        봇은 비밀번호를 입력하거나 보안 확인을 건너뛰지 않아요. {text.after} 뒤 이 일을 이어서 하는
+        기능은 없어요. 그만두고 {text.other} 필요 없는 방법으로 다시 시켜 주세요.
       </p>
 
       {wall ? (
@@ -114,21 +110,21 @@ export function BotBrowserWallCard({
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <button
           type="button"
-          data-testid="bot-browser-wall-later-btn"
-          disabled={busy}
-          onClick={() => setLaterWall(wallKey)}
-          className={AF_BTN_SECONDARY}
-        >
-          나중에
-        </button>
-        <button
-          type="button"
           data-testid="bot-browser-wall-abort-btn"
           disabled={busy}
           onClick={() => onStop?.(runId)}
           className={AF_BTN_SECONDARY}
         >
           그만두기
+        </button>
+        <button
+          type="button"
+          data-testid="bot-browser-wall-later-btn"
+          disabled={busy}
+          onClick={() => setLaterWall(wallKey)}
+          className={AF_BTN_SECONDARY}
+        >
+          나중에
         </button>
       </div>
     </article>
