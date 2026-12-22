@@ -7,8 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::{DbError, DeskDb};
 use af_protocol::policy::{
-    STANDARD_PROVIDER_HOME_ENV_VARS, collect_protected_login_dirs_from_env, fold_path_case,
-    is_forbidden_config_filename, is_protected_write_target, normalize_slash_path,
+    fold_path_case, is_forbidden_config_filename, is_protected_write_target, normalize_slash_path,
     path_equals_or_under_folded,
 };
 use af_skill_bundle::SkillBundleError;
@@ -316,10 +315,9 @@ impl ProtectedScope {
         let data_dir_folded =
             fold_path_case(&normalize_slash_path(&resolved_data.to_string_lossy()));
         let home = std::env::var("HOME").ok();
-        let protected_login_dirs = collect_protected_login_dirs_from_env(
-            Some(&resolved_data),
+        let protected_login_dirs = crate::policy_shadow::collect_protected_login_dirs_with_home(
+            &resolved_data,
             home.as_deref(),
-            STANDARD_PROVIDER_HOME_ENV_VARS,
         );
         let mut protected_dir_ids = BTreeSet::new();
         for candidate in [
@@ -2288,6 +2286,55 @@ mod tests {
             Some(MaterialFsError::PermissionDenied)
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn protected_scope_blocks_every_registered_provider_settings_dir_under_home() {
+        let root = std::env::temp_dir().join(format!(
+            "af-material-provider-scope-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).expect("create data_dir");
+        let scope = ProtectedScope::for_data_dir(&data_dir);
+        let home = std::env::var("HOME").expect("HOME must be set");
+        let home_path = std::path::PathBuf::from(&home);
+        for descriptor in crate::providers::registered_descriptors() {
+            for dir in descriptor.settings_dirs() {
+                let root_path = home_path.join(dir);
+                let resolved_root = super::normalize_slash_path(
+                    &af_protocol::policy::resolve_path_for_policy(&root_path),
+                );
+                let login = scope
+                    .protected_login_dirs
+                    .iter()
+                    .find(|login| {
+                        **login == resolved_root || login.starts_with(&format!("{resolved_root}/"))
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{} missing protected login dir under {resolved_root}: {:?}",
+                            descriptor.id, scope.protected_login_dirs
+                        )
+                    });
+                let sample = std::path::PathBuf::from(login).join("token.json");
+                assert!(
+                    scope.is_abs_target_protected(&sample),
+                    "{} should be protected: {}",
+                    descriptor.id,
+                    sample.display()
+                );
+                let sibling =
+                    std::path::PathBuf::from(format!("{resolved_root}-notes")).join("readme.md");
+                assert!(
+                    !scope.is_abs_target_protected(&sibling),
+                    "{} sibling should stay allowed: {}",
+                    descriptor.id,
+                    sibling.display()
+                );
+            }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -776,7 +776,22 @@ impl ProviderDescriptor {
             .subscription_env_removals
             .iter()
             .copied()
+            .chain(
+                self.account_env
+                    .isolated_only_subscription_removals
+                    .iter()
+                    .copied(),
+            )
             .chain([self.account_env.api_key.api_key_var])
+            .chain(self.account_env.api_key.base_url_var)
+            .chain(
+                self.account_env
+                    .api_key
+                    .clear_vars_without_endpoint
+                    .iter()
+                    .copied(),
+            )
+            .chain(self.account_env.api_key.always_clear_vars.iter().copied())
     }
 
     /// Converts this static descriptor and live enabled flag into the `/api/snapshot` wire DTO.
@@ -1091,6 +1106,8 @@ pub enum ProfileDirEnv {
     ClaudeConfigDir,
     CodexHome,
     AgyHome,
+    #[cfg(test)]
+    Custom(&'static str),
 }
 
 impl ProfileDirEnv {
@@ -1100,6 +1117,8 @@ impl ProfileDirEnv {
             Self::ClaudeConfigDir => "CLAUDE_CONFIG_DIR",
             Self::CodexHome => "CODEX_HOME",
             Self::AgyHome => "AGY_HOME",
+            #[cfg(test)]
+            Self::Custom(name) => name,
         }
     }
 }
@@ -2558,14 +2577,14 @@ pub(crate) mod tests {
             blocked_files: &["synthetic-login.json"],
         }),
         account_env: AccountEnvSpec {
-            profile_dir: ProfileDirEnv::CodexHome,
+            profile_dir: ProfileDirEnv::Custom("SYNTHETIC_HOME"),
             subscription_env_removals: &["SYNTHETIC_OAUTH_TOKEN"],
-            isolated_only_subscription_removals: &[],
+            isolated_only_subscription_removals: &["SYNTHETIC_ISOLATED_TOKEN"],
             api_key: ApiKeyEnv {
                 api_key_var: "SYNTHETIC_API_KEY",
-                base_url_var: None,
-                clear_vars_without_endpoint: &[],
-                always_clear_vars: &[],
+                base_url_var: Some("SYNTHETIC_BASE_URL"),
+                clear_vars_without_endpoint: &["SYNTHETIC_API_BASE"],
+                always_clear_vars: &["SYNTHETIC_ALT_KEY"],
             },
         },
         ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
@@ -2576,13 +2595,28 @@ pub(crate) mod tests {
         for descriptor in registered_descriptors() {
             assert!(has_guardable_settings_dirs(descriptor), "{}", descriptor.id);
             assert_ne!(descriptor.settings_dirs().count(), 0, "{}", descriptor.id);
+            let env_vars: Vec<&str> = descriptor.credential_env_vars().collect();
             assert!(
-                descriptor
-                    .credential_env_vars()
-                    .any(|key| key == descriptor.account_env.api_key.api_key_var),
+                env_vars.contains(&descriptor.account_env.api_key.api_key_var),
                 "{}",
                 descriptor.id
             );
+            for key in descriptor.account_env.isolated_only_subscription_removals {
+                assert!(env_vars.contains(key), "{} {key}", descriptor.id);
+            }
+            if let Some(base_url_var) = descriptor.account_env.api_key.base_url_var {
+                assert!(
+                    env_vars.contains(&base_url_var),
+                    "{} {base_url_var}",
+                    descriptor.id
+                );
+            }
+            for key in descriptor.account_env.api_key.clear_vars_without_endpoint {
+                assert!(env_vars.contains(key), "{} {key}", descriptor.id);
+            }
+            for key in descriptor.account_env.api_key.always_clear_vars {
+                assert!(env_vars.contains(key), "{} {key}", descriptor.id);
+            }
         }
         assert_eq!(
             registered_descriptors().count(),

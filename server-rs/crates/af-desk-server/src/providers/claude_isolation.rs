@@ -684,9 +684,14 @@ mod tests {
 
     #[test]
     fn session_isolation_denies_every_other_provider_settings_dir_but_not_its_own() {
-        let settings: Value =
-            serde_json::from_str(&build_claude_session_isolation_settings_json(None).unwrap())
-                .unwrap();
+        let fake_home =
+            std::env::temp_dir().join(format!("af-claude-iso-providers-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&fake_home).expect("mkdir fake_home");
+        let canon_home = fs::canonicalize(&fake_home).expect("canon fake_home");
+        let settings: Value = serde_json::from_str(
+            &build_claude_session_isolation_settings_json(Some(&fake_home)).unwrap(),
+        )
+        .unwrap();
         let listed = |pointer: &str, wanted: &str| {
             settings
                 .pointer(pointer)
@@ -702,6 +707,12 @@ mod tests {
                     listed("/sandbox/filesystem/denyRead", &format!("~/{dir}")),
                     is_other,
                     "{dir}"
+                );
+                let abs_target = canon_home.join(dir).display().to_string();
+                assert_eq!(
+                    listed("/sandbox/filesystem/denyRead", &abs_target),
+                    is_other,
+                    "{abs_target}"
                 );
                 for tool in ["Read", "Edit"] {
                     assert_eq!(
@@ -720,5 +731,6 @@ mod tests {
                 ));
             }
         }
+        let _ = fs::remove_dir_all(&fake_home);
     }
 }
