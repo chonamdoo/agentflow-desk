@@ -323,14 +323,21 @@ test("task QA tab shows manual evidence from the real server as observations, no
     await expect(panel.getByTestId("qa-layer-filter-all")).toContainText("전체 (4)");
     await expect(failure).toHaveCount(0);
 
-    for (const width of [1280, 390]) {
-      await page.setViewportSize({ width, height: 800 });
+    for (const [width, height] of [
+      [1440, 900],
+      [1280, 800],
+      [1120, 720],
+      [1024, 700],
+      [900, 640],
+      [390, 800],
+    ] as const) {
+      await page.setViewportSize({ width, height });
       const shownRun =
         width === 390
           ? page.getByRole("dialog", { name: "작업 상세 서랍" }).getByTestId("af-run-panel")
           : runPanel;
       const qaTab = shownRun.getByTestId("af-run-tab-qa");
-      await expect(qaTab).toBeVisible();
+      await expect(qaTab).toBeInViewport({ ratio: 1 });
       if ((await qaTab.getAttribute("aria-selected")) !== "true") await qaTab.click();
       const shownPanel = shownRun.getByTestId("qa-evidence-panel");
       await expect(shownPanel.getByTestId("qa-layer-filter-all")).toContainText("전체 (4)");

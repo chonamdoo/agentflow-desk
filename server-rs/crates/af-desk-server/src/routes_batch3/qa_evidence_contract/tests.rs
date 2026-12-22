@@ -845,6 +845,8 @@ fn list_query_ignores_empty_filters_and_the_login_token_but_rejects_other_mistak
     for bad in [
         "unknown=1",
         "token=abc&unknown=1",
+        "unknown=",
+        "layer=&layer=release_build",
         "layer=release",
         "layer=release_build&layer=static_preflight",
         "currentBuildSha=NOTHEX",
@@ -891,6 +893,45 @@ fn a_manual_check_of_another_build_never_passes() {
 }
 
 #[test]
+fn a_manual_check_without_a_build_identifier_in_common_never_passes() {
+    const COMMIT: [&str; 2] = [
+        "/build/sourceCommitSha",
+        "/manualVerification/targetBuildSha",
+    ];
+    const DIGEST: [&str; 2] = [
+        "/build/artifactSha256",
+        "/manualVerification/targetBuildArtifactSha256",
+    ];
+    let refused = Some("build_unverified");
+    let request = sample("validSubmitSamples", "manual_verification");
+    let record = sample("validRecordSamples", "manual_verification");
+    for (missing, expected) in [
+        (vec![COMMIT[0], DIGEST[1]], refused),
+        (vec![DIGEST[0], COMMIT[1]], refused),
+        (vec![COMMIT[0], DIGEST[0]], refused),
+        (vec![COMMIT[0], DIGEST[0], DIGEST[1]], refused),
+        (vec![COMMIT[0], COMMIT[1]], Some(PASS)),
+        (vec![DIGEST[0], DIGEST[1]], Some(PASS)),
+    ] {
+        let without = |sample: &Value| {
+            missing.iter().fold(sample.clone(), |value, path| {
+                with(&value, path, Value::Null)
+            })
+        };
+        assert_eq!(
+            submitted_status(without(&request)).as_deref(),
+            expected,
+            "{missing:?}"
+        );
+        assert_eq!(
+            Some(status_of(&read(&without(&record))).as_str()),
+            expected,
+            "stored {missing:?}"
+        );
+    }
+}
+
+#[test]
 fn passwords_and_keys_in_notes_and_urls_are_refused_and_stored_ones_stay_hidden() {
     let fields = [
         ("android_qa_observation", "/transitions/0/note"),
@@ -903,6 +944,8 @@ fn passwords_and_keys_in_notes_and_urls_are_refused_and_stored_ones_stay_hidden(
     let secrets = [
         "reviewer password: hunter2-review",
         "demo pwd = hunter2-review",
+        "Reviewer Password: hunter2-review verified on Pixel",
+        "password: correcthorse opens the review account",
         "api_key=hunter2-review",
         "비밀번호: hunter2-review",
         "심사 계정 비번 = hunter2-review",
@@ -938,6 +981,12 @@ fn passwords_and_keys_in_notes_and_urls_are_refused_and_stored_ones_stay_hidden(
         "https://reviewer:hunter2-review@example.com/delete",
         "https://reviewer@example.com/delete",
         "https://:hunter2-review@example.com/delete",
+        "https://reviewer:pa<ss@example.com/delete",
+        "https://reviewer:pa>ss@example.com/delete",
+        "https://reviewer:pa\"ss@example.com/delete",
+        "https://reviewer:pa`ss@example.com/delete",
+        "https://user<1@example.com/delete",
+        "https://:pa<ss@example.com/delete",
         "https://example.com/delete?access_token=hunter2-review",
     ] {
         assert!(submit(with(&request, path, json!(url))).is_err(), "{url}");

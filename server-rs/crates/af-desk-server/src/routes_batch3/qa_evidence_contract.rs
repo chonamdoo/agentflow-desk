@@ -13,7 +13,16 @@ const MAX_PLAY_VERSION_CODES: usize = 32;
 const MAX_QA_ARTIFACT_SIZE_BYTES: u64 = 250 * 1024 * 1024;
 const JS_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const LEGACY_EVIDENCE_ID_PREFIX: &str = "qa-legacy-";
-const KOREAN_PASSWORD_LABELS: [&str; 3] = ["비밀번호", "비번", "암호"];
+const PASSWORD_LABELS: [&str; 8] = [
+    "비밀번호",
+    "비번",
+    "암호",
+    "password",
+    "passwd",
+    "pwd",
+    "passphrase",
+    "passcode",
+];
 const SPECIFIC_REJECTION_CODES: [&str; 2] = ["invalid_path", "artifact_unverified"];
 
 macro_rules! checked_text {
@@ -958,8 +967,8 @@ mod verdict {
         Ok("Standalone static preflight clear (not runtime or store approval)".to_string())
     }
 
-    fn differ<T: PartialEq>(shown: &Option<T>, checked: &Option<T>) -> bool {
-        matches!((shown, checked), (Some(shown), Some(checked)) if shown != checked)
+    fn same_value<T: PartialEq>(shown: &Option<T>, checked: &Option<T>) -> Option<bool> {
+        Some(shown.as_ref()? == checked.as_ref()?)
     }
 
     fn manual_check(
@@ -1006,12 +1015,20 @@ mod verdict {
                 "Manual pass without target build SHA or artifact digest is rejected",
             );
         }
-        if differ(&build.source_commit_sha.0, &target_build_sha.0)
-            || differ(&build.artifact_sha256.0, &target_build_artifact_sha256.0)
-        {
+        let compared = [
+            same_value(&build.source_commit_sha.0, &target_build_sha.0),
+            same_value(&build.artifact_sha256.0, &target_build_artifact_sha256.0),
+        ];
+        if compared.contains(&Some(false)) {
             return refuse(
                 QaVerdictStatus::BuildUnverified,
                 "Manual verification checked a different build than the recorded one",
+            );
+        }
+        if !compared.contains(&Some(true)) {
+            return refuse(
+                QaVerdictStatus::BuildUnverified,
+                "Manual verification and the recorded build share no commit SHA or artifact digest",
             );
         }
         if *check_kind == QaManualCheckKind::PlayExternalWebDeletion && web_url.0.is_none() {
@@ -1146,13 +1163,15 @@ pub(crate) fn parse_qa_evidence_list_query(
 ) -> Result<QaEvidenceListQuery, String> {
     let mut fields = Map::new();
     for (key, value) in form_urlencoded::parse(raw_query.unwrap_or_default().as_bytes()) {
-        if value.is_empty() || key == "token" {
+        if key == "token" {
             continue;
         }
-        if fields
-            .insert(key.to_string(), Value::String(value.into_owned()))
-            .is_some()
-        {
+        let value = if value.is_empty() {
+            Value::Null
+        } else {
+            Value::String(value.into_owned())
+        };
+        if fields.insert(key.to_string(), value).is_some() {
             return Err(format!("Duplicate {key} query parameter"));
         }
     }
@@ -1343,21 +1362,26 @@ fn is_viewport(value: &str) -> bool {
 }
 
 fn holds_credential(value: &str) -> bool {
+    let lowered = value.to_ascii_lowercase();
     let names_a_password = |label: &str| {
-        value.match_indices(label).any(|(at, _)| {
-            value[at + label.len()..]
+        lowered.match_indices(label).any(|(at, _)| {
+            lowered[at + label.len()..]
                 .trim_start()
                 .strip_prefix([':', '=', '：'])
                 .is_some_and(|secret| !secret.trim().is_empty())
         })
     };
-    inspect_text_clean(value).is_err() || KOREAN_PASSWORD_LABELS.into_iter().any(names_a_password)
+    inspect_text_clean(value).is_err() || PASSWORD_LABELS.into_iter().any(names_a_password)
 }
 
 fn is_http_url(value: &str) -> bool {
     is_safe_trimmed_text(value, 512)
         && !holds_credential(value)
-        && Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+        && Url::parse(value).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
 }
 
 fn is_windows_reserved_stem(stem: &str) -> bool {

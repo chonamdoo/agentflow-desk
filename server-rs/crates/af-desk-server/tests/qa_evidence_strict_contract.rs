@@ -236,6 +236,7 @@ async fn qa_evidence_http_strict_parse_verdict_and_legacy_isolation() {
 
     for bad_query in [
         "/api/qa-evidence?unknown=1",
+        "/api/qa-evidence?unknown=",
         "/api/qa-evidence?layer=release_build&layer=static_preflight",
         "/api/qa-evidence?currentBuildSha=NOTHEX",
     ] {

@@ -75,7 +75,11 @@ impl RecallProjectScope {
             Self::Unrestricted => Registry::default(),
             Self::Projects(_) => Registry::aliases(db)?,
         };
-        Ok(move |project_id: &str| self.allows(Some(project_id), &aliases))
+        Ok(move |project_id: &str| {
+            let mut stored = project_id.to_string();
+            aliases.storage_id(&mut stored);
+            self.allows(Some(&stored), &aliases)
+        })
     }
 }
 
@@ -2288,7 +2292,7 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_limited_by_the_public_project_id_sees_rows_saved_under_the_stored_id() {
+    fn a_phone_limited_by_either_project_id_sees_rows_saved_under_both_ids() {
         let dir = std::env::temp_dir().join(format!("af-scope-{}", af_desk_db::write::new_uuid()));
         let path = dir.join("work");
         std::fs::create_dir_all(&path).expect("mkdir");
@@ -2310,7 +2314,9 @@ mod tests {
             let visible = RecallProjectScope::Projects(vec![allowed.to_string()])
                 .project_filter(&db)
                 .expect("filter");
-            assert!(visible("stored-a"), "{allowed}");
+            for saved in ["public-a", "stored-a"] {
+                assert!(visible(saved), "{allowed} {saved}");
+            }
             assert!(!visible("other"), "{allowed}");
         }
         drop(db);
