@@ -458,17 +458,17 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::ProvidersAnthropicMessages,
         routes: &[],
-        state: disabled,
+        state: anthropic_messages_state,
     },
     Row {
         capability: Capability::ProvidersOpenaiResponses,
         routes: &[],
-        state: disabled,
+        state: openai_responses_state,
     },
     Row {
         capability: Capability::ProvidersGoogleGenerateContent,
         routes: &[],
-        state: disabled,
+        state: google_generate_content_state,
     },
     Row {
         capability: Capability::PersonalAssistReplyStyle,
@@ -489,6 +489,49 @@ pub(super) const ROWS: &[Row] = &[
         state: disabled,
     },
 ];
+
+fn direct_api_state(probe: &ProbeCtx<'_>, runtime_id: &str) -> State {
+    let Some(data) = probe.direct_api_probe() else {
+        return State::Unavailable(Reason::Disabled);
+    };
+    let (impl_ready, pricing_ready, approved) = match runtime_id {
+        "anthropic-messages" => (
+            data.anthropic_impl_ready,
+            data.anthropic_pricing_ready,
+            data.anthropic_approved,
+        ),
+        "openai-responses" => (
+            data.openai_impl_ready,
+            data.openai_pricing_ready,
+            data.openai_approved,
+        ),
+        "google-generate-content" => (
+            data.google_impl_ready,
+            data.google_pricing_ready,
+            data.google_approved,
+        ),
+        _ => return State::Unavailable(Reason::Disabled),
+    };
+    if !approved || !impl_ready || !pricing_ready {
+        return State::Unavailable(Reason::Disabled);
+    }
+    if !data.schema_ready || !data.boot_reconciled || !data.vault_accessible {
+        return State::Unavailable(Reason::MissingDependency);
+    }
+    State::Available
+}
+
+fn anthropic_messages_state(probe: &ProbeCtx<'_>) -> State {
+    direct_api_state(probe, "anthropic-messages")
+}
+
+fn openai_responses_state(probe: &ProbeCtx<'_>) -> State {
+    direct_api_state(probe, "openai-responses")
+}
+
+fn google_generate_content_state(probe: &ProbeCtx<'_>) -> State {
+    direct_api_state(probe, "google-generate-content")
+}
 
 fn personal_reply_style_state(probe: &ProbeCtx<'_>) -> State {
     probe.personal_reply_style_state()
