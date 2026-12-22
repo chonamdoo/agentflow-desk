@@ -1,7 +1,8 @@
-병합 뒤 감시 모델 #2566  상태 277152  전이 1827428  반례 0  순환 0
+병합 뒤 감시 모델 #2566  상태 615624  전이 4020264  반례 0  순환 0
   도달 꺼짐: 바로 merged
   도달 감시 중 끔: 확인 못 함
   도달 통과
+  도달 상태 확인은 기한에 통과
   도달 확인 못 함
   도달 확인 못 함으로 닫힌 뒤 늦은 실패
   도달 정확한 되돌리기 준비
@@ -20,10 +21,19 @@
   도달 감시를 꺼도 만든 PR은 관찰
   도달 재개 뒤에도 PR 관찰
   도달 앞 병합 감시 중 뒤 병합이 먼저 실패
+  도달 이미 있던 표식 PR을 연결하고 만들지 않음
+  도달 재개 뒤 마지막 찾기로 늦은 PR을 연결
+  도달 PR을 읽지 못해 비교 전으로 돌아감
+  도달 저장소가 바뀌어 사람 확인
   도달 작업자 미지원 프로바이더에서 되돌림
-도달 가능성: 22 / 22
+도달 가능성: 27 / 27
   UnreadableIsPass -> U1_unknown_is_not_pass
   DeadlineIsPass -> U1_unknown_is_not_pass
+  HealthPassesEarly -> U3_health_passes_only_at_deadline
+  UnreadableIsFail -> F1_only_a_failed_signal_fails
+  DeadlineIsFail -> F1_only_a_failed_signal_fails
+  LaterFailureWithoutSignal -> F1_only_a_failed_signal_fails
+  LaterFailureAfterOff -> O1_off_starts_nothing
   SkipFinalRead -> U2_final_read_before_unknown
   LateFailureReopens -> I6
   StopWithoutPause -> P1_failure_pauses_factory
@@ -39,19 +49,27 @@
   CreateWhileBlocked -> B1_no_github_while_stopped
   CreateWithoutCauseRecheck -> C1_only_for_sole_cause
   CreateInChangedRepository -> D1_same_repository
+  ReadChangedRepository -> D2_no_github_for_other_repository
+  CreateWithoutFirstLookup -> R1_one_revert_pr
   CreateWithoutMarkerLookup -> R1_one_revert_pr
   CreateAgainWhenNotFound -> R1_one_revert_pr
   CreateAfterResume -> C3_no_create_after_resume
   NoticeBeforeCheck -> E1_ready_only_when_exact
   IgnoreMovedBase -> E1_ready_only_when_exact
   KeepCheckAfterChange -> E2_recheck_after_change
+  UnreadableIsExact -> E1_ready_only_when_exact
+  KeepReadyWhenUnreadable -> E2_recheck_after_change
+  KeepReadyAfterClose -> E1_ready_only_when_exact
+  RevertedBeforeMerge -> H2_reverted_only_after_merge
   MergeRevertAutomatically -> H1_human_merges_revert
   WorkerWritesRevert -> M1_same_for_every_provider
   NeverCreateRevert -> C2_create_when_allowed
   DropFailureWithoutPr -> L2_failure_stays_visible
   LoseRevertAfterResume -> L3_open_revert_is_watched
+  CloseWithoutLastLookup -> L3_open_revert_is_watched
+  CloseWhenLookupUnreadable -> L3_open_revert_is_watched
   IgnoreReopenedRevert -> L1_always_advances
   WatchWhenDisabled -> O1_off_starts_nothing
   ReadAfterOff -> O1_off_starts_nothing
-변이 검출: 31 / 31
+변이 검출: 44 / 44
 결과: 기대대로
