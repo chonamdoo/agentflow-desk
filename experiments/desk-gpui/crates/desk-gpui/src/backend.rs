@@ -75,7 +75,7 @@ use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote
 use crate::server_host::{
     ManagedDeskServer, ServerLaunchOptions, UnknownDatabaseRefused, ensure_local_desk_running,
 };
-use crate::thread_pane::unsent_message::UnsentMessage;
+use crate::thread_pane::unsent_message::{UnsentMessage, offer_cancel};
 use crate::thread_pane::{ThreadExportFormat, ThreadItemView, ThreadRoleKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3074,7 +3074,7 @@ impl BackendController {
             return;
         };
         self.runtime.spawn(async move {
-            let res = client
+            let mut res = client
                 .get_session_snapshot(&session_id, None)
                 .await
                 .map_err(|e| e.to_string())
@@ -3148,6 +3148,9 @@ impl BackendController {
                         user_questions,
                     })
                 });
+            if let Ok(thread) = &mut res {
+                offer_cancel(&client, &session_id, &mut thread.items).await;
+            }
             let _ = tx
                 .send(BackendMsg::ThreadLoaded {
                     session_id,
@@ -15272,7 +15275,6 @@ mod tests {
                     serde_json::from_value(json!({"kind":"assistant_message","id":"m1","text":"부모 결과","status":"completed"})).unwrap(),
                 ),
             ],
-            queued_messages: Vec::new(),
             work_items: vec![],
             earlier_turns: 0,
             has_more_turns: None,
@@ -15367,7 +15369,6 @@ mod tests {
                 wrong_thread,
                 failed,
             ],
-            queued_messages: Vec::new(),
             work_items: vec![],
             earlier_turns: 0,
             has_more_turns: None,
@@ -15550,7 +15551,6 @@ Idle: 2
             threads: vec![],
             turns: vec![],
             items: vec![],
-            queued_messages: Vec::new(),
             work_items: vec![],
             earlier_turns: 0,
             has_more_turns: None,
@@ -15757,7 +15757,6 @@ Idle: 2
                     }),
                 ),
             ],
-            queued_messages: Vec::new(),
             work_items: Vec::new(),
             earlier_turns: 0,
             has_more_turns: None,
@@ -15781,7 +15780,10 @@ Idle: 2
         }
 
         assert_eq!(
-            items.iter().map(|item| item.role_kind).collect::<Vec<_>>(),
+            items
+                .iter()
+                .map(|item| item.role_kind.clone())
+                .collect::<Vec<_>>(),
             [
                 ThreadRoleKind::HookSummary,
                 ThreadRoleKind::User,

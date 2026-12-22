@@ -154,7 +154,9 @@ impl BackendController {
                 if matches!(intent.origin.chat, Chat::New(_))
                     && intent.recall.as_ref().is_some_and(|r| r.has_quotes())
                 {
-                    return Err(SendFailure::Rejected("기존 대화를 연 뒤 발화를 인용하세요.".into()));
+                    return Err(SendFailure::Rejected(
+                        "기존 대화를 연 뒤 발화를 인용하세요.".into(),
+                    ));
                 }
                 match &intent.origin.chat {
                     Chat::Existing(sid) => {
@@ -282,7 +284,8 @@ impl BackendController {
     }
 }
 
-const CANCEL_OFFLINE_KO: &str = "서버에 연결되지 않아 취소하지 못했어요. 다시 눌러 주세요.";
+const CANCEL_OFFLINE_KO: &str =
+    "서버에 연결되지 않아 취소하지 못했어요. 다시 연결되면 눌러 주세요.";
 
 fn cancel_failure(error: &DeskError) -> &'static str {
     let DeskError::HttpStatus { status, message } = error else {

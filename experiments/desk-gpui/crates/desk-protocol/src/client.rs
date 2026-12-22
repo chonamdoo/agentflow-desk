@@ -1460,6 +1460,22 @@ impl DeskClient {
         Ok(())
     }
 
+    pub async fn list_queued_messages(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<crate::transcript::QueuedMessage>, DeskError> {
+        let url = self.session_url(session_id, "queue")?;
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        let queue: crate::transcript::QueuedMessagesResponse =
+            decode_json_response(response).await?;
+        Ok(queue.messages)
+    }
+
     pub async fn cancel_queued_message(
         &self,
         session_id: &str,

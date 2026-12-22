@@ -1,6 +1,8 @@
 use std::sync::{Arc, Mutex};
 
+use desk_protocol::{QueuedMessage, SessionSnapshot};
 use gpui::{AppContext, Context, IntoElement};
+use serde_json::{Value, json};
 
 use crate::gallery::registry::{
     FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
@@ -8,12 +10,36 @@ use crate::gallery::registry::{
 use crate::theme::ThemeMode;
 use crate::thread_pane::ThreadPane;
 use crate::thread_pane::chat_send::{SendFailure, SendIntent};
+use crate::thread_pane::unsent_message::join_queue;
 
-const SOURCES: &[&str] = &["thread_pane.rs", "send_recovery.rs", "slash_commands.rs"];
+const SOURCES: &[&str] = &[
+    "thread_pane.rs",
+    "send_recovery.rs",
+    "slash_commands.rs",
+    "unsent_message.rs",
+];
 const SESSION_ID: &str = "session-demo";
 
 fn expected_composer_actions() -> Vec<String> {
     super::sv(&["svg-button:thread-attach-btn", "svg-button:thread-send-btn"])
+}
+
+fn expected_waiting() -> Vec<String> {
+    super::sv(&[
+        "답변이 끝나면 이어서 볼게요",
+        "보내기 취소",
+        "보내지 않은 말이에요. 첨부는 다시 골라 주세요.",
+        "입력창에 넣기",
+    ])
+}
+
+fn expected_left_over() -> Vec<String> {
+    super::sv(&[
+        "아직 보내지 않았어요",
+        "보내기 취소",
+        "보내지 않은 말이에요. 첨부는 다시 골라 주세요.",
+        "입력창에 넣기",
+    ])
 }
 
 pub const ENTRIES: &[GalleryEntry] = &[
@@ -50,6 +76,28 @@ pub const ENTRIES: &[GalleryEntry] = &[
         expect: Some(expected_composer_actions),
         min_nodes: None,
     },
+    GalleryEntry {
+        screen: ScreenId::ThreadComposer,
+        state: "waiting-messages",
+        class: StateClass::Typical,
+        build: waiting_messages,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(expected_waiting),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::ThreadComposer,
+        state: "left-over-messages",
+        class: StateClass::Typical,
+        build: left_over_messages,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(expected_left_over),
+        min_nodes: None,
+    },
 ];
 
 type Sent = Arc<Mutex<Option<Arc<SendIntent>>>>;
@@ -79,6 +127,68 @@ fn send_failed(fx: &mut FixtureCx) -> GalleryView {
             cx,
         );
     })
+}
+
+fn waiting_messages(fx: &mut FixtureCx) -> GalleryView {
+    session(fx, |pane, _, _| show_messages(pane, "running"))
+}
+
+fn left_over_messages(fx: &mut FixtureCx) -> GalleryView {
+    session(fx, |pane, _, _| show_messages(pane, "idle"))
+}
+
+fn show_messages(pane: &mut ThreadPane, status: &str) {
+    let at = "2026-12-23T00:00:00Z";
+    let turn = |id: &str, status: &str| {
+        json!({
+            "id": id, "threadId": "thread", "sessionId": SESSION_ID, "status": status,
+            "startedAt": at
+        })
+    };
+    let said = |turn: &str, status: &str, text: &str, files: Value| {
+        json!({
+            "sessionId": SESSION_ID, "threadId": "thread", "turnId": turn, "position": 1,
+            "createdAt": at, "updatedAt": at,
+            "item": {
+                "id": format!("said-{turn}"), "kind": "user_message", "status": status,
+                "input": {"text": text, "attachments": files}
+            }
+        })
+    };
+    let snapshot: SessionSnapshot = serde_json::from_value(json!({
+        "seq": 1,
+        "session": {
+            "id": SESSION_ID, "projectId": "proj-demo", "role": "pm", "purpose": "",
+            "provider": "claude", "status": status, "cwd": "/tmp/demo",
+            "createdAt": at, "updatedAt": at
+        },
+        "turns": [turn("t1", "running"), turn("t2", "queued"), turn("t3", "cancelled")],
+        "items": [
+            said("t1", "completed", "로그인 화면을 고쳐 주세요.", json!([])),
+            said(
+                "t2",
+                "completed",
+                "버튼 글도 바꿔 주세요. 짧은 글이면 좋겠고, 누르면 무엇을 하는지 바로 알 수 있어야 해요.",
+                json!([]),
+            ),
+            said(
+                "t3",
+                "cancelled",
+                "끝나면 알려 주세요.",
+                json!([{"kind": "text", "name": "메모.txt", "text": "메모"}]),
+            ),
+        ]
+    }))
+    .unwrap_or_else(|err| panic!("the demo conversation must parse: {err}"));
+    let mut items = crate::backend::build_thread_items(&snapshot);
+    join_queue(
+        &mut items,
+        &[QueuedMessage {
+            id: "turn-t2".into(),
+        }],
+    );
+    pane.set_items(SESSION_ID.into(), items);
+    pane.session_status = status.into();
 }
 
 fn earlier_draft(fx: &mut FixtureCx) -> GalleryView {

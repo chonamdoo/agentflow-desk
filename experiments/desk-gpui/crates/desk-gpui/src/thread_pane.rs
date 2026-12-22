@@ -181,7 +181,7 @@ pub struct ThreadItemView {
     pub genui_blocks: Option<Arc<Vec<CoreInlineBlock>>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadRoleKind {
     User,
     Unsent(Arc<UnsentMessage>),

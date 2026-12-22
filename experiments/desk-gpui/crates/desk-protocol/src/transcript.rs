@@ -473,9 +473,15 @@ pub struct SessionWorkItemsResponse {
     pub seq: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct QueuedMessage {
     pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct QueuedMessagesResponse {
+    #[serde(default)]
+    pub messages: Vec<QueuedMessage>,
 }
 
 /// Response payload from `GET /api/sessions/:id/snapshot`.
@@ -492,8 +498,6 @@ pub struct SessionSnapshot {
     pub turns: Vec<Turn>,
     #[serde(default)]
     pub items: Vec<ItemRecord>,
-    #[serde(default)]
-    pub queued_messages: Vec<QueuedMessage>,
     #[serde(default)]
     pub work_items: Vec<SessionWorkItem>,
     #[serde(default)]

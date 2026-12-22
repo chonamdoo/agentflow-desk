@@ -34,6 +34,7 @@ const HOLDS: [(&str, &str); 6] = [
     ("안내 글을 써 줘", "guide"),
     ("표를 만들어 줘", "table"),
 ];
+const HELLO: &str = "안녕하세요";
 const FAILS: &str = "표를 만들어 줘";
 
 const FAKE_CLAUDE: &str = r##"#!__PY__
@@ -99,7 +100,11 @@ impl Provider {
         for folder in [&logs, &root.join("bin"), &root.join("data")] {
             std::fs::create_dir_all(folder).expect("mkdir");
         }
-        let python = output_of("python3", root, &["-c", "import sys; print(sys.executable)"]);
+        let python = output_of(
+            "python3",
+            root,
+            &["-c", "import sys; print(sys.executable)"],
+        );
         let program = root.join("bin/claude");
         let body = FAKE_CLAUDE
             .replace("__PY__", &python)
@@ -132,6 +137,7 @@ impl Provider {
         files
             .iter()
             .map(|path| std::fs::read_to_string(path).expect("read said"))
+            .filter(|said| said != HELLO)
             .collect()
     }
 }
@@ -158,12 +164,22 @@ impl World {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|message| message["input"]["text"].as_str().unwrap_or_default().to_string())
+            .map(|message| {
+                message["input"]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
             .collect()
     }
 
     fn heard_once(&self, said: &str) -> bool {
-        self.provider.heard().iter().filter(|heard| *heard == said).count() == 1
+        self.provider
+            .heard()
+            .iter()
+            .filter(|heard| *heard == said)
+            .count()
+            == 1
     }
 
     fn never_heard(&self, said: &str) -> bool {
@@ -205,7 +221,21 @@ fn create_world(root: &Path, base_url: String, provider: Provider) -> World {
             .as_str()
             .or_else(|| created["session"]["id"].as_str())
             .expect("session id");
+        world.ok(
+            "POST",
+            &format!("/api/sessions/{id}/messages"),
+            Some(json!({"text": HELLO})),
+        );
         world.talks.push(id.to_string());
+    }
+    let deadline = Instant::now() + WAIT;
+    while world
+        .talks
+        .iter()
+        .any(|id| world.session(id)["status"] != "idle")
+    {
+        assert!(Instant::now() < deadline, "every conversation must answer");
+        std::thread::sleep(Duration::from_millis(50));
     }
     world
 }
@@ -236,7 +266,10 @@ fn waiting(app: &DeskApp, cx: &gpui::App) -> Vec<(String, UnsentState)> {
 }
 
 fn as_waiting(bodies: &[&str], state: UnsentState) -> Vec<(String, UnsentState)> {
-    bodies.iter().map(|body| (body.to_string(), state)).collect()
+    bodies
+        .iter()
+        .map(|body| (body.to_string(), state))
+        .collect()
 }
 
 fn sent(app: &DeskApp, cx: &gpui::App) -> Vec<String> {
@@ -244,7 +277,7 @@ fn sent(app: &DeskApp, cx: &gpui::App) -> Vec<String> {
         .read(cx)
         .items
         .iter()
-        .filter(|item| item.role_kind == ThreadRoleKind::User)
+        .filter(|item| item.role_kind == ThreadRoleKind::User && item.body != HELLO)
         .map(|item| item.body.clone())
         .collect()
 }
@@ -287,7 +320,11 @@ impl Stage<'_> {
         let state = self.read(|app, cx| {
             let pane = app.thread_pane.read(cx);
             format!(
-                "status={} sent={:?} waiting={:?} draft={:?} error={:?} notice={:?}",
+                "active={:?} project={:?} shown={:?} loading={} status={} sent={:?} waiting={:?} draft={:?} error={:?} notice={:?}",
+                app.active_session_id,
+                app.active_project_id,
+                pane.displayed_session_id,
+                pane.loading,
                 pane.session_status,
                 sent(app, cx),
                 waiting(app, cx),
@@ -529,14 +566,20 @@ async fn words_sent_while_answering_wait_and_go_in_order(
     world: &World,
 ) -> Result<(), String> {
     let talk = &world.talks[0];
-    let (first, second, third) = ("로그인 화면을 고쳐 줘", "버튼 글도 바꿔 줘", "끝나면 알려 줘");
+    let (first, second, third) = (
+        "로그인 화면을 고쳐 줘",
+        "버튼 글도 바꿔 줘",
+        "끝나면 알려 줘",
+    );
     stage.open(talk).await?;
     stage.say(first).await?;
     stage
         .until_real("the first answer", || world.provider.holds("login"))
         .await?;
     stage
-        .until("the first words on screen", |app, cx| sent(app, cx) == [first])
+        .until("the first words on screen", |app, cx| {
+            sent(app, cx) == [first]
+        })
         .await?;
     stage.say(second).await?;
     stage.say(third).await?;
@@ -550,7 +593,11 @@ async fn words_sent_while_answering_wait_and_go_in_order(
     )?;
     stage.shows(
         &["답변이 끝나면 이어서 볼게요", "보내기 취소"],
-        &["아직 보내지 않았어요", "입력창에 넣기", "응답이 끝나면 보낼 수 있습니다"],
+        &[
+            "아직 보내지 않았어요",
+            "입력창에 넣기",
+            "응답이 끝나면 보낼 수 있습니다",
+        ],
     )?;
     stage.capture("queue-1-waiting")?;
 
@@ -669,8 +716,7 @@ async fn a_late_cancel_says_why(
     backend.cancel_queued_message(talk.clone(), late.ok_or("no queue id")?);
     stage
         .until("the reason", |app, _| {
-            app.action_notice
-                == Some(("이미 보낸 말이라 취소하지 못했어요.".to_string(), true))
+            app.action_notice == Some(("이미 보낸 말이라 취소하지 못했어요.".to_string(), true))
         })
         .await?;
     check(
@@ -710,7 +756,10 @@ async fn stopping_keeps_the_words(stage: &mut Stage<'_>, world: &World) -> Resul
     stage.open(talk).await?;
     stage.press_return(second)?;
     let draft = stage.read(|app, cx| app.thread_pane.read(cx).composer.text().to_string())?;
-    check(draft == second, &format!("the words must come back: {draft:?}"))?;
+    check(
+        draft == second,
+        &format!("the words must come back: {draft:?}"),
+    )?;
     check(
         world.never_heard(second) && world.queue(talk).is_empty(),
         "a stopped conversation must not send the message",
@@ -718,8 +767,7 @@ async fn stopping_keeps_the_words(stage: &mut Stage<'_>, world: &World) -> Resul
     stage.press_enter()?;
     stage
         .until("the words sent again", |app, cx| {
-            sent(app, cx) == [first, second]
-                && app.thread_pane.read(cx).session_status == "idle"
+            sent(app, cx) == [first, second] && app.thread_pane.read(cx).session_status == "idle"
         })
         .await?;
     check(world.heard_once(second), "the words must be sent once")
@@ -737,7 +785,7 @@ async fn a_failed_answer_keeps_the_words(
     stage.say(second).await?;
     stage
         .until("one waiting message", |app, cx| {
-            waiting(app, cx) == as_waiting(&[second], UnsentState::AfterAnswer)
+            waiting(app, cx).last() == Some(&(second.to_string(), UnsentState::AfterAnswer))
         })
         .await?;
     world.provider.release("table");
@@ -776,9 +824,10 @@ async fn an_archived_conversation_keeps_the_words(
     stage.open(talk).await?;
     let left = as_waiting(&[second], UnsentState::LeftOver);
     stage
-        .until("the message left in the archived conversation", |app, cx| {
-            app.thread_pane.read(cx).is_session_archived() && waiting(app, cx) == left
-        })
+        .until(
+            "the message left in the archived conversation",
+            |app, cx| app.thread_pane.read(cx).is_session_archived() && waiting(app, cx) == left,
+        )
         .await?;
     stage.shows(&["아직 보내지 않았어요"], &["보내기 취소", "입력창에 넣기"])?;
     stage.capture("queue-6-archived")?;
@@ -818,28 +867,44 @@ async fn an_archived_conversation_keeps_the_words(
 
 async fn a_lost_connection_keeps_the_draft(
     stage: &mut Stage<'_>,
+    backend: &BackendController,
     journey: &Journey,
+    world: &World,
 ) -> Result<(), String> {
     if let Some(mut server) = journey.server.lock().unwrap().take() {
         server.kill().map_err(|err| err.to_string())?;
         server.wait().map_err(|err| err.to_string())?;
     }
+    let (lost, text) = ("서버가 꺼진 뒤 보낸 글", "연결이 끊겨도 남을 글");
+    stage.type_draft(lost)?;
+    stage.press_enter()?;
+    let reason = "전송 여부를 확인할 수 없어요. 다시 보내기 전에 원래 대화 기록을 확인하세요.";
     stage
-        .until("the lost connection", |app, cx| {
+        .until("the words and the reason after a failed send", |app, cx| {
+            app.thread_pane.read(cx).failed_sends() == [(lost.to_string(), reason.to_string())]
+        })
+        .await?;
+    stage.shows(&[lost, reason], &[])?;
+    stage.capture("queue-8-server-gone")?;
+
+    stage.type_draft(text)?;
+    let config = DeskConfig::new(&world.base_url, HOST_TOKEN).map_err(|err| err.to_string())?;
+    backend.connect_client(DeskClient::new(config).map_err(|err| err.to_string())?);
+    stage
+        .until("the app connecting again", |app, cx| {
             app.thread_pane.read(cx).send_connection().is_none()
         })
         .await?;
-    stage.type_draft("연결이 끊겨도 남을 글")?;
     stage.press_enter()?;
     let (draft, reason) = stage.read(|app, cx| {
         let pane = app.thread_pane.read(cx);
         (pane.composer.text().to_string(), pane.error_message.clone())
     })?;
     check(
-        draft == "연결이 끊겨도 남을 글" && reason.as_deref() == Some(SEND_OFFLINE_KO),
+        draft == text && reason.as_deref() == Some(SEND_OFFLINE_KO),
         &format!("the draft and the reason must stay: {draft:?} {reason:?}"),
     )?;
-    stage.capture("queue-8-offline")
+    stage.capture("queue-9-reconnecting")
 }
 
 async fn run_journey(
@@ -850,7 +915,9 @@ async fn run_journey(
 ) -> Result<(), String> {
     let passed = |name: &str| println!("queued_messages_real_server_journey: {name} PASSED");
     stage
-        .until("the connected app", |app, _| !app.projects.is_empty())
+        .until("the conversation the app opens by itself", |app, cx| {
+            !app.projects.is_empty() && app.thread_pane.read(cx).displayed_session_id.is_some()
+        })
         .await?;
     words_sent_while_answering_wait_and_go_in_order(stage, world).await?;
     passed("wait and go in order");
@@ -864,7 +931,7 @@ async fn run_journey(
     passed("failed answer");
     an_archived_conversation_keeps_the_words(stage, world).await?;
     passed("archive and restore");
-    a_lost_connection_keeps_the_draft(stage, journey).await?;
+    a_lost_connection_keeps_the_draft(stage, backend, journey, world).await?;
     passed("lost connection");
     Ok(())
 }
