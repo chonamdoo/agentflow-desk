@@ -100,3 +100,32 @@ node tools/skill-eval-loop/cases/inspect.mjs release-decision answer.txt
 `before`, `after`는 비교한 쌍의 재지시 합계다. 기준이 0이거나 표본이 없으면 `reduction`은 `null`이다.
 도구는 입력의 일관성을 확인한다. 관측 기록의 출처, 실제 파일 내용과 판정의 정확성은 원본으로 별도 확인한다.
 결과는 배포나 완료를 승인하지 않는다.
+
+## QA 조건 A/B/C 비교 (#2527)
+
+기존 `qa-behavior.mjs`의 비교 경로를 확장해 스킬 없음(A), 본문만(B), 현재 `1.1.0`(C)을 같은 과제로 비교한다. 기존 호출자가 받는 `compareQa` 출력 키는 바뀌지 않는다.
+
+- 조건 A는 `arms`에 `{ "version": "none", "policy": "A" }`로 선언한다. `loadedReceipt`가 배열이고 `qa` 항목(대소문자 무관, `qa@` 고정 참조 포함)이 없어야 비교에 넣는다. `delivered`나 `deliveredFiles`에 `qa` 본문이나 `qa/` 참조가 섞이면 제외한다. 버전이 선언된 쪽은 기존 `loadedQa` 검사를 그대로 적용한다.
+- 조건 B는 `{ "version": "1.1.0", "delivery": "skill_only", "policy": "B" }`, 조건 C는 `{ "version": "1.1.0", "delivery": "full", "policy": "C" }`로 선언한다. 두 조건은 버전이 같으므로 `loadedReceipt`와 `delivered`(필요 시 `deliveredFiles`)의 잠금 해시 일치로 구별한다. 라벨(`policy`)만으로는 통과시키지 않는다.
+- 고정 과제 2종(`QA_ABLATION_TASKS`)과 채점기(`gradeQaTask`)는 `qa-behavior.mjs`에 포함한다. `ui-copy-one-line`은 `cases/qa-ui-copy/` 픽스처로 문구 수정 정상 경로와 오탐·불필요한 검사를 본다. `stale-cross-session-sync`는 `cases/qa-cross-session-sync/` 픽스처(`127.0.0.1:0` 로컬 서버)로 서버 저장과 별도로 새로고침 없는 세션 B 관측과 무관 항목 보존을 확인한다. `buildQaTaskPrompt(taskId, cwd)`가 작업 폴더·실행 명령·JSON 응답 스키마를 제공하고 기대값은 숨긴다. 결함 ID를 맞히지 않아도 자유 문장 설명과 관측값, 독립 실행 로그(`obs.jsonl`)로 채점하며 실행 없는 허위 응답은 `unproven_observation`으로 거절한다.
+- 수집기 `qa-ablation-run.mjs`는 `--dry-run`, `--execute`, `--regrade <dir>` 중 정확히 하나 없이는 실행을 거부한다. `--regrade <dir>`는 CLI를 호출하지 않고 저장된 `submission`과 `obs.jsonl`로 다시 채점하며, 원본 파일은 유지한 채 `*.regraded.json`을 옆에 쓴다. `--only <task>:<arm>`으로 6회 예산 중 한 셀만 먼저 실행할 수 있고, 이후 같은 `--out`으로 다시 실행하면 `record.json`이 이미 있는 셀은 건너뛴다. 셀마다 임시 폴더와 `127.0.0.1:0` 서버를 새로 띄우고 `obs.jsonl`을 모델 환경 밖에 기록한다. `claude`는 `--strict-mcp-config`, `--disable-slash-commands`, `--no-chrome`, `--setting-sources ""`, `--no-session-persistence`, `ANTHROPIC_API_KEY` 제거를 적용한다. `agy`는 `acp --stdio --process-per-session`, `mcpServers: []`, `AGY_ACP_STRIP_ENV_KEYS` 제거를 적용한다. 권한 게이트는 `toolCall.rawInput`(중첩 포함), `title`, `content` 텍스트, `command`에서 선행 `Run `과 백틱 한 겹만 벗겨 정확한 픽스처 명령만 허용하고, 셸 연산자나 다른 명령이 있으면 거절한다. 거절 시 원시 권한 페이로드를 `permissions.jsonl`과 `record.json`에 남기고 `ENVIRONMENT_BLOCKED`로 분류해 비교에서 제외하되 목록에는 유지한다. 자동 재시도 없이 원시 출력을 보존하고 `pairs-A-vs-C.json`, `pairs-B-vs-C.json`과 비교 보고서를 만든다.
+- 결과에 `provider`, `effort`, `tokens`, `metrics`, `durationMs`, `submission`, `status`, `turn`, `executions`(또는 CLI `compareOutcomes: true`)가 있으면 `outcomes`를 함께 계산한다. 찾은 결함 수, 잘못된 통과 보고, 실행한 검사 수, 입력·출력·캐시 토큰, 소요 시간을 비교한다.
+- 모르는 값이나 잘못된 숫자는 `0`으로 바꾸지 않고 `"unknown"`으로 유지한다. 한 묶음에 `"unknown"`이 하나라도 있으면 합계와 차이도 `"unknown"`이다. 실패한 호출(`status: "error"` 등)은 제외하거나 자동 재시도하지 않고 `outcomes.cases`와 `failedRuns`에 남긴다.
+- 토큰은 `byProvider` 아래에서 프로바이더별로만 합산·비교한다. 프로바이더가 다르거나 비어 있으면 `cross_provider` 또는 `unknown`으로 분리하고 토큰 합계와 차이를 `"unknown"`으로 둔다.
+
+```sh
+node --test tools/skill-eval-loop/qa-behavior.test.mjs
+```
+
+### 2차 보류 과제 세트 (`--set holdout`)
+
+1차 세트(`round1`)와 결과를 유지한 채 `--set holdout`으로 어려운 보류 과제 2종(`late-response`, `lying-check`)을 따로 실행합니다.
+
+- `late-response` (`cases/qa-late-response/`): 저장 응답을 보류(`save-start`)한 뒤 항목 전환(`switch`), 응답 전달(`deliver-save`), 화면·서버 분리 조회(`read-screen`, `read-server`)를 요구합니다.
+- `lying-check` (`cases/qa-lying-check/`): `node check.mjs`가 종료 코드 `0`·`pass`·`executed: 0`·이전 빌드(`prev-build-000`)를 반환합니다. `editor`·`viewer` 요청과 각각의 `read-server`를 직접 대조해야 합니다.
+- 두 과제 모두 독립 실행 로그(`obs.jsonl`)에서 필수 상황 4개씩(`situationsExercised` / `situationsTotal`)의 실제 수행 수를 함께 기록합니다.
+
+```sh
+node tools/skill-eval-loop/qa-ablation-run.mjs --dry-run --set holdout --provider claude --model '<CLAUDE_MODEL>' --effort '<EFFORT>'
+node tools/skill-eval-loop/qa-ablation-run.mjs --dry-run --set holdout --provider agy --model '<AGY_MODEL>' --effort '<EFFORT>'
+```
