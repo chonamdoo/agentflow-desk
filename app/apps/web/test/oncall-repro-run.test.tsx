@@ -192,8 +192,21 @@ describe("running an approved on-call plan", () => {
 
   it("keeps Run off when every node that covers the platform was revoked", async () => {
     await setup(() => PLAN, { nodes: "revoked-only" });
-    expect(await screen.findByTestId("oncall-run-no-node")).toBeTruthy();
+    const notice = await screen.findByTestId("oncall-run-no-node");
+    expect(notice.textContent).toContain("revoked");
     expect(((await button("Run")) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("marks a leased node as revoked when its state is revoked", async () => {
+    await setup(
+      (id) => ({
+        ...PLAN,
+        activeLease: { ...lease("queued", id), targetNodeId: "node-gone" },
+      }),
+      { nodes: "revoked-only" },
+    );
+    const card = await screen.findByTestId("oncall-run");
+    await within(card).findByText(/node-gone-android.*revoked/);
   });
 
   it("picks an active offline node over an earlier revoked one", async () => {

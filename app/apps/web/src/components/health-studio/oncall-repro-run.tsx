@@ -104,18 +104,24 @@ export function OncallReproRun({
 
   const activeProjects = projects.filter((project) => !project.archivedAt);
   const projectId = lease?.projectId || pickedProject || activeProjects[0]?.id || "";
-  const nodes = (nodesQuery.data?.nodes ?? []).filter(
+  const matchingNodes = (nodesQuery.data?.nodes ?? []).filter(
     (node) =>
-      node.state !== "revoked" &&
       node.platforms.some((platform) => platform === plan.surface) &&
       node.projectIds.includes(projectId),
   );
+  const nodes = matchingNodes.filter((node) => node.state !== "revoked");
+  const onlyRevokedNodes = nodes.length === 0 && matchingNodes.length > 0;
   const nodeId = nodes.some((node) => node.nodeId === pickedNode)
     ? pickedNode
     : ((nodes.find((node) => node.online) ?? nodes[0])?.nodeId ?? "");
-  const nodeName = (value: string | null) =>
-    nodesQuery.data?.nodes.find((node) => node.nodeId === value)?.label ??
-    (value ? t("oncall.run.unknownNode") : "—");
+  const nodeName = (value: string | null) => {
+    if (!value) return "—";
+    const found = nodesQuery.data?.nodes.find((node) => node.nodeId === value);
+    if (!found) return t("oncall.run.unknownNode");
+    return found.state === "revoked"
+      ? `${found.label} · ${t("oncall.run.nodeRevoked")}`
+      : found.label;
+  };
   const reassignable = lease?.attemptState === "queued" || lease?.attemptState === "leased";
   const showPicker = runnable && (!open || reassignable);
   const pending = start.isPending || cleanup.isPending;
@@ -196,7 +202,7 @@ export function OncallReproRun({
           </div>
           {nodesQuery.isSuccess && !nodeId && (
             <p className="text-2xs text-fg3 sm:col-span-2" data-testid="oncall-run-no-node">
-              {t("oncall.run.noNode")}
+              {t(onlyRevokedNodes ? "oncall.run.onlyRevokedNodes" : "oncall.run.noNode")}
             </p>
           )}
         </div>

@@ -536,7 +536,10 @@ export const enPages = {
   "oncall.run.noProject": "No project",
   "oncall.run.noNodeShort": "No node",
   "oncall.run.nodeOffline": "offline",
+  "oncall.run.nodeRevoked": "revoked",
   "oncall.run.noNode": "No QA node covers this platform and project. Register one first.",
+  "oncall.run.onlyRevokedNodes":
+    "Every QA node for this platform and project was revoked. Register a new one first.",
   "oncall.run.start": "Run",
   "oncall.run.starting": "Sending…",
   "oncall.run.again": "Run again",

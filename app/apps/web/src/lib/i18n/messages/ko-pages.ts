@@ -533,7 +533,10 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "oncall.run.noProject": "프로젝트 없음",
   "oncall.run.noNodeShort": "노드 없음",
   "oncall.run.nodeOffline": "오프라인",
+  "oncall.run.nodeRevoked": "폐기됨",
   "oncall.run.noNode": "이 플랫폼과 프로젝트를 맡은 QA 노드가 없어요. 먼저 노드를 등록하세요.",
+  "oncall.run.onlyRevokedNodes":
+    "이 플랫폼과 프로젝트의 QA 노드가 모두 폐기됐어요. 새 노드를 등록하세요.",
   "oncall.run.start": "실행",
   "oncall.run.starting": "요청하는 중…",
   "oncall.run.again": "다시 실행",
