@@ -1186,3 +1186,34 @@ fn recall_reconnect_or_capability_change_cancels_selection_dispatch_and_retry() 
         x.no_more();
     });
 }
+
+#[test]
+fn a_refused_cancel_says_what_happened() {
+    let refused = |status, message: &str| {
+        cancel_failure(&DeskError::HttpStatus {
+            status,
+            message: message.to_string(),
+        })
+    };
+    for (status, message, reason) in [
+        (409, "already_sent", "이미 보낸 말이라 취소하지 못했어요."),
+        (
+            409,
+            "session_archived",
+            "보관한 대화라서 취소하지 못했어요. 대화를 되돌린 뒤 다시 눌러 주세요.",
+        ),
+        (403, "owner_required", "이 말을 취소할 권한이 없어요."),
+        (
+            404,
+            "queue_item_not_found",
+            "서버에서 이 말을 찾지 못했어요.",
+        ),
+        (500, "", "서버가 취소하지 못했어요. 다시 눌러 주세요."),
+    ] {
+        assert_eq!(refused(status, message), reason);
+    }
+    assert_eq!(
+        cancel_failure(&DeskError::Transport("closed".into())),
+        CANCEL_OFFLINE_KO
+    );
+}

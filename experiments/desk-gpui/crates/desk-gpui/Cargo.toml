@@ -165,6 +165,11 @@ path = "tests/entrypoints/run_genui_thread_g57_real_server.rs"
 harness = false
 
 [[test]]
+name = "queued_messages_real_server_journey"
+path = "tests/entrypoints/run_queued_messages_real_server_journey.rs"
+harness = false
+
+[[test]]
 name = "remote_attach_real_server"
 path = "tests/entrypoints/run_remote_attach_real_server.rs"
 harness = false

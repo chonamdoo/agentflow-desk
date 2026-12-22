@@ -3904,9 +3904,13 @@ impl DeskApp {
                 },
             ));
             let backend_for_compaction_policy = backend_for_compact.clone();
+            let backend_for_queue = backend_for_compact.clone();
             let compaction_policy_connection = model_connection.clone();
             pane.set_on_compact_session(Arc::new(move |sid| {
                 backend_for_compact.compact_session(sid);
+            }));
+            pane.set_on_cancel_queued(Arc::new(move |sid, message| {
+                backend_for_queue.cancel_queued_message(sid, message);
             }));
             pane.set_on_update_compaction_policy(Arc::new(move |sid, request| {
                 backend_for_compaction_policy.update_session_compaction_policy(
@@ -9995,6 +9999,18 @@ impl DeskApp {
                             });
                         }
                     }
+                }
+                cx.notify();
+            }
+            BackendMsg::QueuedMessageCancelled {
+                session_id, result, ..
+            } => {
+                if let Err(reason) = result {
+                    self.action_notice = Some((reason.to_string(), true));
+                }
+                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.backend.request_thread(session_id, t_gen);
                 }
                 cx.notify();
             }
@@ -23656,7 +23672,7 @@ impl ActiveSessionUsageSyncState {
     }
 }
 
-fn is_settled_turn_item_role(role_kind: thread_pane::ThreadRoleKind) -> bool {
+fn is_settled_turn_item_role(role_kind: &thread_pane::ThreadRoleKind) -> bool {
     matches!(
         role_kind,
         thread_pane::ThreadRoleKind::Assistant | thread_pane::ThreadRoleKind::Error
@@ -23674,11 +23690,11 @@ fn has_new_settled_turn_item(
     }
     let previous_ids: HashSet<&str> = previous_items
         .iter()
-        .filter(|prev| is_settled_turn_item_role(prev.role_kind))
+        .filter(|prev| is_settled_turn_item_role(&prev.role_kind))
         .map(|prev| prev.id.as_str())
         .collect();
     next_items.iter().any(|item| {
-        is_settled_turn_item_role(item.role_kind) && !previous_ids.contains(item.id.as_str())
+        is_settled_turn_item_role(&item.role_kind) && !previous_ids.contains(item.id.as_str())
     })
 }
 

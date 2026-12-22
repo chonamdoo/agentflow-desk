@@ -1460,6 +1460,41 @@ impl DeskClient {
         Ok(())
     }
 
+    pub async fn list_queued_messages(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<crate::transcript::QueuedMessage>, DeskError> {
+        let url = self.session_url(session_id, "queue")?;
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        let queue: crate::transcript::QueuedMessagesResponse =
+            decode_json_response(response).await?;
+        Ok(queue.messages)
+    }
+
+    pub async fn cancel_queued_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<(), DeskError> {
+        let mut url = self.session_url(session_id, "queue")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base URL cannot be a base".to_string()))?
+            .push(message_id);
+        let response = self
+            .authorized_request(Method::DELETE, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        let _: serde_json::Value = decode_json_response(response).await?;
+        Ok(())
+    }
+
     /// Calls `POST /api/sessions/:id/compact` to compact a session's conversation.
     pub async fn compact_session(&self, session_id: &str) -> Result<(), DeskError> {
         let url = self.session_url(session_id, "compact")?;

@@ -25,6 +25,7 @@ pub struct Thread {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnStatus {
+    Queued,
     Running,
     Completed,
     Failed,
@@ -470,6 +471,17 @@ pub struct SessionWorkItemsResponse {
     pub work_items: Vec<SessionWorkItem>,
     #[serde(default)]
     pub seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct QueuedMessage {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct QueuedMessagesResponse {
+    #[serde(default)]
+    pub messages: Vec<QueuedMessage>,
 }
 
 /// Response payload from `GET /api/sessions/:id/snapshot`.

@@ -30,13 +30,13 @@ use crate::{CenterMode, DeskApp, ProjectTab, build_app_keybindings, platform_tit
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const HOST_TOKEN: &str = "session-question-journey-token-0123456789abcdef";
+pub(crate) const HOST_TOKEN: &str = "session-question-journey-token-0123456789abcdef";
 const BAD_RETRY_TOKEN: &str = "invalid-token-for-retry-check";
 const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 
-struct Journey {
-    root: PathBuf,
-    server: Mutex<Option<Child>>,
+pub(crate) struct Journey {
+    pub(crate) root: PathBuf,
+    pub(crate) server: Mutex<Option<Child>>,
 }
 
 impl Journey {
@@ -47,13 +47,13 @@ impl Journey {
         }
     }
 
-    fn cleanup(&self) {
+    pub(crate) fn cleanup(&self) {
         self.stop_server();
         let _ = fs::remove_dir_all(&self.root);
     }
 }
 
-fn make_temp_dir(prefix: &str) -> PathBuf {
+pub(crate) fn make_temp_dir(prefix: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -281,7 +281,7 @@ sys.stdout.flush()
     claude_path
 }
 
-fn seed_settings(data_dir: &Path, claude_bin: &Path) {
+pub(crate) fn seed_settings(data_dir: &Path, claude_bin: &Path) {
     fs::create_dir_all(data_dir).expect("mkdir data_dir");
     let settings = json!({
         "setupCompleted": true,
@@ -300,7 +300,11 @@ fn seed_settings(data_dir: &Path, claude_bin: &Path) {
     .expect("write settings.json");
 }
 
-fn start_isolated_server(journey: &Journey, token: &str) -> String {
+pub(crate) fn start_isolated_server(
+    journey: &Journey,
+    token: &str,
+    reads_fake_models: bool,
+) -> String {
     let root = &journey.root;
     let data_dir = root.join("data");
     let lock_home = root.join("lock-home");
@@ -325,7 +329,10 @@ fn start_isolated_server(journey: &Journey, token: &str) -> String {
         .env("AF_DESK_HOME", &data_dir)
         .env("HOME", &lock_home)
         .env_remove("AF_BIN")
-        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .env(
+            "AFDESK_DISABLE_LIVE_MODEL_DISCOVERY",
+            if reads_fake_models { "0" } else { "1" },
+        )
         .env("AFDESK_TEST_DISCOVERY_BIN_CLAUDE", &claude_bin)
         .env("AFDESK_TEST_DISCOVERY_BIN_CODEX", root.join("absent"))
         .env("AFDESK_TEST_DISCOVERY_BIN_AGY", root.join("absent"))
@@ -355,7 +362,7 @@ fn start_isolated_server(journey: &Journey, token: &str) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-fn http_json(
+pub(crate) fn http_json(
     base_url: &str,
     method: &str,
     path: &str,
@@ -461,7 +468,7 @@ fn send_session_message(base_url: &str, sid: &str, text: &str) -> Result<(), Str
     Ok(())
 }
 
-async fn wait_for(
+pub(crate) async fn wait_for(
     cx: &mut AsyncApp,
     label: &str,
     timeout: Duration,
@@ -685,7 +692,7 @@ async fn wait_turn_completed(
     }
 }
 
-fn draw_window(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> {
+pub(crate) fn draw_window(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> {
     window
         .update(cx, |_, window, cx| {
             window.refresh();
@@ -2532,7 +2539,7 @@ pub fn run() {
     let claude_bin = write_fake_claude_question_script(&bin_dir, &logs_dir);
     seed_settings(&data_dir, &claude_bin);
 
-    let base_url = start_isolated_server(&journey, HOST_TOKEN);
+    let base_url = start_isolated_server(&journey, HOST_TOKEN, false);
 
     let (st_proj, proj_json) = http_json(
         &base_url,

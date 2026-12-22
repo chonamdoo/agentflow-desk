@@ -75,6 +75,7 @@ use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote
 use crate::server_host::{
     ManagedDeskServer, ServerLaunchOptions, UnknownDatabaseRefused, ensure_local_desk_running,
 };
+use crate::thread_pane::unsent_message::{UnsentMessage, offer_cancel};
 use crate::thread_pane::{ThreadExportFormat, ThreadItemView, ThreadRoleKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,6 +360,11 @@ pub enum BackendMsg {
         connection: u64,
         session_id: String,
         result: Result<(), String>,
+    },
+    QueuedMessageCancelled {
+        connection: u64,
+        session_id: String,
+        result: Result<(), &'static str>,
     },
     SessionCompactionPolicyPatched {
         connection: u64,
@@ -1345,6 +1351,10 @@ impl BackendMsg {
                 ..
             }
             | Self::SessionCompacted {
+                connection: generation,
+                ..
+            }
+            | Self::QueuedMessageCancelled {
                 connection: generation,
                 ..
             }
@@ -3064,7 +3074,7 @@ impl BackendController {
             return;
         };
         self.runtime.spawn(async move {
-            let res = client
+            let mut res = client
                 .get_session_snapshot(&session_id, None)
                 .await
                 .map_err(|e| e.to_string())
@@ -3089,6 +3099,9 @@ impl BackendController {
                         let Item::UserMessage(u) = &rec.item else {
                             return None;
                         };
+                        if UnsentMessage::read(&snap, rec).is_some() {
+                            return None;
+                        }
                         let id = rec.item.id().unwrap_or("item").to_string();
                         Some((id, sanitize_user_prompt(&u.input.text)))
                     });
@@ -3135,6 +3148,9 @@ impl BackendController {
                         user_questions,
                     })
                 });
+            if let Ok(thread) = &mut res {
+                offer_cancel(&client, &session_id, &mut thread.items).await;
+            }
             let _ = tx
                 .send(BackendMsg::ThreadLoaded {
                     session_id,
@@ -13142,6 +13158,7 @@ pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
         items_by_turn.into_values().flatten().collect();
     remaining.sort_by_key(|r| r.position);
     collect_item_views(&remaining, None, &mut dated_user_days, &mut out);
+    crate::thread_pane::unsent_message::mark_unsent(snap, &mut out);
     out
 }
 
@@ -13265,8 +13282,8 @@ fn item_to_view(
                 })
                 .collect();
             let body = match (text_body.is_empty(), attach_labels.is_empty()) {
-                (true, true) => return None,
-                (false, true) => text_body,
+                (true, true) if u.status != ItemStatus::Cancelled => return None,
+                (_, true) => text_body,
                 (true, false) => attach_labels.join(" · "),
                 (false, false) => format!("{text_body}\n{}", attach_labels.join(" · ")),
             };
@@ -15763,7 +15780,10 @@ Idle: 2
         }
 
         assert_eq!(
-            items.iter().map(|item| item.role_kind).collect::<Vec<_>>(),
+            items
+                .iter()
+                .map(|item| item.role_kind.clone())
+                .collect::<Vec<_>>(),
             [
                 ThreadRoleKind::HookSummary,
                 ThreadRoleKind::User,

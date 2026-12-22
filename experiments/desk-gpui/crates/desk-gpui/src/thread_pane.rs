@@ -8,12 +8,15 @@ mod send_recovery;
 pub mod slash_commands;
 #[path = "turn_diff.rs"]
 mod turn_diff;
+#[path = "unsent_message.rs"]
+pub mod unsent_message;
 use crate::theme::{border, component_size, dim};
 use crate::ui_components::{
     render_fill_column_clip, render_note_panel, render_ui_title_semibold, render_wrap_row_between,
     render_wrap_row_between_fit, render_wrap_row_between_tight_clamped,
 };
 use chat_send::{Chat, Origin, SendContent, SendFailure, SendIntent, SendOutbox};
+use unsent_message::{CancelQueuedHandler, UnsentMessage};
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -178,9 +181,10 @@ pub struct ThreadItemView {
     pub genui_blocks: Option<Arc<Vec<CoreInlineBlock>>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadRoleKind {
     User,
+    Unsent(Arc<UnsentMessage>),
     Assistant,
     Tool,
     HookSummary,
@@ -1982,6 +1986,8 @@ pub struct ThreadPane {
     pub(crate) pending_side_chat_child: Option<(String, String)>,
     pub(crate) side_chat_submitting: bool,
     on_compact_session: Option<CompactSessionHandler>,
+    on_cancel_queued: Option<CancelQueuedHandler>,
+    cancelled_messages: HashMap<String, ThreadItemView>,
     on_update_compaction_policy: Option<UpdateSessionCompactionHandler>,
     on_export_thread: Option<ExportThreadHandler>,
     working_started_at: Option<Instant>,
@@ -2188,6 +2194,8 @@ impl ThreadPane {
             pending_side_chat_child: None,
             side_chat_submitting: false,
             on_compact_session: None,
+            on_cancel_queued: None,
+            cancelled_messages: HashMap::new(),
             on_update_compaction_policy: None,
             on_export_thread: None,
             working_started_at: None,
@@ -4432,7 +4440,7 @@ impl ThreadPane {
         }
     }
 
-    fn stop_active_working_turn(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn stop_active_working_turn(&mut self, cx: &mut Context<Self>) {
         if let Some(started) = self.working_started_at
             && self.working_final_elapsed_ms.is_none()
         {
@@ -4654,7 +4662,9 @@ impl ThreadPane {
         if let Some(intent) = &active {
             if failed {
                 detach_restored_files(&mut self.working_last_attachments, &intent.content.files);
-                self.reset_working_tracking();
+                if !can_interrupt_session(&self.session_status) {
+                    self.reset_working_tracking();
+                }
                 self.apply_a2ui_send_outcome(true, intent.content.text.as_ref());
             } else {
                 self.apply_a2ui_send_outcome(false, intent.content.text.as_ref());
@@ -4714,7 +4724,12 @@ impl ThreadPane {
         (self.active_list_state(), self.unread_message_id.as_deref())
     }
 
-    pub fn set_items(&mut self, sid: String, items: Vec<ThreadItemView>) {
+    pub fn set_items(&mut self, sid: String, mut items: Vec<ThreadItemView>) {
+        self.settle_unsent(&mut items);
+        if unsent_message::has_started(&self.items, &items) {
+            self.working_started_at = None;
+            self.working_progress.begin_turn();
+        }
         let was_same_session = self.displayed_session_id.as_deref() == Some(sid.as_str());
         let items_changed = self.items != items;
         if !was_same_session {
@@ -5069,6 +5084,7 @@ impl ThreadPane {
             }
             let speaker = match item.role_kind {
                 ThreadRoleKind::User => "나",
+                ThreadRoleKind::Unsent(_) => "나 · 보내지 않음",
                 ThreadRoleKind::Assistant => "에이전트",
                 _ => item.badge.as_str(),
             };
@@ -5298,7 +5314,7 @@ impl ThreadPane {
             cx.notify();
             return;
         }
-        if can_interrupt_session(&self.session_status) || !self.can_send() {
+        if !self.can_send() {
             return;
         }
         let draft_text = self.composer.text().to_string();
@@ -5379,6 +5395,12 @@ impl ThreadPane {
     fn dispatch_send(&mut self, intent: Arc<SendIntent>, cx: &mut Context<Self>) {
         let now = Instant::now();
         self.error_message = None;
+        if self.awaiting_turn_confirmation || can_interrupt_session(&self.session_status) {
+            self.snap_to_bottom();
+            (self.on_send)(intent);
+            cx.notify();
+            return;
+        }
         self.working_started_at = Some(now);
         self.working_last_activity_at = Some(now);
         self.working_final_elapsed_ms = None;
@@ -7221,11 +7243,10 @@ impl Render for ThreadPane {
         let can_send = self.can_send();
         let has_draft =
             !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty();
-        let turn_active = self.is_turn_active();
         let lookup = is_workflow_lookup(self.composer.text())
             || parse_side_chat_draft(self.composer.text()).is_some()
             || (is_compact_draft(self.composer.text()) && self.session_id.is_some());
-        let send_enabled = lookup || (!turn_active && can_send && has_draft);
+        let send_enabled = lookup || (!self.sending() && can_send && has_draft);
         let show_jump =
             item_count > 0 && !self.is_search_filtering() && !self.is_following_latest();
         let selected_detail = self
@@ -8164,16 +8185,6 @@ impl Render for ThreadPane {
                 });
             composer_card = composer_card.child(notices);
         }
-        root = root.when(turn_active && has_draft, |section| {
-            section.child(
-                div()
-                    .px(px(space::S3_5U))
-                    .pt(px(space::S2U))
-                    .text_size(px(type_scale::legacy::T12))
-                    .text_color(rgb(palette.fg3))
-                    .child("응답이 끝나면 보낼 수 있습니다."),
-            )
-        });
         let composer_card = composer_card
             .child(
                 layout
@@ -9005,8 +9016,8 @@ fn render_thread_item(
     streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
     evidence_row: Option<Div>,
 ) -> AnyElement {
-    match item.role_kind {
-        ThreadRoleKind::User => render_user_message(
+    match &item.role_kind {
+        ThreadRoleKind::User | ThreadRoleKind::Unsent(_) => render_user_message(
             ix,
             item,
             palette,
@@ -9174,6 +9185,11 @@ fn render_user_message(
                 .text_color(rgb(palette.fg4))
                 .child(meta.clone()),
         );
+    }
+    if let ThreadRoleKind::Unsent(unsent) = &item.role_kind {
+        col = col.child(unsent_message::render_unsent_row(
+            ix, &item.id, unsent, palette, &pane,
+        ));
     }
 
     let ctx_body = item.body.clone();
@@ -9955,7 +9971,7 @@ fn first_appended_message<'a>(
 fn is_chat_message(item: &ThreadItemView) -> bool {
     matches!(
         item.role_kind,
-        ThreadRoleKind::User | ThreadRoleKind::Assistant
+        ThreadRoleKind::User | ThreadRoleKind::Unsent(_) | ThreadRoleKind::Assistant
     ) && !item.body.trim().is_empty()
 }
 
@@ -10788,7 +10804,10 @@ pub(crate) fn build_thread_working_card_data(
                     has_streaming_reply = true;
                 }
             }
-            ThreadRoleKind::User | ThreadRoleKind::HookSummary | ThreadRoleKind::Other => {}
+            ThreadRoleKind::User
+            | ThreadRoleKind::Unsent(_)
+            | ThreadRoleKind::HookSummary
+            | ThreadRoleKind::Other => {}
         }
     }
 
