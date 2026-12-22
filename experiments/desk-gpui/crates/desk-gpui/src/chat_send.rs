@@ -45,12 +45,9 @@ pub struct SendIntent {
 
 impl SendIntent {
     pub(crate) fn recall_allowed(&self, cycle: u64) -> bool {
-        let Some(recall) = &self.recall else {
-            return true;
-        };
+        let Some(recall) = &self.recall else { return true };
         self.access.upgrade().is_some_and(|access| {
-            self.generation == access.generation
-                && cycle == access.cycle
+            self.generation == access.generation && cycle == access.cycle
                 && (!recall.has_quotes() || access.quote)
                 && (recall.exclusions().is_empty() || access.memory)
         })
@@ -70,9 +67,7 @@ impl SendFailure {
         match self {
             Self::ConnectionChanged => "서버 연결이 바뀌어 보내지 않았어요.",
             Self::Files(reason) | Self::Rejected(reason) => reason,
-            Self::Unknown => {
-                "전송 여부를 확인할 수 없어요. 다시 보내기 전에 원래 대화 기록을 확인하세요."
-            }
+            Self::Unknown => "전송 여부를 확인할 수 없어요. 다시 보내기 전에 원래 대화 기록을 확인하세요.",
         }
     }
 }
@@ -101,9 +96,7 @@ impl SendOutbox {
             quote,
             memory,
         });
-        if self.access.as_deref() == next.as_ref() {
-            return false;
-        }
+        if self.access.as_deref() == next.as_ref() { return false; }
         self.access = next.map(Arc::new);
         self.recall.take().is_some()
     }
@@ -114,9 +107,7 @@ impl SendOutbox {
     }
 
     pub fn visible(&self) -> impl Iterator<Item = &Entry> {
-        self.entries
-            .values()
-            .filter(|entry| self.active.as_ref() == Some(&entry.intent.origin))
+        self.entries.values().filter(|entry| self.active.as_ref() == Some(&entry.intent.origin))
     }
 
     pub fn sending(&self) -> bool {
@@ -140,27 +131,17 @@ impl SendOutbox {
         start: impl FnOnce() -> StartSessionRequest,
         model_selection: Option<SendMessageModelSelection>,
     ) -> Option<Arc<SendIntent>> {
-        if self.sending() {
-            return None;
-        }
+        if self.sending() { return None; }
         let origin = self.active.as_ref()?;
         let text = match composer.take_for_send() {
             Some(text) => gpui::SharedString::from(text),
             None if files.is_empty() => return None,
-            None => {
-                composer.clear();
-                gpui::SharedString::default()
-            }
+            None => { composer.clear(); gpui::SharedString::default() }
         };
         let is_new = matches!(origin.chat, Chat::New(_));
         let start = is_new.then(start);
         let model_selection = (!is_new).then_some(model_selection).flatten();
-        let content = Arc::new(SendContent {
-            text,
-            files: std::mem::take(files),
-            start,
-            model_selection,
-        });
+        let content = Arc::new(SendContent { text, files: std::mem::take(files), start, model_selection });
         let recall = self.recall.take();
         Some(self.enqueue(origin.clone(), content, recall))
     }
@@ -184,76 +165,39 @@ impl SendOutbox {
         files: Vec<ComposerAttachment>,
         model_selection: Option<SendMessageModelSelection>,
     ) -> Option<Arc<SendIntent>> {
-        let origin = Origin {
-            server,
-            chat: Chat::Existing(Arc::from(session)),
-        };
+        let origin = Origin { server, chat: Chat::Existing(Arc::from(session)) };
         if (prompt.trim().is_empty() && files.is_empty())
-            || self
-                .entries
-                .values()
-                .any(|entry| entry.intent.origin == origin && entry.failure.is_none())
+            || self.entries.values().any(|entry| entry.intent.origin == origin && entry.failure.is_none())
         {
             return None;
         }
-        Some(self.enqueue(
-            origin,
-            Arc::new(SendContent {
-                text: prompt.into(),
-                files,
-                start: None,
-                model_selection,
-            }),
-            None,
-        ))
+        Some(self.enqueue(origin, Arc::new(SendContent { text: prompt.into(), files, start: None, model_selection }), None))
     }
 
-    fn enqueue(
-        &mut self,
-        origin: Origin,
-        content: Arc<SendContent>,
-        recall: Option<desk_protocol::recall::RecallSelection>,
-    ) -> Arc<SendIntent> {
+    fn enqueue(&mut self, origin: Origin, content: Arc<SendContent>, recall: Option<desk_protocol::recall::RecallSelection>) -> Arc<SendIntent> {
         self.next_request += 1;
         let intent = Arc::new(SendIntent {
             access: self.access.as_ref().map(Arc::downgrade).unwrap_or_default(),
-            id: self.next_request,
-            generation: self.generation,
-            origin,
-            content,
-            recall,
+            id: self.next_request, generation: self.generation, origin, content, recall,
         });
-        self.entries.insert(
-            intent.id,
-            Entry {
-                intent: Arc::clone(&intent),
-                failure: None,
-            },
-        );
+        self.entries.insert(intent.id, Entry { intent: Arc::clone(&intent), failure: None });
         intent
     }
 
     pub fn finish(&mut self, id: u64, failure: Option<SendFailure>) -> Option<Arc<SendIntent>> {
         let entry = self.entries.get_mut(&id)?;
-        if entry.failure.is_some() {
-            return None;
-        }
+        if entry.failure.is_some() { return None; }
         let intent = if failure.is_none() {
             self.entries.remove(&id)?.intent
         } else {
             entry.failure = failure;
             Arc::clone(&entry.intent)
         };
-        (self.active.as_ref() == Some(&intent.origin) && self.generation == intent.generation)
-            .then_some(intent)
+        (self.active.as_ref() == Some(&intent.origin) && self.generation == intent.generation).then_some(intent)
     }
 
     #[cfg(test)]
-    pub fn retry(
-        &mut self,
-        id: u64,
-        files: Option<Vec<ComposerAttachment>>,
-    ) -> Option<Arc<SendIntent>> {
+    pub fn retry(&mut self, id: u64, files: Option<Vec<ComposerAttachment>>) -> Option<Arc<SendIntent>> {
         self.retry_with_model(id, files, None)
     }
 
@@ -264,9 +208,7 @@ impl SendOutbox {
         model_selection: Option<SendMessageModelSelection>,
     ) -> Option<Arc<SendIntent>> {
         let entry = self.entries.get(&id)?;
-        if self.active.as_ref() != Some(&entry.intent.origin) || self.sending() {
-            return None;
-        }
+        if self.active.as_ref() != Some(&entry.intent.origin) || self.sending() { return None; }
         match (&entry.failure, &files) {
             (Some(SendFailure::Files(_)), Some(files)) if !files.is_empty() => (),
             (Some(SendFailure::ConnectionChanged | SendFailure::Rejected(_)), None) => (),
@@ -274,10 +216,7 @@ impl SendOutbox {
         }
         if entry.intent.recall.is_some()
             && (entry.intent.generation != self.generation
-                || !self
-                    .access
-                    .as_ref()
-                    .is_some_and(|scope| entry.intent.recall_allowed(scope.cycle)))
+                || !self.access.as_ref().is_some_and(|scope| entry.intent.recall_allowed(scope.cycle)))
         {
             return None;
         }

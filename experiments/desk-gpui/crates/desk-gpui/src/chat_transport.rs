@@ -154,9 +154,7 @@ impl BackendController {
                 if matches!(intent.origin.chat, Chat::New(_))
                     && intent.recall.as_ref().is_some_and(|r| r.has_quotes())
                 {
-                    return Err(SendFailure::Rejected(
-                        "기존 대화를 연 뒤 발화를 인용하세요.".into(),
-                    ));
+                    return Err(SendFailure::Rejected("기존 대화를 연 뒤 발화를 인용하세요.".into()));
                 }
                 match &intent.origin.chat {
                     Chat::Existing(sid) => {
