@@ -290,6 +290,50 @@ fn create_bare_git_repo(root: &Path, name: &str) -> PathBuf {
     bare
 }
 
+fn assert_projects_persisted(
+    runtime: &tokio::runtime::Runtime,
+    client: &DeskClient,
+    root: &Path,
+    expected: &[&str],
+    stage: &str,
+) {
+    let output = Command::new("sqlite3")
+        .args(["-readonly", "-separator", "\t"])
+        .arg(root.join("data/agentflow.db"))
+        .arg("SELECT name, path FROM projects ORDER BY name")
+        .output()
+        .expect("read projects from the server database");
+    assert!(
+        output.status.success(),
+        "sqlite3 projects read failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stored = String::from_utf8_lossy(&output.stdout).into_owned();
+    let served = runtime
+        .block_on(client.get_snapshot())
+        .expect("GET /api/snapshot for saved projects")
+        .projects;
+    assert_eq!(served.len(), expected.len(), "served projects at {stage}");
+    for name in expected {
+        let project = served
+            .iter()
+            .find(|project| project.name == *name)
+            .unwrap_or_else(|| panic!("{name} missing from snapshot at {stage}"));
+        assert!(
+            Path::new(&project.path).is_dir(),
+            "{name} folder missing at {stage}: {}",
+            project.path
+        );
+        assert!(
+            stored
+                .lines()
+                .any(|row| row == format!("{name}\t{}", project.path)),
+            "{name} missing from database at {stage}: {stored}"
+        );
+    }
+    println!("PROJECTS_PERSISTED stage={stage} database=true snapshot=true names={expected:?}");
+}
+
 fn start_turnless_session(
     base_url: &str,
     token: &str,
@@ -466,34 +510,109 @@ fn assert_product_header(nodes: &[gpui::observe::ObservedNode], stage: &str, wid
 }
 
 #[cfg(feature = "gallery-observe")]
-fn trigger_sidebar_add_project(
+fn observe_frame(
     cx: &mut gpui::AsyncApp,
     window: AnyWindowHandle,
-    ui_tx: &async_channel::Sender<BackendMsg>,
-) {
-    let nodes = window
+) -> Vec<gpui::observe::ObservedNode> {
+    window
         .update(cx, |_, win, cx| {
             win.observe_begin();
             win.draw(cx).clear();
             win.observe_take()
         })
-        .expect("observe sidebar-add-project-btn");
-    let btn = nodes
+        .expect("observe product frame")
+}
+
+#[cfg(feature = "gallery-observe")]
+fn visible_center(nodes: &[gpui::observe::ObservedNode], id: &str) -> gpui::Point<gpui::Pixels> {
+    let node = nodes
         .iter()
-        .find(|node| node.id.as_deref() == Some("sidebar-add-project-btn"))
-        .expect("missing sidebar-add-project-btn");
-    let bounds = btn.bounds;
+        .find(|node| node.id.as_deref() == Some(id))
+        .unwrap_or_else(|| panic!("missing {id}"));
+    let bounds = node.bounds;
     assert!(
         bounds.size.width > px(0.)
             && bounds.size.height > px(0.)
-            && bounds.left() >= btn.clip.left()
-            && bounds.right() <= btn.clip.right()
-            && bounds.top() >= btn.clip.top()
-            && bounds.bottom() <= btn.clip.bottom(),
-        "sidebar-add-project-btn hidden: {bounds:?} in {:?}",
-        btn.clip
+            && bounds.left() >= node.clip.left()
+            && bounds.right() <= node.clip.right()
+            && bounds.top() >= node.clip.top()
+            && bounds.bottom() <= node.clip.bottom(),
+        "{id} hidden: {bounds:?} in {:?}",
+        node.clip
     );
-    let _ = ui_tx.try_send(BackendMsg::OpenAddProjectModal);
+    bounds.center()
+}
+
+#[cfg(feature = "gallery-observe")]
+fn press_and_release(
+    win: &mut gpui::Window,
+    cx: &mut App,
+    press: gpui::Point<gpui::Pixels>,
+    release: gpui::Point<gpui::Pixels>,
+) -> Option<gpui::FocusHandle> {
+    use gpui::{
+        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+    };
+    let modifiers = Modifiers::default();
+    win.observe_dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: press,
+            pressed_button: None,
+            modifiers,
+        }),
+        cx,
+    );
+    win.observe_dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: press,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    let focused = win.focused(cx);
+    if press != release {
+        win.observe_dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: release,
+                pressed_button: Some(MouseButton::Left),
+                modifiers,
+            }),
+            cx,
+        );
+    }
+    win.observe_dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position: release,
+            modifiers,
+            click_count: 1,
+        }),
+        cx,
+    );
+    focused
+}
+
+#[cfg(feature = "gallery-observe")]
+fn click_node(cx: &mut gpui::AsyncApp, window: AnyWindowHandle, id: &str) {
+    let position = visible_center(&observe_frame(cx, window), id);
+    window
+        .update(cx, |_, win, cx| {
+            press_and_release(win, cx, position, position);
+        })
+        .expect("dispatch click through window handlers");
+    println!("CLICKED id={id}");
+}
+
+#[cfg(feature = "gallery-observe")]
+fn trigger_sidebar_add_project(
+    cx: &mut gpui::AsyncApp,
+    window: AnyWindowHandle,
+    _ui_tx: &async_channel::Sender<BackendMsg>,
+) {
+    click_node(cx, window, "sidebar-add-project-btn");
 }
 
 #[cfg(not(feature = "gallery-observe"))]
@@ -506,47 +625,136 @@ fn trigger_sidebar_add_project(
 }
 
 #[cfg(feature = "gallery-observe")]
+async fn assert_click_opens_add_project(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+    id: &str,
+) {
+    assert!(
+        !app.read_with(cx, |app, _| app.show_add_project_modal)
+            .expect("read modal before click"),
+        "add project modal already open before {id}"
+    );
+    click_node(cx, window, id);
+    wait_for_ui(cx, app, "AddProjectModal open after click", |cx| {
+        app.read_with(cx, |app, _| app.show_add_project_modal)
+            .expect("read modal after click")
+    })
+    .await;
+    settle_and_draw(cx, window).await;
+    click_node(cx, window, "add-project-cancel");
+    wait_for_ui(cx, app, "AddProjectModal closed after cancel", |cx| {
+        app.read_with(cx, |app, _| !app.show_add_project_modal)
+            .expect("read modal after cancel")
+    })
+    .await;
+    settle_and_draw(cx, window).await;
+    println!("ADD_PROJECT_MODAL_OPENED_BY_CLICK id={id}");
+}
+
+#[cfg(feature = "gallery-observe")]
+async fn assert_other_add_project_entries(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+) {
+    app.update(cx, |app, cx| {
+        app.center_mode = CenterMode::WorkspaceEmpty;
+        cx.notify();
+    })
+    .expect("show empty workspace");
+    settle_and_draw(cx, window).await;
+    assert_click_opens_add_project(cx, app, window, "empty-workspace-add-project-btn").await;
+    app.update(cx, |app, cx| {
+        app.center_mode = CenterMode::Home;
+        cx.notify();
+    })
+    .expect("return to Home");
+
+    let original = window
+        .update(cx, |_, win, _| win.viewport_size())
+        .expect("read original viewport");
+    let narrow = size(px(640.0), px(640.0));
+    for (target, stage) in [(narrow, "narrow Home"), (original, "original Home")] {
+        window
+            .update(cx, |_, win, _| win.resize(target))
+            .expect("resize Home");
+        wait_for_ui(cx, app, stage, |cx| {
+            window
+                .update(cx, |_, win, _| win.viewport_size() == target)
+                .expect("read viewport")
+        })
+        .await;
+        settle_and_draw(cx, window).await;
+        if target == narrow {
+            assert!(
+                !observe_frame(cx, window)
+                    .iter()
+                    .any(|node| node.id.as_deref() == Some("sidebar-add-project-btn")),
+                "narrow Home starts with the sidebar closed"
+            );
+            click_node(cx, window, "header-toggle-sidebar-btn");
+            settle_and_draw(cx, window).await;
+            assert_click_opens_add_project(cx, app, window, "sidebar-add-project-btn").await;
+            click_node(cx, window, "header-toggle-sidebar-btn");
+            settle_and_draw(cx, window).await;
+        }
+    }
+}
+
+#[cfg(feature = "gallery-observe")]
 fn assert_home_bar_state(
     cx: &mut gpui::AsyncApp,
     window: AnyWindowHandle,
-    project_count: usize,
+    projects: &[&str],
     label: &str,
 ) {
-    let nodes = window
-        .update(cx, |_, win, cx| {
-            win.observe_begin();
-            win.draw(cx).clear();
-            win.observe_take()
-        })
-        .expect("observe home bar");
+    let nodes = observe_frame(cx, window);
+    let has = |id: &str| nodes.iter().any(|node| node.id.as_deref() == Some(id));
+    let project_count = projects.len();
     assert!(
-        !nodes
-            .iter()
-            .any(|node| node.id.as_deref() == Some("home-add-project")),
+        !has("home-add-project"),
         "home-add-project must be absent on {label} (projects={project_count})"
     );
-    let has_change_target = nodes
+    let has_change_target = has("pre-send-change-target");
+    assert_eq!(
+        has_change_target,
+        project_count > 0,
+        "pre-send-change-target presence on {label} (projects={project_count})"
+    );
+    visible_center(&nodes, "sidebar-add-project-btn");
+    let rows: Vec<Vec<&str>> = nodes
         .iter()
-        .any(|node| node.id.as_deref() == Some("pre-send-change-target"));
-    if project_count > 0 {
+        .enumerate()
+        .filter(|(_, node)| {
+            node.id
+                .as_deref()
+                .and_then(|id| id.strip_prefix("sidebar-project-"))
+                .is_some_and(|ix| ix.parse::<usize>().is_ok())
+        })
+        .map(|(index, row)| {
+            nodes
+                .iter()
+                .skip(index + 1)
+                .take_while(|child| child.depth > row.depth)
+                .filter_map(|child| child.text.as_ref().map(|text| text.text.as_str()))
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        rows.len(),
+        project_count,
+        "sidebar rows on {label}: {rows:?}"
+    );
+    for name in projects {
         assert!(
-            has_change_target,
-            "missing pre-send-change-target on {label} (projects={project_count})"
-        );
-    } else {
-        assert!(
-            !has_change_target,
-            "unexpected pre-send-change-target on {label} with 0 projects"
+            rows.iter().any(|row| row.contains(name)),
+            "{name} missing from sidebar on {label}: {rows:?}"
         );
     }
-    assert!(
-        nodes
-            .iter()
-            .any(|node| node.id.as_deref() == Some("sidebar-add-project-btn")),
-        "missing sidebar-add-project-btn on {label} (projects={project_count})"
-    );
     println!(
-        "HOME_BAR_VERIFIED label={label} projects={project_count} home_add_project=absent change_target={has_change_target} sidebar_plus=present"
+        "HOME_BAR_VERIFIED label={label} projects={project_count} home_add_project=absent change_target={has_change_target} sidebar_plus=visible sidebar_rows={rows:?}"
     );
 }
 
@@ -586,35 +794,72 @@ async fn assert_pre_send_keyboard_order(
     .expect("prepare pre-send action controls");
     settle_and_draw(cx, window).await;
 
-    let ids: Vec<String> = window
-        .update(cx, |_, win, cx| {
-            win.observe_begin();
-            win.draw(cx).clear();
-            win.observe_take()
-                .into_iter()
-                .filter_map(|node| node.id)
-                .collect()
-        })
-        .expect("observe pre-send action order");
+    let nodes = observe_frame(cx, window);
     assert!(
-        !ids.iter().any(|id| id == "home-add-project"),
+        !nodes
+            .iter()
+            .any(|node| node.id.as_deref() == Some("home-add-project")),
         "home-add-project appeared in pre-send bar with active target and suggestion"
     );
-    let positions: Vec<usize> = PRE_SEND_ACTION_IDS
-        .iter()
-        .map(|expected| {
-            ids.iter()
-                .position(|id| id == expected)
-                .unwrap_or_else(|| panic!("missing pre-send action {expected}"))
+    let centers = PRE_SEND_ACTION_IDS.map(|id| visible_center(&nodes, id));
+    window
+        .update(cx, |_, win, cx| {
+            let outside = point(px(1.0), px(1.0));
+            let handles = centers.map(|center| {
+                win.blur();
+                let handle = press_and_release(win, cx, center, outside)
+                    .expect("pre-send action takes focus on press");
+                win.draw(cx).clear();
+                handle
+            });
+            for (index, handle) in handles.iter().enumerate() {
+                assert!(
+                    handles[index + 1..].iter().all(|other| other != handle),
+                    "{} shares focus with another action",
+                    PRE_SEND_ACTION_IDS[index]
+                );
+            }
+            handles[0].focus(win);
+            win.draw(cx).clear();
+            for (key, order) in [("tab", [1, 2, 3, 4]), ("shift-tab", [3, 2, 1, 0])] {
+                for index in order {
+                    win.dispatch_keystroke(
+                        gpui::Keystroke::parse(key).expect("navigation shortcut"),
+                        cx,
+                    );
+                    assert!(
+                        handles[index].is_focused(win),
+                        "{key} did not reach {}",
+                        PRE_SEND_ACTION_IDS[index]
+                    );
+                    win.draw(cx).clear();
+                }
+            }
+            assert!(
+                app.read(cx).pending_target_suggestion.is_some(),
+                "moving focus must not run an action"
+            );
+            handles[4].focus(win);
+            win.draw(cx).clear();
+            win.observe_dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("enter").expect("activation key"),
+                }),
+                cx,
+            );
+            assert!(
+                !app.read(cx)
+                    .pending_target_suggestion
+                    .as_ref()
+                    .is_some_and(TargetSuggestion::is_active),
+                "enter on the focused last action did not dismiss the suggestion"
+            );
+            win.blur();
         })
-        .collect();
-    for pair in positions.windows(2) {
-        assert!(
-            pair[0] < pair[1],
-            "pre-send keyboard order broken: {positions:?} for {PRE_SEND_ACTION_IDS:?}"
-        );
-    }
-    println!("PRE_SEND_KEYBOARD_ORDER_VERIFIED ids={PRE_SEND_ACTION_IDS:?}");
+        .expect("move keyboard focus across pre-send actions");
+    println!(
+        "PRE_SEND_KEYBOARD_ORDER_VERIFIED tab=true shift_tab=true enter=true ids={PRE_SEND_ACTION_IDS:?}"
+    );
 
     app.update(cx, |app, cx| {
         *app.home_project_target_slot
@@ -805,7 +1050,6 @@ fn assert_review_outcomes_frame(
 #[cfg(feature = "gallery-observe")]
 fn click_review_daily_tab(
     cx: &mut gpui::AsyncApp,
-    app: &Entity<DeskApp>,
     window: AnyWindowHandle,
     nodes: &[gpui::observe::ObservedNode],
 ) {
@@ -850,8 +1094,12 @@ fn click_review_daily_tab(
         "{label} tab hidden: {bounds:?} in {:?} at {viewport:?}",
         tab.clip,
     );
-    app.update(cx, |app, cx| app.open_review_outcomes_daily(cx))
-        .expect("open daily review collection");
+    let position = bounds.center();
+    window
+        .update(cx, |_, win, cx| {
+            press_and_release(win, cx, position, position);
+        })
+        .expect("dispatch daily tab click through window handlers");
     println!("REVIEW_TAB_CLICKED id={id} label={label}");
 }
 
@@ -1396,9 +1644,9 @@ async fn assert_settings_layout(
         ("enter", false, false),
         ("escape", true, false),
     ] {
+        key(cx, shortcut);
         sidebar.lock().expect("clear settings geometry").clear();
         settings_body.borrow_mut().clear();
-        key(cx, shortcut);
         settle_and_draw(cx, window).await;
         assert!(
             sidebar.lock().expect("settings geometry").is_empty(),
@@ -1494,7 +1742,7 @@ async fn assert_settings_layout(
     #[cfg(feature = "gallery-observe")]
     let missing = assert_review_outcomes_frame(cx, window, "연결된 평가 결과 없음");
     #[cfg(feature = "gallery-observe")]
-    click_review_daily_tab(cx, app, window, &missing);
+    click_review_daily_tab(cx, window, &missing);
     #[cfg(not(feature = "gallery-observe"))]
     app.update(cx, |app, cx| app.open_review_outcomes_daily(cx))
         .expect("open daily review collection");
@@ -1730,7 +1978,8 @@ pub fn run() {
                 settle_and_draw(cx, any_win).await;
                 #[cfg(feature = "gallery-observe")]
                 {
-                    assert_home_bar_state(cx, any_win, 0, "home-zero");
+                    assert_home_bar_state(cx, any_win, &[], "home-zero");
+                    assert_other_add_project_entries(cx, &app_entity, any_win).await;
                     capture_product(cx, &app_entity, any_win, "home-zero").await;
                 }
 
@@ -1783,6 +2032,13 @@ pub fn run() {
                     })
                     .expect("read added project id");
                 println!("SIDEBAR_PLUS_LOCAL_FOLDER_ADDED project={project_id_flow}");
+                assert_projects_persisted(
+                    &runtime_flow,
+                    &client_flow,
+                    &root_flow,
+                    &["GPUI 초안 경계 프로젝트"],
+                    "local-folder",
+                );
                 let session_a_flow = start_turnless_session(
                     &base_url_flow,
                     &token_flow,
@@ -1858,7 +2114,7 @@ pub fn run() {
                 let starter = &home_starter_cards()[0];
                 #[cfg(feature = "gallery-observe")]
                 {
-                    assert_home_bar_state(cx, any_win, 1, "home");
+                    assert_home_bar_state(cx, any_win, &["GPUI 초안 경계 프로젝트"], "home");
                     assert_pre_send_keyboard_order(
                         cx,
                         &app_entity,
@@ -2288,6 +2544,35 @@ pub fn run() {
                 })
                 .await;
                 println!("SIDEBAR_PLUS_GIT_CLONE_ADDED projects=2");
+                let cloned_id = app_entity
+                    .read_with(cx, |app, _| {
+                        app.projects
+                            .iter()
+                            .map(|project| project.id.clone())
+                            .find(|id| id != &project_id_flow)
+                            .expect("cloned project in the client list")
+                    })
+                    .expect("read cloned project id");
+                let cloned = runtime_flow
+                    .block_on(client_flow.get_snapshot())
+                    .expect("GET /api/snapshot for the cloned project")
+                    .projects
+                    .into_iter()
+                    .find(|project| project.id == cloned_id)
+                    .expect("cloned project served by the server");
+                assert_eq!(
+                    std::fs::read_to_string(Path::new(&cloned.path).join("README.md"))
+                        .expect("cloned README"),
+                    "# clone fixture\n"
+                );
+                let both_projects = ["GPUI 초안 경계 프로젝트", cloned.name.as_str()];
+                assert_projects_persisted(
+                    &runtime_flow,
+                    &client_flow,
+                    &root_flow,
+                    &both_projects,
+                    "git-clone",
+                );
 
                 let _ = ui_tx_flow.try_send(BackendMsg::NavigateHome);
                 wait_for_ui(cx, &app_entity, "Home with multiple projects", |cx| {
@@ -2302,11 +2587,28 @@ pub fn run() {
                 settle_and_draw(cx, any_win).await;
                 #[cfg(feature = "gallery-observe")]
                 {
-                    assert_home_bar_state(cx, any_win, 2, "home-multi");
+                    assert_home_bar_state(cx, any_win, &both_projects, "home-multi");
                     capture_product(cx, &app_entity, any_win, "home-multi").await;
                 }
 
                 backend_flow.shutdown();
+                if let Ok(mut guard) = server_guard_exit.lock() {
+                    drop(guard.take());
+                }
+                let (reopened_url, reopened_server) =
+                    start_isolated_desk_server(&root_flow, &token_flow, 0);
+                *server_guard_exit.lock().expect("reopened server guard") = Some(reopened_server);
+                let reopened_client = DeskClient::new(
+                    DeskConfig::new(reopened_url, token_flow.clone()).expect("reopened config"),
+                )
+                .expect("reopened client");
+                assert_projects_persisted(
+                    &runtime_flow,
+                    &reopened_client,
+                    &root_flow,
+                    &both_projects,
+                    "server-restart",
+                );
                 if let Ok(mut guard) = server_guard_exit.lock() {
                     drop(guard.take());
                 }
