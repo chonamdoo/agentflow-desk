@@ -208,7 +208,7 @@ impl DeskDb {
             )?;
             let mut stmt = conn.prepare(
                 "SELECT msg_id, room_id, chain_id, origin_class, author_ref, taint,
-                        body_text, body_sha256, envelope_xml, created_at, seq_order
+                        body_text, body_sha256, envelope_xml, created_at, seq_order, body_ref
                  FROM p4_room_messages
                  WHERE room_id = ?1 AND (?2 IS NULL OR seq_order < ?2)
                  ORDER BY seq_order DESC

@@ -218,6 +218,18 @@ fn readonly_probe_leaves_mtime_size_sha256_and_sidecars_unchanged_even_on_0444_0
     assert_eq!(writable_report.tables.active_qa_leases, 1);
     assert_eq!(writable_report.storage.db_bytes, before_size);
     assert!(writable_report.storage.free_disk_bytes.is_some());
+    let meta = writable_report
+        .metadata
+        .as_ref()
+        .expect("metadata snapshot present");
+    assert_eq!(
+        meta.latest_bot_conversation_created_at,
+        Some(1_796_000_000_000)
+    );
+    assert_eq!(meta.titled_bot_conversations, Some(1));
+    assert_eq!(meta.rooms_pending_lease_retry, Some(0));
+    assert_eq!(meta.total_room_lease_retry_count, Some(0));
+    assert_eq!(meta.rooms_with_recent_route_timestamps, Some(0));
 
     let mid_meta = fs::metadata(&db_path).expect("db metadata mid");
     assert_eq!(mid_meta.len(), before_size);
@@ -228,6 +240,7 @@ fn readonly_probe_leaves_mtime_size_sha256_and_sidecars_unchanged_even_on_0444_0
     let serialized = serde_json::to_string(&writable_report).expect("serialize probe report");
     assert!(af_redact::inspect_text_clean(&serialized).is_ok());
     assert!(!serialized.contains("TESTSECRETVALUE"));
+    assert!(!serialized.contains("Checkup"));
 
     #[cfg(unix)]
     {

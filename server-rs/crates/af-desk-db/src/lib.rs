@@ -127,7 +127,8 @@ pub use connectors::{
     normalize_connector_allowlist, scrub_secret_keys_from_value,
 };
 pub use doctor_probe::{
-    DbProbeReport, DoctorObservedTableCounts, DoctorStorageStats, DoctorTableCounts, probe_readonly,
+    DbProbeReport, DoctorMetadataSnapshot, DoctorObservedTableCounts, DoctorStorageStats,
+    DoctorTableCounts, probe_readonly,
 };
 pub use factory::{
     FACTORY_AUTONOMY_MODES, is_factory_autonomy_mode, normalize_factory_autonomy_mode,

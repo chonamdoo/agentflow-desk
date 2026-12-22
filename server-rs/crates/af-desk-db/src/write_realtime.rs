@@ -545,14 +545,46 @@ impl DeskDb {
     pub fn verify_mcp_token(&self, raw_token: &str) -> Result<Option<(String, String)>, DbError> {
         let token_hash = sha256_lower_hex(raw_token.as_bytes());
         self.with_conn(|conn| {
-            let row = conn
+            let row: Option<(String, String, Option<String>)> = conn
                 .query_row(
-                    "SELECT role, session_id FROM mcp_tokens WHERE token_hash = ?1 AND revoked_at IS NULL LIMIT 1",
+                    "SELECT role, session_id, project_id \
+                     FROM mcp_tokens \
+                     WHERE token_hash = ?1 AND revoked_at IS NULL \
+                     LIMIT 1",
                     [&token_hash],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            Ok(row)
+            let Some((role, session_id, project_id)) = row else {
+                return Ok(None);
+            };
+            if let Some(pid) = project_id.as_deref() {
+                let trimmed = pid.trim();
+                if trimmed.is_empty() {
+                    return Ok(None);
+                }
+                if matches!(
+                    role.as_str(),
+                    "session"
+                        | "session_work_items"
+                        | "session_harness_report"
+                        | "session_work_items_and_report"
+                ) {
+                    let session_project: Option<Option<String>> = conn
+                        .query_row(
+                            "SELECT project_id FROM sessions WHERE id = ?1 LIMIT 1",
+                            [&session_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(actual_project) = session_project
+                        && actual_project.as_deref() != Some(trimmed)
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+            Ok(Some((role, session_id)))
         })
     }
 

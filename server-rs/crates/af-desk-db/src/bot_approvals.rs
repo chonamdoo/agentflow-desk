@@ -161,6 +161,7 @@ struct ApprovalJoinRow {
     pending_tool_name: Option<String>,
     pending_target_value: Option<String>,
     pending_args_json: Option<String>,
+    pending_result_json: Option<String>,
     send_connector_id: Option<String>,
     send_kind: Option<String>,
     send_account_label: Option<String>,
@@ -274,6 +275,13 @@ fn row_to_card_json(row: ApprovalJoinRow) -> (Value, bool, bool) {
         "isAfItem": false,
         "questionOptions": question_options,
     });
+    if let Some(result_val) = row
+        .pending_result_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+    {
+        card["result"] = result_val;
+    }
     if let Some(expl) = bot_explanation {
         card["botExplanation"] = Value::String(expl);
     }
@@ -375,7 +383,7 @@ impl DeskDb {
                         a.action_id, a.action_class, a.reversible, a.tainted, a.payload_sha256, \
                         a.policy_epoch, a.status, a.created_at, a.expires_at, a.approved_at, \
                         a.consumed_at, a.approved_by, a.channel, \
-                        p.tool_name, p.target_value, p.args_json, \
+                        p.tool_name, p.target_value, p.args_json, p.result_json, \
                         o.connector_id, o.kind, o.account_label, o.recipients_json, o.subject, \
                         o.body_preview, o.attachments_json, o.thread_id, o.payload_sha256, o.status \
                  FROM bot_approvals a \
@@ -408,16 +416,17 @@ impl DeskDb {
                         pending_tool_name: r.get(17)?,
                         pending_target_value: r.get(18)?,
                         pending_args_json: r.get(19)?,
-                        send_connector_id: r.get(20)?,
-                        send_kind: r.get(21)?,
-                        send_account_label: r.get(22)?,
-                        send_recipients_json: r.get(23)?,
-                        send_subject: r.get(24)?,
-                        send_body_preview: r.get(25)?,
-                        send_attachments_json: r.get(26)?,
-                        send_thread_id: r.get(27)?,
-                        send_payload_sha256: r.get(28)?,
-                        send_status: r.get(29)?,
+                        pending_result_json: r.get(20)?,
+                        send_connector_id: r.get(21)?,
+                        send_kind: r.get(22)?,
+                        send_account_label: r.get(23)?,
+                        send_recipients_json: r.get(24)?,
+                        send_subject: r.get(25)?,
+                        send_body_preview: r.get(26)?,
+                        send_attachments_json: r.get(27)?,
+                        send_thread_id: r.get(28)?,
+                        send_payload_sha256: r.get(29)?,
+                        send_status: r.get(30)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -2085,10 +2094,8 @@ pub(crate) fn canonicalize_hydrated_questions(
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            opt_map.insert(
-                                "description".to_string(),
-                                Value::String(desc.to_string()),
-                            );
+                            opt_map
+                                .insert("description".to_string(), Value::String(desc.to_string()));
                         }
                         canonical_options.push(Value::Object(opt_map));
                     }

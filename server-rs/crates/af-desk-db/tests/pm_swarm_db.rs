@@ -831,6 +831,10 @@ fn user_turn_slot_is_not_consumed_by_refused_claims_and_is_per_turn() {
         .claim_pm_swarm_single_slice_slot("slice-4", "turn-2")
         .expect_err("same turn");
     assert_eq!(code_of(&err), "stage4_approval_required");
+    assert!(
+        err.to_string().contains("slice-3") && err.to_string().contains("proj-a"),
+        "expected existing slot slice/project in error, got: {err}"
+    );
     assert_eq!(
         db.get_pm_swarm_slice("slice-4").unwrap().unwrap().state,
         SliceState::Approved

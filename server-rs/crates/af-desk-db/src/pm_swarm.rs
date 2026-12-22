@@ -542,10 +542,21 @@ fn claim_slot_on_conn(
             params![user_turn_id, slice_id, slice.project_id, now],
         )?;
         if inserted == 0 {
-            return Err(conflict(
-                "stage4_approval_required",
-                "this user turn already started a worker; further parallel starts need human approval",
-            ));
+            let existing: Option<(String, String, String)> = conn
+                .query_row(
+                    "SELECT slice_id, project_id, created_at \
+                     FROM pm_swarm_user_turn_slots WHERE user_turn_id = ?1 LIMIT 1",
+                    [user_turn_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let detail = match existing {
+                Some((existing_slice, existing_project, created_at)) => format!(
+                    "this user turn already started slice {existing_slice} in project {existing_project} at {created_at}; further parallel starts need human approval"
+                ),
+                None => "this user turn already started a worker; further parallel starts need human approval".to_string(),
+            };
+            return Err(conflict("stage4_approval_required", &detail));
         }
     }
     let changed = conn.execute(

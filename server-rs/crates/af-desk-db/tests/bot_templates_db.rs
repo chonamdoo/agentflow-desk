@@ -938,3 +938,142 @@ fn bot_templates_db_commit_provisions_pack_routines_paused_atomically() {
     assert_eq!(routines[0]["meta"]["triggerKind"], "watch");
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn commit_rejects_email_channel_and_corrupted_install_intent_metadata() {
+    let (db, dir) = open_temp_db("integrity-guards");
+    let bundle_sha = "1".repeat(64);
+    let preview_sha = "2".repeat(64);
+    let pack_sha = "3".repeat(64);
+    let intent = db
+        .upsert_p45_install_intent(&UpsertInstallIntentInput {
+            format: "native_recipe_v2".to_string(),
+            bundle_sha256: bundle_sha.clone(),
+            preview_sha256: preview_sha.clone(),
+            pack_sha256: Some(pack_sha.clone()),
+            pack_json: Some("{\"title\":\"Guarded\"}".to_string()),
+            loss_report_json: "{}".to_string(),
+            findings_json: "[]".to_string(),
+            has_blockers: false,
+        })
+        .expect("upsert intent");
+    let epoch = db.current_policy_epoch().expect("epoch");
+    let appr_id = db
+        .create_owner_install_approval(&intent.intent_id, &preview_sha, Some(epoch))
+        .expect("create approval")["approval"]["approvalId"]
+        .as_str()
+        .expect("appr_id")
+        .to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE owner_install_approvals SET channel = 'email' WHERE approval_id = ?1",
+            [&appr_id],
+        )?;
+        Ok(())
+    })
+    .expect("force email channel");
+    let err = db
+        .approve_owner_install_approval(&appr_id, "desktop_owner:local-human")
+        .expect_err("email channel must fail closed");
+    assert!(matches!(
+        err,
+        DbError::Conflict {
+            code: "email_approval_channel_forbidden",
+            ..
+        }
+    ));
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE owner_install_approvals SET channel = 'desk' WHERE approval_id = ?1",
+            [&appr_id],
+        )?;
+        conn.execute(
+            "UPDATE p45_install_intents SET importer_version = 0 WHERE intent_id = ?1",
+            [&intent.intent_id],
+        )?;
+        Ok(())
+    })
+    .expect("restore desk channel and zero importer_version");
+    db.approve_owner_install_approval(&appr_id, "desktop_owner:local-human")
+        .expect("approve desk channel");
+    let reapprove_err = db
+        .approve_owner_install_approval(&appr_id, "desktop_owner:local-human")
+        .expect_err("re-approving approved row must fail");
+    assert!(matches!(
+        reapprove_err,
+        DbError::Conflict {
+            code: "approval_not_pending",
+            ..
+        }
+    ));
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE owner_install_approvals SET expires_at = created_at + 1 WHERE approval_id = ?1",
+            [&appr_id],
+        )?;
+        Ok(())
+    })
+    .expect("expire approved row");
+    let expired_err = db
+        .approve_owner_install_approval(&appr_id, "desktop_owner:local-human")
+        .expect_err("expired approval must report approval_expired first");
+    assert!(matches!(
+        expired_err,
+        DbError::Conflict {
+            code: "approval_expired",
+            ..
+        }
+    ));
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE owner_install_approvals SET expires_at = created_at + 600000 WHERE approval_id = ?1",
+            [&appr_id],
+        )?;
+        Ok(())
+    })
+    .expect("restore expiry");
+    let input = CommitPackInstallInput {
+        intent_id: intent.intent_id.clone(),
+        preview_sha256: preview_sha,
+        approval_id: appr_id,
+        policy_epoch: epoch,
+        bundle_sha256: bundle_sha,
+        pack_sha256: pack_sha,
+        display_name: "Guarded Bot".to_string(),
+        slug: "guarded-bot".to_string(),
+        role: "Checks install integrity".to_string(),
+        instructions_md: "# Guarded".to_string(),
+        origin_template_id: None,
+    };
+    let err = db
+        .commit_owner_install_pack(&input)
+        .expect_err("importer_version=0 must fail closed");
+    assert!(matches!(
+        err,
+        DbError::Conflict {
+            code: "invalid_install_intent_metadata",
+            ..
+        }
+    ));
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE p45_install_intents SET importer_version = 1, findings_json = 'not-json' WHERE intent_id = ?1",
+            [&intent.intent_id],
+        )?;
+        Ok(())
+    })
+    .expect("corrupt findings_json");
+    let err = db
+        .commit_owner_install_pack(&input)
+        .expect_err("corrupt findings_json must fail closed");
+    assert!(matches!(
+        err,
+        DbError::Conflict {
+            code: "invalid_install_intent_report",
+            ..
+        }
+    ));
+    let _ = fs::remove_dir_all(dir);
+}

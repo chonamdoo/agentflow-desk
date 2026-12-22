@@ -59,6 +59,31 @@ pub struct DoctorStorageStats {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DoctorMetadataSnapshot {
+    pub automation_projects_updated_at: Option<String>,
+    pub automation_schedules_updated_at: Option<String>,
+    pub oldest_blob_pin_created_at: Option<i64>,
+    pub latest_bot_conversation_created_at: Option<i64>,
+    pub titled_bot_conversations: Option<u64>,
+    pub latest_genui_block_updated_at: Option<i64>,
+    pub latest_github_sync_updated_at: Option<String>,
+    pub latest_history_purge_finished_ms: Option<i64>,
+    pub oldest_projection_mark_updated_at: Option<i64>,
+    pub latest_runner_state_updated_at: Option<String>,
+    pub latest_runner_checkpoint_updated_at: Option<String>,
+    pub max_runner_digest_event_seq: Option<i64>,
+    pub oldest_runner_digest_recorded_at: Option<String>,
+    pub latest_session_event_head_updated_at: Option<i64>,
+    pub oldest_temp_blob_created_at: Option<i64>,
+    pub oldest_unsettled_chain_pass_created_at: Option<i64>,
+    pub latest_settled_chain_pass_at: Option<i64>,
+    pub rooms_pending_lease_retry: Option<u64>,
+    pub total_room_lease_retry_count: Option<u64>,
+    pub rooms_with_recent_route_timestamps: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DbProbeReport {
     pub db_path: String,
     pub exists: bool,
@@ -79,6 +104,8 @@ pub struct DbProbeReport {
     pub tables: DoctorTableCounts,
     #[serde(default)]
     pub tables_observed: Option<DoctorObservedTableCounts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<DoctorMetadataSnapshot>,
     pub storage: DoctorStorageStats,
     pub error: Option<String>,
 }
@@ -102,6 +129,7 @@ pub fn probe_readonly(db_path: &Path, migrations_dir: Option<&Path>) -> DbProbeR
         latest_migration: None,
         tables: DoctorTableCounts::default(),
         tables_observed: None,
+        metadata: None,
         storage,
         error: None,
     };
@@ -211,6 +239,8 @@ pub fn probe_readonly(db_path: &Path, migrations_dir: Option<&Path>) -> DbProbeR
             return report;
         }
     }
+
+    report.metadata = Some(collect_metadata_snapshot(&conn));
 
     report
 }
@@ -411,6 +441,172 @@ fn collect_table_counts(
         active_qa_nodes,
         active_qa_leases,
     })
+}
+
+fn collect_metadata_snapshot(conn: &Connection) -> DoctorMetadataSnapshot {
+    DoctorMetadataSnapshot {
+        automation_projects_updated_at: query_opt_string_if_col(
+            conn,
+            "automation_projects",
+            "updated_at",
+            "SELECT MAX(updated_at) FROM automation_projects",
+        ),
+        automation_schedules_updated_at: query_opt_string_if_col(
+            conn,
+            "automation_schedules",
+            "updated_at",
+            "SELECT MAX(updated_at) FROM automation_schedules",
+        ),
+        oldest_blob_pin_created_at: query_opt_i64_if_col(
+            conn,
+            "blob_pin",
+            "created_at",
+            "SELECT MIN(created_at) FROM blob_pin",
+        ),
+        latest_bot_conversation_created_at: query_opt_i64_if_col(
+            conn,
+            "bot_conversations",
+            "created_at",
+            "SELECT MAX(created_at) FROM bot_conversations",
+        ),
+        titled_bot_conversations: query_opt_u64_if_col(
+            conn,
+            "bot_conversations",
+            "title",
+            "SELECT COUNT(*) FROM bot_conversations WHERE title IS NOT NULL AND trim(title) != ''",
+        ),
+        latest_genui_block_updated_at: query_opt_i64_if_col(
+            conn,
+            "bot_genui_blocks",
+            "updated_at",
+            "SELECT MAX(updated_at) FROM bot_genui_blocks",
+        ),
+        latest_github_sync_updated_at: query_opt_string_if_col(
+            conn,
+            "github_sync_state",
+            "updated_at",
+            "SELECT MAX(updated_at) FROM github_sync_state",
+        ),
+        latest_history_purge_finished_ms: query_opt_i64_if_col(
+            conn,
+            "history_purge",
+            "finished_ms",
+            "SELECT MAX(finished_ms) FROM history_purge WHERE done = 1",
+        ),
+        oldest_projection_mark_updated_at: query_opt_i64_if_col(
+            conn,
+            "projection_mark",
+            "updated_at",
+            "SELECT MIN(updated_at) FROM projection_mark",
+        ),
+        latest_runner_state_updated_at: query_opt_string_if_col(
+            conn,
+            "runner_state",
+            "updated_at",
+            "SELECT MAX(updated_at) FROM runner_state",
+        ),
+        latest_runner_checkpoint_updated_at: query_opt_string_if_col(
+            conn,
+            "runner_stream_checkpoints",
+            "updated_at",
+            "SELECT MAX(updated_at) FROM runner_stream_checkpoints",
+        ),
+        max_runner_digest_event_seq: query_opt_i64_if_col(
+            conn,
+            "runner_stream_digests",
+            "event_seq",
+            "SELECT MAX(event_seq) FROM runner_stream_digests",
+        ),
+        oldest_runner_digest_recorded_at: query_opt_string_if_col(
+            conn,
+            "runner_stream_digests",
+            "recorded_at",
+            "SELECT MIN(recorded_at) FROM runner_stream_digests",
+        ),
+        latest_session_event_head_updated_at: query_opt_i64_if_col(
+            conn,
+            "session_event_head",
+            "updated_at",
+            "SELECT MAX(updated_at) FROM session_event_head",
+        ),
+        oldest_temp_blob_created_at: query_opt_i64_if_col(
+            conn,
+            "temp_blob",
+            "created_at",
+            "SELECT MIN(created_at) FROM temp_blob",
+        ),
+        oldest_unsettled_chain_pass_created_at: query_opt_i64_if_col(
+            conn,
+            "chain_pass",
+            "created_at",
+            "SELECT MIN(created_at) FROM chain_pass WHERE actual IS NULL",
+        ),
+        latest_settled_chain_pass_at: query_opt_i64_if_col(
+            conn,
+            "chain_pass",
+            "settled_at",
+            "SELECT MAX(settled_at) FROM chain_pass WHERE actual IS NOT NULL",
+        ),
+        rooms_pending_lease_retry: query_opt_u64_if_col(
+            conn,
+            "p4_rooms",
+            "pending_is_lease_retry",
+            "SELECT COUNT(*) FROM p4_rooms WHERE pending_is_lease_retry != 0",
+        ),
+        total_room_lease_retry_count: query_opt_u64_if_col(
+            conn,
+            "p4_rooms",
+            "lease_retry_count",
+            "SELECT COALESCE(SUM(lease_retry_count), 0) FROM p4_rooms",
+        ),
+        rooms_with_recent_route_timestamps: query_opt_u64_if_col(
+            conn,
+            "p4_rooms",
+            "recent_route_timestamps_json",
+            "SELECT COUNT(*) FROM p4_rooms WHERE trim(recent_route_timestamps_json) NOT IN ('', '[]')",
+        ),
+    }
+}
+
+fn has_table_column(conn: &Connection, table: &str, column: &str) -> bool {
+    has_table(conn, table).unwrap_or(false)
+        && table_columns(conn, table)
+            .map(|cols| cols.contains(column))
+            .unwrap_or(false)
+}
+
+fn query_opt_i64_if_col(conn: &Connection, table: &str, column: &str, sql: &str) -> Option<i64> {
+    if !has_table_column(conn, table, column) {
+        return None;
+    }
+    conn.query_row(sql, [], |row| row.get::<_, Option<i64>>(0))
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+}
+
+fn query_opt_string_if_col(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    sql: &str,
+) -> Option<String> {
+    if !has_table_column(conn, table, column) {
+        return None;
+    }
+    conn.query_row(sql, [], |row| row.get::<_, Option<String>>(0))
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+}
+
+fn query_opt_u64_if_col(conn: &Connection, table: &str, column: &str, sql: &str) -> Option<u64> {
+    if !has_table_column(conn, table, column) {
+        return None;
+    }
+    query_count(conn, sql).ok()
 }
 
 fn count_if_table_exists_opt(
