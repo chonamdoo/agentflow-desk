@@ -9,6 +9,8 @@ const AVAILABLE_CAPABILITY_IDS = [
   "bots.workflow_triggers_skills",
   "bots.routine_run_once_on_wake",
   "automations.extended_guards",
+  "sessions.pr_feedback",
+  "settings.utility_model",
   "channels.webhook_bot_wake",
 ] as const;
 
@@ -17,8 +19,6 @@ const DISABLED_CAPABILITY_IDS = [
   "af.parallel_review",
   "af.effort_max",
   "af.unverified_start_models",
-  "sessions.pr_feedback",
-  "settings.utility_model",
 ] as const;
 
 async function api<T>(server: E2eServer, page: Page, method: string, path: string, body?: unknown) {
@@ -171,20 +171,17 @@ test("ADR-0035 PR9: real af-desk-server capability flags decide which surfaces t
       ],
     });
 
-    await test.step("Settings hides prFeedback row, UtilitySettings, rail/picker utility entry, and command palette utility entry", async () => {
+    await test.step("Settings shows the prFeedback row, the utility section and its picker and command palette entries", async () => {
       await page.goto(`${server.url}/settings/general`);
       const rail = page.getByTestId("settings-rail");
       await expect(rail).toBeVisible();
-      await expect(rail).not.toContainText("유틸리티 모델");
-      await expect(rail).not.toContainText("Utility");
       const pickerValues = await page
         .getByTestId("settings-section-picker")
         .locator("[data-section]")
         .evaluateAll((links) => links.map((link) => link.getAttribute("data-section")));
       expect(pickerValues).toContain("general");
-      expect(pickerValues).not.toContain("utility");
-      await expect(page.getByTestId("settings-pr-feedback-row")).toHaveCount(0);
-      await expect(page.getByTestId("settings-utility-model-section")).toHaveCount(0);
+      expect(pickerValues).toContain("utility");
+      await expect(page.getByTestId("settings-pr-feedback-row")).toBeVisible();
       if (screenshotDir) {
         await page.screenshot({
           path: join(screenshotDir, "af-adr35-pr9-settings.png"),
@@ -194,8 +191,8 @@ test("ADR-0035 PR9: real af-desk-server capability flags decide which surfaces t
 
       await page.keyboard.press("Control+k");
       await expect(page.getByRole("dialog")).toBeVisible();
-      await expect(page.getByRole("dialog")).not.toContainText("유틸리티 모델");
-      await expect(page.getByRole("dialog")).not.toContainText("Settings: Utility");
+      await page.keyboard.type("유틸리티");
+      await expect(page.getByRole("dialog")).toContainText("유틸리티 모델");
       await page.keyboard.press("Escape");
 
       await page.getByTestId("settings-edit-workflows-btn").click();
