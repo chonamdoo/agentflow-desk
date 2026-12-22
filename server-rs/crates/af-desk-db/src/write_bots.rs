@@ -256,7 +256,18 @@ pub(crate) fn is_estop_on_conn(conn: &Connection) -> Result<bool, DbError> {
 }
 
 fn ensure_not_estopped_on_conn(conn: &Connection) -> Result<(), DbError> {
-    let estop = is_estop_on_conn(conn)?;
+    deny_when_estopped(is_estop_on_conn(conn)?)
+}
+
+fn ensure_estop_epoch_unchanged_on_conn(
+    conn: &Connection,
+    expected_estop_epoch: i64,
+) -> Result<(), DbError> {
+    ensure_not_estopped_on_conn(conn)?;
+    deny_when_estopped(estop_epoch_on_conn(conn)? != expected_estop_epoch)
+}
+
+fn deny_when_estopped(estop: bool) -> Result<(), DbError> {
     if let Some(reason) = af_protocol::policy::stop_decision(&af_protocol::policy::StopInput {
         host_mode: af_protocol::HostMode::Normal,
         estop,
@@ -4768,13 +4779,14 @@ impl DeskDb {
         content: &str,
         tool_events: &[Value],
         rotation: Option<BotResumeRotation<'_>>,
+        expected_estop_epoch: i64,
     ) -> Result<bool, DbError> {
         let tool_events_json = (!tool_events.is_empty())
             .then(|| serde_json::to_string(tool_events))
             .transpose()?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                ensure_not_estopped_on_conn(tx)?;
+                ensure_estop_epoch_unchanged_on_conn(tx, expected_estop_epoch)?;
                 let meta = update_bot_chat_message_on_conn(
                     tx,
                     message_id,

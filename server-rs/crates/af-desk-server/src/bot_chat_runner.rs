@@ -1899,6 +1899,7 @@ async fn publish_done_and_rotate_resume(
     rotation: Option<PendingResumeRotation>,
 ) -> Result<(), CliTurnError> {
     let message_id = turn.message_id.clone();
+    let estop_epoch = turn.estop_epoch;
     run_db(&runtime.db, move |db| {
         let rot = rotation.as_ref().map(|r| BotResumeRotation {
             conversation_id: &r.conversation_id,
@@ -1906,8 +1907,14 @@ async fn publish_done_and_rotate_resume(
             resume_token: &r.resume_token,
             resume_binding_hash: &r.resume_binding_hash,
         });
-        db.complete_bot_chat_message_and_rotate_resume(&message_id, &content, &tool_events, rot)
-            .map(|_| ())
+        db.complete_bot_chat_message_and_rotate_resume(
+            &message_id,
+            &content,
+            &tool_events,
+            rot,
+            estop_epoch,
+        )
+        .map(|_| ())
     })
     .await
     .map_err(bot_db_error)?;
