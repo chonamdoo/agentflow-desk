@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotDashboardPanel } from "@/components/bots/bot-dashboard-panel";
 import { BotMemoryPanel, syncRemoteBotMemory } from "@/components/bots/bot-memory-panel";
@@ -554,5 +554,32 @@ describe("BotMemoryPanel and memory API", () => {
     await waitFor(() => expect(screen.queryByText("bot-1 revoked")).toBeNull());
     expect(screen.getByText("bot-1 kept")).toBeTruthy();
     expect(screen.getByText("bot-2 revoked")).toBeTruthy();
+  });
+
+  it("keeps a revoked note absent when the first list request answers after the revoke", async () => {
+    const kept = makeNote({ noteId: "keep", title: "Kept note" });
+    const revoked = makeNote({ noteId: "gone", title: "Revoked note" });
+    const list = (notes: readonly unknown[]) => jsonResp({ botId: "bot-1", notes, items: notes });
+    const pending: ((response: Response) => void)[] = [];
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(() =>
+        fetchMock.mock.calls.length === 1
+          ? new Promise<Response>((resolve) => pending.push(resolve))
+          : Promise.resolve(list([kept])),
+      );
+    const { queryClient } = renderWithClient(<BotMemoryPanel botId="bot-1" />);
+    await waitFor(() => expect(pending).toHaveLength(1));
+
+    const synced = syncRemoteBotMemory(queryClient, "bot-1", new Set(["gone"]));
+    await Promise.race([synced, new Promise((resolve) => setTimeout(resolve, 200))]);
+    await act(async () => {
+      pending[0]?.(list([kept, revoked]));
+      await synced;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(await screen.findByText("Kept note")).toBeTruthy();
+    expect(screen.queryByText("Revoked note")).toBeNull();
   });
 });
