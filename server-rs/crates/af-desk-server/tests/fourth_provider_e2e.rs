@@ -284,10 +284,37 @@ async fn owner_enable_without_allowlist_records_seed_so_removed_fourth_provider_
     let _ = fs::remove_dir_all(&install.root);
 }
 
-#[test]
-fn fourth_provider_is_accepted_by_db_binding_and_subscription_checks() {
-    let db = af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
-        .expect("open db");
+#[tokio::test]
+async fn non_storable_binding_harnesses_return_400_and_fourth_provider_subscription_uses_registry()
+{
+    let install = Install::existing_before_the_provider_was_registered("binding-and-sub");
+    let srv = install.boot().await;
+
+    for rejected in ["claude", "antigravity", NEW.id()] {
+        let (status, body) = call(
+            srv.port(),
+            Method::PUT,
+            "/api/bots/provider-bindings/bind-fourth-bad",
+            json!({
+                "harness": rejected,
+                "model": "synthetic-1",
+                "authMode": "none"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}: {body}");
+        assert_eq!(
+            body["error"]["code"], "unsupported_harness",
+            "{rejected}: {body}"
+        );
+    }
+    srv.shutdown().await;
+
+    let db = af_desk_db::DeskDb::open(
+        &install.root.join("data/agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
     db.create_bot(&json!({
         "botId": "bot-fourth",
         "slug": "bot-fourth",
@@ -295,40 +322,48 @@ fn fourth_provider_is_accepted_by_db_binding_and_subscription_checks() {
     }))
     .expect("create bot");
     db.with_conn(|conn| {
-        conn.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
         conn.execute(
-            "INSERT INTO provider_bindings (binding_id, harness, model, auth_mode) \
-             VALUES ('bind-fourth', ?1, 'synthetic-1', 'none')",
+            "INSERT INTO provider_accounts \
+             (id, provider_kind, label, auth_mode, enabled, profile_isolation, vault_secret_ref, created_at, updated_at) \
+             VALUES ('acc-fourth-api', ?1, 'Fourth API', 'api_key', 1, 'host_default', 'vault:fourth', 't', 't')",
             [NEW.id()],
         )?;
         conn.execute(
-            "UPDATE bots SET binding_id = 'bind-fourth' WHERE bot_id = 'bot-fourth'",
-            [],
+            "INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, 1)",
+            af_desk_db::rusqlite::params![
+                "bot_provider_pref:bot-fourth",
+                json!({ "harness": NEW.id(), "accountId": "acc-fourth-api" }).to_string(),
+            ],
         )?;
-        conn.execute_batch("PRAGMA ignore_check_constraints = OFF;")?;
         Ok(())
     })
-    .expect("attach fourth provider binding");
-    let prepared = db
-        .prepare_bot_turn_context("bot-fourth", &json!({ "turnKey": "turn-fourth" }))
-        .expect("fourth provider binding must be supported from registry");
-    assert_eq!(prepared["binding"]["harness"], NEW.id());
-
-    let upsert_err = db
-        .upsert_provider_binding(
-            "bind-fourth-upsert",
-            &json!({ "harness": NEW.id(), "model": "synthetic-1", "authMode": "none" }),
-        )
-        .expect_err("sqlite CHECK constraint still guards table schema");
+    .expect("seed fourth provider api_key preference");
     assert!(
-        !matches!(
-            upsert_err,
-            af_desk_db::DbError::InvalidInput {
-                code: "unsupported_harness",
-                ..
-            }
-        ),
-        "registry-backed harness check must not reject {}: {upsert_err:?}",
-        NEW.id()
+        !db.bot_requires_owner_only_chat("bot-fourth")
+            .expect("read_bots subscription check for registered fourth provider"),
+        "registered fourth provider with verified api_key must not require subscription"
     );
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO provider_accounts \
+             (id, provider_kind, label, auth_mode, enabled, profile_isolation, vault_secret_ref, created_at, updated_at) \
+             VALUES ('acc-unknown-api', 'never-registered', 'Unknown API', 'api_key', 1, 'host_default', 'vault:u', 't', 't')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, 1)",
+            af_desk_db::rusqlite::params![
+                "bot_provider_pref:bot-fourth",
+                json!({ "harness": "never-registered", "accountId": "acc-unknown-api" }).to_string(),
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("seed unregistered provider preference");
+    assert!(
+        db.bot_requires_owner_only_chat("bot-fourth")
+            .expect("read_bots subscription check for unregistered provider")
+    );
+    let _ = fs::remove_dir_all(&install.root);
 }

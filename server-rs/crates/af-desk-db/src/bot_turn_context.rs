@@ -124,10 +124,7 @@ const NON_REGISTRY_BINDING_HARNESSES: &[&str] = &[
 pub(crate) fn is_supported_binding_harness(harness: &str) -> bool {
     af_protocol::providers::ProviderId::ALL
         .iter()
-        .any(|provider| {
-            let registration = provider.registration();
-            registration.id == harness || registration.aliases.contains(&harness)
-        })
+        .any(|provider| provider.registration().bot_binding_harness == Some(harness))
         || NON_REGISTRY_BINDING_HARNESSES.contains(&harness)
 }
 

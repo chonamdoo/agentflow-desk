@@ -2144,7 +2144,6 @@ mod tests {
             (0, "claude-opus-4-6[1m]", 1_000_000_i64),
             (1, "opus[1m]", 1_000_000_i64),
             (2, "default[1m]", 1_000_000_i64),
-            (3, "claude-opus-4-6[1m]", 1_000_000_i64),
             (4, "claude-opus-4-6", 200_000_i64),
         ] {
             let ui_window = models[index]["contextWindow"]
@@ -2160,6 +2159,21 @@ mod tests {
             assert_eq!(ui_window, runtime_window, "index {index}");
             assert_eq!(models[index]["family"], "claude", "index {index}");
         }
+
+        assert_eq!(
+            af_desk_db::resolve_known_model_context_window("claude", Some("default")),
+            None
+        );
+        let default_resolved = models[3]["resolvedId"].as_str().expect("resolvedId");
+        let default_ui_window = models[3]["contextWindow"]
+            .as_i64()
+            .expect("default ui contextWindow");
+        assert_eq!(default_ui_window, 1_000_000_i64);
+        assert_eq!(
+            af_desk_db::resolve_known_model_context_window("claude", Some(default_resolved)),
+            Some(default_ui_window)
+        );
+        assert_eq!(models[3]["family"], "claude");
     }
 
     #[test]

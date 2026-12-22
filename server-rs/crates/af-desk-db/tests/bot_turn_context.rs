@@ -1023,7 +1023,7 @@ fn direct_bot_memory_enforces_structured_dedup_scope_and_config_preservation() {
 }
 
 #[test]
-fn every_registered_provider_is_accepted_as_bot_binding_harness() {
+fn registered_storable_binding_harnesses_succeed_and_non_storable_aliases_fail_closed() {
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
     db.create_bot(&json!({
         "botId": "bot-reg",
@@ -1034,27 +1034,77 @@ fn every_registered_provider_is_accepted_as_bot_binding_harness() {
 
     for provider in af_protocol::providers::ProviderId::ALL {
         let registration = provider.registration();
-        for harness in std::iter::once(&registration.id).chain(registration.aliases) {
+        if let Some(harness) = registration.bot_binding_harness {
+            let binding_id = format!("bind-reg-{harness}");
+            db.upsert_provider_binding(
+                &binding_id,
+                &json!({
+                    "harness": harness,
+                    "model": "model-1",
+                    "authMode": "none"
+                }),
+            )
+            .unwrap_or_else(|err| panic!("storable harness {harness} failed: {err:?}"));
             db.with_conn(|conn| {
-                conn.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
                 conn.execute(
-                    "INSERT OR REPLACE INTO provider_bindings (binding_id, harness, model, auth_mode) \
-                     VALUES ('bind-reg', ?1, 'model-1', 'none')",
-                    [harness],
+                    "UPDATE bots SET binding_id = ?1 WHERE bot_id = 'bot-reg'",
+                    [&binding_id],
                 )?;
-                conn.execute(
-                    "UPDATE bots SET binding_id = 'bind-reg' WHERE bot_id = 'bot-reg'",
-                    [],
-                )?;
-                conn.execute_batch("PRAGMA ignore_check_constraints = OFF;")?;
                 Ok(())
             })
-            .expect("seed registry binding");
-
+            .expect("attach storable binding");
             let prepared = db
                 .prepare_bot_turn_context("bot-reg", &json!({ "turnKey": format!("t-{harness}") }))
                 .unwrap_or_else(|err| panic!("registered harness {harness} failed: {err:?}"));
-            assert_eq!(prepared["binding"]["harness"], *harness);
+            assert_eq!(prepared["binding"]["harness"], harness);
         }
+        for candidate in std::iter::once(&registration.id).chain(registration.aliases) {
+            if registration.bot_binding_harness == Some(*candidate) {
+                continue;
+            }
+            let err = db
+                .upsert_provider_binding(
+                    "bind-non-storable",
+                    &json!({
+                        "harness": candidate,
+                        "model": "model-1",
+                        "authMode": "none"
+                    }),
+                )
+                .expect_err("non-storable alias or id must fail with unsupported_harness");
+            assert!(
+                matches!(
+                    err,
+                    DbError::InvalidInput {
+                        code: "unsupported_harness",
+                        ..
+                    }
+                ),
+                "{candidate} returned unexpected error: {err:?}"
+            );
+        }
+    }
+
+    for rejected in ["claude", "antigravity", "synthetic"] {
+        let err = db
+            .upsert_provider_binding(
+                "bind-rejected-alias",
+                &json!({
+                    "harness": rejected,
+                    "model": "model-1",
+                    "authMode": "none"
+                }),
+            )
+            .expect_err("non-storable binding harness must fail closed");
+        assert!(
+            matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "unsupported_harness",
+                    ..
+                }
+            ),
+            "{rejected} returned unexpected error: {err:?}"
+        );
     }
 }
