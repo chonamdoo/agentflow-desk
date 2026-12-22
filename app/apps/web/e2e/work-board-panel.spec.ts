@@ -92,13 +92,22 @@ test("work board retries a failed load, pages without duplicates and fits both t
   await page.route(snapshotUrl, (route) => route.abort());
   await page.goto(`${server.url}/bots`);
   await page.getByTestId("work-board-toggle").click();
-  await expect(page.getByTestId("work-board-error")).toBeVisible();
+  await expect(page.getByTestId("work-board-error")).toContainText("서버에 연결하지 못했습니다");
+  await expect(page.getByTestId("work-board-collapsible")).not.toContainText("0");
   await page.unroute(snapshotUrl);
   await page.getByTestId("work-board-retry").click();
   await expect(page.getByTestId("work-board-error")).toHaveCount(0);
 
   const rows = page.locator('[data-testid^="work-board-row-bot:"]');
   await expect(rows).toHaveCount(50);
+  const board = await page.request.fetch(`${server.url}/api/bots/board?view=snapshot`, {
+    headers: auth(),
+  });
+  const total = ((await board.json()) as { workingCount: number }).workingCount;
+  expect(total).toBeGreaterThanOrEqual(55);
+  await expect(page.getByTestId("work-board-toggle")).toContainText(`진행 중 ${total}`);
+  await expect(page.getByTestId("work-board-tab-in_progress")).toHaveText(`진행 중 (50/${total})`);
+  await expect(page.getByTestId("work-board-load-more")).toHaveText("더 보기");
   await expect(page.getByTestId("work-board-row-bot:wb-page-0")).toHaveCount(0);
   await page.getByTestId("work-board-load-more").click();
   await expect(page.getByTestId("work-board-row-bot:wb-page-0")).toBeVisible();
@@ -127,6 +136,22 @@ test("work board retries a failed load, pages without duplicates and fits both t
       }));
       expect(overflow.panel).toBeLessThanOrEqual(1);
       expect(overflow.page).toBeLessThanOrEqual(1);
+      const colors = await rows.first().evaluate((el) => {
+        const colorOf = (selector: string) =>
+          getComputedStyle(el.querySelector(selector) as Element).color;
+        return { badge: colorOf('[data-slot="badge"]'), title: colorOf("p") };
+      });
+      expect(colors.badge).toBe(colors.title);
+      const targets = [page.getByTestId("work-board-fsm-summary").locator("summary")];
+      if (width === 390) {
+        targets.push(
+          page.getByTestId("work-board-tab-closed"),
+          rows.first().getByRole("button", { name: "봇 보기" }),
+        );
+      }
+      for (const target of targets) {
+        expect((await target.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+      }
       await page.getByTestId("bots-content-scroll").evaluate((el) => el.scrollTo({ top: 0 }));
       await page.screenshot({ path: testInfo.outputPath(`work-board-${theme}-${width}.png`) });
     }
@@ -161,6 +186,50 @@ test("work board recovers without losing a run when the server refuses a stale c
   await expect(page.getByTestId("work-board-row-bot:wb-stale-new")).toBeVisible();
   await expect(page.getByTestId("work-board-row-bot:wb-stale-0")).toBeVisible();
   expect(refused).toBe(true);
+});
+
+test("work board keeps long titles and the stop notice readable on a phone at 200% text", async ({
+  page,
+}) => {
+  const name = "아주 긴 이름을 가진 작업 봇 ".repeat(6).trim();
+  const botId = await createBot(page, name, "long-name-bot");
+  await createRun(page, botId, "wb-stopped", "RUNNING");
+  const post = async (path: string, data: Record<string, unknown>) => {
+    const res = await page.request.post(`${server.url}${path}`, { headers: auth(), data });
+    expect(res.status(), await res.text()).toBe(200);
+  };
+  await post("/api/bots/estop", { active: true });
+  await post("/api/bots/estop", { active: false });
+  await createRun(page, botId, "wb-held", "RUNNING");
+  const paused = await page.request.patch(`${server.url}/api/bots/${botId}`, {
+    headers: auth(),
+    data: { state: "paused" },
+  });
+  expect(paused.status(), await paused.text()).toBe(200);
+
+  await page.setViewportSize({ width: 390, height: 900 });
+  await page.goto(`${server.url}/bots`);
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = "200%";
+  });
+  await page.getByTestId("work-board-toggle").click();
+  const stopped = page.getByTestId("work-board-row-bot:wb-stopped");
+  await expect(stopped).toContainText("전체 정지로 중단됨");
+  await expect(stopped.getByTestId("stop-reason-estop")).toHaveCount(0);
+
+  const held = page.getByTestId("work-board-row-bot:wb-held");
+  const notice = held.getByTestId("stop-reason-human-hold");
+  await expect(notice).toBeVisible();
+  const noticeWidth = (await notice.boundingBox())?.width ?? 0;
+  const textWidth =
+    (await notice.getByText("사용자가 이 봇을 멈췄습니다.").boundingBox())?.width ?? 0;
+  expect(textWidth / noticeWidth).toBeGreaterThan(0.7);
+  const title = await held.locator("p").evaluate((el) => ({
+    hidden: el.scrollWidth - el.clientWidth,
+    lines: el.clientHeight / Number.parseFloat(getComputedStyle(el).lineHeight),
+  }));
+  expect(title.hidden).toBeLessThanOrEqual(1);
+  expect(title.lines).toBeGreaterThan(1);
 });
 
 for (const { name, width } of [

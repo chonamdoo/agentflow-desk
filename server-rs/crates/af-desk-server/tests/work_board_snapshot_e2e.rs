@@ -440,6 +440,21 @@ async fn work_board_snapshot_matches_contract_and_keeps_default_view_and_refusal
         assert_eq!(body["error"]["code"], code, "{param}");
     }
 
+    let hex = "0".repeat(64);
+    for cursor in [
+        format!("-1:1:{hex}:bot:run-digest"),
+        format!("4000:0:{hex}:bot:run-digest"),
+        format!("4000:1001:{hex}:bot:run-digest"),
+        format!("4000:1:{}:bot:run-digest", "z".repeat(64)),
+        format!("4000:1:{}:bot:run-digest", "0".repeat(63)),
+        format!("4000:1:{hex}:"),
+    ] {
+        let uri = format!("/api/bots/board?view=snapshot&cursor={cursor}");
+        let (st, body) = send(fx.port, "GET", &uri, None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{cursor}: {body}");
+        assert_eq!(body["error"]["code"], "invalid_cursor", "{cursor}");
+    }
+
     let (st, snap1) = send(fx.port, "GET", "/api/bots/board?view=snapshot", None).await;
     assert_eq!(st, StatusCode::OK, "{snap1}");
     assert_snapshot_matches_contract(&snap1, &fixture);
@@ -473,6 +488,18 @@ async fn work_board_snapshot_matches_contract_and_keeps_default_view_and_refusal
     assert_eq!(auto_snap["epoch"], first_epoch);
     assert_eq!(auto_snap["seq"], 2);
     assert_eq!(auto_snap["rows"].as_array().expect("rows").len(), 0);
+    for (filter, expected) in [
+        ("bucket=needs_you", vec!["bot:run-digest"]),
+        ("bucket=in_progress", vec!["bot:run-plain"]),
+        ("bucket=planned", vec![]),
+        ("bucket=closed", vec!["bot:run-sealed"]),
+        ("botId=missing", vec![]),
+    ] {
+        let uri = format!("/api/bots/board?view=snapshot&{filter}");
+        let (st, filtered) = send(fx.port, "GET", &uri, None).await;
+        assert_eq!(st, StatusCode::OK, "{filter}: {filtered}");
+        assert_eq!(row_ids(&filtered), expected, "{filter}");
+    }
 
     fx.db()
         .with_conn(|conn| {
@@ -676,7 +703,7 @@ async fn work_board_snapshot_paging_handles_ties_and_live_updates_without_loss_o
 
     touch("r-1", 4_500);
     let zeros = "0".repeat(64);
-    for cursor in [c2, format!("0:{zeros}:bot:z")] {
+    for cursor in [c2, format!("0:1:{zeros}:bot:z")] {
         let uri = format!("/api/bots/board?view=snapshot&limit=1&cursor={cursor}");
         let (st, refused) = send(fx.port, "GET", &uri, None).await;
         assert_eq!(st, StatusCode::CONFLICT, "{refused}");

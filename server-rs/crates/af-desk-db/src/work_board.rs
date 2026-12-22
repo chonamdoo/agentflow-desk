@@ -12,6 +12,8 @@ use crate::write_bots::{estop_epoch_on_conn, is_estop_on_conn};
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
+const MAX_SERVED_ROWS: usize = 1_000;
+const SEARCH_WINDOW: usize = 2_000;
 const EPOCH_KEY: &str = "work_board_epoch";
 
 const NEEDS_YOU_STATES: [&str; 4] = [
@@ -21,28 +23,34 @@ const NEEDS_YOU_STATES: [&str; 4] = [
     "NEEDS_YOU",
 ];
 const IN_PROGRESS_STATES: [&str; 4] = ["PRECHECK", "RUNNING", "VERIFYING", "WAITING_DELEGATION"];
-const PAGE_SQL: &str = "SELECT run_id, bot_id, routine_id, state, updated_at FROM bot_runs \
-     ORDER BY updated_at DESC, run_id DESC";
+const PLANNED_STATE: &str = "QUEUED";
 const SEALED_SQL: &str = "SELECT EXISTS(SELECT 1 FROM bot_deliverables \
      WHERE run_id = ?1 AND receipt_state = 'SEALED')";
 
 struct WorkBoardCursor {
     updated_at: i64,
+    served_count: usize,
     served_digest: String,
     row_id: String,
 }
 
 impl WorkBoardCursor {
     fn parse(raw: &str) -> Option<Self> {
-        let mut parts = raw.splitn(3, ':');
-        let updated_at = parts.next()?.parse().ok()?;
+        let mut parts = raw.splitn(4, ':');
+        let updated_at = parts.next()?.parse().ok().filter(|at| *at >= 0)?;
+        let served_count = parts
+            .next()?
+            .parse()
+            .ok()
+            .filter(|count| (1..=MAX_SERVED_ROWS).contains(count))?;
         let served_digest = parts
             .next()
-            .filter(|digest| digest.len() == 64)?
+            .filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))?
             .to_string();
         let row_id = parts.next().filter(|id| !id.is_empty())?.to_string();
         Some(Self {
             updated_at,
+            served_count,
             served_digest,
             row_id,
         })
@@ -64,6 +72,36 @@ fn open_counts_sql() -> String {
          GROUP BY state, bot_id",
         NEEDS_YOU_STATES.join("', '"),
         IN_PROGRESS_STATES.join("', '")
+    )
+}
+
+fn page_sql(bucket: Option<&str>) -> String {
+    let open_only = |states: &str| {
+        (
+            "INDEXED BY bot_runs_state_bot",
+            format!("AND state IN ('{states}')"),
+        )
+    };
+    let needs_you = NEEDS_YOU_STATES.join("', '");
+    let in_progress = IN_PROGRESS_STATES.join("', '");
+    let (index, state_filter) = match bucket {
+        None => ("", String::new()),
+        Some("needs_you") => open_only(&needs_you),
+        Some("in_progress") => open_only(&in_progress),
+        Some("planned") => open_only(PLANNED_STATE),
+        Some("closed") => (
+            "",
+            format!("AND state NOT IN ('{needs_you}', '{in_progress}', '{PLANNED_STATE}')"),
+        ),
+        Some(_) => ("", "AND 0".to_string()),
+    };
+    format!(
+        "SELECT r.run_id, r.bot_id, r.routine_id, r.state, r.updated_at \
+         FROM bots b CROSS JOIN bot_runs r ON r.run_id IN ( \
+           SELECT run_id FROM bot_runs {index} WHERE bot_id = b.bot_id {state_filter} \
+           ORDER BY updated_at DESC, run_id DESC LIMIT ?2) \
+         WHERE b.state != 'archived' AND (?1 IS NULL OR b.bot_id = ?1) \
+         ORDER BY r.updated_at DESC, r.run_id DESC LIMIT ?2"
     )
 }
 
@@ -153,6 +191,14 @@ impl WorkBoardQuery {
             limit,
         })
     }
+
+    fn window(&self) -> usize {
+        if self.search.is_some() {
+            return SEARCH_WINDOW;
+        }
+        let served = self.cursor.as_ref().map_or(0, |cursor| cursor.served_count);
+        served + self.limit + 1
+    }
 }
 
 fn bucket_for_run_state(state: &str) -> &'static str {
@@ -160,7 +206,7 @@ fn bucket_for_run_state(state: &str) -> &'static str {
         "needs_you"
     } else if IN_PROGRESS_STATES.contains(&state) {
         "in_progress"
-    } else if state == "QUEUED" {
+    } else if state == PLANNED_STATE {
         "planned"
     } else {
         "closed"
@@ -277,8 +323,8 @@ impl DeskDb {
             let mut last_key: Option<(i64, String)> = None;
             let mut has_more = false;
 
-            let mut runs = conn.prepare(PAGE_SQL)?;
-            let mut run_rows = runs.query([])?;
+            let mut runs = conn.prepare(&page_sql(query.bucket.as_deref()))?;
+            let mut run_rows = runs.query(params![query.bot_id, query.window() as i64])?;
             while let Some(row) = run_rows.next()? {
                 let run_id: String = row.get(0)?;
                 let bot_id: String = row.get(1)?;
@@ -295,12 +341,11 @@ impl DeskDb {
                 let Some(bot) = bots.get(&bot_id) else {
                     continue;
                 };
-                let bucket = bucket_for_run_state(&run_state);
-                if query.bot_id.as_ref().is_some_and(|id| *id != bot_id)
-                    || query.bucket.as_ref().is_some_and(|b| b != bucket)
-                {
+                if unchecked_cursor.is_some() && query.search.is_none() {
+                    served.insert(row_id);
                     continue;
                 }
+                let bucket = bucket_for_run_state(&run_state);
                 let title = match row.get::<_, Option<String>>(2)? {
                     Some(routine_id) => match titles.entry((bot_id.clone(), routine_id)) {
                         Entry::Occupied(entry) => entry.into_mut(),
@@ -347,9 +392,15 @@ impl DeskDb {
                 ensure_served(cursor, &served)?;
             }
 
-            let next_cursor = last_key.filter(|_| has_more).map(|(updated_at, row_id)| {
-                format!("{updated_at}:{}:{row_id}", digest_of(&served))
-            });
+            let next_cursor = last_key
+                .filter(|_| has_more && served.len() < MAX_SERVED_ROWS)
+                .map(|(updated_at, row_id)| {
+                    format!(
+                        "{updated_at}:{}:{}:{row_id}",
+                        served.len(),
+                        digest_of(&served)
+                    )
+                });
             let bots: Vec<Value> = bots
                 .into_iter()
                 .map(|(bot_id, bot)| {
@@ -399,9 +450,30 @@ mod tests {
             .expect("query plan")
         };
 
-        let page = plan(PAGE_SQL);
-        assert!(page.contains("bot_runs_updated_run"), "{page}");
-        assert!(!page.contains("TEMP B-TREE"), "{page}");
+        for (bucket, index) in [
+            (None, "USING COVERING INDEX bot_runs_bot_updated (bot_id=?)"),
+            (
+                Some("closed"),
+                "USING INDEX bot_runs_bot_updated (bot_id=?)",
+            ),
+            (
+                Some("needs_you"),
+                "USING INDEX bot_runs_state_bot (state=? AND bot_id=?)",
+            ),
+            (
+                Some("in_progress"),
+                "USING INDEX bot_runs_state_bot (state=? AND bot_id=?)",
+            ),
+            (
+                Some("planned"),
+                "USING INDEX bot_runs_state_bot (state=? AND bot_id=?)",
+            ),
+        ] {
+            let page = plan(&page_sql(bucket));
+            assert!(page.contains(index), "{bucket:?}: {page}");
+            assert!(!page.contains("SCAN r"), "{bucket:?}: {page}");
+            assert!(!page.contains("SCAN bot_runs"), "{bucket:?}: {page}");
+        }
         let counts = plan(&open_counts_sql());
         assert!(
             counts.contains("SEARCH bot_runs USING COVERING INDEX bot_runs_state_bot"),
@@ -409,6 +481,111 @@ mod tests {
         );
         let sealed = plan(SEALED_SQL);
         assert!(sealed.contains("bot_deliverables_run"), "{sealed}");
+    }
+
+    fn insert_runs(db: &DeskDb, prefix: &str, bot_id: &str, count: i64, top: f64) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?3) \
+                 INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at) \
+                 SELECT ?1 || i, ?2, 'custom', ?1 || i, 'owner', 0, 1, 1, 'DONE', 1, 1, ?4 - i FROM n",
+                params![prefix, bot_id, count, top],
+            )?;
+            Ok(())
+        })
+        .expect("insert runs");
+    }
+
+    fn board_query(params: &[(&str, &str)]) -> WorkBoardQuery {
+        let params = params
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        WorkBoardQuery::from_params(&params).expect("query")
+    }
+
+    #[test]
+    fn board_never_reads_runs_outside_the_requested_window() {
+        let db =
+            DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+        crate::test_support::seed_room_bots(&db, &["live", "old"]);
+        let seq = AtomicI64::new(0);
+        let read = |params: &[(&str, &str)]| db.work_board_snapshot(&board_query(params), 1, &seq);
+        insert_runs(&db, "live-", "live", 3, 5_000.0);
+        insert_runs(&db, "unreadable-live-", "live", 1, 10.5);
+        insert_runs(&db, "unreadable-old-", "old", 3, 9_000.5);
+        assert!(read(&[("botId", "old")]).is_err());
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots SET state = 'archived' WHERE bot_id = 'old'",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE bot_runs SET routine_id = 'daily' WHERE run_id = 'live-0'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("archive bot");
+
+        let first = read(&[("limit", "1")]).expect("archived runs stay unread");
+        assert_eq!(first["rows"][0]["rowId"], "bot:live-0");
+        let forged = format!("0:1:{}:bot:z", "0".repeat(64));
+        assert!(matches!(
+            read(&[("limit", "1"), ("cursor", &forged)]),
+            Err(DbError::Conflict {
+                code: "cursor_stale",
+                ..
+            })
+        ));
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "ALTER TABLE bot_watch_cursors RENAME TO unreadable_titles",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("hide titles");
+        assert!(read(&[("limit", "1")]).is_err());
+        let cursor = first["nextCursor"].as_str().expect("cursor");
+        let second = read(&[("limit", "1"), ("cursor", cursor)])
+            .expect("titles of rows already sent stay unread");
+        assert_eq!(second["rows"][0]["rowId"], "bot:live-1");
+    }
+
+    #[test]
+    fn board_search_and_paging_stop_at_their_documented_limits() {
+        let db =
+            DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+        crate::test_support::seed_room_bots(&db, &["live"]);
+        let seq = AtomicI64::new(0);
+        insert_runs(&db, "run-", "live", SEARCH_WINDOW as i64, 9_000.0);
+        insert_runs(&db, "unreadable-", "live", 1, 10.5);
+        let read = |params: &[(&str, &str)]| {
+            db.work_board_snapshot(&board_query(params), 1, &seq)
+                .expect("snapshot")
+        };
+        let last = format!("run-{}", SEARCH_WINDOW - 1);
+        assert_eq!(
+            read(&[("search", &last)])["rows"][0]["rowId"],
+            format!("bot:{last}")
+        );
+        assert_eq!(read(&[("search", "missing")])["rows"], json!([]));
+
+        let mut served = BTreeSet::new();
+        let mut cursor = String::new();
+        loop {
+            let page = read(&[("limit", "200"), ("cursor", &cursor)]);
+            for row in page["rows"].as_array().expect("rows") {
+                assert!(served.insert(row["rowId"].to_string()));
+            }
+            match page["nextCursor"].as_str() {
+                Some(next) => cursor = next.to_string(),
+                None => break,
+            }
+        }
+        assert_eq!(served.len(), MAX_SERVED_ROWS);
     }
 
     #[test]

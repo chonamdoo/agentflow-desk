@@ -196,6 +196,137 @@ describe("work board projection merge and panel", () => {
     expect(screen.getByTestId("work-board-row-bot:sealed").querySelector("svg")).toBeTruthy();
   });
 
+  it("names every run state in Korean and tells failed, cancelled and stopped runs from finished ones", () => {
+    const ended: Record<string, readonly [string, string]> = {
+      DONE: ["완료", "idle"],
+      QUIET_SKIP: ["건너뜀", "idle"],
+      FAILED: ["실패", "failed"],
+      CANCELLED: ["취소됨", "idle"],
+      ESTOPPED: ["전체 정지로 중단됨", "failed"],
+      FUTURE_STATE: ["알 수 없는 상태", "idle"],
+    };
+    const open = [
+      "QUEUED",
+      "PRECHECK",
+      "RUNNING",
+      "WAITING_APPROVAL",
+      "WAITING_HUMAN_WALL",
+      "WAITING_DELEGATION",
+      "VERIFYING",
+      "AWAITING_SIGNOFF",
+      "NEEDS_YOU",
+    ];
+    const rows = [...Object.keys(ended), ...open].map((state, index) =>
+      makeBotRow({
+        rowId: `bot:wb-${index}`,
+        runId: `wb-${index}`,
+        botRunState: state,
+        bucket: state in ended ? "closed" : "in_progress",
+        title: `작업 ${index}`,
+        stopReason:
+          state === "ESTOPPED" || state === "RUNNING" ? { kind: "estop", estopEpoch: 3 } : null,
+      }),
+    );
+    render(
+      <WorkBoardPanel
+        projection={applyWorkBoardSnapshot(
+          createEmptyWorkBoardProjection(),
+          makeSnapshot({ rows, workingCount: open.length }),
+        )}
+      />,
+    );
+    Object.values(ended).forEach(([label, tone], index) => {
+      const badge = screen
+        .getByTestId(`work-board-row-bot:wb-${index}`)
+        .querySelector('[data-slot="badge"]');
+      expect(badge?.textContent).toBe(`봇 작업 · ${label}`);
+      expect(badge?.getAttribute("data-tone")).toBe(tone);
+    });
+    const panel = screen.getByTestId("work-board-panel");
+    expect(panel.textContent).not.toMatch(/[A-Z]+_[A-Z]+|[A-Z]{4,}|epoch|wb-/);
+    expect(screen.getByTestId("work-board-tab-closed").textContent).toBe("종료 (6)");
+    expect(screen.getAllByTestId("stop-reason-estop")).toHaveLength(1);
+    expect(
+      screen
+        .getByTestId("work-board-row-bot:wb-8")
+        .querySelector('[data-testid="stop-reason-estop"]'),
+    ).toBeTruthy();
+  });
+
+  it("never claims zero work before the board has loaded", () => {
+    const empty = createEmptyWorkBoardProjection();
+    const { rerender } = render(<CollapsibleWorkBoard projection={empty} loading error={null} />);
+    const toggle = screen.getByTestId("work-board-toggle");
+    expect(toggle.textContent).toContain("불러오는 중");
+    expect(toggle.textContent).not.toContain("0");
+    rerender(<CollapsibleWorkBoard projection={empty} error="연결 실패" />);
+    expect(toggle.textContent).toContain("불러오기 실패");
+    expect(toggle.textContent).not.toContain("0");
+    fireEvent.click(toggle);
+    for (const loading of [false, true]) {
+      rerender(
+        <CollapsibleWorkBoard
+          projection={empty}
+          loading={loading}
+          error={loading ? null : "연결 실패"}
+        />,
+      );
+      const text = screen.getByTestId("work-board-collapsible").textContent;
+      expect(text).not.toContain("0");
+      expect(text).not.toContain("표시할 항목이 없습니다.");
+      expect(screen.queryByTestId("work-board-tab-closed")).toBeNull();
+    }
+    rerender(<CollapsibleWorkBoard projection={applyWorkBoardSnapshot(empty, makeSnapshot())} />);
+    expect(toggle.textContent).toContain("진행 중 1");
+    expect(screen.getByTestId("work-board-tab-closed").textContent).toBe("종료 (0)");
+  });
+
+  it("tells loaded rows from the board total and shows the board name once", () => {
+    const projection = applyWorkBoardSnapshot(
+      createEmptyWorkBoardProjection(),
+      makeSnapshot({ workingCount: 55, needsYouCount: 0, nextCursor: "next" }),
+    );
+    const { rerender } = render(
+      <CollapsibleWorkBoard defaultOpen projection={projection} onLoadMore={() => {}} />,
+    );
+    const board = screen.getByTestId("work-board-collapsible");
+    expect(board.textContent?.match(/작업 보드/g)).toHaveLength(1);
+    expect(board.textContent?.match(/진행 중 55/g)).toHaveLength(1);
+    expect(screen.getByTestId("work-board-tab-in_progress").textContent).toBe("진행 중 (1/55)");
+    expect(screen.getByTestId("work-board-tab-needs_you").textContent).toBe("확인 필요 (0)");
+    expect(screen.getByTestId("work-board-tab-closed").textContent).toBe("종료 (0+)");
+    expect(screen.getByTestId("work-board-load-more").textContent).toBe("더 보기");
+    expect(screen.getByTestId("work-board-loaded-note").textContent).toContain("1개");
+    expect(screen.queryByTestId("work-board-limit-note")).toBeNull();
+
+    const rows = Array.from({ length: 1000 }, (_, index) => makeBotRow({ rowId: `bot:${index}` }));
+    rerender(<WorkBoardPanel projection={{ ...projection, rows, nextCursor: null }} />);
+    expect(screen.getByTestId("work-board-limit-note").textContent).toContain("1,000개까지만");
+  });
+
+  it.each([
+    ["a lost connection", null, "서버에 연결하지 못했습니다"],
+    [
+      "a known code",
+      { status: 500, code: "internal_error" },
+      "서버에서 작업 보드를 읽지 못했습니다",
+    ],
+    ["an unknown code", { status: 503, code: "future_code" }, "처리하지 못했습니다 (future_code)"],
+    ["no code", { status: 502, code: undefined }, "처리하지 못했습니다 (HTTP 502)"],
+  ])("explains %s in Korean without the server sentence", async (_name, refusal, expected) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      if (!refusal) throw new TypeError("Failed to fetch");
+      return Response.json(
+        { error: { code: refusal.code, message: "Database connection was lost" } },
+        { status: refusal.status },
+      );
+    });
+    render(<HookHarness />);
+    const alert = await screen.findByTestId("work-board-error");
+    expect(alert.textContent).toContain(expected);
+    expect(alert.textContent).not.toMatch(/Failed|Database|connection/);
+  });
+
   it("toggles collapsible area and handles loading, empty, error, retry, and load more states", () => {
     const emptyProj = createEmptyWorkBoardProjection();
     const { rerender } = render(

@@ -608,7 +608,9 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
     );
 
     expect(screen.getByTestId("m4-guarantee-grade").textContent).toBe("Grade B · sandbox");
-    expect(screen.getByTestId("stop-reason-estop").textContent).toContain("epoch 7");
+    const estopBanner = screen.getByTestId("stop-reason-estop").textContent;
+    expect(estopBanner).toContain("전체 봇 멈춤 상태입니다.");
+    expect(estopBanner).not.toContain("epoch");
     expect((screen.getByTestId("first-chat-accept-btn") as HTMLButtonElement).disabled).toBe(true);
 
     rerender(
@@ -1150,7 +1152,7 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
       });
       render(<WorkBoardPanel projection={proj} />);
       const sealedRow = screen.getByTestId("work-board-row-bot:run-sealed-1");
-      expect(sealedRow.textContent).toContain("봇 작업 · DONE");
+      expect(sealedRow.textContent).toContain("봇 작업 · 완료");
       expect(sealedRow.innerHTML).toContain("--done");
     } finally {
       fetchSpy.mockRestore();
