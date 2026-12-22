@@ -72,7 +72,7 @@ describe("bot-conversation-send shared store and draft writer guards", () => {
     if (!hA) throw new Error("expected handle");
     expect(sendStore.completeSend(hA)).toBe(true);
     expect(sendStore.isLocked("bot-a", "conv-1")).toBe(false);
-    expect(sendStore.getError("bot-a", "conv-1")).toBeNull();
+    expect(sendStore.getEntry("bot-a", "conv-1")).toBeNull();
     expect(sendStore.resolveRetryClientMessageId("bot-a", "conv-1", sigA)).toBeNull();
   });
 
@@ -95,9 +95,9 @@ describe("bot-conversation-send shared store and draft writer guards", () => {
 
     expect(sendStore.failSend(handle, "upstream refused")).toBe(true);
     expect(sendStore.isLocked("bot-a", "conv-1")).toBe(false);
-    expect(sendStore.getError("bot-a", "conv-1")).toBe("upstream refused");
-    expect(sendStore.getError("bot-b", "conv-1")).toBeNull();
-    expect(sendStore.getError("bot-a", "conv-2")).toBeNull();
+    expect(sendStore.getEntry("bot-a", "conv-1")?.error).toBe("upstream refused");
+    expect(sendStore.getEntry("bot-b", "conv-1")).toBeNull();
+    expect(sendStore.getEntry("bot-a", "conv-2")).toBeNull();
 
     expect(sendStore.resolveRetryClientMessageId("bot-a", "conv-1", sigOriginal)).toBe(
       "cmid-retry-1",
@@ -106,7 +106,7 @@ describe("bot-conversation-send shared store and draft writer guards", () => {
 
     const retryHandle = sendStore.beginSend("bot-a", "conv-1", "cmid-retry-1", sigOriginal);
     expect(retryHandle).not.toBeNull();
-    expect(sendStore.getError("bot-a", "conv-1")).toBeNull();
+    expect(sendStore.getEntry("bot-a", "conv-1")?.error).toBeNull();
     if (!retryHandle) throw new Error("expected retry handle");
     expect(sendStore.completeSend(retryHandle)).toBe(true);
     expect(sendStore.resolveRetryClientMessageId("bot-a", "conv-1", sigOriginal)).toBeNull();
@@ -174,7 +174,7 @@ describe("bot-conversation-send shared store and draft writer guards", () => {
     });
   });
 
-  it("rekeys cold-boot host discovery and default conversation discovery without losing the active lock", () => {
+  it("survives cold-boot host discovery and rekeys default conversation without losing the active lock", () => {
     useConnectionStore.setState({
       auth: "ok",
       hostInstanceId: null,
@@ -196,10 +196,10 @@ describe("bot-conversation-send shared store and draft writer guards", () => {
 
     if (!handle) throw new Error("expected handle");
     expect(sendStore.failSend(handle, "late refusal")).toBe(true);
-    expect(sendStore.getError("bot-a", "conv-discovered")).toBe("late refusal");
+    expect(sendStore.getEntry("bot-a", "conv-discovered")?.error).toBe("late refusal");
   });
 
-  it("holds across temporary null draftScope for the same account, and purges on account switch, logout, host switch, auth-epoch bump, and scopeA -> null -> scopeB", () => {
+  it("holds across temporary null draftScope for the same account, and purges on account switch, logout, host switch, auth-epoch bump, failed recheck, and scopeA -> null -> scopeB", () => {
     const scenarios: { name: string; run: () => void }[] = [
       {
         name: "account-switch",
@@ -216,6 +216,14 @@ describe("bot-conversation-send shared store and draft writer guards", () => {
       {
         name: "auth-epoch-bump",
         run: () => useComposerDraftAuthEpoch.setState((n) => n + 1),
+      },
+      {
+        name: "recheck-ended-null",
+        run: () => {
+          useConnectionStore.setState({ draftScope: SCOPE_A });
+          useConnectionStore.setState({ draftScope: null, checkingDrafts: true });
+          useConnectionStore.setState({ draftScope: null, checkingDrafts: false });
+        },
       },
       {
         name: "scope-change-through-null",
@@ -255,7 +263,9 @@ describe("bot-conversation-send shared store and draft writer guards", () => {
     if (!heldHandle) throw new Error("expected heldHandle");
     expect(useBotConversationSendStore.getState().failSend(heldHandle, "held error")).toBe(true);
     useConnectionStore.setState({ draftScope: SCOPE_A, checkingDrafts: false });
-    expect(useBotConversationSendStore.getState().getError("bot-a", "conv-1")).toBe("held error");
+    expect(useBotConversationSendStore.getState().getEntry("bot-a", "conv-1")?.error).toBe(
+      "held error",
+    );
   });
 
   it("times out a hanging text-only postBotMessage even if fetch ignores AbortSignal, while normal send succeeds once", async () => {

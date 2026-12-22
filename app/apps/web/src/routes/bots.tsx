@@ -733,11 +733,6 @@ function ScopedBotsPage({
           .getState()
           .rekeyDefaultConversation(botId, result.state.conversationId);
       }
-      if (result.state.conversationId) {
-        useBotConversationStopStore
-          .getState()
-          .reconcileTranscript(botId, result.state.conversationId, result.state.rows);
-      }
       setStreamingMessageByBotId((prev) => {
         const stream = prev[botId] ?? null;
         if (!stream || !shouldReleaseBotStream(stream, result.state.rows, null)) {
@@ -809,11 +804,6 @@ function ScopedBotsPage({
             useBotConversationSendStore
               .getState()
               .rekeyDefaultConversation(botId, result.state.conversationId);
-          }
-          if (result.state.conversationId) {
-            useBotConversationStopStore
-              .getState()
-              .reconcileTranscript(botId, result.state.conversationId, result.state.rows);
           }
           setStreamingMessageByBotId((prev) => {
             const stream = prev[botId] ?? null;
@@ -1112,9 +1102,6 @@ function ScopedBotsPage({
             nextMsg,
           ]);
           commitTranscript(p.botId, nextTranscript);
-          useBotConversationStopStore
-            .getState()
-            .recordTerminal(p.botId, p.conversationId, p.messageId);
           setStreamingMessageByBotId((prev) => {
             const stream = prev[p.botId] ?? null;
             if (
@@ -1570,6 +1557,11 @@ function ScopedBotsPage({
         });
         if (outcome.kind === "chat") {
           const chatResult = outcome.result;
+          if (authEpoch === getComposerDraftAuthEpoch()) {
+            useBotConversationStopStore
+              .getState()
+              .reconcileTranscript(botId, chatResult.conversationId, [chatResult.assistantMessage]);
+          }
           if (mountedRef.current) {
             const currentTranscript =
               botTranscriptsRef.current[botId] ?? createEmptyBotTranscript(botId);
@@ -1579,11 +1571,6 @@ function ScopedBotsPage({
               [chatResult.userMessage, chatResult.assistantMessage],
             );
             commitTranscript(botId, nextTranscript);
-            if (nextTranscript.conversationId) {
-              useBotConversationStopStore
-                .getState()
-                .reconcileTranscript(botId, nextTranscript.conversationId, nextTranscript.rows);
-            }
             setStreamingMessageByBotId((prev) => {
               const stream = prev[botId] ?? null;
               if (!stream || !shouldReleaseBotStream(stream, nextTranscript.rows, null)) {
@@ -1594,6 +1581,9 @@ function ScopedBotsPage({
             triggerRefresh();
           }
           return true;
+        }
+        if (authEpoch === getComposerDraftAuthEpoch()) {
+          useBotConversationStopStore.getState().dropIntent(botId, currentConversationId);
         }
         if (outcome.kind === "error" && outcome.statusCode === 401) {
           if (authEpoch === getComposerDraftAuthEpoch()) {

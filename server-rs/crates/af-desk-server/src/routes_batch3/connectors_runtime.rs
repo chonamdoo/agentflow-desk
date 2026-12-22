@@ -117,11 +117,6 @@ pub fn connector_vault_key(connector_id: &str) -> Result<String, &'static str> {
     }
 }
 
-pub fn connector_vault_ref(connector_id: &str) -> Result<String, &'static str> {
-    let key = connector_vault_key(connector_id)?;
-    Ok(format!("vault:{key}"))
-}
-
 pub fn resolve_vault(ctx: &Batch3Context<'_>) -> Arc<ServerVault> {
     ctx.state.vault().unwrap_or_else(|| {
         Arc::new(ServerVault::new_for_runtime(Some(
