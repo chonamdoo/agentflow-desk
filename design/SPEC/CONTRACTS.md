@@ -1421,8 +1421,8 @@ gates:
 | `deploy`: DB에 적용된 마이그레이션을 새 판이 모두 안다. 판정은 `#2574`와 똑같고 아래에 적는다. 서버를 멈추기 전에 먼저 거르는 확인이다 | `unknown_migration` |
 | 백업을 둘 공간이 DB 크기의 2배보다 크다 | `insufficient_space` |
 
-- **`unknown_migration`의 판정은 `#2574`와 똑같다.** 서버가 여는 DB를 배포 명령이 거절하지 않고, 서버가 거절하는 DB를 배포 명령이 통과시키지 않는다. 판정 함수는 `unknown_migrations`(`server-rs/crates/af-desk-db/src/migrate.rs:318`) 하나를 함께 쓴다. 서버는 `reject_unknown_migrations`(`server-rs/crates/af-desk-db/src/migrate.rs:278`)를 거쳐 이 함수를 부른다. 새 권한이나 자동 동작은 없다.
-  - 이름이 새 판의 목록에 있으면 아는 것이다. 폐기된 마이그레이션 6개(`RETIRED_MIGRATIONS`, `server-rs/crates/af-desk-db/src/migrate.rs:17-24`)도 아는 것으로 본다.
+- **`unknown_migration`의 판정은 `#2574`와 똑같다.** 서버가 여는 DB를 배포 명령이 거절하지 않고, 서버가 거절하는 DB를 배포 명령이 통과시키지 않는다. 판정 함수는 `unknown_migrations`(`server-rs/crates/af-desk-db/src/migrate.rs:323`) 하나를 함께 쓴다. 서버는 `reject_unknown_migrations`(`server-rs/crates/af-desk-db/src/migrate.rs:279`)를 거쳐 이 함수를 부른다. 새 권한이나 자동 동작은 없다.
+  - 이름이 새 판의 목록에 있으면 아는 것이다. 폐기된 마이그레이션 6개(`RETIRED_MIGRATIONS`, `server-rs/crates/af-desk-db/src/migrate.rs:18-25`)도 아는 것으로 본다.
   - 이름이 없는 옛 줄(`name IS NULL`)은 세지 않는다.
   - 이름이 바뀐 마이그레이션은 해시로 찾되 하나씩만 짝지운다. 이미 이름으로 맞은 마이그레이션의 해시는 다시 쓰지 않는다.
 - 확인과 멈춤 사이에 run이 시작될 수 있다. 그래서 서버를 멈춘 뒤 다시 세고, 0건이 아니면 취소한다.
@@ -1449,7 +1449,7 @@ gates:
 | 다르다 | 같거나 다르다 | 멈춤(`migration_present`) |
 
 - **구조 지문**은 `sqlite_master`의 `type`, `name`, `tbl_name`, `sql`(`sqlite_`로 시작하는 이름 제외), `PRAGMA user_version`, `__drizzle_migrations`의 이름과 해시를 정렬해 만든 SHA-256이다. 언제나 서버를 멈춘 뒤에 잰다.
-- 목록만 비교하면 부족하다. 서버는 마이그레이션 없이도 표와 열을 만든다(`server-rs/crates/af-desk-db/src/migrate.rs:352`의 `finish_schema`).
+- 목록만 비교하면 부족하다. 서버는 마이그레이션 없이도 표와 열을 만든다(`server-rs/crates/af-desk-db/src/migrate.rs:357`의 `finish_schema`).
 - **알려진 한계.** 세 표는 기동할 때가 아니라 처음 쓸 때 생긴다: `conversation_recall_audit`(`server-rs/crates/af-desk-db/src/conversation_recall.rs:729`), `runner_stream_checkpoints`·`runner_stream_digests`(`server-rs/crates/af-desk-db/src/write_realtime.rs:229`). 새 판에서 처음 쓰이면 지문이 달라져 자동 복귀 대신 멈춘다. 안전한 쪽으로 틀린다. 비교에 예외를 두지 않는다. `#2576` 전에 세 표를 `finish_schema`에서 만들게 옮기면 없어진다.
 - 자동 복귀는 배포 하나에 **한 번**이다. 돌아간 판도 120초 안에 확정되지 않으면 멈춘다(`return_failed`). 그래서 두 판을 오가지 않는다.
 - 자동으로 DB를 복원하지 않는다.
