@@ -1,11 +1,8 @@
 import {
-  AF_CANCELLATION_STAGE_LABEL,
-  AF_DIAGNOSIS_VERDICT_LABEL,
   AF_INBOX_READ_ONLY_CODE,
   AfAttachRetryRequest,
   type AfAttachRetryResponse,
   type AfState,
-  DEFAULT_UI_REFLECT_DEADLINE_MS,
   DeviceDiscoveryRequestSchema,
   DeviceDiscoveryResponseSchema,
   FeatureStatusResponseSchema,
@@ -858,54 +855,6 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
           runs: [],
         }
       );
-    },
-    async getAfDiagnostics() {
-      return {
-        enabled: true,
-        defaultUiDeadlineMs: DEFAULT_UI_REFLECT_DEADLINE_MS,
-        traces: [],
-        drafts: [],
-        summary: { deskDrafts: 0, coreDrafts: 0 as const },
-      };
-    },
-    async compareAfDiagnostics(input) {
-      return {
-        enabled: true,
-        targetKey: `${input.projectId}:mock`,
-        triggerSource: input.triggerSource ?? "terminal",
-        stage: "unknown" as const,
-        stageLabel: AF_CANCELLATION_STAGE_LABEL.unknown,
-        verdict: "insufficient_evidence" as const,
-        verdictLabel: AF_DIAGNOSIS_VERDICT_LABEL.insufficient_evidence,
-        reasonCode: "mock_mode",
-        coreCardState: null,
-        uiCardState: input.uiCardState,
-        timings: {
-          buttonToAfResponseMs: null,
-          afResponseToBoardSnapshotMs: null,
-          watchNotifiedAtObserved: false,
-          watchToBoardSnapshotMs: null,
-          boardSnapshotToUiRenderMs: null,
-          elapsedSinceBoardSnapshotMs: null,
-          observationSource: null,
-        },
-        uiDeadlineMs: input.uiDeadlineMs ?? DEFAULT_UI_REFLECT_DEADLINE_MS,
-        deskDraftsCreated: 0,
-        coreDraftsCreated: 0 as const,
-        draft: null,
-        coreEvidence: {
-          found: false,
-          coreCardState: null,
-          desired: null,
-          intentPending: null,
-          cleanupPendingCount: null,
-          requestState: null,
-        },
-      };
-    },
-    async reportAfRender() {},
-    async toggleAfDiagnostics(enabled) {
-      return { enabled };
     },
     incidents: mockIncidentsApi(),
     qa: mockQaApi(),

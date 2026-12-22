@@ -1,12 +1,7 @@
 import type {
   AfAttachRetryRequest,
   AfAttachRetryResponse,
-  AfCompareDiagnosticsRequest,
-  AfCompareDiagnosticsResponse,
-  AfDiagnosticsStateResponse,
-  AfDiagnosticsToggle,
   AfOperationResult,
-  AfRecordUiRenderRequest,
   AfState,
   ApproveRecallMemoryRequest,
   ApproveRecallMemoryResponse,
@@ -438,10 +433,6 @@ export interface CodeDenClient extends AfCompositionsApi {
   getHostStatus(): Promise<HostStatusResponse>;
   resumeHost(): Promise<HostResumeResponse>;
   getAfState(): Promise<AfState>;
-  getAfDiagnostics(): Promise<AfDiagnosticsStateResponse>;
-  compareAfDiagnostics(input: AfCompareDiagnosticsRequest): Promise<AfCompareDiagnosticsResponse>;
-  reportAfRender(input: AfRecordUiRenderRequest): Promise<void>;
-  toggleAfDiagnostics(enabled: boolean): Promise<AfDiagnosticsToggle>;
   readonly incidents: IncidentsApi;
   readonly qa: QaApi;
   readonly studios: StudiosApi;

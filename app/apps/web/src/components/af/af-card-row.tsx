@@ -1,11 +1,4 @@
-import type {
-  AfAttachBlocked,
-  AfCapacity,
-  AfCard,
-  AfPr,
-  AfRecordUiRenderRequest,
-  AfRun,
-} from "@codeden/contracts";
+import type { AfAttachBlocked, AfCapacity, AfCard, AfPr, AfRun } from "@codeden/contracts";
 import {
   AlertTriangle,
   ChevronRight,
@@ -21,7 +14,6 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { recordUiCardRendered } from "@/lib/af-diagnostics";
 import { cn } from "@/lib/utils";
 import { formatAttachBlockedReason } from "./af-attach";
 import { AfCardActions, type ExecuteAf } from "./af-card-actions";
@@ -171,7 +163,6 @@ export function AfCardRow({
   onRetryBanner,
   onRereadBoard,
   executeAf,
-  onRenderReport,
 }: {
   projectId: string;
   card: AfCard;
@@ -195,7 +186,6 @@ export function AfCardRow({
   onRetryBanner?: (banner: AfRequestBannerRecord) => void;
   onRereadBoard?: () => void;
   executeAf: ExecuteAf;
-  onRenderReport?: (report: AfRecordUiRenderRequest) => void;
 }) {
   const cardKey = card.key;
   const authState = resolveAuthoritativeCardState(card, matchingRun);
@@ -209,23 +199,6 @@ export function AfCardRow({
   const isAborting = effectiveState === "ABORTING";
   const [localAbortingSince, setLocalAbortingSince] = useState<number | null>(null);
   const [abortingSlow, setAbortingSlow] = useState(false);
-
-  useEffect(() => {
-    const report = recordUiCardRendered(
-      {
-        projectId,
-        runId: card.run,
-        requestId: card.request_id,
-        origin: card.origin,
-      },
-      effectiveState,
-      undefined,
-      { autoPostOnly: true },
-    );
-    if (report && onRenderReport) {
-      onRenderReport(report);
-    }
-  }, [onRenderReport, projectId, card.run, card.request_id, card.origin, effectiveState]);
 
   useEffect(() => {
     if (!isAborting) {
