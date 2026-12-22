@@ -3217,6 +3217,16 @@ impl FactoryIncidentsPane {
         .detach();
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn set_incident_target(&mut self, typed: &str) {
+        set_composer(&mut self.incident_target, typed);
+    }
+
     pub fn submit_incident_action(
         &mut self,
         action: &'static str,

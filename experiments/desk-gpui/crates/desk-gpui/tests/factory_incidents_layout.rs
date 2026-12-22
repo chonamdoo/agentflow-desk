@@ -19,9 +19,9 @@ use desk_protocol::{
     IncidentsStoreResponse, KillSwitchResponse, ScorecardParticipantRow,
 };
 use gpui::{
-    AnyElement, AnyWindowHandle, App, AppContext, Application, AvailableSpace, Bounds, Context,
-    Entity, EntityInputHandler, IntoElement, ParentElement, Pixels, Render, Styled, Window,
-    WindowBounds, WindowOptions, canvas, div, point, px, size,
+    AnyElement, AnyWindowHandle, App, AppContext, Application, AsyncApp, AvailableSpace, Bounds,
+    Context, Entity, EntityInputHandler, IntoElement, ParentElement, Pixels, Render, Styled,
+    Window, WindowBounds, WindowOptions, canvas, div, point, px, size,
 };
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
@@ -1771,6 +1771,98 @@ fn start_isolated_factory_server(
     (url, server_guard)
 }
 
+async fn act_on_incident(
+    cx: &mut AsyncApp,
+    pane: &Entity<FactoryIncidentsPane>,
+    action: &'static str,
+    draft: &str,
+    typed: &str,
+) -> (Option<String>, Option<String>) {
+    pane.update(cx, |pane, cx| {
+        pane.set_incident_target(typed);
+        pane.submit_incident_action(action, Some(draft.to_string()), cx);
+    })
+    .expect("press an incident action");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let settled = pane
+            .read_with(cx, |pane, _| {
+                (!pane.is_busy()).then(|| {
+                    (
+                        pane.status_message().map(str::to_string),
+                        pane.error_banner().map(|error| error.message.clone()),
+                    )
+                })
+            })
+            .expect("read the incident action result");
+        if let Some(result) = settled {
+            return result;
+        }
+        assert!(Instant::now() < deadline, "{action} never finished");
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+}
+
+async fn check_incident_link_and_merge(
+    cx: &mut AsyncApp,
+    pane: &Entity<FactoryIncidentsPane>,
+    runtime: &Runtime,
+    client: &DeskClient,
+    draft: &str,
+) {
+    let read = |id: &str| runtime.block_on(client.get_incident_draft(id));
+    let saved_issue = |draft: &Value| draft["tracking"]["issue_reference"]["issue_ref"].clone();
+
+    let (done, refused) = act_on_incident(cx, pane, "link", draft, "owner/repo#77").await;
+    let linked = read(draft).expect("read the linked draft");
+    assert_eq!(
+        saved_issue(&linked),
+        json!("owner/repo#77"),
+        "the app said {done:?} {refused:?} but the server kept no link"
+    );
+    assert!(done.is_some() && refused.is_none(), "{done:?} {refused:?}");
+
+    let page = "https://github.com/owner/repo/pull/78";
+    act_on_incident(cx, pane, "link", draft, page).await;
+    let linked = read(draft).expect("read the draft linked to a pull request");
+    assert_eq!(linked["tracking"]["pull_request"]["url"], page);
+    assert_eq!(saved_issue(&linked), json!("owner/repo#77"));
+
+    for typed in ["", "77", "owner/repo"] {
+        let (done, refused) = act_on_incident(cx, pane, "link", draft, typed).await;
+        assert!(done.is_none(), "{typed:?} was reported as linked: {done:?}");
+        assert!(refused.is_some(), "{typed:?} must say why it was refused");
+    }
+    assert_eq!(read(draft).expect("read again"), linked);
+
+    let report = json!({"summary": "합칠 초안"});
+    let other = runtime
+        .block_on(client.post_incident_action("report", &report))
+        .expect("report another draft")
+        .id;
+    for typed in ["", draft, "no-such-draft"] {
+        let (done, refused) = act_on_incident(cx, pane, "merge", draft, typed).await;
+        assert!(done.is_none(), "{typed:?} was reported as merged: {done:?}");
+        assert!(refused.is_some(), "{typed:?} must say why it was refused");
+    }
+    assert!(
+        read(&other).is_ok(),
+        "a refused merge must keep both drafts"
+    );
+    let (done, refused) = act_on_incident(cx, pane, "merge", draft, &other).await;
+    let merged = read(draft).expect("read the merged draft");
+    assert!(
+        merged["aliases"]
+            .as_array()
+            .is_some_and(|aliases| aliases.contains(&json!(other))),
+        "the app said {done:?} {refused:?} but the server merged nothing: {merged}"
+    );
+    assert!(read(&other).is_err(), "the merged draft must be gone");
+    println!("factory_incidents_layout: link and merge reach the real server PASSED");
+}
+
 struct ProbeRoot {
     started: Rc<Cell<bool>>,
     done: Rc<Cell<bool>>,
@@ -2464,6 +2556,8 @@ pub fn run() {
                 );
                 cx.background_executor().timer(Duration::from_millis(20)).await;
             }
+
+            check_incident_link_and_merge(cx, &pane, &rt_clone, &client_clone, &pane_inc_id).await;
 
             incidents_measure_ready.store(true, Ordering::Release);
             any_win
