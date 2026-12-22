@@ -146,14 +146,15 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   elif [ "$STATE" = "open_green" ]; then
     echo '{{"number":101,"url":"https://github.com/acme/demo/pull/101","state":"OPEN","headRefOid":"{sha}","mergeable":"MERGEABLE","statusCheckRollup":[{{"name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}}]}}'
   else
-    echo '{{"number":101,"url":"https://github.com/acme/demo/pull/101","state":"MERGED","headRefOid":"{sha}","mergeable":"UNKNOWN","statusCheckRollup":[{{"name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}}]}}'
+    echo '{{"number":101,"url":"https://github.com/acme/demo/pull/101","state":"MERGED","headRefOid":"{sha}","mergeCommit":{{"oid":"{merge_sha}"}},"mergeable":"UNKNOWN","statusCheckRollup":[{{"name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}}]}}'
   fi
   exit 0
 fi
 exit 1
 "#,
         pr_state = gh_pr_file.display(),
-        sha = feat_sha
+        sha = feat_sha,
+        merge_sha = "c".repeat(40)
     );
     fs::write(&gh_bin, gh_script).expect("write gh");
     fs::set_permissions(&gh_bin, fs::Permissions::from_mode(0o755)).expect("chmod gh");

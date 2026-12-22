@@ -41,6 +41,8 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
+const MERGE_SHA: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
 fn unique_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2266,6 +2268,7 @@ fn open_pr_snapshot(num: u64, sha: &str, checks: CiSnapshot) -> PrSnapshot {
         url: format!("https://github.com/acme/demo/pull/{num}"),
         state: PrState::Open,
         head_sha: sha.to_string(),
+        merge_sha: None,
         mergeable: PrMergeable::Mergeable,
         checks,
     }
@@ -2910,6 +2913,7 @@ async fn ready_verifying_pr_merged_transitions_to_merged_without_leaking_open_pr
             url: "https://github.com/acme/demo/pull/931".to_string(),
             state: PrState::Merged,
             head_sha: sha_gates,
+            merge_sha: Some(MERGE_SHA.to_string()),
             mergeable: PrMergeable::Mergeable,
             checks: green_ci(),
         },
@@ -2953,6 +2957,7 @@ async fn ready_verifying_pr_merged_transitions_to_merged_without_leaking_open_pr
             url: "https://github.com/acme/demo/pull/932".to_string(),
             state: PrState::Merged,
             head_sha: sha_ci,
+            merge_sha: Some(MERGE_SHA.to_string()),
             mergeable: PrMergeable::Mergeable,
             checks: green_ci(),
         },
@@ -2969,6 +2974,46 @@ async fn ready_verifying_pr_merged_transitions_to_merged_without_leaking_open_pr
     assert_eq!(env.item(932).state.stage(), ItemStage::Merged);
     assert_eq!(env.item(933).state.stage(), ItemStage::Building);
 
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn merge_commit_is_recorded_instead_of_pr_head_and_waits_until_github_reports_it() {
+    let env = BuildEnv::new_with_db_inbox(
+        "merge-commit",
+        json!({ "dailyBudgetUsd": 20.0, "maxOpenPrs": 1, "maxConcurrent": 1 }),
+    )
+    .await;
+    let head = "e".repeat(40);
+    seed_gates_item(&env, 941, &head);
+    env.gh.upsert_issue(
+        &env.repo,
+        issue(941, "maintainer", "Squash merged", 1_764_892_810),
+    );
+    let mut pr = open_pr_snapshot(941, &head, green_ci());
+    pr.state = PrState::Merged;
+    pr.mergeable = PrMergeable::Unknown;
+    env.gh.upsert_pr(&env.repo, pr.clone());
+
+    let waiting = env.pass().await;
+    assert_eq!(waiting.cleanup_events, 0);
+    assert_eq!(waiting.gates_evaluated, 0);
+    assert_eq!(waiting.inbox_raised, 0);
+    assert_eq!(env.item(941).state.stage(), ItemStage::Verifying);
+
+    pr.merge_sha = Some(MERGE_SHA.to_string());
+    env.gh.upsert_pr(&env.repo, pr);
+    let merged = env.pass().await;
+    assert_eq!(merged.cleanup_events, 1);
+    assert_eq!(
+        env.item(941).state.data,
+        StageData::Merged {
+            merge_sha: MERGE_SHA.to_string()
+        }
+    );
+
+    let settled = env.pass().await;
+    assert_eq!(settled.cleanup_events, 0);
     env.finish().await;
 }
 

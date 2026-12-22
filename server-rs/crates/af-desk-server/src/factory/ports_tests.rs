@@ -118,6 +118,7 @@ async fn fake_github_is_in_memory_and_records_all_calls() {
         url: "https://github.com/offline-owner/offline-repo/pull/12".to_string(),
         state: PrState::Open,
         head_sha: "abc1234".to_string(),
+        merge_sha: None,
         mergeable: PrMergeable::Mergeable,
         checks: CiSnapshot {
             checks: vec![CiCheckRun {
