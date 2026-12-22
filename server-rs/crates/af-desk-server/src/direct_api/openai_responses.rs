@@ -1,0 +1,264 @@
+use af_desk_db::DirectApiTokenUsage;
+use serde_json::{Value, json};
+
+use super::transport::{DirectApiHttpResponse, ValidatedDirectApiTarget, validate_target};
+use super::types::{
+    DirectApiError, DirectApiMessage, DirectApiRequest, DirectApiResponse, DirectApiRuntime,
+    DirectApiStopReason, DirectApiToolCall,
+};
+
+pub(crate) fn build_target(
+    allowed_hosts: &[String],
+) -> Result<ValidatedDirectApiTarget, DirectApiError> {
+    let url = format!(
+        "https://{}/v1/responses",
+        DirectApiRuntime::OpenaiResponses.fixed_host()
+    );
+    validate_target(DirectApiRuntime::OpenaiResponses, &url, allowed_hosts)
+}
+
+pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, DirectApiError> {
+    let model = request.model.trim();
+    if model.is_empty() || model.eq_ignore_ascii_case("default") {
+        return Err(DirectApiError::invalid_model(
+            "OpenAI Responses requires an explicit model",
+        ));
+    }
+    if request.max_output_tokens == 0 {
+        return Err(DirectApiError::invalid_request(
+            "max_output_tokens must be positive",
+        ));
+    }
+    let mut input_items = Vec::new();
+    for message in &request.messages {
+        match message {
+            DirectApiMessage::UserText(text) => {
+                input_items.push(json!({"role": "user", "content": text}));
+            }
+            DirectApiMessage::Assistant {
+                text,
+                tool_calls,
+                provider_payload,
+            } => {
+                if let Some(Value::Array(raw_items)) = provider_payload {
+                    input_items.extend(raw_items.iter().cloned());
+                } else {
+                    if !text.is_empty() {
+                        input_items.push(json!({
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": text}],
+                        }));
+                    }
+                    for tc in tool_calls {
+                        let args = serde_json::to_string(&tc.arguments).map_err(|_| {
+                            DirectApiError::invalid_request("Failed to encode tool call arguments")
+                        })?;
+                        input_items.push(json!({
+                            "type": "function_call",
+                            "call_id": tc.id,
+                            "name": tc.name,
+                            "arguments": args,
+                        }));
+                    }
+                }
+            }
+            DirectApiMessage::ToolResults(results) => {
+                for res in results {
+                    input_items.push(json!({
+                        "type": "function_call_output",
+                        "call_id": res.call_id,
+                        "output": res.content,
+                    }));
+                }
+            }
+        }
+    }
+    let mut body = json!({
+        "model": model,
+        "store": false,
+        "stream": false,
+        "max_output_tokens": request.max_output_tokens,
+        "input": input_items,
+    });
+    if let Some(system) = request.system.as_deref().filter(|s| !s.is_empty()) {
+        body["instructions"] = Value::String(system.to_string());
+    }
+    if !request.tools.is_empty() {
+        let tools: Vec<Value> = request
+            .tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.input_schema,
+                })
+            })
+            .collect();
+        body["tools"] = Value::Array(tools);
+    }
+    serde_json::to_vec(&body)
+        .map_err(|_| DirectApiError::invalid_request("Failed to serialize OpenAI request"))
+}
+
+fn required_non_negative_i64(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<i64, DirectApiError> {
+    let raw = obj
+        .get(key)
+        .and_then(Value::as_i64)
+        .ok_or_else(|| DirectApiError::invalid_response(format!("Missing usage field '{key}'")))?;
+    if raw < 0 {
+        return Err(DirectApiError::invalid_response(format!(
+            "Usage field '{key}' must be non-negative"
+        )));
+    }
+    Ok(raw)
+}
+
+fn nested_optional_non_negative_i64(
+    obj: &serde_json::Map<String, Value>,
+    parent: &str,
+    child: &str,
+) -> Result<i64, DirectApiError> {
+    let Some(parent_val) = obj.get(parent) else {
+        return Ok(0);
+    };
+    if parent_val.is_null() {
+        return Ok(0);
+    }
+    let parent_obj = parent_val.as_object().ok_or_else(|| {
+        DirectApiError::invalid_response(format!("Invalid usage object '{parent}'"))
+    })?;
+    match parent_obj.get(child) {
+        None | Some(Value::Null) => Ok(0),
+        Some(val) => {
+            let parsed = val.as_i64().ok_or_else(|| {
+                DirectApiError::invalid_response(format!("Invalid usage field '{parent}.{child}'"))
+            })?;
+            if parsed < 0 {
+                return Err(DirectApiError::invalid_response(format!(
+                    "Usage field '{parent}.{child}' must be non-negative"
+                )));
+            }
+            Ok(parsed)
+        }
+    }
+}
+
+pub(crate) fn parse_response(
+    response: &DirectApiHttpResponse,
+) -> Result<DirectApiResponse, DirectApiError> {
+    if response.status != 200 {
+        return Err(DirectApiError::provider_http_status(response.status));
+    }
+    let root: Value = serde_json::from_slice(&response.body)
+        .map_err(|_| DirectApiError::invalid_response("Invalid JSON in OpenAI response"))?;
+    let status = root.get("status").and_then(Value::as_str);
+    if status == Some("failed") || root.get("error").is_some_and(|v| !v.is_null()) {
+        return Err(DirectApiError::new(
+            "direct_api_provider_error",
+            502,
+            "OpenAI Responses returned failed status",
+        ));
+    }
+    let usage_obj = root
+        .get("usage")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            DirectApiError::invalid_response("Missing usage object in OpenAI response")
+        })?;
+    let raw_input = required_non_negative_i64(usage_obj, "input_tokens")?;
+    let cached =
+        nested_optional_non_negative_i64(usage_obj, "input_tokens_details", "cached_tokens")?;
+    if cached > raw_input {
+        return Err(DirectApiError::invalid_response(
+            "cached_tokens exceeded input_tokens",
+        ));
+    }
+    let raw_output = required_non_negative_i64(usage_obj, "output_tokens")?;
+    let reasoning =
+        nested_optional_non_negative_i64(usage_obj, "output_tokens_details", "reasoning_tokens")?;
+    if reasoning > raw_output {
+        return Err(DirectApiError::invalid_response(
+            "reasoning_tokens exceeded output_tokens",
+        ));
+    }
+    let usage = DirectApiTokenUsage {
+        input_tokens: raw_input - cached,
+        cache_read_tokens: cached,
+        cache_write_tokens: 0,
+        output_tokens: raw_output - reasoning,
+        reasoning_tokens: reasoning,
+    };
+    let output_items = root
+        .get("output")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            DirectApiError::invalid_response("Missing output array in OpenAI response")
+        })?;
+    let mut text_parts = Vec::new();
+    let mut tool_calls = Vec::new();
+    for item in output_items {
+        match item.get("type").and_then(Value::as_str) {
+            Some("message") => {
+                if let Some(content) = item.get("content").and_then(Value::as_array) {
+                    for part in content {
+                        if part.get("type").and_then(Value::as_str) == Some("output_text")
+                            && let Some(text) = part.get("text").and_then(Value::as_str)
+                        {
+                            text_parts.push(text);
+                        }
+                    }
+                }
+            }
+            Some("function_call") => {
+                let call_id = item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        DirectApiError::invalid_response("function_call missing call_id")
+                    })?;
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        DirectApiError::invalid_response("function_call missing name")
+                    })?;
+                let raw_args = item
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        DirectApiError::invalid_response("function_call missing arguments")
+                    })?;
+                let parsed_args: Value = serde_json::from_str(raw_args).map_err(|_| {
+                    DirectApiError::invalid_response("function_call arguments are not valid JSON")
+                })?;
+                tool_calls.push(DirectApiToolCall {
+                    id: call_id.to_string(),
+                    name: name.to_string(),
+                    arguments: parsed_args,
+                });
+            }
+            _ => {}
+        }
+    }
+    let stop_reason = match status {
+        Some("completed") if !tool_calls.is_empty() => DirectApiStopReason::ToolUse,
+        Some("completed") => DirectApiStopReason::EndTurn,
+        Some("incomplete") => DirectApiStopReason::Incomplete,
+        _ => DirectApiStopReason::Other,
+    };
+    Ok(DirectApiResponse {
+        text: text_parts.join(""),
+        tool_calls,
+        stop_reason,
+        usage,
+        provider_payload: Some(Value::Array(output_items.clone())),
+    })
+}

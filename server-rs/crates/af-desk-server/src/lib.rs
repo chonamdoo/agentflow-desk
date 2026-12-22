@@ -26,6 +26,7 @@ pub mod decision_evidence;
 pub mod decision_grounding;
 pub mod decision_grounding_scalars;
 pub mod decision_metrics;
+pub mod direct_api;
 pub mod disk_guard;
 pub mod event_hub;
 pub mod factory;
