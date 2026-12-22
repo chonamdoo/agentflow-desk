@@ -1227,9 +1227,7 @@ async fn pm_turn_serves_five_tools_with_real_effects_and_strict_arguments() {
     );
     fx.wait_idle(&seeded.same_session, same_prev + 1).await;
     let db = fx.db();
-    let slices = db
-        .list_pm_swarm_slices(&seeded.project_id)
-        .expect("slices");
+    let slices = db.list_pm_swarm_slices(&seeded.project_id).expect("slices");
     let started = slices
         .iter()
         .find(|s| s.slice_id == slice_id)
@@ -1335,9 +1333,7 @@ async fn estop_set_mid_turn_refuses_start_session_with_zero_af_starts() {
         "{code}"
     );
     assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
-    let slices = db
-        .list_pm_swarm_slices(&seeded.project_id)
-        .expect("slices");
+    let slices = db.list_pm_swarm_slices(&seeded.project_id).expect("slices");
     assert!(slices.iter().all(|s| s.af_run_id.is_none()), "{slices:?}");
 }
 
@@ -1436,9 +1432,7 @@ async fn estop_set_after_start_preparation_still_means_zero_af_starts() {
         "{code}"
     );
     assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
-    let slices = db
-        .list_pm_swarm_slices(&seeded.project_id)
-        .expect("slices");
+    let slices = db.list_pm_swarm_slices(&seeded.project_id).expect("slices");
     assert!(slices.iter().all(|s| s.af_run_id.is_none()), "{slices:?}");
 }
 
