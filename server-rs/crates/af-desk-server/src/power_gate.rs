@@ -840,10 +840,12 @@ impl FakePowerStateProvider {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_dark_wake(&self, dark_wake: bool) {
         lock_unpoisoned(&self.inner).dark_wake = dark_wake;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_settled(&self, settled: bool) {
         lock_unpoisoned(&self.inner).settled = settled;
     }
@@ -853,6 +855,7 @@ impl FakePowerStateProvider {
         guard.epoch = guard.epoch.saturating_add(1);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn advance_clock(&self, delta_awake_ms: u64, delta_wall_ms: u64) {
         let mut guard = lock_unpoisoned(&self.inner);
         guard.awake_ms = guard.awake_ms.saturating_add(delta_awake_ms);

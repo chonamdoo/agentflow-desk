@@ -9,9 +9,10 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::sync::watch;
 
+#[cfg(test)]
+use super::fair_limits::{AdmissionDecision, AdmittedSlice};
 use super::fair_limits::{
-    AdmissionDecision, AdmittedSlice, AttachDecision, FairLimitsConfig, GateDenyReason,
-    ProjectCapacitySnapshot, SharedFairScheduler,
+    AttachDecision, FairLimitsConfig, GateDenyReason, ProjectCapacitySnapshot, SharedFairScheduler,
 };
 use super::fleet_projector::{
     FleetProjector, FleetProjectorConfig, FleetTriagePage, HOME_COUNTER_MAX_BYTES, HoldMode,
@@ -120,6 +121,7 @@ pub fn admit_pm_slice(
 }
 
 /// Selects and reserves the next queued slice fleet-wide: Class A hold gate first, then fair scheduling (passthrough when Class B is off).
+#[cfg(test)]
 pub fn select_next_pm_admission(
     rt: &OrchestrationRuntime,
     snapshots: &[ProjectCapacitySnapshot],

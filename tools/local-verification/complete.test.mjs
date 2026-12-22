@@ -37,9 +37,9 @@ function sandbox(t) {
   }
   const spawn = (command, args, context) => spawnSync(command, args, { ...options, env: { ...base, ...context } })
   const complete = (args, context) => spawn('sh', [adapter, ...args], context)
-  const refuse = (reason, args, context) => {
+  const refuse = (reason, args, context, status = 1) => {
     const run = complete(args, context)
-    assert.deepEqual([run.status, run.stdout], [1, ''], run.stderr)
+    assert.deepEqual([run.status, run.stdout], [status, ''], run.stderr)
     assert.match(run.stderr, reason)
   }
   const store = project => join(home, '.local/state/agent-flow/afdesk', digest(project))
@@ -67,7 +67,7 @@ function setup(t) {
     assert.equal(run.status, 0, run.stderr)
     assert.deepEqual(JSON.parse(run.stdout), expected)
   }
-  const reject = (reason, input) => box.refuse(reason, ...context(input))
+  const reject = (reason, input, status = 1) => box.refuse(reason, ...context(input), status)
   return { ...box, result, accept, reject, calls: () => readFileSync(log, 'utf8') }
 }
 
@@ -80,12 +80,12 @@ test('every provider completes through one read-only verifier call', t => {
 
 test('every provider is rejected when the verifier fails, skips or is not installed despite a ready payload', t => {
   const { git, reject } = setup(t)
-  const rejectAll = status => {
-    for (const provider of providers) reject(/no accepted evidence/, { args: [provider], status })
+  const rejectAll = (status, exitCode = 1) => {
+    for (const provider of providers) reject(/no accepted evidence/, { args: [provider], status }, exitCode)
   }
-  for (const status of [1, 2, 77]) rejectAll(status)
+  for (const status of [1, 2, 77]) rejectAll(status, 1)
   git('config', '--unset', 'alias.af-verify')
-  rejectAll(0)
+  rejectAll(0, 3)
 })
 
 test('empty, malformed, skipped and mismatched results are rejected', t => {
@@ -111,13 +111,183 @@ test('evidence for a previous commit is rejected after HEAD moves', t => {
 test('invalid context never reaches the verifier', t => {
   const { reject, calls } = setup(t)
   for (const pr of [undefined, '', '0', '07', '-7', '7.0', '7x', ' 7', '7\n', '9'.repeat(16)])
-    reject(/AF_VERIFY_PR/, { context: { AF_VERIFY_PR: pr } })
+    reject(/AF_VERIFY_PR/, { context: { AF_VERIFY_PR: pr } }, 3)
   for (const task of [undefined, '', 'a b', 'a/b', '$(id)', 'a\nb', 'a'.repeat(257)])
-    reject(/AF_VERIFY_TASK/, { context: { AF_VERIFY_TASK: task } })
+    reject(/AF_VERIFY_TASK/, { context: { AF_VERIFY_TASK: task } }, 3)
   for (const project of [undefined, '', '-desk', 'a b', '../desk', 'desk\n', 'a'.repeat(129)])
-    reject(/AF_VERIFY_PROJECT/, { context: { AF_VERIFY_PROJECT: project } })
-  for (const args of [[], ['unknown'], ['Claude'], ['claude', 'codex']]) reject(/usage|unsupported provider/, { args })
+    reject(/AF_VERIFY_PROJECT/, { context: { AF_VERIFY_PROJECT: project } }, 3)
+  for (const args of [[], ['unknown'], ['Claude'], ['claude', 'codex']]) reject(/usage|unsupported provider/, { args }, 3)
   assert.equal(calls(), '')
+})
+
+const verifySourcePath = fileURLToPath(new URL('verify.mjs', import.meta.url))
+
+function extractVerifyCodes(src) {
+  const codes = new Set()
+  const scan = (fnName, pick) => {
+    let idx = 0
+    while ((idx = src.indexOf(fnName, idx)) !== -1) {
+      const start = idx + fnName.length
+      if (idx > 0 && /[A-Za-z0-9_$]/.test(src[idx - 1])) { idx = start; continue }
+      let depth = 1, i = start, quote = null, esc = false, firstComma = -1, lastComma = -1
+      while (i < src.length && depth > 0) {
+        const ch = src[i]
+        if (quote) {
+          if (esc) esc = false
+          else if (ch === '\\') esc = true
+          else if (ch === quote) quote = null
+        } else {
+          if (ch === "'" || ch === '"' || ch === '`') quote = ch
+          else if (ch === '(') depth++
+          else if (ch === ')') depth--
+          else if (ch === ',' && depth === 1) {
+            if (firstComma === -1) firstComma = i
+            lastComma = i
+          }
+        }
+        i++
+      }
+      const raw = pick === 'last'
+        ? (lastComma !== -1 ? src.slice(lastComma + 1, i - 1) : '')
+        : pick === 'first'
+          ? (firstComma !== -1 ? src.slice(start, firstComma) : src.slice(start, i - 1))
+          : src.slice(start, i - 1)
+      const trimmed = raw.trim()
+      const m = trimmed.match(/^'([a-z_][a-z0-9_]*)'$/) || trimmed.match(/^"([a-z_][a-z0-9_]*)"$/) || trimmed.match(/^`([a-z_][a-z0-9_]*)[:$]/)
+      if (m) codes.add(m[1])
+      for (const t of trimmed.matchAll(/\?\s*'([a-z_][a-z0-9_]*)'/g)) codes.add(t[1])
+      idx = start
+    }
+  }
+  scan('check(', 'last')
+  scan('fail(', 'first')
+  scan('throw new Error(', 'all')
+  scan('acquire(', 'last')
+  scan('settle(', 'first')
+  for (const m of src.matchAll(/\bsetTimeout\(stop,\s*[^,]+,\s*'([a-z_]+)'\)/g)) codes.add(m[1])
+  for (const m of src.matchAll(/\?\?\s*'([a-z_]+)'/g)) {
+    if (/fail|error/.test(m[1])) codes.add(m[1])
+  }
+  codes.add('merged_unverified_do_not_retry')
+  codes.add('local_verification_failed')
+  return [...codes].sort()
+}
+
+const unfixableCodes = [
+  'alias_already_in_use',
+  'ambiguous_history',
+  'different_checkout',
+  'different_policy',
+  'foreign_lock',
+  'history_rollback',
+  'history_too_large',
+  'human_review_required',
+  'infra_human_review_required',
+  'install_arguments',
+  'integrity_mismatch',
+  'invalid_arguments',
+  'invalid_checkpoint',
+  'invalid_checkpoint_signature',
+  'invalid_floor',
+  'invalid_floor_signature',
+  'invalid_history',
+  'invalid_history_signature',
+  'invalid_integrity_signature',
+  'invalid_path',
+  'invalid_repository',
+  'invalid_signature',
+  'key_mismatch',
+  'local_only',
+  'managed_target_mismatch',
+  'merge_in_progress',
+  'merge_not_confirmed',
+  'merged_unverified_do_not_retry',
+  'missing_integrity_pin',
+  'missing_managed_context',
+  'missing_signing_key',
+  'project_mismatch',
+  'reservation_not_persisted',
+  'shadow_integrity_mismatch',
+  'unsafe_directory',
+  'wrong_merge',
+  'wrong_origin',
+  'wrong_parent',
+  'wrong_policy'
+].sort()
+
+const fixableCodes = [
+  'base_changed',
+  'changes_requested',
+  'dirty_checkout',
+  'head_mismatch',
+  'incomplete_json',
+  'incomplete_pair',
+  'invalid_finding',
+  'invalid_shadow_summary',
+  'invalid_verdict',
+  'local_verification_failed',
+  'malformed_json',
+  'manifest_mismatch',
+  'manual_diff_required',
+  'merge_base_mismatch',
+  'missing_regressions',
+  'no_reviewable_delta',
+  'not_current',
+  'plan_changed',
+  'pr_mismatch',
+  'review_scope_changed',
+  'review_too_large',
+  'round_mismatch',
+  'shadow_interrupted',
+  'shadow_qa_failed',
+  'shadow_timeout',
+  'shadow_worker_stopped',
+  'target_changed',
+  'verification_in_progress',
+  'verification_tool_failed',
+  'wrong_execution',
+  'wrong_report'
+].sort()
+
+const preflightOnlyCodes = ['project_mismatch']
+
+test('every verify.mjs failure code is classified and matches complete.sh', () => {
+  const verifySrc = readFileSync(verifySourcePath, 'utf8')
+  const emitted = extractVerifyCodes(verifySrc)
+  const classified = [...new Set([...unfixableCodes, ...fixableCodes])].sort()
+  const overlap = unfixableCodes.filter(code => fixableCodes.includes(code))
+  assert.deepEqual(overlap, [])
+  const unclassified = emitted.filter(code => !classified.includes(code))
+  assert.deepEqual(unclassified, [], `unclassified verify.mjs failure codes: ${unclassified.join(', ')}`)
+  const stale = classified.filter(code => !emitted.includes(code) && !preflightOnlyCodes.includes(code))
+  assert.deepEqual(stale, [], `stale failure codes not in verify.mjs: ${stale.join(', ')}`)
+
+  const mutated = verifySrc + "\ncheck(ok, 'brand_new_unclassified_code')\n"
+  const mutatedUnclassified = extractVerifyCodes(mutated).filter(code => !classified.includes(code))
+  assert.deepEqual(mutatedUnclassified, ['brand_new_unclassified_code'])
+
+  const adapterSrc = readFileSync(adapter, 'utf8')
+  const match = adapterSrc.match(/const unfixablePattern = \/\(\?:\^\|\\n\)\(([^)]+)\)\(\?::\|\\r\?\\n\|\$\)\//)
+  assert.ok(match, 'missing unfixablePattern in complete.sh')
+  const configured = match[1].split('|').sort()
+  assert.deepEqual(configured, unfixableCodes)
+})
+
+test('unfixable verifier failures exit 3 while fixable failures exit 1', t => {
+  const { reject, store } = setup(t)
+  const verifierPath = join(store('desk'), 'verify.mjs')
+  const sampleUnfixable = [...unfixableCodes]
+  for (const code of sampleUnfixable) {
+    const emitted = code === 'merged_unverified_do_not_retry' ? `${code}:${'a'.repeat(40)}` : code
+    writeFileSync(verifierPath, `console.error('${emitted}')\nprocess.exit(1)\n`)
+    reject(new RegExp(code), { args: ['claude'] }, 3)
+  }
+  for (const code of fixableCodes) {
+    writeFileSync(verifierPath, `console.error('${code}')\nprocess.exit(1)\n`)
+    reject(new RegExp(code), { args: ['claude'] }, 1)
+  }
+  rmSync(verifierPath)
+  reject(/missing or invalid installation/, { args: ['claude'] }, 3)
 })
 
 test('a task that resembles an option stays an argument', t => {
@@ -136,7 +306,7 @@ writeFileSync(${JSON.stringify(marker)}, '')
 console.log(${JSON.stringify(JSON.stringify(result('claude')))})
 `)
   const unexecuted = input => {
-    reject(/alias\.af-verify is not the verifier installed/, input)
+    reject(/alias\.af-verify is not the verifier installed/, input, 3)
     assert.deepEqual([existsSync(marker), calls()], [false, ''])
   }
   unexecuted({ context: { AF_VERIFY_PROJECT: 'other' } })
@@ -184,13 +354,13 @@ esac
   assert.equal(preflight.status, 0, preflight.stderr)
   assert.deepEqual(JSON.parse(preflight.stdout), { action: 'preflight', installed: true, provider: 'claude' })
   git('config', '--local', 'alias.af-verify', `!'/old/node' '${join(store('desk'), 'verify.mjs')}'`)
-  refuse(/Node path mismatch/, check)
+  refuse(/Node path mismatch/, check, undefined, 3)
   alias(join(store('desk'), 'verify.mjs'))
-  refuse(/not the verifier installed/, check, { AF_VERIFY_PROJECT: 'other' })
+  refuse(/not the verifier installed/, check, { AF_VERIFY_PROJECT: 'other' }, 3)
   const probe = join(store('desk'), 'qa-shadow.mjs')
   const source = readFileSync(probe)
   writeFileSync(probe, '')
-  refuse(/integrity_mismatch/, check)
+  refuse(/integrity_mismatch/, check, undefined, 3)
   writeFileSync(probe, source)
   const key = readFileSync(join(store('desk'), 'signing.pem'))
   const envelope = seal({
@@ -208,9 +378,9 @@ esac
     assert.deepEqual(JSON.parse(run.stdout),
       { number: 7, head, provider, task: 'issue-1880', project: 'desk', action: 'complete', ready: true })
   }
-  refuse(/not_current[^]*no accepted evidence/, ['claude'], { ...local, AF_VERIFY_TASK: 'never-verified' })
-  refuse(/not the verifier installed/, ['claude'], { ...local, AF_VERIFY_PROJECT: 'other' })
-  refuse(/AF_VERIFY_PROJECT/, ['claude'], { ...local, AF_VERIFY_PROJECT: undefined })
+  refuse(/not_current[^]*no accepted evidence/, ['claude'], { ...local, AF_VERIFY_TASK: 'never-verified' }, 1)
+  refuse(/not the verifier installed/, ['claude'], { ...local, AF_VERIFY_PROJECT: 'other' }, 3)
+  refuse(/AF_VERIFY_PROJECT/, ['claude'], { ...local, AF_VERIFY_PROJECT: undefined }, 3)
 
   const marker = join(cwd, 'marker')
   const forged = join(home, 'forged.mjs')
@@ -220,6 +390,6 @@ const [action, provider, number, task] = process.argv.slice(2)
 console.log(JSON.stringify({ number: Number(number), head: '${head}', provider, task, project: 'desk', action, ready: true }))
 `)
   alias(forged)
-  refuse(/not the verifier installed/, ['claude'], { ...local, AF_VERIFY_TASK: 'never-verified' })
+  refuse(/not the verifier installed/, ['claude'], { ...local, AF_VERIFY_TASK: 'never-verified' }, 3)
   assert.equal(existsSync(marker), false)
 })
