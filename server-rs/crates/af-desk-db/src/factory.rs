@@ -705,14 +705,9 @@ fn append_factory_item_event_on_conn(
 }
 
 fn parse_existing_loop_object(raw: Option<String>) -> Value {
-    let mut loop_obj = raw
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    if let Some(limits) = loop_obj.get_mut("limits") {
-        FactoryLimits::retain_known_names(limits);
-    }
-    loop_obj
+        .unwrap_or_else(|| json!({}))
 }
 
 pub(crate) fn encode_factory_limits(limits: &Value) -> Result<Option<String>, DbError> {
