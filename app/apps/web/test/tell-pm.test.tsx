@@ -1,0 +1,172 @@
+import type { Session } from "@codeden/contracts";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AssistantMessage } from "@/components/thread/messages";
+import { SideChatTellPm } from "@/components/workbench/side-chat-tell-pm";
+import type { CodeDenClient } from "@/lib/api/client";
+import { createMockClient } from "@/lib/api/mock";
+import { lastFinishedAnswer } from "@/lib/tell-pm";
+import type { TranscriptState } from "@/lib/transcript/reducer";
+import { useConnectionStore } from "@/stores/connection";
+import { useLocaleStore } from "@/stores/locale";
+import { renderWithClient } from "./utils";
+
+const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }));
+vi.mock("sonner", () => ({ toast }));
+
+const turn = (id: string, status: "running" | "completed" | "failed") => ({
+  id,
+  threadId: "root",
+  status,
+  startedAt: null,
+  completedAt: null,
+  error: null,
+});
+
+const transcript = (answers: [string, "running" | "completed" | "failed"][]) =>
+  ({
+    sessionId: "s",
+    seq: 1,
+    rootThreadId: "root",
+    threads: { root: { id: "root", turnIds: [], itemIds: answers.map((_, i) => `i${i}`) } },
+    turns: Object.fromEntries(answers.map(([, status], i) => [`t${i}`, turn(`t${i}`, status)])),
+    items: Object.fromEntries(
+      answers.map(([text], i) => [
+        `i${i}`,
+        {
+          item: { id: `i${i}`, kind: "assistant_message", status: "completed", text },
+          turnId: `t${i}`,
+          threadId: "root",
+        },
+      ]),
+    ),
+  }) as unknown as TranscriptState;
+
+async function setup() {
+  const client = createMockClient();
+  const session = (await client.getSnapshot()).sessions.find(
+    (s) => s.role === "agent" && s.projectId && !s.archivedAt && !s.forkedFrom,
+  ) as Session;
+  const send = vi
+    .spyOn(client.orchestration, "send")
+    .mockResolvedValue({ sessionId: "s-pm", status: "sent" });
+  return { client, session, send };
+}
+
+const withSession = (client: CodeDenClient, session: Session): CodeDenClient => ({
+  ...client,
+  getSnapshot: async () => {
+    const snapshot = await client.getSnapshot();
+    return {
+      ...snapshot,
+      sessions: snapshot.sessions.map((s) => (s.id === session.id ? session : s)),
+    };
+  },
+});
+
+const showMenu = async (client: CodeDenClient, session: Session, text = "첫 줄\n둘째 줄") => {
+  renderWithClient(
+    <AssistantMessage
+      item={{ id: "a1", kind: "assistant_message", status: "completed", text }}
+      streaming={false}
+      sessionId={session.id}
+      menuTurnId="turn-1"
+    />,
+    client,
+    { withRouter: true },
+  );
+  fireEvent.keyDown(await screen.findByRole("button", { name: "답변 더 보기" }), { key: "Enter" });
+  await screen.findByRole("menuitem", { name: "대화 번호" });
+};
+
+beforeEach(() => act(() => useLocaleStore.getState().setLanguage("ko")));
+afterEach(() => {
+  cleanup();
+  useConnectionStore.setState({ disconnected: false });
+  vi.restoreAllMocks();
+  toast.success.mockClear();
+  toast.error.mockClear();
+});
+
+describe("handing an answer to the PM", () => {
+  it("sends the whole answer with the chat it came from, once", async () => {
+    const { client, session, send } = await setup();
+    const long = `${"가".repeat(3_000)}\n끝`;
+    await showMenu(client, session, long);
+    fireEvent.click(screen.getByRole("menuitem", { name: "새 작업으로 맡기기" }));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+    expect(send).toHaveBeenCalledTimes(1);
+    const [role, projectId, input, whenBusy] = send.mock.calls[0] ?? [];
+    expect([role, projectId, whenBusy]).toEqual(["pm", session.projectId, "queue"]);
+    expect(input?.text).toContain("새 작업을 맡아 주세요");
+    expect(input?.text).toContain(session.id);
+    expect(input?.text).toContain(`> ${"가".repeat(3_000)}\n> 끝`);
+    expect(toast.success.mock.calls[0]?.[1].description).toBe("PM이 읽고 답하기 시작해요.");
+  });
+
+  it("says the PM reads it later when it is still answering", async () => {
+    const { client, session, send } = await setup();
+    send.mockResolvedValue({ sessionId: "s-pm", status: "queued" });
+    await showMenu(client, session);
+    fireEvent.click(screen.getByRole("menuitem", { name: "새 작업으로 맡기기" }));
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    expect(toast.success.mock.calls[0]?.[1].description).toBe("PM이 하던 답변을 마치면 읽어요.");
+  });
+
+  it("sends nothing while disconnected", async () => {
+    const { client, session, send } = await setup();
+    await showMenu(client, session);
+    act(() => useConnectionStore.setState({ disconnected: true }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "새 작업으로 맡기기" }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a chat without a project", { projectId: null }],
+    ["an archived chat", { archivedAt: "2026-12-23T00:00:00.000Z" }],
+    ["the PM's own chat", { role: "pm" }],
+  ] as const)("is not offered in %s", async (_name, change) => {
+    const { client, session } = await setup();
+    const changed = { ...session, ...change } as Session;
+    await showMenu(withSession(client, changed), changed);
+    expect(screen.queryByRole("menuitem", { name: "새 작업으로 맡기기" })).toBeNull();
+  });
+});
+
+describe("telling the PM what a side chat found", () => {
+  it("picks the last answer that finished", () => {
+    expect(lastFinishedAnswer(undefined)).toBeNull();
+    expect(lastFinishedAnswer(transcript([["하나", "failed"]]))).toBeNull();
+    expect(
+      lastFinishedAnswer(
+        transcript([
+          ["하나", "completed"],
+          ["둘", "completed"],
+          ["셋", "running"],
+        ]),
+      ),
+    ).toEqual({ id: "i1", text: "둘" });
+  });
+
+  it("names the chat it was asked from and does not offer the same answer twice", async () => {
+    const { client, session, send } = await setup();
+    const side = {
+      ...session,
+      id: "s-side",
+      title: "Side chat",
+      forkedFrom: { sessionId: session.id, checkpoint: null, kind: "side_chat" },
+    } as Session;
+    renderWithClient(
+      <SideChatTellPm session={side} transcript={transcript([["하나", "completed"]])} />,
+      client,
+      { withRouter: true },
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "PM 대화에 알려 주기" }));
+    expect(await screen.findByRole("button", { name: /PM에게 알려 줬어요/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "PM 대화에 알려 주기" })).toBeNull();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[2].text).toContain(session.id);
+    expect(send.mock.calls[0]?.[2].text).toContain("> 하나");
+  });
+});

@@ -10,6 +10,7 @@ import { statusLabel } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useEarlierTurns, useSessionLookup, useTranscript } from "@/lib/queries";
 import { activeTurn } from "@/lib/transcript/reducer";
+import { SideChatTellPm } from "./side-chat-tell-pm";
 
 const UNTITLED = "Side chat";
 
@@ -97,6 +98,11 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
 
       {session && (
         <div className="border-t border-border pt-2">
+          {transcript && !running && (
+            <div className="flex justify-end px-3 empty:hidden">
+              <SideChatTellPm key={session.id} session={session} transcript={transcript} />
+            </div>
+          )}
           <SessionComposer session={session} running={running} allowSideChat={false} compact />
         </div>
       )}

@@ -103,6 +103,26 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await expect(box).toHaveValue("> 정원에서 신청한 사람 수를 빼요.\n\n");
     await expect(side.getByRole("button", { name: "입력 도구" })).toHaveCount(0);
 
+    const pmTexts = async () => {
+      const pm = (await api("GET", "/snapshot")).sessions.find(
+        (s: { role: string }) => s.role === "pm",
+      );
+      return pm ? JSON.stringify(await api("GET", `/sessions/${pm.id}`)) : "";
+    };
+    await side.getByRole("button", { name: "PM 대화에 알려 주기" }).click();
+    await expect(
+      side.getByRole("button", { name: "PM에게 알려 줬어요 · 대화 열기" }),
+    ).toBeVisible();
+    await expect.poll(pmTexts).toContain("잠깐 물어보고 받은 답변이에요");
+    await page.screenshot({ path: info.outputPath("told-pm.png") });
+    await reply.hover();
+    await main.getByRole("button", { name: "답변 더 보기" }).click();
+    await page.getByRole("menuitem", { name: "새 작업으로 맡기기" }).click();
+    await expect(page.getByText("PM에게 새 작업으로 부탁했어요")).toBeVisible();
+    await expect.poll(pmTexts).toContain("아래 답변을 바탕으로 새 작업을 맡아 주세요");
+    expect(await pmTexts()).toContain(session.id);
+    expect(await turnCount(session.id)).toBe(1);
+
     await main.getByRole("button", { name: "입력 도구" }).click();
     await page.getByRole("menuitem", { name: /잠깐 물어보기/ }).click();
     await expect.poll(async () => (await sideChats()).length).toBe(2);
@@ -112,6 +132,9 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await expect(page.getByRole("dialog").getByTestId("side-chat-panel")).toBeVisible();
     await page.screenshot({ path: info.outputPath("side-narrow.png"), animations: "disabled" });
     await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${server.url}/projects/${project.id}/pm`);
+    await expect(page.getByText("새 작업을 맡아 주세요", { exact: false }).first()).toBeVisible();
+    await page.screenshot({ path: info.outputPath("pm-chat.png") });
     await page.goto(`${server.url}/projects/${project.id}`);
     await expect(page.getByText("남은 자리", { exact: false }).first()).toBeVisible();
     await expect(page.getByText("마감일이 없으면?")).toHaveCount(0);

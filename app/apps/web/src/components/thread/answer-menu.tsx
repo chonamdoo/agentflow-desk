@@ -1,5 +1,5 @@
-import type { Session } from "@codeden/contracts";
-import { Braces, Copy, Ellipsis, FileText, Hash, TextQuote } from "lucide-react";
+import { isSideChatSession, type Session } from "@codeden/contracts";
+import { Braces, Copy, Ellipsis, FileText, Hash, ListPlus, TextQuote } from "lucide-react";
 import { useRef } from "react";
 import { SideChatMenuItem } from "@/components/composer/side-chat-item";
 import {
@@ -13,8 +13,10 @@ import {
 import { copyWithFeedback } from "@/lib/copy";
 import { useI18n } from "@/lib/i18n";
 import { useProjectArchived, useSession } from "@/lib/queries";
+import { quoteText } from "@/lib/quote";
 import { useSessionActions } from "@/lib/session-actions";
 import { useSideChatEntry } from "@/lib/side-chat";
+import { useTellPm } from "@/lib/tell-pm";
 import { getDraft, useComposerStore } from "@/stores/composer";
 
 const QUOTE_LIMIT = 2_000;
@@ -23,11 +25,7 @@ export function quoteAnswer(answer: string, draft: string): string {
   const trimmed = answer.trim();
   const kept =
     trimmed.length > QUOTE_LIMIT ? `${trimmed.slice(0, QUOTE_LIMIT).trimEnd()}…` : trimmed;
-  const quote = kept
-    .split("\n")
-    .map((line) => `> ${line}`.trimEnd())
-    .join("\n");
-  return `${quote}\n\n${draft}`;
+  return `${quoteText(kept)}\n\n${draft}`;
 }
 
 export function AnswerMenu({
@@ -89,6 +87,8 @@ function AnswerMenuItems({
   const { t } = useI18n();
   const actions = useSessionActions(session);
   const sideChat = useSideChatEntry(session);
+  const pm = useTellPm(session);
+  const delegable = pm.available && session.role === "agent" && !isSideChatSession(session);
   const projectArchived = useProjectArchived(session.projectId);
   const writable = !session.archivedAt && !projectArchived;
   const quote = () => {
@@ -107,6 +107,14 @@ function AnswerMenuItems({
           </DropdownMenuItem>
           {sideChat.available && (
             <SideChatMenuItem entry={sideChat} turnId={turnId} label="sideChat.askAside" />
+          )}
+          {delegable && (
+            <DropdownMenuItem
+              onSelect={() => pm.tell({ kind: "task", about: session, answer: text })}
+            >
+              <ListPlus aria-hidden="true" />
+              {t("tellPm.task")}
+            </DropdownMenuItem>
           )}
           <DropdownMenuSeparator />
         </>
