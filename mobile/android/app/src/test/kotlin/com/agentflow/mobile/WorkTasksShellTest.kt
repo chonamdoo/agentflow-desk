@@ -71,6 +71,7 @@ class WorkTasksShellTest {
     @Volatile private var sendOpen = false
     @Volatile private var proposed = false
     @Volatile private var plansStatus = 200
+    @Volatile private var tasksStatus = 200
     @Volatile private var socket: WebSocket? = null
 
     private val store by lazy {
@@ -149,7 +150,11 @@ class WorkTasksShellTest {
                            "capabilities":{"schema":1,"items":{"sessions.pm_work_tasks":{"state":"$capability"}}}}""",
                     )
                     path == "/api/bots/status" -> MockResponse().setBody("""{"estop":false}""")
-                    path == "/api/sessions/s-pm/work-tasks" -> MockResponse().setBody(tasks())
+                    path == "/api/sessions/s-pm/work-tasks" -> if (tasksStatus == 200) {
+                        MockResponse().setBody(tasks())
+                    } else {
+                        MockResponse().setResponseCode(tasksStatus).setBody("""{"error":{"code":"http_$tasksStatus","message":"denied"}}""")
+                    }
                     path == "/api/sessions/s-pm/work-tasks/t-dev/resume" -> {
                         paused = false
                         MockResponse().setBody("{}")
@@ -246,6 +251,37 @@ class WorkTasksShellTest {
         composeRule.waitForIdle()
         assertTrue(composeRule.onAllNodesWithTag("work-tasks-strip").fetchSemanticsNodes().isEmpty())
         assertTrue(requests.none { "work-tasks" in it })
+    }
+
+    @Test
+    fun aRefusedPhoneIsToldItHasNoPermissionInsteadOfSeeingNoTasks() {
+        tasksStatus = 403
+        launch()
+        awaitText("이 프로젝트의 작업을 볼 권한이 없어요")
+        composeRule.onNodeWithTag("work-tasks-strip").assertDoesNotExist()
+        composeRule.onNodeWithTag("work-tasks-retry").assertDoesNotExist()
+    }
+
+    @Test
+    fun losingPermissionHidesTheTasksThatWereShown() {
+        launch()
+        awaitText("확인 필요 2 · 작업 5개")
+        composeRule.waitUntil(10_000) { socket != null }
+        tasksStatus = 403
+        socket!!.send("""{"type":"work_tasks","action":"updated","projectId":"p","sessionId":"s-pm","revision":"0000000000000009","at":"2026-12-23T00:00:00Z"}""")
+        awaitText("이 프로젝트의 작업을 볼 권한이 없어요")
+        composeRule.onNodeWithTag("work-tasks-strip").assertDoesNotExist()
+    }
+
+    @Test
+    fun aFailedFirstLoadCanBeRetried() {
+        tasksStatus = 500
+        launch()
+        awaitText("작업을 불러오지 못했어요")
+        tasksStatus = 200
+        composeRule.onNodeWithTag("work-tasks-retry").performClick()
+        awaitText("확인 필요 2 · 작업 5개")
+        composeRule.onNodeWithTag("work-tasks-failed").assertDoesNotExist()
     }
 
     @Test

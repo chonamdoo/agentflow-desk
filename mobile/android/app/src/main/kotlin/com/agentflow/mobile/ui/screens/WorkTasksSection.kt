@@ -66,6 +66,7 @@ class WorkTasksUi(
     val onOpenTask: (WorkTask) -> Unit,
     val onOpenPm: () -> Unit,
     val onResume: (WorkTask) -> Unit,
+    val onReload: () -> Unit,
     val onReloadDetail: () -> Unit,
     val onAnswer: (task: WorkTask, requestId: String, answer: WorkTaskAnswer) -> Unit,
 ) {
@@ -80,7 +81,12 @@ private fun StatusDot(tone: StatusTone) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun WorkTasksStrip(ui: WorkTasksUi, currentSessionId: String, canWrite: Boolean, modifier: Modifier = Modifier) {
-    val board = ui.state.board?.takeIf { it.isShown } ?: return
+    val board = ui.state.board
+    if (board == null) {
+        WorkTasksUnavailable(ui, modifier)
+        return
+    }
+    if (!board.isShown) return
     val tokens = AgentFlowTokens.colors
     var open by rememberSaveable(board.sessionId) { mutableStateOf(false) }
     val shape = RoundedCornerShape(AgentFlowRadius.lg)
@@ -123,6 +129,28 @@ internal fun WorkTasksStrip(ui: WorkTasksUi, currentSessionId: String, canWrite:
                 SheetHeaderBar(title = "작업", onClose = close)
                 WorkTaskList(ui, board, currentSessionId, canWrite, close)
             }
+        }
+    }
+}
+
+@Composable
+private fun WorkTasksUnavailable(ui: WorkTasksUi, modifier: Modifier) {
+    val error = ui.state.error
+    if (!ui.state.refused && error == null) return
+    Column(
+        modifier.fillMaxWidth().padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+    ) {
+        if (ui.state.refused) {
+            NoticeBox(
+                "작업을 볼 수 없어요",
+                "이 휴대폰에는 이 프로젝트의 작업을 볼 권한이 없어요. Mac에서 확인해 주세요.",
+                Modifier.testTag("work-tasks-refused"),
+                tone = NoticeTone.WARN,
+            )
+        } else if (error != null) {
+            NoticeBox("작업을 불러오지 못했어요", error, Modifier.testTag("work-tasks-failed"), tone = NoticeTone.WARN)
+            SecondaryActionButton("다시 불러오기", ui.onReload, Modifier.testTag("work-tasks-retry"))
         }
     }
 }

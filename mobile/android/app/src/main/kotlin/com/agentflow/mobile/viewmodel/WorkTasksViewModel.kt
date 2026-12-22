@@ -28,10 +28,12 @@ import kotlinx.coroutines.launch
 
 @Immutable
 data class WorkTasksUiState(
+    val pmSessionId: String? = null,
     val board: WorkTaskBoard? = null,
     val unreadPmAnswers: Int = 0,
     val resumingTaskId: String? = null,
     val error: String? = null,
+    val refused: Boolean = false,
     val detail: WorkTaskDetail? = null,
     val detailError: String? = null,
     val answeringRequestId: String? = null,
@@ -72,7 +74,7 @@ class WorkTasksViewModel @Inject constructor(
         loadJob?.cancel()
         eventsJob?.cancel()
         forgetDetails()
-        _state.value = WorkTasksUiState()
+        _state.value = WorkTasksUiState(next?.pmSessionId)
         if (next == null) return
         eventsJob = viewModelScope.launch {
             realtime.observeEvents().collect { event ->
@@ -98,12 +100,21 @@ class WorkTasksViewModel @Inject constructor(
                     if (binding != current) return@onSuccess
                     if (board == null) {
                         forgetDetails()
-                        _state.value = WorkTasksUiState()
+                        _state.value = WorkTasksUiState(current.pmSessionId)
                     } else {
                         show(board)
                     }
                 }
-                .onFailure { error -> if (binding == current) _state.update { it.copy(error = error.message) } }
+                .onFailure { error ->
+                    if (binding != current) return@onFailure
+                    val status = (error as? ParityFailureException)?.httpStatus
+                    if (status == 403) {
+                        forgetDetails()
+                        _state.value = WorkTasksUiState(current.pmSessionId, refused = true)
+                    } else if (status != null || _state.value.board != null) {
+                        _state.update { it.copy(error = error.message) }
+                    }
+                }
         }
     }
 
@@ -192,7 +203,7 @@ class WorkTasksViewModel @Inject constructor(
         val seen = if (viewingSessionId == board.sessionId) board.pmAnswerCount else seenPmAnswers ?: board.pmAnswerCount
         seenPmAnswers = seen
         _state.update {
-            it.copy(board = board, unreadPmAnswers = (board.pmAnswerCount - seen).coerceAtLeast(0), error = null)
+            it.copy(board = board, unreadPmAnswers = (board.pmAnswerCount - seen).coerceAtLeast(0), error = null, refused = false)
         }
         loadDetail(board)
         loadPlans(board)

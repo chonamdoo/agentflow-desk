@@ -1047,7 +1047,7 @@ fun AgentFlowAppShell(
                         } else {
                             null
                         },
-                        workTasks = if (pmSessionId != null && workTasksState.board?.sessionId == pmSessionId) {
+                        workTasks = if (pmSessionId != null && workTasksState.pmSessionId == pmSessionId) {
                             WorkTasksUi(
                                 state = workTasksState,
                                 nowMs = nowMs,
@@ -1062,6 +1062,7 @@ fun AgentFlowAppShell(
                                     }
                                 },
                                 onResume = workTasksViewModel::resume,
+                                onReload = workTasksViewModel::refresh,
                                 onReloadDetail = workTasksViewModel::reloadDetail,
                                 onAnswer = { task, requestId, answer ->
                                     workTasksViewModel.answer(task, requestId, answer, projectSessionViewModel::refresh)
