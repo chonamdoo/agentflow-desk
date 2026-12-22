@@ -50,7 +50,7 @@ esac
 case "$latest" in
   *hold-open*)
     : > "__ROOT__/held"
-    while [ ! -f "__ROOT__/release" ]; do sleep 0.05; done
+    while [ -d "__ROOT__" ] && [ ! -f "__ROOT__/release" ]; do sleep 0.05; done
     ;;
 esac
 write=1000
@@ -69,8 +69,12 @@ struct Desk {
 
 impl Drop for Desk {
     fn drop(&mut self) {
+        let _ = fs::write(self.root.join("release"), "");
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if std::thread::panicking() {
+            let _ = fs::remove_dir_all(&self.root);
+        }
     }
 }
 
@@ -82,6 +86,8 @@ fn launch(root: &Path, class_b_off: bool) -> (Child, u16) {
         af_desk_db::test_support::migrations_dir(),
     )
     .env("HOME", root.join("home"))
+    .env("PATH", "/usr/bin:/bin")
+    .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
     .env("AFDESK_TEST_PROVIDER_BIN", root.join("provider.sh"))
     .env_remove("CLAUDE_CONFIG_DIR")
     .env_remove("AF_B_OFF")
