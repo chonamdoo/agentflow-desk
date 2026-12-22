@@ -290,11 +290,17 @@
 
 ### 10.1 미배선·보류 웹 표면 숨김 (ADR-0035 §5, PR9)
 
-소유자 결정 3과 ADR-0035 §5·`CONTRACTS.md` §28에 따라 웹에서 미배선·보류 상태인 11개 표면을 서버 능력 표지(`unavailable(disabled)`)로 가립니다. 코드·DB 열·설정 키는 지우지 않으며, 효과 여정이 통과하는 후속 PR(PR17 이후)에서 표지를 켭니다.
+소유자 결정 3과 ADR-0035 §5·`CONTRACTS.md` §28에 따라 웹에서 미배선·보류 상태인 10개 표면을 서버 능력 표지(`unavailable(disabled)`)로 가립니다. 코드·DB 열·설정 키는 지우지 않으며, 효과 여정이 통과하는 후속 PR(PR17 이후)에서 표지를 켭니다.
+
+워크플로의 AI·검토·위임 단계(`bots.workflow_handoff_steps`, ADR-0035 §5.1 (L186))는 조건부 표시이므로 아래 표에 넣지 않습니다. 현재 서버 표지 행(`server-rs/crates/af-desk-server/src/capability/bots.rs`)의 상태는 `available`입니다.
+
+- `testid:workflow-add-step-kind`의 `delegate_af` 선택지는 `isCapabilityAvailable`이 `bots.workflow_handoff_steps`를 사용 가능으로 판정할 때만 보입니다. 판정이 거짓이면 숨깁니다.
+- `ai`·`review` 선택지는 표지 상태와 무관하게 항상 숨깁니다(`UNSUPPORTED_STEP_KINDS`).
+- 서버는 `server-rs/crates/af-desk-server/src/features/af_cli/delegation.rs:1261–1262`에서 `delegate_af`를 표지가 `available`일 때만 실행 가능으로, `ai`·`review`를 항상 실행 불가로 판정합니다.
+- 승인은 완료가 아닙니다. 검증이 없는 `delegate_af` 성공 단계는 "승인 기록 · 코딩 검증 미확인"으로 표시합니다.
 
 | 기능 | 능력 표지 ID | 숨긴 선택자 | ADR §5 근거 | 상태 |
 |---|---|---|---|---|
-| 워크플로의 AI·검토·위임 단계 | `bots.workflow_handoff_steps` | `testid:workflow-add-step-kind` 내 `ai`·`review`·`delegate_af` 선택지 (hidden: `bots.workflow_handoff_steps`) | ADR-0035 §5.1 (L186) | `hidden` |
 | 워크플로의 트리거·스킬 지정 | `bots.workflow_triggers_skills` | `testid:workflow-trigger-section`, `testid:workflow-skills-section` 및 카드 트리거 표시 (hidden: `bots.workflow_triggers_skills`) | ADR-0035 §5.1 (L187) | `hidden` |
 | 루틴의 "깨어나면 한 번 실행" | `bots.routine_run_once_on_wake` | `testid:routine-missed-policy-select` 내 `run_once_on_wake` 선택지 (신규 기본값 `skip`, 기존 저장값 편집 시 보존; hidden: `bots.routine_run_once_on_wake`) | ADR-0035 §5.1 (L208) | `hidden` |
 | 자동화 확장 가드 (`maxConcurrent`·`maxPerDay`·`quietHours`·`catchUpMissed`) | `automations.extended_guards` | `testid:automation-extended-guards` (`overlapPolicy`만 표시; hidden: `automations.extended_guards`) | ADR-0035 §5.1 (L191–L192) | `hidden` |
@@ -308,11 +314,17 @@
 
 ### 10.2 미배선·보류 Mac 앱(GPUI) 표면 숨김 (ADR-0035 §5, PR10)
 
-소유자 결정 3과 ADR-0035 §5·`CONTRACTS.md` §28에 따라 Mac 앱(`experiments/desk-gpui/`)에서 화면이 존재하는 8개 미배선·보류 표면을 서버 정본 능력 표지(`unavailable(disabled)`)로 가립니다(`bots.routine_run_once_on_wake`·`automations.extended_guards`·`channels.webhook_bot_wake`는 Mac 앱에 해당 화면이 없어 해당 없음). 코드·DB 열·설정 키는 지우지 않으며, 효과 여정이 통과하는 후속 PR(PR17 이후)에서 표지를 켭니다.
+소유자 결정 3과 ADR-0035 §5·`CONTRACTS.md` §28에 따라 Mac 앱(`experiments/desk-gpui/`)에서 화면이 존재하는 7개 미배선·보류 표면을 서버 정본 능력 표지(`unavailable(disabled)`)로 가립니다(`bots.routine_run_once_on_wake`·`automations.extended_guards`·`channels.webhook_bot_wake`는 Mac 앱에 해당 화면이 없어 해당 없음). 코드·DB 열·설정 키는 지우지 않으며, 효과 여정이 통과하는 후속 PR(PR17 이후)에서 표지를 켭니다.
+
+워크플로의 AI·검토·위임 단계(`bots.workflow_handoff_steps`, ADR-0035 §5.1 (L186))는 조건부 표시이므로 아래 표에 넣지 않습니다. 현재 서버 표지 행(`server-rs/crates/af-desk-server/src/capability/bots.rs`)의 상태는 `available`입니다.
+
+- `gpui-id:wf-add-step-palette`의 `ai`·`review`·`delegate_af` 추가 칩은 표지가 `available`일 때 모두 보입니다.
+- 표지가 `unavailable(disabled)`이거나 능력 목록을 받지 못하면 세 칩을 모두 숨기고, 세 단계의 추가 요청도 반영하지 않습니다.
+- 칩이 보여도 실행 가능을 뜻하지 않습니다. 서버는 `server-rs/crates/af-desk-server/src/features/af_cli/delegation.rs:1261–1262`에서 `ai`·`review`를 항상 실행 불가로, `delegate_af`를 표지가 `available`일 때만 실행 가능으로 판정합니다.
+- 승인은 완료가 아닙니다.
 
 | 기능 | 능력 표지 ID | 숨긴 선택자 | ADR §5 근거 | 상태 |
 |---|---|---|---|---|
-| 워크플로의 AI·검토·위임 단계 | `bots.workflow_handoff_steps` | `gpui-id:wf-add-step-palette` 내 `ai`·`review`·`delegate_af` 추가 칩 (hidden: `bots.workflow_handoff_steps`) | ADR-0035 §5.1 (L186) | `hidden` |
 | 워크플로의 트리거·스킬 지정 | `bots.workflow_triggers_skills` | `gpui-id:wf-trigger-section`, `gpui-id:wf-cron-field`, `gpui-id:wf-skills-section` (hidden: `bots.workflow_triggers_skills`) | ADR-0035 §5.1 (L187) | `hidden` |
 | 단계별 모델 설정·배지 | `af.stage_models` | `gpui-id:af-wf-model-default-card`, `gpui-id:af-step-model-section`, `gpui-id:af-start-model-source-badge` 및 흐름·단계 모델 배지(자동 미리 채움 중단, 저장 값 보존; hidden: `af.stage_models`) | ADR-0035 §5.1 (L197) | `hidden` |
 | 리뷰 패널·구독 슬롯·실행 리뷰어 배지 | `af.parallel_review` | `gpui-id:af-review-panel`, `gpui-id:af-review-subscription-summary`, `gpui-id:af-review-refresh-status`, `gpui-id:af-review-parallel-1`, `gpui-id:af-review-parallel-2`, `gpui-id:af-review-degraded-notice`, `gpui-id:af-review-floor-toggle`, `gpui-id:af-review-stage-summary`, `gpui-id:af-review-preflight-banner`, `gpui-id:af-run-reviewers`, `gpui-id:af-run-review-independence` (hidden: `af.parallel_review`) | ADR-0035 §5.1 (L198) | `hidden` |
@@ -350,3 +362,334 @@
 | Web (작업 상세·검색) | `testid:project-work-section-tabs`, `testid:work-section-tab-tasks`, `testid:project-work-scroll`, `testid:project-work-drawer`, `testid:project-work-drawer-toggle`, `testid:project-work-drawer-topbar-close`, `testid:af-task-count`, `testid:af-task-search-input`, `testid:af-task-search-clear`, `testid:af-task-state-filter`, `testid:af-cards-search-empty`, `testid:af-task-search-reset`, `testid:af-run-panel-close`, `testid:af-run-detail-refresh`, `testid:af-run-detail-missing`, `testid:af-run-detail-retry` | 프로젝트 작업 탭(`?tab=work`), 격리 로컬 서버 | 상단 3목록 선택기(`testid:project-work-section-tabs`: `testid:work-section-tab-tasks`·`testid:github-tab-issues`·`testid:github-tab-prs`)로 대량 작업을 건너뛰고 즉시 전환 → 카드 제목(`af-card-title-{key}`)·실행 번호(`af-card-select-run-{run}`)로 `testid:project-work-drawer` 열기(실행 없는 카드·행 액션은 대체 열기 금지) → 넓은 화면 `testid:project-work-drawer-toggle`·좁은 화면 모달 상단 `testid:project-work-drawer-topbar-close`·패널 `testid:af-run-panel-close`·`Esc` 모두 선택을 비워 원클릭 재열기와 포커스·스크롤 복원 → `testid:af-task-search-input`·`testid:af-task-state-filter`·`testid:af-task-search-clear`·`testid:af-task-search-reset`으로 동명 작업 구분(IME 조합 `Enter` 무시, 다중 일치 `Enter`→`↓`→`Enter`) → 누락·오류 시 `testid:af-run-detail-retry`·`testid:af-run-detail-refresh`는 읽기 전용 `GET`만 수행 |
 | Web (이슈·PR 탐색) | `testid:project-github`, `testid:github-tab-issues`, `testid:github-tab-prs`, `testid:github-sync-btn`, `testid:github-search-input`, `testid:github-search-clear`, `testid:github-issue-label-filter`, `testid:github-pr-review-filter`, `testid:github-assignee-chip`, `testid:github-scope-notice`, `testid:github-pagination`, `testid:github-page-prev`, `testid:github-page-next`, `testid:github-list-retry`, `testid:github-reset-filters`, `testid:github-issue-row`, `testid:github-pr-row`, `testid:issue-detail-dialog`, `testid:issue-detail-retry`, `testid:issue-detail-start`, `testid:pr-detail-dialog`, `testid:pr-detail-retry` | GitHub 원격이 연결된 프로젝트 작업 탭 | `testid:github-tab-issues`·`testid:github-tab-prs` 분리 탭과 상태 버튼(`github-state-{open\|closed\|all}`)·`testid:github-search-input`·`testid:github-issue-label-filter`·`testid:github-pr-review-filter`·`testid:github-assignee-chip`·`testid:github-sync-btn`으로 탐색 → 50건 페이지네이션(`testid:github-page-prev`·`github-page-{n}`·`testid:github-page-next`)과 동기화 범위 안내(`testid:github-scope-notice`) 표시 → 이슈 상세 버튼(`issue-detail-open-{number}`)·PR 행 클릭 시 `testid:issue-detail-dialog`·`testid:pr-detail-dialog` 열림(`testid:issue-detail-start`는 사전 확인 모달만 오픈) → 실패 시 `testid:github-list-retry`·`testid:issue-detail-retry`·`testid:pr-detail-retry`는 읽기 전용 `GET` 재시도만 수행, 프로젝트·탭 전환 후 검색·필터·페이지·스크롤 복원 |
 | Server API | `api:/api/snapshot`, `api:/api/github/connection`, `api:/api/projects`, `api:/api/prs` | 인증된 세션, 합성 `af`/`gh` 스텁 | 작업 상세 다시 조회는 `GET /api/snapshot`만 호출하며, 이슈·PR 목록·상세 조회는 읽기 전용 `GET`으로 처리(머지·세션 시작 등 쓰기 호출 0건) |
+
+## 13. 웹 조작 참조
+
+기존 §0 공통 사전 조건을 그대로 적용합니다. 이 절은 정적 QA 안내이며 실제로 측정한 성공 결과가 아닙니다. 확인은 격리된 일회용 데이터로만 하고, 실제 자격 증명, 실제 외부 전송, 유료 호출은 사용하지 않습니다. 격리된 외부 대상(저장소·채널)이라도 실제 외부 서비스로 보내는 것은 허용하지 않습니다. 외부로 보내는 조작은 로컬 가짜 수신기 또는 가짜 전송 계층과 가상의 테스트 자격 증명이 있을 때만 실행합니다. 조건부 조작은 필요한 권한과 기능 활성화, 안전 장치 확인이 모두 갖춰졌을 때만 실행합니다. 하나라도 빠지면 조작을 실행하지 않고 비활성 또는 차단 상태만 확인합니다.
+
+### 13.1 코딩 작업 시작·흐름 편집·카드 제어·잠금·주변 설정 조작
+
+토스트와 배너는 요청 응답 표시일 뿐 작업 완료의 증거가 아니다.
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 작업판 머리 | `testid:af-action-new-task` | 카드가 없으면 빈 안내 안, 있으면 목록 머리. 연결 끊김, 일반이 아닌 호스트 모드, 403 거부 뒤 읽기 전용이면 비활성 | "새 작업 시작"을 누른다. 이전 거부 안내 없이 "새 AgentFlow 작업 시작" 창이 열린다. |
+| 작업판 머리 | `testid:af-action-edit-workflows` | 잠금 조건 없이 늘 활성 | "작업 흐름 편집"을 누른다. 흐름 지정 없이 "코딩 작업 흐름 편집" 창이 열린다. |
+| 설정 코딩 작업 흐름 카드 | `testid:settings-workflow-project-select`, `testid:settings-edit-workflows-btn` | 대상 목록은 후보 프로젝트 2개 이상일 때만 표시. 후보가 없으면 버튼 비활성 | 프로젝트를 고르고 "작업 흐름 편집"을 누른다. 고른 프로젝트(미선택이면 첫 프로젝트)의 편집 창이 열린다. |
+| 시작 창 제목·내용 | `testid:af-task-title-input`, `testid:af-task-desc-input` | 새 작업이면 빈 칸. 카드 "다시 시작"으로 열면 카드 제목이나 카드 키로 채움 | 두 칸에 가짜 테스트 문구를 입력한다. 입력한 문구가 그대로 보인다. |
+| 시작 창 작업 흐름 | `testid:af-task-composition-select` | "이 저장소의 흐름" 묶음은 엔진이 사용자 정의 흐름을 지원하고 항목이 있을 때만 표시 | 다른 흐름을 고른다. 미리보기가 바뀐다. 단계별 모델 기능이 켜진 서버면 흐름 기본 모델이 다시 적용된다. |
+| 시작 창 프로바이더 | `testid:af-task-provider-select` | 시작 창 열림 | 프로바이더나 프리셋을 바꾼다. 모델과 추론 강도 선택이 비워진다. 단계별 모델 기능이 켜진 서버면 "이 실행에서 직접 변경됨" 배지가 보인다. |
+| 시작 창 흐름 편집 | `testid:af-start-edit-workflow` | 작업판에서 연 시작 창 | 작업 흐름 칸 옆 "작업 흐름 편집"을 누른다. 시작 창 위로 고른 흐름의 편집 창이 열린다. |
+| 시작 창 거부 안내 흐름 편집 | `testid:af-start-refusal-edit-workflow` | 흐름 검증 실패 거부로 "작업 흐름에 오류가 있어 시작할 수 없습니다" 안내가 보일 때만 표시 | 안내 안 "작업 흐름 편집"을 누른다. 시작 창 위로 고른 흐름의 편집 창이 열린다. |
+| 시작 창 바닥 | `testid:af-start-dialog-submit` | 처리 중, 시작 잠금, 스냅샷 확인 중, 흐름 목록 로딩·오프라인·오류·빈 목록, 고른 흐름 없음, 프로바이더 차단이면 비활성 | "시작하기"를 누른다. 빈 제목이나 내용은 "제목을 입력해주세요." 또는 "작업 내용을 입력해주세요." 토스트만 뜨고 요청이 나가지 않는다. 종료 코드 0은 "작업을 시작했습니다." 토스트와 창 닫힘, 4는 창 유지, 실패는 "조작 실패" 토스트와 창 안 거부 안내가 보인다. |
+| 시작 창 엔진 업데이트 | `testid:af-start-refusal-upgrade-kit` | 엔진이 오래되었다는 거부, 설치 엔진과 기기 엔진 다름, 진행 중 작업 없음일 때만 표시. 업데이트 요청 중 비활성 | "프로젝트 엔진 업데이트"를 누른다. "프로젝트 엔진 업데이트가 완료되었습니다." 또는 "프로젝트 엔진 업데이트 실패" 토스트가 뜬다. |
+| 편집 창 엔진 업데이트 | `testid:af-workflow-upgrade-kit` | 엔진이 사용자 정의 흐름을 지원하지 않는다는 배너 안. 진행 중 작업과 무관하게 표시. 업데이트 요청 중 비활성 | "프로젝트 엔진 업데이트"를 누른다. "프로젝트 엔진 업데이트가 완료되었습니다." 또는 "프로젝트 엔진 업데이트 실패" 토스트가 뜬다. |
+| 편집 창 보기 탭 | `testid:af-workflow-tab-yaml`, `testid:af-workflow-tab-stages` | 흐름 하나 열림. 원문 문법 오류가 있으면 "단계 구성" 탭이 흐림 | "YAML 원문" 탭을 누르면 줄 번호와 원문 칸이 보인다. 문법 오류 상태에서 "단계 구성"을 누르면 탭은 그대로이고 "YAML 문법 오류를 먼저 수정해야 단계 구성 탭을 열 수 있습니다" 경고가 뜬다. |
+| 편집 창 YAML 원문 | `testid:af-workflow-yaml-textarea` | 내장 흐름이면 읽기 전용 | 편집 가능한 흐름의 원문을 고친다. 탭 잠금 오류가 지워진다. |
+| 편집 창 새 흐름 이름 | `testid:af-workflow-id-input` | 템플릿 복제로 만든 새 흐름에만 표시 | 영문 소문자·숫자·하이픈 이름을 입력한다. 흐름 기본 모델 상자가 보이면 그 제목도 이 이름으로 바뀐다. |
+| 편집 창 단계 추가 | `testid:af-stage-add-kind`, `testid:af-stage-add-btn` | 원문 문법 정상, 단계 구성 탭. 편집 가능한 흐름에만 표시 | 유형을 고르고 "단계 추가"를 누른다. 목록 끝에 새 단계가 붙고 단계 설정이 그 단계로 바뀐다. "저장" 전에는 화면 초안만 바뀐다. |
+| 편집 창 단계 설정 | `testid:af-inspector-kind`, `testid:af-inspector-prompt-ref`, `testid:af-inspector-disposition` | 내장 흐름이면 모두 비활성. 안내 문서 경로는 작업 단계이거나 값이 있을 때, 완료 결과 형태는 완료 단계일 때만 표시 | 단계 유형을 바꾸면 그 유형의 기본값이 들어간다. 경로를 지우면 값이 비워진다. 결과 형태에서 "PR 완료"나 "보고서 완료"를 고른다. |
+| 편집 창 반복 허용 | `testid:af-inspector-collector` | 내장 흐름이거나 완료 단계면 비활성 | 반복 허용을 켠다. 단계 줄에 "반복 허용" 배지가 붙고 "최대 반복 횟수" 상자가 보인다. |
+| 편집 창 최대 반복 횟수 | `testid:af-inspector-rounds-policy`, `testid:af-inspector-rounds-max` | 반복 허용이 켜진 단계에서만 표시. 내장 흐름이면 비활성 | "정책 기본"을 체크하면 "정책 기본값 사용"이, 해제하면 기본값 3인 숫자 칸이 보인다. 숫자는 1~10으로 맞춰지고 숫자가 아닌 값은 무시된다. |
+| 편집 창 검사 결과 | `testid:af-workflow-fix-cycle` | 검사 결과에 순환 경로 항목이 있고 편집 가능한 흐름일 때만 표시 | "반복 허용 켜기"를 누른다. 그 단계의 반복 허용을 켰다는 토스트가 뜨고 검사를 다시 보낸다. |
+| 편집 창 검사 | `testid:af-workflow-check` | 흐름 열림. 다른 요청 처리 중 비활성 | "검사"를 누른다. 통과면 "검사를 통과했습니다." 상자와 토스트, 실패면 수정이 필요한 항목 목록이 보인다. |
+| 편집 창 저장 | `testid:af-workflow-save` | 내장 흐름이거나 처리 중이면 비활성 | "저장"을 누른다. 이름 규칙 위반은 "작업 흐름 저장 실패" 토스트, 409 충돌은 충돌 배너, 수락이면 "작업 흐름을 저장했습니다." 토스트가 뜬다. |
+| 편집 창 삭제 | `testid:af-workflow-delete` | 이미 저장된 사용자 정의 흐름에서만 활성. 처리 중 비활성. 확인 창 없음 | 테스트용 흐름에서 "삭제"를 누른다. 요청이 바로 나가고, 수락이면 삭제 토스트와 함께 첫 내장 흐름이 열린다. |
+| 편집 창 새로고침 | `testid:af-workflow-refresh`, `testid:af-workflow-conflict-reload` | 바닥 버튼은 목록을 다시 받는 중이나 처리 중 비활성. 배너 버튼은 저장 409 충돌 때만 표시 | "새로고침"을 누른다. 충돌 배너와 탭 오류가 지워지고 저장된 흐름 내용이 다시 채워진다. |
+| 흐름 기본 모델 선택 | `testid:af-wf-default-model-select` | 단계별 모델 기능이 켜진 서버의 단계 구성 탭에서만 표시 | "기본값 따름"이나 모델을 고른다. 선택만 바뀌고 요청은 나가지 않는다. |
+| 흐름 기본 모델 이 흐름만 | `testid:af-wf-default-save`, `testid:af-wf-default-reset` | 흐름 키 없음(새 흐름 이름 빈칸)이나 기본 모델 요청 중이면 비활성 | "이 흐름만 저장"을 누르면 이 흐름 값만 바로 보내고 저장 토스트, 프로바이더와 모델이 모두 기본값 따름이면 초기화 토스트가 뜬다. "초기화"는 이 흐름 값을 비우고 선택을 "기본값 따름"으로 되돌린다. 실패면 "기본 모델 저장 실패" 토스트가 뜬다. |
+| 흐름 기본 모델 전체 적용 | `testid:af-wf-default-apply-all` | 흐름 키가 하나도 없거나 기본 모델 요청 중이면 비활성 | "모든 흐름에 적용"을 누른다. 모든 흐름 키에 같은 값을 바로 보내고 적용 토스트가 뜬다. 바닥 "저장"과 별개 요청이다. |
+| 작업판 카드 멈춤 | `testid:af-action-pause` | 실행 번호 있음, 상태 WORKING·IDLE·NEEDS_YOU. 연결 끊김, 격리·인수 호스트 모드, 읽기 전용, 처리 중이면 비활성 | "멈춤"을 누른다. "작업을 멈췄습니다." 토스트가 뜬다. |
+| 작업판 카드 다시 켜기 | `testid:af-action-resume` | 상태 PAUSED, 실행이 잠김으로 붙잡히지 않음. 멈춤과 같은 비활성 조건 | "다시 켜기"를 누른다. "작업을 다시 켰습니다." 토스트, 종료 코드 4면 "정리가 남아 있어 작업을 재개하지 못했습니다." 경고가 뜬다. |
+| 작업판 카드 작업 끝내기 | `testid:af-action-abort` | 취소 대상 있음, 상태 CANCELLED·MERGED·ABORTING 아님. 연결 끊김, 격리·인수 호스트 모드, 읽기 전용, 같은 대상 취소 처리 중이면 비활성 | "작업 끝내기"를 누른다. 카드 아래 "요청 중" 배너가 바로 보인다. |
+| 작업판 카드 다시 시작 | `testid:af-action-restart` | 상태 CANCELLED, 또는 완료가 확인된 MERGED. 시작 잠금이나 처리 중이면 비활성 | "다시 시작"을 누른다. 카드 키가 붙은 "작업 시작" 창이 열린다. |
+| 작업판 취소 요청 배너 | `testid:af-request-banner-retry`, `testid:af-request-banner-reread` | 배너 제목이 "이번 요청 거절됨" 또는 "접수 여부 미확인"일 때만 표시. 연결 끊김, 같은 대상 취소 처리 중, 변경 잠금이면 비활성 | "같은 대상으로 다시 누르기"는 같은 대상에 취소를 다시 보내고 배너가 "요청 중"으로 바뀐다. "보드 다시 읽기"는 토스트 없이 작업판 스냅샷을 다시 읽는다. |
+| 작업판 보장 한계 안내 | `testid:af-best-effort-dismiss` | 보장 한계 환경에서 시작 요청이 처음 받아들여졌거나 취소 요청이 종료 코드 0·4를 받았을 때만 표시 | 닫기 버튼을 누른다. 안내가 사라진다. |
+| 작업판 카드 PR 만들기 | `testid:af-action-publish` | 실행 완료 확인, 상태 READY_TO_MERGE. 변경 잠금이나 처리 중이면 비활성 | "PR 만들기"를 누른다. "PR 작성을 요청했습니다." 토스트가 뜬다. |
+| 작업판 카드 머지 | `testid:af-action-merge` | 실행 완료 확인, 상태 PR_OPEN, PR 미머지, 커밋 값 있음. 변경 잠금이나 처리 중이면 비활성 | "머지"를 누른다. 기대 커밋 값과 함께 요청이 나가고 "머지를 요청했습니다." 토스트가 뜬다. |
+| 작업판 카드 PR 표시 | `testid:af-card-pr-link` | 실행 완료 확인, 상태 PR_OPEN 또는 MERGED, PR 정보 있음 | 누르지 않고 표시만 확인한다. "PR" 또는 "PR 머지됨"과 커밋 앞 7자리가 보인다. 주소가 http나 https로 시작할 때만 새 탭 링크다. |
+| 작업판 카드 정리 다시 하기 | `testid:af-action-reconcile` | 실행 번호 있음, 또는 요청 번호와 정리 대기 항목 있음. 변경 잠금이나 처리 중이면 비활성 | "정리 다시 하기"를 누른다. 실행이 있으면 정리 요청, 없으면 요청 번호로 취소 요청이 나가고 "정리 다시 하기를 요청했습니다." 토스트가 뜬다. |
+| 작업판 카드 여기에 연결 | `testid:af-action-claim` | 출처가 카드 출처. 변경 잠금이나 처리 중이면 비활성 | "여기에 연결"을 누른다. "작업을 이 호스트에 연결했습니다." 토스트가 뜬다. |
+| 작업판 카드 워크트리 정리 | `testid:af-action-gc` | 실행 번호와 워크트리 경로 있음. 변경 잠금이나 처리 중이면 비활성 | "워크트리 정리"를 누른다. "워크트리 정리를 요청했습니다." 토스트가 뜬다. |
+| 프로젝트 머리 저장소 잠금 | `testid:af-hold-button-pause`, `testid:af-hold-button-clear` | 전체 잠김만 있으면 버튼 없이 "전체 자동 작업 잠김" 배지. 저장소 잠김이 없으면 "자동 작업 잠금", 있으면 "잠김 해제" 표시. 처리 중이나 변경 잠금이면 비활성 | 버튼을 누른다. 확인 창 없이 이 저장소에만 잠금 요청이 나가고 결과 토스트가 뜬다. |
+| 프로젝트 머리 저장소 끝내기 잠금 | `testid:af-hold-button-cancel-trigger`, `testid:af-cancel-hold-confirm` | 저장소 잠김이 없거나 멈춤 방식일 때 표시. 처리 중이나 변경 잠금이면 비활성 | "작업 끝내기 · 잠금"을 누르면 "저장소 작업 끝내기 · 잠금 확인" 창만 열린다. "작업 끝내기 · 잠금 실행"을 누르면 창이 닫히고 이 저장소에 끝내기 방식 잠금 요청이 나간다. |
+| 상태 표시줄 전체 멈춤 메뉴 | `testid:af-global-hold-pause`, `testid:af-global-hold-button-clear` | 멈춤 버튼으로 메뉴 열기. 실행과 전체 잠김이 모두 없으면 "Nothing running to stop"만 표시. 잠김이 없으면 AgentFlow 상태가 있을 때 "Pause new work only", 잠김이 있으면 "Resume all work" 표시. 처리 중일 때만 비활성, "Resume all work"는 AgentFlow 상태가 없어도 비활성 | 항목을 누른다. 메뉴가 닫히고 확인 창 없이 전체 잠금 요청이 나가며 결과 토스트가 뜬다. |
+| 상태 표시줄 전체 끝내기 잠금 | `testid:af-global-hold-cancel-trigger`, `testid:af-global-cancel-hold-confirm` | AgentFlow 상태가 있고 전체 잠김이 없거나 멈춤 방식일 때 "Stop active runs too" 표시. 처리 중일 때만 비활성 | "Stop active runs too"를 누르면 "전체 작업 끝내기 · 잠금 확인" 창만 열린다. "전체 작업 끝내기 · 잠금 실행"을 누르면 창이 닫히고 등록된 모든 저장소에 끝내기 방식 전체 잠금 요청이 나간다. |
+| 받은편지함 규격 승인 | `testid:af-inbox-spec-approve` | 항목 동작이 규격 승인이나 규격 확인일 때만 표시. 처리 중 비활성 | 테스트 항목의 버튼(동작 이름 또는 "규격 승인")을 누른다. "처리가 완료되었습니다." 또는 대기 안내 토스트, 실패면 "처리 실패" 토스트가 뜬다. |
+| 받은편지함 다시 붙이기 | `testid:af-inbox-attach-retry` | 세션 연결 실패나 워커 연결 멈춤 항목에 프로젝트와 카드 키가 있을 때만 표시. 처리 중 비활성 | "다시 붙이기"를 누른다. "다시 붙이기를 요청했습니다."로 시작하는 결과 상자나 오류 상자가 보인다. |
+| 앱 상단 미등록 저장소 배너 | `testid:af-unregistered-scope-register` | 미등록 저장소에 살아 있는 범위가 있을 때 배너 표시. 경로 있는 항목에만 표시, 그 경로 등록 중 비활성 | 테스트용 경로의 "등록"을 누른다. "저장소가 등록되었습니다." 또는 "저장소 등록 실패" 토스트가 뜬다. |
+| 이슈 시작 창 모델·권한 | `testid:issue-start-model`, `testid:issue-start-permission` | 모델 목록은 쓸 수 있는 프로바이더가 있을 때만, 없으면 "No provider ready" 글자. 고른 프로바이더가 읽기 전용을 지원하지 않으면 권한 목록에서 읽기 전용 제외 | 모델과 권한을 고른다. 고른 값이 목록에 보인다. |
+| 이슈 시작 창 시작 | `testid:issue-start-confirm` | 충돌 카드 표시, 프로바이더 없음, 요청 중이면 비활성 | "Start session"을 누른다. 요청 중 "Starting…"으로 바뀐다. 세션 번호를 받으면 창이 닫히고 세션 화면으로 이동, 건너뜀이면 창만 닫힘, 충돌이면 충돌 카드, 실패면 "Couldn't start the session" 토스트가 보인다. |
+| 사이드바 대화 삭제 | `testid:confirm-task-delete-btn` | 테스트 대화 줄 휴지통으로 "대화 삭제" 창 열림. 삭제 처리 중 "삭제"와 "취소" 비활성, 창 닫기 불가 | 창 문구를 확인하고 "삭제"를 누른다. 매니저 대화는 기록 비움 문구와 "새 대화가 시작되었습니다", 그 밖은 대화만 삭제 문구와 "대화가 삭제되었습니다" 토스트가 뜨고 창이 닫힌다. 진행 중 대화나 대기 요청이면 "대화를 새로 시작할 수 없습니다", 그 밖 실패는 "대화를 삭제하지 못했습니다" 토스트가 뜬다. |
+| 봇 검사 패널 내장 브라우저 | `testid:settings-browser-read-toggle`, `testid:settings-browser-interact-toggle` | 테스트 봇 선택. 전체 봇 멈춤, 보기 전용, 시작 확인 중, 그 봇 권한 저장 중이면 비활성. "페이지 조작 (매번 확인)"은 "내장 브라우저"가 꺼져 있으면 비활성 | 토글을 누른다. 켜짐과 꺼짐이 바로 바뀌고, "내장 브라우저"를 끄면 페이지 조작도 꺼진다. 저장이 거부되면 원래 표시로 돌아가고 오류 문구가 보인다. |
+| 작업 보드 패널 바닥 (컴포넌트 단독) | `testid:work-board-load-more` | 컴포넌트 단독 렌더링에서만 확인 가능. 제품 화면에는 `onLoadMore`를 넘기는 호출처가 없어 실제 앱 조작으로 도달할 수 없음. `nextCursor`와 `onLoadMore`가 모두 주어질 때만 표시. 비활성 조건 없음 | "Show more"를 누른다. `onLoadMore` 처리기가 `nextCursor` 값으로 호출된다. |
+| 설정 AgentFlow 상태 뿌리 | `testid:af-state-root` | 읽기 전용 표시 칸 | 입력하지 않고 값만 확인한다. 상태 뿌리나 호스트 상태 뿌리 경로가 보이고, 둘 다 없으면 "설정되지 않음"이 보인다. |
+| 설정 내비게이션 작업 공간 | `testid:settings-nav-dev-config` | 설정 왼쪽 내비게이션 표시 | "프로바이더별 개발 설정"을 누른다. `/agents` 화면으로 이동한다. |
+
+### 13.2 건강 스튜디오 개선·재현, 장애 초안 발송·추적, 모바일 QA 증거
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 건강 스튜디오 탭 | `testid:health-studio-tab-health`, `testid:health-studio-tab-repro`, `testid:health-studio-tab-hill-climb` | 건강 스튜디오 화면 | 탭 칩 세 개를 차례로 누른다. 누른 칩이 눌림 상태가 되고 본문이 해당 탭으로 바뀐다. 집계 기간 칩은 봇·스킬 건강 탭에서만 보인다. 재현 칩의 괄호 건수는 승인 대기 계획이 있을 때만 붙는다. |
+| 건강 스튜디오 새로고침 | `testid:health-studio-refresh-btn` | 건강 스튜디오 화면 | 새로고침을 누른다. 불러오는 동안 버튼이 비활성이다. 건강 요약과 힐클라이밍 기록을 다시 불러온다. 재현 목록은 온콜 자동 재현 기능이 켜졌을 때만 다시 불러온다. |
+| 힐클라이밍 기본 입력 | `testid:hill-climb-start-form`, `testid:hill-climb-skill-id-input`, `testid:hill-climb-skill-path-input`, `testid:hill-climb-benchmark-path-input`, `testid:hill-climb-max-rounds-select` | 힐클라이밍 탭, 기록 불러오기 성공 (오류만 있으면 양식 없음) | 양식은 입력 묶음이다. 스킬 ID, 스킬 파일 경로, 기준 벤치마크 경로에 가짜 값을 넣고 그대로 보이는지 본다. 최대 라운드 상자를 연다. 1라운드부터 상한(최대 3)까지 보이고 기본값은 가장 큰 값이다. |
+| 힐클라이밍 고급 입력 | `testid:hill-climb-seal-path-input`, `testid:hill-climb-traces-path-input`, `testid:hill-climb-candidates-input` | 고급 입력 영역 펼침 (펼치기 전 세 칸 숨김) | 봉인 파일·실행 추적 경로를 넣는다. 스킬 ID를 채우고 후보 칸에 한 줄 한 경로로 상한보다 많이 넣어 제출한다. 후보 개수 상한 오류가 보이고 요청은 가지 않는다. 빈 줄은 개수에서 빠진다. |
+| 힐클라이밍 제출 | `testid:hill-climb-submit-btn` | 힐클라이밍 양식, 가짜 경로만 사용 | 스킬 ID·경로를 비우고 누른다. '스킬 ID 또는 스킬 파일 경로 중 하나 이상을 입력해 주세요.' 오류가 보인다. 경로만 넣고 기준 경로를 비우면 봉인된 기준 파일 경로 오류가 보인다. 요청 중에는 버튼이 비활성이고 '개선 시험 실행 중…'이 보인다. 성공 시 방금 실행 알림이 뜨고 후보 칸만 비워진다. 실패 시 빨간 오류가 보인다. |
+| 온콜 재현 입력 | `testid:oncall-repro-form`, `testid:oncall-repro-title-input`, `testid:oncall-repro-summary-input`, `testid:oncall-repro-log-input`, `testid:oncall-repro-surface-select` | 온콜 재현 탭, 기능 켜짐 (꺼지면 '온콜 자동 재현을 사용할 수 없습니다' 안내만) | 양식은 입력 묶음이다. 장애 제목, 요약, 오류 로그에 가짜 값을 넣는다. 대상 표면 상자를 연다. 기본값은 웹이고 선택지는 웹, 데스크톱, 서버 API, iOS, Android다. |
+| 온콜 재현 계획 생성 | `testid:oncall-repro-baseline-input`, `testid:oncall-repro-target-input`, `testid:oncall-repro-route-input`, `testid:oncall-repro-submit-btn` | 온콜 재현 양식 표시 | 기준 커밋 기본값 HEAD~1, 비교 대상 기본값 main을 확인한다. 영향 경로는 선택 칸이다. 제목·요약·로그를 비우고 누르면 '장애 제목이나 요약, 오류 로그 중 하나 이상을 입력해 주세요.' 오류가 보인다. 하나를 채워 누르면 요청 중 '계획 생성 중…'과 비활성이 보인다. 빈 기준·비교 칸은 HEAD~1·main으로 보낸다. 성공 시 새 계획이 선택되고 제목·요약·로그·영향 경로가 비워진다. 실패 시 양식 아래 오류가 보인다. |
+| 온콜 재현 승인 기록 | `testid:oncall-repro-decision-reason`, `testid:oncall-repro-approve-btn`, `testid:oncall-repro-reject-btn` | 선택 계획이 사람 승인 대기 (승인됨·거절됨이면 승인 상자 없음) | 사유를 넣고 승인 기록 또는 거절을 누른다. 사유는 계획마다 따로 남는다. 처리 중 두 버튼이 비활성이다. 성공 시 사유 칸이 비고 목록을 다시 불러온다. 실패 시 승인 상자 안에 오류가 보인다. 승인해도 재현은 자동 실행되지 않는다. |
+| 장애 접수 상세 탭 | `testid:incident-tab-draft`, `testid:incident-tab-tracking` | 왼쪽 목록에서 초안 선택 (미선택 시 버튼 없음) | 초안 확인과 수정·배포 추적 버튼을 번갈아 누른다. 누른 버튼이 강조되고 아래 패널이 해당 내용으로 바뀐다. |
+| 책임 저장소 변경 | `testid:incident-owner-repo-select`, `testid:incident-reassign-btn` | 초안 확인 탭, 테스트 초안 | core, desk, both 중 하나를 고른다. 고르기만 하면 요청은 가지 않는다. 저장소 변경을 누른다. 처리 중 비활성이다. 성공 시 '책임 저장소를 변경했습니다 (재승인 필요).' 안내가 보이고, 실패 시 오류가 보인다. |
+| 기존 이슈 연결 | `testid:incident-link-input`, `testid:incident-link-btn`, `testid:incident-linked-issue-url` | 초안 확인 탭, 테스트 이슈 참조 | owner/repo#number 형식 값을 넣는다. 칸이 비었거나 처리 중이면 이슈 연결이 비활성이다. 누르면 '기존 이슈 …에 연결했습니다.' 안내가 보인다. 연결 이슈 링크는 주소로 바꿀 수 있을 때만 보인다. 외부 새 탭 링크라 문구와 주소만 보고 누르지 않는다. |
+| 신고 분리·합치기 | `testid:incident-split-btn`, `testid:incident-merge-select`, `testid:incident-merge-btn` | 초안 확인 탭 (합치기는 다른 공유 초안이 있을 때만) | 발생 ID를 일부만 고르면 분리 버튼이 활성이다. 누르면 재승인 필요 분리 안내가 보이고 선택이 풀린다. 원본 초안을 고르기 전 합치기는 비활성이다. 누르면 '초안을 합쳤습니다 (재승인 필요).' 안내가 보이고 선택 상자가 초기화된다. |
+| 외부 전송 설정 | `testid:incident-target-repo-input`, `testid:incident-writer-id-input`, `testid:incident-toggle-publish-btn` | 발행 capability와 서버 publishSupported 모두 참 (하나라도 아니면 '외부 발행을 지원하지 않는 서버입니다…' 배지, 세 컨트롤 비활성), 로컬 가짜 수신기·전송 계층과 가상의 테스트 자격 증명 (실제 외부 서비스·실제 발송 금지, 격리 대상 저장소도 허용 안 함) | 가짜 수신기·전송 계층이나 가상 자격 증명이 없으면 외부 전송 켜기·끄기를 누르지 않고 비활성·차단 상태만 확인한다. 대상 저장소와 작성자 ID를 테스트 값으로 바꾼다. 외부 전송 켜기·끄기를 누르면 현재 대상 설정을 반대로 바꾸는 요청을 보낸다. 빈 작성자 ID는 desk-local-writer로 보낸다. 성공 시 켰다·껐다 안내가 보인다. 버튼 문구와 상태 배지는 다시 불러온 설정을 따른다. |
+| 발송 동작 승인 | `testid:incident-publish-action-select`, `testid:incident-issue-number-input`, `testid:incident-approve-btn` | 외부 전송 설정 행과 같은 발행 조건 | create, update, reopen 중 하나를 고른다. create면 번호 칸이 비활성이다. update·reopen에 양의 정수 번호가 없으면 승인이 비활성이다. 민감·비공개·미분류 초안은 차단 배너와 함께 늘 비활성이다. 성공 시 승인 ID 안내가 보인다. 미사용 승인 뒤 대상·동작·번호를 바꾸면 재승인 필요 배지가 보인다. |
+| 공용 발송·재시도 | `testid:incident-publish-btn`, `testid:incident-retry-dispatch-btn`, `testid:incident-confirmed-issue-link` | 외부 전송 설정 행과 같은 발행 조건, 로컬 가짜 수신기·전송 계층과 가상의 테스트 자격 증명 (실제 외부 서비스·실제 발송 금지, 격리 대상도 허용 안 함), 테스트 승인 기록 | 가짜 수신기·전송 계층이나 가상 자격 증명이 없으면 발송기 실행과 재시도를 누르지 않고 비활성·차단 상태만 확인한다. 발송기 실행은 차단되지 않은 초안에 현재 대상·동작·번호 승인이 유효할 때만 활성이다. 성공 시 최근 발송 결과와 '공용 발송 결과: …' 안내가 보인다. 재시도는 등록 완료가 아닌 원장 행에 그 행 기준 승인이 유효할 때만 보인다. 처리 중이거나 차단 초안이면 비활성이다. 저장소#번호 링크는 외부 링크라 누르지 않는다. |
+| 결함 배정 | `testid:incident-assign-btn` | 수정·배포 추적 탭 | 초안 상태가 confirmed일 때만 활성이다. 아니면 '미확정 초안(…)은 배정할 수 없습니다.' 안내가 보인다. 문구는 미배정이면 확인된 결함 배정, 배정이면 배정 해제다. 누르면 현재 입력값과 함께 배정을 반대로 저장한다. 성공 시 '수정·배포 추적 기록을 저장했습니다.' 안내가 보인다. |
+| 재현 증거 입력 | `testid:incident-repro-status-select`, `testid:incident-repro-condition`, `testid:incident-base-sha`, `testid:incident-base-failed-test` | 수정·배포 추적 탭 (기존 기록 없으면 빈 칸) | 재현 상태 기본값 미재현을 확인하고 재현됨으로 바꾼다. 재현 조건, 기준 SHA, 기준 SHA 실패 시험에 테스트 값을 넣는다. 저장 전에는 요청이 가지 않는다. |
+| 수정 SHA 검증 입력 | `testid:incident-fix-sha`, `testid:incident-same-test-passed`, `testid:incident-normal-control-passed` | 수정·배포 추적 탭 | 수정 SHA에 테스트 값을 넣는다. 같은 시험 통과와 정상 대조 통과 체크박스를 켜고 끈다. 체크 표시가 바로 바뀐다. 저장 전에는 요청이 가지 않는다. |
+| PR 기록 입력 | `testid:incident-pr-url`, `testid:incident-pr-author`, `testid:incident-pr-merged`, `testid:incident-merge-sha` | 수정·배포 추적 탭, 테스트 PR 주소 | PR 링크, PR 작성자, 병합 SHA에 테스트 값을 넣고 PR 병합 완료를 켠다. 체크박스 문구가 링크 기록만 저장하고 직접 병합하지 않는다고 알린다. 저장 전에는 요청이 가지 않는다. |
+| 독립 리뷰·추적 저장 | `testid:incident-reviewer`, `testid:incident-review-verdict`, `testid:incident-save-tracking-btn` | 수정·배포 추적 탭 | 리뷰어를 넣고 리뷰 대기, 독립 리뷰 승인, 수정 요청 중 하나를 고른다. 리뷰어가 PR 작성자와 대소문자 무시로 같고 승인이면 '작성 봇은 자기 PR을 승인·병합할 수 없습니다.' 경고와 함께 저장이 비활성이다. 그 밖에는 처리 중에만 비활성이다. 성공 시 저장 안내, 실패 시 오류가 보인다. |
+| 배포 빌드 증거 | `testid:incident-rollout-build-version`, `testid:incident-rollout-build-sha256`, `testid:incident-rollout-provenance-verified` | 수정·배포 추적 탭, 가짜 빌드 값 | 빌드 버전과 64자리 16진수 SHA-256 값을 넣고 빌드 출처 검증됨을 켠다. 영역 안내가 병합만 됐거나 표본이 없으면 배포 확인 대기로 남는다고 알린다. 저장 전에는 요청이 가지 않는다. |
+| 배포 관측 표본 | `testid:incident-rollout-sample-id`, `testid:incident-rollout-observed-build-ref`, `testid:incident-rollout-premise-observed`, `testid:incident-rollout-normal-confirmed` | 수정·배포 추적 탭, 가짜 표본 값 | 표본 ID와 표본 관측 빌드 SHA-256을 넣는다. 자리 표시 문구가 위 빌드와 일치해야 한다고 알린다. 계약 전제 관측됨과 정상 결과 확인됨을 켠다. 수명주기 배지는 저장 뒤 다시 불러온 기록을 따른다. |
+| 재발 판정 입력 | `testid:incident-recurrence-binary-version`, `testid:incident-recurrence-kit-version`, `testid:incident-recurrence-desk-version`, `testid:incident-recurrence-desk-fixed`, `testid:incident-recurrence-kit-fixed` | 수정·배포 추적 탭 하단 재발 판정 영역 | 바이너리·kit 버전 기본값 0.2.0, 빈 Desk 버전을 확인한다. Desk 수정 포함 여부에서 미확인, 포함, 미포함 중 하나를 고른다. 기본으로 꺼진 kit에 수정 포함을 켠다. 값은 판정 버튼을 누를 때만 보낸다. |
+| 재발 판정·재오픈 이동 | `testid:incident-evaluate-reopen-btn`, `testid:incident-goto-reopen-approval-btn` | 재발 판정 영역 (재오픈 이동은 마지막 판정이 승인 필요 재오픈일 때만) | 재발/구 kit 판정을 누른다. 처리 중에만 비활성이고 빈 바이너리 버전은 0.2.0으로 보낸다. 성공 시 판정 배지와 같은 문구 안내가 보인다. 재오픈 이동을 누르면 초안 확인 탭으로 가고 발송 동작이 reopen이 된다. 연결 이슈 번호를 읽으면 번호 칸에 채운다. 승인·발송은 하지 않는다. |
+| 작업 QA 새 요청 닫기 | `testid:qa-create-cancel-btn` | QA 요청 1개 이상, 쓰기 가능 세션, 새 QA 요청으로 카드 열림 (빈 화면·읽기 전용 세션에는 없음) | 닫기를 누른다. 새 모바일 QA 요청 만들기 카드가 사라지고 상단 버튼이 새 QA 요청으로 돌아온다. 요청은 만들지 않는다. |
+| 작업 QA 증거 뷰어 | `testid:qa-evidence-download`, `testid:qa-evidence-close` | 초안 아닌 요청의 플랫폼 카드에서 테스트 산출물 열기 (초안 요청은 뷰어 없음) | 내려받기 링크와 '세션 인증 필요' 표시가 보이는지 본다. 닫기를 누르면 뷰어가 사라진다. 다른 요청이나 시도를 골라도 뷰어가 닫힌다. |
+| QaEvidencePanel (컴포넌트 전용) | `testid:qa-layer-filter-all` | 제품 화면 진입점 없음, harness-progress-panels.test.tsx 컴포넌트 렌더로만 검증 | 다른 층 필터를 누른 뒤 전체를 누른다. 모든 기록 카드가 다시 보이고 전체 버튼이 강조된다. 괄호 숫자는 전체 기록 수다. '관찰·참고 자료 전용 · 최종 완료 검증 및 스토어 승인 아님' 문구가 보인다. 이 패널은 스토어 결정이 아니다. |
+
+### 13.3 채널 연결과 API 키
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 연결 추가 | `testid:channels-open-wizard-btn` | 채널 화면. 넓은 화면의 외부 수신 탭에서는 탭 줄 오른쪽 | "연결 추가"를 누른다. Slack이 선택된 "외부 채널 연결 (1/3)" 마법사가 열린다. |
+| 채널 새로고침 | `testid:channels-refresh-btn` | 채널 화면 | "새로고침"을 누른다. 불러오는 동안 버튼이 비활성화되고 아이콘이 돈다. 실패하면 위쪽에 오류 띠가 보인다. |
+| 마법사 1단계 비밀 칸 | `testid:wizard-slack-app-token`, `testid:wizard-slack-bot-token`, `testid:wizard-bot-token`, `testid:wizard-imap-password` | 마법사 1단계, 가짜 값 | 종류를 바꿔 본다. Slack은 토큰 두 칸, Telegram과 Discord는 Bot Token 칸, IMAP / SMTP는 앱 비밀번호 칸만 보이고 글자가 가려진다. |
+| 마법사 이름·계정 칸 | `testid:wizard-label-input`, `testid:wizard-account-label` | 마법사 종류 선택 | 1단계에는 표시 이름 칸이 늘 보이고, IMAP / SMTP는 이메일 주소 칸도 보인다. 브라우저 인증 종류는 두 칸이 고급 패널에 "(선택)" 항목으로 나온다. |
+| 마법사 단계 이동 | `testid:wizard-next-btn`, `testid:wizard-confirm-policy-checkbox` | 브라우저 인증이 아닌 종류의 1단계 | "다음"을 누른다. 입력 검사 없이 2단계로 간다. 2단계는 정책 확인을 체크해야 "다음"이 활성화된다. |
+| 외부 전송·허용 발신자 | `testid:wizard-allow-send-toggle`, `testid:wizard-allowlist-input` | 마법사 2단계 또는 브라우저 인증 종류의 고급 패널 | 체크를 켜고 발신자를 쉼표로 넣는다. 값이 유지된다. 2단계 체크는 저장 요청에 쓰이지 않고, 고급 패널 체크는 인증 시작 요청에 쓰인다. |
+| 마법사 저장 | `testid:wizard-save-test-btn` | 마법사 3단계 | "연결 확인 및 저장"을 누른다. "확인 중…"으로 바뀌고 비활성화된다. 이후 "연결됨 (...)" 또는 "연결 실패: ..." 띠, 요청 오류면 위쪽 오류 띠가 보인다. 전체 봇 멈춤이면 일시 멈춤 저장 안내 띠가 보이고 버튼은 활성 상태다. |
+| credentials.json 불러오기 | `testid:wizard-load-credentials-btn`, `testid:wizard-credentials-file-input` | 브라우저 인증 종류, 서버 미리 설정 없음 | 버튼을 누르면 파일 선택 창이 열린다. 숨은 파일 입력에 테스트 JSON을 넣는다. "파일명 불러옴" 배지와 안내 띠가 보이고, 형식이 틀리면 오류 띠가 보인다. |
+| 브라우저 인증 시작 | `testid:wizard-oauth-connect-btn` | 브라우저 인증 종류 | 처리 중이나 전체 봇 멈춤이면 비활성화된다. 미리 설정이 없고 Client ID가 4자 미만이면 "먼저 credentials.json을 불러오거나" 오류 띠가 보인다. 조건을 채워 누르면 "브라우저 여는 중…" 뒤 새 탭과 인증 대기 안내, 실패 시 오류 띠가 보인다. |
+| 고급 패널과 인증 방식 | `testid:wizard-advanced-toggle`, `testid:wizard-oauth-mode-auto`, `testid:wizard-oauth-mode-paste` | 브라우저 인증 종류 | "고급 / 수동 설정"을 누르면 패널이 열리고 다시 누르면 닫힌다. 방식 버튼을 누르면 고른 쪽이 굵게 강조된다. |
+| Client ID·Secret | `testid:wizard-oauth-client-id`, `testid:wizard-oauth-client-secret` | 고급 패널, 서버 미리 설정 없음 | Client ID에 4자 이상 넣는다. 연결 버튼 문구가 "브라우저로 인증하기"에서 종류별 "…로 연결"로 바뀐다. Client Secret 칸은 글자가 가려진다. |
+| 인증 코드 완료 | `testid:wizard-oauth-code`, `testid:wizard-oauth-complete-btn` | 인증 대기 안내 표시, 가짜 코드 | 붙여넣기 방식은 안내 안에, 자동 방식은 고급 패널에 코드 칸이 보인다. "인증 완료"는 붙여넣기 방식에만 있고 빈 칸이나 처리 중이면 비활성화된다. 누르면 완료 안내 띠 또는 오류 띠가 보인다. |
+| 수동 토큰 연결 | `testid:wizard-social-token`, `testid:wizard-manual-token-save-btn` | 고급 패널, 가짜 토큰 | 빈 칸, 처리 중, 전체 봇 멈춤이면 "직접 연결"이 비활성화된다. 누르면 결과 띠가 보이고 칸이 비워진다. 요청 오류면 오류 띠가 보이고 칸이 남는다. |
+| Telegram 카드 | `testid:telegram-bot-token-input`, `testid:telegram-webhook-secret-input` | 프로바이더 탭 Telegram 입력 폼, 가짜 값 | 두 칸이 가려진다. Bot Token을 비우고 "Save Credentials"를 누르면 "Bot Token을 입력하세요" 띠가 보인다. Webhook 방식에서 Secret을 비워도 화면은 막지 않는다. |
+| Slack 카드 | `testid:slack-app-token-input`, `testid:slack-bot-token-input`, `testid:slack-signing-secret-input` | 프로바이더 탭 Slack 입력 폼, 가짜 값 | 세 칸이 가려진다. Bot OAuth Token을 비우고 "Save Credentials"를 누르면 "Bot Token을 입력하세요" 띠가 보인다. Webhook 방식에서 Signing Secret을 비워도 화면은 막지 않는다. |
+| Discord 카드 | `testid:discord-bot-token-input`, `testid:discord-public-key-input` | 프로바이더 탭 Discord 입력 폼, 가짜 값 | Bot Token만 가려지고 Public Key는 보인다. Bot Token을 비우고 "Save Credentials"를 누르면 "Bot Token을 입력하세요" 띠가 보인다. Webhook 방식에서 Public Key를 비워도 화면은 막지 않는다. |
+| WhatsApp 카드 | `testid:whatsapp-access-token-input`, `testid:whatsapp-phone-id-input`, `testid:whatsapp-verify-token-input`, `testid:whatsapp-app-secret-input` | 프로바이더 탭 WhatsApp 입력 폼, 방식 버튼 없음, 가짜 값 | Phone Number ID만 보이고 나머지는 가려진다. Access Token, Phone Number ID, App Secret 중 빈 칸이 있으면 "모두 입력하세요" 띠가 보인다. Verify Token은 비워도 된다. 저장 성공 시 폼이 닫힌다. |
+| 페어링 제공자 | `testid:pairing-provider-select` | 페어링 탭 | 목록을 연다. `telegram`, `slack`, `discord`, `whatsapp`, `matrix`, `webhook`이 보인다. |
+| 페어링 요청 | `testid:pairing-sender-input`, `testid:pairing-display-name-input`, `testid:pairing-projects-input`, `testid:pairing-request-submit` | 페어링 탭, 범위 칩 기본 board:read, 테스트용 ID | 발신자 ID나 표시 이름이 비거나 범위 칩이 모두 꺼진 채 "Create Pairing Request"를 누르면 오류 띠가 보인다. 채워 누르면 성공 시 세 칸이 비워지고, 실패 시 오류 띠가 보인다. |
+| 티켓 발신자·작업 | `testid:ticket-record-select`, `testid:ticket-op-select` | 승인 티켓 탭 | 활성 페어링이 없으면 발신자 목록에 "No active paired senders"만 보인다. 작업을 decide로 바꾸면 Choice Index 칸, approve로 바꾸면 안내 문구가 보인다. |
+| 티켓 발급 | `testid:ticket-channel-input`, `testid:ticket-project-input`, `testid:ticket-run-input`, `testid:ticket-action-key-input`, `testid:ticket-issue-submit` | 활성 페어링 있음. 없으면 발급 버튼 비활성 | 네 칸 중 빈 칸이 있는 채 "Issue ActionTicket"을 누르면 오류 띠가 보인다. 모두 채워 누르면 성공 시 "ActionTicket issued" 띠가 보이고 Action Key 칸만 비워진다. 실패 시 오류 띠가 보인다. |
+| 티켓 카드 보내기 | `testid:ticket-deliver-card-btn` | 미소비 티켓 선택, 티켓 제공자가 `telegram`·`slack`·`discord`·`whatsapp` 중 하나이고 프로바이더 탭에서 가상의 테스트 자격 증명으로 연결 설정됨, 로컬 가짜 수신기·전송 계층으로만 보냄 (실제 외부 서비스·실제 발송 금지) | 가짜 수신기·전송 계층이나 가상 자격 증명이 없으면 누르지 않고 버튼의 비활성·차단 상태만 확인한다. 둘 다 있으면 "Deliver Card to 제공자"를 누른다. 처리 중 비활성화되고, "Delivered card for ..." 띠 또는 오류 띠가 보인다. |
+| 티켓 취소 | `testid:ticket-revoke-btn` | 미소비 티켓 선택. 소비된 티켓은 버튼 없음 | "Revoke Ticket"을 누른다. 처리 중 비활성화되고, "Revoked ..." 띠 또는 오류 띠가 보인다. |
+| 수신 채널 선택 | `testid:inbound-test-provider` | 외부 수신 탭 | "이메일"을 고른다. 입력 칸과 확인 버튼이 사라지고 "이메일 미리보기 열기" 버튼만 보인다. |
+| 허용 여부 확인 | `testid:inbound-test-sender`, `testid:inbound-test-channel`, `testid:inbound-test-text`, `testid:inbound-test-run-btn` | 메신저 채널 선택, 기본값 operator·chat-1·빈 메시지 | 빈 칸이 있으면 "허용 여부 확인"이 비활성화된다. 테스트 문구를 넣고 누르면 처리 중 칸이 잠기고 "허용", "차단" 또는 확인 실패 문구가 보인다. 칸을 고치면 결과가 지워진다. |
+| API 키 입력 검사 | `testid:provider-secret-slug-input`, `testid:provider-secret-value-input` | 설정 "프로바이더 API 키" 섹션, 가짜 키 | 규칙에 맞지 않는 슬러그로 "키 저장"을 누르면 슬러그 형식 오류 문구가 보인다. 키 값을 비우면 "저장할 API 키 값을 입력하세요." 문구가 보인다. 키 칸은 글자가 가려진다. |
+| API 키 저장 | `testid:provider-secret-save-btn` | 올바른 슬러그와 가짜 키 값 | "키 저장"을 누른다. 키 칸이 바로 비워지고 저장 중 세 컨트롤이 비활성화된다. 응답에 따라 "provider.슬러그.apiKey 저장됨" 문구와 알림, 또는 저장 실패 문구와 알림이 보인다. |
+
+### 13.4 봇 만들기, 봇 대화, 브라우저 확인, 그룹 대화, 봇 설정
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 빈 상태 새 봇 | `testid:empty-create-bot-btn` | 선택한 봇·그룹 대화 없는 작업 공간 | "+ 새 봇 추가"를 누른다. 새 봇 창이 열린다. 전체 봇 멈춤 중에는 버튼이 비활성이다. |
+| 템플릿에서 시작 | `testid:create-bot-from-templates-btn` | 새 봇 창, 템플릿 열기 동작이 연결된 화면 | "템플릿에서"를 누른다. 새 봇 창이 닫히고 목록 요청이 성공하면 템플릿 창이 열린다. 요청이 실패하면 템플릿 창이 열리지 않는다. |
+| 한 문장 초안 | `testid:bot-nl-draft-btn` | 새 봇 창, 한 문장 칸에 테스트 문장 | "초안 채우기"를 누른다. "채우는 중..." 동안 비활성이고, 받으면 이름·역할·지침 칸과 안내 문구가 채워진다. 실패하면 안내 자리에 오류가 나온다. 문장 칸이 비면 비활성이다. |
+| 제안 권한 칩 | `testid:bot-nl-permission-chip` | 제안 권한이 현재 확인 기준과 다름, 템플릿·가져오기 초안 아님 | "제안 권한 적용" 칩을 누른다. 확인 기준만 제안 값으로 바뀌고 칩이 사라진다. |
+| 실행 위치와 에이전트 | `testid:bot-exec-host-select`, `testid:bot-agent-harness-select` | 새 봇 창 | 실행 컴퓨터를 바꾼다. 아래 안내 문구가 바뀐다. 선택 불가 호스트는 비활성 항목이다. 에이전트를 바꾸면 안내에 그 이름이 나온다. 목록이 비면 "기본 연결 모델"만 있다. |
+| 새 봇 브라우저 권한 | `testid:create-bot-browser-read-toggle`, `testid:create-bot-browser-interact-toggle` | 새 봇 창 | "내장 브라우저"를 눌러 켠다. 그 뒤에만 "페이지 조작 (매번 확인)"을 누를 수 있다. 내장 브라우저를 끄면 페이지 조작도 꺼진다. 템플릿·가져오기 초안이면 둘 다 비활성이다. |
+| 배너 확인 기준 올리기 | `testid:bot-quick-enable-draft-btn` | 매번 확인 모드 테스트 봇 | "위험할 때만 확인 켜기"를 누른다. 버튼이 바로 사라진다. 요청이 실패하면 오류 문구 뒤 화면을 다시 불러온다. 전체 봇 멈춤·보기 전용 연결이면 비활성이다. |
+| 배너 이동 버튼 | `testid:bot-guidance-permissions-btn`, `testid:bot-guidance-routines-btn` | 안내 배너 표시(매번 확인, 멈춤, 멈춘 예약 중 하나), 예약 버튼은 예약 1개 이상 | "확인 기준"을 누른다. 설정 패널의 확인 기준 탭이 열린다. "예약 확인"을 누르면 설정 탭이 열리고 예약 영역이 펼쳐진다. |
+| 배너 봇 상태 | `testid:bot-guidance-toggle-state-btn` | 안내 배너 표시 | 멈춤 상태면 "다시 켜기"를 누른다. 바로 상태 변경을 요청한다. 아니면 "이 봇 멈추기"를 누른다. 확인 창이 먼저 열린다. 보기 전용 연결이면 비활성이다. |
+| 이전 대화 | `testid:bot-chat-load-older-btn` | 더 오래된 기록이 남은 테스트 봇 | "이전 대화 더 보기"를 누른다. "이전 대화 불러오는 중..."으로 바뀌고 끝날 때까지 비활성이다. |
+| 입력 지우기 | `testid:bot-run-clear-btn` | 봇 입력창에 글자 있음, 음성 입력 아님 | 입력 지우기 아이콘을 누른다. 입력창이 비고 아이콘이 사라진다. 요청 처리 중·전체 봇 멈춤·보기 전용 연결이면 비활성이다. |
+| 브라우저 화면 캡처 | `testid:bot-browser-screenshot-trigger`, `testid:bot-browser-screenshot-lightbox`, `testid:bot-browser-lightbox-close-btn` | 테스트 페이지 캡처가 있는 봇 대화 | 캡처 이미지를 누른다. 크게 보기 창이 열린다. 창은 표시 영역이라 누르지 않는다. "닫기"나 창 안 Escape 키로 닫힌다. |
+| 브라우저 조작 승인 | `testid:bot-browser-approve-btn` | 테스트 페이지 클릭·입력 승인 카드 | "승인"을 누른다. 카드 식별 정보가 모두 있을 때만 승인 요청을 보낸다. 카드는 바로 사라지지 않는다. 전체 봇 멈춤·시작 확인 중·처리 중이면 비활성이다. |
+| 브라우저 거절과 보류 | `testid:bot-browser-reject-btn`, `testid:bot-browser-later-btn` | 테스트 페이지 클릭·입력 승인 카드 | "거절"을 누른다. 카드가 바로 사라지고, 카드 식별 정보가 모두 있을 때만 거절 요청을 보낸다. "나중에"는 요청 없이 카드만 숨긴다. 처리 중이면 둘 다 비활성이다. |
+| 보안 확인 멈춤 | `testid:bot-browser-wall-finish-btn`, `testid:bot-browser-wall-later-btn` | 테스트 페이지 보안 확인·로그인 화면으로 멈춘 카드 | "작업 끝내기"는 끝내기, "나중에"는 중단을 요청한다. 성공하면 카드가 사라지고 작업 공간을 다시 불러온다. 실패하면 카드가 남고 설정 탭 내장 브라우저 영역에 오류가 나온다. 처리 중이면 비활성이다. |
+| 그룹 대화 보내기 | `testid:room-composer-input`, `testid:room-composer-submit-btn` | 테스트 봇만 있는 격리 그룹 대화, 연결됨 | 테스트 문장을 넣고 Shift 없이 Enter를 누른다. 메시지를 보낸다. 한글 조합 중 Enter는 보내지 않는다. 실패하면 입력창 아래 오류가 나온다. 글·첨부 없음, 연결 끊김, 전체 봇 멈춤, 보기 전용, 방 중단·보관이면 보내기가 비활성이다. 예산·반복 멈춤 방은 다른 버튼이 대신 나온다. |
+| 그룹 대화 입력 잠김 | `testid:room-composer-form` | 전송 중, 재시도 대기, 전체 봇 멈춤, 보기 전용 연결 중 하나 | 폼 위로 테스트 파일을 끌어 놓는다. 놓기가 막히고 입력창이 비활성이다. 폼은 묶음 영역이라 직접 누르지 않는다. |
+| 그룹 대화 멈추기 | `testid:room-composer-stop-btn` | 봇이 답하는 중, 입력창·첨부 비어 있음 | 보내기 자리의 멈춤 버튼을 누른다. 현재 대화 차례를 멈추는 요청을 보낸다. 보기 전용 연결이면 비활성이다. |
+| 그룹 대화 파일 첨부 | `testid:room-attach-btn`, `testid:room-file-input` | 격리 그룹 대화, 개인 파일이 아닌 테스트 파일 | 도구 버튼을 누르고 "파일 첨부"를 고른다. 숨은 파일 입력의 선택 창이 열린다. 자동 테스트는 이 입력에 테스트 파일을 넣는다. 받아들인 파일은 입력창 위 첨부 줄에 나온다. 빈 파일·개수·크기 초과는 알림과 입력창 아래 오류로 나온다. 입력 잠김이면 "파일 첨부"가 비활성이다. |
+| 그룹 대화 답장 대상 | `testid:room-reply-target-pill`, `testid:room-reply-option-auto`, `testid:room-reply-option-all` | 격리 그룹 대화, 입력 잠김 아님 | 답장 대상 버튼을 누른다. "답장할 봇 선택" 창이 열린다. "자동 (기본)"이나 "모든 봇"을 누르면 창이 닫히고 버튼 글자가 바뀐다. 다시 열면 고른 항목에 "선택됨"이 보인다. 위아래 방향키로 항목을 옮긴다. |
+| 설정 봇 상태와 보관 | `testid:inspector-toggle-bot-state`, `testid:inspector-archive-bot` | 테스트 봇 설정 탭, 상태·보관 동작이 연결된 화면 | 멈춤 상태면 "다시 켜기"로 바로 상태 변경을 요청한다. 아니면 "이 봇 멈추기"로 확인 창을 연다. "이 봇 보관하기"는 확인 창 없이 보관을 요청한다. 성공하면 봇 목록에서 빠지고, 실패하면 오류가 나온다. 보기 전용 연결이면 둘 다 비활성이다. |
+| 예약 만들기 | `testid:inspector-disclosure-routines`, `testid:routine-create-btn`, `testid:routine-title-input`, `testid:routine-mode-select`, `testid:routine-timezone-select` | 테스트 봇 설정 탭 | 예약 제목줄을 눌러 펼친다. "+ 새 스케줄 만들기"를 누르면 "새 스케줄 만들기 (기본 멈춤)" 패널이 매일·09:00으로 열린다. 반복 방식을 바꾸면 맞는 칸만 나온다. 시간대를 바꾸면 다음 3회 미리보기가 바뀐다. 보기 전용 연결이면 버튼과 입력 칸이 비활성이다. |
+| 예약 세부 칸 | `testid:routine-interval-value`, `testid:routine-custom-cron-input`, `testid:routine-prompt-input` | 예약 만들기·편집 패널 | "매 N분/시간"에서 간격에 0이나 빈 값을 넣는다. 1로 바뀐다. "직접 입력(Cron)"에서 다음 실행을 계산하지 못하면 미리보기에 "표현식을 확인해 주세요"가 나온다. 실행 지침에는 테스트 지침만 넣는다. |
+| 예약 저장 | `testid:routine-save-btn` | 예약 만들기·편집 패널 | 이름 없이 "스케줄 추가"를 누른다. "스케줄 이름을 입력해 주세요."가 나온다. 이름이 있으면 멈춤 상태로 생성을 요청하고 성공하면 패널이 닫힌다. 편집 중에는 "저장"으로 보인다. 보기 전용·처리 중이면 비활성이다. |
+| 워크플로우 만들기 | `testid:inspector-disclosure-workflows`, `testid:workflow-create-btn`, `testid:workflow-name-input`, `testid:workflow-add-step-btn` | 테스트 봇 설정 탭 | 워크플로우 제목줄을 눌러 펼친다. "+ 새 워크플로우"를 누르면 기본 단계 2개로 편집 패널이 열린다. 이 버튼은 전체 봇 멈춤·보기 전용에서도 비활성이 아니다. 이름에 테스트 값을 넣는다. "단계 추가"를 누르면 고른 종류의 단계가 끝에 붙는다. |
+| 워크플로우 저장 | `testid:workflow-save-btn` | 워크플로우 편집 패널 | "저장"을 누른다. 이름이 비면 "워크플로우 이름을 입력해 주세요.", 단계가 없으면 단계 추가 안내 오류가 나온다. 조건 단계 값이 틀리면 그 단계에 오류가 나오고 요청하지 않는다. 새 워크플로우는 꺼진 상태로 요청하고 성공하면 패널이 닫힌다. 처리 중이면 비활성이다. |
+| 채널 연결 카드 | `testid:binding-connector-select`, `testid:binding-mode-select`, `testid:binding-owner-only-toggle`, `testid:binding-save-btn` | 설정 탭 "봇별 채널 · 계정 연결" 카드, 테스트 커넥터만 연결 | 같은 ID가 라우팅 패널에도 있으니 이 카드 안에서 찾는다. 커넥터와 허용 범위를 고르고 "연결"을 누른다. 성공하면 카드 아래 목록에 행이 나온다. 소유자 전용 대화는 처음에 켜져 있다. 직접 API·구독 로그인 봇에서 끄고 저장하면 끌 수 없다는 오류가 나온다. 커넥터가 없거나 처리 중이면 "연결"이 비활성이다. |
+| 라우팅 패널과 기존 바인딩 | `testid:bot-routing-panel`, `testid:binding-id-input`, `testid:binding-model-input` | 테스트 봇 설정 탭 | "프로바이더 바인딩과 라우트 단계" 제목줄을 눌러 펼친다. 불러오는 동안 불러오는 중 문구가 나온다. ID·모델 칸에 테스트 값을 넣는다. 기존 바인딩 항목을 누르면 칸이 채워지고 공유 바인딩 경고가 나온다. |
+| 라우팅 하네스와 인증 | `testid:binding-harness-select`, `testid:binding-auth-mode-select` | 라우팅 패널 펼침 | 하네스를 HTTP API 계열로 바꾼다. 인증 방식에서 host_cli_login이 빠진다. 엔드포인트 미지원 하네스로 바꾸면 인증 방식이 host_cli_login이 되고 엔드포인트·보관함 참조 값이 비워진다. |
+| 라우팅 조건부 칸 | `testid:binding-adapter-input`, `testid:binding-endpoint-input`, `testid:binding-vault-ref-input` | 라우팅 패널 펼침 | 하네스를 http-media로 바꾼다. 어댑터 칸이 나온다. 엔드포인트 칸은 엔드포인트 지원 하네스에서만, 보관함 참조 칸은 인증 방식 vault_ref에서만 나온다. 보관함 참조에는 테스트 참조 이름만 넣는다. |
+| 라우팅 바인딩 저장 | `testid:binding-save-bot-copy-btn` | 라우팅 패널 펼침 | 패널 안 "바인딩 저장"(채널 연결 카드와 같은 ID)을 누른다. 입력이 틀리면 오류, 맞으면 저장을 요청하고 성공 시 "바인딩 저장됨"과 갱신된 목록이 나온다. ID가 기존 바인딩과 같으면 "이 봇 전용 복사본 만들기"가 보인다. 누르면 전용 ID로 저장하고 ID 칸과 안내 문구가 바뀐다. 두 버튼은 전체 봇 멈춤·보기 전용·처리 중이면 비활성이다. |
+| 라우트 단계 추가 | `testid:route-step-add-btn` | 라우팅 패널 펼침, 불러오기 오류 없음 | "단계 추가"를 누른다. 목록 끝에 번호가 붙은 단계 카드가 생긴다. 불러오는 중·불러오기 실패·단계 저장 중·전체 봇 멈춤·보기 전용이면 비활성이다. |
+| 라우트 단계 저장 | `testid:route-steps-save-btn` | 라우팅 패널 펼침, 불러오기 오류 없음 | "라우트 단계 저장"을 누른다. 단계 키·바인딩 누락, 미디어 단계와 http-media 바인딩 불일치, 마지막이 아닌 비디오 단계가 있으면 오류만 나오고 요청하지 않는다. 단계가 없으면 빈 목록으로 요청한다. 성공하면 "라우트 단계 저장됨"이 나온다. 비활성 조건은 단계 추가와 같다. |
+
+### 13.5 봇 추가와 가져오기, 도구 연결, 원격 접근
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 봇 화면 | `testid:open-create-bot-btn` | 전체 봇 멈춤 꺼짐. 켜져 있으면 버튼 비활성 | "새 봇 추가"를 누른다. 빈 봇 만들기 창이 열린다. |
+| 봇 만들기 창 | `testid:add-exec-host-toggle` | 봇 만들기 창 열림 | "어디서 돌까요" 옆 "+ 호스트 추가"를 누른다. 호스트 종류, 이름, 주소 칸과 "등록"이 펼쳐진다. 다시 누르면 접힌다. 이름이 비면 "등록"은 비활성이다. "등록"은 호스트 등록을 요청한다. |
+| 봇 화면 갤러리 | `testid:open-templates-gallery-btn` | 전체 봇 멈춤 꺼짐, 목록 불러오는 중 아님 | "N개 템플릿 갤러리"를 누른다. 목록을 불러온 뒤 "봇 고르기" 창이 열린다. 실패하면 창 대신 갤러리에 오류 문구가 뜬다. |
+| 봇 고르기 창 | `testid:template-category-my_bots` | 봇 고르기 창 열림 | "내 봇 (N)"을 누른다. 템플릿 목록이 빠지고 내 봇만 남는다. 봇이 없으면 빈 안내가 보인다. |
+| 봇 고르기 창 | `testid:templates-blank-bot-btn` | 봇 고르기 창 열림 | "+ 빈 봇"을 누른다. 고르기 창이 닫히고 빈 봇 만들기 창이 열린다. |
+| 봇 고르기 창 | `testid:picker-open-my-bot-btn` | 오른쪽에 내 봇 상세 표시 | "열기"를 누른다. 창이 닫히고 그 봇이 선택된다. 휴대폰 폭이면 그 봇 상세 화면으로 이동한다. |
+| 봇 고르기 창 | `testid:picker-clone-my-bot-btn` | 오른쪽에 내 봇 상세 표시 | "복제해서 새로 만들기"를 누른다. 창이 닫히고 이름 뒤에 "사본"이 붙은 봇 만들기 창이 열린다. 봇은 아직 만들어지지 않는다. |
+| 봇 고르기 창 | `testid:template-open-existing-btn` | 고른 템플릿과 이름이나 출처가 같은 내 봇이 있어 "이미 있음" 안내 띠 표시 | 안내 띠의 "있는 봇 열기"를 누른다. 창이 닫히고 기존 봇이 선택된다. |
+| 봇 고르기 창 | `testid:templates-from-link-toggle` | 봇 고르기 창 열림 | "링크에서"를 누른다. "봇 가져오기" 패널이 열리고 링크 탭이 선택되어 있다. 다시 누르면 닫힌다. |
+| 봇 고르기 창의 봇 가져오기 패널, 링크 탭 | `testid:import-source-link-tab`, `testid:from-a-link-panel` | 시험용 링크만 사용. 링크 양식 셀렉터는 이 패널 안의 양식만 대상 | 링크 탭을 누른다. 양식의 주소 칸과 선택적 해시 칸을 채우고 "안전 미리보기"를 누른다. 주소가 비거나 검사 중이면 버튼은 비활성이다. 실패하면 붉은 오류 문구가 뜬다. |
+| 봇 가져오기 패널, 파일 탭 | `testid:import-source-bundle-tab`, `testid:bundle-import-form` | 시험용 파일과 글만 사용 | "파일·붙여넣기" 탭을 누른다. 파일 선택, 파일 이름, 붙여넣기 칸이 있는 양식이 보인다. 붙여넣은 글이나 ZIP이 없으면 "안전 미리보기"는 비활성이다. |
+| 봇 가져오기 패널, 로컬 탭 | `testid:import-source-local-tab` | 봇 가져오기 패널 열림 | "로컬 환경" 탭을 누른다. 로컬 후보를 확인한다. 감지된 후보가 없으면 "감지된 로컬 봇 디렉터리가 없습니다."가 보인다. |
+| 봇 가져오기 패널 | `testid:import-approve-btn` | 안전 요약 표시. 차단 항목, 차단된 미리보기, 추가 중이면 비활성 | "승인"을 누른다. 넘길 파일이 없으면 고르기 창이 닫히고 설치 확인 창이 열린다. 파일이 있으면 추가를 요청한다. 성공하면 패널이 닫히고 실패하면 오류 문구가 남는다. |
+| 봇 설치 확인 창 | `testid:pack-hash-expand-toggle` | "상세 검증 정보 보기" 펼침 | "해시 전체 보기"를 누른다. 두 SHA-256 값이 줄바꿈되어 다 보이고 버튼이 "해시 접기"로 바뀐다. 다시 누르면 잘려 보인다. |
+| 에이전트 화면 "MCP 서버" 탭 | `testid:agents-mcp-subtab-manual` | 처음에는 "마켓플레이스" 선택 | "설치됨 · 수동 설정"을 누른다. 그 칩이 강조되고 마켓플레이스 대신 수동 설정 화면이 보인다. 상단 범위 선택이 그대로 쓰인다. |
+| MCP 설치 창, 설정 단계 | `testid:mcp-install-preview-btn` | 마켓플레이스 항목의 설치 창 열림. 자격 증명 칸에는 가짜 값만 입력 | "1단계 · 실행 미리보기"를 누른다. 에이전트나 필수 값이 빠지면 오류 문구가 뜬다. 다 채우면 "실행 내용 및 권한 확인" 단계로 넘어간다. 생성 중에는 비활성이다. |
+| MCP 설치 창, 확인 단계 | `testid:mcp-owner-confirm-checkbox`, `testid:mcp-preview-test-btn` | 확인 단계. 시험용 서버만 사용 | 상자를 체크하지 않고 "연결 테스트"를 누르면 체크하라는 오류가 뜬다. 체크 후 누르면 연결을 시도한다. 도구 수, 도구 0개 경고, 실패 단계 중 하나가 보인다. |
+| MCP 설치 창, 확인 단계 | `testid:mcp-install-confirm-btn` | 미리보기 있음, 상자 체크, 필수 값 채움. 테스트 없이도 켜짐 | "2단계 · 설치 확정"을 누른다. 테스트 중, 설치 중, 테스트 실패면 꺼져 있다. 성공하면 창이 닫힌다. 요청이 만료되거나 충돌하면 설정 단계로 돌아가 오류가 뜬다. |
+| 채널 화면 "커넥터·MCP" 탭, MCP 커넥터 카탈로그 | `testid:catalog-mcp-name-input`, `testid:catalog-mcp-provider-select`, `testid:catalog-mcp-command-input`, `testid:catalog-mcp-args-input`, `testid:catalog-mcp-url-input` | 프리셋의 "슬롯 구성"을 눌러 양식 열림. 명령과 인수는 stdio 프리셋만, 주소는 원격 프리셋만 | 이름, 제공자, 명령과 인수 또는 주소가 프리셋 기본값으로 채워졌는지 본다. SSE 프리셋에서는 제공자 선택지가 하나뿐이다. |
+| MCP 커넥터 카탈로그 양식 | `testid:catalog-mcp-save-btn` | 프리셋 양식 열림. 저장 중이면 비활성 | "MCP 서버 저장"을 누른다. 이름 형식 오류, 빈 명령, https가 아닌 주소면 양식 위에 오류가 뜬다. 통과하면 사용자 범위 저장을 요청한다. 성공하면 양식이 닫히고 "MCP 서버를 저장했습니다." 띠가 뜬다. |
+| "커넥터·MCP" 탭, 수신 이메일 트리거 카드 | `testid:catalog-email-sim-toggle` | 카드는 항상 표시. "외부 수신" 탭의 "이메일 미리보기 열기"로 오면 이미 열려 있고 보낸 사람 칸에 초점 | "안전 규칙 시뮬레이션 열기"를 누른다. 보낸 사람, 받는 사람, 제목, 본문 칸이 예시 값과 함께 펼쳐진다. 다시 누르면 접힌다. |
+| 수신 이메일 트리거 카드, 시뮬레이션 | `testid:catalog-email-from-input`, `testid:catalog-email-to-input`, `testid:catalog-email-subject-input`, `testid:catalog-email-body-input`, `testid:catalog-email-preview-btn` | 시뮬레이션 열림. 시험용 주소만 입력 | 네 칸을 채우고 "안전 규칙 검증 실행"을 누른다. 요청 중에는 비활성이다. 성공하면 taint, authorityCeiling, canApprove, canSendOutbound 결과 상자가 뜬다. 실패하면 붉은 오류 상자가 뜬다. |
+| 자동화 화면 가져오기 창, Files 방식 | `testid:import-file-input` | "Import"로 창 열림. 파일 입력은 숨어 있음 | 점선 영역을 누르거나 시험용 .md, .zip을 끌어다 놓는다. 바로 미리보기를 요청한다. 성공하면 파일별 미리보기와 "Import into" 선택이 보이고, 실패하면 오류 알림이 뜬다. 미리보기만으로는 가져오지 않는다. |
+| 자동화 화면 가져오기 창, Link 방식 | `testid:import-link-input` | "Link" 방식 선택. 시험용 주소만 사용 | 주소를 넣고 Enter나 "Preview"를 누른다. 서버가 링크를 한 번 내려받아 미리본다. 앞에 방식이 없으면 https://가 붙는다. 비었거나 받는 중이면 버튼은 비활성이다. |
+| 설정 "네트워크 접근" 섹션 | `testid:network-password-input` | 이 컴퓨터에서 연 설정. 원격 기기에서는 칸 없음 | 시험 값을 넣는다. 규칙에 어긋나면 아래 문구가 붉은 경고로 바뀌고 제출 버튼이 비활성이 된다. 비밀번호가 이미 있으면 변경 시 모든 휴대폰과 태블릿이 로그아웃된다는 안내가 보인다. |
+| 설정 "네트워크 접근" 섹션 | `testid:network-toggle` | 이 컴퓨터, 비밀번호 설정됨. 원격 기기, 비밀번호 없음, 전환 요청 중이면 비활성 | "네트워크 접근 허용"을 켜거나 끈다. 결과가 알림으로 뜬다. 켜면 다른 기기 접속 허용을 요청하므로 확인 뒤 다시 끈다. |
+| 설정 모바일 페어링 섹션 | `testid:tailscale-copy-uri`, `testid:tailscale-copy-deeplink` | 이 컴퓨터, 서버 기능 켜짐, 모바일 인그레스 스위치 켬, "페어링 QR 생성"으로 카드 표시. 모바일 링크 복사는 앱 링크가 있을 때만 | "URI 복사"나 "모바일 링크 복사"를 누른다. 클립보드에 넣고 성공 알림을 띄운다. 실패하면 실패 알림이 뜬다. 복사한 값은 공유하지 않는다. |
+| 설정 모바일 페어링 섹션 | `testid:tailscale-dismiss-pairing` | 페어링 카드 표시 | "숨기기"를 누른다. 페어링 카드가 사라진다. 인그레스 스위치를 꺼도 카드가 사라진다. |
+| 설정 "HTTP 엔드포인트 허용 호스트" 섹션 | `testid:http-endpoint-host-input`, `testid:http-endpoint-host-add` | 저장 중이면 "추가" 비활성 | 틀린 형식이나 이미 있는 호스트로 "추가"를 누르면 오류 문구가 뜬다. 칸을 고치면 사라진다. 시험용 호스트를 추가하면 저장을 요청한다. 성공하면 칸이 비고 호스트 칩이 생긴다. |
+| 설정 "연결 계정" 섹션, 계정 관리 행 | `testid:add-provider-account-btn` | 연결 계정 섹션 열림 | "계정 추가"를 누른다. "계정 추가" 창이 열리고 "서비스" 선택 칸이 보인다. 실제 계정 로그인은 진행하지 않는다. |
+| 프로젝트 추가 창 | `testid:remote-folder-path-input` | 폴더 선택 기능이 있는 앱의 원격 연결 상태, "원격 폴더" 방식 선택. 그 밖에는 폴더 선택기나 탐색기 표시 | 시험용 원격 절대 경로를 넣는다. 실행이 바로 시작되지 않는다는 안내 카드가 보인다. 칸을 비우면 사라진다. 이 칸만으로는 프로젝트를 추가하지 않는다. |
+| 프로젝트 원격 저장소 안내 | `testid:check-remote` | 로컬 전용 프로젝트의 저장소 화면과 패널, 자율 모드 창, 원격 누락 경고 띠 | "Check again"을 누른다. 확인 중에는 아이콘이 돌고 비활성이다. 결과 문구가 옆에 뜬다. 새로 연결되면 성공 알림도 뜬다. 실패하면 붉은 "Couldn't check" 문구가 보인다. |
+| 프로젝트 머리말, 팩토리 패널 | `testid:open-factory-view` | 팩토리 모드 프로젝트 | "Factory view"를 누른다. 그 프로젝트의 전체 화면 팩토리 보기로 이동한다. 이동 링크이므로 상태를 바꾸지 않는다. |
+
+### 13.6 셸 바·팩토리·스레드·봇·설정 조작
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+|---|---|---|---|
+| 명령 팔레트 열기 | `testid:ambient-palette-trigger`, `testid:sidebar-search-btn` | 상단 바는 md 이상 너비에서만 나오고, 휴대폰 화면과 설정 화면에는 없다. | 상단 바 "검색"이나 사이드바 필터 칸의 돋보기를 누른다. 명령 팔레트가 열린다. |
+| 상단 바 확인 필요 알약 | `testid:ambient-needs-you` | 상단 바 표시 중, 열린 받은편지함 항목 1개 이상. | "확인 필요 · N"을 누른다. 받은편지함으로 이동한다. |
+| 사이드바 봇 추가 | `testid:sidebar-add-bot-btn` | 사이드바 봇 구역 머리의 "+"(툴팁 "봇 추가"). | 누른다. 봇 화면으로 이동하고 봇 만들기 창이 열린다. |
+| 전체 봇 멈춤 해제 1단계 | `testid:ambient-estop-step1` | 범위는 모든 봇이다. 멈춤이 켜져 있으면 상단 바에 "전체 봇 멈춤됨"이 보인다. "..." 메뉴의 "전체 봇 다시 켜기"로 창을 연다. 꺼져 있으면 단계 버튼 없이 "취소"와 "전체 봇 멈춤"만 있다. | "1단계 — 멈춤 해제 의도 확인"을 누른다. 문구가 "1단계 확인됨 — 해제 의도 검증 완료"로 바뀐다. 다시 누르면 확인이 풀린다. |
+| 전체 봇 멈춤 해제 2단계 | `testid:ambient-estop-step2` | 1단계 확인 전과 요청 처리 중에는 비활성이다. | "2단계 — 전체 봇 다시 켜기"를 누른다. 성공하면 창이 닫히고 "전체 봇 멈춤이 해제되었습니다" 알림이 뜬다. 실패하면 "전체 봇 멈춤을 해제할 수 없습니다" 알림이 뜨고 창은 남는다. |
+| 상태 바 한도 표시 전환 | `testid:statusbar-quota-mode` | 하단 상태 바는 md 이상 너비에서 나오고 설정·PM 화면에는 없다. 세션 화면이거나 알릴 상태가 있을 때만 보인다. 제공자 한도 정보가 있어야 한다. | "잔여"나 "사용됨"을 누른다. 문구와 한도 막대 퍼센트가 잔여와 사용 사이에서 바뀐다. |
+| 상태 바 계정 전환 알약 | `testid:statusbar-failover-pill` | 한도 정보가 있고, 앱을 연 뒤 계정 전환 이벤트를 받았을 때만 나온다. | "전환됨: A → B"를 누른다. 설정 화면으로 이동한다. |
+| 상태 바 확인 링크 | `testid:statusbar-needs-you` | 상태 바 표시 중이면 항상 있다. | "확인 N"을 누른다. 받은편지함으로 이동한다. 개수가 0이면 흐린 색이다. |
+| 상태 바 전체 작업 멈춤 메뉴 | `testid:statusbar-stop-trigger` | 범위는 등록된 모든 저장소의 자동 작업이다. 요청 처리 중에는 버튼이 비활성이다. | 오른쪽 끝 일시정지 아이콘을 누른다. 실행과 잠금이 없으면 "Nothing running to stop" 안내만 있다. 실행 중이면 "Pause new work only"와 "Stop active runs too"가 있다. 잠금 중이면 "Resume all work"가 있고, 멈춤 잠금이면 "Stop active runs too"도 있다. 자동 작업 상태가 없으면 세션 수 안내만 있다. "Stop active runs too"는 확인 창을 먼저 띄우고 "닫기"는 요청하지 않는다. |
+| 호스트 연결 다시 확인 | `testid:host-disconnect-retry` | "연결 끊김 — 시각 기준" 배너가 보일 때만 나온다. | "다시 확인"을 누른다. 확인이 끝날 때까지 아이콘이 돌고 버튼이 비활성이다. |
+| 호스트 재개 | `testid:host-mode-resume-button` | 재부팅 뒤 멈춤 배너에서 서버가 재개 가능을 알릴 때만 나온다. 재개 전에는 새 작업과 자동 실행이 막힌다. 격리 배너와 복원 볼륨 배너에는 버튼이 없다. 연결이 끊기면 비활성이다. | "재개"를 누른다. 요청 중에는 "재개 요청 중…"과 비활성이다. 성공하면 "호스트 재개를 요청했습니다. 서버가 일반 모드로 다시 시작됩니다." 알림이 뜬다. 배너는 서버가 일반 모드를 알린 뒤 사라진다. 실패하면 "호스트 재개 실패" 알림이 뜬다. |
+| 팩토리 마무리 후 중지 | `testid:kill-switch-drain` | 팩토리 패널이나 팩토리 뷰 머리글이다. 범위는 이 프로젝트 팩토리다. "Kill switch" 메뉴는 중지 설정이 꺼져 있고 마무리 중이 아닐 때만 나온다. | "Kill switch"에서 "Finish current work, then stop"을 고른다. "Finish current work, then stop?" 창과 시간 제한 선택(기본 "No time limit")이 뜬다. "Cancel"은 요청 없이 닫는다. |
+| 팩토리 즉시 중지 | `testid:kill-switch-now` | "Kill switch" 메뉴가 보일 때다. 마무리 중에는 메뉴 대신 별도 "Stop now" 버튼이 있다. | "Stop now"를 고른다. "Stop this factory now?" 창이 뜬다. "Cancel"은 요청 없이 닫는다. 중지 설정이 켜지면 "Kill switch"와 "Resume" 없이 "Release kill switch"만 남는다. |
+| 팩토리 마무리 재개 | `testid:factory-drain-resume` | 마무리가 진행 중일 때만 나온다. 팩토리 뷰 머리글의 루프 일시정지용 "Resume"은 마무리 중에 숨는다. | "Resume"을 누른다. 확인 창 없이 바로 요청한다. 루프가 일시정지면 루프 재개를, 아니면 마무리 취소를 요청한다. 요청 중에는 비활성이다. 성공 알림은 "Factory resumed"나 "Project stop setting is off"다. |
+| 팩토리 안내 시트 | `testid:factory-guide-open`, `testid:factory-guide-link` | 안내 버튼은 팩토리 패널과 팩토리 뷰 머리글에 있고 sm 미만에서는 아이콘만 보인다. 안내 링크는 팩토리 뷰 보드의 빈 단계 안내와 확인 필요 구역의 밑줄 문구다. | "How it works"나 밑줄 문구를 누른다. 팩토리 안내 시트가 열린다. 절이 지정된 링크는 그 절로 이동한다. |
+| 용어 도움말 | `testid:info-hint` | 팩토리 칩과 도식, 예약 달력, 자동화 양식 등의 "?" 아이콘이나 점선 밑줄 용어다. | 마우스를 올리거나 포커스하거나 누른다. 설명 툴팁이 뜬다. 터치에서 다시 누르거나, Escape나 다른 곳을 누르면 닫힌다. |
+| 파이프라인 칩 | `testid:pipeline-chip` | 팩토리 패널 도식의 단계마다 작업 항목 칩이 최대 4개 나온다. | 칩을 누른다. 대기 중이 아니고 에이전트 세션이 있으면 세션 화면으로, 아니면 항목 상세 화면으로 이동한다. |
+| 최근 병합 항목 | `testid:factory-item-link` | "Recent merges & reverts" 열의 행이다. 중지된 항목은 링크 옆에 재시도 버튼이 따로 있다. | 행 링크를 누른다. 항목 상세 화면으로 이동한다. |
+| 보류 후속 목록 | `testid:held-follow-ups` | 다크 팩토리 정찰 노드나 정찰 카드에 보류된 리뷰 후속이 1개 이상일 때만 나온다. | "N held follow-ups"를 누른다. "Held review follow-ups" 팝오버가 열린다. 안의 "File now"는 이슈 생성을, "Dismiss"는 항목 버림을 요청한다. |
+| 스팟 체크 카드 | `testid:factory-spot-checks` | 스팟 체크가 꺼져 있고 보여 줄 기록도 없으면 숨는다. 확인할 병합이 있으면 처음부터 펼쳐져 있다. | "Spot-checks" 요약 줄을 누른다. 카드가 펼쳐지고 접힌다. 확인할 병합이 있으면 "N to check"가 강조된다. |
+| 스코어카드 | `testid:factory-scorecard` | 팩토리 패널에서 처음에는 접혀 있고, 펼칠 때만 데이터를 불러온다. | "Scorecard" 요약 줄을 누른다. 불러오는 중에는 자리 표시가 보인다. 데이터가 없으면 "No finished factory work in the last N days.", 실패하면 "Couldn't load the scorecard:" 문구가 보인다. |
+| 팩토리 뷰 보기 모드 | `testid:factory-view-mode` | 팩토리 모드 프로젝트의 팩토리 뷰 머리글에 항상 있다. 선택은 이 브라우저에 기억된다. | "Board"나 "Floor"를 누르거나 묶음 안에서 화살표 키를 누른다. 선택과 화면이 바뀐다. WebGL을 쓸 수 없으면 "Factory floor needs WebGL; showing the board." 안내와 보드가 남는다. |
+| 팩토리 뷰 층 탭 | `testid:factory-view-storeys` | Floor 모드이고 정찰이 있는 다크 팩토리일 때만 나온다. 640px 미만은 Workshop과 Lookout, 그 이상은 Both도 있다. | 탭을 누르거나 화살표 키로 옮긴다. 선택된 층이 바뀐다. |
+| 팩토리 뷰 전체 화면 | `testid:factory-view-fullscreen` | 브라우저가 전체 화면을 지원할 때만 나온다. | "Full screen"을 누른다. 전체 화면이 되고 문구가 "Exit full screen"으로 바뀐다. |
+| 팩토리 뷰 나가기 | `testid:factory-view-exit` | 팩토리 뷰 머리글 오른쪽 끝이다. | "Exit"를 누른다. 프로젝트 화면으로 돌아가고 전체 화면이면 함께 해제된다. |
+| 팩토리 뷰 작업 카드 | `testid:factory-view-card` | Board 모드의 단계 열과 확인 필요 구역에 나온다. | 카드를 누른다. 항목 옆 시트가 열린다. |
+| PM 채팅 떠 있는 버튼 | `testid:factory-view-chat-open` | 1024px 미만 너비에서만 오른쪽 아래에 나온다. | "PM chat"을 누른다. Board 모드는 아래 채팅 시트가, Floor 모드는 장면 위 채팅이 열린다. |
+| PM 채팅 세로 띠 | `testid:factory-view-chat-show` | 1024px 이상 너비에서 채팅이 닫혀 있을 때만 나온다. | 세로 "PM chat" 띠를 누른다. 너비와 모드에 따라 채팅 열, 오른쪽 시트, 장면 위 채팅 중 하나가 열린다. Floor 모드의 붙은 채팅은 열리면서 입력칸에 포커스가 간다. |
+| Floor PM 채팅 접기 | `testid:factory-view-pm-chat-fold` | Floor 모드 PM 채팅 머리의 "-" 버튼(Fold the PM chat)이다. | 누른다. 채팅이 접힌다. 세로 띠나 떠 있는 버튼으로 다시 열 수 있다. |
+| PM 채팅 이전 턴 | `testid:factory-view-chat-earlier` | PM 세션이 있고, 빠른 채팅에 숨은 이전 턴이 있거나 서버에 더 있을 때만 나온다. | "Earlier turns in the full chat"나 "N earlier turns in the full chat"를 누른다. 프로젝트 PM 전체 채팅으로 이동한다. |
+| Floor 인물 | `testid:factory-view-floor-figure` | Floor 모드이고 WebGL이 동작한다. 3D 장면은 장식이고, 그 위의 글자 없는 투명 버튼이 실제 조작 대상이다. | 인물을 누르거나 포커스 후 Enter를 누른다. 항목이 있으면 항목 시트, PM이면 PM 채팅, 세션만 있으면 세션 화면이 열린다. 화살표, Home, End로 인물과 상자 사이를 옮긴다. |
+| Floor 수리 구역 상자 | `testid:factory-view-floor-crate` | 수리 구역 항목이 있을 때 최대 3개 나오는 투명 버튼이다. | 상자를 누르거나 포커스한다. 수리 구역 카드가 열린다. |
+| Floor 화면 맞춤 | `testid:factory-view-floor-fit` | Floor 장면 오른쪽 아래 버튼이다. | "Fit"을 누른다. 작업장 전체가 화면에 맞춰진다. |
+| Floor 승무원 목록 | `testid:factory-view-floor-roster-open`, `testid:factory-view-floor-roster-row` | 열기 버튼은 640px 미만에서만 나온다. 그 이상은 장면 왼쪽의 접고 펴는 "Crew" 서랍을 쓴다. | 640px 미만에서 "Crew N"을 누른다. 아래 시트로 목록이 열린다. 행을 누르면 인물을 누른 것과 같게 동작하고 시트가 닫힌다. 넓은 화면에서 행에 마우스를 올리거나 포커스하면 옆에 카드가 뜬다. |
+| Floor 카드 세션 열기 | `testid:factory-view-floor-card-session` | 인물 카드나 넓은 화면 목록 카드에서, 세션이 있는 에이전트만 나온다. | "Open session"을 누른다. 그 세션 화면으로 이동한다. |
+| 프로젝트 설정 탭 | `testid:project-settings-btn` | 프로젝트 화면 머리글이다. | "설정"을 누른다. 설정 탭으로 바뀌고 버튼이 강조된다. 다시 누르면 기본 화면으로 돌아온다. |
+| 프로젝트 자율 모드 | `testid:autonomy-mode-button` | 머리글 메타 줄에 있고 sm 미만에서는 숨는다. 팩토리 모드면 알약에 "· exp"가 붙는다. | 모드 알약을 누른다. 자율 모드 대화상자가 열린다. |
+| 열린 세션 권한 적용 | `testid:apply-level` | 프로젝트 설정 권한 줄에서, 다른 권한 수준인 열린 세션이 있을 때만 나온다. | "Apply (수준) to open sessions"를 누른다. 올리는 세션이 있으면 대상 목록 확인 창이 먼저 뜨고 "Cancel"로 닫을 수 있다. 내리기만 하면 바로 요청한다. 처리 중에는 "Applying…"과 비활성이다. 바꾸지 못한 세션은 이유와 함께 빨간 목록에 남는다. |
+| 프로젝트 Now 카드 | `testid:now-card` | 작업 화면 "Now" 목록에 진행, 대기, 대기열 작업마다 나온다. | 세션이 있는 카드를 누른다. 세션 화면으로 이동한다. 세션이 없는 카드는 링크가 아닌 표시 전용이다. |
+| 자동화 실행 세션 링크 | `testid:run-session-link` | 자동화 실행 목록과 자동화 상세의 최근 실행이다. 대기 중이 아니고 세션이 있는 실행만 나온다. 대기 중 실행은 그 자리에 "Cancel"이 있다. | "Session"을 누른다. 그 실행의 세션 화면으로 이동한다. |
+| 생각 화면 시작 | `testid:everyday-prompt-input`, `testid:everyday-start-button` | 저장소 없이 대화를 시작하는 화면이다. 시작 버튼은 입력이 비었거나 요청 중이면 비활성이다. | 글을 쓰고 시작 버튼이나 Cmd 또는 Ctrl+Enter를 누른다. 시작, 대기열, 합류 중 하나면 입력이 비고 새 세션 화면으로 이동한다. 연결이 끊겼거나 실패하면 오류 알림이 뜨고 입력은 남는다. |
+| 일상 대화 노트·PRD 저장 | `testid:everyday-promote-trigger`, `testid:promote-to-note`, `testid:promote-to-prd` | 일상 대화 세션 머리글이다. 서버가 승격 기능을 지원할 때만 "Promote"가 나온다. 요청 중에는 비활성이다. | "Promote"를 눌러 메뉴를 연다. "Promote to Note"는 "Saved note: 파일명", "Promote to PRD"는 "Saved PRD: 파일명" 알림을 띄운다. 실패하면 "Promote failed" 알림이 뜬다. |
+| 일상 대화 프로젝트 초안 | `testid:promote-to-project-draft` | "Promote" 메뉴 구분선 아래 항목이다. | "Create Project PRD Draft"를 고른다. "Project draft ready: 제목" 알림과 "Copy PRD" 동작이 뜬다. 실패하면 "Promote failed" 알림이 뜬다. |
+| 스레드 JSON 복사 | `testid:thread-copy-json` | 스레드 머리글 "..." 메뉴 항목이고 "Secrets redacted" 안내가 붙는다. | "JSON으로 복사"를 고른다. 성공하면 "Copied as JSON" 알림이 뜬다. 클립보드 쓰기에 실패하면 실패 알림이 뜬다. |
+| 스레드 JSON 다운로드 | `testid:thread-download-json` | 같은 메뉴 항목이다. | "JSON으로 다운로드"를 고른다. .json 파일 저장을 시작하고 "Downloaded 파일명" 알림이 뜬다. 내보내기 실패 시 "Couldn't export the session" 알림이 뜬다. |
+| 대화 이전 턴 | `testid:transcript-earlier` | 대화 맨 위에 더 불러올 이전 턴이 있을 때만 나온다. 더 없으면 "Start of the session" 글자가 있다. | "N earlier turns"나 "Load earlier turns"를 누른다. "Loading earlier turns…"로 바뀌고 비활성이 된다. 위쪽 끝 근처로 스크롤해도 같다. |
+| 하위 에이전트 펼치기 | `testid:subagents-expand-toggle` | 진행 패널의 하위 에이전트가 기본 표시 개수보다 많을 때만 나온다. | "N more — expand"를 누른다. 모든 하위 에이전트가 보이고 문구가 "접기"로 바뀐다. |
+| 문맥 압축 | `testid:compact-now` | 세션 옵션 메뉴나 세부 정보 패널의 문맥 영역에서, 압축을 지원하는 세션만 나온다. 막힌 이유가 있으면 비활성이고 아래에 이유가 보인다. | "문맥 압축"을 누른다. "이 대화의 문맥을 압축할까요?" 창이 뜬다. "취소"는 닫기만 한다. "지금 압축"은 창을 닫고 요청하며 버튼이 "압축 요청 중…"이 된다. |
+| 모델 선택기 제공자 연결 | `testid:model-picker-connect-shortcut` | 연결된 제공자가 없으면 선택기 안에 "Connect provider"로 나온다. 제공자 탭 연결 안내에서는 대상이 제공자 설정인 버튼이다. | "Connect provider"를 누른다. 선택기가 닫히고 설정 마법사로 이동한다. 연결 안내 버튼은 설정의 제공자 섹션으로 이동한다. |
+| 봇 설정 패널 | `testid:toggle-inspector-btn` | 봇 대화 머리의 버튼이다. | "설정"을 누른다. 설정 패널이 열리고 문구가 "설정 닫기"로 바뀐다. |
+| 봇 첫 대화 제안 수락 | `testid:first-chat-accept-btn` | 받지 않은 첫 대화 제안 카드가 있을 때만 나온다. 전체 봇 멈춤 중이거나 보기 전용 연결이면 비활성이다. | "멈춤 상태로 예약 추가"를 누른다. 제안 예약을 멈춤 상태로 추가하도록 요청한다. 실패하면 오류 문구가 뜬다. |
+| 봇 실시간 화면 | `testid:live-computer-toggle-btn` | 봇 화면 상태가 대기가 아니거나 실시간 프레임이 있을 때만 배너에 나온다. | "실시간 화면"을 누른다. 패널이 펼쳐지고 문구가 "실시간 화면 닫기"로 바뀐다. |
+| 봇 페이지 미리보기 닫기 | `testid:close-page-viewer-btn` | 미리보기 머리글의 "미리보기 닫기"와 불러오는 중·오류 안내의 "닫기"다. 만료 안내에는 없고 "다시 열기"만 있다. | 닫기 버튼을 누른다. 미리보기나 안내가 사라진다. |
+| 공유 산출물 | `testid:shared-artifact` | 에이전트가 대화로 공유한 알림이다. PNG, JPEG, GIF, WebP는 그림으로, 그 밖은 내려받기 카드로 나온다. | 그림 안의 썸네일을 누르거나 Enter, Space를 누른다. 이미지 뷰어가 열린다. 파일 카드를 누르면 그 파일 내려받기가 시작된다. |
+| 이미지 뷰어 | `testid:image-viewer` | 썸네일로 연 전체 화면 대화상자다. 한 장짜리 공유 산출물에는 넘기기 버튼이 없다. | 열리면 닫기 버튼에 포커스가 있다. 빈 배경, Escape, 닫기로 닫으면 썸네일로 포커스가 돌아온다. 여러 장이면 좌우 화살표 키와 버튼으로 넘긴다. |
+| 세션 브라우저 캔버스 | `testid:browser-canvas` | 세션 브라우저 패널이 네이티브 브라우저 보기가 아닐 때 나온다. 로컬 테스트 페이지만 쓴다. | 첫 화면 전에는 "Waiting for the first frame…"이 보이고 입력을 보내지 않는다. 화면이 온 뒤 누르고 키 입력, 휠, 붙여넣기를 한다. 입력을 페이지로 보내고 오른쪽 클릭 메뉴는 뜨지 않는다. |
+| 설정 앱 스위치 | `testid:launch-at-login`, `testid:native-browser` | "앱" 섹션은 OS 연동을 지원하는 데스크톱 앱에만 있다. 자동 실행은 설치가 지원하지 않으면 비활성이고 "현재 설치 방식에서는 지원되지 않습니다." 도움말이 나온다. 네이티브 브라우저는 플랫폼이 지원할 때만 나온다. | "로그인 시 자동 실행"이나 "네이티브 브라우저" 스위치를 누른다. 스위치 상태가 바뀌고 설정 변경을 요청한다. |
+| 설정 업데이트 방식 | `testid:update-mode` | 설정 일반의 백그라운드 구역 "업데이트" 줄이다. | 선택을 열고 "끄기", "알림 받기", "버전 확인" 중 하나를 고른다. 값이 바뀐다. "끄기"면 도움말이 "업데이트 확인을 끕니다."로 바뀐다. |
+| 응답 스타일 직접 입력 | `testid:response-style-custom-textarea`, `testid:response-style-save-button` | 프리셋 "직접 입력"을 골라야 나온다. 저장된 글이 있으면 고르는 즉시 프리셋 변경을 요청하고, 없으면 편집기만 열린다. 저장 버튼은 글이 비었거나, 한도를 넘었거나, 저장 중이거나, 저장된 글과 같으면 비활성이다. | 글을 쓴다. 글자 수 표시가 바뀌고 한도를 넘으면 빨간 초과 문구가 된다. "말투 적용"을 누른다. 프리셋과 글 저장을 요청하고 처리 중에는 "저장 중..."이 된다. |
+| 단축키 OS 미리보기 | `testid:shortcuts-os-mac`, `testid:shortcuts-os-other` | 설정 단축키 화면이다. 이 전환은 표시만 바꾸고 실제 단축키는 바꾸지 않는다. | Mac이나 다른 OS 버튼을 누른다. 눌린 버튼이 강조되고 표의 키 표시가 그 OS 형식으로 바뀐다. 감지된 OS와 다르면 미리보기 안내가 나온다. |
+| 사용량 일별 차트 | `testid:chart-bar-segment` | 사용량 리포트 일별 차트에서 값이 0보다 큰 날짜와 항목만 나온다. | 조각에 마우스를 올리거나 포커스한다. 차트 아래에 날짜와 하루 합계가 보인다. 누르면 그 날짜와 항목 뒤의 세션 표 카드가 열린다. |
+| 공통 페이지 머리글 뒤로 | `testid:page-header-back` | 화면이 뒤로 동작을 넘길 때만 나온다. 지금은 넘기는 화면이 없다. | 페이지 머리글에 뒤로 버튼이 없는지만 확인한다. |
+
+### 13.7 봇 대시보드 · 메모리 · 워크플로우 조건 분기와 코딩 위임
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 봇 인스펙터 대시보드 | `testid:bot-dashboard-preview-form`, `testid:bot-dashboard-goal-input`, `testid:bot-dashboard-milestone-input`, `testid:bot-dashboard-preview-btn` | 시험용 봇을 고른다. 보기 전용·변경 잠금·시작 확인 중이면 폼이 숨는다. | 목표를 입력하면 미리보기 버튼이 켜진다. 마일스톤은 선택이다. 제출하면 미리보기를 요청하고 대시보드를 다시 불러온다. |
+| 봇 인스펙터 대시보드 | `testid:bot-dashboard-confirm-btn` | 미리보기 상자가 보이고 보기 전용이 아니어야 한다. | 확정을 누르면 미리보기 해시로 확정을 요청한다. 실패하면 상태 줄에 오류 문구가 뜬다. 처리 중에는 버튼이 꺼진다. |
+| 봇 인스펙터 대시보드 | `testid:bot-dashboard-metric-form`, `testid:bot-dashboard-metric-id-input`, `testid:bot-dashboard-metric-value-input`, `testid:bot-dashboard-metric-label-input`, `testid:bot-dashboard-metric-unit-input`, `testid:bot-dashboard-metric-submit-btn` | 보기 전용이 아니어야 폼이 보인다. | 지표 ID를 넣어야 추가 버튼이 켜진다. 값이 비면 null로, 숫자가 아니면 상태 줄 오류가 뜬다. 성공하면 칸이 비워진다. |
+| 봇 인스펙터 대시보드 | `testid:bot-dashboard-decision-form`, `testid:bot-dashboard-decision-title-input`, `testid:bot-dashboard-decision-reason-input`, `testid:bot-dashboard-decision-submit-btn` | 보기 전용이 아니어야 폼이 보인다. | 제목을 넣어야 추가 버튼이 켜진다. 이유는 선택이다. 결정은 open 상태로 보내진다. 성공하면 두 칸이 비워진다. |
+| 봇 인스펙터 대시보드 | `testid:bot-dashboard-diagnostics-btn` | 삭제·철회 상태가 아니어야 한다. 보기 전용이어도 보인다. | 진단을 누르면 요청 중에 버튼이 꺼진다. 성공하면 state, 버전, freshness, redacted 값이 한 줄로 표시된다. |
+| 봇 인스펙터 대시보드 | `testid:bot-dashboard-delete-btn`, `testid:bot-dashboard-restore-btn` | 삭제는 상태가 empty가 아니고 보기 전용이 아닐 때만 보인다. 복원은 삭제 상태에서만 보인다. | 시험용 봇에서 삭제를 누르면 대시보드를 다시 불러온다. 상태가 deleted면 삭제 안내와 복원 버튼이 보인다. 복원도 성공하면 다시 불러온다. |
+| 봇 인스펙터 대시보드 | `testid:bot-dashboard-revoke-btn`, `testid:bot-dashboard-revoke-confirm-btn`, `testid:bot-dashboard-revoke-cancel-btn` | 철회 버튼은 일반 화면과 삭제 상태 화면에 있다. 보기 전용이면 숨는다. 시험용 봇에서만 한다. | 철회를 누르면 확인 상자가 열린다. 취소는 상자만 닫는다. 확인이 성공하면 철회 안내만 남고 조작 버튼이 사라진다. |
+| 봇 인스펙터 메모리 | `testid:bot-memory-search-input`, `testid:bot-memory-include-inactive` | 메모리 접힘 영역을 연다. 보기 전용이어도 두 컨트롤이 보인다. | 검색어는 제목·본문으로 화면에서 거른다. 목록 응답이 없어 대체 목록이 보이면 거르지 않는다. 체크하면 비활성 메모까지 다시 불러온다. |
+| 봇 인스펙터 메모리 | `testid:bot-memory-create-form`, `testid:bot-memory-title-input`, `testid:bot-memory-body-input`, `testid:bot-memory-pinned-input`, `testid:bot-memory-add-btn` | 보기 전용·변경 잠금·시작 확인 중이면 폼이 숨는다. | 제목과 본문을 모두 넣어야 추가 버튼이 켜진다. 고정은 선택이다. 성공하면 칸이 비워진다. 실패하면 안내 줄에 오류가 뜬다. |
+| 봇 인스펙터 메모리 | `testid:bot-memory-edit-title-input`, `testid:bot-memory-edit-body-input`, `testid:bot-memory-save-btn` | 대기·격리 상태가 아닌 메모에서 편집을 누른다. 보기 전용이면 편집 버튼이 없다. | 기존 값이 칸에 채워진다. 제목이 비면 저장이 꺼진다. 저장에 성공하면 편집 폼이 닫힌다. |
+| 봇 인스펙터 메모리 | `testid:bot-memory-conflict-confirm-btn` | 저장 응답이 충돌이어야 충돌 상자가 뜬다. 그동안 저장 버튼은 꺼진다. | 최신 버전 사용을 누르면 기준 버전이 최신으로 바뀌고 상자가 닫힌다. 입력한 값은 그대로 남는다. 저장을 다시 누른다. |
+| 봇 인스펙터 메모리 | `testid:bot-memory-pack-btn`, `testid:bot-memory-expire-btn` | 묶음 보기는 늘 보인다. 만료 정리는 보기 전용이면 숨는다. 시험용 봇에서만 한다. | 묶음 보기를 누르면 gen, notes, tokens 줄과 본문 미리보기가 뜬다. 만료 정리를 누르면 만료 건수가 안내 줄에 뜬다. |
+| 봇 인스펙터 워크플로우 편집기 | `testid:workflow-predicate-state-key`, `testid:workflow-predicate-op` | 새 워크플로우나 편집으로 편집기를 연다. check 또는 decide_rule 단계에만 보인다. | 상태 키를 적고 연산자를 고른다. exists·non_empty를 고르면 값 칸이 사라진다. 검사는 저장 버튼을 눌러야 한다. |
+| 봇 인스펙터 워크플로우 편집기 | `testid:workflow-predicate-type`, `testid:workflow-predicate-boolean`, `testid:workflow-predicate-value` | 연산자가 exists·non_empty가 아니어야 한다. gt·gte·lt·lte면 형식이 number로 고정되어 꺼진다. | equals·not_equals면 형식을 고른다. boolean이면 true·false 선택이, null이면 안내만, 나머지는 입력칸이 뜬다. 값 오류는 저장할 때 단계 아래에 뜬다. |
+| 봇 인스펙터 워크플로우 편집기 | `testid:workflow-then-next`, `testid:workflow-else-next` | decide_rule 단계에서만 보인다. | 참·거짓 다음 단계를 고른다. 뒤쪽 단계와 워크플로우 종료만 고를 수 있다. 대상이 사라지면 선택 안내로 돌아가고 저장할 때 분기 오류가 뜬다. |
+| 봇 인스펙터 워크플로우 편집기 | `testid:workflow-delegate-repo-select`, `testid:workflow-delegate-repo-input`, `testid:workflow-delegate-task-input` | delegate_af 단계가 있어야 한다. 위임 기능이 꺼져 있으면 새로 추가할 수 없고, 기존 정의 편집으로만 보인다. 켜져 있으면 새 단계로도 추가할 수 있다. | 프로젝트가 있으면 저장소 선택, 없으면 repoId 입력칸이 뜬다. 작업 내용을 적는다. 기능이 꺼져 있으면 실행 불가 안내가 함께 뜬다. 저장은 위임을 실행하지 않는다. |
+
+### 13.8 진단 새로고침, 모바일 기기 검사, 로컬 QA 브라우저, 개인 작업과 제안
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 설정 모델·계정 | `testid:probe-all-provider-accounts-btn` | 연결 계정 탭을 연다. 격리 환경의 테스트 계정만 둔다. | 버튼을 누른다. 진행 중 문구로 바뀌고 비활성화된다. 끝나면 성공·실패 개수 요약이나 오류 문구가 뜬다. |
+| 설정 모델·계정 진단 | `testid:diagnostics-active-env-provider`, `testid:diagnostics-active-env-refresh` | 진단 영역이 보인다. | 제공자를 바꾸거나 새로고침을 누른다. 조회 중 버튼이 비활성화되고, 가려진 요약이나 오류 문구가 뜬다. |
+| 설정 모델·계정 진단 | `testid:diagnostics-contracts-refresh` | 계약 영역이 보인다. | 새로고침을 누른다. 조회 중 비활성화되고, 계약 카드 목록이나 오류 문구가 다시 뜬다. |
+| 설정 업데이트 | `testid:diagnostics-runners-refresh` | 실행기 진단 영역이 보인다. | 새로고침을 누른다. 조회 중 비활성화되고, 실행기 목록, 빈 상태, 오류 문구 중 하나가 뜬다. |
+| 설정 업데이트 | `testid:diagnostics-ws-probe-btn` | SSH 연결 쿠키 인증이면 비활성이라 누를 수 없다. | 버튼을 누른다. 실행 중 문구로 바뀐다. 끝나면 지연 시간과 만료 초가 담긴 통과 문구나 오류 문구가 뜬다. |
+| 작업 QA 탭 모바일 검사 | `testid:mobile-inspector-refresh-devices`, `testid:mobile-inspector-device-select` | qa.mobile_tooling이 가능해야 보인다. 선택 상자는 기기가 있을 때만 보인다. | 새로고침은 조회 중 비활성화된다. 기기를 바꾸면 입력과 결과가 비워진다. iOS는 미지원, 멈춘 Android는 중지 안내가 뜨고 동작 버튼이 잠긴다. |
+| 작업 QA 탭 모바일 검사 | `testid:mobile-inspector-hierarchy-btn`, `testid:mobile-inspector-framestats-package`, `testid:mobile-inspector-framestats-btn` | 실행 중인 Android 테스트 기기를 고른다. 읽기 전용 세션에서도 누를 수 있다. | 계층을 누르면 노드 수와 노드 목록이 뜬다. 패키지 형식이 틀리면 오류 문구만 뜨고, 맞으면 프레임 통계나 기록 없음 문구가 뜬다. |
+| 작업 QA 탭 모바일 검사 | `testid:mobile-inspector-baseline-btn`, `testid:mobile-inspector-compare-btn` | 실행 중인 Android 기기와 변경 가능 세션이 필요하다. 아니면 비활성이고 읽기 전용 안내가 뜬다. | 기준을 누르면 크기와 노드 수 문구가 뜬다. 비교를 누르면 차이 비율과 요소 증감이 뜬다. 기준이 없으면 오류 문구가 뜬다. |
+| 작업 QA 탭 모바일 검사 | `testid:mobile-inspector-action-kind`, `testid:mobile-inspector-selector-resource-id`, `testid:mobile-inspector-selector-text`, `testid:mobile-inspector-clear-selector`, `testid:mobile-inspector-action-submit` | 위와 같다. 선택자 칸은 종류가 launch_app이 아닐 때 보인다. | 종류는 tap이 기본이다. 선택자를 넣고 실행하면 결과 줄이 뜬다. 지우기는 선택자 칸을 비운다. 요소를 못 찾으면 오류 문구가 뜬다. |
+| 작업 QA 탭 모바일 검사 | `testid:mobile-inspector-input-text`, `testid:mobile-inspector-wait-timeout`, `testid:mobile-inspector-wait-poll`, `testid:mobile-inspector-scroll-direction`, `testid:mobile-inspector-scroll-swipes` | input, wait, scroll 종류를 고를 때만 해당 칸이 나타난다. | wait는 5000과 400, scroll은 down과 5가 기본이다. 값을 넣고 실행한다. 검증에 실패하면 오류 문구, 통과하면 결과 줄이 뜬다. |
+| 작업 QA 탭 모바일 검사 | `testid:mobile-inspector-launch-package`, `testid:mobile-inspector-launch-activity` | launch_app 종류를 고른다. 테스트 앱만 쓴다. | 패키지를 넣고 실행을 누른다. 액티비티는 선택 입력이다. 결과 줄에 패키지 이름이 뜨거나 오류 문구가 뜬다. |
+| 작업 QA 탭 로컬 세션 | `testid:qa-local-browser-create-form`, `testid:qa-local-browser-url-input`, `testid:qa-local-browser-preset-select`, `testid:qa-local-browser-create-btn` | 폼은 변경 가능 세션에서만 보이는 묶음 영역이다. qa.headless_browser와 브라우저 가용이 모두 참이어야 활성화된다. | 로컬 테스트 URL과 프리셋을 고르고 만들기를 누른다. 성공하면 URL 칸이 비고 세션 목록을 다시 조회한다. 실패하면 상태 문구가 뜬다. |
+| 채널 연결 탭 개인 작업 | `testid:personal-actions-refresh-btn` | 서버가 연결 관리를 허용하고 personal_assist.action이 가능해야 한다. 아니면 사용 불가 안내만 보인다. | 새로고침을 누른다. 조회 중 비활성화되고, 작업 목록, 빈 상태, 오류 문구 중 하나가 뜬다. |
+| 채널 연결 탭 개인 작업 | `testid:personal-action-execute-btn` | 승인된 pending_approval 작업일 때만 보인다. 격리 환경의 가짜 연결에서만 누른다. | 누르면 최신 승인 정보를 다시 확인한다. 어긋나면 승인 변경 문구가 뜨고, 맞으면 상태와 결과 코드 문구가 뜬다. |
+| 채널 연결 탭 개인 작업 | `testid:personal-action-reconcile-form`, `testid:personal-action-provider-result-input`, `testid:personal-action-reconcile-btn` | outcome_uncertain 작업일 때만 폼이 보인다. 처리 중에는 칸과 버튼이 비활성이다. | 결과 ID는 선택 입력이다. 대조를 누르면 상태와 결과 코드 문구가 뜬다. 성공하면 입력 칸이 비워진다. |
+| 채널 연결 탭 개인 작업 | `testid:personal-action-audit-btn` | 작업 상세가 보인다. 처리 중에는 비활성이다. | 감사 기록을 누른다. 기록 목록이나 빈 기록 문구가 뜨고, 실패하면 상태 문구가 뜬다. |
+| 설정 일반 응답 스타일 | `testid:personal-suggestions-opt-in` | personal_assist.reply_style이 가능하고 소유자 확인이 끝나야 한다. 수신 거부 상태일 때만 보인다. | 다시 받기를 누른다. 처리 중 비활성화된다. 성공하면 서버 설정으로 상태 문구가 바뀌고, 실패하면 실패 알림이 뜬다. |
+| 설정 일반 응답 스타일 | `testid:personal-suggestion-dismiss`, `testid:personal-suggestion-opt-out` | 초안을 만든 뒤 서버가 보여주기로 한 제안 카드가 있을 때만 보인다. | 닫기나 그만 받기를 누른다. 처리 중 비활성화된다. 성공하면 카드가 사라지고, 기한이 지났으면 만료 알림이 뜬다. |
+
+### 13.9 CLI 동기화, 분류 신고, 결정 지표, 스튜디오 운영, 작업 트리 제거
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 에이전트 메모리 탭 | `testid:agent-config-sync-cli-btn`, `testid:agent-config-sync-cli-confirm-btn` | 데스크톱 폭에서만 보인다. 휴대폰 폭에서는 동기화 막대가 없다. | 동기화 버튼을 누르면 확인 문구와 확인 버튼이 나온다. 확인을 누르면 진행 중 비활성이 되고, 끝나면 결과 목록이나 오류 문구를 본다. |
+| 자동화 상세 분류 신고 | `testid:automation-triage-report-trigger`, `testid:triage-issue-number-input`, `testid:triage-issue-title-input`, `testid:triage-decision-select`, `testid:triage-duplicate-of-input`, `testid:triage-summary-input` | 프로젝트 자동화 상세 화면을 연다. 중복 대상 칸은 결정이 중복일 때만 보인다. | 신고 버튼으로 대화상자를 연다. 이슈 번호, 제목, 요약을 입력한다. 결정을 중복으로 바꾸면 중복 대상 번호 칸이 나타난다. |
+| 자동화 상세 분류 신고 | `testid:triage-allow-start-checkbox`, `testid:triage-report-submit` | 시작 허용 체크는 결정이 준비됨일 때만 보인다. 격리 환경에서만 제출한다. | 양의 정수 번호와 요약이 있어야 제출이 켜진다. 중복이면 대상 번호도 필요하다. 제출하면 대화상자가 닫히고 알림이, 실패하면 오류 문구가 나온다. |
+| 결정 카드 머리 | `testid:decision-metrics-trigger` | 지표 열기 처리기가 있을 때만 보인다. 서버가 지표 비활성으로 응답하면 이후 사라진다. | 버튼을 누르면 결정 지표 대화상자가 열린다. |
+| 스튜디오 화면 | `testid:studios-refresh-btn`, `testid:studio-open-backup-btn`, `testid:studio-open-command-btn`, `testid:studio-import-recipe-btn` | 레시피 가져오기는 레시피 탭에만 있다. 봇 명령 기능이 없으면 명령 버튼이 비활성이다. | 새로고침은 불러오는 동안 비활성이 된다. 나머지 버튼은 백업, 봇 명령, 레시피 가져오기 대화상자를 각각 연다. |
+| 스튜디오 백업 목록 | `testid:studio-backup-manifest-refresh`, `testid:studio-backup-download-inventory` | 백업 대화상자를 열면 목록을 불러온다. 내려받기는 목록을 받은 뒤에만 보인다. | 새로고침은 불러오는 중 비활성이다. 내려받기를 누르면 목록 JSON 파일을 받는다. 403이면 권한 오류 문구가 나온다. |
+| 스튜디오 백업 검증 | `testid:studio-backup-file-input`, `testid:studio-backup-verify-submit` | 백업 검증 기능이 있어야 보인다. 없으면 사용 불가 안내만 나온다. | JSON 파일을 고르면 이름과 크기가 나오고, 크기 초과나 형식 오류는 문구로 나온다. 올바른 파일이면 검증이 켜지고 유효 또는 오류 목록을 본다. |
+| 스튜디오 봇 명령 | `testid:studio-command-input`, `testid:studio-command-sha-input`, `testid:studio-command-note-input`, `testid:studio-command-submit` | 봇 명령 기능이 있어야 입력란이 보인다. 해시와 메모 칸은 approve 명령일 때만 보인다. | 명령을 입력하면 실행이 켜진다. recipes, status, vault는 바로 결과를 보여 준다. create, run, approve는 확인 패널을 먼저 연다. |
+| 스튜디오 봇 명령 확인 | `testid:studio-command-confirm-cancel`, `testid:studio-command-confirm-submit` | create, run, approve 확인 패널이 열린 상태다. 격리 환경에서만 확인한다. | 취소는 패널을 닫는다. 확인은 실행 중 비활성이 되고, 끝나면 결과나 오류를 보여 준다. 해시 불일치 뒤에는 확인이 비활성이다. |
+| 스튜디오 레시피 가져오기 | `testid:studio-recipe-file-input`, `testid:studio-recipe-json-input`, `testid:studio-recipe-overwrite-checkbox`, `testid:studio-recipe-import-submit` | 덮어쓰기 체크는 같은 레시피 ID가 있을 때만 보인다. 읽기 전용이면 입력과 가져오기가 비활성이다. | 파일을 고르거나 JSON을 붙이면 미리보기나 파싱 오류가 나온다. 충돌 시 덮어쓰기를 체크해야 가져오기가 켜지고, 누르면 성공 또는 오류 문구가 나온다. |
+| 작업 트리 제거 대화상자 | `testid:worktree-removal-confirm-checkbox`, `testid:worktree-removal-submit-btn`, `testid:worktree-removal-cancel-btn` | 세션의 작업 트리 제거 검토로 연다. 연결이 끊기면 대화상자가 없다. 격리 환경에서만 제거한다. | 대상 정보가 뜬 뒤 확인을 체크해야 제거가 켜진다. 취소는 대화상자를 닫는다. 제거 중에는 체크, 취소, 제거가 모두 비활성이다. |
+| 작업 트리 제거 대화상자 | `testid:worktree-removal-review-again-btn` | 대상 조회 실패나 제거 실패 뒤에만 보인다. | 누르면 오류와 체크를 지우고 대상을 다시 불러온다. 다시 체크해야 제거가 켜진다. |
