@@ -531,6 +531,45 @@ public struct TactileCardButtonStyle: ButtonStyle {
     }
 }
 
+public struct SurfaceSwitchStyle: ToggleStyle {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    static let trackSize = CGSize(width: 44, height: 26)
+    static let thumbSize: CGFloat = 20
+    static let inset: CGFloat = 3
+
+    public init() {}
+
+    public func makeBody(configuration: Configuration) -> some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        Button { configuration.isOn.toggle() } label: {
+            HStack(spacing: AgentFlowSpace.u3) {
+                configuration.label
+                Spacer(minLength: 0)
+                Capsule()
+                    .fill(configuration.isOn ? palette.action : palette.line2)
+                    .frame(width: Self.trackSize.width, height: Self.trackSize.height)
+                    .overlay(alignment: configuration.isOn ? .trailing : .leading) {
+                        Circle()
+                            .fill(palette.s1)
+                            .frame(width: Self.thumbSize, height: Self.thumbSize)
+                            .padding(.horizontal, Self.inset)
+                    }
+                    .opacity(isEnabled ? 1 : AgentFlowOpacity.disabled)
+            }
+            .frame(minHeight: AgentFlowComponentSize.composerButton)
+            .contentShape(Rectangle())
+            .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: configuration.isOn)
+        }
+        .buttonStyle(.plain)
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch)
+        }
+    }
+}
+
 public struct TactilePillButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 

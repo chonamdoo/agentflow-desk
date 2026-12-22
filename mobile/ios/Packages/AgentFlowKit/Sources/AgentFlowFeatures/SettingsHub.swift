@@ -283,7 +283,7 @@ struct PreferenceControls: View {
                     Text("어둡게").tag("dark")
                 }.pickerStyle(.segmented)
                 LabeledContent("표시 언어", value: "한국어")
-                Toggle("후속 제안 표시", isOn: $suggestions)
+                Toggle("후속 제안 표시", isOn: $suggestions).toggleStyle(SurfaceSwitchStyle())
                 Text("예시를 선택하면 입력창에만 채워지고 보내기 전까지 전송되지 않습니다.").font(.footnote).foregroundStyle(.secondary)
             }.padding().agentFlowCard()
             if let profile = connection.state.activeProfile, let workspace = connection.state.workspace {

@@ -80,6 +80,23 @@ final class CompactionSettingsTests: XCTestCase {
         on.close()
     }
 
+    func testTheSwitchKeepsItsNameAndTurnsIdleCompactionOnOnce() async throws {
+        let desk = try await ScreenActionDesk()
+        desk.server.reply(read, settings(idle: idle(false)))
+        desk.server.reply(write, "{}")
+        let screen = await screen(desk)
+        defer { screen.close() }
+        XCTAssertTrue(screen.isEnabled("compaction-idle-switch"))
+        desk.server.reply(read, settings(idle: idle(true)))
+        XCTAssertTrue(screen.press("compaction-idle-switch"))
+        await waitForScreen("켜기") {
+            screen.settle()
+            return screen.element("compaction-idle") != nil
+        }
+        XCTAssertEqual(desk.server.requests(write).count, 1)
+        XCTAssertEqual(try body(desk.server.requests(write).last), ["compaction": ["idleCompactEnabled": true]])
+    }
+
     func testAReadonlyPhoneSeesTheValueAndIsSentToTheMac() async throws {
         let desk = try await ScreenActionDesk(scope: .readonly)
         desk.server.reply(read, settings(auto: "75", idle: idle(true)))

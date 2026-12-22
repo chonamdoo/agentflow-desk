@@ -93,17 +93,20 @@ struct CompactionSettings: View {
                 )) {
                     label(
                         "쉬는 대화 미리 압축",
-                        "1시간 넘게 쉰 긴 대화에 다시 말하면 이전 내용을 먼저 요약해서 비용을 줄여요. 1시간 캐시를 기록한 Claude 대화에서만 작동해요.",
+                        "1시간 넘게 쉰 긴 대화에 다시 말하면 전체 대신 요약과 최근 대화만 보내요. AI가 읽어 둔 파일은 다시 읽어야 할 수 있어요. 지금은 Claude 대화에만 적용돼요.",
                         palette: palette
                     )
                 }
-                .tint(palette.ember)
+                .toggleStyle(SurfaceSwitchStyle())
                 .disabled(!canEdit)
                 .padding(AgentFlowSpace.u3)
                 .accessibilityIdentifier("compaction-idle-switch")
                 if idle.enabled {
                     Divider()
-                    row("미리 압축할 대화", "\(idle.minUsedPercent)% 이상 찬 대화", opens: .idle, palette: palette)
+                    row(
+                        "압축할 대화", "\(idle.minUsedPercent)% 이상. 이보다 적게 찬 대화는 그대로 둬요.",
+                        opens: .idle, palette: palette
+                    )
                 }
             }
             if !canWrite {
@@ -209,7 +212,7 @@ struct CompactionPercentEditor: View {
                 }
             }
             .disabled(model.isSaving)
-            .navigationTitle(editor == .auto ? "자동 압축" : "미리 압축할 대화")
+            .navigationTitle(editor == .auto ? "자동 압축" : "압축할 대화")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
