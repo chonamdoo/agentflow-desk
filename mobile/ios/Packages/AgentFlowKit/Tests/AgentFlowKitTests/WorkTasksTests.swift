@@ -143,6 +143,78 @@ final class WorkTasksTests: XCTestCase {
         )
     }
 
+    private func sharedFixture() throws -> [String: Any] {
+        var url = URL(fileURLWithPath: #filePath)
+        for _ in 0..<7 { url.deleteLastPathComponent() }
+        url.appendPathComponent("design/fixtures/pm-work-tasks/responses.json")
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+    }
+
+    func testTheSharedListIsReadAsTheServerSendsIt() throws {
+        let data = try JSONSerialization.data(withJSONObject: XCTUnwrap(sharedFixture()["list"]))
+        let board = try JSONDecoder().decode(WorkTasksResponseDTO.self, from: data).toDomain(expectedSessionId: "session-pm")
+        XCTAssertEqual(board.projectId, "project-1")
+        XCTAssertEqual(board.revision, "0123456789abcdef")
+        XCTAssertEqual(board.stripLabel, "확인 필요 5 · 작업 6개")
+        XCTAssertEqual(board.tasks.map(\.status), Array(repeating: .needsReview, count: 5) + [.waiting])
+        XCTAssertEqual(board.tasks.last?.note, "포스터 시안, 광고 문구 작업이 끝나면 시작")
+        XCTAssertEqual(board.tasks.first?.startedAt, Date(timeIntervalSince1970: 1_798_002_000))
+        XCTAssertEqual(board.tasks.map { $0.request?.kind }, [.result, .result, .question, .send, .send, nil])
+        let question = try XCTUnwrap(board.tasks[2].request?.question?.questions.first)
+        XCTAssertEqual(question.options.map(\.id), ["option-1", "option-2"])
+        XCTAssertEqual(question.options.map(\.label), ["서울", "부산"])
+        var draft = SessionQuestionDraft()
+        draft.toggle(optionId: "option-2", in: question)
+        XCTAssertEqual(draft.answers(for: [question]), ["answer": ["option-2"]])
+        draft.setText("대전", in: question)
+        XCTAssertEqual(draft.answers(for: [question]), ["answer": ["대전"]])
+    }
+
+    func testEverySharedDetailCanBeShown() throws {
+        let details = try XCTUnwrap(sharedFixture()["details"] as? [String: Any])
+        XCTAssertEqual(Set(details.keys), [
+            "approvalDone", "approvalOpen", "choiceDone", "choiceOpen", "questionOpen",
+            "sendCheckDone", "sendCheckOpen", "sendDone", "sendOpen"
+        ])
+        func detail(_ name: String) throws -> WorkTaskDetail {
+            let raw = try XCTUnwrap(details[name] as? [String: Any])
+            let id = try XCTUnwrap((raw["task"] as? [String: Any])?["id"] as? String)
+            return try JSONDecoder().decode(WorkTaskDetailDTO.self, from: JSONSerialization.data(withJSONObject: raw))
+                .toDomain(expectedTaskId: id)
+        }
+        XCTAssertEqual(try detail("choiceOpen").review, .choice(summary: "두 가지 색으로 그렸어요", choices: [
+            WorkChoice(
+                id: "option-1", title: "따뜻한 색",
+                document: WorkDocument(format: .svg, content: "<svg xmlns='http://www.w3.org/2000/svg'/>")
+            ),
+            WorkChoice(id: "option-2", title: "차가운 색", document: WorkDocument(format: .html, content: "<p>차가운 색</p>"))
+        ]))
+        XCTAssertEqual(
+            try detail("approvalOpen").review,
+            .approval(summary: nil, document: WorkDocument(format: .markdown, content: "**내일** 신청하세요"))
+        )
+        XCTAssertEqual(try detail("questionOpen").context, "두 곳의 자료가 있어요")
+        XCTAssertEqual(try detail("sendOpen").review, .send(WorkSend(
+            account: "홍보 채널", recipients: ["#launch"], subject: "신청 안내", body: "내일 10시에 신청을 엽니다.", threadId: "thread-1"
+        )))
+        XCTAssertEqual(try detail("sendCheckOpen").review, .send(WorkSend(
+            account: "홍보 채널", recipients: ["#launch"], subject: nil, body: "내일 10시에 신청을 엽니다.", threadId: nil
+        )))
+        XCTAssertEqual(try detail("choiceDone").outcome?.chosenId, "option-2")
+        for name in details.keys where name.hasSuffix("Done") {
+            XCTAssertNil(try detail(name).requestId, name)
+            XCTAssertNotNil(try detail(name).outcome?.review, name)
+        }
+    }
+
+    func testTheSharedEventNamesTheParentConversationAndRevision() throws {
+        let frame = try JSONSerialization.data(withJSONObject: XCTUnwrap(sharedFixture()["event"]))
+        XCTAssertEqual(
+            DeskRealtimeFrameParser.parseSessionEvents(from: frame, sessionId: "session-copy"),
+            [.workTasksUpdated(sessionId: "session-pm", revision: "0123456789abcdef")]
+        )
+    }
+
     func testAServerUpdateCarriesTheParentSessionAndRevision() {
         let frame = #"{"type":"work_tasks","action":"updated","projectId":"p","sessionId":"s-pm","revision":"0000000000000002","at":"2026-12-23T00:00:00.000Z"}"#
         XCTAssertEqual(
