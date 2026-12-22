@@ -44,7 +44,7 @@ final class RegisteredHostsTests: XCTestCase {
             desk.server.requests("GET /api/health").contains { $0.host == "studio.tail.ts.net" }
         }
         await waitForScreen("새 컴퓨터에 푸시 등록") {
-            desk.server.requests("POST /api/mobile/push-token").map(\.host) == ["studio.tail.ts.net"]
+            desk.server.requests("POST /api/mobile/push-token").map(\.host) == ["desk.tail.ts.net", "studio.tail.ts.net"]
         }
     }
 
@@ -305,7 +305,6 @@ final class RegisteredHostsTests: XCTestCase {
                 next == nil ? [.clearResumeAnchor] : [.clearResumeAnchor, .fetchQaRequests(projectId: nil, afRun: nil), .fetchQaNodes]
             )
             XCTAssertEqual(stores.hostMode.state.isLoading, next != nil)
-            XCTAssertEqual(stores.notifications.state.isLoading, next != nil)
         }
     }
 

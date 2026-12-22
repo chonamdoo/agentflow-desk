@@ -726,11 +726,22 @@ final class RoomOutboxRedesignTests: XCTestCase {
 
         do {
             _ = try await outbox.deliver(key, request: nil, retry: pending403) { _ in
-                throw RoomRequestRefused(cause: .serverRefused(code: "turn_seq_conflict", message: "conflict"))
+                throw RoomRequestRefused(cause: .serverRefused(code: "room_sender_changed", message: "sender"))
             }
-            XCTFail("Expected RoomRetryRejected")
-        } catch let rejected as RoomRetryRejected {
-            XCTAssertEqual(rejected.draft.composerText, "keep-on-403")
+            XCTFail("Expected deferred on sender change")
+        } catch let deferred as RoomDeliveryDeferred {
+            XCTAssertEqual(deferred.record, pending403)
+        }
+
+        for refusedCode in ["turn_seq_conflict", "room_not_active", "material_version_mismatch", "material_recipient_mismatch", "material_request_mismatch"] {
+            do {
+                _ = try await outbox.deliver(key, request: nil, retry: pending403) { _ in
+                    throw RoomRequestRefused(cause: .serverRefused(code: refusedCode, message: "conflict"))
+                }
+                XCTFail("Expected RoomRetryRejected for \(refusedCode)")
+            } catch let rejected as RoomRetryRejected {
+                XCTAssertEqual(rejected.draft.composerText, "keep-on-403")
+            }
         }
         let keptAfterTurnSeq = try await outbox.pending(key)
         XCTAssertEqual(keptAfterTurnSeq, pending403)

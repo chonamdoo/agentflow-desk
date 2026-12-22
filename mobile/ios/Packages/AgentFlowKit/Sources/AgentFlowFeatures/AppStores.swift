@@ -333,7 +333,11 @@ public final class AppStores {
         }
     }
 
-    public init() {
+    public convenience init() {
+        self.init(receivesSystemNotifications: true)
+    }
+
+    init(receivesSystemNotifications: Bool) {
         let container = Container.shared
         let selfRoomConnection = roomConnection
         let projectRepo = container.projectRepository()
@@ -401,7 +405,7 @@ public final class AppStores {
             }
         }
 
-        let currentHost: @MainActor () -> String? = { connection.state.activeProfile?.id }
+        let currentHost: @MainActor () -> String? = { connection.state.computerKey }
 
         let access = approvalAccess
         let inbox = InboxStore(initialState: InboxState(), reducer: InboxReducer()) { effect, dispatch in
@@ -485,7 +489,10 @@ public final class AppStores {
         }
 
         let checklistEpoch = checklistConnection
-        self.bots = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { effect, dispatch in
+        self.bots = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { effect, send in
+            let scope = HostScope(currentHost)
+            let dispatch = scope.limit(send)
+            let notifyIfUnauthorized = scope.limit(notifyIfUnauthorized)
             let requested = BotConnectionScope(
                 profile: connection.state.activeProfile,
                 pairedGeneration: connection.state.pairedGeneration,
@@ -499,6 +506,7 @@ public final class AppStores {
                         generation: checklistEpoch.current
                     )
                 }
+                guard scope.isCurrent else { return }
                 switch effect {
                 case .fetchBots:
                     guard botConnectionIsCurrent() else { return }
@@ -809,13 +817,17 @@ public final class AppStores {
         let roomRepo = container.liveRepository()
         var deliveryChanges: [String: Int] = [:]
         let roomReads = RoomReadOrder()
-        self.roomDetail = RoomDetailStore(initialState: RoomDetailState(), reducer: RoomDetailReducer()) { effect, dispatch in
+        self.roomDetail = RoomDetailStore(initialState: RoomDetailState(), reducer: RoomDetailReducer()) { effect, send in
+            let scope = HostScope(currentHost)
+            let dispatch = scope.limit(send)
+            let notifyIfUnauthorized = scope.limit(notifyIfUnauthorized)
+            let updateRoomList = scope.limit { (room: RoomSummary) in botsStore.send(.roomUpserted(room)) }
             let connection = selfRoomConnection.current
             let read = roomReads.start(effect)
             Task {
-                guard connection == selfRoomConnection.current else {
+                guard scope.isCurrent, connection == selfRoomConnection.current else {
                     if case let .requestExecution(context, id, request, _) = effect {
-                        dispatch(.executionChecked(context, id, request, .unknown))
+                        send(.executionChecked(context, id, request, .unknown))
                     }
                     return
                 }
@@ -838,12 +850,12 @@ public final class AppStores {
                         let room = try await roomRepo.deliverRoomMessage(context, request: request, retry: retry)
                         guard await current(context) else { return }
                         dispatch(.messageSent(room, roomId: id))
-                        botsStore.send(.roomUpserted(room))
+                        updateRoomList(room)
                     } catch {
                         guard await current(context) else { return }
                         if let confirmed = error as? RoomDeliveryConfirmed {
                             dispatch(.deliveryConfirmed(context, confirmed.room, confirmed.record))
-                            botsStore.send(.roomUpserted(confirmed.room))
+                            updateRoomList(confirmed.room)
                         } else if let rejected = error as? RoomRetryRejected, let retry {
                             dispatch(.retryRejected(context, retry, rejected.draft, message: Self.roomErrorMessage(rejected.cause)))
                         } else if let deferred = error as? RoomDeliveryDeferred {
@@ -890,10 +902,10 @@ public final class AppStores {
                         if let page {
                             dispatch(.loadedPage(room: room, page: page))
                             let bounded = room.withMessages(page.messages)
-                            botsStore.send(.roomUpserted(bounded))
+                            updateRoomList(bounded)
                         } else {
                             dispatch(.loaded(room))
-                            botsStore.send(.roomUpserted(room))
+                            updateRoomList(room)
                         }
                         dispatch(.deliveryLoaded(roomId: roomId, context: context, pending: pending))
                     } catch {
@@ -961,7 +973,7 @@ public final class AppStores {
                 case .requestExecution(let context, let id, let request, let token):
                     let unavailable = RoomDetailIntent.executionChecked(context, id, request, .unknown)
                     guard await current(context) else {
-                        dispatch(unavailable)
+                        send(unavailable)
                         return
                     }
                     let result: HeldExecutionState
@@ -971,7 +983,7 @@ public final class AppStores {
                         result = .unknown
                     }
                     guard await current(context) else {
-                        dispatch(unavailable)
+                        send(unavailable)
                         return
                     }
                     if result == .accepted { deliveryChanges[context.roomId, default: 0] += 1 }
@@ -993,7 +1005,7 @@ public final class AppStores {
                     do {
                         let room = try await botRepo.stopRoom(roomId: roomId)
                         dispatch(.roomStopped(room, roomId: roomId))
-                        await MainActor.run { botsStore.send(.roomUpserted(room)) }
+                        updateRoomList(room)
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.stopFailed(Self.roomErrorMessage(error), roomId: roomId))
@@ -1002,7 +1014,7 @@ public final class AppStores {
                     do {
                         let room = try await botRepo.stopRoom(roomId: roomId, botId: botId)
                         dispatch(.roomStopped(room, roomId: roomId))
-                        await MainActor.run { botsStore.send(.roomUpserted(room)) }
+                        updateRoomList(room)
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.stopFailed(Self.roomErrorMessage(error), roomId: roomId))
@@ -1017,7 +1029,7 @@ public final class AppStores {
                             params: params
                         )
                         dispatch(.ownerCardCommitted(cardId: cardId, result: result, roomId: roomId))
-                        await MainActor.run { botsStore.send(.roomUpserted(result.room)) }
+                        updateRoomList(result.room)
                     } catch {
                         notifyIfUnauthorized(error)
                         if case DomainError.serverRefused(let code, _) = error {
@@ -1053,7 +1065,7 @@ public final class AppStores {
                             coordinatorBotId: botIds.first
                         )
                         dispatch(.roomUpdated(room, roomId: roomId))
-                        await MainActor.run { botsStore.send(.roomUpserted(room)) }
+                        updateRoomList(room)
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.updateFailed(Self.errorMessage(error), roomId: roomId))
@@ -1072,17 +1084,17 @@ public final class AppStores {
         }
         let requests = ProjectRequests()
         let projectsStore = ProjectsStore(initialState: ProjectsState(), reducer: ProjectsReducer()) { effect, dispatch in
-            let host = connection.state.activeProfile?.id
+            let scope = HostScope(currentHost)
             switch effect {
             case .fetchProjects:
                 requests.directory?.cancel()
                 requests.directory = Task {
                     do {
                         let loaded = try await projectRepo.fetchProjectsWithCapabilities()
-                        guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
+                        guard !Task.isCancelled, scope.isCurrent else { return }
                         dispatch(.loadedWithCapabilities(loaded.projects, loaded.capabilities))
                     } catch {
-                        guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
+                        guard !Task.isCancelled, scope.isCurrent else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(Self.errorMessage(error)))
                     }
@@ -1092,10 +1104,10 @@ public final class AppStores {
                 requests.issues = Task {
                     do {
                         let rows = try await projectRepo.fetchIssues(projectId: projectId)
-                        guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
+                        guard !Task.isCancelled, scope.isCurrent else { return }
                         dispatch(.issuesLoaded(rows))
                     } catch {
-                        guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
+                        guard !Task.isCancelled, scope.isCurrent else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.issuesLoaded([]))
                     }
@@ -1109,10 +1121,10 @@ public final class AppStores {
                             limit: 20,
                             query: query
                         )
-                        guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
+                        guard !Task.isCancelled, scope.isCurrent else { return }
                         dispatch(.materialsLoaded(projectId: projectId, result: result))
                     } catch {
-                        guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
+                        guard !Task.isCancelled, scope.isCurrent else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.materialsFailed(projectId: projectId, message: Self.errorMessage(error)))
                     }
@@ -1126,10 +1138,10 @@ public final class AppStores {
                             materialId: materialId,
                             forSend: forSend
                         )
-                        guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
+                        guard !Task.isCancelled, scope.isCurrent else { return }
                         dispatch(.materialPreviewLoaded(preview))
                     } catch {
-                        guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
+                        guard !Task.isCancelled, scope.isCurrent else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.materialPreviewFailed(Self.errorMessage(error)))
                     }
@@ -1506,6 +1518,13 @@ public final class AppStores {
             notifyIfUnauthorized: notifyIfUnauthorized
         )
 
+        qa.send(.restoreResumeAnchor)
+
+        PushTokenCenter.shared.observe { [weak self] result in
+            Task { @MainActor in self?.pushTokenArrived(result) }
+        }
+        guard receivesSystemNotifications else { return }
+
         #if canImport(UserNotifications)
         let delegate = ForegroundAlertDelegate { [weak self] identifier, userInfo in
             guard let tap = NotificationTap.parse(identifier: identifier, userInfo: userInfo) else { return }
@@ -1518,11 +1537,6 @@ public final class AppStores {
         UNUserNotificationCenter.current().delegate = delegate
         #endif
 
-        qa.send(.restoreResumeAnchor)
-
-        PushTokenCenter.shared.observe { [weak self] result in
-            Task { @MainActor in self?.pushTokenArrived(result) }
-        }
         Task { @MainActor in
             if await NotificationPermission.isAuthorized() { PushTokenCenter.requestRemoteRegistration() }
         }
@@ -1591,16 +1605,15 @@ public final class AppStores {
             qa.send(.resetForConnectionChange)
             board.send(.resetForConnectionChange)
             notifications.send(.resetForConnectionChange)
-            usage.send(.resetForConnectionChange)
-            incidents.send(.resetForConnectionChange)
-            evidence.send(.resetForConnectionChange)
         }
+        usage.send(.resetForConnectionChange)
+        incidents.send(.resetForConnectionChange)
+        evidence.send(.resetForConnectionChange)
         guard current.lastProfileId != nil else { return }
         halt.send(.refresh)
         hostMode.send(.load)
         qa.send(.resumeFromBackgroundOrReconnect)
         qa.send(.loadNodes)
-        notifications.send(.load)
     }
 
     private func syncInboxBoundary() {
@@ -1619,6 +1632,7 @@ public final class AppStores {
         if profile != nil {
             inbox.send(.load)
             board.send(.load)
+            notifications.send(.load)
         }
     }
 
@@ -1657,7 +1671,6 @@ public final class AppStores {
     }
 
     public func refreshAll() {
-        if let token = PushTokenCenter.shared.currentToken { registerPush(token: token) }
         connection.send(.load)
         syncConnectionBoundary()
         syncSessionScope()
@@ -2095,7 +2108,7 @@ public final class AppStores {
         }
         let connectionRef = ConnectionRef()
         let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { effect, dispatch in
-            let scope = HostScope { connectionRef.store?.state.activeProfile?.id }
+            let scope = HostScope { connectionRef.store?.state.computerKey }
             let dispatchForHost = scope.limit(dispatch)
             Task {
                 switch effect {
@@ -2251,7 +2264,7 @@ public final class AppStores {
     /// Hands the APNs token to the connected Desk. Without a connection the token stays held and
     /// goes out after pairing; the status is `.registered` only after the Desk accepted it.
     private func registerPush(token: String) {
-        let send = HostScope { [connection] in connection.state.activeProfile?.id }.limit(connection.send)
+        let send = HostScope { [connection] in connection.state.computerKey }.limit(connection.send)
         Task { [pushRepo] in
             do {
                 try await pushRepo.registerApnsToken(token)

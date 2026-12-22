@@ -36,7 +36,16 @@ public enum HostEnvironmentState: Sendable, Equatable {
 
 public struct ConnectionState: Sendable, Equatable {
     public var profiles: [RemoteHostProfile]
-    public var activeProfileId: String?
+    public var activeProfileId: String? {
+        didSet { if activeProfileId != oldValue { computerChanges &+= 1 } }
+    }
+    private var computerChanges: UInt64 = 0
+
+    public var computerKey: String {
+        guard let activeProfile else { return "none-\(computerChanges)" }
+        return "\(activeProfile.id)\n\(activeProfile.environmentId ?? "")"
+    }
+
     public var vpnStatus: VpnInterfaceStatus
     public var health: ServerHealth?
     public var isCheckingHealth: Bool
@@ -230,7 +239,7 @@ public struct ConnectionReducer: MviReducer {
             next.vpnStatus = vpn
             if let active = next.activeProfile {
                 next.isCheckingHealth = true
-                return ReduceResult(state: next, effects: [.probeHealth(active), .fetchDevices])
+                return ReduceResult(state: next, effects: [.probeHealth(active), .fetchDevices, .registerPendingPush])
             }
             return ReduceResult(state: next)
 

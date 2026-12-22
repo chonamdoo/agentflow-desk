@@ -1,7 +1,10 @@
 @testable import AgentFlowData
 import AgentFlowDomain
 @testable import AgentFlowFeatures
+import AppKit
+import Factory
 import Foundation
+import SwiftUI
 import XCTest
 
 #if os(macOS)
@@ -468,37 +471,36 @@ final class PhoneActionsRealServerTests: XCTestCase {
         let first = try await pair(desk, scope: .standard)
         let second = try await pair(studio, scope: .standard, on: first)
         _ = try await first.profiles.selectProfile(id: first.profile.id)
-        PushTokenCenter.shared.update(deviceToken: Data([0xab, 0xcd]))
-        let surfaces = LiveSurfaceRepository(apiClient: first.api, profileStore: first.profiles, approvals: first.repository)
-        let store = AppStores.makeConnectionStore(
-            connectionRepo: first.profiles, deviceRepo: surfaces, pushRepo: surfaces,
-            signer: RealServerStubSigner(), pairRemoteHost: PairRemoteHostUseCase(repository: first.profiles)
-        )
-        let halt = AppStores.makeHaltStore(
-            estopRepo: first.repository,
-            haltUseCase: GlobalHaltUseCase(repository: first.repository, signer: RealServerStubSigner()),
-            currentHost: { store.state.activeProfile?.id }
-        )
-        store.send(.load)
-        try await wait("첫 컴퓨터") { store.state.health != nil && store.state.hasCheckedDevices }
+        let (stores, _, window) = openApp(first)
+        defer { closeApp(window) }
+        let store = stores.connection
+        let halt = stores.halt
+        func listsBot(_ id: String, not other: String) -> Bool {
+            let ids = stores.bots.state.bots.map(\.id)
+            return ids.contains(id) && !ids.contains(other)
+        }
+        try await wait("첫 컴퓨터") { store.state.health != nil && store.state.hasCheckedDevices && listsBot("desk-bot", not: "studio-bot") }
         XCTAssertEqual(store.state.activeProfile?.id, first.profile.id)
         let deskDevice = try XCTUnwrap(store.state.devices.first(where: \.isCurrent)?.id)
         halt.send(.engage(reason: "첫 컴퓨터만 정지"))
         try await wait("첫 컴퓨터 정지") { halt.state.estop.active }
 
         store.send(.selectProfile(second.profile.id))
-        try await wait("둘째 컴퓨터") { store.state.activeProfile?.id == second.profile.id && store.state.health != nil && store.state.hasCheckedDevices }
+        try await wait("둘째 컴퓨터") {
+            store.state.activeProfile?.id == second.profile.id && store.state.health != nil && store.state.hasCheckedDevices
+                && halt.state.statusKnown && listsBot("studio-bot", not: "desk-bot")
+        }
         XCTAssertNotEqual(store.state.devices.first(where: \.isCurrent)?.id, deskDevice)
-        halt.send(.resetForConnectionChange)
-        halt.send(.refresh)
-        try await wait("둘째 컴퓨터의 정지 상태") { halt.state.statusKnown }
         XCTAssertFalse(halt.state.estop.active)
         var bots = try await first.repository.fetchBots().map(\.id)
         XCTAssertTrue(bots.contains("studio-bot"))
         XCTAssertFalse(bots.contains("desk-bot"))
 
         store.send(.deleteProfile(second.profile.id))
-        try await wait("첫 컴퓨터로 돌아옴") { store.state.activeProfile?.id == first.profile.id && store.state.health != nil }
+        try await wait("첫 컴퓨터로 돌아옴") {
+            store.state.activeProfile?.id == first.profile.id && store.state.health != nil
+                && halt.state.estop.active && listsBot("desk-bot", not: "studio-bot")
+        }
         bots = try await first.repository.fetchBots().map(\.id)
         XCTAssertTrue(bots.contains("desk-bot"))
         XCTAssertFalse(bots.contains("studio-bot"))
@@ -508,13 +510,79 @@ final class PhoneActionsRealServerTests: XCTestCase {
         XCTAssertEqual(stillPaired, 200)
 
         store.send(.deleteProfile(first.profile.id))
-        try await wait("컴퓨터 없음") { store.state.profiles.isEmpty }
+        try await wait("컴퓨터 없음") { store.state.profiles.isEmpty && !halt.state.statusKnown && stores.bots.state.bots.isEmpty }
         do {
             _ = try await first.repository.fetchBots()
             XCTFail("삭제한 컴퓨터로 요청을 보냈습니다")
         } catch DomainError.noActiveProfile {}
         let remaining = await first.profiles.loadProfiles()
         XCTAssertEqual(remaining, [])
+    }
+
+    private func openApp(_ phone: Phone) -> (AppStores, AppRouter, NSWindow) {
+        PushTokenCenter.shared.update(deviceToken: Data([0xab, 0xcd]))
+        resetDependencies()
+        Container.shared.apiClient.register { phone.api }
+        Container.shared.remoteProfileStore.register { phone.profiles }
+        Container.shared.biometricSigner.register { RealServerStubSigner() }
+        let stores = AppStores(receivesSystemNotifications: false)
+        let router = AppRouter()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 390, height: 844), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: RootView(router: router, stores: stores))
+        window.contentView?.layoutSubtreeIfNeeded()
+        return (stores, router, window)
+    }
+
+    private func closeApp(_ window: NSWindow) {
+        window.contentView = nil
+        window.close()
+        resetDependencies()
+    }
+
+    private func resetDependencies() {
+        Container.shared.manager.reset()
+        Scope.singleton.reset()
+    }
+
+    func testBotRoomAndSessionLinksOpenTheirScreensAndLoadThem() async throws {
+        let folder = try workFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try await withServer { server in
+            _ = try await owner(server, "POST", "/api/setup/complete", [:])
+            let project = try await owner(server, "POST", "/api/projects", ["name": "링크 시험", "path": folder.path])
+            let projectId = try XCTUnwrap((project["project"] as? [String: Any])?["id"] as? String ?? project["id"] as? String)
+            let session = try await owner(server, "POST", "/api/sessions", [
+                "projectId": projectId, "cwd": folder.path, "title": "링크 대화", "provider": "claude", "role": "agent", "autonomy": "supervised"
+            ])
+            let sessionId = try XCTUnwrap((session["session"] as? [String: Any])?["id"] as? String ?? session["id"] as? String)
+            try await createBots(["linked"], on: server)
+            _ = try await owner(server, "POST", "/api/bots/rooms", [
+                "roomId": "r-link", "name": "링크 방", "mode": "coordinator", "coordinatorBotId": "linked", "members": ["linked"], "autoRun": false
+            ])
+            let phone = try await pair(server, scope: .standard)
+            let (stores, router, window) = openApp(phone)
+            defer { closeApp(window) }
+            try await wait("컴퓨터 연결") { stores.bots.state.bots.contains { $0.id == "linked" } && stores.connection.state.hasCheckedDevices }
+            let device = try XCTUnwrap(stores.connection.state.devices.first(where: \.isCurrent)?.id)
+
+            router.handleDeepLink(try XCTUnwrap(URL(string: "agentflow://room?roomId=r-link&deviceId=another-phone")))
+            try await wait("다른 휴대폰 링크 안내") { router.linkNotice != nil }
+            XCTAssertEqual(router.homePath, [])
+            router.linkNotice = nil
+
+            router.handleDeepLink(try XCTUnwrap(URL(string: "agentflow://room?roomId=r-link&deviceId=\(device)")))
+            try await wait("방 화면") { stores.roomDetail.state.room?.id == "r-link" }
+            XCTAssertEqual(router.homePath.last, .roomDetail(roomId: "r-link", roomName: "그룹 대화"))
+            router.handleDeepLink(try XCTUnwrap(URL(string: "agentflow://session?sessionId=\(sessionId)")))
+            try await wait("대화 화면") { stores.projectSession.state.session?.id == sessionId }
+            router.handleDeepLink(try XCTUnwrap(URL(string: "agentflow://bot?botId=linked")))
+            try await wait("봇 화면") {
+                guard case .botThread("linked", _, _)? = router.homePath.last else { return false }
+                return true
+            }
+            XCTAssertNil(router.linkNotice)
+        }
     }
 
     private static func editingCLI(replyLog: String) -> String {

@@ -454,7 +454,8 @@ actor RoomOutbox {
                 throw RoomDeliveryDeferred(cause: error, record: record)
             }
             if retry != nil {
-                if case .serverRefused(let code, _) = refusal, ["turn_seq_conflict", "room_not_active"].contains(code) {
+                if case .serverRefused(let code, _) = refusal, code != "room_sender_changed",
+                   AgentFlowAPIClient.roomPreExecutionConflictCodes.contains(code) {
                     throw RoomRetryRejected(cause: refusal, draft: try restoredDraft(body))
                 }
                 throw RoomDeliveryDeferred(cause: refusal, record: record)

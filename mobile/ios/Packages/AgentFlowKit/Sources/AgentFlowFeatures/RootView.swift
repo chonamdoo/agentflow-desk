@@ -414,6 +414,7 @@ public struct RootView: View {
             if nextProfileId != nil {
                 stores.orchestrator.send(.load)
                 stores.bots.send(.load)
+                stores.bots.send(.loadResumableSessions)
             }
             openPendingAppLink()
         }
