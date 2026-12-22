@@ -1877,3 +1877,190 @@ fn cli_provider_resolution_regression_and_retired_gemini_rejected() {
     assert_eq!(db_code(&err), "unknown_provider");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn direct_api_binding_rejects_missing_or_mismatched_vault_key() {
+    let srv = TestServer::start("vault-reg-check", |_| {}).await;
+    let runtime = DirectApiRuntime::OpenaiResponses;
+    let kind = runtime_id(runtime);
+    let model = runtime_model(runtime);
+    let host = runtime_host(runtime);
+    let account_id = "acc-vault-mismatch";
+    let (status, acc) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "id": account_id,
+                "providerKind": kind,
+                "label": "Vault Check",
+                "authMode": "api_key",
+                "apiKey": "sk-initial-key"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{acc}");
+    let (status, settings) = srv
+        .send(
+            "PATCH",
+            "/api/settings",
+            Some(&json!({
+                "providers": {
+                    "disabled": [],
+                    "httpEndpointHosts": [host],
+                    "allowlist": [{
+                        "provider": kind,
+                        "model": model,
+                        "account": account_id
+                    }]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+
+    let data_dir = srv.root_dir.join("data");
+    let key_file =
+        af_vault::keychain_file::KeychainOnlyFile::new(&data_dir, srv.state.direct_api.keystore());
+    key_file
+        .put(
+            &format!("provider.{account_id}.apiKey"),
+            "sk-mismatched",
+            "wrong-registration-id",
+        )
+        .expect("overwrite with mismatched registration");
+
+    let (status, resp) = srv
+        .send(
+            "PUT",
+            "/api/bots/provider-bindings/bind-vault-mismatch",
+            Some(&json!({
+                "harness": kind,
+                "accountId": account_id,
+                "model": model,
+                "authMode": "vault_ref"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "account_unavailable", "{resp}");
+    assert!(
+        srv.bindings()
+            .await
+            .iter()
+            .all(|b| b["bindingId"] != "bind-vault-mismatch")
+    );
+
+    key_file
+        .remove(&format!("provider.{account_id}.apiKey"))
+        .expect("remove vault key");
+    let (status, resp) = srv
+        .send(
+            "PUT",
+            "/api/bots/provider-bindings/bind-vault-missing",
+            Some(&json!({
+                "harness": kind,
+                "accountId": account_id,
+                "model": model,
+                "authMode": "vault_ref"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "account_unavailable", "{resp}");
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn direct_api_rejects_provider_override_model_and_subscription_conflicts() {
+    let fake = FakeProviderServer::start(vec![FakeStep::Json(final_text_payload(
+        DirectApiRuntime::OpenaiResponses,
+        "never",
+    ))])
+    .await;
+    let runtime = DirectApiRuntime::OpenaiResponses;
+    let kind = runtime_id(runtime);
+    let model = runtime_model(runtime);
+    let srv = TestServer::start_at_root(temp_dir("override-conflict"), "override-conflict").await;
+    configure_loopback_runtime(&srv, runtime, model, fake.addr, false);
+    let (bot_id, account_id, binding_id) = ("bot-ov-conf", "acc-ov-conf", "bind-ov-conf");
+    setup_direct_bot(&srv, runtime, 1_000_000, bot_id, account_id, binding_id).await;
+
+    let (status, resp) = srv
+        .send(
+            "POST",
+            &format!("/api/bots/{bot_id}/messages"),
+            Some(&json!({
+                "content": "override installed",
+                "modelSelection": {
+                    "provider": "claude",
+                    "model": "claude-sonnet-4-5"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(
+        resp["error"]["code"], "binding_selection_conflict",
+        "{resp}"
+    );
+
+    let (status, resp) = srv
+        .send(
+            "POST",
+            &format!("/api/bots/{bot_id}/messages"),
+            Some(&json!({
+                "content": "override model",
+                "modelSelection": {
+                    "provider": kind,
+                    "model": "other-model"
+                }
+            })),
+        )
+        .await;
+    assert!(
+        matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT),
+        "{status}: {resp}"
+    );
+
+    let rejection = af_desk_server::bot_chat_runner::bot_turn_provider_rejection(
+        &srv.db(),
+        bot_id,
+        Some("claude"),
+        af_desk_server::providers::BotTurnContext::Direct,
+        None,
+    )
+    .expect("precheck");
+    assert!(
+        matches!(
+            rejection,
+            Some(af_desk_server::providers::ProviderError::CapabilityUnavailable { .. })
+        ),
+        "expected capability rejection without live probe, got {rejection:?}"
+    );
+    assert_eq!(fake.hits(), 0);
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn policy_evaluate_denies_non_owner_actor_for_direct_api() {
+    let srv = TestServer::start("policy-non-owner", |_| {}).await;
+    let mobile = srv.pair("mobile:standard").await;
+    let (status, resp) = srv
+        .send_with(
+            &mobile,
+            "POST",
+            "/api/policy/evaluate",
+            Some(&json!({
+                "provider": "openai-responses",
+                "surface": "bot",
+                "model": "gpt-4.1",
+                "accountId": "acc-x"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(resp["allowed"], false, "{resp}");
+    assert_eq!(resp["code"], "direct_api_owner_only_required", "{resp}");
+    srv.shutdown();
+}

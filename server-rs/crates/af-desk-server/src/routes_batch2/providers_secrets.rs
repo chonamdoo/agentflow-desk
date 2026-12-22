@@ -43,7 +43,6 @@ use crate::setup_status::{SetupProbeEnv, find_executable};
 fn direct_api_account_rejection(
     kind: Option<&Value>,
     ctx: &Batch2Context<'_>,
-    owner_only: bool,
 ) -> Option<Response<Full<Bytes>>> {
     let raw = kind?.as_str()?;
     crate::capability::Capability::for_direct_api_runtime(raw)?;
@@ -56,37 +55,66 @@ fn direct_api_account_rejection(
             ctx.skip_csp,
         ));
     }
-    if owner_only {
-        return None;
+    None
+}
+
+async fn direct_api_account_capability_rejection(
+    raw: &str,
+    ctx: &Batch2Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    crate::capability::Capability::for_direct_api_runtime(raw)?;
+    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+        return Some(json_error_opts(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Only the Desk owner can manage direct API provider accounts.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
     }
-    let (capability, reason) = ctx.state.direct_api.runtime_unavailable(
-        raw,
-        Some(ctx.db.as_ref()),
-        Some(ctx.data_dir),
-        Some(ctx.state.direct_api_keystore()),
-    )?;
+    let direct_api = std::sync::Arc::clone(&ctx.state.direct_api);
+    let data_dir = ctx.data_dir.to_path_buf();
+    let raw_owned = raw.to_string();
+    let unavail = run_db(ctx.db, move |db| {
+        Ok(direct_api.runtime_unavailable(
+            &raw_owned,
+            Some(db),
+            Some(&data_dir),
+            Some(direct_api.keystore()),
+        ))
+    })
+    .await
+    .ok()
+    .flatten()?;
     Some(crate::capability::unavailable_response(
-        capability,
-        reason,
+        unavail.0,
+        unavail.1,
         ctx.csp_host,
         ctx.skip_csp,
     ))
 }
 
-fn direct_api_account_probe_rejection(
+async fn direct_api_account_probe_rejection(
     account: &Value,
     ctx: &Batch2Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
-    let kind = account["providerKind"].as_str()?;
-    let (capability, reason) = ctx.state.direct_api.runtime_unavailable(
-        kind,
-        Some(ctx.db.as_ref()),
-        Some(ctx.data_dir),
-        Some(ctx.state.direct_api_keystore()),
-    )?;
+    let kind = account["providerKind"].as_str()?.to_string();
+    let direct_api = std::sync::Arc::clone(&ctx.state.direct_api);
+    let data_dir = ctx.data_dir.to_path_buf();
+    let unavail = run_db(ctx.db, move |db| {
+        Ok(direct_api.runtime_unavailable(
+            &kind,
+            Some(db),
+            Some(&data_dir),
+            Some(direct_api.keystore()),
+        ))
+    })
+    .await
+    .ok()
+    .flatten()?;
     Some(crate::capability::unavailable_response(
-        capability,
-        reason,
+        unavail.0,
+        unavail.1,
         ctx.csp_host,
         ctx.skip_csp,
     ))
@@ -125,8 +153,7 @@ pub async fn handle(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
-                if let Some(rejection) =
-                    direct_api_account_rejection(body.get("providerKind"), ctx, true)
+                if let Some(rejection) = direct_api_account_rejection(body.get("providerKind"), ctx)
                 {
                     return Some(rejection);
                 }
@@ -671,14 +698,11 @@ pub async fn handle(
                             Err(err) => return Some(db_error_response(err, &b1)),
                         }
                     };
-                    if let Some(rejection) = direct_api_account_rejection(
-                        body.get("providerKind"),
-                        ctx,
-                        true,
-                    )
-                    .or_else(|| {
-                        direct_api_account_rejection(Some(&existing["providerKind"]), ctx, true)
-                    }) {
+                    if let Some(rejection) =
+                        direct_api_account_rejection(body.get("providerKind"), ctx).or_else(|| {
+                            direct_api_account_rejection(Some(&existing["providerKind"]), ctx)
+                        })
+                    {
                         return Some(rejection);
                     }
                     if body
@@ -856,7 +880,7 @@ pub async fn handle(
                         };
                     if is_direct_api_account(&existing) {
                         if let Some(rejection) =
-                            direct_api_account_rejection(Some(&existing["providerKind"]), ctx, true)
+                            direct_api_account_rejection(Some(&existing["providerKind"]), ctx)
                         {
                             return Some(rejection);
                         }
@@ -1077,7 +1101,9 @@ pub async fn handle(
                     let res = run_db(ctx.db, move |db| db.get_provider_account(&id)).await;
                     return Some(match res {
                         Ok(acc) => {
-                            if let Some(rejection) = direct_api_account_probe_rejection(&acc, ctx) {
+                            if let Some(rejection) =
+                                direct_api_account_probe_rejection(&acc, ctx).await
+                            {
                                 return Some(rejection);
                             }
                             if is_direct_api_account(&acc) {
@@ -1491,8 +1517,9 @@ pub async fn handle(
                     let res = run_db(ctx.db, move |db| db.get_provider_account(&id)).await;
                     return Some(match res {
                         Ok(acc) => {
-                            if let Some(rejection) =
-                                direct_api_account_rejection(Some(&acc["providerKind"]), ctx, false)
+                            if let Some(raw) = acc["providerKind"].as_str()
+                                && let Some(rejection) =
+                                    direct_api_account_capability_rejection(raw, ctx).await
                             {
                                 return Some(rejection);
                             }

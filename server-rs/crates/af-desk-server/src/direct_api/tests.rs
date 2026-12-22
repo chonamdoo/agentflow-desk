@@ -615,6 +615,7 @@ fn direct_api_production_capabilities_fail_closed_without_probe_and_open_when_re
     }
     state.mark_boot_reconciled(true);
     state.refresh_schema_ready(&db);
+    use super::pricing::DirectApiPricingCatalog as _;
     let ready = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
     let ready_ctx = crate::capability::ProbeCtx::default().with_direct_api(ready);
     for runtime in [
@@ -622,11 +623,37 @@ fn direct_api_production_capabilities_fail_closed_without_probe_and_open_when_re
         DirectApiRuntime::OpenaiResponses,
         DirectApiRuntime::GoogleGenerateContent,
     ] {
+        assert!(
+            StaticDirectApiPricingCatalog::default_verified()
+                .lookup_rates(
+                    runtime,
+                    match runtime {
+                        DirectApiRuntime::AnthropicMessages => "claude-sonnet-4-5",
+                        DirectApiRuntime::OpenaiResponses => "gpt-4.1",
+                        DirectApiRuntime::GoogleGenerateContent => "gemini-2.5-flash",
+                    }
+                )
+                .is_some()
+        );
         assert_eq!(
             crate::capability::capability_state(runtime.capability(), &ready_ctx),
             crate::capability::State::Available
         );
     }
+    state.set_test_pricing(Arc::new(StaticDirectApiPricingCatalog::default()));
+    let empty_pricing = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
+    let empty_pricing_ctx = crate::capability::ProbeCtx::default().with_direct_api(empty_pricing);
+    for runtime in [
+        DirectApiRuntime::AnthropicMessages,
+        DirectApiRuntime::OpenaiResponses,
+        DirectApiRuntime::GoogleGenerateContent,
+    ] {
+        assert_eq!(
+            crate::capability::capability_state(runtime.capability(), &empty_pricing_ctx),
+            crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+        );
+    }
+    state.set_test_pricing(Arc::new(StaticDirectApiPricingCatalog::default_verified()));
     state.set_test_runtime_enabled(DirectApiRuntime::OpenaiResponses, false);
     let one_off = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
     let one_off_ctx = crate::capability::ProbeCtx::default().with_direct_api(one_off);

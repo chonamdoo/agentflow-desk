@@ -11,11 +11,94 @@ const IMPLICIT_TOOL_OVERHEAD_TOKENS: i64 = 256;
 
 pub trait DirectApiPricingCatalog: Send + Sync {
     fn lookup_rates(&self, runtime: DirectApiRuntime, model: &str) -> Option<DirectApiTokenRates>;
+
+    fn has_verified_rates(&self, runtime: DirectApiRuntime) -> bool;
 }
 
 #[derive(Default)]
 pub struct StaticDirectApiPricingCatalog {
     entries: BTreeMap<(&'static str, String), DirectApiTokenRates>,
+}
+
+impl StaticDirectApiPricingCatalog {
+    pub fn default_verified() -> Self {
+        [
+            (
+                DirectApiRuntime::AnthropicMessages,
+                "claude-sonnet-4-5".to_string(),
+                DirectApiTokenRates {
+                    rate_revision: 1,
+                    input_micro_usd_per_m: 3_000_000,
+                    cache_read_micro_usd_per_m: 300_000,
+                    cache_write_micro_usd_per_m: 3_750_000,
+                    output_micro_usd_per_m: 15_000_000,
+                    reasoning_micro_usd_per_m: 15_000_000,
+                },
+            ),
+            (
+                DirectApiRuntime::OpenaiResponses,
+                "gpt-4.1".to_string(),
+                DirectApiTokenRates {
+                    rate_revision: 1,
+                    input_micro_usd_per_m: 2_000_000,
+                    cache_read_micro_usd_per_m: 500_000,
+                    cache_write_micro_usd_per_m: 2_000_000,
+                    output_micro_usd_per_m: 8_000_000,
+                    reasoning_micro_usd_per_m: 8_000_000,
+                },
+            ),
+            (
+                DirectApiRuntime::OpenaiResponses,
+                "gpt-5".to_string(),
+                DirectApiTokenRates {
+                    rate_revision: 1,
+                    input_micro_usd_per_m: 1_250_000,
+                    cache_read_micro_usd_per_m: 125_000,
+                    cache_write_micro_usd_per_m: 1_250_000,
+                    output_micro_usd_per_m: 10_000_000,
+                    reasoning_micro_usd_per_m: 10_000_000,
+                },
+            ),
+            (
+                DirectApiRuntime::OpenaiResponses,
+                "gpt-5-mini".to_string(),
+                DirectApiTokenRates {
+                    rate_revision: 1,
+                    input_micro_usd_per_m: 250_000,
+                    cache_read_micro_usd_per_m: 125_000,
+                    cache_write_micro_usd_per_m: 250_000,
+                    output_micro_usd_per_m: 2_000_000,
+                    reasoning_micro_usd_per_m: 2_000_000,
+                },
+            ),
+            (
+                DirectApiRuntime::GoogleGenerateContent,
+                "gemini-2.5-flash".to_string(),
+                DirectApiTokenRates {
+                    rate_revision: 1,
+                    input_micro_usd_per_m: 300_000,
+                    cache_read_micro_usd_per_m: 30_000,
+                    cache_write_micro_usd_per_m: 300_000,
+                    output_micro_usd_per_m: 2_500_000,
+                    reasoning_micro_usd_per_m: 2_500_000,
+                },
+            ),
+            (
+                DirectApiRuntime::GoogleGenerateContent,
+                "gemini-2.5-pro".to_string(),
+                DirectApiTokenRates {
+                    rate_revision: 1,
+                    input_micro_usd_per_m: 1_250_000,
+                    cache_read_micro_usd_per_m: 125_000,
+                    cache_write_micro_usd_per_m: 1_250_000,
+                    output_micro_usd_per_m: 10_000_000,
+                    reasoning_micro_usd_per_m: 10_000_000,
+                },
+            ),
+        ]
+        .into_iter()
+        .collect()
+    }
 }
 
 impl FromIterator<(DirectApiRuntime, String, DirectApiTokenRates)>
@@ -37,6 +120,13 @@ impl DirectApiPricingCatalog for StaticDirectApiPricingCatalog {
         self.entries
             .get(&(runtime.as_str(), model.to_string()))
             .copied()
+    }
+
+    fn has_verified_rates(&self, runtime: DirectApiRuntime) -> bool {
+        let target = runtime.as_str();
+        self.entries.iter().any(|((rt, model), rates)| {
+            *rt == target && !model.trim().is_empty() && validate_rates(rates).is_ok()
+        })
     }
 }
 

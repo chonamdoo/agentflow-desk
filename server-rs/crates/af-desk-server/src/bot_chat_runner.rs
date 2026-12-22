@@ -1248,35 +1248,39 @@ fn bot_provider_rejection_for_bot(
     is_owner: bool,
 ) -> Result<Option<ProviderError>, DbError> {
     let bid = bot.get("botId").and_then(Value::as_str).unwrap_or_default();
-    if provider_override.map(str::trim).is_none_or(str::is_empty) {
-        match direct_api_selection_gate_with_probe(db, bid, None, probe)? {
-            BotSelectionGate::DirectApi(_) => {
-                if !is_owner || !matches!(context, BotTurnContext::Direct) {
-                    return Err(direct_api_owner_only_error());
-                }
-                return Ok(None);
+    let trimmed_override = provider_override.map(str::trim).filter(|s| !s.is_empty());
+    match direct_api_selection_gate_with_probe(db, bid, None, probe)? {
+        BotSelectionGate::DirectApi(target_runtime) => {
+            if let Some(ov) = trimmed_override
+                && direct_api_runtime_from_harness(ov) != Some(target_runtime)
+            {
+                return Err(binding_selection_conflict_error());
             }
-            BotSelectionGate::InstalledConflict => return Err(binding_selection_conflict_error()),
-            BotSelectionGate::Unavailable(capability, reason) => {
-                let err = direct_api_unavailable_db_error(capability, reason);
-                let DbError::CapabilityUnavailable {
-                    capability,
-                    reason,
-                    message,
-                } = err
-                else {
-                    return Err(err);
-                };
-                return Ok(Some(ProviderError::CapabilityUnavailable {
-                    capability,
-                    reason,
-                    message,
-                }));
+            if !is_owner || !matches!(context, BotTurnContext::Direct) {
+                return Err(direct_api_owner_only_error());
             }
-            BotSelectionGate::Unchanged => {}
+            return Ok(None);
         }
+        BotSelectionGate::InstalledConflict => return Err(binding_selection_conflict_error()),
+        BotSelectionGate::Unavailable(capability, reason) => {
+            let err = direct_api_unavailable_db_error(capability, reason);
+            let DbError::CapabilityUnavailable {
+                capability,
+                reason,
+                message,
+            } = err
+            else {
+                return Err(err);
+            };
+            return Ok(Some(ProviderError::CapabilityUnavailable {
+                capability,
+                reason,
+                message,
+            }));
+        }
+        BotSelectionGate::Unchanged => {}
     }
-    let provider_id = match provider_override.map(str::trim).filter(|s| !s.is_empty()) {
+    let provider_id = match trimmed_override {
         Some(p) => p.to_string(),
         None => match resolve_bot_provider(db, bid) {
             Ok((id, _, _)) => id,
@@ -7627,6 +7631,7 @@ async fn resolve_bot_execution_target(
         && is_direct_origin;
     let visual_decision = turn.visual_decision;
     let has_delegation = turn.delegation.is_some();
+    let model_selection = turn.model_selection.clone();
 
     run_db(&runtime.db, move |db| {
         let probe_data =
@@ -7669,6 +7674,26 @@ async fn resolve_bot_execution_target(
         })?;
         if binding_runtime != target_runtime {
             return Err(binding_selection_conflict_error());
+        }
+        if let Some(sel) = model_selection.as_ref() {
+            if sel.subscription_only
+                || direct_api_runtime_from_harness(&sel.provider) != Some(binding_runtime)
+            {
+                return Err(binding_selection_conflict_error());
+            }
+            let req_model = sel.model.trim();
+            if !req_model.is_empty() && req_model != binding.model {
+                return Err(binding_selection_conflict_error());
+            }
+            if let Some(req_account) = sel
+                .account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && req_account != binding.account_id
+            {
+                return Err(binding_selection_conflict_error());
+            }
         }
         Ok(BotExecutionTarget::DirectApi(DirectApiTarget {
             runtime: binding_runtime,
@@ -7741,7 +7766,12 @@ async fn verify_direct_api_turn_pin_unchanged(
         )
         .map_err(|err| match err {
             DbError::Conflict {
-                code: af_desk_db::direct_api_binding::DIRECT_API_HOST_NOT_ALLOWED,
+                code:
+                    af_desk_db::direct_api_binding::DIRECT_API_HOST_NOT_ALLOWED | "estop_active",
+                ..
+            }
+            | DbError::Forbidden {
+                code: "direct_api_owner_only_required" | "estop_active",
                 ..
             } => err,
             _ => DbError::Conflict {

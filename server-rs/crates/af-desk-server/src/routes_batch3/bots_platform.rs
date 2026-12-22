@@ -5116,9 +5116,42 @@ pub async fn handle(
             }
             let bid = binding_id.to_string();
             let actor = ctx.actor.trim().to_string();
+            let direct_api = Arc::clone(&ctx.state.direct_api);
+            let data_dir = ctx.data_dir.to_path_buf();
+            let raw_runtime = raw.to_string();
             let res = run_db(ctx.db, move |db| {
                 use af_desk_db::direct_api_binding::DirectApiBindingStore;
                 let auth = af_desk_db::DeskDb::owner_authorization(&actor)?;
+                let has_only_allowed_keys = body.as_object().is_some_and(|obj| {
+                    obj.keys().all(|key| {
+                        matches!(
+                            key.as_str(),
+                            "bindingId" | "harness" | "model" | "authMode" | "accountId"
+                        )
+                    })
+                });
+                if has_only_allowed_keys
+                    && let Some(canonical_runtime) =
+                        af_desk_db::direct_api_binding::canonical_direct_api_harness(&raw_runtime)
+                    && let Some(account_id) = body
+                        .get("accountId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    && db.get_provider_account(account_id).is_ok()
+                    && !direct_api.is_account_ready(
+                        db,
+                        &data_dir,
+                        canonical_runtime,
+                        Some(account_id),
+                        direct_api.keystore(),
+                    )
+                {
+                    return Err(af_desk_db::DbError::Conflict {
+                        code: "account_unavailable",
+                        message: "Direct API account credential is missing or does not match the registered key".to_string(),
+                    });
+                }
                 db.upsert_verified_direct_api_binding(&bid, &body, &auth)
             })
             .await;

@@ -298,6 +298,14 @@ impl Context<'_> {
             {
                 return Ok(Evaluation::CapabilityUnavailable(capability, reason));
             }
+            if target.surface != Surface::Bot || self.grant != ElevationGrant::Owner {
+                return Ok(Evaluation::Slot(json!({
+                    "allowed": false,
+                    "code": "direct_api_owner_only_required",
+                    "reason": "Direct API runtimes are restricted to interactive owner chat.",
+                    "effectiveAutonomy": null
+                })));
+            }
             let runtime_id = capability.direct_api_runtime_id().unwrap_or_default();
             if !af_desk_db::direct_api_binding::direct_api_host_allowed(
                 Some(self.data_dir),

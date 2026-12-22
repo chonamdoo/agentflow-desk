@@ -494,13 +494,25 @@ fn direct_api_state(probe: &ProbeCtx<'_>, runtime_id: &str) -> State {
     let Some(data) = probe.direct_api_probe() else {
         return State::Unavailable(Reason::MissingDependency);
     };
-    let (impl_ready, disabled_override) = match runtime_id {
-        "anthropic-messages" => (data.anthropic_impl_ready, data.anthropic_disabled_override),
-        "openai-responses" => (data.openai_impl_ready, data.openai_disabled_override),
-        "google-generate-content" => (data.google_impl_ready, data.google_disabled_override),
+    let (impl_ready, pricing_ready, disabled_override) = match runtime_id {
+        "anthropic-messages" => (
+            data.anthropic_impl_ready,
+            data.anthropic_pricing_ready,
+            data.anthropic_disabled_override,
+        ),
+        "openai-responses" => (
+            data.openai_impl_ready,
+            data.openai_pricing_ready,
+            data.openai_disabled_override,
+        ),
+        "google-generate-content" => (
+            data.google_impl_ready,
+            data.google_pricing_ready,
+            data.google_disabled_override,
+        ),
         _ => return State::Unavailable(Reason::Disabled),
     };
-    if disabled_override || !impl_ready {
+    if disabled_override || !impl_ready || !pricing_ready {
         return State::Unavailable(Reason::Disabled);
     }
     if !data.schema_ready || !data.boot_reconciled || !data.vault_accessible {

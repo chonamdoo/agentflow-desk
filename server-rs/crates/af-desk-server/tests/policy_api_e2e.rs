@@ -153,7 +153,16 @@ async fn evaluate_raw(fx: &SandboxHarness, provider: &str, surface: &str) -> (St
 async fn direct_api_runtimes_close_at_capability_after_stop_and_provider_disabled() {
     let fx = SandboxHarness::start("policy-direct-api").await;
     for (runtime, _) in DIRECT_API_RUNTIMES {
-        let (status, body) = evaluate_raw(&fx, runtime, "session").await;
+        for surface in ["session", "automation", "workflow", "room", "swarm"] {
+            let (status, body) = evaluate_raw(&fx, runtime, surface).await;
+            assert_eq!(status, StatusCode::OK, "{runtime}/{surface}: {body}");
+            assert_eq!(body["allowed"], false, "{runtime}/{surface}: {body}");
+            assert_eq!(
+                body["code"], "direct_api_owner_only_required",
+                "{runtime}/{surface}: {body}"
+            );
+        }
+        let (status, body) = evaluate_raw(&fx, runtime, "bot").await;
         assert_eq!(status, StatusCode::OK, "{runtime}: {body}");
         assert_eq!(body["allowed"], false, "{runtime}: {body}");
         assert_eq!(body["code"], "direct_api_host_not_allowed", "{body}");
@@ -178,11 +187,11 @@ async fn direct_api_runtimes_close_at_capability_after_stop_and_provider_disable
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, disabled) = evaluate_raw(&fx, "openai-responses", "session").await;
+    let (status, disabled) = evaluate_raw(&fx, "openai-responses", "bot").await;
     assert_eq!(status, StatusCode::OK, "{disabled}");
     assert_eq!(disabled["allowed"], false);
     assert_eq!(disabled["code"], "provider_disabled", "{disabled}");
-    let (status, missing_model) = evaluate_raw(&fx, "anthropic-messages", "session").await;
+    let (status, missing_model) = evaluate_raw(&fx, "anthropic-messages", "bot").await;
     assert_eq!(status, StatusCode::OK, "{missing_model}");
     assert_eq!(missing_model["allowed"], false, "{missing_model}");
     assert_eq!(

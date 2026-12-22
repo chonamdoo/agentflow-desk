@@ -54,7 +54,7 @@ impl Default for DirectApiRuntimeState {
             vault_accessible: AtomicBool::new(false),
             vault_probed: AtomicBool::new(false),
             transport: Mutex::new(transport),
-            pricing: Mutex::new(Arc::new(StaticDirectApiPricingCatalog::default())),
+            pricing: Mutex::new(Arc::new(StaticDirectApiPricingCatalog::default_verified())),
             account_lock: Arc::new(tokio::sync::Mutex::new(())),
             keystore: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -153,6 +153,14 @@ impl DirectApiRuntimeState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some();
+        let (anthropic_pricing_ready, openai_pricing_ready, google_pricing_ready) = {
+            let pricing = self.pricing.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                pricing.has_verified_rates(DirectApiRuntime::AnthropicMessages),
+                pricing.has_verified_rates(DirectApiRuntime::OpenaiResponses),
+                pricing.has_verified_rates(DirectApiRuntime::GoogleGenerateContent),
+            )
+        };
         let schema_ready = self.forced_schema_ready().unwrap_or_else(|| {
             db.map(db_has_direct_api_schema)
                 .unwrap_or_else(|| self.schema_ready.load(Ordering::SeqCst))
@@ -178,6 +186,9 @@ impl DirectApiRuntimeState {
             anthropic_impl_ready: transport_ready,
             openai_impl_ready: transport_ready,
             google_impl_ready: transport_ready,
+            anthropic_pricing_ready,
+            openai_pricing_ready,
+            google_pricing_ready,
             schema_ready,
             boot_reconciled,
             vault_accessible,
