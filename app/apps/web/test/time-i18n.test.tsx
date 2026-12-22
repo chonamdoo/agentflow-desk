@@ -1,5 +1,5 @@
 import { act, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { UserMessage } from "@/components/thread/messages";
 import {
   ageShort,
@@ -44,6 +44,13 @@ describe("times on a Korean screen", () => {
     [7 * DAY, "12월 30일 12:00"],
   ])("names a time %d ms ahead", (ms, text) => {
     expect(until(at(ms), "ko", now)).toBe(text);
+  });
+
+  it("keeps English day names on an English screen, whatever the browser speaks", () => {
+    const day = vi.spyOn(Date.prototype, "toLocaleDateString");
+    expect(until(at(3 * DAY), "en", now)).toBe("Sat 12:00");
+    expect(day).toHaveBeenCalledWith("en-US", { weekday: "short" });
+    day.mockRestore();
   });
 
   it.each([

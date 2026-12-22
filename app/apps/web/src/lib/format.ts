@@ -49,7 +49,7 @@ export function ago(iso: string, lang: UiLanguage, now = Date.now()): string {
   return AGE[lang][unit](value);
 }
 
-const DATE_LOCALE: Record<UiLanguage, string | undefined> = { en: undefined, ko: "ko-KR" };
+const DATE_LOCALE: Record<UiLanguage, string> = { en: "en-US", ko: "ko-KR" };
 
 function clock(date: Date, lang: UiLanguage): string {
   return date.toLocaleTimeString(DATE_LOCALE[lang], {
