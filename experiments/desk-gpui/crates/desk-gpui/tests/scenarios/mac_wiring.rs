@@ -712,7 +712,23 @@ async fn fresh_pm(
         .map_err(text)?
         .session
         .archived_at;
-    expect(archived.is_some(), || "the old PM is not archived".into())
+    expect(archived.is_some(), || "the old PM is not archived".into())?;
+    screen.click(cx, Target::Id("project-archive")).await?;
+    screen.click(cx, Target::Id("directory-row-0")).await?;
+    screen
+        .wait(cx, "archived pm opened", |cx| {
+            screen.app(cx, |app, cx| {
+                app.active_session_id.as_deref() == Some(old.as_str())
+                    && app.sessions_meta.contains_key(&old)
+                    && app.thread_pane.read(cx).is_session_archived()
+            })
+        })
+        .await?;
+    screen.settle(cx).await?;
+    screen.capture(cx, "4-archived-pm")?;
+    expect(!screen.shows(cx, button)?, || {
+        "an archived PM offers a fresh start that would archive the current PM".into()
+    })
 }
 
 async fn store_approval(
@@ -1084,7 +1100,7 @@ async fn readonly_state(
     screen: &Screen<'_>,
     server: &Server<'_>,
     probe: &crate::genui_view::GenUiLayoutProbe,
-    bot: &str,
+    (bot, unopened): (&str, &str),
     project: &str,
 ) -> Result<(), String> {
     let ro_token = provision_mobile_token_named(
@@ -1163,7 +1179,31 @@ async fn readonly_state(
             })
         })
         .await?;
-    screen.capture(cx, "9-readonly")
+    screen.capture(cx, "9-readonly")?;
+    screen
+        .click(cx, Target::Id("bots-inspector-close-btn"))
+        .await?;
+    let load = format!("GET /api/bots/{unopened}/result-checklists/{CHECKLIST}");
+    screen.tell(BackendMsg::SelectBot(unopened.to_owned()))?;
+    screen
+        .wait(
+            cx,
+            "a locked device still reads the saved checklist",
+            |cx| {
+                Ok(screen.relay.requests(&load) > 0
+                    && screen.app(cx, |app, cx| {
+                        app.bots_pane
+                            .read(cx)
+                            .saved_check(unopened, CHECKLIST, "lint")
+                            == Some(true)
+                    })?)
+            },
+        )
+        .await?;
+    screen
+        .place(cx, Target::Text(crate::result_checklist::READ_ONLY_NOTICE))
+        .await?;
+    screen.capture(cx, "9-readonly-saved-checklist")
 }
 
 pub(super) async fn run(
@@ -1208,30 +1248,40 @@ pub(super) async fn run(
         .as_str()
         .ok_or("no project id")?
         .to_owned();
-    let bot = runtime
-        .block_on(server.client.create_bot(&CreateBotRequest {
-            slug: "wiring-bot".to_owned(),
-            display_name: "배선 봇".to_owned(),
-            kind: "worker".to_owned(),
-            role: "engineer".to_owned(),
-            autonomy_level: 1,
-            write_mode: Some("read_only".to_owned()),
-            ..Default::default()
-        }))
-        .map_err(text)?
-        .bot_id;
-    let genui = format!("/api/bots/{bot}/genui");
+    let create_bot = |slug: &str, name: &str| {
+        let bot = runtime
+            .block_on(server.client.create_bot(&CreateBotRequest {
+                slug: slug.to_owned(),
+                display_name: name.to_owned(),
+                kind: "worker".to_owned(),
+                role: "engineer".to_owned(),
+                autonomy_level: 1,
+                write_mode: Some("read_only".to_owned()),
+                ..Default::default()
+            }))
+            .map_err(text)?
+            .bot_id;
+        server.call(
+            "POST",
+            &format!("/api/bots/{bot}/genui"),
+            Some(json!({
+                "blockId": CHECKLIST, "kind": "toggle_group", "title": "결과 확인",
+                "toggles": [
+                    { "id": "lint", "label": "린트 통과 확인", "enabled": false },
+                    { "id": "docs", "label": LONG, "enabled": false }
+                ]
+            })),
+        )?;
+        Ok::<_, String>(bot)
+    };
+    let bot = create_bot("wiring-bot", "배선 봇")?;
+    let unopened = create_bot("wiring-bot-2", "처음 여는 봇")?;
     server.call(
-        "POST",
-        &genui,
-        Some(json!({
-            "blockId": CHECKLIST, "kind": "toggle_group", "title": "결과 확인",
-            "toggles": [
-                { "id": "lint", "label": "린트 통과 확인", "enabled": false },
-                { "id": "docs", "label": LONG, "enabled": false }
-            ]
-        })),
+        "PATCH",
+        &format!("/api/bots/{unopened}/result-checklists/{CHECKLIST}/items/lint"),
+        Some(json!({ "checked": true })),
     )?;
+    let genui = format!("/api/bots/{bot}/genui");
     server.call(
         "POST",
         &genui,
@@ -1348,7 +1398,7 @@ pub(super) async fn run(
     );
     note(
         "read-only refusal",
-        readonly_state(cx, &screen, &server, &probe, &bot, &project).await,
+        readonly_state(cx, &screen, &server, &probe, (&bot, &unopened), &project).await,
     );
 
     win.shutdown(cx);

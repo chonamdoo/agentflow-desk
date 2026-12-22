@@ -6235,19 +6235,30 @@ impl DeskApp {
             .is_some_and(|meta| meta.role == "pm")
     }
 
-    fn active_pm_session(&self) -> Option<(String, String)> {
+    fn is_archived_session(&self, session_id: &str, cx: &App) -> bool {
+        self.sessions_meta
+            .get(session_id)
+            .is_some_and(|meta| meta.status.eq_ignore_ascii_case("archived"))
+            || (self.active_session_id.as_deref() == Some(session_id)
+                && self.thread_pane.read(cx).is_session_archived())
+    }
+
+    fn active_pm_session(&self, cx: &App) -> Option<(String, String)> {
         if self.center_mode != CenterMode::Project || self.project_tab != ProjectTab::Chat {
             return None;
         }
         let session_id = self.active_session_id.as_deref()?;
         let meta = self.sessions_meta.get(session_id)?;
         let project_id = meta.project_id.clone().filter(|_| meta.role == "pm")?;
-        Some((project_id, session_id.to_string()))
+        (!self.is_archived_session(session_id, cx)).then(|| (project_id, session_id.to_string()))
     }
 
     fn pm_fresh_blocked_reason(&self, session_id: &str, cx: &App) -> Option<&'static str> {
         if self.starting_fresh_pm.is_some() {
             return Some("이미 PM 대화를 새로 시작하는 중입니다.");
+        }
+        if self.is_archived_session(session_id, cx) {
+            return Some("보관한 PM 대화에서는 새로 시작할 수 없습니다. 현재 PM 대화를 여세요.");
         }
         if !self.surface_state.connection.connected {
             return Some("연결이 끊겨 PM 대화를 새로 시작할 수 없습니다.");
@@ -18546,7 +18557,7 @@ impl DeskApp {
                 right = right.child(diff_toggle);
             }
 
-            if let Some((project_id, session_id)) = self.active_pm_session() {
+            if let Some((project_id, session_id)) = self.active_pm_session(cx) {
                 let label = home_start_fresh_button_label(self.starting_fresh_pm.is_some());
                 right = right.child(
                     div()

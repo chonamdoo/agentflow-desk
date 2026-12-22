@@ -6778,15 +6778,20 @@ impl BotsPane {
             .any(|block| block.block_id == block_id && is_open_genui_block(block))
     }
 
-    fn can_change_checklist(&self) -> bool {
-        self.stored_card_scope_ready()
+    fn can_read_checklist(&self) -> bool {
+        self.connected
+            && !self.scope_is_unverified()
             && desk_protocol::parity::is_result_checklists_available(
                 self.parity_capabilities.as_ref(),
             )
     }
 
+    fn can_change_checklist(&self) -> bool {
+        self.stored_card_scope_ready() && self.can_read_checklist()
+    }
+
     fn load_result_checklists(&mut self, bot_id: &str, only_missing: bool) {
-        if !self.can_change_checklist() {
+        if !self.can_read_checklist() {
             return;
         }
         let Some(handler) = self.on_load_result_checklist.clone() else {
@@ -7635,6 +7640,14 @@ impl BotsPane {
 
     pub(crate) fn read_only_send_reason(&self) -> Option<&'static str> {
         (self.read_only_send && self.connected).then_some(READ_ONLY_SEND_NOTICE)
+    }
+
+    #[cfg(all(feature = "test-support", feature = "gallery-observe"))]
+    pub(crate) fn saved_check(&self, bot_id: &str, block_id: &str, item_id: &str) -> Option<bool> {
+        self.result_checklists
+            .shown(bot_id, block_id)?
+            .get(item_id)
+            .copied()
     }
 
     #[cfg(all(feature = "test-support", feature = "gallery-observe"))]
@@ -12375,23 +12388,24 @@ impl BotsPane {
             self.parity_capabilities.as_ref(),
         );
         let failure = self.result_checklists.failure(bot_id, block_id);
+        let load_failed = self.result_checklists.can_retry_load(bot_id, block_id);
+        let loading_first = self.result_checklists.is_loading_first(bot_id, block_id);
         let (text, is_error) = if !self.connected {
             (checklist::OFFLINE_NOTICE.to_string(), true)
-        } else if self.read_only_send {
+        } else if self.read_only_send && !load_failed && !loading_first {
             (checklist::READ_ONLY_NOTICE.to_string(), true)
         } else if !supported {
             (checklist::UNSUPPORTED_NOTICE.to_string(), false)
         } else if let Some(failure) = failure {
             (failure.message.clone(), true)
-        } else if self.result_checklists.is_loading_first(bot_id, block_id) {
+        } else if loading_first {
             (checklist::LOADING_NOTICE.to_string(), false)
         } else if self.result_checklists.is_saving(bot_id, block_id) {
             (checklist::SAVING_NOTICE.to_string(), false)
         } else {
             (checklist::NON_TRUTH_NOTE.to_string(), false)
         };
-        let can_retry =
-            self.can_change_checklist() && self.result_checklists.can_retry_load(bot_id, block_id);
+        let can_retry = self.can_read_checklist() && load_failed;
         let retry_bot = bot_id.to_string();
         let retry_block = block_id.to_string();
         div()
@@ -12432,8 +12446,7 @@ impl BotsPane {
     }
 
     fn retry_result_checklist(&mut self, bot_id: &str, block_id: &str, cx: &mut Context<Self>) {
-        if !self.can_change_checklist() || !self.result_checklists.can_retry_load(bot_id, block_id)
-        {
+        if !self.can_read_checklist() || !self.result_checklists.can_retry_load(bot_id, block_id) {
             return;
         }
         if let Some(handler) = self.on_load_result_checklist.clone()

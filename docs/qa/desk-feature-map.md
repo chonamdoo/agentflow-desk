@@ -112,7 +112,7 @@
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
 | GPUI (저장된 선택 카드) | `/api/bots/:botId/genui/:blockId/submit` | 봇 대화에 저장된 선택 카드, 소유자 권한, 전체 정지 해제 | 선택지를 누르고 카드의 `선택`을 누르면 요청이 한 번만 간다. 연결이 끊겼거나 읽기 전용이거나 봇이 멈춘 상태에서는 요청이 가지 않는다. |
-| GPUI (결과 체크리스트) | `bots-checklist-retry-{blockId}`, `/api/bots/:botId/result-checklists/:blockId` | 봇 대화에 저장된 체크리스트 카드, `bots.result_checklists` 지원 | 카드를 열면 저장된 체크 상태가 보인다. 항목을 누르면 서버에 저장되고 다시 열어도 유지된다. 저장이 거절되면 이전 상태로 돌아가고 이유가 보인다. 불러오기가 실패하면 다시 시도할 수 있다. |
+| GPUI (결과 체크리스트) | `bots-checklist-retry-{blockId}`, `/api/bots/:botId/result-checklists/:blockId` | 봇 대화에 저장된 체크리스트 카드, `bots.result_checklists` 지원 | 카드를 열면 저장된 체크 상태가 보인다. 항목을 누르면 서버에 저장되고 다시 열어도 유지된다. 저장이 거절되면 이전 상태로 돌아가고 이유가 보인다. 불러오기가 실패하면 다시 시도할 수 있다. 보기 전용 기기에서도 저장된 체크 상태는 보이고 바꾸기만 막힌다. |
 | GPUI (실행 모드) | `gpui-id:bots-inspector-toggle-btn`, `bots-execution-mode-single_pass`, `bots-execution-mode-rewrite_and_execute` | 기존 봇 선택, 봇 정보의 권한 탭 | 다른 모드를 누르면 저장 중 표시 뒤 새 값이 선택된다. 실패하면 이전 값이 남는다. |
 | GPUI (자료 첨부) | `bot-pages`, `bots-material-refresh`, `bots-material-unlink` | 프로젝트 선택, `projects.materials`와 `sessions.material_ref_guard` 지원 | 자료 화면에서 `대화에 첨부`를 누르면 입력창 위에 자료 이름이 보인다. 첨부한 뒤 파일이 바뀌면 전송이 거절되고 초안이 남는다. `bots-material-refresh`로 다시 확인한 뒤 보내면 한 번만 전송된다. |
 | GPUI (연결 관리) | `gpui-id:bots-open-mcp-marketplace` | 봇 정보 패널 | 누르면 연결 화면이 열린다. |
@@ -121,7 +121,7 @@
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
-| GPUI | `gpui-id:project-pm-start-fresh-btn`, `gpui-id:delete-confirm-submit`, `gpui-id:delete-confirm-cancel` | 프로젝트 채팅 탭에서 PM 대화 선택 | 확인 창에서 `보관하고 새로 시작`을 누르면 이전 대화가 보관되고 새 PM 대화가 열린다. 실행 중이거나 답을 기다리는 질문·승인이 있으면 확인 창 대신 이유가 보이고 요청이 가지 않는다. |
+| GPUI | `gpui-id:project-pm-start-fresh-btn`, `gpui-id:delete-confirm-submit`, `gpui-id:delete-confirm-cancel` | 프로젝트 채팅 탭에서 PM 대화 선택 | 확인 창에서 `보관하고 새로 시작`을 누르면 이전 대화가 보관되고 새 PM 대화가 열린다. 실행 중이거나 답을 기다리는 질문·승인이 있으면 확인 창 대신 이유가 보이고 요청이 가지 않는다. 보관된 PM 대화를 열면 이 단추가 없다. |
 
 ---
 
