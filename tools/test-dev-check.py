@@ -42,6 +42,26 @@ class BuildChecks(unittest.TestCase):
             with self.subTest(cpus=cpus, memory=memory):
                 self.assertEqual(API["rust_slots"](cpus, memory * gib), expected)
 
+    def test_this_machine_gets_the_computed_rust_slots(self):
+        memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        self.assertEqual(API["LANE_SLOTS"]["rust"], API["rust_slots"](os.cpu_count(), memory))
+
+    def test_every_rust_slot_admits_one_run_and_blocks_serial_runs(self):
+        with patch.dict(API, pressure=lambda: 1), patch.dict(API["LANE_SLOTS"], rust=4), contextlib.ExitStack() as held:
+            for _ in range(4):
+                self.assertEqual(self.enter(held, "rust"), (1, True))
+            with contextlib.ExitStack() as fifth, self.assertRaisesRegex(TimeoutError, "^rust$"):
+                self.enter(fifth, "rust")
+            with contextlib.ExitStack() as serial, self.assertRaisesRegex(TimeoutError, "^rust$"):
+                self.enter(serial, "rust", False)
+
+    def test_parallel_runs_leave_the_serial_slot_for_last(self):
+        with patch.dict(API, pressure=lambda: 1), patch.dict(API["LANE_SLOTS"], rust=3), contextlib.ExitStack() as held:
+            for _ in range(2):
+                self.enter(held, "rust")
+            with lock_handle(self.folder / f"af-desk-{os.getuid()}-rust.lock") as serial:
+                fcntl.flock(serial, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_two_lanes_exclude_duplicates_and_serial_runs(self):
         with patch.dict(API, pressure=lambda: 1), patch.dict(API["LANE_SLOTS"], rust=2):
             with contextlib.ExitStack() as first:
@@ -70,7 +90,7 @@ class BuildChecks(unittest.TestCase):
     def test_serial_rust_run_waits_for_a_parallel_rust_run(self):
         with patch.dict(API, pressure=lambda: 1), contextlib.ExitStack() as first:
             self.assertEqual(self.enter(first, "rust"), (1, True))
-            with contextlib.ExitStack() as serial, self.assertRaisesRegex(TimeoutError, "^rust$"):
+            with contextlib.ExitStack() as serial, self.assertRaisesRegex(TimeoutError, "af-heavy"):
                 self.enter(serial, "rust", False)
 
     def test_legacy_wait_blocks_until_release(self):

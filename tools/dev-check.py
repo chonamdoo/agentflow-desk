@@ -135,7 +135,7 @@ def admit(stack, folder, lane, parallel, deadline):
     slots = LANE_SLOTS.get(lane, 1) if parallel else 1
     names = [f"{prefix}-{lane}.lock"] + [f"{prefix}-{lane}-{n}.lock" for n in range(2, slots + 1)]
     lane_files = [stack.enter_context(lock_file(Path(name))) for name in names]
-    acquire_any(lane_files, lane, deadline)
+    acquire_any(lane_files[::-1], lane, deadline)
     with lock_file(Path(f"{prefix}-admission.lock")) as gate:
         acquire_blocking(gate, fcntl.LOCK_EX, "admission", deadline)
         acquire_blocking(legacy, fcntl.LOCK_SH if parallel else fcntl.LOCK_EX, "af-heavy", deadline)
