@@ -2992,7 +2992,7 @@ async fn ready_verifying_pr_merged_transitions_to_merged_without_leaking_open_pr
 async fn merge_commit_is_recorded_instead_of_pr_head_and_waits_until_github_reports_it() {
     let env = BuildEnv::new_with_db_inbox(
         "merge-commit",
-        json!({ "dailyBudgetUsd": 20.0, "maxOpenPrs": 1, "maxConcurrent": 1 }),
+        json!({ "dailyBudgetUsd": 20.0, "maxOpenPrs": 1, "maxConcurrentBuilds": 1 }),
     )
     .await;
     let head = "e".repeat(40);
