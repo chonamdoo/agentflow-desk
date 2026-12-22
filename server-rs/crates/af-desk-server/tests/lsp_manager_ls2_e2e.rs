@@ -1577,6 +1577,11 @@ async fn ls2_r2_rediscover_operational_gates_zero_probes_and_non_blocking_status
         let fake_bin = root.join("bin");
         fs::create_dir_all(&data).expect("mkdir data");
         fs::create_dir_all(&fake_bin).expect("mkdir bin");
+        fs::write(
+            data.join("settings.json"),
+            serde_json::to_vec(&json!({ "lsp": { "enabled": true } })).expect("settings"),
+        )
+        .expect("write settings.json");
         let marker = root.join("probe-count.log");
         make_executable(
             &fake_bin.join("rust-analyzer"),

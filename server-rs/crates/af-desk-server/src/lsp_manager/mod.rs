@@ -1670,7 +1670,7 @@ impl LspManager {
 
     pub async fn reap_once(&self) {
         let _lifecycle = self.lifecycle.read().await;
-        if self.check_estop_active() {
+        if self.check_estop_active() || self.is_disabled() || self.is_policy_disabled() {
             self.shutdown_all_for_estop().await;
             return;
         }
@@ -1746,11 +1746,40 @@ impl LspManager {
         Ok(())
     }
 
+    fn ensure_enabled_for_spawn(&self) -> Result<(), LspError> {
+        if self.is_disabled() {
+            return Err(LspError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "lsp_disabled",
+                "LSP manager is disabled via lsp.enabled, AFDESK_B_OFF, or AFDESK_LSP_OFF",
+            )
+            .with_fallback("Read/Grep/Glob"));
+        }
+        if self.is_policy_disabled() {
+            return Err(LspError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "lsp_policy_disabled",
+                "Hard memory enforcement is required by policy but unavailable on this host",
+            )
+            .with_fallback("Read/Grep/Glob"));
+        }
+        Ok(())
+    }
+
     async fn shutdown_all_for_estop(&self) {
         let _budget_guard = self.spawn_budget_lock.lock().await;
         self.installs.cancel_all_active();
         let all = std::mem::take(&mut *self.instances.lock().await);
-        self.in_flight_spawns.lock().await.clear();
+        let flights: Vec<Arc<InFlightSpawn>> = self
+            .in_flight_spawns
+            .lock()
+            .await
+            .drain()
+            .map(|(_, flight)| flight)
+            .collect();
+        for flight in flights {
+            flight.retire();
+        }
         futures_util::future::join_all(all.into_values().map(|inst| async move {
             self.record_retired_metrics(&inst);
             inst.close_forcefully().await;
@@ -1836,6 +1865,7 @@ impl LspManager {
         probe_start_trips: Option<u32>,
     ) -> Result<Arc<ManagedInstance>, LspError> {
         flight.ensure_live()?;
+        self.ensure_enabled_for_spawn()?;
         if self.check_estop_active() {
             return Err(LspError::new(
                 StatusCode::FORBIDDEN,
@@ -1856,6 +1886,7 @@ impl LspManager {
 
         let _budget_guard = self.spawn_budget_lock.lock().await;
         flight.ensure_live()?;
+        self.ensure_enabled_for_spawn()?;
         if self.check_estop_active() {
             return Err(LspError::new(
                 StatusCode::FORBIDDEN,
@@ -1880,6 +1911,7 @@ impl LspManager {
         self.prepare_budget_for_new_instance(key.language).await?;
 
         flight.ensure_live()?;
+        self.ensure_enabled_for_spawn()?;
         let (child, stdin, stdout) =
             LspChildProcess::spawn(&binary, &args, root, &self.data_dir, key.language.as_str())?;
         let pid = child.pid();
@@ -1949,6 +1981,11 @@ impl LspManager {
         }
 
         let mut map = self.instances.lock().await;
+        if let Err(err) = self.ensure_enabled_for_spawn() {
+            drop(map);
+            instance.close_forcefully().await;
+            return Err(err);
+        }
         if self.check_estop_active() {
             drop(map);
             instance.close_forcefully().await;

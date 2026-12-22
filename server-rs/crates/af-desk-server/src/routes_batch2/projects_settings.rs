@@ -423,20 +423,9 @@ pub async fn handle(
     }
 
     if path == "/settings/feature-status" && *method == Method::GET {
-        let is_local_desktop_owner = matches!(ctx.ingress_mode, crate::auth::IngressMode::Local)
-            && ctx.actor.starts_with("desktop_owner:");
-        if !is_local_desktop_owner {
-            let mut resp = json_error_opts(
-                StatusCode::FORBIDDEN,
-                "owner_required",
-                "Only the local desktop owner can read feature status.",
-                ctx.csp_host,
-                ctx.skip_csp,
-            );
-            resp.headers_mut().insert(
-                http::header::CACHE_CONTROL,
-                http::HeaderValue::from_static("no-store"),
-            );
+        if let Some(resp) =
+            feature_status_owner_guard(ctx.ingress_mode, ctx.actor, ctx.csp_host, ctx.skip_csp)
+        {
             return Some(resp);
         }
         let settings = af_desk_db::read_settings_json(ctx.data_dir);
@@ -563,6 +552,14 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
+        if let Some(resp) = release_prerequisite_unmet_response_for(
+            &body,
+            crate::capability::misc::MULTI_ACCOUNT_LOGIN_PREREQUISITES_VERIFIED,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ) {
+            return Some(resp);
+        }
         if crate::providers::is_agy_read_only_patch_settings(ctx.data_dir, &body) {
             return Some(crate::providers::agy_read_only_unavailable_response(
                 Some(ctx.data_dir),
@@ -645,6 +642,54 @@ pub async fn handle(
         ));
     }
 
+    None
+}
+
+fn feature_status_owner_guard(
+    ingress_mode: &crate::auth::IngressMode,
+    actor: &str,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> Option<Response<Full<Bytes>>> {
+    let is_local_desktop_owner = matches!(ingress_mode, crate::auth::IngressMode::Local)
+        && actor.starts_with("desktop_owner:");
+    if is_local_desktop_owner {
+        return None;
+    }
+    let mut resp = json_error_opts(
+        StatusCode::FORBIDDEN,
+        "owner_required",
+        "Only the local desktop owner can read feature status.",
+        csp_host,
+        skip_csp,
+    );
+    resp.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
+    Some(resp)
+}
+
+fn release_prerequisite_unmet_response_for(
+    body: &Value,
+    multi_account_login_prerequisites_verified: bool,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> Option<Response<Full<Bytes>>> {
+    if body
+        .pointer("/providers/multiAccountLogin")
+        .and_then(Value::as_bool)
+        == Some(true)
+        && !multi_account_login_prerequisites_verified
+    {
+        return Some(json_error_opts(
+            StatusCode::CONFLICT,
+            "release_prerequisite_unmet",
+            "Release prerequisites for providers.multiAccountLogin are not yet verified.",
+            csp_host,
+            skip_csp,
+        ));
+    }
     None
 }
 
@@ -1439,5 +1484,91 @@ mod tests {
         assert_eq!(custom_det["defaultBranch"], "stable");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn release_prerequisite_gate_and_feature_status_owner_only() {
+        use super::{feature_status_owner_guard, release_prerequisite_unmet_response_for};
+        use http::StatusCode;
+        use http_body_util::BodyExt;
+        use serde_json::{Value, json};
+
+        let blocked = release_prerequisite_unmet_response_for(
+            &json!({ "providers": { "multiAccountLogin": true } }),
+            false,
+            None,
+            true,
+        )
+        .expect("must reject when prerequisite unmet");
+        assert_eq!(blocked.status(), StatusCode::CONFLICT);
+        let bytes = blocked
+            .into_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body["error"]["code"], "release_prerequisite_unmet");
+
+        assert!(
+            release_prerequisite_unmet_response_for(
+                &json!({ "providers": { "multiAccountLogin": false } }),
+                false,
+                None,
+                true,
+            )
+            .is_none()
+        );
+        assert!(
+            release_prerequisite_unmet_response_for(
+                &json!({ "providers": { "multiAccountLogin": true } }),
+                true,
+                None,
+                true,
+            )
+            .is_none()
+        );
+
+        assert!(
+            feature_status_owner_guard(
+                &crate::auth::IngressMode::Local,
+                "desktop_owner:local",
+                None,
+                true,
+            )
+            .is_none()
+        );
+        for (actor, ingress) in [
+            ("mobile:standard:dev-1", crate::auth::IngressMode::Local),
+            ("mobile:readonly:dev-2", crate::auth::IngressMode::Local),
+            (
+                "ssh_attach:session-1",
+                crate::auth::IngressMode::SshAttach { attach_port: 1234 },
+            ),
+            (
+                "desktop_owner:remote",
+                crate::auth::IngressMode::TailscaleServe {
+                    host: "desk.tail.ts.net".to_string(),
+                },
+            ),
+        ] {
+            let resp = feature_status_owner_guard(&ingress, actor, None, true)
+                .expect("non-local-owner must be rejected");
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "actor={actor}");
+            assert_eq!(
+                resp.headers()
+                    .get(http::header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes();
+            let err_body: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(err_body["error"]["code"], "owner_required");
+        }
     }
 }

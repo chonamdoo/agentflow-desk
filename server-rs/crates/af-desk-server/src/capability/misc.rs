@@ -63,6 +63,8 @@ fn is_lsp_env_disabled() -> bool {
     is_lsp_class_b_off() || is_lsp_off_flag()
 }
 
+pub(crate) const MULTI_ACCOUNT_LOGIN_PREREQUISITES_VERIFIED: bool = true;
+
 pub(crate) fn resolve_explicit_bool_setting(
     data_dir: Option<&std::path::Path>,
     settings: Option<&serde_json::Value>,
@@ -71,11 +73,28 @@ pub(crate) fn resolve_explicit_bool_setting(
     if let Some(s) = settings {
         return s.pointer(pointer).and_then(serde_json::Value::as_bool);
     }
-    data_dir.and_then(|dir| {
-        af_desk_db::read_settings_json(dir)
-            .pointer(pointer)
-            .and_then(serde_json::Value::as_bool)
-    })
+    let dir = data_dir?;
+    match af_desk_db::settings::try_read_settings_json(dir) {
+        Ok(s) => s.pointer(pointer).and_then(serde_json::Value::as_bool),
+        Err(_) => Some(false),
+    }
+}
+
+pub(crate) fn resolve_bool_setting_with_env_raw(
+    explicit: Option<bool>,
+    env_raw: Option<&str>,
+) -> (bool, af_protocol::feature_discovery::FeatureSettingSource) {
+    use af_protocol::feature_discovery::FeatureSettingSource;
+    if let Some(val) = explicit {
+        return (val, FeatureSettingSource::Settings);
+    }
+    if let Some(raw) = env_raw {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return (trimmed == "1", FeatureSettingSource::Environment);
+        }
+    }
+    (false, FeatureSettingSource::Default)
 }
 
 pub(crate) fn resolve_bool_setting_with_env(
@@ -84,17 +103,9 @@ pub(crate) fn resolve_bool_setting_with_env(
     pointer: &str,
     env_var: &str,
 ) -> (bool, af_protocol::feature_discovery::FeatureSettingSource) {
-    use af_protocol::feature_discovery::FeatureSettingSource;
-    if let Some(explicit) = resolve_explicit_bool_setting(data_dir, settings, pointer) {
-        return (explicit, FeatureSettingSource::Settings);
-    }
-    if let Ok(raw) = std::env::var(env_var) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return (trimmed == "1", FeatureSettingSource::Environment);
-        }
-    }
-    (false, FeatureSettingSource::Default)
+    let explicit = resolve_explicit_bool_setting(data_dir, settings, pointer);
+    let env_raw = std::env::var(env_var).ok();
+    resolve_bool_setting_with_env_raw(explicit, env_raw.as_deref())
 }
 
 pub(crate) fn lsp_capability_state_for(
@@ -483,16 +494,32 @@ fn personal_reply_style_state(probe: &ProbeCtx<'_>) -> State {
     probe.personal_reply_style_state()
 }
 
+pub(crate) fn resolve_multi_account_login_with(
+    explicit: Option<bool>,
+    env_raw: Option<&str>,
+    prerequisites_verified: bool,
+) -> bool {
+    if !prerequisites_verified {
+        return false;
+    }
+    match explicit {
+        Some(val) => val,
+        None => env_raw.is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE")),
+    }
+}
+
 pub(crate) fn is_multi_account_login_available(
     settings: Option<&serde_json::Value>,
     data_dir: Option<&std::path::Path>,
 ) -> bool {
-    match resolve_explicit_bool_setting(data_dir, settings, "/providers/multiAccountLogin") {
-        Some(val) => val,
-        None => std::env::var("AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE")),
-    }
+    let explicit =
+        resolve_explicit_bool_setting(data_dir, settings, "/providers/multiAccountLogin");
+    let env_raw = std::env::var("AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE").ok();
+    resolve_multi_account_login_with(
+        explicit,
+        env_raw.as_deref(),
+        MULTI_ACCOUNT_LOGIN_PREREQUISITES_VERIFIED,
+    )
 }
 
 fn providers_multi_account_login_state(probe: &ProbeCtx<'_>) -> State {
@@ -687,9 +714,45 @@ mod tests {
         assert!(is_multi_account_login_available(Some(&multi_on), None));
 
         assert_eq!(
-            crate::providers::agy_sandbox_profile::agy_pm_sandbox_support_for_opt_in(Some(false)),
+            crate::providers::agy_sandbox_profile::agy_pm_sandbox_support_for_opt_in_with(
+                Some(false),
+                Some("1"),
+            ),
             AgyPmSandboxSupport::Unsupported(AgyPmSandboxUnsupportedReason::OptInDisabled)
         );
+        assert!(!resolve_multi_account_login_with(
+            Some(false),
+            Some("1"),
+            true
+        ));
+        assert!(!resolve_multi_account_login_with(
+            Some(true),
+            Some("1"),
+            false
+        ));
+        assert!(resolve_multi_account_login_with(None, Some("1"), true));
+        assert!(!resolve_multi_account_login_with(None, Some("1"), false));
+        assert_eq!(
+            resolve_bool_setting_with_env_raw(Some(false), Some("1")),
+            (false, FeatureSettingSource::Settings)
+        );
+
+        let corrupt_root =
+            std::env::temp_dir().join(format!("af-corrupt-settings-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&corrupt_root).expect("mkdir");
+        std::fs::write(corrupt_root.join("settings.json"), b"{invalid json").expect("write");
+        assert_eq!(
+            resolve_explicit_bool_setting(Some(&corrupt_root), None, "/lsp/enabled"),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_bool_setting_with_env_raw(
+                resolve_explicit_bool_setting(Some(&corrupt_root), None, "/lsp/enabled"),
+                Some("1")
+            ),
+            (false, FeatureSettingSource::Settings)
+        );
+        let _ = std::fs::remove_dir_all(&corrupt_root);
 
         let dl_on_mgr_off =
             serde_json::json!({ "lsp": { "enabled": false, "directDownload": true } });

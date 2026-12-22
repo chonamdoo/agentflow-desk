@@ -2329,6 +2329,11 @@ impl LspInstallCoordinator {
             self.consume_intent_cas(binding, &request.approval_id, &request.intent_hash)?;
         self.mark_approval_surfaces_replay_only(&intent.approval_id);
         if let Some(err) = self.source.direct_download_permitted_error() {
+            self.restore_state_after_abort(
+                intent.language,
+                InstallLifecycleState::NotInstalled,
+                Some(err.message.clone()),
+            );
             return Err(err);
         }
         let mut in_progress =

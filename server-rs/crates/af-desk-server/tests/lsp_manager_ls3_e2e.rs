@@ -1046,6 +1046,30 @@ mod feature_status_and_policy_tests {
         assert_eq!(st_status_off, StatusCode::OK, "{status_off}");
         assert_eq!(status_off["enabled"], false);
 
+        let desk_kill = SpawnedDesk::start(
+            "o01-kill-switch",
+            Some(json!({ "lsp": { "enabled": true } })),
+            &[("AFDESK_LSP_OFF", "1")],
+            None,
+        )
+        .await;
+        let (st_kill, _, status_kill) = desk_kill
+            .send(
+                desk_kill.port,
+                Method::GET,
+                "/api/lsp/status",
+                Some(TOKEN),
+                None,
+            )
+            .await;
+        assert_eq!(st_kill, StatusCode::OK, "{status_kill}");
+        assert_eq!(status_kill["enabled"], false);
+        assert_eq!(
+            status_kill["disabledReason"],
+            "Disabled by AFDESK_LSP_OFF=1"
+        );
+        desk_kill.shutdown().await;
+
         desk.shutdown().await;
     }
 
@@ -1132,6 +1156,31 @@ mod feature_status_and_policy_tests {
             "network_download_not_configured"
         );
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let (st_after_off, _, status_after_off) = desk
+            .send(desk.port, Method::GET, "/api/lsp/status", Some(TOKEN), None)
+            .await;
+        assert_eq!(st_after_off, StatusCode::OK, "{status_after_off}");
+        let rust_after_off = status_after_off["servers"]
+            .as_array()
+            .expect("servers")
+            .iter()
+            .find(|s| s["language"] == "rust")
+            .expect("rust server");
+        assert_ne!(rust_after_off["installState"], "pending_approval");
+        assert!(
+            matches!(
+                rust_after_off["installState"].as_str(),
+                Some("not_installed" | "installed")
+            ),
+            "unexpected installState after rejected approve: {rust_after_off}"
+        );
+        assert!(
+            rust_after_off["lastInstallError"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty()),
+            "lastInstallError must be populated after rejected approve: {rust_after_off}"
+        );
 
         let (st_enable_1, _, _) = desk
             .send(
