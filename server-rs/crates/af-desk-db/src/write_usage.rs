@@ -572,7 +572,7 @@ fn resolve_turn_idle_gap_ms(
     Ok(Some(cur_ms - prev_ms))
 }
 
-fn record_turn_usage_on_conn(
+pub(crate) fn record_turn_usage_on_conn(
     conn: &Connection,
     input: &RecordTurnUsageInput,
 ) -> Result<(), DbError> {

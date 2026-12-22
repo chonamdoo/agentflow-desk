@@ -23,6 +23,7 @@ pub mod conversation_recall;
 pub mod decision_metrics;
 pub mod derived_sessions;
 pub mod direct_api_binding;
+pub mod direct_api_ledger;
 pub mod doctor_probe;
 pub mod factory;
 pub mod factory_duration;
@@ -125,6 +126,17 @@ pub use connectors::{
     compute_outbound_send_payload_sha256, default_transport_mode_for_kind, is_secret_key_name,
     is_valid_connector_id, is_valid_connector_kind, millis_to_iso_utc,
     normalize_connector_allowlist, scrub_secret_keys_from_value,
+};
+pub use direct_api_binding::{
+    DirectApiBindingAuthorization, DirectApiBindingSnapshot, DirectApiBindingStore,
+};
+pub use direct_api_ledger::{
+    DIRECT_API_BUDGET_EXCEEDED, DIRECT_API_BUDGET_UNAVAILABLE, DIRECT_API_CALL_CONFLICT,
+    DIRECT_API_INVALID_INPUT, DIRECT_API_PRICING_UNAVAILABLE, DIRECT_API_RELEASE_FORBIDDEN,
+    DIRECT_API_SETTLEMENT_CONFLICT, DirectApiBudgetSnapshot, DirectApiCallId, DirectApiCallLedger,
+    DirectApiCallRecord, DirectApiCallStatus, DirectApiReleaseReason, DirectApiReservation,
+    DirectApiReserveOutcome, DirectApiSendPermit, DirectApiSettleOutcome, DirectApiSettlement,
+    DirectApiTokenRates, DirectApiTokenUsage, MICRO_USD_PER_USD,
 };
 pub use doctor_probe::{
     DbProbeReport, DoctorMetadataSnapshot, DoctorObservedTableCounts, DoctorStorageStats,

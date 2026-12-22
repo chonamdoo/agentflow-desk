@@ -1065,3 +1065,900 @@ fn p15_installed_preference_harness_with_direct_account_conflicts() {
         );
     }
 }
+
+mod direct_api_call_ledger_tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use af_desk_db::direct_api_binding::{
+        DIRECT_API_HOST_NOT_ALLOWED, DirectApiBindingAuthorization, DirectApiBindingStore,
+    };
+    use af_desk_db::direct_api_ledger::{
+        DIRECT_API_BUDGET_EXCEEDED, DIRECT_API_BUDGET_UNAVAILABLE, DIRECT_API_CALL_CONFLICT,
+        DIRECT_API_PRICING_UNAVAILABLE, DIRECT_API_RELEASE_FORBIDDEN,
+        DIRECT_API_SETTLEMENT_CONFLICT, DirectApiCallId, DirectApiCallLedger, DirectApiCallStatus,
+        DirectApiReleaseReason, DirectApiReservation, DirectApiReserveOutcome,
+        DirectApiSettleOutcome, DirectApiSettlement, DirectApiTokenRates, DirectApiTokenUsage,
+    };
+    use af_desk_db::test_support::migrations_dir;
+    use af_desk_db::{
+        DbError, DeskDb, SettingsWriter, UsageInitiatorKind, read_provider_allowlist,
+        read_settings_json,
+    };
+    use rusqlite::params;
+    use serde_json::{Value, json};
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    fn unique_temp_dir(label: &str) -> TempDir {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "af-desk-db-direct-ledger-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        TempDir(dir)
+    }
+
+    fn open_file_db(dir: &Path) -> DeskDb {
+        DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db")
+    }
+
+    fn open_mem_db() -> DeskDb {
+        DeskDb::open_in_memory(Some(&migrations_dir())).expect("open mem db")
+    }
+
+    fn sample_usage(input: i64, output: i64) -> DirectApiTokenUsage {
+        DirectApiTokenUsage {
+            input_tokens: input,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: output,
+            reasoning_tokens: 0,
+        }
+    }
+
+    fn sample_reservation(
+        bot_id: &str,
+        turn_id: &str,
+        call_index: u32,
+        reserved_micro_usd: i64,
+    ) -> DirectApiReservation {
+        DirectApiReservation {
+            id: DirectApiCallId {
+                bot_id: bot_id.to_string(),
+                turn_id: turn_id.to_string(),
+                call_index,
+            },
+            runtime: "anthropic-messages".to_string(),
+            model: "claude-sonnet-4-5".to_string(),
+            account_id: "acct-synth-1".to_string(),
+            binding_generation: 1,
+            key_generation: 1,
+            estop_epoch: 0,
+            rate_revision: 1,
+            reserved_micro_usd,
+        }
+    }
+
+    fn sample_settlement(actual_micro_usd: i64, input: i64, output: i64) -> DirectApiSettlement {
+        DirectApiSettlement {
+            actual_micro_usd,
+            usage: sample_usage(input, output),
+            thread_id: Some("thread-1".to_string()),
+            project_id: None,
+            initiator_kind: UsageInitiatorKind::Owner,
+        }
+    }
+
+    fn assert_conflict_code(err: DbError, expected: &str) {
+        match err {
+            DbError::Conflict { code, .. } => assert_eq!(code, expected),
+            other => panic!("expected Conflict({expected}), got {other:?}"),
+        }
+    }
+
+    fn assert_invalid_code(err: DbError, expected: &str) {
+        match err {
+            DbError::InvalidInput { code, .. } => assert_eq!(code, expected),
+            other => panic!("expected InvalidInput({expected}), got {other:?}"),
+        }
+    }
+
+    fn write_settings(dir: &Path, settings: &Value) {
+        fs::write(
+            dir.join("settings.json"),
+            serde_json::to_string_pretty(settings).expect("settings json"),
+        )
+        .expect("write settings");
+    }
+
+    #[test]
+    fn direct_api_integer_bounds_and_single_ceiling_round() {
+        let rates = DirectApiTokenRates {
+            rate_revision: 1,
+            input_micro_usd_per_m: 3_000_000,
+            cache_read_micro_usd_per_m: 0,
+            cache_write_micro_usd_per_m: 0,
+            output_micro_usd_per_m: 15_000_000,
+            reasoning_micro_usd_per_m: 0,
+        };
+        let charge = <DeskDb as DirectApiCallLedger>::compute_direct_api_charge_micro_usd(
+            &sample_usage(1_001, 501),
+            &rates,
+        )
+        .expect("compute charge");
+        assert_eq!(charge, 10_518);
+
+        let fractional_rates = DirectApiTokenRates {
+            rate_revision: 1,
+            input_micro_usd_per_m: 1,
+            cache_read_micro_usd_per_m: 0,
+            cache_write_micro_usd_per_m: 0,
+            output_micro_usd_per_m: 1,
+            reasoning_micro_usd_per_m: 0,
+        };
+        let single_round = <DeskDb as DirectApiCallLedger>::compute_direct_api_charge_micro_usd(
+            &sample_usage(1, 1),
+            &fractional_rates,
+        )
+        .expect("single ceiling round");
+        assert_eq!(single_round, 1);
+
+        let zero_charge = <DeskDb as DirectApiCallLedger>::compute_direct_api_charge_micro_usd(
+            &sample_usage(0, 0),
+            &rates,
+        )
+        .expect("zero charge");
+        assert_eq!(zero_charge, 0);
+
+        let neg_token = <DeskDb as DirectApiCallLedger>::compute_direct_api_charge_micro_usd(
+            &sample_usage(-1, 0),
+            &rates,
+        )
+        .expect_err("negative token rejected");
+        assert_invalid_code(neg_token, DIRECT_API_PRICING_UNAVAILABLE);
+
+        let neg_rate = <DeskDb as DirectApiCallLedger>::compute_direct_api_charge_micro_usd(
+            &sample_usage(1, 0),
+            &DirectApiTokenRates {
+                input_micro_usd_per_m: -1,
+                ..rates
+            },
+        )
+        .expect_err("negative rate rejected");
+        assert_invalid_code(neg_rate, DIRECT_API_PRICING_UNAVAILABLE);
+
+        let zero_rev = <DeskDb as DirectApiCallLedger>::compute_direct_api_charge_micro_usd(
+            &sample_usage(1, 0),
+            &DirectApiTokenRates {
+                rate_revision: 0,
+                ..rates
+            },
+        )
+        .expect_err("zero revision rejected");
+        assert_invalid_code(zero_rev, DIRECT_API_PRICING_UNAVAILABLE);
+
+        let overflow_i64 = <DeskDb as DirectApiCallLedger>::compute_direct_api_charge_micro_usd(
+            &sample_usage(i64::MAX, 0),
+            &DirectApiTokenRates {
+                input_micro_usd_per_m: i64::MAX,
+                ..rates
+            },
+        )
+        .expect_err("overflow rejected");
+        assert_invalid_code(overflow_i64, DIRECT_API_PRICING_UNAVAILABLE);
+
+        let overflow_i128 = <DeskDb as DirectApiCallLedger>::compute_direct_api_charge_micro_usd(
+            &DirectApiTokenUsage {
+                input_tokens: i64::MAX,
+                cache_read_tokens: i64::MAX,
+                cache_write_tokens: i64::MAX,
+                output_tokens: i64::MAX,
+                reasoning_tokens: i64::MAX,
+            },
+            &DirectApiTokenRates {
+                rate_revision: 1,
+                input_micro_usd_per_m: i64::MAX,
+                cache_read_micro_usd_per_m: i64::MAX,
+                cache_write_micro_usd_per_m: i64::MAX,
+                output_micro_usd_per_m: i64::MAX,
+                reasoning_micro_usd_per_m: i64::MAX,
+            },
+        )
+        .expect_err("i128 overflow rejected");
+        assert_invalid_code(overflow_i128, DIRECT_API_PRICING_UNAVAILABLE);
+    }
+
+    #[test]
+    fn direct_api_migration_upgrade_reopen_rollback_and_checks() {
+        let all_mig = migrations_dir();
+        let dir = unique_temp_dir("upgrade");
+        let pre_mig = dir.join("pre_migrations");
+        fs::create_dir_all(&pre_mig).expect("mkdir pre");
+        let target = "20261222030000_direct_api_call_ledger";
+        for entry in fs::read_dir(&all_mig).expect("read migrations") {
+            let entry = entry.expect("entry");
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !entry.file_type().expect("type").is_dir() || name_str.as_ref() >= target {
+                continue;
+            }
+            let dst = pre_mig.join(&name);
+            fs::create_dir_all(&dst).expect("mkdir dst");
+            fs::copy(
+                entry.path().join("migration.sql"),
+                dst.join("migration.sql"),
+            )
+            .expect("copy sql");
+        }
+
+        let db_path = dir.join("agentflow.db");
+        let backup_path = dir.join("agentflow.backup.db");
+        {
+            let pre_db = DeskDb::open(&db_path, Some(&pre_mig)).expect("open pre db");
+            pre_db
+                .with_conn(|conn| {
+                    let exists: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'direct_api_call_reservations'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(exists, 0);
+                    conn.execute("VACUUM INTO ?1", [backup_path.to_str().expect("backup path")])?;
+                    Ok(())
+                })
+                .expect("verify pre state");
+            pre_db.close().expect("close pre");
+        }
+
+        {
+            let upgraded = DeskDb::open(&db_path, Some(&all_mig)).expect("upgrade db");
+            upgraded
+                .with_conn(|conn| {
+                    let fk_errors: usize = conn
+                        .prepare("PRAGMA foreign_key_check")?
+                        .query_map([], |_| Ok(()))?
+                        .count();
+                    assert_eq!(fk_errors, 0);
+                    let cols: Vec<String> = conn
+                        .prepare("PRAGMA table_info(direct_api_call_reservations)")?
+                        .query_map([], |r| r.get::<_, String>(1))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    for forbidden in [
+                        "api_key",
+                        "prompt",
+                        "response",
+                        "response_text",
+                        "tool_args",
+                        "secret",
+                    ] {
+                        assert!(
+                            !cols.iter().any(|c| c.contains(forbidden)),
+                            "forbidden column '{forbidden}' in {cols:?}"
+                        );
+                    }
+
+                    conn.execute(
+                        "INSERT INTO direct_api_budgets (bot_id, cap_micro_usd, active, budget_locked, revision, updated_at) \
+                         VALUES ('bot-chk', 100, 1, 0, 1, '2026-12-22T00:00:00Z')",
+                        [],
+                    )?;
+                    let invalid_inserts = [
+                        "INSERT INTO direct_api_call_reservations (bot_id, turn_id, call_index, runtime, model, account_id, binding_generation, key_generation, estop_epoch, rate_revision, reserved_micro_usd, actual_micro_usd, status, release_reason, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, created_at, updated_at) VALUES ('bot-chk', 't1', 0, 'anthropic-messages', 'm1', 'a1', 1, 1, 0, 1, 0, NULL, 'RESERVED', NULL, NULL, NULL, NULL, NULL, NULL, 't', 't')",
+                        "INSERT INTO direct_api_call_reservations (bot_id, turn_id, call_index, runtime, model, account_id, binding_generation, key_generation, estop_epoch, rate_revision, reserved_micro_usd, actual_micro_usd, status, release_reason, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, created_at, updated_at) VALUES ('bot-chk', 't1', 0, 'anthropic-messages', 'm1', 'a1', 1, 1, 0, 1, 1.5, NULL, 'RESERVED', NULL, NULL, NULL, NULL, NULL, NULL, 't', 't')",
+                        "INSERT INTO direct_api_call_reservations (bot_id, turn_id, call_index, runtime, model, account_id, binding_generation, key_generation, estop_epoch, rate_revision, reserved_micro_usd, actual_micro_usd, status, release_reason, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, created_at, updated_at) VALUES ('bot-chk', 't1', 0, 'anthropic-messages', 'default', 'a1', 1, 1, 0, 1, 10, NULL, 'RESERVED', NULL, NULL, NULL, NULL, NULL, NULL, 't', 't')",
+                        "INSERT INTO direct_api_call_reservations (bot_id, turn_id, call_index, runtime, model, account_id, binding_generation, key_generation, estop_epoch, rate_revision, reserved_micro_usd, actual_micro_usd, status, release_reason, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, created_at, updated_at) VALUES ('bot-chk', 't1', 0, 'bad-runtime', 'm1', 'a1', 1, 1, 0, 1, 10, NULL, 'RESERVED', NULL, NULL, NULL, NULL, NULL, NULL, 't', 't')",
+                        "INSERT INTO direct_api_call_reservations (bot_id, turn_id, call_index, runtime, model, account_id, binding_generation, key_generation, estop_epoch, rate_revision, reserved_micro_usd, actual_micro_usd, status, release_reason, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, created_at, updated_at) VALUES ('bot-chk', 't1', 0, 'anthropic-messages', 'm1', 'a1', 1, 1, 0, 1, 10, NULL, 'RELEASED', NULL, NULL, NULL, NULL, NULL, NULL, 't', 't')",
+                        "INSERT INTO direct_api_call_reservations (bot_id, turn_id, call_index, runtime, model, account_id, binding_generation, key_generation, estop_epoch, rate_revision, reserved_micro_usd, actual_micro_usd, status, release_reason, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, created_at, updated_at) VALUES ('bot-chk', 't1', 0, 'anthropic-messages', 'm1', 'a1', 1, 1, 0, 1, 10, 11, 'SETTLED', NULL, 1, 0, 0, 1, 0, 't', 't')",
+                        "INSERT INTO direct_api_call_reservations (bot_id, turn_id, call_index, runtime, model, account_id, binding_generation, key_generation, estop_epoch, rate_revision, reserved_micro_usd, actual_micro_usd, status, release_reason, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, created_at, updated_at) VALUES ('bot-chk', 't1', 0, 'anthropic-messages', 'm1', 'a1', 1, 1, 0, 1, 10, 5, 'SETTLED', NULL, NULL, 0, 0, 1, 0, 't', 't')",
+                    ];
+                    for sql in invalid_inserts {
+                        assert!(conn.execute(sql, []).is_err(), "expected CHECK failure: {sql}");
+                    }
+                    conn.execute(
+                        "INSERT INTO direct_api_call_reservations (bot_id, turn_id, call_index, runtime, model, account_id, binding_generation, key_generation, estop_epoch, rate_revision, reserved_micro_usd, actual_micro_usd, status, release_reason, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, created_at, updated_at) VALUES ('bot-chk', 't-keep', 0, 'anthropic-messages', 'm1', 'a1', 1, 1, 0, 1, 10, NULL, 'RESERVED', NULL, NULL, NULL, NULL, NULL, NULL, 't', 't')",
+                        [],
+                    )?;
+                    assert!(
+                        conn.execute("DELETE FROM direct_api_budgets WHERE bot_id = 'bot-chk'", [])
+                            .is_err(),
+                        "ON DELETE RESTRICT must block budget deletion with reservations"
+                    );
+                    Ok(())
+                })
+                .expect("verify constraints");
+            upgraded.close().expect("close upgraded");
+        }
+
+        let reopened = DeskDb::open(&db_path, Some(&all_mig)).expect("reopen upgraded");
+        reopened
+            .with_conn(|conn| {
+                let applied: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM __drizzle_migrations WHERE name = ?1",
+                    [target],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(applied, 1);
+                Ok(())
+            })
+            .expect("reopen count");
+        reopened.close().expect("close reopened");
+
+        let restored = DeskDb::open(&backup_path, Some(&pre_mig)).expect("open rollback backup");
+        restored
+            .with_conn(|conn| {
+                let exists: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'direct_api_call_reservations'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(exists, 0);
+                Ok(())
+            })
+            .expect("verify rollback");
+        restored.close().expect("close restored");
+    }
+
+    #[test]
+    fn direct_api_reserve_same_call_concurrently() {
+        let dir = unique_temp_dir("race-same");
+        let seed = open_file_db(&dir);
+        seed.set_direct_api_budget("bot-race", 100, true, 0)
+            .expect("set budget");
+        seed.close().expect("close seed");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let dir_path = dir.to_path_buf();
+            let bar = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let db = open_file_db(&dir_path);
+                let req = sample_reservation("bot-race", "turn-1", 0, 60);
+                bar.wait();
+                let outcome = db.reserve_direct_api_call(&req).expect("reserve outcome");
+                db.close().expect("close worker");
+                matches!(outcome, DirectApiReserveOutcome::Fresh(_))
+            }));
+        }
+        let fresh_count = handles
+            .into_iter()
+            .filter_map(|h| h.join().expect("thread join").then_some(()))
+            .count();
+        assert_eq!(fresh_count, 1);
+
+        let check = open_file_db(&dir);
+        let snap = check.direct_api_budget("bot-race").expect("budget snap");
+        assert_eq!(snap.reserved_micro_usd, 60);
+        assert_eq!(snap.remaining_micro_usd, 40);
+    }
+
+    #[test]
+    fn direct_api_reserve_distinct_calls_at_cap() {
+        let dir = unique_temp_dir("race-cap");
+        let seed = open_file_db(&dir);
+        seed.set_direct_api_budget("bot-cap", 100, true, 0)
+            .expect("set budget");
+        seed.close().expect("close seed");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for idx in 0..2 {
+            let dir_path = dir.to_path_buf();
+            let bar = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let db = open_file_db(&dir_path);
+                let req = sample_reservation("bot-cap", &format!("turn-{idx}"), 0, 70);
+                bar.wait();
+                let res = db.reserve_direct_api_call(&req);
+                db.close().expect("close worker");
+                res
+            }));
+        }
+        let mut ok = 0;
+        let mut exceeded = 0;
+        for handle in handles {
+            match handle.join().expect("thread join") {
+                Ok(DirectApiReserveOutcome::Fresh(_)) => ok += 1,
+                Err(err) => {
+                    assert_conflict_code(err, DIRECT_API_BUDGET_EXCEEDED);
+                    exceeded += 1;
+                }
+                other => panic!("unexpected result: {other:?}"),
+            }
+        }
+        assert_eq!(ok, 1);
+        assert_eq!(exceeded, 1);
+
+        let check = open_file_db(&dir);
+        let snap = check.direct_api_budget("bot-cap").expect("budget snap");
+        assert_eq!(snap.reserved_micro_usd, 70);
+        assert_eq!(snap.remaining_micro_usd, 30);
+    }
+
+    #[test]
+    fn direct_api_reserve_exact_remaining_idempotency_and_conflicts() {
+        let db = open_mem_db();
+        let req0 = sample_reservation("bot-idemp", "turn-1", 0, 60);
+        assert_conflict_code(
+            db.reserve_direct_api_call(&req0)
+                .expect_err("missing budget must fail"),
+            DIRECT_API_BUDGET_UNAVAILABLE,
+        );
+
+        db.set_direct_api_budget("bot-idemp", 100, false, 0)
+            .expect("inactive budget");
+        assert_conflict_code(
+            db.reserve_direct_api_call(&req0)
+                .expect_err("inactive budget must fail"),
+            DIRECT_API_BUDGET_UNAVAILABLE,
+        );
+
+        db.set_direct_api_budget("bot-idemp", 100, true, 1)
+            .expect("activate budget");
+        let first = db.reserve_direct_api_call(&req0).expect("reserve 60");
+        assert!(matches!(first, DirectApiReserveOutcome::Fresh(_)));
+
+        let dup = db.reserve_direct_api_call(&req0).expect("idempotent dup");
+        assert!(matches!(dup, DirectApiReserveOutcome::Existing(_)));
+
+        let mut conflict = req0.clone();
+        conflict.key_generation = 2;
+        assert_conflict_code(
+            db.reserve_direct_api_call(&conflict)
+                .expect_err("conflicting key_generation must fail"),
+            DIRECT_API_CALL_CONFLICT,
+        );
+
+        let req_seq_early = sample_reservation("bot-idemp", "turn-1", 1, 10);
+        assert_conflict_code(
+            db.reserve_direct_api_call(&req_seq_early)
+                .expect_err("call_index=1 requires call_index=0 SETTLED"),
+            DIRECT_API_CALL_CONFLICT,
+        );
+
+        let req_exact = sample_reservation("bot-idemp", "turn-2", 0, 40);
+        assert!(matches!(
+            db.reserve_direct_api_call(&req_exact)
+                .expect("exact remaining succeeds"),
+            DirectApiReserveOutcome::Fresh(_)
+        ));
+
+        let req_over = sample_reservation("bot-idemp", "turn-3", 0, 1);
+        assert_conflict_code(
+            db.reserve_direct_api_call(&req_over)
+                .expect_err("1 over cap rejected"),
+            DIRECT_API_BUDGET_EXCEEDED,
+        );
+
+        assert_conflict_code(
+            db.set_direct_api_budget("bot-idemp", 99, true, 2)
+                .expect_err("cannot lower cap below committed"),
+            DIRECT_API_BUDGET_EXCEEDED,
+        );
+    }
+
+    #[test]
+    fn direct_api_settle_once_conflicts_and_usage_projection() {
+        let db = open_mem_db();
+        db.set_direct_api_budget("bot-settle", 200, true, 0)
+            .expect("set budget");
+        let req0 = sample_reservation("bot-settle", "turn-1", 0, 80);
+        assert!(matches!(
+            db.reserve_direct_api_call(&req0).expect("reserve 0"),
+            DirectApiReserveOutcome::Fresh(_)
+        ));
+
+        let settlement = sample_settlement(50, 100, 25);
+        let out1 = db
+            .settle_direct_api_call(&req0.id, &settlement)
+            .expect("settle 1");
+        let DirectApiSettleOutcome::Settled(rec1) = out1 else {
+            panic!("expected Settled");
+        };
+        assert_eq!(rec1.status, DirectApiCallStatus::Settled);
+        assert_eq!(rec1.actual_micro_usd, Some(50));
+
+        let out2 = db
+            .settle_direct_api_call(&req0.id, &settlement)
+            .expect("idempotent settle");
+        assert!(matches!(out2, DirectApiSettleOutcome::Settled(_)));
+
+        let mut bad_amount = settlement.clone();
+        bad_amount.actual_micro_usd = 51;
+        assert_conflict_code(
+            db.settle_direct_api_call(&req0.id, &bad_amount)
+                .expect_err("conflicting amount"),
+            DIRECT_API_SETTLEMENT_CONFLICT,
+        );
+
+        let mut bad_tokens = settlement.clone();
+        bad_tokens.usage.output_tokens = 26;
+        assert_conflict_code(
+            db.settle_direct_api_call(&req0.id, &bad_tokens)
+                .expect_err("conflicting tokens"),
+            DIRECT_API_SETTLEMENT_CONFLICT,
+        );
+
+        let req1 = sample_reservation("bot-settle", "turn-1", 1, 50);
+        assert!(matches!(
+            db.reserve_direct_api_call(&req1)
+                .expect("call_index=1 allowed after 0 SETTLED"),
+            DirectApiReserveOutcome::Fresh(_)
+        ));
+
+        db.with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM usage_ledger WHERE session_id = 'bot:bot-settle' AND turn_id = 'turn-1:direct:0'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(count, 1);
+            let reported: Option<f64> = conn.query_row(
+                "SELECT reported_cost_usd FROM usage_ledger WHERE session_id = 'bot:bot-settle' AND turn_id = 'turn-1:direct:0'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(reported.is_none());
+            Ok(())
+        })
+        .expect("verify usage_ledger projection");
+
+        let snap = db.direct_api_budget("bot-settle").expect("snap");
+        assert_eq!(snap.settled_micro_usd, 50);
+        assert_eq!(snap.reserved_micro_usd, 50);
+        assert_eq!(snap.remaining_micro_usd, 100);
+    }
+
+    #[test]
+    fn direct_api_overrun_transitions_unknown_and_locks_budget() {
+        let db = open_mem_db();
+        db.set_direct_api_budget("bot-overrun", 500, true, 0)
+            .expect("set budget");
+        let req = sample_reservation("bot-overrun", "turn-over", 0, 50);
+        db.reserve_direct_api_call(&req).expect("reserve");
+
+        let overrun = db
+            .settle_direct_api_call(&req.id, &sample_settlement(75, 10, 20))
+            .expect("overrun handled atomically");
+        let DirectApiSettleOutcome::OverrunLocked(rec) = overrun else {
+            panic!("expected OverrunLocked");
+        };
+        assert_eq!(rec.status, DirectApiCallStatus::UnknownOutcome);
+        assert_eq!(rec.actual_micro_usd, Some(75));
+        assert_eq!(rec.reserved_micro_usd, 50);
+        assert!(rec.input_tokens.is_none());
+
+        let snap = db.direct_api_budget("bot-overrun").expect("snap");
+        assert!(snap.budget_locked);
+        assert_eq!(snap.unknown_micro_usd, 50);
+        assert_eq!(snap.remaining_micro_usd, 450);
+
+        let updated = db
+            .set_direct_api_budget("bot-overrun", 1_000, true, snap.revision)
+            .expect("update cap");
+        assert!(updated.budget_locked, "budget_locked must remain locked");
+
+        let next_req = sample_reservation("bot-overrun", "turn-next", 0, 10);
+        assert_conflict_code(
+            db.reserve_direct_api_call(&next_req)
+                .expect_err("locked budget blocks reservations"),
+            DIRECT_API_BUDGET_UNAVAILABLE,
+        );
+        assert_conflict_code(
+            db.release_direct_api_call(&req.id, DirectApiReleaseReason::NeverAttempted)
+                .expect_err("cannot release UNKNOWN_OUTCOME"),
+            DIRECT_API_RELEASE_FORBIDDEN,
+        );
+        assert_conflict_code(
+            db.settle_direct_api_call(&req.id, &sample_settlement(50, 10, 20))
+                .expect_err("cannot settle UNKNOWN_OUTCOME"),
+            DIRECT_API_SETTLEMENT_CONFLICT,
+        );
+    }
+
+    #[test]
+    fn direct_api_release_before_send_and_unknown_retains_ceiling() {
+        let db = open_mem_db();
+        db.set_direct_api_budget("bot-rel", 100, true, 0)
+            .expect("set budget");
+
+        let r0 = sample_reservation("bot-rel", "t-rel", 0, 40);
+        db.reserve_direct_api_call(&r0).expect("reserve r0");
+        let released = db
+            .release_direct_api_call(&r0.id, DirectApiReleaseReason::NeverAttempted)
+            .expect("release r0");
+        assert_eq!(released.status, DirectApiCallStatus::Released);
+        assert_eq!(
+            released.release_reason,
+            Some(DirectApiReleaseReason::NeverAttempted)
+        );
+        let snap = db.direct_api_budget("bot-rel").expect("snap");
+        assert_eq!(snap.remaining_micro_usd, 100);
+        assert!(matches!(
+            db.reserve_direct_api_call(&r0).expect("re-reserve returns existing"),
+            DirectApiReserveOutcome::Existing(rec) if rec.status == DirectApiCallStatus::Released
+        ));
+        let released_again = db
+            .release_direct_api_call(&r0.id, DirectApiReleaseReason::NeverAttempted)
+            .expect("idempotent release");
+        assert_eq!(released_again.status, DirectApiCallStatus::Released);
+
+        let r1 = sample_reservation("bot-rel", "t-unk", 0, 60);
+        db.reserve_direct_api_call(&r1).expect("reserve r1");
+        let unk = db
+            .mark_direct_api_call_unknown(&r1.id)
+            .expect("mark unknown");
+        assert_eq!(unk.status, DirectApiCallStatus::UnknownOutcome);
+        let snap = db.direct_api_budget("bot-rel").expect("snap");
+        assert_eq!(snap.unknown_micro_usd, 60);
+        assert_eq!(snap.remaining_micro_usd, 40);
+    }
+
+    #[test]
+    fn direct_api_boot_reconciles_reserved_and_rotation_preserves_budget() {
+        let dir = unique_temp_dir("boot");
+        {
+            let db = open_file_db(&dir);
+            db.set_direct_api_budget("bot-boot", 100, true, 0)
+                .expect("set budget");
+            let r0 = sample_reservation("bot-boot", "t-boot", 0, 45);
+            db.reserve_direct_api_call(&r0).expect("reserve r0");
+            db.close().expect("close before crash");
+        }
+
+        let db = open_file_db(&dir);
+        let before = db.direct_api_budget("bot-boot").expect("before boot");
+        assert_eq!(before.reserved_micro_usd, 45);
+        assert_eq!(before.unknown_micro_usd, 0);
+
+        let reconciled = db
+            .reconcile_direct_api_calls_on_boot()
+            .expect("first reconcile");
+        assert_eq!(reconciled, 1);
+        let second = db
+            .reconcile_direct_api_calls_on_boot()
+            .expect("second reconcile");
+        assert_eq!(second, 0);
+
+        let after = db.direct_api_budget("bot-boot").expect("after boot");
+        assert_eq!(after.reserved_micro_usd, 0);
+        assert_eq!(after.unknown_micro_usd, 45);
+        assert_eq!(after.remaining_micro_usd, 55);
+
+        let rec = db
+            .direct_api_call(&DirectApiCallId {
+                bot_id: "bot-boot".to_string(),
+                turn_id: "t-boot".to_string(),
+                call_index: 0,
+            })
+            .expect("read call")
+            .expect("call exists");
+        assert_eq!(rec.status, DirectApiCallStatus::UnknownOutcome);
+
+        let mut rotated = sample_reservation("bot-boot", "t-rot", 0, 55);
+        rotated.account_id = "acct-synth-2".to_string();
+        rotated.key_generation = 2;
+        assert!(matches!(
+            db.reserve_direct_api_call(&rotated)
+                .expect("exact remaining with rotated account"),
+            DirectApiReserveOutcome::Fresh(_)
+        ));
+        let mut over = rotated.clone();
+        over.id.turn_id = "t-rot-2".to_string();
+        over.reserved_micro_usd = 1;
+        assert_conflict_code(
+            db.reserve_direct_api_call(&over)
+                .expect_err("rotation must not reset cumulative budget"),
+            DIRECT_API_BUDGET_EXCEEDED,
+        );
+    }
+
+    #[test]
+    fn direct_api_no_sensitive_persistence() {
+        let db = open_mem_db();
+        db.set_direct_api_budget("bot-safe", 100, true, 0)
+            .expect("set budget");
+        let req = sample_reservation("bot-safe", "turn-safe", 0, 50);
+        db.reserve_direct_api_call(&req).expect("reserve");
+        db.settle_direct_api_call(&req.id, &sample_settlement(20, 5, 5))
+            .expect("settle");
+
+        let secret_marker = "sk-synthetic-never-persist";
+        let prompt_marker = "PROMPT_SENTINEL_NEVER_PERSIST";
+        db.with_conn(|conn| {
+            for table in ["direct_api_budgets", "direct_api_call_reservations"] {
+                let mut stmt = conn.prepare(&format!("SELECT * FROM {table}"))?;
+                let col_count = stmt.column_count();
+                let rows = stmt.query_map([], |row| {
+                    let mut cells = Vec::new();
+                    for i in 0..col_count {
+                        let s = row.get::<_, rusqlite::types::Value>(i)?;
+                        cells.push(format!("{s:?}"));
+                    }
+                    Ok(cells.join(" "))
+                })?;
+                for r in rows {
+                    let line = r?;
+                    assert!(!line.contains(secret_marker));
+                    assert!(!line.contains(prompt_marker));
+                }
+            }
+            Ok(())
+        })
+        .expect("scan tables");
+    }
+
+    #[test]
+    fn direct_api_binding_store_and_allowlist_explicit_only() {
+        let dir = unique_temp_dir("binding-allowlist");
+        let db = open_file_db(&dir);
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO provider_accounts (id, provider_kind, label, auth_mode, profile_isolation, vault_secret_ref, enabled, created_at, updated_at) \
+                 VALUES ('acc-anth', 'anthropic-messages', 'Anth', 'api_key', 'host_default', 'vault:provider.acc-anth.apiKey', 1, '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO provider_account_key_generations (account_id, generation, registration_id) \
+                 VALUES ('acc-anth', 3, 'reg-synth-3')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed account");
+
+        let body = json!({
+            "harness": "anthropic-messages",
+            "model": "claude-sonnet-4-5",
+            "authMode": "vault_ref",
+            "accountId": "acc-anth"
+        });
+        assert_invalid_code(
+            db.upsert_provider_binding("bind-d", &body)
+                .expect_err("legacy upsert must still refuse direct API"),
+            "unsupported_harness",
+        );
+
+        let auth = DirectApiBindingAuthorization {
+            actor: "owner:local".to_string(),
+        };
+        assert_conflict_code(
+            db.upsert_verified_direct_api_binding("bind-d", &body, &auth)
+                .expect_err("missing host allowlist must fail"),
+            DIRECT_API_HOST_NOT_ALLOWED,
+        );
+
+        write_settings(
+            &dir,
+            &json!({
+                "providers": {
+                    "httpEndpointHosts": ["api.anthropic.com"]
+                }
+            }),
+        );
+
+        let saved = db
+            .upsert_verified_direct_api_binding("bind-d", &body, &auth)
+            .expect("verified direct API binding saved");
+        assert_eq!(saved["vaultRef"], "vault:provider.acc-anth.apiKey");
+
+        db.create_bot(&json!({
+            "botId": "bot-direct",
+            "slug": "bot-direct",
+            "displayName": "Direct Bot"
+        }))
+        .expect("create bot");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots SET binding_id = 'bind-d' WHERE bot_id = 'bot-direct'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("link bot");
+
+        let snap = db
+            .load_verified_direct_api_binding("bot-direct")
+            .expect("load verified snapshot");
+        assert_eq!(snap.runtime, "anthropic-messages");
+        assert_eq!(snap.model, "claude-sonnet-4-5");
+        assert_eq!(snap.account_id, "acc-anth");
+        assert_eq!(snap.key_generation, 3);
+        assert_eq!(snap.binding_generation, 1);
+
+        let updated_body = json!({
+            "harness": "anthropic-messages",
+            "model": "claude-opus-4-5",
+            "authMode": "vault_ref",
+            "accountId": "acc-anth"
+        });
+        let updated = db
+            .upsert_verified_direct_api_binding("bind-d", &updated_body, &auth)
+            .expect("update shared binding");
+        assert_eq!(updated["affectedBots"], json!(["bot-direct"]));
+        let snap2 = db
+            .load_verified_direct_api_binding("bot-direct")
+            .expect("reload verified snapshot");
+        assert_eq!(snap2.binding_generation, 2);
+
+        assert!(
+            db.patch_settings_json_for_actor(
+                &dir,
+                &json!({
+                    "providers": {
+                        "allowlist": [
+                            { "provider": "anthropic-messages", "model": "default", "account": "acc-anth" }
+                        ]
+                    }
+                }),
+                SettingsWriter::LocalOwner,
+            )
+            .is_err(),
+            "direct API default model allowlist must be rejected"
+        );
+
+        assert!(
+            db.patch_settings_json_for_actor(
+                &dir,
+                &json!({
+                    "providers": {
+                        "allowlist": [
+                            { "provider": "anthropic-messages", "model": "claude-opus-4-5", "account": "default" }
+                        ]
+                    }
+                }),
+                SettingsWriter::LocalOwner,
+            )
+            .is_err(),
+            "direct API default account allowlist must be rejected"
+        );
+
+        db.patch_settings_json_for_actor(
+            &dir,
+            &json!({
+                "providers": {
+                    "allowlist": [
+                        { "provider": "anthropic-messages", "model": "claude-opus-4-5", "account": "acc-anth" },
+                        { "provider": "codex", "model": "default", "account": "default" }
+                    ]
+                }
+            }),
+            SettingsWriter::LocalOwner,
+        )
+        .expect("explicit direct API allowlist accepted");
+
+        let entries =
+            read_provider_allowlist(&read_settings_json(&dir)).expect("allowlist present");
+        assert!(entries.iter().any(|e| {
+            e.provider == "anthropic-messages"
+                && e.model == "claude-opus-4-5"
+                && e.account == "acc-anth"
+        }));
+        assert!(!entries.iter().any(|e| {
+            e.provider == "openai-responses" || e.provider == "google-generate-content"
+        }));
+        let _ = params![1];
+    }
+}

@@ -363,11 +363,6 @@ pub fn read_provider_allowlist(settings: &Value) -> Option<Vec<ProviderAllowlist
         let Some(provider_raw) = obj.get("provider").and_then(Value::as_str).map(str::trim) else {
             continue;
         };
-        let lower_provider = provider_raw.to_ascii_lowercase();
-        let provider = normalize_provider_id(&lower_provider);
-        if !is_known_provider_id(provider) {
-            continue;
-        }
         let Some(model) = obj
             .get("model")
             .and_then(Value::as_str)
@@ -376,16 +371,40 @@ pub fn read_provider_allowlist(settings: &Value) -> Option<Vec<ProviderAllowlist
         else {
             continue;
         };
-        let account = obj
-            .get("account")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default");
-        let entry = ProviderAllowlistEntry {
-            provider: provider.to_string(),
-            model: model.to_string(),
-            account: account.to_string(),
+        let entry = if crate::direct_api_binding::direct_api_fixed_host(provider_raw).is_some() {
+            if model.eq_ignore_ascii_case(CLI_DEFAULT_MODEL_TOKEN) {
+                continue;
+            }
+            let Some(account) = obj
+                .get("account")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+            else {
+                continue;
+            };
+            ProviderAllowlistEntry {
+                provider: provider_raw.to_string(),
+                model: model.to_string(),
+                account: account.to_string(),
+            }
+        } else {
+            let lower_provider = provider_raw.to_ascii_lowercase();
+            let provider = normalize_provider_id(&lower_provider);
+            if !is_known_provider_id(provider) {
+                continue;
+            }
+            let account = obj
+                .get("account")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            ProviderAllowlistEntry {
+                provider: provider.to_string(),
+                model: model.to_string(),
+                account: account.to_string(),
+            }
         };
         if !out.contains(&entry) {
             out.push(entry);
@@ -623,12 +642,16 @@ pub(crate) fn validate_provider_policy_patch(patch: &Value) -> Result<(), DbErro
                 .ok_or_else(|| {
                     invalid_account_failover("providers.allowlist entry requires provider string")
                 })?;
-            let lower = raw_provider.to_ascii_lowercase();
-            let norm = normalize_provider_id(&lower);
-            if !is_known_provider_id(norm) {
-                return Err(invalid_account_failover(format!(
-                    "Invalid provider ID in providers.allowlist: '{raw_provider}'"
-                )));
+            let is_direct_api =
+                crate::direct_api_binding::direct_api_fixed_host(raw_provider).is_some();
+            if !is_direct_api {
+                let lower = raw_provider.to_ascii_lowercase();
+                let norm = normalize_provider_id(&lower);
+                if !is_known_provider_id(norm) {
+                    return Err(invalid_account_failover(format!(
+                        "Invalid provider ID in providers.allowlist: '{raw_provider}'"
+                    )));
+                }
             }
             let model = obj
                 .get("model")
@@ -642,7 +665,24 @@ pub(crate) fn validate_provider_policy_patch(patch: &Value) -> Result<(), DbErro
                     "Invalid model ID in providers.allowlist: '{model}'"
                 )));
             }
-            if let Some(acc_val) = obj.get("account")
+            if is_direct_api && model.eq_ignore_ascii_case(CLI_DEFAULT_MODEL_TOKEN) {
+                return Err(invalid_account_failover(
+                    "Direct API providers.allowlist entry requires an explicit model (not 'default')",
+                ));
+            }
+            if is_direct_api {
+                let account = obj
+                    .get("account")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+                    .ok_or_else(|| {
+                        invalid_account_failover(
+                            "Direct API providers.allowlist entry requires an explicit account",
+                        )
+                    })?;
+                let _ = account;
+            } else if let Some(acc_val) = obj.get("account")
                 && !acc_val.is_null()
                 && acc_val.as_str().map(str::trim).is_none_or(str::is_empty)
             {
