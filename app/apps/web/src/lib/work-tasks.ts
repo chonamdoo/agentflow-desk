@@ -187,7 +187,11 @@ export function completionLabel(completion: string | null | undefined, t: Transl
   return t("work.completionChecks");
 }
 
-export function elapsedLabel(task: WorkTask, now: number, t: Translate): string | null {
+export function elapsedLabel(
+  task: Pick<WorkTask, "startedAt" | "endedAt" | "elapsedMs">,
+  now: number,
+  t: Translate,
+): string | null {
   const started = task.startedAt ? Date.parse(task.startedAt) : Number.NaN;
   if (!Number.isFinite(started)) return null;
   const ended = task.endedAt ? Date.parse(task.endedAt) : Number.NaN;

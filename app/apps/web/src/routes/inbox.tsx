@@ -38,6 +38,7 @@ import { type MessageKey, useI18n } from "@/lib/i18n";
 import {
   groupInbox,
   type InboxFilter,
+  type InboxGroup,
   inboxCounts,
   isAfInboxItem,
   isWorkRequestItem,
@@ -572,6 +573,30 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
     if (next) setSelectedId(next.id);
   };
 
+  const renderGroup = (g: InboxGroup) => (
+    <section key={g.id}>
+      <div className="mb-3 flex items-center gap-2">
+        <SectionLabel>
+          {t(`inbox.group.${g.id}`)} · {g.items.length}
+        </SectionLabel>
+        {g.id === "run_failed" && <DismissFailedRuns items={g.items} />}
+      </div>
+      <div className="space-y-5">
+        {g.items.map((item, idx) => (
+          <InboxEntry
+            key={item.id}
+            item={item}
+            focused={item.id === focusItemId}
+            selected={selectedItem?.id === item.id}
+            staggerIndex={idx}
+            onSelect={() => setSelectedId(item.id)}
+            onOpenDetail={() => handleOpenDetail(item.id)}
+          />
+        ))}
+      </div>
+    </section>
+  );
+
   return (
     <>
       {!empty && (
@@ -649,9 +674,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                 />
               )}
               {body === "list" && (
-                <p className="mb-5 text-2xs text-muted-foreground">
-                  {t("inbox.ruleBefore")} {t("inbox.ruleMid")} {t("inbox.ruleAfter")}
-                </p>
+                <p className="mb-5 text-2xs text-muted-foreground">{t("inbox.summary")}</p>
               )}
 
               {body === "loading" ? (
@@ -697,6 +720,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                       </div>
                     </section>
                   )}
+                  {groups.filter((g) => g.id === "approval").map(renderGroup)}
                   {workRequests.length > 0 && (
                     <section data-testid="inbox-work-requests">
                       <SectionLabel className="mb-3">
@@ -714,29 +738,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                       </ul>
                     </section>
                   )}
-                  {groups.map((g) => (
-                    <section key={g.id}>
-                      <div className="mb-3 flex items-center gap-2">
-                        <SectionLabel>
-                          {t(`inbox.group.${g.id}`)} · {g.items.length}
-                        </SectionLabel>
-                        {g.id === "run_failed" && <DismissFailedRuns items={g.items} />}
-                      </div>
-                      <div className="space-y-5">
-                        {g.items.map((item, idx) => (
-                          <InboxEntry
-                            key={item.id}
-                            item={item}
-                            focused={item.id === focusItemId}
-                            selected={selectedItem?.id === item.id}
-                            staggerIndex={idx}
-                            onSelect={() => setSelectedId(item.id)}
-                            onOpenDetail={() => handleOpenDetail(item.id)}
-                          />
-                        ))}
-                      </div>
-                    </section>
-                  ))}
+                  {groups.filter((g) => g.id !== "approval").map(renderGroup)}
                 </div>
               )}
 

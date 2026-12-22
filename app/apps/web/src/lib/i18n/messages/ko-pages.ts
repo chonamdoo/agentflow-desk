@@ -132,9 +132,6 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "inbox.filterReviews": "리뷰",
   "inbox.filterProblems": "문제",
   "inbox.dismissAll": "모두 닫기",
-  "inbox.ruleBefore": "대기 사유는 분류별로 구분됩니다. 검증된",
-  "inbox.ruleMid": "확인 항목은 명시적",
-  "inbox.ruleAfter": "결정으로만 해결되며 임의로 닫을 수 없습니다.",
   "inbox.conflictsError": "병합 충돌을 확인할 수 없습니다",
   "inbox.retryApprovals": "다시 시도 · 승인 요청 불러오기",
   "automations.upcomingError": "예정된 실행을 불러오지 못했습니다",
@@ -152,7 +149,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "automations.loadErrorHint":
     "이미 만든 자동화가 있을 수 있습니다. 새로 만들기 전에 다시 시도해 주세요.",
   "inbox.tryAgain": "다시 시도",
-  "inbox.summary": "승인 · 질문 · 충돌 · 병합 결정",
+  "inbox.summary": "모든 프로젝트의 승인 · 작업 · 질문 · 병합",
   "inbox.asksTitle": "기다리는 질문이 없습니다",
   "inbox.asksBody": "승인이나 답변이 필요할 때 여기에 표시됩니다.",
   "inbox.reviewsTitle": "검토할 변경이 없습니다",

@@ -108,6 +108,30 @@ describe("work tasks outside the panel", () => {
     expect(resolveInbox).not.toHaveBeenCalled();
   });
 
+  it("puts the tasks' requests between the approvals and the questions", async () => {
+    const { client, pm } = await splitClient();
+    const snapshot = await client.getSnapshot();
+    const task = (await client.workTasks?.board(pm.id))?.tasks.find((entry) => entry.request);
+    const base = { ...snapshot.inbox[0], status: "open", itemId: null, pr: null, issue: null };
+    const inbox = [
+      { ...base, id: "q-1", kind: "question", title: "질문" },
+      { ...base, id: task?.request?.id, kind: "approval", sessionId: task?.sessionId },
+      { ...base, id: "a-1", kind: "approval", title: "승인" },
+      { ...base, id: "p-1", kind: "pr_review", title: "병합" },
+    ] as unknown as InboxItem[];
+    vi.spyOn(client, "getSnapshot").mockResolvedValue({ ...snapshot, inbox });
+    vi.spyOn(client, "listConflicts").mockResolvedValue([]);
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ approvals: [] })));
+    renderWithClient(<InboxPage />, client, { withRouter: true });
+    const list = (await screen.findByTestId("inbox-work-requests")).parentElement;
+    const text = list?.textContent ?? "";
+    const order = ["approval", "work", "question", "pr_review"].map((id) =>
+      text.indexOf(`${t(`inbox.group.${id}` as "inbox.group.work")} · 1`),
+    );
+    expect(order).not.toContain(-1);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+  });
+
   it.each([
     ["work.archiveKeep", "keep"],
     ["work.archiveStop", "stop"],

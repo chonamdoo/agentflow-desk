@@ -82,7 +82,7 @@ describe("dismiss the inbox view (#407)", () => {
     expect(await screen.findByRole("button", { name: "Dismiss 4" })).toBeTruthy();
     // Everything under "Needs an answer" waits on the user: nothing to dismiss in bulk.
     await tab(/^Needs an answer/);
-    await screen.findByText(/^Approvals/);
+    await screen.findByText(/^Approvals · \d/);
     expect(dismissButton()).toBeNull();
   });
 
