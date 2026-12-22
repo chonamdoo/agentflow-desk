@@ -411,14 +411,16 @@ private struct PersonalQueriesSectionView: View, Equatable {
                                 onToggleCalendar(calendar.id)
                             } label: {
                                 HStack(spacing: AgentFlowSpace.u2) {
-                                    Image(systemName: selected ? "checkmark.square.fill" : "square")
+                                    SurfaceCheckbox(isOn: selected)
                                     Text(calendar.title)
                                         .fixedSize(horizontal: false, vertical: true)
                                     Spacer(minLength: 0)
                                 }
                                 .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
                         }
                     }
                 }
