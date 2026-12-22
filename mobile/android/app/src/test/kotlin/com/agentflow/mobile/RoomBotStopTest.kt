@@ -118,6 +118,11 @@ class RoomBotStopTest {
         }
         composeRule.runOnIdle { vm.openRoom("room-1", room) }
         composeRule.waitForIdle()
+        respond("bot-b", botName, hop = 1)
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(botName))
+    }
+
+    private fun respond(botId: String, displayName: String, hop: Int) {
         composeRule.runOnIdle {
             assertTrue(
                 events.tryEmit(
@@ -125,8 +130,11 @@ class RoomBotStopTest {
                         RoomProgressState(
                             roomId = "room-1",
                             chainId = "chain-1",
-                            botId = "bot-b",
-                            displayName = botName,
+                            botId = botId,
+                            displayName = displayName,
+                            provider = "unseen-provider",
+                            model = "unseen-model-1",
+                            hop = hop,
                             updatedAtEpochMs = System.currentTimeMillis(),
                         ),
                     ),
@@ -134,7 +142,6 @@ class RoomBotStopTest {
             )
         }
         composeRule.waitForIdle()
-        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(botName))
     }
 
     private fun stopAction() = composeRule.onNodeWithText(WorkingCopy.ACTION_STOP)
@@ -178,5 +185,31 @@ class RoomBotStopTest {
         scope = MobileScope.MOBILE_READONLY.wire
         composeRule.waitForIdle()
         composeRule.onAllNodesWithText(WorkingCopy.ACTION_STOP).assertCountEquals(0)
+    }
+
+    @Test
+    fun anOpenConfirmationNeverComesBackForALaterTurn() {
+        show()
+        stopAction().performClick()
+        respond("bot-b", botName, hop = 1)
+        composeRule.onNodeWithText("이 봇 멈추기").assertIsDisplayed()
+        respond("bot-a", "점검 봇", hop = 2)
+        composeRule.onAllNodesWithText("이 봇 멈추기").assertCountEquals(0)
+        respond("bot-b", botName, hop = 3)
+        composeRule.onAllNodesWithText("이 봇 멈추기").assertCountEquals(0)
+        assertEquals(emptyList<String?>(), stops)
+    }
+
+    @Test
+    fun aBotFromAnUnknownProviderShowsItsModelAndCanBeStopped() {
+        show()
+        assertEquals("unseen-provider · unseen-model-1", vm.state.value.activeProgress?.providerModelBadge)
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("unseen-model-1", substring = true))
+        composeRule.onNodeWithText("unseen-model-1", substring = true).assertIsDisplayed()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(WorkingCopy.ACTION_STOP))
+        stopAction().performClick()
+        composeRule.onNodeWithText("이 봇 멈추기").performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf<String?>("bot-b"), stops)
     }
 }

@@ -14,6 +14,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -129,6 +130,8 @@ class SessionQuestionFlowTest {
                             projectId = "p1",
                             title = "배포",
                             status = if (archived) "archived" else "running",
+                            provider = "unseen-provider",
+                            model = "unseen-model-1",
                         ),
                         messages = messages,
                     ),
@@ -163,6 +166,8 @@ class SessionQuestionFlowTest {
     fun choosingAnOptionPostsItsIdOnceAndRefreshesTheSession() {
         reply(MockResponse().setBody(accepted).setBodyDelay(300, TimeUnit.MILLISECONDS))
         show()
+        composeRule.onNodeWithText("unseen-provider").assertIsDisplayed()
+        composeRule.onAllNodesWithText("unseen-model-1").onFirst().assertIsDisplayed()
         listOf(true, false).forEach { dark ->
             darkTheme = dark
             composeRule.waitForIdle()

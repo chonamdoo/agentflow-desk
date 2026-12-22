@@ -145,6 +145,7 @@ class PersonalAssistantViewModelAndUiTest {
         val presenceOnlineHistory = mutableListOf<Boolean>()
         var approveResult: PersonalAssistResult<PersonalActionSummaryModel>? = null
         val executeCalls = mutableListOf<String>()
+        val executeRequests = mutableListOf<String>()
         var executeGate: CompletableDeferred<Unit>? = null
         var executeResult: PersonalAssistResult<PersonalActionSummaryModel>? = null
         val reconcileCalls = mutableListOf<String>()
@@ -257,6 +258,7 @@ class PersonalAssistantViewModelAndUiTest {
         ): PersonalAssistResult<PersonalActionSummaryModel> {
             executeCalls += action.actionId
             executeGate?.await()
+            executeRequests += action.actionId
             return executeResult ?: PersonalAssistResult.Success(action)
         }
 
@@ -695,5 +697,81 @@ class PersonalAssistantViewModelAndUiTest {
         settle()
         assertEquals(emptyList<String>(), repo.executeCalls)
         assertEquals(emptyList<String>(), repo.reconcileCalls)
+    }
+
+    @Test
+    fun leavingTheAppBeforeTheRequestLeavesCancelsItAndTheActionStillRunsOnceLater() {
+        val approved = approvedAction()
+        val gate = CompletableDeferred<Unit>()
+        val repo = FakePersonalAssistRepository().apply {
+            actions = listOf(approved)
+            executeGate = gate
+        }
+        val vm = showActions(repo)
+        vm.executeAction(approved)
+        settle()
+        vm.onAppBackgrounded()
+        settle()
+        gate.complete(Unit)
+        settle()
+        assertEquals(listOf("act-1"), repo.executeCalls)
+        assertEquals(emptyList<String>(), repo.executeRequests)
+        assertEquals(emptySet<String>(), vm.state.value.busyActionIds)
+
+        vm.refreshAll()
+        settle()
+        vm.executeAction(approved)
+        settle()
+        assertEquals(listOf("act-1"), repo.executeRequests)
+    }
+
+    @Test
+    fun losingTheCalendarPermissionDuringAnExecutionReleasesAndReloadsTheAction() {
+        val approved = approvedAction()
+        val calendar = FakeCalendarProvider()
+        val repo = FakePersonalAssistRepository().apply {
+            actions = listOf(approved)
+            executeGate = CompletableDeferred()
+        }
+        val vm = PersonalAssistantViewModel(repo, calendar, FakeContactReader()).apply { ioDispatcher = testDispatcher }
+        val revocations = listOf(
+            { vm.onCalendarPermissionResult(granted = false) },
+            {
+                calendar.readResult = CalendarBusyReadResult.Unavailable(DevicePermissionStatus.GRANTED_THEN_REVOKED)
+                vm.prepareCalendarConsentPreview(sampleCalendarRequest())
+            },
+        )
+        revocations.forEach { revoke ->
+            repo.actions = listOf(approved)
+            vm.onCalendarPermissionResult(granted = true)
+            vm.refreshAll()
+            settle()
+            vm.executeAction(approved)
+            settle()
+            assertEquals(setOf("act-1"), vm.state.value.busyActionIds)
+            repo.actions = listOf(approved.copy(rawState = "claimed", effectiveState = PersonalActionState.CLAIMED))
+            revoke()
+            settle()
+            assertEquals(emptySet<String>(), vm.state.value.busyActionIds)
+            assertEquals(PersonalActionState.CLAIMED, vm.state.value.actions.single().effectiveState)
+        }
+        assertEquals(emptyList<String>(), repo.executeRequests)
+    }
+
+    @Test
+    fun aResultThatIsStillRunningPointsToRefreshInsteadOfTheMissingResultCheck() {
+        val approved = approvedAction()
+        val claimed = approved.copy(rawState = "claimed", effectiveState = PersonalActionState.CLAIMED)
+        val repo = FakePersonalAssistRepository().apply {
+            actions = listOf(approved)
+            executeResult = PersonalAssistResult.Success(claimed)
+        }
+        val vm = showActions(repo)
+        vm.executeAction(approved)
+        settle()
+        val error = vm.state.value.error.orEmpty()
+        assertTrue(error, "새로고침" in error)
+        assertFalse(error, "실행 결과 확인" in error)
+        composeRule.onAllNodesWithTag("personal_reconcile_action_act-1").assertCountEquals(0)
     }
 }

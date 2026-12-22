@@ -502,4 +502,33 @@ class PersonalAssistRepositoryImplTest {
         assertTrue(readonly is PersonalAssistResult.Forbidden)
         assertEquals(emptyList<String>(), readonlyRequests)
     }
+
+    @Test
+    fun executeRefusalsNameTheCauseAndUnknownCodesStayVisible() {
+        fun refusal(status: Int, code: String): PersonalAssistResult<PersonalActionSummaryModel> = runActionRequests(
+            MobileScope.MOBILE_STANDARD.wire,
+            actionJson("pending_approval"),
+            status,
+            """{"error":{"code":"$code","message":"refused"}}""",
+        ) { it.executePersonalAction(approved) }.first
+
+        val expected = mapOf(
+            (409 to "calendar_conflict_reconfirm_required") to "다른 일정이 있어",
+            (409 to "reauth_required") to "로그인이 풀렸습니다",
+            (409 to "connector_credentials_missing") to "로그인 정보가 없습니다",
+            (404 to "connector_not_found") to "외부 계정을 찾을 수 없습니다",
+            (409 to "action_already_claimed") to "이미 실행 중",
+            (409 to "outcome_uncertain_reconcile_required") to "실행 결과 확인",
+            (503 to "provider_endpoint_unavailable") to "외부 서비스에는 아직",
+            (503 to "source_unavailable") to "외부 서비스에 연결하지 못했습니다",
+            (409 to "a_new_server_code") to "HTTP 409 · a_new_server_code",
+        )
+        expected.forEach { (refused, text) ->
+            val message = (refusal(refused.first, refused.second) as PersonalAssistResult.Failure).message
+            assertTrue("${refused.second}: $message", text in message)
+        }
+        val scope = refusal(403, "insufficient_scope") as PersonalAssistResult.Forbidden
+        assertEquals("insufficient_scope", scope.code)
+        assertTrue(scope.message, "권한을 다시 허용" in scope.message)
+    }
 }

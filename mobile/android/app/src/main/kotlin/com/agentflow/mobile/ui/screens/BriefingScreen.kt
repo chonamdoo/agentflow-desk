@@ -393,6 +393,7 @@ fun BriefingScreen(
                     onOpenApprovals = onOpenApprovals,
                     onOpenQaList = onOpenQaList,
                     onChoiceSelected = onChoiceSelected,
+                    onOpenSession = { onOpenProjectSession(selectedProject?.projectId.orEmpty(), selectedProject?.name.orEmpty(), it) },
                 )
             } else {
                 HomeIdleCanvas(
@@ -1583,6 +1584,7 @@ private fun HomeConversationStream(
     onOpenApprovals: () -> Unit,
     onOpenQaList: () -> Unit,
     onChoiceSelected: (String) -> Unit,
+    onOpenSession: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     ChatScreenList(
@@ -1634,6 +1636,13 @@ private fun HomeConversationStream(
                         SessionChoiceBlock(
                             block = block,
                             onSubmit = if (index == messages.lastIndex && canSubmitChoice) onChoiceSelected else null,
+                        )
+                    }
+                    if (message.hasPendingQuestion && sessionId != null) {
+                        PrimaryActionButton(
+                            label = "세션에서 답하기",
+                            onClick = { onOpenSession(sessionId) },
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
                 }

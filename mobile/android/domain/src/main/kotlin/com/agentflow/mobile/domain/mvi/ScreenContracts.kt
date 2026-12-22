@@ -222,6 +222,7 @@ data class HomeChatMessage(
     val isError: Boolean = false,
     val genuiBlocks: ImmutableList<GenUiGateResult> = persistentListOf(),
     val displayText: String = text,
+    val hasPendingQuestion: Boolean = false,
 )
 
 @Immutable
@@ -469,6 +470,7 @@ object BriefingReducer {
                 isError = msg.isError,
                 genuiBlocks = msg.genuiBlocks,
                 displayText = msg.displayContent,
+                hasPendingQuestion = msg.userQuestion?.isPending == true,
             )
         }
         val pending = state.pendingPrompt?.trim()?.takeIf { it.isNotEmpty() }

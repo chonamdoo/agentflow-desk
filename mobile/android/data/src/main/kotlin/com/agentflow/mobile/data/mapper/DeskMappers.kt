@@ -1238,14 +1238,15 @@ object DeskMappers {
                 question["key"].primitiveContentOrNull(),
             ).takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val options = (question["options"] as? JsonArray).orEmpty().mapNotNull(::mapQuestionOption)
-            val freeText = question["allowFreeText"] ?: question["allowCustom"] ?: question["allowOther"]
+            val freeText = listOf("allowFreeText", "allowCustom", "allowOther")
+                .firstNotNullOfOrNull { question[it].primitiveContentOrNull() }
             SessionQuestion(
                 id = questionId,
                 question = question["question"].primitiveContentOrNull()?.takeIf { it.isNotBlank() } ?: questionId,
                 header = question["header"].primitiveContentOrNull()?.takeIf { it.isNotBlank() },
                 options = options.toImmutableList(),
                 multiSelect = question["multiSelect"].primitiveContentOrNull() == "true",
-                allowFreeText = freeText.primitiveContentOrNull()?.let { it == "true" } ?: options.isEmpty(),
+                allowFreeText = freeText?.let { it == "true" } ?: options.isEmpty(),
             )
         }
         if (questions.isEmpty()) return null

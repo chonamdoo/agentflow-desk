@@ -32,6 +32,8 @@ import javax.inject.Inject
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -145,6 +147,7 @@ class PersonalAssistantViewModel @Inject constructor(
     private var activePreviewJob: Job? = null
     private var activeQueryJob: Job? = null
     private var activeActionJob: Job? = null
+    private val actionOperations = SupervisorJob(viewModelScope.coroutineContext[Job])
     private var activeHandoffJob: Job? = null
     private var pollingJob: Job? = null
     private val removeInvalidationListener: () -> Unit
@@ -177,10 +180,18 @@ class PersonalAssistantViewModel @Inject constructor(
         activePreviewJob?.cancel()
         activeQueryJob?.cancel()
         activeActionJob?.cancel()
+        actionOperations.cancelChildren()
         activeHandoffJob?.cancel()
         pollingJob?.cancel()
         pollingJob = null
+        _state.update { it.copy(busyActionIds = emptySet()) }
         return next
+    }
+
+    private fun cancelWorkAfterCalendarRevocation() {
+        val interruptedActionIds = _state.value.busyActionIds
+        advanceGenerationAndCancelWork()
+        interruptedActionIds.forEach(::refreshActionStatus)
     }
 
     private fun isCurrentGeneration(expected: Long): Boolean = generation.get() == expected
@@ -281,7 +292,6 @@ class PersonalAssistantViewModel @Inject constructor(
                 loading = false,
                 consentPreview = null,
                 busyQueryRequestIds = emptySet(),
-                busyActionIds = emptySet(),
             )
         }
         if (wasShareable) {
@@ -301,7 +311,6 @@ class PersonalAssistantViewModel @Inject constructor(
                 pendingDeviceQueries = emptyList(),
                 consentPreview = null,
                 busyQueryRequestIds = emptySet(),
-                busyActionIds = emptySet(),
                 calendarPermissionStatus = DevicePermissionStatus.OFFLINE,
                 contactPermissionStatus = DevicePermissionStatus.OFFLINE,
                 notice = "기기 연결이 해제되어 대기 중이던 응답을 폐기했습니다.",
@@ -338,7 +347,7 @@ class PersonalAssistantViewModel @Inject constructor(
                 else -> DevicePermissionStatus.DENIED
             }
             if (revoked) {
-                advanceGenerationAndCancelWork()
+                cancelWorkAfterCalendarRevocation()
             }
             _state.update { current ->
                 val dropPreview = current.consentPreview is DeviceConsentPreview.CalendarBusy
@@ -552,7 +561,7 @@ class PersonalAssistantViewModel @Inject constructor(
                 }
                 is CalendarBusyReadResult.Unavailable -> {
                     if (result.status == DevicePermissionStatus.GRANTED_THEN_REVOKED) {
-                        advanceGenerationAndCancelWork()
+                        cancelWorkAfterCalendarRevocation()
                     }
                     _state.update {
                         it.copy(
@@ -873,7 +882,10 @@ class PersonalAssistantViewModel @Inject constructor(
                 PersonalActionState.SUCCEEDED -> "외부 작업을 실행했습니다." to null
                 PersonalActionState.FAILED_CONFIRMED ->
                     null to "외부 작업 실행에 실패했습니다 (${latest.outcomeCode ?: latest.rawState})."
-                else -> null to "실행 결과를 확정하지 못했습니다. 다시 실행하지 말고 실행 결과 확인을 눌러 주세요."
+                PersonalActionState.OUTCOME_UNCERTAIN ->
+                    null to "실행 결과를 확정하지 못했습니다. 다시 실행하지 말고 실행 결과 확인을 눌러 주세요."
+                else ->
+                    null to "아직 실행 결과가 나오지 않았습니다 (${latest.effectiveState.labelKo}). 다시 실행하지 말고 잠시 후 새로고침해 주세요."
             }
         }
     }
@@ -901,7 +913,7 @@ class PersonalAssistantViewModel @Inject constructor(
     ) {
         val gen = generation.get()
         _state.update { it.copy(busyActionIds = it.busyActionIds + actionId, notice = null, error = null) }
-        viewModelScope.launch {
+        viewModelScope.launch(actionOperations) {
             val result = call()
             if (!isCurrentGeneration(gen)) return@launch
             val latest = when (result) {

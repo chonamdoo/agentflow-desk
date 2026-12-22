@@ -1,12 +1,15 @@
 package com.agentflow.mobile.e2e
 
+import android.net.Uri
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -19,30 +22,57 @@ import androidx.compose.ui.test.performScrollToNode
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.designsystem.components.WorkingCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.DeviceCalendarOption
+import com.agentflow.mobile.core.model.DevicePermissionStatus
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.NotificationEntryRoute
+import com.agentflow.mobile.core.model.NotificationEntryRouteResolver
+import com.agentflow.mobile.core.model.NotificationFilter
+import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.PersonalActionState
+import com.agentflow.mobile.core.model.PersonalActionSummaryModel
+import com.agentflow.mobile.core.model.PersonalContactField
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
+import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
+import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
+import com.agentflow.mobile.core.network.vpn.AndroidVpnTransportMonitor
 import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
+import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
+import com.agentflow.mobile.data.repository.HostConnectionRepositoryImpl
 import com.agentflow.mobile.data.repository.PersonalAssistRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
 import com.agentflow.mobile.data.repository.RoomOutbox
 import com.agentflow.mobile.data.repository.RoomRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionParityRepositoryImpl
+import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.PersonalAssistResult
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
+import com.agentflow.mobile.personal.CalendarBusyReadResult
+import com.agentflow.mobile.personal.DeviceCalendarBusyProvider
+import com.agentflow.mobile.personal.DeviceSelectedContactReader
+import com.agentflow.mobile.personal.SelectedContactReadResult
+import com.agentflow.mobile.ui.screens.NotificationsScreen
+import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.ui.screens.RegisteredHostsCard
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
+import com.agentflow.mobile.viewmodel.ConnectionViewModel
+import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
 import java.io.File
 import java.nio.file.Files
+import java.security.Security
 import java.util.concurrent.TimeUnit
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.runBlocking
@@ -73,9 +103,11 @@ class AndroidWiringServerTest {
     private val json = NetworkModule.provideJson()
     private val admin = OkHttpClient()
     private val installToken = "af2559_android_live_token_0123456789abcdef0123456789"
-    private lateinit var root: File
-    private lateinit var process: Process
-    private lateinit var baseUrl: String
+    private val desks = mutableListOf<LiveDesk>()
+    private val root get() = desks.first().root
+    private val baseUrl get() = desks.first().baseUrl
+
+    private class LiveDesk(val root: File, val process: Process, val baseUrl: String)
 
     private inner class Device(token: String, profileScope: String) {
         val host = HostProfile(
@@ -87,12 +119,13 @@ class AndroidWiringServerTest {
             isActive = true,
             pairedAtEpochMs = System.currentTimeMillis(),
         )
-        private val hosts = InMemoryHostRepository(listOf(host), token)
+        val hosts = InMemoryHostRepository(listOf(host), token)
         private val expiry = SessionExpiry()
         private val registry = ActiveHostRegistry().apply { update(baseUrl, token, host.id, host.pairedAtEpochMs) }
         private val http = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
         private val retrofit = NetworkModule.provideRetrofit(http, json)
         private val api = NetworkModule.provideApiService(retrofit)
+        val snapshots = DeskSnapshotRepositoryImpl(hosts, api)
         val sessions = ProjectSessionRepositoryImpl(hosts, api)
         val parity = SessionParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
         val personal = PersonalAssistRepositoryImpl(hosts, registry, expiry, NetworkModule.providePersonalAssistApi(retrofit))
@@ -111,8 +144,14 @@ class AndroidWiringServerTest {
             .map { File(it, "server-rs/crates/af-desk-db/migrations") }
             .first { it.isDirectory }
 
-    private fun call(method: String, path: String, body: String? = null, token: String? = installToken): JsonObject {
-        val request = Request.Builder().url(baseUrl.trimEnd('/') + path)
+    private fun call(
+        method: String,
+        path: String,
+        body: String? = null,
+        token: String? = installToken,
+        desk: LiveDesk = desks.first(),
+    ): JsonObject {
+        val request = Request.Builder().url(desk.baseUrl.trimEnd('/') + path)
             .method(method, body?.toRequestBody("application/json".toMediaType()))
         token?.let { request.header("Authorization", "Bearer $it") }
         admin.newCall(request.build()).execute().use { response ->
@@ -150,9 +189,13 @@ class AndroidWiringServerTest {
 
     @Before
     fun startServer() {
+        startDesk()
+    }
+
+    private fun startDesk(): LiveDesk {
         val bin = File(requireNotNull(System.getenv("AF_DESK_SERVER_BIN")) { "Missing required env var: AF_DESK_SERVER_BIN" })
         require(bin.canExecute()) { "Executable af-desk-server not found at $bin" }
-        root = Files.createTempDirectory("af-2559-android-server-").toFile()
+        val root = Files.createTempDirectory("af-2559-android-server-").toFile()
         listOf("lock", "data", "state", "home", "bin", "work").forEach { File(root, it).mkdirs() }
         File(root, "bin/claude").apply {
             writeText(
@@ -172,7 +215,7 @@ class AndroidWiringServerTest {
             )
             setExecutable(true)
         }
-        process = ProcessBuilder(
+        val process = ProcessBuilder(
             bin.absolutePath,
             "--host", "127.0.0.1",
             "--port", "0",
@@ -195,23 +238,44 @@ class AndroidWiringServerTest {
         }.start()
         val ready = process.inputStream.bufferedReader().readLine()
             ?: error("af-desk-server exited early: ${File(root, "server.stderr.log").readText()}")
-        baseUrl = json.parseToJsonElement(ready).jsonObject.text("url")
+        return LiveDesk(root, process, json.parseToJsonElement(ready).jsonObject.text("url")).also { desks += it }
     }
 
     @After
     fun stopServer() {
-        process.destroy()
-        if (!process.waitFor(10, TimeUnit.SECONDS)) process.destroyForcibly().waitFor()
-        root.deleteRecursively()
+        Security.removeProvider(SoftwareAndroidKeyStore.name)
+        desks.forEach { desk ->
+            desk.process.destroy()
+            if (!desk.process.waitFor(10, TimeUnit.SECONDS)) desk.process.destroyForcibly().waitFor()
+            desk.root.deleteRecursively()
+        }
+    }
+
+    private fun createSession(title: String, desk: LiveDesk = desks.first()): String = call(
+        "POST",
+        "/api/sessions",
+        """{"provider":"claude","role":"worker","autonomy":"supervised","cwd":"${File(desk.root, "work").absolutePath}","title":"$title"}""",
+        desk = desk,
+    ).text("sessionId")
+
+    private fun seedPersonalConnection() {
+        val sql = """
+            .timeout 10000
+            INSERT INTO personal_assist_install_owner(singleton, account_id) VALUES (1, 'owner-2559') ON CONFLICT(singleton) DO NOTHING;
+            INSERT INTO personal_connections(id, owner, binding, connector, account, status)
+              SELECT 'pc-2559', account_id, binding_id, 'slack-2559', 'team-2559', 'active' FROM personal_assist_install_owner;
+            INSERT INTO personal_connection_display(connection_id) VALUES ('pc-2559');
+            INSERT INTO bot_conversations(conversation_id, bot_id, title, created_at, updated_at) VALUES ('conv-2559', 'bot-a', '개인 대화', 1, 1);
+        """.trimIndent()
+        val sqlite = ProcessBuilder("sqlite3", "-bail", File(root, "data/agentflow.db").absolutePath).redirectErrorStream(true).start()
+        sqlite.outputStream.bufferedWriter().use { it.write(sql) }
+        val output = sqlite.inputStream.bufferedReader().readText()
+        check(sqlite.waitFor() == 0) { output }
     }
 
     @Test
     fun aRealSessionQuestionIsRefusedForReadonlyThenAnsweredOnceFromTheScreen() {
-        val sessionId = call(
-            "POST",
-            "/api/sessions",
-            """{"provider":"claude","role":"worker","autonomy":"supervised","cwd":"${File(root, "work").absolutePath}","title":"배포"}""",
-        ).text("sessionId")
+        val sessionId = createSession("배포")
         call("POST", "/api/sessions/$sessionId/messages", """{"text":"배포해 줘"}""")
         val owner = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
         val staleReadonly = Device(pairedToken(MobileScope.MOBILE_READONLY), MobileScope.MOBILE_STANDARD.wire)
@@ -339,4 +403,212 @@ class AndroidWiringServerTest {
         val refused = runBlocking { owner.personal.reconcilePersonalAction("pa-missing") }
         assertEquals("personal_assist.action", (refused as PersonalAssistResult.CapabilityUnavailable).capability)
     }
+
+    @Test
+    fun aRealPersonalActionRunsOnceFromTheScreenAndItsUnknownResultCanBeChecked() {
+        call(
+            "POST",
+            "/api/bots",
+            """{"botId":"bot-a","slug":"bot-a","displayName":"비서 봇","role":"ops","agentHarness":"claude","model":"claude-test-model"}""",
+        )
+        call(
+            "POST",
+            "/api/connectors",
+            """{"id":"slack-2559","kind":"slack","label":"팀 메신저","transportMode":"webhook","state":"connected","config":{"apiBaseUrl":"https://connector.invalid/api"},"secrets":{"botToken":"synthetic-2559"}}""",
+        )
+        seedPersonalConnection()
+        val scope = """"connectionId":"pc-2559","botId":"bot-a","conversationId":"conv-2559","actionKind":"channel.send""""
+        call("PUT", "/api/personal-connections/action-permission", """{$scope,"allow":true}""")
+        val actionId = call(
+            "POST",
+            "/api/personal-connections/actions/propose",
+            """{$scope,"deviceScope":"owner_devices","payload":{"channelId":"C_OPS","text":"점검을 마쳤습니다"}}""",
+        ).getValue("action").jsonObject.text("actionId")
+        call("POST", "/api/personal-connections/actions/$actionId/request-approval", "{}")
+
+        val owner = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val staleReadonly = Device(pairedToken(MobileScope.MOBILE_READONLY), MobileScope.MOBILE_STANDARD.wire)
+        val vm = PersonalAssistantViewModel(owner.personal, NoCalendar, NoContacts)
+        compose.setContent {
+            val state by vm.state.collectAsState()
+            AgentFlowTheme {
+                PersonalAssistantScreen(
+                    state = state,
+                    onRefresh = vm::refreshAll,
+                    onCalendarPermissionResult = {},
+                    onToggleCalendar = {},
+                    onPrepareCalendarPreview = {},
+                    onPrepareContactPreview = { _, _ -> },
+                    onConfirmShareConsent = {},
+                    onCancelConsentPreview = {},
+                    onDenyDeviceQuery = {},
+                    onRequestBiometricForAction = {},
+                    onRejectAction = {},
+                    onExecuteAction = vm::executeAction,
+                    onReconcileAction = vm::reconcileAction,
+                    onWebHandoffSessionInputChange = {},
+                    onRefreshWebHandoffStatus = {},
+                    onBack = {},
+                )
+            }
+        }
+        fun stored(): PersonalActionSummaryModel =
+            (runBlocking { owner.personal.getPersonalAction(actionId) } as PersonalAssistResult.Success).value
+        fun tap(tag: String) {
+            compose.onNodeWithTag("personal_assistant_screen").performScrollToNode(hasTestTag(tag))
+            compose.onNodeWithTag(tag).performClick()
+        }
+
+        compose.runOnIdle { vm.refreshAll() }
+        await { vm.state.value.actions.any { it.actionId == actionId } }
+        compose.runOnIdle { vm.approveActionAfterBiometric(vm.state.value.actions.single()) }
+        await { vm.state.value.actions.single().effectiveState == PersonalActionState.APPROVED_AWAITING_EXECUTE }
+        val approved = stored()
+        val refused = runBlocking { staleReadonly.personal.executePersonalAction(approved) }
+        assertTrue(refused.toString(), refused is PersonalAssistResult.Forbidden || refused is PersonalAssistResult.OwnerHostRequired)
+        assertEquals(PersonalActionState.APPROVED_AWAITING_EXECUTE, stored().effectiveState)
+
+        tap("personal_execute_action_$actionId")
+        await { vm.state.value.actions.single().effectiveState == PersonalActionState.OUTCOME_UNCERTAIN }
+        assertEquals(PersonalActionState.OUTCOME_UNCERTAIN, stored().effectiveState)
+        compose.onAllNodesWithTag("personal_execute_action_$actionId").assertCountEquals(0)
+
+        await { actionId !in vm.state.value.busyActionIds }
+        tap("personal_reconcile_action_$actionId")
+        await { vm.state.value.error == "아직 외부 결과를 확정하지 못했습니다. 잠시 후 다시 확인해 주세요." }
+        assertEquals(PersonalActionState.OUTCOME_UNCERTAIN, stored().effectiveState)
+        val attempts = call("GET", "/api/personal-connections/actions/$actionId/audit").toString()
+        assertEquals(attempts, 1, Regex("\"dispatch_attempted\"").findAll(attempts).count())
+    }
+
+    @Test
+    fun aRealNotificationOpensItsSessionFromTheScreen() {
+        val sessionId = createSession("배포")
+        call("POST", "/api/sessions/$sessionId/messages", """{"text":"배포해 줘"}""")
+        val owner = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        fun load(): DeskSnapshot = runBlocking { owner.snapshots.fetchSnapshot().getOrThrow() }
+        var snapshot by mutableStateOf(load())
+        await {
+            snapshot = load()
+            snapshot.notifications.any { it.sessionId == sessionId }
+        }
+        val entry = snapshot.notifications.first { it.sessionId == sessionId }
+        val opened = mutableListOf<NotificationEntryRoute>()
+        compose.setContent {
+            AgentFlowTheme {
+                NotificationsScreen(
+                    entries = snapshot.notifications,
+                    connected = true,
+                    filter = NotificationFilter.ALL,
+                    lastReadEpochMs = 0L,
+                    nowMs = System.currentTimeMillis(),
+                    onSelectFilter = {},
+                    onMarkAllRead = {},
+                    routeFor = { NotificationEntryRouteResolver.resolve(it, snapshot) },
+                    onOpenRoute = { opened += it },
+                    onBack = {},
+                )
+            }
+        }
+        compose.onNode(hasText(entry.title, substring = true) and hasClickAction()).performScrollTo().performClick()
+        val route = compose.runOnIdle { opened.single() } as NotificationEntryRoute.ProjectSession
+        assertEquals(sessionId, route.sessionId)
+        assertEquals("배포", runBlocking { owner.sessions.loadSession(route.sessionId).getOrThrow() }.session.title)
+    }
+
+    @Test
+    fun switchingAndRemovingRealComputersMovesRequestsAndForgetsTheToken() {
+        Security.addProvider(SoftwareAndroidKeyStore)
+        val context = RuntimeEnvironment.getApplication()
+        val first = desks.first()
+        val second = startDesk()
+        val firstSession = createSession("첫째 컴퓨터 작업", first)
+        val secondSession = createSession("둘째 컴퓨터 작업", second)
+        val registry = ActiveHostRegistry()
+        val api = NetworkModule.provideApiService(
+            NetworkModule.provideRetrofit(NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry)), json),
+        )
+        val store = EncryptedHostProfileStore(context, KeystoreTokenCipher(), json)
+        val hosts = HostConnectionRepositoryImpl(
+            store,
+            registry,
+            NetworkModule.provideUnauthenticatedApiService(NetworkModule.provideUnauthenticatedOkHttpClient(), json),
+            AndroidVpnTransportMonitor(context),
+            api,
+            object : BiometricKeyProvider {
+                override fun publicKeyBase64(): String? = null
+            },
+            json,
+            SessionExpiry(),
+        )
+        val sessions = ProjectSessionRepositoryImpl(hosts, api)
+        fun title(sessionId: String) = runBlocking { sessions.loadSession(sessionId) }.getOrNull()?.session?.title
+        fun pair(desk: LiveDesk): HostProfile {
+            val issued = call("POST", "/api/network/mobile-pair", """{"scope":"${MobileScope.MOBILE_STANDARD.wire}","allowLoopback":true}""", desk = desk)
+            val payload = PairingPayload(
+                primaryBaseUrl = desk.baseUrl,
+                tailscaleHost = null,
+                lanHost = null,
+                pairingCodeOrToken = issued.text("code"),
+                environmentId = issued.text("environmentId"),
+                scope = MobileScope.MOBILE_STANDARD.wire,
+                serverVersion = null,
+                agUiTemplate = "/api/ag-ui/bots/{botId}/stream",
+                transportKind = TailscaleTransportKind.LAN_FALLBACK,
+                isExchangeCode = true,
+            )
+            return runBlocking { hosts.pairFromPayload(payload, "wiring").getOrThrow() }
+        }
+        val firstHost = pair(first)
+        val secondHost = pair(second)
+        assertEquals("둘째 컴퓨터 작업", title(secondSession))
+        assertEquals(null, title(firstSession))
+
+        val vm = ConnectionViewModel(hosts, ConnectRemoteHostUseCase(hosts))
+        compose.setContent {
+            val state by vm.state.collectAsState()
+            AgentFlowTheme {
+                RegisteredHostsCard(
+                    hosts = state.profiles,
+                    activeHostId = state.activeProfile?.id,
+                    busy = state.isBusy,
+                    onSwitchHost = vm::switchHost,
+                    onRemoveHost = vm::removeHost,
+                )
+            }
+        }
+        await { vm.state.value.profiles.size == 2 && !vm.state.value.isBusy }
+        compose.onNodeWithTag("settings-host-switch-${firstHost.id}").performClick()
+        await { vm.state.value.activeProfile?.id == firstHost.id && !vm.state.value.isBusy }
+        assertEquals("첫째 컴퓨터 작업", title(firstSession))
+        assertEquals(null, title(secondSession))
+
+        compose.onNodeWithTag("settings-host-remove-${secondHost.id}").performClick()
+        compose.onNodeWithText("지우기").performClick()
+        await { vm.state.value.profiles.map { it.id } == listOf(firstHost.id) && !vm.state.value.isBusy }
+        assertEquals(null, runBlocking { store.readToken(secondHost.id) })
+        assertEquals("첫째 컴퓨터 작업", title(firstSession))
+
+        compose.onNodeWithTag("settings-host-remove-${firstHost.id}").performClick()
+        compose.onNodeWithText("지우기").performClick()
+        await { vm.state.value.profiles.isEmpty() && vm.state.value.activeProfile == null }
+        assertEquals(null, runBlocking { store.readToken(firstHost.id) })
+        assertEquals(null, title(firstSession))
+    }
+}
+
+private object NoCalendar : DeviceCalendarBusyProvider {
+    override fun hasCalendarPermission() = false
+    override fun listCalendars(): List<DeviceCalendarOption> = emptyList()
+    override fun readBusyIntervals(
+        calendarIds: Set<Long>,
+        windowStartIso: String,
+        windowEndIso: String,
+        previouslyGranted: Boolean,
+    ): CalendarBusyReadResult = CalendarBusyReadResult.Unavailable(DevicePermissionStatus.DENIED)
+}
+
+private object NoContacts : DeviceSelectedContactReader {
+    override fun readSelectedContact(contactUri: Uri?, allowedFields: List<PersonalContactField>): SelectedContactReadResult =
+        SelectedContactReadResult.Unavailable(DevicePermissionStatus.DENIED)
 }

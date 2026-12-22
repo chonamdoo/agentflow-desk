@@ -322,7 +322,12 @@ fun RoomThreadScreen(
     val stoppableProgress = state.activeProgress?.takeIf {
         onStopBot != null && canMutate && !state.isStopping && it.botId.isNotBlank()
     }
-    var confirmingStopBotId by remember(room?.roomId) { mutableStateOf<String?>(null) }
+    var confirmingStopBotId by remember(
+        room?.roomId,
+        stoppableProgress?.chainId,
+        stoppableProgress?.hop,
+        stoppableProgress?.botId,
+    ) { mutableStateOf<String?>(null) }
     stoppableProgress?.takeIf { it.botId == confirmingStopBotId }?.let { progress ->
         AlertDialog(
             onDismissRequest = { confirmingStopBotId = null },

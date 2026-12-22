@@ -50,6 +50,8 @@ import com.agentflow.mobile.navigation.ShellAction
 import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.navigation.dispatchShell
 import com.agentflow.mobile.navigation.ensureShellRoot
+import com.agentflow.mobile.navigation.followActiveHost
+import com.agentflow.mobile.navigation.isSameHostPairing
 import com.agentflow.mobile.navigation.rememberSettingsCloseFor
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
@@ -448,9 +450,7 @@ fun AgentFlowAppShell(
     var lastAuthExpired by remember { mutableStateOf(false) }
     LaunchedEffect(activeHost, homeState.authExpired) {
         workspace.forgetNotesOutside(activeHost?.takeUnless { homeState.authExpired })
-        val hostIdentityChanged = lastHost?.id != activeHost?.id ||
-            lastHost?.baseUrl != activeHost?.baseUrl ||
-            lastHost?.pairedAtEpochMs != activeHost?.pairedAtEpochMs
+        val hostIdentityChanged = !isSameHostPairing(lastHost, activeHost)
         val authJustExpired = homeState.authExpired && !lastAuthExpired
         if (lastHost != activeHost || homeState.authExpired) {
             if (hostIdentityChanged || authJustExpired) {
@@ -461,7 +461,7 @@ fun AgentFlowAppShell(
             } else {
                 briefingViewModel.syncSession(false, null)
             }
-            if (lastHost != null && lastHost != activeHost && currentKey is AppDestination.ProjectSession) pop()
+            backStack.followActiveHost(lastHost, activeHost)
             lastHost = activeHost
         }
         lastAuthExpired = homeState.authExpired
