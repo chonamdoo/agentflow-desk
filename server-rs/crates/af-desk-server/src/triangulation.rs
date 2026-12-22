@@ -52,6 +52,7 @@ pub fn is_triangulation_owner_actor(actor: &str) -> bool {
         || actor == "mobile:standard"
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn outcome_display_label(outcome: &str) -> Option<&'static str> {
     match outcome {
         "agree" => Some("합의"),
@@ -61,6 +62,7 @@ pub fn outcome_display_label(outcome: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn independence_display_label(independence: &str) -> Option<&'static str> {
     match independence {
         "cross_provider" => Some("다른 프로바이더 교차 확인"),
@@ -69,10 +71,12 @@ pub fn independence_display_label(independence: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(test)]
 pub fn is_agreement_outcome(outcome: &str) -> bool {
     outcome == "agree"
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn contains_forbidden_wording(text: &str) -> bool {
     TRIANGULATION_FORBIDDEN_WORDS
         .iter()

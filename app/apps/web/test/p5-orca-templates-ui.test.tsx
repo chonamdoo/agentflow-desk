@@ -8,6 +8,7 @@ import type {
 
 type BotTemplateCategory = (typeof BOT_TEMPLATE_CATEGORIES)[number]["id"];
 
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { type ReactNode, StrictMode, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -33,9 +34,23 @@ import { BotsPage } from "../src/routes/bots";
 const PROHIBITED_PRIMARY_UI_RE =
   /\b(?:L0|L1|L2|L3|Class\s+B|(?:Input)?Arbiter|SOUL\s+SHA-256|native_recipe_v2|Inert)\b/;
 
-const clientWrapper = ({ children }: { children: ReactNode }) => (
-  <ClientProvider client={createMockClient()}>{children}</ClientProvider>
-);
+function ClientWrapper({ children }: { children: ReactNode }) {
+  const [client] = useState(() => createMockClient());
+  const [queryClient] = useState(
+    () =>
+      new QueryClient({
+        defaultOptions: {
+          queries: { retry: false },
+          mutations: { retry: false },
+        },
+      }),
+  );
+  return (
+    <ClientProvider client={client}>
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    </ClientProvider>
+  );
+}
 
 function StrictBoardProbe() {
   const [proj, setProj] = useState(() =>
@@ -287,7 +302,7 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
         onDispatchTicket={() => {}}
         onToggleRoutine={() => {}}
       />,
-      { wrapper: clientWrapper },
+      { wrapper: ClientWrapper },
     );
 
     expect(screen.getByTestId("m4-guarantee-grade").textContent).toContain(
@@ -589,7 +604,7 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
         onDispatchTicket={() => {}}
         onAcceptFirstChatProposal={onAcceptFirstChat}
       />,
-      { wrapper: clientWrapper },
+      { wrapper: ClientWrapper },
     );
 
     expect(screen.getByTestId("m4-guarantee-grade").textContent).toBe("Grade B · sandbox");
@@ -927,7 +942,7 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
       expect(JSON.parse(String(approvalCall?.[1]?.body))).toMatchObject({ policyEpoch: 5 });
 
       render(<BotsPage initialBots={[makeBot({ status: "paused" })]} />, {
-        wrapper: clientWrapper,
+        wrapper: ClientWrapper,
       });
       const statusBar = await screen.findByTestId("bots-status-bar");
       expect(statusBar.textContent).toContain("전체 봇 멈춤 활성");
@@ -1083,7 +1098,7 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
         botId: "bot-target-9",
       });
 
-      render(<BotsPage initialBots={[makeBot()]} />, { wrapper: clientWrapper });
+      render(<BotsPage initialBots={[makeBot()]} />, { wrapper: ClientWrapper });
       const boardFetchesBefore = fetchSpy.mock.calls.filter(([u]) =>
         String(u).includes("/api/bots/board"),
       ).length;
@@ -1202,7 +1217,7 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
     });
 
     try {
-      render(<BotsPage initialBots={[makeBot()]} />, { wrapper: clientWrapper });
+      render(<BotsPage initialBots={[makeBot()]} />, { wrapper: ClientWrapper });
       expect(await screen.findByTestId("bot-pack-gallery")).toBeTruthy();
       expect(screen.getByTestId("open-templates-gallery-btn")).toBeTruthy();
 

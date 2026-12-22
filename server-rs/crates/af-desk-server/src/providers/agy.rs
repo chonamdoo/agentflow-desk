@@ -1302,6 +1302,7 @@ async fn discover_agy_models(
     discover_agy_models_with_options(bin_path, child_env, extra_env, &options).await
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn discover_agy_models_for_isolated_path(
     bin_path: &Path,
     path: &str,
