@@ -113,6 +113,23 @@ export const ReproEvidenceReceiptSchema = z.object({
 });
 export type ReproEvidenceReceipt = z.infer<typeof ReproEvidenceReceiptSchema>;
 
+const ReproLeaseSchema = z.object({
+  projectId: z.string(),
+  commitSha: z.string(),
+  targetNodeId: z.string().nullable(),
+  deviceId: z.string().nullable(),
+  generation: z.number(),
+  attemptState: z.string().nullable(),
+});
+
+const ReproExecutionResultSchema = z.object({
+  outcome: z.string(),
+  verdict: z.string().nullable(),
+  code: z.string().nullable(),
+});
+
+const ReproCleanupReceiptSchema = z.object({ cleanedAt: z.string() });
+
 export const OncallReproPlanSchema = z.object({
   schemaVersion: z.string(),
   planId: z.string(),
@@ -134,6 +151,9 @@ export const OncallReproPlanSchema = z.object({
   signals: ParsedIncidentSignalsSchema,
   steps: z.array(ReproStepSpecSchema),
   evidenceReceipt: ReproEvidenceReceiptSchema,
+  activeLease: ReproLeaseSchema.optional(),
+  executionResult: ReproExecutionResultSchema.optional(),
+  cleanupReceipt: ReproCleanupReceiptSchema.optional(),
 });
 export type OncallReproPlan = z.infer<typeof OncallReproPlanSchema>;
 
@@ -260,7 +280,23 @@ const USER_ERROR_MESSAGES_KO: Readonly<Record<string, string>> = {
   capability_unavailable: "현재 확장 기능이 비활성화되어 온콜 자동 재현을 사용할 수 없습니다.",
   host_boot_hold: "호스트가 대기 잠금 상태입니다. 잠금을 해제한 뒤 다시 시도해 주세요.",
   owner_approval_required:
-    "데스크톱 소유자 세션에서만 승인, 거절, 스킬 개선 실행을 처리할 수 있습니다.",
+    "데스크톱 소유자 세션에서만 승인, 거절, 재현 실행과 정리, 스킬 개선 실행을 처리할 수 있습니다.",
+  repro_not_approved: "승인된 재현 계획만 실행할 수 있습니다.",
+  plan_already_cleaned: "정리한 계획은 다시 실행할 수 없습니다. 새 계획을 만들어 주세요.",
+  lease_already_active: "이미 실행 중인 재현이 있습니다. 새로고침해 상태를 확인해 주세요.",
+  repro_already_completed: "이 계획은 재현 결과가 이미 나왔습니다. 새 계획을 만들어 주세요.",
+  qa_request_not_active: "실행 요청이 닫혀 다시 실행할 수 없습니다. 새 계획을 만들어 주세요.",
+  repro_ref_unresolved: "고른 프로젝트 저장소에서 비교 대상 커밋을 찾지 못했습니다.",
+  repro_project_mismatch: "처음 실행한 프로젝트와 다릅니다. 같은 프로젝트로 다시 실행해 주세요.",
+  repro_platform_mismatch: "처음 실행한 플랫폼과 다릅니다. 새 계획을 만들어 주세요.",
+  qa_node_unauthorized: "등록되지 않은 QA 노드입니다. 노드 목록을 새로고침해 주세요.",
+  qa_node_revoked: "사용이 끝난 QA 노드입니다. 다른 노드를 골라 주세요.",
+  qa_node_scope_mismatch: "이 QA 노드는 고른 프로젝트나 플랫폼을 맡지 않습니다.",
+  qa_db_unavailable:
+    "QA 저장소를 쓸 수 없어 아무것도 바꾸지 않았습니다. 잠시 후 다시 시도해 주세요.",
+  qa_request_id_conflict: "같은 이름의 QA 요청이 이미 있습니다. 새 계획을 만들어 주세요.",
+  invalid_node_id: "QA 노드 ID 형식이 올바르지 않습니다.",
+  invalid_project_id: "프로젝트 ID 형식이 올바르지 않습니다.",
   invalid_git_ref: "기준 커밋 또는 비교 대상 이름 형식이 올바르지 않습니다.",
   invalid_target_url:
     "허용되지 않거나 올바르지 않은 URL입니다. 로컬 또는 공개 http/https 주소만 입력해 주세요.",
@@ -379,6 +415,46 @@ export async function decideOncallReproRun(
   );
   const data = await readApiJson(res, OncallReproPlanEnvelopeSchema);
   return data.plan;
+}
+
+export function isReproAttemptOpen(plan: OncallReproPlan): boolean {
+  return (
+    !plan.cleanupReceipt &&
+    ["queued", "leased", "running"].includes(plan.activeLease?.attemptState ?? "")
+  );
+}
+
+async function postReproRun(
+  planId: string,
+  action: "lease" | "cleanup",
+  body: object,
+): Promise<OncallReproPlan> {
+  const res = await fetch(
+    `${serverOrigin}/api/oncall/repro-runs/${encodeURIComponent(planId)}/${action}`,
+    {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
+  const data = await readApiJson(res, OncallReproPlanEnvelopeSchema);
+  return data.plan;
+}
+
+export function startOncallReproRun(
+  planId: string,
+  input: {
+    readonly nodeId: string;
+    readonly projectId: string;
+    readonly forceReassign?: true;
+  },
+): Promise<OncallReproPlan> {
+  return postReproRun(planId, "lease", input);
+}
+
+export function cleanupOncallReproRun(planId: string): Promise<OncallReproPlan> {
+  return postReproRun(planId, "cleanup", {});
 }
 
 export async function fetchHillClimbRuns(limit = 50): Promise<HillClimbRunsResponse> {

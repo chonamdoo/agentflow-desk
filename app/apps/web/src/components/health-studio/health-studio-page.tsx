@@ -17,6 +17,7 @@ import {
   fetchOncallReproRuns,
   HEALTH_WINDOW_OPTIONS,
   type HealthWindowDays,
+  isReproAttemptOpen,
   type OncallReproPlan,
   type OncallReproRunsResponse,
   type StartHillClimbInput,
@@ -31,6 +32,7 @@ export type HealthStudioTab = "health" | "repro" | "hill-climb";
 const HEALTH_SUMMARY_KEY = (days: HealthWindowDays) =>
   ["health-studio", "bot-skill-health", days] as const;
 const REPRO_RUNS_KEY = ["health-studio", "oncall-repro-runs"] as const;
+const REPRO_POLL_MS = 5_000;
 const HILL_CLIMB_RUNS_KEY = ["health-studio", "hill-climb-runs"] as const;
 
 export interface HealthStudioPageProps {
@@ -79,6 +81,8 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
   const reproQuery = useQuery({
     queryKey: REPRO_RUNS_KEY,
     queryFn: reproAvailable ? () => fetchOncallReproRuns() : skipToken,
+    refetchInterval: (query) =>
+      query.state.data?.runs.some(isReproAttemptOpen) ? REPRO_POLL_MS : false,
     retry: false,
   });
   const { refetch: refetchRepro } = reproQuery;
@@ -143,7 +147,8 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
               submitting: submittingPlan,
               decidingPlanId,
               onCreatePlan: (input) => handleCreatePlan(input),
-              onDecidePlan: (planId, decision, reason) => handleDecidePlan(planId, decision, reason),
+              onDecidePlan: (planId, decision, reason) =>
+                handleDecidePlan(planId, decision, reason),
             }
           : null
       }
@@ -328,6 +333,7 @@ function HealthStudioPageView({
               decidingPlanId={repro?.decidingPlanId ?? null}
               onCreatePlan={repro ? repro.onCreatePlan : unavailableCreateReproPlan}
               onDecidePlan={repro ? repro.onDecidePlan : unavailableDecideReproPlan}
+              onRunChanged={() => queryClient.invalidateQueries({ queryKey: REPRO_RUNS_KEY })}
             />
           )}
           {activeTab === "hill-climb" && (
