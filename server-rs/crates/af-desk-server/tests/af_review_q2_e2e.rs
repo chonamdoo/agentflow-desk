@@ -1538,7 +1538,7 @@ mod policy_v9_e2e {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(
             snap["capabilities"]["items"]["af.parallel_review"],
-            json!({"state": "available"})
+            json!({"state": "unavailable", "reason": "disabled"})
         );
     }
 

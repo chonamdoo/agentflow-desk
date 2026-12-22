@@ -125,11 +125,42 @@ impl DynHarness {
         }
         fs::create_dir_all(repo_dir.join(".git").join("agent-flow").join("kit")).expect("kit dir");
 
-        write_executable(
+        let claude_bin = write_executable(
             &bin_dir,
             "claude",
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo '2.1.300 (Claude Code)'\n  exit 0\nfi\necho '{\"loggedIn\":true,\"authMethod\":\"oauth\",\"email\":\"dev@example.com\"}'\n",
         );
+        let claude_meta = fs::metadata(&claude_bin).expect("claude meta");
+        let claude_mtime = claude_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let model_cache = json!({
+            "version": 2,
+            "providers": {
+                "claude": {
+                    "provider": "claude",
+                    "fingerprint": {
+                        "binaryPath": claude_bin.display().to_string(),
+                        "fileSizeBytes": claude_meta.len(),
+                        "mtimeUnixSecs": claude_mtime
+                    },
+                    "status": "live",
+                    "fetchedAt": "2026-12-12T00:00:00Z",
+                    "models": [
+                        { "id": "claude-opus-5-5", "resolvedId": "claude-opus-5-5", "displayName": "Opus" },
+                        { "id": "claude-sonnet-4-6", "resolvedId": "claude-sonnet-4-6", "displayName": "Sonnet" }
+                    ]
+                }
+            }
+        });
+        fs::write(
+            data_dir.join("provider-models-cache.json"),
+            serde_json::to_vec(&model_cache).expect("encode model cache"),
+        )
+        .expect("write provider-models-cache.json");
         write_executable(
             &bin_dir,
             "codex",
@@ -362,6 +393,7 @@ async fn af_cli_stage_models() {
         Some(json!({
             "project": h.repo_dir.display().to_string(),
             "provider": "claude",
+            "composition": "core-stage1",
             "stageModels": {
                 "plan": { "provider": "claude", "model": "claude-opus-5-5", "effort": "high" },
                 "review": "claude-sonnet-4-6"
@@ -405,6 +437,39 @@ async fn af_cli_stage_models() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_stage}");
 
+    let (st, no_comp) = http_req(
+        port,
+        Method::POST,
+        "/api/af/start",
+        Some(json!({
+            "project": h.repo_dir.display().to_string(),
+            "provider": "claude",
+            "stageModels": {
+                "plan": "claude-opus-5-5"
+            },
+            "task": "stage without composition"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{no_comp}");
+
+    let (st, unknown_model) = http_req(
+        port,
+        Method::POST,
+        "/api/af/start",
+        Some(json!({
+            "project": h.repo_dir.display().to_string(),
+            "provider": "claude",
+            "composition": "core-stage1",
+            "stageModels": {
+                "plan": "bogus-model-9"
+            },
+            "task": "unknown model in stageModels"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{unknown_model}");
+
     let (st, disabled_stage_prov) = http_req(
         port,
         Method::PATCH,
@@ -424,6 +489,7 @@ async fn af_cli_stage_models() {
         "/api/af/start",
         Some(json!({
             "project": h.repo_dir.display().to_string(),
+            "composition": "core-stage1",
             "stageModels": {
                 "plan": { "provider": "claude", "model": "claude-opus-5-5" }
             },
@@ -445,6 +511,7 @@ async fn af_cli_stage_models() {
         Some(json!({
             "project": h_unsup.repo_dir.display().to_string(),
             "provider": "claude",
+            "composition": "core-stage1",
             "stageModels": {
                 "plan": "claude-opus-5-5"
             },
@@ -528,6 +595,12 @@ async fn af_cli_parallel_review() {
     .await;
     assert_eq!(st, StatusCode::OK, "{resp}");
     assert_eq!(h.review_set_count(), 1);
+    let (snap_st, snap) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(snap_st, StatusCode::OK);
+    assert_eq!(
+        snap["capabilities"]["items"]["af.parallel_review"],
+        json!({"state": "unavailable", "reason": "disabled"})
+    );
     let stdin_json: Value =
         serde_json::from_slice(&fs::read(&h.stdin_path).expect("read stdin")).expect("parse stdin");
     assert_eq!(stdin_json["parallel"], json!(true));
@@ -714,6 +787,7 @@ async fn af_cli_effort_max() {
         Some(json!({
             "project": h.repo_dir.display().to_string(),
             "provider": "claude",
+            "composition": "core-stage1",
             "effort": "max",
             "stageModels": { "plan": "claude-opus-5-5" },
             "task": "worker effort max without worker model"
@@ -883,17 +957,20 @@ async fn af_cli_probe_invalid_json() {
     assert_eq!(resp["error"]["reason"], json!("missing_dependency"));
     let (snap_st, snap) = http_req(h.server.port(), Method::GET, "/api/snapshot", None).await;
     assert_eq!(snap_st, StatusCode::OK);
-    for id in ["af.stage_models", "af.parallel_review", "af.effort_max"] {
+    for id in ["af.stage_models", "af.effort_max"] {
         assert_eq!(
             snap["capabilities"]["items"][id],
             json!({"state": "unavailable", "reason": "missing_dependency"}),
             "{id}"
         );
     }
-    assert_eq!(
-        snap["capabilities"]["items"]["af.unverified_start_models"],
-        json!({"state": "unavailable", "reason": "disabled"})
-    );
+    for id in ["af.parallel_review", "af.unverified_start_models"] {
+        assert_eq!(
+            snap["capabilities"]["items"][id],
+            json!({"state": "unavailable", "reason": "disabled"}),
+            "{id}"
+        );
+    }
     h.shutdown().await;
 }
 

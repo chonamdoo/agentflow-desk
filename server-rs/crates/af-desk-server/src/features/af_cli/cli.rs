@@ -382,13 +382,27 @@ pub async fn handle(
                 return Some(stop_err.http_response(ctx.csp_host, ctx.skip_csp));
             }
         }
-        let stage_settings = if op == "start" {
+        let stage_settings = if op == "start" || op == "pm-start" {
             af_desk_db::read_settings_json(ctx.data_dir)
         } else {
             Value::Null
         };
         let stage_overrides = if op == "start" || op == "pm-start" {
-            match parse_stage_model_overrides(&body, &stage_settings, &resolve) {
+            let flow_key_opt = non_empty_body_str(&body, &["composition", "flow"]);
+            let known_steps = match flow_key_opt {
+                Some(flow_key) => {
+                    super::compositions::resolve_composition_step_ids(ctx.data_dir, &cwd, flow_key)
+                        .await
+                }
+                None => None,
+            };
+            match parse_stage_model_overrides(
+                &body,
+                &stage_settings,
+                known_steps.as_deref(),
+                true,
+                &resolve,
+            ) {
                 Ok(overrides) => overrides,
                 Err((code, message)) => {
                     return Some(json_error_opts(
@@ -3568,25 +3582,103 @@ fn normalize_worker_effort_value(raw: &str) -> Result<&str, (&'static str, Strin
     }
 }
 
-pub(crate) fn factory_start_stage_overrides_error(
-    home_dir: &Path,
-    composition: Option<&str>,
-    provider: Option<&str>,
-) -> Option<String> {
-    let comp = composition.map(str::trim).filter(|s| !s.is_empty())?;
-    let settings = af_desk_db::read_settings_json(home_dir);
+pub(crate) struct FactoryStageOverrideParams<'a> {
+    pub(crate) home_dir: &'a Path,
+    pub(crate) repo_path: &'a Path,
+    pub(crate) state_root_override: Option<&'a Path>,
+    pub(crate) isolation_active: bool,
+    pub(crate) probe: &'a super::cli_capabilities::AfCliCapabilityProbe,
+    pub(crate) composition: Option<&'a str>,
+    pub(crate) provider: Option<&'a str>,
+}
+
+pub(crate) async fn apply_factory_stage_overrides(
+    params: FactoryStageOverrideParams<'_>,
+    argv: Vec<String>,
+) -> Result<Vec<String>, (&'static str, String)> {
+    let Some(comp) = params.composition.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(argv);
+    };
+    let settings = af_desk_db::read_settings_json(params.home_dir);
+    let known_steps =
+        super::compositions::resolve_composition_step_ids(params.home_dir, params.repo_path, comp)
+            .await;
     let mut body = serde_json::Map::new();
     body.insert("composition".to_string(), json!(comp));
-    if let Some(prov) = provider.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(prov) = params.provider.map(str::trim).filter(|s| !s.is_empty()) {
         body.insert("provider".to_string(), json!(prov));
     }
-    match parse_stage_model_overrides(&Value::Object(body), &settings, &|_, _| None) {
-        Ok(overrides) if !overrides.is_empty() => {
-            Some("Configured workflow step overrides require verified af.stage_models support before factory start.".to_string())
-        }
-        Err((_, msg)) => Some(msg),
-        Ok(_) => None,
+    let overrides = parse_stage_model_overrides(
+        &Value::Object(body),
+        &settings,
+        known_steps.as_deref(),
+        false,
+        &|_, _| None,
+    )?;
+    if overrides.is_empty() {
+        return Ok(argv);
     }
+    let launch = resolve_af_launch_for_probe(
+        params.home_dir,
+        params.repo_path,
+        params.state_root_override,
+        params.isolation_active,
+    )
+    .await
+    .map_err(|err| ("capability_unavailable", err.message))?;
+    let caps = params
+        .probe
+        .probe_or_cached_with_launch(
+            params.home_dir,
+            params.repo_path,
+            &launch.0,
+            launch.1.as_deref(),
+            params.isolation_active,
+        )
+        .await;
+    let Some(syntax) = caps.stage_model_syntax.filter(|_| {
+        caps.executable_path == launch.0 && caps.stage_models == FeatureSupport::Supported
+    }) else {
+        return Err((
+            "capability_unavailable",
+            "Configured workflow step overrides require verified af.stage_models support before factory start.".to_string(),
+        ));
+    };
+    if overrides
+        .values()
+        .any(|entry| entry.effort.as_deref() == Some("max"))
+        && caps.effort_max != FeatureSupport::Supported
+    {
+        return Err((
+            "capability_unavailable",
+            "Configured workflow step effort=max requires verified af.effort_max support before factory start.".to_string(),
+        ));
+    }
+    if overrides
+        .values()
+        .any(|entry| entry.provider == SupportedProvider::Codex)
+    {
+        return Err((
+            super::start_model::MANAGED_COST_UNOBSERVED,
+            "codex 관리 모드 워커는 비용을 관측하지 않아 단계별 모델 factory start를 부르지 않았습니다.".to_string(),
+        ));
+    }
+    for entry in overrides.values() {
+        crate::policy_shadow::enforce_af_start_policy_with_stop(
+            af_policy::StopInput {
+                host_mode: crate::config::HostMode::Normal,
+                estop: false,
+                scope_paused: false,
+                project_paused: false,
+            },
+            params.home_dir,
+            Some(entry.provider.id()),
+            Some(entry.model.as_str()),
+            Some(params.repo_path),
+        )
+        .map_err(|reason| ("policy_denied", format!("{reason:?}")))?;
+    }
+    Ok(apply_stage_model_overrides(argv, &overrides, syntax))
 }
 
 fn strip_worker_model_effort_flags(argv: Vec<String>) -> Vec<String> {
@@ -3643,6 +3735,7 @@ fn validate_stage_model_entry(
     provider_raw: Option<&str>,
     model_raw: Option<&str>,
     effort_raw: Option<&str>,
+    require_discovered: bool,
     resolve: &dyn Fn(SupportedProvider, &str) -> Option<String>,
 ) -> Result<StageModelOverride, (&'static str, String)> {
     if !is_valid_stage_id(stage_id) {
@@ -3685,7 +3778,19 @@ fn validate_stage_model_entry(
             format!("Stage '{stage_id}' model must not contain '=' or ':'"),
         ));
     }
-    let resolved_model = resolve(provider, raw_model).unwrap_or_else(|| raw_model.to_string());
+    let resolved_model = match resolve(provider, raw_model) {
+        Some(model) => model,
+        None if !require_discovered => raw_model.to_string(),
+        None => {
+            return Err((
+                "invalid_request",
+                format!(
+                    "Stage '{stage_id}' model '{raw_model}' is not in discovered models for provider '{}'",
+                    provider.id()
+                ),
+            ));
+        }
+    };
     if !is_valid_managed_worker_model_name(&resolved_model) {
         return Err((
             "invalid_request",
@@ -3714,11 +3819,12 @@ fn validate_stage_model_entry(
 fn parse_stage_model_overrides(
     body: &Value,
     settings: &Value,
+    known_steps: Option<&[String]>,
+    require_discovered: bool,
     resolve: &dyn Fn(SupportedProvider, &str) -> Option<String>,
 ) -> Result<BTreeMap<String, StageModelOverride>, (&'static str, String)> {
     let default_provider = non_empty_body_str(body, &["provider"]);
     let flow_key_opt = non_empty_body_str(body, &["composition", "flow"]);
-    let known_steps = flow_key_opt.and_then(super::compositions::known_composition_step_ids);
     let explicit_field = body.get("stageModels").or_else(|| body.get("stage_models"));
     if let Some(val) = explicit_field
         && !val.is_null()
@@ -3729,10 +3835,16 @@ fn parse_stage_model_overrides(
                 "Field 'stageModels' must be an object".to_string(),
             ));
         };
+        if !map.is_empty() && known_steps.is_none() {
+            return Err((
+                "invalid_request",
+                "Field 'stageModels' requires a valid known or custom composition to verify stage ids".to_string(),
+            ));
+        }
         let mut out = BTreeMap::new();
         for (raw_stage, spec) in map {
             let stage_id = raw_stage.trim();
-            if let Some(ref allowed_steps) = known_steps
+            if let Some(allowed_steps) = known_steps
                 && !allowed_steps.iter().any(|s| s == stage_id)
             {
                 return Err((
@@ -3749,6 +3861,7 @@ fn parse_stage_model_overrides(
                     default_provider,
                     Some(model),
                     None,
+                    require_discovered,
                     resolve,
                 )?,
                 Value::Object(obj) => {
@@ -3763,6 +3876,7 @@ fn parse_stage_model_overrides(
                         provider_raw,
                         model_raw,
                         effort_raw,
+                        require_discovered,
                         resolve,
                     )?
                 }
@@ -3827,6 +3941,7 @@ fn parse_stage_model_overrides(
             Some(&step.provider),
             Some(model),
             step.effort.as_deref(),
+            require_discovered,
             resolve,
         )?;
         out.insert(stage_id, entry);

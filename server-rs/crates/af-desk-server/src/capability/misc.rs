@@ -291,7 +291,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::AfParallelReview,
         routes: &[],
-        state: af_parallel_review_state,
+        state: disabled,
     },
     Row {
         capability: Capability::AfEffortMax,
@@ -389,14 +389,6 @@ fn af_stage_models_state(probe: &ProbeCtx<'_>) -> State {
         .af_cli_capabilities()
         .map_or(State::Unavailable(Reason::Disabled), |caps| {
             caps.stage_models.to_capability_state()
-        })
-}
-
-fn af_parallel_review_state(probe: &ProbeCtx<'_>) -> State {
-    probe
-        .af_cli_capabilities()
-        .map_or(State::Unavailable(Reason::Disabled), |caps| {
-            caps.parallel_review.to_capability_state()
         })
 }
 
