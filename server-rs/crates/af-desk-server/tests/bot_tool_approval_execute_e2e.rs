@@ -63,6 +63,17 @@ while True:
             wfile.flush()
 "#;
 
+const FAKE_AF: &str = r#"#!/bin/sh
+case "${1:-}" in
+  host) echo 0190a1b2-c3d4-7e5f-8a9b-00000000f00d ;;
+  start)
+    echo start >> '@ROOT@/af-start.log'
+    echo '{"requested":"req-fake","origin":"bot:s","run":"af-run-1"}'
+    echo '{"run":"af-run-1","branch":"af/af-run-1","worktree":"@ROOT@/wt-1"}' ;;
+  *) exit 1 ;;
+esac
+"#;
+
 struct LiveServer {
     child: Child,
     port: u16,
@@ -143,6 +154,15 @@ impl Fixture {
         for dir in ["bin", "home", "lock", "data"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
+        write_executable(
+            &root.join("bin/fake-af"),
+            &FAKE_AF.replace("@ROOT@", &root.display().to_string()),
+        );
+        fs::write(
+            root.join("data/tools.lock.json"),
+            json!({ "schema": 1, "af": { "path": root.join("bin/fake-af") } }).to_string(),
+        )
+        .unwrap();
         fs::write(root.join("token"), TOKEN).unwrap();
         fs::set_permissions(root.join("token"), fs::Permissions::from_mode(0o600)).unwrap();
         for tool in ["xcrun", "emulator"] {
@@ -370,6 +390,96 @@ impl Fixture {
             .lines()
             .filter(|line| *line == needle)
             .count()
+    }
+
+    fn af_starts(&self) -> usize {
+        self.count("af-start.log", "start")
+    }
+
+    async fn create_repo_project(&self) -> String {
+        let repo = self.root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["commit", "-q", "--allow-empty", "-m", "base"][..],
+        ] {
+            let status = af_desk_server::git_env::git_std_command()
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        let (status, body) = self
+            .owner(
+                Method::POST,
+                "/api/projects",
+                Some(json!({ "name": "repo", "path": repo, "defaultBranch": "main" })),
+            )
+            .await;
+        assert!(status.is_success(), "{status} {body}");
+        body["project"]["id"]
+            .as_str()
+            .expect("project id")
+            .to_string()
+    }
+
+    async fn ask_delegation(&self, bot_id: &str, project_id: &str) -> (String, Value) {
+        let mut body = json!({
+            "projectId": project_id,
+            "task": format!("task {}", Uuid::new_v4()),
+            "runId": format!("run-{}", Uuid::new_v4()),
+            "stepId": format!("step-{}", Uuid::new_v4())
+        });
+        let (status, created) = self
+            .owner(
+                Method::POST,
+                &format!("/api/bots/{bot_id}/approvals"),
+                Some(json!({
+                    "runId": body["runId"],
+                    "stepId": body["stepId"],
+                    "actionClass": "af_delegate",
+                    "repoId": project_id,
+                    "task": body["task"]
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let approval = created["approvalId"]
+            .as_str()
+            .expect("approvalId")
+            .to_string();
+        body["approvalId"] = json!(approval);
+        body["policyEpoch"] = created["policyEpoch"].clone();
+        (approval, body)
+    }
+
+    async fn assert_delegates_exactly_once(&self, path: &str, approval: &str, body: &Value) {
+        let before = self.af_starts();
+        let (status, first) = self.owner(Method::POST, path, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["delegated"], true, "{first}");
+        assert_eq!(self.row(approval).status, "consumed");
+        let (status, second) = self.owner(Method::POST, path, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        assert_eq!(second["delegated"], false, "{second}");
+        assert_eq!(
+            second["fallbackReasonCode"], "approval_already_consumed_or_mismatched",
+            "{second}"
+        );
+        assert_eq!(self.af_starts(), before + 1);
     }
 
     fn ios_boots(&self) -> usize {
@@ -807,5 +917,167 @@ async fn approvals_without_a_bot_retry_are_still_consumed_at_once() {
         assert_eq!(executed["status"], "consumed", "{channel}: {executed}");
         let (status, again) = fx.screen_approve(&bot, approval).await;
         assert_eq!(status, StatusCode::CONFLICT, "{channel}: {again}");
+    }
+}
+
+#[tokio::test]
+async fn screen_approval_lets_a_bot_and_a_room_delegate_exactly_once() {
+    let fx = Fixture::start();
+    let bot = fx.create_bot("Delegate Bot", "claude").await;
+    let project = fx.create_repo_project().await;
+    let (status, room) = fx
+        .owner(
+            Method::POST,
+            "/api/bots/rooms",
+            Some(json!({
+                "name": "room",
+                "mode": "coordinator",
+                "members": [bot],
+                "autoRun": false
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{room}");
+    let room_id = room["room"]["roomId"].as_str().expect("roomId");
+
+    for path in [
+        format!("/api/bots/{bot}/delegate-af"),
+        format!("/api/bots/rooms/{room_id}/delegate-af"),
+    ] {
+        let (approval, mut body) = fx.ask_delegation(&bot, &project).await;
+        body["botId"] = json!(bot);
+        let (status, approved) = fx.screen_approve(&bot, &approval).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {approved}");
+        assert_eq!(approved["status"], "approved", "{path}: {approved}");
+        assert_eq!(fx.row(&approval).status, "approved");
+        fx.assert_delegates_exactly_once(&path, &approval, &body)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn simultaneous_screens_leave_one_usable_delegation_approval() {
+    let fx = Fixture::start();
+    let bot = fx.create_bot("Two Screens Bot", "claude").await;
+    let project = fx.create_repo_project().await;
+    let (approval, body) = fx.ask_delegation(&bot, &project).await;
+    let row = fx.row(&approval);
+    let port = fx.port();
+
+    let gate = Arc::new(Barrier::new(8));
+    let screens: Vec<_> = (0..8)
+        .map(|_| {
+            let (gate, bot, approval, row) =
+                (gate.clone(), bot.clone(), approval.clone(), row.clone());
+            tokio::spawn(async move {
+                gate.wait().await;
+                screen_approve(port, TOKEN, &bot, &approval, &row).await
+            })
+        })
+        .collect();
+    let mut accepted = 0;
+    for screen in screens {
+        let (status, answer) = screen.await.unwrap();
+        if status == StatusCode::OK {
+            accepted += 1;
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(answer["error"]["code"], "approval_not_pending_or_expired");
+        }
+    }
+    assert_eq!(accepted, 1);
+    assert_eq!(fx.row(&approval).status, "approved");
+    fx.assert_delegates_exactly_once(&format!("/api/bots/{bot}/delegate-af"), &approval, &body)
+        .await;
+}
+
+#[tokio::test]
+async fn late_decisions_do_not_burn_an_approved_delegation() {
+    let fx = Fixture::start();
+    let bot = fx.create_bot("Late Bot", "claude").await;
+    let project = fx.create_repo_project().await;
+    let phone = fx.pair("mobile:standard").await;
+    let (approval, body) = fx.ask_delegation(&bot, &project).await;
+    let ticket = fx.issue_ticket(&phone, &approval).await;
+    let (status, dispatched) = request(
+        fx.port(),
+        Some(&phone),
+        Method::POST,
+        "/api/bots/tickets/dispatch",
+        Some(json!({ "kind": "ticket", "ticket": ticket })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{dispatched}");
+
+    let late = [
+        ("execute", json!({}), "approval_not_pending_or_expired"),
+        (
+            "execute",
+            json!({ "decision": "deny" }),
+            "approval_already_consumed",
+        ),
+        ("deny", json!({}), "approval_already_consumed"),
+    ];
+    for (route, payload, code) in &late {
+        let path = format!("/api/bots/{bot}/approvals/{approval}/{route}");
+        let (status, answer) = fx.owner(Method::POST, &path, Some(payload.clone())).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{route} {payload}: {answer}");
+        assert_eq!(answer["error"]["code"], *code, "{route} {payload}");
+        assert_eq!(fx.row(&approval).status, "approved", "{route} {payload}");
+    }
+    assert_eq!(fx.af_starts(), 0);
+    fx.assert_delegates_exactly_once(&format!("/api/bots/{bot}/delegate-af"), &approval, &body)
+        .await;
+    for (route, payload, _) in &late {
+        let path = format!("/api/bots/{bot}/approvals/{approval}/{route}");
+        let (status, answer) = fx.owner(Method::POST, &path, Some(payload.clone())).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{route} {payload}: {answer}");
+        assert_eq!(fx.row(&approval).status, "consumed", "{route} {payload}");
+    }
+
+    let (denied, body) = fx.ask_delegation(&bot, &project).await;
+    let path = format!("/api/bots/{bot}/approvals/{denied}/execute");
+    let (status, answer) = fx
+        .owner(Method::POST, &path, Some(json!({ "decision": "deny" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (status, answer) = fx.screen_approve(&bot, &denied).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    let (_, refused) = fx
+        .owner(
+            Method::POST,
+            &format!("/api/bots/{bot}/delegate-af"),
+            Some(body),
+        )
+        .await;
+    assert_eq!(refused["delegated"], false, "{refused}");
+    assert_eq!(fx.row(&denied).status, "denied");
+    assert_eq!(fx.af_starts(), 1);
+}
+
+#[tokio::test]
+async fn other_classes_are_still_consumed_after_they_were_approved() {
+    let fx = Fixture::start();
+    let bot = fx.create_bot("Other Bot", "claude").await;
+    for class in ["write_external", "send"] {
+        let (status, created) = fx
+            .owner(
+                Method::POST,
+                &format!("/api/bots/{bot}/approvals"),
+                Some(json!({
+                    "runId": format!("run-{class}"),
+                    "stepId": format!("step-{class}"),
+                    "actionClass": class
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{class}: {created}");
+        let approval = created["approvalId"].as_str().expect("approvalId");
+        let path = format!("/api/bots/{bot}/approvals/{approval}/approve");
+        let (status, approved) = fx.owner(Method::POST, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{class}: {approved}");
+        let (status, executed) = fx.screen_approve(&bot, approval).await;
+        assert_eq!(status, StatusCode::OK, "{class}: {executed}");
+        assert_eq!(executed["status"], "consumed", "{class}: {executed}");
     }
 }

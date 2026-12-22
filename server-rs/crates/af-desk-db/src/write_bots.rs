@@ -291,6 +291,10 @@ pub fn bot_retries_approved_action(action_id: &str) -> bool {
         .any(|prefix| action_id.starts_with(prefix))
 }
 
+fn bot_consumes_approval_itself(action_id: &str, action_class: &str) -> bool {
+    action_class == ActionClass::AfDelegate.as_str() || bot_retries_approved_action(action_id)
+}
+
 pub struct ConsumeBotApprovalInput<'a> {
     pub bot_id: &'a str,
     pub approval_id: &'a str,
@@ -3823,18 +3827,19 @@ impl DeskDb {
     ) -> Result<Value, DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let action_id: Option<String> = tx
+                let approval: Option<(String, String)> = tx
                     .query_row(
-                        "SELECT action_id FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                        "SELECT action_id, action_class FROM bot_approvals \
+                         WHERE approval_id = ?1 LIMIT 1",
                         [input.approval_id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
                 if intent_spec.is_none()
                     && input.decision == "approve"
-                    && action_id
-                        .as_deref()
-                        .is_some_and(bot_retries_approved_action)
+                    && approval.is_some_and(|(action_id, action_class)| {
+                        bot_consumes_approval_itself(&action_id, &action_class)
+                    })
                 {
                     return approve_bot_retry_on_tx(tx, &input).map(Ok);
                 }
