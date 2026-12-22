@@ -56,6 +56,7 @@ function makeClientWithPr9Capabilities(
     withMaxEffortProvider?: boolean;
     providers?: (baseCapabilities: ProviderInfo["capabilities"]) => ProviderInfo[];
     workflowDefaults?: Record<string, AfWorkflowModelDefault>;
+    utilityProvider?: string;
   },
 ) {
   const client = createMockClient();
@@ -118,15 +119,17 @@ function makeClientWithPr9Capabilities(
       ...snap,
       capabilities: { schema: 1, items },
       runner: { ...snap.runner, providers },
-      settings: extra?.workflowDefaults
-        ? {
-            ...snap.settings,
-            af: {
-              ...snap.settings.af,
-              workflowDefaults: extra.workflowDefaults,
-            },
-          }
-        : snap.settings,
+      settings: {
+        ...snap.settings,
+        af: {
+          ...snap.settings.af,
+          ...(extra?.workflowDefaults ? { workflowDefaults: extra.workflowDefaults } : {}),
+        },
+        utilityModel: {
+          ...snap.settings.utilityModel,
+          ...(extra?.utilityProvider ? { provider: extra.utilityProvider } : {}),
+        },
+      },
     };
   });
   return {
@@ -928,5 +931,54 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     enabledPalette.unmount();
     expect(disabled.getSnapshotSpy).toHaveBeenCalledTimes(3);
     expect(enabled.getSnapshotSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("offers side-job models only from providers that report one-shot calls, whatever their id", async () => {
+    const { client, waitLoaded } = makeClientWithPr9Capabilities(true, {
+      providers: (base) => [
+        {
+          id: "future-a",
+          displayName: "Future A",
+          capabilities: { ...base, oneShot: true },
+          models: [{ id: "a-1", label: "Model A1", efforts: [] }],
+        },
+        {
+          id: "future-b",
+          displayName: "Future B",
+          capabilities: { ...base, oneShot: false },
+          models: [{ id: "b-1", label: "Model B1", efforts: [] }],
+        },
+      ],
+    });
+    const patch = vi.spyOn(client, "updateSettings");
+    renderWithClient(<UtilitySettings />, client, { withRouter: true });
+    await waitLoaded();
+    fireEvent.click(await screen.findByRole("button", { name: /Auto \(no model\)/ }));
+    const option = await screen.findByText("Model A1");
+    expect(screen.queryByText("Future B")).toBeNull();
+    expect(screen.queryByText("Model B1")).toBeNull();
+    fireEvent.click(option);
+    await waitFor(() =>
+      expect(patch).toHaveBeenCalledWith({
+        utilityModel: { provider: "future-a", model: "a-1" },
+      }),
+    );
+  });
+
+  it("says why a saved provider without one-shot calls runs no side jobs", async () => {
+    const { client, waitLoaded } = makeClientWithPr9Capabilities(true, {
+      providers: (base) => [
+        {
+          id: "future-b",
+          displayName: "Future B",
+          capabilities: { ...base, oneShot: false },
+          models: [{ id: "b-1", label: "Model B1", efforts: [] }],
+        },
+      ],
+      utilityProvider: "future-b",
+    });
+    renderWithClient(<UtilitySettings />, client, { withRouter: true });
+    await waitLoaded();
+    expect(await screen.findByText(/Future B can't run side jobs/)).toBeTruthy();
   });
 });

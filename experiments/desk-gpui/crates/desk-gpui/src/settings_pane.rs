@@ -751,6 +751,7 @@ pub struct SettingsPane {
     response_style_ui: ResponseStyleUiState,
     pub server_version: String,
     pub raw_providers: Vec<PickerProvider>,
+    one_shot_provider_ids: Vec<String>,
     pub role_providers: Vec<PickerProvider>,
     pub projects: Vec<Project>,
     pub project_ci_env: HashMap<String, bool>,
@@ -823,6 +824,7 @@ impl SettingsPane {
             response_style_ui: ResponseStyleUiState::default(),
             server_version: String::new(),
             raw_providers: Vec::new(),
+            one_shot_provider_ids: Vec::new(),
             role_providers: Vec::new(),
             projects: Vec::new(),
             project_ci_env: HashMap::new(),
@@ -1031,6 +1033,7 @@ impl SettingsPane {
             self.sync_compaction_input();
         }
         self.raw_providers = parse_picker_providers(raw_providers);
+        self.one_shot_provider_ids = Self::one_shot_provider_ids(raw_providers);
         self.role_providers = crate::model_picker::parse_picker_providers_with_settings(
             raw_providers,
             &self.settings.models,
@@ -2078,6 +2081,21 @@ impl SettingsPane {
         controls
     }
 
+    fn one_shot_provider_ids(providers: &[ProviderInfo]) -> Vec<String> {
+        providers
+            .iter()
+            .filter(|p| p.capabilities.get("oneShot").and_then(Value::as_bool) == Some(true))
+            .map(|p| p.id.clone())
+            .collect()
+    }
+
+    fn enabled_one_shot_providers(&self) -> Vec<&PickerProvider> {
+        self.enabled_raw_providers()
+            .into_iter()
+            .filter(|p| self.one_shot_provider_ids.contains(&p.id))
+            .collect()
+    }
+
     fn resolve_next_utility_model_choice(
         capabilities: Option<&Capabilities>,
         current_provider: &str,
@@ -2108,7 +2126,7 @@ impl SettingsPane {
     }
 
     fn cycle_utility_provider(&mut self, cx: &mut Context<Self>) {
-        let enabled = self.enabled_raw_providers();
+        let enabled = self.enabled_one_shot_providers();
         let Some((next_provider, next_model)) = Self::resolve_next_utility_model_choice(
             self.capabilities.as_ref(),
             &self.settings.utility_model.provider,
@@ -3620,10 +3638,17 @@ impl SettingsPane {
                 "보조(Utility) 모델",
                 Some("제목·후속 제안·요약에 쓸 모델입니다. auto에서는 모델을 부르지 않습니다."),
             );
+            let util_detail = match self.raw_providers.iter().find(|p| p.id == util_prov) {
+                Some(p) if !self.one_shot_provider_ids.contains(&p.id) => format!(
+                    "현재: {} · 단발 글 호출을 지원하지 않아 모델을 부르지 않습니다. 다른 모델을 고르세요.",
+                    p.display_name
+                ),
+                _ => format!("현재: {util_prov} · {util_model}"),
+            };
             util_card = util_card.child(Self::render_setting_row(
                 palette,
                 "보조 모델 선택",
-                Some(format!("현재: {util_prov} · {util_model}")),
+                Some(util_detail),
                 Self::render_action_button(
                     "settings-utility-provider-cycle",
                     format!("전환: {util_prov}"),
@@ -6383,7 +6408,7 @@ pub fn measure_settings_pane_layout_in_window(
         ProviderInfo {
             id: "claude".to_string(),
             display_name: "Claude".to_string(),
-            capabilities: json!({ "reasoningEffort": true }),
+            capabilities: json!({ "reasoningEffort": true, "oneShot": true }),
             models: vec![
                 json!({
                     "id": "opus",
@@ -7131,6 +7156,13 @@ pub fn measure_settings_pane_layout_in_window(
             enabled_ok.settings.utility_model.provider
         ));
     }
+    gated_pane.update(cx, |p, cx| p.cycle_utility_provider(cx));
+    if gated_pane.read(cx).settings.utility_model.provider != "auto" {
+        return Err(
+            "SettingsPane must not offer providers without one-shot calls as utility model"
+                .to_string(),
+        );
+    }
 
     Ok(measurements)
 }
@@ -7740,6 +7772,24 @@ mod tests {
         assert_eq!(
             SettingsPane::resolve_next_utility_model_choice(Some(&enabled_caps), "auto", &refs),
             Some(("claude".to_string(), Some("sonnet".to_string())))
+        );
+    }
+
+    #[test]
+    fn utility_model_choices_follow_the_one_shot_flag_for_unknown_providers() {
+        let info = |id: &str, capabilities| ProviderInfo {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            capabilities,
+            models: Vec::new(),
+        };
+        assert_eq!(
+            SettingsPane::one_shot_provider_ids(&[
+                info("future-a", json!({ "oneShot": true })),
+                info("future-b", json!({ "oneShot": false })),
+                info("future-c", json!({})),
+            ]),
+            ["future-a"]
         );
     }
 

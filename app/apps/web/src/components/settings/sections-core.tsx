@@ -561,16 +561,27 @@ export function UtilitySettings() {
     ],
   ] as const;
   const utilityAuto = settings.utilityModel.provider === "auto";
+  const capable = providers.filter((p) => p.capabilities.oneShot === true);
+  const incapable = providers.find(
+    (p) => p.id === settings.utilityModel.provider && p.capabilities.oneShot !== true,
+  );
   return (
     <div data-testid="settings-utility-model-section">
       <SettingsSection
         title="Utility model"
         description="A model you pick for side jobs. Runs through an installed provider, no extra API key. On Auto no model runs: titles come from the reply text, and suggestions and summaries are skipped."
       >
-        <SettingRow label="Model">
+        <SettingRow
+          label="Model"
+          help={
+            incapable
+              ? `${incapable.displayName} can't run side jobs: it lacks one-shot text calls. No model runs until you pick another.`
+              : "Only providers that support one-shot text calls are listed."
+          }
+        >
           <div className="rounded-lg border border-border px-[var(--s1u)] py-0.5">
             <ModelPicker
-              providers={providers}
+              providers={capable}
               align="end"
               effort={false}
               placeholder="Auto (no model)"
