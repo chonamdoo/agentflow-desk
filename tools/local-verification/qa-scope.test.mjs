@@ -59,6 +59,8 @@ const risk = [
 
 const policy = [
   ['managed hook settings',change('.claude/settings.json'),all],
+  ['managed codex hook settings',change('.codex/hooks.json'),all],
+  ['managed agy hook settings',change('.agents/hooks.json'),all],
   ['root instructions',change('AGENTS.md'),all],
   ['nested instructions',change('app/AGENTS.md'),all],
   ['review rules',change('REVIEW.md'),all],

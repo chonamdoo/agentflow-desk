@@ -166,15 +166,7 @@ export function dispatchBotChatMessageEvent(event: BotChatMessageEvent): void {
 export function dispatchBotChatProgressEvent(event: BotChatProgressEvent): void {
   const parsed = BotChatProgressEventSchema.safeParse(event);
   if (!parsed.success) return;
-  if (recordBotChatProgress(parsed.data)) {
-    useBotConversationStopStore
-      .getState()
-      .observeActiveTurn(
-        parsed.data.payload.botId,
-        parsed.data.payload.conversationId,
-        parsed.data.payload.messageId,
-      );
-  }
+  recordBotChatProgress(parsed.data);
   for (const listener of botChatProgressListeners) listener(parsed.data);
 }
 
@@ -463,15 +455,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         payload: botChatProgress.data.payload,
         ts: botChatProgress.data.ts,
       };
-      if (recordBotChatProgress(event)) {
-        useBotConversationStopStore
-          .getState()
-          .observeActiveTurn(
-            event.payload.botId,
-            event.payload.conversationId,
-            event.payload.messageId,
-          );
-      }
+      recordBotChatProgress(event);
       for (const listener of botChatProgressListeners) listener(event);
       return;
     }

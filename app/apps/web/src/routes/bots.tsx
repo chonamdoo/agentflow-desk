@@ -1039,9 +1039,6 @@ function ScopedBotsPage({
           ) {
             return;
           }
-          useBotConversationStopStore
-            .getState()
-            .observeActiveTurn(botId, conversationId, messageId);
           setStreamingMessageByBotId((prev) => {
             const current = prev[botId];
             if (current && current.messageId === messageId) {
@@ -1546,6 +1543,8 @@ function ScopedBotsPage({
         (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
           ? `web-${crypto.randomUUID()}`
           : `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+      const stopSendToken = useBotConversationStopStore.getState().beginSend(botId);
+      let ownAnswer: BotChatMessageRow | null = null;
       try {
         const outcome = await dispatchBotMessageOrFallback(botId, trimmed, {
           conversationId: currentConversationId,
@@ -1557,11 +1556,7 @@ function ScopedBotsPage({
         });
         if (outcome.kind === "chat") {
           const chatResult = outcome.result;
-          if (authEpoch === getComposerDraftAuthEpoch()) {
-            useBotConversationStopStore
-              .getState()
-              .reconcileTranscript(botId, chatResult.conversationId, [chatResult.assistantMessage]);
-          }
+          ownAnswer = chatResult.assistantMessage;
           if (mountedRef.current) {
             const currentTranscript =
               botTranscriptsRef.current[botId] ?? createEmptyBotTranscript(botId);
@@ -1581,9 +1576,6 @@ function ScopedBotsPage({
             triggerRefresh();
           }
           return true;
-        }
-        if (authEpoch === getComposerDraftAuthEpoch()) {
-          useBotConversationStopStore.getState().dropIntent(botId, currentConversationId);
         }
         if (outcome.kind === "error" && outcome.statusCode === 401) {
           if (authEpoch === getComposerDraftAuthEpoch()) {
@@ -1611,6 +1603,9 @@ function ScopedBotsPage({
         }
         return true;
       } finally {
+        useBotConversationStopStore
+          .getState()
+          .endSend(stopSendToken, authEpoch === getComposerDraftAuthEpoch() ? ownAnswer : null);
         if (mountedRef.current) {
           setBotRunBusy(botId, false);
         } else {
