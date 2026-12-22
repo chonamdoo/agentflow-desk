@@ -1551,6 +1551,7 @@ pub enum SessionReseedReason {
     PriorTurnPoisoned,
     AccountChanged,
     OneShotQuoteIsolation,
+    IdleCacheExpired,
 }
 
 /// Outcome of evaluating whether a session turn should keep `--resume` or reseed cleanly.
@@ -5248,9 +5249,42 @@ async fn resolve_role_prompt_for_session(
 
 #[derive(Debug, Clone)]
 struct PendingAutoCompactionRecord {
+    reason: &'static str,
     owner: &'static str,
     threshold_tokens: Option<i64>,
     context_tokens: Option<i64>,
+}
+
+fn evaluate_idle_compaction_record(
+    db: &DeskDb,
+    data_dir: &Path,
+    session_id: &str,
+    turn_id: &str,
+    context_window_tokens: Option<i64>,
+) -> Option<PendingAutoCompactionRecord> {
+    if crate::mcp_schema_compat::is_class_b_off() {
+        return None;
+    }
+    let policy = af_desk_db::idle_compaction::read_idle_compaction_policy(Some(data_dir))?;
+    let status = db
+        .evaluate_idle_compaction(
+            policy,
+            af_desk_db::idle_compaction::IdleCompactionQuery {
+                session_id,
+                exclude_turn_id: Some(turn_id),
+                context_window_tokens,
+                now_ms: chrono::Utc::now().timestamp_millis(),
+            },
+        )
+        .ok()?;
+    (status.verdict == af_desk_db::idle_compaction::IdleCompactionVerdict::Ready).then_some(
+        PendingAutoCompactionRecord {
+            reason: af_desk_db::idle_compaction::IDLE_COMPACTION_REASON,
+            owner: af_desk_db::idle_compaction::IDLE_COMPACTION_OWNER,
+            threshold_tokens: status.min_used_tokens,
+            context_tokens: status.used_tokens,
+        },
+    )
 }
 
 async fn resolve_session_resume_decision(
@@ -5396,14 +5430,32 @@ async fn resolve_session_resume_decision(
         {
             decision.use_structured_handoff = true;
         }
-        let pending_compaction = (decision.reseed_reason
+        let mut pending_compaction = (decision.reseed_reason
             == Some(SessionReseedReason::ContextThresholdExceeded))
         .then_some(PendingAutoCompactionRecord {
+            reason: "threshold_exceeded",
             owner: resolved.owner,
             threshold_tokens: resolved.threshold_tokens,
             context_tokens: observed_compaction_tokens,
         });
-        Ok((decision, prev_last_context_tokens, pending_compaction))
+        let mut drop_baseline_tokens = prev_last_context_tokens;
+        if d.idle_compaction_explains_context_drop(&sid, prev_last_context_tokens)? {
+            drop_baseline_tokens = None;
+        }
+        if decision.reseed_reason.is_none()
+            && decision.effective_resume_token.is_some()
+            && let Some(record) =
+                evaluate_idle_compaction_record(d, &data_dir_owned, &sid, &tid, known_window)
+        {
+            decision = SessionResumeDecision {
+                effective_resume_token: None,
+                reseed_reason: Some(SessionReseedReason::IdleCacheExpired),
+                use_structured_handoff: true,
+            };
+            pending_compaction = Some(record);
+            drop_baseline_tokens = None;
+        }
+        Ok((decision, drop_baseline_tokens, pending_compaction))
     })
     .await
 }
@@ -9020,7 +9072,7 @@ pub fn spawn_session_turn_with_provenance(
             1
         };
 
-        let (mut resume_decision, prev_last_context_tokens, pending_compaction) =
+        let (mut resume_decision, prev_last_context_tokens, mut pending_compaction) =
             match resolve_session_resume_decision(
                 &db,
                 &data_dir,
@@ -9075,6 +9127,9 @@ pub fn spawn_session_turn_with_provenance(
         };
         let has_one_shot_quotes = initial_quote_block.is_some();
         if has_one_shot_quotes {
+            if resume_decision.reseed_reason == Some(SessionReseedReason::IdleCacheExpired) {
+                pending_compaction = None;
+            }
             resume_decision = SessionResumeDecision {
                 effective_resume_token: None,
                 reseed_reason: Some(SessionReseedReason::OneShotQuoteIsolation),
@@ -9090,7 +9145,7 @@ pub fn spawn_session_turn_with_provenance(
                     let _ = d.record_session_compaction_event(
                         &sid_clear,
                         false,
-                        "threshold_exceeded",
+                        rec.reason,
                         rec.owner,
                         rec.threshold_tokens,
                         rec.context_tokens,

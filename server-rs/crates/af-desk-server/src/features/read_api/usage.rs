@@ -177,7 +177,14 @@ pub async fn handle(
         })
         .await;
         return Some(match res {
-            Ok(summary) => json_response_opts(StatusCode::OK, &summary, ctx.csp_host, ctx.skip_csp),
+            Ok(mut summary) => {
+                if crate::mcp_schema_compat::is_class_b_off()
+                    && let Some(context) = summary.context_usage.as_mut()
+                {
+                    context.compaction.idle = None;
+                }
+                json_response_opts(StatusCode::OK, &summary, ctx.csp_host, ctx.skip_csp)
+            }
             Err(err) => db_error_response(err, ctx),
         });
     }

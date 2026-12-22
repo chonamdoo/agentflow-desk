@@ -272,6 +272,27 @@ describe("usage contracts", () => {
     expect(parsedPositive.latestTurnContextTokens).toBe(150_000);
     expect(parsedPositive.contextUsage?.usedTokens).toBe(150_000);
     expect(parsedPositive.contextUsage?.compaction.wouldTrigger).toBe(true);
+    expect(parsedPositive.contextUsage?.compaction.idle).toBeUndefined();
+
+    const idleWire = {
+      owner: "user",
+      source: "user_idle_setting",
+      minUsedPercent: 50,
+      minUsedTokens: 100_000,
+      cacheLifetimeMs: 3_600_000,
+      wouldTrigger: false,
+      blockedReason: "cache_alive",
+      idleCompactCount: 1,
+    };
+    const withIdle = (idle: unknown) => ({
+      ...observedPositiveWire,
+      contextUsage: {
+        ...observedPositiveWire.contextUsage,
+        compaction: { ...observedPositiveWire.contextUsage.compaction, idle },
+      },
+    });
+    expect(SessionUsage.parse(withIdle(idleWire)).contextUsage?.compaction.idle).toEqual(idleWire);
+    expect(SessionUsage.safeParse(withIdle({ ...idleWire, minUsedPercent: 39 })).success).toBe(false);
 
     const botDeskWindowWire = {
       ...observedPositiveWire,

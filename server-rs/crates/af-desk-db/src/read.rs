@@ -3048,6 +3048,7 @@ impl DeskDb {
                         desk_compact_count: counts.desk_compact_count,
                         provider_compact_count: counts.provider_compact_count,
                         count_status: Some(count_status.to_string()),
+                        idle: None,
                     },
                 }
             } else {
@@ -3098,6 +3099,22 @@ impl DeskDb {
                     _ => None,
                 };
                 let counts = read_session_compaction_counts_on_conn(conn, session_id)?;
+                let idle = match crate::idle_compaction::read_idle_compaction_policy(self.data_dir()) {
+                    Some(policy) => Some(
+                        crate::idle_compaction::evaluate_idle_compaction_on_conn(
+                            conn,
+                            policy,
+                            crate::idle_compaction::IdleCompactionQuery {
+                                session_id,
+                                exclude_turn_id: None,
+                                context_window_tokens,
+                                now_ms: chrono::Utc::now().timestamp_millis(),
+                            },
+                        )?
+                        .into_summary(would_trigger, counts.idle_compact_count),
+                    ),
+                    None => None,
+                };
                 let split_sum = counts
                     .desk_compact_count
                     .saturating_add(counts.provider_compact_count);
@@ -3135,6 +3152,7 @@ impl DeskDb {
                         desk_compact_count: counts.desk_compact_count,
                         provider_compact_count: counts.provider_compact_count,
                         count_status: Some(session_count_status.to_string()),
+                        idle,
                     },
                 }
             };

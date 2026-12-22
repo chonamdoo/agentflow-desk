@@ -296,6 +296,18 @@ export const SubagentCost = z.object({
 });
 export type SubagentCost = z.infer<typeof SubagentCost>;
 
+export const SessionIdleCompaction = z.object({
+  owner: z.literal("user"),
+  source: z.literal("user_idle_setting"),
+  minUsedPercent: z.int().min(40).max(90),
+  minUsedTokens: z.int().nonnegative().nullable(),
+  cacheLifetimeMs: z.int().positive().nullable(),
+  wouldTrigger: z.boolean().nullable(),
+  blockedReason: z.string().min(1).nullable(),
+  idleCompactCount: z.int().nonnegative(),
+});
+export type SessionIdleCompaction = z.infer<typeof SessionIdleCompaction>;
+
 export const SessionCompactionPolicy = z.object({
   owner: CompactionOwner,
   source: CompactionSource,
@@ -312,6 +324,7 @@ export const SessionCompactionPolicy = z.object({
   deskCompactCount: z.int().nonnegative().optional(),
   providerCompactCount: z.int().nonnegative().optional(),
   countStatus: CompactionCountStatus.nullable().optional(),
+  idle: SessionIdleCompaction.optional(),
 });
 export type SessionCompactionPolicy = z.infer<typeof SessionCompactionPolicy>;
 
