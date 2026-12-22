@@ -605,12 +605,19 @@ test("#2377 short home screen tightens the suggestion menu above the target row"
   const server = await startE2eServer({ pinPath: true, env: withClaudeDiscovery });
   try {
     await api(server, page, "POST", "/setup/complete", {});
+    const { project } = await api<{ project: { id: string } }>(server, page, "POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
     await page.goto(server.launchUrl);
     await page.setViewportSize({ width: 320, height: 541 });
     await page.goto(`${server.url}/`);
     const composer = page.locator(".voice-composer");
+    const field = composer.locator(".message-body");
+    await field.fill("/pm");
+    await page.getByTestId("home-project-target-select").selectOption(project.id);
+    await expect(field).toHaveValue("");
     await expect(composer.locator(".message-above")).toBeVisible();
-    await composer.locator(".message-body").fill("/");
+    await field.fill("/");
     const menu = composer.locator(".candidate-menu");
     const title = menu.locator(".candidate-title");
     await expect(menu).toBeVisible();
@@ -621,7 +628,10 @@ test("#2377 short home screen tightens the suggestion menu above the target row"
       await page.setViewportSize({ width: 320, height });
       await expect(menu).toHaveCSS("margin-bottom", margin);
       await expect(title).toHaveCSS("padding-top", padding);
-      await page.screenshot({ path: info.outputPath(`home-menu-${height}.png`) });
+      await page.screenshot({
+        path: info.outputPath(`home-menu-${height}.png`),
+        animations: "disabled",
+      });
     }
   } finally {
     await server.stop();
