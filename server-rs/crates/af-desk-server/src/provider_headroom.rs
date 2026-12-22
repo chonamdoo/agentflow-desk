@@ -341,6 +341,32 @@ pub(crate) fn verify_headroom_selection_on_db(
     Ok(())
 }
 
+pub(crate) struct AppliedHeadroomSelection {
+    pub project_id: Option<String>,
+    pub provider: String,
+    pub explicit_account_id: Option<String>,
+    pub selection: NewTaskHeadroomSelection,
+}
+
+impl AppliedHeadroomSelection {
+    pub(crate) fn verify_on_db(
+        &self,
+        db: &DeskDb,
+        data_dir: &Path,
+        now: DateTime<Utc>,
+    ) -> Result<(), DbError> {
+        verify_headroom_selection_on_db(
+            db,
+            data_dir,
+            self.project_id.as_deref(),
+            &self.provider,
+            self.explicit_account_id.as_deref(),
+            &self.selection,
+            now,
+        )
+    }
+}
+
 fn excluded_candidate(
     provider: &str,
     eligibility: HeadroomEligibility,

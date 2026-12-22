@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -993,6 +994,100 @@ async fn headroom_selection_rejects_mismatch_unsupported_stale_default_change_an
         count_lines(&call_log),
         0,
         "no rejected session may spawn CLI"
+    );
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn headroom_selection_rechecks_at_creation_when_auth_generation_changes_after_validation() {
+    let root = TempRoot::new("recheck-create");
+    let srv = start_server(&root).await;
+    let port = srv.port();
+    let project_id = create_project(port, &root, "proj-recheck").await;
+    seed_two_verified_providers(&srv, &root, 20.0, 70.0);
+
+    let (_, h_res) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/usage/limits?headroom=new_task&projectId={project_id}"),
+        TEST_TOKEN,
+        None,
+    )
+    .await;
+    let create_body = json!({
+        "projectId": project_id,
+        "role": "agent",
+        "provider": "codex",
+        "accountId": "acc-codex-a",
+        "cwd": root.repo_dir().display().to_string(),
+        "headroomSelection": selection_from_headroom(&h_res["headroom"], "codex")
+    });
+    let (st_control, control) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        TEST_TOKEN,
+        Some(create_body.clone()),
+    )
+    .await;
+    assert_eq!(st_control, StatusCode::CREATED, "{control}");
+
+    let state = srv.state();
+    let db = state.db.as_ref().expect("db");
+    let sessions_before = db
+        .list_sessions(None, None, None, true)
+        .expect("sessions before")
+        .len();
+
+    let probes_path = root.data_dir().join("provider-account-probes.json");
+    let valid_probes = fs::read_to_string(&probes_path).expect("read probes");
+    let staged_dir = root.path().join("staged");
+    fs::create_dir_all(&staged_dir).expect("staged dir");
+    let mut changed_probes = BTreeMap::new();
+    changed_probes.insert(
+        "acc-codex-a".to_string(),
+        verified_probe("subj-codex-a", 3, "ready", "verified"),
+    );
+    changed_probes.insert(
+        "acc-agy-a".to_string(),
+        verified_probe("subj-agy-a", 1, "ready", "verified"),
+    );
+    write_probes(&staged_dir, changed_probes);
+    let staged_path = staged_dir.join("provider-account-probes.json");
+    fs::remove_file(&probes_path).expect("remove probes");
+    let mkfifo_status = std::process::Command::new("mkfifo")
+        .arg(&probes_path)
+        .status()
+        .expect("run mkfifo");
+    assert!(mkfifo_status.success(), "mkfifo failed");
+    let feeder = std::thread::spawn(move || {
+        let mut pipe = fs::OpenOptions::new()
+            .write(true)
+            .open(&probes_path)
+            .expect("open probes pipe");
+        fs::rename(&staged_path, &probes_path).expect("swap probes");
+        pipe.write_all(valid_probes.as_bytes())
+            .expect("write valid probes");
+    });
+
+    let (st_changed, changed) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        TEST_TOKEN,
+        Some(create_body),
+    )
+    .await;
+    assert_eq!(st_changed, StatusCode::CONFLICT, "{changed}");
+    assert_eq!(changed["error"]["code"], "headroom_changed");
+    feeder.join().expect("probe feeder");
+    assert_eq!(
+        db.list_sessions(None, None, None, true)
+            .expect("sessions after")
+            .len(),
+        sessions_before,
+        "a changed recommendation must not create a session"
     );
 
     srv.shutdown().await;
