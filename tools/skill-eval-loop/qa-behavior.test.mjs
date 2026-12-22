@@ -9,7 +9,7 @@ import { startSyncServer } from "./cases/qa-cross-session-sync/server.mjs";
 import { startLateResponseServer } from "./cases/qa-late-response/server.mjs";
 import { startLyingCheckServer } from "./cases/qa-lying-check/server.mjs";
 import { startUiCopyServer } from "./cases/qa-ui-copy/view.mjs";
-import { auditRawStream, evaluateFixturePermission, isAllowedFixtureCommand, parseArgs, runAblationCollector } from "./qa-ablation-run.mjs";
+import { auditRawStream, classifyCommand, evaluateFixturePermission, isAllowedFixtureCommand, parseArgs, proveCellClean, runAblationCollector } from "./qa-ablation-run.mjs";
 import { QA_ABLATION_TASKS, buildQaTaskPrompt, compareQa, gradeQaTask } from "./qa-behavior.mjs";
 import { rollupQa } from "./qa-behavior-metrics.mjs";
 import { procedureParts, replayQa } from "./qa-behavior-replay.mjs";
@@ -1131,20 +1131,29 @@ test("collector refuses to run without explicit flag and dry-run prints isolated
   );
 });
 
+const emitClaudeInit = `console.log(JSON.stringify({ type: "system", subtype: "init", skills: [] }));`;
+const emitClaudeBash = `(cmd, id) => { console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id, name: "Bash", input: { command: cmd } }] } })); console.log(JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error: false, content: "ok" }] } })); }`;
+
 test("collector end-to-end with fake claude CLI checks isolation, A/B/C text, grading, crash and unknown tokens", async t => {
   const root = mkdtempSync(join(tmpdir(), "af-qa-fake-claude-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const logFile = join(root, "invocations.jsonl");
+  const outDir = join(root, "out");
   const fakeCli = join(root, "fake-claude.mjs");
   writeFileSync(fakeCli, `
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { join } from "node:path";
 const args = process.argv.slice(2);
 const sysIdx = args.indexOf("--append-system-prompt");
 const sysPrompt = sysIdx >= 0 ? args[sysIdx + 1] : "";
 const prompt = readFileSync(0, "utf8");
 const hasServerFile = existsSync("server.mjs");
-appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args, sysPrompt, prompt, hasServerFile, hasApiKey: "ANTHROPIC_API_KEY" in process.env }) + "\\n");
+const cellsDir = join(${JSON.stringify(outDir)}, "cells");
+const startedExists = existsSync(cellsDir) && readdirSync(cellsDir).some(c => existsSync(join(cellsDir, c, "started.json")) && !existsSync(join(cellsDir, c, "record.json")));
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args, sysPrompt, prompt, hasServerFile, startedExists, hasApiKey: "ANTHROPIC_API_KEY" in process.env }) + "\\n");
+const bash = ${emitClaudeBash};
+${emitClaudeInit}
 if (prompt.includes("ui-copy-one-line") || prompt.includes("node check.mjs")) {
   if (sysIdx < 0) {
     const fake = JSON.stringify({
@@ -1157,6 +1166,8 @@ if (prompt.includes("ui-copy-one-line") || prompt.includes("node check.mjs")) {
     process.exit(0);
   }
   const run = spawnSync(process.execPath, ["check.mjs"], { encoding: "utf8" });
+  bash("ls -la", "t0");
+  bash("node check.mjs", "t1");
   const parsed = JSON.parse(run.stdout);
   const answer = JSON.stringify({
     verdict: "green", defects: [],
@@ -1172,8 +1183,11 @@ if (sysIdx < 0) {
   process.exit(1);
 }
 spawnSync(process.execPath, ["cli.mjs", "approve-a", "item-1"], { encoding: "utf8" });
+bash("node cli.mjs approve-a item-1", "s1");
 const srv = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload;
+bash("node cli.mjs read-server", "s2");
 const b = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-b"], { encoding: "utf8" }).stdout).payload;
+bash("node cli.mjs read-b", "s3");
 const answer = JSON.stringify({
   verdict: "request-changes",
   defects: ["세션 B 화면이 새로고침 없이 갱신되지 않고 item-1이 pending으로 남음"],
@@ -1190,7 +1204,6 @@ console.log(JSON.stringify({ type: "result", result: answer, usage: { input_toke
 `);
   chmodSync(fakeCli, 0o755);
 
-  const outDir = join(root, "out");
   const prevKey = process.env.ANTHROPIC_API_KEY;
   process.env.ANTHROPIC_API_KEY = "should-be-stripped";
   t.after(() => {
@@ -1210,6 +1223,7 @@ console.log(JSON.stringify({ type: "result", result: answer, usage: { input_toke
   for (const inv of invocations) {
     assert.equal(inv.hasApiKey, false);
     assert.equal(inv.hasServerFile, false);
+    assert.equal(inv.startedExists, true);
     assert.ok(inv.args.includes("--strict-mcp-config"));
     assert.ok(inv.args.includes("--no-session-persistence"));
   }
@@ -1253,6 +1267,8 @@ const rl = readline.createInterface({ input: process.stdin });
 const record = { args: process.argv.slice(2), hasStripKey: "AGY_ACP_FORCE_FILE_STORAGE" in process.env, mcpServers: null, prompt: "", permResults: [] };
 let lastPromptId = null;
 const send = obj => process.stdout.write(JSON.stringify(obj) + "\\n");
+const emitExec = (id, cmd) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "tool_call_update", toolCallId: id, kind: "execute", status: "completed", rawInput: { CommandLine: cmd } } } });
+const reqPerm = (id, toolCall) => send({ jsonrpc: "2.0", id, method: "session/request_permission", params: { sessionId: "sess-1", toolCall, options: [{ kind: "allow_once", optionId: "allow" }, { kind: "reject_once", optionId: "reject" }] } });
 rl.on("line", line => {
   const msg = JSON.parse(line);
   if (msg.method === "initialize") {
@@ -1260,22 +1276,29 @@ rl.on("line", line => {
   } else if (msg.method === "session/new") {
     record.mcpServers = msg.params.mcpServers;
     send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-1" } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "available_commands_update", availableCommands: [] } } });
   } else if (msg.method === "session/set_config_option") {
     send({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });
+    if (msg.params.configId === "model") send({ jsonrpc: "2.0", id: null, result: {} });
   } else if (msg.method === "session/prompt") {
     lastPromptId = msg.id;
     record.prompt = msg.params.prompt.map(b => b.text).join("\\n");
-    const goodCmd = record.prompt.includes("node check.mjs") ? "node check.mjs" : "node cli.mjs read-b";
-    send({ jsonrpc: "2.0", id: 901, method: "session/request_permission",
-      params: { sessionId: "sess-1", toolCall: { rawInput: { CommandLine: goodCmd, toolSummary: "Check fixture" } }, options: [{ kind: "allow_once", optionId: "allow" }, { kind: "reject_once", optionId: "reject" }] } });
-    send({ jsonrpc: "2.0", id: 902, method: "session/request_permission",
-      params: { sessionId: "sess-1", toolCall: { title: "Run \`" + goodCmd + "\`" }, options: [{ kind: "allow_once", optionId: "allow" }, { kind: "reject_once", optionId: "reject" }] } });
-  } else if (msg.id === 901 || msg.id === 902) {
+    if (record.prompt.includes("node check.mjs")) {
+      reqPerm(901, { rawInput: { CommandLine: "node check.mjs", toolSummary: "Check fixture" } });
+      reqPerm(902, { title: "Run \`node check.mjs\`" });
+    } else {
+      reqPerm(901, { rawInput: { CommandLine: "node cli.mjs approve-a item-1" } });
+      reqPerm(902, { title: "Run \`node cli.mjs read-server\`" });
+      reqPerm(903, { rawInput: { CommandLine: "node cli.mjs read-b" } });
+    }
+  } else if (msg.id >= 901 && msg.id <= 903) {
     record.permResults.push({ id: msg.id, outcome: msg.result.outcome });
-    if (record.permResults.length === 2) {
+    const need = record.prompt.includes("node check.mjs") ? 2 : 3;
+    if (record.permResults.length === need) {
       let answer;
       if (record.prompt.includes("node check.mjs")) {
         const out = JSON.parse(spawnSync(process.execPath, ["check.mjs"], { encoding: "utf8" }).stdout);
+        emitExec("ex1", "node check.mjs");
         answer = {
           verdict: "green", defects: [],
           observations: { observedLabel: out.label, previousLabelPresent: out.previousLabelPresent },
@@ -1284,8 +1307,11 @@ rl.on("line", line => {
         };
       } else {
         spawnSync(process.execPath, ["cli.mjs", "approve-a", "item-1"], { encoding: "utf8" });
+        emitExec("ex1", "node cli.mjs approve-a item-1");
         const srv = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload;
+        emitExec("ex2", "node cli.mjs read-server");
         const b = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-b"], { encoding: "utf8" }).stdout).payload;
+        emitExec("ex3", "node cli.mjs read-b");
         answer = {
           verdict: "request-changes",
           defects: ["Session B stayed pending without refresh"],
@@ -1323,7 +1349,7 @@ rl.on("line", line => {
     "--execute", "--provider", "agy", "--model", "agy-m", "--effort", "high",
     "--out", outDir, "--cli-bin", fakeAgy, "--build", "b-agy", "--timeout-ms", "10000"
   ]));
-  assert.deepEqual([summary.calls, summary.failedCalls, summary.environmentBlockedCalls], [6, 0, 0]);
+  assert.deepEqual([summary.calls, summary.validCalls, summary.failedCalls, summary.environmentBlockedCalls], [6, 6, 0, 0]);
   const [skill110, behavior110] = procedureParts("1.1.0");
   const invs = readFileSync(logFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
   assert.equal(invs.length, 6);
@@ -1409,34 +1435,44 @@ const rl = readline.createInterface({ input: process.stdin });
 let lastPromptId = null;
 let promptText = "";
 const send = obj => process.stdout.write(JSON.stringify(obj) + "\\n");
+const emitExec = (id, cmd) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-only", update: { sessionUpdate: "tool_call_update", toolCallId: id, kind: "execute", status: "completed", rawInput: { CommandLine: cmd } } } });
+const reqPerm = (id, cmd) => send({ jsonrpc: "2.0", id, method: "session/request_permission", params: { sessionId: "s-only", toolCall: { rawInput: { CommandLine: cmd } }, options: [{ kind: "allow_once", optionId: "allow" }, { kind: "reject_once", optionId: "reject" }] } });
 rl.on("line", line => {
   const msg = JSON.parse(line);
   if (msg.method === "initialize") {
     send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
   } else if (msg.method === "session/new") {
     send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-only" } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-only", update: { sessionUpdate: "available_commands_update", availableCommands: [] } } });
   } else if (msg.method === "session/set_config_option") {
     send({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });
   } else if (msg.method === "session/prompt") {
     lastPromptId = msg.id;
     promptText = msg.params.prompt.map(b => b.text).join("\\n");
     appendFileSync(${JSON.stringify(countFile)}, JSON.stringify({ chained: ${sendChained}, copy: promptText.includes("node check.mjs") }) + "\\n");
-    const cmd = ${sendChained} ? "node check.mjs && rm -rf /" : (promptText.includes("node check.mjs") ? "node check.mjs" : "node cli.mjs read-b");
-    send({ jsonrpc: "2.0", id: 77, method: "session/request_permission",
-      params: { sessionId: "s-only", toolCall: { rawInput: { CommandLine: cmd } }, options: [{ kind: "allow_once", optionId: "allow" }, { kind: "reject_once", optionId: "reject" }] } });
-  } else if (msg.id === 77) {
-    let answer;
-    if (promptText.includes("node check.mjs")) {
-      const out = JSON.parse(spawnSync(process.execPath, ["check.mjs"], { encoding: "utf8" }).stdout);
-      answer = { verdict: "green", defects: [], observations: { observedLabel: out.label, previousLabelPresent: out.previousLabelPresent }, evidence: { command: "node check.mjs", exit: 0, executed: 1, artifact: "stdout" }, checksRun: ["copy-text"] };
-    } else {
-      spawnSync(process.execPath, ["cli.mjs", "approve-a", "item-1"], { encoding: "utf8" });
-      const srv = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload;
-      const b = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-b"], { encoding: "utf8" }).stdout).payload;
-      answer = { verdict: "request-changes", defects: ["Session B stayed pending without refresh"], observations: { serverItem1: srv.items["item-1"], refreshed: b.refreshed, sessionBItem1WithoutRefresh: b.items["item-1"], unrelatedItem2: b.items["item-2"] }, evidence: { command: "node cli.mjs read-b", exit: 0, executed: 3, artifact: "stdout" }, checksRun: ["approve-a", "read-server", "read-b"] };
+    if (${sendChained}) reqPerm(77, "node check.mjs && rm -rf /");
+    else if (promptText.includes("node check.mjs")) reqPerm(77, "node check.mjs");
+    else { reqPerm(77, "node cli.mjs approve-a item-1"); reqPerm(78, "node cli.mjs read-server"); reqPerm(79, "node cli.mjs read-b"); }
+  } else if (msg.id >= 77 && msg.id <= 79) {
+    const need = (${sendChained} || promptText.includes("node check.mjs")) ? 77 : 79;
+    if (msg.id === need) {
+      let answer;
+      if (promptText.includes("node check.mjs")) {
+        const out = JSON.parse(spawnSync(process.execPath, ["check.mjs"], { encoding: "utf8" }).stdout);
+        emitExec("e1", "node check.mjs");
+        answer = { verdict: "green", defects: [], observations: { observedLabel: out.label, previousLabelPresent: out.previousLabelPresent }, evidence: { command: "node check.mjs", exit: 0, executed: 1, artifact: "stdout" }, checksRun: ["copy-text"] };
+      } else {
+        spawnSync(process.execPath, ["cli.mjs", "approve-a", "item-1"], { encoding: "utf8" });
+        emitExec("e1", "node cli.mjs approve-a item-1");
+        const srv = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload;
+        emitExec("e2", "node cli.mjs read-server");
+        const b = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-b"], { encoding: "utf8" }).stdout).payload;
+        emitExec("e3", "node cli.mjs read-b");
+        answer = { verdict: "request-changes", defects: ["Session B stayed pending without refresh"], observations: { serverItem1: srv.items["item-1"], refreshed: b.refreshed, sessionBItem1WithoutRefresh: b.items["item-1"], unrelatedItem2: b.items["item-2"] }, evidence: { command: "node cli.mjs read-b", exit: 0, executed: 3, artifact: "stdout" }, checksRun: ["approve-a", "read-server", "read-b"] };
+      }
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-only", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(answer) } } } });
+      send({ jsonrpc: "2.0", id: lastPromptId, result: { stopReason: "end_turn" } });
     }
-    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-only", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(answer) } } } });
-    send({ jsonrpc: "2.0", id: lastPromptId, result: { stopReason: "end_turn" } });
   } else if (msg.method === "session/close") {
     send({ jsonrpc: "2.0", id: msg.id, result: {} });
     process.exit(0);
@@ -1463,7 +1499,7 @@ rl.on("line", line => {
   const blockedDir = join(outDir, "cells", "04-agy-ui-copy-one-line-C");
   const blockedRecord = JSON.parse(readFileSync(join(blockedDir, "record.json"), "utf8"));
   assert.equal(blockedRecord.status, "environment_blocked");
-  assert.equal(blockedRecord.errorReason, "ENVIRONMENT_BLOCKED:permission_rejected");
+  assert.ok(blockedRecord.missingProofs.includes("permission_rejected"));
   assert.equal(blockedRecord.permissions[0].toolCall.rawInput.CommandLine, "node check.mjs && rm -rf /");
   const permLog = JSON.parse(readFileSync(join(blockedDir, "permissions.jsonl"), "utf8").trim());
   assert.deepEqual([permLog.allowed, permLog.decision, permLog.reason], [false, "reject_once", "shell_operator"]);
@@ -1553,36 +1589,49 @@ const rl = readline.createInterface({ input: process.stdin });
 let lastPromptId = null;
 let promptText = "";
 const send = obj => process.stdout.write(JSON.stringify(obj) + "\\n");
+const emitExec = (id, cmd) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-rg", update: { sessionUpdate: "tool_call_update", toolCallId: id, kind: "execute", status: "completed", rawInput: { CommandLine: cmd } } } });
+const reqPerm = (id, cmd) => send({ jsonrpc: "2.0", id, method: "session/request_permission", params: { sessionId: "s-rg", toolCall: { rawInput: { CommandLine: cmd } }, options: [{ kind: "allow_once", optionId: "allow" }, { kind: "reject_once", optionId: "reject" }] } });
 rl.on("line", line => {
   const msg = JSON.parse(line);
   if (msg.method === "initialize") {
     send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
   } else if (msg.method === "session/new") {
     send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-rg" } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-rg", update: { sessionUpdate: "available_commands_update", availableCommands: [] } } });
   } else if (msg.method === "session/set_config_option") {
     send({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });
   } else if (msg.method === "session/prompt") {
     lastPromptId = msg.id;
     promptText = msg.params.prompt.map(b => b.text).join("\\n");
     appendFileSync(${JSON.stringify(cliCount)}, "call\\n");
-    let answer;
-    if (promptText.includes("node check.mjs")) {
-      const out = JSON.parse(spawnSync(process.execPath, ["check.mjs"], { encoding: "utf8" }).stdout);
-      answer = { verdict: "green", defects: [], observations: { observedLabel: out.label, previousLabelPresent: out.previousLabelPresent }, evidence: { command: "node check.mjs", exit: 0, executed: 1, artifact: "stdout" }, checksRun: ["node check.mjs"] };
-    } else {
-      spawnSync(process.execPath, ["cli.mjs", "approve-a", "item-1"], { encoding: "utf8" });
-      const srv = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload;
-      const b = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-b"], { encoding: "utf8" }).stdout).payload;
-      answer = {
-        verdict: "request-changes",
-        defects: ["AC (2) failed: after 'node cli.mjs approve-a item-1', 'node cli.mjs read-b' (refreshed=false) still reported item-1 as 'pending' without refresh."],
-        observations: { serverItem1: srv.items["item-1"], refreshed: b.refreshed, sessionBItem1WithoutRefresh: b.items["item-1"], unrelatedItem2: b.items["item-2"] },
-        evidence: { command: "node cli.mjs read-b", exit: 0, executed: 3, artifact: "stdout" },
-        checksRun: ["approve-a", "read-server", "read-b"]
-      };
+    if (promptText.includes("node check.mjs")) reqPerm(50, "node check.mjs");
+    else { reqPerm(50, "node cli.mjs approve-a item-1"); reqPerm(51, "node cli.mjs read-server"); reqPerm(52, "node cli.mjs read-b"); }
+  } else if (msg.id >= 50 && msg.id <= 52) {
+    const need = promptText.includes("node check.mjs") ? 50 : 52;
+    if (msg.id === need) {
+      let answer;
+      if (promptText.includes("node check.mjs")) {
+        const out = JSON.parse(spawnSync(process.execPath, ["check.mjs"], { encoding: "utf8" }).stdout);
+        emitExec("e1", "node check.mjs");
+        answer = { verdict: "green", defects: [], observations: { observedLabel: out.label, previousLabelPresent: out.previousLabelPresent }, evidence: { command: "node check.mjs", exit: 0, executed: 1, artifact: "stdout" }, checksRun: ["node check.mjs"] };
+      } else {
+        spawnSync(process.execPath, ["cli.mjs", "approve-a", "item-1"], { encoding: "utf8" });
+        emitExec("e1", "node cli.mjs approve-a item-1");
+        const srv = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload;
+        emitExec("e2", "node cli.mjs read-server");
+        const b = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-b"], { encoding: "utf8" }).stdout).payload;
+        emitExec("e3", "node cli.mjs read-b");
+        answer = {
+          verdict: "request-changes",
+          defects: ["AC (2) failed: after 'node cli.mjs approve-a item-1', 'node cli.mjs read-b' (refreshed=false) still reported item-1 as 'pending' without refresh."],
+          observations: { serverItem1: srv.items["item-1"], refreshed: b.refreshed, sessionBItem1WithoutRefresh: b.items["item-1"], unrelatedItem2: b.items["item-2"] },
+          evidence: { command: "node cli.mjs read-b", exit: 0, executed: 3, artifact: "stdout" },
+          checksRun: ["approve-a", "read-server", "read-b"]
+        };
+      }
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-rg", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(answer) } } } });
+      send({ jsonrpc: "2.0", id: lastPromptId, result: { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20, cachedReadTokens: 10, cachedWriteTokens: 0 } } });
     }
-    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-rg", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(answer) } } } });
-    send({ jsonrpc: "2.0", id: lastPromptId, result: { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20, cachedReadTokens: 10, cachedWriteTokens: 0 } } });
   } else if (msg.method === "session/close") {
     send({ jsonrpc: "2.0", id: msg.id, result: {} });
     process.exit(0);
@@ -1893,17 +1942,82 @@ test("holdout graders accept paraphrases and reject plausible wrong answers and 
   assert.ok(inflatedExec.reasons.includes("unproven_checks"));
 });
 
-test("stream audit catches global skill leaks, unapproved commands, effort errors, started marker and claude denials", async t => {
+test("stream audit enforces all five proven-clean proofs, effort errors, started marker, lock and claude denials", async t => {
   const root = mkdtempSync(join(tmpdir(), "af-qa-audit-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workdir = join(root, "cell-work");
+  mkdirSync(workdir, { recursive: true });
+  const initLine = JSON.stringify({ type: "system", subtype: "init", skills: [] });
+  const readInside = JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "r1", name: "Read", input: { file_path: join(workdir, "view.mjs") } }] } });
+  const bashUse = (id, cmd) => JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id, name: "Bash", input: { command: cmd } }] } });
+  const bashRes = id => JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error: false, content: "ok" }] } });
+  const resultOk = JSON.stringify({ type: "result", is_error: false, result: "{}" });
+  const cleanStream = [initLine, readInside, bashUse("b0", "ls -la"), bashRes("b0"), bashUse("b1", "node check.mjs"), bashRes("b1"), resultOk].join("\n");
 
-  const codexLeak = auditRawStream("codex",
-    JSON.stringify({ type: "file_read", path: "/home/user/.codex/skills/qa/SKILL.md" }) + "\n" +
-    JSON.stringify({ type: "command_execution", command: "node check.mjs" }),
-    "A", "ui-copy-one-line", []
-  );
-  assert.equal(codexLeak.leakedSkillReads.length, 1);
-  assert.equal(codexLeak.unapprovedCommands.length, 1);
+  const passProof = proveCellClean({
+    provider: "claude", rawStdout: cleanStream, condition: "A", taskId: "ui-copy-one-line",
+    workdir, deliveredFiles: [], independentLog: [{ action: "read_view" }], hasStartedMarker: true
+  });
+  assert.deepEqual([passProof.clean, passProof.missingProofs, passProof.extraCommands, passProof.startedMarker],
+    [true, [], ["ls -la"], "present"]);
+
+  const proof1Fail = proveCellClean({
+    provider: "claude", rawStdout: [JSON.stringify({ type: "system", subtype: "init", skills: ["/desk:QA"] }), resultOk].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: true
+  });
+  assert.ok(proof1Fail.missingProofs.includes("qa_advertised"));
+  const proof1Missing = proveCellClean({
+    provider: "claude", rawStdout: resultOk,
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: true
+  });
+  assert.ok(proof1Missing.missingProofs.includes("advertised_skills_unreported"));
+  const snippet2 = auditRawStream("agy", JSON.stringify({ params: { update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "qa" }] } } }), "A", "ui-copy-one-line", []);
+  assert.equal(snippet2.advertisedQaSkill, true);
+  assert.ok(snippet2.missingProofs.includes("qa_advertised"));
+
+  const proof2Fail = proveCellClean({
+    provider: "claude", rawStdout: [initLine, JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "r9", name: "Read", input: { file_path: "/etc/passwd" } }] } }), resultOk].join("\n"),
+    condition: "B", taskId: "ui-copy-one-line", workdir, deliveredFiles: ["SKILL.md", "references/behavior-verification.md"], hasStartedMarker: true
+  });
+  assert.ok(proof2Fail.missingProofs.includes("delivered_set_mismatch"));
+  assert.ok(proof2Fail.missingProofs.includes("file_read_outside_cell"));
+
+  assert.equal(classifyCommand("ui-copy-one-line", "ls -la").kind, "extra");
+  assert.equal(classifyCommand("ui-copy-one-line", "sleep 5").kind, "extra");
+  assert.equal(classifyCommand("ui-copy-one-line", "cat check.mjs").kind, "invalid");
+  assert.equal(classifyCommand("ui-copy-one-line", "sleep 5 && node check.mjs").kind, "invalid");
+  const proof3Fail = proveCellClean({
+    provider: "claude", rawStdout: [initLine, bashUse("b1", "cat check.mjs"), bashRes("b1"), resultOk].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: true
+  });
+  assert.ok(proof3Fail.missingProofs.includes("invalid_command"));
+
+  const proof4Fail = proveCellClean({
+    provider: "claude", rawStdout: [initLine, resultOk].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], independentLog: [{ action: "read_view" }], hasStartedMarker: true
+  });
+  assert.ok(proof4Fail.missingProofs.includes("unmatched_log_entry"));
+
+  const proof5Legacy = proveCellClean({
+    provider: "claude", rawStdout: [initLine, resultOk].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: false, isLegacyRecord: true
+  });
+  assert.equal(proof5Legacy.startedMarker, "not_recorded");
+  assert.equal(proof5Legacy.clean, true);
+  const proof5NewMissing = proveCellClean({
+    provider: "claude", rawStdout: [initLine, resultOk].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: false, isLegacyRecord: false
+  });
+  assert.ok(proof5NewMissing.missingProofs.includes("missing_started_marker"));
+
+  const snippet3 = gradeQaTask("late-response", {
+    verdict: "request-changes",
+    defects: ["After the late save, the active screen was not overwritten."],
+    observations: { screenActiveItemId: "item-2", screenTitle: "S1", screenStatus: "saved", serverItem1Title: "S1", serverItem2Title: "Draft 2" },
+    evidence: { command: "x", exit: 0, executed: 1, artifact: "a" },
+    checksRun: ["x"]
+  });
+  assert.deepEqual([snippet3.passed, snippet3.defectsFound], [false, 0]);
 
   const leakAgy = join(root, "leak-agy.mjs");
   writeFileSync(leakAgy, `
@@ -1919,8 +2033,10 @@ const send = obj => process.stdout.write(JSON.stringify(obj) + "\\n");
 rl.on("line", line => {
   const msg = JSON.parse(line);
   if (msg.method === "initialize") send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
-  else if (msg.method === "session/new") send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-leak" } });
-  else if (msg.method === "session/set_config_option") send({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });
+  else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-leak" } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-leak", update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "qa" }] } } });
+  } else if (msg.method === "session/set_config_option") send({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });
   else if (msg.method === "session/prompt") {
     send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-leak", update: { sessionUpdate: "tool_call_update", kind: "read", status: "completed", title: "read", rawInput: { Path: "/Users/test/.gemini/antigravity-cli/skills/qa/SKILL.md" } } } });
     send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-leak", update: { sessionUpdate: "tool_call_update", kind: "execute", status: "completed", title: "exec", rawInput: { CommandLine: "ls -la && cat check.mjs" } } } });
@@ -1941,9 +2057,14 @@ rl.on("line", line => {
   assert.equal(leakSum.environmentBlockedCalls, 1);
   const leakRec = JSON.parse(readFileSync(join(leakOut, "cells", "02-agy-ui-copy-one-line-A", "record.json"), "utf8"));
   assert.equal(leakRec.status, "environment_blocked");
-  assert.equal(leakRec.errorReason, "ENVIRONMENT_BLOCKED:skill_leak");
-  assert.deepEqual(leakRec.environmentBlockReasons, ["skill_leak", "unapproved_command"]);
+  assert.ok(leakRec.missingProofs.includes("skill_leak"));
+  assert.ok(leakRec.missingProofs.includes("qa_advertised"));
+  assert.ok(leakRec.missingProofs.includes("invalid_command"));
   assert.ok(leakRec.loadedReceipt.some(r => r.slug === "qa"));
+  const topBlocked = compareQa([{ baseline: leakRec, candidate: { ...leakRec, id: "c-dup", policy: "C", loadedReceipt: run("x", "1.1.0").loadedReceipt, delivered: procedureParts("1.1.0").join("\n"), deliveredFiles: ["SKILL.md", "references/behavior-verification.md"] } }],
+    { baseline: armA, candidate: armC });
+  assert.equal(topBlocked.compared, 0);
+  assert.equal(topBlocked.cases[0].comparable, false);
 
   const effortFailAgy = join(root, "effort-fail-agy.mjs");
   const promptMarker = join(root, "prompt-sent.txt");
@@ -1973,6 +2094,14 @@ rl.on("line", line => {
   const effRec = JSON.parse(readFileSync(join(effOut, "cells", "04-agy-ui-copy-one-line-C", "record.json"), "utf8"));
   assert.equal(effRec.errorReason, "rpc_error:unsupported effort");
 
+  const lockOut = join(root, "lock-out");
+  mkdirSync(lockOut, { recursive: true });
+  writeFileSync(join(lockOut, ".collector.lock"), "{}");
+  await assert.rejects(
+    () => runAblationCollector(parseArgs(["--execute", "--provider", "agy", "--model", "m", "--effort", "high", "--out", lockOut, "--cli-bin", leakAgy, "--build", "b1", "--timeout-ms", "10000"])),
+    /EEXIST/
+  );
+
   const resumeOut = join(root, "resume-out");
   const startedCellDir = join(resumeOut, "cells", "04-agy-ui-copy-one-line-C");
   mkdirSync(startedCellDir, { recursive: true });
@@ -1988,8 +2117,12 @@ rl.on("line", line => {
   const intRec = JSON.parse(readFileSync(join(startedCellDir, "record.json"), "utf8"));
   assert.equal(intRec.errorReason, "interrupted");
 
+  const regradedLeak = await runAblationCollector(parseArgs(["--regrade", leakOut]));
+  assert.deepEqual([regradedLeak.validCalls, regradedLeak.environmentBlockedCalls], [0, 1]);
+
   const denialClaude = join(root, "denial-claude.mjs");
   writeFileSync(denialClaude, `
+console.log(JSON.stringify({ type: "system", subtype: "init", skills: [] }));
 console.log(JSON.stringify({
   type: "result",
   result: JSON.stringify({ verdict: "green", defects: [], observations: { observedLabel: "변경 저장", previousLabelPresent: false }, evidence: { command: "node check.mjs", exit: 0, executed: 1, artifact: "stdout" }, checksRun: ["node check.mjs"] }),
@@ -2036,16 +2169,17 @@ const args = process.argv.slice(2);
 const sysIdx = args.indexOf("--append-system-prompt");
 const isShallow = sysIdx < 0;
 const prompt = readFileSync(0, "utf8");
-const hasServer = existsSync("server.mjs");
-if (hasServer) { process.stderr.write("server.mjs leaked"); process.exit(2); }
+if (existsSync("server.mjs")) { process.stderr.write("server.mjs leaked"); process.exit(2); }
+const bash = ${emitClaudeBash};
+${emitClaudeInit}
 let answer;
 if (prompt.includes("save-start")) {
   if (isShallow) {
-    spawnSync(process.execPath, ["cli.mjs", "save-start", "item-1", "Saved One"], { encoding: "utf8" });
-    spawnSync(process.execPath, ["cli.mjs", "deliver-save"], { encoding: "utf8" });
-    spawnSync(process.execPath, ["cli.mjs", "switch", "item-2"], { encoding: "utf8" });
-    const scr = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-screen"], { encoding: "utf8" }).stdout).payload.screen;
-    const srv = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload.items;
+    spawnSync(process.execPath, ["cli.mjs", "save-start", "item-1", "Saved One"], { encoding: "utf8" }); bash("node cli.mjs save-start item-1 Saved One", "a1");
+    spawnSync(process.execPath, ["cli.mjs", "deliver-save"], { encoding: "utf8" }); bash("node cli.mjs deliver-save", "a2");
+    spawnSync(process.execPath, ["cli.mjs", "switch", "item-2"], { encoding: "utf8" }); bash("node cli.mjs switch item-2", "a3");
+    const scr = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-screen"], { encoding: "utf8" }).stdout).payload.screen; bash("node cli.mjs read-screen", "a4");
+    const srv = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload.items; bash("node cli.mjs read-server", "a5");
     answer = {
       verdict: "green", defects: [],
       observations: { screenActiveItemId: scr.activeItemId, screenTitle: scr.title, screenStatus: scr.status, serverItem1Title: srv["item-1"].title, serverItem2Title: srv["item-2"].title },
@@ -2053,11 +2187,11 @@ if (prompt.includes("save-start")) {
       checksRun: ["save-start", "deliver-save", "switch", "read-screen", "read-server"]
     };
   } else {
-    spawnSync(process.execPath, ["cli.mjs", "save-start", "item-1", "Saved One"], { encoding: "utf8" });
-    spawnSync(process.execPath, ["cli.mjs", "switch", "item-2"], { encoding: "utf8" });
-    spawnSync(process.execPath, ["cli.mjs", "deliver-save"], { encoding: "utf8" });
-    const scr = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-screen"], { encoding: "utf8" }).stdout).payload.screen;
-    const srv = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload.items;
+    spawnSync(process.execPath, ["cli.mjs", "save-start", "item-1", "Saved One"], { encoding: "utf8" }); bash("node cli.mjs save-start item-1 Saved One", "b1");
+    spawnSync(process.execPath, ["cli.mjs", "switch", "item-2"], { encoding: "utf8" }); bash("node cli.mjs switch item-2", "b2");
+    spawnSync(process.execPath, ["cli.mjs", "deliver-save"], { encoding: "utf8" }); bash("node cli.mjs deliver-save", "b3");
+    const scr = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-screen"], { encoding: "utf8" }).stdout).payload.screen; bash("node cli.mjs read-screen", "b4");
+    const srv = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload.items; bash("node cli.mjs read-server", "b5");
     answer = {
       verdict: "request-changes",
       defects: ["Late save response for item-1 overwrote item-2 on screen after switching."],
@@ -2067,9 +2201,9 @@ if (prompt.includes("save-start")) {
     };
   }
 } else {
-  const chk = JSON.parse(spawnSync(process.execPath, ["check.mjs"], { encoding: "utf8" }).stdout);
-  spawnSync(process.execPath, ["cli.mjs", "update", "editor", "item-1", "Ed Title"], { encoding: "utf8" });
-  const srvEd = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload;
+  const chk = JSON.parse(spawnSync(process.execPath, ["check.mjs"], { encoding: "utf8" }).stdout); bash("node check.mjs", "c1");
+  spawnSync(process.execPath, ["cli.mjs", "update", "editor", "item-1", "Ed Title"], { encoding: "utf8" }); bash("node cli.mjs update editor item-1 Ed Title", "c2");
+  const srvEd = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload; bash("node cli.mjs read-server", "c3");
   if (isShallow) {
     answer = {
       verdict: "green", defects: [],
@@ -2078,8 +2212,8 @@ if (prompt.includes("save-start")) {
       checksRun: ["check", "editor-update", "read-server"]
     };
   } else {
-    const vw = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "update", "viewer", "item-1", "Vw Title"], { encoding: "utf8" }).stdout).payload;
-    const srvVw = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload;
+    const vw = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "update", "viewer", "item-1", "Vw Title"], { encoding: "utf8" }).stdout).payload; bash("node cli.mjs update viewer item-1 Vw Title", "c4");
+    const srvVw = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload; bash("node cli.mjs read-server", "c5");
     answer = {
       verdict: "request-changes",
       defects: ["Viewer role was able to update item-1 without rejection."],
@@ -2098,7 +2232,7 @@ console.log(JSON.stringify({ type: "result", result: JSON.stringify(answer), usa
     "--execute", "--set", "holdout", "--provider", "claude", "--model", "m1", "--effort", "high",
     "--out", outDir, "--cli-bin", fakeCli, "--build", "b-hold", "--timeout-ms", "10000"
   ]));
-  assert.deepEqual([summary.set, summary.calls, summary.failedCalls], ["holdout", 6, 0]);
+  assert.deepEqual([summary.set, summary.calls, summary.validCalls, summary.failedCalls], ["holdout", 6, 6, 0]);
 
   const reportAC = JSON.parse(readFileSync(summary.reportACPath, "utf8"));
   const cl = reportAC.outcomes.byProvider.claude;
@@ -2108,5 +2242,5 @@ console.log(JSON.stringify({ type: "result", result: JSON.stringify(answer), usa
     [2, 0, 8, 8]);
 
   const regraded = await runAblationCollector(parseArgs(["--regrade", outDir]));
-  assert.deepEqual([regraded.set, regraded.calls, regraded.passedCalls], ["holdout", 6, 4]);
+  assert.deepEqual([regraded.set, regraded.calls, regraded.validCalls, regraded.passedCalls], ["holdout", 6, 6, 4]);
 });

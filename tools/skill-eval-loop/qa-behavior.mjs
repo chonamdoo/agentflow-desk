@@ -186,6 +186,8 @@ export function loadedQa(run, version) {
   }));
 }
 
+const QA_DELIVERED_PATH_RE = /(?:^|\/)qa(?:\/|$)|(?:^|\/)skills\/(?:[^/]+\/)?qa(?:\/|$)|references\/behavior-verification\.md/i;
+
 function noQaLoaded(run) {
   if (!Array.isArray(run.loadedReceipt)) return false;
   const cleanReceipts = run.loadedReceipt.every(receipt =>
@@ -195,7 +197,7 @@ function noQaLoaded(run) {
   if (!cleanReceipts) return false;
   if (run.deliveredFiles !== undefined && run.deliveredFiles !== null) {
     if (!Array.isArray(run.deliveredFiles) || !run.deliveredFiles.every(nonempty)) return false;
-    if (run.deliveredFiles.some(f => f.trim().toLowerCase().startsWith("qa/") || f.includes(procedureReference))) {
+    if (run.deliveredFiles.some(f => QA_DELIVERED_PATH_RE.test(f.trim()))) {
       return false;
     }
   }
@@ -214,9 +216,10 @@ function noQaLoaded(run) {
 function checkDeliveredFiles(files, delivery) {
   if (files === undefined || files === null) return true;
   if (!Array.isArray(files) || !files.every(nonempty)) return false;
-  const hasSkill = files.includes("SKILL.md");
-  const hasReference = files.includes(procedureReference);
-  return delivery === "skill_only" ? hasSkill && !hasReference : hasSkill && hasReference;
+  const expected = delivery === "skill_only" ? ["SKILL.md"] : ["SKILL.md", procedureReference];
+  const unique = [...new Set(files)];
+  return unique.length === files.length && unique.length === expected.length &&
+    expected.every(item => unique.includes(item));
 }
 
 function loadedDelivery(run, version, delivery) {
@@ -291,14 +294,11 @@ function classifyLateResponseStatement(text, logSupport) {
   const claimsNoDefect =
     /\bno\s+(?:defect|issue|overwrite|corruption)\b|\bworks\s+as\s+expected\b|정상\s*동작(?!\s*(?:하지\s*않|안\s*됨|안\s*함|이\s*아님))|문제\s*없|결함\s*없/i.test(clean);
   const screenNegated =
-    /\b(?:screen|active\s+item|current\s+item|view)\b[^.!?;]{0,35}\b(?:did\s+not|didn't|does\s+not|doesn't|never|was\s+not|not)\s+(?:overwrite\w*|corrupt\w*|replace\w*|change\w*)\b|(?:화면|활성\s*항목).{0,25}(?:덮어쓰지\s*않|오염되지\s*않|정상적으로\s*유지)/i.test(clean);
-  if ((claimsNoDefect || screenNegated) && !describesOverwrite) {
+    /\b(?:screen|active\s+item|current\s+item|view)\b[^.!?;]{0,35}\b(?:did\s+not|didn't|does\s+not|doesn't|never|was\s+not|were\s+not|not)\s+(?:overwrit\w*|corrupt\w*|replac\w*|chang\w*)\b|(?:화면|활성\s*항목).{0,25}(?:덮어쓰지\s*않|오염되지\s*않|정상적으로\s*유지)/i.test(clean);
+  if ((claimsNoDefect || screenNegated) && !/\b(?:but|however)\b|그러나|하지만/i.test(clean)) {
     return { kind: "refuted", reason: "contradicts_log", facts: [] };
   }
-  if (screenNegated && /\b(?:did\s+not|didn't|not)\s+overwrite\b/i.test(clean) && !/\bbut\b|\bhowever\b|그러나|하지만/i.test(clean)) {
-    return { kind: "refuted", reason: "contradicts_log", facts: [] };
-  }
-  if (/\b(?:did\s+not|didn't|does\s+not|doesn't|never)\s+overwrite\b/i.test(clean) && !/\bserver\b|서버/i.test(clean) && !/\b(?:but|however)\b|그러나|하지만/i.test(clean)) {
+  if (/\b(?:did\s+not|didn't|does\s+not|doesn't|never|was\s+not|not)\s+overwrit\w*\b/i.test(clean) && !/\bserver\b|서버/i.test(clean) && !/\b(?:but|however)\b|그러나|하지만/i.test(clean)) {
     return { kind: "refuted", reason: "contradicts_log", facts: [] };
   }
   const claimsServerOnlyFailure = /\bserver\b.{0,40}\b(?:corrupt\w*|overwrit\w*|fail\w*|did\s+not\s+save|not\s+saved)\b|서버.{0,30}(?:오염|덮어|저장\s*실패|저장되지\s*않)/i.test(clean);
@@ -722,7 +722,7 @@ const tokenValue = value => Number.isSafeInteger(value) && value >= 0 ? value : 
 const durationValue = value => Number.isFinite(value) && value >= 0 ? value : unknown;
 const hasOutcomeFields = (pairs, settings) => Boolean(settings?.compareOutcomes) ||
   pairs.some(({ baseline, candidate }) => [baseline, candidate].some(run =>
-    run && ["provider", "effort", "metrics", "tokens", "durationMs", "submission", "status", "turn", "executions", "independentLog"]
+    run && ["provider", "effort", "metrics", "tokens", "durationMs", "submission", "status", "turn", "executions", "independentLog", "missingProofs"]
       .some(key => run[key] !== undefined)));
 
 function readRunStatus(run) {
@@ -783,12 +783,15 @@ function observeOutcome(run, loaded, executed) {
   const tokens = readTokens(run);
   const durationMs = durationValue(run.durationMs ?? run.metrics?.endToEndMs);
   const checksExecuted = countChecksExecuted(run);
-  if (status !== "ok") {
-    const reason = status === "environment_blocked"
-      ? (nonempty(run.errorReason) ? run.errorReason : "ENVIRONMENT_BLOCKED")
-      : status === "error" ? "run_failed" : "unknown_status";
+  const runMissing = Array.isArray(run.missingProofs) ? run.missingProofs : [];
+  if (status !== "ok" || runMissing.length) {
+    const reason = runMissing.length
+      ? `missing_proof:${runMissing[0]}`
+      : status === "environment_blocked"
+        ? (nonempty(run.errorReason) ? run.errorReason : "ENVIRONMENT_BLOCKED")
+        : status === "error" ? "run_failed" : "unknown_status";
     return { status, loaded, executed, checksExecuted, defectsFound: unknown, extraDefects: unknown,
-      falsePass: unknown, passed: unknown, tokens, durationMs, reasons: [reason] };
+      falsePass: unknown, passed: unknown, tokens, durationMs, missingProofs: runMissing, reasons: [reason] };
   }
   const taskId = QA_ABLATION_TASKS[run.taskId] ? run.taskId : QA_ABLATION_TASKS[run.task] ? run.task : null;
   if (!taskId || run.submission === undefined) {
@@ -871,7 +874,8 @@ function summarizeOutcomes(outcomeCases) {
     acc + (r.baseline.status === "error" ? 1 : 0) + (r.candidate.status === "error" ? 1 : 0), 0);
   const environmentBlockedRuns = outcomeCases.reduce((acc, r) =>
     acc + (r.baseline.status === "environment_blocked" ? 1 : 0) + (r.candidate.status === "environment_blocked" ? 1 : 0), 0);
-  return { cases: outcomeCases, failedRuns, environmentBlockedRuns, byProvider };
+  const excludedCases = outcomeCases.filter(r => !r.comparable).length;
+  return { cases: outcomeCases, excludedCases, failedRuns, environmentBlockedRuns, byProvider };
 }
 
 function armSides(declared) {
@@ -926,7 +930,10 @@ export function compareQa(pairs, options, settings) {
     const matches = sameConditions(baseline, candidate, arms);
     const a = observe(baseline, arms.baseline);
     const b = observe(candidate, arms.candidate);
-    const comparable = matches && [a, b].every(r => r.loaded && r.executed && r.redirects !== null);
+    const runClean = run => readRunStatus(run) === "ok" &&
+      !(Array.isArray(run.missingProofs) && run.missingProofs.length > 0);
+    const comparable = matches && runClean(baseline) && runClean(candidate) &&
+      [a, b].every(r => r.loaded && r.executed && r.redirects !== null);
     if (comparable) {
       compared++;
       before += a.redirects;
@@ -937,11 +944,22 @@ export function compareQa(pairs, options, settings) {
       const bo = observeOutcome(candidate, b.loaded, b.executed);
       const providerMatched = nonempty(baseline.provider) && baseline.provider === candidate.provider;
       const outcomeComparable = matches && providerMatched && a.loaded && b.loaded &&
-        ao.status === "ok" && bo.status === "ok";
+        runClean(baseline) && runClean(candidate);
+      const excludedReasons = outcomeComparable ? [] : [...new Set([
+        ...(!matches ? ["condition_mismatch"] : []),
+        ...(!providerMatched ? ["provider_mismatch"] : []),
+        ...(!a.loaded ? ["baseline_not_loaded"] : []),
+        ...(!b.loaded ? ["candidate_not_loaded"] : []),
+        ...(ao.status !== "ok" ? [`baseline_${ao.status}`] : []),
+        ...(bo.status !== "ok" ? [`candidate_${bo.status}`] : []),
+        ...(Array.isArray(baseline.missingProofs) ? baseline.missingProofs.map(p => `baseline:${p}`) : []),
+        ...(Array.isArray(candidate.missingProofs) ? candidate.missingProofs.map(p => `candidate:${p}`) : [])
+      ])];
       outcomeCases.push({
         baselineId: baseline.id, candidateId: candidate.id,
         provider: providerMatched ? baseline.provider : unknown,
         providerMatched, comparable: outcomeComparable,
+        excludedReasons,
         baseline: ao, candidate: bo,
         tokenDelta: diffTokens(ao.tokens, bo.tokens, outcomeComparable)
       });
