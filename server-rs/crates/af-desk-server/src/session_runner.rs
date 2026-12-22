@@ -8566,33 +8566,30 @@ pub fn spawn_session_turn_with_provenance(
             if cancel_rx.try_recv().is_ok() {
                 return;
             }
-            if !crate::completion_checks::before_auto_turn_start(
-                &db,
-                &state,
-                &realtime,
-                &data_dir,
-                &session,
-                &turn_id,
-                provenance,
+            let cc_decision = crate::completion_checks::before_auto_turn_start(
+                &db, &state, &realtime, &data_dir, &session, &turn_id, provenance,
             )
-            .await
-            {
+            .await;
+            if cc_decision == crate::completion_checks::AutoTurnStartDecision::Denied {
                 if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                     drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                 }
                 return;
             }
-            let sid = session.id.clone();
-            let tid = thread_id.clone();
-            let trid = turn_id.clone();
-            let started = run_db(&db, move |d| d.start_queued_session_turn(&sid, &tid, &trid))
-                .await
-                .unwrap_or(false);
-            if !started {
-                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+            if cc_decision == crate::completion_checks::AutoTurnStartDecision::NotAutoTurn {
+                let sid = session.id.clone();
+                let tid = thread_id.clone();
+                let trid = turn_id.clone();
+                let started = run_db(&db, move |d| d.start_queued_session_turn(&sid, &tid, &trid))
+                    .await
+                    .unwrap_or(false);
+                if !started {
+                    if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
+                            .await;
+                    }
+                    return;
                 }
-                return;
             }
             let sid_refresh = session.id.clone();
             if let Ok(fresh) = run_db(&db, move |d| d.get_session(&sid_refresh)).await {

@@ -599,6 +599,7 @@ async fn handle_project_kill_switch_post(
             if let Some(sup) = ctx.state.factory_supervisor() {
                 sup.set_project_kill_switch(&pid_notify, true);
             }
+            crate::completion_checks::abort_running_checks_if_stopped(ctx.db, ctx.state).await;
             project_response(aliases, ctx, StatusCode::OK, v)
         }
         Err(err) => db_error_response(err, &b1),

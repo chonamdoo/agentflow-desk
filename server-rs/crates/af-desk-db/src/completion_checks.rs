@@ -44,16 +44,36 @@ pub const STOP_ESTOP: &str = "estop";
 pub const STOP_PROJECT_PAUSED: &str = "project_paused";
 pub const STOP_PROVIDER_DISABLED: &str = "provider_disabled";
 pub const STOP_USAGE_LIMIT: &str = "usage_limit";
+pub const STOP_POLICY_DENIED: &str = "policy_denied";
 pub const STOP_APPROVAL_CHANGED: &str = "approval_changed";
+pub const STOP_FEATURE_DISABLED: &str = "feature_disabled";
+
+pub const DETAIL_ESTOP_ACTIVE: &str = "estop_active";
+pub const DETAIL_UNATTENDED_WRITE_UNAVAILABLE: &str = "unattended_write_unavailable";
+pub const DETAIL_QUEUED_TURN_MISSING: &str = "queued_turn_missing";
 
 const QUEUED_TURN_PROVENANCE_PREFIX: &str = "queued_turn_prov:";
 const PENDING_META_FLAG_PREFIX: &str = "completion_check_meta:";
 
 const CHAIN_SELECT: &str = "SELECT id, project_id, session_id, origin_turn_id, state, \
     commands_hash, returned_count, last_return_code_fingerprint, last_return_failure_signature, \
-    estop_epoch, stopped_by, status, reason, check_pgid, last_result_json, \
-    created_at, updated_at, reported_at \
+    estop_epoch, origin_elevation_grant, origin_autonomy, stopped_by, stop_detail, \
+    auto_turn_ids_json, status, reason, \
+    check_pgid, check_boot_id, check_leader_lstart, check_leader_exe, \
+    check_owner_marker, check_restore_generation, \
+    last_result_json, created_at, updated_at, reported_at \
     FROM completion_check_chains";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredCheckProcessIdentity {
+    pub pgid: u32,
+    pub boot_id: String,
+    pub leader_lstart: String,
+    pub leader_exe: String,
+    pub owner_marker: String,
+    pub restore_generation: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,8 +90,6 @@ pub struct CompletionCheckFailureSummary {
 pub struct CompletionCheckLastResult {
     #[serde(default)]
     pub failures: Vec<CompletionCheckFailureSummary>,
-    #[serde(default)]
-    pub auto_turn_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,21 +105,47 @@ pub struct CompletionCheckChainRecord {
     pub last_return_code_fingerprint: Option<String>,
     pub last_return_failure_signature: Option<String>,
     pub estop_epoch: i64,
+    pub origin_elevation_grant: String,
+    pub origin_autonomy: String,
     pub stopped_by: Option<String>,
+    pub stop_detail: Option<String>,
+    pub auto_turn_ids_json: String,
     pub status: Option<String>,
     pub reason: Option<String>,
     pub check_pgid: Option<i64>,
+    pub check_boot_id: Option<String>,
+    pub check_leader_lstart: Option<String>,
+    pub check_leader_exe: Option<String>,
+    pub check_owner_marker: Option<String>,
+    pub check_restore_generation: Option<String>,
     pub last_result_json: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub reported_at: Option<String>,
 }
 
+impl CompletionCheckChainRecord {
+    pub fn stored_process_identity(&self) -> Option<StoredCheckProcessIdentity> {
+        let pgid = u32::try_from(self.check_pgid?).ok().filter(|&v| v > 1)?;
+        Some(StoredCheckProcessIdentity {
+            pgid,
+            boot_id: self.check_boot_id.clone()?,
+            leader_lstart: self.check_leader_lstart.clone()?,
+            leader_exe: self.check_leader_exe.clone()?,
+            owner_marker: self.check_owner_marker.clone()?,
+            restore_generation: self.check_restore_generation.clone()?,
+        })
+    }
+
+    pub fn auto_turn_ids(&self) -> Vec<String> {
+        serde_json::from_str::<Vec<String>>(&self.auto_turn_ids_json).unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompletionCheckPendingMeta {
     pub code_fingerprint: Option<String>,
-    pub origin_grant: String,
     pub origin_thread_id: String,
 }
 
@@ -110,7 +154,7 @@ pub struct InterruptedCompletionCheck {
     pub chain_id: String,
     pub session_id: String,
     pub project_id: String,
-    pub check_pgid: Option<u32>,
+    pub identity: Option<StoredCheckProcessIdentity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -128,8 +172,14 @@ pub struct CreateCompletionCheckChainInput<'a> {
     pub origin_thread_id: &'a str,
     pub commands_hash: &'a str,
     pub code_fingerprint: Option<&'a str>,
-    pub origin_grant: &'a str,
-    pub initial_close: Option<(&'static str, &'static str, Option<&'static str>)>,
+    pub origin_elevation_grant: &'a str,
+    pub origin_autonomy: &'a str,
+    pub initial_close: Option<(
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+    )>,
 }
 
 #[derive(Debug, Clone)]
@@ -141,7 +191,7 @@ pub struct EnqueueRetryTurnInput<'a> {
     pub failures: &'a [CompletionCheckFailureSummary],
     pub prompt: &'a str,
     pub origin_thread_id: &'a str,
-    pub origin_grant: &'a str,
+    pub origin_elevation_grant: &'a str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,8 +213,25 @@ pub enum TryStartCheckOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoTurnGate<'a> {
+    Allow,
+    Stop {
+        stopped_by: &'a str,
+        stop_detail: Option<&'a str>,
+    },
+    RetryUnavailable {
+        stop_detail: &'a str,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TryStartAutoTurnOutcome {
-    Started(CompletionCheckChainRecord),
+    Started {
+        chain: CompletionCheckChainRecord,
+        turn_id: String,
+        thread_id: String,
+        prompt: String,
+    },
     Closed(CompletionCheckChainRecord),
     Stale,
 }
@@ -183,9 +250,19 @@ pub struct CompletionCheckUsageSummary {
 }
 
 #[derive(Debug, Clone)]
+pub struct QueuedAutoTurnRecovery {
+    pub chain: CompletionCheckChainRecord,
+    pub turn_id: String,
+    pub thread_id: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct BootReconcileReport {
-    pub orphan_pgids: Vec<u32>,
+    pub current_restore_generation: String,
+    pub orphan_identities: Vec<StoredCheckProcessIdentity>,
     pub pending_chains: Vec<CompletionCheckChainRecord>,
+    pub queued_recoveries: Vec<QueuedAutoTurnRecovery>,
     pub interrupted_chains: Vec<CompletionCheckChainRecord>,
 }
 
@@ -201,14 +278,23 @@ fn row_to_chain(row: &rusqlite::Row<'_>) -> rusqlite::Result<CompletionCheckChai
         last_return_code_fingerprint: row.get(7)?,
         last_return_failure_signature: row.get(8)?,
         estop_epoch: row.get(9)?,
-        stopped_by: row.get(10)?,
-        status: row.get(11)?,
-        reason: row.get(12)?,
-        check_pgid: row.get(13)?,
-        last_result_json: row.get(14)?,
-        created_at: row.get(15)?,
-        updated_at: row.get(16)?,
-        reported_at: row.get(17)?,
+        origin_elevation_grant: row.get(10)?,
+        origin_autonomy: row.get(11)?,
+        stopped_by: row.get(12)?,
+        stop_detail: row.get(13)?,
+        auto_turn_ids_json: row.get(14)?,
+        status: row.get(15)?,
+        reason: row.get(16)?,
+        check_pgid: row.get(17)?,
+        check_boot_id: row.get(18)?,
+        check_leader_lstart: row.get(19)?,
+        check_leader_exe: row.get(20)?,
+        check_owner_marker: row.get(21)?,
+        check_restore_generation: row.get(22)?,
+        last_result_json: row.get(23)?,
+        created_at: row.get(24)?,
+        updated_at: row.get(25)?,
+        reported_at: row.get(26)?,
     })
 }
 
@@ -218,6 +304,25 @@ fn pending_meta_key(chain_id: &str) -> String {
 
 fn queued_provenance_key(session_id: &str, turn_id: &str) -> String {
     format!("{QUEUED_TURN_PROVENANCE_PREFIX}{session_id}:{turn_id}")
+}
+
+fn normalize_origin_grant(raw: &str) -> &'static str {
+    match raw.trim() {
+        "request_body" => "request_body",
+        "mobile_standard" => "mobile_standard",
+        "bot_or_session_token" => "bot_or_session_token",
+        "owner" => "owner",
+        _ => "absent",
+    }
+}
+
+fn normalize_origin_autonomy(raw: &str) -> &'static str {
+    match raw.trim() {
+        "supervised" => "supervised",
+        "auto" => "auto",
+        "full" => "full",
+        _ => "read_only",
+    }
 }
 
 pub fn check_effective_timeout_sec(check: &ProjectCheckConfig) -> u64 {
@@ -239,8 +344,7 @@ pub fn compute_commands_hash(source: &str, checks: &[ProjectCheckConfig]) -> Str
         .iter()
         .map(|check| json!([check_command_str(check), check_effective_timeout_sec(check)]))
         .collect();
-    let payload = json!([source, items]);
-    let encoded = serde_json::to_string(&payload).unwrap_or_default();
+    let encoded = serde_json::to_string(&json!([source, items])).unwrap_or_default();
     sha256_lower_hex(encoded.as_bytes())
 }
 
@@ -291,7 +395,9 @@ pub fn validate_completion_checks_setting(pid: &str, value: &Value) -> Result<()
     {
         return Err(DbError::InvalidInput {
             code: "invalid_settings_patch",
-            message: format!("projects.{pid}.completionChecks.approvedHash is required when enabled"),
+            message: format!(
+                "projects.{pid}.completionChecks.approvedHash is required when enabled"
+            ),
         });
     }
     Ok(())
@@ -337,10 +443,6 @@ pub fn parse_last_result(chain: &CompletionCheckChainRecord) -> CompletionCheckL
         .unwrap_or_default()
 }
 
-pub fn serialize_last_result(result: &CompletionCheckLastResult) -> Result<String, DbError> {
-    Ok(serde_json::to_string(result)?)
-}
-
 pub fn build_completion_check_item_json(chain: &CompletionCheckChainRecord) -> Value {
     let last = parse_last_result(chain);
     let status_val = if chain.state == STATE_REPORTED {
@@ -359,6 +461,17 @@ pub fn build_completion_check_item_json(chain: &CompletionCheckChainRecord) -> V
     } else {
         Value::Null
     };
+    let stop_detail_val = if matches!(
+        chain.reason.as_deref(),
+        Some(REASON_STOPPED | REASON_RETRY_UNAVAILABLE | REASON_INTERRUPTED)
+    ) {
+        chain
+            .stop_detail
+            .as_deref()
+            .map_or(Value::Null, |s| Value::String(s.to_string()))
+    } else {
+        Value::Null
+    };
     json!({
         "id": chain.id,
         "kind": COMPLETION_CHECK_ITEM_KIND,
@@ -370,11 +483,12 @@ pub fn build_completion_check_item_json(chain: &CompletionCheckChainRecord) -> V
         "status": status_val,
         "reason": chain.reason,
         "stoppedBy": stopped_by_val,
+        "stopDetail": stop_detail_val,
         "returnedCount": chain.returned_count,
         "maxReturns": COMPLETION_CHECK_MAX_RETURNS,
         "commandsHash": chain.commands_hash,
         "failures": last.failures,
-        "autoTurnIds": last.auto_turn_ids,
+        "autoTurnIds": chain.auto_turn_ids(),
         "updatedAt": chain.updated_at,
     })
 }
@@ -388,6 +502,17 @@ fn table_ready(conn: &Connection) -> Result<bool, DbError> {
         )
         .optional()?;
     Ok(exists.is_some())
+}
+
+fn read_post_restore_generation_on_conn(conn: &Connection) -> Result<String, DbError> {
+    let val: Option<String> = conn
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = 'post_restore_generation' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(val.unwrap_or_default())
 }
 
 fn load_chain_on_conn(
@@ -507,7 +632,9 @@ fn delete_queued_completion_check_turns_on_conn(
         "SELECT id FROM turns WHERE session_id = ?1 AND status = 'queued' AND kind = ?2",
     )?;
     let ids: Vec<String> = stmt
-        .query_map(params![session_id, COMPLETION_CHECK_TURN_KIND], |r| r.get(0))?
+        .query_map(params![session_id, COMPLETION_CHECK_TURN_KIND], |r| {
+            r.get(0)
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
     for tid in ids {
@@ -519,10 +646,45 @@ fn delete_queued_completion_check_turns_on_conn(
             "DELETE FROM turns WHERE session_id = ?1 AND id = ?2 AND status = 'queued' AND kind = ?3",
             params![session_id, tid, COMPLETION_CHECK_TURN_KIND],
         )?;
-        let key = queued_provenance_key(session_id, &tid);
-        conn.execute("DELETE FROM desk_flags WHERE key = ?1", [key])?;
+        conn.execute(
+            "DELETE FROM desk_flags WHERE key = ?1",
+            [queued_provenance_key(session_id, &tid)],
+        )?;
     }
     Ok(())
+}
+
+fn load_queued_turn_payload_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<Option<(String, String)>, DbError> {
+    let row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT t.thread_id, \
+             (SELECT i.data FROM items i \
+              WHERE i.session_id = t.session_id AND i.turn_id = t.id AND i.kind = 'user_message' \
+              ORDER BY i.position ASC, i.rowid ASC LIMIT 1) \
+             FROM turns t \
+             WHERE t.session_id = ?1 AND t.id = ?2 AND t.status = 'queued' AND t.kind = ?3 \
+             LIMIT 1",
+            params![session_id, turn_id, COMPLETION_CHECK_TURN_KIND],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((thread_id, raw_item)) = row else {
+        return Ok(None);
+    };
+    let prompt = raw_item
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("input")
+                .and_then(|i| i.get("text"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
+        .unwrap_or_default();
+    Ok(Some((thread_id, prompt)))
 }
 
 fn clear_pending_meta_on_conn(conn: &Connection, chain_id: &str) -> Result<(), DbError> {
@@ -545,6 +707,7 @@ fn record_stop_on_chains_on_conn(
     tx: &Connection,
     chains: Vec<CompletionCheckChainRecord>,
     stopped_by: &str,
+    stop_detail: Option<&str>,
     interrupt_retry_running: bool,
     now: &str,
 ) -> Result<Vec<InterruptedCompletionCheck>, DbError> {
@@ -556,9 +719,9 @@ fn record_stop_on_chains_on_conn(
         if chain.state == STATE_RETRY_RUNNING && !interrupt_retry_running {
             let updated = tx.execute(
                 "UPDATE completion_check_chains \
-                 SET stopped_by = ?2, updated_at = ?3 \
+                 SET stopped_by = ?2, stop_detail = COALESCE(stop_detail, ?3), updated_at = ?4 \
                  WHERE id = ?1 AND state = 'retry_running' AND stopped_by IS NULL",
-                params![chain.id, stopped_by, now],
+                params![chain.id, stopped_by, stop_detail, now],
             )?;
             if updated > 0
                 && let Some(fresh) = load_chain_on_conn(tx, &chain.id)?
@@ -568,16 +731,16 @@ fn record_stop_on_chains_on_conn(
             continue;
         }
         let status = close_status_for_chain(chain.returned_count);
-        let pgid = chain
-            .check_pgid
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|&v| v > 0);
+        let identity = chain.stored_process_identity();
         let updated = tx.execute(
             "UPDATE completion_check_chains \
-             SET state = 'reported', stopped_by = ?2, status = ?3, reason = 'stopped', \
-                 check_pgid = NULL, updated_at = ?4, reported_at = ?4 \
+             SET state = 'reported', stopped_by = ?2, stop_detail = COALESCE(stop_detail, ?3), \
+                 status = ?4, reason = 'stopped', \
+                 check_pgid = NULL, check_boot_id = NULL, check_leader_lstart = NULL, \
+                 check_leader_exe = NULL, check_owner_marker = NULL, check_restore_generation = NULL, \
+                 updated_at = ?5, reported_at = ?5 \
              WHERE id = ?1 AND state <> 'reported' AND stopped_by IS NULL",
-            params![chain.id, stopped_by, status, now],
+            params![chain.id, stopped_by, stop_detail, status, now],
         )?;
         if updated > 0 {
             if chain.state == STATE_RETRY_QUEUED {
@@ -591,7 +754,7 @@ fn record_stop_on_chains_on_conn(
                 chain_id: chain.id,
                 session_id: chain.session_id,
                 project_id: chain.project_id,
-                check_pgid: pgid,
+                identity,
             });
         }
     }
@@ -602,6 +765,7 @@ pub(crate) fn record_stop_for_session_on_conn(
     tx: &Connection,
     session_id: &str,
     stopped_by: &str,
+    stop_detail: Option<&str>,
     interrupt_retry_running: bool,
     now: &str,
 ) -> Result<Vec<InterruptedCompletionCheck>, DbError> {
@@ -616,13 +780,21 @@ pub(crate) fn record_stop_for_session_on_conn(
         .query_map([session_id], row_to_chain)?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
-    record_stop_on_chains_on_conn(tx, chains, stopped_by, interrupt_retry_running, now)
+    record_stop_on_chains_on_conn(
+        tx,
+        chains,
+        stopped_by,
+        stop_detail,
+        interrupt_retry_running,
+        now,
+    )
 }
 
 pub(crate) fn record_stop_for_project_on_conn(
     tx: &Connection,
     project_id: &str,
     stopped_by: &str,
+    stop_detail: Option<&str>,
     now: &str,
 ) -> Result<Vec<InterruptedCompletionCheck>, DbError> {
     if !table_ready(tx)? {
@@ -636,7 +808,7 @@ pub(crate) fn record_stop_for_project_on_conn(
         .query_map([project_id], row_to_chain)?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
-    record_stop_on_chains_on_conn(tx, chains, stopped_by, false, now)
+    record_stop_on_chains_on_conn(tx, chains, stopped_by, stop_detail, false, now)
 }
 
 pub(crate) fn record_stop_for_estop_on_conn(
@@ -652,7 +824,7 @@ pub(crate) fn record_stop_for_estop_on_conn(
         .query_map([], row_to_chain)?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
-    record_stop_on_chains_on_conn(tx, chains, STOP_ESTOP, true, now)
+    record_stop_on_chains_on_conn(tx, chains, STOP_ESTOP, Some(DETAIL_ESTOP_ACTIVE), true, now)
 }
 
 pub(crate) fn record_stop_for_providers_on_conn(
@@ -663,18 +835,19 @@ pub(crate) fn record_stop_for_providers_on_conn(
     if newly_disabled.is_empty() || !table_ready(tx)? {
         return Ok(Vec::new());
     }
-    let sql = format!(
-        "SELECT c.id, c.project_id, c.session_id, c.origin_turn_id, c.state, \
-         c.commands_hash, c.returned_count, c.last_return_code_fingerprint, c.last_return_failure_signature, \
-         c.estop_epoch, c.stopped_by, c.status, c.reason, c.check_pgid, c.last_result_json, \
-         c.created_at, c.updated_at, c.reported_at, s.provider \
-         FROM completion_check_chains c \
-         INNER JOIN sessions s ON s.id = c.session_id \
-         WHERE c.state <> 'reported' AND c.stopped_by IS NULL"
-    );
-    let mut stmt = tx.prepare(&sql)?;
+    let sql = "SELECT c.id, c.project_id, c.session_id, c.origin_turn_id, c.state, \
+        c.commands_hash, c.returned_count, c.last_return_code_fingerprint, c.last_return_failure_signature, \
+        c.estop_epoch, c.origin_elevation_grant, c.origin_autonomy, c.stopped_by, c.stop_detail, \
+        c.auto_turn_ids_json, c.status, c.reason, \
+        c.check_pgid, c.check_boot_id, c.check_leader_lstart, c.check_leader_exe, \
+        c.check_owner_marker, c.check_restore_generation, \
+        c.last_result_json, c.created_at, c.updated_at, c.reported_at, s.provider \
+        FROM completion_check_chains c \
+        INNER JOIN sessions s ON s.id = c.session_id \
+        WHERE c.state <> 'reported' AND c.stopped_by IS NULL";
+    let mut stmt = tx.prepare(sql)?;
     let rows = stmt
-        .query_map([], |r| Ok((row_to_chain(r)?, r.get::<_, String>(18)?)))?
+        .query_map([], |r| Ok((row_to_chain(r)?, r.get::<_, String>(27)?)))?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
     let matching: Vec<CompletionCheckChainRecord> = rows
@@ -682,7 +855,14 @@ pub(crate) fn record_stop_for_providers_on_conn(
         .filter(|(_, provider)| is_provider_disabled(provider, newly_disabled))
         .map(|(chain, _)| chain)
         .collect();
-    record_stop_on_chains_on_conn(tx, matching, STOP_PROVIDER_DISABLED, false, now)
+    record_stop_on_chains_on_conn(
+        tx,
+        matching,
+        STOP_PROVIDER_DISABLED,
+        Some(STOP_PROVIDER_DISABLED),
+        false,
+        now,
+    )
 }
 
 pub(crate) fn has_queued_user_turn_on_conn(
@@ -706,7 +886,7 @@ pub fn is_completion_check_turn_on_conn(
     session_id: &str,
     turn_id: &str,
 ) -> Result<bool, DbError> {
-    let kind: Option<String> = conn
+    let kind: Option<Option<String>> = conn
         .query_row(
             "SELECT kind FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
             params![session_id, turn_id],
@@ -717,6 +897,10 @@ pub fn is_completion_check_turn_on_conn(
 }
 
 impl DeskDb {
+    pub fn read_post_restore_generation(&self) -> Result<String, DbError> {
+        self.with_conn(read_post_restore_generation_on_conn)
+    }
+
     pub fn save_project_completion_checks(
         &self,
         data_dir: &Path,
@@ -732,13 +916,15 @@ impl DeskDb {
                 let mut settings = try_read_persisted_settings_json(data_dir)?;
                 let prev = read_project_completion_checks_setting(&settings, &pid);
                 let next_setting = if enabled {
-                    let hash = hash_owned
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| DbError::InvalidInput {
-                            code: "invalid_completion_checks",
-                            message: "approvedHash is required when enabled is true".to_string(),
-                        })?;
+                    let hash =
+                        hash_owned
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| DbError::InvalidInput {
+                                code: "invalid_completion_checks",
+                                message: "approvedHash is required when enabled is true"
+                                    .to_string(),
+                            })?;
                     CompletionCheckSetting {
                         enabled: true,
                         approved_hash: Some(hash.to_string()),
@@ -780,7 +966,13 @@ impl DeskDb {
                 persist_settings_on_conn(tx, data_dir, &settings)?;
                 let interrupted =
                     if !next_setting.enabled || prev.approved_hash != next_setting.approved_hash {
-                        record_stop_for_project_on_conn(tx, &pid, STOP_APPROVAL_CHANGED, &now)?
+                        record_stop_for_project_on_conn(
+                            tx,
+                            &pid,
+                            STOP_APPROVAL_CHANGED,
+                            Some(STOP_APPROVAL_CHANGED),
+                            &now,
+                        )?
                     } else {
                         Vec::new()
                     };
@@ -795,21 +987,30 @@ impl DeskDb {
     ) -> Result<Option<CompletionCheckChainRecord>, DbError> {
         let now = now_iso();
         let chain_id = format!("cc_{}", new_uuid().replace('-', ""));
+        let grant = normalize_origin_grant(input.origin_elevation_grant);
+        let autonomy = normalize_origin_autonomy(input.origin_autonomy);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let estop_epoch = estop_epoch_on_conn(tx)?;
-                let (state, status, reason, stopped_by, reported_at) = match input.initial_close {
-                    None => (STATE_CHECK_PENDING, None, None, None, None),
-                    Some((st, rs, sb)) => (STATE_REPORTED, Some(st), Some(rs), sb, Some(now.as_str())),
-                };
-                let last_result_json = serialize_last_result(&CompletionCheckLastResult::default())?;
+                let (state, status, reason, stopped_by, stop_detail, reported_at) =
+                    match input.initial_close {
+                        None => (STATE_CHECK_PENDING, None, None, None, None, None),
+                        Some((st, rs, sb, sd)) => {
+                            (STATE_REPORTED, Some(st), Some(rs), sb, sd, Some(now.as_str()))
+                        }
+                    };
+                let last_result_json =
+                    serde_json::to_string(&CompletionCheckLastResult::default())?;
                 let inserted = tx.execute(
                     "INSERT OR IGNORE INTO completion_check_chains ( \
                      id, project_id, session_id, origin_turn_id, state, commands_hash, \
                      returned_count, last_return_code_fingerprint, last_return_failure_signature, \
-                     estop_epoch, stopped_by, status, reason, check_pgid, last_result_json, \
+                     estop_epoch, origin_elevation_grant, origin_autonomy, \
+                     stopped_by, stop_detail, auto_turn_ids_json, status, reason, \
+                     check_pgid, check_boot_id, check_leader_lstart, check_leader_exe, \
+                     check_owner_marker, check_restore_generation, last_result_json, \
                      created_at, updated_at, reported_at \
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, NULL, NULL, ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?12, ?13)",
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, NULL, NULL, ?7, ?8, ?9, ?10, ?11, '[]', ?12, ?13, NULL, NULL, NULL, NULL, NULL, NULL, ?14, ?15, ?15, ?16)",
                     params![
                         chain_id,
                         input.project_id,
@@ -818,7 +1019,10 @@ impl DeskDb {
                         state,
                         input.commands_hash,
                         estop_epoch,
+                        grant,
+                        autonomy,
                         stopped_by,
+                        stop_detail,
                         status,
                         reason,
                         last_result_json,
@@ -832,7 +1036,6 @@ impl DeskDb {
                 if input.initial_close.is_none() {
                     let meta = CompletionCheckPendingMeta {
                         code_fingerprint: input.code_fingerprint.map(ToString::to_string),
-                        origin_grant: input.origin_grant.to_string(),
                         origin_thread_id: input.origin_thread_id.to_string(),
                     };
                     set_policy_flag_on_tx(
@@ -842,8 +1045,8 @@ impl DeskDb {
                         chrono::Utc::now().timestamp_millis(),
                     )?;
                 }
-                let chain = load_chain_on_conn(tx, &chain_id)?
-                    .ok_or_else(|| DbError::NotFound {
+                let chain =
+                    load_chain_on_conn(tx, &chain_id)?.ok_or_else(|| DbError::NotFound {
                         code: "completion_check_not_found",
                         message: format!("Chain {chain_id} missing after insert"),
                     })?;
@@ -910,7 +1113,7 @@ impl DeskDb {
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(chains
                 .into_iter()
-                .find(|c| parse_last_result(c).auto_turn_ids.iter().any(|id| id == turn_id)))
+                .find(|c| c.auto_turn_ids().iter().any(|id| id == turn_id)))
         })
     }
 
@@ -926,22 +1129,9 @@ impl DeskDb {
         self.with_conn(|conn| is_completion_check_turn_on_conn(conn, session_id, turn_id))
     }
 
-    pub fn list_pending_completion_check_chains(
+    pub fn list_open_completion_check_chains(
         &self,
-        project_id: &str,
     ) -> Result<Vec<CompletionCheckChainRecord>, DbError> {
-        self.with_conn(|conn| {
-            let sql = format!(
-                "{CHAIN_SELECT} WHERE project_id = ?1 AND state = 'check_pending' ORDER BY created_at ASC"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            stmt.query_map([project_id], row_to_chain)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(DbError::from)
-        })
-    }
-
-    pub fn list_open_completion_check_chains(&self) -> Result<Vec<CompletionCheckChainRecord>, DbError> {
         self.with_conn(|conn| {
             if !table_ready(conn)? {
                 return Ok(Vec::new());
@@ -957,7 +1147,7 @@ impl DeskDb {
     pub fn try_start_completion_check(
         &self,
         chain_id: &str,
-        blocker: Option<&str>,
+        blocker: Option<(&str, Option<&str>)>,
     ) -> Result<TryStartCheckOutcome, DbError> {
         let now = now_iso();
         self.with_conn(|conn| {
@@ -968,24 +1158,30 @@ impl DeskDb {
                 if chain.state != STATE_CHECK_PENDING {
                     return Ok(TryStartCheckOutcome::Stale);
                 }
-                let stop_reason = chain.stopped_by.as_deref().or_else(|| {
+                let stop_pair: Option<(&str, Option<&str>)> = if let Some(ref sb) = chain.stopped_by
+                {
+                    Some((sb.as_str(), chain.stop_detail.as_deref()))
+                } else {
                     let estop_now = is_estop_on_conn(tx).unwrap_or(true);
                     let epoch_now = estop_epoch_on_conn(tx).unwrap_or(-1);
                     if estop_now || epoch_now != chain.estop_epoch {
-                        Some(STOP_ESTOP)
+                        Some((STOP_ESTOP, Some(DETAIL_ESTOP_ACTIVE)))
                     } else {
                         blocker
                     }
-                });
-                if let Some(sb) = stop_reason {
+                };
+                if let Some((sb, sd)) = stop_pair {
                     let status = close_status_for_chain(chain.returned_count);
                     let updated = tx.execute(
                         "UPDATE completion_check_chains \
                          SET state = 'reported', stopped_by = COALESCE(stopped_by, ?2), \
-                             status = ?3, reason = 'stopped', check_pgid = NULL, \
-                             updated_at = ?4, reported_at = ?4 \
+                             stop_detail = COALESCE(stop_detail, ?3), \
+                             status = ?4, reason = 'stopped', \
+                             check_pgid = NULL, check_boot_id = NULL, check_leader_lstart = NULL, \
+                             check_leader_exe = NULL, check_owner_marker = NULL, check_restore_generation = NULL, \
+                             updated_at = ?5, reported_at = ?5 \
                          WHERE id = ?1 AND state = 'check_pending'",
-                        params![chain_id, sb, status, now],
+                        params![chain_id, sb, sd, status, now],
                     )?;
                     if updated == 0 {
                         return Ok(TryStartCheckOutcome::Stale);
@@ -1022,18 +1218,44 @@ impl DeskDb {
         })
     }
 
-    pub fn set_completion_check_pgid(
+    pub fn set_completion_check_identity(
         &self,
         chain_id: &str,
-        pgid: u32,
+        identity: &StoredCheckProcessIdentity,
     ) -> Result<bool, DbError> {
         let now = now_iso();
         self.with_conn(|conn| {
             let updated = conn.execute(
                 "UPDATE completion_check_chains \
-                 SET check_pgid = ?2, updated_at = ?3 \
+                 SET check_pgid = ?2, check_boot_id = ?3, check_leader_lstart = ?4, \
+                     check_leader_exe = ?5, check_owner_marker = ?6, check_restore_generation = ?7, \
+                     updated_at = ?8 \
                  WHERE id = ?1 AND state = 'check_running'",
-                params![chain_id, i64::from(pgid), now],
+                params![
+                    chain_id,
+                    i64::from(identity.pgid),
+                    identity.boot_id,
+                    identity.leader_lstart,
+                    identity.leader_exe,
+                    identity.owner_marker,
+                    identity.restore_generation,
+                    now,
+                ],
+            )?;
+            Ok(updated > 0)
+        })
+    }
+
+    pub fn clear_completion_check_identity(&self, chain_id: &str) -> Result<bool, DbError> {
+        let now = now_iso();
+        self.with_conn(|conn| {
+            let updated = conn.execute(
+                "UPDATE completion_check_chains \
+                 SET check_pgid = NULL, check_boot_id = NULL, check_leader_lstart = NULL, \
+                     check_leader_exe = NULL, check_owner_marker = NULL, check_restore_generation = NULL, \
+                     updated_at = ?2 \
+                 WHERE id = ?1",
+                params![chain_id, now],
             )?;
             Ok(updated > 0)
         })
@@ -1046,6 +1268,7 @@ impl DeskDb {
         status: &str,
         reason: Option<&str>,
         stopped_by: Option<&str>,
+        stop_detail: Option<&str>,
         failures: Option<&[CompletionCheckFailureSummary]>,
     ) -> Result<Option<CompletionCheckChainRecord>, DbError> {
         let now = now_iso();
@@ -1063,12 +1286,15 @@ impl DeskDb {
                 if let Some(f) = failures {
                     last.failures = f.to_vec();
                 }
-                let last_json = serialize_last_result(&last)?;
+                let last_json = serde_json::to_string(&last)?;
                 let updated = tx.execute(
                     "UPDATE completion_check_chains \
                      SET state = 'reported', status = ?3, reason = ?4, \
-                         stopped_by = COALESCE(stopped_by, ?5), check_pgid = NULL, \
-                         last_result_json = ?6, updated_at = ?7, reported_at = ?7 \
+                         stopped_by = COALESCE(stopped_by, ?5), \
+                         stop_detail = COALESCE(stop_detail, ?6), \
+                         check_pgid = NULL, check_boot_id = NULL, check_leader_lstart = NULL, \
+                         check_leader_exe = NULL, check_owner_marker = NULL, check_restore_generation = NULL, \
+                         last_result_json = ?7, updated_at = ?8, reported_at = ?8 \
                      WHERE id = ?1 AND state = 'check_running' AND returned_count = ?2",
                     params![
                         chain_id,
@@ -1076,6 +1302,7 @@ impl DeskDb {
                         status,
                         reason,
                         stopped_by,
+                        stop_detail,
                         last_json,
                         now,
                     ],
@@ -1108,6 +1335,7 @@ impl DeskDb {
         let dedup_key = format!("completion_check:{}:{next_returned}", input.chain_id);
         let auto_turn_id = new_uuid();
         let item_id = new_uuid();
+        let grant = normalize_origin_grant(input.origin_elevation_grant);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let Some(existing) = load_chain_on_conn(tx, input.chain_id)? else {
@@ -1119,16 +1347,27 @@ impl DeskDb {
                 {
                     return Ok(EnqueueRetryTurnOutcome::Stale);
                 }
-                let mut last = parse_last_result(&existing);
-                last.failures = input.failures.to_vec();
-                last.auto_turn_ids.push(auto_turn_id.clone());
-                let last_json = serialize_last_result(&last)?;
+                let mut auto_ids = existing.auto_turn_ids();
+                if auto_ids.len() >= COMPLETION_CHECK_MAX_RETURNS as usize {
+                    return Err(DbError::Conflict {
+                        code: "completion_check_limit_reached",
+                        message: "Completion check auto turn list is full".to_string(),
+                    });
+                }
+                auto_ids.push(auto_turn_id.clone());
+                let auto_ids_json = serde_json::to_string(&auto_ids)?;
+                let last_json = serde_json::to_string(&CompletionCheckLastResult {
+                    failures: input.failures.to_vec(),
+                })?;
                 let updated = tx.execute(
                     "UPDATE completion_check_chains \
                      SET state = 'retry_queued', returned_count = ?3, \
                          last_return_code_fingerprint = ?4, \
                          last_return_failure_signature = ?5, \
-                         check_pgid = NULL, last_result_json = ?6, updated_at = ?7 \
+                         auto_turn_ids_json = ?6, \
+                         check_pgid = NULL, check_boot_id = NULL, check_leader_lstart = NULL, \
+                         check_leader_exe = NULL, check_owner_marker = NULL, check_restore_generation = NULL, \
+                         last_result_json = ?7, updated_at = ?8 \
                      WHERE id = ?1 AND state = 'check_running' AND returned_count = ?2 \
                        AND stopped_by IS NULL",
                     params![
@@ -1137,6 +1376,7 @@ impl DeskDb {
                         next_returned,
                         input.code_fingerprint,
                         input.failure_signature,
+                        auto_ids_json,
                         last_json,
                         now,
                     ],
@@ -1185,11 +1425,10 @@ impl DeskDb {
                         now,
                     ],
                 )?;
-                let encoded_prov = format!("{}:0", input.origin_grant);
                 set_policy_flag_on_tx(
                     tx,
                     &queued_provenance_key(&existing.session_id, &auto_turn_id),
-                    &encoded_prov,
+                    &format!("{grant}:0"),
                     chrono::Utc::now().timestamp_millis(),
                 )?;
                 let fresh = load_chain_on_conn(tx, input.chain_id)?.expect("retry_queued chain");
@@ -1212,7 +1451,7 @@ impl DeskDb {
         &self,
         chain_id: &str,
         auto_turn_id: &str,
-        blocker: Option<&str>,
+        gate: AutoTurnGate<'_>,
     ) -> Result<TryStartAutoTurnOutcome, DbError> {
         let now = now_iso();
         self.with_conn(|conn| {
@@ -1223,23 +1462,33 @@ impl DeskDb {
                 if chain.state != STATE_RETRY_QUEUED {
                     return Ok(TryStartAutoTurnOutcome::Stale);
                 }
-                let stop_reason = chain.stopped_by.as_deref().or_else(|| {
+                let stop_pair: Option<(&str, Option<&str>)> = if let Some(ref sb) = chain.stopped_by
+                {
+                    Some((sb.as_str(), chain.stop_detail.as_deref()))
+                } else {
                     let estop_now = is_estop_on_conn(tx).unwrap_or(true);
                     let epoch_now = estop_epoch_on_conn(tx).unwrap_or(-1);
                     if estop_now || epoch_now != chain.estop_epoch {
-                        Some(STOP_ESTOP)
+                        Some((STOP_ESTOP, Some(DETAIL_ESTOP_ACTIVE)))
+                    } else if let AutoTurnGate::Stop {
+                        stopped_by,
+                        stop_detail,
+                    } = gate
+                    {
+                        Some((stopped_by, stop_detail))
                     } else {
-                        blocker
+                        None
                     }
-                });
-                if let Some(sb) = stop_reason {
+                };
+                if let Some((sb, sd)) = stop_pair {
                     let updated = tx.execute(
                         "UPDATE completion_check_chains \
                          SET state = 'reported', stopped_by = COALESCE(stopped_by, ?2), \
-                             status = 'failed', reason = 'stopped', check_pgid = NULL, \
-                             updated_at = ?3, reported_at = ?3 \
+                             stop_detail = COALESCE(stop_detail, ?3), \
+                             status = 'failed', reason = 'stopped', \
+                             updated_at = ?4, reported_at = ?4 \
                          WHERE id = ?1 AND state = 'retry_queued'",
-                        params![chain_id, sb, now],
+                        params![chain_id, sb, sd, now],
                     )?;
                     if updated == 0 {
                         return Ok(TryStartAutoTurnOutcome::Stale);
@@ -1250,19 +1499,102 @@ impl DeskDb {
                     let _ = upsert_completion_check_item_on_conn(tx, &fresh, None, &now)?;
                     return Ok(TryStartAutoTurnOutcome::Closed(fresh));
                 }
-                let updated = tx.execute(
+                if let AutoTurnGate::RetryUnavailable { stop_detail } = gate {
+                    let updated = tx.execute(
+                        "UPDATE completion_check_chains \
+                         SET state = 'reported', status = 'failed', reason = 'retry_unavailable', \
+                             stop_detail = ?2, updated_at = ?3, reported_at = ?3 \
+                         WHERE id = ?1 AND state = 'retry_queued'",
+                        params![chain_id, stop_detail, now],
+                    )?;
+                    if updated == 0 {
+                        return Ok(TryStartAutoTurnOutcome::Stale);
+                    }
+                    delete_queued_completion_check_turns_on_conn(tx, &chain.session_id)?;
+                    clear_pending_meta_on_conn(tx, chain_id)?;
+                    let fresh = load_chain_on_conn(tx, chain_id)?.expect("closed chain");
+                    let _ = upsert_completion_check_item_on_conn(tx, &fresh, None, &now)?;
+                    return Ok(TryStartAutoTurnOutcome::Closed(fresh));
+                }
+                let Some((thread_id, prompt)) =
+                    load_queued_turn_payload_on_conn(tx, &chain.session_id, auto_turn_id)?
+                else {
+                    let updated = tx.execute(
+                        "UPDATE completion_check_chains \
+                         SET state = 'reported', status = 'failed', reason = 'interrupted', \
+                             stop_detail = ?2, updated_at = ?3, reported_at = ?3 \
+                         WHERE id = ?1 AND state = 'retry_queued'",
+                        params![chain_id, DETAIL_QUEUED_TURN_MISSING, now],
+                    )?;
+                    if updated == 0 {
+                        return Ok(TryStartAutoTurnOutcome::Stale);
+                    }
+                    clear_pending_meta_on_conn(tx, chain_id)?;
+                    let fresh = load_chain_on_conn(tx, chain_id)?.expect("missing turn closed");
+                    let _ = upsert_completion_check_item_on_conn(tx, &fresh, None, &now)?;
+                    return Ok(TryStartAutoTurnOutcome::Closed(fresh));
+                };
+                let chain_updated = tx.execute(
                     "UPDATE completion_check_chains \
                      SET state = 'retry_running', updated_at = ?2 \
                      WHERE id = ?1 AND state = 'retry_queued' AND stopped_by IS NULL",
                     params![chain_id, now],
                 )?;
-                if updated == 0 {
+                if chain_updated == 0 {
                     return Ok(TryStartAutoTurnOutcome::Stale);
                 }
-                let _ = auto_turn_id;
+                let turn_updated = tx.execute(
+                    "UPDATE turns SET status = 'running', started_at = ?4 \
+                     WHERE session_id = ?1 AND id = ?2 AND thread_id = ?3 AND status = 'queued' AND kind = ?5",
+                    params![
+                        chain.session_id,
+                        auto_turn_id,
+                        thread_id,
+                        now,
+                        COMPLETION_CHECK_TURN_KIND
+                    ],
+                )?;
+                if turn_updated == 0 {
+                    return Err(DbError::Conflict {
+                        code: "queued_turn_missing",
+                        message: format!("Queued completion check turn {auto_turn_id} missing"),
+                    });
+                }
+                tx.execute(
+                    "UPDATE sessions SET status = 'running', updated_at = ?2 WHERE id = ?1",
+                    params![chain.session_id, now],
+                )?;
+                tx.execute(
+                    "DELETE FROM desk_flags WHERE key = ?1",
+                    [queued_provenance_key(&chain.session_id, auto_turn_id)],
+                )?;
                 let fresh = load_chain_on_conn(tx, chain_id)?.expect("retry_running chain");
-                let _ = upsert_completion_check_item_on_conn(tx, &fresh, None, &now)?;
-                Ok(TryStartAutoTurnOutcome::Started(fresh))
+                let _ = upsert_completion_check_item_on_conn(tx, &fresh, Some(&thread_id), &now)?;
+                append_event_on_conn(
+                    tx,
+                    Some(&chain.session_id),
+                    "agent.turn.started",
+                    &json!({
+                        "type": "turn.started",
+                        "sessionId": chain.session_id,
+                        "threadId": thread_id,
+                        "turnId": auto_turn_id,
+                        "turn": {
+                            "id": auto_turn_id,
+                            "sessionId": chain.session_id,
+                            "threadId": thread_id,
+                            "status": "running",
+                            "startedAt": now,
+                            "kind": COMPLETION_CHECK_TURN_KIND,
+                        }
+                    }),
+                )?;
+                Ok(TryStartAutoTurnOutcome::Started {
+                    chain: fresh,
+                    turn_id: auto_turn_id.to_string(),
+                    thread_id,
+                    prompt,
+                })
             })
         })
     }
@@ -1272,7 +1604,7 @@ impl DeskDb {
         chain_id: &str,
         changed: bool,
         new_code_fingerprint: Option<&str>,
-        origin_grant: &str,
+        external_stop: Option<(&str, Option<&str>)>,
         origin_thread_id: &str,
     ) -> Result<Option<CompletionCheckChainRecord>, DbError> {
         let now = now_iso();
@@ -1284,22 +1616,26 @@ impl DeskDb {
                 if chain.state != STATE_RETRY_RUNNING {
                     return Ok(None);
                 }
-                let stop_reason = chain.stopped_by.as_deref().or_else(|| {
+                let stop_pair: Option<(&str, Option<&str>)> = if let Some(ref sb) = chain.stopped_by
+                {
+                    Some((sb.as_str(), chain.stop_detail.as_deref()))
+                } else {
                     let estop_now = is_estop_on_conn(tx).unwrap_or(true);
                     let epoch_now = estop_epoch_on_conn(tx).unwrap_or(-1);
                     if estop_now || epoch_now != chain.estop_epoch {
-                        Some(STOP_ESTOP)
+                        Some((STOP_ESTOP, Some(DETAIL_ESTOP_ACTIVE)))
                     } else {
-                        None
+                        external_stop
                     }
-                });
-                if let Some(sb) = stop_reason {
+                };
+                if let Some((sb, sd)) = stop_pair {
                     tx.execute(
                         "UPDATE completion_check_chains \
                          SET state = 'reported', stopped_by = COALESCE(stopped_by, ?2), \
-                             status = 'failed', reason = 'stopped', updated_at = ?3, reported_at = ?3 \
+                             stop_detail = COALESCE(stop_detail, ?3), \
+                             status = 'failed', reason = 'stopped', updated_at = ?4, reported_at = ?4 \
                          WHERE id = ?1 AND state = 'retry_running'",
-                        params![chain_id, sb, now],
+                        params![chain_id, sb, sd, now],
                     )?;
                     clear_pending_meta_on_conn(tx, chain_id)?;
                 } else if !changed {
@@ -1320,7 +1656,6 @@ impl DeskDb {
                     )?;
                     let meta = CompletionCheckPendingMeta {
                         code_fingerprint: new_code_fingerprint.map(ToString::to_string),
-                        origin_grant: origin_grant.to_string(),
                         origin_thread_id: origin_thread_id.to_string(),
                     };
                     set_policy_flag_on_tx(
@@ -1332,21 +1667,32 @@ impl DeskDb {
                 }
                 let fresh = load_chain_on_conn(tx, chain_id)?;
                 if let Some(ref rec) = fresh {
-                    let _ = upsert_completion_check_item_on_conn(tx, rec, Some(origin_thread_id), &now)?;
+                    let _ = upsert_completion_check_item_on_conn(
+                        tx,
+                        rec,
+                        Some(origin_thread_id),
+                        &now,
+                    )?;
                 }
                 Ok(fresh)
             })
         })
     }
 
-    pub fn reconcile_completion_checks_on_boot(&self) -> Result<BootReconcileReport, DbError> {
+    pub fn reconcile_completion_checks_on_boot(
+        &self,
+        feature_enabled: bool,
+    ) -> Result<BootReconcileReport, DbError> {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let current_restore_generation = read_post_restore_generation_on_conn(tx)?;
                 if !table_ready(tx)? {
                     return Ok(BootReconcileReport {
-                        orphan_pgids: Vec::new(),
+                        current_restore_generation,
+                        orphan_identities: Vec::new(),
                         pending_chains: Vec::new(),
+                        queued_recoveries: Vec::new(),
                         interrupted_chains: Vec::new(),
                     });
                 }
@@ -1357,24 +1703,48 @@ impl DeskDb {
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(stmt);
 
-                let mut orphan_pgids = Vec::new();
+                let mut orphan_identities = Vec::new();
                 let mut pending_chains = Vec::new();
+                let mut queued_recoveries = Vec::new();
                 let mut interrupted_chains = Vec::new();
 
                 for chain in open {
-                    if let Some(ref sb) = chain.stopped_by {
-                        if let Some(pgid) = chain
-                            .check_pgid
-                            .and_then(|v| u32::try_from(v).ok())
-                            .filter(|&v| v > 0)
-                        {
-                            orphan_pgids.push(pgid);
+                    if !feature_enabled {
+                        if let Some(ident) = chain.stored_process_identity() {
+                            orphan_identities.push(ident);
                         }
                         let status = close_status_for_chain(chain.returned_count);
                         tx.execute(
                             "UPDATE completion_check_chains \
                              SET state = 'reported', status = ?2, reason = 'stopped', \
-                                 stopped_by = ?3, check_pgid = NULL, updated_at = ?4, reported_at = ?4 \
+                                 stopped_by = COALESCE(stopped_by, ?3), \
+                                 stop_detail = COALESCE(stop_detail, ?3), \
+                                 check_pgid = NULL, check_boot_id = NULL, check_leader_lstart = NULL, \
+                                 check_leader_exe = NULL, check_owner_marker = NULL, check_restore_generation = NULL, \
+                                 updated_at = ?4, reported_at = ?4 \
+                             WHERE id = ?1 AND state <> 'reported'",
+                            params![chain.id, status, STOP_FEATURE_DISABLED, now],
+                        )?;
+                        delete_queued_completion_check_turns_on_conn(tx, &chain.session_id)?;
+                        clear_pending_meta_on_conn(tx, &chain.id)?;
+                        if let Some(fresh) = load_chain_on_conn(tx, &chain.id)? {
+                            let _ = upsert_completion_check_item_on_conn(tx, &fresh, None, &now)?;
+                            interrupted_chains.push(fresh);
+                        }
+                        continue;
+                    }
+                    if let Some(ref sb) = chain.stopped_by {
+                        if let Some(ident) = chain.stored_process_identity() {
+                            orphan_identities.push(ident);
+                        }
+                        let status = close_status_for_chain(chain.returned_count);
+                        tx.execute(
+                            "UPDATE completion_check_chains \
+                             SET state = 'reported', status = ?2, reason = 'stopped', \
+                                 stopped_by = ?3, \
+                                 check_pgid = NULL, check_boot_id = NULL, check_leader_lstart = NULL, \
+                                 check_leader_exe = NULL, check_owner_marker = NULL, check_restore_generation = NULL, \
+                                 updated_at = ?4, reported_at = ?4 \
                              WHERE id = ?1 AND state <> 'reported'",
                             params![chain.id, status, sb, now],
                         )?;
@@ -1390,16 +1760,15 @@ impl DeskDb {
                     }
                     match chain.state.as_str() {
                         STATE_CHECK_RUNNING => {
-                            if let Some(pgid) = chain
-                                .check_pgid
-                                .and_then(|v| u32::try_from(v).ok())
-                                .filter(|&v| v > 0)
-                            {
-                                orphan_pgids.push(pgid);
+                            if let Some(ident) = chain.stored_process_identity() {
+                                orphan_identities.push(ident);
                             }
                             tx.execute(
                                 "UPDATE completion_check_chains \
-                                 SET state = 'check_pending', check_pgid = NULL, updated_at = ?2 \
+                                 SET state = 'check_pending', \
+                                     check_pgid = NULL, check_boot_id = NULL, check_leader_lstart = NULL, \
+                                     check_leader_exe = NULL, check_owner_marker = NULL, check_restore_generation = NULL, \
+                                     updated_at = ?2 \
                                  WHERE id = ?1 AND state = 'check_running'",
                                 params![chain.id, now],
                             )?;
@@ -1411,12 +1780,47 @@ impl DeskDb {
                         STATE_CHECK_PENDING => {
                             pending_chains.push(chain);
                         }
-                        STATE_RETRY_QUEUED => {}
+                        STATE_RETRY_QUEUED => {
+                            let auto_tid = chain.auto_turn_ids().pop();
+                            match auto_tid.and_then(|tid| {
+                                load_queued_turn_payload_on_conn(tx, &chain.session_id, &tid)
+                                    .ok()
+                                    .flatten()
+                                    .map(|(thread_id, prompt)| (tid, thread_id, prompt))
+                            }) {
+                                Some((turn_id, thread_id, prompt)) => {
+                                    queued_recoveries.push(QueuedAutoTurnRecovery {
+                                        chain,
+                                        turn_id,
+                                        thread_id,
+                                        prompt,
+                                    });
+                                }
+                                None => {
+                                    tx.execute(
+                                        "UPDATE completion_check_chains \
+                                         SET state = 'reported', status = 'failed', reason = 'interrupted', \
+                                             stop_detail = ?2, updated_at = ?3, reported_at = ?3 \
+                                         WHERE id = ?1 AND state = 'retry_queued'",
+                                        params![chain.id, DETAIL_QUEUED_TURN_MISSING, now],
+                                    )?;
+                                    clear_pending_meta_on_conn(tx, &chain.id)?;
+                                    if let Some(fresh) = load_chain_on_conn(tx, &chain.id)? {
+                                        let _ = upsert_completion_check_item_on_conn(
+                                            tx, &fresh, None, &now,
+                                        )?;
+                                        interrupted_chains.push(fresh);
+                                    }
+                                }
+                            }
+                        }
                         STATE_RETRY_RUNNING => {
                             tx.execute(
                                 "UPDATE completion_check_chains \
                                  SET state = 'reported', status = 'failed', reason = 'interrupted', \
-                                     check_pgid = NULL, updated_at = ?2, reported_at = ?2 \
+                                     check_pgid = NULL, check_boot_id = NULL, check_leader_lstart = NULL, \
+                                     check_leader_exe = NULL, check_owner_marker = NULL, check_restore_generation = NULL, \
+                                     updated_at = ?2, reported_at = ?2 \
                                  WHERE id = ?1 AND state = 'retry_running'",
                                 params![chain.id, now],
                             )?;
@@ -1430,8 +1834,10 @@ impl DeskDb {
                     }
                 }
                 Ok(BootReconcileReport {
-                    orphan_pgids,
+                    current_restore_generation,
+                    orphan_identities,
                     pending_chains,
+                    queued_recoveries,
                     interrupted_chains,
                 })
             })
@@ -1442,11 +1848,12 @@ impl DeskDb {
         &self,
         project_id: &str,
         stopped_by: &str,
+        stop_detail: Option<&str>,
     ) -> Result<Vec<InterruptedCompletionCheck>, DbError> {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                record_stop_for_project_on_conn(tx, project_id, stopped_by, &now)
+                record_stop_for_project_on_conn(tx, project_id, stopped_by, stop_detail, &now)
             })
         })
     }

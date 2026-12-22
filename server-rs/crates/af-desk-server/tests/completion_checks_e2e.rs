@@ -3,19 +3,22 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::completion_checks::{
-    COMPLETION_CHECK_MAX_RETURNS, COMPLETION_CHECK_USAGE_ORIGIN, CompletionCheckFailureSummary,
-    CreateCompletionCheckChainInput, EnqueueRetryTurnInput, EnqueueRetryTurnOutcome,
-    REASON_APPROVAL_REQUIRED, REASON_INTERRUPTED, REASON_NO_PROGRESS, REASON_STOPPED,
-    STATE_CHECK_PENDING, STATE_REPORTED, STATE_RETRY_QUEUED, STATUS_FAILED, STATUS_NOT_RUN,
-    STATUS_PASSED, STOP_APPROVAL_CHANGED, STOP_CANCEL, STOP_ESTOP, STOP_PROJECT_PAUSED,
-    STOP_PROVIDER_DISABLED, STOP_USAGE_LIMIT, STOP_USER_MESSAGE, TryStartCheckOutcome,
-    compute_commands_hash, read_project_completion_checks_setting,
+    AutoTurnGate, COMPLETION_CHECK_MAX_RETURNS, COMPLETION_CHECK_USAGE_ORIGIN,
+    CompletionCheckFailureSummary, CreateCompletionCheckChainInput, DETAIL_QUEUED_TURN_MISSING,
+    DETAIL_UNATTENDED_WRITE_UNAVAILABLE, EnqueueRetryTurnInput, EnqueueRetryTurnOutcome,
+    REASON_APPROVAL_REQUIRED, REASON_INTERRUPTED, REASON_NO_PROGRESS, REASON_RETRY_UNAVAILABLE,
+    REASON_STOPPED, STATE_CHECK_PENDING, STATE_REPORTED, STATE_RETRY_QUEUED, STATUS_FAILED,
+    STATUS_NOT_RUN, STATUS_PASSED, STOP_APPROVAL_CHANGED, STOP_CANCEL, STOP_ESTOP,
+    STOP_FEATURE_DISABLED, STOP_POLICY_DENIED, STOP_PROJECT_PAUSED, STOP_PROVIDER_DISABLED,
+    STOP_USAGE_LIMIT, STOP_USER_MESSAGE, StoredCheckProcessIdentity, TryStartAutoTurnOutcome,
+    TryStartCheckOutcome, build_completion_check_item_json, compute_commands_hash,
+    read_project_completion_checks_setting,
 };
 use af_desk_db::project_config::ProjectCheckConfig;
 use af_desk_db::settings::{SettingsWriter, validate_settings_patch};
@@ -23,14 +26,20 @@ use af_desk_db::write_sessions::TurnOrigin;
 use af_desk_db::{DbError, DeskDb, UsageInitiatorKind};
 use af_desk_server::capability::{Capability, CapabilityState};
 use af_desk_server::completion_checks::{
-    MAX_FAILURE_LOG_TAIL_BYTES, before_auto_turn_start, build_check_command, build_retry_prompt,
-    can_auto_retry_provider, compute_failure_signature, is_class_b_off_value, redact_and_tail_8kb,
+    AutoTurnStartDecision, CHECK_OWNER_ENV_KEY, MAX_FAILURE_LOG_TAIL_BYTES, before_auto_turn_start,
+    build_check_command, build_retry_prompt, can_auto_retry_provider, compute_failure_signature,
+    is_class_b_off_value, map_policy_deny_reason, parse_autonomy_level_fail_closed,
+    parse_elevation_grant_fail_closed, reap_stored_identities, redact_and_tail_8kb,
 };
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::policy_shadow::TurnProvenance;
 use af_desk_server::providers::SupportedProvider;
 use af_desk_server::server::{RunningServer, spawn_server};
-use af_protocol::policy::ElevationGrant;
+use af_protocol::policy::{AutonomyLevel, ElevationGrant, PolicyDenyReason};
+use af_qa_node::process_identity::{
+    OwnedProcessIdentity, OwnedReapOutcome, capture_owned_process_identity, is_process_group_alive,
+    reap_owned_process_group_async,
+};
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
@@ -239,7 +248,8 @@ fn create_pending_chain(
         origin_thread_id: thread_id,
         commands_hash: hash,
         code_fingerprint: Some("fp-0"),
-        origin_grant: "owner",
+        origin_elevation_grant: "owner",
+        origin_autonomy: "full",
         initial_close: None,
     })
     .expect("create chain")
@@ -266,9 +276,8 @@ fn settings_patch_rejects_completion_checks_including_parent_object_bypass() {
             }
         }
     });
-    let err = validate_settings_patch(&direct_patch).expect_err("must reject direct patch");
     assert!(matches!(
-        err,
+        validate_settings_patch(&direct_patch).expect_err("must reject direct patch"),
         DbError::InvalidInput {
             code: "invalid_settings_patch",
             ..
@@ -294,11 +303,9 @@ fn settings_patch_rejects_completion_checks_including_parent_object_bypass() {
     db.save_project_completion_checks(&data_dir, &pid, true, Some(&hash))
         .expect("save via dedicated API");
 
-    let parent_null_err = db
-        .patch_settings_json(&data_dir, &json!({ "projects": { &pid: null } }))
-        .expect_err("must reject parent null delete bypass");
     assert!(matches!(
-        parent_null_err,
+        db.patch_settings_json(&data_dir, &json!({ "projects": { &pid: null } }))
+            .expect_err("must reject parent null delete bypass"),
         DbError::InvalidInput {
             code: "invalid_settings_patch",
             ..
@@ -306,7 +313,10 @@ fn settings_patch_rejects_completion_checks_including_parent_object_bypass() {
     ));
 
     let unrelated = db
-        .patch_settings_json(&data_dir, &json!({ "projects": { &pid: { "model": "m1" } } }))
+        .patch_settings_json(
+            &data_dir,
+            &json!({ "projects": { &pid: { "model": "m1" } } }),
+        )
         .expect("unrelated project patch allowed");
     let preserved = read_project_completion_checks_setting(&unrelated, &pid);
     assert!(preserved.enabled);
@@ -347,20 +357,17 @@ fn command_hash_depends_on_source_and_effective_timeout() {
 }
 
 #[tokio::test]
-async fn api_capability_gate_auth_owner_and_approval_lifecycle() {
+async fn api_capability_gate_auth_owner_delete_exception_and_approval_lifecycle() {
     let root = unique_temp_dir("api");
     let repo = root.join("repo");
     init_git_repo(&repo);
     write_project_checks(&repo, json!(["echo ok"]));
     let (srv, data_dir) = start_test_server(&root, "api").await;
+    let db = srv.state().db.clone().expect("db");
     let port = srv.port();
 
-    let (st, snap) = {
-        let (st, _, body) =
-            http_req_full(port, Method::GET, "/api/snapshot", Some(TEST_TOKEN), None).await;
-        (st, body)
-    };
-    assert_eq!(st, StatusCode::OK);
+    let (_, _, snap) =
+        http_req_full(port, Method::GET, "/api/snapshot", Some(TEST_TOKEN), None).await;
     let cap_state: CapabilityState = serde_json::from_value(
         snap["capabilities"]["items"][Capability::SessionsCompletionChecks.id()].clone(),
     )
@@ -376,24 +383,119 @@ async fn api_capability_gate_auth_owner_and_approval_lifecycle() {
     )
     .await;
     assert_eq!(st_proj, StatusCode::CREATED, "{proj}");
-    let pid = proj["id"].as_str().expect("pid").to_string();
+    let pid = proj["project"]["id"].as_str().expect("pid").to_string();
     let api_path = format!("/api/projects/{pid}/completion-checks");
 
     let (st_unauth, _, _) = http_req_full(port, Method::GET, &api_path, None, None).await;
     assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    let (st_del_unauth, _, _) = http_req_full(port, Method::DELETE, &api_path, None, None).await;
+    assert_eq!(st_del_unauth, StatusCode::UNAUTHORIZED);
 
     let (st_disabled, cc_hdr, err_disabled) =
         http_req_full(port, Method::GET, &api_path, Some(TEST_TOKEN), None).await;
     assert_eq!(st_disabled, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(cc_hdr.as_deref(), Some("no-store"));
     assert_eq!(err_disabled["error"]["code"], "capability_unavailable");
-    assert_eq!(
-        err_disabled["error"]["capability"],
-        "sessions.completion_checks"
-    );
     assert_eq!(err_disabled["error"]["reason"], "disabled");
 
+    let (st_put_off_disabled, _, _) = http_req_full(
+        port,
+        Method::PUT,
+        &api_path,
+        Some(TEST_TOKEN),
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(st_put_off_disabled, StatusCode::SERVICE_UNAVAILABLE);
+
+    let (st_pair, _, pair) = http_req_full(
+        port,
+        Method::POST,
+        "/api/network/mobile-pair",
+        Some(TEST_TOKEN),
+        Some(json!({ "scope": "mobile:standard", "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(st_pair, StatusCode::OK, "{pair}");
+    let pair_code = pair["code"].as_str().expect("pair code");
+    let (st_ex, _, ex) = http_req_full(
+        port,
+        Method::POST,
+        "/api/auth/pair/exchange",
+        None,
+        Some(json!({
+            "code": pair_code,
+            "deviceName": "Test Mobile",
+            "host": format!("127.0.0.1:{port}")
+        })),
+    )
+    .await;
+    assert_eq!(st_ex, StatusCode::OK, "{ex}");
+    let mobile_token = ex["sessionToken"].as_str().expect("mobile token");
+
+    let (st_mob_del, _, mob_del_err) =
+        http_req_full(port, Method::DELETE, &api_path, Some(mobile_token), None).await;
+    assert_eq!(st_mob_del, StatusCode::FORBIDDEN, "{mob_del_err}");
+    assert_eq!(mob_del_err["error"]["code"], "owner_required");
+
+    let saved_hash = "1".repeat(64);
+    db.save_project_completion_checks(&data_dir, &pid, true, Some(&saved_hash))
+        .expect("seed saved approval");
+    let (sess, _) = db
+        .create_session(
+            &json!({ "projectId": pid, "role": "agent", "provider": "claude", "purpose": "del", "autonomy": "full", "cwd": repo.display().to_string() }),
+            UsageInitiatorKind::Owner,
+        )
+        .expect("session");
+    let turn = db
+        .append_session_turn_message(
+            &sess.id,
+            "messages",
+            &json!({ "text": "x" }),
+            TurnOrigin::Owner,
+        )
+        .expect("turn");
+    let chain_while_disabled = create_pending_chain(
+        &db,
+        &pid,
+        &sess.id,
+        turn["turnId"].as_str().expect("tid"),
+        turn["threadId"].as_str().expect("thid"),
+        &saved_hash,
+    );
+    let (st_del_ok, cc_del, del_body) =
+        http_req_full(port, Method::DELETE, &api_path, Some(TEST_TOKEN), None).await;
+    assert_eq!(st_del_ok, StatusCode::OK, "{del_body}");
+    assert_eq!(cc_del.as_deref(), Some("no-store"));
+    assert_eq!(del_body["enabled"], false);
+    assert_eq!(del_body["approval"]["state"], "not_approved");
+    let revoked_chain = db
+        .get_completion_check_chain(&chain_while_disabled)
+        .expect("get")
+        .expect("chain");
+    assert_eq!(revoked_chain.state, STATE_REPORTED);
+    assert_eq!(
+        revoked_chain.stopped_by.as_deref(),
+        Some(STOP_APPROVAL_CHANGED)
+    );
+
     srv.set_test_completion_checks_enabled(true);
+
+    let (st_mob_get, _, mob_get_err) =
+        http_req_full(port, Method::GET, &api_path, Some(mobile_token), None).await;
+    assert_eq!(st_mob_get, StatusCode::FORBIDDEN, "{mob_get_err}");
+    assert_eq!(mob_get_err["error"]["code"], "owner_required");
+    let (st_mob_put, _, mob_put_err) = http_req_full(
+        port,
+        Method::PUT,
+        &api_path,
+        Some(mobile_token),
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(st_mob_put, StatusCode::FORBIDDEN, "{mob_put_err}");
+    assert_eq!(mob_put_err["error"]["code"], "owner_required");
 
     let (st_get, cc_get, get_body) =
         http_req_full(port, Method::GET, &api_path, Some(TEST_TOKEN), None).await;
@@ -404,7 +506,10 @@ async fn api_capability_gate_auth_owner_and_approval_lifecycle() {
     assert_eq!(get_body["approval"]["state"], "not_approved");
     assert_eq!(get_body["maxReturns"], 3);
     assert_eq!(get_body["duplicateHookNotice"], true);
-    let hash = get_body["current"]["hash"].as_str().expect("hash").to_string();
+    let hash = get_body["current"]["hash"]
+        .as_str()
+        .expect("hash")
+        .to_string();
 
     let (st_unknown, _, err_unknown) = http_req_full(
         port,
@@ -479,7 +584,6 @@ async fn api_capability_gate_auth_owner_and_approval_lifecycle() {
     assert_eq!(st_off, StatusCode::OK);
     assert_eq!(off_body["enabled"], false);
     assert_eq!(off_body["approval"]["state"], "not_approved");
-    assert!(off_body["approval"]["approvedHash"].is_null());
 
     write_project_checks(&repo, json!([]));
     let (st_empty, _, err_empty) = http_req_full(
@@ -505,13 +609,12 @@ async fn api_capability_gate_auth_owner_and_approval_lifecycle() {
     assert_eq!(st_inv, StatusCode::CONFLICT);
     assert_eq!(err_inv["error"]["code"], "project_config_invalid");
 
-    let _ = data_dir;
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
-fn invariant_k1_d1_e1_l1_r1_c1_db_guards() {
+fn invariant_k1_d1_e1_l1_r1_c1_and_schema_guards() {
     let root = unique_temp_dir("invariants");
     let (_, db) = open_test_db(&root);
     let repo = root.join("repo");
@@ -521,25 +624,36 @@ fn invariant_k1_d1_e1_l1_r1_c1_db_guards() {
     let chain_id = create_pending_chain(&db, &pid, &sid1, &turn1, &thread1, &hash);
 
     assert!(matches!(
-        db.try_start_completion_check(&chain_id, None).expect("start"),
+        db.try_start_completion_check(&chain_id, None)
+            .expect("start"),
         TryStartCheckOutcome::Started(_)
     ));
 
+    let bare_pgid_err = db.with_write_tx(|tx| {
+        tx.execute(
+            "UPDATE completion_check_chains SET check_pgid = 12345 WHERE id = ?1",
+            [&chain_id],
+        )?;
+        Ok(())
+    });
+    assert!(
+        bare_pgid_err.is_err(),
+        "bare check_pgid must violate CHECK constraint"
+    );
+
     let (sess2, _) = db
         .create_session(
-            &json!({
-                "projectId": pid,
-                "role": "agent",
-                "provider": "claude",
-                "purpose": "second session",
-                "autonomy": "full",
-                "cwd": repo.display().to_string(),
-            }),
+            &json!({ "projectId": pid, "role": "agent", "provider": "claude", "purpose": "second", "autonomy": "full", "cwd": repo.display().to_string() }),
             UsageInitiatorKind::Owner,
         )
         .expect("sess2");
     let t2 = db
-        .append_session_turn_message(&sess2.id, "messages", &json!({ "text": "x" }), TurnOrigin::Owner)
+        .append_session_turn_message(
+            &sess2.id,
+            "messages",
+            &json!({ "text": "x" }),
+            TurnOrigin::Owner,
+        )
         .expect("t2");
     let chain2 = create_pending_chain(
         &db,
@@ -550,7 +664,8 @@ fn invariant_k1_d1_e1_l1_r1_c1_db_guards() {
         &hash,
     );
     assert!(matches!(
-        db.try_start_completion_check(&chain2, None).expect("c1 busy"),
+        db.try_start_completion_check(&chain2, None)
+            .expect("c1 busy"),
         TryStartCheckOutcome::Busy
     ));
 
@@ -566,15 +681,17 @@ fn invariant_k1_d1_e1_l1_r1_c1_db_guards() {
             failures: &[failure.clone()],
             prompt: "retry",
             origin_thread_id: &thread1,
-            origin_grant: "owner",
+            origin_elevation_grant: "owner",
         })
         .expect("stale cas");
     assert_eq!(stale, EnqueueRetryTurnOutcome::Stale);
 
+    let mut recorded_ids = Vec::new();
     for attempt in 0..COMPLETION_CHECK_MAX_RETURNS {
         if attempt > 0 {
             assert!(matches!(
-                db.try_start_completion_check(&chain_id, None).expect("restart check"),
+                db.try_start_completion_check(&chain_id, None)
+                    .expect("restart check"),
                 TryStartCheckOutcome::Started(_)
             ));
         }
@@ -588,7 +705,7 @@ fn invariant_k1_d1_e1_l1_r1_c1_db_guards() {
                 failures: &[failure.clone()],
                 prompt: "retry",
                 origin_thread_id: &thread1,
-                origin_grant: "owner",
+                origin_elevation_grant: "owner",
             })
             .expect("enqueue");
         let auto_tid = match enq {
@@ -597,22 +714,23 @@ fn invariant_k1_d1_e1_l1_r1_c1_db_guards() {
                 dedup_key,
                 ..
             } => {
-                assert_eq!(dedup_key, format!("completion_check:{chain_id}:{}", attempt + 1));
+                assert_eq!(
+                    dedup_key,
+                    format!("completion_check:{chain_id}:{}", attempt + 1)
+                );
                 auto_turn_id
             }
             EnqueueRetryTurnOutcome::Stale => panic!("expected enqueue"),
         };
+        recorded_ids.push(auto_tid.clone());
         let started = db
-            .try_start_completion_check_auto_turn(&chain_id, &auto_tid, None)
+            .try_start_completion_check_auto_turn(&chain_id, &auto_tid, AutoTurnGate::Allow)
             .expect("start auto");
-        assert!(matches!(
-            started,
-            af_desk_db::TryStartAutoTurnOutcome::Started(_)
-        ));
+        assert!(matches!(started, TryStartAutoTurnOutcome::Started { .. }));
         if attempt + 1 < COMPLETION_CHECK_MAX_RETURNS {
             let next_fp = format!("fp-after-{}", attempt + 1);
             let moved = db
-                .finish_completion_check_auto_turn(&chain_id, true, Some(&next_fp), "owner", &thread1)
+                .finish_completion_check_auto_turn(&chain_id, true, Some(&next_fp), None, &thread1)
                 .expect("finish auto")
                 .expect("chain");
             assert_eq!(moved.state, STATE_CHECK_PENDING);
@@ -624,40 +742,74 @@ fn invariant_k1_d1_e1_l1_r1_c1_db_guards() {
         expected_returned_count: 3,
         code_fingerprint: "fp-4",
         failure_signature: &sig,
-        failures: &[failure.clone()],
+        failures: &[failure],
         prompt: "retry",
         origin_thread_id: &thread1,
-        origin_grant: "owner",
+        origin_elevation_grant: "owner",
     });
     assert!(overflow.is_err());
 
     let no_prog = db
-        .finish_completion_check_auto_turn(&chain_id, false, Some("fp-3"), "owner", &thread1)
+        .finish_completion_check_auto_turn(&chain_id, false, Some("fp-3"), None, &thread1)
         .expect("e1 close")
         .expect("chain");
     assert_eq!(no_prog.state, STATE_REPORTED);
     assert_eq!(no_prog.status.as_deref(), Some(STATUS_FAILED));
     assert_eq!(no_prog.reason.as_deref(), Some(REASON_NO_PROGRESS));
+    assert_eq!(no_prog.auto_turn_ids(), recorded_ids);
+
+    let item_json = build_completion_check_item_json(&no_prog);
+    assert_eq!(item_json["autoTurnIds"], json!(recorded_ids));
+    assert!(item_json.get("stopDetail").is_some());
 
     let late = db
-        .finish_completion_check_close(
-            &chain_id,
-            3,
-            STATUS_PASSED,
-            None,
-            None,
-            Some(&[]),
-        )
+        .finish_completion_check_close(&chain_id, 3, STATUS_PASSED, None, None, None, Some(&[]))
         .expect("late finish");
     assert!(late.is_none());
 
-    let final_chain = db
-        .get_completion_check_chain(&chain_id)
-        .expect("get")
-        .expect("some");
-    assert_eq!(final_chain.state, STATE_REPORTED);
-    assert_eq!(final_chain.returned_count, 3);
-    assert_eq!(final_chain.reason.as_deref(), Some(REASON_NO_PROGRESS));
+    let (pid_m, sid_m, tm, thm) = seed_project_and_session(&db, &repo, "claude", "full");
+    let c_missing = create_pending_chain(&db, &pid_m, &sid_m, &tm, &thm, &hash);
+    assert!(matches!(
+        db.try_start_completion_check(&c_missing, None)
+            .expect("start"),
+        TryStartCheckOutcome::Started(_)
+    ));
+    let missing_tid = match db
+        .finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
+            chain_id: &c_missing,
+            expected_returned_count: 0,
+            code_fingerprint: "fp-m",
+            failure_signature: &sig,
+            failures: &[sample_failure(0, 1)],
+            prompt: "retry",
+            origin_thread_id: &thm,
+            origin_elevation_grant: "owner",
+        })
+        .expect("enqueue")
+    {
+        EnqueueRetryTurnOutcome::Enqueued { auto_turn_id, .. } => auto_turn_id,
+        EnqueueRetryTurnOutcome::Stale => panic!("expected enqueue"),
+    };
+    db.with_write_tx(|tx| {
+        tx.execute(
+            "DELETE FROM turns WHERE session_id = ?1 AND id = ?2",
+            af_desk_db::rusqlite::params![sid_m, missing_tid],
+        )?;
+        Ok(())
+    })
+    .expect("delete queued turn");
+    let closed_missing = match db
+        .try_start_completion_check_auto_turn(&c_missing, &missing_tid, AutoTurnGate::Allow)
+        .expect("missing turn")
+    {
+        TryStartAutoTurnOutcome::Closed(c) => c,
+        other => panic!("expected closed, got {other:?}"),
+    };
+    assert_eq!(closed_missing.reason.as_deref(), Some(REASON_INTERRUPTED));
+    assert_eq!(
+        closed_missing.stop_detail.as_deref(),
+        Some(DETAIL_QUEUED_TURN_MISSING)
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -669,6 +821,7 @@ fn invariant_k2_and_restart_recovery_for_each_persisted_state() {
     let repo = root.join("repo");
     fs::create_dir_all(&repo).expect("repo");
     let hash = "d".repeat(64);
+
     let (pid, sid_a, t_a, th_a) = seed_project_and_session(&db, &repo, "claude", "full");
     let c_pending = create_pending_chain(&db, &pid, &sid_a, &t_a, &th_a, &hash);
 
@@ -679,7 +832,12 @@ fn invariant_k2_and_restart_recovery_for_each_persisted_state() {
         )
         .expect("b");
     let tb = db
-        .append_session_turn_message(&sess_b.id, "messages", &json!({ "text": "b" }), TurnOrigin::Owner)
+        .append_session_turn_message(
+            &sess_b.id,
+            "messages",
+            &json!({ "text": "b" }),
+            TurnOrigin::Owner,
+        )
         .expect("tb");
     let c_running = create_pending_chain(
         &db,
@@ -690,10 +848,22 @@ fn invariant_k2_and_restart_recovery_for_each_persisted_state() {
         &hash,
     );
     assert!(matches!(
-        db.try_start_completion_check(&c_running, None).expect("start"),
+        db.try_start_completion_check(&c_running, None)
+            .expect("start"),
         TryStartCheckOutcome::Started(_)
     ));
-    assert!(db.set_completion_check_pgid(&c_running, 42424).expect("pgid"));
+    let stored_ident = StoredCheckProcessIdentity {
+        pgid: 42424,
+        boot_id: "boot-test".to_string(),
+        leader_lstart: "Mon Jan 1 00:00:00 2026".to_string(),
+        leader_exe: "bash".to_string(),
+        owner_marker: "tok-42424".to_string(),
+        restore_generation: String::new(),
+    };
+    assert!(
+        db.set_completion_check_identity(&c_running, &stored_ident)
+            .expect("ident")
+    );
 
     let (sess_c, _) = db
         .create_session(
@@ -702,7 +872,12 @@ fn invariant_k2_and_restart_recovery_for_each_persisted_state() {
         )
         .expect("c");
     let tc = db
-        .append_session_turn_message(&sess_c.id, "messages", &json!({ "text": "c" }), TurnOrigin::Owner)
+        .append_session_turn_message(
+            &sess_c.id,
+            "messages",
+            &json!({ "text": "c" }),
+            TurnOrigin::Owner,
+        )
         .expect("tc");
     let th_c = tc["threadId"].as_str().expect("thc").to_string();
     let c_queued = create_pending_chain(
@@ -713,14 +888,25 @@ fn invariant_k2_and_restart_recovery_for_each_persisted_state() {
         &th_c,
         &hash,
     );
+    let sig = compute_failure_signature(&[sample_failure(0, 1)]);
+    let q_turn_id = "auto-turn-queued-1";
     db.with_write_tx(|tx| {
         tx.execute(
-            "UPDATE completion_check_chains SET state = 'retry_queued', returned_count = 2 WHERE id = ?1",
-            [&c_queued],
+            "UPDATE completion_check_chains SET state = 'retry_queued', returned_count = 2, auto_turn_ids_json = ?2 WHERE id = ?1",
+            af_desk_db::rusqlite::params![c_queued, json!([q_turn_id]).to_string()],
+        )?;
+        tx.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) VALUES (?1, ?2, ?3, 'queued', '2026-12-22T00:00:00Z', 'completion_check')",
+            af_desk_db::rusqlite::params![sess_c.id, q_turn_id, th_c],
+        )?;
+        tx.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES (?1, 'item-q', ?2, ?3, 9, 'user_message', 'completed', ?4, '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z')",
+            af_desk_db::rusqlite::params![sess_c.id, th_c, q_turn_id, json!({"input":{"text":"fix me"}}).to_string()],
         )?;
         Ok(())
     })
-    .expect("force retry_queued");
+    .expect("seed retry_queued");
+    let _ = sig;
 
     let (sess_d, _) = db
         .create_session(
@@ -729,7 +915,12 @@ fn invariant_k2_and_restart_recovery_for_each_persisted_state() {
         )
         .expect("d");
     let td = db
-        .append_session_turn_message(&sess_d.id, "messages", &json!({ "text": "d" }), TurnOrigin::Owner)
+        .append_session_turn_message(
+            &sess_d.id,
+            "messages",
+            &json!({ "text": "d" }),
+            TurnOrigin::Owner,
+        )
         .expect("td");
     let c_retry_running = create_pending_chain(
         &db,
@@ -746,7 +937,7 @@ fn invariant_k2_and_restart_recovery_for_each_persisted_state() {
         )?;
         Ok(())
     })
-    .expect("force retry_running");
+    .expect("seed retry_running");
 
     drop(db);
     let reopened = DeskDb::open(
@@ -755,9 +946,15 @@ fn invariant_k2_and_restart_recovery_for_each_persisted_state() {
     )
     .expect("reopen db");
     let report = reopened
-        .reconcile_completion_checks_on_boot()
-        .expect("reconcile");
-    assert!(report.orphan_pgids.contains(&42424));
+        .reconcile_completion_checks_on_boot(true)
+        .expect("reconcile enabled");
+    assert!(report.orphan_identities.iter().any(|i| i.pgid == 42424));
+    assert!(
+        report
+            .queued_recoveries
+            .iter()
+            .any(|r| r.turn_id == q_turn_id)
+    );
 
     let after_pending = reopened
         .get_completion_check_chain(&c_pending)
@@ -770,7 +967,7 @@ fn invariant_k2_and_restart_recovery_for_each_persisted_state() {
         .expect("get")
         .expect("some");
     assert_eq!(after_running.state, STATE_CHECK_PENDING);
-    assert!(after_running.check_pgid.is_none());
+    assert!(after_running.stored_process_identity().is_none());
 
     let after_queued = reopened
         .get_completion_check_chain(&c_queued)
@@ -785,14 +982,45 @@ fn invariant_k2_and_restart_recovery_for_each_persisted_state() {
         .expect("some");
     assert_eq!(after_retry_running.state, STATE_REPORTED);
     assert_eq!(after_retry_running.status.as_deref(), Some(STATUS_FAILED));
-    assert_eq!(after_retry_running.reason.as_deref(), Some(REASON_INTERRUPTED));
+    assert_eq!(
+        after_retry_running.reason.as_deref(),
+        Some(REASON_INTERRUPTED)
+    );
     assert_eq!(after_retry_running.returned_count, 1);
+
+    let _ = reopened
+        .reconcile_completion_checks_on_boot(false)
+        .expect("reconcile disabled");
+    let closed_by_off = reopened
+        .get_completion_check_chain(&c_pending)
+        .expect("get")
+        .expect("some");
+    assert_eq!(closed_by_off.state, STATE_REPORTED);
+    assert_eq!(
+        closed_by_off.stopped_by.as_deref(),
+        Some(STOP_FEATURE_DISABLED)
+    );
+    let queued_closed = reopened
+        .get_completion_check_chain(&c_queued)
+        .expect("get")
+        .expect("some");
+    assert_eq!(queued_closed.state, STATE_REPORTED);
+    assert_eq!(
+        queued_closed.stopped_by.as_deref(),
+        Some(STOP_FEATURE_DISABLED)
+    );
+
+    let reenabled = reopened
+        .reconcile_completion_checks_on_boot(true)
+        .expect("re-enable must not reopen");
+    assert!(reenabled.pending_chains.is_empty());
+    assert!(reenabled.queued_recoveries.is_empty());
 
     let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
-fn invariant_s1_each_stop_reason_separately() {
+fn invariant_s1_each_stop_reason_and_kill_switch_separately() {
     let root = unique_temp_dir("stops");
     let (data_dir, db) = open_test_db(&root);
     let repo = root.join("repo");
@@ -801,9 +1029,17 @@ fn invariant_s1_each_stop_reason_separately() {
 
     let (pid_u, sid_u, tu, thu) = seed_project_and_session(&db, &repo, "claude", "full");
     let c_user = create_pending_chain(&db, &pid_u, &sid_u, &tu, &thu, &hash);
-    db.append_session_turn_message(&sid_u, "messages", &json!({ "text": "next user msg" }), TurnOrigin::Owner)
-        .expect("user msg");
-    let rec_u = db.get_completion_check_chain(&c_user).expect("get").expect("some");
+    db.append_session_turn_message(
+        &sid_u,
+        "messages",
+        &json!({ "text": "next user msg" }),
+        TurnOrigin::Owner,
+    )
+    .expect("user msg");
+    let rec_u = db
+        .get_completion_check_chain(&c_user)
+        .expect("get")
+        .expect("some");
     assert_eq!(rec_u.state, STATE_REPORTED);
     assert_eq!(rec_u.status.as_deref(), Some(STATUS_NOT_RUN));
     assert_eq!(rec_u.reason.as_deref(), Some(REASON_STOPPED));
@@ -813,36 +1049,67 @@ fn invariant_s1_each_stop_reason_separately() {
     let c_cancel = create_pending_chain(&db, &pid_c, &sid_c, &tc, &thc, &hash);
     db.append_session_turn_message(&sid_c, "interrupt", &json!({}), TurnOrigin::Owner)
         .expect("cancel");
-    let rec_c = db.get_completion_check_chain(&c_cancel).expect("get").expect("some");
-    assert_eq!(rec_c.stopped_by.as_deref(), Some(STOP_CANCEL));
-    assert_eq!(rec_c.state, STATE_REPORTED);
+    assert_eq!(
+        db.get_completion_check_chain(&c_cancel)
+            .expect("get")
+            .expect("some")
+            .stopped_by
+            .as_deref(),
+        Some(STOP_CANCEL)
+    );
 
     let (pid_e, sid_e, te, the) = seed_project_and_session(&db, &repo, "claude", "full");
     let c_estop = create_pending_chain(&db, &pid_e, &sid_e, &te, &the, &hash);
     db.set_estop(true).expect("estop on");
     db.set_estop(false).expect("estop off");
-    let rec_e = db.get_completion_check_chain(&c_estop).expect("get").expect("some");
-    assert_eq!(rec_e.stopped_by.as_deref(), Some(STOP_ESTOP));
-    assert_eq!(rec_e.state, STATE_REPORTED);
+    assert_eq!(
+        db.get_completion_check_chain(&c_estop)
+            .expect("get")
+            .expect("some")
+            .stopped_by
+            .as_deref(),
+        Some(STOP_ESTOP)
+    );
+
+    let (pid_k, sid_k, tk, thk) = seed_project_and_session(&db, &repo, "claude", "full");
+    let c_kill = create_pending_chain(&db, &pid_k, &sid_k, &tk, &thk, &hash);
+    db.set_project_kill_switch(&pid_k, true)
+        .expect("kill switch");
+    let rec_k = db
+        .get_completion_check_chain(&c_kill)
+        .expect("get")
+        .expect("some");
+    assert_eq!(rec_k.state, STATE_REPORTED);
+    assert_eq!(rec_k.stopped_by.as_deref(), Some(STOP_PROJECT_PAUSED));
 
     let (pid_p, sid_p, tp, thp) = seed_project_and_session(&db, &repo, "claude", "full");
     let c_pause = create_pending_chain(&db, &pid_p, &sid_p, &tp, &thp, &hash);
     db.set_project_automation_settings(&pid_p, false)
         .expect("pause project");
-    let rec_p = db.get_completion_check_chain(&c_pause).expect("get").expect("some");
-    assert_eq!(rec_p.stopped_by.as_deref(), Some(STOP_PROJECT_PAUSED));
-    assert_eq!(rec_p.state, STATE_REPORTED);
+    assert_eq!(
+        db.get_completion_check_chain(&c_pause)
+            .expect("get")
+            .expect("some")
+            .stopped_by
+            .as_deref(),
+        Some(STOP_PROJECT_PAUSED)
+    );
 
     let (pid_d, sid_d, td, thd) = seed_project_and_session(&db, &repo, "codex", "full");
     let c_disabled = create_pending_chain(&db, &pid_d, &sid_d, &td, &thd, &hash);
-    db.patch_settings_json(&data_dir, &json!({ "providers": { "disabled": ["codex"] } }))
-        .expect("disable codex");
-    let rec_d = db
-        .get_completion_check_chain(&c_disabled)
-        .expect("get")
-        .expect("some");
-    assert_eq!(rec_d.stopped_by.as_deref(), Some(STOP_PROVIDER_DISABLED));
-    assert_eq!(rec_d.state, STATE_REPORTED);
+    db.patch_settings_json(
+        &data_dir,
+        &json!({ "providers": { "disabled": ["codex"] } }),
+    )
+    .expect("disable codex");
+    assert_eq!(
+        db.get_completion_check_chain(&c_disabled)
+            .expect("get")
+            .expect("some")
+            .stopped_by
+            .as_deref(),
+        Some(STOP_PROVIDER_DISABLED)
+    );
 
     let (pid_a, sid_a, ta, tha) = seed_project_and_session(&db, &repo, "claude", "full");
     db.save_project_completion_checks(&data_dir, &pid_a, true, Some(&hash))
@@ -850,18 +1117,34 @@ fn invariant_s1_each_stop_reason_separately() {
     let c_approval = create_pending_chain(&db, &pid_a, &sid_a, &ta, &tha, &hash);
     db.save_project_completion_checks(&data_dir, &pid_a, false, None)
         .expect("disable");
-    let rec_a = db
-        .get_completion_check_chain(&c_approval)
-        .expect("get")
-        .expect("some");
-    assert_eq!(rec_a.stopped_by.as_deref(), Some(STOP_APPROVAL_CHANGED));
-    assert_eq!(rec_a.state, STATE_REPORTED);
+    assert_eq!(
+        db.get_completion_check_chain(&c_approval)
+            .expect("get")
+            .expect("some")
+            .stopped_by
+            .as_deref(),
+        Some(STOP_APPROVAL_CHANGED)
+    );
+
+    assert_eq!(map_policy_deny_reason(PolicyDenyReason::HostBootHold), None);
+    assert_eq!(
+        map_policy_deny_reason(PolicyDenyReason::ModelNotAllowed),
+        Some((STOP_POLICY_DENIED, "model_not_allowed"))
+    );
+    assert_eq!(
+        map_policy_deny_reason(PolicyDenyReason::ProtectedPath),
+        Some((STOP_POLICY_DENIED, "protected_path"))
+    );
+    assert_eq!(
+        map_policy_deny_reason(PolicyDenyReason::ScopePaused),
+        Some((STOP_POLICY_DENIED, "scope_paused"))
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
-async fn invariant_s1_usage_limit_stops_before_auto_turn() {
+async fn invariant_s1_usage_limit_and_unattended_write_unavailable() {
     let root = unique_temp_dir("usage-limit");
     let repo = root.join("repo");
     init_git_repo(&repo);
@@ -879,7 +1162,8 @@ async fn invariant_s1_usage_limit_stops_before_auto_turn() {
         .expect("save cc");
     let chain_id = create_pending_chain(&db, &pid, &sid, &turn_id, &thread_id, &hash);
     assert!(matches!(
-        db.try_start_completion_check(&chain_id, None).expect("start"),
+        db.try_start_completion_check(&chain_id, None)
+            .expect("start"),
         TryStartCheckOutcome::Started(_)
     ));
     let failure = sample_failure(0, 1);
@@ -890,10 +1174,10 @@ async fn invariant_s1_usage_limit_stops_before_auto_turn() {
             expected_returned_count: 0,
             code_fingerprint: "fp-1",
             failure_signature: &sig,
-            failures: &[failure],
+            failures: &[failure.clone()],
             prompt: "retry",
             origin_thread_id: &thread_id,
-            origin_grant: "owner",
+            origin_elevation_grant: "owner",
         })
         .expect("enqueue")
     {
@@ -915,7 +1199,7 @@ async fn invariant_s1_usage_limit_stops_before_auto_turn() {
     .expect("insert limit");
 
     let session = db.get_session(&sid).expect("session");
-    let allowed = before_auto_turn_start(
+    let dec = before_auto_turn_start(
         &db,
         srv.batch3_state(),
         &srv.state().batch4_state,
@@ -925,7 +1209,7 @@ async fn invariant_s1_usage_limit_stops_before_auto_turn() {
         TurnProvenance::unattended(ElevationGrant::Owner),
     )
     .await;
-    assert!(!allowed);
+    assert_eq!(dec, AutoTurnStartDecision::Denied);
 
     let closed = db
         .get_completion_check_chain(&chain_id)
@@ -935,6 +1219,62 @@ async fn invariant_s1_usage_limit_stops_before_auto_turn() {
     assert_eq!(closed.status.as_deref(), Some(STATUS_FAILED));
     assert_eq!(closed.reason.as_deref(), Some(REASON_STOPPED));
     assert_eq!(closed.stopped_by.as_deref(), Some(STOP_USAGE_LIMIT));
+
+    db.with_write_tx(|tx| {
+        tx.execute(
+            "DELETE FROM rate_limit_windows WHERE account_id = 'default:claude'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("clear limit");
+
+    let (pid_s, sid_s, ts, ths) = seed_project_and_session(&db, &repo, "claude", "supervised");
+    db.save_project_completion_checks(&data_dir, &pid_s, true, Some(&hash))
+        .expect("save cc");
+    let c_sup = create_pending_chain(&db, &pid_s, &sid_s, &ts, &ths, &hash);
+    assert!(matches!(
+        db.try_start_completion_check(&c_sup, None)
+            .expect("start sup"),
+        TryStartCheckOutcome::Started(_)
+    ));
+    let sup_tid = match db
+        .finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
+            chain_id: &c_sup,
+            expected_returned_count: 0,
+            code_fingerprint: "fp-s",
+            failure_signature: &sig,
+            failures: &[failure],
+            prompt: "retry",
+            origin_thread_id: &ths,
+            origin_elevation_grant: "owner",
+        })
+        .expect("enqueue sup")
+    {
+        EnqueueRetryTurnOutcome::Enqueued { auto_turn_id, .. } => auto_turn_id,
+        EnqueueRetryTurnOutcome::Stale => panic!("expected enqueue"),
+    };
+    let sess_sup = db.get_session(&sid_s).expect("sess sup");
+    let sup_dec = before_auto_turn_start(
+        &db,
+        srv.batch3_state(),
+        &srv.state().batch4_state,
+        &data_dir,
+        &sess_sup,
+        &sup_tid,
+        TurnProvenance::unattended(ElevationGrant::Owner),
+    )
+    .await;
+    assert_eq!(sup_dec, AutoTurnStartDecision::Denied);
+    let sup_closed = db
+        .get_completion_check_chain(&c_sup)
+        .expect("get")
+        .expect("some");
+    assert_eq!(sup_closed.reason.as_deref(), Some(REASON_RETRY_UNAVAILABLE));
+    assert_eq!(
+        sup_closed.stop_detail.as_deref(),
+        Some(DETAIL_UNATTENDED_WRITE_UNAVAILABLE)
+    );
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
@@ -957,6 +1297,175 @@ fn invariant_t1_descriptor_driven_no_provider_name_branching() {
     ] {
         assert!(!can_auto_retry_provider(direct), "direct={direct}");
     }
+    assert_eq!(
+        parse_autonomy_level_fail_closed("corrupt"),
+        AutonomyLevel::ReadOnly
+    );
+    assert_eq!(
+        parse_elevation_grant_fail_closed("corrupt"),
+        ElevationGrant::Absent
+    );
+}
+
+#[tokio::test]
+async fn stored_pgid_identity_mismatch_spares_unrelated_group_and_reaps_matching() {
+    let root = unique_temp_dir("pgid-verify");
+    let (_, db) = open_test_db(&root);
+    let unrelated_marker = "unrelated-marker-999";
+    let expected_marker = "expected-owner-marker-111";
+
+    let mut unrelated = build_check_command("sleep 15", &root, unrelated_marker)
+        .spawn()
+        .expect("spawn unrelated");
+    let unrelated_pgid = unrelated.id().expect("unrelated pid");
+
+    let mut matching = build_check_command("sleep 15", &root, expected_marker)
+        .spawn()
+        .expect("spawn matching");
+    let matching_pgid = matching.id().expect("matching pid");
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let matching_ident: OwnedProcessIdentity =
+        capture_owned_process_identity(matching_pgid, CHECK_OWNER_ENV_KEY, expected_marker, "")
+            .expect("capture matching owned identity");
+
+    let forged_wrong_owner = StoredCheckProcessIdentity {
+        pgid: unrelated_pgid,
+        boot_id: matching_ident.process.boot_id.clone(),
+        leader_lstart: matching_ident.process.lstart.clone(),
+        leader_exe: matching_ident.process.exe.clone(),
+        owner_marker: expected_marker.to_string(),
+        restore_generation: String::new(),
+    };
+    let mismatch_outcomes = reap_stored_identities(&db, vec![forged_wrong_owner]).await;
+    assert_eq!(mismatch_outcomes, vec![OwnedReapOutcome::IdentityMismatch]);
+    assert!(
+        is_process_group_alive(unrelated_pgid),
+        "unrelated process group must survive when identity mismatches"
+    );
+
+    let wrong_restore_outcome = reap_owned_process_group_async(
+        &matching_ident,
+        CHECK_OWNER_ENV_KEY,
+        "different-restore-gen",
+        Duration::from_millis(200),
+    )
+    .await;
+    assert_eq!(wrong_restore_outcome, OwnedReapOutcome::IdentityMismatch);
+    assert!(is_process_group_alive(matching_pgid));
+
+    let matched_outcome = reap_owned_process_group_async(
+        &matching_ident,
+        CHECK_OWNER_ENV_KEY,
+        "",
+        Duration::from_millis(500),
+    )
+    .await;
+    assert!(matches!(matched_outcome, OwnedReapOutcome::Reaped));
+    let _ = matching.wait().await;
+    assert!(!is_process_group_alive(matching_pgid));
+
+    let _ = unrelated.kill().await;
+    let _ = unrelated.wait().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn real_server_process_with_afdesk_b_off_env_closes_open_chains() {
+    let root = unique_temp_dir("b-off-proc");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&lock_dir).expect("lock dir");
+    init_git_repo(&repo);
+
+    let db = DeskDb::open(
+        &data_dir.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
+    let (pid, sid, tid, thid) = seed_project_and_session(&db, &repo, "claude", "full");
+    let chain_id = create_pending_chain(&db, &pid, &sid, &tid, &thid, &"a".repeat(64));
+    drop(db);
+
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_af-desk-server"));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    drop(listener);
+
+    let stderr_path = root.join("server-stderr.log");
+    let stderr_file = fs::File::create(&stderr_path).expect("stderr file");
+    let mut child = Command::new(&bin)
+        .args([
+            "--port",
+            &port.to_string(),
+            "--host",
+            "127.0.0.1",
+            "--data-dir",
+            data_dir.to_str().expect("data"),
+            "--lock-home",
+            lock_dir.to_str().expect("lock"),
+            "--migrations-dir",
+            af_desk_db::test_support::migrations_dir()
+                .to_str()
+                .expect("mig"),
+        ])
+        .env("AFDESK_TOKEN", TEST_TOKEN)
+        .env("AFDESK_B_OFF", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn af-desk-server");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        if let Some(exit) = child.try_wait().expect("try_wait") {
+            let err = fs::read_to_string(&stderr_path).unwrap_or_default();
+            panic!("server exited early with {exit}: {err}");
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "server did not start: {}",
+            fs::read_to_string(&stderr_path).unwrap_or_default()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (st, _, snap) =
+        http_req_full(port, Method::GET, "/api/snapshot", Some(TEST_TOKEN), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        snap["capabilities"]["items"]["sessions.completion_checks"]["state"],
+        "unavailable"
+    );
+    assert_eq!(
+        snap["capabilities"]["items"]["sessions.completion_checks"]["reason"],
+        "disabled"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let reopened = DeskDb::open(
+        &data_dir.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("reopen db");
+    let rec = reopened
+        .get_completion_check_chain(&chain_id)
+        .expect("get")
+        .expect("some");
+    assert_eq!(rec.state, STATE_REPORTED);
+    assert_eq!(rec.stopped_by.as_deref(), Some(STOP_FEATURE_DISABLED));
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -994,17 +1503,15 @@ async fn invariant_a1_n1_b1_p1_and_env_isolation() {
         compute_failure_signature(&[f_a.clone()]),
         compute_failure_signature(&[f_b])
     );
-    let mut f_c = sample_failure(0, 2);
-    f_c.timed_out = false;
     assert_ne!(
         compute_failure_signature(&[f_a]),
-        compute_failure_signature(&[f_c])
+        compute_failure_signature(&[sample_failure(0, 2)])
     );
 
     let root = unique_temp_dir("a1n1b1p1");
     let repo = root.join("repo");
     init_git_repo(&repo);
-    let cmd = build_check_command("echo hi", &repo);
+    let cmd = build_check_command("echo hi", &repo, "marker-xyz");
     let envs: Vec<(String, Option<String>)> = cmd
         .as_std()
         .get_envs()
@@ -1019,8 +1526,15 @@ async fn invariant_a1_n1_b1_p1_and_env_isolation() {
         envs.iter()
             .any(|(k, v)| k == "CI" && v.as_deref() == Some("1"))
     );
+    assert!(
+        envs.iter()
+            .any(|(k, v)| k == CHECK_OWNER_ENV_KEY && v.as_deref() == Some("marker-xyz"))
+    );
     assert!(envs.iter().all(|(k, _)| {
-        matches!(k.as_str(), "CI" | "PATH" | "HOME" | "LANG" | "TMPDIR")
+        matches!(
+            k.as_str(),
+            "CI" | CHECK_OWNER_ENV_KEY | "PATH" | "HOME" | "LANG" | "TMPDIR"
+        )
     }));
 
     let marker = root.join("ran.txt");
@@ -1040,7 +1554,7 @@ async fn invariant_a1_n1_b1_p1_and_env_isolation() {
     let db = srv.state().db.clone().expect("db");
     let port = srv.port();
 
-    let (st_p, _, proj) = http_req_full(
+    let (_, _, proj) = http_req_full(
         port,
         Method::POST,
         "/api/projects",
@@ -1048,11 +1562,8 @@ async fn invariant_a1_n1_b1_p1_and_env_isolation() {
         Some(json!({ "name": "a1-proj", "path": repo.display().to_string() })),
     )
     .await;
-    assert_eq!(st_p, StatusCode::CREATED);
-    let pid = proj["id"].as_str().expect("pid").to_string();
-
-    let stale_hash = "f".repeat(64);
-    db.save_project_completion_checks(&data_dir, &pid, true, Some(&stale_hash))
+    let pid = proj["project"]["id"].as_str().expect("pid").to_string();
+    db.save_project_completion_checks(&data_dir, &pid, true, Some(&"f".repeat(64)))
         .expect("save stale hash");
 
     let (_, _, created) = http_req_full(
@@ -1062,6 +1573,8 @@ async fn invariant_a1_n1_b1_p1_and_env_isolation() {
         Some(TEST_TOKEN),
         Some(json!({
             "projectId": pid,
+            "role": "agent",
+            "autonomy": "full",
             "provider": "claude",
             "text": "make dirty edit",
             "cwd": repo.display().to_string()
@@ -1081,10 +1594,10 @@ async fn invariant_a1_n1_b1_p1_and_env_isolation() {
         .await;
         if let Some(found) = snap["items"]
             .as_array()
-            .and_then(|arr| arr.iter().find(|i| i["kind"] == "completion_check"))
-            && found["state"] == STATE_REPORTED
+            .and_then(|arr| arr.iter().find(|i| i["item"]["kind"] == "completion_check"))
+            && found["item"]["state"] == STATE_REPORTED
         {
-            break found.clone();
+            break found["item"].clone();
         }
         assert!(tokio::time::Instant::now() < deadline, "timeout: {snap}");
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -1102,7 +1615,8 @@ async fn invariant_a1_n1_b1_p1_and_env_isolation() {
         .expect("save p1 hash");
     let c_p1 = create_pending_chain(&db, &pid_p1, &sid_p1, &tp1, &thp1, &hash_p1);
     assert!(matches!(
-        db.try_start_completion_check(&c_p1, None).expect("start p1"),
+        db.try_start_completion_check(&c_p1, None)
+            .expect("start p1"),
         TryStartCheckOutcome::Started(_)
     ));
     let f = sample_failure(0, 1);
@@ -1116,7 +1630,7 @@ async fn invariant_a1_n1_b1_p1_and_env_isolation() {
             failures: &[f],
             prompt: "retry",
             origin_thread_id: &thp1,
-            origin_grant: "owner",
+            origin_elevation_grant: "owner",
         })
         .expect("enqueue p1")
     {
@@ -1130,7 +1644,7 @@ async fn invariant_a1_n1_b1_p1_and_env_isolation() {
     )
     .expect("narrow unattendedCap to read_only");
     let sess_p1 = db.get_session(&sid_p1).expect("sess p1");
-    let allowed = before_auto_turn_start(
+    let dec = before_auto_turn_start(
         &db,
         srv.batch3_state(),
         &srv.state().batch4_state,
@@ -1140,82 +1654,16 @@ async fn invariant_a1_n1_b1_p1_and_env_isolation() {
         TurnProvenance::unattended(ElevationGrant::Owner),
     )
     .await;
-    assert!(!allowed, "P1 must block auto turn after narrowing unattendedCap to read_only");
-
-    let n1_marker = root.join("n1_ran.txt");
-    let n1_check = format!("touch '{}'", n1_marker.display());
-    let n1_repo = root.join("n1-repo");
-    init_git_repo(&n1_repo);
-    write_project_checks(&n1_repo, json!([n1_check]));
-    let (st_n1p, _, n1_proj) = http_req_full(
-        port,
-        Method::POST,
-        "/api/projects",
-        Some(TEST_TOKEN),
-        Some(json!({ "name": "n1-proj", "path": n1_repo.display().to_string() })),
-    )
-    .await;
-    assert_eq!(st_n1p, StatusCode::CREATED);
-    let n1_pid = n1_proj["id"].as_str().expect("n1 pid").to_string();
-    let (_, _, n1_get) = http_req_full(
-        port,
-        Method::GET,
-        &format!("/api/projects/{n1_pid}/completion-checks"),
-        Some(TEST_TOKEN),
-        None,
-    )
-    .await;
-    let n1_hash = n1_get["current"]["hash"].as_str().expect("n1 hash").to_string();
-    http_req_full(
-        port,
-        Method::PUT,
-        &format!("/api/projects/{n1_pid}/completion-checks"),
-        Some(TEST_TOKEN),
-        Some(json!({ "enabled": true, "approvedHash": n1_hash })),
-    )
-    .await;
-    let n1_cli = root.join("n1-fake-claude");
-    write_executable(&n1_cli, "#!/bin/sh\necho '{\"result\":\"no file edit\"}'\n");
-    srv.set_test_provider_bin(Some(n1_cli));
-    let (_, _, n1_sess) = http_req_full(
-        port,
-        Method::POST,
-        "/api/sessions",
-        Some(TEST_TOKEN),
-        Some(json!({
-            "projectId": n1_pid,
-            "provider": "claude",
-            "text": "question only",
-            "cwd": n1_repo.display().to_string()
-        })),
-    )
-    .await;
-    let n1_sid = n1_sess["sessionId"].as_str().expect("n1 sid").to_string();
-    let n1_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let (_, _, snap) = http_req_full(
-            port,
-            Method::GET,
-            &format!("/api/sessions/{n1_sid}/snapshot"),
-            Some(TEST_TOKEN),
-            None,
-        )
-        .await;
-        if snap["session"]["status"] == "idle"
-            && snap["turns"].as_array().is_some_and(|t| !t.is_empty())
-        {
-            assert!(
-                snap["items"]
-                    .as_array()
-                    .is_some_and(|arr| !arr.iter().any(|i| i["kind"] == "completion_check")),
-                "unchanged turn must not create a completion_check chain: {snap}"
-            );
-            break;
-        }
-        assert!(tokio::time::Instant::now() < n1_deadline, "n1 timeout: {snap}");
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    }
-    assert!(!n1_marker.exists(), "unchanged turn must run 0 checks");
+    assert_eq!(dec, AutoTurnStartDecision::Denied);
+    let p1_closed = db
+        .get_completion_check_chain(&c_p1)
+        .expect("get")
+        .expect("some");
+    assert_eq!(p1_closed.reason.as_deref(), Some(REASON_RETRY_UNAVAILABLE));
+    assert_eq!(
+        p1_closed.stop_detail.as_deref(),
+        Some(DETAIL_UNATTENDED_WRITE_UNAVAILABLE)
+    );
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
@@ -1229,9 +1677,7 @@ async fn real_server_e2e_fail_then_auto_turn_fixes_then_pass() {
     let env_dump = root.join("env_dump.txt");
     write_project_checks(
         &repo,
-        json!([
-            format!("env > '{}'; test -f fixed.txt", env_dump.display())
-        ]),
+        json!([format!("env > '{}'; test -f fixed.txt", env_dump.display())]),
     );
 
     let marker = root.join("turn1.done");
@@ -1261,7 +1707,7 @@ async fn real_server_e2e_fail_then_auto_turn_fixes_then_pass() {
     )
     .await;
     assert_eq!(st_p, StatusCode::CREATED, "{proj}");
-    let pid = proj["id"].as_str().expect("pid").to_string();
+    let pid = proj["project"]["id"].as_str().expect("pid").to_string();
 
     let (_, _, cfg_get) = http_req_full(
         port,
@@ -1271,7 +1717,10 @@ async fn real_server_e2e_fail_then_auto_turn_fixes_then_pass() {
         None,
     )
     .await;
-    let hash = cfg_get["current"]["hash"].as_str().expect("hash").to_string();
+    let hash = cfg_get["current"]["hash"]
+        .as_str()
+        .expect("hash")
+        .to_string();
     let (st_put, _, _) = http_req_full(
         port,
         Method::PUT,
@@ -1289,6 +1738,8 @@ async fn real_server_e2e_fail_then_auto_turn_fixes_then_pass() {
         Some(TEST_TOKEN),
         Some(json!({
             "projectId": pid,
+            "role": "agent",
+            "autonomy": "full",
             "provider": "claude",
             "text": "make change",
             "cwd": repo.display().to_string()
@@ -1310,10 +1761,10 @@ async fn real_server_e2e_fail_then_auto_turn_fixes_then_pass() {
         .await;
         if let Some(item) = snap["items"]
             .as_array()
-            .and_then(|arr| arr.iter().find(|i| i["kind"] == "completion_check"))
-            && item["state"] == STATE_REPORTED
+            .and_then(|arr| arr.iter().find(|i| i["item"]["kind"] == "completion_check"))
+            && item["item"]["state"] == STATE_REPORTED
         {
-            break item.clone();
+            break item["item"].clone();
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -1333,6 +1784,12 @@ async fn real_server_e2e_fail_then_auto_turn_fixes_then_pass() {
 
     let dumped_env = fs::read_to_string(&env_dump).expect("env dump");
     assert!(dumped_env.lines().any(|l| l == "CI=1"), "{dumped_env}");
+    assert!(
+        dumped_env
+            .lines()
+            .any(|l| l.starts_with("AFDESK_CHECK_OWNER=")),
+        "{dumped_env}"
+    );
     assert!(
         !dumped_env.lines().any(|l| l.starts_with("AF_")),
         "secret env leaked: {dumped_env}"

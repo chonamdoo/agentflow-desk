@@ -2625,6 +2625,7 @@ impl DeskDb {
                         tx,
                         &pid,
                         crate::completion_checks::STOP_PROJECT_PAUSED,
+                        Some(crate::completion_checks::STOP_PROJECT_PAUSED),
                         &now,
                     )?;
                 }

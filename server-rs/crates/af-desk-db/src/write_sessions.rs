@@ -3389,6 +3389,7 @@ impl DeskDb {
                         tx,
                         &sid,
                         crate::completion_checks::STOP_CANCEL,
+                        Some(crate::completion_checks::STOP_CANCEL),
                         true,
                         &now,
                     )?;
@@ -3829,6 +3830,7 @@ impl DeskDb {
                     tx,
                     &sid,
                     crate::completion_checks::STOP_USER_MESSAGE,
+                    Some(crate::completion_checks::STOP_USER_MESSAGE),
                     false,
                     &now,
                 )?;

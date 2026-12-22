@@ -21,6 +21,7 @@ af-arch-lint = { path = "../af-arch-lint" }
 af-desk-db = { path = "../af-desk-db" }
 af-factory-core = { path = "../af-factory-core" }
 af-protocol = { path = "../af-protocol" }
+af-qa-node = { path = "../af-qa-node" }
 af-redact = { path = "../af-redact" }
 af-vault = { path = "../af-vault" }
 af-skill-bundle = { path = "../af-skill-bundle" }
