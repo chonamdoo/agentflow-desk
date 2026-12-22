@@ -1418,9 +1418,13 @@ gates:
 | `rollback --restore-db`: `fallback.backup`이 있다. 확정했거나 복귀한 뒤에는 비어 있다 | `restore_not_allowed` |
 | 끝나지 않은 배포가 없다 | `deploy_in_progress` |
 | `af status --all --board`에서 진행 중인 run이 0건이다. 읽지 못하면 0건으로 보지 않는다 | `active_runs` |
-| `deploy`: DB에 적용된 마이그레이션을 새 판이 모두 안다. `#2574`와 같이 이름이나 해시 하나가 맞으면 아는 것이다(`server-rs/crates/af-desk-db/src/migrate.rs:574`). 서버를 멈추기 전에 먼저 거르는 확인이다 | `unknown_migration` |
+| `deploy`: DB에 적용된 마이그레이션을 새 판이 모두 안다. 판정은 `#2574`와 똑같고 아래에 적는다. 서버를 멈추기 전에 먼저 거르는 확인이다 | `unknown_migration` |
 | 백업을 둘 공간이 DB 크기의 2배보다 크다 | `insufficient_space` |
 
+- **`unknown_migration`의 판정은 `#2574`와 똑같다.** 서버가 여는 DB를 배포 명령이 거절하지 않고, 서버가 거절하는 DB를 배포 명령이 통과시키지 않는다. 판정 함수는 `unknown_migrations`(`server-rs/crates/af-desk-db/src/migrate.rs:318`) 하나를 함께 쓴다. 서버는 `reject_unknown_migrations`(`server-rs/crates/af-desk-db/src/migrate.rs:278`)를 거쳐 이 함수를 부른다. 새 권한이나 자동 동작은 없다.
+  - 이름이 새 판의 목록에 있으면 아는 것이다. 폐기된 마이그레이션 6개(`RETIRED_MIGRATIONS`, `server-rs/crates/af-desk-db/src/migrate.rs:17-24`)도 아는 것으로 본다.
+  - 이름이 없는 옛 줄(`name IS NULL`)은 세지 않는다.
+  - 이름이 바뀐 마이그레이션은 해시로 찾되 하나씩만 짝지운다. 이미 이름으로 맞은 마이그레이션의 해시는 다시 쓰지 않는다.
 - 확인과 멈춤 사이에 run이 시작될 수 있다. 그래서 서버를 멈춘 뒤 다시 세고, 0건이 아니면 취소한다.
 - 세션과 봇의 진행 중인 턴은 배포를 막지 않는다. 일반 재시작과 같이 끊기고 기존 부팅 복구가 정리한다. `hostctl`은 시작 전에 이 사실을 출력한다.
 - 서버가 멈췄다는 것은 유닛의 `MainPID`가 0, `<home>/desk.server.lock`의 소유 프로세스가 없음, 포트 4317·4327을 듣는 프로세스가 없음을 모두 뜻한다. **증명하지 못하면** `starting`을 기록하기 전에는 취소하고, 기록한 뒤에는 `server-hold`를 둔 채 멈춘다(`stop_failed`).
@@ -3944,7 +3948,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ## 52. 배포 뒤 문제 감지와 되돌리기: 고객 프로젝트 (`#2564`, `#2566`)
 
-> **승인됨(2026-12-22).** 소유자가 커밋 `27a4fde10`의 §52를 승인했다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2566#issuecomment-7940914031)). 승인한 것은 이 절의 계약과 새 GitHub 쓰기 하나다. 공장 루프는 `gh pr revert <번호> --draft`로 되돌리기 PR 초안을 만들 수 있다. 병합과 초안 해제는 사람이 한다. 문구를 다듬는 것은 이 승인 안에 있다. **권한, 자동 동작, 사람이 결정하는 범위가 달라지면 다시 승인을 받는다.** `#2567` 이후의 구현은 이 계약이 `main`에 병합된 뒤 시작한다. 승인 뒤에 더한 판정 규칙은 모르는 것을 "확인 못 함"이나 사람 확인으로 두는 쪽만 골랐다. 권한과 자동 동작은 늘지 않고 사람이 정하는 것은 줄지 않는다. 근거, 대안 비교, 뒤로 미룬 제안은 [설계 노트](notes/post-deploy-rollback.md)에 있다. Desk 서버 자체의 복귀는 `#2575`에서 정한다.
+> **승인됨(2026-12-22).** 소유자가 커밋 `27a4fde10`의 §52를 승인했다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2566#issuecomment-7940914031)). 승인한 것은 이 절의 계약과 새 GitHub 쓰기 하나다. 공장 루프는 `gh pr revert <번호> --draft`로 되돌리기 PR 초안을 만들 수 있다. 병합과 초안 해제는 사람이 한다. 문구를 다듬는 것은 이 승인 안에 있다. **권한, 자동 동작, 사람이 결정하는 범위가 달라지면 다시 승인을 받는다.** `#2567` 이후의 구현은 이 계약이 `main`에 병합된 뒤 시작한다. 승인 뒤에 더한 판정 규칙은 모르는 것을 "확인 못 함"이나 사람 확인으로 두는 쪽만 골랐다. 권한과 자동 동작은 늘지 않고 사람이 정하는 것은 줄지 않는다. 근거, 대안 비교, 뒤로 미룬 제안은 [설계 노트](notes/post-deploy-rollback.md)에 있다. Desk 서버 자체의 복귀는 2026-12-22에 승인된 §23.1과 §38의 5번을 따른다(`#2575`).
 
 ### 52.1 범위와 원칙
 
