@@ -175,6 +175,97 @@ describe("the New session draft", () => {
     expect(useNewSessionStore.getState().drafts[PROJECT]?.workKey).toBe("issue:2417");
   });
 
+  it("clears applied headroomSelection when clicking a policy alternative button", async () => {
+    const nowIso = new Date().toISOString();
+    const measuredIso = new Date(Date.now() - 10_000).toISOString();
+    const resetIso = new Date(Date.now() + 72 * 3_600_000).toISOString();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          windows: [],
+          warnPercent: 85,
+          billing: { claude: "subscription", codex: "subscription" },
+          headroom: {
+            state: "recommended",
+            evaluatedAt: nowIso,
+            recommendedProvider: "codex",
+            candidates: [
+              {
+                provider: "codex",
+                eligibility: "eligible",
+                reason: null,
+                limitingWindowId: "weekly",
+                limitingRemainingPercent: 75,
+                limitingResetsAt: resetIso,
+                limitingUsedPercentAt: measuredIso,
+                earliestResetsAt: resetIso,
+                authGeneration: 1,
+                validity: "fresh",
+              },
+              {
+                provider: "claude",
+                eligibility: "eligible",
+                reason: null,
+                limitingWindowId: "5h",
+                limitingRemainingPercent: 25,
+                limitingResetsAt: resetIso,
+                limitingUsedPercentAt: measuredIso,
+                earliestResetsAt: resetIso,
+                authGeneration: 1,
+                validity: "fresh",
+              },
+            ],
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+    try {
+      const start = vi.fn<Start>(async () => ({ status: "started", sessionId: "s-policy" }));
+      const base = createMockClient();
+      const client: CodeDenClient = {
+        ...base,
+        kind: "http",
+        startSession: start,
+        sessionPolicy: {
+          evaluate: vi.fn(async (req) =>
+            req.provider === "codex"
+              ? {
+                  allowed: false,
+                  code: "model_not_allowed",
+                  reason: "Not allowed",
+                  effectiveAutonomy: null,
+                }
+              : { allowed: true, code: null, reason: null, effectiveAutonomy: null },
+          ),
+          candidates: vi.fn(async () => [
+            { provider: "claude", model: "claude-sonnet-5-5", account: "default" },
+          ]),
+        },
+      };
+      const box = await openDraft(client);
+      fireEvent.click(screen.getByTestId("compare-headroom-btn"));
+      fireEvent.click(await screen.findByTestId("headroom-apply-btn"));
+      expect(screen.getByTestId("headroom-applied-badge")).toBeTruthy();
+
+      const policyBanner = await screen.findByTestId("draft-policy");
+      const candidateBtn = await within(policyBanner).findByRole("button", {
+        name: /claude · claude-sonnet-5-5 · default/,
+      });
+      fireEvent.click(candidateBtn);
+
+      await waitFor(() => expect(screen.queryByTestId("headroom-applied-badge")).toBeNull());
+      await waitFor(() => expect(screen.queryByTestId("draft-policy")).toBeNull());
+      fireEvent.change(box, { target: { value: "Start after policy alternative" } });
+      fireEvent.keyDown(box, { key: "Enter" });
+      await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+      expect(start.mock.calls[0]?.[0]?.provider).toBe("claude");
+      expect(start.mock.calls[0]?.[0]?.headroomSelection).toBeUndefined();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
   it("runs in the project folder of a project that isn't a git repository (#408)", async () => {
     const start = vi.fn<Start>(async () => ({ status: "started", sessionId: "s-new" }));
     const base = clientWith(start);

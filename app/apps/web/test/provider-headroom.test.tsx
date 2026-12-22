@@ -1,7 +1,11 @@
 import type { NewTaskHeadroom, RateLimitsResponse, StartSessionResponse } from "@codeden/contracts";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { useState } from "react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { createRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  ProviderHeadroom,
+  type ProviderHeadroomHandle,
+} from "@/components/project/provider-headroom";
 import { createHttpUsageApi } from "@/components/usage/api";
 import { mockUsageApi } from "@/components/usage/mock-data";
 import { ApiRequestError } from "@/lib/api";
@@ -149,7 +153,7 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
     expect(startSession).not.toHaveBeenCalled();
     expect(screen.queryByTestId("provider-headroom-panel")).toBeNull();
 
-    fireEvent.click(screen.getByTestId("compare-headroom-btn"));
+    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
     await waitFor(() => expect(fetchHeadroom).toHaveBeenCalledTimes(1));
     expect(fetchHeadroom).toHaveBeenCalledWith(PROJECT);
     expect(startSession).not.toHaveBeenCalled();
@@ -236,7 +240,7 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
         ],
       }),
     );
-    fireEvent.click(screen.getByTestId("compare-headroom-btn"));
+    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
     const insufficientMsg = await screen.findByTestId("headroom-state-message");
     expect(insufficientMsg.textContent).toContain(
       "신원과 최신 사용량을 확인한 제공자가 두 개 이상 필요합니다.",
@@ -277,7 +281,7 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
         ],
       }),
     );
-    fireEvent.click(screen.getByTestId("compare-headroom-btn"));
+    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
     await waitFor(() =>
       expect(screen.getByTestId("headroom-state-message").textContent).toContain("동률"),
     );
@@ -292,7 +296,7 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
         candidates: [],
       }),
     );
-    fireEvent.click(screen.getByTestId("compare-headroom-btn"));
+    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
     await waitFor(() =>
       expect(screen.getByTestId("headroom-state-message").textContent).toContain(
         "비교할 수 없습니다",
@@ -301,7 +305,7 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
     expect(screen.queryByTestId("headroom-apply-btn")).toBeNull();
 
     spy.mockResolvedValueOnce(limitsWithHeadroom(undefined));
-    fireEvent.click(screen.getByTestId("compare-headroom-btn"));
+    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
     const unsupportedErr = await screen.findByTestId("headroom-error");
     expect(screen.getByTestId("provider-headroom-panel").getAttribute("data-headroom-state")).toBe(
       "error",
@@ -309,7 +313,7 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
     expect(unsupportedErr.textContent).toContain("반환하지 않았습니다");
 
     spy.mockRejectedValueOnce(new Error('[{"code":"invalid_type","path":["windows"]}]'));
-    fireEvent.click(screen.getByTestId("compare-headroom-btn"));
+    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
     const parseErr = await screen.findByTestId("headroom-error");
     expect(parseErr.textContent).not.toContain("invalid_type");
     expect(parseErr.textContent).toContain("남은 사용량을 불러오지 못했습니다.");
@@ -337,7 +341,7 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
     });
     await screen.findByTestId("new-session");
 
-    fireEvent.click(screen.getByTestId("compare-headroom-btn"));
+    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
     const applyBtn = await screen.findByTestId("headroom-apply-btn");
     fireEvent.click(applyBtn);
 
@@ -381,7 +385,7 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
     await screen.findByTestId("new-session");
 
     spy.mockResolvedValueOnce(limitsWithHeadroom(freshHeadroom()));
-    fireEvent.click(screen.getByTestId("compare-headroom-btn"));
+    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
     fireEvent.click(await screen.findByTestId("headroom-apply-btn"));
     fireEvent.click(screen.getByTestId("headroom-clear-btn"));
     expect(screen.getByTestId("headroom-keep-btn")).toBeTruthy();
@@ -405,7 +409,7 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
     await screen.findByTestId("new-session");
 
     spy.mockResolvedValueOnce(limitsWithHeadroom(freshHeadroom()));
-    fireEvent.click(screen.getByTestId("compare-headroom-btn"));
+    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
     fireEvent.click(await screen.findByTestId("headroom-apply-btn"));
 
     spy.mockResolvedValueOnce(
@@ -416,7 +420,7 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
         candidates: [],
       }),
     );
-    fireEvent.click(screen.getByTestId("compare-headroom-btn"));
+    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
     await screen.findByTestId("headroom-state-message");
 
     const box = screen.getByRole("combobox");
@@ -441,7 +445,7 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
     renderWithClient(<NewSessionPage projectId={PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
-    fireEvent.click(screen.getByTestId("compare-headroom-btn"));
+    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
     const blockedMsg = await screen.findByTestId("headroom-work-key-blocked");
     expect(blockedMsg).toBeTruthy();
     expect((screen.getByTestId("headroom-apply-btn") as HTMLButtonElement).disabled).toBe(true);
@@ -474,7 +478,7 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
     renderWithClient(<NewSessionPage projectId={PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
-    fireEvent.click(screen.getByTestId("compare-headroom-btn"));
+    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
     const keepBtn = await screen.findByTestId("headroom-keep-btn");
     fireEvent.click(keepBtn);
 
@@ -497,13 +501,66 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
     renderWithClient(<SwitchableNewSession />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
-    fireEvent.click(screen.getByTestId("compare-headroom-btn"));
+    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
     fireEvent.click(screen.getByTestId("switch-project-btn"));
     await waitFor(() => expect(screen.queryByTestId("provider-headroom-panel")).toBeNull());
 
     first.resolve(limitsWithHeadroom(freshHeadroom()));
     await Promise.resolve();
     expect(screen.queryByTestId("provider-headroom-panel")).toBeNull();
+  });
+
+  it("discards stale overlapping same-project GET responses via requestSeqRef without remounting", async () => {
+    const first = Promise.withResolvers<RateLimitsResponse>();
+    const second = Promise.withResolvers<RateLimitsResponse>();
+    let calls = 0;
+    vi.spyOn(mockUsageApi, "fetchNewTaskHeadroom").mockImplementation(() => {
+      calls += 1;
+      return calls === 1 ? first.promise : second.promise;
+    });
+    const client = createMockClient();
+    const handleRef = createRef<ProviderHeadroomHandle>();
+
+    renderWithClient(
+      <ProviderHeadroom
+        ref={handleRef}
+        projectId={PROJECT}
+        providers={[]}
+        currentAccountId={null}
+        appliedSelection={null}
+        onApply={vi.fn()}
+        onClearSelection={vi.fn()}
+        onKeepCurrent={vi.fn()}
+      />,
+      client,
+      { withRouter: true },
+    );
+
+    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
+    act(() => {
+      handleRef.current?.recheck();
+    });
+    expect(calls).toBe(2);
+
+    second.resolve(
+      limitsWithHeadroom({
+        state: "tie",
+        evaluatedAt: new Date().toISOString(),
+        recommendedProvider: null,
+        candidates: [],
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("provider-headroom-panel").getAttribute("data-headroom-state"),
+      ).toBe("tie"),
+    );
+
+    first.resolve(limitsWithHeadroom(freshHeadroom()));
+    await Promise.resolve();
+    expect(screen.getByTestId("provider-headroom-panel").getAttribute("data-headroom-state")).toBe(
+      "tie",
+    );
   });
 
   it("clears applied headroomSelection when the user manually switches provider via DraftOptions", async () => {
@@ -519,7 +576,7 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
     renderWithClient(<NewSessionPage projectId={PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
-    fireEvent.click(screen.getByTestId("compare-headroom-btn"));
+    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
     fireEvent.click(await screen.findByTestId("headroom-apply-btn"));
     expect(screen.getByTestId("headroom-applied-badge")).toBeTruthy();
 
