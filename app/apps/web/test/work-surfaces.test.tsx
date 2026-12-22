@@ -6,18 +6,21 @@ import {
   WORK_TASKS_ACTIVE_CODE,
   WORK_TASKS_CAPABILITY,
 } from "@codeden/contracts";
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InboxEntry } from "@/components/inbox/inbox-entry";
 import { useStartFresh } from "@/components/orchestration/start-fresh";
 import { GeneralFeatureControls } from "@/components/settings/feature-controls";
 import { WorkPreview } from "@/components/work/work-preview";
+import { WorkRequests } from "@/components/work/work-request";
 import type { CodeDenClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
+import { httpWorkTasksApi } from "@/lib/api/work-tasks-api";
 import { type MessageParams, translate } from "@/lib/i18n";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
+import { serverSample } from "./work-tasks-fixture";
 
 const t = (key: Parameters<typeof translate>[1], params?: MessageParams) =>
   translate("en", key, params);
@@ -148,5 +151,81 @@ describe("work tasks outside the panel", () => {
     await waitFor(() => expect(toggle.hasAttribute("disabled")).toBe(false));
     fireEvent.click(toggle);
     await waitFor(() => expect(update).toHaveBeenCalledWith({ sessions: { pmWorkTasks: true } }));
+  });
+});
+
+describe("requests as the server sends them", () => {
+  const { list, details } = serverSample;
+  const open = Object.values(details).filter((detail) => detail.request);
+  const tasks = list.tasks.map((task) => open.find((d) => d.task.id === task.id)?.task ?? task);
+  const base = `/sessions/${list.sessionId}/work-tasks`;
+
+  async function openRequests() {
+    const mock = createMockClient();
+    const pm = (await mock.getSnapshot()).sessions.find((s) => s.role === "pm");
+    if (!pm) throw new Error("expected a PM conversation");
+    const get = vi.fn(async (path: string, parse: (value: unknown) => unknown) =>
+      parse(
+        path === base
+          ? { ...list, tasks }
+          : open.find((detail) => path === `${base}/${detail.task.id}`),
+      ),
+    );
+    const respond = vi.fn(async () => {});
+    const client = {
+      ...mock,
+      respond,
+      workTasks: httpWorkTasksApi({ get } as never),
+    } as unknown as CodeDenClient;
+    renderWithClient(
+      <WorkRequests session={{ ...pm, id: list.sessionId, projectId: list.projectId }} />,
+      client,
+    );
+    return respond;
+  }
+
+  it.each([
+    [
+      "slice-poster",
+      t("work.choose", { title: "차가운 색" }),
+      { kind: "answer", answers: { choice: ["option-2"] } },
+      "두 가지 색으로 그렸어요",
+    ],
+    [
+      "slice-copy",
+      t("work.approve"),
+      { kind: "approval", decision: "allow_once" },
+      "내일 신청하세요",
+    ],
+    [
+      "slice-survey",
+      "부산",
+      { kind: "answer", answers: { answer: ["부산"] } },
+      "두 곳의 자료가 있어요",
+    ],
+    [
+      "slice-mail",
+      t("work.sendApprove"),
+      { kind: "approval", decision: "allow_once" },
+      "내일 10시에 신청을 엽니다.",
+    ],
+    [
+      "slice-notice",
+      t("work.sent"),
+      { kind: "answer", answers: { choice: ["sent"] } },
+      "내일 10시에 신청을 엽니다.",
+    ],
+  ])("answers %s with the shape the server reads", async (id, button, response, shown) => {
+    const respond = await openRequests();
+    const card = await screen.findByTestId(`work-request-${id}`);
+    fireEvent.click(await within(card).findByRole("button", { name: button }));
+    expect(card.textContent).toContain(shown);
+    const request = open.find((detail) => detail.task.id === id)?.request as {
+      id: string;
+      sessionId: string;
+    };
+    await waitFor(() =>
+      expect(respond).toHaveBeenCalledWith(request.sessionId, request.id, response),
+    );
   });
 });

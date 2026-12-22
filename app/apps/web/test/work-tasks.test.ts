@@ -2,9 +2,10 @@ import {
   CAPABILITIES_SCHEMA,
   type Capabilities,
   WORK_TASKS_CAPABILITY,
-  WORK_TASKS_SCHEMA,
   WorkTask,
   WorkTaskBoard,
+  WorkTaskDetail,
+  WorkTasksUpdatedMessage,
 } from "@codeden/contracts";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
@@ -25,28 +26,38 @@ import {
 } from "@/lib/work-tasks";
 import { resolveRightPanelLayout, useLayoutStore } from "@/stores/layout";
 import { unreadAnswers } from "@/stores/work-seen";
+import { serverSample } from "./work-tasks-fixture";
 
 const ko = (key: MessageKey, params?: MessageParams) => translate("ko", key, params);
 const task = (more: Record<string, unknown> = {}) =>
-  WorkTask.parse({ id: "t1", ref: "a", batchId: "b", title: "포스터", status: "running", ...more });
-const board = (revision: string, tasks: unknown[] = []) =>
-  WorkTaskBoard.parse({
-    schema: WORK_TASKS_SCHEMA,
-    sessionId: "pm-1",
-    projectId: "p-1",
-    revision,
-    pm: { answerCount: 2 },
-    tasks,
+  WorkTask.parse({
+    ...serverSample.list.tasks[0],
+    status: "running",
+    reason: null,
+    activity: null,
+    startedAt: null,
+    request: null,
+    ...more,
   });
-const message = (revision: string) => ({
-  type: "work_tasks" as const,
-  action: "updated",
-  projectId: "p-1",
-  sessionId: "pm-1",
-  revision,
-});
+const board = (revision: string) => WorkTaskBoard.parse({ ...serverSample.list, revision });
+const pmId = serverSample.list.sessionId;
+const message = (revision: string) =>
+  WorkTasksUpdatedMessage.parse({ ...serverSample.event, revision });
 
 describe("work task contract", () => {
+  it("reads every task the server sends without changing its state", () => {
+    const read = board("1").tasks;
+    expect(read).toHaveLength(serverSample.list.tasks.length);
+    expect(read).toMatchObject(serverSample.list.tasks);
+    for (const task of read) expect(taskLine(task, ko)).not.toBe("상태를 확인해 주세요");
+  });
+
+  it.each(Object.entries(serverSample.details))("reads the %s detail as sent", (_name, sent) => {
+    const read = WorkTaskDetail.parse(sent);
+    expect(read).toMatchObject(sent);
+    expect(Boolean(read.request)).toBe(read.task.status === "needs_review");
+  });
+
   it("asks for a look instead of guessing when the server sends an unknown state", () => {
     expect(task({ status: "teleporting" }).status).toBe("needs_review");
     expect(task({ status: "done", reason: "brand_new" }).status).toBe("needs_review");
@@ -122,7 +133,7 @@ describe("work task text", () => {
     const startedAt = "2026-12-23T00:00:00.000Z";
     const now = Date.parse("2026-12-23T03:05:00.000Z");
     expect(elapsedLabel(task({ startedAt }), now, ko)).toBe("3시간 5분");
-    expect(elapsedLabel(task({ startedAt, endedAt: "2026-12-23T00:12:00.000Z" }), now, ko)).toBe(
+    expect(elapsedLabel(task({ startedAt, elapsedMs: null, endedAt: "2026-12-23T00:12:00.000Z" }), now, ko)).toBe(
       "12분",
     );
     expect(elapsedLabel(task(), now, ko)).toBeNull();
@@ -162,13 +173,13 @@ describe("/swarm", () => {
 describe("work board updates", () => {
   it("reloads a board only when its revision changed", async () => {
     const queryClient = new QueryClient();
-    queryClient.setQueryData(workTasksKey("pm-1"), board("4"));
+    queryClient.setQueryData(workTasksKey(pmId), board("4"));
     const invalidate = vi.spyOn(queryClient, "invalidateQueries");
     applyWorkTasksMessage(queryClient, message("4"));
     expect(invalidate).not.toHaveBeenCalled();
     applyWorkTasksMessage(queryClient, message("5"));
     await vi.waitFor(() =>
-      expect(invalidate).toHaveBeenCalledWith({ queryKey: workTasksKey("pm-1") }),
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: workTasksKey(pmId) }),
     );
   });
 
@@ -176,7 +187,7 @@ describe("work board updates", () => {
     const queryClient = new QueryClient();
     const replies: ((value: WorkTaskBoard) => void)[] = [];
     const observer = new QueryObserver(queryClient, {
-      queryKey: workTasksKey("pm-1"),
+      queryKey: workTasksKey(pmId),
       queryFn: () => new Promise<WorkTaskBoard>((resolve) => replies.push(resolve)),
     });
     const stop = observer.subscribe(() => {});
@@ -209,7 +220,7 @@ describe("work board updates", () => {
     socketLike.onmessage?.({ data: JSON.stringify(message("9")) });
     socketLike.onmessage?.({ data: JSON.stringify({ type: "work_tasks", sessionId: 3 }) });
     expect(heard).toHaveBeenCalledTimes(1);
-    expect(heard.mock.calls[0]?.[0]).toMatchObject({ sessionId: "pm-1", revision: "9" });
+    expect(heard.mock.calls[0]?.[0]).toMatchObject({ sessionId: pmId, revision: "9" });
     expect(events).not.toHaveBeenCalled();
     stop();
     off();
