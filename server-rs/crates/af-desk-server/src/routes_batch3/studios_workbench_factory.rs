@@ -1419,6 +1419,16 @@ async fn handle_workbench(
     let b1 = ctx.as_batch1();
     let rest = path.strip_prefix("/sessions/")?;
     let (sid, sub) = rest.split_once('/')?;
+    if *method == Method::POST
+        && matches!(sub, "git/commit" | "git/push")
+        && !crate::oncall_repro::is_owner_approval_actor(ctx.actor)
+    {
+        return Some(ctx.err(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Only the owner can commit or push from a session",
+        ));
+    }
     let diff_body = (sub == "diff" && *method == Method::POST).then(|| ctx.parse_json_or_empty());
     if let Some(Ok(body)) = &diff_body
         && matches!(body["kind"].as_str(), Some("turn" | "session"))
@@ -2684,6 +2694,69 @@ mod workbench_subpath_tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn only_owner_actors_reach_session_git_commit_and_push() {
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
+        let base = std::env::temp_dir().join(format!("af-session-git-actor-{}", new_uuid()));
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let refused = (StatusCode::FORBIDDEN, "owner_required");
+        let reached = (StatusCode::NOT_FOUND, "session_not_found");
+
+        for (actor, expected) in [
+            ("bot:b", refused),
+            ("session:s", refused),
+            ("qa:node", refused),
+            ("ws_ticket:authenticated", refused),
+            ("anonymous", refused),
+            ("mobile:standard", refused),
+            ("mobile:readonly", refused),
+            ("desktop_owner:local-human", reached),
+            ("ssh_attach:s", reached),
+        ] {
+            let ctx = Batch3Context {
+                model_discovery: &model_discovery,
+                db: &db,
+                b2: &b2,
+                state: &b3,
+                realtime: &b4,
+                data_dir: &base,
+                host_state: &host_state,
+                ingress_mode: &ingress,
+                actor,
+                install_token: "tok",
+                version: "0.1.0",
+                port: 0,
+                csp_host: None,
+                skip_csp: true,
+                bearer_token: None,
+                raw_query: None,
+                body: b"{",
+            };
+            for action in ["commit", "push"] {
+                let path = format!("/api/sessions/missing-session/git/{action}");
+                let resp = try_handle_batch3(&Method::POST, &path, &ctx)
+                    .await
+                    .unwrap_or_else(|| panic!("expected a response for {actor} {action}"));
+                let status = resp.status();
+                let bytes = resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("collect body")
+                    .to_bytes();
+                let body: Value = serde_json::from_slice(&bytes).expect("json body");
+                let code = body["error"]["code"].as_str().expect("error code");
+                assert_eq!((status, code), expected, "{actor} {action}");
+            }
+        }
     }
 
     #[tokio::test]

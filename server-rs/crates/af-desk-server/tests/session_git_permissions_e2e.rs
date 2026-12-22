@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 
+use af_desk_db::DeskDb;
 use af_desk_server::git_env::command_std_without_git_env;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
@@ -304,8 +305,27 @@ impl Desk {
     }
 
     async fn session_git(&self, caller: &Caller, action: &str, body: Value) -> Reply {
+        self.session_git_raw(caller, action, &body.to_string())
+            .await
+    }
+
+    async fn session_git_raw(&self, caller: &Caller, action: &str, body: &str) -> Reply {
         let path = format!("/api/sessions/{}/git/{action}", self.session);
-        post(caller, &path, body).await
+        send(caller, &path, body.to_string()).await
+    }
+
+    async fn mcp_caller(&self, role: &str, subject: &str) -> Caller {
+        let token = format!("{role}-token-0123456789abcdef");
+        DeskDb::open(&self.root.join("data/agentflow.db"), None)
+            .expect("open db")
+            .issue_mcp_token(&token, role, subject, None)
+            .expect("issue mcp token");
+        let caller = self.bearer(&token);
+        let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        let reply = post(&caller, "/mcp", list).await;
+        assert_eq!(reply.status, StatusCode::OK, "{role}: {}", reply.body);
+        assert!(reply.body["result"]["tools"].is_array(), "{}", reply.body);
+        caller
     }
 
     fn reset(&self, remote_main: &str, remote_feat: &str) {
@@ -348,6 +368,10 @@ impl Desk {
 }
 
 async fn post(caller: &Caller, path: &str, body: Value) -> Reply {
+    send(caller, path, body.to_string()).await
+}
+
+async fn send(caller: &Caller, path: &str, body: String) -> Reply {
     let stream = TcpStream::connect(("127.0.0.1", caller.port))
         .await
         .expect("connect");
@@ -363,7 +387,7 @@ async fn post(caller: &Caller, path: &str, body: Value) -> Reply {
         request = request.header(*name, value);
     }
     let request = request
-        .body(Full::new(bytes::Bytes::from(body.to_string())))
+        .body(Full::new(bytes::Bytes::from(body)))
         .expect("request");
     let response = sender.send_request(request).await.expect("send");
     let status = response.status();
@@ -420,6 +444,7 @@ async fn only_owner_connections_commit_and_push_from_a_session() {
     }
 
     let forbidden = StatusCode::FORBIDDEN;
+    let unauthorized = StatusCode::UNAUTHORIZED;
     let callers = [
         (
             "phone, any project",
@@ -448,39 +473,44 @@ async fn only_owner_connections_commit_and_push_from_a_session() {
             "forbidden",
         ),
         (
-            "no token",
-            desk.bearer(""),
-            StatusCode::UNAUTHORIZED,
+            "bot token",
+            desk.mcp_caller("bot", "bot-1").await,
+            unauthorized,
             "unauthorized",
         ),
+        (
+            "session token",
+            desk.mcp_caller("session", &desk.session).await,
+            unauthorized,
+            "unauthorized",
+        ),
+        ("no token", desk.bearer(""), unauthorized, "unauthorized"),
     ];
-    let second_url = desk.root.join("second.git");
+    let second_push =
+        json!({ "remote": desk.root.join("second.git"), "branch": "feat" }).to_string();
     let requests = [
-        ("commit", json!({ "message": "phone commit" }), base, base),
-        ("push", json!({}), base, base),
-        ("push", json!({ "branch": "feat" }), base, base),
-        ("push", json!({ "branch": "HEAD:main" }), base, base),
-        ("push", json!({ "branch": ":main" }), base, base),
-        ("push", json!({ "branch": "+HEAD:main" }), diverged, base),
+        ("commit", r#"{"message":"phone commit"}"#, base, base),
+        ("commit", r#"{"message""#, base, base),
+        ("push", "{}", base, base),
+        ("push", r#"{"branch":"feat"}"#, base, base),
+        ("push", r#"{"branch":"HEAD:main"}"#, base, base),
+        ("push", r#"{"branch":":main"}"#, base, base),
+        ("push", r#"{"branch":"+HEAD:main"}"#, diverged, base),
         (
             "push",
-            json!({ "remote": "origin", "branch": "feat", "forceWithLease": true }),
+            r#"{"remote":"origin","branch":"feat","forceWithLease":true}"#,
             base,
             diverged,
         ),
-        (
-            "push",
-            json!({ "remote": second_url, "branch": "feat" }),
-            base,
-            base,
-        ),
+        ("push", second_push.as_str(), base, base),
+        ("push", r#"{"branch""#, base, base),
     ];
     let mut leaks = Vec::new();
     for (who, caller, status, code) in &callers {
         for (action, body, remote_main, remote_feat) in &requests {
             desk.reset(remote_main, remote_feat);
             let before = desk.repos();
-            let reply = desk.session_git(caller, action, body.clone()).await;
+            let reply = desk.session_git_raw(caller, action, body).await;
             let after = desk.repos();
             if reply.status != *status || reply.code() != *code || after != before {
                 leaks.push(format!(
