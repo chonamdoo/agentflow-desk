@@ -15,6 +15,7 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isOff
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
@@ -787,6 +788,24 @@ class AndroidWiringServerTest {
             compose.onAllNodesWithTag("conversation-row-$quiet").assertCountEquals(0)
             compose.onNode(row).performClick()
             awaitText("어디에 배포할까요?")
+        }
+    }
+
+    @Test
+    fun aRealServerWithoutWorkTasksShowsNoneAndArchivesFromTheScreen() {
+        val project = newProject("reading-club")
+        val session = newConversation(project, "모임 준비", role = "pm")
+        onPhone(LastChat(project, session)) { _, _ ->
+            awaitText("모임 준비")
+            await { compose.onAllNodesWithTag("composer-input").fetchSemanticsNodes().isNotEmpty() }
+            listOf("work-tasks-strip", "work-tasks-failed").forEach { compose.onAllNodesWithTag(it).assertCountEquals(0) }
+            compose.onNode(isSelectable() and hasText("프로젝트")).performClick()
+            await { compose.onAllNodesWithTag("project-$project").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("project-$project").performClick()
+            compose.onNodeWithText("이슈 · PR").performClick()
+            compose.onNodeWithText("보관").performScrollTo().performClick()
+            compose.onNode(hasText("보관") and hasAnyAncestor(isDialog())).performClick()
+            await { call("GET", "/api/sessions/$session").getValue("session").jsonObject.text("status") == "archived" }
         }
     }
 
