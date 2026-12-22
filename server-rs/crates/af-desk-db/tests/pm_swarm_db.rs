@@ -140,21 +140,35 @@ fn schema_names_avoid_reserved_tokens() {
 }
 
 #[test]
-fn plan_approval_is_consumed_exactly_once_across_handles() {
+fn pm_plan_decision_is_single_use_across_connections() {
     let path = temp_db_path("plan-race");
     let first = open_at(&path);
     let second = open_at(&path);
     first
-        .create_pm_plan("proj-a", "plan-1", "sha-1", "{\"steps\":[]}")
-        .expect("create plan");
-    first.approve_pm_plan("plan-1", "sha-1").expect("approve");
+        .create_pm_plan_with_scoped_slices(
+            "proj-a",
+            "plan-1",
+            "sha-1",
+            "{\"steps\":[]}",
+            vec![
+                plan_slice(
+                    "race-s1",
+                    &af_desk_db::plan_slice_request_id("plan-1", "a", 0),
+                ),
+                plan_slice(
+                    "race-s2",
+                    &af_desk_db::plan_slice_request_id("plan-1", "b", 0),
+                ),
+            ],
+        )
+        .expect("create plan with slices");
 
     let barrier = Arc::new(Barrier::new(2));
     let spawn = |db: DeskDb| {
         let barrier = Arc::clone(&barrier);
         thread::spawn(move || {
             barrier.wait();
-            db.consume_pm_plan_approval("plan-1", "sha-1")
+            db.decide_pm_batch("proj-a", "plan-1", "sha-1", true, |_, _| Ok(()))
         })
     };
     let results = [spawn(first), spawn(second)]
@@ -168,11 +182,13 @@ fn plan_approval_is_consumed_exactly_once_across_handles() {
         .find_map(|r| r.as_ref().err())
         .expect("loser");
     assert_eq!(code_of(err), "plan_already_consumed");
-    let plan = open_at(&path)
-        .get_pm_plan("plan-1")
-        .expect("get")
-        .expect("plan");
+    let reopened = open_at(&path);
+    let plan = reopened.get_pm_plan("plan-1").expect("get").expect("plan");
+    assert!(plan.approved_at.is_some());
     assert!(plan.consumed_at.is_some());
+    let slices = reopened.list_pm_plan_slices("proj-a", "plan-1").unwrap();
+    assert_eq!(slices.len(), 2);
+    assert!(slices.iter().all(|s| s.state == SliceState::Approved));
 }
 
 #[test]
@@ -460,70 +476,6 @@ fn find_active_projects_matches_name_or_slug_case_insensitively() {
     assert!(db.find_active_projects_by_name("zed").unwrap().is_empty());
     assert_eq!(db.find_active_projects_by_name("proj-a").unwrap().len(), 1);
     assert!(db.project_target_epoch("proj-z").unwrap().is_none());
-}
-
-#[test]
-fn plan_revision_clears_approval_and_epoch_change_invalidates_it() {
-    let db = open_memory();
-    db.create_pm_plan("proj-a", "plan-1", "sha-1", "{}")
-        .unwrap();
-    let err = db
-        .consume_pm_plan_approval("plan-1", "sha-1")
-        .expect_err("not approved");
-    assert_eq!(code_of(&err), "plan_not_approved");
-    let err = db.approve_pm_plan("plan-1", "bad").expect_err("sha");
-    assert_eq!(code_of(&err), "plan_sha_mismatch");
-
-    let approved = db.approve_pm_plan("plan-1", "sha-1").unwrap();
-    assert!(approved.approved_at.is_some());
-    let revised = db.revise_pm_plan("plan-1", "sha-2", "{\"v\":2}").unwrap();
-    assert_eq!(revised.plan_sha, "sha-2");
-    assert!(revised.approved_at.is_none());
-    assert!(revised.approved_estop_epoch.is_none());
-    let err = db
-        .consume_pm_plan_approval("plan-1", "sha-2")
-        .expect_err("approval cleared");
-    assert_eq!(code_of(&err), "plan_not_approved");
-
-    db.set_estop(true).unwrap();
-    let err = db.approve_pm_plan("plan-1", "sha-2").expect_err("estop");
-    assert_eq!(code_of(&err), "estop_active");
-    db.set_estop(false).unwrap();
-
-    db.approve_pm_plan("plan-1", "sha-2").unwrap();
-    db.set_estop(true).unwrap();
-    let err = db
-        .consume_pm_plan_approval("plan-1", "sha-2")
-        .expect_err("estop");
-    assert_eq!(code_of(&err), "estop_active");
-    assert!(
-        db.get_pm_plan("plan-1")
-            .unwrap()
-            .unwrap()
-            .approved_at
-            .is_some()
-    );
-    db.set_estop(false).unwrap();
-    let err = db
-        .consume_pm_plan_approval("plan-1", "sha-2")
-        .expect_err("epoch changed");
-    assert_eq!(code_of(&err), "estop_epoch_changed");
-    assert!(
-        db.get_pm_plan("plan-1")
-            .unwrap()
-            .unwrap()
-            .approved_at
-            .is_none()
-    );
-
-    db.approve_pm_plan("plan-1", "sha-2").unwrap();
-    db.consume_pm_plan_approval("plan-1", "sha-2").unwrap();
-    let err = db
-        .revise_pm_plan("plan-1", "sha-3", "{}")
-        .expect_err("consumed");
-    assert_eq!(code_of(&err), "plan_already_consumed");
-    let err = db.approve_pm_plan("missing", "x").expect_err("missing");
-    assert_eq!(code_of(&err), "plan_not_found");
 }
 
 #[test]
@@ -1357,4 +1309,393 @@ fn c21_list_pm_batches_and_revise_plan_with_scoped_slices_cas() {
     assert_eq!(all_batches.len(), 1);
     assert_eq!(all_batches[0].plan_id, "plan-rev");
     assert!(all_batches[0].approved_at.is_some());
+}
+
+#[test]
+fn pm_plan_decision_rolls_back_when_slice_transition_fails() {
+    let db = open_memory();
+    db.create_pm_plan_with_scoped_slices(
+        "proj-a",
+        "plan-rb",
+        "sha-rb",
+        "{}",
+        vec![
+            NewPmSwarmSlice {
+                mode: SliceMode::Plan,
+                plan_id: Some("plan-rb".to_string()),
+                plan_sha: Some("sha-rb".to_string()),
+                ..new_slice(
+                    "rb-1",
+                    &af_desk_db::plan_slice_request_id("plan-rb", "a", 0),
+                    0,
+                )
+            },
+            NewPmSwarmSlice {
+                mode: SliceMode::Plan,
+                plan_id: Some("plan-rb".to_string()),
+                plan_sha: Some("sha-rb".to_string()),
+                ..new_slice(
+                    "rb-2",
+                    &af_desk_db::plan_slice_request_id("plan-rb", "b", 0),
+                    0,
+                )
+            },
+        ],
+    )
+    .expect("create plan");
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER fail_rb_2 BEFORE UPDATE ON pm_swarm_slices \
+             WHEN NEW.slice_id = 'rb-2' AND NEW.state = 'approved' \
+             BEGIN SELECT RAISE(ABORT, 'forced slice failure'); END;",
+        )?;
+        Ok(())
+    })
+    .expect("install trigger");
+
+    let err = db
+        .decide_pm_batch("proj-a", "plan-rb", "sha-rb", true, |_, _| Ok(()))
+        .expect_err("slice transition failure must abort decision");
+    assert!(err.to_string().contains("forced slice failure"));
+
+    let plan = db.get_pm_plan("plan-rb").unwrap().unwrap();
+    assert!(plan.approved_at.is_none());
+    assert!(plan.approved_estop_epoch.is_none());
+    assert!(plan.consumed_at.is_none());
+    let slices = db.list_pm_plan_slices("proj-a", "plan-rb").unwrap();
+    assert_eq!(slices.len(), 2);
+    assert!(slices.iter().all(|s| s.state == SliceState::Scoped));
+}
+
+#[test]
+fn pm_plan_claim_requires_consumed_approval() {
+    let db = open_memory();
+    let (_, _, epoch) = db.get_estop_state().expect("estop state");
+
+    let mut no_plan = new_slice("p-no-plan", "req-no-plan", epoch);
+    no_plan.mode = SliceMode::Plan;
+    db.create_pm_swarm_slice(no_plan).unwrap();
+    approve_slice(&db, "p-no-plan");
+    assert_eq!(
+        code_of(&db.claim_pm_swarm_slice_slot("p-no-plan").unwrap_err()),
+        "plan_not_approved"
+    );
+
+    db.create_pm_plan("proj-a", "plan-claim", "sha-claim", "{}")
+        .unwrap();
+    let mut missing_plan_row = new_slice("p-missing", "req-missing", epoch);
+    missing_plan_row.mode = SliceMode::Plan;
+    missing_plan_row.plan_id = Some("plan-missing".to_string());
+    missing_plan_row.plan_sha = Some("sha-claim".to_string());
+    db.create_pm_swarm_slice(missing_plan_row).unwrap();
+    approve_slice(&db, "p-missing");
+    assert_eq!(
+        code_of(&db.claim_pm_swarm_slice_slot("p-missing").unwrap_err()),
+        "plan_not_approved"
+    );
+
+    let mut wrong_sha = new_slice("p-wrong-sha", "req-wrong-sha", epoch);
+    wrong_sha.mode = SliceMode::Plan;
+    wrong_sha.plan_id = Some("plan-claim".to_string());
+    wrong_sha.plan_sha = Some("sha-other".to_string());
+    db.create_pm_swarm_slice(wrong_sha).unwrap();
+    approve_slice(&db, "p-wrong-sha");
+
+    let mut valid_slice = new_slice("p-valid", "req-valid", epoch);
+    valid_slice.mode = SliceMode::Plan;
+    valid_slice.plan_id = Some("plan-claim".to_string());
+    valid_slice.plan_sha = Some("sha-claim".to_string());
+    db.create_pm_swarm_slice(valid_slice).unwrap();
+    approve_slice(&db, "p-valid");
+
+    assert_eq!(
+        code_of(&db.claim_pm_swarm_slice_slot("p-valid").unwrap_err()),
+        "plan_not_approved"
+    );
+
+    db.with_write_tx(|conn| {
+        conn.execute(
+            "UPDATE pm_swarm_notes SET approved_at = '2026-12-01T00:00:00Z', \
+             approved_estop_epoch = ?1, consumed_at = NULL WHERE plan_id = 'plan-claim'",
+            [epoch],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        code_of(&db.claim_pm_swarm_slice_slot("p-valid").unwrap_err()),
+        "plan_not_approved"
+    );
+
+    db.with_write_tx(|conn| {
+        conn.execute(
+            "UPDATE pm_swarm_notes SET consumed_at = '2026-12-01T00:00:01Z', \
+             approved_estop_epoch = ?1 WHERE plan_id = 'plan-claim'",
+            [epoch + 1],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        code_of(&db.claim_pm_swarm_slice_slot("p-valid").unwrap_err()),
+        "plan_not_approved"
+    );
+
+    db.with_write_tx(|conn| {
+        conn.execute(
+            "UPDATE pm_swarm_notes SET approved_estop_epoch = NULL WHERE plan_id = 'plan-claim'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        code_of(&db.claim_pm_swarm_slice_slot("p-valid").unwrap_err()),
+        "plan_not_approved"
+    );
+
+    db.with_write_tx(|conn| {
+        conn.execute(
+            "UPDATE pm_swarm_notes SET approved_estop_epoch = ?1, project_id = 'proj-other' \
+             WHERE plan_id = 'plan-claim'",
+            [epoch],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        code_of(&db.claim_pm_swarm_slice_slot("p-valid").unwrap_err()),
+        "plan_not_approved"
+    );
+
+    db.with_write_tx(|conn| {
+        conn.execute(
+            "UPDATE pm_swarm_notes SET project_id = 'proj-a' WHERE plan_id = 'plan-claim'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        code_of(&db.claim_pm_swarm_slice_slot("p-wrong-sha").unwrap_err()),
+        "plan_not_approved"
+    );
+
+    let claimed = db
+        .claim_pm_swarm_slice_slot("p-valid")
+        .expect("consumed approved plan allows claim");
+    assert_eq!(claimed.state, SliceState::Submitting);
+    assert!(claimed.start_attempted);
+}
+
+#[test]
+fn pm_plan_rejection_withdraws_all_slices() {
+    let db = open_memory();
+    db.create_pm_plan_with_scoped_slices(
+        "proj-a",
+        "plan-withdraw",
+        "sha-w",
+        "{}",
+        vec![
+            NewPmSwarmSlice {
+                mode: SliceMode::Plan,
+                plan_id: Some("plan-withdraw".to_string()),
+                plan_sha: Some("sha-w".to_string()),
+                ..new_slice(
+                    "w-1",
+                    &af_desk_db::plan_slice_request_id("plan-withdraw", "a", 0),
+                    0,
+                )
+            },
+            NewPmSwarmSlice {
+                mode: SliceMode::Plan,
+                plan_id: Some("plan-withdraw".to_string()),
+                plan_sha: Some("sha-w".to_string()),
+                ..new_slice(
+                    "w-2",
+                    &af_desk_db::plan_slice_request_id("plan-withdraw", "b", 0),
+                    0,
+                )
+            },
+        ],
+    )
+    .expect("create plan");
+
+    let withdrawn = db
+        .decide_pm_batch("proj-a", "plan-withdraw", "sha-w", false, |_, _| {
+            panic!("validate must not run on rejection");
+        })
+        .expect("reject batch");
+    assert_eq!(withdrawn.len(), 2);
+    assert!(withdrawn.iter().all(|s| s.state == SliceState::Withdrawn));
+
+    let plan = db.get_pm_plan("plan-withdraw").unwrap().unwrap();
+    assert!(plan.consumed_at.is_some());
+    assert!(plan.approved_at.is_none());
+    assert!(plan.approved_estop_epoch.is_none());
+
+    let err = db
+        .decide_pm_batch("proj-a", "plan-withdraw", "sha-w", true, |_, _| Ok(()))
+        .expect_err("consumed rejection cannot be approved");
+    assert_eq!(code_of(&err), "plan_already_consumed");
+}
+
+#[test]
+fn pm_plan_stale_epoch_commits_withdrawal() {
+    let db = open_memory();
+    let (_, _, initial_epoch) = db.get_estop_state().expect("estop state");
+    db.create_pm_plan_with_scoped_slices(
+        "proj-a",
+        "plan-stale",
+        "sha-s",
+        "{}",
+        vec![
+            NewPmSwarmSlice {
+                mode: SliceMode::Plan,
+                plan_id: Some("plan-stale".to_string()),
+                plan_sha: Some("sha-s".to_string()),
+                ..new_slice(
+                    "st-1",
+                    &af_desk_db::plan_slice_request_id("plan-stale", "a", 0),
+                    initial_epoch,
+                )
+            },
+            NewPmSwarmSlice {
+                mode: SliceMode::Plan,
+                plan_id: Some("plan-stale".to_string()),
+                plan_sha: Some("sha-s".to_string()),
+                ..new_slice(
+                    "st-2",
+                    &af_desk_db::plan_slice_request_id("plan-stale", "b", 0),
+                    initial_epoch,
+                )
+            },
+        ],
+    )
+    .expect("create plan");
+
+    db.set_estop(true).expect("estop on");
+    db.set_estop(false).expect("estop off");
+
+    let err = db
+        .decide_pm_batch("proj-a", "plan-stale", "sha-s", true, |_, _| Ok(()))
+        .expect_err("stale epoch must refuse approval");
+    assert_eq!(code_of(&err), "estop_epoch_changed");
+
+    let plan = db.get_pm_plan("plan-stale").unwrap().unwrap();
+    assert!(plan.consumed_at.is_some());
+    assert!(plan.approved_at.is_none());
+    assert!(plan.approved_estop_epoch.is_none());
+    let slices = db.list_pm_plan_slices("proj-a", "plan-stale").unwrap();
+    assert_eq!(slices.len(), 2);
+    assert!(slices.iter().all(|s| s.state == SliceState::Withdrawn));
+}
+
+#[test]
+fn pm_plan_retry_requires_original_consumed_approval() {
+    let db = open_memory();
+    let (_, _, epoch) = db.get_estop_state().expect("estop state");
+    db.create_pm_plan_with_scoped_slices(
+        "proj-a",
+        "plan-retry",
+        "sha-r",
+        "{}",
+        vec![
+            NewPmSwarmSlice {
+                mode: SliceMode::Plan,
+                plan_id: Some("plan-retry".to_string()),
+                plan_sha: Some("sha-r".to_string()),
+                ..new_slice(
+                    "rt-a-0",
+                    &af_desk_db::plan_slice_request_id("plan-retry", "a", 0),
+                    epoch,
+                )
+            },
+            NewPmSwarmSlice {
+                mode: SliceMode::Plan,
+                plan_id: Some("plan-retry".to_string()),
+                plan_sha: Some("sha-r".to_string()),
+                ..new_slice(
+                    "rt-b-0",
+                    &af_desk_db::plan_slice_request_id("plan-retry", "b", 0),
+                    epoch,
+                )
+            },
+        ],
+    )
+    .expect("create plan");
+
+    let make_retry = |id: &str, attempt: u32, ep: i64| NewPmSwarmSlice {
+        mode: SliceMode::Plan,
+        plan_id: Some("plan-retry".to_string()),
+        plan_sha: Some("sha-r".to_string()),
+        ..new_slice(
+            id,
+            &af_desk_db::plan_slice_request_id("plan-retry", "b", attempt),
+            ep,
+        )
+    };
+
+    let unconsumed = db
+        .prepare_pm_batch_retry(
+            "proj-a",
+            "plan-retry",
+            "sha-r",
+            &[("b".to_string(), "rt-b-0".to_string())],
+            vec![make_retry("rt-b-1", 1, epoch)],
+            |_, _| Ok(()),
+        )
+        .expect_err("unconsumed plan cannot retry");
+    assert_eq!(code_of(&unconsumed), "batch_not_consumed");
+
+    db.decide_pm_batch("proj-a", "plan-retry", "sha-r", true, |_, _| Ok(()))
+        .expect("approve batch");
+    db.transition_pm_swarm_slice("rt-b-0", SliceState::Approved, SliceState::Withdrawn)
+        .expect("withdraw rt-b-0");
+
+    let retried = db
+        .prepare_pm_batch_retry(
+            "proj-a",
+            "plan-retry",
+            "sha-r",
+            &[("b".to_string(), "rt-b-0".to_string())],
+            vec![make_retry("rt-b-1", 1, epoch)],
+            |_, _| Ok(()),
+        )
+        .expect("retry after consumed approval");
+    assert_eq!(retried.len(), 1);
+    assert_eq!(retried[0].state, SliceState::Approved);
+    let claimed = db
+        .claim_pm_swarm_slice_slot("rt-b-1")
+        .expect("claim retry slice backed by consumed approval");
+    assert_eq!(claimed.state, SliceState::Submitting);
+
+    db.transition_pm_swarm_slice("rt-b-1", SliceState::Submitting, SliceState::Unknown)
+        .expect("mark unknown");
+    db.transition_pm_swarm_slice("rt-b-1", SliceState::Unknown, SliceState::Withdrawn)
+        .expect("withdraw retry 1");
+    let retried_two = db
+        .prepare_pm_batch_retry(
+            "proj-a",
+            "plan-retry",
+            "sha-r",
+            &[("b".to_string(), "rt-b-1".to_string())],
+            vec![make_retry("rt-b-2", 2, epoch)],
+            |_, _| Ok(()),
+        )
+        .expect("prepare retry 2");
+    assert_eq!(retried_two[0].slice_id, "rt-b-2");
+
+    db.with_write_tx(|conn| {
+        conn.execute(
+            "UPDATE pm_swarm_notes SET consumed_at = NULL WHERE plan_id = 'plan-retry'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let claim_err = db
+        .claim_pm_swarm_slice_slot("rt-b-2")
+        .expect_err("retry slice must fail closed if original consumed_at is missing");
+    assert_eq!(code_of(&claim_err), "plan_not_approved");
 }

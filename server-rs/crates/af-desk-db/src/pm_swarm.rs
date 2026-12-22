@@ -474,6 +474,130 @@ fn require_plan(conn: &Connection, plan_id: &str) -> Result<PmSwarmPlan, DbError
     load_plan(conn, plan_id)?.ok_or_else(|| conflict("plan_not_found", "PM plan not found"))
 }
 
+fn classify_plan_update_failure(
+    conn: &Connection,
+    project_id: &str,
+    plan_id: &str,
+    plan_sha: &str,
+) -> DbError {
+    let plan = match load_plan(conn, plan_id) {
+        Ok(Some(plan)) if plan.project_id == project_id => plan,
+        Ok(_) => return conflict("plan_not_found", "PM plan not found"),
+        Err(err) => return err,
+    };
+    if plan.consumed_at.is_some() {
+        return conflict("plan_already_consumed", "PM plan was consumed");
+    }
+    if plan.plan_sha != plan_sha {
+        return conflict("plan_sha_mismatch", "plan hash differs");
+    }
+    if plan.approved_at.is_none() || plan.approved_estop_epoch.is_none() {
+        return conflict("plan_not_approved", "PM plan is not approved");
+    }
+    conflict(
+        "plan_update_failed",
+        "PM plan update did not affect exactly one row",
+    )
+}
+
+fn approve_pm_plan(
+    conn: &Connection,
+    project_id: &str,
+    plan_id: &str,
+    plan_sha: &str,
+) -> Result<PmSwarmPlan, DbError> {
+    let plan = require_plan(conn, plan_id)?;
+    if plan.project_id != project_id {
+        return Err(conflict("plan_not_found", "PM plan not found"));
+    }
+    if plan.consumed_at.is_some() {
+        return Err(conflict("plan_already_consumed", "PM plan was consumed"));
+    }
+    if plan.plan_sha != plan_sha {
+        return Err(conflict("plan_sha_mismatch", "plan hash differs"));
+    }
+    if is_estop_on_conn(conn)? {
+        return Err(conflict("estop_active", "Desk emergency stop is active"));
+    }
+    let epoch = estop_epoch_on_conn(conn)?;
+    let now = now_iso();
+    let changed = conn.execute(
+        "UPDATE pm_swarm_notes SET approved_at = ?4, approved_estop_epoch = ?5, updated_at = ?4 \
+         WHERE kind = 'plan' AND project_id = ?1 AND plan_id = ?2 AND plan_sha = ?3 \
+         AND consumed_at IS NULL",
+        params![project_id, plan_id, plan_sha, now, epoch],
+    )?;
+    if changed != 1 {
+        return Err(classify_plan_update_failure(
+            conn, project_id, plan_id, plan_sha,
+        ));
+    }
+    require_plan(conn, plan_id)
+}
+
+fn consume_pm_plan_approval(
+    conn: &Connection,
+    project_id: &str,
+    plan_id: &str,
+    plan_sha: &str,
+) -> Result<Committed<PmSwarmPlan>, DbError> {
+    let plan = require_plan(conn, plan_id)?;
+    if plan.project_id != project_id {
+        return Err(conflict("plan_not_found", "PM plan not found"));
+    }
+    if plan.consumed_at.is_some() {
+        return Err(conflict("plan_already_consumed", "PM plan was consumed"));
+    }
+    if plan.plan_sha != plan_sha {
+        return Err(conflict("plan_sha_mismatch", "plan hash differs"));
+    }
+    let Some(approved_epoch) = plan
+        .approved_estop_epoch
+        .filter(|_| plan.approved_at.is_some())
+    else {
+        return Err(conflict("plan_not_approved", "PM plan is not approved"));
+    };
+    if is_estop_on_conn(conn)? {
+        return Err(conflict("estop_active", "Desk emergency stop is active"));
+    }
+    let now = now_iso();
+    let current_epoch = estop_epoch_on_conn(conn)?;
+    if classify_slice_approval(
+        current_epoch.cast_unsigned(),
+        approved_epoch.cast_unsigned(),
+    ) == WITHDRAWN
+    {
+        let cleared = conn.execute(
+            "UPDATE pm_swarm_notes SET approved_at = NULL, approved_estop_epoch = NULL, \
+             updated_at = ?4 \
+             WHERE kind = 'plan' AND project_id = ?1 AND plan_id = ?2 AND plan_sha = ?3 \
+             AND consumed_at IS NULL",
+            params![project_id, plan_id, plan_sha, now],
+        )?;
+        if cleared != 1 {
+            return Err(classify_plan_update_failure(
+                conn, project_id, plan_id, plan_sha,
+            ));
+        }
+        return Ok(Committed::Refused(conflict(
+            "estop_epoch_changed",
+            "emergency stop epoch changed since approval",
+        )));
+    }
+    let changed = conn.execute(
+        "UPDATE pm_swarm_notes SET consumed_at = ?5, updated_at = ?5 \
+         WHERE kind = 'plan' AND project_id = ?1 AND plan_id = ?2 AND plan_sha = ?3 \
+         AND consumed_at IS NULL AND approved_at IS NOT NULL AND approved_estop_epoch = ?4",
+        params![project_id, plan_id, plan_sha, current_epoch, now],
+    )?;
+    if changed != 1 {
+        return Err(classify_plan_update_failure(
+            conn, project_id, plan_id, plan_sha,
+        ));
+    }
+    Ok(Committed::Done(require_plan(conn, plan_id)?))
+}
+
 fn load_slice(conn: &Connection, slice_id: &str) -> Result<Option<PmSwarmSlice>, DbError> {
     conn.query_row(
         &format!("SELECT {SLICE_COLUMNS} FROM pm_swarm_slices WHERE slice_id = ?1"),
@@ -534,6 +658,37 @@ fn claim_slot_on_conn(
             return Err(conflict("estop_active", "Desk emergency stop is active"));
         }
         return Err(conflict("slice_not_approved", "slice is not approved"));
+    }
+    if slice.mode == SliceMode::Plan {
+        let Some(plan_id) = slice.plan_id.as_deref() else {
+            return Err(conflict(
+                "plan_not_approved",
+                "plan slice is missing an approved consumed plan",
+            ));
+        };
+        let Some(plan_sha) = slice.plan_sha.as_deref() else {
+            return Err(conflict(
+                "plan_not_approved",
+                "plan slice is missing an approved consumed plan",
+            ));
+        };
+        let Some(plan) = load_plan(conn, plan_id)? else {
+            return Err(conflict(
+                "plan_not_approved",
+                "plan slice is missing an approved consumed plan",
+            ));
+        };
+        if plan.project_id != slice.project_id
+            || plan.plan_sha != plan_sha
+            || plan.approved_at.is_none()
+            || plan.consumed_at.is_none()
+            || plan.approved_estop_epoch != Some(slice.authorized_estop_epoch)
+        {
+            return Err(conflict(
+                "plan_not_approved",
+                "plan approval evidence is missing or does not match the slice",
+            ));
+        }
     }
     if let Some(user_turn_id) = user_turn_id {
         let inserted = conn.execute(
@@ -1104,12 +1259,20 @@ impl DeskDb {
                 params![project_id, plan_id],
             )?;
             let now = now_iso();
-            conn.execute(
-                "UPDATE pm_swarm_notes SET plan_sha = ?2, body_json = ?3, approved_at = NULL, \
-                 approved_estop_epoch = NULL, updated_at = ?4 \
-                 WHERE kind = 'plan' AND plan_id = ?1 AND consumed_at IS NULL",
-                params![plan_id, new_plan_sha, body_json, now],
+            let changed = conn.execute(
+                "UPDATE pm_swarm_notes SET plan_sha = ?3, body_json = ?4, approved_at = NULL, \
+                 approved_estop_epoch = NULL, updated_at = ?5 \
+                 WHERE kind = 'plan' AND project_id = ?1 AND plan_id = ?2 AND consumed_at IS NULL",
+                params![project_id, plan_id, new_plan_sha, body_json, now],
             )?;
+            if changed != 1 {
+                return Err(classify_plan_update_failure(
+                    conn,
+                    project_id,
+                    plan_id,
+                    &plan.plan_sha,
+                ));
+            }
             let mut out = Vec::with_capacity(slices.len());
             for mut input in slices {
                 input.authorized_estop_epoch = epoch;
@@ -1126,30 +1289,6 @@ impl DeskDb {
         })
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn approve_pm_plan(&self, plan_id: &str, plan_sha: &str) -> Result<PmSwarmPlan, DbError> {
-        self.with_write_tx(|conn| {
-            let plan = require_plan(conn, plan_id)?;
-            if plan.consumed_at.is_some() {
-                return Err(conflict("plan_already_consumed", "PM plan was consumed"));
-            }
-            if plan.plan_sha != plan_sha {
-                return Err(conflict("plan_sha_mismatch", "plan hash differs"));
-            }
-            if is_estop_on_conn(conn)? {
-                return Err(conflict("estop_active", "Desk emergency stop is active"));
-            }
-            let epoch = estop_epoch_on_conn(conn)?;
-            let now = now_iso();
-            conn.execute(
-                "UPDATE pm_swarm_notes SET approved_at = ?2, approved_estop_epoch = ?3, \
-                 updated_at = ?2 WHERE kind = 'plan' AND plan_id = ?1 AND consumed_at IS NULL",
-                params![plan_id, now, epoch],
-            )?;
-            require_plan(conn, plan_id)
-        })
-    }
-
     pub fn decide_pm_batch(
         &self,
         project_id: &str,
@@ -1163,19 +1302,39 @@ impl DeskDb {
             if plan.project_id != project_id {
                 return Err(conflict("plan_not_found", "PM plan not found"));
             }
-            if plan.plan_sha != plan_sha {
-                return Err(conflict("plan_sha_mismatch", "Plan hash differs"));
-            }
             if plan.consumed_at.is_some() {
                 return Err(conflict("plan_already_consumed", "PM plan was consumed"));
+            }
+            if plan.plan_sha != plan_sha {
+                return Err(conflict("plan_sha_mismatch", "Plan hash differs"));
             }
             let mut stmt = conn.prepare(&format!(
                 "SELECT {SLICE_COLUMNS} FROM pm_swarm_slices WHERE project_id = ?1 ORDER BY rowid ASC"
             ))?;
-            let project = stmt.query_map([project_id], row_to_slice)?.collect::<Result<Vec<_>, _>>()?;
-            let batch: Vec<_> = project.iter().filter(|s| s.plan_id.as_deref() == Some(plan_id)).collect();
-            if batch.len() < 2 || batch.iter().any(|s| s.mode != SliceMode::Plan || s.state != SliceState::Scoped || s.plan_sha.as_deref() != Some(plan_sha)) {
-                return Err(conflict("batch_not_proposed", "Batch is no longer proposed"));
+            let project = stmt
+                .query_map([project_id], row_to_slice)?
+                .collect::<Result<Vec<_>, _>>()?;
+            let batch: Vec<_> = project
+                .iter()
+                .filter(|s| s.plan_id.as_deref() == Some(plan_id))
+                .collect();
+            if batch.len() < 2
+                || batch.iter().any(|s| {
+                    s.mode != SliceMode::Plan
+                        || s.state != SliceState::Scoped
+                        || s.plan_sha.as_deref() != Some(plan_sha)
+                })
+            {
+                return Err(conflict(
+                    "batch_not_proposed",
+                    "Batch is no longer proposed",
+                ));
+            }
+            if approve && batch.iter().any(|s| s.provenance != SliceProvenance::User) {
+                return Err(conflict(
+                    "provenance_not_user",
+                    "Batch requires a user-authored plan",
+                ));
             }
             let epoch = estop_epoch_on_conn(conn)?;
             let stale = batch.iter().any(|s| s.authorized_estop_epoch != epoch);
@@ -1185,75 +1344,46 @@ impl DeskDb {
                 if estop {
                     return Err(conflict("estop_active", "Desk emergency stop is active"));
                 }
-                if batch.iter().any(|s| s.provenance != SliceProvenance::User) {
-                    return Err(conflict("provenance_not_user", "Batch requires a user-authored plan"));
-                }
                 validate(&project, estop)?;
-            }
-            let now = now_iso();
-            conn.execute(
-                "UPDATE pm_swarm_notes SET consumed_at = ?2, updated_at = ?2, approved_at = ?3,
-                 approved_estop_epoch = ?4 WHERE plan_id = ?1 AND kind = 'plan' AND consumed_at IS NULL",
-                params![plan_id, now, approved.then_some(&now), approved.then_some(epoch)],
-            )?;
-            let state = if approved { SliceState::Approved } else { SliceState::Withdrawn };
-            let slices = batch.into_iter().map(|slice| transition_slice_on_conn(conn, &slice.slice_id, SliceState::Scoped, state)).collect::<Result<Vec<_>, _>>()?;
-            if approve && stale {
-                return Ok(Committed::Refused(conflict("estop_epoch_changed", "Emergency stop epoch changed since proposal")));
-            }
-            Ok(Committed::Done(slices))
-        }))
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn consume_pm_plan_approval(
-        &self,
-        plan_id: &str,
-        plan_sha: &str,
-    ) -> Result<PmSwarmPlan, DbError> {
-        finish(self.with_write_tx(|conn| {
-            let plan = require_plan(conn, plan_id)?;
-            if plan.consumed_at.is_some() {
-                return Err(conflict("plan_already_consumed", "PM plan was consumed"));
-            }
-            let Some(approved_epoch) = plan
-                .approved_estop_epoch
-                .filter(|_| plan.approved_at.is_some())
-            else {
-                return Err(conflict("plan_not_approved", "PM plan is not approved"));
-            };
-            if plan.plan_sha != plan_sha {
-                return Err(conflict("plan_sha_mismatch", "plan hash differs"));
-            }
-            if is_estop_on_conn(conn)? {
-                return Err(conflict("estop_active", "Desk emergency stop is active"));
-            }
-            let now = now_iso();
-            if classify_slice_approval(
-                estop_epoch_on_conn(conn)?.cast_unsigned(),
-                approved_epoch.cast_unsigned(),
-            ) == WITHDRAWN
-            {
-                conn.execute(
-                    "UPDATE pm_swarm_notes SET approved_at = NULL, approved_estop_epoch = NULL, \
-                     updated_at = ?2 WHERE kind = 'plan' AND plan_id = ?1 AND consumed_at IS NULL",
-                    params![plan_id, now],
+                approve_pm_plan(conn, project_id, plan_id, plan_sha)?;
+                if let Committed::Refused(err) =
+                    consume_pm_plan_approval(conn, project_id, plan_id, plan_sha)?
+                {
+                    return Ok(Committed::Refused(err));
+                }
+            } else {
+                let now = now_iso();
+                let changed = conn.execute(
+                    "UPDATE pm_swarm_notes SET consumed_at = ?4, updated_at = ?4, \
+                     approved_at = NULL, approved_estop_epoch = NULL \
+                     WHERE kind = 'plan' AND project_id = ?1 AND plan_id = ?2 AND plan_sha = ?3 \
+                     AND consumed_at IS NULL",
+                    params![project_id, plan_id, plan_sha, now],
                 )?;
+                if changed != 1 {
+                    return Err(classify_plan_update_failure(
+                        conn, project_id, plan_id, plan_sha,
+                    ));
+                }
+            }
+            let state = if approved {
+                SliceState::Approved
+            } else {
+                SliceState::Withdrawn
+            };
+            let slices = batch
+                .into_iter()
+                .map(|slice| {
+                    transition_slice_on_conn(conn, &slice.slice_id, SliceState::Scoped, state)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if approve && stale {
                 return Ok(Committed::Refused(conflict(
                     "estop_epoch_changed",
-                    "emergency stop epoch changed since approval",
+                    "Emergency stop epoch changed since proposal",
                 )));
             }
-            let changed = conn.execute(
-                "UPDATE pm_swarm_notes SET consumed_at = ?2, updated_at = ?2 \
-                 WHERE kind = 'plan' AND plan_id = ?1 AND consumed_at IS NULL \
-                 AND approved_at IS NOT NULL",
-                params![plan_id, now],
-            )?;
-            if changed == 0 {
-                return Err(conflict("plan_already_consumed", "PM plan was consumed"));
-            }
-            Ok(Committed::Done(require_plan(conn, plan_id)?))
+            Ok(Committed::Done(slices))
         }))
     }
 
@@ -1633,5 +1763,220 @@ impl DeskDb {
             }
             Ok(out)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_memory() -> DeskDb {
+        DeskDb::open_in_memory(None).expect("open in-memory db")
+    }
+
+    fn code_of(err: &DbError) -> &'static str {
+        match err {
+            DbError::Conflict { code, .. }
+            | DbError::NotFound { code, .. }
+            | DbError::InvalidInput { code, .. }
+            | DbError::Forbidden { code, .. } => code,
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    fn make_plan_slice(
+        slice_id: &str,
+        plan_id: &str,
+        plan_sha: &str,
+        request_id: &str,
+        epoch: i64,
+    ) -> NewPmSwarmSlice {
+        NewPmSwarmSlice {
+            slice_id: slice_id.to_string(),
+            project_id: "proj-a".to_string(),
+            mode: SliceMode::Plan,
+            provenance: SliceProvenance::User,
+            declared_owned_paths_json: "[\"src/a.rs\"]".to_string(),
+            plan_id: Some(plan_id.to_string()),
+            plan_sha: Some(plan_sha.to_string()),
+            authorized_estop_epoch: epoch,
+            request_id: request_id.to_string(),
+            pinned_provider: "claude".to_string(),
+            pinned_model: "model-x".to_string(),
+            pinned_effort: Some("high".to_string()),
+        }
+    }
+
+    #[test]
+    fn pm_plan_consumption_without_approval_is_refused() {
+        let db = open_memory();
+        db.create_pm_plan("proj-a", "plan-1", "sha-1", "{}")
+            .expect("create plan");
+
+        let err = finish(
+            db.with_write_tx(|conn| consume_pm_plan_approval(conn, "proj-a", "plan-1", "sha-1")),
+        )
+        .expect_err("unapproved plan must be refused");
+        assert_eq!(code_of(&err), "plan_not_approved");
+
+        let wrong_project = finish(
+            db.with_write_tx(|conn| consume_pm_plan_approval(conn, "proj-b", "plan-1", "sha-1")),
+        )
+        .expect_err("wrong project must be refused");
+        assert_eq!(code_of(&wrong_project), "plan_not_found");
+
+        let wrong_sha =
+            finish(db.with_write_tx(|conn| {
+                consume_pm_plan_approval(conn, "proj-a", "plan-1", "sha-other")
+            }))
+            .expect_err("wrong sha must be refused");
+        assert_eq!(code_of(&wrong_sha), "plan_sha_mismatch");
+
+        let partial = finish(db.with_write_tx(|conn| {
+            conn.execute(
+                "UPDATE pm_swarm_notes SET approved_at = '2026-12-01T00:00:00Z', \
+                 approved_estop_epoch = NULL WHERE plan_id = 'plan-1'",
+                [],
+            )?;
+            consume_pm_plan_approval(conn, "proj-a", "plan-1", "sha-1")
+        }))
+        .expect_err("missing approved_estop_epoch must be refused");
+        assert_eq!(code_of(&partial), "plan_not_approved");
+
+        let consumed = finish(db.with_write_tx(|conn| {
+            approve_pm_plan(conn, "proj-a", "plan-1", "sha-1")?;
+            consume_pm_plan_approval(conn, "proj-a", "plan-1", "sha-1")
+        }))
+        .expect("approve then consume");
+        assert!(consumed.approved_at.is_some());
+        assert!(consumed.consumed_at.is_some());
+    }
+
+    #[test]
+    fn plan_revision_clears_approval_and_epoch_change_invalidates_it() {
+        let db = open_memory();
+        db.create_pm_plan("proj-a", "plan-1", "sha-1", "{}")
+            .unwrap();
+        let err = finish(
+            db.with_write_tx(|conn| consume_pm_plan_approval(conn, "proj-a", "plan-1", "sha-1")),
+        )
+        .expect_err("not approved");
+        assert_eq!(code_of(&err), "plan_not_approved");
+        let err = db
+            .with_write_tx(|conn| approve_pm_plan(conn, "proj-a", "plan-1", "bad"))
+            .expect_err("sha");
+        assert_eq!(code_of(&err), "plan_sha_mismatch");
+
+        let approved = db
+            .with_write_tx(|conn| approve_pm_plan(conn, "proj-a", "plan-1", "sha-1"))
+            .unwrap();
+        assert!(approved.approved_at.is_some());
+        let revised = db.revise_pm_plan("plan-1", "sha-2", "{\"v\":2}").unwrap();
+        assert_eq!(revised.plan_sha, "sha-2");
+        assert!(revised.approved_at.is_none());
+        assert!(revised.approved_estop_epoch.is_none());
+        let err = finish(
+            db.with_write_tx(|conn| consume_pm_plan_approval(conn, "proj-a", "plan-1", "sha-2")),
+        )
+        .expect_err("approval cleared");
+        assert_eq!(code_of(&err), "plan_not_approved");
+
+        db.set_estop(true).unwrap();
+        let err = db
+            .with_write_tx(|conn| approve_pm_plan(conn, "proj-a", "plan-1", "sha-2"))
+            .expect_err("estop");
+        assert_eq!(code_of(&err), "estop_active");
+        db.set_estop(false).unwrap();
+
+        db.with_write_tx(|conn| approve_pm_plan(conn, "proj-a", "plan-1", "sha-2"))
+            .unwrap();
+        db.set_estop(true).unwrap();
+        let err = finish(
+            db.with_write_tx(|conn| consume_pm_plan_approval(conn, "proj-a", "plan-1", "sha-2")),
+        )
+        .expect_err("estop");
+        assert_eq!(code_of(&err), "estop_active");
+        assert!(
+            db.get_pm_plan("plan-1")
+                .unwrap()
+                .unwrap()
+                .approved_at
+                .is_some()
+        );
+        db.set_estop(false).unwrap();
+        let err = finish(
+            db.with_write_tx(|conn| consume_pm_plan_approval(conn, "proj-a", "plan-1", "sha-2")),
+        )
+        .expect_err("epoch changed");
+        assert_eq!(code_of(&err), "estop_epoch_changed");
+        assert!(
+            db.get_pm_plan("plan-1")
+                .unwrap()
+                .unwrap()
+                .approved_at
+                .is_none()
+        );
+
+        db.with_write_tx(|conn| approve_pm_plan(conn, "proj-a", "plan-1", "sha-2"))
+            .unwrap();
+        finish(
+            db.with_write_tx(|conn| consume_pm_plan_approval(conn, "proj-a", "plan-1", "sha-2")),
+        )
+        .unwrap();
+        let err = db
+            .revise_pm_plan("plan-1", "sha-3", "{}")
+            .expect_err("consumed");
+        assert_eq!(code_of(&err), "plan_already_consumed");
+        let err = db
+            .with_write_tx(|conn| approve_pm_plan(conn, "proj-a", "missing", "x"))
+            .expect_err("missing");
+        assert_eq!(code_of(&err), "plan_not_found");
+    }
+
+    #[test]
+    fn pm_plan_revision_invalidates_previous_approval() {
+        let db = open_memory();
+        db.create_pm_plan_with_scoped_slices(
+            "proj-a",
+            "plan-same",
+            "sha-same",
+            "{\"v\":1}",
+            vec![
+                make_plan_slice("s1", "plan-same", "sha-same", "plan-same:attempt-0:a", 0),
+                make_plan_slice("s2", "plan-same", "sha-same", "plan-same:attempt-0:b", 0),
+            ],
+        )
+        .expect("create plan");
+
+        let approved = db
+            .with_write_tx(|conn| approve_pm_plan(conn, "proj-a", "plan-same", "sha-same"))
+            .expect("approve");
+        assert!(approved.approved_at.is_some());
+        assert!(approved.approved_estop_epoch.is_some());
+
+        let (revised, slices) = db
+            .revise_pm_plan_with_scoped_slices(
+                "proj-a",
+                "plan-same",
+                Some("sha-same"),
+                "sha-same",
+                "{\"v\":1}",
+                vec![
+                    make_plan_slice("s3", "plan-same", "sha-same", "plan-same:attempt-0:a", 0),
+                    make_plan_slice("s4", "plan-same", "sha-same", "plan-same:attempt-0:b", 0),
+                ],
+            )
+            .expect("revise with identical sha");
+        assert_eq!(revised.plan_sha, "sha-same");
+        assert!(revised.approved_at.is_none());
+        assert!(revised.approved_estop_epoch.is_none());
+        assert_eq!(slices.len(), 2);
+        assert!(slices.iter().all(|s| s.state == SliceState::Scoped));
+
+        let err = finish(db.with_write_tx(|conn| {
+            consume_pm_plan_approval(conn, "proj-a", "plan-same", "sha-same")
+        }))
+        .expect_err("previous approval must be cleared even with same sha");
+        assert_eq!(code_of(&err), "plan_not_approved");
     }
 }
