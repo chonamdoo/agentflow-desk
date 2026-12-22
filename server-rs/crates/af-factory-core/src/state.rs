@@ -1,6 +1,8 @@
 use af_review_gate::manifest::DiffIntegrity;
 use serde::{Deserialize, Serialize};
 
+use crate::regression::PostMergeRecord;
+
 pub type Timestamp = i64;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -255,6 +257,8 @@ pub struct ItemState {
         skip_serializing_if = "Option::is_none"
     )]
     pub spec_approval: Option<SpecApprovalRecord>,
+    #[serde(default, rename = "postMerge", skip_serializing_if = "Option::is_none")]
+    pub post_merge: Option<PostMergeRecord>,
     pub data: StageData,
 }
 
@@ -269,6 +273,7 @@ impl ItemState {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Candidate,
         }
     }
