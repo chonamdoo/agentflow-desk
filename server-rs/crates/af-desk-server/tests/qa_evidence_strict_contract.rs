@@ -73,6 +73,16 @@ async fn send_request(
     path: &str,
     body: Option<&Value>,
 ) -> (StatusCode, Vec<u8>) {
+    send_request_as(port, Some(TEST_TOKEN), method, path, body).await
+}
+
+async fn send_request_as(
+    port: u16,
+    bearer: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> (StatusCode, Vec<u8>) {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect");
@@ -86,8 +96,10 @@ async fn send_request(
     let mut builder = Request::builder()
         .method(method)
         .uri(path)
-        .header("host", format!("127.0.0.1:{port}"))
-        .header("authorization", format!("Bearer {TEST_TOKEN}"));
+        .header("host", format!("127.0.0.1:{port}"));
+    if let Some(token) = bearer {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
     let bytes = match body {
         Some(v) => {
             builder = builder.header("content-type", "application/json");
@@ -121,6 +133,34 @@ async fn send_json(
     (status, parsed)
 }
 
+const PHONES: [(&str, &str, &[&str]); 3] = [
+    ("cds_phone_a_standard", "mobile:standard", &["proj-a"]),
+    ("cds_phone_a_readonly", "mobile:readonly", &["proj-a"]),
+    ("cds_phone_every_project", "mobile:standard", &[]),
+];
+
+fn write_phones(data_dir: &Path, port: u16) {
+    let devices: Vec<Value> = PHONES
+        .iter()
+        .map(|(token, scope, projects)| {
+            json!({
+                "id": format!("dev-{token}"),
+                "tokenHash": sha256_lower_hex(token.as_bytes()),
+                "label": "Test phone",
+                "scope": scope,
+                "boundHost": format!("127.0.0.1:{port}"),
+                "expiresAt": "2099-01-01T00:00:00Z",
+                "projectIds": projects
+            })
+        })
+        .collect();
+    fs::write(
+        data_dir.join("remote-access.json"),
+        json!({ "devices": devices }).to_string(),
+    )
+    .expect("write remote-access");
+}
+
 async fn start_test_server(
     label: &str,
 ) -> (
@@ -138,6 +178,7 @@ async fn start_test_server(
         .await
         .expect("bind");
     let port = listener.local_addr().expect("addr").port();
+    write_phones(&data_dir, port);
     let cfg = Config {
         host: "127.0.0.1".to_string(),
         port,
@@ -195,7 +236,7 @@ async fn qa_evidence_http_strict_parse_verdict_and_legacy_isolation() {
 
     for bad_query in [
         "/api/qa-evidence?unknown=1",
-        "/api/qa-evidence?layer=",
+        "/api/qa-evidence?unknown=",
         "/api/qa-evidence?layer=release_build&layer=static_preflight",
         "/api/qa-evidence?currentBuildSha=NOTHEX",
     ] {
@@ -534,6 +575,259 @@ async fn qa_evidence_http_strict_parse_verdict_and_legacy_isolation() {
     let (st, bad_ev_id) = send_json(port, "GET", "/api/qa-evidence/..bad", None).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(bad_ev_id["error"]["code"], "invalid_request");
+
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_phone_limited_to_one_project_cannot_tell_other_evidence_exists() {
+    let (port, root, data_dir, state, srv_task) = start_test_server("scope").await;
+    fs::create_dir_all(data_dir.join("qa-evidence/shots")).expect("mkdir shots");
+    fs::write(data_dir.join("qa-evidence/shots/ok.png"), VALID_PNG).expect("write image");
+    let db = state.db.as_ref().expect("server db");
+    let mut shown_ids = Vec::new();
+    for project in ["proj-a", "proj-b"] {
+        for stored_id in [format!("qa-{project}"), format!("../old/{project}")] {
+            db.create_qa_evidence(
+                &json!({
+                    "evidenceId": stored_id,
+                    "projectId": project,
+                    "layer": "release_build",
+                    "artifacts": [{
+                        "artifactId": "shot-1",
+                        "mimeType": "image/png",
+                        "relativePath": "shots/ok.png",
+                        "sha256": sha256_lower_hex(VALID_PNG)
+                    }]
+                }),
+                "desktop_owner:local-human",
+            )
+            .expect("insert evidence");
+            shown_ids.push(if stored_id.starts_with("qa-") {
+                stored_id
+            } else {
+                format!("qa-legacy-{}", sha256_lower_hex(stored_id.as_bytes()))
+            });
+        }
+    }
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE qa_evidence_records \
+             SET record_json = json_set(record_json, '$.projectId', 'proj-a') \
+             WHERE project_id = 'proj-b'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("make the stored body disagree with the project column");
+    let (ids_a, ids_b) = shown_ids.split_at(2);
+    let unknown_ids = [
+        "qa-unknown".to_string(),
+        format!("qa-legacy-{}", "0".repeat(64)),
+    ];
+
+    let list = async |bearer: Option<&str>, query: &str| {
+        let path = format!("/api/qa-evidence{query}");
+        let (status, body) = send_request_as(port, bearer, "GET", &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let mut body: Value = serde_json::from_slice(&body).expect("list json");
+        body["generatedAt"] = Value::Null;
+        body
+    };
+    let ids = |body: &Value| -> Vec<String> {
+        let mut ids: Vec<String> = body["records"]
+            .as_array()
+            .expect("records")
+            .iter()
+            .map(|record| record["evidenceId"].as_str().expect("id").to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let sorted = |ids: &[String]| {
+        let mut ids = ids.to_vec();
+        ids.sort();
+        ids
+    };
+
+    for (token, scope, projects) in PHONES {
+        let limited = !projects.is_empty();
+        let label = format!("{scope} {projects:?}");
+        let visible = if limited { ids_a } else { &shown_ids[..] };
+        let everything = list(Some(token), "").await;
+        assert_eq!(ids(&everything), sorted(visible), "{label}");
+        assert_eq!(
+            everything["countsByLayer"]["release_build"],
+            visible.len(),
+            "{label}"
+        );
+        assert_eq!(
+            ids(&list(Some(token), "?projectId=proj-a").await),
+            sorted(ids_a),
+            "{label}"
+        );
+        let other = list(Some(token), "?projectId=proj-b").await;
+        if limited {
+            assert_eq!(other, list(Some(token), "?projectId=proj-unknown").await);
+        } else {
+            assert_eq!(ids(&other), sorted(ids_b));
+        }
+
+        for (id, unknown) in shown_ids.iter().zip(unknown_ids.iter().cycle()) {
+            for suffix in ["", "/image", "/image?artifactId=shot-1"] {
+                let get = async |id: &str| {
+                    let path = format!("/api/qa-evidence/{id}{suffix}");
+                    send_request_as(port, Some(token), "GET", &path, None).await
+                };
+                let (status, body) = get(id).await;
+                if visible.contains(id) {
+                    assert_eq!(status, StatusCode::OK, "{label} {id}{suffix}");
+                    if suffix.is_empty() {
+                        let record: Value = serde_json::from_slice(&body).expect("record");
+                        assert_eq!(record["evidenceId"], id.as_str());
+                    } else {
+                        assert_eq!(body, VALID_PNG);
+                    }
+                    continue;
+                }
+                let (missing_status, missing_body) = get(unknown).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{label} {id}{suffix}");
+                assert_eq!(missing_status, status);
+                assert_eq!(
+                    String::from_utf8_lossy(&body),
+                    String::from_utf8_lossy(&missing_body).replace(unknown.as_str(), id),
+                    "{label} {suffix}"
+                );
+            }
+        }
+    }
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) \
+             INSERT INTO qa_evidence_records \
+             (evidence_id, project_id, layer, host_cli, external_manual_handoff, submitted_by, \
+              submitted_at, verdict_status, record_json, created_seq) \
+             SELECT 'qa-new-' || i, 'proj-b', 'release_build', 'codex', 0, 'owner', \
+              '2026-12-22T00:00:00.000Z', 'recorded', '{}', 1000 + i FROM n",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("insert newer rows of the other project");
+    assert_eq!(ids(&list(Some(PHONES[0].0), "").await), sorted(ids_a));
+
+    let by_query_token = list(
+        None,
+        &format!("?token={TEST_TOKEN}&layer=&projectId=proj-a"),
+    )
+    .await;
+    assert_eq!(ids(&by_query_token), sorted(ids_a));
+    let (status, _) = send_request_as(
+        port,
+        None,
+        "GET",
+        "/api/qa-evidence?token=wrong&projectId=proj-a",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_phone_limited_to_one_project_cannot_reach_other_qa_requests() {
+    let (port, root, _data_dir, _state, srv_task) = start_test_server("request-scope").await;
+    let new_request = |project: &str, run: &str| {
+        json!({
+            "projectId": project,
+            "afRun": run,
+            "commitSha": "deadbeef1234",
+            "requiredPlatforms": ["android"]
+        })
+    };
+    let mut request_ids = Vec::new();
+    for project in ["proj-a", "proj-b"] {
+        let body = new_request(project, "run-1");
+        let (status, created) = send_json(port, "POST", "/api/qa/requests", Some(&body)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created["requestId"].as_str().expect("id").to_string();
+        let approve = format!("/api/qa/requests/{id}/approve");
+        let (status, _) = send_json(port, "POST", &approve, Some(&json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let upload = format!("/api/qa-node/jobs/{id}/android/1/artifacts/log.json");
+        let (status, _) = send_json(port, "PUT", &upload, Some(&json!({ "of": project }))).await;
+        assert_eq!(status, StatusCode::OK);
+        request_ids.push(id);
+    }
+    let (id_a, id_b) = (request_ids[0].as_str(), request_ids[1].as_str());
+    let call = async |token: &str, method: &str, path: &str, body: Option<&Value>| {
+        let (status, bytes) = send_request_as(port, Some(token), method, path, body).await;
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    };
+
+    for (token, scope, projects) in PHONES {
+        let limited = !projects.is_empty();
+        let (status, body) = call(token, "GET", "/api/qa/requests", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(id_a), "{scope} {projects:?}");
+        assert_eq!(body.contains(id_b), !limited, "{scope} {projects:?}");
+        for suffix in ["", "/jobs/android/1/artifacts/log.json"] {
+            let get = async |id: &str| {
+                let path = format!("/api/qa/requests/{id}{suffix}");
+                call(token, "GET", &path, None).await
+            };
+            assert_eq!(get(id_a).await.0, StatusCode::OK, "{scope} {suffix}");
+            let (status, body) = get(id_b).await;
+            if limited {
+                let (missing_status, missing_body) = get("unknown").await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{scope} {suffix}");
+                assert_eq!(missing_status, status);
+                assert_eq!(body, missing_body.replace("unknown", id_b));
+            } else {
+                assert_eq!(status, StatusCode::OK, "{scope} {suffix}");
+            }
+        }
+    }
+
+    let phone = PHONES[0].0;
+    let path_b = format!("/api/qa/requests/{id_b}");
+    let before = send_json(port, "GET", &path_b, None).await;
+    for action in [
+        "approve",
+        "discard",
+        "jobs/android/rerun",
+        "jobs/android/1/cancel",
+    ] {
+        let post = async |id: &str| {
+            let path = format!("/api/qa/requests/{id}/{action}");
+            call(phone, "POST", &path, Some(&json!({}))).await
+        };
+        let (status, body) = post(id_b).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{action}");
+        assert_eq!(body, post("unknown").await.1.replace("unknown", id_b));
+    }
+    assert_eq!(send_json(port, "GET", &path_b, None).await, before);
+
+    let create = async |project: &str, run: &str| {
+        let body = new_request(project, run);
+        call(phone, "POST", "/api/qa/requests", Some(&body)).await
+    };
+    let refused = create("proj-b", "run-1").await;
+    assert_eq!(refused.0, StatusCode::FORBIDDEN);
+    assert_eq!(refused, create("proj-unknown", "run-1").await);
+    let (status, created) = create("proj-a", "run-2").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: Value = serde_json::from_str(&created).expect("created json");
+    let approve = format!(
+        "/api/qa/requests/{}/approve",
+        created["requestId"].as_str().expect("id")
+    );
+    let (status, _) = call(phone, "POST", &approve, Some(&json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
 
     srv_task.abort();
     let _ = fs::remove_dir_all(&root);

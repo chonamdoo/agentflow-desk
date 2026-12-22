@@ -26,6 +26,16 @@ import org.junit.Test
 class DeskRealtimeEventParserTest {
 
     @Test
+    fun parsesTheGlobalStopEventInBothDirectionsAndIgnoresAMissingFlag() {
+        fun frame(payload: String) = DeskRealtimeEventParser.parseFrame(
+            """{"type":"events","events":[{"seq":7,"type":"bots.estop.updated","ts":1732901000000,"payload":$payload}]}""",
+        )
+        assertEquals(listOf(DeskRealtimeEvent.EstopChanged(true, 1732901000000)), frame("""{"estop":true}"""))
+        assertEquals(listOf(DeskRealtimeEvent.EstopChanged(false, 1732901000000)), frame("""{"estop":false}"""))
+        assertEquals(emptyList<DeskRealtimeEvent>(), frame("{}"))
+    }
+
+    @Test
     fun parsesVerbatimR1RoomRealtimeEventsAndCanonicalPlusLegacyAliases() {
         val frame = """
             {
