@@ -973,7 +973,7 @@ fun AgentFlowAppShell(
                         else -> null
                     }
                     LaunchedEffect(homeState.activeHost, pmSessionId, key.sessionId) {
-                        workTasksViewModel.bind(homeState.activeHost, pmSessionId, viewingPm = pmSessionId == key.sessionId)
+                        workTasksViewModel.bind(homeState.activeHost, pmSessionId, viewingSessionId = key.sessionId)
                     }
                     DisposableEffect(lifecycle, key.sessionId) {
                         val observer = LifecycleEventObserver { _, event ->
@@ -1062,6 +1062,10 @@ fun AgentFlowAppShell(
                                     }
                                 },
                                 onResume = workTasksViewModel::resume,
+                                onReloadDetail = workTasksViewModel::reloadDetail,
+                                onAnswer = { task, requestId, answer ->
+                                    workTasksViewModel.answer(task, requestId, answer, projectSessionViewModel::refresh)
+                                },
                             )
                         } else {
                             null

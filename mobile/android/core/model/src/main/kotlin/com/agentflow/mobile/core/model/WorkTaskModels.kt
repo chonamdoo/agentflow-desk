@@ -76,7 +76,10 @@ data class WorkTask(
     val endedAtEpochMs: Long? = null,
     val canResume: Boolean = false,
     val request: WorkTaskRequest? = null,
+    val batchId: String? = null,
 ) {
+    val awaitsPlanApproval: Boolean get() = status == WorkTaskStatus.NOT_STARTED && reason == PLAN_NOT_APPROVED
+
     val progressLabel: String?
         get() = if (status == WorkTaskStatus.RUNNING && todoDone != null && todoTotal != null && todoTotal > 0) {
             "$todoDone/$todoTotal"
@@ -96,7 +99,7 @@ data class WorkTask(
     }
 
     private fun reasonNote(): String? = when (reason) {
-        "plan_not_approved" -> "계획을 승인하면 시작해요"
+        PLAN_NOT_APPROVED -> "계획을 승인하면 시작해요"
         "dependency" -> waitingFor.takeIf { it.isNotEmpty() }?.joinToString(", ", postfix = " 작업이 끝나면 시작") ?: "앞 작업이 끝나면 시작"
         "slot" -> "자리가 나면 시작"
         "host_hold" -> "호스트 점검이 끝나면 시작"
@@ -118,6 +121,7 @@ data class WorkTask(
     }
 
     private companion object {
+        const val PLAN_NOT_APPROVED = "plan_not_approved"
         val PLAIN_NOTE_STATUSES =
             setOf(WorkTaskStatus.NOT_STARTED, WorkTaskStatus.WAITING, WorkTaskStatus.RUNNING, WorkTaskStatus.DONE)
     }
@@ -129,25 +133,28 @@ data class WorkTaskBoard(
     val revision: String,
     val pmAnswerCount: Int,
     val tasks: ImmutableList<WorkTask>,
+    val projectId: String = "",
 ) {
     val active: List<WorkTask> get() = tasks.filter { it.status in ACTIVE_STATUSES }
-    val waiting: List<WorkTask> get() = tasks.filter { it.status in WAITING_STATUSES }
+    val planned: List<WorkTask> get() = tasks.filter { it.awaitsPlanApproval }
+    val waiting: List<WorkTask> get() = tasks.filter { it.status in WAITING_STATUSES && !it.awaitsPlanApproval }
     val done: List<WorkTask> get() = tasks.filter { it.status == WorkTaskStatus.DONE }
 
-    val isStarted: Boolean get() = tasks.any { it.status != WorkTaskStatus.NOT_STARTED }
+    val isShown: Boolean get() = planned.isNotEmpty() || tasks.any { it.status != WorkTaskStatus.NOT_STARTED }
 
     private fun count(status: WorkTaskStatus) = tasks.count { it.status == status }
 
     val stripStatus: WorkTaskStatus
         get() = listOf(WorkTaskStatus.NEEDS_REVIEW, WorkTaskStatus.RUNNING, WorkTaskStatus.PAUSED)
             .firstOrNull { count(it) > 0 }
-            ?: if (tasks.all { it.status == WorkTaskStatus.DONE }) WorkTaskStatus.DONE else WorkTaskStatus.WAITING
+            ?: if (planned.isNotEmpty()) WorkTaskStatus.NOT_STARTED else if (tasks.all { it.status == WorkTaskStatus.DONE }) WorkTaskStatus.DONE else WorkTaskStatus.WAITING
 
     val stripLabel: String
         get() = when (stripStatus) {
             WorkTaskStatus.NEEDS_REVIEW -> "확인 필요 ${count(WorkTaskStatus.NEEDS_REVIEW)} · 작업 ${tasks.size}개"
             WorkTaskStatus.RUNNING -> "작업 ${count(WorkTaskStatus.RUNNING)}개 진행 중"
             WorkTaskStatus.PAUSED -> "멈춘 작업 ${count(WorkTaskStatus.PAUSED)}개"
+            WorkTaskStatus.NOT_STARTED -> "승인할 계획 · 작업 ${planned.size}개"
             else -> "작업 ${tasks.size}개"
         }
 
@@ -159,7 +166,7 @@ data class WorkTaskBoard(
             WorkTaskStatus.FAILED to "실패",
         ).mapNotNull { (status, label) -> count(status).takeIf { it > 0 }?.let { "${it}개 $label" } }
             .joinToString(" · ")
-            .ifEmpty { if (waiting.isEmpty()) "모두 끝남" else "시작을 기다리는 중" }
+            .ifEmpty { if (planned.isNotEmpty()) "승인을 기다리는 중" else if (waiting.isEmpty()) "모두 끝남" else "시작을 기다리는 중" }
 
     private companion object {
         val ACTIVE_STATUSES =

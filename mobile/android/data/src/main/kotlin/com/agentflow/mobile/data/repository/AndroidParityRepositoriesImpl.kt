@@ -50,7 +50,10 @@ import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.SessionParityRepository
 import com.agentflow.mobile.domain.repository.SideChatRepository
 import com.agentflow.mobile.domain.repository.WorkTaskRepository
+import com.agentflow.mobile.core.model.WorkPlan
+import com.agentflow.mobile.core.model.WorkTaskAnswer
 import com.agentflow.mobile.core.model.WorkTaskBoard
+import com.agentflow.mobile.core.model.WorkTaskDetail
 import com.agentflow.mobile.data.mapper.WorkTaskMapper
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import java.io.IOException
@@ -717,6 +720,35 @@ class WorkTaskRepositoryImpl @Inject constructor(
             )
             Unit
         }
+
+    override suspend fun detail(host: HostProfile, sessionId: String, taskId: String): Result<WorkTaskDetail> =
+        guard.execute(host) { binding ->
+            val cleanTask = requireCleanId(taskId, "작업")
+            WorkTaskMapper.mapDetail(
+                guard.unwrap(api.workTask(binding, requireCleanId(sessionId, "세션"), cleanTask), "작업 내용을 불러오지 못했습니다"),
+                cleanTask,
+            )
+        }
+
+    override suspend fun answer(
+        host: HostProfile,
+        taskSessionId: String,
+        requestId: String,
+        answer: WorkTaskAnswer,
+    ): Result<Unit> = guard.execute(host, write = true) { binding ->
+        val receipt = guard.unwrap(
+            api.answerWorkTask(binding, requireCleanId(taskSessionId, "세션"), WorkTaskMapper.answerRequest(requestId, answer)),
+            "답을 보내지 못했습니다",
+        )
+        if (receipt.ok != true || receipt.requestId != requestId) {
+            throw ParityFailureException("invalid_response", "답이 저장됐는지 확인할 수 없습니다. 다시 불러오세요.")
+        }
+    }
+
+    override suspend fun plans(host: HostProfile, projectId: String): Result<List<WorkPlan>> = guard.execute(host) { binding ->
+        guard.unwrap(api.proposedWorkPlans(binding, requireCleanId(projectId, "프로젝트")), "계획을 불러오지 못했습니다")
+            .batches.map(WorkTaskMapper::mapPlan)
+    }
 }
 
 @Singleton

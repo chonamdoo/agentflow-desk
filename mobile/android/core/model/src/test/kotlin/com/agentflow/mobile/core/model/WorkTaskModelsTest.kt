@@ -28,8 +28,12 @@ class WorkTaskModelsTest {
         assertEquals("작업 2개 진행 중", board(WorkTaskStatus.RUNNING, WorkTaskStatus.RUNNING, WorkTaskStatus.PAUSED).stripLabel)
         assertEquals("멈춘 작업 1개", board(WorkTaskStatus.PAUSED, WorkTaskStatus.DONE).stripLabel)
         assertEquals("작업 2개", board(WorkTaskStatus.DONE, WorkTaskStatus.DONE).stripLabel)
-        assertFalse(board(WorkTaskStatus.NOT_STARTED, WorkTaskStatus.NOT_STARTED).isStarted)
-        assertTrue(board(WorkTaskStatus.NOT_STARTED, WorkTaskStatus.WAITING).isStarted)
+        assertFalse(board(WorkTaskStatus.NOT_STARTED, WorkTaskStatus.NOT_STARTED).isShown)
+        assertTrue(board(WorkTaskStatus.NOT_STARTED, WorkTaskStatus.WAITING).isShown)
+        val proposed = WorkTaskBoard("pm", "1", 0, persistentListOf(task(WorkTaskStatus.NOT_STARTED, reason = "plan_not_approved")))
+        assertTrue(proposed.isShown)
+        assertEquals("승인할 계획 · 작업 1개", proposed.stripLabel)
+        assertTrue(proposed.waiting.isEmpty())
     }
 
     @Test

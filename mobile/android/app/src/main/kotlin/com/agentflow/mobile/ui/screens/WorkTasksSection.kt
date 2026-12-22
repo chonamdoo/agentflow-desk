@@ -51,7 +51,9 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.SessionUserQuestion
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.WorkTask
+import com.agentflow.mobile.core.model.WorkTaskAnswer
 import com.agentflow.mobile.core.model.WorkTaskBoard
+import com.agentflow.mobile.core.model.WorkTaskReview
 import com.agentflow.mobile.ui.components.SheetHeaderBar
 import com.agentflow.mobile.viewmodel.SessionParityUiState
 import com.agentflow.mobile.viewmodel.WorkTasksUiState
@@ -64,6 +66,8 @@ class WorkTasksUi(
     val onOpenTask: (WorkTask) -> Unit,
     val onOpenPm: () -> Unit,
     val onResume: (WorkTask) -> Unit,
+    val onReloadDetail: () -> Unit,
+    val onAnswer: (task: WorkTask, requestId: String, answer: WorkTaskAnswer) -> Unit,
 ) {
     fun taskFor(sessionId: String): WorkTask? = state.board?.tasks?.firstOrNull { it.sessionId == sessionId }
 }
@@ -76,7 +80,7 @@ private fun StatusDot(tone: StatusTone) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun WorkTasksStrip(ui: WorkTasksUi, currentSessionId: String, canWrite: Boolean, modifier: Modifier = Modifier) {
-    val board = ui.state.board?.takeIf { it.isStarted } ?: return
+    val board = ui.state.board?.takeIf { it.isShown } ?: return
     val tokens = AgentFlowTokens.colors
     var open by rememberSaveable(board.sessionId) { mutableStateOf(false) }
     val shape = RoundedCornerShape(AgentFlowRadius.lg)
@@ -156,6 +160,7 @@ private fun WorkTaskList(ui: WorkTasksUi, board: WorkTaskBoard, currentSessionId
         onClick = { close(); ui.onOpenPm() },
         modifier = Modifier.testTag("work-tasks-pm"),
     )
+    if (board.planned.isNotEmpty()) ProposedPlan(board.planned, ui.state.plans)
     board.active.forEach { row(it) }
     if (board.waiting.isNotEmpty()) {
         SectionLabel("기다리는 작업 ${board.waiting.size}", Modifier.padding(vertical = AgentFlowSpacing.s2u))
@@ -234,7 +239,11 @@ internal fun AssignedWorkTask(
         }
         val request = task.request
         val question = request?.question
+        val detail = ui.state.detail?.takeIf { it.taskId == task.id && it.requestId == request?.id }
+        val review = detail?.review
+        detail?.context?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2) }
         if (request != null && question != null) {
+            (review as? WorkTaskReview.Send)?.let { DsCard { WorkSendFacts(it) } }
             SessionQuestionCard(
                 userQuestion = SessionUserQuestion(request.id, "in_progress", persistentListOf(question)),
                 disabledReason = disabledReason,
@@ -244,6 +253,22 @@ internal fun AssignedWorkTask(
                 onAnswer = { onAnswer?.invoke(request.id, it) },
                 expires = false,
             )
+        } else if (request != null && ui.state.detailError != null) {
+            NoticeBox("내용을 불러오지 못했어요", ui.state.detailError, tone = NoticeTone.WARN)
+            SecondaryActionButton("다시 불러오기", ui.onReloadDetail, Modifier.testTag("work-task-detail-retry"))
+        } else if (request != null && detail == null) {
+            Text("내용을 불러오는 중", style = MaterialTheme.typography.bodySmall, color = tokens.fg2)
+        } else if (request != null && review != null) {
+            WorkTaskReviewCard(
+                title = request.title,
+                requestId = request.id,
+                review = review,
+                disabledReason = disabledReason,
+                isSending = ui.state.answeringRequestId == request.id,
+                isSent = ui.state.answeredRequestId == request.id,
+                errorMessage = ui.state.answerError,
+                onAnswer = { ui.onAnswer(task, request.id, it) },
+            )
         } else if (request != null) {
             NoticeBox(
                 request.title.ifBlank { "확인이 필요해요" },
@@ -251,6 +276,8 @@ internal fun AssignedWorkTask(
                 Modifier.testTag("work-task-review-on-mac"),
                 tone = NoticeTone.WARN,
             )
+        } else {
+            detail?.outcome?.let { WorkTaskOutcomeCard(it) }
         }
     }
 }

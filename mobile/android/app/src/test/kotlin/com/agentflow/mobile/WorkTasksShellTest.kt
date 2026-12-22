@@ -1,6 +1,9 @@
 package com.agentflow.mobile
 
+import android.net.Uri
+import android.webkit.WebResourceRequest
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
@@ -16,11 +19,16 @@ import androidx.test.core.app.ActivityScenario
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.model.WorkDocument
+import com.agentflow.mobile.core.model.WorkDocumentFormat
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
 import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.LastChat
+import com.agentflow.mobile.ui.screens.LockedWebViewClient
+import com.agentflow.mobile.ui.screens.lockedPage
+import com.agentflow.mobile.ui.screens.lockedWebView
 import java.security.Security
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.runBlocking
@@ -33,6 +41,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -57,6 +66,11 @@ class WorkTasksShellTest {
     @Volatile private var pmAnswers = 1
     @Volatile private var question = true
     @Volatile private var paused = true
+    @Volatile private var posterFormat = "svg"
+    @Volatile private var posterOpen = true
+    @Volatile private var sendOpen = false
+    @Volatile private var proposed = false
+    @Volatile private var plansStatus = 200
     @Volatile private var socket: WebSocket? = null
 
     private val store by lazy {
@@ -78,16 +92,43 @@ class WorkTasksShellTest {
         } else {
             """"status":"running","reason":null,"activity":"문구 쓰는 중","request":null"""
         }
+        val poster = if (posterOpen) {
+            """"status":"needs_review","reason":"result","request":{"id":"wreq-2","type":"result","sessionId":"s-poster","title":"시안을 골라 주세요","options":[{"id":"option-1","title":"따뜻한 색"},{"id":"option-2","title":"차분한 색"}],"createdAt":"2026-12-23T00:00:00Z"}"""
+        } else if (sendOpen) {
+            """"status":"needs_review","reason":"send","request":{"id":"wreq-3","type":"send","sessionId":"s-poster","title":"책방 메일(으)로 보낼까요?","options":[],"createdAt":"2026-12-23T00:00:00Z"}"""
+        } else {
+            """"status":"done","reason":null,"request":null"""
+        }
+        if (proposed) {
+            return """{"schema":"desk-work-tasks/1","sessionId":"s-pm","projectId":"p","revision":"$revision","pm":{"answerCount":0,"latestAnswerAt":null},"tasks":[
+                {"id":"t-1","ref":"copy","batchId":"b-1","title":"모집 문구","sessionId":null,"status":"not_started","reason":"plan_not_approved"},
+                {"id":"t-2","ref":"post","batchId":"b-1","title":"예약 게시","sessionId":null,"status":"not_started","reason":"plan_not_approved"}]}"""
+        }
         val dev = if (paused) """"status":"paused","reason":"user","canResume":true""" else """"status":"running","reason":null,"canResume":false"""
         return """{"schema":"desk-work-tasks/1","sessionId":"s-pm","projectId":"p","revision":"$revision",
             "pm":{"answerCount":$pmAnswers,"latestAnswerAt":null},"tasks":[
             {"id":"t-copy","ref":"copy","title":"모집 문구","sessionId":"s-copy","todo":{"done":1,"total":3},"startedAt":"2026-12-23T00:00:00Z",$copy},
-            {"id":"t-poster","ref":"poster","title":"포스터 시안","sessionId":"s-poster","status":"needs_review","reason":"result",
-             "request":{"id":"wreq-2","type":"result","sessionId":"s-poster","title":"시안을 골라 주세요","options":[{"id":"a","title":"따뜻한 색"}],"createdAt":"2026-12-23T00:00:00Z"}},
+            {"id":"t-poster","ref":"poster","title":"포스터 시안","sessionId":"s-poster",$poster},
             {"id":"t-dev","ref":"dev","title":"신청 화면","sessionId":null,$dev},
             {"id":"t-post","ref":"post","title":"예약 게시","sessionId":null,"status":"waiting","reason":"dependency","waitingFor":[{"ref":"copy","title":"모집 문구"}]},
             {"id":"t-old","ref":"old","title":"자료 조사","sessionId":null,"status":"done","reason":null}]}"""
     }
+
+    private fun posterDetail(): String {
+        val head = """"task":{"id":"t-poster","title":"포스터 시안","sessionId":"s-poster","status":"needs_review"}"""
+        val offer = """{"summary":"두 가지를 만들었어요.","options":[
+            {"id":"option-1","title":"따뜻한 색","format":"$posterFormat","content":"<svg><script>steal()</script></svg>"},
+            {"id":"option-2","title":"차분한 색","format":"markdown","content":"차분한 시안 설명"}]}"""
+        return when {
+            posterOpen -> """{$head,"request":{"id":"wreq-2","type":"result","title":"시안을 골라 주세요","content":$offer},"result":null}"""
+            sendOpen -> """{$head,"request":{"id":"wreq-3","type":"send","title":"책방 메일(으)로 보낼까요?","content":
+                {"connectorId":"c","kind":"gmail","accountLabel":"책방 메일","botId":"b","recipients":["${recipients.joinToString("\",\"")}"],
+                 "subject":"봄 모집 안내","body":"첫 줄\n마지막 줄","threadId":null}},"result":null}"""
+            else -> """{$head,"request":null,"result":{"type":"result","title":"시안을 골라 주세요","content":$offer,"choice":{"id":"option-2","title":"차분한 색"}}}"""
+        }
+    }
+
+    private val recipients = (1..12).map { "reader$it@example.com" }
 
     private val server = MockWebServer().apply {
         dispatcher = object : Dispatcher() {
@@ -112,6 +153,27 @@ class WorkTasksShellTest {
                     path == "/api/sessions/s-pm/work-tasks/t-dev/resume" -> {
                         paused = false
                         MockResponse().setBody("{}")
+                    }
+                    path == "/api/sessions/s-pm/work-tasks/t-poster" -> MockResponse().setBody(posterDetail())
+                    path == "/api/sessions/s-pm/work-tasks/t-copy" -> MockResponse().setBody(
+                        """{"task":{"id":"t-copy"},"request":{"id":"wreq-1","type":"question","content":{"context":"회원이 읽을 글이에요."}},"result":null}""",
+                    )
+                    path == "/api/projects/p/swarm/batches" -> if (plansStatus == 200) {
+                        MockResponse().setBody(
+                            """{"batches":[{"batchId":"b-1","planSha":"x","state":"proposed","baseOid":null,"slices":[
+                               {"ref":"copy","task":"모집 문구 세 가지를 써 주세요","title":"모집 문구","completion":"human_choice","dependsOn":[],"ownedPaths":[],"acceptanceCommand":""},
+                               {"ref":"post","task":"예약해 주세요","title":"예약 게시","completion":"human_approval","dependsOn":["copy"],"ownedPaths":[],"acceptanceCommand":""}]}]}""",
+                        )
+                    } else {
+                        MockResponse().setResponseCode(plansStatus).setBody("""{"error":{"code":"project_forbidden","message":"denied"}}""")
+                    }
+                    path == "/api/sessions/s-poster/respond" -> {
+                        bodies += request.body.readUtf8()
+                        val id = if (posterOpen) "wreq-2" else "wreq-3"
+                        posterOpen = false
+                        sendOpen = false
+                        revision += "1"
+                        MockResponse().setBody("""{"ok":true,"requestId":"$id"}""")
                     }
                     path == "/api/sessions/s-copy/respond" -> {
                         bodies += request.body.readUtf8()
@@ -193,6 +255,7 @@ class WorkTasksShellTest {
         composeRule.onNodeWithText("모집 문구 작업이 끝나면 시작").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("work-task-t-copy").performScrollTo().performClick()
         awaitText("PM 대화로 돌아가기")
+        awaitText("회원이 읽을 글이에요.")
         composeRule.onNodeWithTag("assigned-work-task").assertIsDisplayed()
         composeRule.onNode(isSelectable() and hasText("프로젝트")).assertDoesNotExist()
         composeRule.onNodeWithText("제한 시간 안에", substring = true).assertDoesNotExist()
@@ -214,12 +277,94 @@ class WorkTasksShellTest {
 
     @Test
     fun aResultThatCannotBeShownIsNotAnswerableFromThePhone() {
+        posterFormat = "pdf"
         launch()
         openList("확인 필요 2")
         composeRule.onNodeWithTag("work-task-t-poster").performScrollTo().performClick()
         awaitText("Mac의 작업 패널에서 확인해 주세요.")
         composeRule.onNodeWithTag("session-question-submit-wreq-2").assertDoesNotExist()
+        composeRule.onNodeWithTag("work-task-accept").assertDoesNotExist()
         composeRule.onNodeWithText("이 작업에 할 말을 입력하세요…").assertIsDisplayed()
+    }
+
+    @Test
+    fun aResultIsShownAndChosenOnce() {
+        launch()
+        openList("확인 필요 2")
+        composeRule.onNodeWithTag("work-task-t-poster").performScrollTo().performClick()
+        awaitText("차분한 시안 설명")
+        composeRule.onNodeWithTag("work-task-accept").performScrollTo().assertIsNotEnabled()
+        composeRule.onNodeWithTag("work-document-raw").performScrollTo().performClick()
+        composeRule.onNodeWithTag("work-document-source").assertTextContains("steal()", substring = true)
+        composeRule.onNodeWithTag("work-choice-option-2").performScrollTo().performClick()
+        composeRule.onNodeWithTag("work-task-accept").performScrollTo().performClick()
+        awaitText("정한 결과")
+        composeRule.onNodeWithTag("work-task-review").assertDoesNotExist()
+        assertEquals(
+            listOf("""{"requestId":"wreq-2","response":{"kind":"answer","answers":{"choice":["option-2"]}}}"""),
+            bodies.toList(),
+        )
+    }
+
+    @Test
+    fun aMessageShowsEveryRecipientBeforeItCanBeApproved() {
+        posterOpen = false
+        sendOpen = true
+        launch()
+        openList("확인 필요 2")
+        composeRule.onNodeWithTag("work-task-t-poster").performScrollTo().performClick()
+        awaitText("보내기 전에 확인")
+        listOf("책방 메일", recipients.joinToString("\n"), "봄 모집 안내", "첫 줄\n마지막 줄").forEach {
+            composeRule.onNodeWithText(it).performScrollTo().assertIsDisplayed()
+        }
+        composeRule.onNodeWithTag("work-task-accept").performScrollTo().performClick()
+        composeRule.waitUntil(10_000) { bodies.isNotEmpty() }
+        assertEquals(listOf("""{"requestId":"wreq-3","response":{"kind":"approval","decision":"allow_once"}}"""), bodies.toList())
+    }
+
+    @Test
+    fun aProposedPlanCanBeReadButOnlyApprovedOnTheMac() {
+        proposed = true
+        launch()
+        openList("승인할 계획 · 작업 2개")
+        awaitText("Mac에서 승인해 주세요")
+        awaitText("결과를 승인하면 완료 · 모집 문구 뒤에 시작")
+        composeRule.onNodeWithTag("work-plan-copy").performScrollTo().performClick()
+        composeRule.onNodeWithText("모집 문구 세 가지를 써 주세요").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("승인").assertDoesNotExist()
+    }
+
+    @Test
+    fun aRefusedPlanStillShowsItsTitles() {
+        proposed = true
+        plansStatus = 403
+        launch()
+        openList("승인할 계획 · 작업 2개")
+        composeRule.onNodeWithText("모집 문구").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("예약 게시").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("work-plan-copy").assertDoesNotExist()
+    }
+
+    @Test
+    fun generatedPagesCannotRunScriptsReachTheNetworkOrNavigate() {
+        val document = WorkDocument(WorkDocumentFormat.HTML, "<p>안내</p>")
+        val view = lockedWebView(RuntimeEnvironment.getApplication(), document) {}
+        with(view.settings) {
+            assertFalse(javaScriptEnabled || allowFileAccess || allowContentAccess || domStorageEnabled)
+            assertTrue(blockNetworkLoads)
+        }
+        assertTrue("default-src 'none'" in lockedPage(document))
+        val request = object : WebResourceRequest {
+            override fun getUrl() = Uri.parse("https://example.com/pixel.png")
+            override fun isForMainFrame() = true
+            override fun isRedirect() = false
+            override fun hasGesture() = false
+            override fun getMethod() = "GET"
+            override fun getRequestHeaders() = emptyMap<String, String>()
+        }
+        val client = LockedWebViewClient {}
+        assertTrue(client.shouldOverrideUrlLoading(view, request))
+        assertEquals(0, client.shouldInterceptRequest(view, request)!!.data.available())
     }
 
     @Test
