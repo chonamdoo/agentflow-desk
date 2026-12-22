@@ -9,6 +9,7 @@ import { useSnapshot } from "@/lib/queries";
 import { isSetupCompleted } from "@/lib/setup-compat";
 import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
+import { PageHeader } from "./page-header";
 
 export function LastConversationPage() {
   const { data } = useSnapshot();
@@ -25,6 +26,7 @@ export function LastConversationPage() {
   }
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="first-project">
+      <PageHeader title={t("nav.projects")} />
       <EmptyState
         icon={<FolderPlus />}
         title={t("firstProject.title")}

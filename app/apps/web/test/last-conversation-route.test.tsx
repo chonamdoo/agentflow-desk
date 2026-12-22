@@ -38,7 +38,7 @@ describe("opening the app", () => {
   afterEach(() => {
     cleanup();
     useLayoutStore.setState({ lastConversation: null });
-    useUiStore.setState({ addProjectOpen: false });
+    useUiStore.setState({ addProjectOpen: false, navOpen: false });
   });
 
   it("goes back to the conversation that was open last", async () => {
@@ -69,5 +69,21 @@ describe("opening the app", () => {
     if (!add) throw new Error("missing add project button");
     fireEvent.click(add);
     expect(useUiStore.getState().addProjectOpen).toBe(true);
+  });
+
+  it("keeps the menu within reach on a phone before the first project", async () => {
+    vi.spyOn(window, "matchMedia").mockImplementation(
+      (query: string) =>
+        ({
+          matches: query.includes("max-width"),
+          media: query,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        }) as unknown as MediaQueryList,
+    );
+    await open("/", { withoutProjects: true });
+    await screen.findByTestId("first-project");
+    fireEvent.click(screen.getByTestId("mobile-nav-button"));
+    expect(useUiStore.getState().navOpen).toBe(true);
   });
 });
