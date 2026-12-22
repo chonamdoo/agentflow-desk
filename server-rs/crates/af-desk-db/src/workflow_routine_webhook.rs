@@ -2069,7 +2069,7 @@ impl WebhookBotWakeStore for DeskDb {
                     let Some(state) = connector_state else {
                         continue;
                     };
-                    if matches!(state.as_str(), "paused" | "disconnected") {
+                    if state == "paused" {
                         continue;
                     }
                     let bound: Option<i64> = tx
@@ -3663,5 +3663,106 @@ mod workflow_routine_webhook_tests {
             }
             prev_run = next_run;
         }
+    }
+
+    #[test]
+    fn n1_disconnected_connector_enqueues_and_claims_while_paused_stays_pending() {
+        let db = DeskDb::open_in_memory(None).expect("open db");
+        seed_bot(&db, "bot-n1");
+        seed_connector_and_binding(&db, "bot-n1", "conn-n1");
+        let now = now_millis();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE external_connectors SET state='disconnected' WHERE id='conn-n1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("set connector disconnected");
+
+        let env_d = sha256_lower_hex(b"env-n1-disc");
+        let body_d = sha256_lower_hex(b"body-n1-disc");
+        let enq_disc = db
+            .record_signed_webhook_delivery_and_enqueue_wake(WebhookDeliveryWakeInput {
+                delivery: RecordSignedWebhookDeliveryInput {
+                    provider: "slack",
+                    connector_id: "conn-n1",
+                    envelope_digest: &env_d,
+                    body_digest: &body_d,
+                    explicit_delivery_id: Some("del-n1-disc"),
+                    body_event_id: None,
+                    ttl_ms: 660_000,
+                },
+                bot_id: "bot-n1",
+                payload_json: "{\"event\":\"disc\"}",
+                taint_level: 1,
+                authority_ceiling: 1,
+                now_ms: now,
+            })
+            .expect("disconnected connector must enqueue");
+        let WebhookBotWakeEnqueueOutcome::Enqueued(disc_job) = enq_disc else {
+            panic!("expected Enqueued");
+        };
+
+        let claimed_disc = db
+            .claim_pending_webhook_bot_wakes(&ClaimPendingWebhookBotWakesInput {
+                lease_owner: "w-n1".into(),
+                limit: 10,
+                now_ms: now + 1,
+            })
+            .expect("disconnected connector must claim");
+        assert_eq!(claimed_disc.len(), 1);
+        assert_eq!(claimed_disc[0].delivery_key, disc_job.delivery_key);
+
+        let env_p = sha256_lower_hex(b"env-n1-pause");
+        let body_p = sha256_lower_hex(b"body-n1-pause");
+        let enq_p = db
+            .record_signed_webhook_delivery_and_enqueue_wake(WebhookDeliveryWakeInput {
+                delivery: RecordSignedWebhookDeliveryInput {
+                    provider: "slack",
+                    connector_id: "conn-n1",
+                    envelope_digest: &env_p,
+                    body_digest: &body_p,
+                    explicit_delivery_id: Some("del-n1-pause"),
+                    body_event_id: None,
+                    ttl_ms: 660_000,
+                },
+                bot_id: "bot-n1",
+                payload_json: "{\"event\":\"pause\"}",
+                taint_level: 1,
+                authority_ceiling: 1,
+                now_ms: now + 2,
+            })
+            .expect("enqueue before pause");
+        let WebhookBotWakeEnqueueOutcome::Enqueued(paused_job) = enq_p else {
+            panic!("expected Enqueued");
+        };
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE external_connectors SET state='paused' WHERE id='conn-n1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("pause connector");
+
+        let blocked = db
+            .claim_pending_webhook_bot_wakes(&ClaimPendingWebhookBotWakesInput {
+                lease_owner: "w-n1".into(),
+                limit: 10,
+                now_ms: now + 3,
+            })
+            .expect("paused connector must skip claim");
+        assert!(blocked.is_empty());
+        let still_pending: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT status FROM webhook_bot_wake_jobs WHERE delivery_key=?1",
+                    [&paused_job.delivery_key],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("check status");
+        assert_eq!(still_pending, "pending");
     }
 }
