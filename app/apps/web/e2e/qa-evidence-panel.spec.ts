@@ -229,7 +229,7 @@ test("task QA tab shows manual evidence from the real server as observations, no
     });
     const otherRun = await submit("run-qa-evidence-2", "release_build", {});
     expect(android.verdict.status).toBe("observed_valid");
-    expect(manual.verdict.status).toBe("observed_valid");
+    expect(manual.verdict.status).toBe("build_unverified");
     const legacyRecord = {
       projectId: project.id,
       runId: RUN_ID,
@@ -269,11 +269,10 @@ test("task QA tab shows manual evidence from the real server as observations, no
     await expect(panel.getByTestId("qa-non-approval-disclaimer")).toContainText(
       "최종 완료 검증 및 스토어 승인 아님",
     );
-    for (const { evidenceId } of [android, manual]) {
-      await expect(panel.getByTestId(`qa-verdict-${evidenceId}`)).toHaveText(
-        "관찰 기록됨 · 승인 아님",
-      );
-    }
+    await expect(panel.getByTestId(`qa-verdict-${android.evidenceId}`)).toHaveText(
+      "관찰 기록됨 · 승인 아님",
+    );
+    await expect(panel.getByTestId(`qa-verdict-${manual.evidenceId}`)).toHaveText("빌드 미확인");
     await expect(card(android.evidenceId)).toContainText(LONG_PACKAGE);
     await expect(card(manual.evidenceId)).toContainText(
       `제출된 소스 커밋: ${SUBMITTED_SHA.slice(0, 12)}`,
@@ -324,14 +323,22 @@ test("task QA tab shows manual evidence from the real server as observations, no
     await expect(panel.getByTestId("qa-layer-filter-all")).toContainText("전체 (4)");
     await expect(failure).toHaveCount(0);
 
-    for (const width of [1280, 390]) {
-      await page.setViewportSize({ width, height: 800 });
+    for (const [width, height] of [
+      [1440, 900],
+      [1280, 800],
+      [1120, 720],
+      [1024, 700],
+      [900, 640],
+      [390, 800],
+    ] as const) {
+      await page.setViewportSize({ width, height });
       const shownRun =
         width === 390
           ? page.getByRole("dialog", { name: "작업 상세 서랍" }).getByTestId("af-run-panel")
           : runPanel;
       const qaTab = shownRun.getByTestId("af-run-tab-qa");
-      await expect(qaTab).toBeVisible();
+      await qaTab.scrollIntoViewIfNeeded();
+      await expect(qaTab).toBeInViewport({ ratio: 1 });
       if ((await qaTab.getAttribute("aria-selected")) !== "true") await qaTab.click();
       const shownPanel = shownRun.getByTestId("qa-evidence-panel");
       await expect(shownPanel.getByTestId("qa-layer-filter-all")).toContainText("전체 (4)");
