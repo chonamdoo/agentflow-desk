@@ -282,19 +282,19 @@ fn reject_unknown_migrations(
 ) -> Result<(), DbError> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     let checked = check_unknown_migrations(conn, migrations_dir);
-    if checked.is_ok() || wal_is_confirmed_empty(conn) {
+    if checked.is_ok() || wal_is_confirmed_empty(conn.path()) {
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     }
     checked
 }
 
-fn wal_is_confirmed_empty(conn: &Connection) -> bool {
-    conn.path()
-        .filter(|path| !path.is_empty())
-        .is_some_and(|path| match fs::metadata(format!("{path}-wal")) {
+fn wal_is_confirmed_empty(db_path: Option<&str>) -> bool {
+    db_path.filter(|path| !path.is_empty()).is_some_and(|path| {
+        match fs::metadata(format!("{path}-wal")) {
             Ok(meta) => meta.len() == 0,
             Err(err) => err.kind() == ErrorKind::NotFound,
-        })
+        }
+    })
 }
 
 fn check_unknown_migrations(
@@ -1151,5 +1151,14 @@ mod tests {
         .expect("seed unknown migration");
         assert!(conn.path().is_none_or(str::is_empty));
         assert!(refused_with_checkpoint_disabled(&conn));
+    }
+
+    #[test]
+    fn unknown_migration_wal_is_confirmed_empty_only_for_a_known_database_path() {
+        let root = template::PrivateDir::new().expect("temp dir");
+        let db_path = root.0.join("no-wal.sqlite");
+        assert!(wal_is_confirmed_empty(db_path.to_str()));
+        assert!(!wal_is_confirmed_empty(None));
+        assert!(!wal_is_confirmed_empty(Some("")));
     }
 }
