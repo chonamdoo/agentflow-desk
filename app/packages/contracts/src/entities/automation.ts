@@ -15,6 +15,7 @@ export const AutomationEventName = z.enum([
   "session.finished",
   "session.failed",
   "session.needs_input",
+  "session.pr_feedback",
   "pr.opened",
   "pr.merged",
   "pr.checks_failed",

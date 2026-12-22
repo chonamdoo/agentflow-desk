@@ -18078,7 +18078,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 .append_session_turn_with_model(
                     &sess.id,
                     "message",
-                    &json!({ "text": format!("prior message {idx}"), "clientMessageId": format!("cm-{idx}") }),
+                    &json!({ "text": format!("prior message {idx} {}", "detail ".repeat(40)), "clientMessageId": format!("cm-{idx}") }),
                     None,
                     &af_desk_db::write_sessions::TurnEffortPatch::default(),
                     af_desk_db::write_sessions::TurnOrigin::Host,
@@ -18148,6 +18148,26 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             text_disabled.contains("[Conversation Summary]"),
             "fallback must keep summary block: {text_disabled}"
         );
+        std::fs::write(
+            data_dir.join("settings.json"),
+            json!({ "utilityModel": { "provider": "auto" } }).to_string(),
+        )
+        .expect("write auto settings");
+        let (ctx_auto, _) = super::resolve_handoff_context_for_session(
+            &db, &state, &data_dir, &sess, next_tid, true,
+        )
+        .await
+        .expect("reseed auto");
+        let summary_chars = text_disabled
+            .split("\n\n[")
+            .next()
+            .map(|block| block.chars().count())
+            .unwrap_or(0);
+        assert!(
+            summary_chars > 512,
+            "the fixture must be longer than one utility answer: {summary_chars}"
+        );
+        assert_eq!(ctx_auto, Some(text_disabled));
         let _ = std::fs::remove_dir_all(&root);
     }
 

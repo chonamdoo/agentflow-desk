@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::rusqlite::Connection;
 use af_desk_server::automation_engine::{
-    AutomationRuntime, AutomationSchedulerState, run_automation_scheduler_tick,
+    AutomationRuntime, AutomationSchedulerState, dispatch_automation_event,
+    run_automation_scheduler_tick,
 };
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::power_gate::{FakePowerStateProvider, PowerGate, PowerStateProvider};
@@ -989,6 +990,38 @@ async fn active_update_blocks_same_provider_turns_and_automations_but_allows_oth
             .and_then(Value::as_str),
         Some("provider_update_in_progress")
     );
+
+    for event in ["inbox.created", "session.pr_feedback"] {
+        let (st, created) = fx
+            .req(
+                Method::POST,
+                "/api/automations",
+                Some(json!({
+                    "name": format!("P6 {event}"),
+                    "enabled": true,
+                    "trigger": { "type": "event", "event": event },
+                    "action": { "type": "start_session", "provider": "claude", "prompt": "run check" }
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
+    let inbox_runs = dispatch_automation_event(&rt, "inbox.created", None, &json!({})).await;
+    assert_eq!(inbox_runs.len(), 1, "{inbox_runs:?}");
+    assert_eq!(inbox_runs[0].status, "failed");
+    let pr_runs = dispatch_automation_event(
+        &rt,
+        "session.pr_feedback",
+        None,
+        &json!({
+            "sessionId": "s-1",
+            "repository": "acme/demo",
+            "prNumber": 7,
+            "headSha": "abc",
+        }),
+    )
+    .await;
+    assert!(pr_runs.is_empty(), "{pr_runs:?}");
     assert_eq!(claude.turn_lines().len(), 0);
 
     let (st, _) = fx

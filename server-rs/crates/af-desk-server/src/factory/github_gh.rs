@@ -269,20 +269,21 @@ fn parse_issue_comments_with_mode(
             let url = str_field(c, "url", Some("html_url"))
                 .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
                 .unwrap_or(fallback_url);
-            let id = c
-                .get("databaseId")
-                .or_else(|| c.get("id"))
-                .and_then(|v| {
-                    v.as_i64()
-                        .map(|n| n.to_string())
-                        .or_else(|| v.as_str().map(ToString::to_string))
-                })
-                .or_else(|| {
-                    url.rsplit("issuecomment-")
-                        .next()
-                        .and_then(|s| s.parse::<i64>().ok().map(|n| n.to_string()))
-                })
-                .unwrap_or_else(|| (ix + 1).to_string());
+            let raw_id = c.get("databaseId").or_else(|| c.get("id"));
+            let id = raw_id
+                .filter(|v| trust_before_cap && v.is_string())
+                .cloned()
+                .unwrap_or_else(|| {
+                    raw_id
+                        .and_then(Value::as_i64)
+                        .or_else(|| {
+                            url.rsplit("issuecomment-")
+                                .next()
+                                .and_then(|s| s.parse::<i64>().ok())
+                        })
+                        .unwrap_or((ix + 1) as i64)
+                        .into()
+                });
             let mut obj = serde_json::json!({
                 "id": id,
                 "author": author_login(c),
@@ -1583,10 +1584,13 @@ mod review_comment_tests {
         let comments = parse_issue_comments(
             Some(&json!([
                 { "id": 10, "body": "hi", "createdAt": "2026-12-22T01:00:00Z", "authorAssociation": "MEMBER" },
-                { "id": 11, "body": "yo", "createdAt": "2026-12-22T02:00:00Z", "authorAssociation": "MYSTERY" }
+                { "id": 11, "body": "yo", "createdAt": "2026-12-22T02:00:00Z", "authorAssociation": "MYSTERY" },
+                { "id": "IC_node", "body": "node id", "createdAt": "2026-12-22T03:00:00Z", "url": "https://github.com/acme/demo/issues/1#issuecomment-77" }
             ])),
             "https://github.com/acme/demo/issues/1",
         );
+        let ids: Vec<&serde_json::Value> = comments.iter().map(|c| &c["id"]).collect();
+        assert_eq!(ids, [&json!(10), &json!(11), &json!(77)]);
         assert_eq!(comments[0]["authorAssociation"], "member");
         assert!(comments[1].get("authorAssociation").is_none());
     }

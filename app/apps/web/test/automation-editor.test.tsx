@@ -1,4 +1,4 @@
-import type { AutomationRun } from "@codeden/contracts";
+import { type AutomationRun, AutomationTrigger } from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -11,9 +11,10 @@ import {
   toUpdateRequest,
 } from "@/components/automations/draft";
 import { ImportDialog, readImportFiles } from "@/components/automations/import-dialog";
-import { RUN_STATUS, SKIP_REASON } from "@/components/automations/meta";
+import { placeholdersFor, RUN_STATUS, SKIP_REASON } from "@/components/automations/meta";
 import { PermissionsField } from "@/components/automations/permissions-field";
 import { RunsTable } from "@/components/automations/runs-table";
+import { TriggerEditor } from "@/components/automations/trigger-editor";
 import { createMockClient } from "@/lib/api/mock";
 import { AutomationsPage } from "@/routes/automations";
 import { renderWithClient } from "./utils";
@@ -56,6 +57,24 @@ describe("the automation editor", () => {
       type: "event",
       event: "pr.checks_failed",
     });
+  });
+
+  it("offers pull request feedback as a trigger with the fields the server sends", () => {
+    const trigger = AutomationTrigger.parse({ type: "event", event: "session.pr_feedback" });
+    renderWithClient(<TriggerEditor trigger={trigger} onChange={() => {}} projectTimezone="UTC" />);
+    expect(screen.getByRole("combobox", { name: "Event" }).textContent).toBe(
+      "When a session's pull request needs a fix",
+    );
+    expect(placeholdersFor(trigger).flatMap((g) => g.items.map((i) => i.token))).toEqual([
+      "{{project.name}}",
+      "{{date}}",
+      "{{time}}",
+      "{{category}}",
+      "{{url}}",
+      "{{prNumber}}",
+      "{{headSha}}",
+      "{{sessionId}}",
+    ]);
   });
 
   it("sets permissions and warns about Full", () => {

@@ -14,6 +14,7 @@ export const EVENT_LABEL: Record<AutomationEventName, string> = {
   "session.finished": "A session finishes its work",
   "session.failed": "A session fails",
   "session.needs_input": "A session is waiting on you",
+  "session.pr_feedback": "A session's pull request needs a fix",
   "pr.opened": "A pull request is opened",
   "pr.merged": "A pull request is merged",
   "pr.checks_failed": "A pull request's checks fail",
@@ -64,6 +65,14 @@ const SESSION: Placeholder[] = [
   { token: "{{session.outcome}}", label: "Session outcome" },
 ];
 
+const PR_FEEDBACK: Placeholder[] = [
+  { token: "{{category}}", label: "What needs a fix" },
+  { token: "{{url}}", label: "PR link" },
+  { token: "{{prNumber}}", label: "PR number" },
+  { token: "{{headSha}}", label: "Checked commit" },
+  { token: "{{sessionId}}", label: "Session id" },
+];
+
 /** Placeholders a trigger fills: always the project and date, plus the event's fields. */
 export function placeholdersFor(t: AutomationTrigger): { group: string; items: Placeholder[] }[] {
   const groups = [{ group: "Always", items: ALWAYS }];
@@ -71,7 +80,9 @@ export function placeholdersFor(t: AutomationTrigger): { group: string; items: P
   if (t.event.startsWith("issue.")) groups.push({ group: "Issue", items: ISSUE });
   if (t.event === "issue.commented") groups.push({ group: "Comment", items: COMMENT });
   if (t.event.startsWith("pr.")) groups.push({ group: "Pull request", items: PR });
-  if (t.event.startsWith("session.")) groups.push({ group: "Session", items: SESSION });
+  if (t.event === "session.pr_feedback")
+    groups.push({ group: "Pull request feedback", items: PR_FEEDBACK });
+  else if (t.event.startsWith("session.")) groups.push({ group: "Session", items: SESSION });
   return groups;
 }
 

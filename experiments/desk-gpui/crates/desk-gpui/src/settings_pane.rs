@@ -3075,7 +3075,7 @@ impl SettingsPane {
                         palette,
                         "PR 검사 실패 · 리뷰 자동 전달",
                         Some(
-                            "세션 PR의 CI 실패·신뢰된 수정 요청·충돌 시 받은편지함 항목과 session.pr_feedback 자동화 이벤트를 만듭니다(커밋당 1회, PR당 최대 3회; 자동화 없이 세션에 직접 전송하지 않음).".to_string(),
+                            "직접 시작한 세션의 PR에서 검사 실패·신뢰된 수정 요청·충돌이 생기면 받은편지함 항목과 자동화 이벤트(session.pr_feedback)를 만듭니다. 커밋당 1회, PR당 최대 3회이며 세션에는 직접 보내지 않습니다.".to_string(),
                         ),
                         Self::render_toggle_button(
                             "settings-sessions-pr-feedback",
@@ -3608,11 +3608,17 @@ impl SettingsPane {
                 .utility_model
                 .model
                 .clone()
-                .unwrap_or_else(|| "가장 작은 모델 자동 선택".to_string());
+                .unwrap_or_else(|| {
+                    if util_prov == "auto" {
+                        "모델 없이 로컬 규칙만 사용".to_string()
+                    } else {
+                        "기본 모델".to_string()
+                    }
+                });
             let mut util_card = Self::render_section_card(
                 palette,
                 "보조(Utility) 모델",
-                Some("제목 생성, 요약 등 보조 작업에 사용하는 가벼운 모델입니다."),
+                Some("제목·후속 제안·요약에 쓸 모델입니다. auto에서는 모델을 부르지 않습니다."),
             );
             util_card = util_card.child(Self::render_setting_row(
                 palette,
@@ -3633,7 +3639,7 @@ impl SettingsPane {
                 ("sessionTitles", "세션 제목 자동 생성", jobs.session_titles),
                 (
                     "noticeSummaries",
-                    "PM 알림 한 줄 요약",
+                    "받은편지함 알림 요약",
                     jobs.notice_summaries,
                 ),
                 ("handoffSummaries", "핸드오프 요약", jobs.handoff_summaries),

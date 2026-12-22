@@ -1676,7 +1676,8 @@ async fn execute_automation_run_inner(
         let resolved_account = crate::policy_shadow::resolved_account_for_cli(&policy_resolved);
         let resolved_provider = policy_resolved.provider;
         let update_in_progress = provider_update_exec.is_provider_id_updating(&resolved_provider);
-        if update_in_progress && matches!(trig.as_str(), "manual" | "event") {
+        let retried_later = trig == "event" && wk_clone.is_some();
+        if update_in_progress && (trig == "manual" || retried_later) {
             return Err(AutomationExecuteError::ProviderUpdateInProgress);
         }
         let rendered_wk = wk_clone.clone().or_else(|| {

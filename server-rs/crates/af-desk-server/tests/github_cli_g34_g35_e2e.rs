@@ -48,6 +48,15 @@ fn write_fake_gh(dir: &Path, name: &str, script: &str) -> PathBuf {
 }
 
 fn spawn_test_server(root: &Path, gh_bin: &Path, token: &str) -> (u16, PathBuf, ChildGuard) {
+    spawn_test_server_with_env(root, gh_bin, token, &[])
+}
+
+fn spawn_test_server_with_env(
+    root: &Path,
+    gh_bin: &Path,
+    token: &str,
+    extra_env: &[(&str, &str)],
+) -> (u16, PathBuf, ChildGuard) {
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
     let home_dir = root.join("home");
@@ -80,6 +89,7 @@ fn spawn_test_server(root: &Path, gh_bin: &Path, token: &str) -> (u16, PathBuf, 
     .env("AFDESK_HOME", root)
     .env("AF_DESK_HOME", root)
     .env("HOME", &home_dir)
+    .envs(extra_env.iter().copied())
     .stdout(Stdio::piped())
     .stderr(Stdio::inherit());
     let mut child = cmd.spawn().expect("spawn af-desk-server");
@@ -858,5 +868,279 @@ exit 1
     assert_eq!(merged["pr"]["state"], "merged");
 
     drop(_guard);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn git_in(repo: &Path, args: &[&str]) -> String {
+    let out = af_desk_server::git_env::command_std_without_git_env("git")
+        .current_dir(repo)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn count_lines_with(path: &Path, needle: &str) -> usize {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains(needle))
+        .count()
+}
+
+async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn pr_feedback_reaches_inbox_and_one_automation_run_until_switched_off() {
+    let root = unique_temp_dir("pr-feedback");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).expect("repo dir");
+    git_in(&repo, &["init", "-q", "-b", "feat/fix-7"]);
+    git_in(&repo, &["config", "user.email", "e2e@example.com"]);
+    git_in(&repo, &["config", "user.name", "E2E"]);
+    git_in(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/demo.git",
+        ],
+    );
+    fs::write(repo.join("README.md"), "demo\n").expect("readme");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-q", "-m", "init"]);
+    let sha = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let pr = json!({
+        "number": 7,
+        "title": "Fix pipeline",
+        "state": "OPEN",
+        "isDraft": false,
+        "url": "https://github.com/acme/demo/pull/7",
+        "headRefName": "feat/fix-7",
+        "baseRefName": "main",
+        "headRefOid": sha,
+        "headRepository": { "name": "demo" },
+        "headRepositoryOwner": { "login": "acme" },
+        "statusCheckRollup": [
+            { "name": "unit-tests", "status": "COMPLETED", "conclusion": "FAILURE" }
+        ],
+        "author": { "login": "octocat" },
+        "reviewDecision": "",
+        "reviews": [{
+            "id": "rev-outsider",
+            "author": { "login": "stranger" },
+            "authorAssociation": "NONE",
+            "state": "CHANGES_REQUESTED",
+            "body": "OUTSIDER_INSTRUCTION",
+            "submittedAt": "2026-12-22T01:00:00Z"
+        }],
+        "comments": [],
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "UNSTABLE",
+        "createdAt": "2026-12-22T00:00:00Z",
+        "updatedAt": "2026-12-22T01:00:00Z",
+        "mergedAt": null,
+        "closedAt": null
+    });
+    fs::write(root.join("pr.json"), pr.to_string()).expect("pr json");
+    fs::write(root.join("prs.json"), json!([pr]).to_string()).expect("prs json");
+    let gh_log = root.join("gh.log");
+    let prompt_log = root.join("prompts.log");
+    let dir = root.display();
+    let gh = write_fake_gh(
+        &root,
+        "fake-gh",
+        &format!(
+            r#"#!/bin/sh
+echo "$@" >> "{dir}/gh.log"
+case "$1 $2" in
+  "issue list") echo '[]' ;;
+  "pr list") cat "{dir}/prs.json" ;;
+  "pr view") cat "{dir}/pr.json" ;;
+  "api repos/acme/demo/pulls/7") echo '{{"author_association":"OWNER"}}' ;;
+  "api repos/acme/demo/pulls/7/comments"*) echo '[]' ;;
+  *) echo "unexpected args: $@" >&2; exit 1 ;;
+esac
+"#
+        ),
+    );
+    let claude = write_fake_gh(
+        &root,
+        "fake-claude",
+        &format!(
+            r#"#!/bin/sh
+prompt="$*"
+case "$*" in
+  *"--input-format stream-json"*) IFS= read -r prompt ;;
+esac
+printf '%s\n' "$prompt" | tr '\n' ' ' >> "{dir}/prompts.log"
+printf '\n' >> "{dir}/prompts.log"
+printf '{{"type":"result","result":"ok","session_id":"fake-1","usage":{{"input_tokens":1,"output_tokens":1}}}}\n'
+"#
+        ),
+    );
+    let token = "test-gh-token-0123456789abcdef0123456789";
+    let (port, data_dir, _guard) = spawn_test_server_with_env(
+        &root,
+        &gh,
+        token,
+        &[
+            ("AFDESK_TEST_PR_FEEDBACK_POLL_SECS", "1"),
+            (
+                "AFDESK_TEST_PROVIDER_BIN",
+                claude.to_str().expect("utf8 path"),
+            ),
+        ],
+    );
+    let (st, settings) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "providers": { "allowlist": [{ "provider": "claude", "model": "haiku-4.5" }] }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{settings}");
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+    let (proj, _) = db
+        .create_project(&json!({ "name": "Demo", "path": repo.to_str().expect("utf8") }))
+        .expect("project");
+    let (sess, _) = db
+        .create_session(
+            &json!({
+                "projectId": proj.id,
+                "title": "Fix pipeline",
+                "provider": "claude",
+                "role": "agent",
+                "startedBy": { "kind": "user" }
+            }),
+            af_desk_db::UsageInitiatorKind::Owner,
+        )
+        .expect("session");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET worktree_path = ?1, branch = 'feat/fix-7' WHERE id = ?2",
+            [repo.to_str().expect("utf8"), sess.id.as_str()],
+        )?;
+        Ok(())
+    })
+    .expect("attach worktree");
+    drop(db);
+
+    let (st, automation) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/automations",
+        Some(json!({
+            "name": "Fix my PR",
+            "enabled": true,
+            "trigger": { "type": "event", "event": "session.pr_feedback" },
+            "action": {
+                "type": "start_session",
+                "provider": "claude",
+                "model": "haiku-4.5",
+                "prompt": "PR_FIX {{category}} {{url}}"
+            },
+            "target": { "type": "project", "projectId": proj.id }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{automation}");
+    let automation_id = automation["id"].as_str().expect("automation id");
+
+    let (st, synced) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{}/github/sync", proj.id),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{synced}");
+
+    wait_until("the automation prompt", || {
+        count_lines_with(&prompt_log, "PR_FIX") > 0
+    })
+    .await;
+    let polls_after_delivery = count_lines_with(&gh_log, "pr view 7");
+    wait_until("two more polls of the same commit", || {
+        count_lines_with(&gh_log, "pr view 7") >= polls_after_delivery + 2
+    })
+    .await;
+
+    let prompts = fs::read_to_string(&prompt_log).expect("prompts");
+    assert_eq!(count_lines_with(&prompt_log, "PR_FIX"), 1, "{prompts}");
+    assert!(
+        prompts.contains("PR_FIX ci_failure https://github.com/acme/demo/pull/7"),
+        "{prompts}"
+    );
+    assert!(!prompts.contains("OUTSIDER_INSTRUCTION"), "{prompts}");
+
+    let (st, inbox) = http_req(port, token, Method::GET, "/api/inbox", None).await;
+    assert_eq!(st, StatusCode::OK, "{inbox}");
+    let items: Vec<&Value> = inbox
+        .as_array()
+        .or_else(|| inbox["items"].as_array())
+        .expect("inbox items")
+        .iter()
+        .filter(|item| item["kind"] == "pr_review")
+        .collect();
+    assert_eq!(items.len(), 1, "{inbox}");
+    assert_eq!(items[0]["sessionId"], sess.id);
+    let body = items[0]["body"].as_str().expect("inbox body");
+    assert!(body.contains("unit-tests"), "{body}");
+    assert!(!body.contains("OUTSIDER_INSTRUCTION"), "{body}");
+
+    let (st, runs) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/automations/runs?automationId={automation_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{runs}");
+    let runs = runs
+        .as_array()
+        .or_else(|| runs["runs"].as_array())
+        .expect("runs");
+    assert_eq!(runs.len(), 1, "{runs:?}");
+
+    let (st, off) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "prFeedback": false } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{off}");
+    tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+    let polls_when_off = count_lines_with(&gh_log, "pr view 7");
+    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+    assert_eq!(count_lines_with(&gh_log, "pr view 7"), polls_when_off);
+
     let _ = fs::remove_dir_all(&root);
 }

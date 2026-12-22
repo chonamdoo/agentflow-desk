@@ -108,7 +108,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     "에이전트 세션을 자동으로 이어가기 위해 AgentFlow가 수행하는 동작입니다.",
   "settings.general.prFeedback": "PR 피드백 자동 전달",
   "settings.general.prFeedbackHelp":
-    "직접 시작한 세션의 PR에서 체크 실패, 신뢰된 작성자의 수정 요청 또는 병합 충돌이 감지되면 받은편지함 항목을 만들고 session.pr_feedback 자동화 이벤트를 발행합니다(커밋당 1회, PR당 최대 3회). 자동화 규칙 없이 세션에 메시지를 자동 전송하지 않습니다.",
+    '직접 시작한 세션의 PR에서 체크 실패, 신뢰된 리뷰어의 수정 요청, 병합 충돌이 생기면 받은편지함에 항목을 만들고 "A session\'s pull request needs a fix" 이벤트로 설정한 자동화를 실행합니다. 커밋당 1회, PR당 최대 3회입니다. 세션에는 메시지를 직접 보내지 않습니다.',
   "settings.general.autoRetry": "일시적 실패 후 자동 재시도",
   "settings.general.autoRetryHelp":
     "API 과부하나 연결 끊김으로 턴이 실패하면 20초, 90초, 5분 뒤에 자동으로 이어갑니다. 사용량 한도에 도달하면 초기화 후 이어갑니다. 모든 에이전트 세션에 적용됩니다.",

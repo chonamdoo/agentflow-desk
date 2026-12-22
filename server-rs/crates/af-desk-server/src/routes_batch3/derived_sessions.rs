@@ -1438,16 +1438,14 @@ async fn run_handoff_or_review(
                 Arc::clone(ctx.state),
                 ctx.data_dir.to_path_buf(),
             );
-            let resolved = crate::utility_model::resolve_handoff_summary_with_executor(
+            crate::utility_model::resolve_handoff_summary_with_executor(
                 &settings,
                 &dedup_key,
                 &reply,
                 None,
                 Some(&exec),
             )
-            .await;
-            let trimmed = resolved.trim();
-            (!trimmed.is_empty() && trimmed != reply.trim()).then(|| trimmed.to_string())
+            .await
         } else {
             None
         }

@@ -583,7 +583,7 @@ pub(crate) async fn render_handoff_summary_block_with_executor(
         executor,
     )
     .await;
-    render_handoff_summary_block(open_items, &routed)
+    render_handoff_summary_block(open_items, routed.as_deref().unwrap_or(checkpoint_summary))
 }
 
 /// Single clean DB seam called by `bot_chat_runner` to persist a DC1-safe, watermarked `af-checkpoint/2` checkpoint.

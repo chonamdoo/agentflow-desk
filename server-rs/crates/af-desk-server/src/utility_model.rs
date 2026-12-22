@@ -1059,18 +1059,13 @@ pub(crate) async fn resolve_notice_summary_with_executor(
         origin: UtilityOrigin::InboxNotice,
         dedup_key,
     };
-    let local = raw_text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or(raw_text);
     let res = execute_utility_job(
         settings,
         UtilityJob::NoticeSummaries,
         &caller,
         &policy,
         raw_text,
-        Some(local),
+        None,
         dedup,
         executor,
     )
@@ -1081,10 +1076,10 @@ pub(crate) async fn resolve_notice_summary_with_executor(
 pub(crate) async fn resolve_handoff_summary_with_executor(
     settings: &Value,
     dedup_key: &str,
-    fallback_summary: &str,
+    source_text: &str,
     dedup: Option<&UtilityDedupCache>,
     executor: Option<&Arc<dyn UtilityModelExecutor>>,
-) -> String {
+) -> Option<String> {
     let policy = UtilityPolicy::from_settings(settings);
     let caller = UtilityCaller {
         session_id: None,
@@ -1092,20 +1087,18 @@ pub(crate) async fn resolve_handoff_summary_with_executor(
         origin: UtilityOrigin::HandoffBrief,
         dedup_key: dedup_key.to_string(),
     };
-    let res = execute_utility_job(
+    execute_utility_job(
         settings,
         UtilityJob::HandoffSummaries,
         &caller,
         &policy,
-        fallback_summary,
-        Some(fallback_summary),
+        source_text,
+        None,
         dedup,
         executor,
     )
-    .await;
-    res.text
-        .and_then(|s| sanitize_utility_output(&s, 4_096))
-        .unwrap_or_else(|| sanitize_utility_output(fallback_summary, 4_096).unwrap_or_default())
+    .await
+    .text
 }
 
 #[cfg(test)]
@@ -1241,7 +1234,7 @@ mod tests {
             Some(&exec),
         )
         .await;
-        assert_eq!(handoff_fallback, "Last reply quote");
+        assert_eq!(handoff_fallback, None);
 
         let auto_settings = json!({
             "providers": {
@@ -1274,6 +1267,28 @@ mod tests {
         .await;
         assert_eq!(auto_res.source, "local_fallback");
         assert_eq!(auto_res.route_reason, "auto_local_only");
+        assert_eq!(
+            resolve_handoff_summary_with_executor(
+                &auto_settings,
+                "handoff:auto",
+                "Last reply quote",
+                None,
+                Some(&exec),
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            resolve_notice_summary_with_executor(
+                &auto_settings,
+                "n-auto",
+                "Long raw notice body",
+                None,
+                Some(&exec),
+            )
+            .await,
+            None
+        );
         assert_eq!(fake.calls.load(Ordering::SeqCst), auto_calls_before);
 
         let long_title = format!("Line one {}\nLine two ignored", "a".repeat(120));
@@ -1289,7 +1304,7 @@ mod tests {
             Some(&exec),
         )
         .await;
-        assert_eq!(handoff_routed, "Fallback quote");
+        assert_eq!(handoff_routed, None);
         let handoff_enabled_settings = json!({
             "providers": { "allowlist": [{ "provider": "claude", "model": "haiku-4.5" }] },
             "utilityModel": { "provider": "claude", "model": "haiku-4.5", "jobs": { "handoffSummaries": true } }
@@ -1302,7 +1317,7 @@ mod tests {
             Some(&exec),
         )
         .await;
-        assert_eq!(handoff_enabled, "Summary ok");
+        assert_eq!(handoff_enabled.as_deref(), Some("Summary ok"));
         let notice_settings = json!({
             "providers": { "allowlist": [{ "provider": "claude", "model": "haiku-4.5" }] },
             "utilityModel": { "provider": "claude", "model": "haiku-4.5", "jobs": { "noticeSummaries": true } }

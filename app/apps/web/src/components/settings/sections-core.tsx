@@ -209,6 +209,7 @@ export function GeneralSettings() {
               help={t("settings.general.prFeedbackHelp")}
             >
               <Switch
+                aria-label={t("settings.general.prFeedback")}
                 checked={settings.sessions.prFeedback}
                 onCheckedChange={(v) => update({ sessions: { prFeedback: v } })}
               />
@@ -547,8 +548,12 @@ export function UtilitySettings() {
   }
   const jobs = [
     ["followups", "Follow-up suggestions", "When the agent didn't suggest any itself."],
-    ["sessionTitles", "Session titles", "Short titles from the first message."],
-    ["noticeSummaries", "Notice summaries", "One-line summaries in PM wake-ups."],
+    [
+      "sessionTitles",
+      "Session titles",
+      "Short titles from the first reply, for sessions without one.",
+    ],
+    ["noticeSummaries", "Notice summaries", "Short summaries on long inbox notices."],
     [
       "handoffSummaries",
       "Handoff summaries",
@@ -560,7 +565,7 @@ export function UtilitySettings() {
     <div data-testid="settings-utility-model-section">
       <SettingsSection
         title="Utility model"
-        description="One small, cheap model for side jobs. Runs through an installed provider, no extra API key. It also writes read-aloud TL;DRs, chosen in Voice."
+        description="A model you pick for side jobs. Runs through an installed provider, no extra API key. On Auto no model runs: titles come from the reply text, and suggestions and summaries are skipped."
       >
         <SettingRow label="Model">
           <div className="rounded-lg border border-border px-[var(--s1u)] py-0.5">
@@ -568,7 +573,7 @@ export function UtilitySettings() {
               providers={providers}
               align="end"
               effort={false}
-              placeholder="Auto (smallest available)"
+              placeholder="Auto (no model)"
               value={
                 utilityAuto
                   ? null
@@ -589,7 +594,7 @@ export function UtilitySettings() {
                     close();
                   }}
                 >
-                  Auto: the smallest available model
+                  Auto: no model, local rules only
                 </PickerFooterChoice>
               )}
             />
@@ -598,6 +603,7 @@ export function UtilitySettings() {
         {jobs.map(([key, label, help]) => (
           <SettingRow key={key} label={label} help={help}>
             <Switch
+              aria-label={label}
               checked={settings.utilityModel.jobs[key]}
               onCheckedChange={(v) => update({ utilityModel: { jobs: { [key]: v } } })}
             />

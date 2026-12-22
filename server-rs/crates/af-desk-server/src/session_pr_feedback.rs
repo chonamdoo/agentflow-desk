@@ -32,7 +32,8 @@ use crate::utility_model::{
     resolve_notice_summary_with_executor,
 };
 
-pub(crate) const DEFAULT_PR_FEEDBACK_POLL_INTERVAL_SECS: u64 = 300;
+const DEFAULT_PR_FEEDBACK_POLL_INTERVAL_SECS: u64 = 300;
+const AFDESK_TEST_PR_FEEDBACK_POLL_SECS_ENV: &str = "AFDESK_TEST_PR_FEEDBACK_POLL_SECS";
 const BASE_BACKOFF_MS: i64 = 30_000;
 const MAX_BACKOFF_MS: i64 = 3_600_000;
 const POST_TURN_RECONCILE_MIN_INTERVAL_MS: i64 = 60_000;
@@ -1059,13 +1060,7 @@ pub(crate) fn bind_verified_pr_from_project_record(
     if session.project_id.as_deref() != Some(project_id) {
         return Ok(false);
     }
-    if session.archived_at.is_some()
-        || session.ended_at.is_some()
-        || matches!(
-            session.status.as_str(),
-            "archived" | "stopped" | "completed" | "failed" | "cancelled"
-        )
-    {
+    if !is_active_user_agent_session(&session) || db.is_automation_run_session(session_id)? {
         return Ok(false);
     }
     let slug = repo.slug().to_ascii_lowercase();
@@ -1351,6 +1346,36 @@ fn check_pr_delivery_eligibility(
     })
 }
 
+async fn load_delivery_eligibility(
+    db: &Arc<DeskDb>,
+    repository: &str,
+    pr_number: i64,
+    head_sha: &str,
+    classified: &ClassifiedPrFeedback,
+    session_ids: &[String],
+) -> Option<DeliveryEligibility> {
+    let db = Arc::clone(db);
+    let repository = repository.to_string();
+    let head_sha = head_sha.to_string();
+    let category = classified.category;
+    let review_keys = classified.review_keys.clone();
+    let session_ids = session_ids.to_vec();
+    tokio::task::spawn_blocking(move || {
+        check_pr_delivery_eligibility(
+            &db,
+            &repository,
+            pr_number,
+            &head_sha,
+            category,
+            &review_keys,
+            &session_ids,
+        )
+    })
+    .await
+    .ok()?
+    .ok()
+}
+
 fn rusqlite_params<'a>(repo: &'a str, pr_number: i64) -> (&'a str, i64) {
     (repo, pr_number)
 }
@@ -1367,7 +1392,7 @@ fn enrich_created_open_delivery_summary(
 ) -> Result<bool, DbError> {
     let repo_lower = repository.to_ascii_lowercase();
     let wrapped_summary = wrap_untrusted_block(summary_text, origin_url, 200);
-    db.with_write_tx(|tx| {
+    let enriched = db.with_write_tx(|tx| {
         let existing_body: Option<Option<String>> = {
             let mut stmt = tx.prepare(
                 "SELECT body FROM inbox_items WHERE id = ?1 AND status = 'open' AND resolved_at IS NULL LIMIT 1",
@@ -1404,7 +1429,19 @@ fn enrich_created_open_delivery_summary(
             )?;
         }
         Ok(updated > 0)
-    })
+    })?;
+    if enriched {
+        let item = db.get_inbox_item(inbox_item_id)?;
+        db.with_write_tx(|tx| {
+            af_desk_db::write::append_event_on_conn(
+                tx,
+                Some(session_id),
+                "inbox.updated",
+                &json!({ "item": item, "headSha": head_sha }),
+            )
+        })?;
+    }
+    Ok(enriched)
 }
 
 fn supersede_stale_pending_pr_feedback_dispatches(db: &DeskDb) -> Result<usize, DbError> {
@@ -1517,22 +1554,23 @@ fn load_pending_pr_feedback_dispatches(db: &DeskDb) -> Result<Vec<PendingPrDispa
     })
 }
 
-fn mark_pr_feedback_dispatched(
+fn finish_pending_pr_feedback_dispatch(
     db: &DeskDb,
     session_id: &str,
     repository: &str,
     pr_number: i64,
     head_sha: &str,
+    state: &str,
 ) -> Result<bool, DbError> {
     let now = af_desk_db::write::now_iso();
     db.with_write_tx(|tx| {
         let updated = tx.execute(
             "UPDATE session_pr_feedback_deliveries
-             SET summary_json = json_set(summary_json, '$.dispatchState', 'dispatched'),
+             SET summary_json = json_set(summary_json, '$.dispatchState', ?6),
                  updated_at = ?1
              WHERE session_id = ?2 AND repository = ?3 AND pr_number = ?4 AND head_sha = ?5
                AND json_extract(summary_json, '$.dispatchState') = 'pending'",
-            af_desk_db::rusqlite::params![now, session_id, repository, pr_number, head_sha],
+            af_desk_db::rusqlite::params![now, session_id, repository, pr_number, head_sha, state],
         )?;
         Ok(updated > 0)
     })
@@ -1549,7 +1587,28 @@ fn string_ids_from_summary(summary_val: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
-pub(crate) async fn flush_pending_pr_feedback_dispatches(runtime: &AutomationRuntime) -> usize {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActivePrFeedback {
+    head_sha: String,
+    review_keys: Vec<String>,
+}
+
+impl ActivePrFeedback {
+    fn still_covers(&self, row: &PendingPrDispatch, summary: &Value) -> bool {
+        self.head_sha == row.head_sha
+            || (row.category == SessionPrFeedbackCategory::ChangesRequested.as_str()
+                && string_ids_from_summary(summary, "deliveredReviewKeys")
+                    .iter()
+                    .any(|k| self.review_keys.contains(k)))
+    }
+}
+
+type ObservedPrFeedback = BTreeMap<(String, i64), Option<ActivePrFeedback>>;
+
+async fn flush_pending_pr_feedback_dispatches(
+    runtime: &AutomationRuntime,
+    observed: &ObservedPrFeedback,
+) -> usize {
     let db_estop = Arc::clone(&runtime.db);
     let host_mode = runtime.state.current_host_mode();
     let estop_blocked = tokio::task::spawn_blocking(move || {
@@ -1573,7 +1632,13 @@ pub(crate) async fn flush_pending_pr_feedback_dispatches(runtime: &AutomationRun
     };
     let mut completed = 0usize;
     for row in pending {
+        let Some(current) = observed.get(&(row.repository.clone(), row.pr_number)) else {
+            continue;
+        };
         let summary_val = serde_json::from_str::<Value>(&row.summary_json).unwrap_or(Value::Null);
+        let is_current = current
+            .as_ref()
+            .is_some_and(|active| active.still_covers(&row, &summary_val));
         let payload = json!({
             "sessionId": row.session_id,
             "projectId": row.project_id,
@@ -1587,15 +1652,17 @@ pub(crate) async fn flush_pending_pr_feedback_dispatches(runtime: &AutomationRun
             "commentIds": string_ids_from_summary(&summary_val, "commentIds"),
             "untrustedExternal": true,
         });
-        let (_, deferred) = dispatch_automation_event_with_outcome(
-            runtime,
-            "session.pr_feedback",
-            row.project_id.as_deref(),
-            &payload,
-        )
-        .await;
-        if deferred {
-            continue;
+        if is_current {
+            let (_, deferred) = dispatch_automation_event_with_outcome(
+                runtime,
+                "session.pr_feedback",
+                row.project_id.as_deref(),
+                &payload,
+            )
+            .await;
+            if deferred {
+                continue;
+            }
         }
         let db_mark = Arc::clone(&runtime.db);
         let sid = row.session_id;
@@ -1603,9 +1670,15 @@ pub(crate) async fn flush_pending_pr_feedback_dispatches(runtime: &AutomationRun
         let head = row.head_sha;
         let pr_num = row.pr_number;
         if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || {
-            mark_pr_feedback_dispatched(&db_mark, &sid, &repo, pr_num, &head)
+            let state = if is_current {
+                "dispatched"
+            } else {
+                "superseded"
+            };
+            finish_pending_pr_feedback_dispatch(&db_mark, &sid, &repo, pr_num, &head, state)
         })
         .await
+            && is_current
         {
             completed += 1;
         }
@@ -1657,12 +1730,9 @@ pub(crate) async fn poll_session_pr_feedback_once_with_executor(
     if estop_blocked {
         return report;
     }
+    let mut observed = ObservedPrFeedback::new();
     if poller_state.is_globally_rate_limited(now_ms) {
-        let db_sup = Arc::clone(&runtime.db);
-        let _ = tokio::task::spawn_blocking(move || {
-            supersede_stale_pending_pr_feedback_dispatches(&db_sup)
-        })
-        .await;
+        let _ = flush_pending_pr_feedback_dispatches(runtime, &observed).await;
         report.skipped_backoff += 1;
         return report;
     }
@@ -1679,7 +1749,7 @@ pub(crate) async fn poll_session_pr_feedback_once_with_executor(
     };
 
     if links.is_empty() {
-        let _ = flush_pending_pr_feedback_dispatches(runtime).await;
+        let _ = flush_pending_pr_feedback_dispatches(runtime, &observed).await;
         return report;
     }
 
@@ -1745,7 +1815,7 @@ pub(crate) async fn poll_session_pr_feedback_once_with_executor(
         }
 
         report.fetched_prs += 1;
-        let snapshot = match source.fetch_pr_feedback(&repo_ref, pr_u64).await {
+        let mut snapshot = match source.fetch_pr_feedback(&repo_ref, pr_u64).await {
             Ok(snap) => {
                 poller_state.record_success(&repo_slug, pr_number);
                 snap
@@ -1797,31 +1867,50 @@ pub(crate) async fn poll_session_pr_feedback_once_with_executor(
             continue;
         }
 
-        let Some(classified) = classify_pr_feedback(&repo_slug, pr_number, &snapshot) else {
+        let first = classify_pr_feedback(&repo_slug, pr_number, &snapshot);
+        observed.insert(
+            (repo_slug.clone(), pr_number),
+            first.as_ref().map(|c| ActivePrFeedback {
+                head_sha: snapshot.head_sha.clone(),
+                review_keys: c.review_keys.clone(),
+            }),
+        );
+        let Some(mut classified) = first else {
             continue;
         };
-
-        let db_elig = Arc::clone(&runtime.db);
-        let repo_e = repo_slug.clone();
-        let head_e = snapshot.head_sha.clone();
-        let cat_e = classified.category;
-        let review_keys_e = classified.review_keys.clone();
-        let sids_e = valid_sids.clone();
-        let Ok(Ok(elig)) = tokio::task::spawn_blocking(move || {
-            check_pr_delivery_eligibility(
-                &db_elig,
-                &repo_e,
-                pr_number,
-                &head_e,
-                cat_e,
-                &review_keys_e,
-                &sids_e,
-            )
-        })
+        let Some(mut elig) = load_delivery_eligibility(
+            &runtime.db,
+            &repo_slug,
+            pr_number,
+            &snapshot.head_sha,
+            &classified,
+            &valid_sids,
+        )
         .await
         else {
             continue;
         };
+        if elig.eligible_session_ids.is_empty()
+            && classified.category == SessionPrFeedbackCategory::ChangesRequested
+        {
+            snapshot.changes_requested_reviews.clear();
+            if let Some(conflict) = classify_pr_feedback(&repo_slug, pr_number, &snapshot) {
+                let Some(conflict_elig) = load_delivery_eligibility(
+                    &runtime.db,
+                    &repo_slug,
+                    pr_number,
+                    &snapshot.head_sha,
+                    &conflict,
+                    &valid_sids,
+                )
+                .await
+                else {
+                    continue;
+                };
+                classified = conflict;
+                elig = conflict_elig;
+            }
+        }
         report.unchanged += elig.existing_same_head;
         report.cap_reached += elig.cap_reached;
         if elig.eligible_session_ids.is_empty() {
@@ -1912,8 +2001,16 @@ pub(crate) async fn poll_session_pr_feedback_once_with_executor(
         sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
     }
 
-    let _ = flush_pending_pr_feedback_dispatches(runtime).await;
+    let _ = flush_pending_pr_feedback_dispatches(runtime, &observed).await;
     report
+}
+
+fn pr_feedback_poll_interval(raw: Option<&str>) -> Duration {
+    Duration::from_secs(
+        raw.and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .unwrap_or(DEFAULT_PR_FEEDBACK_POLL_INTERVAL_SECS),
+    )
 }
 
 pub(crate) fn spawn_session_pr_feedback_poller(
@@ -1932,8 +2029,11 @@ pub(crate) fn spawn_session_pr_feedback_poller(
     let source = GhPrFeedbackSource::new(GhCli::new());
     tokio::spawn(async move {
         let mut poller_state = PrFeedbackPollerState::default();
-        let mut ticker =
-            tokio::time::interval(Duration::from_secs(DEFAULT_PR_FEEDBACK_POLL_INTERVAL_SECS));
+        let mut ticker = tokio::time::interval(pr_feedback_poll_interval(
+            std::env::var(AFDESK_TEST_PR_FEEDBACK_POLL_SECS_ENV)
+                .ok()
+                .as_deref(),
+        ));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
         loop {
@@ -3171,6 +3271,343 @@ mod tests {
         cli_path
     }
 
+    fn observed_active(repo: &str, pr: i64, snap: &PrFeedbackSnapshot) -> ObservedPrFeedback {
+        let classified = classify_pr_feedback(repo, pr, snap).expect("active feedback");
+        ObservedPrFeedback::from([(
+            (repo.to_string(), pr),
+            Some(ActivePrFeedback {
+                head_sha: snap.head_sha.clone(),
+                review_keys: classified.review_keys,
+            }),
+        )])
+    }
+
+    fn bind_pr(runtime: &AutomationRuntime, sid: &str, pr: i64) {
+        runtime
+            .db
+            .bind_session_verified_pr(&BindSessionPrLinkInput {
+                session_id: sid,
+                repository: "acme/demo",
+                pr_number: pr,
+                server_verified: true,
+            })
+            .expect("bind");
+    }
+
+    fn seed_event_automation(runtime: &AutomationRuntime, id: &str, pid: &str) {
+        runtime
+            .db
+            .with_write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO automations (id, name, enabled, source, trigger, action, target, guards, work_key, created_at, updated_at)
+                     VALUES (?1, 'PR handler', 1, 'user', ?2, ?3, ?4, '{}', NULL, '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z')",
+                    af_desk_db::rusqlite::params![
+                        id,
+                        json!({ "type": "event", "event": "session.pr_feedback" }).to_string(),
+                        json!({ "provider": "claude", "model": "haiku-4.5", "prompt": "Handle PR" }).to_string(),
+                        json!({ "projectId": pid }).to_string(),
+                    ],
+                )?;
+                Ok(())
+            })
+            .expect("insert automation");
+    }
+
+    fn seed_pending_delivery(
+        runtime: &AutomationRuntime,
+        sid: &str,
+        pid: &str,
+        pr: i64,
+        snap: &PrFeedbackSnapshot,
+    ) {
+        let classified = classify_pr_feedback("acme/demo", pr, snap).expect("classify");
+        runtime
+            .db
+            .record_session_pr_feedback_once(&SessionPrFeedbackInput {
+                session_id: sid,
+                repository: "acme/demo",
+                pr_number: pr,
+                head_sha: &snap.head_sha,
+                category: classified.category,
+                project_id: Some(pid),
+                title: &classified.title,
+                body: Some(&classified.body),
+                pr_json: &classified.pr_json,
+                summary_json: &classified.summary_json,
+                max_notifications_per_pr: None,
+            })
+            .expect("seed pending delivery");
+    }
+
+    fn query_string(runtime: &AutomationRuntime, sql: &str, arg: &str) -> String {
+        runtime
+            .db
+            .with_conn(|c| c.query_row(sql, [arg], |r| r.get(0)).map_err(Into::into))
+            .expect("query")
+    }
+
+    fn dispatch_state(runtime: &AutomationRuntime, head: &str) -> String {
+        query_string(
+            runtime,
+            "SELECT json_extract(summary_json, '$.dispatchState') FROM session_pr_feedback_deliveries WHERE head_sha = ?1",
+            head,
+        )
+    }
+
+    fn run_count(runtime: &AutomationRuntime, automation_id: &str) -> String {
+        query_string(
+            runtime,
+            "SELECT CAST(COUNT(*) AS TEXT) FROM automation_runs WHERE automation_id = ?1",
+            automation_id,
+        )
+    }
+
+    async fn poll_with(
+        runtime: &AutomationRuntime,
+        response: Result<PrFeedbackSnapshot, PrFeedbackFetchError>,
+    ) -> PrFeedbackPollReport {
+        poll_session_pr_feedback_once_with_executor(
+            runtime,
+            &FakePrFeedbackSource::new(response),
+            &mut PrFeedbackPollerState::default(),
+            1_000,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn pr_feedback_deferred_dispatch_waits_for_a_fresh_look_at_the_pr() {
+        let (root, runtime, pid, sid) = test_runtime(
+            "fresh-look",
+            json!({
+                "sessions": { "prFeedback": true },
+                "providers": { "allowlist": [{ "provider": "claude", "model": "haiku-4.5" }] }
+            }),
+        );
+        let _cli = install_fake_claude_cli(&root, &runtime.state);
+        seed_event_automation(&runtime, "auto-fresh", &pid);
+
+        bind_pr(&runtime, &sid, 21);
+        let ci_failure = PrFeedbackSnapshot {
+            checks_state: "failure".to_string(),
+            failing_checks: vec!["unit".to_string()],
+            changes_requested_reviews: Vec::new(),
+            inline_comments: Vec::new(),
+            mergeable: Some("mergeable".to_string()),
+            merge_state: Some("clean".to_string()),
+            ..sample_failing_snapshot("sha-fresh-ci", None)
+        };
+        seed_pending_delivery(&runtime, &sid, &pid, 21, &ci_failure);
+        poll_with(
+            &runtime,
+            Err(PrFeedbackFetchError::Transient("offline".to_string())),
+        )
+        .await;
+        assert_eq!(dispatch_state(&runtime, "sha-fresh-ci"), "pending");
+        assert_eq!(run_count(&runtime, "auto-fresh"), "0");
+
+        poll_with(
+            &runtime,
+            Ok(PrFeedbackSnapshot {
+                head_sha: "sha-fresh-green".to_string(),
+                checks_state: "success".to_string(),
+                failing_checks: Vec::new(),
+                ..ci_failure
+            }),
+        )
+        .await;
+        assert_eq!(dispatch_state(&runtime, "sha-fresh-ci"), "superseded");
+        assert_eq!(run_count(&runtime, "auto-fresh"), "0");
+
+        runtime
+            .db
+            .with_write_tx(|tx| {
+                tx.execute("DELETE FROM session_pr_links WHERE pr_number = 21", [])?;
+                Ok(())
+            })
+            .expect("drop first link");
+        bind_pr(&runtime, &sid, 22);
+        let review = PrFeedbackSnapshot {
+            mergeable: Some("mergeable".to_string()),
+            merge_state: Some("clean".to_string()),
+            ..sample_failing_snapshot("sha-fresh-review", None)
+        };
+        seed_pending_delivery(&runtime, &sid, &pid, 22, &review);
+        poll_with(
+            &runtime,
+            Ok(PrFeedbackSnapshot {
+                head_sha: "sha-fresh-pushed".to_string(),
+                ..review
+            }),
+        )
+        .await;
+        assert_eq!(dispatch_state(&runtime, "sha-fresh-review"), "dispatched");
+        assert_eq!(run_count(&runtime, "auto-fresh"), "1");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pr_feedback_conflict_is_reported_while_a_delivered_review_is_still_open() {
+        let (root, runtime, _pid, sid) = test_runtime(
+            "conflict-after-review",
+            json!({ "sessions": { "prFeedback": true } }),
+        );
+        bind_pr(&runtime, &sid, 31);
+        let review = PrFeedbackSnapshot {
+            mergeable: Some("mergeable".to_string()),
+            merge_state: Some("clean".to_string()),
+            ..sample_failing_snapshot("sha-review", None)
+        };
+        assert_eq!(poll_with(&runtime, Ok(review.clone())).await.created, 1);
+        let pushed = PrFeedbackSnapshot {
+            head_sha: "sha-pushed".to_string(),
+            ..review
+        };
+        assert_eq!(poll_with(&runtime, Ok(pushed.clone())).await.created, 0);
+        let conflicting = PrFeedbackSnapshot {
+            mergeable: Some("conflicting".to_string()),
+            ..pushed
+        };
+        assert_eq!(
+            poll_with(&runtime, Ok(conflicting.clone())).await.created,
+            1
+        );
+        assert_eq!(poll_with(&runtime, Ok(conflicting)).await.created, 0);
+        assert_eq!(
+            query_string(
+                &runtime,
+                "SELECT category FROM session_pr_feedback_deliveries WHERE head_sha = ?1",
+                "sha-pushed",
+            ),
+            "merge_conflict"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pr_feedback_inbox_summary_appears_only_when_a_model_wrote_it() {
+        for (label, provider, expected_calls) in
+            [("summary-auto", "auto", 0), ("summary-model", "claude", 1)]
+        {
+            let (root, runtime, _pid, sid) = test_runtime(
+                label,
+                json!({
+                    "sessions": { "prFeedback": true },
+                    "providers": { "allowlist": [{ "provider": "claude", "model": "haiku-4.5" }] },
+                    "utilityModel": { "provider": provider }
+                }),
+            );
+            bind_pr(&runtime, &sid, 41);
+            let model = FluctuatingUtilityExecutor::new(0);
+            let exec: Arc<dyn UtilityModelExecutor> = model.clone();
+            let report = poll_session_pr_feedback_once_with_executor(
+                &runtime,
+                &FakePrFeedbackSource::new(Ok(sample_failing_snapshot(
+                    &format!("sha-{label}"),
+                    None,
+                ))),
+                &mut PrFeedbackPollerState::default(),
+                1_000,
+                Some(&exec),
+            )
+            .await;
+            assert_eq!(report.created, 1);
+            assert_eq!(model.calls.load(Ordering::SeqCst), expected_calls);
+            let items = runtime.db.list_inbox(None, None, 10).expect("inbox");
+            assert_eq!(items.len(), 1);
+            let body = items[0].body.as_deref().unwrap_or("");
+            assert!(body.contains("Please fix this"));
+            let has_model_summary = expected_calls == 1;
+            assert_eq!(body.contains("Summary:"), has_model_summary);
+            assert_eq!(body.contains("Generated summary #1"), has_model_summary);
+            let updated_bodies: Vec<String> = runtime
+                .db
+                .list_events_after(0, 100)
+                .expect("events")
+                .into_iter()
+                .filter(|e| e.event_type == "inbox.updated")
+                .map(|e| e.payload["item"]["body"].as_str().unwrap_or("").to_string())
+                .collect();
+            assert_eq!(
+                updated_bodies,
+                if has_model_summary {
+                    vec![body.to_string()]
+                } else {
+                    Vec::new()
+                }
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn pr_feedback_binds_only_sessions_the_user_started() {
+        let (root, runtime, pid, sid) = test_runtime("bind-owner", json!({}));
+        let bind = |session: &str, pr: i64| {
+            bind_verified_pr_from_project_record(&runtime.db, session, &pid, pr, "open")
+                .expect("bind")
+        };
+        let (by_user, _) = runtime
+            .db
+            .create_session(
+                &json!({
+                    "title": "User session",
+                    "provider": "claude",
+                    "role": "agent",
+                    "projectId": pid,
+                    "startedBy": { "kind": "user" }
+                }),
+                UsageInitiatorKind::Owner,
+            )
+            .expect("user session");
+        assert!(bind(&by_user.id, 51));
+
+        let (by_pm, _) = runtime
+            .db
+            .create_session(
+                &json!({
+                    "title": "PM child",
+                    "provider": "claude",
+                    "role": "agent",
+                    "projectId": pid,
+                    "startedBy": { "kind": "session", "sessionId": sid }
+                }),
+                UsageInitiatorKind::Owner,
+            )
+            .expect("pm session");
+        assert!(!bind(&by_pm.id, 52));
+
+        let (by_automation, _) = runtime
+            .db
+            .create_session(
+                &json!({
+                    "title": "Automation run",
+                    "provider": "claude",
+                    "role": "worker",
+                    "projectId": pid,
+                    "startedBy": { "kind": "user" }
+                }),
+                UsageInitiatorKind::Automation,
+            )
+            .expect("automation session");
+        assert!(bind(&by_automation.id, 53));
+        seed_event_automation(&runtime, "auto-bind", &pid);
+        runtime
+            .db
+            .with_write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO automation_runs (id, automation_id, session_id, status, triggered_by, started_by, purpose, work_key, scope, started_at)
+                     VALUES ('run-bind', 'auto-bind', ?1, 'running', 'event', '{}', 'test', '{}', '{}', '2026-12-22T00:00:00Z')",
+                    [by_automation.id.as_str()],
+                )?;
+                Ok(())
+            })
+            .expect("automation run");
+        assert!(!bind(&by_automation.id, 54));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn pr_feedback_estop_and_durable_dispatch_recovery() {
         let settings = json!({
@@ -3242,7 +3679,11 @@ mod tests {
             })
             .expect("seed pending delivery");
 
-        assert_eq!(flush_pending_pr_feedback_dispatches(&runtime).await, 0);
+        let observed = observed_active("acme/demo", 77, &snap);
+        assert_eq!(
+            flush_pending_pr_feedback_dispatches(&runtime, &observed).await,
+            0
+        );
         let state_during_estop: String = runtime
             .db
             .with_conn(|c| {
@@ -3269,7 +3710,7 @@ mod tests {
         assert_eq!(runs_during_estop, 0);
 
         runtime.db.set_estop(false).expect("disable estop");
-        let flushed_first = flush_pending_pr_feedback_dispatches(&runtime).await;
+        let flushed_first = flush_pending_pr_feedback_dispatches(&runtime, &observed).await;
         assert_eq!(flushed_first, 1);
         let state_after_first: String = runtime
             .db
@@ -3322,7 +3763,7 @@ mod tests {
             })
             .expect("simulate crash before marking dispatched");
 
-        let flushed_second = flush_pending_pr_feedback_dispatches(&runtime).await;
+        let flushed_second = flush_pending_pr_feedback_dispatches(&runtime, &observed).await;
         assert_eq!(flushed_second, 1);
         let run_count_after_replay: i64 = runtime
             .db
@@ -3412,7 +3853,9 @@ mod tests {
         }
 
         runtime.db.set_estop(false).expect("resume");
-        let flushed = flush_pending_pr_feedback_dispatches(&runtime).await;
+        let observed =
+            observed_active("acme/demo", 88, &sample_failing_snapshot("sha-sup-b", None));
+        let flushed = flush_pending_pr_feedback_dispatches(&runtime, &observed).await;
         assert_eq!(flushed, 1);
         let states: Vec<(String, String)> = runtime
             .db
@@ -3540,8 +3983,15 @@ mod tests {
         else {
             panic!("expected created");
         };
-        mark_pr_feedback_dispatched(&runtime.db, &sid, "acme/demo", 66, "sha-enrich-1")
-            .expect("mark dispatched");
+        finish_pending_pr_feedback_dispatch(
+            &runtime.db,
+            &sid,
+            "acme/demo",
+            66,
+            "sha-enrich-1",
+            "dispatched",
+        )
+        .expect("mark dispatched");
         assert!(
             enrich_created_open_delivery_summary(
                 &runtime.db,

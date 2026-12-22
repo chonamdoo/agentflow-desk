@@ -4120,11 +4120,6 @@ async fn summarize_factory_notice_detail(
     detail_text: &str,
     executor: Option<&Arc<dyn crate::utility_model::UtilityModelExecutor>>,
 ) -> String {
-    let first_line = detail_text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
     if let Some(summary) = crate::utility_model::resolve_notice_summary_with_executor(
         settings,
         notice_id,
@@ -4133,7 +4128,6 @@ async fn summarize_factory_notice_detail(
         executor,
     )
     .await
-        && summary.trim() != first_line
         && !detail_text.starts_with(summary.trim())
     {
         return format!("{summary}\n\n{detail_text}");
