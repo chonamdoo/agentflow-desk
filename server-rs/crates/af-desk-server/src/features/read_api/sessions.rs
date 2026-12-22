@@ -21,10 +21,7 @@ use super::registry::Registry;
 const MAX_READ_FILE_BYTES: usize = 1024 * 1024;
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
-    let scope = match &ctx.recall_scope {
-        Ok(scope) => scope.clone(),
-        Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-    };
+    let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
     if path == "/sessions" {
         let q = parse_query_map(ctx.raw_query);
         let project_id = q.get("projectId").cloned();
@@ -33,12 +30,6 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         let include_archived = q.get("archived").is_some_and(|v| v == "true");
         let res = run_db(ctx.db, move |db| {
             let registry = Registry::aliases(db)?;
-            if let Some(req_pid) = project_id.as_deref()
-                && scope.is_restricted()
-                && !scope.allows(Some(req_pid), &registry)
-            {
-                return Ok(Vec::new());
-            }
             let db_project_filter = if scope.is_restricted() {
                 None
             } else {
@@ -55,15 +46,11 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             )?;
             if scope.is_restricted() {
                 sessions.retain(|session| {
-                    let allowed = scope.allows(session.project_id.as_deref(), &registry);
-                    let matches_requested = project_id.as_deref().is_none_or(|req_pid| {
-                        session.project_id.as_deref().is_some_and(|sess_pid| {
-                            crate::approved_recall::RecallProjectScope::same_project_id(
-                                req_pid, sess_pid, &registry,
-                            )
-                        })
-                    });
-                    allowed && matches_requested
+                    scope.allows_requested(
+                        project_id.as_deref(),
+                        session.project_id.as_deref(),
+                        &registry,
+                    )
                 });
             }
             for session in &mut sessions {
@@ -111,42 +98,6 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         return None;
     }
     let sub = parts.next();
-    let is_owner_recall_source = sub.is_some_and(|tail| {
-        tail.strip_prefix("items/")
-            .and_then(|rest| rest.split_once('/'))
-            .is_some_and(|(_, suffix)| suffix == "source")
-    });
-    let is_handled_session_read = matches!(
-        sub,
-        None | Some("snapshot" | "queue" | "export" | "commands" | "files" | "files/content")
-    ) || sub.is_some_and(|tail| {
-        tail.strip_prefix("threads/")
-            .and_then(|rest| rest.split_once('/'))
-            .is_some_and(|(tid, suffix)| !tid.is_empty() && suffix == "items")
-    });
-    if scope.is_restricted() && is_handled_session_read && !is_owner_recall_source {
-        let sid_check = id.clone();
-        let scope_check = scope.clone();
-        let check = run_db(ctx.db, move |db| {
-            let aliases = Registry::aliases(db)?;
-            if !crate::mobile_project_scope::session_in_scope(
-                db,
-                &aliases,
-                &scope_check,
-                &sid_check,
-            )? {
-                return Err(DbError::NotFound {
-                    code: "session_not_found",
-                    message: format!("No session {sid_check}"),
-                });
-            }
-            Ok(())
-        })
-        .await;
-        if let Err(err) = check {
-            return Some(db_error_response(err, ctx));
-        }
-    }
 
     match sub {
         None => {

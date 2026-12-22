@@ -78,7 +78,6 @@ impl ReportMcpServer {
                         raw_query: None,
                         headers: &turn.headers,
                         body: &body,
-                        recall_scope: Ok(crate::approved_recall::RecallProjectScope::Unrestricted),
                     };
                     mcp_endpoint::handle(&Method::POST, &ctx).await
                 })

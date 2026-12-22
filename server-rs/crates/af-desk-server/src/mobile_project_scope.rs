@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use af_desk_db::{DbError, DeskDb, EventRecord};
 use serde_json::Value;
 
@@ -8,6 +10,7 @@ use crate::features::read_api::registry::Registry;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MobileReadScopePolicy {
     DeniedForMobile,
+    DeniedWhenProjectScoped,
     OwnerOnlyInHandler,
     ProjectScopedFilter,
     ProjectScopedResource,
@@ -76,22 +79,22 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/qa/browser",
         "/api/qa/browser",
-        MobileReadScopePolicy::DeniedForMobile,
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
     ),
     route_policy(
         "/api/qa/browser/**",
         "/api/qa/browser/sessions",
-        MobileReadScopePolicy::DeniedForMobile,
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
     ),
     route_policy(
         "/api/qa/mobile",
         "/api/qa/mobile",
-        MobileReadScopePolicy::DeniedForMobile,
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
     ),
     route_policy(
         "/api/qa/mobile/**",
         "/api/qa/mobile/devices",
-        MobileReadScopePolicy::DeniedForMobile,
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
     ),
     route_policy(
         "/api/qa-node/**",
@@ -138,7 +141,6 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         "/api/directories/list",
         MobileReadScopePolicy::DeniedForMobile,
     ),
-    route_policy("/api/fs", "/api/fs", MobileReadScopePolicy::DeniedForMobile),
     route_policy(
         "/api/fs/**",
         "/api/fs/list",
@@ -212,12 +214,12 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/providers/*/history",
         "/api/providers/codex/history",
-        MobileReadScopePolicy::DeniedForMobile,
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
     ),
     route_policy(
         "/api/providers/*/history/**",
         "/api/providers/codex/history/hide",
-        MobileReadScopePolicy::DeniedForMobile,
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
     ),
     route_policy(
         "/api/provider-accounts/active-env",
@@ -249,7 +251,6 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         "/runner/status",
         MobileReadScopePolicy::DeniedForMobile,
     ),
-    route_policy("/mcp", "/mcp", MobileReadScopePolicy::DeniedForMobile),
     route_policy(
         "/api/settings/feature-status",
         "/api/settings/feature-status",
@@ -298,7 +299,7 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/settings",
         "/api/settings",
-        MobileReadScopePolicy::GlobalSafeNoProjectData,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/execution/backends",
@@ -413,7 +414,7 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/mobile/devices",
         "/api/mobile/devices",
-        MobileReadScopePolicy::GlobalSafeNoProjectData,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/mcp-marketplace/catalog",
@@ -423,12 +424,7 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/mcp-marketplace/installs",
         "/api/mcp-marketplace/installs",
-        MobileReadScopePolicy::GlobalSafeNoProjectData,
-    ),
-    route_policy(
-        "/api/mcp-marketplace/installs/*",
-        "/api/mcp-marketplace/installs/inst-1",
-        MobileReadScopePolicy::GlobalSafeNoProjectData,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/voice/voices",
@@ -453,17 +449,17 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/af/review/status",
         "/api/af/review/status",
-        MobileReadScopePolicy::GlobalSafeNoProjectData,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/af/diagnostics",
         "/api/af/diagnostics",
-        MobileReadScopePolicy::GlobalSafeNoProjectData,
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
     ),
     route_policy(
         "/api/computer/status",
         "/api/computer/status",
-        MobileReadScopePolicy::GlobalSafeNoProjectData,
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
     ),
     route_policy(
         "/api/browser/dev-servers",
@@ -473,7 +469,7 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/decision-metrics/summary",
         "/api/decision-metrics/summary",
-        MobileReadScopePolicy::GlobalSafeNoProjectData,
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
     ),
     route_policy(
         "/api/usage/limits",
@@ -483,12 +479,12 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/usage/budgets",
         "/api/usage/budgets",
-        MobileReadScopePolicy::GlobalSafeNoProjectData,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/usage/settings",
         "/api/usage/settings",
-        MobileReadScopePolicy::GlobalSafeNoProjectData,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/personal-assist/**",
@@ -503,27 +499,17 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/channels/ingress",
         "/api/channels/ingress",
-        MobileReadScopePolicy::GlobalSafeNoProjectData,
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
     ),
     route_policy(
         "/api/channels/status",
         "/api/channels/status",
-        MobileReadScopePolicy::GlobalSafeNoProjectData,
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
     ),
     route_policy(
         "/api/channels/connectors",
         "/api/channels/connectors",
-        MobileReadScopePolicy::GlobalSafeNoProjectData,
-    ),
-    route_policy(
-        "/api/studios/recipes",
-        "/api/studios/recipes",
-        MobileReadScopePolicy::GlobalSafeNoProjectData,
-    ),
-    route_policy(
-        "/api/studios/recipes/*",
-        "/api/studios/recipes/r1",
-        MobileReadScopePolicy::GlobalSafeNoProjectData,
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
     ),
     route_policy(
         "/api/remote-image/*",
@@ -533,179 +519,184 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/skills/sync/**",
         "/api/skills/sync/status",
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
+    ),
+    route_policy(
+        "/api/search/transcripts",
+        "/api/search/transcripts",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/snapshot",
+        "/api/snapshot",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/activity",
+        "/api/activity",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/af/state",
+        "/api/af/state",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/commands",
+        "/api/commands",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/mcp/preview",
+        "/api/mcp/preview",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/projects",
+        "/api/projects",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/sessions",
+        "/api/sessions",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/sessions/resumable",
+        "/api/sessions/resumable",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/inbox",
+        "/api/inbox",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/inbox/counts",
+        "/api/inbox/counts",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/artifacts",
+        "/api/artifacts",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/qa-evidence",
+        "/api/qa-evidence",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/qa/requests",
+        "/api/qa/requests",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/qa/nodes",
+        "/api/qa/nodes",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/harness-progress",
+        "/api/harness-progress",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/automations",
+        "/api/automations",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/automations/upcoming",
+        "/api/automations/upcoming",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/automations/runs",
+        "/api/automations/runs",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/automations/export",
+        "/api/automations/export",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/tool-approvals",
+        "/api/tool-approvals",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/orchestration/orchestrator",
+        "/api/orchestration/orchestrator",
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
+    ),
+    route_policy(
+        "/api/orchestration/orchestrator/**",
+        "/api/orchestration/orchestrator/start-fresh",
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
+    ),
+    route_policy(
+        "/api/orchestration/overview",
+        "/api/orchestration/overview",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/orchestration/roles",
+        "/api/orchestration/roles",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/orchestration/notices",
+        "/api/orchestration/notices",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/bots",
+        "/api/bots",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/bots/board",
+        "/api/bots/board",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/bots/status",
+        "/api/bots/status",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/bots/library",
+        "/api/bots/library",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/bots/approvals",
+        "/api/bots/approvals",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/bots/workflows",
+        "/api/bots/workflows",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/bots/watches",
+        "/api/bots/watches",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/bots/health-summary",
+        "/api/bots/health-summary",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
+        "/api/bots/hill-climb-runs",
+        "/api/bots/hill-climb-runs",
         MobileReadScopePolicy::GlobalSafeNoProjectData,
     ),
     route_policy(
-        "/api/search/transcripts",
-        "/api/search/transcripts",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/snapshot",
-        "/api/snapshot",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/activity",
-        "/api/activity",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/af/state",
-        "/api/af/state",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/commands",
-        "/api/commands",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/mcp/preview",
-        "/api/mcp/preview",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/projects",
-        "/api/projects",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/sessions",
-        "/api/sessions",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/sessions/resumable",
-        "/api/sessions/resumable",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/inbox",
-        "/api/inbox",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/inbox/counts",
-        "/api/inbox/counts",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/artifacts",
-        "/api/artifacts",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/qa-evidence",
-        "/api/qa-evidence",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/qa/requests",
-        "/api/qa/requests",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/qa/nodes",
-        "/api/qa/nodes",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/harness-progress",
-        "/api/harness-progress",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/automations",
-        "/api/automations",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/automations/upcoming",
-        "/api/automations/upcoming",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/automations/runs",
-        "/api/automations/runs",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/automations/export",
-        "/api/automations/export",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/tool-approvals",
-        "/api/tool-approvals",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/orchestration/orchestrator",
-        "/api/orchestration/orchestrator",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/orchestration/overview",
-        "/api/orchestration/overview",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/orchestration/roles",
-        "/api/orchestration/roles",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/orchestration/notices",
-        "/api/orchestration/notices",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/bots",
-        "/api/bots",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/bots/board",
-        "/api/bots/board",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/bots/status",
-        "/api/bots/status",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/bots/library",
-        "/api/bots/library",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/bots/approvals",
-        "/api/bots/approvals",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/bots/workflows",
-        "/api/bots/workflows",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/bots/watches",
-        "/api/bots/watches",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/bots/health-summary",
-        "/api/bots/health-summary",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/bots/hill-climb-runs",
-        "/api/bots/hill-climb-runs",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
         "/api/rooms",
         "/api/rooms",
         MobileReadScopePolicy::ProjectScopedFilter,
@@ -718,12 +709,12 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/studios",
         "/api/studios",
-        MobileReadScopePolicy::ProjectScopedFilter,
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
     ),
     route_policy(
-        "/api/studios/vault",
-        "/api/studios/vault",
-        MobileReadScopePolicy::ProjectScopedFilter,
+        "/api/studios/**",
+        "/api/studios/studio-1",
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
     ),
     route_policy(
         "/api/af/compositions",
@@ -733,22 +724,17 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/af/incidents",
         "/api/af/incidents",
-        MobileReadScopePolicy::ProjectScopedFilter,
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
     ),
     route_policy(
+        "/api/af/incidents/**",
+        "/api/af/incidents/drafts/inc-1",
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
+    ),
+    route_policy(
+        "/api/af/retro/**",
         "/api/af/retro/incidents",
-        "/api/af/retro/incidents",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/af/retro/proposals",
-        "/api/af/retro/proposals",
-        MobileReadScopePolicy::ProjectScopedFilter,
-    ),
-    route_policy(
-        "/api/af/retro/incident-cohort",
-        "/api/af/retro/incident-cohort",
-        MobileReadScopePolicy::ProjectScopedFilter,
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
     ),
     route_policy(
         "/api/usage/report",
@@ -778,7 +764,7 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/oncall/repro-runs",
         "/api/oncall/repro-runs",
-        MobileReadScopePolicy::ProjectScopedFilter,
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
     ),
     route_policy(
         "/api/channels/pairings",
@@ -921,16 +907,6 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         MobileReadScopePolicy::ProjectScopedResource,
     ),
     route_policy(
-        "/api/studios/*",
-        "/api/studios/st-1",
-        MobileReadScopePolicy::ProjectScopedResource,
-    ),
-    route_policy(
-        "/api/studios/*/**",
-        "/api/studios/st-1/sessions",
-        MobileReadScopePolicy::ProjectScopedResource,
-    ),
-    route_policy(
         "/api/recall/memories/**",
         "/api/recall/memories/mem-1",
         MobileReadScopePolicy::ProjectScopedResource,
@@ -938,11 +914,6 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/af/compositions/*",
         "/api/af/compositions/comp-1",
-        MobileReadScopePolicy::ProjectScopedResource,
-    ),
-    route_policy(
-        "/api/af/incidents/drafts/*",
-        "/api/af/incidents/drafts/draft-1",
         MobileReadScopePolicy::ProjectScopedResource,
     ),
     route_policy(
@@ -1072,6 +1043,10 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     ),
     event_policy(
         "session.resume_recovery",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy(
+        "session.pr_feedback",
         RealtimeEventScopePolicy::SessionBound,
     ),
     event_policy(
@@ -1592,20 +1567,123 @@ pub fn realtime_frame_policy(frame_type: &str) -> Option<RealtimeFrameScopePolic
         .map(|entry| entry.policy)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Binding {
+    Visible,
+    Foreign,
+    Unbound,
+}
+
+impl Binding {
+    fn of_project(
+        project_id: Option<&str>,
+        aliases: &Registry,
+        scope: &RecallProjectScope,
+    ) -> Self {
+        match project_id.map(str::trim).filter(|id| !id.is_empty()) {
+            None => Self::Unbound,
+            Some(id) if scope.allows(Some(id), aliases) => Self::Visible,
+            Some(_) => Self::Foreign,
+        }
+    }
+
+    fn combine(all: impl IntoIterator<Item = Self>) -> Self {
+        all.into_iter()
+            .reduce(|left, right| match (left, right) {
+                (Self::Foreign, _) | (_, Self::Foreign) => Self::Foreign,
+                (Self::Visible, Self::Visible) => Self::Visible,
+                _ => Self::Unbound,
+            })
+            .unwrap_or(Self::Unbound)
+    }
+}
+
+fn found<T>(res: Result<T, DbError>) -> Result<Option<T>, DbError> {
+    match res {
+        Ok(value) => Ok(Some(value)),
+        Err(DbError::NotFound { .. }) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn project_binding(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    project_id: &str,
+) -> Result<Binding, DbError> {
+    if scope.allows(Some(project_id), aliases) {
+        return Ok(Binding::Visible);
+    }
+    let mut stored = project_id.to_string();
+    aliases.storage_id(&mut stored);
+    Ok(match found(db.get_project(&stored))? {
+        Some(_) => Binding::Foreign,
+        None => Binding::Unbound,
+    })
+}
+
+pub(crate) fn session_binding(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    session_id: &str,
+) -> Result<Binding, DbError> {
+    Ok(match found(db.get_session(session_id))? {
+        Some(session) => Binding::of_project(session.project_id.as_deref(), aliases, scope),
+        None => Binding::Unbound,
+    })
+}
+
+pub(crate) fn bot_binding(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    bot_id: &str,
+) -> Result<Binding, DbError> {
+    Ok(match found(db.get_bot(bot_id))? {
+        Some(bot) => {
+            Binding::of_project(bot.get("projectId").and_then(Value::as_str), aliases, scope)
+        }
+        None => Binding::Unbound,
+    })
+}
+
+pub(crate) fn room_binding(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    room_id: &str,
+) -> Result<Binding, DbError> {
+    let Some(detail) = found(db.room_detail(room_id, false))? else {
+        return Ok(Binding::Unbound);
+    };
+    let members = detail.get("members").and_then(Value::as_array);
+    let bindings = members
+        .into_iter()
+        .flatten()
+        .filter_map(|member| {
+            member
+                .get("botId")
+                .or_else(|| member.get("id"))
+                .and_then(Value::as_str)
+                .or_else(|| member.as_str())
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        })
+        .map(|bot_id| bot_binding(db, aliases, scope, bot_id))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Binding::combine(bindings))
+}
+
 pub(crate) fn session_in_scope(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
     session_id: &str,
 ) -> Result<bool, DbError> {
-    if !scope.is_restricted() {
-        return Ok(true);
-    }
-    match db.get_session(session_id) {
-        Ok(session) => Ok(scope.allows(session.project_id.as_deref(), aliases)),
-        Err(DbError::NotFound { .. }) => Ok(false),
-        Err(err) => Err(err),
-    }
+    Ok(!scope.is_restricted()
+        || session_binding(db, aliases, scope, session_id)? == Binding::Visible)
 }
 
 pub(crate) fn bot_in_scope(
@@ -1614,20 +1692,7 @@ pub(crate) fn bot_in_scope(
     scope: &RecallProjectScope,
     bot_id: &str,
 ) -> Result<bool, DbError> {
-    if !scope.is_restricted() {
-        return Ok(true);
-    }
-    match db.get_bot(bot_id) {
-        Ok(bot) => Ok(scope.allows(
-            bot.get("projectId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-            aliases,
-        )),
-        Err(DbError::NotFound { .. }) => Ok(false),
-        Err(err) => Err(err),
-    }
+    Ok(!scope.is_restricted() || bot_binding(db, aliases, scope, bot_id)? == Binding::Visible)
 }
 
 pub(crate) fn room_in_scope(
@@ -1636,38 +1701,82 @@ pub(crate) fn room_in_scope(
     scope: &RecallProjectScope,
     room_id: &str,
 ) -> Result<bool, DbError> {
-    if !scope.is_restricted() {
-        return Ok(true);
+    Ok(!scope.is_restricted() || room_binding(db, aliases, scope, room_id)? == Binding::Visible)
+}
+
+pub(crate) fn row_project_id(row: &Value) -> Option<&str> {
+    ["/projectId", "/project_id", "/project", "/target/projectId"]
+        .into_iter()
+        .find_map(|pointer| non_empty_pointer(row, pointer))
+}
+
+fn row_in_scope(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    row: &Value,
+) -> Result<bool, DbError> {
+    if let Some(project_id) = row_project_id(row) {
+        return Ok(scope.allows(Some(project_id), aliases));
     }
-    let detail = match db.room_detail(room_id, false) {
-        Ok(detail) => detail,
-        Err(DbError::NotFound { .. }) => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    let mut member_ids = Vec::new();
-    if let Some(members) = detail.get("members").and_then(Value::as_array) {
-        for member in members {
-            if let Some(bid) = member
-                .get("botId")
-                .or_else(|| member.get("id"))
-                .and_then(Value::as_str)
-                .or_else(|| member.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                member_ids.push(bid.to_string());
+    if let Some(bot_id) = non_empty_pointer(row, "/botId") {
+        return bot_in_scope(db, aliases, scope, bot_id);
+    }
+    match non_empty_pointer(row, "/sessionId") {
+        Some(session_id) => session_in_scope(db, aliases, scope, session_id),
+        None => Ok(false),
+    }
+}
+
+pub(crate) fn retain_rows_in_scope(
+    db: &DeskDb,
+    scope: &RecallProjectScope,
+    rows: &mut Vec<Value>,
+) -> Result<(), DbError> {
+    if !scope.is_restricted() {
+        return Ok(());
+    }
+    let aliases = Registry::aliases(db)?;
+    let mut kept = Vec::with_capacity(rows.len());
+    for row in rows.drain(..) {
+        if row_in_scope(db, &aliases, scope, &row)? {
+            kept.push(row);
+        }
+    }
+    *rows = kept;
+    Ok(())
+}
+
+pub(crate) fn filter_settings_value(
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    settings: &mut Value,
+) {
+    if !scope.is_restricted() {
+        return;
+    }
+    match settings {
+        Value::Object(fields) => {
+            for (key, child) in fields.iter_mut() {
+                if key == "projects"
+                    && let Value::Object(by_project) = child
+                {
+                    by_project.retain(|project_id, _| scope.allows(Some(project_id), aliases));
+                }
+                filter_settings_value(aliases, scope, child);
             }
         }
-    }
-    if member_ids.is_empty() {
-        return Ok(false);
-    }
-    for bid in member_ids {
-        if !bot_in_scope(db, aliases, scope, &bid)? {
-            return Ok(false);
+        Value::Array(items) => {
+            items.retain(|item| {
+                row_project_id(item)
+                    .is_none_or(|project_id| scope.allows(Some(project_id), aliases))
+            });
+            for item in items {
+                filter_settings_value(aliases, scope, item);
+            }
         }
+        _ => {}
     }
-    Ok(true)
 }
 
 fn non_empty_pointer<'a>(payload: &'a Value, pointer: &str) -> Option<&'a str> {
@@ -2020,36 +2129,38 @@ pub(crate) fn filter_af_state_value(
     let Some(obj) = af.as_object_mut() else {
         return;
     };
+    let allowed =
+        |project_id: Option<&str>| project_id.is_some_and(|id| scope.allows(Some(id), aliases));
     if let Some(projects) = obj.get_mut("projects").and_then(Value::as_array_mut) {
         projects.retain(|entry| {
-            entry
-                .get("id")
-                .or_else(|| entry.get("projectId"))
-                .and_then(Value::as_str)
-                .is_some_and(|pid| scope.allows(Some(pid), aliases))
+            allowed(non_empty_pointer(entry, "/id").or_else(|| row_project_id(entry)))
         });
     }
     for key in ["runs", "cards"] {
-        if let Some(arr) = obj.get_mut(key).and_then(Value::as_array_mut) {
-            arr.retain(|entry| {
-                entry
-                    .get("projectId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|pid| scope.allows(Some(pid), aliases))
-            });
+        if let Some(rows) = obj.get_mut(key).and_then(Value::as_array_mut) {
+            rows.retain(|entry| allowed(row_project_id(entry)));
         }
     }
-    if let Some(blocked) = obj
-        .get_mut("attach")
-        .and_then(Value::as_object_mut)
-        .and_then(|a| a.get_mut("blocked"))
-        .and_then(Value::as_array_mut)
-    {
-        blocked.retain(|entry| {
-            entry
-                .get("projectId")
-                .and_then(Value::as_str)
-                .is_some_and(|pid| scope.allows(Some(pid), aliases))
+    if let Some(scopes) = obj.get_mut("unregistered_scopes") {
+        *scopes = Value::Array(Vec::new());
+    }
+    let visible_runs: BTreeSet<String> = obj
+        .get("runs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| non_empty_pointer(entry, "/run").map(ToString::to_string))
+        .collect();
+    let Some(attach) = obj.get_mut("attach").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if let Some(active) = attach.get_mut("active_runs").and_then(Value::as_array_mut) {
+        active.retain(|run| run.as_str().is_some_and(|run| visible_runs.contains(run)));
+    }
+    if let Some(blocked) = attach.get_mut("blocked").and_then(Value::as_array_mut) {
+        blocked.retain(|entry| match row_project_id(entry) {
+            Some(project_id) => allowed(Some(project_id)),
+            None => non_empty_pointer(entry, "/run").is_some_and(|run| visible_runs.contains(run)),
         });
     }
 }

@@ -178,6 +178,10 @@ pub async fn handle_owner_transcript_search(
     let res = run_db(ctx.db, move |db| {
         let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
         let requested_project = req.project_id;
+        let stored_project = requested_project.clone().map(|mut id| {
+            aliases.storage_id(&mut id);
+            id
+        });
         if let Some(pid) = requested_project.as_deref()
             && !scope.allows(Some(pid), &aliases)
         {
@@ -199,7 +203,7 @@ pub async fn handle_owner_transcript_search(
             });
         }
         let search_scope = OwnerTranscriptSearchScope {
-            project_id: None,
+            project_id: stored_project.as_deref().filter(|_| !scope.is_restricted()),
             session_id: req.session_id.as_deref(),
             role: req.role.as_deref(),
             exclude_archived: req.exclude_archived,
@@ -209,14 +213,9 @@ pub async fn handle_owner_transcript_search(
             search_scope,
             req.limit,
             req.cursor,
-            |row_project_id| {
-                let allowed = scope.allows(row_project_id, &aliases);
-                let matches_requested = requested_project.as_deref().is_none_or(|req_pid| {
-                    row_project_id.is_some_and(|row_pid| {
-                        RecallProjectScope::same_project_id(req_pid, row_pid, &aliases)
-                    })
-                });
-                allowed && matches_requested
+            |project_id| {
+                !scope.is_restricted()
+                    || scope.allows_requested(requested_project.as_deref(), project_id, &aliases)
             },
         )?;
         for hit in &mut resp.hits {

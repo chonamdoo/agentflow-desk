@@ -1417,35 +1417,8 @@ async fn handle_workbench(
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
-    let scope = match recall_scope_for_request(ctx) {
-        Ok(scope) => scope,
-        Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
-    };
     let rest = path.strip_prefix("/sessions/")?;
     let (sid, sub) = rest.split_once('/')?;
-    if scope.is_restricted() {
-        let sid_check = sid.to_string();
-        let scope_check = scope.clone();
-        let check = run_db(ctx.db, move |db| {
-            let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
-            if !crate::mobile_project_scope::session_in_scope(
-                db,
-                &aliases,
-                &scope_check,
-                &sid_check,
-            )? {
-                return Err(DbError::NotFound {
-                    code: "session_not_found",
-                    message: format!("No session {sid_check}"),
-                });
-            }
-            Ok(())
-        })
-        .await;
-        if let Err(err) = check {
-            return Some(db_error_response(err, &b1));
-        }
-    }
     let diff_body = (sub == "diff" && *method == Method::POST).then(|| ctx.parse_json_or_empty());
     if let Some(Ok(body)) = &diff_body
         && matches!(body["kind"].as_str(), Some("turn" | "session"))
@@ -2193,35 +2166,23 @@ async fn handle_harness_qa_evidence(
     let b1 = ctx.as_batch1();
     let q = parse_query_map(ctx.raw_query);
 
-    let scope = match recall_scope_for_request(ctx) {
-        Ok(scope) => scope,
-        Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
-    };
-
     if path == "/harness-progress" && *method == Method::GET {
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let project_filter = q.get("projectId").filter(|s| !s.is_empty()).cloned();
         let provider_filter = q.get("provider").filter(|s| !s.is_empty()).cloned();
-        let scope_list = scope.clone();
         let res = run_db(ctx.db, move |db| {
+            let mut runs = db.list_harness_progress()?;
             let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
-            let runs = db.list_harness_progress()?;
-            let filtered: Vec<Value> = runs
-                .into_iter()
-                .filter(|r| {
-                    let row_pid = r.get("projectId").and_then(Value::as_str);
-                    let visible = !scope_list.is_restricted()
-                        || row_pid.is_some_and(|pid| scope_list.allows(Some(pid), &aliases));
-                    let pid_ok = project_filter.as_deref().is_none_or(|p| {
-                        row_pid
-                            .is_some_and(|rp| RecallProjectScope::same_project_id(p, rp, &aliases))
-                    });
-                    let prov_ok = provider_filter
-                        .as_deref()
-                        .is_none_or(|p| r.get("provider").and_then(Value::as_str) == Some(p));
-                    visible && pid_ok && prov_ok
-                })
-                .collect();
-            Ok(filtered)
+            runs.retain(|run| {
+                scope.allows_requested(
+                    project_filter.as_deref(),
+                    run.get("projectId").and_then(Value::as_str),
+                    &aliases,
+                ) && provider_filter
+                    .as_deref()
+                    .is_none_or(|p| run.get("provider").and_then(Value::as_str) == Some(p))
+            });
+            Ok(runs)
         })
         .await;
         return Some(match res {
@@ -2251,22 +2212,14 @@ async fn handle_harness_qa_evidence(
             return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", "Invalid runId"));
         }
         let rid = run_id.to_string();
-        let scope_one = scope.clone();
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let res = run_db(ctx.db, move |db| {
-            let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
-            let snapshot = db.get_harness_progress(&rid)?;
-            if scope_one.is_restricted()
-                && !snapshot
-                    .get("projectId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|pid| scope_one.allows(Some(pid), &aliases))
-            {
-                return Err(DbError::NotFound {
-                    code: "run_not_found",
-                    message: format!("Harness progress not found: {rid}"),
-                });
-            }
-            Ok(snapshot)
+            let mut found = vec![db.get_harness_progress(&rid)?];
+            crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut found)?;
+            found.pop().ok_or_else(|| DbError::NotFound {
+                code: "harness_progress_not_found",
+                message: format!("Harness progress not found for run {rid}"),
+            })
         })
         .await;
         return Some(match res {
@@ -2276,6 +2229,11 @@ async fn handle_harness_qa_evidence(
             Err(err) => db_error_response(err, &b1),
         });
     }
+
+    let scope = match recall_scope_for_request(ctx) {
+        Ok(scope) => scope,
+        Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+    };
 
     if path == "/qa-evidence" {
         if *method == Method::GET {

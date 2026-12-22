@@ -3929,8 +3929,8 @@ async fn handle_http_request(
             crate::approved_recall::RecallProjectScope::from_allowed(Some(
                 verified.allowed_project_ids,
             ))
-        } else if mobile_bearer {
-            match crate::approved_recall::recall_scope_for_bearer(
+        } else {
+            match crate::mobile_project_guard::mobile_session_scope(
                 &auth_parts.actor,
                 bearer_token(&parts),
                 |token| state.batch2_state.verify_cds_token(token),
@@ -3943,8 +3943,6 @@ async fn handle_http_request(
                     ));
                 }
             }
-        } else {
-            crate::approved_recall::RecallProjectScope::Unrestricted
         };
         if auth_parts.decoded_path == "/ws/pty" && ws_project_scope.is_restricted() {
             let denial = json_error_opts(
@@ -3985,6 +3983,7 @@ async fn handle_http_request(
                         )
                     })
                     .flatten(),
+                project_scope: ws_project_scope,
                 subagent_control: (auth_parts.decoded_path == "/ws")
                     .then(|| {
                         build_ws_subagent_control(
@@ -3997,7 +3996,6 @@ async fn handle_http_request(
                         )
                     })
                     .flatten(),
-                project_scope: ws_project_scope,
                 owner: crate::oncall_repro::is_owner_approval_actor(&auth_parts.actor),
                 parts: &parts,
                 decoded_path: &auth_parts.decoded_path,
@@ -4209,6 +4207,40 @@ async fn dispatch_authenticated(
     args: OwnedDispatchArgs,
     state: &Arc<ServerState>,
 ) -> Result<Response<BoxBody>, std::io::Error> {
+    if args.proxy_only {
+        return Box::pin(dispatch_in_request_scope(args, state)).await;
+    }
+    let authorized =
+        crate::mobile_project_guard::authorize(crate::mobile_project_guard::GuardedRequest {
+            parts: &args.parts,
+            path: &args.decoded_path,
+            actor: &args.actor,
+            handler_bearer: bearer_token(&args.parts),
+            db: state.db.as_ref(),
+            b2: &state.batch2_state,
+            csp_host: args.csp_host.as_deref(),
+            skip_csp: args.skip_csp,
+        })
+        .await;
+    match authorized {
+        Ok(scope) => {
+            crate::mobile_project_guard::with_request_scope(
+                scope,
+                Box::pin(dispatch_in_request_scope(args, state)),
+            )
+            .await
+        }
+        Err(denial) => Ok(finalize_local_response(
+            attach_cookie(*denial, args.set_cookie),
+            args.parts.method == Method::HEAD,
+        )),
+    }
+}
+
+async fn dispatch_in_request_scope(
+    args: OwnedDispatchArgs,
+    state: &Arc<ServerState>,
+) -> Result<Response<BoxBody>, std::io::Error> {
     let OwnedDispatchArgs {
         parts,
         body_bytes,
@@ -4354,33 +4386,6 @@ async fn dispatch_authenticated(
         ));
     }
 
-    let batch1_recall_scope =
-        crate::approved_recall::recall_scope_for_bearer(&actor, bearer_token(&parts), |token| {
-            state.batch2_state.verify_cds_token(token)
-        });
-    if !proxy_only
-        && matches!(parts.method, Method::GET | Method::HEAD)
-        && decoded_path.starts_with("/api/")
-        && batch1_recall_scope
-            .as_ref()
-            .is_ok_and(crate::approved_recall::RecallProjectScope::is_restricted)
-        && crate::mobile_project_scope::classify_mobile_read_route(&decoded_path).is_none()
-    {
-        return Ok(finalize_local_response(
-            attach_cookie(
-                json_error_opts(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    "This endpoint is not permitted for a project-scoped mobile session.",
-                    csp_host_ref,
-                    skip_csp,
-                ),
-                set_cookie,
-            ),
-            parts.method == Method::HEAD,
-        ));
-    }
-
     if !proxy_only && let Some(data_dir) = state.data_dir.as_ref() {
         if let Some(resp) = try_handle_hill_climb_runs(
             &parts.method,
@@ -4461,7 +4466,6 @@ async fn dispatch_authenticated(
                 raw_query: parts.uri.query(),
                 headers: &parts.headers,
                 body: &body_bytes,
-                recall_scope: batch1_recall_scope.clone(),
             };
             if let Some(outcome) =
                 try_handle_batch4_http(&parts.method, &decoded_path, &batch4_ctx).await
@@ -4505,6 +4509,11 @@ async fn dispatch_authenticated(
                 }
             }
         }
+        let batch1_recall_scope = crate::approved_recall::recall_scope_for_bearer(
+            &actor,
+            bearer_token(&parts),
+            |token| state.batch2_state.verify_cds_token(token),
+        );
         let ws_connection_id =
             crate::subagent_control::extract_connection_id_header(&parts.headers);
         let batch1_subagent_control = ws_connection_id.as_deref().and_then(|connection_id| {

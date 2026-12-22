@@ -1038,8 +1038,6 @@ pub fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         return !allowed;
     }
     if matches_path_prefix(path, "/api/qa-node")
-        || matches_path_prefix(path, "/api/qa/browser")
-        || matches_path_prefix(path, "/api/qa/mobile")
         || matches_path_prefix(path, "/mcp")
         || matches_path_prefix(path, "/runner")
         || matches_path_prefix(path, "/ws/browser-host")
@@ -1056,7 +1054,6 @@ pub fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         || matches_path_prefix(path, "/api/studios/backup")
         || matches_path_prefix(path, "/api/lsp")
         || is_provider_update_path(path)
-        || is_provider_history_path(path)
     {
         return true;
     }
@@ -1134,14 +1131,6 @@ fn is_provider_update_path(path: &str) -> bool {
     };
     let mut parts = rest.split('/');
     matches!(parts.next(), Some(id) if !id.is_empty()) && matches!(parts.next(), Some("update"))
-}
-
-fn is_provider_history_path(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("/api/providers/") else {
-        return false;
-    };
-    let mut parts = rest.split('/');
-    matches!(parts.next(), Some(id) if !id.is_empty()) && matches!(parts.next(), Some("history"))
 }
 
 fn is_bot_result_checklist_mutation_path(method: &Method, path: &str) -> bool {
@@ -1285,6 +1274,13 @@ pub(crate) fn trim_http_header_bytes(bytes: &[u8]) -> &[u8] {
         .rposition(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
         .map_or(start, |idx| idx + 1);
     &bytes[start..end]
+}
+
+pub(crate) fn presented_bearer(parts: &Parts) -> Option<String> {
+    match extract_bearer_header(parts, false) {
+        BearerHeader::Present(bearer) => bearer,
+        BearerHeader::Absent => None,
+    }
 }
 
 fn extract_bearer_header(parts: &Parts, is_ws_upgrade: bool) -> BearerHeader {

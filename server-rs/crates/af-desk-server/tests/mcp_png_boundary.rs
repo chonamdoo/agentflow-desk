@@ -472,7 +472,6 @@ async fn c05_end_to_end_http_mcp_redacts_forged_image_secret_in_tool_response() 
         raw_query: None,
         headers: &headers,
         body: &body,
-        recall_scope: Ok(af_desk_server::approved_recall::RecallProjectScope::Unrestricted),
     };
 
     let resp = handle(&Method::POST, &ctx).await;

@@ -137,7 +137,6 @@ pub struct Batch4HttpContext<'a> {
     pub raw_query: Option<&'a str>,
     pub headers: &'a http::HeaderMap,
     pub body: &'a [u8],
-    pub recall_scope: crate::approved_recall::RecallScope,
 }
 
 pub enum Batch4HttpOutcome {

@@ -1610,10 +1610,7 @@ pub async fn handle_route(
 ) -> Option<Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
     if *method == Method::GET && trimmed == "/tool-approvals" {
-        let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
-            Ok(scope) => scope,
-            Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
-        };
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let q = parse_query_map(ctx.raw_query);
         let session_filter = q
             .get("sessionId")
@@ -1682,10 +1679,6 @@ pub async fn handle_route(
             && let Some(raw_sid) = rest.strip_suffix("/tool-approvals")
             && !raw_sid.contains('/')
         {
-            let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
-                Ok(scope) => scope,
-                Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
-            };
             let session_id = try_decode_uri_component(raw_sid);
             if session_id.trim().is_empty() {
                 return Some(ctx.err(
@@ -1693,25 +1686,6 @@ pub async fn handle_route(
                     "invalid_session_id",
                     "Invalid session id",
                 ));
-            }
-            if scope.is_restricted() {
-                let sid_check = session_id.clone();
-                let check = run_db(ctx.db, move |d| {
-                    let aliases = crate::features::read_api::registry::Registry::aliases(d)?;
-                    if !crate::mobile_project_scope::session_in_scope(
-                        d, &aliases, &scope, &sid_check,
-                    )? {
-                        return Err(af_desk_db::DbError::NotFound {
-                            code: "session_not_found",
-                            message: format!("No session {sid_check}"),
-                        });
-                    }
-                    Ok(())
-                })
-                .await;
-                if let Err(err) = check {
-                    return Some(db_error_response(err, &b1));
-                }
             }
             let q = parse_query_map(ctx.raw_query);
             let status_filter = q
@@ -2226,8 +2200,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_user_question_waiter_drop_by_turn_expiry_attributes_cancelled_not_user_denied()
-    {
+    async fn request_user_question_waiter_drop_by_turn_expiry_attributes_cancelled_not_user_denied() {
         let db = Arc::new(
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
                 .expect("open memory db"),

@@ -129,29 +129,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     if path == "/af/retro/incidents" {
-        let scope = match &ctx.recall_scope {
-            Ok(scope) => scope.clone(),
-            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-        };
-        let mut tracking = read_incident_tracking(ctx.data_dir);
-        if scope.is_restricted() {
-            let res = run_db(ctx.db, move |db| {
-                let aliases = Registry::aliases(db)?;
-                if let Some(map) = tracking.as_object_mut() {
-                    map.retain(|_, val| {
-                        val.get("projectId")
-                            .and_then(Value::as_str)
-                            .is_some_and(|pid| scope.allows(Some(pid), &aliases))
-                    });
-                }
-                Ok(tracking)
-            })
-            .await;
-            tracking = match res {
-                Ok(v) => v,
-                Err(err) => return Some(db_error_response(err, ctx)),
-            };
-        }
+        let tracking = read_incident_tracking(ctx.data_dir);
         let count = tracking.as_object().map(|m| m.len()).unwrap_or(0);
         return Some(json_response_opts(
             StatusCode::OK,
@@ -166,10 +144,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     if path == "/artifacts" {
-        let scope = match &ctx.recall_scope {
-            Ok(scope) => scope.clone(),
-            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-        };
+        let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
         let q = parse_query_map(ctx.raw_query);
         let session_id = q.get("sessionId").cloned();
         let project_id = q.get("projectId").cloned();
@@ -213,10 +188,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     if let Some(rest) = path.strip_prefix("/artifacts/") {
-        let scope = match &ctx.recall_scope {
-            Ok(scope) => scope.clone(),
-            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-        };
+        let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
         if let Some(id) = rest.strip_suffix("/meta") {
             if id.is_empty() || id.contains('/') {
                 return None;

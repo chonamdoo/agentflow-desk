@@ -245,21 +245,6 @@ pub async fn handle(
             registry.storage_id(&mut id);
             match (method, parts.next()) {
                 (&Method::GET | &Method::HEAD, Some("config-diagnostics")) => {
-                    let scope = match &b1.recall_scope {
-                        Ok(scope) => scope.clone(),
-                        Err(err) => {
-                            return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp));
-                        }
-                    };
-                    if scope.is_restricted() && !scope.allows(Some(&id), &registry) {
-                        return Some(db_error_response(
-                            af_desk_db::DbError::NotFound {
-                                code: "project_not_found",
-                                message: format!("No project {id}"),
-                            },
-                            &b1,
-                        ));
-                    }
                     let project = match run_db(ctx.db, move |db| db.get_project(&id)).await {
                         Ok(proj) => proj,
                         Err(err) => return Some(db_error_response(err, &b1)),
@@ -610,7 +595,7 @@ pub async fn handle(
         })
         .await;
         return Some(match res {
-            Ok(settings) => {
+            Ok(mut settings) => {
                 ctx.state
                     .provider_update
                     .sync_auto_update_consent_from_settings(&data_dir, &settings, "owner");
@@ -620,6 +605,18 @@ pub async fn handle(
                     srv.lsp_manager
                         .on_settings_patched(lsp_patch.as_ref())
                         .await;
+                }
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
+                if scope.is_restricted() {
+                    let aliases = match run_db(ctx.db, Registry::aliases).await {
+                        Ok(aliases) => aliases,
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    };
+                    crate::mobile_project_scope::filter_settings_value(
+                        &aliases,
+                        &scope,
+                        &mut settings,
+                    );
                 }
                 json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
             }

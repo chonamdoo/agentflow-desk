@@ -1785,7 +1785,6 @@ mod tests {
             raw_query: None,
             headers: &headers,
             body: &body,
-            recall_scope: Ok(crate::approved_recall::RecallProjectScope::Unrestricted),
         };
         let resp = handle(&Method::POST, &ctx).await;
         let status = resp.status();

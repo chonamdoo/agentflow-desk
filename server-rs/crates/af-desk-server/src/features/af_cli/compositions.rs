@@ -460,10 +460,7 @@ pub async fn handle(
 ) -> Option<Response<Full<Bytes>>> {
     if path == "/af/compositions" && *method == Method::GET {
         let b1 = ctx.as_batch1();
-        let scope = match &b1.recall_scope {
-            Ok(scope) => scope.clone(),
-            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-        };
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let q = parse_query_map(ctx.raw_query);
         let project_id = q.get("project").map(String::as_str).unwrap_or("");
         if scope.is_restricted() {
@@ -515,10 +512,7 @@ pub async fn handle(
         return match *method {
             Method::GET => {
                 let b1 = ctx.as_batch1();
-                let scope = match &b1.recall_scope {
-                    Ok(scope) => scope.clone(),
-                    Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-                };
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
                 let q = parse_query_map(ctx.raw_query);
                 let project_id = q.get("project").map(String::as_str).unwrap_or("");
                 if scope.is_restricted() {

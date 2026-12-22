@@ -1163,10 +1163,7 @@ async fn handle_automations(
     if path == "/automations" {
         return match *method {
             Method::GET => {
-                let scope = match &b1.recall_scope {
-                    Ok(scope) => scope.clone(),
-                    Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-                };
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
                 let q = parse_query_map(ctx.raw_query);
                 let bot_filter = q
                     .get("botId")
@@ -1627,10 +1624,7 @@ async fn handle_automations(
     }
 
     if path == "/automations/export" && *method == Method::GET {
-        let scope = match &b1.recall_scope {
-            Ok(scope) => scope.clone(),
-            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-        };
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let project_filter = parse_query_map(ctx.raw_query).remove("projectId");
         let token = ctx.install_token.to_owned();
         let res = run_db(ctx.db, move |db| {
@@ -1671,10 +1665,7 @@ async fn handle_automations(
         ));
     }
     if path == "/automations/upcoming" && matches!(*method, Method::GET | Method::HEAD) {
-        let scope = match &b1.recall_scope {
-            Ok(scope) => scope.clone(),
-            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-        };
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let q = parse_query_map(ctx.raw_query);
         let project_id = q
             .get("projectId")
@@ -1738,10 +1729,7 @@ async fn handle_automations(
         ));
     }
     if path == "/automations/runs" && *method == Method::GET {
-        let scope = match &b1.recall_scope {
-            Ok(scope) => scope.clone(),
-            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-        };
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let q = parse_query_map(ctx.raw_query);
         let limit = q
             .get("limit")
@@ -1867,10 +1855,7 @@ async fn handle_automations(
             });
         }
         if !rest.contains('/') && *method == Method::GET {
-            let scope = match &b1.recall_scope {
-                Ok(scope) => scope.clone(),
-                Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-            };
+            let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
             let run_id = rest.to_string();
             let res = run_db(ctx.db, move |db| {
                 let aliases = Registry::aliases(db)?;
@@ -1922,10 +1907,6 @@ async fn handle_automations(
         if pid.is_empty() || pid.contains('/') {
             return None;
         }
-        let scope = match &b1.recall_scope {
-            Ok(scope) => scope.clone(),
-            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-        };
         let mut project_id = match decode_path_id(pid, "Project id", false, ctx) {
             Ok(v) => v,
             Err(resp) => return Some(*resp),
@@ -1943,12 +1924,6 @@ async fn handle_automations(
                 };
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
-                    if scope.is_restricted() && !scope.allows(Some(&project_id), &aliases) {
-                        return Err(DbError::NotFound {
-                            code: "project_not_found",
-                            message: format!("No project {project_id}"),
-                        });
-                    }
                     aliases.storage_id(&mut project_id);
                     let mut settings = match enabled {
                         Some(enabled) => {
@@ -2008,10 +1983,7 @@ async fn handle_automations(
         let sub = parts.next();
         match (method, sub) {
             (&Method::GET, None) => {
-                let scope = match &b1.recall_scope {
-                    Ok(scope) => scope.clone(),
-                    Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-                };
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
                 let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
@@ -2397,10 +2369,7 @@ async fn handle_automations(
                 });
             }
             (&Method::GET, Some("export")) => {
-                let scope = match &b1.recall_scope {
-                    Ok(scope) => scope.clone(),
-                    Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-                };
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
                 let token = ctx.install_token.to_owned();
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
@@ -2614,6 +2583,15 @@ async fn find_pr_and_project(
     }
     let scope_db = scope.clone();
     let (mut pr, project) = run_db(ctx.db, move |db| {
+        if !scope_db.is_restricted() {
+            let pr = db.find_github_pr(&pr_ref, project_id.as_deref())?;
+            let project = pr
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(|pid| db.get_project(pid))
+                .transpose()?;
+            return Ok((pr, project));
+        }
         let db_aliases = Registry::aliases(db)?;
         let pr = db.find_github_pr_scoped(&pr_ref, project_id.as_deref(), |row_pid, eff_pid| {
             let visible = scope_db.allows(Some(row_pid), &db_aliases);
@@ -2721,10 +2699,6 @@ async fn handle_github(
         && !sid.contains('/')
         && is_get
     {
-        let scope = match &b1.recall_scope {
-            Ok(scope) => scope.clone(),
-            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-        };
         let session_id = match decode_path_id(sid, "Session id", false, ctx) {
             Ok(v) => v,
             Err(resp) => return Some(*resp),
@@ -2733,19 +2707,6 @@ async fn handle_github(
             gh.connection_status(),
             run_db(ctx.db, move |db| {
                 let aliases = Registry::aliases(db)?;
-                if scope.is_restricted()
-                    && !crate::mobile_project_scope::session_in_scope(
-                        db,
-                        &aliases,
-                        &scope,
-                        &session_id,
-                    )?
-                {
-                    return Err(DbError::NotFound {
-                        code: "session_not_found",
-                        message: format!("No session {session_id}"),
-                    });
-                }
                 let mut links = db.list_session_github(&session_id)?;
                 if let Some(pr) = links.get_mut("pr") {
                     public_github_record(&aliases, pr);
@@ -2768,10 +2729,7 @@ async fn handle_github(
     }
 
     if let Some(pr_rest) = path.strip_prefix("/prs/") {
-        let scope = match &b1.recall_scope {
-            Ok(scope) => scope.clone(),
-            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-        };
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let aliases = match run_db(ctx.db, Registry::aliases).await {
             Ok(aliases) => aliases,
             Err(err) => return Some(db_error_response(err, &b1)),
@@ -2943,10 +2901,6 @@ async fn handle_github(
         if pid.contains('/') {
             return Some(gh_bad_req("Project id is invalid", ctx));
         }
-        let scope = match &b1.recall_scope {
-            Ok(scope) => scope.clone(),
-            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-        };
         let project_id = match decode_path_id(pid, "Project id", false, ctx) {
             Ok(v) => v,
             Err(resp) => return Some(*resp),
@@ -2955,15 +2909,6 @@ async fn handle_github(
             Ok(aliases) => aliases,
             Err(err) => return Some(db_error_response(err, &b1)),
         };
-        if scope.is_restricted() && !scope.allows(Some(&project_id), &aliases) {
-            return Some(db_error_response(
-                DbError::NotFound {
-                    code: "project_not_found",
-                    message: format!("No project {project_id}"),
-                },
-                &b1,
-            ));
-        }
         let mut project_id = project_id;
         aliases.storage_id(&mut project_id);
         if sub == "/sync" && *method == Method::POST {
@@ -3234,25 +3179,26 @@ async fn handle_qa(
 ) -> Option<Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
     if path == "/qa/nodes" && *method == Method::GET {
-        let scope = match &b1.recall_scope {
-            Ok(scope) => scope.clone(),
-            Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-        };
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let res = run_db(ctx.db, move |db| {
             let mut val = db.list_qa_nodes()?;
             if scope.is_restricted() {
                 let aliases = Registry::aliases(db)?;
+                let mut any_online = false;
                 if let Some(nodes) = val.get_mut("nodes").and_then(Value::as_array_mut) {
-                    nodes.retain(|node| {
-                        node.get("projectIds")
-                            .and_then(Value::as_array)
-                            .is_some_and(|ids| {
-                                ids.iter()
-                                    .filter_map(Value::as_str)
-                                    .any(|pid| scope.allows(Some(pid), &aliases))
-                            })
+                    nodes.retain_mut(|node| {
+                        let Some(ids) = node.get_mut("projectIds").and_then(Value::as_array_mut)
+                        else {
+                            return false;
+                        };
+                        ids.retain(|id| scope.allows(id.as_str(), &aliases));
+                        !ids.is_empty()
                     });
+                    any_online = nodes
+                        .iter()
+                        .any(|node| node.get("online").and_then(Value::as_bool) == Some(true));
                 }
+                val["anyOnline"] = json!(any_online);
             }
             Ok(val)
         })
@@ -3277,13 +3223,8 @@ async fn handle_qa(
                     let mut list = db.list_qa_requests()?;
                     list.retain(|item| {
                         let row_pid = item.get("projectId").and_then(Value::as_str);
-                        let visible = row_pid.is_some_and(|pid| scope.allows(Some(pid), &aliases));
-                        let matches_requested = project_id.as_deref().is_none_or(|req_pid| {
-                            row_pid.is_some_and(|pid| {
-                                RecallProjectScope::same_project_id(req_pid, pid, &aliases)
-                            })
-                        });
-                        visible && matches_requested
+                        row_pid.is_some()
+                            && scope.allows_requested(project_id.as_deref(), row_pid, &aliases)
                     });
                     Ok(list)
                 })

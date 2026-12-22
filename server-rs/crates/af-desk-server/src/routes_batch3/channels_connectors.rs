@@ -631,7 +631,22 @@ async fn handle_channels(
             });
         }
         (&Method::GET, "/pairings") => {
-            let res = run_db(ctx.db, |db| db.list_channel_pairings()).await;
+            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let res = run_db(ctx.db, move |db| {
+                let mut list = db.list_channel_pairings()?;
+                if scope.is_restricted() {
+                    let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                    let visible = |projects: &Option<Vec<String>>| {
+                        projects.as_ref().is_some_and(|ids| {
+                            !ids.is_empty() && ids.iter().all(|id| scope.allows(Some(id), &aliases))
+                        })
+                    };
+                    list.pairings.retain(|row| visible(&row.allowed_projects));
+                    list.pending.retain(|row| visible(&row.allowed_projects));
+                }
+                Ok(list)
+            })
+            .await;
             return Some(match res {
                 Ok(list) => json_response_opts(
                     StatusCode::OK,
@@ -1267,9 +1282,31 @@ async fn handle_connectors(
                 Ok(g) => g,
                 Err(resp) => return Some(resp),
             };
-            let res = run_db(ctx.db, |db| {
-                let connectors = db.list_connectors_rich()?;
-                let mcp_connectors = db.list_mcp_connector_summaries()?;
+            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let res = run_db(ctx.db, move |db| {
+                let mut connectors = db.list_connectors_rich()?;
+                let mut mcp_connectors = db.list_mcp_connector_summaries()?;
+                if scope.is_restricted() {
+                    crate::mobile_project_scope::retain_rows_in_scope(
+                        db,
+                        &scope,
+                        &mut mcp_connectors,
+                    )?;
+                    let mut bots = db.list_bots()?;
+                    crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut bots)?;
+                    let mut bound = std::collections::HashMap::<String, u64>::new();
+                    for bot_id in bots.iter().filter_map(|bot| bot["botId"].as_str()) {
+                        for binding in db.list_bot_channel_bindings(bot_id)? {
+                            if let Some(id) = binding["connectorId"].as_str() {
+                                *bound.entry(id.to_string()).or_default() += 1;
+                            }
+                        }
+                    }
+                    for connector in &mut connectors {
+                        connector.bound_bot_count =
+                            bound.get(&connector.id).copied().unwrap_or_default();
+                    }
+                }
                 Ok((connectors, mcp_connectors))
             })
             .await;
@@ -1309,25 +1346,9 @@ async fn handle_connectors(
     if let Some(rest) = sub.strip_prefix("/bots/") {
         let segs: Vec<&str> = rest.split('/').collect();
         if segs.len() == 2 && segs[1] == "bindings" && *method == Method::GET {
-            let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
-                Ok(scope) => scope,
-                Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
-            };
             let bid = segs[0].to_string();
             let bid_resp = bid.clone();
-            let res = run_db(ctx.db, move |db| {
-                if scope.is_restricted() {
-                    let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
-                    if !crate::mobile_project_scope::bot_in_scope(db, &aliases, &scope, &bid)? {
-                        return Err(af_desk_db::DbError::NotFound {
-                            code: "bot_not_found",
-                            message: format!("Bot '{bid}' not found"),
-                        });
-                    }
-                }
-                db.list_bot_channel_bindings(&bid)
-            })
-            .await;
+            let res = run_db(ctx.db, move |db| db.list_bot_channel_bindings(&bid)).await;
             return Some(match res {
                 Ok(bindings) => json_response_opts(
                     StatusCode::OK,

@@ -54,10 +54,7 @@ pub struct FolderFilesResponse {
 }
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
-    let scope = match &ctx.recall_scope {
-        Ok(scope) => scope.clone(),
-        Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-    };
+    let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
     if path == "/projects" {
         let q = parse_query_map(ctx.raw_query);
         let include_archived = q.get("archived").is_some_and(|v| v == "true");
@@ -88,29 +85,6 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         return None;
     }
     let sub = parts.next();
-    if scope.is_restricted()
-        && matches!(
-            sub,
-            None | Some("sessions/archived" | "review-outcomes" | "files" | "checks" | "commands")
-        )
-    {
-        let check_id = id.clone();
-        let check_scope = scope.clone();
-        let res = run_db(ctx.db, move |db| {
-            let aliases = Registry::aliases(db)?;
-            if !check_scope.allows(Some(&check_id), &aliases) {
-                return Err(af_desk_db::DbError::NotFound {
-                    code: "project_not_found",
-                    message: format!("No project {check_id}"),
-                });
-            }
-            Ok(())
-        })
-        .await;
-        if let Err(err) = res {
-            return Some(db_error_response(err, ctx));
-        }
-    }
 
     match sub {
         None => {
@@ -296,10 +270,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
 }
 
 pub async fn handle_global_commands(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> {
-    let scope = match &ctx.recall_scope {
-        Ok(scope) => scope.clone(),
-        Err(err) => return err.clone().into_response(ctx.csp_host, ctx.skip_csp),
-    };
+    let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
     let q = parse_query_map(ctx.raw_query);
     let project_id = q
         .get("projectId")

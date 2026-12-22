@@ -54,6 +54,10 @@ impl RecallProjectScope {
         }
     }
 
+    pub(crate) fn nothing() -> Self {
+        Self::Projects(Vec::new())
+    }
+
     pub(crate) fn is_restricted(&self) -> bool {
         matches!(self, Self::Projects(_))
     }
@@ -90,6 +94,21 @@ impl RecallProjectScope {
         let mut b_stored = b.to_string();
         aliases.storage_id(&mut b_stored);
         a_stored == b_stored
+    }
+
+    pub(crate) fn allows_requested(
+        &self,
+        requested: Option<&str>,
+        project_id: Option<&str>,
+        aliases: &Registry,
+    ) -> bool {
+        if !self.is_restricted() {
+            return requested.is_none_or(|wanted| project_id == Some(wanted));
+        }
+        self.allows(project_id, aliases)
+            && requested.is_none_or(|wanted| {
+                project_id.is_some_and(|id| Self::same_project_id(wanted, id, aliases))
+            })
     }
 
     pub(crate) fn project_filter(

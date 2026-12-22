@@ -28,10 +28,7 @@ pub(crate) fn insert_attach_state(af: &mut Value, view: Option<&dyn AfAttachRead
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
     match path {
         "/snapshot" => {
-            let scope = match &ctx.recall_scope {
-                Ok(scope) => scope.clone(),
-                Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-            };
+            let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
             let data_dir = ctx.data_dir.to_path_buf();
             let version = ctx.version.to_string();
             let host_mode = ctx.host_mode;
@@ -43,14 +40,19 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let af_view = ctx.af_attach.clone();
             let res = run_db(ctx.db, move |db| {
                 let seq = db.head_seq()?;
-                let settings =
+                let mut settings =
                     try_read_settings_json_with_reply_style(&data_dir, reply_style_available)?;
                 let matrix = crate::policy_api::execution_matrix(
                     db, &data_dir, &settings, host_mode, grant,
                 )?;
                 let mut sessions = db.snapshot_sessions()?;
                 let mut archived_counts = db.archived_session_counts()?;
-                let mut inbox = db.list_inbox(Some("open"), None, 500)?;
+                let inbox_limit = if scope.is_restricted() {
+                    usize::MAX
+                } else {
+                    500
+                };
+                let mut inbox = db.list_inbox(Some("open"), None, inbox_limit)?;
                 let af_inbox_version = af_view.as_deref().map(|view| {
                     let (computed, version) = view.versioned_inbox();
                     inbox.extend(computed);
@@ -69,7 +71,13 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     })
                     .unwrap_or(false);
                 let (mut automations, mut scheduled) = if automations_enabled {
-                    let records = db.list_automations()?;
+                    let mut records = db.list_automations()?;
+                    if scope.is_restricted() {
+                        let aliases = super::registry::Registry::aliases(db)?;
+                        records.retain(|record| {
+                            scope.allows(record.target["projectId"].as_str(), &aliases)
+                        });
+                    }
                     let scheduled = crate::automations_catalog::upcoming_for_automations(
                         db, &records, None, 20,
                     )?;
@@ -94,7 +102,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     }
                     None => Vec::new(),
                 };
-                let runners = db.list_runners()?;
+                let mut runners = db.list_runners()?;
                 let home_runner = runners.iter().find(|r| r.is_home);
                 let runner_status = match home_runner {
                     Some(r) => json!({
@@ -158,19 +166,19 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     archived_counts.retain(|pid, _| scope.allows(Some(pid), &registry));
                     pms.retain(|pid, _| scope.allows(Some(pid), &registry));
                     orchestrator = None;
-                    automations.retain(|automation| {
-                        automation
-                            .pointer("/target/projectId")
-                            .and_then(Value::as_str)
-                            .is_some_and(|pid| scope.allows(Some(pid), &registry))
+                    inbox.truncate(500);
+                    let visible_sessions: std::collections::HashSet<&str> =
+                        sessions.iter().map(|session| session.id.as_str()).collect();
+                    runners.retain(|runner| match (&runner.project_id, &runner.session_id) {
+                        (Some(project_id), _) => scope.allows(Some(project_id), &registry),
+                        (None, Some(session_id)) => visible_sessions.contains(session_id.as_str()),
+                        (None, None) => true,
                     });
-                    if let Some(rows) = scheduled.as_array_mut() {
-                        rows.retain(|row| {
-                            row.get("projectId")
-                                .and_then(Value::as_str)
-                                .is_some_and(|pid| scope.allows(Some(pid), &registry))
-                        });
-                    }
+                    crate::mobile_project_scope::filter_settings_value(
+                        &registry,
+                        &scope,
+                        &mut settings,
+                    );
                     if let Some(af) = af_state.as_mut() {
                         crate::mobile_project_scope::filter_af_state_value(&registry, &scope, af);
                     }
@@ -228,10 +236,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             })
         }
         "/activity" => {
-            let scope = match &ctx.recall_scope {
-                Ok(scope) => scope.clone(),
-                Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-            };
+            let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
             let res = run_db(ctx.db, move |db| {
                 if scope.is_restricted() {
                     let aliases = super::registry::Registry::aliases(db)?;
@@ -249,10 +254,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             })
         }
         "/af/state" => {
-            let scope = match &ctx.recall_scope {
-                Ok(scope) => scope.clone(),
-                Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
-            };
+            let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
             let projection = ProjectionReader::for_data_dir(ctx.data_dir);
             let machine_state_root = std::env::var("AGENT_FLOW_STATE_ROOT")
                 .ok()
@@ -286,25 +288,31 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             ))
         }
         "/settings" => {
+            let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
             let reply_style_available = ctx.capability_probe.personal_reply_style_state()
                 == crate::capability::State::Available;
-            Some(
-                match try_read_settings_json_with_reply_style(ctx.data_dir, reply_style_available) {
-                    Ok(settings) => {
-                        let locale = read_ui_locale(&settings);
-                        let mut resp = json_response_opts(
-                            StatusCode::OK,
-                            &settings,
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        );
-                        resp.headers_mut()
-                            .insert(CONTENT_LANGUAGE, HeaderValue::from_static(locale));
-                        resp
-                    }
-                    Err(err) => db_error_response(err, ctx),
-                },
-            )
+            let mut settings =
+                try_read_settings_json_with_reply_style(ctx.data_dir, reply_style_available);
+            if scope.is_restricted()
+                && let Ok(value) = &mut settings
+            {
+                let aliases = match run_db(ctx.db, super::registry::Registry::aliases).await {
+                    Ok(aliases) => aliases,
+                    Err(err) => return Some(db_error_response(err, ctx)),
+                };
+                crate::mobile_project_scope::filter_settings_value(&aliases, &scope, value);
+            }
+            Some(match settings {
+                Ok(settings) => {
+                    let locale = read_ui_locale(&settings);
+                    let mut resp =
+                        json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp);
+                    resp.headers_mut()
+                        .insert(CONTENT_LANGUAGE, HeaderValue::from_static(locale));
+                    resp
+                }
+                Err(err) => db_error_response(err, ctx),
+            })
         }
         _ => None,
     }

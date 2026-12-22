@@ -2550,29 +2550,7 @@ pub(crate) async fn handle(
         (&Method::POST, "handoff") => run_handoff_or_review(ctx, &sid, DerivedKind::Handoff).await,
         (&Method::POST, "review") => run_handoff_or_review(ctx, &sid, DerivedKind::Review).await,
         (&Method::POST, "promote") => run_promote(ctx, &sid).await,
-        (&Method::GET, "checkpoints") => {
-            let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
-                Ok(scope) => scope,
-                Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
-            };
-            if scope.is_restricted() {
-                let sid_check = sid.clone();
-                let allowed = run_db(ctx.db, move |db| {
-                    let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
-                    crate::mobile_project_scope::session_in_scope(db, &aliases, &scope, &sid_check)
-                })
-                .await
-                .unwrap_or(false);
-                if !allowed {
-                    return Some(ctx.err(
-                        StatusCode::NOT_FOUND,
-                        "session_not_found",
-                        &format!("No session {sid}"),
-                    ));
-                }
-            }
-            run_get_checkpoints(ctx, &sid).await
-        }
+        (&Method::GET, "checkpoints") => run_get_checkpoints(ctx, &sid).await,
         (&Method::POST, "restore") => run_restore(ctx, &sid).await,
         _ => return None,
     };

@@ -154,29 +154,13 @@ pub async fn serve_socket(
     raw_query: Option<String>,
     socket: SocketContext,
 ) {
-    let SocketContext {
-        data_dir,
-        personal,
-        subagent_control,
-        project_scope,
-    } = socket;
     let mut ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
     match path.as_str() {
         "/ws" => {
-            run_main_ws(
-                &mut ws,
-                db,
-                realtime,
-                server_version,
-                data_dir,
-                personal,
-                subagent_control,
-                project_scope,
-            )
-            .await
+            run_main_ws(&mut ws, db, realtime, server_version, socket).await;
         }
         "/ws/pty" => {
-            super::pty_session::run_pty_ws(&mut ws, db, realtime, raw_query, data_dir).await
+            super::pty_session::run_pty_ws(&mut ws, db, realtime, raw_query, socket.data_dir).await
         }
         _ => {
             let _ = ws.close(None).await;
@@ -333,11 +317,14 @@ async fn run_main_ws(
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
     server_version: String,
-    data_dir: Option<PathBuf>,
-    mut personal: Option<crate::personal_access::PersonalSocket>,
-    subagent_control: Option<Arc<crate::subagent_control::WsSubagentControl>>,
-    project_scope: crate::approved_recall::RecallProjectScope,
+    socket: SocketContext,
 ) {
+    let SocketContext {
+        data_dir,
+        mut personal,
+        subagent_control,
+        project_scope,
+    } = socket;
     let mut db_rx = realtime.db_notify_tx.subscribe();
     let mut ephemeral_rx = realtime.subscribe_ephemeral();
     let mut frame_rx = realtime.subscribe_frames();

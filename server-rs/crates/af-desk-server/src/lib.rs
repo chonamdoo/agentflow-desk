@@ -42,6 +42,7 @@ pub mod lsp_manager;
 pub mod mcp_contract;
 pub mod mcp_marketplace_runtime;
 pub mod mcp_schema_compat;
+mod mobile_project_guard;
 pub mod mobile_project_scope;
 pub mod model_discovery;
 pub mod oncall_repro;

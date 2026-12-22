@@ -181,10 +181,7 @@ pub async fn handle_channel_tickets(
     let b1 = ctx.as_batch1();
     if sub == "/tickets" || sub == "/tickets/" {
         if *method == Method::GET {
-            let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
-                Ok(scope) => scope,
-                Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
-            };
+            let scope = crate::mobile_project_guard::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
                 let mut tickets = db.list_channel_tickets()?;
                 if scope.is_restricted() {
