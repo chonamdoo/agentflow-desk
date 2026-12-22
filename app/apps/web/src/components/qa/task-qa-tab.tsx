@@ -1066,10 +1066,7 @@ export function TaskQaTab({
             </button>
           </section>
         ) : (
-          <QaEvidencePanel
-            key={`${normalizedProjectId}:${normalizedAfRun}:${authEpoch}`}
-            records={evidenceQuery.data?.records ?? []}
-          />
+          <QaEvidencePanel records={evidenceQuery.data?.records ?? []} />
         )
       ) : null}
     </div>

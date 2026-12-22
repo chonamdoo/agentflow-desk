@@ -4,14 +4,7 @@ import type {
   QaEvidenceRecord,
   QaVerdictStatus,
 } from "@codeden/contracts";
-import {
-  AlertTriangle,
-  CheckCircle2,
-  FileCheck2,
-  Info,
-  ShieldAlert,
-  Smartphone,
-} from "lucide-react";
+import { AlertTriangle, FileText, Info, ShieldAlert, Smartphone } from "lucide-react";
 import { useState } from "react";
 import { cn } from "@/lib/utils";
 
@@ -24,7 +17,7 @@ const LAYER_LABELS: Readonly<Record<QaEvidenceLayer, string>> = {
 };
 
 const VERDICT_LABELS: Readonly<Record<QaVerdictStatus, string>> = {
-  observed_valid: "관측 기록 유효",
+  observed_valid: "관찰 기록됨 · 승인 아님",
   transition_unconfirmed: "전환 미확인",
   not_comparable: "비교 불가",
   build_unverified: "빌드 미확인",
@@ -49,7 +42,7 @@ const ARTIFACT_KIND_NOTES: Readonly<Record<QaArtifactKind, string>> = {
 
 function verdictBadgeClass(status: QaVerdictStatus): string {
   if (status === "observed_valid") {
-    return "border-status-done/30 bg-status-done/10 text-status-done";
+    return "border-border bg-muted/40 text-foreground";
   }
   if (
     status === "device_policy_rejected" ||
@@ -60,6 +53,8 @@ function verdictBadgeClass(status: QaVerdictStatus): string {
   }
   return "border-status-waiting/30 bg-status-waiting/10 text-status-waiting";
 }
+
+const SERVER_LIST_LIMIT = 500;
 
 const ALL_LAYERS: readonly QaEvidenceLayer[] = [
   "release_build",
@@ -138,9 +133,17 @@ export function QaEvidencePanel({
         })}
       </fieldset>
 
+      {records.length >= SERVER_LIST_LIMIT && (
+        <p data-testid="qa-evidence-limit-notice" className="text-2xs text-muted-foreground">
+          최근 {SERVER_LIST_LIMIT}건까지만 불러옵니다. 더 오래된 자료는 이 목록에 없습니다.
+        </p>
+      )}
+
       {visibleRecords.length === 0 ? (
         <div className="rounded-lg border border-dashed border-border/70 px-3 py-4 text-center text-xs text-muted-foreground">
-          등록된 관찰·심사 자료가 없습니다.
+          {records.length === 0
+            ? "등록된 관찰·심사 자료가 없습니다."
+            : "이 계층에 등록된 자료가 없습니다."}
         </div>
       ) : (
         <div className="space-y-2.5">
@@ -169,7 +172,7 @@ export function QaEvidencePanel({
                   )}
                 >
                   {record.verdict.status === "observed_valid" ? (
-                    <CheckCircle2 className="size-3" />
+                    <Info className="size-3" />
                   ) : record.verdict.status === "device_policy_rejected" ||
                     record.verdict.status === "blocked_or_incomplete" ? (
                     <ShieldAlert className="size-3" />
@@ -196,7 +199,7 @@ export function QaEvidencePanel({
 
               <div className="grid grid-cols-1 gap-1 text-2xs text-muted-foreground sm:grid-cols-2">
                 <div className="min-w-0">
-                  <span>소스 커밋: </span>
+                  <span>제출된 소스 커밋: </span>
                   <span className="font-mono text-foreground">
                     {record.build.sourceCommitSha
                       ? record.build.sourceCommitSha.slice(0, 12)
@@ -213,6 +216,25 @@ export function QaEvidencePanel({
                 )}
               </div>
 
+              {record.manualVerification && (
+                <div
+                  data-testid={`qa-manual-target-${record.evidenceId}`}
+                  className="rounded border border-border/60 bg-muted/40 px-2 py-1.5 text-2xs text-muted-foreground"
+                >
+                  <p>
+                    수동 확인에 적힌 대상: 커밋{" "}
+                    <span className="font-mono text-foreground">
+                      {record.manualVerification.targetBuildSha?.slice(0, 12) ?? "없음"}
+                    </span>
+                    {" · 산출물 "}
+                    <span className="font-mono text-foreground">
+                      {record.manualVerification.targetBuildArtifactSha256?.slice(0, 12) ?? "없음"}
+                    </span>
+                  </p>
+                  <p>이 기록은 위 제출 빌드가 확인됐다는 뜻이 아닙니다.</p>
+                </div>
+              )}
+
               {record.verdict.reasons.length > 0 && (
                 <ul className="list-inside list-disc space-y-0.5 text-2xs text-muted-foreground">
                   {record.verdict.reasons.map((reason) => (
@@ -226,7 +248,7 @@ export function QaEvidencePanel({
               {record.artifacts.length > 0 && (
                 <div className="space-y-1 border-t border-border/50 pt-2">
                   <div className="flex items-center gap-1 text-3xs font-medium text-muted-foreground">
-                    <FileCheck2 className="size-3" />
+                    <FileText className="size-3" />
                     산출물 ({record.artifacts.length})
                   </div>
                   <ul className="space-y-1">
@@ -242,7 +264,9 @@ export function QaEvidencePanel({
                           {ARTIFACT_KIND_NOTES[artifact.kind]}
                         </span>
                         {artifact.humanExportApproved ? (
-                          <span className="text-3xs text-status-done">반출 승인됨</span>
+                          <span className="text-3xs text-muted-foreground">
+                            반출 허용으로 제출됨
+                          </span>
                         ) : (
                           <span className="text-3xs text-muted-foreground">로컬 보관</span>
                         )}
