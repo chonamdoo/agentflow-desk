@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::cli::DEFAULT_SERVER_PORT;
 use anyhow::{Context, Result, bail};
 use desk_protocol::{
-    DeskClient, DiscoveredDesk, ProcessIdentity, discover_local_desk,
+    DeskClient, DiscoveredDesk, EXIT_UNKNOWN_MIGRATIONS, ProcessIdentity, discover_local_desk,
     inspect_process as inspect_os_process, resolve_desk_home,
 };
 use serde::{Deserialize, Serialize};
@@ -72,6 +72,30 @@ impl Default for ServerLaunchOptions {
         }
     }
 }
+
+#[derive(Debug)]
+pub struct UnknownDatabaseRefused {
+    detail: String,
+}
+
+impl UnknownDatabaseRefused {
+    pub(crate) fn new(detail: String) -> Self {
+        Self { detail }
+    }
+}
+
+impl fmt::Display for UnknownDatabaseRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "이 버전의 Desk가 모르는 데이터베이스라 열지 않았습니다. 데이터는 바뀌지 않았습니다. \
+             데이터베이스를 만든 버전의 Desk를 다시 설치하거나 이 버전에서 만든 백업을 복원하세요.\n{}",
+            self.detail
+        )
+    }
+}
+
+impl std::error::Error for UnknownDatabaseRefused {}
 
 /// Owned handle to a local Desk server child process spawned by GPUI.
 ///
@@ -764,11 +788,15 @@ async fn spawn_and_wait_for_server_with_ports(
                     retry_next_port = true;
                     break;
                 }
-                bail!(
+                let detail = format!(
                     "local Desk server exited early ({status}) before becoming ready (log: {}){}",
                     log_path.display(),
                     format_log_tail_suffix(&tail)
                 );
+                if status.code() == Some(i32::from(EXIT_UNKNOWN_MIGRATIONS)) {
+                    return Err(UnknownDatabaseRefused::new(detail).into());
+                }
+                bail!("{detail}");
             }
 
             if let Ok(discovered) = discover_local_desk(Some(home_dir)).await {
@@ -2786,6 +2814,114 @@ mod tests {
             "missing log tail in error: {msg}"
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_server_downgrade_reports_the_refused_database_and_the_newer_server_recovers() {
+        let root = temp_dir("real-downgrade");
+        let home = root.join("home");
+        let older = crate::test_server_bin::migrations_dir();
+        let newer = root.join("newer-migrations");
+        for entry in fs::read_dir(&older).expect("read migrations") {
+            let entry = entry.expect("migration entry");
+            let sql = entry.path().join("migration.sql");
+            if sql.is_file() {
+                let dir = newer.join(entry.file_name());
+                fs::create_dir_all(&dir).expect("create migration dir");
+                fs::copy(sql, dir.join("migration.sql")).expect("copy migration");
+            }
+        }
+        let future = newer.join("29990101000000_future");
+        fs::create_dir_all(&future).expect("create future migration");
+        fs::write(
+            future.join("migration.sql"),
+            "CREATE TABLE future_only (value TEXT);",
+        )
+        .expect("write future migration");
+        let isolated = root.join("af-desk-server");
+        write_executable(
+            &isolated,
+            &format!(
+                "#!/bin/sh\nexec /usr/bin/env -i PATH=/usr/bin:/bin HOME='{0}' XDG_STATE_HOME='{0}' \
+                 AFDESK_HOME=\"$AFDESK_HOME\" AFDESK_TEST=1 AFDESK_DISABLE_LIVE_MODEL_DISCOVERY=1 \
+                 AFDESK_DISABLE_ROUTINE_SCHEDULER=1 AFDESK_DISABLE_STORAGE_MAINTENANCE=1 '{1}' \"$@\"\n",
+                root.display(),
+                crate::test_server_bin::af_desk_server_bin().display()
+            ),
+        );
+
+        for (migrations, refused) in [(&newer, false), (&older, true), (&newer, false)] {
+            let started = spawn_and_wait_for_server_with_ports(
+                &home,
+                ServerBackend::Rust {
+                    bin: &isolated,
+                    migrations_dir: Some(migrations),
+                    web_dir: None,
+                },
+                &[0],
+                Duration::from_secs(60),
+                Duration::from_millis(50),
+            )
+            .await;
+            match started {
+                Ok((_, managed)) => {
+                    assert!(!refused, "older server opened the newer database");
+                    managed.expect("managed server").shutdown();
+                }
+                Err(err) => {
+                    assert!(refused, "newer server must start: {err}");
+                    assert!(err.is::<UnknownDatabaseRefused>(), "{err}");
+                    let shown = crate::banners::disconnect_banner_detail(
+                        &crate::surface_state::ConnectionHealth {
+                            connected: false,
+                            disconnect_reason: Some(err.to_string()),
+                            ..Default::default()
+                        },
+                    );
+                    assert!(shown.contains("백업을 복원하세요"), "{shown}");
+                    assert!(shown.contains("29990101000000_future"), "{shown}");
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn only_the_unknown_migration_exit_code_is_reported_as_a_refused_database() {
+        let root = temp_dir("unknown-database");
+        for (code, refused) in [(EXIT_UNKNOWN_MIGRATIONS, true), (1, false)] {
+            let fake_server = root.join(format!("af-desk-server-{code}"));
+            write_executable(
+                &fake_server,
+                &format!("#!/bin/sh\necho 'the database also has 2999_future' >&2\nexit {code}\n"),
+            );
+            let err = spawn_and_wait_for_server(
+                &root.join(format!("home-{code}")),
+                ServerBackend::Rust {
+                    bin: &fake_server,
+                    migrations_dir: None,
+                    web_dir: None,
+                },
+                Duration::from_secs(10),
+                Duration::from_millis(50),
+            )
+            .await
+            .expect_err("early exit must fail");
+            assert_eq!(err.is::<UnknownDatabaseRefused>(), refused, "exit {code}");
+            let connection = crate::surface_state::ConnectionHealth {
+                connected: false,
+                disconnect_reason: Some(err.to_string()),
+                ..Default::default()
+            };
+            let shown = crate::banners::disconnect_banner_detail(&connection);
+            assert!(
+                shown.contains("the database also has 2999_future"),
+                "{shown}"
+            );
+            assert_eq!(shown.contains("다시 설치하거나"), refused, "{shown}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

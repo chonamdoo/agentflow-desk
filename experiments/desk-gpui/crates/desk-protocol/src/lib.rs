@@ -101,6 +101,7 @@ pub use af_ops::{
     project_busy_error_message_ko, validate_composition_id, validate_project_id,
 };
 pub use af_protocol::bots::{BotDirectWriteScope, BotEffectiveWriteScope, BotWriteScopeReason};
+pub use af_protocol::host_mode::EXIT_UNKNOWN_MIGRATIONS;
 pub use af_protocol::policy::normalize_provider_key;
 pub use af_protocol::review_policy::{
     AFDESK_AGY_REVIEW_CAPABILITY, AFDESK_PARALLEL_REVIEW_POLICY_CAPABILITY,
