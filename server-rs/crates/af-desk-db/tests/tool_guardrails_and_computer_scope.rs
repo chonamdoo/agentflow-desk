@@ -920,6 +920,112 @@ fn two_step_approval_rejects_pending_allows_approved_once_and_blocks_replay() {
 }
 
 #[test]
+fn consume_rejects_tampered_pending_action_binding_columns() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    let bot_id = "bot-pa-tamper";
+    db.create_bot(&json!({
+        "botId": bot_id,
+        "slug": "bot-pa-tamper",
+        "displayName": "Pending Action Tamper Bot",
+        "kind": "specialist",
+        "role": "ops",
+        "autonomyLevel": 2
+    }))
+    .expect("create bot");
+    let cu_tools = [RegisteredTool {
+        tool: "computer_click".to_string(),
+        class: ActionClass::WriteScoped,
+        reversible: true,
+        route: Some(ToolRoute::Host),
+        schema_sha256: None,
+        connector_id: None,
+        guard_key: None,
+    }];
+    let cases = [
+        (
+            "UPDATE bot_pending_actions SET action_class = 'read' WHERE approval_id = ?1",
+            "pending_action_class_mismatch",
+        ),
+        (
+            "UPDATE bot_pending_actions SET payload_sha256 = 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff' WHERE approval_id = ?1",
+            "pending_action_payload_mismatch",
+        ),
+        (
+            "UPDATE bot_pending_actions SET policy_epoch = policy_epoch + 1 WHERE approval_id = ?1",
+            "pending_action_epoch_mismatch",
+        ),
+        (
+            "UPDATE bot_pending_actions SET target_kind = '   ' WHERE approval_id = ?1",
+            "pending_action_invalid_target",
+        ),
+        (
+            "UPDATE bot_pending_actions SET updated_at = created_at - 1 WHERE approval_id = ?1",
+            "pending_action_invalid_timestamps",
+        ),
+    ];
+    for (idx, (sql, expected_code)) in cases.iter().enumerate() {
+        let turn_key = format!("pa-tamper-{idx}");
+        let res = db
+            .evaluate_and_gate_bot_tool_action(ProposeBotToolInput {
+                bot_id,
+                run_id: None,
+                step_id: None,
+                turn_key: &turn_key,
+                slot: 0,
+                tool_name: "computer_click",
+                caller_action_class: Some("write_scoped"),
+                caller_reversible: Some(true),
+                route: ToolRoute::Host,
+                target: ActionTarget {
+                    kind: TargetKind::App,
+                    value: "com.apple.Safari".to_string(),
+                    url_sha256: None,
+                    element_sha256: None,
+                },
+                args: &json!({ "bundleId": "com.apple.Safari", "x": 10, "y": 20 }),
+                schema_sha256: None,
+                tool_manifest_sha256: None,
+                credential_id: None,
+                amount: None,
+                tainted: false,
+                in_room_handoff: None,
+                registered_tools: &cu_tools,
+                known_recipients: &[],
+                scoped_write_external_targets: &[],
+                allowed_repos: &[],
+                credential_grants: &[],
+                chain_authority_ceiling: None,
+                channel: Some("desktop"),
+                skill_binding: None,
+            })
+            .expect("eval gate");
+        let approval_id = res["approvalId"].as_str().expect("approvalId");
+        let payload_sha = res["payloadSha256"].as_str().expect("payloadSha256");
+        let policy_epoch = res["policyEpoch"].as_i64().expect("policyEpoch");
+        db.approve_bot_approval_only(bot_id, approval_id, "local-human")
+            .expect("approve");
+        db.with_conn(|conn| {
+            conn.execute(sql, [approval_id])?;
+            Ok(())
+        })
+        .expect("tamper pending action");
+        let err = db
+            .consume_approved_bot_approval_once(
+                bot_id,
+                approval_id,
+                payload_sha,
+                policy_epoch,
+                "bot-runtime",
+            )
+            .expect_err("tampered pending action must fail closed");
+        match err {
+            DbError::Conflict { code, .. } => assert_eq!(code, *expected_code),
+            other => panic!("expected {expected_code}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn computer_app_read_local_enforces_bundle_scope_and_estop() {
     let safari_cap = vec![BotCapability {
         bot_id: "bot_cu".to_string(),

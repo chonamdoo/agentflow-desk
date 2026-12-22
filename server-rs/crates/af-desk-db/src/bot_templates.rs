@@ -205,12 +205,19 @@ struct ExistingIntentRow {
 }
 
 struct StoredIntentRow {
+    format: String,
+    importer_version: i64,
     bundle_sha: String,
     preview_sha: String,
     pack_sha: Option<String>,
     pack_json: Option<String>,
+    loss_report_json: String,
+    findings_json: String,
     has_blockers: i64,
     state: String,
+    approval_id: Option<String>,
+    created_at: i64,
+    updated_at: i64,
     expires_at: i64,
 }
 
@@ -433,22 +440,92 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_estop_inactive_on_conn(tx)?;
-                let row: Option<(String, i64, String, i64)> = tx
+                let row: Option<(
+                    String,
+                    String,
+                    i64,
+                    String,
+                    i64,
+                    i64,
+                    Option<i64>,
+                    Option<i64>,
+                    Option<String>,
+                    Option<String>,
+                )> = tx
                     .query_row(
-                        "SELECT intent_id, policy_epoch, status, expires_at \
+                        "SELECT owner_id, intent_id, policy_epoch, status, created_at, expires_at, \
+                                approved_at, consumed_at, approved_by, channel \
                          FROM owner_install_approvals WHERE approval_id = ?1",
                         params![aid],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                                r.get(7)?,
+                                r.get(8)?,
+                                r.get(9)?,
+                            ))
+                        },
                     )
                     .optional()?;
-                let Some((a_intent, a_epoch, status, exp)) = row else {
+                let Some((
+                    a_owner,
+                    a_intent,
+                    a_epoch,
+                    status,
+                    a_created_at,
+                    exp,
+                    a_approved_at,
+                    a_consumed_at,
+                    a_approved_by,
+                    a_channel,
+                )) = row
+                else {
                     return Err(not_found(
                         "approval_not_found",
                         format!("Install approval '{aid}' not found"),
                     ));
                 };
+                if a_owner != DEFAULT_OWNER_ID {
+                    return Err(conflict(
+                        "owner_mismatch",
+                        "Install approval owner does not match desktop owner",
+                    ));
+                }
+                if a_channel
+                    .as_deref()
+                    .is_some_and(|ch| ch.eq_ignore_ascii_case("email"))
+                {
+                    return Err(conflict(
+                        "email_approval_channel_forbidden",
+                        "Install approvals over email channel are forbidden",
+                    ));
+                }
+                if a_created_at > exp {
+                    return Err(conflict(
+                        "approval_invalid_timestamps",
+                        "Install approval timestamps are invalid",
+                    ));
+                }
                 if exp <= now {
                     return Err(conflict("approval_expired", "Install approval has expired"));
+                }
+                if a_consumed_at.is_some() {
+                    return Err(conflict(
+                        "approval_already_consumed",
+                        "Install approval already consumed",
+                    ));
+                }
+                if a_approved_at.is_some() || a_approved_by.is_some() {
+                    return Err(conflict(
+                        "approval_not_pending",
+                        "Install approval is already approved",
+                    ));
                 }
                 if status != "pending" {
                     return Err(conflict(
@@ -536,30 +613,96 @@ impl DeskDb {
         let (bot_id, approved_template) = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_estop_inactive_on_conn(tx)?;
-                let appr_row: Option<(String, String, i64, String, i64)> = tx
+                let appr_row: Option<(
+                    String,
+                    String,
+                    String,
+                    i64,
+                    String,
+                    i64,
+                    i64,
+                    Option<i64>,
+                    Option<i64>,
+                    Option<String>,
+                    Option<String>,
+                )> = tx
                     .query_row(
-                        "SELECT intent_id, payload_sha256, policy_epoch, status, expires_at \
+                        "SELECT owner_id, intent_id, payload_sha256, policy_epoch, status, \
+                                created_at, expires_at, approved_at, consumed_at, approved_by, channel \
                          FROM owner_install_approvals WHERE approval_id = ?1",
                         params![aid],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                                r.get(7)?,
+                                r.get(8)?,
+                                r.get(9)?,
+                                r.get(10)?,
+                            ))
+                        },
                     )
                     .optional()?;
-                let Some((a_intent, a_sha, a_epoch, a_status, a_exp)) = appr_row else {
+                let Some((
+                    a_owner,
+                    a_intent,
+                    a_sha,
+                    a_epoch,
+                    a_status,
+                    a_created_at,
+                    a_exp,
+                    a_approved_at,
+                    a_consumed_at,
+                    a_approved_by,
+                    a_channel,
+                )) = appr_row
+                else {
                     return Err(not_found(
                         "approval_not_found",
                         format!("Install approval '{aid}' not found"),
                     ));
                 };
-                if a_status == "consumed" {
+                if a_owner != DEFAULT_OWNER_ID {
+                    return Err(conflict(
+                        "owner_mismatch",
+                        "Install approval owner does not match desktop owner",
+                    ));
+                }
+                if a_channel
+                    .as_deref()
+                    .is_some_and(|ch| ch.eq_ignore_ascii_case("email"))
+                {
+                    return Err(conflict(
+                        "email_approval_channel_forbidden",
+                        "Install approvals over email channel are forbidden",
+                    ));
+                }
+                if a_status == "consumed" || a_consumed_at.is_some() {
                     return Err(conflict(
                         "approval_already_consumed",
                         "Install approval already consumed",
                     ));
                 }
-                if a_status != "approved" {
+                if a_status != "approved"
+                    || a_approved_at.is_none()
+                    || a_approved_by
+                        .as_deref()
+                        .is_none_or(|by| by.trim().is_empty())
+                {
                     return Err(conflict(
                         "approval_not_approved",
                         format!("Install approval must be approved (got '{a_status}')"),
+                    ));
+                }
+                if a_created_at > a_exp {
+                    return Err(conflict(
+                        "approval_invalid_timestamps",
+                        "Install approval timestamps are invalid",
                     ));
                 }
                 if a_exp <= now {
@@ -587,18 +730,27 @@ impl DeskDb {
 
                 let intent_row: Option<StoredIntentRow> = tx
                     .query_row(
-                        "SELECT bundle_sha256, preview_sha256, pack_sha256, pack_json, has_blockers, state, expires_at \
+                        "SELECT format, importer_version, bundle_sha256, preview_sha256, \
+                                pack_sha256, pack_json, loss_report_json, findings_json, \
+                                has_blockers, state, approval_id, created_at, updated_at, expires_at \
                          FROM p45_install_intents WHERE intent_id = ?1",
                         params![tid],
                         |r| {
                             Ok(StoredIntentRow {
-                                bundle_sha: r.get(0)?,
-                                preview_sha: r.get(1)?,
-                                pack_sha: r.get(2)?,
-                                pack_json: r.get(3)?,
-                                has_blockers: r.get(4)?,
-                                state: r.get(5)?,
-                                expires_at: r.get(6)?,
+                                format: r.get(0)?,
+                                importer_version: r.get(1)?,
+                                bundle_sha: r.get(2)?,
+                                preview_sha: r.get(3)?,
+                                pack_sha: r.get(4)?,
+                                pack_json: r.get(5)?,
+                                loss_report_json: r.get(6)?,
+                                findings_json: r.get(7)?,
+                                has_blockers: r.get(8)?,
+                                state: r.get(9)?,
+                                approval_id: r.get(10)?,
+                                created_at: r.get(11)?,
+                                updated_at: r.get(12)?,
+                                expires_at: r.get(13)?,
                             })
                         },
                     )
@@ -609,10 +761,30 @@ impl DeskDb {
                         format!("Install intent '{tid}' not found"),
                     ));
                 };
-                if intent.state != "previewed" {
+                if intent.state != "previewed" || intent.approval_id.is_some() {
                     return Err(conflict(
                         "intent_already_finalized",
                         format!("Install intent is '{}'", intent.state),
+                    ));
+                }
+                if intent.format.trim().is_empty() || intent.importer_version < 1 {
+                    return Err(conflict(
+                        "invalid_install_intent_metadata",
+                        "Install intent format or importerVersion is invalid",
+                    ));
+                }
+                if intent.created_at > intent.updated_at || intent.created_at > intent.expires_at {
+                    return Err(conflict(
+                        "intent_invalid_timestamps",
+                        "Install intent timestamps are invalid",
+                    ));
+                }
+                if serde_json::from_str::<Value>(&intent.loss_report_json).is_err()
+                    || serde_json::from_str::<Value>(&intent.findings_json).is_err()
+                {
+                    return Err(conflict(
+                        "invalid_install_intent_report",
+                        "Install intent loss report or findings JSON is invalid",
                     ));
                 }
                 if intent.has_blockers != 0 {

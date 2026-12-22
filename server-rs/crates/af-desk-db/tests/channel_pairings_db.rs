@@ -500,3 +500,64 @@ fn revoking_pairing_revokes_pending_tickets_and_webhook_dedup_persists_across_re
     ));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn consume_channel_ticket_rejects_when_revoked_at_is_set() {
+    let mig_dir = af_desk_db::test_support::migrations_dir();
+    let dir = unique_temp_dir("ticket-revoked-at");
+    let db = DeskDb::open(&dir.join("agentflow.db"), Some(&mig_dir)).expect("open db");
+    let code_hash = sha256_lower_hex(b"REVOKAT1");
+    let token_hash = sha256_lower_hex(b"cdc_revoked_at_test_token_0123456789abcdef");
+    let pending = db
+        .create_channel_pairing_request(&CreateChannelPairingRequestInput {
+            provider: "slack".to_string(),
+            sender_id: "U_REV_AT".to_string(),
+            display_name: "Revoked At".to_string(),
+            requested_scopes: vec!["board:read".to_string(), "action:approve".to_string()],
+            allowed_projects: Some(vec!["proj-rev".to_string()]),
+            confirmation_code_hash: code_hash.clone(),
+            ttl_ms: None,
+        })
+        .expect("create pending");
+    let confirmed = db
+        .confirm_channel_pairing(&confirm_input(&pending.pairing_id, &code_hash, &token_hash))
+        .expect("confirm");
+    let ticket = db
+        .create_channel_ticket(&af_desk_db::CreateChannelTicketInput {
+            record_id: confirmed.id,
+            provider: "slack".to_string(),
+            channel_id: "C_OPS".to_string(),
+            project: "proj-rev".to_string(),
+            run: "run-rev".to_string(),
+            action_key: "approve-rev".to_string(),
+            op: "approve".to_string(),
+            choice_index: None,
+            choice_key: None,
+            ttl_ms: None,
+        })
+        .expect("create ticket");
+    let revoked_at = "2026-12-21T00:00:00Z";
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE channel_action_tickets SET revoked_at = ?2 WHERE action_id = ?1",
+            rusqlite::params![ticket.action_id, revoked_at],
+        )?;
+        Ok(())
+    })
+    .expect("set revoked_at");
+    let err = db
+        .consume_channel_ticket(&ticket.action_id)
+        .expect_err("ticket with revoked_at must be rejected");
+    assert!(matches!(
+        err,
+        DbError::Conflict {
+            code: "ticket_revoked",
+            ..
+        }
+    ));
+    assert!(
+        err.to_string().contains(revoked_at),
+        "expected revoked_at timestamp in error, got: {err}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

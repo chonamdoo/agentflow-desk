@@ -3861,13 +3861,13 @@ impl DeskDb {
             }
         }
 
-        let pending_action: Option<(String, String)> = tx
-            .query_row(
-                "SELECT tool_name, args_json FROM bot_pending_actions WHERE approval_id = ?1 LIMIT 1",
-                [&aid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
+        let pending_action = load_and_verify_pending_action_on_tx(
+            tx,
+            &aid,
+            &row_action_class,
+            &row_payload_sha,
+            live_epoch,
+        )?;
         if let Some((ref pending_tool_name, ref args_json)) = pending_action {
             let parsed_args: Value =
                 serde_json::from_str(args_json).map_err(|err| DbError::InvalidInput {
@@ -4117,13 +4117,13 @@ impl DeskDb {
                         message: "Approvals over email channel are forbidden".to_string(),
                     });
                 }
-                let pending_action: Option<(String, String)> = tx
-                    .query_row(
-                        "SELECT tool_name, args_json FROM bot_pending_actions WHERE approval_id = ?1 LIMIT 1",
-                        [&aid],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
+                let pending_action = load_and_verify_pending_action_on_tx(
+                    tx,
+                    &aid,
+                    &row.action_class,
+                    &row.payload_sha256,
+                    row.policy_epoch,
+                )?;
                 if pending_action
                     .as_ref()
                     .and_then(|(tool_name, _)| lookup_reserved_host_tool(tool_name))
@@ -9802,6 +9802,79 @@ fn load_duplicate_bot_chat_turn_on_conn(
         assistant,
         tool_events: &tool_events,
     })))
+}
+
+fn load_and_verify_pending_action_on_tx(
+    tx: &rusqlite::Connection,
+    approval_id: &str,
+    expected_action_class: &str,
+    expected_payload_sha256: &str,
+    expected_policy_epoch: i64,
+) -> Result<Option<(String, String)>, DbError> {
+    let row: Option<(String, String, String, String, i64, String, i64, i64)> = tx
+        .query_row(
+            "SELECT tool_name, args_json, action_class, payload_sha256, policy_epoch, \
+                    target_kind, created_at, updated_at \
+             FROM bot_pending_actions WHERE approval_id = ?1 LIMIT 1",
+            [approval_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        tool_name,
+        args_json,
+        action_class,
+        payload_sha256,
+        policy_epoch,
+        target_kind,
+        created_at,
+        updated_at,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    if action_class != expected_action_class {
+        return Err(DbError::Conflict {
+            code: "pending_action_class_mismatch",
+            message: format!("Pending action class mismatches approval {approval_id}"),
+        });
+    }
+    if payload_sha256 != expected_payload_sha256 {
+        return Err(DbError::Conflict {
+            code: "pending_action_payload_mismatch",
+            message: format!("Pending action payloadSha256 mismatches approval {approval_id}"),
+        });
+    }
+    if policy_epoch != expected_policy_epoch {
+        return Err(DbError::Conflict {
+            code: "pending_action_epoch_mismatch",
+            message: format!("Pending action policyEpoch mismatches approval {approval_id}"),
+        });
+    }
+    if target_kind.trim().is_empty() {
+        return Err(DbError::Conflict {
+            code: "pending_action_invalid_target",
+            message: format!("Pending action targetKind is empty for approval {approval_id}"),
+        });
+    }
+    if created_at < 0 || updated_at < created_at {
+        return Err(DbError::Conflict {
+            code: "pending_action_invalid_timestamps",
+            message: format!("Pending action timestamps are invalid for approval {approval_id}"),
+        });
+    }
+    Ok(Some((tool_name, args_json)))
 }
 
 struct EnsureToolStepSpec<'a> {

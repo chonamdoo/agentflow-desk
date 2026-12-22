@@ -3140,6 +3140,43 @@ mod tests {
     }
 
     #[test]
+    fn verify_mcp_token_enforces_session_project_match() {
+        let db = open_test_db();
+        let (proj_a, _) = db
+            .create_project(&json!({ "name": "MCP Proj A", "path": "/tmp/mcp-proj-a" }))
+            .expect("proj a");
+        let (proj_b, _) = db
+            .create_project(&json!({ "name": "MCP Proj B", "path": "/tmp/mcp-proj-b" }))
+            .expect("proj b");
+        let pid_a = proj_a.id;
+        let pid_b = proj_b.id;
+        let (sess, _) = db
+            .create_session(
+                &json!({
+                    "projectId": pid_a,
+                    "cwd": "/tmp/mcp-proj-a",
+                    "provider": "claude",
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        let sid = sess.id;
+        db.issue_mcp_token("tok-match", "session_work_items", &sid, Some(&pid_a))
+            .expect("issue matching token");
+        db.issue_mcp_token("tok-mismatch", "session_work_items", &sid, Some(&pid_b))
+            .expect("issue mismatched token");
+        assert_eq!(
+            db.verify_mcp_token("tok-match").expect("verify match"),
+            Some(("session_work_items".to_string(), sid))
+        );
+        assert_eq!(
+            db.verify_mcp_token("tok-mismatch")
+                .expect("verify mismatch"),
+            None
+        );
+    }
+
+    #[test]
     fn session_snapshot_reports_project_archived_for_archived_project_sessions() {
         let db = open_test_db();
         let (proj, _) = db

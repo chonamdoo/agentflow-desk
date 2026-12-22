@@ -1118,10 +1118,16 @@ impl DeskDb {
                         params![resolved_bot_id, cand.skill_uri, cand.tree_sha256],
                         |r| r.get(0),
                     )?;
-                    let status: String = tx.query_row(
-                        "SELECT status FROM bot_skill_staging WHERE staging_id = ?1 LIMIT 1",
+                    let (status, approval_id, created_at, updated_at): (
+                        String,
+                        Option<String>,
+                        i64,
+                        i64,
+                    ) = tx.query_row(
+                        "SELECT status, approval_id, created_at, updated_at \
+                         FROM bot_skill_staging WHERE staging_id = ?1 LIMIT 1",
                         [&actual_staging_id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )?;
 
                     for step_id in &cand.step_ids {
@@ -1165,6 +1171,9 @@ impl DeskDb {
                         "manifestSha256": cand.sig_sha256,
                         "treeSha256": cand.tree_sha256,
                         "status": status,
+                        "approvalId": approval_id,
+                        "createdAt": created_at,
+                        "updatedAt": updated_at,
                         "distinctRunCount": cand.distinct_runs.len(),
                         "distinctRuns": cand.distinct_runs,
                         "sourceStepIds": source_steps,
@@ -1839,15 +1848,15 @@ impl DeskDb {
                     }
                 }
 
-                let existing_act: Option<(i64, String, i64)> = tx
+                let existing_act: Option<(i64, String, i64, i64)> = tx
                     .query_row(
-                        "SELECT seq, tree_sha256, instructions_bytes FROM bot_run_skill_activations \
+                        "SELECT seq, tree_sha256, instructions_bytes, activated_at FROM bot_run_skill_activations \
                          WHERE run_id = ?1 AND bot_id = ?2 AND skill_id = ?3 LIMIT 1",
                         params![run_id, resolved_bot_id, skill_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
                     .optional()?;
-                if let Some((seq, existing_tree, existing_bytes)) = existing_act {
+                if let Some((seq, existing_tree, existing_bytes, activated_at)) = existing_act {
                     if existing_tree != pinned_tree_sha256 {
                         return Err(DbError::Conflict {
                             code: "skill_pin_conflict",
@@ -1864,6 +1873,7 @@ impl DeskDb {
                         "gitCommit": git_commit,
                         "treeSha256": pinned_tree_sha256,
                         "instructionsBytes": existing_bytes,
+                        "activatedAt": activated_at,
                         "scriptsApproved": !script_files.is_empty(),
                         "files": files
                     }));

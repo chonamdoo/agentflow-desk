@@ -257,6 +257,9 @@ fn detects_3_run_ordered_procedure_dedupes_retries_and_rejects_secret_metadata()
         .expect("idempotent re-detection");
     assert_eq!(staged_again.len(), 1);
     assert_eq!(staged_again[0]["stagingId"], cand["stagingId"]);
+    assert!(staged_again[0].get("approvalId").is_some());
+    assert!(staged_again[0]["createdAt"].as_i64().is_some());
+    assert!(staged_again[0]["updatedAt"].as_i64().is_some());
     assert_eq!(
         db.list_bot_skill_promotion_sources(cand["stagingId"].as_str().expect("stagingId"))
             .expect("sources")

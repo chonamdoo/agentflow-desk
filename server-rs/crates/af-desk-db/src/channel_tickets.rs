@@ -551,23 +551,29 @@ impl DeskDb {
         let now_iso = format_iso(now_dt);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let existing: Option<(String, String, String)> = tx
+                let existing: Option<(String, String, String, Option<String>)> = tx
                     .query_row(
-                        "SELECT record_id, status, expires_at FROM channel_action_tickets WHERE action_id = ?1",
+                        "SELECT record_id, status, expires_at, revoked_at FROM channel_action_tickets WHERE action_id = ?1",
                         [action_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
                     .optional()?;
-                let Some((record_id, status, expires_at)) = existing else {
+                let Some((record_id, status, expires_at, revoked_at)) = existing else {
                     return Err(DbError::NotFound {
                         code: "ticket_not_found",
                         message: "Channel action ticket not found".to_string(),
                     });
                 };
-                if status == "revoked" {
+                if status == "revoked" || revoked_at.is_some() {
+                    let message = match revoked_at {
+                        Some(at) if !at.trim().is_empty() => {
+                            format!("Channel action ticket was revoked at {at}")
+                        }
+                        _ => "Channel action ticket has been revoked".to_string(),
+                    };
                     return Err(DbError::Conflict {
                         code: "ticket_revoked",
-                        message: "Channel action ticket has been revoked".to_string(),
+                        message,
                     });
                 }
                 if status != "pending" {

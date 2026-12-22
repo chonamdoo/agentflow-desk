@@ -357,6 +357,8 @@ pub(crate) struct RoomRow {
     pub(crate) hops: i64,
     pub(crate) archived_at: Option<i64>,
     pub(crate) preset_id: Option<String>,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
 }
 
 pub struct RoomSendKey {
@@ -517,7 +519,7 @@ pub(crate) fn load_room_row(conn: &Connection, room_id: &str) -> Result<RoomRow,
         "SELECT room_id, name, mode, coordinator_bot_id, state, turn_owner, turn_seq,
                 turn_deadline, policy_epoch, max_hops, chain_token_budget, active_chain_id,
                 pending_pipeline_index, standup_next_index, interrupt_requested,
-                hops, archived_at, preset_id
+                hops, archived_at, preset_id, created_at, updated_at
          FROM p4_rooms WHERE room_id = ?1 LIMIT 1",
         [room_id],
         |r| {
@@ -540,6 +542,8 @@ pub(crate) fn load_room_row(conn: &Connection, room_id: &str) -> Result<RoomRow,
                 hops: r.get(15)?,
                 archived_at: r.get(16)?,
                 preset_id: r.get(17)?,
+                created_at: r.get(18)?,
+                updated_at: r.get(19)?,
             })
         },
     )
@@ -621,6 +625,7 @@ struct MessageWireInput<'a> {
     author_ref: &'a str,
     taint: i64,
     body_text: &'a str,
+    body_ref: &'a str,
     body_sha256: &'a str,
     created_at: i64,
     seq_order: i64,
@@ -643,6 +648,7 @@ fn serialize_room_message(input: &MessageWireInput<'_>) -> Value {
         "taint": input.taint,
         "content": input.body_text,
         "bodyText": input.body_text,
+        "bodyRef": input.body_ref,
         "bodySha256": input.body_sha256,
         "hop": input.meta.hop,
         "turnSeq": input.meta.turn_seq,
@@ -674,6 +680,7 @@ pub(crate) fn map_room_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Va
     let envelope_raw: Option<String> = r.get(8)?;
     let created_at: i64 = r.get(9)?;
     let seq_order: i64 = r.get(10)?;
+    let body_ref: String = r.get(11)?;
     let meta = envelope_raw
         .as_deref()
         .and_then(|raw| serde_json::from_str::<RoomMessageMeta>(raw).ok())
@@ -686,6 +693,7 @@ pub(crate) fn map_room_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Va
         author_ref: &author_ref,
         taint,
         body_text: &body_text,
+        body_ref: &body_ref,
         body_sha256: &body_sha256,
         created_at,
         seq_order,
@@ -696,7 +704,7 @@ pub(crate) fn map_room_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Va
 fn load_room_messages(conn: &Connection, room_id: &str) -> Result<Vec<Value>, DbError> {
     let mut stmt = conn.prepare(
         "SELECT msg_id, room_id, chain_id, origin_class, author_ref, taint,
-                body_text, body_sha256, envelope_xml, created_at, seq_order
+                body_text, body_sha256, envelope_xml, created_at, seq_order, body_ref
          FROM p4_room_messages WHERE room_id = ?1 ORDER BY seq_order ASC",
     )?;
     let rows = stmt
@@ -710,18 +718,21 @@ fn load_room_handoffs(conn: &Connection, chain_id: Option<&str>) -> Result<Vec<V
         return Ok(Vec::new());
     };
     let mut stmt = conn.prepare(
-        "SELECT chain_id, hop, from_bot, to_bot, brief_sha256, created_at
+        "SELECT chain_id, hop, from_bot, to_bot, brief_sha256, normalized_brief_sha256, envelope_xml, created_at
          FROM p4_room_handoffs WHERE chain_id = ?1 ORDER BY hop ASC",
     )?;
     let rows = stmt
         .query_map([cid], |r| {
+            let envelope_xml: String = r.get(6)?;
             Ok(json!({
                 "chainId": r.get::<_, String>(0)?,
                 "hop": r.get::<_, i64>(1)?,
                 "fromBot": r.get::<_, String>(2)?,
                 "toBot": r.get::<_, String>(3)?,
                 "briefSha256": r.get::<_, String>(4)?,
-                "createdAt": r.get::<_, i64>(5)?,
+                "normalizedBriefSha256": r.get::<_, String>(5)?,
+                "hasEnvelopeXml": !envelope_xml.is_empty(),
+                "createdAt": r.get::<_, i64>(7)?,
             }))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -733,6 +744,7 @@ struct ChainStateSnapshot {
     visits: BTreeMap<String, i64>,
     tokens_used: i64,
     token_budget: i64,
+    root_principal: Option<String>,
 }
 
 fn load_chain_state(
@@ -746,24 +758,26 @@ fn load_chain_state(
             visits: BTreeMap::new(),
             tokens_used: 0,
             token_budget: fallback_budget,
+            root_principal: None,
         });
     };
-    let hit: Option<(i64, String, i64, i64)> = conn
+    let hit: Option<(i64, String, i64, i64, String)> = conn
         .query_row(
-            "SELECT taint, bot_visit_counts_json, tokens_used, token_budget
+            "SELECT taint, bot_visit_counts_json, tokens_used, token_budget, root_principal
              FROM p4_room_chains WHERE chain_id = ?1 LIMIT 1",
             [cid],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
     match hit {
-        Some((taint, visits_raw, tokens_used, token_budget)) => {
+        Some((taint, visits_raw, tokens_used, token_budget, root_principal)) => {
             let visits = serde_json::from_str(&visits_raw).unwrap_or_default();
             Ok(ChainStateSnapshot {
                 taint,
                 visits,
                 tokens_used,
                 token_budget,
+                root_principal: (!root_principal.trim().is_empty()).then_some(root_principal),
             })
         }
         None => Ok(ChainStateSnapshot {
@@ -771,6 +785,7 @@ fn load_chain_state(
             visits: BTreeMap::new(),
             tokens_used: 0,
             token_budget: fallback_budget,
+            root_principal: None,
         }),
     }
 }
@@ -864,6 +879,7 @@ pub(crate) fn serialize_room_summary(
         "activeChainTokensUsed": chain_state.tokens_used,
         "activeChainTokenBudget": chain_state.token_budget,
         "activeChainId": row.active_chain_id,
+        "activeChainRootPrincipal": chain_state.root_principal,
         "activeChainStatus": active_chain_status(&row.state),
         "interruptRequested": row.interrupt_requested,
         "inRoomHandoff": in_room_handoff,
@@ -876,6 +892,8 @@ pub(crate) fn serialize_room_summary(
         "memberDetails": member_details,
         "presetId": row.preset_id,
         "archivedAt": row.archived_at,
+        "createdAt": (row.created_at > 0).then_some(row.created_at),
+        "updatedAt": (row.updated_at > 0).then_some(row.updated_at),
         "qaCount": qa_count,
         "queuedMessages": queued_messages,
         "queuedCount": queued_messages.len(),
@@ -1453,6 +1471,7 @@ pub(crate) fn insert_room_message_tx(
         author_ref,
         taint: effective_taint,
         body_text,
+        body_ref: &format!("msg:{msg_id}"),
         body_sha256: &body_sha,
         created_at: now_ms,
         seq_order,
@@ -1826,7 +1845,7 @@ impl DeskDb {
                 "SELECT r.room_id, r.name, r.mode, r.coordinator_bot_id, r.state, r.turn_owner, r.turn_seq,
                         r.turn_deadline, r.policy_epoch, r.max_hops, r.chain_token_budget, r.active_chain_id,
                         r.pending_pipeline_index, r.standup_next_index, r.interrupt_requested,
-                        r.hops, r.archived_at, r.preset_id
+                        r.hops, r.archived_at, r.preset_id, r.created_at, r.updated_at
                  FROM p4_rooms r
                  WHERE NOT EXISTS (
                      SELECT 1 FROM history_purge p WHERE p.kind = 'room' AND p.owner_id = r.room_id
@@ -1856,6 +1875,8 @@ impl DeskDb {
                         hops: r.get(15)?,
                         archived_at: r.get(16)?,
                         preset_id: r.get(17)?,
+                        created_at: r.get(18)?,
+                        updated_at: r.get(19)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -5969,6 +5990,29 @@ mod tests {
             .expect("clean room");
         assert_eq!(clean["taint"], 0);
         assert_eq!(clean["messages"][0]["taint"], 0);
+        assert!(clean["createdAt"].as_i64().is_some_and(|v| v > 0));
+        assert!(clean["updatedAt"].as_i64().is_some_and(|v| v > 0));
+        assert!(
+            clean["activeChainRootPrincipal"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        let clean_msg_id = clean["messages"][0]["msgId"].as_str().expect("msgId");
+        assert_eq!(
+            clean["messages"][0]["bodyRef"].as_str(),
+            Some(format!("msg:{clean_msg_id}").as_str())
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE p4_rooms SET created_at = 0, updated_at = 0 WHERE room_id = 'room-clean-1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("zero legacy timestamps");
+        let legacy_clean = db.get_p4_room("room-clean-1").expect("reload legacy room");
+        assert!(legacy_clean["createdAt"].is_null());
+        assert!(legacy_clean["updatedAt"].is_null());
         let (clean_taint, clean_ceiling): (i64, i64) = db
             .with_conn(|conn| {
                 conn.query_row(
