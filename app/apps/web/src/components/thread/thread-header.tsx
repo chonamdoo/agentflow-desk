@@ -152,7 +152,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
         {viewport.phone && project && session.role !== "orchestrator" && (
           <ProjectTitleMenu
             project={project}
-            className="max-w-[50%] shrink-0 text-[length:var(--t-ui)]"
+            className="max-w-[45%] shrink-0 text-[length:var(--t-ui)]"
           />
         )}
         <h1 className="min-w-0 truncate text-[14px] font-medium">{title}</h1>
@@ -160,6 +160,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
           className={cn(
             "shrink-0 text-2xs",
             session.status === "waiting" ? "text-status-waiting" : "text-muted-foreground",
+            viewport.phone && session.role === "agent" && !session.archivedAt && "sr-only",
           )}
         >
           {statusLabel[session.status]}

@@ -254,15 +254,6 @@ export function Composer({
                 : t("composer.queueMessage")
               : t("role.send")
           }
-          icon={
-            running ? (
-              mode === "steer" && canSteer ? (
-                <Zap aria-hidden="true" />
-              ) : (
-                <ListPlus aria-hidden="true" />
-              )
-            ) : undefined
-          }
         />
       )}
     </ComposerBox>
