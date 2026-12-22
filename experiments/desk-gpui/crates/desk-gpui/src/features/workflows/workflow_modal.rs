@@ -150,22 +150,22 @@ impl WorkflowModalState {
         )
     }
 
+    fn can_add_step_kind(&self, kind: WorkflowStepKind) -> bool {
+        match kind {
+            WorkflowStepKind::Ai | WorkflowStepKind::Review => false,
+            WorkflowStepKind::DelegateAf => self.handoff_steps_available(),
+            _ => true,
+        }
+    }
+
     pub fn visible_add_step_kinds(&self) -> Vec<WorkflowStepKind> {
-        let allow_handoff = self.handoff_steps_available();
         WorkflowStepKind::ALL
             .iter()
             .copied()
-            .filter(|kind| {
-                allow_handoff
-                    || !matches!(
-                        kind,
-                        WorkflowStepKind::Ai
-                            | WorkflowStepKind::Review
-                            | WorkflowStepKind::DelegateAf
-                    )
-            })
+            .filter(|&kind| self.can_add_step_kind(kind))
             .collect()
     }
+
     pub fn reset_for_bot(
         &mut self,
         bot_id: String,
@@ -274,12 +274,7 @@ impl WorkflowModalState {
     }
 
     pub fn add_step(&mut self, kind: WorkflowStepKind) {
-        if !self.handoff_steps_available()
-            && matches!(
-                kind,
-                WorkflowStepKind::Ai | WorkflowStepKind::Review | WorkflowStepKind::DelegateAf
-            )
-        {
+        if !self.can_add_step_kind(kind) {
             return;
         }
         let next = kind.default_step_json(self.steps.len());
@@ -1653,6 +1648,11 @@ mod tests {
         assert!(!hidden_kinds.contains(&WorkflowStepKind::DelegateAf));
         assert!(hidden_kinds.contains(&WorkflowStepKind::Check));
         assert!(hidden_kinds.contains(&WorkflowStepKind::AskOwner));
+        let missing_len = state.steps.len();
+        state.add_step(WorkflowStepKind::Ai);
+        state.add_step(WorkflowStepKind::Review);
+        state.add_step(WorkflowStepKind::DelegateAf);
+        assert_eq!(state.steps.len(), missing_len);
 
         let disabled_caps = Capabilities {
             schema: CAPABILITIES_SCHEMA,
@@ -1674,6 +1674,12 @@ mod tests {
         state.set_capabilities(Some(disabled_caps));
         assert!(!state.handoff_steps_available());
         assert!(!state.triggers_skills_available());
+        let disabled_kinds = state.visible_add_step_kinds();
+        assert!(!disabled_kinds.contains(&WorkflowStepKind::Ai));
+        assert!(!disabled_kinds.contains(&WorkflowStepKind::Review));
+        assert!(!disabled_kinds.contains(&WorkflowStepKind::DelegateAf));
+        assert!(disabled_kinds.contains(&WorkflowStepKind::Check));
+        assert!(disabled_kinds.contains(&WorkflowStepKind::AskOwner));
 
         let original_steps = vec![
             WorkflowStepKind::Check.default_step_json(0),
@@ -1718,7 +1724,7 @@ mod tests {
             WorkflowSavePayload::Patch { patch, .. } => {
                 assert_eq!(patch.trigger, None);
                 assert_eq!(patch.skill_ids, None);
-                assert_eq!(patch.steps, Some(original_steps.clone()));
+                assert_eq!(patch.steps.as_ref(), Some(&original_steps));
             }
             WorkflowSavePayload::Create { .. } => panic!("expected patch"),
         }
@@ -1743,7 +1749,7 @@ mod tests {
             WorkflowSavePayload::Patch { patch, .. } => {
                 assert_eq!(patch.trigger, None);
                 assert_eq!(patch.skill_ids, None);
-                assert_eq!(patch.steps, Some(original_steps));
+                assert_eq!(patch.steps.as_ref(), Some(&original_steps));
             }
             WorkflowSavePayload::Create { .. } => panic!("expected patch"),
         }
@@ -1765,12 +1771,40 @@ mod tests {
         assert!(state.handoff_steps_available());
         assert!(state.triggers_skills_available());
         let visible_kinds = state.visible_add_step_kinds();
-        assert!(visible_kinds.contains(&WorkflowStepKind::Ai));
-        assert!(visible_kinds.contains(&WorkflowStepKind::Review));
+        assert!(!visible_kinds.contains(&WorkflowStepKind::Ai));
+        assert!(!visible_kinds.contains(&WorkflowStepKind::Review));
         assert!(visible_kinds.contains(&WorkflowStepKind::DelegateAf));
+        assert!(visible_kinds.contains(&WorkflowStepKind::Check));
+        assert!(visible_kinds.contains(&WorkflowStepKind::AskOwner));
         let before_add = state.steps.len();
         state.add_step(WorkflowStepKind::Ai);
+        state.add_step(WorkflowStepKind::Review);
+        assert_eq!(state.steps.len(), before_add);
+        state.trigger_choice = WorkflowTriggerChoice::Manual;
+        let patch_legacy = state
+            .build_payload()
+            .expect("enabled caps preserve legacy ai and review steps");
+        match patch_legacy {
+            WorkflowSavePayload::Patch { patch, .. } => {
+                assert_eq!(patch.steps.as_ref(), Some(&original_steps));
+            }
+            WorkflowSavePayload::Create { .. } => panic!("expected patch"),
+        }
+        state.add_step(WorkflowStepKind::DelegateAf);
         assert_eq!(state.steps.len(), before_add + 1);
+        assert_eq!(state.steps[before_add]["kind"], "delegate_af");
+        let patch_with_delegate = state
+            .build_payload()
+            .expect("enabled caps allow delegate_af alongside legacy steps");
+        match patch_with_delegate {
+            WorkflowSavePayload::Patch { patch, .. } => {
+                let saved_steps = patch.steps.expect("saved steps");
+                assert_eq!(saved_steps.len(), before_add + 1);
+                assert_eq!(&saved_steps[..before_add], original_steps.as_slice());
+                assert_eq!(saved_steps[before_add]["kind"], "delegate_af");
+            }
+            WorkflowSavePayload::Create { .. } => panic!("expected patch"),
+        }
         state.toggle_skill("skill-new");
         assert!(state.skill_ids.contains(&"skill-new".to_string()));
     }
