@@ -21,12 +21,15 @@ import type {
   ConflictRecord,
   CreateProjectRequest,
   CreateProjectResponse,
+  DeviceDiscoveryRequest,
+  DeviceDiscoveryResponse,
   DiffResult,
   DiffScope,
   DisconnectGithubResponse,
   DismissInboxResponse,
   ExecutionBackendsResponse,
   ExecutionDecision,
+  FeatureStatusResponse,
   ForkSessionRequest,
   ForkSessionResponse,
   FsListResponse,
@@ -445,6 +448,8 @@ export interface CodeDenClient extends AfCompositionsApi {
 
   // Settings.
   updateSettings(patch: SettingsPatch): Promise<Settings>;
+  getFeatureStatus(): Promise<FeatureStatusResponse>;
+  discoverDeviceQueries(input: DeviceDiscoveryRequest): Promise<DeviceDiscoveryResponse>;
   /** OS keychain secrets (API keys). Values are never echoed back. */
   readonly secrets: SecretsApi;
   /** Network access (§15.1): on/off, the password, signed-in devices. */

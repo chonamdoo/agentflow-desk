@@ -2,15 +2,106 @@ import {
   LSP_QUERY_BODY_LIMIT_BYTES,
   type LspErrorBody,
   LspErrorBodySchema,
+  type LspInstallMode,
   type LspManagerStatus,
   LspManagerStatusSchema,
   type LspReadRequest,
   LspReadRequestSchema,
   type LspReadResponse,
   LspReadResponseSchema,
+  type LspServerAvailability,
+  type LspServerDiscovery,
+  type LspUnavailableCode,
 } from "@codeden/contracts";
 import type { z } from "zod";
 import { serverOrigin } from "@/lib/api";
+
+export function resolveLspServerAvailability(
+  server: LspServerDiscovery,
+  manager?: Pick<LspManagerStatus, "enabled" | "policyDisabled">,
+): LspServerAvailability {
+  const platformSupported =
+    server.platformSupported ?? server.compatibility !== "unsupported_platform";
+  const managerActive = (manager?.enabled ?? true) && !(manager?.policyDisabled ?? false);
+  const directDownloadEnabled = server.directDownloadEnabled ?? false;
+
+  let installMode: LspInstallMode;
+  if (!platformSupported) {
+    installMode = "unsupported";
+  } else if (!managerActive) {
+    installMode = "disabled";
+  } else if (server.installMode !== undefined) {
+    installMode =
+      server.installMode === "direct" && (!directDownloadEnabled || !server.directInstallSupported)
+        ? "manual"
+        : server.installMode;
+  } else {
+    installMode = "manual";
+  }
+
+  const queryAvailable =
+    platformSupported &&
+    managerActive &&
+    (server.queryAvailable !== undefined
+      ? server.queryAvailable
+      : server.installed &&
+        server.compatibility === "compatible" &&
+        server.runtimeAvailable &&
+        server.installState !== "installing" &&
+        server.installState !== "pending_approval");
+
+  let unavailableCode: LspUnavailableCode | null;
+  if (!platformSupported) {
+    unavailableCode = server.unavailableCode ?? "unsupported_platform";
+  } else if (!managerActive) {
+    unavailableCode = server.unavailableCode ?? "disabled";
+  } else if (server.unavailableCode !== undefined) {
+    unavailableCode = server.unavailableCode;
+  } else if (!server.runtimeAvailable) {
+    unavailableCode = "missing_runtime";
+  } else if (server.compatibility === "incompatible") {
+    unavailableCode = "incompatible";
+  } else if (!server.installed) {
+    unavailableCode = "not_installed";
+  } else {
+    unavailableCode = null;
+  }
+
+  return {
+    platformSupported,
+    queryAvailable,
+    directDownloadEnabled,
+    installMode,
+    unavailableCode,
+  };
+}
+
+export function lspUnavailableReasonText(
+  code: LspUnavailableCode | null,
+  requiredRuntime?: string | null,
+): string | null {
+  switch (code) {
+    case "unsupported_platform":
+      return "이 운영체제에서는 해당 언어 서버를 지원하지 않습니다.";
+    case "class_b_off":
+      return "전역 안전 스위치로 코드 분석이 비활성화되어 있습니다.";
+    case "lsp_off":
+    case "disabled":
+      return "코드 분석이 설정에서 꺼져 있습니다.";
+    case "missing_runtime":
+      return requiredRuntime
+        ? `필수 실행 환경(${requiredRuntime})이 설치되어 있지 않습니다.`
+        : "필수 실행 환경이 설치되어 있지 않습니다.";
+    case "not_installed":
+      return "언어 서버가 아직 설치되어 있지 않습니다.";
+    case "incompatible":
+      return "설치된 언어 서버 버전이 호환되지 않습니다.";
+    case "network_download_not_configured":
+      return "직접 내려받기가 설정에서 꺼져 있어 수동 설치가 필요합니다.";
+    default:
+      return null;
+  }
+}
 
 export type LspFailure =
   | { readonly kind: "remote_read_only"; readonly code: string }

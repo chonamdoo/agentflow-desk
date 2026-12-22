@@ -1,10 +1,19 @@
-import type { LspServerDiscovery } from "@codeden/contracts";
+import type {
+  LspManagerStatus,
+  LspServerAvailability,
+  LspServerDiscovery,
+} from "@codeden/contracts";
 import { Copy, ExternalLink } from "lucide-react";
 import { useId } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/design-system";
+import { lspUnavailableReasonText, resolveLspServerAvailability } from "./lsp-api";
 
-function stateLabel(server: LspServerDiscovery): string {
+function stateLabel(server: LspServerDiscovery, availability: LspServerAvailability): string {
+  if (!availability.platformSupported || availability.installMode === "unsupported") {
+    return "이 기기에서 지원하지 않음";
+  }
+  if (availability.installMode === "disabled") return "코드 분석 비활성화됨";
   if (server.installState === "installing") return "설치 진행 중";
   if (server.installState === "pending_approval") return "데스크톱 앱 승인 대기";
   if (server.installState === "cancelled") return "설치를 취소함";
@@ -16,8 +25,14 @@ function stateLabel(server: LspServerDiscovery): string {
   return "설치되지 않음";
 }
 
-export function needsInstallCard(server: LspServerDiscovery): boolean {
+export function needsInstallCard(
+  server: LspServerDiscovery,
+  manager?: Pick<LspManagerStatus, "enabled" | "policyDisabled">,
+): boolean {
+  const availability = resolveLspServerAvailability(server, manager);
   return (
+    !availability.platformSupported ||
+    !availability.queryAvailable ||
     !server.installed ||
     server.compatibility !== "compatible" ||
     server.installState === "installing" ||
@@ -44,41 +59,56 @@ function safeHttpsUrl(raw: string): string | null {
   }
 }
 
-function formatReason(server: LspServerDiscovery): string {
+function formatReason(server: LspServerDiscovery, availability: LspServerAvailability): string {
   const guideReason = server.manualGuide.reason;
   if (server.lastInstallError) return server.lastInstallError;
+  const codeText = lspUnavailableReasonText(availability.unavailableCode, server.requiredRuntime);
   const compat = server.compatibilityReason;
-  if (!compat) return guideReason;
-  if (compat.startsWith("missing_tsserver:")) {
-    const detail = compat.slice("missing_tsserver:".length);
-    const prefix = detail.startsWith("typescript_")
-      ? `감지된 TypeScript ${detail.slice("typescript_".length)}에 tsserver.js가 없습니다.`
-      : "사용 가능한 tsserver.js를 찾지 못했습니다.";
-    return `${prefix} ${guideReason}`;
+  if (compat) {
+    if (compat.startsWith("missing_tsserver:")) {
+      const detail = compat.slice("missing_tsserver:".length);
+      const prefix = detail.startsWith("typescript_")
+        ? `감지된 TypeScript ${detail.slice("typescript_".length)}에 tsserver.js가 없습니다.`
+        : "사용 가능한 tsserver.js를 찾지 못했습니다.";
+      return `${prefix} ${guideReason}`;
+    }
+    return compat;
   }
-  return compat;
+  if (availability.installMode === "unsupported" || availability.installMode === "disabled") {
+    return codeText ?? guideReason;
+  }
+  return codeText && availability.unavailableCode === "network_download_not_configured"
+    ? `${codeText} ${guideReason}`
+    : guideReason;
 }
 
 export function LspInstallCard({
   server,
+  availability: availabilityProp,
   worktreeRoot,
   checking,
   onRecheck,
   onLater,
   onContinueWithout,
+  onRequestDirectInstall,
 }: {
   server: LspServerDiscovery;
+  availability?: LspServerAvailability;
   worktreeRoot: string;
   checking: boolean;
   onRecheck: () => void;
   onLater: () => void;
   onContinueWithout: () => void;
+  onRequestDirectInstall?: () => void;
 }) {
   const titleId = useId();
+  const availability = availabilityProp ?? resolveLspServerAvailability(server);
+  const { installMode } = availability;
   const guide = server.manualGuide;
   const officialUrl = safeHttpsUrl(guide.officialUrl);
-  const reason = formatReason(server);
+  const reason = formatReason(server, availability);
   const note = approvalNote(server);
+  const showManualGuide = installMode === "manual" || installMode === "direct";
   const copyCommand = async () => {
     try {
       await navigator.clipboard.writeText(guide.recommendedCommand);
@@ -91,14 +121,20 @@ export function LspInstallCard({
     <fieldset
       aria-label={`${server.serverName} 설치 안내`}
       aria-describedby={titleId}
+      data-testid="lsp-install-card"
+      data-install-mode={installMode}
       className="min-w-0 space-y-[var(--s2u)] rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--background))] p-[var(--s3u)] text-xs"
     >
       <div id={titleId} className="font-semibold text-[var(--fg,var(--foreground))]">
-        {server.serverName} 없이 코드 분석을 할 수 없습니다
+        {installMode === "unsupported"
+          ? `${server.serverName}은(는) 이 운영체제에서 지원하지 않습니다`
+          : installMode === "disabled"
+            ? `${server.serverName} 코드 분석이 비활성화되어 있습니다`
+            : `${server.serverName} 없이 코드 분석을 할 수 없습니다`}
       </div>
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-[var(--s2u)] gap-y-[var(--s1u)] text-[var(--fg2,var(--foreground))]">
         <dt className="text-[var(--fg3,var(--muted-foreground))]">상태</dt>
-        <dd>{stateLabel(server)}</dd>
+        <dd>{stateLabel(server, availability)}</dd>
         <dt className="text-[var(--fg3,var(--muted-foreground))]">대상 프로젝트</dt>
         <dd className="break-all font-mono">{worktreeRoot}</dd>
         <dt className="text-[var(--fg3,var(--muted-foreground))]">실행 기기</dt>
@@ -126,45 +162,92 @@ export function LspInstallCard({
           {note}
         </p>
       )}
-      <p className="text-[var(--fg3,var(--muted-foreground))]">
-        브라우저는 도구를 내려받거나 설치하지 않습니다. 아래 명령을 이 컴퓨터에서 직접 실행한 뒤
-        다시 확인하세요.
-      </p>
-      <div className="flex min-w-0 items-center gap-[var(--s1u)]">
-        <code className="min-w-0 flex-1 break-all rounded-[var(--r-sm)] bg-[var(--s2,var(--muted))] px-[var(--s2u)] py-[var(--s1u)] font-mono">
-          {guide.recommendedCommand}
-        </code>
-        <Button
-          type="button"
-          variant="ghost"
-          size="xs"
-          onClick={copyCommand}
-          aria-label="설치 명령 복사"
+      {installMode === "unsupported" && (
+        <p
+          role="status"
+          data-testid="lsp-unsupported-notice"
+          className="text-[var(--fg3,var(--muted-foreground))]"
         >
-          <Copy aria-hidden="true" />
-        </Button>
-      </div>
-      {officialUrl && (
-        <a
-          href={officialUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="inline-flex items-center gap-[var(--s1u)] text-[var(--primary)] underline-offset-2 hover:underline"
+          이 운영체제에서는 설치와 코드 분석 질의를 지원하지 않습니다. 파일 보기와 검색은 그대로 쓸
+          수 있습니다.
+        </p>
+      )}
+      {installMode === "disabled" && (
+        <p
+          role="status"
+          data-testid="lsp-disabled-notice"
+          className="text-[var(--fg3,var(--muted-foreground))]"
         >
-          공식 설치 안내
-          <ExternalLink className="size-3" aria-hidden="true" />
-        </a>
+          설정에서 코드 분석을 켜거나 정책 제한을 해제한 뒤 다시 확인하세요.
+        </p>
+      )}
+      {installMode === "direct" && (
+        <div
+          data-testid="lsp-direct-install-section"
+          className="space-y-[var(--s1u)] rounded-[var(--r-sm)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))]/40 p-[var(--s2u)]"
+        >
+          <p className="text-[var(--fg2,var(--foreground))]">
+            직접 내려받기가 허용되어 있습니다. 검증된 설치 제안은 데스크톱 소유자가 직접 승인한
+            뒤에만 실행됩니다.
+          </p>
+          {onRequestDirectInstall && (
+            <Button
+              type="button"
+              size="xs"
+              data-testid="lsp-direct-install-action"
+              onClick={onRequestDirectInstall}
+              disabled={checking}
+            >
+              직접 설치 제안 확인
+            </Button>
+          )}
+        </div>
+      )}
+      {showManualGuide && (
+        <>
+          <p className="text-[var(--fg3,var(--muted-foreground))]">
+            브라우저는 도구를 내려받거나 설치하지 않습니다. 아래 명령을 이 컴퓨터에서 직접 실행한 뒤
+            다시 확인하세요.
+          </p>
+          <div className="flex min-w-0 items-center gap-[var(--s1u)]">
+            <code className="min-w-0 flex-1 break-all rounded-[var(--r-sm)] bg-[var(--s2,var(--muted))] px-[var(--s2u)] py-[var(--s1u)] font-mono">
+              {guide.recommendedCommand}
+            </code>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={copyCommand}
+              aria-label="설치 명령 복사"
+            >
+              <Copy aria-hidden="true" />
+            </Button>
+          </div>
+          {officialUrl && (
+            <a
+              href={officialUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-[var(--s1u)] text-[var(--primary)] underline-offset-2 hover:underline"
+            >
+              공식 설치 안내
+              <ExternalLink className="size-3" aria-hidden="true" />
+            </a>
+          )}
+        </>
       )}
       <div className="flex flex-wrap gap-[var(--s1u)] pt-[var(--s1u)]">
-        <Button
-          type="button"
-          size="xs"
-          onClick={onRecheck}
-          disabled={checking}
-          data-pending={checking}
-        >
-          {checking ? "확인 중…" : "다시 확인"}
-        </Button>
+        {showManualGuide && (
+          <Button
+            type="button"
+            size="xs"
+            onClick={onRecheck}
+            disabled={checking}
+            data-pending={checking}
+          >
+            {checking ? "확인 중…" : "다시 확인"}
+          </Button>
+        )}
         <Button type="button" size="xs" variant="outline" onClick={onLater}>
           나중에
         </Button>

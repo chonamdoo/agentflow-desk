@@ -23,8 +23,10 @@ import {
   fetchLspStatus,
   type LspFailure,
   lspQueryBodyBytes,
+  lspUnavailableReasonText,
   queryLsp,
   rediscoverLsp,
+  resolveLspServerAvailability,
 } from "./lsp-api";
 import { codePointColumnToUtf8, lineTextAt, utf8ColumnToCodePoint } from "./position";
 
@@ -305,6 +307,8 @@ export function CodeIntelPanel({
 
   const server =
     status?.kind === "ready" ? status.data.servers.find((s) => s.language === language) : undefined;
+  const availability =
+    server && status?.kind === "ready" ? resolveLspServerAvailability(server, status.data) : null;
   const statusFailure: LspFailure | null =
     status && status.kind !== "ready"
       ? status
@@ -313,8 +317,20 @@ export function CodeIntelPanel({
         : null;
   const showInstall =
     !continued &&
-    (failure?.kind === "not_installed" || (server ? needsInstallCard(server) : false));
-  const ready = status?.kind === "ready" && !statusFailure && !showInstall && !continued;
+    (failure?.kind === "not_installed" ||
+      (server && status?.kind === "ready" ? needsInstallCard(server, status.data) : false));
+  const queryBlockedReason =
+    availability && (!availability.platformSupported || !availability.queryAvailable)
+      ? (lspUnavailableReasonText(availability.unavailableCode, server?.requiredRuntime) ??
+        "현재 이 언어 서버로 코드 분석 질의를 실행할 수 없습니다.")
+      : null;
+  const ready =
+    status?.kind === "ready" &&
+    !statusFailure &&
+    !showInstall &&
+    !continued &&
+    availability?.platformSupported === true &&
+    availability.queryAvailable;
 
   const run = async (
     operation: LspReadQueryKind,
@@ -440,6 +456,7 @@ export function CodeIntelPanel({
           ) : showInstall && server ? (
             <LspInstallCard
               server={server}
+              availability={availability ?? undefined}
               worktreeRoot={worktreeRoot}
               checking={checking}
               onRecheck={() => void recheck()}
@@ -452,6 +469,14 @@ export function CodeIntelPanel({
                 setContinued(true);
               }}
             />
+          ) : queryBlockedReason ? (
+            <p
+              role="status"
+              data-testid="lsp-query-blocked-reason"
+              className="text-[var(--fg2,var(--foreground))]"
+            >
+              {queryBlockedReason}
+            </p>
           ) : ready ? (
             <>
               <div

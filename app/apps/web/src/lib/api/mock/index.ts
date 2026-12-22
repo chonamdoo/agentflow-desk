@@ -6,6 +6,9 @@ import {
   type AfAttachRetryResponse,
   type AfState,
   DEFAULT_UI_REFLECT_DEADLINE_MS,
+  DeviceDiscoveryRequestSchema,
+  DeviceDiscoveryResponseSchema,
+  FeatureStatusResponseSchema,
   type MessageSender,
   Settings,
   type SettingsPatch,
@@ -673,6 +676,43 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       const settings = Settings.parse(deepMerge(world.snapshot.settings, patch));
       world.emitDomain({ type: "settings.updated", sessionId: null, payload: { settings } });
       return settings;
+    },
+    async getFeatureStatus() {
+      const directDownload = world.snapshot.settings.lsp?.directDownload;
+      const lspEnabled = world.snapshot.settings.lsp?.enabled === true;
+      const directRequested = directDownload === true;
+      const directEffective = lspEnabled && directRequested;
+      const directReason = directRequested ? (lspEnabled ? null : "lsp_off") : "disabled";
+      const forceLive = world.snapshot.settings.providers.claudeForceLivePreflight;
+      const forceRequested = forceLive === true;
+      return FeatureStatusResponseSchema.parse({
+        schema: 1,
+        lspDirectDownload: {
+          requested: directRequested,
+          effective: directEffective,
+          source: directDownload === undefined ? "default" : "settings",
+          reason: directReason,
+        },
+        claudeForceLivePreflight: {
+          requested: forceRequested,
+          effective: forceRequested,
+          source: forceLive === undefined ? "default" : "settings",
+          reason: null,
+        },
+        claudeSubscriptionVerificationRequired: true,
+      });
+    },
+    async discoverDeviceQueries(input) {
+      const parsed = DeviceDiscoveryRequestSchema.parse(input);
+      return DeviceDiscoveryResponseSchema.parse({
+        schema: 1,
+        deviceId: parsed.deviceId,
+        online: false,
+        supportedKinds: [],
+        allowedKinds: [],
+        availableKinds: [],
+        presenceExpiresInMs: 0,
+      });
     },
     async retryAfAttach(input) {
       const parsed = AfAttachRetryRequest.parse(input);

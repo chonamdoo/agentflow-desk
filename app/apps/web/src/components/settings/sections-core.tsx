@@ -24,6 +24,7 @@ import { cn } from "@/lib/utils";
 import { type ThemePreference, useThemeStore } from "@/stores/theme";
 import { AgentEnvironmentSettings } from "./agent-environment";
 import { CustomModelSettings } from "./custom-models";
+import { GeneralFeatureControls, ProviderFeatureControls } from "./feature-controls";
 import { HttpEndpointHostsSettings, ProviderSecretKeysSettings } from "./http-endpoint-settings";
 import { ModelVisibilitySettings } from "./model-visibility";
 import { ProviderAccountsSettings, type ProviderSettingsTab } from "./provider-accounts";
@@ -225,6 +226,7 @@ export function GeneralSettings() {
         </SettingRow>
         <GlobalCompactionSettingRow />
       </SettingsSection>
+      <GeneralFeatureControls />
       <ResponseStyleSettingsSection />
       <TokenSaverSettingsSection />
       <AgentEnvironmentSettings />
@@ -477,6 +479,7 @@ export function ProviderSettings({
       <HttpEndpointHostsSettings />
       <ProviderSecretKeysSettings />
       <ProviderHistorySettings />
+      <ProviderFeatureControls />
       <ProviderDiagnosticsSection />
     </>
   );
