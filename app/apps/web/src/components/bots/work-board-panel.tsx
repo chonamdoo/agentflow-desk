@@ -338,7 +338,7 @@ export function WorkBoardPanel({
           <details
             data-testid="work-board-fsm-summary"
             data-diagnostics-drawer="true"
-            className="group rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2 text-[length:var(--t-2xs)]"
+            className="group rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2 text-[length:var(--t-2xs)]"
           >
             <summary className="flex min-h-11 cursor-pointer select-none items-center gap-1.5 font-semibold text-muted-foreground hover:text-foreground">
               <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 group-open:rotate-90" />

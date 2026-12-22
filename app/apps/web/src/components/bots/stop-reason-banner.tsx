@@ -6,7 +6,8 @@ export interface StopReasonBannerProps {
   readonly asOf?: number;
 }
 
-const BANNER_CLASS = "flex flex-wrap items-center gap-x-2 gap-y-1 rounded-[12px] px-3 py-2 text-xs";
+const BANNER_CLASS =
+  "flex flex-wrap items-center gap-x-2 gap-y-1 rounded-[var(--r-lg)] px-3 py-2 text-xs";
 const BANNER_TEXT_CLASS = "min-w-0 flex-[1_1_14rem] break-keep wrap-anywhere text-foreground";
 
 function normalizeEpochMs(value: number): number {
