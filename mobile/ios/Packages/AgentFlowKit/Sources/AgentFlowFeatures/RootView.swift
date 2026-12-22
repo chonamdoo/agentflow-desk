@@ -370,7 +370,13 @@ public struct RootView: View {
             stores.notificationTaps.attach { router.handleNotificationTap($0) }
             stores.refreshAll()
         }
-        .onChange(of: router.pendingAppLink, initial: true) { _, _ in openPendingAppLink() }
+        .onChange(of: router.pendingAppLink, initial: true) { _, link in
+            if link?.deviceId != nil, stores.connection.state.devicesError != nil {
+                stores.connection.send(.loadDevices)
+            }
+            openPendingAppLink()
+        }
+        .onChange(of: stores.connection.state.hasCheckedDevices) { _, _ in openPendingAppLink() }
         .alert(
             "링크를 열 수 없습니다",
             isPresented: Binding(get: { router.linkNotice != nil }, set: { if !$0 { router.linkNotice = nil } })
@@ -405,13 +411,9 @@ public struct RootView: View {
             stores.projects.send(.loaded([]))
             if nextProfileId != nil { stores.projects.send(.load) }
             stores.syncConnectionBoundary()
-            stores.notifications.send(.loaded([]))
             if nextProfileId != nil {
                 stores.orchestrator.send(.load)
                 stores.bots.send(.load)
-                stores.notifications.send(.load)
-                stores.halt.send(.resetForConnectionChange)
-                stores.hostMode.send(.load)
             }
             openPendingAppLink()
         }

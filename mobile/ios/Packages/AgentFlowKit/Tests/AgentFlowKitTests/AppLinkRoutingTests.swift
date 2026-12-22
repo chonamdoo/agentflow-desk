@@ -88,7 +88,45 @@ final class AppLinkRoutingTests: XCTestCase {
 
         let profile = try XCTUnwrap(connected().activeProfile)
         XCTAssertFalse(AppLink(target: .notifications, deviceId: "d1").isAddressed(to: profile, deviceId: "d2"))
+        XCTAssertFalse(AppLink(target: .notifications, deviceId: "d1").isAddressed(to: profile, deviceId: nil))
         XCTAssertTrue(AppLink(target: .notifications, hostId: profile.id, deviceId: "d1").isAddressed(to: profile, deviceId: "d1"))
+    }
+
+    func testLinkForADeviceWaitsForTheDeviceListAndIsRefusedWhenItCannotBeChecked() throws {
+        let link = "agentflow://approval?approvalId=apr-1&deviceId=d1"
+        func device(_ id: String, isCurrent: Bool = true) -> PairedDevice {
+            PairedDevice(id: id, label: id, lastSeenAt: nil, isCurrent: isCurrent, scope: "mobile:standard", biometricKeyRegistered: nil)
+        }
+        func checked(_ devices: [PairedDevice], error: String? = nil, requiresRepair: Bool = false) throws -> ConnectionState {
+            var state = try connected()
+            state.devices = devices
+            state.serverPush = error == nil && !requiresRepair ? ServerPushStatus(apns: false, fcm: false) : nil
+            state.devicesError = error
+            state.requiresRepair = requiresRepair
+            return state
+        }
+        for (state, opens) in [
+            (try checked([device("d1")]), true),
+            (try checked([device("d2")]), false),
+            (try checked([device("d1", isCurrent: false)]), false),
+            (try checked([]), false),
+            (try checked([], error: "네트워크 오류"), false),
+            (try checked([], requiresRepair: true), false)
+        ] {
+            let router = AppRouter()
+            try open(link, on: router)
+            XCTAssertNotNil(router.pendingAppLink)
+            XCTAssertNil(router.linkNotice)
+            XCTAssertEqual(router.homePath, [])
+            router.openPendingAppLink(connection: state, bots: [], projects: [])
+            XCTAssertNil(router.pendingAppLink)
+            XCTAssertEqual(router.homePath, opens ? [.approval(approvalId: "apr-1")] : [])
+            XCTAssertEqual(router.linkNotice == nil, opens)
+        }
+        let otherComputer = AppRouter()
+        try open("\(link)&environmentId=env-2", on: otherComputer)
+        XCTAssertNil(otherComputer.pendingAppLink)
+        XCTAssertNotNil(otherComputer.linkNotice)
     }
 
     func testLinkWaitsUntilAComputerIsConnected() throws {

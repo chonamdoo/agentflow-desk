@@ -138,6 +138,7 @@ public enum NotificationsIntent: Sendable, Equatable {
     case loaded([NotificationItem])
     case loadFailed(String)
     case loadDiscarded(generation: Int)
+    case resetForConnectionChange
     case select(NotificationFilter)
     case markRead(String)
     case markAllRead
@@ -186,6 +187,10 @@ public struct NotificationsReducer: MviReducer {
         case .loadDiscarded(let generation):
             guard generation == next.loadGeneration else { return ReduceResult(state: next) }
             next.isLoading = false
+            return ReduceResult(state: next)
+        case .resetForConnectionChange:
+            next = NotificationsState()
+            next.loadGeneration = state.loadGeneration + 1
             return ReduceResult(state: next)
         case .select(let filter):
             next.filter = filter
@@ -354,6 +359,7 @@ public enum UsageIntent: Sendable, Equatable {
     case load
     case loaded(UsageOverview)
     case loadFailed(String)
+    case resetForConnectionChange
 }
 
 public enum UsageEffect: Sendable, Equatable {
@@ -374,6 +380,8 @@ public struct UsageReducer: MviReducer {
             next.isLoading = false
             next.overview = overview
             return ReduceResult(state: next)
+        case .resetForConnectionChange:
+            return ReduceResult(state: UsageState())
         case .loadFailed(let message):
             next.isLoading = false
             next.errorMessage = message
@@ -483,6 +491,7 @@ public enum IncidentsIntent: Sendable, Equatable {
     case load
     case loaded(IncidentOverview)
     case loadFailed(String)
+    case resetForConnectionChange
 }
 
 public enum IncidentsEffect: Sendable, Equatable {
@@ -503,6 +512,8 @@ public struct IncidentsReducer: MviReducer {
             next.isLoading = false
             next.overview = overview
             return ReduceResult(state: next)
+        case .resetForConnectionChange:
+            return ReduceResult(state: IncidentsState())
         case .loadFailed(let message):
             next.isLoading = false
             next.errorMessage = message
@@ -1990,6 +2001,7 @@ public enum EvidenceIntent: Sendable, Equatable {
     case perform(RunAction)
     case performed(ActionResult)
     case performFailed(String)
+    case resetForConnectionChange
 }
 
 public enum EvidenceEffect: Sendable, Equatable {
@@ -2040,6 +2052,8 @@ public struct EvidenceReducer: MviReducer {
             next.pendingActionIndex = nil
             next.errorMessage = message
             return ReduceResult(state: next)
+        case .resetForConnectionChange:
+            return ReduceResult(state: EvidenceState(layout: next.layout))
         }
     }
 }

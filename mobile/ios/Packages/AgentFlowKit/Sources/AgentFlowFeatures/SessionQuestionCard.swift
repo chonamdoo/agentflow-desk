@@ -28,7 +28,8 @@ public struct SessionQuestionCard: View {
         sessionScope: MobileScope?,
         isConnected: Bool,
         estopActive: Bool,
-        hostMode: HostMode?
+        hostMode: HostMode?,
+        isArchived: Bool
     ) -> String? {
         if !isConnected || sessionScope == nil {
             return "Desk 연결이 끊겨 답을 보낼 수 없습니다. 다시 연결한 뒤 답해 주세요."
@@ -40,6 +41,7 @@ public struct SessionQuestionCard: View {
         if hostMode == .quarantine || hostMode == .adopting {
             return "호스트 점검 중에는 답을 보낼 수 없습니다."
         }
+        if isArchived { return "보관한 대화에는 답을 보낼 수 없습니다. 보관을 해제한 뒤 답해 주세요." }
         return nil
     }
 

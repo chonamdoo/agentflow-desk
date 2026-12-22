@@ -26,9 +26,36 @@ final class ScreenActionServer: @unchecked Sendable {
     private let lock = NSLock()
     private var replies: [String: Reply] = [:]
     private var received: [ScreenActionRequest] = []
+    private var held: [String: [@Sendable () -> Void]] = [:]
 
     func reply(_ route: String, status: Int = 200, _ json: String) {
         lock.withLock { replies[route] = (status, json) }
+    }
+
+    func hold(_ route: String) {
+        lock.withLock { held[route] = [] }
+    }
+
+    func waiting(_ route: String) -> Int {
+        lock.withLock { held[route]?.count ?? 0 }
+    }
+
+    func release(_ route: String) {
+        lock.withLock { held.removeValue(forKey: route) ?? [] }.forEach { $0() }
+    }
+
+    func finish(_ request: URLRequest, _ action: @escaping @Sendable () -> Void) {
+        let route = Self.hostRoute(request)
+        let isHeld = lock.withLock {
+            guard held[route] != nil else { return false }
+            held[route]?.append(action)
+            return true
+        }
+        if !isHeld { action() }
+    }
+
+    private static func hostRoute(_ request: URLRequest) -> String {
+        "\(request.url?.host ?? "") \(request.httpMethod ?? "GET") \(request.url?.path ?? "")"
     }
 
     func requests(_ route: String) -> [ScreenActionRequest] {
@@ -40,7 +67,7 @@ final class ScreenActionServer: @unchecked Sendable {
         let recorded = ScreenActionRequest(route: route, host: request.url?.host, body: Self.body(of: request))
         return lock.withLock {
             received.append(recorded)
-            return replies[route] ?? (404, #"{"error":{"code":"not_found","message":"없는 경로"}}"#)
+            return replies[Self.hostRoute(request)] ?? replies[route] ?? (404, #"{"error":{"code":"not_found","message":"없는 경로"}}"#)
         }
     }
 
@@ -82,9 +109,11 @@ final class ScreenActionURLProtocol: URLProtocol, @unchecked Sendable {
             httpVersion: "HTTP/1.1",
             headerFields: ["Content-Type": "application/json"]
         )!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(reply.json.utf8))
-        client?.urlProtocolDidFinishLoading(self)
+        server.finish(request) { [self] in
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(reply.json.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
     }
 }
 
@@ -125,6 +154,10 @@ final class HostedScreen {
         (element(id) as AnyObject?)?.isAccessibilityEnabled?() ?? false
     }
 
+    func frame(_ id: String) -> NSRect? {
+        (element(id) as AnyObject?)?.accessibilityFrame?()
+    }
+
     @discardableResult
     func press(_ id: String) -> Bool {
         settle()
@@ -156,10 +189,13 @@ final class HostedScreen {
 }
 
 struct ScreenActionSigner: BiometricSigner {
+    var failure: DomainError?
     var isHardwareSecureEnclaveAvailable: Bool { false }
     func existingPublicKey() -> String? { nil }
     func createKeyIfNeeded() throws -> String { "key" }
-    func sign(payload: String, reason: String) async -> Result<String, DomainError> { .success("signed") }
+    func sign(payload: String, reason: String) async -> Result<String, DomainError> {
+        failure.map { .failure($0) } ?? .success("signed")
+    }
 }
 
 struct ScreenActionDesk {

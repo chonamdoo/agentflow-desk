@@ -123,6 +123,11 @@ final class RoomBotStopAndHaltCancelTests: XCTestCase {
         )
         XCTAssertFalse(submitting.press("halt-release-cancel"))
         submitting.close()
+
+        let sending = GlobalHaltState(
+            estop: EstopState(active: true, estopEpoch: 3), releaseStep: .step2Biometric, isSubmitting: true, statusKnown: true
+        )
+        XCTAssertEqual(GlobalHaltReducer().reduce(state: sending, intent: .cancelRelease).state, sending)
     }
 }
 #endif

@@ -10,9 +10,9 @@ final class SessionQuestionTests: XCTestCase {
     private let respond = "POST /api/sessions/s1/respond"
     private let detail = "GET /api/sessions/s1"
 
-    private func detailJSON(status: String, answers: String = "") -> String {
+    private func detailJSON(status: String, answers: String = "", archivedAt: String? = nil) -> String {
         #"""
-        {"session":{"id":"s1","projectId":"p1","title":"배포 대화","status":"running","role":"agent"},
+        {"session":{"id":"s1","projectId":"p1","title":"배포 대화","status":"running","role":"agent","provider":"synthetic-future","model":"future-1"\#(archivedAt.map { #","archivedAt":"\#($0)""# } ?? "")},
          "items":[
           {"sessionId":"s1","turnId":"t1","position":1,"item":{"id":"m1","kind":"assistant_message","text":"배포 전에 확인할게요."}},
           {"sessionId":"s1","turnId":"t1","position":2,"item":{"id":"q1","kind":"user_question","requestId":"req-1","status":"\#(status)",
@@ -57,6 +57,8 @@ final class SessionQuestionTests: XCTestCase {
 
         XCTAssertFalse(screen.press("session-question-send"))
         XCTAssertTrue(desk.server.requests(respond).isEmpty)
+        XCTAssertEqual(store.state.session?.provider, "synthetic-future")
+        XCTAssertEqual(store.state.session?.model, "future-1")
 
         desk.server.reply(respond, #"{"ok":true,"sessionId":"s1"}"#)
         XCTAssertTrue(screen.press("session-question-option-opt-stage"))
@@ -104,6 +106,30 @@ final class SessionQuestionTests: XCTestCase {
             XCTAssertEqual(code, "mobile_readonly")
         }
         XCTAssertTrue(readonly.server.requests(respond).isEmpty)
+    }
+
+    func testArchivedSessionShowsWhyTheQuestionCannotBeAnswered() async throws {
+        let desk = try await ScreenActionDesk()
+        let store = await openSession(desk)
+        store.send(.toggleQuestionOption(requestId: "req-1", questionId: "where", optionId: "opt-prod"))
+        let open = screen(store)
+        XCTAssertTrue(open.isEnabled("session-question-send"))
+        open.close()
+
+        desk.server.reply(detail, detailJSON(status: "in_progress", archivedAt: "2026-12-21T00:00:00Z"))
+        store.send(.forceRefresh)
+        await waitForScreen("보관한 대화") { store.state.session?.isArchived == true }
+        let archived = screen(store)
+        defer { archived.close() }
+        XCTAssertFalse(archived.press("session-question-send"))
+        XCTAssertFalse(archived.press("session-question-option-opt-stage"))
+        XCTAssertTrue(desk.server.requests(respond).isEmpty)
+        XCTAssertTrue(try XCTUnwrap(SessionQuestionCard.blockedReason(
+            sessionScope: .standard, isConnected: true, estopActive: false, hostMode: nil, isArchived: true
+        )).contains("보관"))
+        XCTAssertNil(SessionQuestionCard.blockedReason(
+            sessionScope: .standard, isConnected: true, estopActive: false, hostMode: nil, isArchived: false
+        ))
     }
 
     func testRefusedAnswerClosesAndOfflineAnswerCanBeSentAgain() async throws {

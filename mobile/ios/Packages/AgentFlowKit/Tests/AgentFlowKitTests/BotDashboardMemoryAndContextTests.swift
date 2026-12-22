@@ -629,7 +629,7 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
         var edit = BotMemoryNoteEdit(note: original)
         edit.title = "새 규칙"
         edit.body = "간결하게"
-        let updated = try await client.updateMemoryNote(botId: "bot-1", noteId: "n1", input: edit.input(for: original))
+        let updated = try await client.updateMemoryNote(botId: "bot-1", noteId: "n1", input: edit.input)
         XCTAssertEqual(updated.rev, 3)
 
         do {
@@ -707,7 +707,7 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
             client: fakeClient
         )
         let note = BotMemoryNote(botId: "bot-1", noteId: "n1", title: "규칙", body: "내용")
-        let saved = await vm.updateMemoryNote(note, edit: BotMemoryNoteEdit(note: note), client: fakeClient)
+        let saved = await vm.updateMemoryNote(BotMemoryNoteEdit(note: note), client: fakeClient)
         XCTAssertFalse(saved)
         XCTAssertEqual(vm.memoryError, "보기 전용 연결에서는 변경할 수 없습니다.")
         let writesAfterReadonly = await fakeClient.writeCallCount
@@ -975,7 +975,7 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
         )
         XCTAssertFalse(vm.canMutate)
         let note = BotMemoryNote(botId: "bot-1", noteId: "n1", title: "규칙", body: "내용")
-        let saved = await vm.updateMemoryNote(note, edit: BotMemoryNoteEdit(note: note), client: fakeClient)
+        let saved = await vm.updateMemoryNote(BotMemoryNoteEdit(note: note), client: fakeClient)
         XCTAssertFalse(saved)
         XCTAssertEqual(vm.memoryError, "전체 정지(E-STOP) 상태에서는 변경할 수 없습니다.")
         let writes = await fakeClient.writeCallCount

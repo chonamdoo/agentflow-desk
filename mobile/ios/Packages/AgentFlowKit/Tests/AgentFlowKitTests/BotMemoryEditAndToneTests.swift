@@ -9,8 +9,11 @@ import XCTest
 final class BotMemoryEditAndToneTests: XCTestCase {
     private let patch = "PATCH /api/bots/b1/memory/n1"
 
-    private func note(rev: Int = 2, title: String = "규칙", status: String = "active", id: String = "n1") -> String {
-        #"{"botId":"b1","noteId":"\#(id)","rev":\#(rev),"title":"\#(title)","body":"본문","bodySha256":"s","provenance":"owner","status":"\#(status)","pinned":false,"priority":7,"scopeRef":"team-a","expiresAt":99999999999999,"createdAt":1,"updatedAt":2,"expiryNoticeEmitted":false}"#
+    private func note(
+        rev: Int = 2, title: String = "규칙", status: String = "active", id: String = "n1",
+        hidden: String = #""priority":7,"scopeRef":"team-a","expiresAt":99999999999999"#
+    ) -> String {
+        #"{"botId":"b1","noteId":"\#(id)","rev":\#(rev),"title":"\#(title)","body":"본문","bodySha256":"s","provenance":"owner","status":"\#(status)","pinned":false,\#(hidden),"createdAt":1,"updatedAt":2,"expiryNoticeEmitted":false}"#
     }
 
     private func load(_ desk: ScreenActionDesk, canMutate: Bool = true) async -> (BotDashboardMemoryViewModel, LiveBotDashboardMemoryClient) {
@@ -54,7 +57,7 @@ final class BotMemoryEditAndToneTests: XCTestCase {
         let note = try XCTUnwrap(model.memoryNotes.first { $0.noteId == "n1" })
         return HostedScreen(
             BotMemoryEditSheet(note: note, viewModel: model) { edit in
-                await model.updateMemoryNote(note, edit: edit, client: client)
+                await model.updateMemoryNote(edit, client: client)
             }
         )
     }
@@ -100,19 +103,57 @@ final class BotMemoryEditAndToneTests: XCTestCase {
         let (model, client) = await load(desk)
         let screen = try editor(model, client)
         defer { screen.close() }
+        let latest = #""priority":1,"sourceRef":"session:s-9","scopeRef":"team-b","expiresAt":88888888888888"#
         XCTAssertNil(screen.element("bot-memory-edit-accept-latest"))
         desk.server.reply(patch, status: 409, #"{"error":{"code":"memory_revision_conflict","message":"Expected rev 2, actual rev 5"}}"#)
-        desk.server.reply("GET /api/bots/b1/memory", #"{"notes":[\#(note(rev: 5, title: "다른 기기가 바꾼 제목"))]}"#)
+        desk.server.reply("GET /api/bots/b1/memory", #"{"notes":[\#(note(rev: 5, title: "다른 기기가 바꾼 제목", hidden: latest))]}"#)
         XCTAssertTrue(screen.press("bot-memory-edit-submit"))
         await waitForScreen("최신 기억") { model.memoryNotes.first?.rev == 5 && !model.isMutating }
         XCTAssertEqual(model.memoryError, "다른 기기나 턴에서 먼저 변경되었습니다. 최신 목록을 다시 불러와 확인해 주세요.")
 
+        XCTAssertFalse(screen.press("bot-memory-edit-submit"))
+        XCTAssertNotNil(screen.element("bot-memory-edit-latest-details"))
         XCTAssertTrue(screen.press("bot-memory-edit-accept-latest"))
         desk.server.reply(patch, #"{"note":\#(note(rev: 6))}"#)
         XCTAssertTrue(screen.press("bot-memory-edit-submit"))
         await waitForScreen("두 번째 저장") { desk.server.requests(patch).count == 2 }
-        XCTAssertTrue(try XCTUnwrap(desk.server.requests(patch).last).body.contains(#""expectedRev":5"#))
-        XCTAssertTrue(try XCTUnwrap(desk.server.requests(patch).last).body.contains(#""title":"규칙""#))
+        XCTAssertEqual(
+            try JSONSerialization.jsonObject(with: Data(XCTUnwrap(desk.server.requests(patch).last).body.utf8)) as? NSDictionary,
+            [
+                "expectedRev": 5, "title": "규칙", "body": "본문", "pinned": false, "priority": 1,
+                "sourceRef": "session:s-9", "scopeRef": "team-b", "expiresAt": 88_888_888_888_888
+            ]
+        )
+    }
+
+    func testEditorCannotSaveAForgottenNoteOrAnotherBotsNote() async throws {
+        let desk = try await ScreenActionDesk()
+        let (model, client) = await load(desk)
+        let edit = BotMemoryNoteEdit(note: try XCTUnwrap(model.memoryNotes.first { $0.noteId == "n1" }))
+        let screen = try editor(model, client)
+        defer { screen.close() }
+        XCTAssertTrue(screen.isEnabled("bot-memory-edit-submit"))
+        for remaining in [note(status: "forgotten"), note(id: "n4")] {
+            desk.server.reply("GET /api/bots/b1/memory", #"{"notes":[\#(remaining)]}"#)
+            await model.reloadMemory(client: client)
+            XCTAssertFalse(screen.press("bot-memory-edit-submit"))
+            XCTAssertNotNil(screen.element("bot-memory-edit-gone"))
+            let saved = await model.updateMemoryNote(edit, client: client)
+            XCTAssertFalse(saved)
+            XCTAssertEqual(model.memoryError, BotMemoryEditTarget.gone.blockedMessageKo)
+        }
+        XCTAssertTrue(desk.server.requests(patch).isEmpty)
+        XCTAssertEqual(edit.target(in: [edit.base], botId: "b1"), .current)
+        XCTAssertEqual(edit.target(in: [edit.base], botId: "b2"), .gone)
+    }
+
+    func testLatestDetailsShowPinScopeAndExpiry() {
+        let set = BotMemoryEditSheet.details(
+            BotMemoryNote(botId: "b1", noteId: "n1", title: "", body: "", scopeRef: "team-b", pinned: true, priority: 4, expiresAt: 88_888_888_888_888)
+        )
+        for part in ["상단 고정: 켜짐", "우선순위: 4", "범위: team-b"] { XCTAssertTrue(set.contains(part), set) }
+        XCTAssertFalse(set.contains("만료: 없음"))
+        XCTAssertTrue(BotMemoryEditSheet.details(BotMemoryNote(botId: "b1", noteId: "n1", title: "", body: "")).contains("만료: 없음"))
     }
 
     func testToneTabShowsTheFileAndTheDesktopOnlyNoticeWithoutWriteButtons() async throws {

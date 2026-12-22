@@ -499,19 +499,21 @@ final class RoomOutboxRedesignTests: XCTestCase {
             XCTAssertEqual(stillPendingA, PendingRoomDelivery(id: "req-room-a-001", damaged: false, confirmed: false))
         }
 
-        let preExec409 = SendRoomMessageRequestDTO(
-            content: "turn_seq_conflict",
-            roomSendScope: scopeB,
-            clientMessageId: "req-room-b-seq"
-        )
-        do {
-            _ = try await repo.deliverRoomMessage(contextB, request: preExec409)
-            XCTFail("Expected pre-execution 409 refusal")
-        } catch let DomainError.serverRefused(code, _) {
-            XCTAssertEqual(code, "turn_seq_conflict")
+        for refusedCode in ["turn_seq_conflict", "material_version_mismatch", "material_recipient_mismatch", "material_request_mismatch"] {
+            let preExec409 = SendRoomMessageRequestDTO(
+                content: refusedCode,
+                roomSendScope: scopeB,
+                clientMessageId: "req-room-b-\(refusedCode)"
+            )
+            do {
+                _ = try await repo.deliverRoomMessage(contextB, request: preExec409)
+                XCTFail("Expected pre-execution 409 refusal for \(refusedCode)")
+            } catch let DomainError.serverRefused(code, _) {
+                XCTAssertEqual(code, refusedCode)
+            }
+            let pendingBAfterPreExec = try await repo.pendingRoomMessage(contextB)
+            XCTAssertNil(pendingBAfterPreExec)
         }
-        let pendingBAfterPreExec = try await repo.pendingRoomMessage(contextB)
-        XCTAssertNil(pendingBAfterPreExec)
         let preservedPendingA = try await repo.pendingRoomMessage(contextA)
         XCTAssertEqual(preservedPendingA, PendingRoomDelivery(id: "req-room-a-001", damaged: false, confirmed: false))
 

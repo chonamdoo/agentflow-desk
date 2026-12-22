@@ -5,7 +5,6 @@ import SwiftUI
 struct BotMemoryEditSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
-    let note: BotMemoryNote
     let viewModel: BotDashboardMemoryViewModel
     let save: (BotMemoryNoteEdit) async -> Bool
     @State private var edit: BotMemoryNoteEdit
@@ -15,7 +14,6 @@ struct BotMemoryEditSheet: View {
         viewModel: BotDashboardMemoryViewModel,
         save: @escaping (BotMemoryNoteEdit) async -> Bool
     ) {
-        self.note = note
         self.viewModel = viewModel
         self.save = save
         _edit = State(initialValue: BotMemoryNoteEdit(note: note))
@@ -23,7 +21,7 @@ struct BotMemoryEditSheet: View {
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let latest = viewModel.memoryNotes.first { $0.noteId == note.noteId }
+        let target = viewModel.editTarget(edit)
         NavigationStack {
             Form {
                 if let error = viewModel.memoryError {
@@ -31,11 +29,21 @@ struct BotMemoryEditSheet: View {
                         RefusalNoticeBanner(title: "기억을 저장하지 못했습니다", detail: error)
                     }
                 }
-                if let latest, latest.rev != edit.expectedRev {
+                if target == .gone, let message = target.blockedMessageKo {
+                    Section {
+                        InlineNotice(title: "저장할 수 없습니다", detail: message)
+                            .accessibilityIdentifier("bot-memory-edit-gone")
+                    }
+                }
+                if case .changed(let latest) = target {
                     Section("다른 곳에서 바뀐 최신 내용") {
                         Text(latest.title).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
                         Text(latest.body).font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
-                        Button("최신 내용을 확인했습니다") { edit.expectedRev = latest.rev }
+                        Text(Self.details(latest))
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg2)
+                            .accessibilityIdentifier("bot-memory-edit-latest-details")
+                        Button("최신 내용을 확인했습니다") { edit.acceptLatest(latest) }
                             .accessibilityIdentifier("bot-memory-edit-accept-latest")
                     }
                 }
@@ -69,11 +77,23 @@ struct BotMemoryEditSheet: View {
                     Button(viewModel.isMutating ? "저장 중…" : "저장") {
                         Task { if await save(edit) { dismiss() } }
                     }
-                    .disabled(!viewModel.canMutate || viewModel.isMutating || !edit.isComplete)
+                    .disabled(!viewModel.canMutate || viewModel.isMutating || !edit.isComplete || target != .current)
                     .accessibilityIdentifier("bot-memory-edit-submit")
                 }
             }
         }
         .interactiveDismissDisabled(viewModel.isMutating)
+    }
+
+    static func details(_ note: BotMemoryNote) -> String {
+        let expiry = note.expiresAt.map {
+            Date(timeIntervalSince1970: TimeInterval($0) / 1000).formatted(date: .numeric, time: .shortened)
+        }
+        return [
+            "상단 고정: \(note.pinned ? "켜짐" : "꺼짐")",
+            "우선순위: \(note.priority)",
+            "범위: \(note.scopeRef ?? "없음")",
+            "만료: \(expiry ?? "없음")"
+        ].joined(separator: "\n")
     }
 }

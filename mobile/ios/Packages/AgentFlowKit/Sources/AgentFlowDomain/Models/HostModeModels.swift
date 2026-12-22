@@ -120,6 +120,7 @@ public struct HostModeState: Sendable, Equatable {
 
 public enum HostModeIntent: Sendable, Equatable {
     case updateScope(MobileScope?)
+    case resetForConnectionChange
     case setDesktopDisconnected(Bool)
     case load
     case statusLoaded(HostStatus)
@@ -147,6 +148,9 @@ public struct HostModeReducer: MviReducer {
         case .updateScope(let scope):
             next.sessionScope = scope
             return ReduceResult(state: next)
+
+        case .resetForConnectionChange:
+            return ReduceResult(state: HostModeState(sessionScope: next.sessionScope))
 
         case .setDesktopDisconnected(let disconnected):
             next.isDesktopDisconnected = disconnected

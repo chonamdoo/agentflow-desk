@@ -962,10 +962,13 @@ public final class BotDashboardMemoryViewModel {
         }
     }
 
+    func editTarget(_ edit: BotMemoryNoteEdit) -> BotMemoryEditTarget {
+        edit.target(in: memoryNotes, botId: activeBotId)
+    }
+
     @discardableResult
     public func updateMemoryNote(
-        _ note: BotMemoryNote,
-        edit: BotMemoryNoteEdit,
+        _ edit: BotMemoryNoteEdit,
         client: (any BotDashboardMemoryClientProtocol)?,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
         onUnauthorized: (@MainActor () -> Void)? = nil
@@ -974,8 +977,11 @@ public final class BotDashboardMemoryViewModel {
             memoryError = mutationDisabledReason ?? "보기 전용 연결에서는 기억을 수정할 수 없습니다."
             return false
         }
-        guard note.botId == activeBotId,
-              let botId = activeBotId,
+        if let message = editTarget(edit).blockedMessageKo {
+            memoryError = message
+            return false
+        }
+        guard let botId = activeBotId,
               let hostId = activeHostId,
               let authKey = activeAuthContextKey,
               let client else {
@@ -995,8 +1001,8 @@ public final class BotDashboardMemoryViewModel {
         do {
             let updated = try await client.updateMemoryNote(
                 botId: botId,
-                noteId: note.noteId,
-                input: edit.input(for: note)
+                noteId: edit.base.noteId,
+                input: edit.input
             )
             guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
                 return false
@@ -1917,8 +1923,7 @@ public struct BotDetailWorkspaceSheet: View {
             .sheet(item: $editingNote) { note in
                 BotMemoryEditSheet(note: note, viewModel: viewModel) { edit in
                     await viewModel.updateMemoryNote(
-                        note,
-                        edit: edit,
+                        edit,
                         client: client,
                         recallClient: recallClient,
                         onUnauthorized: onUnauthorized

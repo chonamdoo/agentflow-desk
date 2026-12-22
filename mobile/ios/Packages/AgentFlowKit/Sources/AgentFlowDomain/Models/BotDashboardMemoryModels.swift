@@ -1637,30 +1637,56 @@ public struct BotMemoryNoteEdit: Sendable, Equatable {
     public var title: String
     public var body: String
     public var pinned: Bool
-    public var expectedRev: Int
+    public private(set) var base: BotMemoryNote
 
     public init(note: BotMemoryNote) {
         title = note.title
         body = note.body
         pinned = note.pinned
-        expectedRev = note.rev
+        base = note
+    }
+
+    public mutating func acceptLatest(_ note: BotMemoryNote) {
+        guard note.botId == base.botId, note.noteId == base.noteId else { return }
+        base = note
     }
 
     public var isComplete: Bool {
         [title, body].allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
-    public func input(for note: BotMemoryNote) -> BotMemoryUpdateInput {
+    public var input: BotMemoryUpdateInput {
         BotMemoryUpdateInput(
-            expectedRev: expectedRev,
+            expectedRev: base.rev,
             title: title,
             body: body,
             pinned: pinned,
-            priority: note.priority,
-            sourceRef: note.sourceRef,
-            scopeRef: note.scopeRef,
-            expiresAt: note.expiresAt
+            priority: base.priority,
+            sourceRef: base.sourceRef,
+            scopeRef: base.scopeRef,
+            expiresAt: base.expiresAt
         )
+    }
+
+    public func target(in notes: [BotMemoryNote], botId: String?) -> BotMemoryEditTarget {
+        guard base.botId == botId,
+              let latest = notes.first(where: { $0.noteId == base.noteId }),
+              latest.effectiveStatus() == .active else { return .gone }
+        return latest.rev == base.rev ? .current : .changed(latest)
+    }
+}
+
+public enum BotMemoryEditTarget: Sendable, Equatable {
+    case current
+    case changed(BotMemoryNote)
+    case gone
+
+    public var blockedMessageKo: String? {
+        switch self {
+        case .current: nil
+        case .changed: "다른 곳에서 바뀐 최신 내용을 먼저 확인해 주세요."
+        case .gone: "이 기억은 철회되었거나 만료되어 수정할 수 없습니다."
+        }
     }
 }
 

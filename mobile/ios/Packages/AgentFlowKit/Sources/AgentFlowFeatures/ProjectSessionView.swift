@@ -415,7 +415,8 @@ public struct ProjectSessionView: View {
                     sessionScope: sessionScope,
                     isConnected: isConnected,
                     estopActive: estopActive,
-                    hostMode: hostMode
+                    hostMode: hostMode,
+                    isArchived: state.session?.isArchived == true
                 ),
                 send: { store.send($0) }
             )

@@ -7,13 +7,26 @@ import XCTest
 #if os(macOS)
 @MainActor
 final class PhoneActionsRealServerTests: XCTestCase {
+    override func setUp() async throws { Self.clearSavedComputers() }
+    override func tearDown() async throws { Self.clearSavedComputers() }
+
+    private static func clearSavedComputers() {
+        for key in ["agentflow.remote.profiles.v1", "agentflow.remote.activeProfileId.v1"] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
     private struct Desk: Sendable {
         let baseURL: URL
         let token: String
+        let holdingFile: URL
+        let releaseFile: URL
 
         init(_ server: RealAfDeskServerHandle) {
             baseURL = server.baseURL
             token = server.token
+            holdingFile = server.holdingFile
+            releaseFile = server.releaseFile
         }
     }
 
@@ -28,7 +41,10 @@ final class PhoneActionsRealServerTests: XCTestCase {
         }
     }
 
-    private func startServer(providerScript: String? = nil) throws -> sending RealAfDeskServerHandle {
+    private func startServer(
+        providerScript: String? = nil,
+        prepare: (@Sendable (URL, URL) throws -> Void)? = nil
+    ) throws -> sending RealAfDeskServerHandle {
         let binary = try XCTUnwrap(
             ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"],
             "AFDESK_SERVER_BIN must point to an executable af-desk-server binary"
@@ -38,7 +54,8 @@ final class PhoneActionsRealServerTests: XCTestCase {
         return try RealAfDeskServerHandle.start(
             serverBinPath: binary,
             migrationsDir: root.appendingPathComponent("server-rs/crates/af-desk-db/migrations", isDirectory: true),
-            providerScriptOverride: providerScript
+            providerScriptOverride: providerScript,
+            prepare: prepare
         )
     }
 
@@ -55,15 +72,15 @@ final class PhoneActionsRealServerTests: XCTestCase {
         return reply
     }
 
-    private func pair(_ server: Desk, scope: MobileScope) async throws -> Phone {
+    private func pair(_ server: Desk, scope: MobileScope, on phone: Phone? = nil) async throws -> Phone {
         let token = try await SubagentStopRealServerTests.pairMobileToken(
             baseURL: server.baseURL,
             ownerToken: server.token,
             scope: scope == .standard ? "mobile:standard" : "mobile:readonly",
             deviceName: "iOS \(scope.rawValue)"
         )
-        let api = AgentFlowAPIClient(connectionIdStore: RealtimeConnectionIdStore())
-        let profiles = RemoteProfileStore(tokenStore: RealServerTokenStore(), apiClient: api)
+        let api = phone?.api ?? AgentFlowAPIClient(connectionIdStore: RealtimeConnectionIdStore())
+        let profiles = phone?.profiles ?? RemoteProfileStore(tokenStore: RealServerTokenStore(), apiClient: api)
         let profile = RemoteHostProfile(
             id: "\(scope.rawValue)-\(server.baseURL.absoluteString)",
             label: scope.rawValue,
@@ -233,7 +250,7 @@ final class PhoneActionsRealServerTests: XCTestCase {
 
         var edit = BotMemoryNoteEdit(note: note)
         edit.body = "휴대폰에서 고친 내용"
-        let saved = await first.updateMemoryNote(note, edit: edit, client: client)
+        let saved = await first.updateMemoryNote(edit, client: client)
         XCTAssertTrue(saved, first.memoryError ?? "")
         let stored = try await client.listMemoryNotes(botId: botId, includeInactive: true)
         let updated = try XCTUnwrap(stored.first { $0.noteId == "n-edit" })
@@ -243,7 +260,7 @@ final class PhoneActionsRealServerTests: XCTestCase {
 
         var stale = BotMemoryNoteEdit(note: note)
         stale.body = "늦게 저장한 내용"
-        let overwritten = await second.updateMemoryNote(note, edit: stale, client: client)
+        let overwritten = await second.updateMemoryNote(stale, client: client)
         XCTAssertFalse(overwritten)
         XCTAssertEqual(second.memoryNotes.first { $0.noteId == "n-edit" }?.body, "휴대폰에서 고친 내용")
         XCTAssertEqual(second.memoryNotes.first { $0.noteId == "n-edit" }?.rev, updated.rev)
@@ -261,6 +278,361 @@ final class PhoneActionsRealServerTests: XCTestCase {
         XCTAssertEqual(phoneTone, 403)
         let final = try await client.listMemoryNotes(botId: botId, includeInactive: true)
         XCTAssertEqual(final.first { $0.noteId == "n-edit" }?.rev, updated.rev)
+    }
+
+    private func withServer(
+        providerScript: String? = nil,
+        prepare: (@Sendable (URL, URL) throws -> Void)? = nil,
+        _ body: (Desk) async throws -> Void
+    ) async throws {
+        let server = try startServer(providerScript: providerScript, prepare: prepare)
+        do {
+            try await body(Desk(server))
+        } catch {
+            await server.stop()
+            throw error
+        }
+        await server.stop()
+    }
+
+    private func workFolder() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("af-ios-phone-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    private func refusalCode(_ action: () async throws -> Void) async throws -> String? {
+        do {
+            try await action()
+            return nil
+        } catch DomainError.serverRefused(let code, _) {
+            return code
+        }
+    }
+
+    private func status(_ server: Desk, _ method: String, _ path: String, token: String, _ body: sending [String: Any]? = nil) async throws -> Int {
+        try await SubagentStopRealServerTests.requestJSON(
+            method: method, url: server.baseURL.appendingPathComponent(path), token: token, body: body
+        ).0
+    }
+
+    private func createBots(_ ids: [String], on server: Desk, projectId: String? = nil) async throws {
+        for id in ids {
+            var body: [String: Any] = ["botId": id, "slug": id, "displayName": id, "role": "검토", "kind": "assistant", "autonomyLevel": 1]
+            body["projectId"] = projectId
+            _ = try await owner(server, "POST", "/api/bots", body)
+        }
+    }
+
+    func testStoppingOneBotInARoomEndsOnlyItsTurn() async throws {
+        try await withServer { server in
+            _ = try await owner(server, "POST", "/api/setup/complete", [:])
+            try await createBots(["writer", "editor"], on: server)
+            _ = try await owner(server, "POST", "/api/bots/rooms", [
+                "roomId": "r-stop", "name": "회의", "mode": "coordinator", "coordinatorBotId": "writer",
+                "members": ["writer", "editor"], "autoRun": false
+            ])
+            let phone = try await pair(server, scope: .standard)
+            let viewer = try await pair(server, scope: .readonly)
+            let repository = phone.repository
+            let room = try await repository.fetchRoomDetail(roomId: "r-stop")
+            _ = try await repository.sendRoomMessage(
+                roomId: "r-stop", content: "HOLD_TURN_MARKER", turnSeq: room.turnSeq, targetBotId: nil, attachments: [],
+                sendMode: nil, resume: false, deepDrill: nil, replyTarget: .bot(botId: "writer", displayName: "writer"), materialRef: nil
+            )
+            try await wait("작성 중인 봇") { FileManager.default.fileExists(atPath: server.holdingFile.path) }
+            let running = try await repository.fetchRoomDetail(roomId: "r-stop")
+            XCTAssertEqual(running.turnOwner, "writer")
+
+            let viewerStop = try await status(server, "POST", "/api/bots/rooms/r-stop/halt", token: viewer.token, ["botId": "writer"])
+            XCTAssertEqual(viewerStop, 403)
+            let otherBot = try await refusalCode { _ = try await repository.stopRoom(roomId: "r-stop", botId: "editor") }
+            XCTAssertEqual(otherBot, "bot_not_turn_owner")
+            let untouched = try await repository.fetchRoomDetail(roomId: "r-stop")
+            XCTAssertEqual(untouched.turnOwner, "writer")
+            XCTAssertEqual(untouched.state, running.state)
+
+            let stopped = try await repository.stopRoom(roomId: "r-stop", botId: "writer")
+            XCTAssertNotEqual(stopped.state, running.state)
+            try Data().write(to: server.releaseFile)
+            _ = try await repository.sendBotChatMessage(botId: "editor", prompt: "이어서 답해줘", materialRef: nil)
+            try await wait("다른 봇의 답") {
+                try await repository.fetchBotMessages(botId: "editor", conversationId: nil).messages.contains { $0.content.contains("SEED_COMPLETED") }
+            }
+            let reread = try await repository.fetchRoomDetail(roomId: "r-stop")
+            XCTAssertEqual(reread.state, stopped.state)
+            XCTAssertFalse(reread.messages.contains { $0.content.contains("HOLD_COMPLETED") })
+            let again = try await refusalCode { _ = try await repository.stopRoom(roomId: "r-stop", botId: "writer") }
+            XCTAssertEqual(again, "bot_not_turn_owner")
+        }
+    }
+
+    private static func loggingCLI(log: String) -> String {
+        """
+        #!/usr/bin/env python3
+        import json, sys
+
+        args = sys.argv[1:]
+        if "--version" in args:
+            print("2.1.353 (Claude Code)")
+            sys.exit(0)
+        if args[:2] == ["auth", "status"]:
+            print(json.dumps({"loggedIn": True, "authMethod": "oauth"}))
+            sys.exit(0)
+        prompt = sys.stdin.readline() if "--input-format" in args else sys.stdin.read()
+        with open(\(String(reflecting: log)), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"args": args, "prompt": prompt}, ensure_ascii=False) + "\\n")
+        if "exec" in args:
+            print(json.dumps({"type": "thread.started", "thread_id": "ios-material"}))
+            print(json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "MATERIAL_OK"}}))
+            print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}))
+        else:
+            print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "MATERIAL_OK"}]}}))
+            print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "session_id": "ios-material", "result": "MATERIAL_OK"}))
+        """
+    }
+
+    func testProjectMaterialIsSentFromSessionBotAndRoomAndRefusedWhenItChanged() async throws {
+        let folder = try workFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let log = folder.appendingPathComponent("cli.log")
+        let project = folder.appendingPathComponent("project", isDirectory: true)
+        try FileManager.default.createDirectory(at: project.appendingPathComponent("docs"), withIntermediateDirectories: true)
+        let document = project.appendingPathComponent("docs/plan.md")
+        try "# 기획서\n처음 내용".write(to: document, atomically: true, encoding: .utf8)
+        try await withServer(providerScript: Self.loggingCLI(log: log.path)) { server in
+            _ = try await owner(server, "POST", "/api/setup/complete", [:])
+            let created = try await owner(server, "POST", "/api/projects", ["name": "자료 시험", "path": project.path])
+            let projectId = try XCTUnwrap((created["project"] as? [String: Any])?["id"] as? String ?? created["id"] as? String)
+            let session = try await owner(server, "POST", "/api/sessions", [
+                "projectId": projectId, "cwd": project.path, "title": "자료 대화", "provider": "claude", "role": "agent", "autonomy": "supervised"
+            ])
+            let sessionId = try XCTUnwrap((session["session"] as? [String: Any])?["id"] as? String ?? session["id"] as? String)
+            try await createBots(["reader"], on: server, projectId: projectId)
+            _ = try await owner(server, "POST", "/api/bots/rooms", [
+                "roomId": "r-material", "name": "자료 방", "mode": "coordinator", "coordinatorBotId": "reader",
+                "members": ["reader"], "autoRun": false
+            ])
+            let phone = try await pair(server, scope: .standard)
+            let repository = phone.repository
+            let list = try await repository.fetchProjectMaterials(projectId: projectId, limit: 20, query: nil)
+            let item = try XCTUnwrap(list.items.first { $0.relPath == "docs/plan.md" })
+
+            func send(_ ref: MaterialRef, _ text: String) -> [(String, () async throws -> Void)] {
+                [
+                    ("대화", { _ = try await repository.sendSessionMessage(sessionId: sessionId, text: "\(text) 대화", model: nil, attachments: [], materialRef: ref) }),
+                    ("봇", { _ = try await repository.sendBotChatMessage(botId: "reader", prompt: "\(text) 봇", materialRef: ref) }),
+                    ("방", {
+                        let room = try await repository.fetchRoomDetail(roomId: "r-material")
+                        _ = try await repository.sendRoomMessage(
+                            roomId: "r-material", content: "\(text) 방", turnSeq: room.turnSeq, targetBotId: nil, attachments: [],
+                            sendMode: nil, resume: false, deepDrill: nil, replyTarget: nil, materialRef: ref
+                        )
+                    })
+                ]
+            }
+            func received(_ text: String) -> Int {
+                ((try? String(contentsOf: log, encoding: .utf8)) ?? "").components(separatedBy: "\n").filter { $0.contains(text) }.count
+            }
+            for (name, action) in send(item.materialRef, "자료를 요약해줘") {
+                try await action()
+                try await wait("CLI가 받은 \(name) 요청") { received("자료를 요약해줘 \(name)") >= 1 }
+            }
+
+            try "# 기획서\n바뀐 내용".write(to: document, atomically: true, encoding: .utf8)
+            for (name, action) in send(item.materialRef, "바뀐 자료를 보내줘") {
+                let code = try await refusalCode(action)
+                XCTAssertEqual(code, "material_version_mismatch", name)
+            }
+            let viewer = try await pair(server, scope: .readonly)
+            let viewerSend = try await status(server, "POST", "/api/bots/reader/messages", token: viewer.token, ["content": "바뀐 자료를 보내줘"])
+            XCTAssertEqual(viewerSend, 403)
+            XCTAssertEqual(received("바뀐 자료를 보내줘"), 0)
+        }
+    }
+
+    func testSwitchAndDeleteMoveThisPhoneBetweenTwoComputers() async throws {
+        try await withServer { desk in
+            try await withServer { studio in
+                try await switchAndDelete(desk: desk, studio: studio)
+            }
+        }
+    }
+
+    private func switchAndDelete(desk: Desk, studio: Desk) async throws {
+        for (server, bot) in [(desk, "desk-bot"), (studio, "studio-bot")] {
+            _ = try await owner(server, "POST", "/api/setup/complete", [:])
+            try await createBots([bot], on: server)
+        }
+        let first = try await pair(desk, scope: .standard)
+        let second = try await pair(studio, scope: .standard, on: first)
+        _ = try await first.profiles.selectProfile(id: first.profile.id)
+        PushTokenCenter.shared.update(deviceToken: Data([0xab, 0xcd]))
+        let surfaces = LiveSurfaceRepository(apiClient: first.api, profileStore: first.profiles, approvals: first.repository)
+        let store = AppStores.makeConnectionStore(
+            connectionRepo: first.profiles, deviceRepo: surfaces, pushRepo: surfaces,
+            signer: RealServerStubSigner(), pairRemoteHost: PairRemoteHostUseCase(repository: first.profiles)
+        )
+        let halt = AppStores.makeHaltStore(
+            estopRepo: first.repository,
+            haltUseCase: GlobalHaltUseCase(repository: first.repository, signer: RealServerStubSigner()),
+            currentHost: { store.state.activeProfile?.id }
+        )
+        store.send(.load)
+        try await wait("첫 컴퓨터") { store.state.health != nil && store.state.hasCheckedDevices }
+        XCTAssertEqual(store.state.activeProfile?.id, first.profile.id)
+        let deskDevice = try XCTUnwrap(store.state.devices.first(where: \.isCurrent)?.id)
+        halt.send(.engage(reason: "첫 컴퓨터만 정지"))
+        try await wait("첫 컴퓨터 정지") { halt.state.estop.active }
+
+        store.send(.selectProfile(second.profile.id))
+        try await wait("둘째 컴퓨터") { store.state.activeProfile?.id == second.profile.id && store.state.health != nil && store.state.hasCheckedDevices }
+        XCTAssertNotEqual(store.state.devices.first(where: \.isCurrent)?.id, deskDevice)
+        halt.send(.resetForConnectionChange)
+        halt.send(.refresh)
+        try await wait("둘째 컴퓨터의 정지 상태") { halt.state.statusKnown }
+        XCTAssertFalse(halt.state.estop.active)
+        var bots = try await first.repository.fetchBots().map(\.id)
+        XCTAssertTrue(bots.contains("studio-bot"))
+        XCTAssertFalse(bots.contains("desk-bot"))
+
+        store.send(.deleteProfile(second.profile.id))
+        try await wait("첫 컴퓨터로 돌아옴") { store.state.activeProfile?.id == first.profile.id && store.state.health != nil }
+        bots = try await first.repository.fetchBots().map(\.id)
+        XCTAssertTrue(bots.contains("desk-bot"))
+        XCTAssertFalse(bots.contains("studio-bot"))
+        let deletedToken = await first.profiles.bearerToken(for: second.profile.id)
+        XCTAssertNil(deletedToken)
+        let stillPaired = try await status(studio, "GET", "/api/mobile/devices", token: second.token)
+        XCTAssertEqual(stillPaired, 200)
+
+        store.send(.deleteProfile(first.profile.id))
+        try await wait("컴퓨터 없음") { store.state.profiles.isEmpty }
+        do {
+            _ = try await first.repository.fetchBots()
+            XCTFail("삭제한 컴퓨터로 요청을 보냈습니다")
+        } catch DomainError.noActiveProfile {}
+        let remaining = await first.profiles.loadProfiles()
+        XCTAssertEqual(remaining, [])
+    }
+
+    private static func editingCLI(replyLog: String) -> String {
+        """
+        #!/usr/bin/env python3
+        import json, sys
+
+        if "--version" in sys.argv[1:]:
+            print("2.1.353 (Claude Code)")
+            sys.exit(0)
+        if sys.argv[1:3] == ["auth", "status"]:
+            print(json.dumps({"loggedIn": True, "authMethod": "oauth"}))
+            sys.exit(0)
+
+        def emit(obj):
+            sys.stdout.write(json.dumps(obj) + "\\n")
+            sys.stdout.flush()
+
+        sys.stdin.readline()
+        emit({"type": "control_request", "request_id": "req-ios-edit", "request": {
+            "subtype": "can_use_tool", "tool_name": "Edit",
+            "input": {"file_path": "README.md", "old_string": "Draft", "new_string": "Updated"}}})
+        reply = json.loads(sys.stdin.readline())
+        with open(\(String(reflecting: replyLog)), "w", encoding="utf-8") as f:
+            json.dump(reply.get("response", {}).get("response", {}), f, ensure_ascii=False)
+        emit({"type": "result", "subtype": "success", "is_error": False, "result": "끝", "session_id": "claude-ios-edit"})
+        """
+    }
+
+    func testApprovalOpensFromNotificationAndLinkAndIsDecidedOnce() async throws {
+        let folder = try workFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try "Draft".write(to: folder.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        let replyLog = folder.appendingPathComponent("reply.json")
+        try await withServer(providerScript: Self.editingCLI(replyLog: replyLog.path)) { server in
+            _ = try await owner(server, "POST", "/api/setup/complete", [:])
+            let project = try await owner(server, "POST", "/api/projects", ["name": "승인 시험", "path": folder.path])
+            let projectId = try XCTUnwrap((project["project"] as? [String: Any])?["id"] as? String ?? project["id"] as? String)
+            let session = try await owner(server, "POST", "/api/sessions", [
+                "projectId": projectId, "cwd": folder.path, "title": "승인 대화", "provider": "claude", "role": "agent", "autonomy": "supervised"
+            ])
+            let sessionId = try XCTUnwrap((session["session"] as? [String: Any])?["id"] as? String ?? session["id"] as? String)
+            let phone = try await pair(server, scope: .standard)
+            let viewer = try await pair(server, scope: .readonly)
+            _ = try await phone.repository.sendSessionMessage(sessionId: sessionId, text: "README를 고쳐줘", model: nil)
+            var pending: [ApprovalRequest] = []
+            try await wait("승인 요청") {
+                pending = try await phone.repository.fetchPendingApprovals()
+                return !pending.isEmpty
+            }
+            let approval = try XCTUnwrap(pending.first)
+            let connection = ConnectionState(profiles: [phone.profile], activeProfileId: phone.profile.id)
+            let link = AppRouter()
+            link.handleDeepLink(try XCTUnwrap(URL(string: "agentflow://approval?approvalId=\(approval.id)")))
+            link.openPendingAppLink(connection: connection, bots: [], projects: [])
+            let notification = AppRouter()
+            notification.handleNotificationTap(try XCTUnwrap(
+                NotificationTap.parse(identifier: "server-push", userInfo: ["cardId": "apr:\(approval.id)"])
+            ))
+            notification.openPendingAppLink(connection: connection, bots: [], projects: [])
+            for router in [link, notification] {
+                XCTAssertEqual(router.homePath, [.approval(approvalId: approval.id)])
+            }
+
+            func decide(_ decision: ApprovalResolution, on repository: LiveAgentFlowRepository) async throws -> ApprovalOutcome {
+                try await repository.submitApprovalDecision(
+                    approval: approval, decision: decision, biometricAttested: true, denialReason: decision == .deny ? "휴대폰에서 거절" : nil
+                )
+            }
+            let riskyApproval = try await refusalCode { _ = try await decide(.approve, on: phone.repository) }
+            XCTAssertEqual(riskyApproval, "mobile_tool_risk_blocked")
+            let viewerDenial = try await status(
+                server, "POST", "/api/sessions/\(sessionId)/tool-approvals/\(approval.id)/decision", token: viewer.token, ["decision": "deny"]
+            )
+            XCTAssertEqual(viewerDenial, 403)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: replyLog.path))
+            let outcome = try await decide(.deny, on: phone.repository)
+            XCTAssertTrue(outcome.acceptedByServer, outcome.message)
+            try await wait("CLI가 받은 거절") { FileManager.default.fileExists(atPath: replyLog.path) }
+            let received = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: replyLog)) as? [String: Any])
+            XCTAssertEqual(received["behavior"] as? String, "deny")
+            let left = try await phone.repository.fetchPendingApprovals()
+            XCTAssertFalse(left.contains { $0.id == approval.id })
+            let second = try await refusalCode { _ = try await decide(.deny, on: phone.repository) }
+            XCTAssertEqual(second, "approval_changed")
+        }
+    }
+
+    func testInboxApprovalRowOpensTheApprovalWithTheSameId() async throws {
+        let prepare: @Sendable (URL, URL) throws -> Void = { root, home in
+            try SessionDecisionCardRealServerTests.prepareToolProjects(root: root, home: home, firstBoard: [
+                "schema": "af-board/1", "requests": [] as [String], "prs": [] as [String], "roles": [] as [String],
+                "runs": [[
+                    "run": "run-wait", "origin": "card:wait-1", "card_state": "NEEDS_YOU", "desired": "live",
+                    "waiting": ["kind": "human", "since": "2026-12-21T00:00:00Z"]
+                ]],
+                "cards": [[
+                    "key": "wait-1", "origin": "card:wait-1", "title": "배포 확인", "provider": "claude", "host": "host-1",
+                    "request_id": "req-wait", "run": "run-wait", "card_state": "NEEDS_YOU"
+                ]]
+            ])
+        }
+        try await withServer(prepare: prepare) { server in
+            _ = try await owner(server, "POST", "/api/setup/complete", [:])
+            let phone = try await pair(server, scope: .standard)
+            let surfaces = LiveSurfaceRepository(apiClient: phone.api, profileStore: phone.profiles, approvals: phone.repository)
+            var row: NotificationItem?
+            try await wait("승인 알림") {
+                row = try await surfaces.fetchNotifications().first(where: \.isApproval)
+                return row != nil
+            }
+            let notice = try XCTUnwrap(row)
+            let router = AppRouter()
+            router.openNotification(notice, bots: [], projects: [])
+            XCTAssertEqual(router.homePath, [.approval(approvalId: notice.id)])
+            let approvals = try await phone.repository.fetchPendingApprovals()
+            XCTAssertEqual(approvals.filter { $0.id == notice.id }.map(\.title), [notice.title])
+        }
     }
 }
 #endif

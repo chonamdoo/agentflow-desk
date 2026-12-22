@@ -84,7 +84,7 @@ public struct AppLink: Sendable, Equatable {
     public func isAddressed(to profile: RemoteHostProfile, deviceId currentDeviceId: String?) -> Bool {
         if let hostId, hostId != profile.id { return false }
         if let environmentId, environmentId != profile.environmentId { return false }
-        if let deviceId, let currentDeviceId, deviceId != currentDeviceId { return false }
+        if let deviceId, deviceId != currentDeviceId { return false }
         return true
     }
 

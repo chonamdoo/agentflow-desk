@@ -401,6 +401,8 @@ public final class AppStores {
             }
         }
 
+        let currentHost: @MainActor () -> String? = { connection.state.activeProfile?.id }
+
         let access = approvalAccess
         let inbox = InboxStore(initialState: InboxState(), reducer: InboxReducer()) { effect, dispatch in
             let token = access.begin()
@@ -1138,49 +1140,26 @@ public final class AppStores {
 
         self.projectSession = Self.makeProjectSessionStore(
             projectRepo: projectRepo,
+            currentHost: currentHost,
             notifyIfUnauthorized: notifyIfUnauthorized,
             onClearRealtimeConnectionId: clearRealtimeConnectionId
         )
 
-        let haltStore = HaltStore(initialState: GlobalHaltState(), reducer: GlobalHaltReducer()) { effect, dispatch in
-            Task {
-                switch effect {
-                case .fetchEstop:
-                    do {
-                        dispatch(.updated(try await estopRepo.fetchEstopState()))
-                        access.cancelApprovalsIfBlocked()
-                    } catch {
-                        notifyIfUnauthorized(error)
-                        dispatch(.failed("정지 상태를 확인하지 못했습니다: \(error.localizedDescription)"))
-                    }
-                case .engageEstop(let reason):
-                    do {
-                        dispatch(.updated(try await haltUseCase.engage(reason: reason)))
-                        access.cancelApprovalsIfBlocked()
-                    } catch {
-                        notifyIfUnauthorized(error)
-                        dispatch(.failed(error.localizedDescription))
-                    }
-                case .releaseEstop:
-                    do {
-                        dispatch(.updated(try await haltUseCase.release()))
-                    } catch {
-                        notifyIfUnauthorized(error)
-                        dispatch(.failed(error.localizedDescription))
-                    }
-                }
-            }
-        }
+        let haltStore = Self.makeHaltStore(
+            estopRepo: estopRepo,
+            haltUseCase: haltUseCase,
+            currentHost: currentHost,
+            notifyIfUnauthorized: notifyIfUnauthorized,
+            onStatusChange: { access.cancelApprovalsIfBlocked() }
+        )
         self.halt = haltStore
 
         self.orchestrator = OrchestratorStore(initialState: OrchestratorState(), reducer: OrchestratorReducer()) { effect, send in
-            let host = connection.state.activeProfile?.id
-            let dispatch: @MainActor (OrchestratorIntent) -> Void = { intent in
-                guard host == connection.state.activeProfile?.id else { return }
-                send(intent)
-            }
+            let scope = HostScope(currentHost)
+            let dispatch = scope.limit(send)
+            let notifyIfUnauthorized = scope.limit(notifyIfUnauthorized)
             Task {
-                guard host == connection.state.activeProfile?.id else { return }
+                guard scope.isCurrent else { return }
                 switch effect {
                 case .fetchSession(let knownSessionId, let resolveSession, let generation):
                     do {
@@ -1193,13 +1172,13 @@ public final class AppStores {
                             return
                         }
                         do {
-                            guard host == connection.state.activeProfile?.id else { return }
+                            guard scope.isCurrent else { return }
                             let detail = try await projectRepo.fetchSessionDetail(sessionId: targetSessionId)
                             dispatch(.sessionLoaded(detail, generation: generation))
                         } catch DomainError.serverRefused(let code, _) where code == "http_404" && !resolveSession {
-                            guard host == connection.state.activeProfile?.id else { return }
+                            guard scope.isCurrent else { return }
                             let fallbackId = try await projectRepo.resolveOrchestratorSession().id
-                            guard host == connection.state.activeProfile?.id else { return }
+                            guard scope.isCurrent else { return }
                             let detail = try await projectRepo.fetchSessionDetail(sessionId: fallbackId)
                             dispatch(.sessionLoaded(detail, generation: generation))
                         }
@@ -1331,7 +1310,8 @@ public final class AppStores {
             }
         }
 
-        self.usage = UsageStore(initialState: UsageState(), reducer: UsageReducer()) { effect, dispatch in
+        self.usage = UsageStore(initialState: UsageState(), reducer: UsageReducer()) { effect, send in
+            let dispatch = HostScope(currentHost).limit(send)
             Task {
                 switch effect {
                 case .fetchUsage:
@@ -1340,7 +1320,8 @@ public final class AppStores {
             }
         }
 
-        self.incidents = IncidentsStore(initialState: IncidentsState(), reducer: IncidentsReducer()) { effect, dispatch in
+        self.incidents = IncidentsStore(initialState: IncidentsState(), reducer: IncidentsReducer()) { effect, send in
+            let dispatch = HostScope(currentHost).limit(send)
             Task {
                 switch effect {
                 case .fetchIncidents:
@@ -1349,7 +1330,8 @@ public final class AppStores {
             }
         }
 
-        self.evidence = EvidenceStore(initialState: EvidenceState(), reducer: EvidenceReducer()) { effect, dispatch in
+        self.evidence = EvidenceStore(initialState: EvidenceState(), reducer: EvidenceReducer()) { effect, send in
+            let dispatch = HostScope(currentHost).limit(send)
             Task {
                 switch effect {
                 case .fetchEvidence(let project, let run, let state, let title):
@@ -1365,48 +1347,29 @@ public final class AppStores {
             }
         }
 
-        let extractRefusal: @Sendable (Error) -> (code: String?, message: String) = { error in
-            if case DomainError.serverRefused(let code, let message) = error {
-                return (code, message)
-            }
-            return (nil, error.localizedDescription)
-        }
-
-        let hostMode = HostModeStore(initialState: HostModeState(), reducer: HostModeReducer()) { effect, dispatch in
-            Task {
-                switch effect {
-                case .fetchHostStatus:
-                    do {
-                        dispatch(.statusLoaded(try await hostModeRepo.fetchHostStatus()))
-                        access.cancelApprovalsIfBlocked()
-                    } catch {
-                        notifyIfUnauthorized(error)
-                        let (code, message) = extractRefusal(error)
-                        dispatch(.loadFailed(code: code, message: message))
-                    }
-                case .resumeHost:
-                    do {
-                        dispatch(.resumeSucceeded(try await hostModeRepo.resumeHost()))
-                    } catch {
-                        notifyIfUnauthorized(error)
-                        let (code, message) = extractRefusal(error)
-                        dispatch(.resumeFailed(code: code, message: message))
-                    }
-                }
-            }
-        }
+        let hostMode = Self.makeHostModeStore(
+            hostModeRepo: hostModeRepo,
+            currentHost: currentHost,
+            notifyIfUnauthorized: notifyIfUnauthorized,
+            onStatusChange: { access.cancelApprovalsIfBlocked() }
+        )
         self.hostMode = hostMode
         access.approvalsBlocked = { [weak haltStore, weak hostMode] in
             (haltStore?.state.estop.active ?? false) || MobileBotActionGate.isHostBlocked(hostMode?.state.status?.mode)
         }
 
-        let qa = QaStore(initialState: QaState(), reducer: QaReducer()) { effect, dispatch in
+        let qa = QaStore(initialState: QaState(), reducer: QaReducer()) { effect, send in
+            let scope = HostScope(currentHost)
+            let dispatch = scope.limit(send)
+            let notifyIfUnauthorized = scope.limit(notifyIfUnauthorized)
             Task {
                 switch effect {
                 case .restoreResumeAnchor:
                     dispatch(.resumeAnchorRestored(qaAnchorStore.load()))
                 case .persistResumeAnchor(let anchor):
                     qaAnchorStore.save(anchor)
+                case .clearResumeAnchor:
+                    qaAnchorStore.clear()
                 case .fetchQaNodes:
                     do {
                         dispatch(.nodesLoaded(try await qaRepo.fetchQaNodes()))
@@ -1418,7 +1381,7 @@ public final class AppStores {
                         dispatch(.requestsLoaded(try await qaRepo.fetchQaRequests(projectId: projectId, afRun: afRun)))
                     } catch {
                         notifyIfUnauthorized(error)
-                        let (code, message) = extractRefusal(error)
+                        let (code, message) = Self.refusal(error)
                         dispatch(.loadFailed(code: code, message: message))
                     }
                 case .fetchQaRequest(let requestId):
@@ -1426,7 +1389,7 @@ public final class AppStores {
                         dispatch(.requestLoaded(try await qaRepo.fetchQaRequest(requestId: requestId)))
                     } catch {
                         notifyIfUnauthorized(error)
-                        let (code, message) = extractRefusal(error)
+                        let (code, message) = Self.refusal(error)
                         dispatch(.loadFailed(code: code, message: message, requestId: requestId))
                     }
                 case .approveQaRequest(let requestId, let expectedPayloadSha256):
@@ -1434,7 +1397,7 @@ public final class AppStores {
                         dispatch(.requestLoaded(try await qaRepo.approveQaRequest(requestId: requestId, expectedPayloadSha256: expectedPayloadSha256)))
                     } catch {
                         notifyIfUnauthorized(error)
-                        let (code, message) = extractRefusal(error)
+                        let (code, message) = Self.refusal(error)
                         dispatch(.mutationFailed(code: code, message: message, requestId: requestId))
                     }
                 case .discardQaRequest(let requestId):
@@ -1442,7 +1405,7 @@ public final class AppStores {
                         dispatch(.requestLoaded(try await qaRepo.discardQaRequest(requestId: requestId)))
                     } catch {
                         notifyIfUnauthorized(error)
-                        let (code, message) = extractRefusal(error)
+                        let (code, message) = Self.refusal(error)
                         dispatch(.mutationFailed(code: code, message: message, requestId: requestId))
                     }
                 case .cancelQaAttempt(let requestId, let platform, let attempt):
@@ -1450,7 +1413,7 @@ public final class AppStores {
                         dispatch(.attemptUpdated(try await qaRepo.cancelQaAttempt(requestId: requestId, platform: platform, attempt: attempt)))
                     } catch {
                         notifyIfUnauthorized(error)
-                        let (code, message) = extractRefusal(error)
+                        let (code, message) = Self.refusal(error)
                         dispatch(.mutationFailed(code: code, message: message, requestId: requestId))
                     }
                 case .rerunQaPlatform(let requestId, let platform):
@@ -1458,7 +1421,7 @@ public final class AppStores {
                         dispatch(.attemptUpdated(try await qaRepo.rerunQaPlatform(requestId: requestId, platform: platform)))
                     } catch {
                         notifyIfUnauthorized(error)
-                        let (code, message) = extractRefusal(error)
+                        let (code, message) = Self.refusal(error)
                         dispatch(.mutationFailed(code: code, message: message, requestId: requestId))
                     }
                 }
@@ -1491,7 +1454,10 @@ public final class AppStores {
         self.healthStudio = HealthStudioStore(
             initialState: HealthStudioState(),
             reducer: HealthStudioReducer()
-        ) { effect, dispatch in
+        ) { effect, send in
+            let scope = HostScope(currentHost)
+            let dispatch = scope.limit(send)
+            let notifyIfUnauthorized = scope.limit(notifyIfUnauthorized)
             Task {
                 switch effect {
                 case .fetchHealthSummary(let days, let generation):
@@ -1536,6 +1502,7 @@ public final class AppStores {
 
         self.accountFailover = Self.makeAccountFailoverStore(
             accountFailoverRepo: accountFailoverRepo,
+            currentHost: currentHost,
             notifyIfUnauthorized: notifyIfUnauthorized
         )
 
@@ -1570,6 +1537,7 @@ public final class AppStores {
     }
 
     public func syncConnectionBoundary() {
+        let previous = connectionBoundary
         let shouldReset = connectionBoundary.observe(
             profileId: connection.state.activeProfile?.id,
             environmentId: connection.state.activeProfile?.environmentId,
@@ -1588,7 +1556,51 @@ public final class AppStores {
                 accountFailover: accountFailover
             )
         }
+        Self.changeComputer(
+            from: previous,
+            to: connectionBoundary,
+            halt: halt,
+            hostMode: hostMode,
+            qa: qa,
+            board: board,
+            notifications: notifications,
+            usage: usage,
+            incidents: incidents,
+            evidence: evidence
+        )
         syncInboxBoundary()
+    }
+
+    static func changeComputer(
+        from previous: ConnectionBoundaryTracker,
+        to current: ConnectionBoundaryTracker,
+        halt: HaltStore,
+        hostMode: HostModeStore,
+        qa: QaStore,
+        board: BoardStore,
+        notifications: NotificationsStore,
+        usage: UsageStore,
+        incidents: IncidentsStore,
+        evidence: EvidenceStore
+    ) {
+        guard previous.lastProfileId != current.lastProfileId
+            || previous.lastEnvironmentId != current.lastEnvironmentId else { return }
+        if previous.lastProfileId != nil {
+            halt.send(.resetForConnectionChange)
+            hostMode.send(.resetForConnectionChange)
+            qa.send(.resetForConnectionChange)
+            board.send(.resetForConnectionChange)
+            notifications.send(.resetForConnectionChange)
+            usage.send(.resetForConnectionChange)
+            incidents.send(.resetForConnectionChange)
+            evidence.send(.resetForConnectionChange)
+        }
+        guard current.lastProfileId != nil else { return }
+        halt.send(.refresh)
+        hostMode.send(.load)
+        qa.send(.resumeFromBackgroundOrReconnect)
+        qa.send(.loadNodes)
+        notifications.send(.load)
     }
 
     private func syncInboxBoundary() {
@@ -1721,20 +1733,20 @@ public final class AppStores {
     /// Step 4 of pairing: creates the hardware-bound biometric key and proves it works with one
     /// signing prompt. The key reaches the Desk with the pairing exchange (or right after it).
     public func registerBiometrics() {
-        Task { [signer, connection] in
-            do {
-                _ = try signer.createKeyIfNeeded()
-                switch await signer.sign(payload: "agentflow-bio-v1\nregistration-check", reason: "Face ID를 이 기기의 승인 인증으로 등록합니다") {
-                case .success:
-                    connection.send(.biometricRegistration(true))
-                case .failure(let error):
-                    connection.send(.biometricRegistration(false))
-                    connection.send(.profileActionFailed(error.localizedDescription))
-                }
-            } catch {
-                connection.send(.biometricRegistration(false))
-                connection.send(.profileActionFailed(error.localizedDescription))
+        Task { [signer, connection] in await Self.registerBiometrics(signer: signer, connection: connection) }
+    }
+
+    static func registerBiometrics(signer: any BiometricSigner, connection: ConnectionStore) async {
+        do {
+            _ = try signer.createKeyIfNeeded()
+            switch await signer.sign(payload: "agentflow-bio-v1\nregistration-check", reason: "Face ID를 이 기기의 승인 인증으로 등록합니다") {
+            case .success:
+                connection.send(.biometricRegistration(true))
+            case .failure(let error):
+                connection.send(.biometricRegistrationFailed(error.localizedDescription))
             }
+        } catch {
+            connection.send(.biometricRegistrationFailed(error.localizedDescription))
         }
     }
 
@@ -1786,8 +1798,93 @@ public final class AppStores {
         return directory.devices.first(where: \.isCurrent)?.biometricKeyRegistered == false
     }
 
+    private static func refusal(_ error: Error) -> (code: String?, message: String) {
+        if case DomainError.serverRefused(let code, let message) = error {
+            return (code, message)
+        }
+        return (nil, error.localizedDescription)
+    }
+
+    static func makeHaltStore(
+        estopRepo: any EstopRepository,
+        haltUseCase: GlobalHaltUseCase,
+        currentHost: @escaping @MainActor () -> String?,
+        notifyIfUnauthorized: @escaping @MainActor (Error) -> Void = { _ in },
+        onStatusChange: @escaping @MainActor () -> Void = {}
+    ) -> HaltStore {
+        HaltStore(initialState: GlobalHaltState(), reducer: GlobalHaltReducer()) { effect, send in
+            let scope = HostScope(currentHost)
+            let dispatch = scope.limit(send)
+            let notifyIfUnauthorized = scope.limit(notifyIfUnauthorized)
+            Task {
+                switch effect {
+                case .fetchEstop:
+                    do {
+                        dispatch(.updated(try await estopRepo.fetchEstopState()))
+                        onStatusChange()
+                    } catch DomainError.noActiveProfile {
+                        return
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.failed("정지 상태를 확인하지 못했습니다: \(error.localizedDescription)"))
+                    }
+                case .engageEstop(let reason):
+                    do {
+                        dispatch(.updated(try await haltUseCase.engage(reason: reason)))
+                        onStatusChange()
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.failed(error.localizedDescription))
+                    }
+                case .releaseEstop:
+                    do {
+                        dispatch(.updated(try await haltUseCase.release()))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.failed(error.localizedDescription))
+                    }
+                }
+            }
+        }
+    }
+
+    static func makeHostModeStore(
+        hostModeRepo: any HostModeRepository,
+        currentHost: @escaping @MainActor () -> String?,
+        notifyIfUnauthorized: @escaping @MainActor (Error) -> Void = { _ in },
+        onStatusChange: @escaping @MainActor () -> Void = {}
+    ) -> HostModeStore {
+        HostModeStore(initialState: HostModeState(), reducer: HostModeReducer()) { effect, send in
+            let scope = HostScope(currentHost)
+            let dispatch = scope.limit(send)
+            let notifyIfUnauthorized = scope.limit(notifyIfUnauthorized)
+            Task {
+                switch effect {
+                case .fetchHostStatus:
+                    do {
+                        dispatch(.statusLoaded(try await hostModeRepo.fetchHostStatus()))
+                        onStatusChange()
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = refusal(error)
+                        dispatch(.loadFailed(code: code, message: message))
+                    }
+                case .resumeHost:
+                    do {
+                        dispatch(.resumeSucceeded(try await hostModeRepo.resumeHost()))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = refusal(error)
+                        dispatch(.resumeFailed(code: code, message: message))
+                    }
+                }
+            }
+        }
+    }
+
     public static func makeProjectSessionStore(
         projectRepo: any ProjectRepository,
+        currentHost: @escaping @MainActor () -> String? = { nil },
         notifyIfUnauthorized: @escaping @MainActor (Error) -> Void = { _ in },
         onClearRealtimeConnectionId: @escaping @Sendable () -> Void = {}
     ) -> ProjectSessionStore {
@@ -1795,7 +1892,10 @@ public final class AppStores {
             var activeFetch: Task<Void, Never>?
         }
         let fetchBox = FetchTaskBox()
-        return ProjectSessionStore(initialState: ProjectSessionState(), reducer: ProjectSessionReducer()) { effect, dispatch in
+        return ProjectSessionStore(initialState: ProjectSessionState(), reducer: ProjectSessionReducer()) { effect, send in
+            let scope = HostScope(currentHost)
+            let dispatch = scope.limit(send)
+            let notifyIfUnauthorized = scope.limit(notifyIfUnauthorized)
             switch effect {
             case .fetchSession(let sessionId, let generation):
                 fetchBox.activeFetch?.cancel()
@@ -1995,6 +2095,8 @@ public final class AppStores {
         }
         let connectionRef = ConnectionRef()
         let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { effect, dispatch in
+            let scope = HostScope { connectionRef.store?.state.activeProfile?.id }
+            let dispatchForHost = scope.limit(dispatch)
             Task {
                 switch effect {
                 case .loadConnectionState:
@@ -2035,11 +2137,11 @@ public final class AppStores {
                     }
                 case .probeHealth(let profile):
                     do {
-                        dispatch(.healthChecked(try await connectionRepo.checkHealth(profile: profile)))
+                        dispatchForHost(.healthChecked(try await connectionRepo.checkHealth(profile: profile)))
                     } catch DomainError.unauthorized {
-                        dispatch(.sessionUnauthorized)
+                        dispatchForHost(.sessionUnauthorized)
                     } catch {
-                        dispatch(.healthFailed(error.localizedDescription))
+                        dispatchForHost(.healthFailed(error.localizedDescription))
                     }
                 case .fetchDevices:
                     do {
@@ -2049,15 +2151,15 @@ public final class AppStores {
                             scope: activeScope,
                             existingPublicKey: signer.existingPublicKey(),
                             directory: directory
-                        ), let key = signer.existingPublicKey() {
+                        ), scope.isCurrent, let key = signer.existingPublicKey() {
                             try await deviceRepo.registerBiometricKey(publicKey: key)
                             directory = try await deviceRepo.fetchDevices()
                         }
-                        dispatch(.devicesLoaded(directory))
+                        dispatchForHost(.devicesLoaded(directory))
                     } catch DomainError.unauthorized {
-                        dispatch(.sessionUnauthorized)
+                        dispatchForHost(.sessionUnauthorized)
                     } catch {
-                        dispatch(.devicesFailed(error.localizedDescription))
+                        dispatchForHost(.devicesFailed(error.localizedDescription))
                     }
                 case .fetchHostEnvironment(let url, let attemptId):
                     do {
@@ -2069,13 +2171,13 @@ public final class AppStores {
                     if let token = PushTokenCenter.shared.currentToken {
                         do {
                             try await pushRepo.registerApnsToken(token)
-                            dispatch(.pushRegistration(.registered))
+                            dispatchForHost(.pushRegistration(.registered))
                         } catch DomainError.noActiveProfile {
                             break
                         } catch DomainError.unauthorized {
-                            dispatch(.sessionUnauthorized)
+                            dispatchForHost(.sessionUnauthorized)
                         } catch {
-                            dispatch(.pushRegistration(.failed(error.localizedDescription)))
+                            dispatchForHost(.pushRegistration(.failed(error.localizedDescription)))
                         }
                     } else if await NotificationPermission.isAuthorized() {
                         await MainActor.run {
@@ -2088,7 +2190,7 @@ public final class AppStores {
                         try await connectionRepo.deleteProfile(id: profileId)
                         dispatch(.disconnected(profileId))
                     } catch {
-                        dispatch(.devicesFailed("연결을 해제하지 못했습니다: \(error.localizedDescription)"))
+                        dispatch(.disconnectFailed("연결을 해제하지 못했습니다: \(error.localizedDescription)"))
                     }
                 case .signOutCurrent(let profileId):
                     do {
@@ -2117,11 +2219,15 @@ public final class AppStores {
 
     public static func makeAccountFailoverStore(
         accountFailoverRepo: any AccountFailoverRepository,
+        currentHost: @escaping @MainActor () -> String? = { nil },
         notifyIfUnauthorized: @escaping @MainActor (Error) -> Void = { _ in }
     ) -> AccountFailoverStore {
         @MainActor final class FetchBox { var activeFetch: Task<Void, Never>? }
         let fetchBox = FetchBox()
-        return AccountFailoverStore(initialState: AccountFailoverState(), reducer: AccountFailoverReducer()) { effect, dispatch in
+        return AccountFailoverStore(initialState: AccountFailoverState(), reducer: AccountFailoverReducer()) { effect, send in
+            let scope = HostScope(currentHost)
+            let dispatch = scope.limit(send)
+            let notifyIfUnauthorized = scope.limit(notifyIfUnauthorized)
             switch effect {
             case .fetchAll(let generation, let startEpoch):
                 fetchBox.activeFetch?.cancel()
@@ -2145,16 +2251,17 @@ public final class AppStores {
     /// Hands the APNs token to the connected Desk. Without a connection the token stays held and
     /// goes out after pairing; the status is `.registered` only after the Desk accepted it.
     private func registerPush(token: String) {
-        Task { [connection, pushRepo] in
+        let send = HostScope { [connection] in connection.state.activeProfile?.id }.limit(connection.send)
+        Task { [pushRepo] in
             do {
                 try await pushRepo.registerApnsToken(token)
-                connection.send(.pushRegistration(.registered))
+                send(.pushRegistration(.registered))
             } catch DomainError.noActiveProfile {
                 return
             } catch DomainError.unauthorized {
-                connection.send(.sessionUnauthorized)
+                send(.sessionUnauthorized)
             } catch {
-                connection.send(.pushRegistration(.failed(error.localizedDescription)))
+                send(.pushRegistration(.failed(error.localizedDescription)))
             }
         }
     }
