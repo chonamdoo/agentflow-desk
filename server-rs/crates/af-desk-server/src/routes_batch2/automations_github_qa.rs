@@ -2589,6 +2589,14 @@ async fn handle_github(
         if let Some(pr_id) = pr_rest.strip_suffix("/merge")
             && *method == Method::POST
         {
+            if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+                return Some(gh_err(
+                    StatusCode::FORBIDDEN,
+                    "owner_approval_required",
+                    "Only an owner session may merge a pull request.",
+                    ctx,
+                ));
+            }
             let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
