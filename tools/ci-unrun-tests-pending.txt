@@ -121,4 +121,3 @@ server-rs/crates/af-desk-server/tests/wave0_integration.rs
 server-rs/crates/af-desk-server/tests/work_items_compaction_e2e.rs
 server-rs/crates/af-desk-server/tests/workbench_git_ahead_behind_and_turns.rs
 server-rs/crates/af-desk-server/tests/workbench_git_write_lease.rs
-server-rs/crates/af-journey-runner/tests/journey_l1_core.rs
