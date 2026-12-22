@@ -132,7 +132,7 @@ impl RunStatusFilter {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AutoField {
+pub(crate) enum AutoField {
     Name,
     Description,
     Cron,
@@ -299,7 +299,7 @@ pub struct AutomationsPane {
     pub(crate) active_tab: AutomationsTab,
     trigger_filter: TriggerKindFilter,
     run_filter: RunStatusFilter,
-    automations: Vec<AutomationRecord>,
+    pub(crate) automations: Vec<AutomationRecord>,
     runs: Vec<AutomationRunRecord>,
     upcoming: Vec<Value>,
     upcoming_error: Option<String>,
@@ -307,13 +307,13 @@ pub struct AutomationsPane {
     project_settings: Option<ProjectAutomationSettings>,
     export_json: String,
     loading: bool,
-    busy: bool,
-    edit_loading: bool,
+    pub(crate) busy: bool,
+    pub(crate) edit_loading: bool,
     request_gen: u64,
     edit_request_gen: u64,
-    error_message: Option<String>,
-    status_message: Option<String>,
-    editor_open: bool,
+    pub(crate) error_message: Option<String>,
+    pub(crate) status_message: Option<String>,
+    pub(crate) editor_open: bool,
     editing_id: Option<String>,
     draft_enabled: bool,
     draft_trigger_type: TriggerKindFilter,
@@ -576,14 +576,19 @@ impl AutomationsPane {
         }
     }
 
-    fn focus_field(&mut self, field: AutoField, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_field(
+        &mut self,
+        field: AutoField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.active_field = Some(field);
         self.focus_handle.focus(window);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
 
-    fn open_create_editor(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn open_create_editor(&mut self, cx: &mut Context<Self>) {
         self.edit_request_gen = self.edit_request_gen.wrapping_add(1);
         self.edit_loading = false;
         self.editor_open = true;
@@ -631,7 +636,7 @@ impl AutomationsPane {
         set_composer(&mut self.prompt_composer, prompt_str);
     }
 
-    fn open_edit_editor(&mut self, auto: &AutomationRecord, cx: &mut Context<Self>) {
+    pub(crate) fn open_edit_editor(&mut self, auto: &AutomationRecord, cx: &mut Context<Self>) {
         let target_id = auto.id.clone();
         self.editor_open = true;
         self.editing_id = Some(target_id.clone());
@@ -690,7 +695,7 @@ impl AutomationsPane {
         self.editing_id = None;
     }
 
-    fn save_editor(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_editor(&mut self, cx: &mut Context<Self>) {
         if self.edit_loading {
             self.status_message = Some("최신 자동화 정의를 불러오는 중입니다.".to_string());
             cx.notify();
@@ -794,7 +799,12 @@ impl AutomationsPane {
         cx.notify();
     }
 
-    fn toggle_enabled(&mut self, id: String, next_enabled: bool, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_enabled(
+        &mut self,
+        id: String,
+        next_enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -920,7 +930,7 @@ impl AutomationsPane {
         .detach();
     }
 
-    fn delete_item(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(crate) fn delete_item(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -2718,6 +2728,11 @@ impl gpui::Element for AutoFieldHook {
         self.pane.update(cx, |pane, _| {
             pane.field_bounds[ix] = Some(bounds);
             pane.field_caret_x[ix] = Some(caret_x);
+            if let Some(probe) = &pane.layout_probe {
+                probe
+                    .borrow_mut()
+                    .push((format!("auto-field:{:?}", self.field), bounds));
+            }
         });
         Some(shaped)
     }

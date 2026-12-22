@@ -1,3 +1,6 @@
+#[path = "support/automation_edit_journey.rs"]
+mod automation_edit_journey;
+
 use crate::{factory_incidents_pane, ui_components};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -1413,6 +1416,7 @@ pub fn run() {
                     }).unwrap()
                 }).await;
                 verify_wave2_2368_live_server(&client, &oldest_archive).await;
+                automation_edit_journey::verify(cx, &app_entity, any_win, &client).await;
                 verify_wave3_2373_live_server(&client).await;
                 verify_factory_readouts(cx, runtime, client, bounds).await;
                 backend.shutdown();
