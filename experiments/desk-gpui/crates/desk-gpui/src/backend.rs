@@ -73,7 +73,9 @@ use crate::features::workflows::af_workflow_modal::AfWorkflowSave;
 use crate::inbox_pane::InboxItemView;
 use crate::new_session_modal::{NewSessionSubmit, StarterIssueRevalidationRequest};
 use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote_desk};
-use crate::server_host::{ManagedDeskServer, ServerLaunchOptions, ensure_local_desk_running};
+use crate::server_host::{
+    ManagedDeskServer, ServerLaunchOptions, UnknownDatabaseRefused, ensure_local_desk_running,
+};
 use crate::thread_pane::{ThreadExportFormat, ThreadItemView, ThreadRoleKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1998,6 +2000,17 @@ async fn supervise_managed_server_with_restart<F, Fut>(
                     break;
                 }
                 Ok(None) => return,
+                Err(err) if err.is::<UnknownDatabaseRefused>() => {
+                    let old_rt = ctx.rt_slot.lock().expect("realtime slot").take();
+                    if let Some(prev) = old_rt {
+                        prev.shutdown().await;
+                    }
+                    let _ = ctx
+                        .tx
+                        .send(BackendMsg::ServerDiscoveryFailed(err.to_string()))
+                        .await;
+                    return;
+                }
                 Err(_) => continue,
             }
         }
@@ -19116,6 +19129,70 @@ Idle: 2
             .await
             .expect("supervisor cancels cleanly on shutdown")
             .expect("supervisor join");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_server_stops_restarting_only_when_the_database_is_refused() {
+        use std::process::{Command, Stdio};
+
+        let child = Command::new("sh")
+            .args(["-c", "exit 1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sh exit");
+        let (tx, rx) = async_channel::unbounded();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_reset_tx, reset_rx) = watch::channel(0u64);
+        let ctx = ManagedSupervisorContext {
+            managed_slot: Arc::new(Mutex::new(Some(
+                crate::server_host::ManagedDeskServer::from_child_for_test(child),
+            ))),
+            client_slot: Arc::new(Mutex::new(None)),
+            connection_mode_slot: Arc::new(Mutex::new(None)),
+            rt_slot: Arc::new(Mutex::new(None)),
+            rt_gen: Arc::new(AtomicU64::new(0)),
+            supervisor_gen: Arc::new(AtomicU64::new(1)),
+            expected_sup_gen: 1,
+            tx,
+            shutdown_rx,
+            reset_rx,
+            policy: CrashRestartPolicy {
+                initial_backoff: Duration::from_millis(5),
+                max_backoff: Duration::from_millis(10),
+                poll_interval: Duration::from_millis(5),
+                reset_after_uptime: Duration::from_secs(30),
+            },
+        };
+        let attempts = Arc::new(AtomicU64::new(0));
+        let attempts_cb = attempts.clone();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            supervise_managed_server_with_restart(ctx, move || {
+                let attempt = attempts_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    if attempt < 3 {
+                        Err(anyhow::anyhow!("still down"))
+                    } else {
+                        Err(UnknownDatabaseRefused::new("local Desk server".to_string()).into())
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("a refused database must end the restart loop");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        let mut failures = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let BackendMsg::ServerDiscoveryFailed(reason) = msg {
+                failures.push(reason);
+            }
+        }
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("백업을 복원하세요"), "{}", failures[0]);
     }
 
     #[tokio::test]
