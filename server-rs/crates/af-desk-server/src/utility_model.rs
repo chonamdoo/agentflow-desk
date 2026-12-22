@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -1053,50 +1053,6 @@ pub(crate) fn persist_followups_item(
         )?;
         Ok(true)
     })
-}
-
-pub(crate) fn resolve_notice_summary(
-    settings: &Value,
-    notice_id: &str,
-    raw_text: &str,
-) -> Option<String> {
-    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, String>>> = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let policy = UtilityPolicy::from_settings(settings);
-    let dedup_key = format!(
-        "notice:{notice_id}:{}",
-        UtilityJob::NoticeSummaries.as_key()
-    );
-    let caller = UtilityCaller {
-        session_id: None,
-        project_id: None,
-        origin: UtilityOrigin::InboxNotice,
-        dedup_key: dedup_key.clone(),
-    };
-    let route = resolve_utility_route(settings, UtilityJob::NoticeSummaries, &caller, &policy);
-    match route {
-        UtilityRoute::Disabled { .. } => None,
-        _ => {
-            if let Ok(guard) = cache.lock()
-                && let Some(cached) = guard.get(&dedup_key)
-            {
-                return Some(cached.clone());
-            }
-            let first = raw_text
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or(raw_text);
-            let computed = sanitize_utility_output(first, 200)?;
-            if let Ok(mut guard) = cache.lock() {
-                if guard.len() >= MAX_DEDUP_KEYS {
-                    guard.clear();
-                }
-                guard.insert(dedup_key, computed.clone());
-            }
-            Some(computed)
-        }
-    }
 }
 
 pub(crate) async fn resolve_notice_summary_with_executor(

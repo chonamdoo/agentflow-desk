@@ -365,6 +365,11 @@ impl ServerState {
             self.shutdown_tx.subscribe(),
         );
         supervisor.set_attach_supervisor(self.af_attach.clone());
+        supervisor.set_utility_executor(Some(crate::utility_model::make_utility_executor(
+            Arc::clone(db),
+            Arc::clone(&self.batch3_state),
+            dir.clone(),
+        )));
         supervisor.spawn();
         self.batch3_state
             .set_factory_supervisor(Some(Arc::clone(&supervisor)));

@@ -658,13 +658,15 @@ pub(crate) async fn discover_verified_project_pr_owners(
         if !state.eq_ignore_ascii_case("open") {
             continue;
         }
-        if let Some(head_repo) = pr
+        let Some(head_repo) = pr
             .get("headRepository")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            && !head_repo.eq_ignore_ascii_case(&expected_slug)
-        {
+        else {
+            continue;
+        };
+        if !head_repo.eq_ignore_ascii_case(&expected_slug) {
             continue;
         }
         let head_branch = pr
@@ -778,8 +780,22 @@ pub(crate) fn bind_verified_synced_project_prs(
     Ok(bound)
 }
 
+fn can_run_post_turn_pr_reconcile(
+    db: &DeskDb,
+    data_dir: &Path,
+    host_mode: af_protocol::host_mode::HostMode,
+) -> bool {
+    let settings = read_settings_json(data_dir);
+    if !read_sessions_settings(&settings).pr_feedback {
+        return false;
+    }
+    crate::policy_shadow::enforce_stop_policy(db, host_mode, false, false).is_ok()
+}
+
 pub(crate) fn spawn_post_turn_pr_ownership_reconcile(
     db: Arc<DeskDb>,
+    state: Arc<Batch3State>,
+    data_dir: PathBuf,
     session_id: String,
     project_id: Option<String>,
     worktree_path: Option<String>,
@@ -791,6 +807,16 @@ pub(crate) fn spawn_post_turn_pr_ownership_reconcile(
         return;
     };
     tokio::spawn(async move {
+        let host_mode = state.current_host_mode();
+        let db_gate = Arc::clone(&db);
+        let dir_gate = data_dir.clone();
+        let Ok(true) = tokio::task::spawn_blocking(move || {
+            can_run_post_turn_pr_reconcile(&db_gate, &dir_gate, host_mode)
+        })
+        .await
+        else {
+            return;
+        };
         let db_proj = Arc::clone(&db);
         let pid_load = project_id.clone();
         let Ok(Ok(Some(repo))) = tokio::task::spawn_blocking(move || {
@@ -1089,8 +1115,6 @@ pub(crate) async fn poll_session_pr_feedback_once_with_executor(
                     && r.slug().eq_ignore_ascii_case(&repo_reval)
                 {
                     out.push(sid);
-                } else if sess.project_id.is_none() {
-                    out.push(sid);
                 }
             }
             Ok::<_, DbError>(out)
@@ -1241,6 +1265,7 @@ pub(crate) async fn poll_session_pr_feedback_once_with_executor(
         )
         .await;
         let mut final_summary_json = classified.summary_json.clone();
+        let mut enriched_inbox_ids: BTreeSet<String> = BTreeSet::new();
         if let (Some(obj), Some(summary)) = (final_summary_json.as_object_mut(), notice_summary) {
             obj.insert("summary".to_string(), Value::String(summary));
             for (sid, _, inbox_item_id) in &created {
@@ -1250,18 +1275,21 @@ pub(crate) async fn poll_session_pr_feedback_once_with_executor(
                 let head_en = snapshot.head_sha.clone();
                 let inbox_en = inbox_item_id.clone();
                 let sum_en = final_summary_json.clone();
-                let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || {
                     enrich_created_open_delivery_summary(
                         &db_enrich, &sid_en, &repo_en, pr_number, &head_en, &inbox_en, &sum_en,
                     )
                 })
-                .await;
+                .await
+                {
+                    enriched_inbox_ids.insert(inbox_item_id.clone());
+                }
             }
         }
 
         sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
         for (sid, project_id, inbox_item_id) in created {
-            let payload = json!({
+            let mut payload = json!({
                 "sessionId": sid,
                 "projectId": project_id,
                 "repository": repo_slug,
@@ -1269,9 +1297,13 @@ pub(crate) async fn poll_session_pr_feedback_once_with_executor(
                 "headSha": snapshot.head_sha,
                 "category": classified.category.as_str(),
                 "inboxItemId": inbox_item_id,
-                "summary": final_summary_json,
                 "untrustedExternal": true,
             });
+            if enriched_inbox_ids.contains(&inbox_item_id)
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert("summary".to_string(), final_summary_json.clone());
+            }
             let _ = dispatch_automation_event(
                 runtime,
                 "session.pr_feedback",
@@ -1865,6 +1897,17 @@ mod tests {
             .unwrap();
         let summary_val: Value = serde_json::from_str(&delivery_summary).unwrap();
         assert!(summary_val.get("summary").is_none());
+        let events = runtime.db.list_events_after(0, 500).unwrap();
+        for fb_evt in events
+            .iter()
+            .filter(|e| e.event_type == "session.pr_feedback")
+        {
+            assert!(
+                fb_evt.payload.get("summary").is_none(),
+                "mid-flight resolved item must omit discarded summary: {}",
+                fb_evt.payload
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1925,6 +1968,19 @@ mod tests {
                 "headSha": sha,
                 "headRepository": "fork/demo"
             }),
+            json!({
+                "number": 108,
+                "state": "open",
+                "headBranch": "feat/verified",
+                "headSha": sha,
+                "headRepository": Value::Null
+            }),
+            json!({
+                "number": 109,
+                "state": "open",
+                "headBranch": "feat/verified",
+                "headSha": sha
+            }),
         ];
         let matched = discover_verified_project_pr_owners(&runtime.db, &pid, &repo, &mut prs)
             .await
@@ -1932,6 +1988,8 @@ mod tests {
         assert_eq!(matched, 1);
         assert_eq!(prs[0]["sessionId"], owner_sess.id);
         assert!(prs[1].get("sessionId").is_none());
+        assert!(prs[2].get("sessionId").is_none());
+        assert!(prs[3].get("sessionId").is_none());
 
         let bound = bind_verified_synced_project_prs(&runtime.db, &pid, &prs).expect("bind");
         assert_eq!(bound, 1);
@@ -1976,5 +2034,36 @@ mod tests {
         assert!(ambig_prs[0].get("sessionId").is_none());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn post_turn_pr_reconcile_gates_on_pr_feedback_and_estop() {
+        let (root_off, rt_off, _pid, _sid) = test_runtime(
+            "reconcile-off",
+            json!({ "sessions": { "prFeedback": false } }),
+        );
+        assert!(!can_run_post_turn_pr_reconcile(
+            &rt_off.db,
+            &rt_off.data_dir,
+            af_protocol::host_mode::HostMode::Normal,
+        ));
+        let _ = fs::remove_dir_all(&root_off);
+
+        let (root_on, rt_on, _pid, _sid) = test_runtime(
+            "reconcile-on",
+            json!({ "sessions": { "prFeedback": true } }),
+        );
+        assert!(can_run_post_turn_pr_reconcile(
+            &rt_on.db,
+            &rt_on.data_dir,
+            af_protocol::host_mode::HostMode::Normal,
+        ));
+        rt_on.db.set_estop(true).expect("enable estop");
+        assert!(!can_run_post_turn_pr_reconcile(
+            &rt_on.db,
+            &rt_on.data_dir,
+            af_protocol::host_mode::HostMode::Normal,
+        ));
+        let _ = fs::remove_dir_all(&root_on);
     }
 }

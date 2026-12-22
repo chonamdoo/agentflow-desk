@@ -94,6 +94,11 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 let threads = db.list_threads(&id)?;
                 let turns = db.list_turns(&id)?;
                 let mut items = db.list_items(&id)?;
+                for rec in &mut items {
+                    crate::utility_model::normalize_legacy_utility_followups(std::slice::from_mut(
+                        &mut rec.item,
+                    ));
+                }
                 let queued = db.list_queued_messages(&id)?;
                 let attached_control = subagent_control.as_ref().is_some_and(|ctrl| {
                     ctrl.coordinator.enrich_items_for_http(
@@ -257,7 +262,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 Registry::aliases(db)?.session(&mut session);
                 let threads = db.list_threads(&id)?;
                 let turns = db.list_turns(&id)?;
-                let items = db.list_items(&id)?;
+                let mut items = db.list_items(&id)?;
+                for rec in &mut items {
+                    crate::utility_model::normalize_legacy_utility_followups(std::slice::from_mut(
+                        &mut rec.item,
+                    ));
+                }
                 Ok(
                     crate::features::read_api::session_export::build_session_export_payload(
                         &session, &threads, &turns, &items,
