@@ -2453,6 +2453,8 @@ async fn scoped_phone_client_reads_never_return_foreign_data_or_reveal_existence
         "/api/harness-progress/botrun-{tag}",
         "/api/bots/bot-{tag}/approvals",
         "/api/bots/rooms/room-{tag}/chains/chain-{tag}/reply-progress",
+        "/api/artifacts/artifact-loose-{tag}",
+        "/api/artifacts/artifact-loose-{tag}/meta",
     ] {
         let allowed = template.replace("{tag}", "alpha");
         let foreign = template.replace("{tag}", "bravosecret");
@@ -2474,6 +2476,13 @@ async fn scoped_phone_client_reads_never_return_foreign_data_or_reveal_existence
             let (status, _, raw) = fx.get(token, &foreign).await;
             assert_eq!(status, StatusCode::OK, "{token} {foreign}: {raw}");
         }
+    }
+    for (token, scope, projects) in restricted_phones() {
+        let (_, _, raw) = fx.get(token, "/api/artifacts").await;
+        assert!(
+            raw.contains("artifact-loose-alpha"),
+            "{scope} {projects:?}: {raw}"
+        );
     }
     fx.stop().await;
 }
@@ -2511,6 +2520,16 @@ async fn scoped_phone_usage_adds_every_allowed_project_and_id_form() {
             assert_eq!(
                 report["totals"]["inputTokens"], 120,
                 "{projects:?} {requested}"
+            );
+        }
+        for requested in ["proj-alpha", "pub-alpha"] {
+            let (status, summary, raw) = fx
+                .get(token, &format!("/api/usage/projects/{requested}"))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{projects:?} {requested}: {raw}");
+            assert_eq!(
+                summary["totals"]["inputTokens"], 120,
+                "{projects:?} {requested}: {raw}"
             );
         }
         let (_, budgets, raw) = fx.get(token, "/api/usage/budgets").await;
@@ -3287,6 +3306,23 @@ async fn scoped_phone_project_filters_answer_foreign_like_missing() {
             "/api/bots/workflows/workflow-{tag}/steps".to_string(),
             Some("workflow-alpha"),
         ),
+        (
+            "/api/automations?projectId={project}".to_string(),
+            Some("Cron alpha"),
+        ),
+        (
+            "/api/automations?format=list&projectId={project}".to_string(),
+            Some("Cron alpha"),
+        ),
+        (
+            "/api/artifacts?projectId={project}".to_string(),
+            Some("artifact-alpha"),
+        ),
+        ("/api/mcp/preview?botId=bot-{tag}".to_string(), None),
+        (
+            "/api/usage/limits?headroom=new_task&projectId={project}".to_string(),
+            None,
+        ),
     ];
     let fill = |template: &str, project: &str, tag: &str| {
         template.replace("{project}", project).replace("{tag}", tag)
@@ -3415,11 +3451,20 @@ fn seed_child_rows(fx: &mut ScopeFixture) {
     ] {
         let bot = format!("bot-{tag}");
         let id = |kind: &str| format!("{kind}-{tag}");
+        let artifact = format!("artifacts/{tag}.txt");
+        let file = fx.root.join("data").join(&artifact);
+        fs::create_dir_all(file.parent().expect("artifact dir")).expect("mkdir artifacts");
+        fs::write(&file, &artifact).expect("write artifact");
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, routine_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at, finished_at) \
                  VALUES (?1, ?2, 'custom', ?1, ?3, 'owner', 0, 1, 1, 'DONE', 1000, 1000, 1000, 1000)",
                 [id("botrun").as_str(), bot.as_str(), id("routine").as_str()],
+            )?;
+            conn.execute(
+                "INSERT INTO artifacts (id, kind, name, media_type, path, size_bytes, session_id, created_at) \
+                 VALUES (?1, 'file', ?1, 'text/plain', ?4, 1, ?2, ?3)",
+                [id("artifact-loose").as_str(), session.as_str(), SEED_NOW, artifact.as_str()],
             )?;
             conn.execute(
                 "INSERT INTO bot_run_events (run_id, seq, type, payload_json, prev_sha256, sha256, at) \
@@ -3468,6 +3513,7 @@ fn seed_child_rows(fx: &mut ScopeFixture) {
         ("runs", "botrun-bravosecret".to_string()),
         ("runs", "autorun-bravosecret".to_string()),
         ("harness-progress", "botrun-bravosecret".to_string()),
+        ("artifacts", "artifact-loose-bravosecret".to_string()),
         ("receipts", "call-bravosecret".to_string()),
         ("workflows", "workflow-bravosecret".to_string()),
         ("chains", "chain-bravosecret".to_string()),
@@ -3591,6 +3637,14 @@ async fn scoped_phone_list_limits_count_only_allowed_rows() {
         ("/api/bots/watches", "\"watch-alpha\""),
         ("/api/harness-progress", "\"afrun-alpha\""),
         ("/api/harness-progress", "\"botrun-alpha\""),
+        (
+            "/api/harness-progress?projectId=proj-alpha",
+            "\"afrun-alpha\"",
+        ),
+        (
+            "/api/harness-progress?projectId=pub-alpha",
+            "\"afrun-alpha\"",
+        ),
         ("/api/tool-approvals", "\"approval-alpha\""),
         (
             "/api/schedules/calendar?startMs=0&endMs=10000",
@@ -4003,6 +4057,78 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
             true,
         ),
     ];
+    let mut events = events;
+    events.extend([
+        (
+            "automation.run.updated",
+            None,
+            json!({"runId": "autorun-only-alpha", "projectId": "proj-bravosecret"}),
+            false,
+        ),
+        (
+            "project.updated",
+            None,
+            json!({"projectId": "pub-alpha"}),
+            true,
+        ),
+        (
+            "project.updated",
+            None,
+            json!({"projectId": "proj-bravosecret"}),
+            false,
+        ),
+    ]);
+    for (tag, session, visible) in [("alpha", alpha, true), ("bravosecret", bravo, false)] {
+        let project = format!("proj-{tag}");
+        let evidence = format!("evidence-{tag}");
+        let request = db
+            .create_qa_request(
+                &json!({"projectId": project, "commitSha": "deadbeef", "afRun": tag, "cardKey": tag}),
+            )
+            .expect("create qa request");
+        db.create_qa_evidence(
+            &json!({
+                "evidenceId": evidence,
+                "projectId": project,
+                "layer": "release_build",
+                "artifacts": []
+            }),
+            "desktop_owner:local-human",
+        )
+        .expect("create qa evidence");
+        events.extend([
+            (
+                "inbox.updated",
+                None,
+                json!({"item": {"projectId": project}}),
+                visible,
+            ),
+            (
+                "inbox.updated",
+                None,
+                json!({"item": {"sessionId": session}}),
+                visible,
+            ),
+            (
+                "inbox.updated",
+                None,
+                json!({"id": format!("inbox-{tag}")}),
+                visible,
+            ),
+            (
+                "qa.result",
+                None,
+                json!({"requestId": request["requestId"]}),
+                visible,
+            ),
+            (
+                "qa.evidence.submitted",
+                None,
+                json!({"evidenceId": evidence}),
+                visible,
+            ),
+        ]);
+    }
     let mut sockets = Vec::new();
     for token in [TEST_TOKEN, "cds_2616_alpha_std", "cds_2616_pub_alpha_std"] {
         let mut ws = connect_ws(&format!("ws://127.0.0.1:{}/ws", fx.port), Some(token)).await;
@@ -4141,6 +4267,17 @@ async fn scoped_phone_project_filter_accepts_stored_and_public_ids_alike() {
                 "{context}: {raw}"
             );
             fx.assert_no_foreign_data(&context, &raw);
+            let listed = rows(&inbox).len();
+            let (_, counts, raw) = fx.get(token, "/api/inbox/counts").await;
+            let (_, everything, _) = fx.get(token, "/api/inbox").await;
+            assert_eq!(counts["open"], rows(&everything).len(), "{context}: {raw}");
+            assert_eq!(listed, 2, "{context}");
+            let (_, snapshot, raw) = fx.get(token, "/api/snapshot").await;
+            assert_eq!(
+                ids(&snapshot["inbox"], "id"),
+                ids(&everything, "id"),
+                "{context}: {raw}"
+            );
             let (status, evidence, raw) = fx
                 .get(token, &format!("/api/qa-evidence?projectId={requested}"))
                 .await;
@@ -4163,6 +4300,19 @@ async fn scoped_phone_project_filter_accepts_stored_and_public_ids_alike() {
             let (status, body, raw) = fx.get(token, path).await;
             assert_eq!(status, StatusCode::OK, "{scope} {projects:?} {path}: {raw}");
             assert!(rows(&body).is_empty(), "{scope} {projects:?} {path}: {raw}");
+        }
+        for (id, expected) in [
+            ("af:pub-alpha:card:pub-alpha:approval:0", StatusCode::OK),
+            (
+                "af:pub-bravosecret:card:pub-bravosecret:approval:0",
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let path = format!("/api/inbox/{}", id.replace(':', "%3A"));
+            let (status, _, raw) = fx.get(token, &path).await;
+            assert_eq!(status, expected, "{scope} {projects:?} {path}: {raw}");
+            let (status, _, _) = fx.get(UNRESTRICTED_PHONE, &path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
         }
     }
     fx.stop().await;
@@ -4484,6 +4634,38 @@ async fn scoped_phone_inbox_writes_treat_foreign_items_as_missing() {
             );
             assert!(inbox_events(&db, foreign) > seen, "{token} {path}");
         }
+    }
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn scoped_phone_browser_socket_treats_foreign_sessions_as_missing() {
+    let fx = start_scope_fixture("browser-socket").await;
+    for token in ["cds_2616_alpha_std", "cds_2616_pub_alpha_std"] {
+        let mut first_frames = Vec::new();
+        for session in [
+            fx.bravo_session.as_str(),
+            "missing-2616",
+            fx.alpha_session.as_str(),
+        ] {
+            let url = format!("ws://127.0.0.1:{}/ws/browser?sessionId={session}", fx.port);
+            let mut ws = connect_ws(&url, Some(token)).await;
+            let frame = tokio::time::timeout(Duration::from_secs(20), ws.next())
+                .await
+                .expect("frame in time")
+                .expect("open socket")
+                .expect("frame");
+            first_frames.push(frame.to_text().expect("text frame").to_string());
+        }
+        assert!(
+            first_frames[0].contains("session_not_found"),
+            "{first_frames:?}"
+        );
+        assert_eq!(first_frames[0], first_frames[1]);
+        assert!(
+            !first_frames[2].contains("session_not_found"),
+            "{first_frames:?}"
+        );
     }
     fx.stop().await;
 }
