@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -9,8 +10,9 @@ use crate::bot_workflows::{
     execute_steps, jstr, latest_handoff_generation_on_conn, load_pinned_workflow_steps_on_conn,
     validate_handoff_matches_step,
 };
+use crate::channel_pairings::ct_eq_hex_64;
 use crate::channel_tickets::{
-    RecordSignedWebhookDeliveryInput, record_signed_webhook_delivery_on_tx,
+    RecordSignedWebhookDeliveryInput, record_signed_webhook_delivery_for_scope_on_tx,
 };
 use crate::migrate::{DbError, DeskDb};
 use crate::read_bots::{get_bot_on_conn, row_to_workflow_run_json};
@@ -21,6 +23,9 @@ const MIN_CLAIM_LEASE_TTL_MS: i64 = 1_000;
 const MAX_CLAIM_LEASE_TTL_MS: i64 = 3_600_000;
 const MAX_DEDUP_KEY_BYTES: usize = 256;
 const MAX_WAKE_CLAIM_LIMIT: usize = 100;
+const MAX_TRIGGER_CHAIN_DEPTH: usize = 8;
+const MAX_SUMMARY_BYTES: usize = 2_048;
+const MAX_FINDINGS_BYTES: usize = 4_096;
 
 const MODEL_HANDOFF_CLAIM_COLS: &str = "claim_id,workflow_run_id,step_index,generation,handoff_id,kind,definition_sha256,state_sha256_at_claim,policy_epoch,owner_approval_id,lease_owner,lease_expires_at,status,verdict,result_json,error_code,claimed_at,completed_at,updated_at";
 const TRIGGER_FIRING_COLS: &str = "workflow_id,workflow_version,trigger_kind,dedup_key,bot_id,origin_workflow_run_id,claimed_workflow_run_id,status,created_at,updated_at";
@@ -104,6 +109,7 @@ pub struct ClaimWorkflowModelHandoffInput {
     pub lease_owner: String,
     pub lease_ttl_ms: i64,
     pub owner_approval_id: Option<String>,
+    pub review_payload_sha256: Option<String>,
     pub now_ms: i64,
 }
 
@@ -132,6 +138,7 @@ pub struct FinishWorkflowModelHandoffInput {
     pub summary: String,
     pub findings: Vec<Value>,
     pub output: Value,
+    pub allow_delegate_af_handoff: bool,
     pub now_ms: i64,
 }
 
@@ -501,6 +508,7 @@ fn consume_review_owner_approval_on_tx(
     workflow_run_id: &str,
     handoff_id: &str,
     approval_id: Option<&str>,
+    expected_payload_sha256: Option<&str>,
     bot_epoch: i64,
     now_ms: i64,
 ) -> Result<String, DbError> {
@@ -509,9 +517,9 @@ fn consume_review_owner_approval_on_tx(
         message: "Review handoff requires an approved owner approval_id".into(),
     })?;
     let aid = require_non_empty(raw, "review_owner_approval_required", "owner_approval_id")?;
-    let row: Option<(String, String, String, String, i64, i64)> = tx
+    let row: Option<(String, String, String, String, String, String, i64, i64)> = tx
         .query_row(
-            "SELECT bot_id, run_id, action_id, status, policy_epoch, expires_at \
+            "SELECT bot_id, run_id, action_id, action_class, payload_sha256, status, policy_epoch, expires_at \
              FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
             [aid],
             |r| {
@@ -522,11 +530,13 @@ fn consume_review_owner_approval_on_tx(
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
                 ))
             },
         )
         .optional()?;
-    let Some((a_bot, a_run, a_action, a_status, a_epoch, a_expires)) = row else {
+    let Some((a_bot, a_run, a_action, a_class, a_sha, a_status, a_epoch, a_expires)) = row else {
         return Err(DbError::Forbidden {
             code: "review_owner_approval_invalid",
             message: format!("Owner approval {aid} not found"),
@@ -536,6 +546,29 @@ fn consume_review_owner_approval_on_tx(
         return Err(DbError::Forbidden {
             code: "review_owner_approval_mismatch",
             message: format!("Owner approval {aid} does not match review handoff {handoff_id}"),
+        });
+    }
+    if !matches!(a_class.as_str(), "deliverable_signoff" | "resume_run") {
+        return Err(DbError::Forbidden {
+            code: "review_owner_approval_action_mismatch",
+            message: format!("Owner approval {aid} action_class '{a_class}' is invalid for review"),
+        });
+    }
+    if let Some(exp_sha) = expected_payload_sha256 {
+        if !ct_eq_hex_64(&a_sha, exp_sha) {
+            return Err(DbError::Forbidden {
+                code: "review_owner_approval_payload_mismatch",
+                message: format!("Owner approval {aid} payload_sha256 mismatch"),
+            });
+        }
+    } else if a_sha.len() != 64
+        || !a_sha
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(DbError::Forbidden {
+            code: "review_owner_approval_payload_mismatch",
+            message: format!("Owner approval {aid} has invalid payload_sha256"),
         });
     }
     if a_status != "approved" {
@@ -724,7 +757,7 @@ impl BotWorkflowModelHandoffStore for DeskDb {
                 "now_ms must be >= 0",
             ));
         }
-        let lease_expires_at = input
+        let raw_lease_expires_at = input
             .now_ms
             .checked_add(input.lease_ttl_ms)
             .ok_or_else(|| invalid_arg("invalid_workflow_handoff", "lease_expires_at overflow"))?;
@@ -797,6 +830,7 @@ impl BotWorkflowModelHandoffStore for DeskDb {
                         message: format!("Handoff {handoff_id} expired"),
                     });
                 }
+                let lease_expires_at = raw_lease_expires_at.min(deadline_at);
                 if usize::try_from(s_idx).ok() != Some(rs.cur) {
                     return Err(DbError::Conflict {
                         code: "handoff_stale_step",
@@ -827,6 +861,7 @@ impl BotWorkflowModelHandoffStore for DeskDb {
                         wf_run_id,
                         handoff_id,
                         input.owner_approval_id.as_deref(),
+                        input.review_payload_sha256.as_deref(),
                         bot_epoch,
                         input.now_ms,
                     )?)
@@ -942,8 +977,16 @@ impl BotWorkflowModelHandoffStore for DeskDb {
                 ));
             }
         }
+        if summary.len() > MAX_SUMMARY_BYTES {
+            return Err(invalid_arg(
+                "invalid_workflow_handoff",
+                "summary exceeds maximum allowed bytes",
+            ));
+        }
         let dir = self.data_dir().map(Path::to_path_buf);
-        let (capped_output, _, _) = cap_value(input.output.clone(), MAX_HANDED_INPUT_BYTES);
+        let (capped_findings, _, _) =
+            cap_value(Value::Array(input.findings.clone()), MAX_FINDINGS_BYTES);
+        let (mut capped_output, _, _) = cap_value(input.output.clone(), MAX_HANDED_INPUT_BYTES);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 check_estop(tx)?;
@@ -1048,7 +1091,7 @@ impl BotWorkflowModelHandoffStore for DeskDb {
 
                 let completed_at = input.now_ms.max(claim.claimed_at);
                 let verdict_str = input.verdict.map(ModelHandoffReviewVerdict::as_str);
-                let envelope = json!({
+                let mut envelope = json!({
                     "schema": 1,
                     "kind": claim.kind.as_str(),
                     "generation": claim.generation,
@@ -1056,10 +1099,20 @@ impl BotWorkflowModelHandoffStore for DeskDb {
                     "handoffId": claim.handoff_id,
                     "verdict": verdict_str,
                     "summary": summary,
-                    "findings": input.findings,
+                    "findings": capped_findings,
                     "output": capped_output,
                 });
-                let envelope_json = serde_json::to_string(&envelope)?;
+                let mut envelope_json = serde_json::to_string(&envelope)?;
+                if envelope_json.len() > MAX_HANDED_INPUT_BYTES {
+                    let overhead = envelope_json
+                        .len()
+                        .saturating_sub(serde_json::to_string(&envelope["output"])?.len());
+                    let budget = MAX_HANDED_INPUT_BYTES.saturating_sub(overhead).max(64);
+                    let (shrunk, _, _) = cap_value(capped_output, budget);
+                    capped_output = shrunk;
+                    envelope["output"] = capped_output;
+                    envelope_json = serde_json::to_string(&envelope)?;
+                }
                 let consumed = tx.execute(
                     "UPDATE workflow_handoffs \
                      SET state='consumed', result_json=?3, updated_at=?4 \
@@ -1181,7 +1234,7 @@ impl BotWorkflowModelHandoffStore for DeskDb {
                         &claim.workflow_run_id,
                         &steps,
                         completed_at,
-                        false,
+                        input.allow_delegate_af_handoff,
                     )?;
                 }
                 append_event_on_conn(
@@ -1421,20 +1474,54 @@ impl BotWorkflowTriggerDedupStore for DeskDb {
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                check_estop(tx)?;
+                let _ = require_active_bot_and_epoch(tx, bot_id)?;
                 let mut self_loop = false;
                 if let Some(origin_id) = origin_run {
                     if claimed_run == Some(origin_id) {
                         self_loop = true;
                     } else {
-                        let origin_wf_id: Option<String> = tx
-                            .query_row(
-                                "SELECT workflow_id FROM workflow_runs WHERE workflow_run_id=?1 LIMIT 1",
-                                [origin_id],
-                                |r| r.get(0),
-                            )
-                            .optional()?;
-                        if origin_wf_id.as_deref() == Some(workflow_id) {
-                            self_loop = true;
+                        let mut visited = BTreeSet::new();
+                        let mut current = Some(origin_id.to_string());
+                        let mut depth = 0usize;
+                        while let Some(cur_run_id) = current {
+                            if !visited.insert(cur_run_id.clone()) {
+                                self_loop = true;
+                                break;
+                            }
+                            let origin_wf_id: Option<String> = tx
+                                .query_row(
+                                    "SELECT workflow_id FROM workflow_runs WHERE workflow_run_id=?1 LIMIT 1",
+                                    [&cur_run_id],
+                                    |r| r.get(0),
+                                )
+                                .optional()?;
+                            if origin_wf_id.as_deref() == Some(workflow_id) {
+                                self_loop = true;
+                                break;
+                            }
+                            let parent: Option<(Option<String>, String)> = tx
+                                .query_row(
+                                    "SELECT origin_workflow_run_id, workflow_id \
+                                     FROM workflow_trigger_firings \
+                                     WHERE claimed_workflow_run_id=?1 LIMIT 1",
+                                    [&cur_run_id],
+                                    |r| Ok((r.get(0)?, r.get(1)?)),
+                                )
+                                .optional()?;
+                            let Some((next_origin, parent_wf_id)) = parent else {
+                                break;
+                            };
+                            if parent_wf_id == workflow_id {
+                                self_loop = true;
+                                break;
+                            }
+                            depth = depth.saturating_add(1);
+                            if depth >= MAX_TRIGGER_CHAIN_DEPTH {
+                                self_loop = true;
+                                break;
+                            }
+                            current = next_origin;
                         }
                     }
                 }
@@ -1881,7 +1968,8 @@ impl WebhookBotWakeStore for DeskDb {
                     .explicit_delivery_id
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(input.delivery.envelope_digest);
-                let delivery_key = format!("{provider}:{connector_id}:{reported_delivery_id}");
+                let delivery_key =
+                    format!("{provider}:{connector_id}:{bot_id}:{reported_delivery_id}");
                 let existing_job: Option<i64> = tx
                     .query_row(
                         "SELECT 1 FROM webhook_bot_wake_jobs WHERE delivery_key=?1 LIMIT 1",
@@ -1893,9 +1981,14 @@ impl WebhookBotWakeStore for DeskDb {
                     return Ok(WebhookBotWakeEnqueueOutcome::Duplicate { delivery_key });
                 }
 
-                let (inserted, delivery_id) =
-                    record_signed_webhook_delivery_on_tx(tx, input.delivery, input.now_ms)?;
-                let delivery_key = format!("{provider}:{connector_id}:{delivery_id}");
+                let dedup_scope = format!("{connector_id}:{bot_id}");
+                let (inserted, delivery_id) = record_signed_webhook_delivery_for_scope_on_tx(
+                    tx,
+                    input.delivery,
+                    &dedup_scope,
+                    input.now_ms,
+                )?;
+                let delivery_key = format!("{provider}:{connector_id}:{bot_id}:{delivery_id}");
                 if !inserted {
                     return Ok(WebhookBotWakeEnqueueOutcome::Duplicate { delivery_key });
                 }
@@ -1945,20 +2038,51 @@ impl WebhookBotWakeStore for DeskDb {
         if input.now_ms < 0 {
             return Err(invalid_arg("invalid_webhook_wake", "now_ms must be >= 0"));
         }
-        let cap = input.limit.clamp(1, MAX_WAKE_CLAIM_LIMIT) as i64;
+        let cap = input.limit.clamp(1, MAX_WAKE_CLAIM_LIMIT);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let keys: Vec<String> = {
+                check_estop(tx)?;
+                let candidates: Vec<(String, String, String)> = {
                     let mut stmt = tx.prepare(
-                        "SELECT delivery_key FROM webhook_bot_wake_jobs \
+                        "SELECT delivery_key, connector_id, bot_id FROM webhook_bot_wake_jobs \
                          WHERE status='pending' \
-                         ORDER BY created_at ASC, delivery_key ASC LIMIT ?1",
+                         ORDER BY created_at ASC, delivery_key ASC",
                     )?;
-                    stmt.query_map([cap], |r| r.get(0))?
+                    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                         .collect::<Result<Vec<_>, _>>()?
                 };
-                let mut claimed = Vec::with_capacity(keys.len());
-                for key in keys {
+                let mut claimed = Vec::with_capacity(cap.min(candidates.len()));
+                for (key, connector_id, bot_id) in candidates {
+                    if claimed.len() >= cap {
+                        break;
+                    }
+                    if require_active_bot_and_epoch(tx, &bot_id).is_err() {
+                        continue;
+                    }
+                    let connector_state: Option<String> = tx
+                        .query_row(
+                            "SELECT state FROM external_connectors WHERE id=?1 LIMIT 1",
+                            [&connector_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let Some(state) = connector_state else {
+                        continue;
+                    };
+                    if matches!(state.as_str(), "paused" | "disconnected") {
+                        continue;
+                    }
+                    let bound: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM bot_channel_bindings \
+                             WHERE bot_id=?1 AND connector_id=?2 LIMIT 1",
+                            params![bot_id, connector_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if bound.is_none() {
+                        continue;
+                    }
                     let changed = tx.execute(
                         "UPDATE webhook_bot_wake_jobs \
                          SET status='claimed', lease_owner=?2, claimed_at=MAX(created_at, ?3) \
@@ -2243,6 +2367,7 @@ mod workflow_routine_webhook_tests {
                 lease_owner: "worker-a".into(),
                 lease_ttl_ms: 60_000,
                 owner_approval_id: None,
+                review_payload_sha256: None,
                 now_ms: now,
             })
             .expect("claim ai handoff");
@@ -2261,6 +2386,7 @@ mod workflow_routine_webhook_tests {
                 summary: "Summary complete".into(),
                 findings: vec![],
                 output: json!({ "bullets": ["ok"] }),
+                allow_delegate_af_handoff: false,
                 now_ms: now + 50,
             })
             .expect("finish ai handoff");
@@ -2308,6 +2434,7 @@ mod workflow_routine_webhook_tests {
                 lease_owner: "worker-r".into(),
                 lease_ttl_ms: 60_000,
                 owner_approval_id: None,
+                review_payload_sha256: None,
                 now_ms: now,
             })
             .expect_err("review without owner approval must fail");
@@ -2328,6 +2455,7 @@ mod workflow_routine_webhook_tests {
                 lease_owner: "worker-r".into(),
                 lease_ttl_ms: 60_000,
                 owner_approval_id: Some("appr-pass".into()),
+                review_payload_sha256: None,
                 now_ms: now,
             })
             .expect("approved review claim succeeds");
@@ -2343,6 +2471,7 @@ mod workflow_routine_webhook_tests {
                 summary: "Approved".into(),
                 findings: vec![],
                 output: json!({ "checked": true }),
+                allow_delegate_af_handoff: false,
                 now_ms: now + 10,
             })
             .expect("review pass succeeds");
@@ -2379,6 +2508,7 @@ mod workflow_routine_webhook_tests {
                     lease_owner: "worker-r".into(),
                     lease_ttl_ms: 60_000,
                     owner_approval_id: Some(appr_id),
+                    review_payload_sha256: None,
                     now_ms: now,
                 })
                 .expect("claim review");
@@ -2394,6 +2524,7 @@ mod workflow_routine_webhook_tests {
                     summary: "Needs owner attention".into(),
                     findings: vec![json!({ "severity": "high" })],
                     output: json!({}),
+                    allow_delegate_af_handoff: false,
                     now_ms: now + 10,
                 })
                 .expect("finish non-pass review");
@@ -2440,6 +2571,7 @@ mod workflow_routine_webhook_tests {
                 lease_owner: "worker-x".into(),
                 lease_ttl_ms: 60_000,
                 owner_approval_id: None,
+                review_payload_sha256: None,
                 now_ms: now,
             })
             .expect_err("delegate_af must be forbidden");
@@ -2497,6 +2629,7 @@ mod workflow_routine_webhook_tests {
                     lease_owner: format!("worker-{idx}"),
                     lease_ttl_ms: 60_000,
                     owner_approval_id: None,
+                    review_payload_sha256: None,
                     now_ms: now,
                 })
             }));
@@ -2552,6 +2685,7 @@ mod workflow_routine_webhook_tests {
                 lease_owner: "w".into(),
                 lease_ttl_ms: 60_000,
                 owner_approval_id: None,
+                review_payload_sha256: None,
                 now_ms: now,
             })
             .expect_err("corrupt state_sha256 must fail");
@@ -2586,6 +2720,7 @@ mod workflow_routine_webhook_tests {
                 lease_owner: "w".into(),
                 lease_ttl_ms: 60_000,
                 owner_approval_id: None,
+                review_payload_sha256: None,
                 now_ms: now,
             })
             .expect_err("replaced definition must fail");
@@ -2606,6 +2741,7 @@ mod workflow_routine_webhook_tests {
                 lease_owner: "dead-worker".into(),
                 lease_ttl_ms: 5_000,
                 owner_approval_id: None,
+                review_payload_sha256: None,
                 now_ms: now,
             })
             .expect("claim for recovery");
@@ -3087,5 +3223,445 @@ mod workflow_routine_webhook_tests {
         assert_eq!(disabled.status, "disabled");
         assert_eq!(disabled.last_claimed_slot_ms, None);
         assert_eq!(disabled.claimed_run_id, None);
+    }
+
+    #[test]
+    fn m1_delete_connector_atomic_and_multibot_webhook_wake_and_stop_gates() {
+        let db = DeskDb::open_in_memory(None).expect("open db");
+        seed_bot(&db, "bot-mb-1");
+        seed_bot(&db, "bot-mb-2");
+        seed_connector_and_binding(&db, "bot-mb-1", "conn-mb");
+        let now = now_millis();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_channel_bindings (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
+                 VALUES ('bot-mb-2', 'conn-mb', 'owner_chat', 1, '{}', ?1, ?1)",
+                [now],
+            )?;
+            Ok(())
+        })
+        .expect("bind second bot");
+
+        let env_digest = sha256_lower_hex(b"env-mb");
+        let body_digest = sha256_lower_hex(b"body-mb");
+        let enq1 = db
+            .record_signed_webhook_delivery_and_enqueue_wake(WebhookDeliveryWakeInput {
+                delivery: RecordSignedWebhookDeliveryInput {
+                    provider: "slack",
+                    connector_id: "conn-mb",
+                    envelope_digest: &env_digest,
+                    body_digest: &body_digest,
+                    explicit_delivery_id: Some("del-mb-1"),
+                    body_event_id: None,
+                    ttl_ms: 660_000,
+                },
+                bot_id: "bot-mb-1",
+                payload_json: "{\"event\":\"fanout\"}",
+                taint_level: 1,
+                authority_ceiling: 1,
+                now_ms: now,
+            })
+            .expect("enqueue bot 1");
+        let enq2 = db
+            .record_signed_webhook_delivery_and_enqueue_wake(WebhookDeliveryWakeInput {
+                delivery: RecordSignedWebhookDeliveryInput {
+                    provider: "slack",
+                    connector_id: "conn-mb",
+                    envelope_digest: &env_digest,
+                    body_digest: &body_digest,
+                    explicit_delivery_id: Some("del-mb-1"),
+                    body_event_id: None,
+                    ttl_ms: 660_000,
+                },
+                bot_id: "bot-mb-2",
+                payload_json: "{\"event\":\"fanout\"}",
+                taint_level: 1,
+                authority_ceiling: 1,
+                now_ms: now + 1,
+            })
+            .expect("enqueue bot 2");
+        let WebhookBotWakeEnqueueOutcome::Enqueued(j1) = enq1 else {
+            panic!("expected bot 1 enqueued");
+        };
+        let WebhookBotWakeEnqueueOutcome::Enqueued(j2) = enq2 else {
+            panic!("expected bot 2 enqueued");
+        };
+        assert_ne!(j1.delivery_key, j2.delivery_key);
+
+        let dup1 = db
+            .record_signed_webhook_delivery_and_enqueue_wake(WebhookDeliveryWakeInput {
+                delivery: RecordSignedWebhookDeliveryInput {
+                    provider: "slack",
+                    connector_id: "conn-mb",
+                    envelope_digest: &env_digest,
+                    body_digest: &body_digest,
+                    explicit_delivery_id: Some("del-mb-1"),
+                    body_event_id: None,
+                    ttl_ms: 660_000,
+                },
+                bot_id: "bot-mb-1",
+                payload_json: "{\"event\":\"fanout\"}",
+                taint_level: 1,
+                authority_ceiling: 1,
+                now_ms: now + 2,
+            })
+            .expect("dup bot 1");
+        assert!(matches!(
+            dup1,
+            WebhookBotWakeEnqueueOutcome::Duplicate { .. }
+        ));
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop', '1', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value='1', updated_at=?1",
+                [now + 3],
+            )?;
+            Ok(())
+        })
+        .expect("enable estop");
+        let blocked_estop = db
+            .claim_pending_webhook_bot_wakes(&ClaimPendingWebhookBotWakesInput {
+                lease_owner: "w-estop".into(),
+                limit: 10,
+                now_ms: now + 4,
+            })
+            .expect_err("estop must block webhook claim");
+        assert!(matches!(
+            blocked_estop,
+            DbError::Forbidden {
+                code: "estop_active",
+                ..
+            }
+        ));
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM desk_flags WHERE key='estop'", [])?;
+            conn.execute("UPDATE bots SET state='paused' WHERE bot_id='bot-mb-1'", [])?;
+            Ok(())
+        })
+        .expect("clear estop and pause bot 1");
+
+        let only_b2 = db
+            .claim_pending_webhook_bot_wakes(&ClaimPendingWebhookBotWakesInput {
+                lease_owner: "w-live".into(),
+                limit: 10,
+                now_ms: now + 5,
+            })
+            .expect("claim skipping paused bot");
+        assert_eq!(only_b2.len(), 1);
+        assert_eq!(only_b2[0].bot_id, "bot-mb-2");
+
+        let done = db
+            .complete_webhook_bot_wake(&CompleteWebhookBotWakeInput {
+                delivery_key: j2.delivery_key,
+                lease_owner: "w-live".into(),
+                now_ms: now + 6,
+            })
+            .expect("complete bot 2");
+        assert_eq!(done.status, "completed");
+
+        db.with_conn(|conn| {
+            conn.execute("UPDATE bots SET state='active' WHERE bot_id='bot-mb-1'", [])?;
+            Ok(())
+        })
+        .expect("resume bot 1");
+        let deleted = db
+            .delete_connector_atomic("conn-mb", Some("slack"))
+            .expect("delete connector with existing webhook jobs");
+        assert!(deleted);
+
+        let after_delete = db
+            .claim_pending_webhook_bot_wakes(&ClaimPendingWebhookBotWakesInput {
+                lease_owner: "w-live".into(),
+                limit: 10,
+                now_ms: now + 7,
+            })
+            .expect("deleted connector jobs stay unclaimable");
+        assert!(after_delete.is_empty());
+    }
+
+    #[test]
+    fn m2_ai_then_delegate_af_and_lease_clamp_and_review_approval_and_envelope_cap() {
+        let db = DeskDb::open_in_memory(None).expect("open db");
+        seed_bot(&db, "bot-m2");
+        let now = now_millis();
+
+        let def = json!({
+            "workflowId": "wf-ai-del",
+            "name": "AI then delegate",
+            "enabled": true,
+            "steps": [
+                {
+                    "stepName": "Draft",
+                    "kind": "ai",
+                    "goalPrompt": "Draft plan",
+                    "outputKey": "draftOut",
+                    "deadlineMs": 10_000
+                },
+                {
+                    "stepName": "Delegate",
+                    "kind": "delegate_af",
+                    "repoId": "repo-1",
+                    "taskSummary": "Apply fix",
+                    "outputKey": "delOut"
+                }
+            ]
+        });
+        db.create_bot_workflow_definition("bot-m2", &def)
+            .expect("create multi-step def");
+        let started = db
+            .start_bot_workflow_run_with_delegate_af(
+                "bot-m2",
+                "wf-ai-del",
+                &json!({ "workflowRunId": "wfr-ai-del", "initialState": {} }),
+            )
+            .expect("start multi-step run");
+        let pending = &started["outcome"]["pendingHandoff"];
+        let hid = pending["handoffId"].as_str().expect("hid").to_string();
+        let generation = pending["generation"].as_i64().expect("gen");
+
+        let claimed = db
+            .claim_workflow_model_handoff(&ClaimWorkflowModelHandoffInput {
+                workflow_run_id: "wfr-ai-del".into(),
+                handoff_id: hid.clone(),
+                generation,
+                lease_owner: "worker-m2".into(),
+                lease_ttl_ms: 3_600_000,
+                owner_approval_id: None,
+                review_payload_sha256: None,
+                now_ms: now,
+            })
+            .expect("claim ai step");
+        assert!(claimed.claim.lease_expires_at <= now + 15_000);
+
+        let oversized_summary =
+            db.finish_workflow_model_handoff(&FinishWorkflowModelHandoffInput {
+                claim_id: claimed.claim.claim_id.clone(),
+                workflow_run_id: "wfr-ai-del".into(),
+                handoff_id: hid.clone(),
+                generation,
+                kind: ModelHandoffKind::Ai,
+                lease_owner: "worker-m2".into(),
+                verdict: None,
+                summary: "s".repeat(MAX_SUMMARY_BYTES + 1),
+                findings: vec![],
+                output: json!({}),
+                allow_delegate_af_handoff: true,
+                now_ms: now + 10,
+            });
+        assert!(matches!(
+            oversized_summary,
+            Err(DbError::InvalidInput {
+                code: "invalid_workflow_handoff",
+                ..
+            })
+        ));
+
+        let disallowed = db.finish_workflow_model_handoff(&FinishWorkflowModelHandoffInput {
+            claim_id: claimed.claim.claim_id.clone(),
+            workflow_run_id: "wfr-ai-del".into(),
+            handoff_id: hid.clone(),
+            generation,
+            kind: ModelHandoffKind::Ai,
+            lease_owner: "worker-m2".into(),
+            verdict: None,
+            summary: "Draft ready".into(),
+            findings: vec![json!({ "text": "x".repeat(6_000) })],
+            output: json!({ "blob": "y".repeat(9_000) }),
+            allow_delegate_af_handoff: false,
+            now_ms: now + 10,
+        });
+        assert!(matches!(
+            disallowed,
+            Err(DbError::CapabilityUnavailable { .. })
+        ));
+
+        let advanced = db
+            .finish_workflow_model_handoff(&FinishWorkflowModelHandoffInput {
+                claim_id: claimed.claim.claim_id,
+                workflow_run_id: "wfr-ai-del".into(),
+                handoff_id: hid,
+                generation,
+                kind: ModelHandoffKind::Ai,
+                lease_owner: "worker-m2".into(),
+                verdict: None,
+                summary: "Draft ready".into(),
+                findings: vec![json!({ "text": "x".repeat(6_000) })],
+                output: json!({ "blob": "y".repeat(9_000) }),
+                allow_delegate_af_handoff: true,
+                now_ms: now + 10,
+            })
+            .expect("advance to delegate_af handoff");
+        let FinishWorkflowModelHandoffOutcome::Advanced {
+            claim: fin_claim,
+            workflow_run,
+        } = advanced
+        else {
+            panic!("expected Advanced");
+        };
+        assert_eq!(workflow_run["status"], "WAITING_HANDOFF");
+        assert_eq!(workflow_run["currentStepIndex"], 1);
+        assert_eq!(workflow_run["completedSteps"], 1);
+        assert!(fin_claim.result_json.expect("result_json").len() <= MAX_HANDED_INPUT_BYTES);
+
+        let (r_hid, r_gen) = start_single_step_workflow(
+            &db,
+            "bot-m2",
+            "wf-rev-sha",
+            "wfr-rev-sha",
+            json!({
+                "stepName": "ReviewSha",
+                "kind": "review",
+                "goalPrompt": "Review",
+                "outputKey": "revOut"
+            }),
+        );
+        let good_sha = sha256_lower_hex(format!("wfr-rev-sha:{r_hid}").as_bytes());
+        let bad_sha = sha256_lower_hex(b"wrong");
+        seed_review_approval(&db, "bot-m2", "wfr-rev-sha", &r_hid, "appr-sha", now);
+        let sha_err = db
+            .claim_workflow_model_handoff(&ClaimWorkflowModelHandoffInput {
+                workflow_run_id: "wfr-rev-sha".into(),
+                handoff_id: r_hid.clone(),
+                generation: r_gen,
+                lease_owner: "worker-m2".into(),
+                lease_ttl_ms: 60_000,
+                owner_approval_id: Some("appr-sha".into()),
+                review_payload_sha256: Some(bad_sha),
+                now_ms: now,
+            })
+            .expect_err("payload sha mismatch must fail");
+        assert!(matches!(
+            sha_err,
+            DbError::Forbidden {
+                code: "review_owner_approval_payload_mismatch",
+                ..
+            }
+        ));
+        let ok_claim = db
+            .claim_workflow_model_handoff(&ClaimWorkflowModelHandoffInput {
+                workflow_run_id: "wfr-rev-sha".into(),
+                handoff_id: r_hid,
+                generation: r_gen,
+                lease_owner: "worker-m2".into(),
+                lease_ttl_ms: 60_000,
+                owner_approval_id: Some("appr-sha".into()),
+                review_payload_sha256: Some(good_sha),
+                now_ms: now,
+            })
+            .expect("matching payload sha succeeds");
+        assert_eq!(ok_claim.claim.kind, ModelHandoffKind::Review);
+    }
+
+    #[test]
+    fn m4_indirect_trigger_loop_depth_and_estop_gate() {
+        let db = DeskDb::open_in_memory(None).expect("open db");
+        seed_bot(&db, "bot-loop");
+        let now = now_millis();
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop', '1', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value='1', updated_at=?1",
+                [now],
+            )?;
+            Ok(())
+        })
+        .expect("enable estop");
+        let estop_err = db
+            .try_claim_workflow_trigger_firing(&ClaimWorkflowTriggerInput {
+                workflow_id: "wf-a".into(),
+                workflow_version: 1,
+                trigger_kind: WorkflowTriggerKind::Event,
+                dedup_key: "v1:evt-estop".into(),
+                bot_id: "bot-loop".into(),
+                origin_workflow_run_id: None,
+                claimed_workflow_run_id: Some("wfr-a1".into()),
+                now_ms: now,
+            })
+            .expect_err("estop must block trigger without burning dedup key");
+        assert!(matches!(
+            estop_err,
+            DbError::Forbidden {
+                code: "estop_active",
+                ..
+            }
+        ));
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM desk_flags WHERE key='estop'", [])?;
+            Ok(())
+        })
+        .expect("clear estop");
+
+        let a_after = db
+            .try_claim_workflow_trigger_firing(&ClaimWorkflowTriggerInput {
+                workflow_id: "wf-a".into(),
+                workflow_version: 1,
+                trigger_kind: WorkflowTriggerKind::Event,
+                dedup_key: "v1:evt-estop".into(),
+                bot_id: "bot-loop".into(),
+                origin_workflow_run_id: None,
+                claimed_workflow_run_id: Some("wfr-a1".into()),
+                now_ms: now + 1,
+            })
+            .expect("trigger succeeds after estop cleared");
+        assert!(matches!(a_after, WorkflowTriggerClaimOutcome::Claimed(_)));
+
+        let b_from_a = db
+            .try_claim_workflow_trigger_firing(&ClaimWorkflowTriggerInput {
+                workflow_id: "wf-b".into(),
+                workflow_version: 1,
+                trigger_kind: WorkflowTriggerKind::Event,
+                dedup_key: "v1:evt-b1".into(),
+                bot_id: "bot-loop".into(),
+                origin_workflow_run_id: Some("wfr-a1".into()),
+                claimed_workflow_run_id: Some("wfr-b1".into()),
+                now_ms: now + 2,
+            })
+            .expect("A -> B allowed");
+        assert!(matches!(b_from_a, WorkflowTriggerClaimOutcome::Claimed(_)));
+
+        let a_from_b = db
+            .try_claim_workflow_trigger_firing(&ClaimWorkflowTriggerInput {
+                workflow_id: "wf-a".into(),
+                workflow_version: 1,
+                trigger_kind: WorkflowTriggerKind::Event,
+                dedup_key: "v1:evt-a2".into(),
+                bot_id: "bot-loop".into(),
+                origin_workflow_run_id: Some("wfr-b1".into()),
+                claimed_workflow_run_id: Some("wfr-a2".into()),
+                now_ms: now + 3,
+            })
+            .expect("A -> B -> A must be rejected");
+        assert!(matches!(
+            a_from_b,
+            WorkflowTriggerClaimOutcome::SelfTriggerRejected { .. }
+        ));
+
+        let mut prev_run = "wfr-chain-0".to_string();
+        for idx in 1..=(MAX_TRIGGER_CHAIN_DEPTH + 1) {
+            let next_run = format!("wfr-chain-{idx}");
+            let res = db
+                .try_claim_workflow_trigger_firing(&ClaimWorkflowTriggerInput {
+                    workflow_id: format!("wf-c-{idx}"),
+                    workflow_version: 1,
+                    trigger_kind: WorkflowTriggerKind::Event,
+                    dedup_key: format!("v1:chain-{idx}"),
+                    bot_id: "bot-loop".into(),
+                    origin_workflow_run_id: Some(prev_run.clone()),
+                    claimed_workflow_run_id: Some(next_run.clone()),
+                    now_ms: now + 10 + idx as i64,
+                })
+                .expect("chain claim");
+            if idx <= MAX_TRIGGER_CHAIN_DEPTH {
+                assert!(matches!(res, WorkflowTriggerClaimOutcome::Claimed(_)));
+            } else {
+                assert!(matches!(
+                    res,
+                    WorkflowTriggerClaimOutcome::SelfTriggerRejected { .. }
+                ));
+            }
+            prev_run = next_run;
+        }
     }
 }

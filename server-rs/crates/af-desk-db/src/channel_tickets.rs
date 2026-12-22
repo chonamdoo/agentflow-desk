@@ -123,6 +123,15 @@ pub(crate) fn record_signed_webhook_delivery_on_tx(
     input: RecordSignedWebhookDeliveryInput<'_>,
     now_ms: i64,
 ) -> Result<(bool, String), DbError> {
+    record_signed_webhook_delivery_for_scope_on_tx(tx, input, input.connector_id, now_ms)
+}
+
+pub(crate) fn record_signed_webhook_delivery_for_scope_on_tx(
+    tx: &rusqlite::Connection,
+    input: RecordSignedWebhookDeliveryInput<'_>,
+    dedup_scope: &str,
+    now_ms: i64,
+) -> Result<(bool, String), DbError> {
     let RecordSignedWebhookDeliveryInput {
         provider,
         connector_id,
@@ -133,17 +142,17 @@ pub(crate) fn record_signed_webhook_delivery_on_tx(
         ttl_ms,
     } = input;
     let expires_at = now_ms + ttl_ms.max(60_000);
-    let env_key = format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:env:{envelope_digest}");
-    let body_key = format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:body:{body_digest}");
+    let env_key = format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{dedup_scope}:env:{envelope_digest}");
+    let body_key = format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{dedup_scope}:body:{body_digest}");
     let nohdr_body_key =
-        format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:nohdr:{body_digest}");
+        format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{dedup_scope}:nohdr:{body_digest}");
     let id_key = explicit_delivery_id.map(|deliv| {
         let digest = sha256_lower_hex(deliv.as_bytes());
-        format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:id:{digest}")
+        format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{dedup_scope}:id:{digest}")
     });
     let body_id_key = body_event_id.map(|body_id| {
         let digest = sha256_lower_hex(body_id.as_bytes());
-        format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:bodyid:{digest}")
+        format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{dedup_scope}:bodyid:{digest}")
     });
 
     let mut check_keys = Vec::with_capacity(4);

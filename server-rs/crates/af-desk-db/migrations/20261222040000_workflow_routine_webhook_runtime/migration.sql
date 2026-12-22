@@ -83,7 +83,7 @@ CREATE TABLE routine_wake_cursors (
 --> statement-breakpoint
 CREATE TABLE webhook_bot_wake_jobs (
   delivery_key TEXT PRIMARY KEY CHECK (length(trim(delivery_key)) > 0),
-  connector_id TEXT NOT NULL REFERENCES external_connectors(id),
+  connector_id TEXT NOT NULL CHECK (length(trim(connector_id)) > 0),
   bot_id TEXT NOT NULL REFERENCES bots(bot_id),
   payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
   taint_level INTEGER NOT NULL DEFAULT 1 CHECK (taint_level = 1),
