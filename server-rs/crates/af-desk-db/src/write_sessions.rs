@@ -3385,6 +3385,13 @@ impl DeskDb {
                         params![sid, now, interrupt_error_json],
                     )?;
                     finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
+                    crate::completion_checks::record_stop_for_session_on_conn(
+                        tx,
+                        &sid,
+                        crate::completion_checks::STOP_CANCEL,
+                        true,
+                        &now,
+                    )?;
                     let new_status = if act == "stop" { "stopped" } else { "idle" };
                     tx.execute(
                         "UPDATE sessions SET status = ?2, updated_at = ?3 WHERE id = ?1",
@@ -3818,6 +3825,13 @@ impl DeskDb {
                 if !should_queue || origin != TurnOrigin::Owner {
                     record_delivered_input(tx, &sid, &thread_id, &turn_id, &item_json)?;
                 }
+                crate::completion_checks::record_stop_for_session_on_conn(
+                    tx,
+                    &sid,
+                    crate::completion_checks::STOP_USER_MESSAGE,
+                    false,
+                    &now,
+                )?;
                 let updated_val = serialize_session_record_value(&updated)?;
                 let mut seq = append_event_on_conn(
                     tx,

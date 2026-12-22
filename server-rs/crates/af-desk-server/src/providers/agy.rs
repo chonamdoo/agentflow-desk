@@ -154,6 +154,7 @@ impl ProviderAdapter for AgyAdapter {
             af_coding_delegation: false,
             text_only_one_shot: false,
             supports_isolated_bot_resume: true,
+            supports_session_continuation: true,
             read_only: crate::providers::ReadOnlySupport::Locked(
                 crate::providers::ReadOnlyLockSpec {
                     capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,

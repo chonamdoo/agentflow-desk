@@ -1292,6 +1292,7 @@ async fn dispatch_session_turn_action_locked(
             }
         }
         sync_db_events_and_notify(env.db, env.realtime).await;
+        crate::completion_checks::abort_running_checks_if_stopped(env.db, env.state).await;
     }
     if let Some((session, thread_id, turn_id, prompt, attachments, turn_wake)) = spawn_info {
         crate::session_runner::spawn_session_turn_with_provenance(

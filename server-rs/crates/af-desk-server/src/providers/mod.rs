@@ -1115,6 +1115,7 @@ pub struct Capabilities {
     pub af_coding_delegation: bool,
     pub text_only_one_shot: bool,
     pub supports_isolated_bot_resume: bool,
+    pub supports_session_continuation: bool,
     pub read_only: ReadOnlySupport,
     pub usage_mode: UsageMode,
     pub live_todo_stream: StructuredProgressSupport,
@@ -2404,6 +2405,10 @@ impl SupportedProvider {
 
     pub const fn supports_isolated_bot_resume(self) -> bool {
         self.descriptor().capabilities.supports_isolated_bot_resume
+    }
+
+    pub const fn supports_session_continuation(self) -> bool {
+        self.descriptor().capabilities.supports_session_continuation
     }
 
     pub const fn live_todo_stream_support(self) -> StructuredProgressSupport {

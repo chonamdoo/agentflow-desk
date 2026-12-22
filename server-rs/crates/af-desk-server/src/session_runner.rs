@@ -6618,6 +6618,8 @@ pub(crate) async fn persist_usage_snapshot(
                 }
             };
             let has_usage = snapshot.has_usage() || reported_cost_usd.is_some();
+            let usage_turn_kind =
+                crate::completion_checks::usage_origin_for_turn_on_conn(tx, &session_id, &turn_id);
             let usage_input = has_usage.then(|| RecordTurnUsageInput {
                 session_id: session_id.clone(),
                 turn_id,
@@ -6636,7 +6638,7 @@ pub(crate) async fn persist_usage_snapshot(
                 reasoning_tokens: snapshot.reasoning_tokens,
                 reported_cost_usd,
                 ts: None,
-                turn_kind: None,
+                turn_kind: usage_turn_kind,
                 api_request_count: snapshot.api_request_count(),
                 last_context_tokens: snapshot.last_context_tokens(),
                 cache_write_5m_tokens: snapshot.cache_write_5m_tokens(),
@@ -8564,6 +8566,22 @@ pub fn spawn_session_turn_with_provenance(
             if cancel_rx.try_recv().is_ok() {
                 return;
             }
+            if !crate::completion_checks::before_auto_turn_start(
+                &db,
+                &state,
+                &realtime,
+                &data_dir,
+                &session,
+                &turn_id,
+                provenance,
+            )
+            .await
+            {
+                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                }
+                return;
+            }
             let sid = session.id.clone();
             let tid = thread_id.clone();
             let trid = turn_id.clone();
@@ -8860,6 +8878,14 @@ pub fn spawn_session_turn_with_provenance(
         crate::routes_batch3::derived_sessions::ensure_baseline_git_checkpoint(
             &db,
             &realtime,
+            &session,
+            Path::new(&preferred_cwd),
+        )
+        .await;
+        let completion_check_start_fp = crate::completion_checks::on_turn_start(
+            &db,
+            &state,
+            &data_dir,
             &session,
             Path::new(&preferred_cwd),
         )
@@ -10674,6 +10700,21 @@ pub fn spawn_session_turn_with_provenance(
                             Some(&turn_id),
                         )
                         .await;
+                            crate::completion_checks::on_turn_completed(
+                                crate::completion_checks::TurnCompletedContext {
+                                    db: &db,
+                                    state: &state,
+                                    realtime: &realtime,
+                                    data_dir: &data_dir,
+                                    session: &session,
+                                    thread_id: &thread_id,
+                                    turn_id: &turn_id,
+                                    provenance,
+                                    cwd: Path::new(&preferred_cwd),
+                                    start_fingerprint: completion_check_start_fp,
+                                },
+                            )
+                            .await;
                             let d_args = (
                                 session.id.clone(),
                                 provider.id().to_string(),

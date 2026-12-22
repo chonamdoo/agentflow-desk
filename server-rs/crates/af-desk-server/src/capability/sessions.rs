@@ -55,6 +55,15 @@ pub(crate) fn approved_recall_state(probe: &ProbeCtx<'_>) -> State {
     }
 }
 
+pub(crate) fn completion_checks_state(probe: &ProbeCtx<'_>) -> State {
+    if crate::completion_checks::is_class_b_off() {
+        return State::Unavailable(Reason::Disabled);
+    }
+    probe
+        .completion_checks_override()
+        .unwrap_or(State::Unavailable(Reason::Disabled))
+}
+
 pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::SessionsSideChat,
@@ -125,6 +134,11 @@ pub(super) const ROWS: &[Row] = &[
         capability: Capability::SessionsMaterialRefGuard,
         routes: &[],
         state: available,
+    },
+    Row {
+        capability: Capability::SessionsCompletionChecks,
+        routes: &[route(Verb::GetPut, "/api/projects/*/completion-checks")],
+        state: completion_checks_state,
     },
 ];
 

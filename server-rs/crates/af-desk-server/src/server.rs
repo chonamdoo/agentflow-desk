@@ -821,6 +821,13 @@ impl ServerState {
                     dir.clone(),
                     Some(shutdown_tx.subscribe()),
                 );
+                crate::completion_checks::reconcile_on_boot(
+                    notify_db,
+                    &batch3_state,
+                    &batch4_state,
+                    dir,
+                )
+                .await;
             }
         }
         if config.legacy_upstream.is_none()
@@ -1535,6 +1542,14 @@ impl RunningServer {
             .test_provider_exec_env
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = env;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_completion_checks_enabled(&self, enabled: bool) {
+        self.state
+            .batch3_state
+            .completion_checks
+            .set_capability_enabled(enabled);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -3985,6 +4000,13 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
         .with_personal_reply_style(state.personal_reply_style_state())
         .with_cli_auto_update(state.provider_update.cli_auto_update_capability_state())
         .with_af_cli_capabilities(state.af_cli_probe.cached_summary())
+        .with_completion_checks_state(
+            if state.batch3_state.completion_checks.is_capability_enabled() {
+                crate::capability::State::Available
+            } else {
+                crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+            },
+        )
 }
 
 fn is_bot_workflow_run_path(method: &Method, decoded_path: &str) -> bool {
@@ -4071,9 +4093,13 @@ async fn dispatch_authenticated(
             skip_csp,
         )
     {
-        let resp = if capability::match_route(&parts.method, &decoded_path)
-            .is_some_and(|row| row.capability == capability::Capability::PersonalDeviceQuery)
-        {
+        let resp = if capability::match_route(&parts.method, &decoded_path).is_some_and(|row| {
+            matches!(
+                row.capability,
+                capability::Capability::PersonalDeviceQuery
+                    | capability::Capability::SessionsCompletionChecks
+            )
+        }) {
             crate::routes_batch3::connectors_runtime::with_no_store(resp)
         } else {
             resp

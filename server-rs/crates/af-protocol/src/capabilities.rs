@@ -109,6 +109,7 @@ define_capability_ids!(
     PersonalAssistReplyStyle => "personal_assist.reply_style",
     ProvidersMultiAccountLogin => "providers.multi_account_login",
     SkillsSync => "skills.sync",
+    SessionsCompletionChecks => "sessions.completion_checks",
 );
 
 impl CapabilityId {

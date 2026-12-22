@@ -1837,7 +1837,18 @@ async fn handle_automations(
                 })
                 .await;
                 return Some(match res {
-                    Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                    Ok(v) => {
+                        if enabled == Some(false)
+                            && let Some(ref srv) = ctx.server_state
+                        {
+                            crate::completion_checks::abort_running_checks_if_stopped(
+                                ctx.db,
+                                &srv.batch3_state,
+                            )
+                            .await;
+                        }
+                        json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                    }
                     Err(err) => db_error_response(err, &b1),
                 });
             }

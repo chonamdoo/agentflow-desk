@@ -2630,6 +2630,7 @@ pub async fn activate_estop_and_sweep(
         state.tool_approvals.notify_decided(aid);
     }
     state.notify_estop_sweep();
+    crate::completion_checks::abort_running_checks_if_stopped(db, state).await;
     let (cancelled_session_ids, done_waiters) =
         crate::session_runner::cancel_non_af_active_turns_on_estop(state);
     crate::bot_chat_runner::cancel_all_active_bot_turns(state);

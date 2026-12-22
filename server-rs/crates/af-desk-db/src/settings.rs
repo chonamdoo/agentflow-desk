@@ -1596,11 +1596,25 @@ fn normalize_projects_in_place(settings: &mut Value) {
     }
 }
 
-fn validate_project_override_entry(pid: &str, entry: &Value) -> Result<(), DbError> {
+fn validate_project_override_entry(
+    pid: &str,
+    entry: &Value,
+    is_patch: bool,
+) -> Result<(), DbError> {
     if entry.is_null() {
         return Ok(());
     }
     let obj = require_settings_object(entry, &format!("projects.{pid}"))?;
+    if let Some(cc) = obj.get("completionChecks") {
+        if is_patch {
+            return Err(invalid_settings_patch(format!(
+                "projects.{pid}.completionChecks cannot be modified via PATCH /api/settings"
+            )));
+        }
+        if !cc.is_null() {
+            crate::completion_checks::validate_completion_checks_setting(pid, cc)?;
+        }
+    }
     if let Some(autonomy) = obj.get("autonomy")
         && !autonomy.is_null()
         && autonomy
@@ -1831,7 +1845,7 @@ fn validate_runtime_settings_sections(patch: &Value) -> Result<(), DbError> {
     if let Some(projects) = patch.get("projects") {
         let map = require_settings_object(projects, "projects")?;
         for (pid, entry) in map {
-            validate_project_override_entry(pid, entry)?;
+            validate_project_override_entry(pid, entry, true)?;
         }
     }
     Ok(())
@@ -2267,7 +2281,7 @@ pub(crate) fn validate_merged_settings(settings: &Value) -> Result<(), DbError> 
     if let Some(projects) = settings.get("projects") {
         let map = require_settings_object(projects, "projects")?;
         for (pid, entry) in map {
-            validate_project_override_entry(pid, entry)?;
+            validate_project_override_entry(pid, entry, false)?;
         }
     }
     crate::settings_contract::validate_merged_settings_contract(settings)

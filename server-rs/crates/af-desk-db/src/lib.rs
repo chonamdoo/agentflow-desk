@@ -19,6 +19,7 @@ pub mod bot_workflows;
 pub mod channel_pairings;
 pub mod channel_tickets;
 pub mod connectors;
+pub mod completion_checks;
 pub mod conversation_quotes;
 pub mod conversation_recall;
 pub mod decision_metrics;
@@ -129,6 +130,16 @@ pub use channel_tickets::{
     AnswerNeedsYouRunInput, BotActionTicketRecord, ChannelActionTicketRecord,
     CreateChannelTicketInput, DEFAULT_BOT_TICKET_TTL_MS, DEFAULT_CHANNEL_TICKET_TTL_MS,
     IssueBotActionTicketInput,
+};
+pub use completion_checks::{
+    BootReconcileReport, COMPLETION_CHECK_ITEM_KIND, COMPLETION_CHECK_MAX_RETURNS,
+    COMPLETION_CHECK_TURN_KIND, COMPLETION_CHECK_USAGE_ORIGIN, CompletionCheckChainRecord,
+    CompletionCheckFailureSummary, CompletionCheckLastResult, CompletionCheckPendingMeta,
+    CompletionCheckSetting, CompletionCheckUsageSummary, CreateCompletionCheckChainInput,
+    EnqueueRetryTurnInput, EnqueueRetryTurnOutcome, InterruptedCompletionCheck,
+    TryStartAutoTurnOutcome, TryStartCheckOutcome, build_completion_check_item_json,
+    check_command_str, check_effective_timeout_sec, compute_commands_hash,
+    read_project_completion_checks_setting, validate_completion_checks_setting,
 };
 pub use connectors::{
     CONNECTOR_STATES, CONNECTOR_TRANSPORT_MODES, ClaimOutboundSendInput, ConnectorRuntimePatch,
