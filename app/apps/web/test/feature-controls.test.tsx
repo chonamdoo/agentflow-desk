@@ -1,19 +1,27 @@
 import type {
   CapabilityState,
+  CapabilityUnavailableReason,
+  FeatureSettingReason,
   FeatureStatusResponse,
   LspServerDiscovery,
+  NetworkStatus,
 } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CodeIntelPanel } from "@/components/lsp/code-intel-panel";
 import { LspInstallCard } from "@/components/lsp/install-card";
 import { resolveLspServerAvailability } from "@/components/lsp/lsp-api";
+import { DeviceQuerySupport } from "@/components/settings/device-query-support";
 import {
+  formatFeatureReason,
   GeneralFeatureControls,
   ProviderFeatureControls,
 } from "@/components/settings/feature-controls";
+import { ApiRequestError } from "@/lib/api/http";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
+import { t } from "@/lib/i18n";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
@@ -45,7 +53,9 @@ function makeClient(
   opts: {
     capabilities?: Record<string, CapabilityState>;
     featureStatus?: FeatureStatusResponse;
+    featureStatusError?: Error;
     updateSettingsError?: Error;
+    updateSettingsDelayMs?: number;
   } = {},
 ) {
   const base = createMockClient();
@@ -66,48 +76,69 @@ function makeClient(
     claudeSubscriptionVerificationRequired: true,
   };
   let currentCaps = opts.capabilities ?? {};
-  return {
-    ...base,
-    getSnapshot: async () => {
-      const snap = await base.getSnapshot();
-      return {
-        ...snap,
-        capabilities: {
-          schema: 1 as const,
-          items: {
-            ...snap.capabilities?.items,
-            ...currentCaps,
-          },
+  let nextError: Error | undefined = opts.updateSettingsError;
+  let featureError: Error | undefined = opts.featureStatusError;
+
+  const getSnapshot = vi.fn(async () => {
+    const snap = await base.getSnapshot();
+    return {
+      ...snap,
+      capabilities: {
+        schema: 1 as const,
+        items: {
+          ...snap.capabilities?.items,
+          ...currentCaps,
+        },
+      },
+    };
+  });
+
+  const getFeatureStatus = vi.fn(async () => {
+    if (featureError) throw featureError;
+    return currentFeatureStatus;
+  });
+
+  const updateSettings = vi.fn(async (patch) => {
+    if (opts.updateSettingsDelayMs) {
+      await new Promise((resolve) => setTimeout(resolve, opts.updateSettingsDelayMs));
+    }
+    if (nextError) {
+      throw nextError;
+    }
+    const next = await base.updateSettings(patch);
+    if (patch.sessions?.conversationQuote !== undefined) {
+      currentCaps = {
+        ...currentCaps,
+        "sessions.conversation_quote": patch.sessions.conversationQuote
+          ? { state: "available" }
+          : { state: "unavailable", reason: "disabled" },
+      };
+    }
+    if (patch.lsp?.directDownload !== undefined) {
+      currentFeatureStatus = {
+        ...currentFeatureStatus,
+        lspDirectDownload: {
+          requested: patch.lsp.directDownload,
+          effective: false,
+          source: "settings",
+          reason: patch.lsp.directDownload ? "lsp_off" : "disabled",
         },
       };
+    }
+    return next;
+  });
+
+  return {
+    ...base,
+    getSnapshot,
+    getFeatureStatus,
+    updateSettings,
+    setUpdateError(err: Error | undefined) {
+      nextError = err;
     },
-    getFeatureStatus: vi.fn(async () => currentFeatureStatus),
-    updateSettings: vi.fn(async (patch) => {
-      if (opts.updateSettingsError) {
-        throw opts.updateSettingsError;
-      }
-      const next = await base.updateSettings(patch);
-      if (patch.sessions?.conversationQuote !== undefined) {
-        currentCaps = {
-          ...currentCaps,
-          "sessions.conversation_quote": patch.sessions.conversationQuote
-            ? { state: "available" }
-            : { state: "unavailable", reason: "disabled" },
-        };
-      }
-      if (patch.lsp?.directDownload !== undefined) {
-        currentFeatureStatus = {
-          ...currentFeatureStatus,
-          lspDirectDownload: {
-            requested: patch.lsp.directDownload,
-            effective: false,
-            source: "settings",
-            reason: patch.lsp.directDownload ? "lsp_off" : "disabled",
-          },
-        };
-      }
-      return next;
-    }),
+    setFeatureStatusError(err: Error | undefined) {
+      featureError = err;
+    },
   };
 }
 
@@ -121,7 +152,7 @@ describe("Owner opt-in feature controls (#2371)", () => {
     vi.unstubAllGlobals();
   });
 
-  it("renders all 9 opt-in controls, distinguishes configured preference from effective availability, and disables lsp.bridgeEnabled when lsp.manager is unavailable", async () => {
+  it("renders all 9 opt-in controls, maps missing_dependency sandbox reason, and disables lsp.bridgeEnabled when lsp.manager is unavailable", async () => {
     const client = makeClient({
       capabilities: {
         "lsp.manager": { state: "unavailable", reason: "disabled" },
@@ -130,15 +161,15 @@ describe("Owner opt-in feature controls (#2371)", () => {
         "sessions.approved_recall": { state: "unavailable", reason: "disabled" },
         "bots.memory_restore_review": { state: "unavailable", reason: "disabled" },
         "providers.multi_account_login": { state: "unavailable", reason: "disabled" },
-        "providers.agy_read_only": { state: "unavailable", reason: "disabled" },
+        "providers.agy_read_only": { state: "unavailable", reason: "missing_dependency" },
       },
       featureStatus: {
         schema: 1,
         lspDirectDownload: {
           requested: false,
           effective: false,
-          source: "environment",
-          reason: "lsp_off",
+          source: "default",
+          reason: "disabled",
         },
         claudeForceLivePreflight: {
           requested: false,
@@ -181,26 +212,98 @@ describe("Owner opt-in feature controls (#2371)", () => {
     expect(bridgeToggle.disabled).toBe(true);
 
     await waitFor(() => {
-      expect(
-        screen.getByTestId("feature-status-providers.agyReadOnlySandbox").textContent,
-      ).toContain("Enabled in settings");
-      expect(
-        screen.getByTestId("feature-status-providers.agyReadOnlySandbox").textContent,
-      ).toContain("Unavailable");
-      expect(screen.getByTestId("feature-status-lsp.directDownload").textContent).toContain(
-        "Source: environment",
-      );
+      const sandboxStatus = screen.getByTestId(
+        "feature-status-providers.agyReadOnlySandbox",
+      ).textContent;
+      expect(sandboxStatus).toContain("Enabled in settings");
+      expect(sandboxStatus).toContain("required runtime or system sandbox is missing");
       expect(
         screen.getByTestId("feature-extra-providers.claudeForceLivePreflight").textContent,
       ).toContain("Mandatory account verification active");
+      expect(screen.getByTestId("feature-extra-bots.memoryRestoreReview").textContent).toContain(
+        "Forgotten memories remain forgotten by default",
+      );
+    });
+
+    const allReasons: (CapabilityUnavailableReason | FeatureSettingReason)[] = [
+      "disabled",
+      "not_built",
+      "missing_dependency",
+      "unsupported_platform",
+      "class_b_off",
+      "lsp_off",
+      "missing_runtime",
+      "release_prerequisite_unmet",
+    ];
+    for (const reason of allReasons) {
+      expect(formatFeatureReason(t, reason).length).toBeGreaterThan(0);
+    }
+  });
+
+  it("shows unset env-enabled features as checked and writes explicit false on one click for all 5 env-fallback keys", async () => {
+    const client = makeClient({
+      capabilities: {
+        "lsp.manager": { state: "available" },
+        "lsp.bridge": { state: "available" },
+        "providers.multi_account_login": { state: "available" },
+        "providers.agy_read_only": { state: "available" },
+      },
+      featureStatus: {
+        schema: 1,
+        lspDirectDownload: {
+          requested: true,
+          effective: true,
+          source: "environment",
+          reason: null,
+        },
+        claudeForceLivePreflight: {
+          requested: true,
+          effective: true,
+          source: "environment",
+          reason: null,
+        },
+        claudeSubscriptionVerificationRequired: true,
+      },
+    });
+
+    renderWithClient(
+      <>
+        <GeneralFeatureControls />
+        <ProviderFeatureControls />
+      </>,
+      client,
+    );
+
+    const envKeys = [
+      "lsp.enabled",
+      "lsp.directDownload",
+      "providers.multiAccountLogin",
+      "providers.agyReadOnlySandbox",
+      "providers.claudeForceLivePreflight",
+    ] as const;
+
+    await waitFor(() => {
+      for (const key of envKeys) {
+        const toggle = screen.getByTestId(`feature-toggle-${key}`);
+        expect(toggle.getAttribute("aria-checked")).toBe("true");
+        expect(screen.getByTestId(`feature-status-${key}`).textContent).toContain(
+          "Not set (on via environment)",
+        );
+      }
+    });
+
+    fireEvent.click(screen.getByTestId("feature-toggle-lsp.directDownload"));
+    await waitFor(() => {
+      expect(client.updateSettings).toHaveBeenCalledWith({ lsp: { directDownload: false } });
     });
   });
 
-  it("refreshes snapshot capabilities and feature-status after toggling and rolls back on error", async () => {
+  it("refreshes snapshot capabilities and feature-status after toggling and disables sibling switches while pending", async () => {
     const client = makeClient({
       capabilities: {
         "sessions.conversation_quote": { state: "unavailable", reason: "disabled" },
       },
+      updateSettingsDelayMs: 60,
     });
 
     renderWithClient(<GeneralFeatureControls />, client);
@@ -208,10 +311,11 @@ describe("Owner opt-in feature controls (#2371)", () => {
     const quoteToggle = (await screen.findByTestId(
       "feature-toggle-sessions.conversationQuote",
     )) as HTMLButtonElement;
+    const directToggle = screen.getByTestId(
+      "feature-toggle-lsp.directDownload",
+    ) as HTMLButtonElement;
+
     await waitFor(() => {
-      expect(screen.getByTestId("feature-status-sessions.conversationQuote").textContent).toContain(
-        "Unavailable",
-      );
       expect(screen.getByTestId("feature-status-lsp.directDownload").textContent).toContain(
         "Source: default",
       );
@@ -220,15 +324,18 @@ describe("Owner opt-in feature controls (#2371)", () => {
 
     fireEvent.click(quoteToggle);
     await waitFor(() => {
+      expect(quoteToggle.disabled).toBe(true);
+      expect(directToggle.disabled).toBe(true);
+    });
+
+    await waitFor(() => {
+      expect(quoteToggle.disabled).toBe(false);
       expect(quoteToggle.getAttribute("aria-checked")).toBe("true");
       expect(screen.getByTestId("feature-status-sessions.conversationQuote").textContent).toContain(
         "Available",
       );
     });
 
-    const directToggle = screen.getByTestId(
-      "feature-toggle-lsp.directDownload",
-    ) as HTMLButtonElement;
     fireEvent.click(directToggle);
     await waitFor(() => {
       expect(directToggle.getAttribute("aria-checked")).toBe("true");
@@ -238,25 +345,57 @@ describe("Owner opt-in feature controls (#2371)", () => {
     });
   });
 
-  it("preserves last confirmed value when PATCH /api/settings fails", async () => {
+  it.each([
+    [403, "owner_required", "Local owner access required"],
+    [409, "release_prerequisite_unmet", "Release prerequisites are not met"],
+    [400, "invalid_settings_patch", "Invalid boolean value"],
+  ])(
+    "preserves last confirmed value, shows toast, and refetches authoritative state on HTTP %i %s",
+    async (status, code, message) => {
+      const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => "");
+      const client = makeClient({
+        capabilities: {
+          "sessions.approved_recall": { state: "unavailable", reason: "disabled" },
+        },
+        updateSettingsError: new ApiRequestError(status, code, message),
+      });
+
+      renderWithClient(<GeneralFeatureControls />, client);
+
+      const recallToggle = (await screen.findByTestId(
+        "feature-toggle-sessions.approvedRecall",
+      )) as HTMLButtonElement;
+      await waitFor(() => {
+        expect(screen.getByTestId("feature-status-sessions.approvedRecall").textContent).toContain(
+          "Unavailable",
+        );
+      });
+      const snapsBefore = client.getSnapshot.mock.calls.length;
+
+      fireEvent.click(recallToggle);
+      await waitFor(() => {
+        expect(client.updateSettings).toHaveBeenCalledTimes(1);
+        expect(toastSpy).toHaveBeenCalledWith(expect.any(String), { description: message });
+        expect(recallToggle.getAttribute("aria-checked")).toBe("false");
+        expect(client.getSnapshot.mock.calls.length).toBeGreaterThan(snapsBefore);
+      });
+    },
+  );
+
+  it("fails closed when feature-status errors even after prior cached success", async () => {
     const client = makeClient({
-      capabilities: {
-        "sessions.approved_recall": { state: "unavailable", reason: "disabled" },
-      },
-      updateSettingsError: new Error("release_prerequisite_unmet"),
+      featureStatusError: new ApiRequestError(403, "owner_required", "Owner required"),
     });
 
-    renderWithClient(<GeneralFeatureControls />, client);
+    renderWithClient(<ProviderFeatureControls />, client);
 
-    const recallToggle = (await screen.findByTestId(
-      "feature-toggle-sessions.approvedRecall",
-    )) as HTMLButtonElement;
-    expect(recallToggle.getAttribute("aria-checked")).toBe("false");
-
-    fireEvent.click(recallToggle);
     await waitFor(() => {
-      expect(client.updateSettings).toHaveBeenCalledTimes(1);
-      expect(recallToggle.getAttribute("aria-checked")).toBe("false");
+      expect(
+        screen.getByTestId("feature-status-providers.claudeForceLivePreflight").textContent,
+      ).toContain("Status unavailable");
+      expect(
+        screen.getByTestId("feature-extra-providers.claudeForceLivePreflight").textContent,
+      ).toBe("Status unavailable");
     });
   });
 
@@ -317,7 +456,71 @@ describe("Owner opt-in feature controls (#2371)", () => {
     expect(discovery.availableKinds).toEqual(["calendar_busy"]);
   });
 
-  it("fails closed on older server LSP responses and renders LspInstallCard strictly by installMode", () => {
+  it("wires DeviceQuerySupport read-only discovery with capability gating and scope-change discard", async () => {
+    const base = makeClient({
+      capabilities: {
+        "personal_assist.device_query": { state: "available" },
+      },
+    });
+    const discoverDeviceQueries = vi.fn(async () => ({
+      schema: 1 as const,
+      deviceId: "dev-std-1",
+      online: true,
+      supportedKinds: ["calendar_busy" as const, "contact_selected" as const],
+      allowedKinds: ["calendar_busy" as const],
+      availableKinds: ["calendar_busy" as const],
+      presenceExpiresInMs: 30000,
+    }));
+    const client = { ...base, discoverDeviceQueries };
+    const status: NetworkStatus = {
+      enabled: true,
+      passwordSet: true,
+      passwordSetAt: "2026-12-22T00:00:00.000Z",
+      listening: "loopback",
+      port: 4318,
+      addresses: [],
+      candidates: [],
+      remote: false,
+      devices: [
+        {
+          id: "dev-std-1",
+          label: "Owner Phone",
+          address: null,
+          platform: "ios",
+          scope: "mobile:standard",
+          createdAt: "2026-12-22T00:00:00.000Z",
+          lastSeenAt: "2026-12-22T00:00:00.000Z",
+          expiresAt: "2026-12-23T00:00:00.000Z",
+          current: false,
+        },
+      ],
+    };
+
+    renderWithClient(<DeviceQuerySupport status={status} />, client);
+
+    const botInput = await screen.findByTestId("device-discovery-bot-id");
+    const convInput = screen.getByTestId("device-discovery-conversation-id");
+    const checkBtn = screen.getByTestId("device-discovery-check") as HTMLButtonElement;
+    expect(checkBtn.disabled).toBe(true);
+
+    fireEvent.change(botInput, { target: { value: "bot-1" } });
+    fireEvent.change(convInput, { target: { value: "conv-1" } });
+    expect(checkBtn.disabled).toBe(false);
+    expect(discoverDeviceQueries).not.toHaveBeenCalled();
+
+    fireEvent.click(checkBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId("device-discovery-available").textContent).toBe("calendar_busy");
+      expect(screen.getByTestId("device-discovery-supported").textContent).toBe(
+        "calendar_busy, contact_selected",
+      );
+    });
+
+    fireEvent.change(convInput, { target: { value: "conv-2" } });
+    expect(screen.queryByTestId("device-discovery-result")).toBeNull();
+  });
+
+  it("fails closed on older server LSP responses, hides raw unsupported_platform code, and renders LspInstallCard strictly by installMode", () => {
     const legacy = resolveLspServerAvailability(
       makeServer({
         installed: false,
@@ -338,6 +541,7 @@ describe("Owner opt-in feature controls (#2371)", () => {
           installMode: "unsupported",
           unavailableCode: "unsupported_platform",
           compatibility: "unsupported_platform",
+          compatibilityReason: "unsupported_platform:sourcekit_macos_only",
         })}
         worktreeRoot="/repo"
         checking={false}
@@ -350,9 +554,9 @@ describe("Owner opt-in feature controls (#2371)", () => {
 
     const unsupportedCard = screen.getByTestId("lsp-install-card");
     expect(unsupportedCard.getAttribute("data-install-mode")).toBe("unsupported");
+    expect(unsupportedCard.textContent).not.toContain("unsupported_platform:sourcekit_macos_only");
     expect(within(unsupportedCard).getByTestId("lsp-unsupported-notice")).toBeTruthy();
     expect(within(unsupportedCard).queryByLabelText("설치 명령 복사")).toBeNull();
-    expect(within(unsupportedCard).queryByTestId("lsp-direct-install-action")).toBeNull();
     expect(within(unsupportedCard).queryByRole("button", { name: "다시 확인" })).toBeNull();
 
     rerender(
@@ -362,7 +566,7 @@ describe("Owner opt-in feature controls (#2371)", () => {
           queryAvailable: false,
           directDownloadEnabled: false,
           installMode: "disabled",
-          unavailableCode: "lsp_off",
+          unavailableCode: "class_b_off",
         })}
         worktreeRoot="/repo"
         checking={false}
@@ -373,6 +577,7 @@ describe("Owner opt-in feature controls (#2371)", () => {
     );
     const disabledCard = screen.getByTestId("lsp-install-card");
     expect(disabledCard.getAttribute("data-install-mode")).toBe("disabled");
+    expect(disabledCard.textContent).toContain("전역 안전 스위치");
     expect(within(disabledCard).getByTestId("lsp-disabled-notice")).toBeTruthy();
     expect(within(disabledCard).queryByLabelText("설치 명령 복사")).toBeNull();
 
@@ -395,7 +600,7 @@ describe("Owner opt-in feature controls (#2371)", () => {
     const manualCard = screen.getByTestId("lsp-install-card");
     expect(manualCard.getAttribute("data-install-mode")).toBe("manual");
     expect(within(manualCard).getByLabelText("설치 명령 복사")).toBeTruthy();
-    expect(within(manualCard).queryByTestId("lsp-direct-install-action")).toBeNull();
+    expect(within(manualCard).queryByTestId("lsp-direct-install-section")).toBeNull();
 
     rerender(
       <LspInstallCard
@@ -412,12 +617,11 @@ describe("Owner opt-in feature controls (#2371)", () => {
         onRecheck={vi.fn()}
         onLater={vi.fn()}
         onContinueWithout={vi.fn()}
-        onRequestDirectInstall={vi.fn()}
       />,
     );
     const directCard = screen.getByTestId("lsp-install-card");
     expect(directCard.getAttribute("data-install-mode")).toBe("direct");
-    expect(within(directCard).getByTestId("lsp-direct-install-action")).toBeTruthy();
+    expect(within(directCard).getByTestId("lsp-direct-install-section")).toBeTruthy();
   });
 
   it("blocks CodeIntelPanel queries for SourceKit on unsupported hosts", async () => {
@@ -438,6 +642,7 @@ describe("Owner opt-in feature controls (#2371)", () => {
                   serverName: "sourcekit-lsp",
                   installed: false,
                   compatibility: "unsupported_platform",
+                  compatibilityReason: "unsupported_platform:sourcekit_macos_only",
                   platformSupported: false,
                   queryAvailable: false,
                   directDownloadEnabled: false,
@@ -474,6 +679,7 @@ describe("Owner opt-in feature controls (#2371)", () => {
     fireEvent.click(screen.getByRole("button", { name: "코드 분석" }));
     const card = await screen.findByTestId("lsp-install-card");
     expect(card.getAttribute("data-install-mode")).toBe("unsupported");
+    expect(card.textContent).not.toContain("unsupported_platform:sourcekit_macos_only");
     expect(screen.queryByRole("button", { name: "진단 실행" })).toBeNull();
     expect(within(card).queryByLabelText("설치 명령 복사")).toBeNull();
   });

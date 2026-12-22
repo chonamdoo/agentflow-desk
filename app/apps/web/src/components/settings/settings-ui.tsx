@@ -84,13 +84,18 @@ export function useSettings(): {
       await Promise.allSettled([
         queryClient.refetchQueries({ queryKey: snapshotKey }),
         queryClient.refetchQueries({ queryKey: featureStatusKey }),
+        queryClient.invalidateQueries({ queryKey: ["lsp-status"] }),
       ]);
     },
-    onError: (e) => {
+    onError: async (e) => {
       toast.error(t("settings.saveError"), { description: e.message });
-      void Promise.allSettled([
-        queryClient.invalidateQueries({ queryKey: snapshotKey }),
-        queryClient.invalidateQueries({ queryKey: featureStatusKey }),
+      await Promise.allSettled([
+        queryClient.cancelQueries({ queryKey: snapshotKey }),
+        queryClient.cancelQueries({ queryKey: featureStatusKey }),
+      ]);
+      await Promise.allSettled([
+        queryClient.refetchQueries({ queryKey: snapshotKey }),
+        queryClient.refetchQueries({ queryKey: featureStatusKey }),
       ]);
     },
   });

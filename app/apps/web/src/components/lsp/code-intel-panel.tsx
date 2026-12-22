@@ -313,17 +313,23 @@ export function CodeIntelPanel({
     status && status.kind !== "ready"
       ? status
       : status?.kind === "ready" && (!status.data.enabled || status.data.policyDisabled)
-        ? { kind: "disabled", code: "lsp_disabled", fallback: null }
+        ? {
+            kind: "disabled",
+            code: availability?.unavailableCode ?? status.data.disabledReason ?? "lsp_disabled",
+            fallback: null,
+          }
         : null;
+  const statusFailureText = statusFailure
+    ? statusFailure.kind === "disabled" &&
+      (statusFailure.code === "class_b_off" || statusFailure.code === "lsp_off")
+      ? (lspUnavailableReasonText(statusFailure.code, server?.requiredRuntime) ??
+        failureText(statusFailure))
+      : failureText(statusFailure)
+    : null;
   const showInstall =
     !continued &&
     (failure?.kind === "not_installed" ||
       (server && status?.kind === "ready" ? needsInstallCard(server, status.data) : false));
-  const queryBlockedReason =
-    availability && (!availability.platformSupported || !availability.queryAvailable)
-      ? (lspUnavailableReasonText(availability.unavailableCode, server?.requiredRuntime) ??
-        "현재 이 언어 서버로 코드 분석 질의를 실행할 수 없습니다.")
-      : null;
   const ready =
     status?.kind === "ready" &&
     !statusFailure &&
@@ -444,7 +450,7 @@ export function CodeIntelPanel({
             </p>
           ) : statusFailure ? (
             <p role="status" className="text-[var(--fg2,var(--foreground))]">
-              {failureText(statusFailure)}
+              {statusFailureText}
             </p>
           ) : continued ? (
             <p role="status" className="flex flex-wrap items-center gap-[var(--s2u)]">
@@ -469,14 +475,6 @@ export function CodeIntelPanel({
                 setContinued(true);
               }}
             />
-          ) : queryBlockedReason ? (
-            <p
-              role="status"
-              data-testid="lsp-query-blocked-reason"
-              className="text-[var(--fg2,var(--foreground))]"
-            >
-              {queryBlockedReason}
-            </p>
           ) : ready ? (
             <>
               <div

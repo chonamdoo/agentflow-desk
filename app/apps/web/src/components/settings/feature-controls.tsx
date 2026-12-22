@@ -1,6 +1,7 @@
 import {
   type Capabilities,
   type CapabilityId,
+  type CapabilityUnavailableReason,
   capabilityState,
   type FeatureSettingReason,
   type FeatureSettingSource,
@@ -14,8 +15,9 @@ import { type MessageKey, useI18n } from "@/lib/i18n";
 import { SettingRow, SettingsSection, useFeatureStatus, useSettings } from "./settings-ui";
 
 type Translate = (key: MessageKey, params?: Record<string, string | number>) => string;
+type KnownUnavailableReason = CapabilityUnavailableReason | FeatureSettingReason;
 
-function reasonText(t: Translate, reason: string | null | undefined): string {
+export function formatFeatureReason(t: Translate, reason: KnownUnavailableReason): string {
   switch (reason) {
     case "disabled":
       return t("settings.features.reasonDisabled");
@@ -26,13 +28,12 @@ function reasonText(t: Translate, reason: string | null | undefined): string {
     case "lsp_off":
       return t("settings.features.reasonLspOff");
     case "missing_runtime":
+    case "missing_dependency":
       return t("settings.features.reasonMissingRuntime");
     case "unsupported_platform":
       return t("settings.features.reasonUnsupportedPlatform");
     case "release_prerequisite_unmet":
       return t("settings.features.reasonReleasePrerequisiteUnmet");
-    default:
-      return t("settings.features.reasonUnknown");
   }
 }
 
@@ -50,11 +51,14 @@ function sourceText(t: Translate, source: FeatureSettingSource): string {
 function configuredPreferenceText(
   t: Translate,
   value: boolean | null | undefined,
-  inheritWhenUnset = false,
+  opts: { inheritWhenUnset?: boolean; envEnabled?: boolean } = {},
 ): string {
   if (value === true) return t("settings.features.prefEnabled");
   if (value === false) return t("settings.features.prefDisabled");
-  return inheritWhenUnset ? t("settings.features.prefInherit") : t("settings.features.prefDefault");
+  if (opts.envEnabled) return t("settings.features.prefEnvEnabled");
+  return opts.inheritWhenUnset
+    ? t("settings.features.prefInherit")
+    : t("settings.features.prefDefault");
 }
 
 function capabilityStatusSummary(
@@ -62,18 +66,26 @@ function capabilityStatusSummary(
   capabilities: Capabilities | undefined,
   capabilityId: CapabilityId,
   configured: boolean | null | undefined,
-  inheritWhenUnset = false,
+  opts: { inheritWhenUnset?: boolean; envFallback?: boolean } = {},
 ): string {
-  const pref = configuredPreferenceText(t, configured, inheritWhenUnset);
   const state = capabilityState(capabilities, capabilityId);
+  const envEnabled =
+    opts.envFallback === true &&
+    (configured === undefined || configured === null) &&
+    state.state === "available";
+  const pref = configuredPreferenceText(t, configured, {
+    inheritWhenUnset: opts.inheritWhenUnset,
+    envEnabled,
+  });
+  if (capabilities === undefined) {
+    return `${pref} · ${t("settings.features.statusUnavailable")}`;
+  }
   if (state.state === "available") {
     return `${pref} · ${t("settings.features.effectiveAvailable")}`;
   }
-  const detail = state.reason
-    ? t("settings.features.effectiveUnavailableWithReason", {
-        reason: reasonText(t, state.reason),
-      })
-    : t("settings.features.effectiveUnavailable");
+  const detail = t("settings.features.effectiveUnavailableWithReason", {
+    reason: formatFeatureReason(t, state.reason),
+  });
   return `${pref} · ${detail}`;
 }
 
@@ -81,17 +93,22 @@ function featureStatusSummary(
   t: Translate,
   status: FeatureSettingStatus | undefined,
   configured: boolean | null | undefined,
-  fallbackUnavailable: boolean,
+  queryFailedOrPending: boolean,
 ): string {
-  const pref = configuredPreferenceText(t, configured);
-  if (!status) {
-    return fallbackUnavailable ? `${pref} · ${t("settings.features.statusUnavailable")}` : pref;
+  const envEnabled =
+    !queryFailedOrPending &&
+    (configured === undefined || configured === null) &&
+    status?.source === "environment" &&
+    status.requested === true;
+  const pref = configuredPreferenceText(t, configured, { envEnabled });
+  if (queryFailedOrPending || !status) {
+    return `${pref} · ${t("settings.features.statusUnavailable")}`;
   }
   const effective = status.effective
     ? t("settings.features.effectiveActive")
     : status.reason
       ? t("settings.features.effectiveUnavailableWithReason", {
-          reason: reasonText(t, status.reason as FeatureSettingReason),
+          reason: formatFeatureReason(t, status.reason),
         })
       : t("settings.features.effectiveInactive");
   return `${pref} · ${effective} · ${sourceText(t, status.source)}`;
@@ -162,8 +179,19 @@ export function GeneralFeatureControls() {
   const approvedRecallValue = settings.sessions.approvedRecall;
   const memoryRestoreReviewValue = settings.bots?.memoryRestoreReview;
 
+  const featureStatusUnavailable = featureStatus.isError || featureStatus.isPending;
+  const lspDirectStatus = featureStatusUnavailable
+    ? undefined
+    : featureStatus.data?.lspDirectDownload;
+
+  const lspEnabledChecked = lspEnabledValue !== undefined ? lspEnabledValue : lspManagerAvailable;
+  const lspDirectChecked =
+    lspDirectDownloadValue !== undefined
+      ? lspDirectDownloadValue
+      : lspDirectStatus?.source === "environment" && lspDirectStatus.requested === true;
+
   const commit = async (key: string, patch: SettingsPatch) => {
-    if (pendingKey !== null) return;
+    if (pendingKey !== null || isPending) return;
     setPendingKey(key);
     try {
       await updateAsync(patch);
@@ -174,7 +202,7 @@ export function GeneralFeatureControls() {
     }
   };
 
-  const rowBusy = (key: string) => isPending && pendingKey === key;
+  const sectionBusy = isPending || pendingKey !== null;
 
   return (
     <SettingsSection
@@ -186,18 +214,22 @@ export function GeneralFeatureControls() {
         controlKey="lsp.enabled"
         label={t("settings.features.lspEnabled")}
         help={t("settings.features.lspEnabledHelp")}
-        statusLine={capabilityStatusSummary(t, capabilities, "lsp.manager", lspEnabledValue)}
-        checked={lspEnabledValue === true}
-        disabled={rowBusy("lsp.enabled")}
+        statusLine={capabilityStatusSummary(t, capabilities, "lsp.manager", lspEnabledValue, {
+          envFallback: true,
+        })}
+        checked={lspEnabledChecked}
+        disabled={sectionBusy}
         onToggle={(v) => void commit("lsp.enabled", { lsp: { enabled: v } })}
       />
       <FeatureToggleRow
         controlKey="lsp.bridgeEnabled"
         label={t("settings.features.lspBridgeEnabled")}
         help={t("settings.features.lspBridgeEnabledHelp")}
-        statusLine={capabilityStatusSummary(t, capabilities, "lsp.bridge", lspBridgeValue, true)}
+        statusLine={capabilityStatusSummary(t, capabilities, "lsp.bridge", lspBridgeValue, {
+          inheritWhenUnset: true,
+        })}
         checked={lspBridgeValue ?? lspManagerAvailable}
-        disabled={!lspManagerAvailable || rowBusy("lsp.bridgeEnabled")}
+        disabled={!lspManagerAvailable || sectionBusy}
         onToggle={(v) => void commit("lsp.bridgeEnabled", { lsp: { bridgeEnabled: v } })}
       />
       <FeatureToggleRow
@@ -206,12 +238,12 @@ export function GeneralFeatureControls() {
         help={t("settings.features.lspDirectDownloadHelp")}
         statusLine={featureStatusSummary(
           t,
-          featureStatus.data?.lspDirectDownload,
+          lspDirectStatus,
           lspDirectDownloadValue,
-          featureStatus.isError,
+          featureStatusUnavailable,
         )}
-        checked={lspDirectDownloadValue === true}
-        disabled={rowBusy("lsp.directDownload")}
+        checked={lspDirectChecked}
+        disabled={sectionBusy}
         onToggle={(v) => void commit("lsp.directDownload", { lsp: { directDownload: v } })}
       />
       <FeatureToggleRow
@@ -225,7 +257,7 @@ export function GeneralFeatureControls() {
           conversationQuoteValue,
         )}
         checked={conversationQuoteValue === true}
-        disabled={rowBusy("sessions.conversationQuote")}
+        disabled={sectionBusy}
         onToggle={(v) =>
           void commit("sessions.conversationQuote", { sessions: { conversationQuote: v } })
         }
@@ -241,7 +273,7 @@ export function GeneralFeatureControls() {
           approvedRecallValue,
         )}
         checked={approvedRecallValue === true}
-        disabled={rowBusy("sessions.approvedRecall")}
+        disabled={sectionBusy}
         onToggle={(v) =>
           void commit("sessions.approvedRecall", { sessions: { approvedRecall: v } })
         }
@@ -256,8 +288,9 @@ export function GeneralFeatureControls() {
           "bots.memory_restore_review",
           memoryRestoreReviewValue,
         )}
+        extraLine={t("settings.features.memoryRestoreBoundary")}
         checked={memoryRestoreReviewValue === true}
-        disabled={rowBusy("bots.memoryRestoreReview")}
+        disabled={sectionBusy}
         onToggle={(v) =>
           void commit("bots.memoryRestoreReview", { bots: { memoryRestoreReview: v } })
         }
@@ -276,10 +309,30 @@ export function ProviderFeatureControls() {
   const multiAccountValue = settings.providers.multiAccountLogin;
   const agySandboxValue = settings.providers.agyReadOnlySandbox;
   const claudeForceLiveValue = settings.providers.claudeForceLivePreflight;
-  const verificationRequired = featureStatus.data?.claudeSubscriptionVerificationRequired ?? true;
+
+  const featureStatusUnavailable = featureStatus.isError || featureStatus.isPending;
+  const claudeForceStatus = featureStatusUnavailable
+    ? undefined
+    : featureStatus.data?.claudeForceLivePreflight;
+  const verificationRequired = featureStatusUnavailable
+    ? null
+    : (featureStatus.data?.claudeSubscriptionVerificationRequired ?? null);
+
+  const multiAccountChecked =
+    multiAccountValue !== undefined
+      ? multiAccountValue
+      : isCapabilityAvailable(capabilities, "providers.multi_account_login");
+  const agySandboxChecked =
+    agySandboxValue !== undefined && agySandboxValue !== null
+      ? agySandboxValue
+      : isCapabilityAvailable(capabilities, "providers.agy_read_only");
+  const claudeForceChecked =
+    claudeForceLiveValue !== undefined
+      ? claudeForceLiveValue
+      : claudeForceStatus?.source === "environment" && claudeForceStatus.requested === true;
 
   const commit = async (key: string, patch: SettingsPatch) => {
-    if (pendingKey !== null) return;
+    if (pendingKey !== null || isPending) return;
     setPendingKey(key);
     try {
       await updateAsync(patch);
@@ -290,7 +343,7 @@ export function ProviderFeatureControls() {
     }
   };
 
-  const rowBusy = (key: string) => isPending && pendingKey === key;
+  const sectionBusy = isPending || pendingKey !== null;
 
   return (
     <SettingsSection
@@ -307,9 +360,10 @@ export function ProviderFeatureControls() {
           capabilities,
           "providers.multi_account_login",
           multiAccountValue,
+          { envFallback: true },
         )}
-        checked={multiAccountValue === true}
-        disabled={rowBusy("providers.multiAccountLogin")}
+        checked={multiAccountChecked}
+        disabled={sectionBusy}
         onToggle={(v) =>
           void commit("providers.multiAccountLogin", { providers: { multiAccountLogin: v } })
         }
@@ -323,9 +377,10 @@ export function ProviderFeatureControls() {
           capabilities,
           "providers.agy_read_only",
           agySandboxValue,
+          { envFallback: true },
         )}
-        checked={agySandboxValue === true}
-        disabled={rowBusy("providers.agyReadOnlySandbox")}
+        checked={agySandboxChecked}
+        disabled={sectionBusy}
         onToggle={(v) =>
           void commit("providers.agyReadOnlySandbox", { providers: { agyReadOnlySandbox: v } })
         }
@@ -336,17 +391,19 @@ export function ProviderFeatureControls() {
         help={t("settings.features.claudeForceLivePreflightHelp")}
         statusLine={featureStatusSummary(
           t,
-          featureStatus.data?.claudeForceLivePreflight,
+          claudeForceStatus,
           claudeForceLiveValue,
-          featureStatus.isError,
+          featureStatusUnavailable,
         )}
         extraLine={
-          verificationRequired
-            ? t("settings.features.mandatoryVerificationActive")
-            : t("settings.features.mandatoryVerificationRelaxed")
+          verificationRequired === null
+            ? t("settings.features.statusUnavailable")
+            : verificationRequired
+              ? t("settings.features.mandatoryVerificationActive")
+              : t("settings.features.mandatoryVerificationRelaxed")
         }
-        checked={claudeForceLiveValue === true}
-        disabled={rowBusy("providers.claudeForceLivePreflight")}
+        checked={claudeForceChecked}
+        disabled={sectionBusy}
         onToggle={(v) =>
           void commit("providers.claudeForceLivePreflight", {
             providers: { claudeForceLivePreflight: v },

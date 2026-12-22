@@ -61,8 +61,11 @@ function safeHttpsUrl(raw: string): string | null {
 
 function formatReason(server: LspServerDiscovery, availability: LspServerAvailability): string {
   const guideReason = server.manualGuide.reason;
-  if (server.lastInstallError) return server.lastInstallError;
   const codeText = lspUnavailableReasonText(availability.unavailableCode, server.requiredRuntime);
+  if (availability.installMode === "unsupported" || availability.installMode === "disabled") {
+    return codeText ?? guideReason;
+  }
+  if (server.lastInstallError) return server.lastInstallError;
   const compat = server.compatibilityReason;
   if (compat) {
     if (compat.startsWith("missing_tsserver:")) {
@@ -73,9 +76,6 @@ function formatReason(server: LspServerDiscovery, availability: LspServerAvailab
       return `${prefix} ${guideReason}`;
     }
     return compat;
-  }
-  if (availability.installMode === "unsupported" || availability.installMode === "disabled") {
-    return codeText ?? guideReason;
   }
   return codeText && availability.unavailableCode === "network_download_not_configured"
     ? `${codeText} ${guideReason}`
@@ -90,7 +90,6 @@ export function LspInstallCard({
   onRecheck,
   onLater,
   onContinueWithout,
-  onRequestDirectInstall,
 }: {
   server: LspServerDiscovery;
   availability?: LspServerAvailability;
@@ -99,7 +98,6 @@ export function LspInstallCard({
   onRecheck: () => void;
   onLater: () => void;
   onContinueWithout: () => void;
-  onRequestDirectInstall?: () => void;
 }) {
   const titleId = useId();
   const availability = availabilityProp ?? resolveLspServerAvailability(server);
@@ -178,7 +176,7 @@ export function LspInstallCard({
           data-testid="lsp-disabled-notice"
           className="text-[var(--fg3,var(--muted-foreground))]"
         >
-          설정에서 코드 분석을 켜거나 정책 제한을 해제한 뒤 다시 확인하세요.
+          코드 분석이 비활성화되어 있습니다. 파일 보기와 검색은 그대로 쓸 수 있습니다.
         </p>
       )}
       {installMode === "direct" && (
@@ -190,17 +188,6 @@ export function LspInstallCard({
             직접 내려받기가 허용되어 있습니다. 검증된 설치 제안은 데스크톱 소유자가 직접 승인한
             뒤에만 실행됩니다.
           </p>
-          {onRequestDirectInstall && (
-            <Button
-              type="button"
-              size="xs"
-              data-testid="lsp-direct-install-action"
-              onClick={onRequestDirectInstall}
-              disabled={checking}
-            >
-              직접 설치 제안 확인
-            </Button>
-          )}
         </div>
       )}
       {showManualGuide && (
