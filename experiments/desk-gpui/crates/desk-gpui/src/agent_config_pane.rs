@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 
 use crate::composer::{ComposerBuffer, CursorBlink, floor_char_boundary};
-use crate::icons::{IconName, icon_svg};
+use crate::icons::{IconName, icon_svg, provider_mark};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, border, card_surface,
     danger_pill_colors, is_primary_shortcut_modifier, neutral_chip, primary_action_style, radius,
@@ -624,6 +624,45 @@ pub fn merge_imported_instructions(
     ))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliInstructionTarget {
+    pub provider: String,
+    pub path: String,
+    pub differs: bool,
+}
+
+pub fn cli_instruction_targets(resp: &AgentConfigDiffResponse) -> Vec<CliInstructionTarget> {
+    let text = |item: &Value, key: &str| {
+        item.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    resp.items
+        .iter()
+        .filter_map(|item| {
+            Some(CliInstructionTarget {
+                provider: text(item, "root")?,
+                path: text(item, "absolutePath").or_else(|| text(item, "path"))?,
+                differs: item.get("changed").and_then(Value::as_bool)?,
+            })
+        })
+        .collect()
+}
+
+fn cli_sync_summary(targets: Option<&[CliInstructionTarget]>, has_instructions: bool) -> String {
+    match targets {
+        None => "명령줄 도구의 지침이 같은지 확인하지 못했어요.".to_string(),
+        Some([]) => "이 컴퓨터에서 명령줄 도구의 설정 폴더를 찾지 못했어요.".to_string(),
+        Some(targets) => match targets.iter().filter(|target| target.differs).count() {
+            0 if has_instructions => format!("도구 {}개의 지침이 같아요.", targets.len()),
+            0 => "이 앱의 지침이 비어 있어요. 지침을 쓰고 저장하면 맞출 수 있어요.".to_string(),
+            count => format!("도구 {count}개의 지침이 이 앱과 달라요."),
+        },
+    }
+}
+
 /// Formats `POST /api/agent-config/sync-cli` target outcomes into a Korean status or error banner.
 pub fn format_cli_sync_banner(
     registry: &ProviderRegistry,
@@ -631,9 +670,9 @@ pub fn format_cli_sync_banner(
 ) -> Result<String, String> {
     if resp.outcomes.is_empty() {
         return if resp.ok {
-            Ok("동기화할 설치된 CLI가 감지되지 않았습니다.".to_string())
+            Ok("이 컴퓨터에서 명령줄 도구의 설정 폴더를 찾지 못했어요.".to_string())
         } else {
-            Err("설치된 CLI 동기화에 실패했습니다.".to_string())
+            Err("지침을 맞추지 못했어요.".to_string())
         };
     }
     let mut parts = Vec::with_capacity(resp.outcomes.len());
@@ -660,25 +699,27 @@ pub fn format_cli_sync_banner(
             "synced" => {
                 synced_count += 1;
                 if let Some(bp) = backup {
-                    parts.push(format!("{cli_label}({path_label}) 동기화됨 · 백업: {bp}"));
+                    parts.push(format!(
+                        "{cli_label}({path_label}) 바꿨어요 · 원래 파일: {bp}"
+                    ));
                 } else {
-                    parts.push(format!("{cli_label}({path_label}) 동기화됨"));
+                    parts.push(format!("{cli_label}({path_label}) 바꿨어요"));
                 }
             }
             "cleaned" => {
                 synced_count += 1;
                 if let Some(bp) = backup {
                     parts.push(format!(
-                        "{cli_label}({path_label}) 외부 CLI의 AgentFlow 관리 블록을 정리했습니다 · 백업: {bp}"
+                        "{cli_label}({path_label}) 이 앱이 넣은 지침을 지웠어요 · 원래 파일: {bp}"
                     ));
                 } else {
                     parts.push(format!(
-                        "{cli_label}({path_label}) 외부 CLI의 AgentFlow 관리 블록을 정리했습니다"
+                        "{cli_label}({path_label}) 이 앱이 넣은 지침을 지웠어요"
                     ));
                 }
             }
             "unchanged" => {
-                parts.push(format!("{cli_label}({path_label}) 변경 없음"));
+                parts.push(format!("{cli_label}({path_label}) 이미 같아요"));
             }
             "skipped" => {
                 let detail = reason.unwrap_or("건너뜀");
@@ -697,9 +738,9 @@ pub fn format_cli_sync_banner(
     }
     let joined = parts.join(" · ");
     if error_count > 0 || (!resp.ok && synced_count == 0) {
-        Err(format!("CLI 수동 동기화 실패 — {joined}"))
+        Err(format!("지침을 맞추지 못했어요 — {joined}"))
     } else {
-        Ok(format!("CLI 수동 동기화 결과 — {joined}"))
+        Ok(format!("지침을 맞췄어요 — {joined}"))
     }
 }
 
@@ -880,6 +921,7 @@ pub struct AgentConfigPane {
     loading: bool,
     busy: bool,
     pub(crate) pending_cli_sync_confirm: bool,
+    cli_targets: Option<Vec<CliInstructionTarget>>,
     error_message: Option<String>,
     status_banner: Option<String>,
     pub(crate) scroll: ScrollHandle,
@@ -952,6 +994,7 @@ impl AgentConfigPane {
             loading: false,
             busy: false,
             pending_cli_sync_confirm: false,
+            cli_targets: None,
             error_message: None,
             status_banner: None,
             scroll: ScrollHandle::new(),
@@ -1135,12 +1178,14 @@ impl AgentConfigPane {
             cx,
             async move {
                 let pid_ref = project_id.as_deref();
-                let (files_res, mcp_res, hooks_res, skills_res) = tokio::join!(
+                let (files_res, mcp_res, hooks_res, skills_res, cli_res) = tokio::join!(
                     client.list_agent_config_files(pid_ref),
                     client.get_agent_config_mcp(pid_ref),
                     client.get_agent_config_hooks(pid_ref),
                     client.get_agent_config_skills(pid_ref),
+                    client.get_agent_config_diff(None),
                 );
+                let cli_targets = cli_res.ok().map(|resp| cli_instruction_targets(&resp));
                 let files = files_res.map_err(|e| e.to_string())?;
                 let mcp = mcp_res.map_err(|e| e.to_string())?;
                 let hooks = hooks_res.map_err(|e| e.to_string())?;
@@ -1153,7 +1198,7 @@ impl AgentConfigPane {
                         .await
                         .ok()
                 };
-                Ok((files, mcp, hooks, skills, loaded_session))
+                Ok((files, mcp, hooks, skills, loaded_session, cli_targets))
             },
             move |view, result, cx| {
                 if view.request_generation != req_gen {
@@ -1161,7 +1206,15 @@ impl AgentConfigPane {
                 }
                 view.loading = false;
                 match result {
-                    Ok((files_resp, mcp_resp, hooks_resp, skills_resp, loaded_session)) => {
+                    Ok((
+                        files_resp,
+                        mcp_resp,
+                        hooks_resp,
+                        skills_resp,
+                        loaded_session,
+                        cli_targets,
+                    )) => {
+                        view.cli_targets = cli_targets;
                         let servers = mcp_resp.normalized_servers();
                         let mcp_map = mcp_resp.as_server_map();
                         view.set_snapshot_data(
@@ -1690,6 +1743,36 @@ impl AgentConfigPane {
         );
     }
 
+    pub fn set_cli_targets(
+        &mut self,
+        targets: Option<Vec<CliInstructionTarget>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.cli_targets = targets;
+        cx.notify();
+    }
+
+    pub(crate) fn cli_targets(&self) -> Option<&[CliInstructionTarget]> {
+        self.cli_targets.as_deref()
+    }
+
+    pub(crate) fn can_sync_clis(&self) -> bool {
+        self.cli_targets
+            .as_ref()
+            .is_none_or(|targets| targets.iter().any(|target| target.differs))
+    }
+
+    fn cli_sync_warning(&self) -> String {
+        let place = match self.cli_targets.as_ref() {
+            Some(targets) => format!(
+                "명령줄 도구 {}개의",
+                targets.iter().filter(|target| target.differs).count()
+            ),
+            None => "설치된 명령줄 도구의".to_string(),
+        };
+        format!("{place} 전역 지침을 바꿔요. 원래 파일은 .bak으로 남겨요.")
+    }
+
     pub fn sync_to_installed_clis(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -1812,25 +1895,23 @@ impl AgentConfigPane {
                             .put_agent_config_file(&req)
                             .await
                             .map_err(|e| e.to_string())?;
-                        Ok((true, resp.sha256))
+                        Ok((legacy.content.trim().lines().count(), resp.sha256))
                     }
                     Err(ImportInstructionsError::EmptySource) => {
                         Err(format!("가져올 {legacy_path} 내용이 비어 있습니다."))
                     }
-                    Err(ImportInstructionsError::AlreadyIncluded) => {
-                        Ok((false, primary.sha256))
-                    }
+                    Err(ImportInstructionsError::AlreadyIncluded) => Ok((0, primary.sha256)),
                 }
             },
             move |view, result, cx| {
                 view.busy = false;
                 match result {
-                    Ok((changed, _)) => {
+                    Ok((lines, _)) => {
                         view.file_diff = None;
-                        view.status_banner = Some(if changed {
-                            format!("{legacy_path_display} 내용을 공통 지침(INSTRUCTIONS.md)으로 가져왔습니다.")
+                        view.status_banner = Some(if lines > 0 {
+                            format!("{legacy_path_display}에서 {lines}줄을 가져왔어요.")
                         } else {
-                            format!("{legacy_path_display} 내용이 이미 공통 지침에 포함되어 있습니다.")
+                            format!("{legacy_path_display} 내용은 이미 이 앱의 지침에 있어요.")
                         });
                         view.open_file("agentflow".to_string(), "INSTRUCTIONS.md".to_string(), cx);
                         view.reload_all(cx);
@@ -2417,6 +2498,8 @@ impl AgentConfigPane {
             ),
         );
 
+        root = root.child(self.render_cli_sync_card(palette, cx));
+
         if self.new_file_open {
             root = root.child(
                 card_surface(palette)
@@ -2573,7 +2656,7 @@ impl AgentConfigPane {
                                 .text_size(px(type_scale::XS2))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg3))
-                                .child("기존 CLI 지침 가져오기"),
+                                .child("이미 쓰던 지침 가져오기"),
                         ),
                     );
                 for ix in legacy_indices {
@@ -3114,6 +3197,113 @@ impl AgentConfigPane {
                             }),
                     ),
             )
+    }
+
+    fn render_cli_sync_card(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let targets = self.cli_targets.as_deref();
+        let has_instructions = self
+            .files
+            .iter()
+            .any(|file| file.is_primary() && file.exists);
+        let head = render_wrap_row_between_fit()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(dim::legacy::D200))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S0_5U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("지침 맞추기"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child("이 앱의 전역 지침을 명령줄 도구에도 똑같이 넣어요. 프로젝트 폴더의 지침은 바꾸지 않아요."),
+                    ),
+            )
+            .when(
+                self.can_sync_clis() && !self.pending_cli_sync_confirm,
+                |row| {
+                    row.child(render_action_chip(
+                        "agent-cfg-sync-cli",
+                        "지침 맞추기",
+                        !self.busy,
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.pending_cli_sync_confirm = true;
+                            this.error_message = None;
+                            cx.notify();
+                        }),
+                    ))
+                },
+            );
+        well_surface(palette)
+            .w_full()
+            .flex_shrink_0()
+            .p(px(space::S3U))
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U))
+            .child(head)
+            .children(
+                targets
+                    .into_iter()
+                    .flatten()
+                    .map(|target| self.render_cli_target_row(target, palette)),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .child(cli_sync_summary(targets, has_instructions)),
+            )
+    }
+
+    fn render_cli_target_row(
+        &self,
+        target: &CliInstructionTarget,
+        palette: &'static ThemePalette,
+    ) -> gpui::Div {
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(space::S2U))
+            .child(provider_mark(&target.provider, space::S4U))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(type_scale::UI))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg))
+                    .child(format_provider_label_ko(&self.registry, &target.provider)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(target.path.clone()),
+            )
+            .child(if target.differs {
+                status_pill(palette, "●", "다름", StatusTone::Needs)
+            } else {
+                status_pill(palette, "✓", "같음", StatusTone::Done)
+            })
     }
 
     fn render_legacy_import_row(
@@ -4339,17 +4529,6 @@ impl AgentConfigPane {
                             }),
                         ))
                         .child(render_action_chip(
-                            "agent-cfg-sync-cli",
-                            "설치된 CLI에 수동 동기화",
-                            !self.busy,
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                this.pending_cli_sync_confirm = !this.pending_cli_sync_confirm;
-                                this.error_message = None;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(render_action_chip(
                             "agent-cfg-refresh",
                             "새로고침",
                             !self.loading,
@@ -4437,66 +4616,70 @@ impl AgentConfigPane {
                         .items_center()
                         .justify_between()
                         .gap(px(space::S2_5U))
-                        .child(self.probe_children(
-                            "cli-sync-confirm-copy",
-                            div()
-                                .flex_1()
-                                .min_w(px(dim::legacy::D200))
-                                .flex()
-                                .flex_col()
-                                .gap(px(space::S1U))
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::legacy::T12))
-                                        .text_color(rgb(palette.fg))
-                                        .child("전역 INSTRUCTIONS.md만 설치된 CLI(~/.claude, ~/.codex, ~/.gemini)로 복사합니다. 기존 파일이 있으면 .bak 백업 후 교체합니다."),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::legacy::T11_5))
-                                        .text_color(rgb(palette.fg2))
-                                        .child(CLI_SYNC_DEFAULT_PROFILE_NOTICE),
-                                ),
-                        ))
-                        .child(self.probe_children(
-                            "cli-sync-confirm-actions",
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(space::S1_5U))
-                                .child(render_action_chip(
-                                    "agent-cli-sync-cancel",
-                                    "취소",
-                                    !self.busy,
-                                    palette,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.pending_cli_sync_confirm = false;
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(
-                                    div()
-                                        .id("agent-cli-sync-confirm")
-                                        .px(px(space::S3U))
-                                        .py(px(space::S1_5U))
-                                        .rounded(px(radius::MD))
-                                        .bg(action_bg)
-                                        .text_size(px(type_scale::legacy::T11_5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(action_fg)
-                                        .whitespace_nowrap()
-                                        .flex_shrink_0()
-                                        .when(!self.busy, |d| {
-                                            d.cursor_pointer().on_click(cx.listener(
-                                                |this, _, _, cx| {
-                                                    this.sync_to_installed_clis(cx);
-                                                },
-                                            ))
-                                        })
-                                        .child("확인 · 동기화 실행"),
-                                ),
-                        )),
+                        .child(
+                            self.probe_children(
+                                "cli-sync-confirm-copy",
+                                div()
+                                    .flex_1()
+                                    .min_w(px(dim::legacy::D200))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(space::S1U))
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::legacy::T12))
+                                            .text_color(rgb(palette.fg))
+                                            .child(self.cli_sync_warning()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::legacy::T11_5))
+                                            .text_color(rgb(palette.fg2))
+                                            .child(CLI_SYNC_DEFAULT_PROFILE_NOTICE),
+                                    ),
+                            ),
+                        )
+                        .child(
+                            self.probe_children(
+                                "cli-sync-confirm-actions",
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(space::S1_5U))
+                                    .child(render_action_chip(
+                                        "agent-cli-sync-cancel",
+                                        "취소",
+                                        !self.busy,
+                                        palette,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.pending_cli_sync_confirm = false;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .id("agent-cli-sync-confirm")
+                                            .px(px(space::S3U))
+                                            .py(px(space::S1_5U))
+                                            .rounded(px(radius::MD))
+                                            .bg(action_bg)
+                                            .text_size(px(type_scale::legacy::T11_5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(action_fg)
+                                            .whitespace_nowrap()
+                                            .flex_shrink_0()
+                                            .when(!self.busy, |d| {
+                                                d.cursor_pointer().on_click(cx.listener(
+                                                    |this, _, _, cx| {
+                                                        this.sync_to_installed_clis(cx);
+                                                    },
+                                                ))
+                                            })
+                                            .child("바꾸기"),
+                                    ),
+                            ),
+                        ),
                 ),
             );
         }
@@ -5594,13 +5777,11 @@ mod tests {
             ],
         };
         let banner = format_cli_sync_banner(&registry, &ok_resp).unwrap();
-        assert!(
-            banner.contains(
-                "Claude(CLAUDE.md) 동기화됨 · 백업: /Users/test/.claude/CLAUDE.md.bak-123"
-            )
-        );
+        assert!(banner.contains(
+            "Claude(CLAUDE.md) 바꿨어요 · 원래 파일: /Users/test/.claude/CLAUDE.md.bak-123"
+        ));
         assert!(banner.contains("Codex 건너뜀(미설치)"));
-        assert!(banner.contains("Antigravity(GEMINI.md) 변경 없음"));
+        assert!(banner.contains("Antigravity(GEMINI.md) 이미 같아요"));
 
         let err_resp = AgentConfigSyncCliResponse {
             ok: false,
@@ -5635,7 +5816,7 @@ mod tests {
             ],
         };
         let partial_err_msg = format_cli_sync_banner(&registry, &partial_err_resp).unwrap_err();
-        assert!(partial_err_msg.contains("Claude(CLAUDE.md) 동기화됨"));
+        assert!(partial_err_msg.contains("Claude(CLAUDE.md) 바꿨어요"));
         assert!(partial_err_msg.contains("Codex 오류(권한 거부)"));
 
         let cleaned_resp = AgentConfigSyncCliResponse {
@@ -5649,10 +5830,48 @@ mod tests {
             }],
         };
         let cleaned_banner = format_cli_sync_banner(&registry, &cleaned_resp).unwrap();
-        assert!(
-            cleaned_banner
-                .contains("Claude(CLAUDE.md) 외부 CLI의 AgentFlow 관리 블록을 정리했습니다")
+        assert!(cleaned_banner.contains("Claude(CLAUDE.md) 이 앱이 넣은 지침을 지웠어요"));
+    }
+
+    #[test]
+    fn cli_targets_say_which_tools_differ_and_never_promise_an_unknown_state() {
+        let resp: AgentConfigDiffResponse = serde_json::from_value(json!({
+            "ok": true, "diff": "", "changed": true,
+            "items": [
+                {"root": "claude", "path": "CLAUDE.md", "absolutePath": "/home/a/.claude/CLAUDE.md", "changed": false},
+                {"root": "처음 보는 도구", "path": "RULES.md", "changed": true},
+                {"root": "codex", "path": "AGENTS.md"},
+                {"path": "NAMELESS.md", "changed": true}
+            ]
+        }))
+        .unwrap();
+        let targets = cli_instruction_targets(&resp);
+        assert_eq!(
+            targets,
+            vec![
+                CliInstructionTarget {
+                    provider: "claude".to_string(),
+                    path: "/home/a/.claude/CLAUDE.md".to_string(),
+                    differs: false,
+                },
+                CliInstructionTarget {
+                    provider: "처음 보는 도구".to_string(),
+                    path: "RULES.md".to_string(),
+                    differs: true,
+                },
+            ]
         );
+        assert_eq!(
+            cli_sync_summary(Some(&targets), true),
+            "도구 1개의 지침이 이 앱과 달라요."
+        );
+        assert_eq!(
+            cli_sync_summary(Some(&targets[..1]), true),
+            "도구 1개의 지침이 같아요."
+        );
+        assert!(cli_sync_summary(Some(&targets[..1]), false).contains("비어 있어요"));
+        assert!(cli_sync_summary(Some(&[]), true).contains("찾지 못했어요"));
+        assert!(cli_sync_summary(None, true).contains("확인하지 못했어요"));
     }
 
     #[test]
