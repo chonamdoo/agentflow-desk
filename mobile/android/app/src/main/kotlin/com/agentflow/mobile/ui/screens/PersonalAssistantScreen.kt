@@ -63,6 +63,8 @@ fun PersonalAssistantScreen(
     onDenyDeviceQuery: (PendingDeviceQueryRequest) -> Unit,
     onRequestBiometricForAction: (PersonalActionSummaryModel) -> Unit,
     onRejectAction: (PersonalActionSummaryModel) -> Unit,
+    onExecuteAction: (PersonalActionSummaryModel) -> Unit,
+    onReconcileAction: (PersonalActionSummaryModel) -> Unit,
     onWebHandoffSessionInputChange: (String) -> Unit,
     onRefreshWebHandoffStatus: () -> Unit,
     onBack: () -> Unit,
@@ -383,6 +385,10 @@ fun PersonalAssistantScreen(
                     busy = action.actionId in state.busyActionIds,
                     onApprove = { onRequestBiometricForAction(action) },
                     onReject = { onRejectAction(action) },
+                    canExecute = state.canExecuteAction(action),
+                    canReconcile = state.canReconcileAction(action),
+                    onExecute = { onExecuteAction(action) },
+                    onReconcile = { onReconcileAction(action) },
                 )
             }
         }
@@ -555,6 +561,10 @@ private fun PersonalActionCard(
     busy: Boolean,
     onApprove: () -> Unit,
     onReject: () -> Unit,
+    canExecute: Boolean,
+    canReconcile: Boolean,
+    onExecute: () -> Unit,
+    onReconcile: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
     DsCard(
@@ -593,7 +603,7 @@ private fun PersonalActionCard(
                     }
                 }
                 NoticeBox(
-                    title = "처리 완료",
+                    title = if (action.effectiveState.isTerminal) "처리 완료" else "처리 상태",
                     body = resolvedDetail,
                     icon = DsIcons.CheckCircle,
                     tone = NoticeTone.INFO,
@@ -601,6 +611,33 @@ private fun PersonalActionCard(
                         .fillMaxWidth()
                         .testTag("personal_action_resolved_${action.actionId}"),
                 )
+                when (action.effectiveState) {
+                    PersonalActionState.APPROVED_AWAITING_EXECUTE -> PrimaryActionButton(
+                        label = if (busy) "상태 재조회 · 실행 중..." else "외부 작업 실행",
+                        onClick = onExecute,
+                        enabled = canExecute,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("personal_execute_action_${action.actionId}"),
+                    )
+                    PersonalActionState.OUTCOME_UNCERTAIN -> {
+                        Text(
+                            text = "다시 실행하지 말고 외부 결과를 먼저 확인하세요.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.fg2,
+                        )
+                        SecondaryActionButton(
+                            label = if (busy) "결과 확인 중..." else "실행 결과 확인",
+                            onClick = onReconcile,
+                            enabled = canReconcile,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("personal_reconcile_action_${action.actionId}"),
+                            icon = DsIcons.Retry,
+                        )
+                    }
+                    else -> Unit
+                }
             } else {
                 PrimaryActionButton(
                     label = if (busy) "상태 재조회 · 승인 중..." else "생체 확인 후 승인",

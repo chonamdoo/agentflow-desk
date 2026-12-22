@@ -33,6 +33,8 @@ import com.agentflow.mobile.core.network.dto.MemoryCreateRequestDto
 import com.agentflow.mobile.core.network.dto.MemoryUpdateRequestDto
 import com.agentflow.mobile.core.network.dto.ProjectAddRequestDto
 import com.agentflow.mobile.core.network.dto.ReviewFloorRequestDto
+import com.agentflow.mobile.core.network.dto.SessionQuestionAnswerDto
+import com.agentflow.mobile.core.network.dto.SessionQuestionResponseRequestDto
 import com.agentflow.mobile.core.network.dto.ToolDecisionRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
@@ -636,6 +638,26 @@ class SessionParityRepositoryImpl @Inject constructor(
         val approvalDto = body.approval
             ?: throw ParityFailureException("invalid_response", "결정 응답에 approval이 없습니다.")
         AndroidParityMappers.mapToolApproval(approvalDto, cleanSession)
+    }
+
+    override suspend fun respondToQuestion(
+        host: HostProfile,
+        sessionId: String,
+        requestId: String,
+        answers: Map<String, List<String>>,
+    ): Result<Unit> = guard.execute(host, write = true) { binding ->
+        val cleanSession = requireCleanId(sessionId, "세션")
+        val receipt = guard.unwrap(
+            api.respondToQuestion(
+                binding,
+                cleanSession,
+                SessionQuestionResponseRequestDto(requestId, SessionQuestionAnswerDto(answers = answers)),
+            ),
+            "질문에 답하지 못했습니다",
+        )
+        if (receipt.ok != true || receipt.requestId != requestId) {
+            throw ParityFailureException("invalid_response", "답변 결과를 확인할 수 없습니다. 다시 불러오세요.")
+        }
     }
 }
 

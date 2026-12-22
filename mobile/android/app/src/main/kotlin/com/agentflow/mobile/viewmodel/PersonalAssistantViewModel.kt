@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PendingDeviceQueryRequest
 import com.agentflow.mobile.core.model.PersonalAccessPolicy
+import com.agentflow.mobile.core.model.PersonalActionState
 import com.agentflow.mobile.core.model.PersonalActionSummaryModel
 import com.agentflow.mobile.core.model.PersonalAssistCapabilities
 import com.agentflow.mobile.core.model.PersonalConnectionAccessStatus
@@ -106,6 +107,21 @@ data class PersonalAssistantUiState(
             hostMode = hostMode,
             connected = connected,
             action = action,
+        ) && action.actionId !in busyActionIds
+
+    fun canExecuteAction(action: PersonalActionSummaryModel, nowEpochMs: Long = System.currentTimeMillis()): Boolean =
+        canOperateAction(action) && action.isExecutable(nowEpochMs)
+
+    fun canReconcileAction(action: PersonalActionSummaryModel): Boolean =
+        canOperateAction(action) && action.effectiveState == PersonalActionState.OUTCOME_UNCERTAIN
+
+    private fun canOperateAction(action: PersonalActionSummaryModel): Boolean =
+        PersonalAccessPolicy.canOperatePersonalAction(
+            scope = activeScope,
+            capabilities = capabilities,
+            estopActive = estopActive,
+            hostMode = hostMode,
+            connected = connected,
         ) && action.actionId !in busyActionIds
 }
 
@@ -841,6 +857,72 @@ class PersonalAssistantViewModel @Inject constructor(
                         )
                     }
                 }
+            }
+        }
+    }
+
+    fun executeAction(action: PersonalActionSummaryModel) {
+        if (!_state.value.canExecuteAction(action)) {
+            _state.update {
+                it.copy(error = it.scopeBlockReason ?: "현재 상태에서는 외부 작업을 실행할 수 없습니다.")
+            }
+            return
+        }
+        runActionOperation(action.actionId, { repository.executePersonalAction(action) }) { latest ->
+            when (latest.effectiveState) {
+                PersonalActionState.SUCCEEDED -> "외부 작업을 실행했습니다." to null
+                PersonalActionState.FAILED_CONFIRMED ->
+                    null to "외부 작업 실행에 실패했습니다 (${latest.outcomeCode ?: latest.rawState})."
+                else -> null to "실행 결과를 확정하지 못했습니다. 다시 실행하지 말고 실행 결과 확인을 눌러 주세요."
+            }
+        }
+    }
+
+    fun reconcileAction(action: PersonalActionSummaryModel) {
+        if (!_state.value.canReconcileAction(action)) {
+            _state.update {
+                it.copy(error = it.scopeBlockReason ?: "결과 확인은 결과 미확인 상태의 작업에서만 할 수 있습니다.")
+            }
+            return
+        }
+        runActionOperation(action.actionId, { repository.reconcilePersonalAction(action.actionId) }) { latest ->
+            if (latest.effectiveState == PersonalActionState.OUTCOME_UNCERTAIN) {
+                null to "아직 외부 결과를 확정하지 못했습니다. 잠시 후 다시 확인해 주세요."
+            } else {
+                "실행 결과를 확인했습니다: ${latest.effectiveState.labelKo}" to null
+            }
+        }
+    }
+
+    private fun runActionOperation(
+        actionId: String,
+        call: suspend () -> PersonalAssistResult<PersonalActionSummaryModel>,
+        describe: (PersonalActionSummaryModel) -> Pair<String?, String?>,
+    ) {
+        val gen = generation.get()
+        _state.update { it.copy(busyActionIds = it.busyActionIds + actionId, notice = null, error = null) }
+        viewModelScope.launch {
+            val result = call()
+            if (!isCurrentGeneration(gen)) return@launch
+            val latest = when (result) {
+                is PersonalAssistResult.Success -> result.value
+                is PersonalAssistResult.AlreadyDecided -> result.latestAction
+                else -> null
+            } ?: (repository.getPersonalAction(actionId) as? PersonalAssistResult.Success)?.value
+            if (!isCurrentGeneration(gen)) return@launch
+            val (notice, error) = when (result) {
+                is PersonalAssistResult.Success -> describe(result.value)
+                is PersonalAssistResult.Offline ->
+                    null to "${result.message} 요청이 처리됐을 수 있으니 최신 상태를 확인한 뒤 진행해 주세요."
+                else -> null to describeResultFailure(result)
+            }
+            _state.update { state ->
+                state.copy(
+                    actions = latest?.let { replaceOrAppendAction(state.actions, it) } ?: state.actions,
+                    busyActionIds = state.busyActionIds - actionId,
+                    notice = notice,
+                    error = error,
+                )
             }
         }
     }

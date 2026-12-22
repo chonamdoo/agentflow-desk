@@ -132,6 +132,10 @@ fun SettingsScreen(
     projects: List<RegisteredProject> = emptyList(),
     start: SettingsStart = SettingsStart.INDEX,
     afParityViewModel: com.agentflow.mobile.viewmodel.AfParityViewModel? = null,
+    hosts: List<HostProfile> = emptyList(),
+    hostsBusy: Boolean = false,
+    onSwitchHost: (String) -> Unit = {},
+    onRemoveHost: (String) -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
     val context = LocalContext.current
@@ -349,6 +353,18 @@ fun SettingsScreen(
                         )
                     }
                 }
+            }
+        }
+        if (hosts.isNotEmpty()) {
+            item { SectionLabel("등록한 컴퓨터") }
+            item {
+                RegisteredHostsCard(
+                    hosts = hosts,
+                    activeHostId = host?.id,
+                    busy = hostsBusy,
+                    onSwitchHost = onSwitchHost,
+                    onRemoveHost = onRemoveHost,
+                )
             }
         }
         if (host != null) item { DevicesSection(devices, nowMs, onLoadDevices, onRevokeCurrentDevice) }

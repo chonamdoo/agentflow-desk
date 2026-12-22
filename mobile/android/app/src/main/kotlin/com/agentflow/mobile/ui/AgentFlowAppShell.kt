@@ -891,6 +891,14 @@ fun AgentFlowAppShell(
                         } else {
                             null
                         },
+                        parityState = sessionParityState,
+                        onAnswerQuestion = if (sessionParityState.sessionId == key.sessionId) {
+                            { requestId, answers ->
+                                sessionParityViewModel.answerQuestion(requestId, answers, projectSessionViewModel::refresh)
+                            }
+                        } else {
+                            null
+                        },
                     )
                 }
                 entry<AppDestination.Bots> {
@@ -989,6 +997,7 @@ fun AgentFlowAppShell(
                             roomThreadViewModel.updateRoom(nextName, nextBotIds, nextMode)
                         },
                         onStopRoom = { roomThreadViewModel.stopRoom() },
+                        onStopBot = { botId -> roomThreadViewModel.stopRoom(botId = botId) },
                         onLoadOlderMessages = roomThreadViewModel::loadOlderMessages,
                         onRetry = roomThreadViewModel::refresh,
                         onBack = ::pop,
@@ -1118,6 +1127,8 @@ fun AgentFlowAppShell(
                         onRejectAction = { action ->
                             personalAssistantViewModel.rejectAction(action)
                         },
+                        onExecuteAction = personalAssistantViewModel::executeAction,
+                        onReconcileAction = personalAssistantViewModel::reconcileAction,
                         onWebHandoffSessionInputChange = personalAssistantViewModel::updateWebHandoffSessionInput,
                         onRefreshWebHandoffStatus = personalAssistantViewModel::refreshWebHandoffStatus,
                         onBack = ::pop,
@@ -1132,8 +1143,11 @@ fun AgentFlowAppShell(
                         nowMs = nowMs,
                         onSelectFilter = notificationsViewModel::selectFilter,
                         onMarkAllRead = notificationsViewModel::markAllRead,
-                        onOpenEntry = { entry ->
-                            when (val route = com.agentflow.mobile.core.model.NotificationEntryRouteResolver.resolve(entry, snapshot)) {
+                        routeFor = { entry ->
+                            com.agentflow.mobile.core.model.NotificationEntryRouteResolver.resolve(entry, snapshot)
+                        },
+                        onOpenRoute = { route ->
+                            when (route) {
                                 is com.agentflow.mobile.core.model.NotificationEntryRoute.Approval ->
                                     push(AppDestination.Approval(route.approvalId))
                                 is com.agentflow.mobile.core.model.NotificationEntryRoute.EvidenceDetail ->
@@ -1142,7 +1156,6 @@ fun AgentFlowAppShell(
                                     push(AppDestination.BotThread(route.botId))
                                 is com.agentflow.mobile.core.model.NotificationEntryRoute.ProjectSession ->
                                     push(AppDestination.ProjectSession(sessionId = route.sessionId, projectName = route.projectName))
-                                null -> Unit
                             }
                         },
                         onBack = ::pop,
@@ -1429,6 +1442,10 @@ fun AgentFlowAppShell(
                         onOpenReference = { push(AppDestination.Reference(it)) },
                         onOpenPairing = { push(AppDestination.Pairing) },
                         onSignOut = settingsViewModel::signOut,
+                        hosts = connectionState.profiles,
+                        hostsBusy = connectionState.isBusy,
+                        onSwitchHost = connectionViewModel::switchHost,
+                        onRemoveHost = connectionViewModel::removeHost,
                         devices = devicesState,
                         nowMs = nowMs,
                         onLoadDevices = devicesViewModel::load,

@@ -51,6 +51,9 @@ import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.SessionQuestion
+import com.agentflow.mobile.core.model.SessionQuestionOption
+import com.agentflow.mobile.core.model.SessionUserQuestion
 import com.agentflow.mobile.core.model.SubagentControlPolicy
 import com.agentflow.mobile.core.model.SubagentItem
 import com.agentflow.mobile.core.model.SubagentJsonParser
@@ -1213,8 +1216,60 @@ object DeskMappers {
                     isError = true,
                 )
             }
+            "user_question" -> mapUserQuestion(obj)?.let { userQuestion ->
+                ProjectSessionMessage(
+                    messageId = id,
+                    role = BotChatRole.ASSISTANT,
+                    content = userQuestion.questions.joinToString("\n") { it.question },
+                    createdAtEpochMs = createdAtEpochMs,
+                    userQuestion = userQuestion,
+                )
+            }
             else -> null
         }
+    }
+
+    private fun mapUserQuestion(obj: JsonObject): SessionUserQuestion? {
+        val requestId = obj["requestId"].primitiveContentOrNull()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val questions = (obj["questions"] as? JsonArray).orEmpty().mapNotNull { element ->
+            val question = element as? JsonObject ?: return@mapNotNull null
+            val questionId = firstNonBlank(
+                question["id"].primitiveContentOrNull(),
+                question["key"].primitiveContentOrNull(),
+            ).takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val options = (question["options"] as? JsonArray).orEmpty().mapNotNull(::mapQuestionOption)
+            val freeText = question["allowFreeText"] ?: question["allowCustom"] ?: question["allowOther"]
+            SessionQuestion(
+                id = questionId,
+                question = question["question"].primitiveContentOrNull()?.takeIf { it.isNotBlank() } ?: questionId,
+                header = question["header"].primitiveContentOrNull()?.takeIf { it.isNotBlank() },
+                options = options.toImmutableList(),
+                multiSelect = question["multiSelect"].primitiveContentOrNull() == "true",
+                allowFreeText = freeText.primitiveContentOrNull()?.let { it == "true" } ?: options.isEmpty(),
+            )
+        }
+        if (questions.isEmpty()) return null
+        val answers = (obj["answers"] as? JsonObject).orEmpty().mapValues { (_, values) ->
+            (values as? JsonArray).orEmpty().mapNotNull { it.primitiveContentOrNull() }.toImmutableList()
+        }
+        return SessionUserQuestion(
+            requestId = requestId,
+            status = obj["status"].primitiveContentOrNull()?.trim().orEmpty(),
+            questions = questions.toImmutableList(),
+            answers = answers.toImmutableMap(),
+        )
+    }
+
+    private fun mapQuestionOption(element: JsonElement): SessionQuestionOption? {
+        val option = element as? JsonObject
+            ?: return element.primitiveContentOrNull()?.takeIf { it.isNotBlank() }?.let { SessionQuestionOption(it, it) }
+        val label = option["label"].primitiveContentOrNull()?.takeIf { it.isNotBlank() }
+        val id = option["id"].primitiveContentOrNull()?.takeIf { it.isNotBlank() } ?: label ?: return null
+        return SessionQuestionOption(
+            id = id,
+            label = label ?: id,
+            description = option["description"].primitiveContentOrNull()?.takeIf { it.isNotBlank() },
+        )
     }
 
     fun mapAfExit(approvalId: String, code: Int, timedOut: Boolean): ApprovalOutcome {

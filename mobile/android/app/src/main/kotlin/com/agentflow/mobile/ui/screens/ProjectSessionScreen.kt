@@ -75,6 +75,7 @@ import com.agentflow.mobile.viewmodel.ProjectSessionRecallActions
 import com.agentflow.mobile.viewmodel.ProjectSessionStarterActions
 import com.agentflow.mobile.viewmodel.ProjectSessionSubagentActions
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+import com.agentflow.mobile.viewmodel.SessionParityUiState
 import com.agentflow.mobile.viewmodel.SessionWorkItemsActions
 
 internal enum class ProjectSessionComposerLockReason {
@@ -140,6 +141,8 @@ fun ProjectSessionScreen(
     onOpenExistingSession: ((sessionId: String, title: String) -> Unit)? = null,
     compactAction: (@Composable () -> Unit)? = null,
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
+    parityState: SessionParityUiState = SessionParityUiState(),
+    onAnswerQuestion: ((requestId: String, answers: Map<String, List<String>>) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -332,6 +335,25 @@ fun ProjectSessionScreen(
                 }
             }
             items(state.messages.size, key = { state.messages[it].messageId }) { index ->
+                val userQuestion = state.messages[index].userQuestion
+                if (userQuestion != null) {
+                    val requestId = userQuestion.requestId
+                    SessionQuestionCard(
+                        userQuestion = userQuestion,
+                        disabledReason = when {
+                            lockReason != null -> projectSessionLockNoticeText(lockReason)
+                            session?.isArchived == true -> "보관된 대화에서는 답할 수 없습니다."
+                            onAnswerQuestion == null ->
+                                projectSessionLockNoticeText(ProjectSessionComposerLockReason.SYNCING)
+                            else -> null
+                        },
+                        isSending = requestId in parityState.answeringRequestIds,
+                        isSent = requestId in parityState.answeredRequestIds,
+                        errorMessage = parityState.questionErrors[requestId],
+                        onAnswer = { answers -> onAnswerQuestion?.invoke(requestId, answers) },
+                    )
+                    return@items
+                }
                 SessionMessageRow(
                     state.messages[index],
                     onChoiceSubmit = if (canSendRole && index == state.messages.lastIndex && state.canSubmitChoice) onChoiceSelected else null,

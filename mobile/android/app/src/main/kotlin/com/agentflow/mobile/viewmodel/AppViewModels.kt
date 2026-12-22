@@ -2362,6 +2362,7 @@ class ConnectionViewModel @Inject constructor(
     }
 
     fun switchHost(profileId: String) {
+        if (mutableState.value.isBusy) return
         dispatch(ConnectionUiIntent.BeginWork)
         viewModelScope.launch {
             val switched = hostRepository.switchActiveHost(profileId)
@@ -2375,6 +2376,8 @@ class ConnectionViewModel @Inject constructor(
     }
 
     fun removeHost(profileId: String) {
+        if (mutableState.value.isBusy) return
+        dispatch(ConnectionUiIntent.BeginWork)
         viewModelScope.launch {
             hostRepository.removeProfile(profileId)
             dispatch(ConnectionUiIntent.OperationSucceeded("호스트 프로필 삭제됨"))

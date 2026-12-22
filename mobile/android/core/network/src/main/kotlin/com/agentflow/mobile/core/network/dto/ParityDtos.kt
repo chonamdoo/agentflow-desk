@@ -379,6 +379,24 @@ data class ToolDecisionResponseDto(
 )
 
 @Serializable
+data class SessionQuestionResponseRequestDto(
+    val requestId: String,
+    val response: SessionQuestionAnswerDto,
+)
+
+@Serializable
+data class SessionQuestionAnswerDto(
+    val kind: String = "answer",
+    val answers: Map<String, List<String>>,
+)
+
+@Serializable
+data class SessionQuestionReceiptDto(
+    val ok: Boolean? = null,
+    val requestId: String? = null,
+)
+
+@Serializable
 data class ReviewFloorRequestDto(
     val projectId: String,
     val floor: String,

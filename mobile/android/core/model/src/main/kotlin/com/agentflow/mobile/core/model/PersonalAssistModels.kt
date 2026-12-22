@@ -183,6 +183,11 @@ data class PersonalActionSummaryModel(
     val isResolved: Boolean
         get() = effectiveState != PersonalActionState.PROPOSED &&
             effectiveState != PersonalActionState.PENDING_APPROVAL
+
+    fun isExecutable(nowEpochMs: Long): Boolean =
+        effectiveState == PersonalActionState.APPROVED_AWAITING_EXECUTE &&
+            !approvalId.isNullOrBlank() &&
+            nowEpochMs < expiresAtEpochMs
 }
 
 data class PersonalConnectionAccessStatus(
@@ -286,13 +291,21 @@ object PersonalAccessPolicy {
         hostMode: HostMode,
         connected: Boolean,
         action: PersonalActionSummaryModel,
+    ): Boolean = canOperatePersonalAction(scope, capabilities, estopActive, hostMode, connected) &&
+        action.isAwaitingDecision
+
+    fun canOperatePersonalAction(
+        scope: String?,
+        capabilities: PersonalAssistCapabilities,
+        estopActive: Boolean,
+        hostMode: HostMode,
+        connected: Boolean,
     ): Boolean = connected &&
         isVerifiedOwnerScope(scope) &&
         capabilities.verified &&
         capabilities.action &&
         !estopActive &&
-        hostMode == HostMode.NORMAL &&
-        action.isAwaitingDecision
+        hostMode == HostMode.NORMAL
 
     fun blockReasonForScope(
         scope: String?,

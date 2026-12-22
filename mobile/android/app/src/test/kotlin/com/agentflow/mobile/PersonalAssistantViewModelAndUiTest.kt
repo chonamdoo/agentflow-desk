@@ -2,9 +2,14 @@ package com.agentflow.mobile
 
 import android.net.Uri
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -12,6 +17,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.Density
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
@@ -138,6 +144,11 @@ class PersonalAssistantViewModelAndUiTest {
         var pendingFetchCalls: Int = 0
         val presenceOnlineHistory = mutableListOf<Boolean>()
         var approveResult: PersonalAssistResult<PersonalActionSummaryModel>? = null
+        val executeCalls = mutableListOf<String>()
+        var executeGate: CompletableDeferred<Unit>? = null
+        var executeResult: PersonalAssistResult<PersonalActionSummaryModel>? = null
+        val reconcileCalls = mutableListOf<String>()
+        val reconcileResults = ArrayDeque<PersonalAssistResult<PersonalActionSummaryModel>>()
         var handoffResult: PersonalAssistResult<PersonalWebHandoffStatusModel> =
             PersonalAssistResult.OwnerHostRequired(PersonalAccessPolicy.OWNER_HOST_HANDOFF_GUIDANCE)
         private val invalidationListeners = mutableListOf<() -> Unit>()
@@ -243,7 +254,16 @@ class PersonalAssistantViewModelAndUiTest {
 
         override suspend fun executePersonalAction(
             action: PersonalActionSummaryModel,
-        ): PersonalAssistResult<PersonalActionSummaryModel> = PersonalAssistResult.Success(action)
+        ): PersonalAssistResult<PersonalActionSummaryModel> {
+            executeCalls += action.actionId
+            executeGate?.await()
+            return executeResult ?: PersonalAssistResult.Success(action)
+        }
+
+        override suspend fun reconcilePersonalAction(actionId: String): PersonalAssistResult<PersonalActionSummaryModel> {
+            reconcileCalls += actionId
+            return reconcileResults.removeFirst()
+        }
 
         override suspend fun fetchWebHandoffSessionStatus(
             sessionId: String,
@@ -512,6 +532,8 @@ class PersonalAssistantViewModelAndUiTest {
                         onDenyDeviceQuery = {},
                         onRequestBiometricForAction = {},
                         onRejectAction = {},
+                        onExecuteAction = {},
+                        onReconcileAction = {},
                         onWebHandoffSessionInputChange = {},
                         onRefreshWebHandoffStatus = {},
                         onBack = {},
@@ -532,5 +554,146 @@ class PersonalAssistantViewModelAndUiTest {
         composeRule.onAllNodesWithTag("personal_approve_action_act-1").assertCountEquals(0)
         list.performScrollToNode(hasTestTag("personal_web_handoff_card"))
         composeRule.onNodeWithTag("personal_web_handoff_guidance").assertIsDisplayed()
+    }
+
+    private fun approvedAction() = sampleAction(state = "pending_approval", approvedAt = 1800000005000L)
+
+    private fun showActions(repo: FakePersonalAssistRepository, darkTheme: () -> Boolean = { true }): PersonalAssistantViewModel {
+        val vm = PersonalAssistantViewModel(repo, FakeCalendarProvider(), FakeContactReader()).apply {
+            ioDispatcher = testDispatcher
+        }
+        vm.refreshAll()
+        testDispatcher.scheduler.runCurrent()
+        composeRule.setContent {
+            val state by vm.state.collectAsState()
+            AgentFlowTheme(darkTheme = darkTheme()) {
+                PersonalAssistantScreen(
+                    state = state,
+                    onRefresh = {},
+                    onCalendarPermissionResult = {},
+                    onToggleCalendar = {},
+                    onPrepareCalendarPreview = {},
+                    onPrepareContactPreview = { _, _ -> },
+                    onConfirmShareConsent = {},
+                    onCancelConsentPreview = {},
+                    onDenyDeviceQuery = {},
+                    onRequestBiometricForAction = {},
+                    onRejectAction = {},
+                    onExecuteAction = vm::executeAction,
+                    onReconcileAction = vm::reconcileAction,
+                    onWebHandoffSessionInputChange = {},
+                    onRefreshWebHandoffStatus = {},
+                    onBack = {},
+                )
+            }
+        }
+        return vm
+    }
+
+    private fun scrollToTag(tag: String) =
+        composeRule.onNodeWithTag("personal_assistant_screen").performScrollToNode(hasTestTag(tag))
+
+    private fun settle() {
+        testDispatcher.scheduler.runCurrent()
+        composeRule.waitForIdle()
+    }
+
+    @Test
+    fun executeRunsOnceThenUncertainOutcomeOffersOnlyResultCheck() {
+        val gate = CompletableDeferred<Unit>()
+        val longTarget = "아주 긴 받는 사람 목록 ".repeat(12).trim()
+        val approved = approvedAction().copy(previewSummary = longTarget)
+        val uncertain = approved.copy(
+            rawState = "outcome_uncertain",
+            effectiveState = PersonalActionState.OUTCOME_UNCERTAIN,
+        )
+        val repo = FakePersonalAssistRepository().apply {
+            actions = listOf(approved)
+            executeGate = gate
+            executeResult = PersonalAssistResult.Success(uncertain)
+            reconcileResults += PersonalAssistResult.Success(uncertain)
+            reconcileResults += PersonalAssistResult.Success(
+                uncertain.copy(rawState = "succeeded", effectiveState = PersonalActionState.SUCCEEDED),
+            )
+        }
+        var dark by mutableStateOf(true)
+        val vm = showActions(repo, darkTheme = { dark })
+        listOf(true, false).forEach { isDark ->
+            dark = isDark
+            composeRule.waitForIdle()
+            scrollToTag("personal_execute_action_act-1")
+            composeRule.onNodeWithTag("personal_execute_action_act-1").assertIsDisplayed().assertIsEnabled()
+        }
+
+        composeRule.onNodeWithTag("personal_execute_action_act-1").performClick()
+        settle()
+        composeRule.onNodeWithTag("personal_execute_action_act-1").assertIsNotEnabled()
+        vm.executeAction(approved)
+        settle()
+        gate.complete(Unit)
+        settle()
+        assertEquals(listOf("act-1"), repo.executeCalls)
+        composeRule.onAllNodesWithTag("personal_execute_action_act-1").assertCountEquals(0)
+
+        scrollToTag("personal_reconcile_action_act-1")
+        composeRule.onNodeWithTag("personal_reconcile_action_act-1").performClick()
+        settle()
+        assertEquals("아직 외부 결과를 확정하지 못했습니다. 잠시 후 다시 확인해 주세요.", vm.state.value.error)
+        scrollToTag("personal_reconcile_action_act-1")
+        composeRule.onNodeWithTag("personal_reconcile_action_act-1").performClick()
+        settle()
+        assertEquals(listOf("act-1", "act-1"), repo.reconcileCalls)
+        assertEquals(PersonalActionState.SUCCEEDED, vm.state.value.actions.single().effectiveState)
+        assertNull(vm.state.value.error)
+        composeRule.onAllNodesWithTag("personal_reconcile_action_act-1").assertCountEquals(0)
+        assertEquals(listOf("act-1"), repo.executeCalls)
+    }
+
+    @Test
+    fun refusedAndOfflineExecutionReloadTheActionAndShowTheReason() {
+        val approved = approvedAction()
+        val repo = FakePersonalAssistRepository().apply {
+            actions = listOf(approved)
+            executeResult = PersonalAssistResult.Forbidden("estop_active", "전체 봇 멈춤이 켜져 있습니다.")
+        }
+        val vm = showActions(repo)
+        vm.executeAction(approved)
+        settle()
+        assertEquals("전체 봇 멈춤이 켜져 있습니다.", vm.state.value.error)
+        scrollToTag("personal_execute_action_act-1")
+        composeRule.onNodeWithTag("personal_execute_action_act-1").assertIsEnabled()
+
+        repo.executeResult = PersonalAssistResult.Offline("호스트에 연결할 수 없습니다.")
+        repo.actions = listOf(approved.copy(rawState = "claimed", effectiveState = PersonalActionState.CLAIMED))
+        vm.executeAction(approved)
+        settle()
+        assertTrue(vm.state.value.error.orEmpty().contains("처리됐을 수 있으니"))
+        assertEquals(PersonalActionState.CLAIMED, vm.state.value.actions.single().effectiveState)
+        composeRule.onAllNodesWithTag("personal_execute_action_act-1").assertCountEquals(0)
+    }
+
+    @Test
+    fun readonlyScopeAndExpiredApprovalCannotExecuteOrReconcile() {
+        val approved = approvedAction()
+        val repo = FakePersonalAssistRepository().apply {
+            scope = MobileScope.MOBILE_READONLY.wire
+            actions = listOf(approved)
+        }
+        val vm = showActions(repo)
+        composeRule.onAllNodesWithTag("personal_execute_action_act-1").assertCountEquals(0)
+        vm.executeAction(approved)
+        vm.reconcileAction(approved.copy(effectiveState = PersonalActionState.OUTCOME_UNCERTAIN))
+        settle()
+
+        repo.scope = MobileScope.MOBILE_STANDARD.wire
+        vm.refreshAll()
+        settle()
+        scrollToTag("personal_execute_action_act-1")
+        composeRule.onNodeWithTag("personal_execute_action_act-1").assertIsEnabled()
+        vm.executeAction(approved.copy(expiresAtEpochMs = 1L))
+        vm.reconcileAction(approved)
+        settle()
+        assertEquals(emptyList<String>(), repo.executeCalls)
+        assertEquals(emptyList<String>(), repo.reconcileCalls)
     }
 }
