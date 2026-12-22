@@ -289,20 +289,12 @@ public struct BotBrowserCardView: View {
                     .foregroundStyle(palette.fg3)
                     .lineLimit(2)
                     .truncationMode(.middle)
-                Text(wall.message)
+                Text(BotBrowserWallAlert.guideKo)
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg2)
                     .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: AgentFlowSpace.u2) {
-                    Button {
-                        wallPostponed = true
-                    } label: {
-                        Text("나중에").frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(SurfaceSecondaryButtonStyle())
-                    .accessibilityIdentifier("bot-browser-wall-later")
-
                     Button {
                         onResolveWall?("abort", wall.runId)
                     } label: {
@@ -311,6 +303,14 @@ public struct BotBrowserCardView: View {
                     .buttonStyle(SurfaceSecondaryButtonStyle())
                     .disabled(!canResolveWall || onResolveWall == nil)
                     .accessibilityIdentifier("bot-browser-wall-abort")
+
+                    Button {
+                        wallPostponed = true
+                    } label: {
+                        Text("나중에").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .accessibilityIdentifier("bot-browser-wall-later")
                 }
             }
             .padding(AgentFlowSpace.u3)
