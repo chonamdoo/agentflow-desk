@@ -1691,16 +1691,17 @@ fn exec_file_step_with_home(
     else {
         return Err(sf("E_WF_UNSAFE_PATH"));
     };
+    let login_dirs = (scope.protected_login_dirs)(&scope.data_dir, home);
+    if af_protocol::policy::is_protected_write_target(&target.to_string_lossy(), &login_dirs) {
+        return Err(sf("E_WF_UNSAFE_PATH"));
+    }
     let Some(resolved_target) = af_protocol::policy::resolve_path_for_policy_strict(&target) else {
         return Err(sf("E_WF_UNSAFE_PATH"));
     };
-    let login_dirs = (scope.protected_login_dirs)(&scope.data_dir, home);
-    if af_protocol::policy::is_protected_write_target(&target.to_string_lossy(), &login_dirs)
-        || af_protocol::policy::is_protected_write_target(
-            &resolved_target.to_string_lossy(),
-            &login_dirs,
-        )
-        || !resolved_target.starts_with(&resolved_workspace)
+    if af_protocol::policy::is_protected_write_target(
+        &resolved_target.to_string_lossy(),
+        &login_dirs,
+    ) || !resolved_target.starts_with(&resolved_workspace)
     {
         return Err(sf("E_WF_UNSAFE_PATH"));
     }

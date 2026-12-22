@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::policy_shadow::is_forbidden_config_filename;
+use crate::policy_shadow::{LoginGuard, is_forbidden_config_filename};
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch2::{Batch2Context, Batch2State, SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -305,20 +305,21 @@ struct ReadMaterialSnapshot {
 
 struct ProtectedScope {
     data_dir_folded: String,
-    protected_login_dirs: Vec<String>,
+    login_guard: LoginGuard,
     protected_dir_ids: BTreeSet<DirIdentity>,
 }
 
 impl ProtectedScope {
     fn for_data_dir(data_dir: &Path) -> Self {
+        let home = std::env::var("HOME").ok();
+        Self::for_data_dir_and_home(data_dir, home.as_deref())
+    }
+
+    fn for_data_dir_and_home(data_dir: &Path, home: Option<&str>) -> Self {
         let resolved_data = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
         let data_dir_folded =
             fold_path_case(&normalize_slash_path(&resolved_data.to_string_lossy()));
-        let home = std::env::var("HOME").ok();
-        let protected_login_dirs = crate::policy_shadow::collect_protected_login_dirs_with_home(
-            &resolved_data,
-            home.as_deref(),
-        );
+        let login_guard = LoginGuard::for_home(&resolved_data, home);
         let mut protected_dir_ids = BTreeSet::new();
         for candidate in [
             data_dir.to_path_buf(),
@@ -330,14 +331,14 @@ impl ProtectedScope {
                 protected_dir_ids.insert(id);
             }
         }
-        for dir in &protected_login_dirs {
+        for dir in &login_guard.resolved_dirs {
             if let Some(id) = dir_identity_for_existing_path(Path::new(dir)) {
                 protected_dir_ids.insert(id);
             }
         }
         Self {
             data_dir_folded,
-            protected_login_dirs,
+            login_guard,
             protected_dir_ids,
         }
     }
@@ -348,7 +349,8 @@ impl ProtectedScope {
         if path_equals_or_under_folded(&target_folded, &self.data_dir_folded) {
             return true;
         }
-        is_protected_write_target(&target_norm, &self.protected_login_dirs)
+        self.login_guard.blocks_by_name(canon_target)
+            || is_protected_write_target(&target_norm, &self.login_guard.resolved_dirs)
     }
 
     fn is_dir_identity_protected(&self, id: DirIdentity) -> bool {
@@ -534,6 +536,9 @@ fn pin_project_root(
     project_root: &Path,
     scope: &ProtectedScope,
 ) -> Result<(PinnedDirHandle, PathBuf), MaterialFsError> {
+    if scope.login_guard.blocks_by_name(project_root) {
+        return Err(MaterialFsError::PermissionDenied);
+    }
     let (handle, canon_root) =
         PinnedDirHandle::open_trusted_root_with_visitor(project_root, |_ancestor_path, dir_id| {
             if scope.is_dir_identity_protected(dir_id) {
@@ -2290,6 +2295,35 @@ mod tests {
     }
 
     #[test]
+    fn login_store_is_rejected_by_name_without_reading_its_identity() {
+        let root =
+            std::env::temp_dir().join(format!("af-material-login-store-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let home = root.join("home");
+        let settings_dir = home.join(".synthetic");
+        let store_dir = home.join(".synthetic-store");
+        for dir in [&data_dir, &settings_dir, &store_dir] {
+            fs::create_dir_all(dir).expect("create dir");
+        }
+        let scope = ProtectedScope::for_data_dir_and_home(&data_dir, home.to_str());
+        let known = |dir: &std::path::Path| {
+            super::dir_identity_for_existing_path(dir)
+                .is_some_and(|id| scope.is_dir_identity_protected(id))
+        };
+        assert!(known(&settings_dir));
+        assert!(!known(&store_dir));
+        for rejected in [store_dir.clone(), store_dir.join("missing")] {
+            assert_eq!(
+                pin_project_root(&rejected, &scope).err(),
+                Some(MaterialFsError::PermissionDenied),
+                "{}",
+                rejected.display()
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn protected_scope_blocks_every_registered_provider_settings_dir_under_home() {
         for name in crate::providers::registered_descriptors()
             .flat_map(crate::providers::ProviderDescriptor::credential_file_names)
@@ -2304,26 +2338,28 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let data_dir = root.join("data");
+        let home_path = root.join("home");
         fs::create_dir_all(&data_dir).expect("create data_dir");
-        let scope = ProtectedScope::for_data_dir(&data_dir);
-        let home = std::env::var("HOME").expect("HOME must be set");
-        let home_path = std::path::PathBuf::from(&home);
+        fs::create_dir_all(&home_path).expect("create home");
+        let scope = ProtectedScope::for_data_dir_and_home(&data_dir, home_path.to_str());
+        let login_dirs = crate::policy_shadow::collect_protected_login_dirs_with_home(
+            &data_dir,
+            home_path.to_str(),
+        );
+        let resolved_home = fs::canonicalize(&home_path).expect("canonicalize home");
         for descriptor in crate::providers::registered_descriptors() {
             for dir in descriptor.private_home_dirs() {
-                let root_path = home_path.join(dir);
-                let resolved_root = super::normalize_slash_path(
-                    &af_protocol::policy::resolve_path_for_policy(&root_path),
-                );
-                let login = scope
-                    .protected_login_dirs
+                let resolved_root =
+                    super::normalize_slash_path(&resolved_home.join(dir).to_string_lossy());
+                let login = login_dirs
                     .iter()
                     .find(|login| {
                         **login == resolved_root || login.starts_with(&format!("{resolved_root}/"))
                     })
                     .unwrap_or_else(|| {
                         panic!(
-                            "{} missing protected login dir under {resolved_root}: {:?}",
-                            descriptor.id, scope.protected_login_dirs
+                            "{} missing protected login dir under {resolved_root}: {login_dirs:?}",
+                            descriptor.id
                         )
                     });
                 let sample = std::path::PathBuf::from(login).join("token.json");

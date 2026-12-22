@@ -2654,6 +2654,10 @@ pub(crate) mod tests {
             dir: ".synthetic",
             blocked_files: &["synthetic-login.json"],
         }),
+        login_store: Some(LoginStoreSpec {
+            home_dirs: &[".synthetic-store", ".config/synthetic"],
+            files: &["synthetic-store.json"],
+        }),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::Custom("SYNTHETIC_HOME"),
             subscription_env_removals: &["SYNTHETIC_OAUTH_TOKEN"],

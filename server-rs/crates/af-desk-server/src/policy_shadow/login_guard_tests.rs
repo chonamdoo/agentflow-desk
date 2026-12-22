@@ -9,8 +9,9 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
 use super::{
+    LoginGuard, WriteTargetsInput, build_protected_path_input_with_home,
     is_forbidden_config_filename, is_protected_config_write_target_for_policy,
-    registered_provider_home_env_vars,
+    is_protected_path_for_policy, registered_provider_home_env_vars,
 };
 use crate::config::{Config, HostMode};
 use crate::features::read_api::system_fs::is_forbidden_config_relative_path;
@@ -35,6 +36,9 @@ const DENIED_LOGIN_PATHS: &[&str] = &[
     ".agy/token",
     ".synthetic/profile/token",
     ".synthetic/synthetic-login.json",
+    ".synthetic-store/token",
+    ".synthetic-store/synthetic-store.json",
+    ".config/synthetic/token",
 ];
 
 const ALLOWED_PATHS: &[&str] = &[
@@ -47,6 +51,8 @@ const ALLOWED_PATHS: &[&str] = &[
     ".config/other/a.md",
     ".agy-notes/a.md",
     ".synthetic-notes/a.md",
+    ".synthetic-store-notes/a.md",
+    ".config/synthetic-notes/a.md",
 ];
 
 async fn call(port: u16, method: Method, path: &str, body: Option<Value>) -> (StatusCode, String) {
@@ -139,6 +145,7 @@ async fn probe_config_api(port: u16, repo: &Path) {
         ".credentials.json",
         "auth.json",
         "synthetic-login.json",
+        "synthetic-store.json",
         "notes.md",
     ] {
         let expected = if name == "notes.md" {
@@ -327,5 +334,143 @@ fn config_write_guard_blocks_every_provider_credential_file() {
         assert!(guarded(name), "{name}");
         assert!(guarded(&format!("nested/{name}")), "{name}");
         assert!(!guarded(&format!("nested/{name}.md")), "{name}");
+    }
+}
+
+struct LinkCase {
+    link: &'static str,
+    inner: &'static str,
+    real_path_blocked: bool,
+}
+
+const LINK_CASES: &[LinkCase] = &[
+    LinkCase {
+        link: ".claude/.credentials.json",
+        inner: "",
+        real_path_blocked: true,
+    },
+    LinkCase {
+        link: ".codex/auth.json",
+        inner: "",
+        real_path_blocked: true,
+    },
+    LinkCase {
+        link: ".synthetic/synthetic-login.json",
+        inner: "",
+        real_path_blocked: true,
+    },
+    LinkCase {
+        link: ".claude",
+        inner: "/token",
+        real_path_blocked: true,
+    },
+    LinkCase {
+        link: ".codex",
+        inner: "/token",
+        real_path_blocked: true,
+    },
+    LinkCase {
+        link: ".synthetic",
+        inner: "/token",
+        real_path_blocked: true,
+    },
+    LinkCase {
+        link: ".synthetic-store/synthetic-store.json",
+        inner: "",
+        real_path_blocked: false,
+    },
+    LinkCase {
+        link: ".synthetic-store",
+        inner: "/token",
+        real_path_blocked: false,
+    },
+    LinkCase {
+        link: ".config",
+        inner: "/synthetic/token",
+        real_path_blocked: false,
+    },
+];
+
+#[test]
+fn linked_login_paths_stay_blocked_by_name_and_only_settings_links_are_followed() {
+    let root = std::env::temp_dir().join(format!("af-login-links-{}", uuid::Uuid::new_v4()));
+    for (index, case) in LINK_CASES.iter().enumerate() {
+        let base = root.join(index.to_string());
+        let home = base.join("home");
+        let data = base.join("data");
+        let real = base.join("real");
+        let link = home.join(case.link);
+        fs::create_dir_all(link.parent().expect("link parent")).expect("mkdir link parent");
+        if case.inner.is_empty() {
+            fs::write(&real, CANARY).expect("real file");
+        } else {
+            fs::create_dir_all(&real).expect("real dir");
+        }
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let home_name = home.to_str().expect("utf-8 home");
+        let resolved_home = fs::canonicalize(&home).expect("canonicalize home");
+        let resolved_name = resolved_home.to_str().expect("utf-8 home");
+        let guard = LoginGuard::for_home(&data, Some(home_name));
+        for shared in af_protocol::policy::collect_protected_login_dirs_with_env(
+            Some(&data),
+            Some(home_name),
+            &[],
+        ) {
+            assert!(guard.resolved_dirs.contains(&shared), "{shared}");
+        }
+        let rel = format!("{}{}", case.link, case.inner);
+        let blocked = |target: &str| {
+            let target = Path::new(target);
+            let direct = is_protected_path_for_policy(target, &data, Some(home_name));
+            let turn = af_protocol::policy::has_protected_write_target(
+                &build_protected_path_input_with_home(
+                    &data,
+                    Some(home_name),
+                    &WriteTargetsInput::Targets(vec![target.to_path_buf()]),
+                ),
+            );
+            let config = is_protected_config_write_target_for_policy(
+                af_protocol::policy::ConfigWriteRoot::Project,
+                &base,
+                "notes.md",
+                target,
+                &data,
+                Some(home_name),
+            );
+            assert_eq!([turn, config], [direct, direct], "{}", target.display());
+            direct
+        };
+        for name in [
+            format!("{home_name}/{rel}"),
+            format!("{resolved_name}/{rel}"),
+            format!("{home_name}/./{rel}"),
+            format!("{home_name}//{rel}"),
+            format!("{home_name}/missing/../{rel}"),
+        ] {
+            assert!(blocked(&name), "{name}");
+        }
+        let real_path = format!("{}{}", real.display(), case.inner);
+        assert_eq!(blocked(&real_path), case.real_path_blocked, "{rel}");
+        assert!(!blocked(&format!("{home_name}/notes/{rel}.md")), "{rel}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn login_store_names_ignore_letter_case() {
+    let home = "/af-login-store-home";
+    for name in [
+        ".Synthetic-Store/token",
+        ".config/SYNTHETIC/token",
+        ".CONFIG/synthetic",
+    ] {
+        assert!(
+            is_protected_path_for_policy(
+                &Path::new(home).join(name),
+                Path::new("/af-login-store-data"),
+                Some(home)
+            ),
+            "{name}"
+        );
     }
 }

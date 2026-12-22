@@ -15,8 +15,8 @@ use af_protocol::policy::{
     PolicyDenyReason, PolicyInput, PolicyModelTarget, ProtectedPathInput, ProviderContractInput,
     ResolvedModel, StopInput, collect_protected_login_dirs_with_env, effective_autonomy,
     effective_policy, fold_path_case, has_protected_write_target, is_protected_config_write_target,
-    normalize_provider_key, normalize_slash_path, resolve_path_for_policy,
-    resolve_path_for_policy_strict,
+    normalize_lexical_path, normalize_provider_key, normalize_slash_path,
+    path_equals_or_under_folded, resolve_path_for_policy, resolve_path_for_policy_strict,
 };
 use bytes::Bytes;
 use http::StatusCode;
@@ -1311,69 +1311,132 @@ fn registered_provider_home_env_vars() -> Vec<(&'static str, bool)> {
     env_vars
 }
 
-fn collect_protected_login_dirs_with_home_and_env(
-    data_dir: &Path,
-    home: Option<&str>,
-    provider_home_env_values: &[(&str, bool)],
-) -> Vec<String> {
-    let base_home_dirs = collect_protected_login_dirs_with_env(None, home, &[]);
-    let mut dirs =
-        collect_protected_login_dirs_with_env(Some(data_dir), home, provider_home_env_values);
-    if let Some(home_raw) = home.map(str::trim).filter(|s| !s.is_empty()) {
-        let home_path = PathBuf::from(home_raw);
-        for descriptor in crate::providers::registered_descriptors() {
-            let private_paths = descriptor
-                .private_home_dirs()
-                .map(str::to_string)
-                .chain(descriptor.credential_files());
-            for rel in private_paths {
-                let candidate =
-                    normalize_slash_path(&resolve_path_for_policy(&home_path.join(rel)));
-                if candidate.is_empty() || candidate == "/" {
-                    continue;
-                }
+pub(crate) struct LoginGuard {
+    pub(crate) resolved_dirs: Vec<String>,
+    login_store_names: Vec<String>,
+}
+
+impl LoginGuard {
+    pub(crate) fn for_home(data_dir: &Path, home: Option<&str>) -> Self {
+        let env_vars = registered_provider_home_env_vars();
+        let owned: Vec<(String, bool)> = env_vars
+            .iter()
+            .filter_map(|(key, probe_fs)| {
+                std::env::var(key)
+                    .ok()
+                    .map(|val| val.trim().to_string())
+                    .filter(|val| !val.is_empty())
+                    .map(|val| (val, *probe_fs))
+            })
+            .collect();
+        let refs: Vec<(&str, bool)> = owned
+            .iter()
+            .map(|(val, probe_fs)| (val.as_str(), *probe_fs))
+            .collect();
+        Self::for_home_and_env(data_dir, home, &refs)
+    }
+
+    fn for_home_and_env(
+        data_dir: &Path,
+        home: Option<&str>,
+        provider_home_env_values: &[(&str, bool)],
+    ) -> Self {
+        let base_home_dirs = collect_protected_login_dirs_with_env(None, home, &[]);
+        let mut resolved_dirs = base_home_dirs.clone();
+        for dir in
+            collect_protected_login_dirs_with_env(Some(data_dir), None, provider_home_env_values)
+        {
+            if !resolved_dirs.contains(&dir) {
+                resolved_dirs.push(dir);
+            }
+        }
+        let mut login_store_names = Vec::new();
+        if let Some(home_raw) = home.map(str::trim).filter(|s| !s.is_empty()) {
+            let home_path = PathBuf::from(home_raw);
+            let home_names = [
+                PathBuf::from(resolve_path_for_policy(&home_path)),
+                PathBuf::from(normalize_lexical_path(&home_path)),
+            ];
+            let covered_by_base_home = |candidate: &String| {
                 let prefix = format!("{candidate}/");
-                let covered_by_base_home = base_home_dirs
+                base_home_dirs
                     .iter()
-                    .any(|existing| existing == &candidate || existing.starts_with(&prefix));
-                let already_protected = dirs
-                    .iter()
-                    .any(|dir| candidate == *dir || candidate.starts_with(&format!("{dir}/")));
-                if !covered_by_base_home && !already_protected {
-                    dirs.push(candidate);
+                    .any(|existing| existing == candidate || existing.starts_with(&prefix))
+            };
+            for descriptor in crate::providers::registered_descriptors() {
+                let store_dirs = descriptor
+                    .login_store
+                    .map_or(&[][..], |spec| spec.home_dirs);
+                let private_paths = descriptor
+                    .private_home_dirs()
+                    .map(str::to_string)
+                    .chain(descriptor.credential_files());
+                for rel in private_paths {
+                    if store_dirs
+                        .iter()
+                        .any(|dir| Path::new(&rel).starts_with(dir))
+                    {
+                        let names = home_names
+                            .each_ref()
+                            .map(|name| normalize_slash_path(&name.join(&rel).to_string_lossy()));
+                        if !names.iter().any(covered_by_base_home) {
+                            login_store_names.extend(names);
+                        }
+                        continue;
+                    }
+                    let candidate =
+                        normalize_slash_path(&resolve_path_for_policy(&home_path.join(&rel)));
+                    if candidate.is_empty() || candidate == "/" {
+                        continue;
+                    }
+                    let already_protected = resolved_dirs
+                        .iter()
+                        .any(|dir| candidate == *dir || candidate.starts_with(&format!("{dir}/")));
+                    if !covered_by_base_home(&candidate) && !already_protected {
+                        resolved_dirs.push(candidate);
+                    }
                 }
             }
         }
+        Self {
+            resolved_dirs,
+            login_store_names,
+        }
     }
-    dirs
+
+    pub(crate) fn blocks_by_name(&self, path: &Path) -> bool {
+        let target = fold_path_case(&normalize_lexical_path(path));
+        self.login_store_names
+            .iter()
+            .any(|dir| path_equals_or_under_folded(&target, &fold_path_case(dir)))
+    }
+
+    pub(crate) fn into_dirs(self) -> Vec<String> {
+        let mut dirs = self.resolved_dirs;
+        for dir in self.login_store_names {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        dirs
+    }
 }
 
 pub fn collect_protected_login_dirs_with_home(data_dir: &Path, home: Option<&str>) -> Vec<String> {
-    let env_vars = registered_provider_home_env_vars();
-    let owned: Vec<(String, bool)> = env_vars
-        .iter()
-        .filter_map(|(key, probe_fs)| {
-            std::env::var(key)
-                .ok()
-                .map(|val| val.trim().to_string())
-                .filter(|val| !val.is_empty())
-                .map(|val| (val, *probe_fs))
-        })
-        .collect();
-    let refs: Vec<(&str, bool)> = owned
-        .iter()
-        .map(|(val, probe_fs)| (val.as_str(), *probe_fs))
-        .collect();
-    collect_protected_login_dirs_with_home_and_env(data_dir, home, &refs)
-}
-
-pub fn collect_protected_login_dirs(data_dir: &Path) -> Vec<String> {
-    let home = std::env::var("HOME").ok();
-    collect_protected_login_dirs_with_home(data_dir, home.as_deref())
+    LoginGuard::for_home(data_dir, home).into_dirs()
 }
 
 pub fn build_protected_path_input(
     data_dir: &Path,
+    write_targets: &WriteTargetsInput,
+) -> ProtectedPathInput {
+    let home = std::env::var("HOME").ok();
+    build_protected_path_input_with_home(data_dir, home.as_deref(), write_targets)
+}
+
+fn build_protected_path_input_with_home(
+    data_dir: &Path,
+    home: Option<&str>,
     write_targets: &WriteTargetsInput,
 ) -> ProtectedPathInput {
     let paths = match write_targets {
@@ -1389,8 +1452,13 @@ pub fn build_protected_path_input(
     if paths.is_empty() {
         return ProtectedPathInput::default();
     }
+    let guard = LoginGuard::for_home(data_dir, home);
     let mut resolved_write_targets = Vec::with_capacity(paths.len());
     for target in paths {
+        if guard.blocks_by_name(target) {
+            resolved_write_targets.push(normalize_lexical_path(target));
+            continue;
+        }
         let Some(resolved) = resolve_path_for_policy_strict(target) else {
             return ProtectedPathInput {
                 resolved_write_targets: Vec::new(),
@@ -1402,17 +1470,20 @@ pub fn build_protected_path_input(
     }
     ProtectedPathInput {
         resolved_write_targets,
-        protected_login_dirs: collect_protected_login_dirs(data_dir),
+        protected_login_dirs: guard.into_dirs(),
         resolution_failed: false,
     }
 }
 
 pub fn is_protected_path_for_policy(target: &Path, data_dir: &Path, home: Option<&str>) -> bool {
+    let guard = LoginGuard::for_home(data_dir, home);
+    if guard.blocks_by_name(target) {
+        return true;
+    }
     let Some(resolved) = resolve_path_for_policy_strict(target) else {
         return true;
     };
-    let login_dirs = collect_protected_login_dirs_with_home(data_dir, home);
-    af_protocol::policy::is_protected_write_target(&resolved.to_string_lossy(), &login_dirs)
+    af_protocol::policy::is_protected_write_target(&resolved.to_string_lossy(), &guard.into_dirs())
 }
 
 pub(crate) fn is_forbidden_config_filename(path: &str) -> bool {
@@ -1432,6 +1503,10 @@ pub fn is_protected_config_write_target_for_policy(
     data_dir: &Path,
     home: Option<&str>,
 ) -> bool {
+    let guard = LoginGuard::for_home(data_dir, home);
+    if guard.blocks_by_name(target_path) {
+        return true;
+    }
     let Some(resolved_base) = resolve_path_for_policy_strict(base_dir) else {
         return true;
     };
@@ -1446,7 +1521,6 @@ pub fn is_protected_config_write_target_for_policy(
         .filter(|s| !s.is_empty())
         .and_then(|h| resolve_path_for_policy_strict(Path::new(h)))
         .map(|p| p.to_string_lossy().to_string());
-    let login_dirs = collect_protected_login_dirs_with_home(data_dir, home);
     let base_str = resolved_base.to_string_lossy();
     let target_str = resolved_target.to_string_lossy();
     if is_forbidden_config_filename(normalized_rel) || is_forbidden_config_filename(&target_str) {
@@ -1460,7 +1534,7 @@ pub fn is_protected_config_write_target_for_policy(
         resolved_target: &target_str,
         resolved_data_dir: &data_str,
         resolved_home_dir: resolved_home.as_deref(),
-        protected_login_dirs: &login_dirs,
+        protected_login_dirs: &guard.into_dirs(),
     })
 }
 
@@ -3412,11 +3486,12 @@ mod tests {
         let home = "/af-login-dirs-env-home";
         let nested_profile = format!("{home}/.synthetic/profile-a");
         let nested_data = format!("{home}/.synthetic/nested-data");
-        let login_dirs = collect_protected_login_dirs_with_home_and_env(
+        let login_dirs = LoginGuard::for_home_and_env(
             Path::new(&nested_data),
             Some(home),
             &[(&nested_profile, true)],
-        );
+        )
+        .into_dirs();
         let synthetic_root = format!("{home}/.synthetic");
         assert!(
             login_dirs.contains(&synthetic_root),
