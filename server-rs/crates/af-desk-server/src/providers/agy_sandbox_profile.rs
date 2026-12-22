@@ -6,8 +6,6 @@ use std::path::{Component, Path, PathBuf};
 use tokio::process::Command;
 use uuid::Uuid;
 
-use crate::providers::{SupportedProvider, settings_dirs_of_other_providers};
-
 pub const AGY_PM_SANDBOX_OPT_IN_ENV: &str = "AFDESK_AGY_PM_SANDBOX";
 
 pub const AGY_PM_SANDBOX_UNAVAILABLE_CODE: &str = "agy_pm_sandbox_unavailable";
@@ -104,6 +102,7 @@ pub struct AgyPmSandboxTurnInputs {
     pub skill_mcp_config_path: Option<PathBuf>,
     pub staged_skills_dir_name: Option<String>,
     pub allowed_loopback_ports: Vec<u16>,
+    pub denied_home_dirs: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1269,6 +1268,7 @@ pub fn collect_default_read_policy_for(
     env_entries: &[(String, String)],
     command_agy_home: Option<&Path>,
     force_file_token_storage: bool,
+    denied_home_dirs: &[&str],
 ) -> Result<DefaultAgyReadPolicy, AgyPmSandboxError> {
     let data_dir_env_keys: [&str; 8] = [
         crate::config::DATA_DIR_ENV_VAR,
@@ -1357,8 +1357,7 @@ pub fn collect_default_read_policy_for(
     for home in &home_dirs {
         for subpath in HOME_SENSITIVE_CREDENTIAL_SUBPATHS
             .iter()
-            .copied()
-            .chain(settings_dirs_of_other_providers(SupportedProvider::Agy))
+            .chain(denied_home_dirs)
         {
             push_denied_path_with_symlink_targets(&mut denied_read_paths, &home.join(subpath))?;
         }
@@ -1481,6 +1480,13 @@ fn collect_default_read_policy(
     host: Option<&AgyPmSandboxHostContext>,
     command: &Command,
 ) -> Result<DefaultAgyReadPolicy, AgyPmSandboxError> {
+    let denied_home_dirs = turn_inputs
+        .map(|inputs| inputs.denied_home_dirs.as_slice())
+        .filter(|dirs| !dirs.is_empty())
+        .ok_or_else(|| AgyPmSandboxError::InvalidPath {
+            field: "denied_home_dirs",
+            detail: "settings directories of other providers are required".to_string(),
+        })?;
     let mut env_entries: Vec<(String, String)> = Vec::new();
     let mut command_agy_home: Option<PathBuf> = None;
     let mut force_file_token_storage = false;
@@ -1507,6 +1513,7 @@ fn collect_default_read_policy(
         &env_entries,
         command_agy_home.as_deref(),
         force_file_token_storage,
+        denied_home_dirs,
     )
 }
 
@@ -1822,6 +1829,11 @@ pub fn wrap_tokio_command_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::{SupportedProvider, settings_dirs_of_other_providers};
+
+    fn other_provider_dirs() -> Vec<&'static str> {
+        settings_dirs_of_other_providers(SupportedProvider::Agy).collect()
+    }
 
     fn make_temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1831,6 +1843,26 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn default_policy_refuses_a_turn_without_other_provider_dirs() {
+        let temp_root = make_temp_dir("denied-home-dirs");
+        let mut command = Command::new("/bin/sh");
+        command.env("HOME", &temp_root);
+        let missing = AgyPmSandboxTurnInputs::default();
+        for inputs in [None, Some(&missing)] {
+            let err = collect_default_read_policy(&temp_root, inputs, None, &command)
+                .expect_err("missing provider dirs must fail closed");
+            assert_eq!(err.code(), AGY_PM_SANDBOX_UNAVAILABLE_CODE);
+            assert!(err.to_string().contains("denied_home_dirs"), "{err}");
+        }
+        let given = AgyPmSandboxTurnInputs {
+            denied_home_dirs: other_provider_dirs(),
+            ..Default::default()
+        };
+        assert!(collect_default_read_policy(&temp_root, Some(&given), None, &command).is_ok());
+        let _ = fs::remove_dir_all(&temp_root);
     }
 
     #[test]
@@ -2144,6 +2176,7 @@ mod tests {
             skill_mcp_config_path: None,
             staged_skills_dir_name: Some("skills-readonly".to_string()),
             allowed_loopback_ports: vec![45679],
+            denied_home_dirs: other_provider_dirs(),
         };
 
         let host = AgyPmSandboxHostContext {
@@ -2162,6 +2195,7 @@ mod tests {
             &env_entries,
             Some(&active_profile_dir),
             true,
+            &other_provider_dirs(),
         )
         .expect("host-context policy must build cleanly");
 
@@ -2331,6 +2365,7 @@ mod tests {
             &env_entries,
             None,
             false,
+            &other_provider_dirs(),
         )
         .expect("qa_browser cwd builds policy");
         let canon_qa = resolve_default_allowed_read_subpath(&qa_browser).expect("canon qa");
@@ -2356,13 +2391,21 @@ mod tests {
             &env_entries,
             None,
             false,
+            &other_provider_dirs(),
         )
         .expect_err("invalid data_dir must fail closed instead of dropping deny");
         assert_eq!(err.code(), AGY_PM_SANDBOX_UNAVAILABLE_CODE);
 
-        let no_home_err =
-            collect_default_read_policy_for(&clone_ws, None, Some(&host), &[], None, false)
-                .expect_err("missing HOME must fail closed instead of skipping credential denies");
+        let no_home_err = collect_default_read_policy_for(
+            &clone_ws,
+            None,
+            Some(&host),
+            &[],
+            None,
+            false,
+            &other_provider_dirs(),
+        )
+        .expect_err("missing HOME must fail closed instead of skipping credential denies");
         assert_eq!(no_home_err.code(), AGY_PM_SANDBOX_UNAVAILABLE_CODE);
 
         let rel_tok_host = AgyPmSandboxHostContext {
@@ -2379,6 +2422,7 @@ mod tests {
             &env_entries,
             None,
             false,
+            &other_provider_dirs(),
         )
         .expect("relative token_file should resolve against cwd");
         assert!(
