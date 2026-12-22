@@ -203,3 +203,53 @@ test("a message to a PM chat that was just archived is followed to the current P
     await server.stop();
   }
 });
+
+test("a message to a main chat that was just archived is followed home", async ({ page }, info) => {
+  const server = await startWorkTasksServer();
+  try {
+    const headers = { authorization: `Bearer ${server.token}` };
+    const api = async (method: string, path: string, data?: unknown) => {
+      const res = await page.request.fetch(`${server.url}/api${path}`, { method, headers, data });
+      expect(res.ok(), `${method} ${path}: ${await res.text()}`).toBe(true);
+      return res.json();
+    };
+    await api("POST", "/setup/complete", {});
+    await api("PATCH", "/settings", {
+      appearance: { language: "ko" },
+      providers: { orchestrator: { provider: "claude" } },
+    });
+    const { sessionId: before } = await api("POST", "/orchestration/orchestrator/messages", {
+      content: "안녕",
+    });
+    await expect
+      .poll(async () => (await api("GET", `/sessions/${before}`)).session.status)
+      .not.toBe("running");
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/sessions/${before}`);
+    const message = page.getByRole("combobox", { name: "메시지" });
+    await expect(message).toBeEnabled();
+    await page.route("**/orchestrator/messages", async (route) => {
+      await api("POST", `/sessions/${before}/archive`, {});
+      await expect(page.getByTestId("archived-notice")).toBeVisible();
+      await route.continue();
+    });
+    await message.fill("오늘 할 일을 알려 줘");
+    const answered = page.waitForResponse("**/orchestrator/messages");
+    await page.getByRole("button", { name: "전송", exact: true }).click();
+    const { sessionId } = await (await answered).json();
+    expect(sessionId).not.toBe(before);
+    await expect(page).toHaveURL(`${server.url}/`);
+    await expect(page.getByText("이전 대화가 보관돼서 지금 대화로 보냈어요.")).toBeVisible();
+    await expect(page.getByRole("main").getByText("오늘 할 일을 알려 줘")).toBeVisible();
+    await expect(page.getByTestId("archived-notice")).toHaveCount(0);
+    await page.screenshot({ path: info.outputPath("moved-home.png"), animations: "disabled" });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.screenshot({
+      path: info.outputPath("moved-home-narrow.png"),
+      animations: "disabled",
+    });
+    expect((await api("GET", `/sessions/${before}`)).turns).toHaveLength(1);
+  } finally {
+    await server.stop();
+  }
+});
