@@ -88,6 +88,7 @@ internal enum class ProjectSessionComposerLockReason {
     OFFLINE,
     SYNCING,
     READ_ONLY,
+    ARCHIVED,
 }
 
 internal fun resolveProjectSessionComposerLockReason(
@@ -97,6 +98,7 @@ internal fun resolveProjectSessionComposerLockReason(
     authExpired: Boolean = false,
     isOffline: Boolean = false,
     sessionSynced: Boolean = true,
+    isArchived: Boolean = false,
 ): ProjectSessionComposerLockReason? = when {
     estopActive -> ProjectSessionComposerLockReason.ESTOP
     hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
@@ -105,6 +107,7 @@ internal fun resolveProjectSessionComposerLockReason(
     isOffline -> ProjectSessionComposerLockReason.OFFLINE
     !sessionSynced -> ProjectSessionComposerLockReason.SYNCING
     !MobileScope.isMobileOwner(scope) -> ProjectSessionComposerLockReason.READ_ONLY
+    isArchived -> ProjectSessionComposerLockReason.ARCHIVED
     else -> null
 }
 
@@ -115,6 +118,7 @@ internal fun projectSessionLockNoticeText(reason: ProjectSessionComposerLockReas
     ProjectSessionComposerLockReason.OFFLINE -> "오프라인 상태에서는 메시지를 보낼 수 없습니다. 연결 후 다시 시도해 주세요."
     ProjectSessionComposerLockReason.SYNCING -> "대화 상태를 확인하고 있습니다…"
     ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 메시지를 보낼 수 없습니다."
+    ProjectSessionComposerLockReason.ARCHIVED -> "보관한 대화라 읽기만 할 수 있어요. 이어서 쓰려면 보관을 해제하세요."
 }
 
 @Composable
@@ -169,6 +173,7 @@ internal fun ProjectSessionScreen(
         authExpired = authExpired,
         isOffline = effectiveOffline,
         sessionSynced = sessionSynced,
+        isArchived = session?.isArchived == true,
     )
     val canSendRole = lockReason == null
     val isTurnActive = !state.isSending &&
@@ -374,8 +379,8 @@ internal fun ProjectSessionScreen(
                     SessionQuestionCard(
                         userQuestion = userQuestion,
                         disabledReason = when {
-                            lockReason != null -> projectSessionLockNoticeText(lockReason)
                             session?.isArchived == true -> "보관된 대화에서는 답할 수 없습니다."
+                            lockReason != null -> projectSessionLockNoticeText(lockReason)
                             onAnswerQuestion == null ->
                                 projectSessionLockNoticeText(ProjectSessionComposerLockReason.SYNCING)
                             else -> null
