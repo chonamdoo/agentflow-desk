@@ -142,7 +142,10 @@ test("work board retries a failed load, pages without duplicates and fits both t
         return { badge: colorOf('[data-slot="badge"]'), title: colorOf("p") };
       });
       expect(colors.badge).toBe(colors.title);
-      const targets = [page.getByTestId("work-board-fsm-summary").locator("summary")];
+      const targets = [
+        page.getByTestId("work-board-toggle"),
+        page.getByTestId("work-board-fsm-summary").locator("summary"),
+      ];
       if (width === 390) {
         targets.push(
           page.getByTestId("work-board-tab-closed"),

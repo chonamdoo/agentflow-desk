@@ -305,6 +305,8 @@ describe("Phase-5 shared contracts (Wave 0)", () => {
     expect(parsed.kind).toBe("snapshot");
     expect(parsed.rows).toHaveLength(2);
     expect(parsed.rows.every((row) => row.truth === "bot" && row.unread === false)).toBe(true);
-    expect(parsed.nextCursor).toBe("1766361580000:2:5b82ab52bb5b17b409181375d05a7d0daa61334e73ec1acdf569872f1bf3bd76:bot:run-1");
+    expect(parsed.nextCursor).toBe(
+      "1766361580000:2:5b82ab52bb5b17b409181375d05a7d0daa61334e73ec1acdf569872f1bf3bd76:bot:run-1",
+    );
   });
 });

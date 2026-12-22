@@ -197,7 +197,7 @@ impl WorkBoardQuery {
             return SEARCH_WINDOW;
         }
         let served = self.cursor.as_ref().map_or(0, |cursor| cursor.served_count);
-        served + self.limit + 1
+        (served + self.limit + 1).min(MAX_SERVED_ROWS + 1)
     }
 }
 
@@ -368,7 +368,7 @@ impl DeskDb {
                     served.insert(row_id);
                     continue;
                 }
-                if rows.len() == query.limit {
+                if rows.len() == query.limit || served.len() >= MAX_SERVED_ROWS {
                     has_more = true;
                     break;
                 }
@@ -576,7 +576,7 @@ mod tests {
         let mut served = BTreeSet::new();
         let mut cursor = String::new();
         loop {
-            let page = read(&[("limit", "200"), ("cursor", &cursor)]);
+            let page = read(&[("limit", "150"), ("cursor", &cursor)]);
             for row in page["rows"].as_array().expect("rows") {
                 assert!(served.insert(row["rowId"].to_string()));
             }
@@ -586,6 +586,34 @@ mod tests {
             }
         }
         assert_eq!(served.len(), MAX_SERVED_ROWS);
+    }
+
+    #[test]
+    fn board_ignores_many_archived_bots_without_reading_their_runs() {
+        let db =
+            DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+        let archived: Vec<String> = (0..50).map(|i| format!("archived-{i}")).collect();
+        let mut ids: Vec<&str> = vec!["live"];
+        ids.extend(archived.iter().map(String::as_str));
+        crate::test_support::seed_room_bots(&db, &ids);
+        insert_runs(&db, "live-", "live", 3, 5_000.0);
+        for bot_id in &archived {
+            insert_runs(&db, &format!("unreadable-{bot_id}-"), bot_id, 5, 9_000.5);
+        }
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots SET state = 'archived' WHERE bot_id != 'live'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("archive bots");
+        let seq = AtomicI64::new(0);
+        let snap = db
+            .work_board_snapshot(&board_query(&[("limit", "10")]), 1, &seq)
+            .expect("archived bot runs stay unread");
+        assert_eq!(snap["rows"].as_array().map(Vec::len), Some(3));
+        assert_eq!(snap["bots"].as_array().map(Vec::len), Some(1));
     }
 
     #[test]

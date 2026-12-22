@@ -427,7 +427,7 @@ export function CollapsibleWorkBoard({
         aria-expanded={open}
         aria-controls="work-board-collapsible-body"
         onClick={() => setOpen((prev) => !prev)}
-        className={`flex w-full flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-left text-xs ${AF_SURFACE_CARD}`}
+        className={`flex min-h-11 w-full flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-left text-xs ${AF_SURFACE_CARD}`}
       >
         <span className="flex flex-wrap items-center gap-2">
           {open ? (
@@ -482,18 +482,51 @@ const WORK_BOARD_MAX_LIMIT = 200;
 const WORK_BOARD_TIMEOUT_MS = 20_000;
 const WORK_BOARD_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   unauthorized: "로그인이 만료됐습니다. 서버에 다시 연결해 주세요.",
+  sign_in_required: "로그인이 만료됐습니다. 서버에 다시 연결해 주세요.",
   forbidden: "이 기기에는 작업 보드를 볼 권한이 없습니다.",
+  forbidden_origin: "이 기기에는 작업 보드를 볼 권한이 없습니다.",
+  cursor_stale: "작업 보드가 바뀌어 목록을 다시 불러와야 합니다.",
+  invalid_view: "작업 보드 요청 형식이 올바르지 않습니다. 다시 시도해 주세요.",
+  invalid_bucket: "작업 보드 요청 형식이 올바르지 않습니다. 다시 시도해 주세요.",
+  invalid_limit: "작업 보드 요청 형식이 올바르지 않습니다. 다시 시도해 주세요.",
+  invalid_cursor: "작업 보드 요청 형식이 올바르지 않습니다. 다시 시도해 주세요.",
   internal_error: "서버에서 작업 보드를 읽지 못했습니다. 잠시 후 다시 시도해 주세요.",
 };
 
+function isKoreanOnlyMessage(message: string): boolean {
+  return /[가-힣]/.test(message) && !/[A-Za-z]/.test(message);
+}
+
 function describeWorkBoardError(err: unknown): string {
   if (err instanceof BotApiError) {
-    const code = err.code ?? `HTTP ${err.status}`;
-    return WORK_BOARD_ERROR_MESSAGES[code] ?? `처리하지 못했습니다 (${code})`;
+    if (err.code && WORK_BOARD_ERROR_MESSAGES[err.code]) {
+      return WORK_BOARD_ERROR_MESSAGES[err.code] as string;
+    }
+    if (err.status === 401) {
+      return "로그인이 만료됐습니다. 서버에 다시 연결해 주세요.";
+    }
+    if (err.status === 403) {
+      return "이 기기에는 작업 보드를 볼 권한이 없습니다.";
+    }
+    if (err.status === 409) {
+      return "작업 보드가 바뀌어 목록을 다시 불러와야 합니다.";
+    }
+    if (err.status === 400) {
+      return "작업 보드 요청 형식이 올바르지 않습니다. 다시 시도해 주세요.";
+    }
+    if (err.status >= 500) {
+      return "서버에서 작업 보드를 읽지 못했습니다. 잠시 후 다시 시도해 주세요.";
+    }
+    return "작업 보드를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.";
   }
-  if (err instanceof Error && err.name === "Error") return err.message;
   if (err instanceof Error && err.name === "TimeoutError") {
     return "서버 응답이 늦어 작업 보드를 불러오지 못했습니다.";
+  }
+  if (err instanceof Error && err.name === "AbortError") {
+    return "요청이 취소됐습니다. 다시 시도해 주세요.";
+  }
+  if (err instanceof Error && err.name === "Error" && isKoreanOnlyMessage(err.message)) {
+    return err.message;
   }
   return "서버에 연결하지 못했습니다. 연결을 확인하고 다시 시도해 주세요.";
 }

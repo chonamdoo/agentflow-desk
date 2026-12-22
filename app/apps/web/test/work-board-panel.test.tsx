@@ -306,26 +306,63 @@ describe("work board projection merge and panel", () => {
 
   it.each([
     ["a lost connection", null, "서버에 연결하지 못했습니다"],
+    ["a raw English error", "raw_error", "서버에 연결하지 못했습니다"],
+    ["a timeout error", "timeout", "서버 응답이 늦어 작업 보드를 불러오지 못했습니다"],
     [
-      "a known code",
+      "an expired attach session",
+      { status: 401, code: "sign_in_required" },
+      "로그인이 만료됐습니다",
+    ],
+    ["a bare 401 response", { status: 401, code: undefined }, "로그인이 만료됐습니다"],
+    ["a forbidden origin", { status: 403, code: "forbidden_origin" }, "볼 권한이 없습니다"],
+    ["a bare 403 response", { status: 403, code: undefined }, "볼 권한이 없습니다"],
+    [
+      "a bad request code",
+      { status: 400, code: "invalid_cursor" },
+      "요청 형식이 올바르지 않습니다",
+    ],
+    [
+      "a known server code",
       { status: 500, code: "internal_error" },
       "서버에서 작업 보드를 읽지 못했습니다",
     ],
-    ["an unknown code", { status: 503, code: "future_code" }, "처리하지 못했습니다 (future_code)"],
-    ["no code", { status: 502, code: undefined }, "처리하지 못했습니다 (HTTP 502)"],
-  ])("explains %s in Korean without the server sentence", async (_name, refusal, expected) => {
-    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
-      if (!refusal) throw new TypeError("Failed to fetch");
-      return Response.json(
-        { error: { code: refusal.code, message: "Database connection was lost" } },
-        { status: refusal.status },
-      );
-    });
-    render(<HookHarness />);
-    const alert = await screen.findByTestId("work-board-error");
-    expect(alert.textContent).toContain(expected);
-    expect(alert.textContent).not.toMatch(/Failed|Database|connection/);
-  });
+    [
+      "an unknown 5xx code",
+      { status: 503, code: "future_code" },
+      "서버에서 작업 보드를 읽지 못했습니다",
+    ],
+    [
+      "a 502 with no code",
+      { status: 502, code: undefined },
+      "서버에서 작업 보드를 읽지 못했습니다",
+    ],
+    [
+      "an unknown 4xx code",
+      { status: 429, code: "rate_limited" },
+      "작업 보드를 불러오지 못했습니다",
+    ],
+  ])(
+    "explains %s in Korean without raw English or server codes",
+    async (_name, refusal, expected) => {
+      vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        if (refusal === null) throw new TypeError("Failed to fetch");
+        if (typeof refusal === "string") {
+          if (refusal === "raw_error") throw new Error("Unexpected token < in JSON");
+          const err = new Error("The operation timed out");
+          err.name = "TimeoutError";
+          throw err;
+        }
+        return Response.json(
+          { error: { code: refusal.code, message: "Database connection was lost" } },
+          { status: refusal.status },
+        );
+      });
+      render(<HookHarness />);
+      const alert = await screen.findByTestId("work-board-error");
+      expect(alert.textContent).toContain(expected);
+      expect(alert.textContent).not.toMatch(/[A-Za-z]/);
+    },
+  );
 
   it("toggles collapsible area and handles loading, empty, error, retry, and load more states", () => {
     const emptyProj = createEmptyWorkBoardProjection();
