@@ -185,12 +185,12 @@ impl SessionQuestionMeta {
         }
         if transcript_item.is_some() {
             return Err(SessionQuestionValidationError::InvalidSchema(
-                "묶음 작업 결정 질문에는 대화 항목을 연결할 수 없습니다.".to_string(),
+                "이 질문에는 대화 항목을 연결할 수 없어요.".to_string(),
             ));
         }
         if self.questions.len() != 1 || self.questions[0].id != "decision" {
             return Err(SessionQuestionValidationError::InvalidSchema(
-                "묶음 작업 결정 질문은 단일 decision 프롬프트만 허용합니다.".to_string(),
+                "이 질문에는 답을 하나만 보낼 수 있어요.".to_string(),
             ));
         }
         if self.questions[0].multi_select {

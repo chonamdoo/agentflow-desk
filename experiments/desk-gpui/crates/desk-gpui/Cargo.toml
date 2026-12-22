@@ -40,6 +40,11 @@ unicode-width = "0.2"
 signal-hook = "0.4"
 
 [[test]]
+name = "work_panel_journey"
+path = "tests/entrypoints/run_work_panel_journey.rs"
+harness = false
+
+[[test]]
 name = "session_question_answer_real_server_journey"
 path = "tests/entrypoints/run_session_question_answer_real_server_journey.rs"
 harness = false

@@ -258,6 +258,7 @@ pub enum RealtimeNotice {
         event_type: String,
     },
     SwarmBatchUpdated(crate::orchestration::SwarmBatchRealtimeEvent),
+    WorkTasksUpdated(crate::work_tasks::WorkTasksUpdated),
     AutomationsUpdated {
         automation_id: Option<String>,
         event_type: String,
@@ -840,6 +841,20 @@ impl RealtimeLoop {
                     &at,
                 ) {
                     let _ = self.notice_tx.send(RealtimeNotice::SwarmBatchUpdated(ev));
+                }
+            }
+            WsServerMessage::WorkTasks {
+                action,
+                session_id,
+                revision,
+            } => {
+                if action == "updated" && !session_id.trim().is_empty() {
+                    let _ = self.notice_tx.send(RealtimeNotice::WorkTasksUpdated(
+                        crate::work_tasks::WorkTasksUpdated {
+                            session_id,
+                            revision,
+                        },
+                    ));
                 }
             }
             WsServerMessage::Update { .. }
