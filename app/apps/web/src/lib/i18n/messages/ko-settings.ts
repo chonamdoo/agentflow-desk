@@ -639,4 +639,78 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "providers.probeAll": "전체 계정 점검",
   "providers.probeAllRunning": "점검 중...",
   "providers.probeAllSummary": "전체 점검 완료: 성공 {ok}건, 실패 {failed}건",
+  "settings.features.generalTitle": "옵트인 기능",
+  "settings.features.generalDesc":
+    "선택적 코드 분석, 기억, 복구 기능은 직접 켜기 전까지 기본 꺼짐 상태를 유지합니다. 실제 사용 가능 여부는 설정값과 서버 검사 결과를 함께 보여 줍니다.",
+  "settings.features.providerTitle": "프로바이더 옵트인 제어",
+  "settings.features.providerDesc":
+    "소유자가 직접 제어하는 계정, 샌드박스, 구독 재확인 설정입니다. 필수 안전 검증은 항상 유지됩니다.",
+  "settings.features.lspEnabled": "코드 분석",
+  "settings.features.lspEnabledHelp":
+    "진단, 기호 조회, 읽기 전용 코드 분석을 위한 로컬 언어 서버를 켭니다.",
+  "settings.features.lspBridgeEnabled": "읽기 전용 언어 도구",
+  "settings.features.lspBridgeEnabledHelp":
+    "허용된 세션에서 읽기 전용 언어 서버 도구를 사용합니다. 코드 분석이 사용 가능할 때만 켤 수 있습니다.",
+  "settings.features.lspDirectDownload": "언어 서버 직접 내려받기",
+  "settings.features.lspDirectDownloadHelp":
+    "네트워크 동의: 소유자가 명시적으로 승인한 검증된 언어 서버 바이너리를 데스크톱 호스트가 직접 내려받도록 허용합니다.",
+  "settings.features.conversationQuote": "대화 인용",
+  "settings.features.conversationQuoteHelp":
+    "허용된 대화 일부를 새 턴에 인용해 전달할 수 있도록 켭니다.",
+  "settings.features.approvedRecall": "승인된 대화 기억",
+  "settings.features.approvedRecallHelp":
+    "출시 선행 조건이 충족된 경우 명시적으로 승인한 기억만 허용된 세션에서 참조합니다.",
+  "settings.features.memoryRestoreReview": "잊은 기억 복구 검토",
+  "settings.features.memoryRestoreReviewHelp":
+    "검증된 백업에서 잊은 기억을 항목별로 검토해 복구하는 기능을 켭니다.",
+  "settings.features.multiAccountLogin": "다중 구독 계정",
+  "settings.features.multiAccountLoginHelp":
+    "출시 선행 조건이 충족된 경우 여러 구독 계정을 격리해 전환할 수 있도록 켭니다.",
+  "settings.features.agyReadOnlySandbox": "읽기 전용 샌드박스",
+  "settings.features.agyReadOnlySandboxHelp":
+    "이 호스트가 OS 샌드박스를 지원할 때 읽기 전용 프로젝트 매니저 실행을 샌드박스 안에서 수행합니다.",
+  "settings.features.claudeForceLivePreflight": "구독 상태 즉시 재확인",
+  "settings.features.claudeForceLivePreflightHelp":
+    "60초 캐시를 건너뛰고 매 턴 전에 구독 상태를 새로 확인합니다. 필수 구독 계정 확인은 항상 유지됩니다.",
+  "settings.features.prefEnabled": "설정에서 켜짐",
+  "settings.features.prefDisabled": "설정에서 꺼짐",
+  "settings.features.prefDefault": "기본값 (꺼짐)",
+  "settings.features.prefEnvEnabled": "미설정 (환경 변수로 켜짐)",
+  "settings.features.prefInherit": "코드 분석 설정 상속",
+  "settings.features.effectiveAvailable": "사용 가능",
+  "settings.features.effectiveActive": "실효 활성",
+  "settings.features.effectiveInactive": "실효 비활성",
+  "settings.features.effectiveUnavailable": "사용 불가",
+  "settings.features.effectiveUnavailableWithReason": "사용 불가 ({reason})",
+  "settings.features.sourceSettings": "출처: 설정",
+  "settings.features.sourceEnvironment": "출처: 환경 변수",
+  "settings.features.sourceDefault": "출처: 기본값",
+  "settings.features.statusUnavailable": "상태 확인 불가",
+  "settings.features.mandatoryVerificationActive": "필수 구독 확인 활성",
+  "settings.features.mandatoryVerificationRelaxed": "격리 테스트 환경",
+  "settings.features.memoryRestoreBoundary":
+    "잊은 기억은 기본으로 잊은 상태를 유지합니다. 이 설정을 켜는 것만으로 기억이 복구되지 않으며 개별 백업 검토가 필요합니다.",
+  "settings.features.deviceDiscoveryTitle": "페어링 기기 조회 지원 확인",
+  "settings.features.deviceDiscoveryDesc":
+    "페어링된 일반 기기가 특정 비공개 대화에서 현재 지원하고 허용된 조회 종류만 읽기 전용으로 확인합니다. 개인 데이터를 읽거나 요청을 대기열에 넣지 않습니다.",
+  "settings.features.deviceDiscoveryDevice": "페어링 기기",
+  "settings.features.deviceDiscoveryBotId": "봇 ID",
+  "settings.features.deviceDiscoveryConversationId": "대화 ID",
+  "settings.features.deviceDiscoveryCheck": "지원 확인",
+  "settings.features.deviceDiscoveryChecking": "확인 중…",
+  "settings.features.deviceDiscoveryOnline": "온라인",
+  "settings.features.deviceDiscoveryOffline": "오프라인",
+  "settings.features.deviceDiscoverySupported": "기기 지원 종류",
+  "settings.features.deviceDiscoveryAllowed": "대화 허용 종류",
+  "settings.features.deviceDiscoveryAvailable": "현재 사용 가능",
+  "settings.features.deviceDiscoveryNone": "없음",
+  "settings.features.deviceDiscoveryError": "기기 지원 상태를 확인하지 못했습니다",
+  "settings.features.reasonDisabled": "꺼짐",
+  "settings.features.reasonNotBuilt": "이 서버 빌드에 포함되지 않음",
+  "settings.features.reasonClassBOff": "전역 안전 스위치로 비활성화됨",
+  "settings.features.reasonLspOff": "코드 분석이 꺼져 있음",
+  "settings.features.reasonMissingRuntime": "필수 런타임 또는 시스템 샌드박스가 없음",
+  "settings.features.reasonUnsupportedPlatform": "이 운영체제에서 지원하지 않음",
+  "settings.features.reasonReleasePrerequisiteUnmet": "출시 선행 조건 미충족",
+  "settings.features.reasonUnknown": "이 서버에서 사용할 수 없음",
 };

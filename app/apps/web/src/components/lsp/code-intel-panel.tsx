@@ -23,8 +23,10 @@ import {
   fetchLspStatus,
   type LspFailure,
   lspQueryBodyBytes,
+  lspUnavailableReasonText,
   queryLsp,
   rediscoverLsp,
+  resolveLspServerAvailability,
 } from "./lsp-api";
 import { codePointColumnToUtf8, lineTextAt, utf8ColumnToCodePoint } from "./position";
 
@@ -305,16 +307,46 @@ export function CodeIntelPanel({
 
   const server =
     status?.kind === "ready" ? status.data.servers.find((s) => s.language === language) : undefined;
+  const availability =
+    server && status?.kind === "ready" ? resolveLspServerAvailability(server, status.data) : null;
+  const envOverrideCode =
+    status?.kind === "ready" &&
+    (status.data.disabledReason === "class_b_off" || status.data.disabledReason === "lsp_off")
+      ? status.data.disabledReason
+      : availability?.unavailableCode === "class_b_off" ||
+          availability?.unavailableCode === "lsp_off"
+        ? availability.unavailableCode
+        : null;
   const statusFailure: LspFailure | null =
     status && status.kind !== "ready"
       ? status
-      : status?.kind === "ready" && (!status.data.enabled || status.data.policyDisabled)
-        ? { kind: "disabled", code: "lsp_disabled", fallback: null }
-        : null;
+      : envOverrideCode !== null
+        ? { kind: "disabled", code: envOverrideCode, fallback: null }
+        : status?.kind === "ready" && (!status.data.enabled || status.data.policyDisabled)
+          ? {
+              kind: "disabled",
+              code: availability?.unavailableCode ?? status.data.disabledReason ?? "lsp_disabled",
+              fallback: null,
+            }
+          : null;
+  const statusFailureText = statusFailure
+    ? statusFailure.kind === "disabled" &&
+      (statusFailure.code === "class_b_off" || statusFailure.code === "lsp_off")
+      ? (lspUnavailableReasonText(statusFailure.code, server?.requiredRuntime) ??
+        failureText(statusFailure))
+      : failureText(statusFailure)
+    : null;
   const showInstall =
     !continued &&
-    (failure?.kind === "not_installed" || (server ? needsInstallCard(server) : false));
-  const ready = status?.kind === "ready" && !statusFailure && !showInstall && !continued;
+    (failure?.kind === "not_installed" ||
+      (server && status?.kind === "ready" ? needsInstallCard(server, status.data) : false));
+  const ready =
+    status?.kind === "ready" &&
+    !statusFailure &&
+    !showInstall &&
+    !continued &&
+    availability?.platformSupported === true &&
+    availability.queryAvailable;
 
   const run = async (
     operation: LspReadQueryKind,
@@ -428,7 +460,7 @@ export function CodeIntelPanel({
             </p>
           ) : statusFailure ? (
             <p role="status" className="text-[var(--fg2,var(--foreground))]">
-              {failureText(statusFailure)}
+              {statusFailureText}
             </p>
           ) : continued ? (
             <p role="status" className="flex flex-wrap items-center gap-[var(--s2u)]">
@@ -440,6 +472,7 @@ export function CodeIntelPanel({
           ) : showInstall && server ? (
             <LspInstallCard
               server={server}
+              availability={availability ?? undefined}
               worktreeRoot={worktreeRoot}
               checking={checking}
               onRecheck={() => void recheck()}

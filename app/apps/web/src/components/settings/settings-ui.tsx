@@ -1,11 +1,12 @@
 import {
   defaultSettings,
+  type FeatureStatusResponse,
   type Settings,
   type SettingsPatch,
   type Snapshot,
 } from "@codeden/contracts";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import type { ReactNode } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type ReactNode, useRef } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
@@ -15,6 +16,18 @@ import { cn } from "@/lib/utils";
 import { getThemeRuntimeMeta, hydrateThemeFromServer } from "@/stores/theme";
 
 const fallback = defaultSettings();
+
+const featureStatusKey = ["settings", "feature-status"] as const;
+
+export function useFeatureStatus(opts: { enabled?: boolean } = {}) {
+  const client = useClient();
+  return useQuery<FeatureStatusResponse>({
+    queryKey: featureStatusKey,
+    queryFn: () => client.getFeatureStatus(),
+    enabled: opts.enabled ?? true,
+    retry: false,
+  });
+}
 
 /** Current settings plus a patch function (validated server-side by re-parsing). */
 export function useSettings(): {
@@ -26,23 +39,32 @@ export function useSettings(): {
   const client = useClient();
   const queryClient = useQueryClient();
   const settings = useSnapshotData((s) => s.settings, fallback);
+  const mutationSeqRef = useRef(0);
   const m = useMutation({
     mutationFn: async ({
       patch,
       themeGeneration,
+      seq,
     }: {
       patch: SettingsPatch;
       themeGeneration: number;
+      seq: number;
     }) => {
       const hasThemePatch = patch.appearance?.theme !== undefined;
       const next = await client.updateSettings(patch);
-      return { next, hasThemePatch, themeGeneration };
+      return { next, hasThemePatch, themeGeneration, seq };
     },
-    onSuccess: ({ next, hasThemePatch, themeGeneration }) => {
+    onSuccess: async ({ next, hasThemePatch, themeGeneration, seq }) => {
+      if (seq !== mutationSeqRef.current) return;
       const staleTheme = getThemeRuntimeMeta().choiceGeneration !== themeGeneration;
       if (hasThemePatch && !staleTheme) {
         hydrateThemeFromServer(next.appearance.theme, themeGeneration);
       }
+      await Promise.allSettled([
+        queryClient.cancelQueries({ queryKey: snapshotKey }),
+        queryClient.cancelQueries({ queryKey: featureStatusKey }),
+      ]);
+      if (seq !== mutationSeqRef.current) return;
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
         if (!s) return s;
         if (staleTheme) {
@@ -59,15 +81,44 @@ export function useSettings(): {
         }
         return { ...s, settings: next };
       });
+      await Promise.allSettled([
+        queryClient.refetchQueries({ queryKey: snapshotKey }),
+        queryClient.refetchQueries({ queryKey: featureStatusKey }),
+        queryClient.invalidateQueries({ queryKey: ["lsp-status"] }),
+      ]);
     },
-    onError: (e) => toast.error(t("settings.saveError"), { description: e.message }),
+    onError: async (e) => {
+      toast.error(t("settings.saveError"), { description: e.message });
+      await Promise.allSettled([
+        queryClient.cancelQueries({ queryKey: snapshotKey }),
+        queryClient.cancelQueries({ queryKey: featureStatusKey }),
+      ]);
+      await Promise.allSettled([
+        queryClient.refetchQueries({ queryKey: snapshotKey }),
+        queryClient.refetchQueries({ queryKey: featureStatusKey }),
+      ]);
+    },
   });
   return {
     settings,
-    update: (patch) => m.mutate({ patch, themeGeneration: getThemeRuntimeMeta().choiceGeneration }),
-    updateAsync: async (patch) =>
-      (await m.mutateAsync({ patch, themeGeneration: getThemeRuntimeMeta().choiceGeneration }))
-        .next,
+    update: (patch) => {
+      mutationSeqRef.current += 1;
+      m.mutate({
+        patch,
+        themeGeneration: getThemeRuntimeMeta().choiceGeneration,
+        seq: mutationSeqRef.current,
+      });
+    },
+    updateAsync: async (patch) => {
+      mutationSeqRef.current += 1;
+      return (
+        await m.mutateAsync({
+          patch,
+          themeGeneration: getThemeRuntimeMeta().choiceGeneration,
+          seq: mutationSeqRef.current,
+        })
+      ).next;
+    },
     isPending: m.isPending,
   };
 }

@@ -524,6 +524,11 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       invalidateWorkbench(queryClient, env);
       invalidateAutomations(queryClient, env);
       invalidateFactory(queryClient, env);
+      if (env.type === "settings.updated") {
+        void queryClient.invalidateQueries({ queryKey: snapshotKey });
+        void queryClient.invalidateQueries({ queryKey: ["settings", "feature-status"] });
+        void queryClient.invalidateQueries({ queryKey: ["lsp-status"] });
+      }
       if (env.type === "provider.failover") {
         void queryClient.invalidateQueries({ queryKey: providerAccountsKey });
         void queryClient.invalidateQueries({ queryKey: usageKeys.limits });

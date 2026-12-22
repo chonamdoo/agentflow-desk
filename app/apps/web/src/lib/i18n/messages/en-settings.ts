@@ -639,4 +639,78 @@ export const enSettings = {
   "providers.probeAll": "Check all accounts",
   "providers.probeAllRunning": "Checking...",
   "providers.probeAllSummary": "Probe complete: {ok} succeeded, {failed} failed",
+  "settings.features.generalTitle": "Opt-in features",
+  "settings.features.generalDesc":
+    "Optional code analysis, memory, and recovery features stay off by default until you turn them on. Runtime availability reflects both your setting and server checks.",
+  "settings.features.providerTitle": "Provider opt-in controls",
+  "settings.features.providerDesc":
+    "Owner-controlled account, sandbox, and verification preferences. Mandatory safety checks stay active.",
+  "settings.features.lspEnabled": "Code analysis",
+  "settings.features.lspEnabledHelp":
+    "Enable local language servers for diagnostics, symbol lookup, and read-only code intelligence.",
+  "settings.features.lspBridgeEnabled": "Read-only language tools",
+  "settings.features.lspBridgeEnabledHelp":
+    "Allow eligible sessions to use read-only language server tools. Requires code analysis to be available.",
+  "settings.features.lspDirectDownload": "Direct language-server downloads",
+  "settings.features.lspDirectDownloadHelp":
+    "Network consent: allow the desktop host to download verified language-server binaries after your explicit approval.",
+  "settings.features.conversationQuote": "Conversation quoting",
+  "settings.features.conversationQuoteHelp":
+    "Allow quoting permitted conversation excerpts into new turns.",
+  "settings.features.approvedRecall": "Approved conversation memory",
+  "settings.features.approvedRecallHelp":
+    "Allow explicitly approved memories to be recalled in eligible sessions when release prerequisites are met.",
+  "settings.features.memoryRestoreReview": "Forgotten-memory recovery review",
+  "settings.features.memoryRestoreReviewHelp":
+    "Enable owner review for restoring individual forgotten memories from verified backups.",
+  "settings.features.multiAccountLogin": "Multiple subscription accounts",
+  "settings.features.multiAccountLoginHelp":
+    "Allow isolated switching between multiple subscription accounts when release prerequisites are met.",
+  "settings.features.agyReadOnlySandbox": "Read-only sandbox",
+  "settings.features.agyReadOnlySandboxHelp":
+    "Run read-only project manager execution inside the OS sandbox when supported by this host.",
+  "settings.features.claudeForceLivePreflight": "Fresh subscription verification",
+  "settings.features.claudeForceLivePreflightHelp":
+    "Bypass the 60-second verification cache and run a fresh subscription check before turns. Mandatory account verification always remains active.",
+  "settings.features.prefEnabled": "Enabled in settings",
+  "settings.features.prefDisabled": "Disabled in settings",
+  "settings.features.prefDefault": "Default (off)",
+  "settings.features.prefEnvEnabled": "Not set (on via environment)",
+  "settings.features.prefInherit": "Inherits code analysis",
+  "settings.features.effectiveAvailable": "Available",
+  "settings.features.effectiveActive": "Active",
+  "settings.features.effectiveInactive": "Inactive",
+  "settings.features.effectiveUnavailable": "Unavailable",
+  "settings.features.effectiveUnavailableWithReason": "Unavailable ({reason})",
+  "settings.features.sourceSettings": "Source: settings",
+  "settings.features.sourceEnvironment": "Source: environment",
+  "settings.features.sourceDefault": "Source: default",
+  "settings.features.statusUnavailable": "Status unavailable",
+  "settings.features.mandatoryVerificationActive": "Mandatory account verification active",
+  "settings.features.mandatoryVerificationRelaxed": "Isolated test environment",
+  "settings.features.memoryRestoreBoundary":
+    "Forgotten memories remain forgotten by default. Turning this preference on does not restore any memory without explicit item-level backup review.",
+  "settings.features.deviceDiscoveryTitle": "Paired device query support",
+  "settings.features.deviceDiscoveryDesc":
+    "Read-only check of which query kinds a paired standard device currently supports and is permitted to answer for a private conversation. Never reads personal data or queues a query.",
+  "settings.features.deviceDiscoveryDevice": "Paired device",
+  "settings.features.deviceDiscoveryBotId": "Bot ID",
+  "settings.features.deviceDiscoveryConversationId": "Conversation ID",
+  "settings.features.deviceDiscoveryCheck": "Check support",
+  "settings.features.deviceDiscoveryChecking": "Checking…",
+  "settings.features.deviceDiscoveryOnline": "Online",
+  "settings.features.deviceDiscoveryOffline": "Offline",
+  "settings.features.deviceDiscoverySupported": "Supported by device",
+  "settings.features.deviceDiscoveryAllowed": "Permitted for conversation",
+  "settings.features.deviceDiscoveryAvailable": "Available now",
+  "settings.features.deviceDiscoveryNone": "None",
+  "settings.features.deviceDiscoveryError": "Could not check device support",
+  "settings.features.reasonDisabled": "disabled",
+  "settings.features.reasonNotBuilt": "not included in this server build",
+  "settings.features.reasonClassBOff": "disabled by global safety switch",
+  "settings.features.reasonLspOff": "code analysis is turned off",
+  "settings.features.reasonMissingRuntime": "required runtime or system sandbox is missing",
+  "settings.features.reasonUnsupportedPlatform": "unsupported on this operating system",
+  "settings.features.reasonReleasePrerequisiteUnmet": "release prerequisites are not met",
+  "settings.features.reasonUnknown": "unavailable on this server",
 } as const;
