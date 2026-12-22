@@ -121,7 +121,7 @@ struct SessionToolRecord: Decodable, Sendable {
         )
         let riskLabel = UserFacingCopy.toolRiskLevelLabelKo(riskLevel)
         return ApprovalRequest(
-            id: "tool-approval:\(approvalId)", cardId: nil, source: .sessionTool,
+            id: ApprovalRequest.sessionToolId(approvalId), cardId: nil, source: .sessionTool,
             botId: sessionId, botName: provider, runId: sessionId, actionId: requestId,
             actionClass: ["bash", "execute", "shell", "terminal", "run_command"].contains(toolName.lowercased()) ? .shell : .writeLocal,
             title: "\(toolName) (\(riskLabel))", authorityTool: toolName, authorityTarget: target,

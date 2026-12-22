@@ -376,7 +376,7 @@ public struct EvidenceListView: View {
                                                 }
                                                 KindTag("대화")
                                                 if let provider = session.provider {
-                                                    KindTag(provider)
+                                                    KindTag(ComposerModelFormatters.providerDisplayName(provider))
                                                 }
                                                 if let model = session.model {
                                                     KindTag(model)

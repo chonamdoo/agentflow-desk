@@ -998,7 +998,7 @@ public struct BotLiveRunView: View {
                     )
                     VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                         Text(botName).font(AgentFlowFont.title).foregroundStyle(palette.fg)
-                        Text(connectionLabel(state.connectionStatus))
+                        Text(Self.connectionLabel(state.connectionStatus))
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
                     }
@@ -1998,13 +1998,14 @@ public struct BotLiveRunView: View {
         }
     }
 
-    private func connectionLabel(_ status: AgUiStreamConnectionStatus) -> String {
+    nonisolated static func connectionLabel(_ status: AgUiStreamConnectionStatus) -> String {
         switch status {
         case .disconnected: return "연결 끊김"
         case .connecting: return "연결 중"
         case .connected: return "연결됨"
         case .reconnecting(let attempt): return "다시 연결 중… (\(attempt)회)"
-        case .failed(let message): return "연결 실패 · \(message)"
+        case .failed(let message):
+            return "연결 실패 · \(UserFacingCopy.sanitizeRawMessageKo(message, defaultMessage: "서버가 이 대화를 열지 않았습니다."))"
         }
     }
 
@@ -2542,7 +2543,6 @@ public enum WorkingCardMapper {
                     id: "\(bot.id)-active",
                     kind: .command,
                     label: stage.defaultStepLabelKo,
-                    detail: bot.activeRunId,
                     status: .running
                 )
             case .blocked:
@@ -2552,7 +2552,6 @@ public enum WorkingCardMapper {
                     id: "\(bot.id)-failed",
                     kind: .command,
                     label: "명령 실행 실패",
-                    detail: bot.activeRunId,
                     status: .failed
                 )
             case .paused:

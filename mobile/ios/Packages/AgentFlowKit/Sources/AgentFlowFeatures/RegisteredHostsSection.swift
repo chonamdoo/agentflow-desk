@@ -14,7 +14,7 @@ struct RegisteredHostsSection: View {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 SectionHeading(text: "등록된 컴퓨터")
                 if let error = state.profileActionError {
-                    RefusalNoticeBanner(title: "컴퓨터를 바꾸지 못했습니다", detail: error)
+                    RefusalNoticeBanner(title: "컴퓨터 목록을 바꾸지 못했습니다", detail: error)
                 }
                 VStack(spacing: 0) {
                     ForEach(state.profiles) { profile in
@@ -58,6 +58,11 @@ struct RegisteredHostsSection: View {
         return url.port.map { "\(host):\($0)" } ?? host
     }
 
+    static func secondaryAddress(_ profile: RemoteHostProfile) -> String? {
+        let address = address(profile.baseURL)
+        return address == profile.label ? nil : address
+    }
+
     private func row(_ profile: RemoteHostProfile, state: ConnectionState, palette: AgentFlowPalette) -> some View {
         let isActive = state.activeProfile?.id == profile.id
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
@@ -65,10 +70,12 @@ struct RegisteredHostsSection: View {
                 .font(AgentFlowFont.ui.weight(.semibold))
                 .foregroundStyle(palette.fg)
                 .fixedSize(horizontal: false, vertical: true)
-            Text(Self.address(profile.baseURL))
-                .font(AgentFlowFont.monoXxs)
-                .foregroundStyle(palette.fg3)
-                .fixedSize(horizontal: false, vertical: true)
+            if let address = Self.secondaryAddress(profile) {
+                Text(address)
+                    .font(AgentFlowFont.monoXxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if isActive { StatusPill(text: "사용 중", tone: .done) }
             AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
                 if !isActive {

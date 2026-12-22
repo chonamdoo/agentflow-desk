@@ -122,7 +122,7 @@ public struct ProjectSessionView: View {
                             CardStateBadge(state: linkedCardState)
                         }
                         if let provider = session?.provider {
-                            KindTag(provider)
+                            KindTag(ComposerModelFormatters.providerDisplayName(provider))
                         }
                         if let model = session?.model {
                             KindTag(model)

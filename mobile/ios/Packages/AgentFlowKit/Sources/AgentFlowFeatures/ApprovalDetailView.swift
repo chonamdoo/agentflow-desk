@@ -2,10 +2,16 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
+extension ApprovalRequest {
+    var requesterName: String {
+        source == .sessionTool ? ComposerModelFormatters.providerDisplayName(botName) : botName
+    }
+}
+
 public struct ApprovalDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.locale) private var locale
-    private let approvalId: String
+    private let linkedApprovalId: String
     private let inbox: InboxStore
     private let sessionScope: MobileScope?
     private let estopActive: Bool
@@ -27,12 +33,14 @@ public struct ApprovalDetailView: View {
         estopActive: Bool = false,
         hostMode: HostMode? = nil
     ) {
-        self.approvalId = approvalId
+        self.linkedApprovalId = approvalId
         self.inbox = inbox
         self.sessionScope = sessionScope
         self.estopActive = estopActive
         self.hostMode = hostMode
     }
+
+    private var approvalId: String { inbox.state.canonicalApprovalId(linkedApprovalId) }
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -111,7 +119,7 @@ public struct ApprovalDetailView: View {
             HStack(spacing: AgentFlowSpace.u3) {
                 BotCharacterView(seed: approval.botId, state: .needsYou, size: 38, groundColor: palette.s1)
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                    Text(approval.botName)
+                    Text(approval.requesterName)
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
                     Text("\(approval.sessionTool == nil ? approval.actionClass.localizedLabelKo : approval.authorityTool) · \(Self.waitLabel(since: approval.createdAt))")
@@ -190,7 +198,7 @@ public struct ApprovalDetailView: View {
                     InlineNotice(tone: .needs, icon: "lock", title: "호스트 재개 대기 중", detail: "호스트가 재개되면 승인할 수 있습니다.")
                 }
             } else {
-                BotProseCard(agentName: approval.botName, text: approval.botExplanation)
+                BotProseCard(agentName: approval.requesterName, text: approval.botExplanation)
             }
 
             if approval.requiresBiometric {

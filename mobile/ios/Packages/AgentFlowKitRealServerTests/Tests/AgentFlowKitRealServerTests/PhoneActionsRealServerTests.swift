@@ -673,6 +673,16 @@ final class PhoneActionsRealServerTests: XCTestCase {
                 XCTAssertEqual(router.homePath, [.approval(approvalId: approval.id)])
             }
 
+            let serverId = try XCTUnwrap(approval.sessionTool?.approvalId)
+            XCTAssertNotEqual(serverId, approval.id)
+            let serverLink = AppRouter()
+            serverLink.handleDeepLink(try XCTUnwrap(URL(string: "agentflow://approval?approvalId=\(serverId)")))
+            serverLink.openPendingAppLink(connection: connection, bots: [], projects: [])
+            guard case .approval(let linkedId) = serverLink.homePath.last else {
+                return XCTFail("승인 링크가 열리지 않았습니다: \(serverLink.homePath)")
+            }
+            XCTAssertEqual(InboxState(approvals: pending).canonicalApprovalId(linkedId), approval.id)
+
             func decide(_ decision: ApprovalResolution, on repository: LiveAgentFlowRepository) async throws -> ApprovalOutcome {
                 try await repository.submitApprovalDecision(
                     approval: approval, decision: decision, biometricAttested: true, denialReason: decision == .deny ? "휴대폰에서 거절" : nil

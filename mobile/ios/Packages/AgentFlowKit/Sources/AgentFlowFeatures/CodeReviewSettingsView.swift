@@ -568,7 +568,7 @@ public struct CodeReviewSettingsView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("code-review-settings")
-        .confirmationDialog(
+        .alert(
             viewModel.pendingFloorConfirmation == .single
                 ? "독립 승인 하한을 단일(1)로 낮출까요?"
                 : "독립 승인 하한을 교차 제공자(2)로 복구할까요?",
@@ -576,7 +576,6 @@ public struct CodeReviewSettingsView: View {
                 get: { viewModel.pendingFloorConfirmation != nil },
                 set: { if !$0 { viewModel.pendingFloorConfirmation = nil } }
             ),
-            titleVisibility: .visible,
             presenting: viewModel.pendingFloorConfirmation
         ) { targetFloor in
             Button("확인", role: targetFloor == .single ? .destructive : nil) {

@@ -452,6 +452,7 @@ public struct BriefingView: View {
                 availableVersion: appUpdates?.state.availableSnapshot?.latestVersion,
                 activeHostLabel: connection.state.activeProfile?.label,
                 isConnected: isConnected,
+                needsAttention: isUnreachable || connection.state.requiresRepair,
                 onOpenUpdates: {
                     pendingDeviceUpdateAction = .openUpdates
                     deviceUpdateMenuPresented = false

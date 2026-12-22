@@ -1422,18 +1422,7 @@ public struct ConnectorHealthSummary: Identifiable, Codable, Sendable, Equatable
     }
 
     public var kindDisplayKo: String {
-        switch kind.lowercased() {
-        case "slack": return "Slack"
-        case "telegram": return "Telegram"
-        case "discord": return "Discord"
-        case "whatsapp": return "WhatsApp"
-        case "gmail": return "Gmail"
-        case "imap_smtp": return "IMAP / SMTP"
-        case "x": return "X"
-        case "threads": return "Threads"
-        case "linkedin": return "LinkedIn"
-        default: return kind
-        }
+        UserFacingCopy.channelName(kind)
     }
 
     public var transportLabelKo: String {

@@ -191,8 +191,14 @@ public enum UserFacingCopy {
             return "해당 카드를 찾을 수 없습니다."
         case "request_already_settled", "turn_not_active":
             return "이미 처리되었거나 답할 시간이 지난 요청입니다."
-        case "request_not_found", "session_not_found":
+        case "request_not_found":
             return "서버에서 해당 요청을 찾을 수 없습니다."
+        case "approval_not_found":
+            return "승인 요청을 찾을 수 없습니다. 이미 처리됐거나 만료됐을 수 있습니다."
+        case "session_not_found", "room_not_found":
+            return "대화를 찾을 수 없습니다. 삭제됐거나 다른 컴퓨터에 있는 대화일 수 있습니다."
+        case "bot_not_found":
+            return "봇을 찾을 수 없습니다. 삭제됐거나 다른 컴퓨터에 있는 봇일 수 있습니다."
         case "session_archived":
             return "보관된 대화에서는 처리할 수 없습니다."
         case "invalid_question_answer", "invalid_runtime_response":
@@ -279,6 +285,48 @@ public enum UserFacingCopy {
         case "ssh_attach": return "SSH 연결"
         case "bot": return "봇"
         default: return actor
+        }
+    }
+
+    public static func runStateLabelKo(_ rawState: String) -> String {
+        let state = rawState.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if let card = CardState(rawValue: state) { return card.localizedLabelKo }
+        switch state {
+        case "RUNNING", "STARTING", "TURN_ACTIVE": return "실행 중"
+        case "PENDING": return "대기 중"
+        case "WAITING_APPROVAL", "AWAITING_OWNER": return "승인 대기"
+        case "WAITING_HANDOFF", "WAITING_DELEGATION": return "다른 봇의 답을 기다리는 중"
+        case "WAITING_HUMAN_WALL": return "사람의 확인을 기다리는 중"
+        case "COMPLETED", "DONE", "DONE_VERIFIED": return "완료"
+        case "STOPPED", "INTERRUPTED", "HALTED", "HALTED_LOOP": return "멈춤"
+        case "HALTED_BUDGET": return "사용 한도에 닿아 멈춤"
+        case "FAILED", "ERROR": return "오류"
+        default: return "상태 확인 필요"
+        }
+    }
+
+    public static func channelName(_ kind: String) -> String {
+        switch kind.lowercased() {
+        case "slack": return "Slack"
+        case "telegram": return "Telegram"
+        case "discord": return "Discord"
+        case "whatsapp": return "WhatsApp"
+        case "gmail": return "Gmail"
+        case "imap_smtp": return "IMAP / SMTP"
+        case "x": return "X"
+        case "threads": return "Threads"
+        case "linkedin": return "LinkedIn"
+        default: return kind
+        }
+    }
+
+    public static func channelScopeLabelKo(_ rawScope: String) -> String {
+        switch rawScope.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "board:read": return "작업 현황 보기"
+        case "request:start": return "작업 요청"
+        case "action:approve": return "승인"
+        case "run:abort": return "실행 중단"
+        default: return "알 수 없는 권한"
         }
     }
 

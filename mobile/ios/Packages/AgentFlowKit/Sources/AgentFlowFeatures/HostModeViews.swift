@@ -210,7 +210,7 @@ public struct RemoteAliveCardView: View {
                                     Text(approval.title)
                                         .font(AgentFlowFont.ui.weight(.semibold))
                                         .foregroundStyle(palette.fg)
-                                    Text(approval.botName)
+                                    Text(approval.requesterName)
                                         .font(AgentFlowFont.xxxs)
                                         .foregroundStyle(palette.fg3)
                                 }

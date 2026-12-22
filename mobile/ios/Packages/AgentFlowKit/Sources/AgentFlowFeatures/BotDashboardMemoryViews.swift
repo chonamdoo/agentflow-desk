@@ -1377,13 +1377,12 @@ public struct BotDashboardSectionView: View {
                 }
             }
         }
-        .confirmationDialog(
+        .alert(
             confirmationTitle(for: pendingConfirmation),
             isPresented: Binding(
                 get: { pendingConfirmation != nil },
                 set: { if !$0 { pendingConfirmation = nil } }
             ),
-            titleVisibility: .visible,
             presenting: pendingConfirmation
         ) { action in
             switch action {
@@ -1944,13 +1943,12 @@ public struct BotDetailWorkspaceSheet: View {
                     onUnauthorized: onUnauthorized
                 )
             }
-            .confirmationDialog(
+            .alert(
                 workspaceConfirmationTitle(pendingConfirmation),
                 isPresented: Binding(
                     get: { pendingConfirmation != nil },
                     set: { if !$0 { pendingConfirmation = nil } }
                 ),
-                titleVisibility: .visible,
                 presenting: pendingConfirmation
             ) { action in
                 switch action {
@@ -2632,13 +2630,12 @@ public struct BotPageBundleViewerSheet: View {
                     Button("닫기") { dismiss() }
                 }
             }
-            .confirmationDialog(
+            .alert(
                 "문서 접근을 철회할까요?",
                 isPresented: Binding(
                     get: { pendingRevokePage != nil },
                     set: { if !$0 { pendingRevokePage = nil } }
                 ),
-                titleVisibility: .visible,
                 presenting: pendingRevokePage
             ) { page in
                 Button("접근 철회", role: .destructive) {

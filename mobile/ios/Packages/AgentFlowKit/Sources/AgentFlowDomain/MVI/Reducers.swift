@@ -75,6 +75,14 @@ public struct InboxState: Sendable, Equatable {
         acceptedDecisions[approvalId] ?? resolvedDecisions[approvalId]
     }
 
+    public func canonicalApprovalId(_ requestedId: String) -> String {
+        func isKnown(_ id: String) -> Bool {
+            approvals.contains { $0.id == id } || settledMessage(for: id) != nil
+        }
+        let toolId = ApprovalRequest.sessionToolId(requestedId)
+        return !isKnown(requestedId) && isKnown(toolId) ? toolId : requestedId
+    }
+
     fileprivate mutating func forgetSubmission(_ approvalId: String) {
         pendingSubmissionIds.remove(approvalId)
         pendingDecisions[approvalId] = nil

@@ -81,10 +81,10 @@ struct ChannelPairingsSectionView: View {
                 Spacer(minLength: AgentFlowSpace.u2)
                 KindTag(status.localizedLabelKo)
             }
-            Text("\(row.provider) · 권한 \(row.scopes.joined(separator: ", "))")
+            Text("\(UserFacingCopy.channelName(row.provider)) · 권한 \(row.scopes.map(UserFacingCopy.channelScopeLabelKo).joined(separator: ", "))")
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg3)
-            Text("만료: \(row.expiresAt)")
+            Text("만료: \(UserFacingCopy.formatIsoDateTimeKo(row.expiresAt))")
                 .font(AgentFlowFont.monoSmall)
                 .foregroundStyle(palette.fg3)
         }
@@ -102,10 +102,10 @@ struct ChannelPairingsSectionView: View {
                 Spacer(minLength: AgentFlowSpace.u2)
                 KindTag(status.localizedLabelKo)
             }
-            Text("\(row.provider) · 요청 권한 \(row.requestedScopes.joined(separator: ", "))")
+            Text("\(UserFacingCopy.channelName(row.provider)) · 요청 권한 \(row.requestedScopes.map(UserFacingCopy.channelScopeLabelKo).joined(separator: ", "))")
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg3)
-            Text("만료: \(row.expiresAt)")
+            Text("만료: \(UserFacingCopy.formatIsoDateTimeKo(row.expiresAt))")
                 .font(AgentFlowFont.monoSmall)
                 .foregroundStyle(palette.fg3)
         }
@@ -467,7 +467,7 @@ struct SettingsSignOutGate: View {
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
             }
-            .confirmationDialog("현재 호스트에서 로그아웃할까요?", isPresented: $confirmingSignOut, titleVisibility: .visible) {
+            .alert("현재 호스트에서 로그아웃할까요?", isPresented: $confirmingSignOut) {
                 Button("로그아웃", role: .destructive) {
                     guard !connection.state.isSigningOut else { return }
                     connection.send(.signOutThisDevice)
@@ -521,7 +521,7 @@ struct HarnessProgressSectionView: View {
                                 Spacer(minLength: AgentFlowSpace.u2)
                                 KindTag(run.source.localizedLabelKo)
                             }
-                            Text("\(run.provider) · \(run.state) · \(run.connected ? "연결됨" : "비연결")")
+                            Text("\(ComposerModelFormatters.providerDisplayName(run.provider)) · \(UserFacingCopy.runStateLabelKo(run.state)) · \(run.connected ? "연결됨" : "비연결")")
                                 .font(AgentFlowFont.xxs)
                                 .foregroundStyle(palette.fg2)
                             if let model = run.model, !model.isEmpty {

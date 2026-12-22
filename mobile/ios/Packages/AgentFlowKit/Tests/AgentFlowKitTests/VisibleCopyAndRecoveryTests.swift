@@ -181,4 +181,144 @@ final class VisibleCopyAndRecoveryTests: XCTestCase {
         XCTAssertEqual(RegisteredHostsSection.address(try XCTUnwrap(URL(string: "http://127.0.0.1:18821"))), "127.0.0.1:18821")
         XCTAssertEqual(RegisteredHostsSection.address(try XCTUnwrap(URL(string: "https://desk.ts.net"))), "desk.ts.net")
     }
+
+    func testToolApprovalIsFoundByTheServerIdBeforeAndAfterItIsSettled() {
+        let profile = RemoteHostProfile(id: "h", label: "Desk", baseURL: URL(string: "https://desk.ts.net")!, environmentId: "e")
+        let now = Date()
+        let approval = ApprovalRequest(
+            id: ApprovalRequest.sessionToolId("tapp-1"), cardId: nil, source: .sessionTool, botId: "s1", botName: "claude", runId: "s1",
+            actionId: "req-1", actionClass: .writeLocal, title: "Edit", authorityTool: "Edit", authorityTarget: "README.md",
+            payloadSha256: "hash", botExplanation: "{}", reversible: false, tainted: false, policyEpoch: 0,
+            createdAt: now, expiresAt: now.addingTimeInterval(60),
+            sessionTool: SessionToolBinding(host: profile, approvalId: "tapp-1", turnId: "t1", risk: "medium", mobileApprovable: true)
+        )
+        var state = InboxState(approvals: [approval])
+        XCTAssertEqual(state.canonicalApprovalId("tapp-1"), approval.id)
+        XCTAssertEqual(state.canonicalApprovalId(approval.id), approval.id)
+        XCTAssertEqual(state.canonicalApprovalId("tapp-2"), "tapp-2")
+        XCTAssertEqual(approval.requesterName, "Claude")
+
+        state = InboxState(acceptedMessages: [approval.id: "거절했습니다."])
+        XCTAssertEqual(state.canonicalApprovalId("tapp-1"), approval.id)
+        XCTAssertEqual(state.settledMessage(for: state.canonicalApprovalId("tapp-1")), "거절했습니다.")
+    }
+
+    func testDeviceMenuDoesNotCallAnUnreachableComputerConnected() {
+        let healthy = DeviceUpdateMenuSheet.connectionDetail(isConnected: true, needsAttention: false)
+        let unreachable = DeviceUpdateMenuSheet.connectionDetail(isConnected: true, needsAttention: true)
+        let missing = DeviceUpdateMenuSheet.connectionDetail(isConnected: false, needsAttention: false)
+        XCTAssertTrue(healthy.hasPrefix("연결됨"))
+        XCTAssertTrue(unreachable.hasPrefix("연결 확인 필요"))
+        XCTAssertTrue(missing.hasPrefix("오프라인"))
+    }
+
+    func testRegisteredComputerShowsItsAddressOnlyWhenTheNameDiffers() throws {
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:4100"))
+        let unnamed = RemoteHostProfile(id: "a", label: "127.0.0.1:4100", baseURL: url, environmentId: "e")
+        let named = RemoteHostProfile(id: "b", label: "작업실", baseURL: url, environmentId: "e")
+        XCTAssertNil(RegisteredHostsSection.secondaryAddress(unnamed))
+        XCTAssertEqual(RegisteredHostsSection.secondaryAddress(named), "127.0.0.1:4100")
+    }
+
+    func testPairingNetworkNamesAreKorean() {
+        for kind in [TransportKind.lan, .loopback, .external] {
+            XCTAssertNotNil(kind.displayLabel.range(of: "[가-힣]", options: .regularExpression), kind.displayLabel)
+        }
+    }
+
+    func testStoppedRoomSaysWhyTheMessageCannotBeSent() {
+        let stopped = RoomSummary(id: "r1", name: "방", mode: "coordinator", state: "HALTED_LOOP", memberCount: 2, maxHops: 4, haltReason: "manual_halt")
+        let open = RoomSummary(id: "r1", name: "방", mode: "coordinator", state: "IDLE", memberCount: 2, maxHops: 4)
+        XCTAssertEqual(RoomDetailView.stoppedRoomNotice(for: stopped)?.contains("다시 이어서 실행"), true)
+        XCTAssertNil(RoomDetailView.stoppedRoomNotice(for: open))
+        XCTAssertNil(RoomDetailView.stoppedRoomNotice(for: nil))
+    }
+
+    #if os(macOS)
+    func testFailedReleaseKeepsItsReasonWhenTheStatusIsReadAgain() async throws {
+        let desk = try await ScreenActionDesk()
+        desk.server.reply("GET /api/bots/status", #"{"estop":true,"estopEpoch":3}"#)
+        desk.server.reply(
+            "POST /api/bots/estop/release-challenge", #"{"biometricChallengeId":"c1","signingPayload":"payload"}"#
+        )
+        let store = AppStores.makeHaltStore(
+            estopRepo: desk.repository,
+            haltUseCase: GlobalHaltUseCase(
+                repository: desk.repository, signer: ScreenActionSigner(failure: .biometricFailed("Face ID 확인에 실패했습니다."))
+            ),
+            currentHost: { "desk" }
+        )
+        store.send(.refresh)
+        await waitForScreen("정지 상태") { store.state.statusKnown }
+        XCTAssertTrue(store.state.estop.active)
+        store.send(.beginReleaseStep1)
+        store.send(.advanceReleaseStep2)
+        store.send(.confirmRelease)
+        await waitForScreen("해제 실패") { store.state.errorMessage != nil }
+        let failed = store.state
+
+        let reads = desk.server.requests("GET /api/bots/status").count
+        store.send(.refresh)
+        await waitForScreen("다시 읽기") { desk.server.requests("GET /api/bots/status").count == reads + 1 }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(store.state.errorMessage, failed.errorMessage)
+        XCTAssertEqual(store.state.releaseStep, .step2Biometric)
+        XCTAssertEqual(desk.server.requests("POST /api/bots/estop"), [])
+    }
+    #endif
+
+    func testStatusReadsDoNotDisturbAReleaseInProgress() {
+        let reducer = GlobalHaltReducer()
+        let sending = GlobalHaltState(
+            estop: EstopState(active: true, estopEpoch: 3), releaseStep: .step2Biometric, isSubmitting: true, statusKnown: true
+        )
+        XCTAssertEqual(reducer.reduce(state: sending, intent: .statusLoaded(EstopState(active: true, estopEpoch: 3))).state, sending)
+        XCTAssertEqual(reducer.reduce(state: sending, intent: .statusFailed("끊김")).state, sending)
+
+        var failed = reducer.reduce(state: sending, intent: .failed("실패")).state
+        failed = reducer.reduce(state: failed, intent: .statusFailed("끊김")).state
+        XCTAssertEqual(failed.errorMessage, "실패")
+        XCTAssertEqual(failed.statusError, "끊김")
+
+        let releasedElsewhere = reducer.reduce(state: failed, intent: .statusLoaded(EstopState(active: false, estopEpoch: 4))).state
+        XCTAssertEqual(releasedElsewhere.releaseStep, .idle)
+        XCTAssertNil(releasedElsewhere.errorMessage)
+        XCTAssertNil(releasedElsewhere.statusError)
+
+        let stoppedAgain = reducer.reduce(state: failed, intent: .statusLoaded(EstopState(active: true, estopEpoch: 5))).state
+        XCTAssertEqual(stoppedAgain.releaseStep, .idle)
+        XCTAssertNil(stoppedAgain.errorMessage)
+    }
+
+    func testLinksToMissingTargetsExplainThemselvesInKorean() {
+        for code in ["bot_not_found", "session_not_found", "room_not_found", "approval_not_found"] {
+            let message = UserFacingCopy.refusalMessageKo(code: code, fallback: "No such target")
+            assertPlain(message)
+            XCTAssertFalse(message.contains(code), message)
+        }
+        let failed = BotLiveRunView.connectionLabel(.failed("AG-UI stream returned HTTP 404"))
+        assertPlain(failed)
+        XCTAssertFalse(failed.contains("AG-UI"), failed)
+        XCTAssertTrue(BotLiveRunView.connectionLabel(.failed("The request timed out.")).contains("시간이 초과"))
+    }
+
+    func testRunStatesAndChannelScopesAreKorean() {
+        for state in ["RUNNING", "running", "HALTED_LOOP", "HALTED_BUDGET", "WAITING_APPROVAL", "NEEDS_YOU", "completed", "SOMETHING_NEW"] {
+            assertPlain(UserFacingCopy.runStateLabelKo(state))
+        }
+        XCTAssertEqual(UserFacingCopy.runStateLabelKo("SOMETHING_NEW"), "상태 확인 필요")
+        for scope in ["board:read", "request:start", "action:approve", "run:abort", "other:scope"] {
+            assertPlain(UserFacingCopy.channelScopeLabelKo(scope))
+        }
+    }
+
+    func testRoomWorkingCardDoesNotShowTheRunId() throws {
+        let bot = BotSummary(
+            id: "b1", slug: "helper", displayName: "비서 봇", role: "도우미", state: .working, cardState: .working,
+            autonomyLevel: 1, policyEpoch: 0, pendingApprovals: 0, activeRunId: "run-7f3a"
+        )
+        let room = RoomSummary(id: "r1", name: "방", mode: "coordinator", state: "RUNNING", memberCount: 1, maxHops: 4)
+        let card = try XCTUnwrap(WorkingCardMapper.roomEntries(for: room, bots: [bot]).first)
+        XCTAssertFalse(card.steps.contains { $0.label.contains("run-7f3a") || ($0.detail ?? "").contains("run-7f3a") })
+    }
 }

@@ -1426,7 +1426,7 @@ public struct RoomDetailView: View {
             return tools
         }()
         let disabledComposerNotice: String? = {
-            guard !canCompose else { return nil }
+            guard !canCompose else { return Self.stoppedRoomNotice(for: room) }
             if estopActive { return "전체 정지 상태에서는 메시지를 보낼 수 없습니다." }
             if sessionScope == .readonly { return "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다." }
             if sessionScope == nil { return "Desk 연결을 확인한 뒤 메시지를 보낼 수 있습니다." }
@@ -1589,6 +1589,7 @@ public struct RoomDetailView: View {
                     onSelect: { store.send(.selectReplyTarget($0)) }
                 ),
                 footerLabel: resolvedWorkspaceFooter,
+                footerStyle: disabledComposerNotice == nil ? .workspace : .status,
                 textFieldIdentifier: "room-composer-field",
                 sendButtonIdentifier: "room-composer-send",
                 voiceButtonIdentifier: "room-composer-voice-mic",
@@ -1613,6 +1614,11 @@ public struct RoomDetailView: View {
     public nonisolated static func participantIntroCopy(memberCount: Int) -> String {
         let count = max(1, memberCount)
         return "\(count)명이 함께 보는 대화입니다. 답장할 봇은 아래에서 지정하세요."
+    }
+
+    nonisolated static func stoppedRoomNotice(for room: RoomSummary?) -> String? {
+        guard let room, room.isHalted, !room.isArchived, room.canResume else { return nil }
+        return "멈춘 대화입니다. '다시 이어서 실행'을 누른 뒤 보낼 수 있습니다."
     }
 
     public nonisolated static func isOfflineConnectionError(_ errorMessage: String?) -> Bool {
@@ -1698,7 +1704,7 @@ public struct RoomDetailView: View {
         let cardState: WorkingCardState = isLate ? .late : .running
         let stage = WorkingCardMapper.stage(forProgressPhase: progress.phase)
         let botName = progress.displayName ?? botById[progress.botId]?.displayName ?? progress.botId
-        let detailText = [progress.provider, progress.model]
+        let detailText = [progress.provider.map { ComposerModelFormatters.providerDisplayName($0) }, progress.model]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
