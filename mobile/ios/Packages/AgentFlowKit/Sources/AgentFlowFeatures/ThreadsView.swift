@@ -498,7 +498,7 @@ public struct ThreadsView: View {
                 pendingDeleteBot = nil
             }
         } message: { bot in
-            Text("\(bot.displayName) 봇을 삭제합니다. 이 작업은 되돌릴 수 없습니다.")
+            Text(UserFacingCopy.deleteBotConfirmMessage(botName: bot.displayName))
         }
         .onAppear {
             if connection.state.activeProfile != nil {
@@ -1548,7 +1548,7 @@ public struct BotLiveRunView: View {
             }
             Button("취소", role: .cancel) {}
         } message: {
-            Text("\(botName) 봇을 삭제합니다. 이 작업은 되돌릴 수 없습니다.")
+            Text(UserFacingCopy.deleteBotConfirmMessage(botName: botName))
         }
         .sheet(item: $workspaceSheetPresentation) { presentation in
             let canMutateDashboard = BotDashboardMemoryPolicy.canMutate(

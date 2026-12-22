@@ -296,6 +296,25 @@ final class CaptureDefectFixesTests: XCTestCase {
         XCTAssertFalse(UserFacingCopy.isOpaqueIdentifier("agentflow-desk"))
     }
 
+    func testDeleteBotConfirmMessageAvoidsDuplicateBotWord() {
+        XCTAssertEqual(
+            UserFacingCopy.deleteBotConfirmMessage(botName: "주간 보고 봇"),
+            "주간 보고 봇을 삭제합니다. 이 작업은 되돌릴 수 없습니다."
+        )
+        XCTAssertEqual(
+            UserFacingCopy.deleteBotConfirmMessage(botName: "리서치"),
+            "리서치 봇을 삭제합니다. 이 작업은 되돌릴 수 없습니다."
+        )
+        XCTAssertEqual(
+            UserFacingCopy.deleteBotConfirmMessage(botName: "   "),
+            "이 봇을 삭제합니다. 이 작업은 되돌릴 수 없습니다."
+        )
+        XCTAssertEqual(
+            UserFacingCopy.pauseThisBotScopeNotice(botName: "비서 봇"),
+            "비서 봇에만 적용합니다. 다른 봇은 그대로 작동합니다."
+        )
+    }
+
     #if os(macOS)
     @MainActor
     func testRoomCard409DoesNotForceCommittedStatus() async throws {
