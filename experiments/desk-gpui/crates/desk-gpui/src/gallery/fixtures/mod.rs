@@ -4,6 +4,7 @@ pub mod add_project_modal;
 pub mod af_start_modal;
 pub mod af_workflow_modal;
 pub mod agent_config_pane;
+pub mod attention_toast;
 pub mod automations_pane;
 pub mod banners_showcase;
 pub mod bot_avatars;

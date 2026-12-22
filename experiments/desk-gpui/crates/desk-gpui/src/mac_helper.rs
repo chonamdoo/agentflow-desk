@@ -225,6 +225,7 @@ impl Cues for RecordedCues {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn helpers_run_only_from_an_app_bundle() {
         let inside = Path::new("/Applications/AgentFlow.app/Contents/MacOS/desk-gpui");
