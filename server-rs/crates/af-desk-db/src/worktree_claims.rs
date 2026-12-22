@@ -172,6 +172,29 @@ struct ClaimedSessionRow {
     pr: Option<String>,
 }
 
+type PendingRetirementRow = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    bool,
+    bool,
+);
+
+type RetirementCandidateRow = (
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    bool,
+    bool,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    bool,
+);
+
 struct ClaimedPath {
     token: u64,
     stored: String,
@@ -395,6 +418,18 @@ fn ensure_ttl_eligible(
     Ok(())
 }
 
+type ClaimedSessionColumns = (
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    bool,
+    bool,
+    Option<String>,
+    String,
+    Option<String>,
+);
+
 fn claimed_session_row_on_conn(
     conn: &Connection,
     claim: &WorktreeRetirementClaim,
@@ -408,17 +443,7 @@ fn claimed_session_row_on_conn(
             "Worktree retirement claim is no longer active",
         ));
     }
-    let row: Option<(
-        Option<String>,
-        Option<String>,
-        String,
-        String,
-        bool,
-        bool,
-        Option<String>,
-        String,
-        Option<String>,
-    )> = conn
+    let row: Option<ClaimedSessionColumns> = conn
         .query_row(
             "SELECT worktree_path, project_id, worktree_origin, worktree_retire_state, \
              worktree_removed_at IS NOT NULL, archived_at IS NOT NULL, af_run, updated_at, pr \
@@ -585,16 +610,26 @@ pub(crate) fn ensure_session_worktree_available_on_conn(
     ensure_paths_not_retiring(&paths)
 }
 
+pub(crate) struct SessionWorktreeBinding<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) project_id: Option<&'a str>,
+    pub(crate) requested_worktree: Option<&'a str>,
+    pub(crate) path: &'a str,
+}
+
 pub(crate) fn record_worktree_identity_on_conn(
     conn: &Connection,
-    session_id: &str,
-    project_id: Option<&str>,
-    requested_worktree: Option<&str>,
-    path: &str,
+    binding: &SessionWorktreeBinding<'_>,
     forked_from: Option<&str>,
     now: &str,
     created: Option<&CreatedWorktree>,
 ) -> Result<(WorktreeOrigin, Option<String>), DbError> {
+    let &SessionWorktreeBinding {
+        session_id,
+        project_id,
+        requested_worktree,
+        path,
+    } = binding;
     if let Some(proof) = created {
         if session_id.starts_with(AF_SESSION_ID_PREFIX) {
             return Err(conflict(
@@ -937,14 +972,7 @@ impl DeskDb {
             });
         }
         self.with_write_tx(|tx| {
-            let row: Option<(
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                String,
-                bool,
-                bool,
-            )> = tx
+            let row: Option<PendingRetirementRow> = tx
                 .query_row(
                     "SELECT project_id, worktree_path, af_run, worktree_origin, \
                      archived_at IS NOT NULL, worktree_removed_at IS NOT NULL \
@@ -1021,19 +1049,7 @@ impl DeskDb {
             canonical,
         };
         let mut claim = self.with_write_tx(|tx| {
-            let row: Option<(
-                Option<String>,
-                Option<String>,
-                String,
-                String,
-                bool,
-                bool,
-                String,
-                Option<String>,
-                String,
-                Option<String>,
-                bool,
-            )> = tx
+            let row: Option<RetirementCandidateRow> = tx
                 .query_row(
                     &format!(
                         "SELECT worktree_path, project_id, worktree_origin, worktree_retire_state, \

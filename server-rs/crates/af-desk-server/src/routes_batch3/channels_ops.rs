@@ -1917,10 +1917,11 @@ async fn handle_signed_webhook(
             }
         }
     }
-    if !any_fresh && !any_dup {
-        if let Some(err) = last_err {
-            return db_error_response(err, &b1);
-        }
+    if !any_fresh
+        && !any_dup
+        && let Some(err) = last_err
+    {
+        return db_error_response(err, &b1);
     }
     if any_fresh {
         ctx.state.webhook_wake_notify.notify_one();

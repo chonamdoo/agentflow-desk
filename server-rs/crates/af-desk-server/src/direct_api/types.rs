@@ -319,6 +319,6 @@ pub enum DirectApiCallOutcome {
         response: DirectApiResponse,
         turn_pin: DirectApiTurnPin,
     },
-    Replayed(DirectApiCallRecord),
+    Replayed(Box<DirectApiCallRecord>),
     OverrunLocked(DirectApiCallRecord),
 }
