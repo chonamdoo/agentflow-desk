@@ -2954,6 +2954,10 @@ mod tests {
                         (SupportedProvider::Codex | SupportedProvider::Agy, true) => {
                             resumed_without_compaction_report[index]
                         }
+                        #[cfg(feature = "synthetic-provider")]
+                        (SupportedProvider::Synthetic, true) => {
+                            resumed_without_compaction_report[index]
+                        }
                     };
                     assert_eq!(
                         got, want,
