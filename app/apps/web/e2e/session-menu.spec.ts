@@ -99,5 +99,19 @@ test("archive a session from the sidebar, find it under archived, unarchive it",
     expect(await archivedCount(page, project)).toBe(before);
   });
 
+  await test.step("the archive dialog fits a phone-width screen", async () => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole("button", { name: /^(?:메뉴 열기|Open menu)$/ }).click();
+    await page
+      .getByTestId(`sidebar-project-task-delete-${started.sessionId}`)
+      .last()
+      .click({ force: true });
+    const dialog = page.getByTestId(`delete-task-dialog-${started.sessionId}`);
+    await expect(dialog.getByTestId("confirm-task-delete-btn")).toBeVisible();
+    expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+  });
+
   await api(page, "POST", `/sessions/${started.sessionId}/stop`, {});
 });

@@ -428,7 +428,7 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
             <AlertDialogHeader>
               <AlertDialogTitle>{t("sidebar.archiveChat")}</AlertDialogTitle>
               <AlertDialogDescription>
-                <strong className="block truncate font-semibold text-foreground">
+                <strong className="line-clamp-2 wrap-anywhere font-semibold text-foreground">
                   {task.title}
                 </strong>
                 {t("sidebar.archiveChatBody")}
