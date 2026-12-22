@@ -18,7 +18,7 @@
 - `src/bin/stream_fanout_model.rs`: 실시간 스트림 팬아웃(구독-선행 리플레이·페이지 배출·Lagged 복구), 단조 `estop_epoch`, `TerminalProgressGate`, 유한 봇 세마포어 4개 상태 기계(변이 18개)다.
 - `src/bin/delegation_model.rs`: 코딩 위임 종결 상태 기계(모델 16: 성질 17개, 변이 23개)와 일반 워크플로 `delegate_af` 대기·완료 검증 상태 기계(모델 16b, #2328: 성질 `W1`–`W7`, 변이 27개)다(`SPEC/CONTRACTS.md` §26.2·§26.3·§28, ADR-0033 WP-9).
 - `delegation_output.txt`: `delegation_model`의 출력이다.
-- `src/bin/swarm_board_model.rs`: PM 중심 멀티 프로바이더 스웜 보드 모델이다. 하위 모델 셋(17a 보드·소유권·입장 `B1`–`B9`, 17b 전역 스케줄러 `G1`–`G5`·`FL-L1`, 17c 홈 1:1 결속 `R1`–`R5`), 변이 56개, 겹침 확인 1개다.
+- `src/bin/swarm_board_model.rs`: PM 중심 멀티 프로바이더 스웜 보드 모델이다. 하위 모델 넷(17a 보드·소유권·입장 `B1`–`B9`, 17b 전역 스케줄러 `G1`–`G5`·`FL-L1`, 17c 홈 1:1 결속 `R1`–`R5`, 17d LSP 경고 `L1`–`L4`), 변이 56개, 겹침 확인 1개다.
 - `swarm_board_output.txt`: `swarm_board_model`의 출력이다.
 - `src/bin/policy_model.rs`: 유효 정책 결정 함수 모델(모델 18, `ADR-0035`)이다. 정지·프로바이더 끄기·모델 해석·권한 축소를 한 함수로 합친 결정표를 입력 전수(169,906,339개)로 검사한다(성질 `P1`–`P25`, 변이 92개).
 - `policy_model`의 `P4`는 소유자가 프로바이더를 켜거나 계정 기본 모델을 변경할 때 허용 목록을 갱신하는 경로를 포함한다. `1c4f682e0`에서 `write.rs`의 `apply_settings_patch_on_conn`·`append_account_default_model_on_conn`, `projects_settings.rs`·`providers_secrets.rs`의 HTTP 경로, `policy_provider_model_enforce_e2e.rs`의 소유자·비소유자 시험을 대조했다.
@@ -224,12 +224,8 @@ cargo test --release --manifest-path design/model/Cargo.toml --bin failover_mode
 
 ### 커버리지 기록 (`failover_model`, `coverage.tsv`)
 
-- `sync_commit`: 정본은 `design/model/coverage.tsv`다(이 판 `a209a7c74`).
-- 커버 대상 파일:
-  - `server-rs/crates/af-desk-db/src/settings.rs`
-  - `server-rs/crates/af-desk-server/src/account_failover.rs`
-  - `server-rs/crates/af-desk-server/src/bot_chat_runner.rs`
-  - `server-rs/crates/af-desk-server/tests/account_failover_bot_e2e.rs`
+- `sync_commit`: 정본은 `design/model/coverage.tsv`다.
+- 커버 대상 파일과 심볼: 정본은 `design/model/coverage.tsv`다.
 
 | 모델 동작 / 불변식 | 대응 코드 파일 및 함수 (`bfa3a9b51`) |
 |---|---|
@@ -365,7 +361,7 @@ L1의 공정성 가정(명시): (1) 서버는 결국 살아 있고 estop은 결�
 
 ## 스웜 보드 모델 (`src/bin/swarm_board_model.rs`, PM 스웜 WP-S1)
 
-프로젝트 PM이 코딩 슬라이스를 `af` run으로 내보내는 스웜 보드, 여러 프로젝트의 전역 슬롯 배분, 홈 메시지의 프로젝트 결속을 검증한다. Desk 쪽 조율 상태라 `abort_model`·`gates_model`과 분리하고 탐색기(`explore`, `found`, `report`)만 공유한다. WP-S2에서 깨우기·결속·보드 저장소를 구현했다: `orchestration/role_wake.rs`(단일 깨우기, estop 거부, `provenance` 검사, 공유 턴 상한), `orchestration/home_binding.rs`(결속·모호 카드·트리아지 페이지), `af-desk-db/src/pm_swarm.rs`(1회 소비 CAS, 슬롯 배정 Tx, 턴 기록 Tx 안의 estop·epoch 재확인). 슬롯 입장·범위 코어·공정 상한(`admission`, `scope_core`, `fair_limits`)은 WP-S3에서 만든다.
+프로젝트 PM이 코딩 슬라이스를 `af` run으로 내보내는 스웜 보드, 여러 프로젝트의 전역 슬롯 배분, 홈 메시지의 프로젝트 결속을 검증한다. Desk 쪽 조율 상태라 `abort_model`·`gates_model`과 분리하고 탐색기(`explore`, `found`, `report`)만 공유한다. WP-S2에서 깨우기·결속·보드 저장소를 구현했다: `orchestration/role_wake.rs`(단일 깨우기, estop 거부, `provenance` 검사, 공유 턴 상한), `orchestration/home_binding.rs`(결속·모호 카드·트리아지 페이지), `af-desk-db/src/pm_swarm.rs`(1회 소비 CAS, 슬롯 배정 Tx, 턴 기록 Tx 안의 estop·epoch 재확인). 슬롯 입장(`orchestration/fleet_runtime.rs`)·범위 코어(`swarm_scope_core.rs`)·정원 검사(`orchestration/fair_limits.rs`의 `check_attach`)도 구현됐다. 다만 `G2`·`FL-L1`을 지키는 `select_next_admission`·`burst_cap`은 `#[cfg(test)]` 전용이라 제품 경로에서 실행되지 않는다.
 
 ```sh
 cargo run --release --manifest-path design/model/Cargo.toml --bin swarm_board_model > /tmp/sb.txt; echo "rc=$?"
@@ -490,7 +486,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin completion_che
 - **검증 결과 (`completion_check_output.txt`)**: 757,521상태·1,730,880전이, 반례 0, 순환 0, 도달 가능성 29/29, 변이 검출 38/38.
 - **규칙 A·B·C, 미기록 재확인, 병합 항목**: 모델의 `Phase::AutoTurn`은 `retry_running`이다. 규칙 A는 `recorded_stop_event`의 `CheckRunning` 분기(`MutLiveCutLeavesChild`), 규칙 B·C는 `RESTART_CASES`(`SameBootMatch`, `DifferentBoot`, `RestoredCopy`, `SameBootWrongLstart`, `SameBootUnprovable`)로 검증한다. `Stop::UsageLimit`은 사건 시점에 기록하지 않고 `auto_start` 재확인만으로 막는다. `Stop::ProviderDisabled`, `Stop::PolicyDenied`(§30.2 순서 2a–7 거부 코드 병합), `Stop::ApprovalChanged`, 미기록 `Stop::ProjectPaused`, `RestoredCopy`의 `estop_epoch` 상승도 모두 `impl_stop` 없이 재확인만으로 방어해 각 변이가 실제 반례를 낸다(전체 대응표는 `ADR-0038` §5). `remote_host` 즉시 종료와 시작 시 코드 지문 실패는 모델 분기 밖이다.
 - **모델이 말하지 않는 것**: 명령 문자열의 해시 계산, 로그 8KB 자르기와 비밀 가리기, OS별 `boot_id`·`lstart` 실측 조회, `SIGTERM`→`SIGKILL` 유예 중 PID 재사용 재검증, SQLite 트랜잭션의 원자성, 화면 표시는 #2526 서버 시험과 화면 하위 이슈(`#2547`–`#2550`)의 시험이 검증한다. 모델은 "반환 횟수 증가와 자동 턴 넣기가 한 트랜잭션", "정지 처리기가 열린 연쇄에 정지 사유를 같은 트랜잭션으로 기록"을 원자 전이로 가정한다.
-- **구현 동기화 상태**: `coverage.tsv`의 `sync_commit` `3f39b2320`은 구현 전 기준점이다. #2526 병합 뒤 일치를 확인한 SHA와 새 심볼로 갱신한다.
+- **구현 동기화 상태**: `coverage.tsv`의 `sync_commit` `cf93c0a41`은 구현 전 기준점이다(`2ec69ce8a`는 가시성 축소만 수행). #2526 병합 뒤 일치를 확인한 SHA와 새 심볼로 갱신한다.
 
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
 
@@ -504,34 +500,48 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 
 로컬 커버 파일·함수와 외부 경계의 전체 목록은 `coverage.tsv`가 정본이다. 아래 표는 `main` `cf93c0a41` 기준 요약이다.
 
+**커버리지 기준**: 모델의 모든 전이와 변이마다, 그 가드를 정의한 제품 파일과 심볼을 등록한다. 상태를 제약하는 마이그레이션(테이블·열·`UNIQUE`·트리거)도 등록한다. 가드를 부르기만 하는 파일(예: `af-desk-server/src/server.rs`의 부팅 호출)은 등록하지 않는다. `check_model_drift`는 등록된 파일만 비교하므로, 빠진 파일은 스스로 찾지 못한다. 규칙과 파일의 대응은 사람이 대조한다.
+
+`cf93c0a41`에서 모델 21개의 변이 749개를 모두 대조했다. 모델은 규칙을 검사하지만 제품에서 그 규칙이 실행되지 않는 곳은 다음과 같다.
+
+| 모델 | 규칙 | 제품 상태 |
+|---|---|---|
+| `swarm_board_model` | `G2`, `FL-L1` | `select_next_admission`·`burst_cap`·`select_next_pm_admission`이 `#[cfg(test)]` 전용이다. 제품은 `check_attach`의 정원과 보류만 검사한다. |
+| `review_gate_model` | 슬롯 `R1`–`R11` | 후보 선택·시도 채택·라운드 유지 함수(`select_slot_reviewer_candidate` 등)는 `af-policy`에만 있고 서버 호출처가 없다. |
+| `factory_loop_model` | `I5` | 제품에 자동 병합이 없다(`is_auto_merge_eligible`은 항상 `false`). |
+| `delegation_model` | `T1` 소유자 예외 | 예외 대기와 1회용 소비가 코드에 없다. |
+| `policy_model` | `P10` | 사람이 따르는 절차라 제품 코드가 없다. |
+| `direct_api_call_model` | 호출 전체 | `#2421` 미병합이라 `DirectApiCallExecutor`의 제품 호출처가 없다. |
+| `completion_check_model` | 전체 | `#2526` 미병합이라 구현 전이다. |
+
 | 모델 | `sync_commit` | 상태 |
 |---|---|---|
 | `abort_model` | `cf93c0a41` | `2e99bd540`·`6a7a04a03`는 `start`/`pm-start` 기능 탐지와 `FeatureSupport` import 이동만 다루며 중단 명령 조립 규칙은 같다. |
 | `gates_model` | `cf93c0a41` | `0b63dfd1f`가 `boot_hold.rs` 차단 시작 경로에 스웜 배치 `approve`/`retry`를 추가해 부팅 보류 차단을 유지·강화했다. `7f55c340d`는 D2 복구 시험만 추가했다. |
 | `qa_lease_model` | `cf93c0a41` | `248c86368`는 미사용 래퍼 제거와 시험 전용 가시성 축소뿐이며 임대 전이는 같다. |
 | `custom_workflow_model` | `cf93c0a41` | `2e99bd540`는 읽기 전용 단계 ID 조회 보조 함수만 추가했다. |
-| `review_gate_model` | `bfa3a9b51` | #2341 M18 로컬 리뷰어 실행 시도 예산 분리 모델 추가(`coverage.tsv:6`은 신규 `drift` 방지를 위해 기존 `bfa3a9b51` 게이트 범위 유지; `#2342`/`#2343` 병합 시 신규 파일·심볼 추가와 `sync_commit` 상향 예정. `review_gate_output.txt`: M18 502,359상태·1,067,276전이·반례 0·도달 가능성 9/9·변이 9/9, 게이트 4,890상태·21,751전이·I1–I10·변이 10/10, 슬롯 변이 9/9) |
+| `review_gate_model` | `cf93c0a41` | #2341 M18 로컬 리뷰어 실행 시도 예산 분리 모델과 `signed_readiness.rs`(`MAX_EXECUTION_ATTEMPTS`, `MAX_TOTAL_EXECUTIONS`, `HISTORY_SCHEMA`)·`af-desk-tools/src/verify_change.rs`(`verify_managed_history_file`, `verify_with_managed`)를 `coverage.tsv`에 등록했다(`review_gate_output.txt`: M18 502,359상태·1,067,276전이·반례 0·도달 가능성 9/9·변이 9/9, 게이트 4,890상태·21,751전이·I1–I10·변이 10/10, 슬롯 변이 9/9). M18 규칙을 실행하는 `tools/local-verification/verify.mjs`와 슬롯 규칙의 `af-policy` `review_policy.rs`·`review_quota.rs`·`review_entitlement.rs`·`review_round.rs`도 커버한다. |
 | `factory_loop_model` | `cf93c0a41` | `bd5f04491`(#2513)의 증거 철회·정지 재확인 모델에 `cf268c1b5`(#2543) `loop_task.rs` `mid_pass_stop` 재확인이 반영됐다. `0913b9968`은 M18 서명 이력 검증을 추가했다(345,664상태·1,478,212전이·반례 0·변이 40/40). |
-| `failover_model` | `cf93c0a41` | `4d8ba9076`는 폐기된 자동 전환 설정 쓰기를 거절하고 `41e7e4f33`는 `auth_generation`을 전파한다. `F1`–`F8` 불변식은 같다. |
+| `failover_model` | `cf93c0a41` | `4d8ba9076`는 폐기된 자동 전환 설정 쓰기를 거절하고 `41e7e4f33`는 `auth_generation`을 전파한다. `provider_headroom.rs`·`multi_account.rs`·마이그레이션 2종을 `coverage.tsv`에 보강했다. `F1`–`F8` 불변식은 같다. |
 | `resume_reseed_model` | `cf93c0a41` | `6c1402547`(#2512)가 `complete_bot_chat_message_and_rotate_resume`에 `expected_estop_epoch` 검증을 추가해 모델의 `epoch_guard`와 일치한다. |
-| `stream_fanout_model` | `cf93c0a41` | `13f234b94`가 미사용 `Batch4State::publish_records`를 제거해 `coverage.tsv`를 `sync_db_events_and_notify`·`Batch4State::publish_event`로 갱신했다. `normalize_session_event_payload` 역할 필터는 같다. |
-| `session_failover_model` | `cf93c0a41` | `a4b81ad0d`(#2480)·`568ad4440`(#2516)가 여유 계정 추천 격리(`F9`)와 세션 생성 직전 재확인을 반영했다. `41e7e4f33`·`4d8ba9076`은 `auth_generation` 전파와 폐기 설정 거절이다. |
-| `delegation_model` | `cf93c0a41` | `468f8cd9e`(#2336)·`c80b70d83`(#2337)·`7e3974a51`(#2518)가 `workflow_af_delegations`·`DONE_VERIFIED`·정의 변경 시 소비된 `delegate_af` 인계 무효화를 반영했다(모델 16b `DEF_RECREATE`·`W3`와 일치). |
-| `swarm_board_model` | `cf93c0a41` | `6b7286821`(#2506)·`0b63dfd1f`(#2514)가 단일 트랜잭션 계획 승인·소비, 배치 전체 검증, `host_boot_hold` 차단을 반영했다. |
-| `policy_model` | `cf93c0a41` | `7476c46bd`·`152f71a41`은 `SettingsWriter` 3단 권한과 opt-in 정책을, `a4b81ad0d`는 클라이언트 `headroomSelectionConfirmed` 제거를 추가했다. `P1`–`P25` 불변식은 같다. |
-| `project_materials_model` | `cf93c0a41` | 누락됐던 `project_materials.rs`(`verify_material_ref_for_send`)와 `bot_result_checklists.rs`(`handle_bot_result_checklist_route`·`get_bot_result_checklist`·`upsert_bot_result_checklist_item`)를 `coverage.tsv`에 추가했다. `1fb49ff40` 이후 자료 권한·재검증·체크리스트 규칙은 같다. |
+| `stream_fanout_model` | `cf93c0a41` | `13f234b94`가 미사용 `Batch4State::publish_records`를 제거해 `coverage.tsv`를 `sync_db_events_and_notify`·`Batch4State::publish_event`로 갱신하고 `realtime-socket.ts`(`normalizeServerMessage`)를 추가했다. `normalize_session_event_payload` 역할 필터는 같다. |
+| `session_failover_model` | `cf93c0a41` | `a4b81ad0d`(#2480)·`568ad4440`(#2516)가 여유 계정 추천 격리(`F9`)와 세션 생성 직전 재확인을 반영해 `provider_headroom.rs`·`features/read_api/usage.rs`·`multi_account.rs`·마이그레이션 2종을 `coverage.tsv`에 추가했다. `41e7e4f33`·`4d8ba9076`은 `auth_generation` 전파와 폐기 설정 거절이다. |
+| `delegation_model` | `cf93c0a41` | `468f8cd9e`(#2336)·`c80b70d83`(#2337)·`7e3974a51`(#2518)가 `workflow_af_delegations`·`DONE_VERIFIED`·정의 변경 시 소비된 `delegate_af` 인계 무효화를 반영했다(모델 16b `DEF_RECREATE`·`W3`와 일치). `20261222010000_workflow_af_delegations/migration.sql`을 추가하고 테스트 전용 `create_af_delegation`을 `create_af_delegation_inner`로 교체했다. |
+| `swarm_board_model` | `cf93c0a41` | `6b7286821`(#2506)·`0b63dfd1f`(#2514)가 단일 트랜잭션 계획 승인·소비, 배치 전체 검증, `host_boot_hold` 차단을 반영했다. 주석/테스트 전용 심볼 4개를 운영 심볼(`compute_project_scope_status_for_board`, `authorize_role_wake_with_host_mode`, `authorize_session_turn_with_host_mode`, `consume_bound_binding_on_conn`)로 교체하고 스웜 마이그레이션 2종을 추가했다. |
+| `policy_model` | `cf93c0a41` | `7476c46bd`·`152f71a41`은 `SettingsWriter` 3단 권한과 opt-in 정책을, `a4b81ad0d`는 클라이언트 `headroomSelectionConfirmed` 제거를 추가했다. `settings_contract.rs`·`20261222020000_rate_limit_window_auth_scope/migration.sql`을 추가했다. `P1`–`P25` 불변식은 같다. |
+| `project_materials_model` | `cf93c0a41` | 누락됐던 `project_materials.rs`(`verify_material_ref_for_send`), `bot_result_checklists.rs`(`handle_bot_result_checklist_route`·`get_bot_result_checklist`·`upsert_bot_result_checklist_item`), `20261214010000_bot_result_checklist_items/migration.sql`을 `coverage.tsv`에 추가했다. `1fb49ff40` 이후 자료 권한·재검증·체크리스트 규칙은 같다. |
 | `room_delivery_model` | `cf93c0a41` | `rooms.rs` 요약 필드·`room_runner.rs` `auth_generation` 전파·`bots_platform.rs` 위임 조회 필터·테스트 가시성 변경뿐이며 답장 전달 규칙은 같다. |
 | `room_sender_model` | `cf93c0a41` | `rooms.rs` 요약 필드·`room_runner.rs` `auth_generation` 전파·`bots_platform.rs` 위임 조회 필터·테스트 가시성 변경뿐이며 발신자·보류 규칙은 같다. |
-| `personal_access_model` | `cf93c0a41` | `72890652d`는 기기 탐색 API(`recheck_discovery_permits`)를 추가했고 `browser_live/mod.rs`는 테스트 헬퍼 가시성만 좁혔다. 기존 개인 계정 모델 불변식은 같다. |
-| `worktree_retirement_model` | `cf93c0a41` | `3b0e1da7f`(#2325)·`584532b58`(#2326)·`a0884550d`(#2517)가 §49 출처·회수 상태·TTL 삭제 직전 재확인(`ensure_ttl_eligible`)을 반영했다. |
+| `personal_access_model` | `cf93c0a41` | `72890652d`는 기기 탐색 API(`recheck_discovery_permits`)를 추가했고 `browser_live/mod.rs`는 테스트 헬퍼 가시성만 좁혔다. DB·서버 `personal_access.rs`를 `coverage.tsv`에 추가했다. 기존 개인 계정 모델 불변식은 같다. |
+| `worktree_retirement_model` | `cf93c0a41` | `3b0e1da7f`(#2325)·`584532b58`(#2326)·`a0884550d`(#2517)가 §49 출처·회수 상태·TTL 삭제 직전 재확인(`ensure_ttl_eligible`, `claimed_session_row_on_conn`)을 반영했다. 마이그레이션 2종(`20261108041036_session_worktree_cleanup`, `20261222010000_session_worktree_origin`)을 추가했다. |
 | `workflow_predicate_model` | `cf93c0a41` | `94419b85c`(#2333)·`a1aab8bc2`(#2334)·`109270d5f`(#2335)·`3ada2ee2a`(#2515)가 엄격 조건식 검증과 `decide_rule` 이동 번호 오류 거절을 반영했다. |
-| `direct_api_call_model` | `cf93c0a41` | `1bd0f5817`(#2496)가 `DirectApiBindingStore`·`direct_api_ledger.rs`(`DirectApiCallLedger`)를 추가해 `coverage.tsv`에 반영했다. |
-| `completion_check_model` | `cf93c0a41` | `2ec69ce8a`는 `resolve_provider_binary`·`subtool_calls_server`·`spawn_spec`의 가시성 축소뿐이며 동작은 같다. |
+| `direct_api_call_model` | `cf93c0a41` | `#2419`(`1bd0f5817`) `DirectApiBindingStore`·`direct_api_ledger.rs`(`DirectApiCallLedger`)와 `#2420`(`e16c4bbe7`) `direct_api/{executor,policy,transport,pricing,anthropic_messages,openai_responses,google_generate_content,types}.rs` 및 마이그레이션 3종(`20261215090000_direct_api_harness_ids`, `20261218090000_provider_account_key_registrations`, `20261222030000_direct_api_call_ledger`)을 대조해 `coverage.tsv`에 추가했다. **`#2421` 실전 배선은 아직 미병합이다.** |
+| `completion_check_model` | `cf93c0a41` | 구현 전 기준점(`#2526` 미병합). `2ec69ce8a`는 `resolve_provider_binary`·`subtool_calls_server`·`spawn_spec`의 가시성 축소뿐이며 동작은 같다. |
 
 ## Rust 모델(pstack) 작성·유지 절차
 
 1. **실제 코드 먼저 확인**: 새 모델을 만들거나 기존 모델을 고칠 때는 추정하지 않고 대응하는 실제 Rust 파일·함수·분기 조건을 먼저 읽는다.
-2. **커버리지 기록과 `sync_commit` 갱신**: 모델이 다루는 로컬 파일·함수를 `design/model/coverage.tsv`와 이 `README.md`에 함께 적고, 외부 저장소(`agentFlow`) 코드는 `external_repo:` 접두사로 경계를 명시한다. `sync_commit`은 모델과 실제 코드가 일치함을 확인한 커밋 SHA로 기록한다.
+2. **커버리지 기록과 `sync_commit` 갱신**: 모델의 모든 전이·변이마다 가드를 정의한 로컬 파일·함수와 상태를 제약하는 마이그레이션을 `design/model/coverage.tsv`와 이 `README.md`에 함께 적고, 외부 저장소(`agentFlow`) 코드는 `external_repo:` 접두사로 경계를 명시한다. `sync_commit`은 모델과 실제 코드가 일치함을 확인한 커밋 SHA로 기록한다.
 3. **성질 비약화 및 변이 검증**: 안전성·활성 성질을 약하게 만들거나 skip하지 않는다. 새 가드를 추가하면 해당 가드를 끄는 변이(mutation)를 함께 넣어 기대한 반례가 실제로 검출되는지 확인한다.
 4. **반례의 실제 코드 재현**: 모델 탐색에서 반례가 나오면 곧바로 버그로 단정하지 않고, 먼저 실제 코드에 대한 재현 테스트로 리플레이해 진짜 결함인지 모델 추상화 오차인지 판별한다.
 5. **드리프트 점검**: 커버 대상 파일을 변경한 뒤에는 `cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift`를 실행한다. `"verification drift vs. code change"`가 출력되면 변경 diff를 검토해 모델을 갱신(또는 불변식 유지 확인)하고 전수 탐색·변이 검증을 다시 통과시킨 뒤 `sync_commit`을 올린다.
