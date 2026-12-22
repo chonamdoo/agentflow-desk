@@ -151,6 +151,7 @@ STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "batch3_sessions_bots"
   "batch4_realtime_cutover"
   "bot_approvals_g10_e2e"
+  "bot_tool_approval_execute_e2e"
   "bot_channel_owner_only"
   "bot_runtime_4axis_routes"
   "bot_skill_health_api"
