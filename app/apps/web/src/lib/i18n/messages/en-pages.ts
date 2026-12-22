@@ -198,6 +198,7 @@ export const enPages = {
   "inbox.pullRequest": "Pull request",
   "inbox.agentReportUnverified": "Agent report · unverified",
   "inbox.resolved": "Resolved {ago}",
+  "inbox.group.work": "From your tasks",
   "inbox.group.approval": "Approvals",
   "inbox.group.question": "Questions",
   "inbox.group.spec_approval": "Specs to approve",

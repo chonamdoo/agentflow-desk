@@ -98,6 +98,14 @@ test("a plan is approved, answered and sent from the PM conversation", async ({ 
       await expect(target).toHaveCount(0, { timeout: 30_000 });
     };
 
+    await expect(card("result", "포스터 시안을 골라 주세요")).toBeVisible({ timeout: 30_000 });
+    await page.goto(`${server.url}/inbox`);
+    const waiting = page.getByTestId("inbox-work-requests");
+    await expect(waiting.getByRole("button")).toHaveCount(0);
+    await waiting.getByRole("link", { name: /포스터 시안을 골라 주세요/ }).click();
+    await expect(page).toHaveURL(/\/sessions\//);
+    await expect(card("result", "포스터 시안을 골라 주세요")).toBeVisible();
+    await page.goto(`${server.url}/projects/${project.id}/pm`);
     await press("result", "포스터 시안을 골라 주세요", "차가운 색 고르기");
     await expect.poll(() => state("poster")).toEqual(["done", null]);
     await press("result", "문구를 확인해 주세요", "승인");

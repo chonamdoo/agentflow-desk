@@ -3,6 +3,7 @@ import { z } from "zod";
 export const WORK_TASKS_SCHEMA = "desk-work-tasks/1";
 export const WORK_TASKS_CAPABILITY = "sessions.pm_work_tasks";
 export const WORK_TASK_PURPOSE = "work_task";
+export const WORK_REQUEST_PREFIX = "wreq-";
 export const WORK_TASKS_ACTIVE_CODE = "work_tasks_active";
 export const WORK_TASK_DONE_CODE = "task_already_done";
 

@@ -9,8 +9,7 @@ import {
 } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { InboxEntry } from "@/components/inbox/inbox-entry";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useStartFresh } from "@/components/orchestration/start-fresh";
 import { GeneralFeatureControls } from "@/components/settings/feature-controls";
 import { WorkPreview } from "@/components/work/work-preview";
@@ -21,6 +20,7 @@ import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { httpWorkTasksApi } from "@/lib/api/work-tasks-api";
 import { type MessageParams, translate } from "@/lib/i18n";
+import { InboxPage } from "@/routes/inbox";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 import { serverSample } from "./work-tasks-fixture";
@@ -57,37 +57,55 @@ function StartFreshProbe({ session }: { session: Session }) {
 }
 
 beforeEach(() => act(() => useLocaleStore.getState().setLanguage("en")));
+afterEach(() => vi.unstubAllGlobals());
 
 describe("work tasks outside the panel", () => {
-  it("answers a task's request from the review screen", async () => {
+  it("lists a task's request in the review screen without a way to approve it there", async () => {
     const { client, pm } = await splitClient();
     const snapshot = await client.getSnapshot();
     const task = (await client.workTasks?.board(pm.id))?.tasks.find(
       (entry) => entry.ref === "copy",
     );
     const session = snapshot.sessions.find((entry) => entry.id === task?.sessionId);
-    if (!session || !isWorkTaskSession(session)) throw new Error("expected a task session");
-    const respond = vi.spyOn(client, "respond");
+    if (!session || !isWorkTaskSession(session) || !task?.request) {
+      throw new Error("expected a task session");
+    }
+    const resolveInbox = vi.spyOn(client, "resolveInbox");
     const item = {
       ...snapshot.inbox[0],
-      id: "inbox-work",
-      kind: "question",
+      id: task.request.id,
+      requestId: task.request.id,
+      kind: "approval",
       title: "문구 확인",
       body: null,
       sessionId: session.id,
       projectId: session.projectId,
       itemId: null,
       pr: null,
+      issue: null,
       status: "open",
     } as unknown as InboxItem;
-    renderWithClient(<InboxEntry item={item} />, client, { withRouter: true });
-    fireEvent.click(await screen.findByRole("button", { name: t("work.approve") }));
-    await waitFor(() =>
-      expect(respond).toHaveBeenCalledWith(session.id, task?.request?.id, {
-        kind: "approval",
-        decision: "allow_once",
-      }),
+    const archived = snapshot.sessions.map((entry) =>
+      entry.id === pm.id ? { ...entry, archivedAt: new Date().toISOString() } : entry,
     );
+    vi.spyOn(client, "getSnapshot").mockResolvedValue({
+      ...snapshot,
+      inbox: [item],
+      sessions: archived,
+    });
+    vi.spyOn(client, "listConflicts").mockResolvedValue([]);
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ approvals: [] })));
+    renderWithClient(<InboxPage focusItemId={item.id} />, client, { withRouter: true });
+    const group = await screen.findByTestId("inbox-work-requests");
+    expect(group.textContent).toContain(t("inbox.group.work"));
+    expect(within(group).queryAllByRole("button")).toEqual([]);
+    expect(screen.queryByText(t("work.approve"))).toBeNull();
+    expect(screen.queryByTestId("inbox-inspector")).toBeNull();
+    expect(await screen.findByText(t("inbox.waitingMeta", { count: 1 }))).toBeTruthy();
+    const row = within(group).getByRole("link", { name: /문구 확인/ });
+    expect(row.closest("li")?.dataset.focused).toBe("true");
+    expect(row.getAttribute("href")).toBe(`/sessions/${session.id}`);
+    expect(resolveInbox).not.toHaveBeenCalled();
   });
 
   it.each([

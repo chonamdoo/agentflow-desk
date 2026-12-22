@@ -1,4 +1,9 @@
-import { type InboxItem, type InboxItemKind, inboxWaitsOnYou } from "@codeden/contracts";
+import {
+  type InboxItem,
+  type InboxItemKind,
+  inboxWaitsOnYou,
+  WORK_REQUEST_PREFIX,
+} from "@codeden/contracts";
 
 export type InboxFilter = "all" | "asks" | "reviews" | "problems";
 
@@ -53,6 +58,19 @@ export function recentInboxItems(items: InboxItem[], filter: InboxFilter): Inbox
         (filter === "all" || GROUPS.some((g) => g.id === item.kind && g.filter === filter)),
     )
     .slice(0, 5);
+}
+
+export type WorkRequestItem = InboxItem & { sessionId: string };
+
+export const isWorkRequestItem = (item: InboxItem): item is WorkRequestItem =>
+  item.id.startsWith(WORK_REQUEST_PREFIX) && Boolean(item.sessionId);
+
+export function openWorkRequests(items: InboxItem[], filter: InboxFilter): WorkRequestItem[] {
+  if (filter !== "all" && filter !== "asks") return [];
+  return items
+    .filter(isWorkRequestItem)
+    .filter((item) => item.status === "open")
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 }
 
 export function isAfInboxItem(item: Pick<InboxItem, "id"> & { resolution?: unknown }): boolean {

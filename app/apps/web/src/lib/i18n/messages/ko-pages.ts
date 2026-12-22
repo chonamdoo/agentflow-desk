@@ -198,6 +198,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "inbox.pullRequest": "풀 리퀘스트",
   "inbox.agentReportUnverified": "에이전트 보고 · 미검증",
   "inbox.resolved": "{ago}에 해결됨",
+  "inbox.group.work": "작업에서 확인할 일",
   "inbox.group.approval": "승인 요청",
   "inbox.group.question": "질문",
   "inbox.group.spec_approval": "스펙 승인",

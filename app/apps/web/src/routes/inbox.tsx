@@ -24,6 +24,7 @@ import {
   InboxEntry,
   inboxEntryId,
 } from "@/components/inbox/inbox-entry";
+import { WorkInboxRow } from "@/components/inbox/work-inbox-row";
 import { ConflictCard } from "@/components/project/conflict-card";
 import { AuthoritySummary } from "@/components/ui/authority";
 import { Badge } from "@/components/ui/badge";
@@ -39,6 +40,8 @@ import {
   type InboxFilter,
   inboxCounts,
   isAfInboxItem,
+  isWorkRequestItem,
+  openWorkRequests,
   recentInboxItems,
   splitForDismiss,
 } from "@/lib/inbox";
@@ -461,7 +464,11 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const lastSelectTriggerRef = useRef<HTMLElement | null>(null);
   const conflicts = useQuery({ queryKey: ["conflicts"], queryFn: () => client.listConflicts() });
   const conflictList = conflicts.data ?? [];
-  const groups = groupInbox(items, filter);
+  const workRequests = openWorkRequests(items, filter);
+  const groups = groupInbox(
+    items.filter((item) => !isWorkRequestItem(item)),
+    filter,
+  );
   const counts = inboxCounts(items, conflictList.length);
   const resolved = recentInboxItems(items, filter);
   const countKnown = (f: InboxFilter) =>
@@ -470,7 +477,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const conflictsShown = conflictFilters.has(filter);
   const showConflicts = conflictsShown && conflictList.length > 0;
   const showApprovalsError = conflictsShown && approvalsFailed;
-  const nothingListed = groups.length === 0 && !showConflicts;
+  const nothingListed = groups.length === 0 && workRequests.length === 0 && !showConflicts;
   const body =
     !loaded || (nothingListed && conflictsShown && (conflicts.isPending || approvalsLoading))
       ? "loading"
@@ -508,7 +515,9 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
     focusItemId !== undefined &&
     [
       ...(body === "list" && showConflicts ? conflictList.map((c) => c.id) : []),
-      ...(body === "list" ? groups.flatMap((g) => g.items.map((i) => i.id)) : []),
+      ...(body === "list"
+        ? [...workRequests, ...groups.flatMap((g) => g.items)].map((i) => i.id)
+        : []),
       ...resolved.map((i) => i.id),
     ].includes(focusItemId);
 
@@ -570,7 +579,9 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
           icon={<Inbox />}
           title={t("inbox.title")}
           meta={meta}
-          actions={<DismissView items={viewItems} alsoStaying={viewConflicts} />}
+          actions={
+            <DismissView items={viewItems} alsoStaying={[...workRequests, ...viewConflicts]} />
+          }
         />
       )}
       <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
@@ -684,6 +695,23 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                           </div>
                         ))}
                       </div>
+                    </section>
+                  )}
+                  {workRequests.length > 0 && (
+                    <section data-testid="inbox-work-requests">
+                      <SectionLabel className="mb-3">
+                        {t("inbox.group.work")} · {workRequests.length}
+                      </SectionLabel>
+                      <ul className="flex flex-col gap-[var(--s1u)]">
+                        {workRequests.map((item) => (
+                          <WorkInboxRow
+                            key={item.id}
+                            item={item}
+                            sessionId={item.sessionId}
+                            focused={item.id === focusItemId}
+                          />
+                        ))}
+                      </ul>
                     </section>
                   )}
                   {groups.map((g) => (
