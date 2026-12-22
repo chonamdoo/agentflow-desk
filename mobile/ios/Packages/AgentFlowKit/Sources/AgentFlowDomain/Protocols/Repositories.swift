@@ -609,6 +609,7 @@ public enum DeskSessionEvent: Sendable, Equatable {
     case terminal(sessionId: String, turnId: String? = nil)
     case resync(sessionId: String)
     case subagentUpdated(sessionId: String, subagent: SessionObservedSubagent)
+    case workTasksUpdated(sessionId: String, revision: String?)
     case disconnected(sessionId: String)
 }
 

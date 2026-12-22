@@ -23,6 +23,7 @@ public struct ProjectSessionView: View {
     private let projectsStore: ProjectsStore?
     private let connectionStore: ConnectionStore?
     private let recallClient: (any ConversationRecallClientProtocol)?
+    var workTasks: WorkTasksUi?
     @FocusState private var composerFocused: Bool
 
     public init(
@@ -76,6 +77,33 @@ public struct ProjectSessionView: View {
 
     private var openedSession: ProjectSessionSummary? {
         (store.state.sessionId == sessionId ? store.state.session : nil) ?? cachedSession
+    }
+
+    private var pmSessionId: String? {
+        guard workTasks != nil, let session = openedSession else { return nil }
+        return session.parentSessionId ?? (session.role == "pm" ? sessionId : nil)
+    }
+
+    private var workTaskBoard: WorkTaskBoard? {
+        guard let workTasks, let pmSessionId else { return nil }
+        return workTasks.model.board(for: workTasks.binding(pmSessionId: pmSessionId))
+    }
+
+    private var assignedTask: WorkTask? {
+        workTaskBoard?.tasks.first { $0.sessionId == sessionId }
+    }
+
+    private var workTasksKey: String {
+        "\(workTasks?.contextKey ?? "-")|\(pmSessionId ?? "-")|\(openedSession != nil)|\(scenePhase == .active)"
+    }
+
+    private var isConnected: Bool {
+        let offline = connectionStore.map {
+            $0.state.activeProfile == nil
+                || $0.state.requiresRepair
+                || ($0.state.health == nil && !$0.state.isCheckingHealth && $0.state.errorMessage != nil)
+        } ?? false
+        return !offline && !store.state.isOffline
     }
 
     private var materialAccess: ComposerMaterialAccess? {
@@ -143,6 +171,11 @@ public struct ProjectSessionView: View {
 
         return ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                if let workTasks, let workTaskBoard, let assignedTask {
+                    AssignedWorkTask(ui: workTasks, board: workTaskBoard, task: assignedTask, canWrite: canCompose) {
+                        questionCard($0, state: state, isConnected: isConnected, expires: false)
+                    }
+                }
                 AgentFlowWrapLayout(spacing: AgentFlowLegacySpace.v7) {
                     StatusPill(
                         text: session?.statusLabelKo ?? "대기",
@@ -230,15 +263,9 @@ public struct ProjectSessionView: View {
 
                 let choiceSession = state.session ?? cachedSession
                 let choiceTurnInFlight = state.isTurnInFlight || (state.session == nil && cachedSession?.isActiveTurn == true)
-                let connectionOffline = connectionStore.map {
-                    $0.state.activeProfile == nil
-                        || $0.state.requiresRepair
-                        || ($0.state.health == nil && !$0.state.isCheckingHealth && $0.state.errorMessage != nil)
-                } ?? false
-                let disconnected = connectionOffline || state.isOffline
-                let choiceBlocked = disconnected || sessionScope == nil || choiceSession?.isArchived == true || choiceTurnInFlight || state.isSending || state.isAwaitingReply
+                let choiceBlocked = !isConnected || sessionScope == nil || choiceSession?.isArchived == true || choiceTurnInFlight || state.isSending || state.isAwaitingReply
                 let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
-                questionCards(after: nil, state: state, isConnected: !disconnected)
+                questionCards(after: nil, state: state, isConnected: isConnected)
                 ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
                     let isLatest = offset == lastAssistantOffset && !state.messages[(offset + 1)...].contains { $0.role == .user && $0.delivery == .sent }
                     messageCard(
@@ -247,7 +274,7 @@ public struct ProjectSessionView: View {
                         canChoose: isLatest && canCompose && !choiceBlocked,
                         draft: canCompose && !isArchived && !state.isSending ? state.composerText : nil
                     )
-                    questionCards(after: message.id, state: state, isConnected: !disconnected)
+                    questionCards(after: message.id, state: state, isConnected: isConnected)
                 }
 
                 let isTurnInFlight = state.isTurnInFlight
@@ -308,7 +335,28 @@ public struct ProjectSessionView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            composerBar(state: state, palette: palette)
+            VStack(spacing: 0) {
+                if let workTasks, let workTaskBoard, workTaskBoard.isStarted {
+                    WorkTasksStrip(ui: workTasks, board: workTaskBoard, currentSessionId: sessionId, canWrite: canCompose)
+                }
+                composerBar(state: state, palette: palette)
+            }
+        }
+        .task(id: workTasksKey) {
+            guard let workTasks, scenePhase == .active, openedSession != nil else { return }
+            workTasks.model.bind(
+                pmSessionId.map(workTasks.binding(pmSessionId:)), repository: workTasks.repository, viewingPm: pmSessionId == sessionId
+            )
+        }
+        .onChange(of: TaskQuestionKey(sessionId: state.sessionId, question: assignedTask?.request?.question), initial: true) { _, key in
+            guard key.sessionId == sessionId, store.state.taskQuestion != key.question else { return }
+            store.send(.setTaskQuestion(key.question))
+        }
+        .onChange(of: state.taskQuestion.flatMap { state.questionPhases[$0.requestId] }) { _, phase in
+            switch phase {
+            case .sent, .closed: workTasks?.model.refresh()
+            case .sending, .failed, nil: break
+            }
         }
         .onAppear {
             store.send(.open(sessionId: sessionId, projectName: projectName, cachedSession: cachedSession))
@@ -361,6 +409,14 @@ public struct ProjectSessionView: View {
             guard scenePhase == .active, let realtimeClient else { return }
             for await event in realtimeClient.streamSessionEvents(sessionId: sessionId) {
                 if Task.isCancelled { break }
+                switch event {
+                case .workTasksUpdated(let pmSessionId, let revision):
+                    workTasks?.model.receive(sessionId: pmSessionId, revision: revision)
+                case .resync:
+                    workTasks?.model.refresh()
+                default:
+                    break
+                }
                 Self.handleRealtimeEvent(event, store: store) {
                     workItemsRefreshToken &+= 1
                 }
@@ -403,6 +459,8 @@ public struct ProjectSessionView: View {
             store.send(.realtimeSubagentUpdated(sessionId: eventSessionId, subagent: subagent))
         case .disconnected(let eventSessionId):
             store.send(.realtimeDisconnected(sessionId: eventSessionId))
+        case .workTasksUpdated:
+            break
         }
     }
 
@@ -442,20 +500,27 @@ public struct ProjectSessionView: View {
 
     private func questionCards(after messageId: String?, state: ProjectSessionState, isConnected: Bool) -> some View {
         ForEach(state.userQuestions.filter { $0.precedingMessageId == messageId }) { item in
-            SessionQuestionCard(
-                item: item,
-                draft: state.questionDrafts[item.requestId] ?? SessionQuestionDraft(),
-                phase: state.questionPhases[item.requestId],
-                blockedReason: SessionQuestionCard.blockedReason(
-                    sessionScope: sessionScope,
-                    isConnected: isConnected,
-                    estopActive: estopActive,
-                    hostMode: hostMode,
-                    isArchived: state.session?.isArchived == true
-                ),
-                send: { store.send($0) }
-            )
+            questionCard(item, state: state, isConnected: isConnected, expires: true)
         }
+    }
+
+    private func questionCard(
+        _ item: SessionUserQuestion, state: ProjectSessionState, isConnected: Bool, expires: Bool
+    ) -> SessionQuestionCard {
+        SessionQuestionCard(
+            item: item,
+            draft: state.questionDrafts[item.requestId] ?? SessionQuestionDraft(),
+            phase: state.questionPhases[item.requestId],
+            blockedReason: SessionQuestionCard.blockedReason(
+                sessionScope: sessionScope,
+                isConnected: isConnected,
+                estopActive: estopActive,
+                hostMode: hostMode,
+                isArchived: state.session?.isArchived == true
+            ),
+            expires: expires,
+            send: { store.send($0) }
+        )
     }
 
     @ViewBuilder
@@ -618,7 +683,7 @@ public struct ProjectSessionView: View {
                         set: { store.send(.updateComposer($0)) }
                     ),
                     voiceContext: [sessionId, state.sessionId, projectId, hostId],
-                    placeholder: "메시지 또는 작업을 입력하세요…",
+                    placeholder: assignedTask == nil ? "메시지 또는 작업을 입력하세요…" : "이 작업에 할 말을 입력하세요…",
                     compactPlaceholder: "메시지 입력",
                     isSending: state.isSending || isVerifyingQuotes,
                     canSend: canSend && !isVerifyingQuotes,
@@ -866,4 +931,9 @@ public struct SessionProgressObservationCard: View {
             }
         }
     }
+}
+
+private struct TaskQuestionKey: Equatable {
+    let sessionId: String
+    let question: SessionUserQuestion?
 }

@@ -461,9 +461,12 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         public let createdAt: FlexibleTimestamp?
         public let afRun: String?
         public let afRunSnake: String?
+        public let parentSessionId: String?
+
+        var isWorkTask: Bool { purpose == "work_task" }
 
         private enum CodingKeys: String, CodingKey {
-            case id, projectId, title, purpose, status, role, provider, model, archivedAt, updatedAt, createdAt
+            case id, projectId, title, purpose, status, role, provider, model, archivedAt, updatedAt, createdAt, parentSessionId
             case afRun
             case afRunSnake = "af_run"
         }
@@ -1887,7 +1890,8 @@ extension DtoMapper {
             updatedAt: updatedAt,
             afRun: afRun,
             linkedCardState: linkedCardState,
-            archivedAt: dto.archivedAt
+            archivedAt: dto.archivedAt,
+            parentSessionId: dto.isWorkTask ? dto.parentSessionId : nil
         )
     }
 
@@ -1925,7 +1929,7 @@ extension DtoMapper {
         let activeSessions = (snapshot.sessions ?? []).filter { session in
             let archived = (session.archivedAt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let projectId = (session.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return archived.isEmpty && session.status?.lowercased() != "archived" && !projectId.isEmpty
+            return archived.isEmpty && session.status?.lowercased() != "archived" && !projectId.isEmpty && !session.isWorkTask
         }
         let sessionsByProject = Dictionary(grouping: activeSessions) {
             ($0.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1994,7 +1998,8 @@ extension DtoMapper {
             updatedAt: nil,
             createdAt: nil,
             afRun: nil,
-            afRunSnake: nil
+            afRunSnake: nil,
+            parentSessionId: nil
         )
         let session = mapProjectSession(sessionDto)
         let sortedItems = (dto.items ?? [])

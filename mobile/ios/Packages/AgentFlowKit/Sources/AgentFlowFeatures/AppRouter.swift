@@ -11,6 +11,7 @@ public enum AppRoute: Hashable, Sendable {
     case runEvidence(cardId: String)
     case projectWork(projectId: String)
     case projectSession(projectId: String, sessionId: String, projectName: String, initialTitle: String)
+    case workTask(projectId: String, sessionId: String, projectName: String, title: String)
     case newProjectSession(projectId: String, projectName: String)
     case botThread(botId: String, botName: String, runId: String?)
     case roomDetail(roomId: String, roomName: String)
@@ -168,7 +169,7 @@ public final class AppRouter {
             switch route {
             case .projectWork(let id), .newProjectSession(let id, _):
                 include = ids.contains(id)
-            case .projectSession(let id, _, _, _):
+            case .projectSession(let id, _, _, _), .workTask(let id, _, _, _):
                 include = id.isEmpty || ids.contains(id)
             default:
                 break
@@ -185,6 +186,29 @@ public final class AppRouter {
         guard self[keyPath: selectedPath].last == expected else { return }
         let index = self[keyPath: selectedPath].count - 1
         self[keyPath: selectedPath][index] = route
+    }
+
+    func openWorkTask(_ route: AppRoute) {
+        if case .workTask = self[keyPath: selectedPath].last { pop() }
+        push(route)
+    }
+
+    func returnToPm(_ pm: ChatRoot) {
+        guard case .session(let projectId, let pmSessionId, let projectName, let title) = pm else { return }
+        let path = self[keyPath: selectedPath]
+        let opened = path.lastIndex { route in
+            if case .projectSession(_, pmSessionId, _, _) = route { return true }
+            return false
+        }
+        if let opened {
+            self[keyPath: selectedPath] = Array(path[...opened])
+        } else if selectedTab == .home, case .session(_, pmSessionId, _, _) = chat {
+            homePath = []
+        } else {
+            self[keyPath: selectedPath] = path.dropLast() + [
+                .projectSession(projectId: projectId, sessionId: pmSessionId, projectName: projectName, initialTitle: title)
+            ]
+        }
     }
 
     func pop() {
