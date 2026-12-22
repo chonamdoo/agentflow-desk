@@ -1,0 +1,44 @@
+완료 검사 모델 #2525  상태 98849  전이 164048  반례 0  순환 0
+  도달 passed
+  도달 failed:limit_reached
+  도달 failed:no_progress
+  도달 failed:retry_unavailable
+  도달 failed:interrupted
+  도달 not_run:approval_required
+  도달 not_run:check_error
+  도달 failed:stopped:user_message
+  도달 failed:stopped:cancel
+  도달 failed:stopped:estop
+  도달 failed:stopped:project_paused
+  도달 failed:stopped:provider_blocked
+  도달 failed:stopped:approval_changed
+  도달 three_returns_then_limit
+  도달 count_kept_after_restart
+  도달 user_message_supersedes_before_check
+  도달 no_chain_for_read_only_or_unchanged
+도달 가능성: 17 / 17
+  MutLimitFour -> K1_at_most_three_returns
+  MutCountInMemory -> K2_count_survives_restart
+  MutIgnoreUserMessage -> S1_no_auto_turn_after_stop
+  MutIgnoreCancel -> S1_no_auto_turn_after_stop
+  MutIgnoreEstop -> S1_no_auto_turn_after_stop
+  MutEstopFlagOnly -> S1_no_auto_turn_after_stop
+  MutIgnorePause -> S1_no_auto_turn_after_stop
+  MutIgnoreProviderBlock -> S1_no_auto_turn_after_stop
+  MutIgnoreApprovalChange -> S1_no_auto_turn_after_stop
+  MutReenqueueOnRecovery -> D1_one_auto_turn_per_failure
+  MutNoEarlyStop -> E1_early_stop_same_code_same_failure
+  MutPendingInMemory -> L1_result_always_reported
+  MutDropReportOnStop -> L1_result_always_reported
+  MutLateCheckResult -> R1_single_report
+  MutSkipApprovalCheck -> A1_approved_command_only
+  MutCheckReadOnly -> N1_zero_cost_when_not_needed
+  MutCheckUnchanged -> N1_zero_cost_when_not_needed
+  MutRetryOnPass -> N1_zero_cost_when_not_needed
+  MutIgnoreBOff -> B1_class_b_off
+  MutUseCurrentPermission -> P1_no_wider_permission
+  MutSkipProjectLock -> C1_one_check_per_project
+  MutNoReapOnBoot -> C1_one_check_per_project
+  MutIgnoreRetryCapability -> T1_retry_capability
+변이 검출: 23 / 23
+결과: 기대대로
