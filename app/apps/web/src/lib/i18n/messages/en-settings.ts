@@ -105,7 +105,7 @@ export const enSettings = {
   "settings.general.sessionsDesc": "What AgentFlow does by itself to keep agent sessions going.",
   "settings.general.prFeedback": "Pass on pull request feedback",
   "settings.general.prFeedbackHelp":
-    "In sessions you start, tells the agent when its pull request's checks fail, a reviewer requests changes or it has merge conflicts. Once per commit, up to three times per pull request. Project conversations follow up on work they started.",
+    'When checks fail, a trusted reviewer requests changes or a merge conflict appears on a pull request from a session you started, adds an inbox item and triggers automations set to "A session\'s pull request needs a fix". Once per commit, up to three times per pull request. The session itself gets no message.',
   "settings.general.autoRetry": "Retry after passing failures",
   "settings.general.autoRetryHelp":
     "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets. Applies to every agent session.",
@@ -713,4 +713,27 @@ export const enSettings = {
   "settings.features.reasonUnsupportedPlatform": "unsupported on this operating system",
   "settings.features.reasonReleasePrerequisiteUnmet": "release prerequisites are not met",
   "settings.features.reasonUnknown": "unavailable on this server",
+  "settings.utility.title": "Utility model",
+  "settings.utility.desc":
+    "A model you pick for side jobs. Runs through an installed provider, no extra API key. On Auto no model runs: titles come from the reply text, and suggestions and summaries are skipped.",
+  "settings.utility.model": "Model",
+  "settings.utility.modelHelp": "Only providers that support one-shot text calls are listed.",
+  "settings.utility.incapableWarning":
+    "{provider} can't run side jobs: it lacks one-shot text calls. No model runs until you pick another.",
+  "settings.utility.noCapableProviders":
+    "None of the connected providers support one-shot text calls. Auto (no model) will be used.",
+  "settings.utility.autoPlaceholder": "Auto (no model)",
+  "settings.utility.autoFooter": "Auto: no model, local rules only",
+  "settings.utility.oneShotUnavailableError":
+    "The selected provider does not support one-shot text calls and cannot be saved as the utility model. Pick another provider or Auto.",
+  "settings.utility.job.followups.label": "Follow-up suggestions",
+  "settings.utility.job.followups.help": "When the agent didn't suggest any itself.",
+  "settings.utility.job.sessionTitles.label": "Session titles",
+  "settings.utility.job.sessionTitles.help":
+    "Short titles from the first reply, for sessions without one.",
+  "settings.utility.job.noticeSummaries.label": "Notice summaries",
+  "settings.utility.job.noticeSummaries.help": "Short summaries on long inbox notices.",
+  "settings.utility.job.handoffSummaries.label": "Handoff summaries",
+  "settings.utility.job.handoffSummaries.help":
+    "What a session did, in the brief of a handoff. Off: its last reply.",
 } as const;

@@ -122,7 +122,7 @@ fn desk_client(srv: &TempServer) -> DeskClient {
 }
 
 #[test]
-fn real_server_snapshot_opens_only_workflow_handoff_among_adr35_section5_capabilities() {
+fn real_server_snapshot_reports_adr35_section5_capability_states() {
     let srv = spawn_real_server("capabilities");
     let rt = current_thread_runtime();
     let client = desk_client(&srv);
@@ -176,7 +176,19 @@ fn real_server_snapshot_opens_only_workflow_handoff_among_adr35_section5_capabil
 
     for id in gpui_hidden_ids {
         let state = resolve_capability_state(Some(caps), id);
+        let opened = matches!(
+            id,
+            CapabilityId::BotsWorkflowTriggersSkills
+                | CapabilityId::SessionsPrFeedback
+                | CapabilityId::SettingsUtilityModel
+        );
         match id {
+            _ if opened => assert_eq!(
+                state,
+                Some(CapabilityState::Available),
+                "server must open {}",
+                id.id()
+            ),
             CapabilityId::AfStageModels | CapabilityId::AfEffortMax => assert!(
                 matches!(
                     state,
@@ -197,9 +209,10 @@ fn real_server_snapshot_opens_only_workflow_handoff_among_adr35_section5_capabil
                 id.id()
             ),
         }
-        assert!(
-            !is_capability_available(Some(caps), id),
-            "fail-closed helper must hide {}",
+        assert_eq!(
+            is_capability_available(Some(caps), id),
+            opened,
+            "helper must follow the server state for {}",
             id.id()
         );
         assert!(
