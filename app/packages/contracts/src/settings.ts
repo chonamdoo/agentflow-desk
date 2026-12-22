@@ -424,6 +424,12 @@ const SettingsObject = z.object({
       killSwitchRevision: z.int().nonnegative().optional(),
     })
     .prefault({}),
+  selfImprovement: z
+    .object({
+      enabled: z.boolean().default(false),
+      captureReviewLessons: z.boolean().default(false),
+    })
+    .prefault({}),
   /**
    * Worktree cleanup (§9). Archiving a session removes its worktree (unless it has uncommitted changes and isn't forced); with `cleanup` on,
    * worktrees of sessions inactive for `afterDays` are removed too, unless the session's pull

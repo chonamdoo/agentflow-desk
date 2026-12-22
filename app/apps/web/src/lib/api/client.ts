@@ -129,6 +129,7 @@ import type { AuthApi, NetworkApi } from "./network-api";
 import type { ProviderAccountsApi } from "./provider-accounts-api";
 import type { QaApi } from "./qa-api";
 import type { QueueApi } from "./queue-api";
+import type { SelfImprovementApi } from "./self-improvement-api";
 import type { StudiosApi } from "./studios-api";
 import type {
   AfCompositionsApi,
@@ -447,6 +448,7 @@ export interface CodeDenClient extends AfCompositionsApi {
   readonly decisionMetrics: DecisionMetricsApi;
   readonly diagnostics: DiagnosticsApi;
   readonly botBackups: BotBackupsApi;
+  readonly selfImprovement: SelfImprovementApi;
 
   // Settings.
   updateSettings(patch: SettingsPatch): Promise<Settings>;

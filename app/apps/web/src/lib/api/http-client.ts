@@ -112,6 +112,7 @@ import { providerBindingRequestBody } from "./provider-binding-body";
 import { httpQaApi } from "./qa-api";
 import { httpQueueApi } from "./queue-api";
 import { RealtimeSocket } from "./realtime-socket";
+import { httpSelfImprovementApi } from "./self-improvement-api";
 import { httpStudiosApi } from "./studios-api";
 import { openTerminalSocket } from "./terminal-channel";
 import type { MentionCandidate } from "./types";
@@ -650,6 +651,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     studios: httpStudiosApi(http),
     decisionMetrics: httpDecisionMetricsApi(http),
     botBackups: httpBotBackupsApi(http),
+    selfImprovement: httpSelfImprovementApi(http),
     diagnostics: httpDiagnosticsApi(
       http,
       origin,

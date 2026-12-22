@@ -23,6 +23,7 @@ import { ApiRequestError } from "../http";
 import { mockIncidentsApi } from "../incidents-api";
 import { createMockProviderAccountsApi } from "../provider-accounts-api";
 import { mockQaApi } from "../qa-api";
+import { mockSelfImprovementApi } from "../self-improvement-api";
 import { mockStudiosApi } from "../studios-api";
 import { mockAfCompositionsApi } from "./af-compositions";
 import { startAmbient } from "./ambient";
@@ -912,6 +913,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
     decisionMetrics: mockDecisionMetricsApi(),
     diagnostics: mockDiagnosticsApi(),
     botBackups: mockBotBackupsApi(),
+    selfImprovement: mockSelfImprovementApi(),
     ...workbenchApi(world),
     ...mockFeatureApis(world),
     ...mockAfCompositionsApi(world),
