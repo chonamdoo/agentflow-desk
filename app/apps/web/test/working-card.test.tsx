@@ -47,13 +47,11 @@ describe("formatWorkingElapsed", () => {
 
 describe("WorkingCard", () => {
   it("renders bot header with knockout-eye character vs plain header without avatar or name", () => {
-    const onStop = vi.fn();
     const { rerender } = render(
       <WorkingCard
         bot={{ id: "bot-content", name: "Content Studio" }}
         stage="running_command"
         elapsedMs={9_000}
-        onStop={onStop}
         testId="wk-bot"
       />,
     );
@@ -66,12 +64,9 @@ describe("WorkingCard", () => {
     expect(botCard.querySelector(".el")?.textContent).toBe("9초");
     expect(botCard.querySelector(".st")?.textContent).toBe("작업 중");
 
-    fireEvent.click(within(botCard).getByRole("button", { name: "멈추기" }));
-    expect(onStop).toHaveBeenCalledTimes(1);
+    expect(within(botCard).queryByRole("button", { name: /멈추기/ })).toBeNull();
 
-    rerender(
-      <WorkingCard stage="running_command" elapsedMs={9_000} onStop={onStop} testId="wk-plain" />,
-    );
+    rerender(<WorkingCard stage="running_command" elapsedMs={9_000} testId="wk-plain" />);
     const plainCard = screen.getByTestId("wk-plain");
     const plainHeader = plainCard.querySelector(".wk-hd");
     expect(plainHeader?.hasAttribute("data-plain")).toBe(true);
@@ -193,7 +188,6 @@ describe("WorkingCard", () => {
           stage="running_command"
           startedAt={start}
           lastActivityAt={start}
-          onStop={() => {}}
           testId="wk-live-timer"
         />,
       );
@@ -213,7 +207,7 @@ describe("WorkingCard", () => {
       expect(card.hasAttribute("data-late")).toBe(true);
       expect(card.querySelector(".el")?.textContent).toBe("21초");
       expect(card.querySelector(".st")?.textContent).toBe("응답이 늦습니다");
-      expect(within(card).getByRole("button", { name: "멈추기" }).className).toContain("danger");
+      expect(within(card).queryByRole("button", { name: /멈추기/ })).toBeNull();
       expect(card.querySelector('.wk-note[data-k="warn"]')?.textContent).toContain(
         "20초째 아무 소식이 없습니다.",
       );
@@ -351,8 +345,7 @@ describe("WorkingCard", () => {
     expect(screen.queryByTestId("working-card-details")).toBeNull();
   });
 
-  it("renders WorkingRoom with concurrent bots, fixed ask order, per-bot timers, wait state, and room stop", () => {
-    const onStopAll = vi.fn();
+  it("renders WorkingRoom with concurrent bots, fixed ask order, per-bot timers and wait state, without a stop button", () => {
     const items: WorkingRoomItem[] = [
       {
         id: "bot-a",
@@ -377,15 +370,12 @@ describe("WorkingCard", () => {
       },
     ];
 
-    const { rerender } = render(
-      <WorkingRoom roomName="11월 릴리스 룸" items={items} onStopAll={onStopAll} />,
-    );
+    const { rerender } = render(<WorkingRoom roomName="11월 릴리스 룸" items={items} />);
 
     const room = screen.getByTestId("working-room");
     expect(room.querySelector(".rh .nm")?.textContent).toBe("11월 릴리스 룸");
     expect(room.querySelector(".rh .ct")?.textContent).toContain("2명이 답하는 중");
-    fireEvent.click(within(room).getByRole("button", { name: "둘 다 멈추기" }));
-    expect(onStopAll).toHaveBeenCalledTimes(1);
+    expect(within(room).queryByRole("button", { name: /멈추기/ })).toBeNull();
 
     const cards = Array.from(room.querySelectorAll(".rb > .wk"));
     expect(cards).toHaveLength(3);
@@ -404,11 +394,10 @@ describe("WorkingCard", () => {
           { ...firstItem, status: "done", stage: "done", elapsedMs: 12_400 },
           { ...secondItem, status: "late", elapsedMs: 48_000 },
         ]}
-        onStopAll={onStopAll}
       />,
     );
     expect(room.querySelector(".rh .ct")?.textContent).toContain("1명이 답하는 중");
-    expect(within(room).getByRole("button", { name: "멈추기" })).toBeTruthy();
+    expect(within(room).queryByRole("button", { name: /멈추기/ })).toBeNull();
     const updated = Array.from(room.querySelectorAll(".rb > .wk"));
     expect(updated[0]?.hasAttribute("data-done")).toBe(true);
     expect(updated[1]?.hasAttribute("data-late")).toBe(true);

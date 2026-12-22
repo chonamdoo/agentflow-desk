@@ -58,6 +58,7 @@ import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { useUiStore } from "@/stores/ui";
+import { ProjectTitleMenu } from "./project-title-menu";
 import { resolveShellRouteTitle, useShellRoute } from "./shell-routes";
 
 const BOTS_STATUS_KEY = ["shell", "bots-status"] as const;
@@ -84,8 +85,8 @@ export function AmbientTopBar({
   enableLiveEstopStatus?: boolean;
 }) {
   const params = useParams({ strict: false }) as { sessionId?: string; projectId?: string };
-  const project = useProject(params.projectId);
   const routeSession = useSession(params.sessionId);
+  const project = useProject(params.projectId ?? routeSession?.projectId);
   const shellRoute = useShellRoute(routeSession);
   const { data: snapshot } = useSnapshot();
   const socket = useDisplayedSocket();
@@ -101,6 +102,7 @@ export function AmbientTopBar({
   const [localEstopOverride, setLocalEstopOverride] = useState<boolean | null>(null);
 
   const routeTitle = resolveShellRouteTitle(shellRoute, t);
+  const showRouteTitle = !project || Boolean(routeSession);
 
   const botsStatus = useQuery({
     queryKey: BOTS_STATUS_KEY,
@@ -168,24 +170,19 @@ export function AmbientTopBar({
         )}
       >
         <div className="flex min-w-0 flex-1 items-center gap-[var(--s3u)] overflow-hidden">
-          <span
-            data-testid="ambient-route-title"
-            className="min-w-0 truncate text-[length:var(--t-title)] font-bold tracking-[-0.02em] text-[var(--fg)]"
-            title={project && !routeSession ? project.name : routeTitle}
-          >
-            {project && !routeSession ? (
-              <Link
-                to="/projects/$projectId"
-                params={{ projectId: project.id }}
-                title={project.name}
-                className="hover:underline"
-              >
-                {project.name}
-              </Link>
-            ) : (
-              routeTitle
-            )}
-          </span>
+          {project ? <ProjectTitleMenu project={project} className="shrink-0" /> : null}
+          {showRouteTitle ? (
+            <span
+              data-testid="ambient-route-title"
+              className={cn(
+                "min-w-0 truncate text-[length:var(--t-title)] tracking-[-0.02em]",
+                project ? "font-medium text-[var(--fg2)]" : "font-bold text-[var(--fg)]",
+              )}
+              title={routeTitle}
+            >
+              {routeTitle}
+            </span>
+          ) : null}
           {estopActive ? (
             <span
               data-testid="ambient-estop-latched"

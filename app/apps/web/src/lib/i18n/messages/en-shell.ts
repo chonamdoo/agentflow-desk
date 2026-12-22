@@ -32,6 +32,8 @@ export const enShell = {
   "nav.showProjects": "View all {count} projects",
   "nav.foldProjects": "Collapse projects",
   "ambient.actions": "Workspace menu",
+  "ambient.projectMenu": "Switch project",
+  "ambient.projectMenuCurrent": "Switch project, now {project}",
   "nav.botsAndRooms": "My bots and groups",
   "nav.pinned": "Pinned",
   "nav.pinnedProjects": "Pinned projects",

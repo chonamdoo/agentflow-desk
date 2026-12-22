@@ -24,6 +24,7 @@ import { StatusDot } from "@/components/common/status-dot";
 import { RoleBadge } from "@/components/orchestration/role-badge";
 import { useStartFresh } from "@/components/orchestration/start-fresh";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
+import { ProjectTitleMenu } from "@/components/shell/project-title-menu";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -148,15 +149,11 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
         <RoleBadge role={session.role} short />
       )}
       <div className="flex min-w-0 shrink items-baseline gap-2 overflow-hidden sm:min-w-[10rem]">
-        {project && session.role !== "orchestrator" && (
-          <Link
-            to="/projects/$projectId"
-            params={{ projectId: project.id }}
-            className="hidden shrink-0 items-center gap-1 text-[length:var(--t-ui)] text-muted-foreground hover:text-foreground pointer-coarse:min-h-[var(--sz-control-lg)] pointer-coarse:min-w-[var(--sz-control-lg)] @[48rem]:inline-flex"
-          >
-            {project.name}
-            <span className="text-muted-foreground/50">/</span>
-          </Link>
+        {viewport.phone && project && session.role !== "orchestrator" && (
+          <ProjectTitleMenu
+            project={project}
+            className="max-w-[50%] shrink-0 text-[length:var(--t-ui)]"
+          />
         )}
         <h1 className="min-w-0 truncate text-[14px] font-medium">{title}</h1>
         <span

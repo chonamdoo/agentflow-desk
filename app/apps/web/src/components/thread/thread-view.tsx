@@ -122,7 +122,7 @@ export function ThreadView({
   empty,
   focusItemId,
   aboveComposer,
-  composerAboveBox,
+  belowHeader,
   composerExtraOptions,
   pinnedBanner,
   beforeSend,
@@ -139,7 +139,7 @@ export function ThreadView({
   empty?: React.ReactNode;
   focusItemId?: string;
   aboveComposer?: React.ReactNode;
-  composerAboveBox?: React.ReactNode;
+  belowHeader?: React.ReactNode;
   composerExtraOptions?: React.ReactNode;
   pinnedBanner?: React.ReactNode;
   beforeSend?: (input: UserInputInit) => Promise<boolean>;
@@ -262,6 +262,7 @@ export function ThreadView({
       data-retained-transcripts={retainedTranscriptCount}
     >
       <ThreadHeader session={session} running={running} />
+      {belowHeader}
       <McpNotice session={session} />
       {history && (
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-1 text-xs text-muted-foreground">
@@ -353,7 +354,6 @@ export function ThreadView({
                 session={session}
                 running={running}
                 checking={checking}
-                aboveBox={composerAboveBox}
                 extraOptions={composerExtraOptions}
                 beforeSend={beforeSend}
                 onSendSuccess={onSendSuccess}

@@ -452,15 +452,16 @@ describe("StudioHub, Recipes Tab, StudioSessionView, and StudioVaultTab", () => 
     fireEvent.change(fileInput, { target: { files: [pngFile] } });
     expect(onAttachImage).toHaveBeenCalledWith(pngFile);
 
+    expect(screen.queryByRole("button", { name: /^(Stop|답변 멈추기)$/ })).toBeNull();
     fireEvent.change(textarea, { target: { value: "3번 컷 대사 더 짧게 다듬어줘" } });
-    fireEvent.click(screen.getByRole("button", { name: "전송" }));
+    fireEvent.click(screen.getByRole("button", { name: /^(Send|전송)$/ }));
     expect(onSendMessage).toHaveBeenCalledWith({
       text: "3번 컷 대사 더 짧게 다듬어줘",
       model: "claude-sonnet-4-6",
       effort: "high",
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "중지" }));
+    fireEvent.click(screen.getByRole("button", { name: /^(Stop|답변 멈추기)$/ }));
     expect(onStopSession).toHaveBeenCalledWith("sess-shorts-1");
   });
 
@@ -495,8 +496,10 @@ describe("StudioHub, Recipes Tab, StudioSessionView, and StudioVaultTab", () => 
     expect((screen.getByRole("button", { name: "/bot run" }) as HTMLButtonElement).disabled).toBe(
       true,
     );
-    expect((screen.getByRole("button", { name: "전송" }) as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByRole("button", { name: "중지" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: /^(Send|전송)$/ })).toBeNull();
+    expect(
+      (screen.getByRole("button", { name: /^(Stop|답변 멈추기)$/ }) as HTMLButtonElement).disabled,
+    ).toBe(true);
     expect((screen.getByRole("button", { name: "확인 완료" }) as HTMLButtonElement).disabled).toBe(
       true,
     );
@@ -505,8 +508,7 @@ describe("StudioHub, Recipes Tab, StudioSessionView, and StudioVaultTab", () => 
     ).toBe(true);
 
     fireEvent.click(screen.getByRole("button", { name: "확인 완료" }));
-    fireEvent.click(screen.getByRole("button", { name: "전송" }));
-    fireEvent.click(screen.getByRole("button", { name: "중지" }));
+    fireEvent.click(screen.getByRole("button", { name: /^(Stop|답변 멈추기)$/ }));
     expect(onSignOff).not.toHaveBeenCalled();
     expect(onSendMessage).not.toHaveBeenCalled();
     expect(onStopSession).not.toHaveBeenCalled();
@@ -585,8 +587,10 @@ describe("StudioHub, Recipes Tab, StudioSessionView, and StudioVaultTab", () => 
     expect((screen.getByLabelText("스튜디오 지시 입력") as HTMLTextAreaElement).disabled).toBe(
       true,
     );
-    expect((screen.getByRole("button", { name: "전송" }) as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByRole("button", { name: "중지" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: /^(Send|전송)$/ })).toBeNull();
+    expect(
+      (screen.getByRole("button", { name: /^(Stop|답변 멈추기)$/ }) as HTMLButtonElement).disabled,
+    ).toBe(true);
 
     rerender(
       <StudioHub

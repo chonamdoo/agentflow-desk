@@ -37,6 +37,8 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "nav.showProjects": "전체 {count}개 보기",
   "nav.foldProjects": "목록 접기",
   "ambient.actions": "작업 공간 메뉴",
+  "ambient.projectMenu": "프로젝트 바꾸기",
+  "ambient.projectMenuCurrent": "프로젝트 바꾸기, 지금 {project}",
   "nav.botsAndRooms": "내 봇과 그룹",
   "nav.pinned": "고정됨",
   "nav.pinnedProjects": "고정된 프로젝트",

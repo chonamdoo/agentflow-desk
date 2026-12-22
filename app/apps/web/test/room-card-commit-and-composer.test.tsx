@@ -2442,7 +2442,6 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
   it("unifies Group Room Stop into the composer only and omits Stop buttons on WorkingRoom", async () => {
     const onStopRoom = vi.fn();
     const onToggleBotState = vi.fn();
-    const leakedPerItemStop = vi.fn();
     const runningRoom: BotRoomSummary = {
       roomId: "room-stop-unify",
       name: "통합 정지 테스트 룸",
@@ -2475,14 +2474,12 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
               bot: { id: "bot-research", name: "리서치 봇" },
               stage: "thinking",
               status: "running",
-              onStop: leakedPerItemStop,
             },
             {
               id: "bot-architect",
               bot: { id: "bot-architect", name: "설계 봇" },
               stage: "reading",
               status: "running",
-              onStop: leakedPerItemStop,
             },
           ]}
         />
@@ -2498,7 +2495,6 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     expect(within(composerForm).queryByTestId("room-composer-submit-btn")).toBeNull();
     fireEvent.click(stopBtn);
     expect(onStopRoom).toHaveBeenCalledWith("room-stop-unify", 7);
-    expect(leakedPerItemStop).not.toHaveBeenCalled();
 
     const roomInput = screen.getByTestId("room-composer-input");
     fireEvent.change(roomInput, { target: { value: "추가 지시" } });

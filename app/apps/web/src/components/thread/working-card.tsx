@@ -71,9 +71,7 @@ export interface WorkingCardProps {
   readonly note?: WorkingNote | null;
   readonly details?: WorkingDetails | null;
   readonly defaultExpanded?: boolean;
-  readonly onStop?: () => void;
   readonly onRetry?: () => void;
-  readonly stopDisabled?: boolean;
   readonly className?: string;
   readonly testId?: string;
 }
@@ -92,15 +90,12 @@ export interface WorkingRoomItem {
   readonly streamingText?: string | null;
   readonly note?: WorkingNote | null;
   readonly details?: WorkingDetails | null;
-  readonly onStop?: () => void;
   readonly onRetry?: () => void;
 }
 
 export interface WorkingRoomProps {
   readonly roomName: string;
   readonly items: readonly WorkingRoomItem[];
-  readonly onStopAll?: () => void;
-  readonly stopAllDisabled?: boolean;
   readonly className?: string;
   readonly testId?: string;
 }
@@ -247,18 +242,6 @@ function resolveBotEyeState(
     default:
       return "WORKING";
   }
-}
-
-function StopIcon() {
-  return (
-    <svg className="od-icon" viewBox="0 0 24 24" aria-hidden="true">
-      <path
-        d="M5.4 7a1.6 1.6 0 0 1 1.6-1.6h10a1.6 1.6 0 0 1 1.6 1.6v10a1.6 1.6 0 0 1-1.6 1.6H7A1.6 1.6 0 0 1 5.4 17Z"
-        fill="currentColor"
-        fillRule="evenodd"
-      />
-    </svg>
-  );
 }
 
 function RetryIcon() {
@@ -519,9 +502,7 @@ export function WorkingCard({
   note,
   details,
   defaultExpanded,
-  onStop,
   onRetry,
-  stopDisabled = false,
   className,
   testId,
 }: WorkingCardProps) {
@@ -651,17 +632,7 @@ export function WorkingCard({
         <span className="st">{resolvedStatusText}</span>
 
         <span className="sp">
-          {isActive && onStop ? (
-            <button
-              type="button"
-              className={cn("btn sm", effectiveStatus === "late" && "danger")}
-              disabled={stopDisabled}
-              onClick={onStop}
-            >
-              <StopIcon />
-              <span>멈추기</span>
-            </button>
-          ) : (effectiveStatus === "stopped" || effectiveStatus === "failed") && onRetry ? (
+          {(effectiveStatus === "stopped" || effectiveStatus === "failed") && onRetry ? (
             <button type="button" className="btn sm" onClick={onRetry}>
               <RetryIcon />
               <span>다시 하기</span>
@@ -841,20 +812,10 @@ export function WorkingCard({
   );
 }
 
-export function WorkingRoom({
-  roomName,
-  items,
-  onStopAll,
-  stopAllDisabled = false,
-  className,
-  testId,
-}: WorkingRoomProps) {
+export function WorkingRoom({ roomName, items, className, testId }: WorkingRoomProps) {
   const activeCount = items.filter(
     (item) => item.status === "running" || item.status === "late",
   ).length;
-  const stopAllLabel =
-    activeCount === 2 ? "둘 다 멈추기" : activeCount > 2 ? "모두 멈추기" : "멈추기";
-
   return (
     <div className={cn("wk-room", className)} data-testid={testId ?? "working-room"}>
       <div className="rh">
@@ -864,13 +825,6 @@ export function WorkingRoom({
             <span className="spin" aria-hidden="true" />
             <span>{activeCount}명이 답하는 중</span>
           </span>
-        ) : null}
-        <span className="fill" />
-        {activeCount > 0 && onStopAll ? (
-          <button type="button" className="btn sm" disabled={stopAllDisabled} onClick={onStopAll}>
-            <StopIcon />
-            <span>{stopAllLabel}</span>
-          </button>
         ) : null}
       </div>
       <div className="rb">
@@ -889,7 +843,6 @@ export function WorkingRoom({
             streamingText={item.streamingText}
             note={item.note}
             details={item.details}
-            onStop={item.onStop}
             onRetry={item.onRetry}
             testId={`working-room-item-${item.id}`}
           />

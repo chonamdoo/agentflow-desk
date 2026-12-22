@@ -1,5 +1,4 @@
 import type { CheckResult, CheckRunData, CheckStatus, ItemOf } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
 import {
   AlarmClockOff,
   ChevronRight,
@@ -9,12 +8,8 @@ import {
   CircleX,
   ListChecks,
   Loader2,
-  Square,
 } from "lucide-react";
 import { useState } from "react";
-import { toast } from "sonner";
-import { Button } from "@/components/ui/button";
-import { useClient } from "@/lib/api";
 import { duration } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
@@ -76,26 +71,7 @@ function CheckRow({ check }: { check: CheckResult }) {
   );
 }
 
-/**
- * A check run after a turn (§9 Project checks): each of the session's checks with how it ended
- * and how long it took, its output on demand, and the run's outcome. While the checks run, Stop
- * ends the loop.
- */
-export function CheckRunCard({
-  item,
-  data,
-  sessionId,
-}: {
-  item: ItemOf<"notice">;
-  data: CheckRunData;
-  sessionId: string;
-}) {
-  const client = useClient();
-  const stop = useMutation({
-    mutationFn: () => client.interrupt(sessionId),
-    onError: (e) => toast.error("Couldn't stop the checks", { description: e.message }),
-  });
-  const running = item.status === "in_progress";
+export function CheckRunCard({ item, data }: { item: ItemOf<"notice">; data: CheckRunData }) {
   const failed = data.outcome !== undefined && data.outcome !== "passed";
   return (
     <div
@@ -114,17 +90,6 @@ export function CheckRunCard({
           <span className="shrink-0 tabular-nums">
             Round {data.round} of {data.maxRounds}
           </span>
-        )}
-        {running && (
-          <Button
-            size="sm"
-            variant="ghost"
-            className="h-6 gap-1 px-2 text-2xs"
-            disabled={stop.isPending}
-            onClick={() => stop.mutate()}
-          >
-            <Square className="size-2.5 fill-current" /> Stop
-          </Button>
         )}
       </div>
       <ul>
