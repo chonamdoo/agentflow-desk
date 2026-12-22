@@ -2,7 +2,7 @@ use crate::automation_engine::{
     automation_to_list_item, normalize_trigger_for_contract, parse_markdown_automation_item,
     slugify, validate_trigger_spec,
 };
-use crate::schedule::{ParsedCron, resolve_timezone_offset};
+use crate::schedule::ParsedCron;
 use af_desk_db::models::AutomationRecord;
 use af_desk_db::{DbError, DeskDb, read_automations_enabled, read_settings_json};
 use chrono::SecondsFormat;
@@ -22,11 +22,16 @@ fn jstr<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn default_guards() -> Value {
+fn default_guards_for_trigger(trigger: &Value) -> Value {
+    let is_event = trigger
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("event"));
+    let max_per_day = if is_event { Value::Null } else { json!(1) };
     json!({
         "overlapPolicy": "skip-if-running",
         "maxConcurrent": 1,
-        "maxPerDay": 1,
+        "maxPerDay": max_per_day,
         "quietHours": Value::Null,
         "catchUpMissed": false,
     })
@@ -111,7 +116,7 @@ fn builtin_templates() -> Vec<Value> {
                 "path": Value::Null,
                 "trigger": trigger,
                 "action": action,
-                "guards": default_guards(),
+                "guards": default_guards_for_trigger(trigger),
                 "workKey": format!("automation:{id}"),
                 "starter": starter,
                 "requiresGithub": requires_github,
@@ -183,7 +188,10 @@ fn global_file_templates(data_dir: &Path) -> Vec<Value> {
             .get("action")
             .cloned()
             .unwrap_or_else(|| json!({ "type": "start_session", "prompt": name }));
-        let guards = auto.get("guards").cloned().unwrap_or_else(default_guards);
+        let guards = auto
+            .get("guards")
+            .cloned()
+            .unwrap_or_else(|| default_guards_for_trigger(&trigger));
         let work_key = auto
             .get("workKey")
             .and_then(Value::as_str)
@@ -274,6 +282,11 @@ pub fn resolve_create_automation_payload(
     let resolved = Value::Object(obj);
     if let Some(trig) = resolved.get("trigger")
         && let Err(msg) = validate_trigger_spec(trig)
+    {
+        return Err((StatusCode::BAD_REQUEST, "invalid_request", msg));
+    }
+    if let Some(guards) = resolved.get("guards")
+        && let Err(msg) = crate::automation_engine::validate_guards_spec(guards)
     {
         return Err((StatusCode::BAD_REQUEST, "invalid_request", msg));
     }
@@ -467,9 +480,8 @@ pub(crate) fn upcoming_for_automations(
                     .as_deref()
                     .and_then(|pid| project_tz.get(pid).and_then(|t| t.as_deref()))
             });
-            let offset = resolve_timezone_offset(tz_name, 0);
             let want = if has_skip { 2 } else { 1 };
-            let timestamps = parsed.expand_in_range(start_ms, end_ms, offset, want);
+            let timestamps = parsed.expand_in_range_tz(start_ms, end_ms, tz_name, want);
 
             for (idx, ts) in timestamps.into_iter().enumerate() {
                 let Some(at) = chrono::DateTime::from_timestamp_millis(ts)
@@ -506,4 +518,25 @@ pub(crate) fn upcoming_for_automations(
         .map(|(_, _, _, item)| item)
         .collect();
     Ok(Value::Array(items))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_event_templates_have_no_daily_cap() {
+        for tmpl in builtin_templates() {
+            let trig_type = tmpl["trigger"]["type"].as_str().unwrap_or("");
+            if trig_type == "event" {
+                assert!(
+                    tmpl["guards"]["maxPerDay"].is_null(),
+                    "{} should not cap event runs per day",
+                    tmpl["id"]
+                );
+            } else {
+                assert_eq!(tmpl["guards"]["maxPerDay"], json!(1), "{}", tmpl["id"]);
+            }
+        }
+    }
 }
