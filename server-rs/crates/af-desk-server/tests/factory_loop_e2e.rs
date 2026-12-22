@@ -1299,6 +1299,7 @@ impl BuildEnv {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data,
         };
         let ev = ItemEvent::IssueSeen {
