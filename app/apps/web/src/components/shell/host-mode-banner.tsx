@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, PauseCircle, Play, RefreshCw, ShieldAlert, WifiOff } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { toast } from "sonner";
 import type { HostMode } from "@/generated/contracts";
 import { useClient } from "@/lib/api";
@@ -83,11 +83,22 @@ export function HostDisconnectBanner() {
   );
 }
 
-function HostCommand({ children }: { children: string }) {
+function HostCommands({ commands }: { commands: readonly (readonly string[])[] }) {
   return (
-    <code className="rounded-[var(--r-sm)] bg-[var(--sunk)] px-1.5 py-0.5 font-mono break-words text-[var(--fg)] shadow-[inset_0_0_0_1px_var(--line-2)]">
-      {children}
-    </code>
+    <ol className="mt-2 grid gap-1.5">
+      {commands.map((words) => (
+        <li key={words.join(" ")}>
+          <code className="block rounded-[var(--r-sm)] bg-[var(--sunk)] px-2 py-1 font-mono text-3xs text-[var(--fg)] shadow-[inset_0_0_0_1px_var(--line-2)]">
+            {words.map((word, index) => (
+              <Fragment key={word}>
+                {index > 0 && " "}
+                <span className="inline-block max-w-full break-words">{word}</span>
+              </Fragment>
+            ))}
+          </code>
+        </li>
+      ))}
+    </ol>
   );
 }
 
@@ -202,12 +213,18 @@ export function HostModeBanner() {
         </span>
         <div className="min-w-0 flex-1">
           <div className="font-semibold text-[var(--fg)]">{t("hostHold.lockedTitle")}</div>
-          <p className="mt-0.5 text-3xs text-[var(--fg3)]">
-            {t("hostHold.lockedBody")}{" "}
-            <HostCommand>
-              {`af-desk-host host adopt --original-retired <${t("hostHold.originalId")}>`}
-            </HostCommand>
-          </p>
+          <p className="mt-0.5 text-3xs text-[var(--fg3)]">{t("hostHold.lockedBody")}</p>
+          <HostCommands
+            commands={[
+              [
+                "af-desk-host",
+                "host",
+                "adopt",
+                "--original-retired",
+                `<${t("hostHold.originalId")}>`,
+              ],
+            ]}
+          />
         </div>
       </div>
     );
@@ -226,10 +243,13 @@ export function HostModeBanner() {
       </span>
       <div className="min-w-0 flex-1">
         <div className="font-semibold text-[var(--fg)]">{t("hostHold.checkingTitle")}</div>
-        <p className="mt-0.5 text-3xs text-[var(--fg3)]">
-          {t("hostHold.checkingBody")} <HostCommand>af hold --global --pause</HostCommand>{" "}
-          <HostCommand>af-desk-host host adopt --commit</HostCommand>
-        </p>
+        <p className="mt-0.5 text-3xs text-[var(--fg3)]">{t("hostHold.checkingBody")}</p>
+        <HostCommands
+          commands={[
+            ["af", "hold", "--global", "--pause"],
+            ["af-desk-host", "host", "adopt", "--commit"],
+          ]}
+        />
       </div>
     </div>
   );

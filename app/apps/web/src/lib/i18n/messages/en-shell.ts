@@ -43,11 +43,11 @@ export const enShell = {
   "hostHold.resumeError": "Couldn't start again",
   "hostHold.lockedTitle": "Read-only for now",
   "hostHold.lockedBody":
-    "This storage belongs to another computer. You can't unlock it here. Retire the original computer, then run this in the remote computer's terminal:",
+    "This storage belongs to another computer, and you can't unlock it from here. Retire the original computer, then revoke its GitHub sign-in and Tailscale connection. After that, stop the AgentFlow server on the remote computer and run this in its terminal.",
   "hostHold.originalId": "original instance ID",
   "hostHold.checkingTitle": "Checking the data that was moved here",
   "hostHold.checkingBody":
-    "It is read-only for now. To finish, run these in order in the remote computer's terminal:",
+    "You can only read for now. On the remote computer, keep the AgentFlow server stopped and run these in its terminal, in order, to finish.",
   "ambient.actions": "Workspace menu",
   "nav.botsAndRooms": "My bots and groups",
   "nav.pinned": "Pinned",

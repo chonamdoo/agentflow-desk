@@ -145,7 +145,7 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
     expect(screen.queryByTestId("host-mode-resume-button")).toBeNull();
   });
 
-  it("renders quarantine banner as read-only with agentflow host adopt guidance and no resume button", async () => {
+  it("renders quarantine banner as read-only with af-desk-host host adopt guidance and no resume button", async () => {
     const snap = await snapshotWithMode("quarantine");
     vi.stubGlobal(
       "fetch",
@@ -175,15 +175,21 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
     expect(banner.getAttribute("data-mode")).toBe("quarantine");
     expect(banner.textContent).toContain("읽기만 할 수 있어요");
     expect(banner.textContent).toContain(
-      "af-desk-host host adopt --original-retired <원래 컴퓨터 번호>",
+      "원래 컴퓨터를 없애고, 그 컴퓨터의 GitHub 로그인과 Tailscale 연결도 끊으세요",
     );
+    expect(banner.textContent).toContain("AgentFlow 서버를 멈추고");
+    expect(
+      within(banner)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual(["af-desk-host host adopt --original-retired <원래 컴퓨터 번호>"]);
     expect(screen.queryByTestId("host-mode-resume-button")).toBeNull();
     expect(screen.getByTestId<HTMLButtonElement>("af-action-new-task").disabled).toBe(true);
     const workingCard = within(screen.getByTestId("af-card-card:1"));
     expect(workingCard.getByTestId<HTMLButtonElement>("af-action-abort").disabled).toBe(true);
   });
 
-  it("renders adopting banner as read-only with agentflow host adopt guidance and no resume button", async () => {
+  it("renders adopting banner as read-only with af-desk-host host adopt guidance and no resume button", async () => {
     const snap = await snapshotWithMode("adopting");
     vi.stubGlobal(
       "fetch",
@@ -211,8 +217,12 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
 
     const banner = await screen.findByTestId("host-mode-banner");
     expect(banner.getAttribute("data-mode")).toBe("adopting");
-    expect(banner.textContent).toContain("af hold --global --pause");
-    expect(banner.textContent).toContain("af-desk-host host adopt --commit");
+    expect(banner.textContent).toContain("AgentFlow 서버를 멈춘 채로");
+    expect(
+      within(banner)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual(["af hold --global --pause", "af-desk-host host adopt --commit"]);
     expect(screen.queryByTestId("host-mode-resume-button")).toBeNull();
     expect(screen.getByTestId<HTMLButtonElement>("af-action-new-task").disabled).toBe(true);
   });

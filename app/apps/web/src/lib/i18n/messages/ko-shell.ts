@@ -47,11 +47,11 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "hostHold.resumeError": "다시 시작하지 못했어요",
   "hostHold.lockedTitle": "읽기만 할 수 있어요",
   "hostHold.lockedBody":
-    "저장 공간이 다른 컴퓨터의 것이에요. 여기서는 풀 수 없어요. 원래 컴퓨터를 없앤 뒤 원격 컴퓨터의 터미널에서 실행하세요:",
+    "저장 공간이 다른 컴퓨터의 것이에요. 여기서는 풀 수 없어요. 원래 컴퓨터를 없애고, 그 컴퓨터의 GitHub 로그인과 Tailscale 연결도 끊으세요. 그다음 원격 컴퓨터에서 AgentFlow 서버를 멈추고 터미널에서 실행하세요.",
   "hostHold.originalId": "원래 컴퓨터 번호",
   "hostHold.checkingTitle": "옮겨 온 데이터를 확인하고 있어요",
   "hostHold.checkingBody":
-    "지금은 읽기만 할 수 있어요. 원격 컴퓨터의 터미널에서 차례로 실행하면 끝나요:",
+    "지금은 읽기만 할 수 있어요. 원격 컴퓨터에서 AgentFlow 서버를 멈춘 채로 터미널에서 차례로 실행하면 끝나요.",
   "ambient.actions": "작업 공간 메뉴",
   "nav.botsAndRooms": "내 봇과 그룹",
   "nav.pinned": "고정됨",
