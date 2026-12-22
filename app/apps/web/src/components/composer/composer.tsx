@@ -27,6 +27,7 @@ import { useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { sendToSession } from "@/lib/send-to-session";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
+import { parseSplitDraft, splitRequest, workTasksAvailable } from "@/lib/work-tasks";
 import { type Draft, draftActionAllowed, getDraft, useComposerStore } from "@/stores/composer";
 import {
   getComposerDraftAuthEpoch,
@@ -360,6 +361,7 @@ export function SessionComposer({
   const projects = useSnapshotData((s) => s.projects, []);
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
   const sideChatAvailable = isCapabilityAvailable(capabilities, "sessions.side_chat");
+  const canSplit = session.role === "pm" && workTasksAvailable(capabilities);
   const archived = useProjectArchived(session.projectId);
   const switchingAccount = useIsMutating({ mutationKey: ["session-account", session.id] }) > 0;
   const updatingOptions = useIsMutating({ mutationKey: ["session-options", session.id] }) > 0;
@@ -547,7 +549,7 @@ export function SessionComposer({
     interceptSending ||
     updatingOptions;
 
-  const submitSessionInput = async (input: UserInputInit, sendMode: SendMode) => {
+  const submitSessionInput = async (written: UserInputInit, sendMode: SendMode) => {
     const targetSession = session;
     const targetSessionId = session.id;
     const targetProjectId = session.projectId;
@@ -560,6 +562,12 @@ export function SessionComposer({
     )
       return;
     const submittedDraft = getDraft(useComposerStore.getState(), targetSessionId);
+    const splitTask = canSplit ? parseSplitDraft(written.text) : null;
+    if (splitTask === "") {
+      toast.error(t("work.splitNeedsTask"));
+      return;
+    }
+    const input = splitTask ? { ...written, text: splitRequest(splitTask, t) } : written;
     const parsed = parseSideChatDraft(input.text);
     if (parsed) {
       if (submittedDraft.pmIssue || submittedDraft.recipient) {
@@ -701,7 +709,13 @@ export function SessionComposer({
     <div ref={attachMountRef} className="contents">
       <Composer
         draftKey={session.id}
-        source={{ kind: "session", sessionId: session.id, sideChatDisabledReason, homeMentions }}
+        source={{
+          kind: "session",
+          sessionId: session.id,
+          sideChatDisabledReason,
+          homeMentions,
+          canSplit,
+        }}
         placeholder={
           compact
             ? t("composer.sideChatPlaceholder")

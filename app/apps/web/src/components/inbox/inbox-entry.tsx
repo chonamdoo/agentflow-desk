@@ -18,11 +18,12 @@ import { Button } from "@/components/ui/button";
 import type { KeyValueItem } from "@/components/ui/card";
 import type { DsIconName } from "@/components/ui/ds-icon";
 import { Skeleton } from "@/components/ui/skeleton";
+import { WorkRequests } from "@/components/work/work-request";
 import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { isAfInboxItem } from "@/lib/inbox";
 import { platform } from "@/lib/platform";
-import { useProject, useTranscript } from "@/lib/queries";
+import { useProject, useSession, useTranscript } from "@/lib/queries";
 import { hasLoadedRootTurn, type TranscriptState } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
 import { FactoryInboxCard, factoryInboxKind } from "./factory-inbox";
@@ -43,6 +44,7 @@ function planBefore(transcript: TranscriptState, itemId: string): string | undef
 
 function MirroredRequest({ item }: { item: InboxItem }) {
   const router = useRouter({ warn: false });
+  const session = useSession(item.sessionId ?? undefined);
   const { transcript, focusedTranscript } = useTranscript(item.sessionId ?? undefined, {
     turns: 1,
     ...(item.itemId ? { item: item.itemId } : {}),
@@ -77,12 +79,13 @@ function MirroredRequest({ item }: { item: InboxItem }) {
   }
   if (mirrored?.kind === "user_question")
     return <QuestionCard item={mirrored} sessionId={item.sessionId} />;
-  return (
+  const summary = (
     <div className="rounded-xl border border-border bg-card px-4 py-3">
       <h3 className="text-[14px] font-medium">{item.title}</h3>
       {item.body && <p className="mt-1 text-[13px] text-muted-foreground">{item.body}</p>}
     </div>
   );
+  return session ? <WorkRequests session={session} fallback={summary} /> : summary;
 }
 
 function settledNote(item: InboxItem): string | null {

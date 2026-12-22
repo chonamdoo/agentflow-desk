@@ -13,6 +13,7 @@ import {
   type Session,
   type SessionSnapshot,
   type Snapshot,
+  WORK_TASKS_CAPABILITY,
 } from "@codeden/contracts";
 import { applyDomainEvent } from "@/lib/snapshot-reducer";
 import { applyAgentEvent, type TranscriptState } from "@/lib/transcript/reducer";
@@ -70,7 +71,10 @@ export class MockWorld {
       capabilities: {
         schema: CAPABILITIES_SCHEMA,
         items: Object.fromEntries(
-          CapabilityId.options.map((id) => [id, { state: "available" } satisfies CapabilityState]),
+          [...CapabilityId.options, WORK_TASKS_CAPABILITY].map((id) => [
+            id,
+            { state: "available" } satisfies CapabilityState,
+          ]),
         ),
       },
     };

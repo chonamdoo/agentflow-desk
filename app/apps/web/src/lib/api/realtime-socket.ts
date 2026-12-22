@@ -1,5 +1,6 @@
 import { type UiClientMessage, UiServerMessage } from "@codeden/contracts";
 import { dispatchSwarmBatchFrame, parseSwarmBatchFrame } from "@/lib/swarm-batch-events";
+import { dispatchWorkTasksMessage, parseWorkTasksMessage } from "@/lib/work-task-events";
 import { ApiRequestError, normalizeConnectionId } from "./http";
 
 export type ConnectionState = "connecting" | "open" | "closed";
@@ -191,6 +192,11 @@ export class RealtimeSocket {
     const swarmBatch = parseSwarmBatchFrame(raw);
     if (swarmBatch) {
       dispatchSwarmBatchFrame(swarmBatch);
+      return;
+    }
+    const workTasks = parseWorkTasksMessage(raw);
+    if (workTasks) {
+      dispatchWorkTasksMessage(workTasks);
       return;
     }
     const parsed = UiServerMessage.safeParse(normalizeServerMessage(raw));

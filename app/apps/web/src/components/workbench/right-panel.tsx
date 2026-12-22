@@ -8,6 +8,7 @@ import {
   Globe,
   Info,
   ListChecks,
+  ListTodo,
   type LucideIcon,
   MessageSquareText,
   X,
@@ -15,11 +16,13 @@ import {
 import { useEffect, useMemo } from "react";
 import { DiffPanel, FilesPanel } from "@/components/on-demand";
 import { Button } from "@/components/ui/button";
+import { WorkPanel } from "@/components/work/work-panel";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useSession } from "@/lib/queries";
 import { hasRightPanel, isNotGitRepo } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
+import { useWorkBoard } from "@/lib/work-tasks";
 import { type RightTab, useLayoutStore } from "@/stores/layout";
 import { BrowserPanel } from "./browser-panel";
 import { ChildThreadPanel } from "./child-thread-panel";
@@ -86,6 +89,8 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
   const closeSideChat = useLayoutStore((s) => s.closeSideChat);
   const session = useSession(sessionId);
   const hasWorkbench = hasRightPanel(session);
+  const work = useWorkBoard(session);
+  const showWork = work.ownerId !== null;
   const showChild = Boolean(child && child.sessionId === sessionId);
   const showSideChat = Boolean(sideChat && sideChat.parentSessionId === sessionId);
   const client = useClient();
@@ -105,7 +110,7 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
     [workItemsQuery.data?.workItems],
   );
 
-  const tabs: { id: RightTab; label: string; icon: LucideIcon; count?: string }[] = [
+  const workbenchTabs: { id: RightTab; label: string; icon: LucideIcon; count?: string }[] = [
     {
       id: "diff",
       label: lang === "ko" ? "변경" : "Diff",
@@ -124,9 +129,17 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
     { id: "details", label: lang === "ko" ? "세부 정보" : "Details", icon: Info },
   ];
 
-  const validTab = tabs.some((item) => item.id === tab) ? tab : "diff";
+  const tabs = [
+    ...(showWork ? [{ id: "work" as const, label: t("work.tab"), icon: ListTodo }] : []),
+    ...(hasWorkbench ? workbenchTabs : []),
+  ];
+  const validTab = tabs.some((item) => item.id === tab)
+    ? tab
+    : hasWorkbench || !showWork
+      ? "diff"
+      : "work";
   const active =
-    !hasWorkbench && showSideChat
+    !hasWorkbench && !showWork && showSideChat
       ? "side-chat"
       : tab === "thread" && showChild
         ? "thread"
@@ -159,18 +172,17 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
               accent
             />
           )}
-          {hasWorkbench &&
-            tabs.map((item) => (
-              <TabButton
-                key={item.id}
-                active={active === item.id}
-                onClick={() => openTab(item.id)}
-                icon={item.icon}
-                label={item.label}
-                count={item.count}
-                compact={typeof width === "number" && width < 470}
-              />
-            ))}
+          {tabs.map((item) => (
+            <TabButton
+              key={item.id}
+              active={active === item.id}
+              onClick={() => openTab(item.id)}
+              icon={item.icon}
+              label={item.label}
+              count={item.count}
+              compact={typeof width === "number" && width < 470}
+            />
+          ))}
         </div>
         <Button
           variant="ghost"
@@ -183,6 +195,7 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
         </Button>
       </div>
       <div className="relative min-h-0 flex-1">
+        {active === "work" && showWork && <WorkPanel work={work} sessionId={sessionId} />}
         {active === "diff" && hasWorkbench && <DiffPanel sessionId={sessionId} />}
         {active === "files" && hasWorkbench && <FilesPanel sessionId={sessionId} />}
         {active === "work-items" && hasWorkbench && (
@@ -205,7 +218,7 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
             sessionId={sideChat.sessionId}
             onClose={() => {
               closeSideChat();
-              if (!hasWorkbench) toggleRight(false, sessionId);
+              if (!hasWorkbench && !showWork) toggleRight(false, sessionId);
             }}
           />
         )}

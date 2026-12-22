@@ -115,6 +115,7 @@ import { httpStudiosApi } from "./studios-api";
 import { openTerminalSocket } from "./terminal-channel";
 import type { MentionCandidate } from "./types";
 import { httpUpdatesApi } from "./updates-api";
+import { httpWorkTasksApi } from "./work-tasks-api";
 import { probeTicketedRealtimeConnection } from "./ws-ticket";
 
 const ProviderBindingsListResponse = z.object({
@@ -438,6 +439,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     exportSession: (id) =>
       get(`/sessions/${enc(id)}/export`, (v) => SessionTranscriptExport.parse(v)),
     queue: httpQueueApi(http),
+    workTasks: httpWorkTasksApi(http),
     searchTranscripts: ({ q, projectId, role, includeArchived, cursor, limit }) => {
       const params = new URLSearchParams({ q });
       if (projectId) params.set("projectId", projectId);

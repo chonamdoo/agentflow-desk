@@ -4,7 +4,11 @@ import { z } from "zod";
 import { serverOrigin, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
-import { type SideChatSlashCommand, withSideChatCommands } from "./side-chat-command";
+import {
+  type SideChatSlashCommand,
+  withSideChatCommands,
+  withSplitCommand,
+} from "./side-chat-command";
 import { orderSuggestions, type Suggestion } from "./suggestion-menu";
 import { detectTrigger, rankCommands, type Trigger } from "./trigger";
 
@@ -19,6 +23,7 @@ export type SuggestionSource =
       sessionId: string;
       homeMentions?: boolean;
       sideChatDisabledReason?: string | null;
+      canSplit?: boolean;
     }
   | { kind: "project"; projectId: string; provider: string | null }
   | {
@@ -27,6 +32,7 @@ export type SuggestionSource =
       projectId: string | null;
       provider: string | null;
       sideChatDisabledReason?: string | null;
+      canSplit?: boolean;
     };
 
 /** Suggestions for the active `@` or `/` trigger at the caret. */
@@ -111,7 +117,11 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
     }
     const rawCommands: SideChatSlashCommand[] =
       source.kind === "session" || source.kind === "role"
-        ? withSideChatCommands(commands.data ?? [], source.sideChatDisabledReason, lang)
+        ? withSideChatCommands(
+            source.canSplit ? withSplitCommand(commands.data ?? [], t) : (commands.data ?? []),
+            source.sideChatDisabledReason,
+            lang,
+          )
         : (commands.data ?? []);
     const ranked = rankCommands(rawCommands, trigger.query);
     const toSuggestion = (c: SideChatSlashCommand): Suggestion => {
@@ -147,6 +157,7 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
     commands.data,
     source,
     lang,
+    t,
   ]);
 
   const activeSourceKey = trigger?.kind === "mention" ? mentionSourceKey : sourceKey;

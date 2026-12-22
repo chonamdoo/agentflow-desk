@@ -39,12 +39,13 @@ import { forkOriginLabel, isHandoff, isReview, isSideChat } from "@/lib/fork-ori
 import { statusLabel } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useProject, useSession } from "@/lib/queries";
+import { useRightPanelView } from "@/lib/right-panel";
 import { EXPORT_HINT, useSessionActions } from "@/lib/session-actions";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
-import { useViewport, useWindowWidth } from "@/lib/viewport";
-import { resolveRightPanelLayout, useLayoutStore } from "@/stores/layout";
+import { countStatus } from "@/lib/work-tasks";
+import { useLayoutStore } from "@/stores/layout";
 import { EverydayPromoteMenu } from "./promote-everyday";
 import { SessionGithubBadges } from "./session-github-badges";
 
@@ -114,18 +115,9 @@ function ForkedFromChip({ origin, className }: { origin: ForkOrigin; className?:
 export function ThreadHeader({ session, running }: { session: Session; running: boolean }) {
   const project = useProject(session.projectId);
   const layout = useLayoutStore();
-  const viewport = useViewport();
-  const viewportWidth = useWindowWidth();
   const { t } = useI18n();
-  const rightPanelLayout = resolveRightPanelLayout({
-    viewportWidth,
-    inlineSidebar: !viewport.drawerNav,
-    sidebarCollapsed: viewport.railNav || layout.sidebarCollapsed,
-    sidebarWidth: layout.sidebarWidth,
-    requestedRightWidth: layout.rightWidth,
-    sheetPanels: viewport.sheetPanels,
-  });
-  const panelOpen = rightPanelLayout.mode === "sheet" ? layout.rightSheetOpen : layout.rightOpen;
+  const { work, open: panelOpen } = useRightPanelView(session);
+  const needsYou = work.board && !panelOpen ? countStatus(work.board.tasks, "needs_review") : 0;
   // Stop, archive and unarchive are shared with the sidebar's session row menu.
   const actions = useSessionActions(session);
   // The orchestrator and the PMs start over instead of being archived (§8.1).
@@ -209,17 +201,35 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
       <div className="ml-auto flex shrink-0 items-center gap-0.5">
         <SessionCostChip sessionId={session.id} className="mr-(--s1u) shrink-0 px-(--s2u)" />
         {everyday && <EverydayPromoteMenu session={session} />}
-        {(hasRightPanel(session) || layout.sideChat?.parentSessionId === session.id) && (
+        {(hasRightPanel(session) ||
+          work.ownerId ||
+          layout.sideChat?.parentSessionId === session.id) && (
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
                 variant="ghost"
                 size="icon-sm"
-                className={cn("text-muted-foreground", panelOpen && "bg-accent text-foreground")}
+                className={cn(
+                  "relative text-muted-foreground",
+                  panelOpen && "bg-accent text-foreground",
+                )}
                 onClick={() => layout.toggleRight(!panelOpen, session.id)}
-                aria-label={t("thread.toggleRightPanel")}
+                aria-label={
+                  needsYou > 0
+                    ? t("work.toggleNeeds", { count: needsYou })
+                    : t("thread.toggleRightPanel")
+                }
               >
                 <PanelRight />
+                {needsYou > 0 ? (
+                  <span
+                    aria-hidden="true"
+                    data-testid="work-needs-count"
+                    className="absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-action px-1 text-3xs font-semibold text-action-ink tabular-nums"
+                  >
+                    {needsYou}
+                  </span>
+                ) : null}
               </Button>
             </TooltipTrigger>
             <TooltipContent>

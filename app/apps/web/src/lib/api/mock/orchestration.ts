@@ -13,6 +13,7 @@ import { checks, mockIssues, mockPrs, searchPrChecksLater } from "./fixtures/git
 import { mockPrDiff } from "./fixtures/github-pr-diffs";
 import { makeSession } from "./fixtures/helpers";
 import { uid } from "./live";
+import type { MockWorkTasks } from "./work-tasks";
 import type { MockWorld } from "./world";
 
 const delay = <T>(value: T, ms = 120): Promise<T> =>
@@ -41,6 +42,7 @@ interface Deps {
   sendMessage: CodeDenClient["sendMessage"];
   /** Start a fresh agent session for a forced conflict; returns its id. */
   createSession: (projectId: string, prompt: string, workKey: string) => string;
+  workTasks: MockWorkTasks;
 }
 
 function summary(s: Session): WorkSummary {
@@ -197,12 +199,13 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
     },
     orchestration: {
       proposedBatches: async () => ({ batches: [] }),
-      listBatches: async () => ({ batches: [] }),
+      listBatches: async (projectId) => ({ batches: deps.workTasks.batches(projectId) }),
       inspectBatch: async () => {
         throw new Error("Batch not found");
       },
-      decideBatch: async () => {
-        throw new Error("Batch not found");
+      async decideBatch(_projectId, batchId, _planSha, decision) {
+        deps.workTasks.decide(batchId, decision);
+        return delay({ slices: [] });
       },
       retryBatch: async () => {
         throw new Error("Batch not found");
@@ -296,13 +299,14 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
         });
       },
       // Like the server: archive the current role session and start an empty one.
-      async startFresh(role, projectId, sessionId) {
+      async startFresh(role, projectId, sessionId, workTasks) {
         const current = roleSession(role, projectId);
         if (current?.id !== sessionId)
           throw new Error("This is no longer the current conversation");
         if (current.status === "running" || current.status === "waiting") {
           throw new Error("A turn is running. Wait for it to finish, then start fresh.");
         }
+        deps.workTasks.settleBeforeArchive(current.id, workTasks);
         const archived = { ...current, status: "stopped" as const, archivedAt: now() };
         world.emitDomain({
           type: "session.updated",

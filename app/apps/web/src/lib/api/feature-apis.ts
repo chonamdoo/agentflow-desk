@@ -72,6 +72,7 @@ import type {
   VoiceListResponse,
   WhisperModelId,
 } from "@codeden/contracts";
+import type { WorkTasksArchiveChoice } from "./work-tasks-api";
 
 export type { AfCompositionsApi, SaveAfCompositionBody } from "./types";
 
@@ -413,6 +414,7 @@ export interface OrchestrationApi {
     role: OrchestrationRole,
     projectId: string | null,
     sessionId: string,
+    workTasks?: WorkTasksArchiveChoice,
   ): Promise<StartFreshRoleResponse>;
   projectStatus(projectId: string): Promise<ProjectStatus>;
   overview(): Promise<Overview>;

@@ -4,14 +4,17 @@ import { useLocaleStore } from "@/stores/locale";
 import { enPages } from "./messages/en-pages";
 import { enSettings } from "./messages/en-settings";
 import { enShell } from "./messages/en-shell";
+import { enWork } from "./messages/en-work";
 import { koPages } from "./messages/ko-pages";
 import { koSettings } from "./messages/ko-settings";
 import { koShell } from "./messages/ko-shell";
+import { koWork } from "./messages/ko-work";
 
 const enMessages = {
   ...enShell,
   ...enSettings,
   ...enPages,
+  ...enWork,
 } as const;
 
 export type MessageKey = keyof typeof enMessages;
@@ -21,6 +24,7 @@ const koMessages: Record<MessageKey, string> = {
   ...koShell,
   ...koSettings,
   ...koPages,
+  ...koWork,
 };
 
 export const MESSAGES: Record<UiLanguage, Record<MessageKey, string>> = {

@@ -3,6 +3,7 @@ import { persist } from "zustand/middleware";
 import { shellMetrics } from "@/lib/shell-metrics";
 
 export type RightTab =
+  | "work"
   | "diff"
   | "files"
   | "work-items"
@@ -13,6 +14,7 @@ export type RightTab =
   | "side-chat";
 
 const PERSISTABLE_RIGHT_TABS: ReadonlySet<RightTab> = new Set([
+  "work",
   "diff",
   "files",
   "work-items",
@@ -45,6 +47,7 @@ export function resolveRightPanelLayout({
   sidebarWidth,
   requestedRightWidth,
   sheetPanels,
+  workList = false,
 }: {
   viewportWidth: number;
   inlineSidebar: boolean;
@@ -52,8 +55,12 @@ export function resolveRightPanelLayout({
   sidebarWidth: number | null;
   requestedRightWidth: number | null;
   sheetPanels: boolean;
+  workList?: boolean;
 }): RightPanelLayout {
   if (sheetPanels) return { mode: "sheet" };
+  if (workList && viewportWidth > 0 && viewportWidth < RIGHT.workListMinViewport) {
+    return { mode: "sheet" };
+  }
   const effectiveSidebarWidth = !inlineSidebar
     ? 0
     : sidebarCollapsed
@@ -77,6 +84,17 @@ export function resolveRightPanelLayout({
   };
 }
 
+export interface WorkPanelContext {
+  ownerId: string;
+  autoOpen: boolean;
+}
+
+export interface RightPanelContext {
+  sessionId: string | null;
+  mode: RightPanelLayout["mode"];
+  work: WorkPanelContext | null;
+}
+
 interface LayoutState {
   sidebarWidth: number | null;
   sidebarCollapsed: boolean;
@@ -97,23 +115,51 @@ interface LayoutState {
   expandedProjects: Record<string, boolean>;
   activeRightSessionId: string | null;
   dismissedRightForSession: Record<string, boolean>;
+  rightMode: RightPanelLayout["mode"] | null;
+  work: WorkPanelContext | null;
+  workPanels: Record<string, boolean>;
   setSidebarWidth: (w: number | null) => void;
   toggleSidebar: () => void;
   setRightWidth: (w: number | null) => void;
   setActiveRightSessionId: (sessionId: string | null) => void;
+  setRightPanelContext: (context: RightPanelContext) => void;
   toggleRight: (open?: boolean, sessionId?: string) => void;
   autoOpenRightForSession: (sessionId: string) => void;
   openRightTab: (tab: RightTab) => void;
+  leaveForWorkSession: () => void;
   openChildThread: (sessionId: string, threadId: string, focusItemId?: string) => void;
   openSideChat: (parentSessionId: string, sessionId: string) => void;
   closeSideChat: () => void;
   toggleProject: (id: string, open?: boolean) => void;
 }
 
+function isWorkPanelOpen(state: Pick<LayoutState, "work" | "workPanels">): boolean {
+  if (!state.work) return false;
+  return state.workPanels[state.work.ownerId] ?? state.work.autoOpen;
+}
+
+export function isInlinePanelOpen(
+  state: Pick<LayoutState, "work" | "workPanels" | "rightOpen">,
+): boolean {
+  return state.work ? isWorkPanelOpen(state) : state.rightOpen;
+}
+
+function panelOpened(
+  state: Pick<LayoutState, "work" | "workPanels" | "rightMode">,
+  open: boolean,
+): Partial<LayoutState> {
+  if (!state.work) return { rightOpen: open, rightSheetOpen: open };
+  if (state.rightMode === "sheet") return { rightSheetOpen: open };
+  return {
+    rightSheetOpen: open,
+    workPanels: { ...state.workPanels, [state.work.ownerId]: open },
+  };
+}
+
 /** Shell layout: panel sizes, open state and tabs. Persisted per browser. */
 export const useLayoutStore = create<LayoutState>()(
   persist<LayoutState, [], [], Partial<LayoutState>>(
-    (set) => ({
+    (set, get) => ({
       sidebarWidth: null,
       sidebarCollapsed: false,
       rightOpen: true,
@@ -125,6 +171,9 @@ export const useLayoutStore = create<LayoutState>()(
       expandedProjects: { "p-storefront": true, "p-billing": true },
       activeRightSessionId: null,
       dismissedRightForSession: {},
+      rightMode: null,
+      work: null,
+      workPanels: {},
       setSidebarWidth: (w) =>
         set({ sidebarWidth: w === null ? null : clamp(w, SIDEBAR.min, SIDEBAR.max) }),
       toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
@@ -135,8 +184,24 @@ export const useLayoutStore = create<LayoutState>()(
           if (s.activeRightSessionId === null) return { activeRightSessionId: sessionId };
           return { activeRightSessionId: sessionId, rightSheetOpen: false };
         }),
+      setRightPanelContext: ({ sessionId, mode, work }) => {
+        get().setActiveRightSessionId(sessionId);
+        set((s) => {
+          const sameWork = s.work?.ownerId === work?.ownerId && s.work?.autoOpen === work?.autoOpen;
+          if (s.rightMode === mode && sameWork) return s;
+          return {
+            rightMode: mode,
+            work: sameWork ? s.work : work,
+            ...(s.rightMode === "inline" && mode === "sheet" ? { rightSheetOpen: false } : {}),
+          };
+        });
+      },
       toggleRight: (open, sessionId) =>
         set((s) => {
+          if (s.work) {
+            const current = s.rightMode === "sheet" ? s.rightSheetOpen : isWorkPanelOpen(s);
+            return panelOpened(s, open ?? !current);
+          }
           const next = open ?? !s.rightOpen;
           const targetSessionId = sessionId ?? s.activeRightSessionId ?? undefined;
           if (!targetSessionId) return { rightOpen: next, rightSheetOpen: next };
@@ -154,23 +219,24 @@ export const useLayoutStore = create<LayoutState>()(
           if (s.dismissedRightForSession[sessionId] || s.rightOpen) return s;
           return { rightOpen: true };
         }),
-      openRightTab: (tab) => set({ rightTab: tab, rightOpen: true, rightSheetOpen: true }),
+      openRightTab: (tab) => set((s) => ({ rightTab: tab, ...panelOpened(s, true) })),
+      leaveForWorkSession: () => set({ rightTab: "work", rightSheetOpen: false }),
       openChildThread: (sessionId, threadId, focusItemId) =>
-        set({
+        set((s) => ({
           childThread: { sessionId, threadId, ...(focusItemId ? { focusItemId } : {}) },
           activeRightSessionId: sessionId,
           rightTab: "thread",
+          ...panelOpened(s, true),
           rightOpen: true,
-          rightSheetOpen: true,
-        }),
+        })),
       openSideChat: (parentSessionId, sessionId) =>
-        set({
+        set((s) => ({
           sideChat: { parentSessionId, sessionId },
           activeRightSessionId: parentSessionId,
           rightTab: "side-chat",
+          ...panelOpened(s, true),
           rightOpen: true,
-          rightSheetOpen: true,
-        }),
+        })),
       closeSideChat: () =>
         set((s) => ({
           sideChat: null,
@@ -195,6 +261,8 @@ export const useLayoutStore = create<LayoutState>()(
         sideChat: _sc,
         rightSheetOpen: _s,
         activeRightSessionId: _ar,
+        rightMode: _rm,
+        work: _w,
         ...rest
       }) => rest,
       merge: (persistedState, currentState) => {

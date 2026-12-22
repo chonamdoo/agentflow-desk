@@ -10,6 +10,8 @@ import type { HomeProjectInterceptDecision } from "@/components/orchestration/ho
 import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/start-fresh";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { WorkRequests } from "@/components/work/work-request";
+import { WorkSessionHeader, WorkStrip } from "@/components/work/work-session";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import {
@@ -255,6 +257,12 @@ export function ThreadView({
     );
   }
 
+  const decisions = (
+    <>
+      <SessionToolApprovalsList sessionId={sessionId} />
+      <WorkRequests session={session} />
+    </>
+  );
   return (
     <div
       className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin"
@@ -263,6 +271,7 @@ export function ThreadView({
     >
       <ThreadHeader session={session} running={running} />
       <McpNotice session={session} />
+      <WorkSessionHeader session={session} />
       {history && (
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-1 text-xs text-muted-foreground">
           <span>Earlier turn</span>
@@ -286,14 +295,14 @@ export function ThreadView({
           showTimestamps={session.role === "pm" || session.role === "orchestrator"}
           scrollToBottomSignal={history ? undefined : scrollSignal}
           contentClassName="pb-12"
-          footer={history ? undefined : <SessionToolApprovalsList sessionId={sessionId} />}
+          footer={history ? undefined : decisions}
         />
       ) : firstMessage ? (
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin">
           <FirstMessage input={firstMessage} status={session.status} />
           {!history ? (
             <div className="mx-auto w-full max-w-[808px] px-[var(--s6u)] pb-[var(--s6u)]">
-              <SessionToolApprovalsList sessionId={sessionId} />
+              {decisions}
             </div>
           ) : null}
         </div>
@@ -306,7 +315,7 @@ export function ThreadView({
           {empty}
           {!history ? (
             <div className="mx-auto w-full max-w-[808px] px-[var(--s6u)] pb-[var(--s6u)]">
-              <SessionToolApprovalsList sessionId={sessionId} />
+              {decisions}
             </div>
           ) : null}
         </div>
@@ -349,6 +358,7 @@ export function ThreadView({
             <QueuedMessages session={session} running={running} />
             <div className="shrink-0 pt-4 pb-2">
               {aboveComposer}
+              <WorkStrip session={session} />
               <SessionComposer
                 session={session}
                 running={running}

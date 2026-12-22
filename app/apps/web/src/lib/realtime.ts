@@ -68,6 +68,7 @@ import {
 } from "./swarm-batch-events";
 import { invalidatePendingToolApprovals, sessionToolApprovalsKey } from "./tool-approvals";
 import { updatesKey } from "./updates";
+import { applyWorkTasksMessage, onWorkTasksMessage } from "./work-task-events";
 
 type EnvelopeListener = (env: EventEnvelope) => void;
 type BotEventListener = (event: BotRealtimeEvent) => void;
@@ -432,6 +433,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   const offSwarmBatch = onSwarmBatchFrame((frame) => {
     if (stopped) return;
     applySwarmBatchFrame(queryClient, frame);
+  });
+  const offWorkTasks = onWorkTasksMessage((message) => {
+    if (!stopped) applyWorkTasksMessage(queryClient, message);
   });
 
   const apply = (raw: RawEventEnvelope) => {
@@ -832,6 +836,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     resetProjectionRetry();
     stopHeartbeat();
     offSwarmBatch();
+    offWorkTasks();
     offState();
     unsubscribe?.();
     clearLiveControls();

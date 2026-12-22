@@ -22,13 +22,16 @@ import { hasRightPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
 import { cn } from "@/lib/utils";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
+import { hasStartedTasks, useWorkBoard, useWorkTasksAvailable } from "@/lib/work-tasks";
 import {
+  isInlinePanelOpen,
   RIGHT,
   resolveRightPanelLayout,
   resolveSidebarWidth,
   useLayoutStore,
 } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
+import { useWorkSeenStore } from "@/stores/work-seen";
 import { AmbientStatusFooter, AmbientTopBar } from "./ambient-bar";
 import { CommandPalette } from "./command-palette";
 import { FirstRunAfBanner } from "./first-run-af-banner";
@@ -117,17 +120,36 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
   const orchestrator = useRoleSession("orchestrator", null);
   const pmProjectId = pathname.replace(/\/$/, "").endsWith("/pm") ? params.projectId : undefined;
   const { session: pmSession, starterProject: pmProject } = usePmWorkspace(pmProjectId);
+  const workTasksOn = useWorkTasksAvailable();
+  const onProjectChat = useRouterState({
+    select: (s): boolean => {
+      const search: { tab?: unknown; archived?: unknown } = s.location.search;
+      return search.tab === "chat" || (search.tab === undefined && !search.archived);
+    },
+  });
+  const chatProjectId =
+    workTasksOn &&
+    params.projectId &&
+    pathname.replace(/\/$/, "") === `/projects/${params.projectId}` &&
+    onProjectChat
+      ? params.projectId
+      : null;
+  const projectChat = useRoleSession("pm", chatProjectId);
   const sessionId =
     params.sessionId ??
-    (pathname === "/" ? orchestrator?.id : pmProjectId ? pmSession?.id : undefined);
+    (pathname === "/"
+      ? orchestrator?.id
+      : pmProjectId
+        ? pmSession?.id
+        : chatProjectId
+          ? projectChat?.id
+          : undefined);
   const isSettingsRoute = pathname === "/settings" || pathname.startsWith("/settings/");
   const currentSession = useSession(sessionId);
   const shellChrome = useShellChromeMode(currentSession);
   const hasWorkbench = hasRightPanel(currentSession);
   const hasSideChat = Boolean(sessionId && layout.sideChat?.parentSessionId === sessionId);
-  useEffect(() => {
-    layout.setActiveRightSessionId(sessionId ?? null);
-  }, [sessionId, layout.setActiveRightSessionId]);
+  const work = useWorkBoard(currentSession);
   useRightPanelAutoOpen(sessionId, hasWorkbench);
   useGlobalShortcuts();
   const inlineSidebar = !viewport.drawerNav && !isSettingsRoute;
@@ -140,9 +162,27 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
     sidebarWidth,
     requestedRightWidth: layout.rightWidth,
     sheetPanels: viewport.sheetPanels,
+    workList: work.ownerId !== null,
   });
-  const useSheetPanel = rightPanelLayout.mode === "sheet";
-  const panel = sessionId && (hasWorkbench || hasSideChat) ? sessionId : null;
+  const panelMode = rightPanelLayout.mode;
+  const useSheetPanel = panelMode === "sheet";
+  const workOwnerId = work.ownerId;
+  const workStarted = hasStartedTasks(work.board);
+  const answerCount = work.board?.pm.answerCount;
+  const { setRightPanelContext } = layout;
+  useEffect(() => {
+    setRightPanelContext({
+      sessionId: sessionId ?? null,
+      mode: panelMode,
+      work: workOwnerId ? { ownerId: workOwnerId, autoOpen: workStarted } : null,
+    });
+    if (!workOwnerId || answerCount === undefined) return;
+    const { seen, markSeen } = useWorkSeenStore.getState();
+    if (sessionId === workOwnerId || seen[workOwnerId] === undefined) {
+      markSeen(workOwnerId, answerCount);
+    }
+  }, [sessionId, panelMode, workOwnerId, workStarted, answerCount, setRightPanelContext]);
+  const panel = sessionId && (hasWorkbench || hasSideChat || workOwnerId) ? sessionId : null;
   const isDisconnected = Boolean(remoteDisconnect);
 
   const effectiveBottomChrome =
@@ -250,7 +290,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
 
         {panel && useSheetPanel && (
           <Sheet
-            open={layout.rightSheetOpen}
+            open={layout.rightSheetOpen && layout.rightMode !== "inline"}
             onOpenChange={(open) => layout.toggleRight(open, panel)}
           >
             <SheetContent
@@ -274,7 +314,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
             </SheetContent>
           </Sheet>
         )}
-        {panel && rightPanelLayout.mode === "inline" && layout.rightOpen && (
+        {panel && rightPanelLayout.mode === "inline" && isInlinePanelOpen(layout) && (
           <>
             <ResizeHandle
               label="Resize panel"

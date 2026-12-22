@@ -15,6 +15,8 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { useClient } from "@/lib/api";
+import { isWorkTasksActiveError, type WorkTasksArchiveChoice } from "@/lib/api/work-tasks-api";
+import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { withArchivedSession } from "@/lib/snapshot-reducer";
 
@@ -60,6 +62,7 @@ export function useStartFresh(session: Session, running: boolean) {
   const navigate = useNavigate();
   const openRoleChat = useOpenRoleChat();
   const [confirming, setConfirming] = useState(false);
+  const [tasksOpen, setTasksOpen] = useState(false);
   const openRequests = useSnapshotData(
     (s) =>
       s.inbox.filter(
@@ -71,11 +74,12 @@ export function useStartFresh(session: Session, running: boolean) {
     0,
   );
   const mutation = useMutation({
-    mutationFn: () =>
+    mutationFn: (workTasks?: WorkTasksArchiveChoice) =>
       client.orchestration.startFresh(
         session.role === "pm" ? "pm" : "orchestrator",
         session.projectId,
         session.id,
+        workTasks,
       ),
     onSuccess: ({ session: freshSession, archivedSessionId }) => {
       const archivedId = archivedSessionId ?? session.id;
@@ -115,10 +119,15 @@ export function useStartFresh(session: Session, running: boolean) {
         },
       });
     },
-    onError: (error) =>
+    onError: (error) => {
+      if (isWorkTasksActiveError(error)) {
+        setTasksOpen(true);
+        return;
+      }
       toast.error("Couldn't start fresh", {
         description: error instanceof Error ? error.message : String(error),
-      }),
+      });
+    },
   });
   const projectArchived = useProjectArchived(session.projectId);
   const available = isRole(session) && !session.archivedAt;
@@ -133,14 +142,18 @@ export function useStartFresh(session: Session, running: boolean) {
           ? "The project is archived"
           : startFreshBlocked(session, running, openRequests)
       : null,
-    open: () => setConfirming(true),
+    open: () => {
+      setTasksOpen(false);
+      setConfirming(true);
+    },
     dialog: (
       <StartFreshDialog
         session={session}
         open={confirming}
         onOpenChange={setConfirming}
         pending={mutation.isPending}
-        onConfirm={() => mutation.mutate()}
+        tasksOpen={tasksOpen}
+        onConfirm={(workTasks) => mutation.mutate(workTasks)}
       />
     ),
   };
@@ -151,15 +164,46 @@ function StartFreshDialog({
   open,
   onOpenChange,
   pending,
+  tasksOpen,
   onConfirm,
 }: {
   session: Session;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   pending: boolean;
-  onConfirm: () => void;
+  tasksOpen: boolean;
+  onConfirm: (workTasks?: WorkTasksArchiveChoice) => void;
 }) {
+  const { t } = useI18n();
   const name = roleName(session);
+  if (tasksOpen) {
+    return (
+      <AlertDialog open={open} onOpenChange={onOpenChange}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("work.archiveTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>{t("work.archiveBody")}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={pending}>{t("work.cancel")}</AlertDialogCancel>
+            {(["stop", "keep"] as const).map((action) => (
+              <AlertDialogAction
+                key={action}
+                variant={action === "stop" ? "outline" : "default"}
+                disabled={pending}
+                onClick={(event) => {
+                  event.preventDefault();
+                  onConfirm(action);
+                }}
+              >
+                {t(action === "stop" ? "work.archiveStop" : "work.archiveKeep")}
+              </AlertDialogAction>
+            ))}
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    );
+  }
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogContent>

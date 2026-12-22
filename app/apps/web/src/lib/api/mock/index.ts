@@ -41,6 +41,7 @@ import { mockProjectApi, mockProjectAtPath } from "./projects";
 import { MockQueue } from "./queue";
 import { respond } from "./responses";
 import { mockSearch } from "./search";
+import { MockWorkTasks } from "./work-tasks";
 import { workbenchApi } from "./workbench-api";
 import { MockWorld } from "./world";
 
@@ -111,6 +112,8 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
     return id;
   };
 
+  const workTasks = new MockWorkTasks(world);
+
   const client: CodeDenClient = {
     kind: "mock",
     getSnapshot: () => delay(world.snapshot, 150),
@@ -150,7 +153,9 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       return delay({ itemId, text, totalBytes, truncated, outputBytes }, 80);
     },
 
+    workTasks: workTasks.api(),
     async sendMessage(sessionId, input, mode) {
+      workTasks.onPmMessage(sessionId, input.text);
       const active = running.get(sessionId);
       if (active && mode === "queue") {
         queue.push(sessionId, { text: input.text, attachments: input.attachments ?? [] });
@@ -227,6 +232,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       return { status: "compacting" as const };
     },
     async respond(sessionId, requestId, response) {
+      if (workTasks.answer(requestId, response)) return;
       const script = respond(world, sessionId, requestId, response);
       if (script) running.set(sessionId, script.start());
     },
@@ -916,6 +922,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
     ...mockOrchestration(world, {
       sendMessage: (id, input, mode) => client.sendMessage(id, input, mode),
       createSession,
+      workTasks,
     }),
     providerAccounts: createMockProviderAccountsApi(),
   };

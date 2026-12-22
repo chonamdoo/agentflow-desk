@@ -10,7 +10,8 @@
     "min": 340,
     "max": 900,
     "workspaceShare": 0.38,
-    "minChatWidth": 320
+    "minChatWidth": 320,
+    "workListMinViewport": 1180
   },
   "mobileDrawer": {
     "maxWidth": 336,

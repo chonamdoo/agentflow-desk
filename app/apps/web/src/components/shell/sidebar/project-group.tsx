@@ -1,6 +1,7 @@
 import {
   type AfRun,
   isSideChatSession,
+  isWorkTaskSession,
   type Project,
   type Session,
   type Snapshot,
@@ -593,7 +594,7 @@ export function ProjectGroup({
     fixedOrder: !drag,
   });
   const agents = sessions.filter(
-    (s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s),
+    (s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s) && !isWorkTaskSession(s),
   );
   const childTasks = buildChildTasks(project.id, agents, runs, afCards);
   const hasChildTasks = childTasks.length > 0;

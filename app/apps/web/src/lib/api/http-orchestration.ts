@@ -343,9 +343,11 @@ export function httpOrchestrationApi(http: Fetcher): OrchestrationApi {
       ),
     sendHomeProjectRequest: (req) => sendHomeProjectRequest(http, req),
     confirmHomeProjectRequest: (bindingId, req) => confirmHomeProjectRequest(http, bindingId, req),
-    startFresh: (role, projectId, sessionId) =>
-      post(`${rolePath(role, projectId)}/start-fresh`, { sessionId }, (v) =>
-        StartFreshRoleResponse.parse(v),
+    startFresh: (role, projectId, sessionId, workTasks) =>
+      post(
+        `${rolePath(role, projectId)}/start-fresh`,
+        { sessionId, ...(workTasks ? { workTasks } : {}) },
+        (v) => StartFreshRoleResponse.parse(v),
       ),
     projectStatus: (id) =>
       get(`/orchestration/projects/${enc(id)}/status`, (v) => ProjectStatus.parse(v)),

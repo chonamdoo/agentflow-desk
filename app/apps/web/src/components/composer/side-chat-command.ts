@@ -1,6 +1,7 @@
 import type { SlashCommand, UiLanguage } from "@codeden/contracts";
 import { translate } from "@/lib/i18n";
 import type { TranscriptState } from "@/lib/transcript/reducer";
+import type { Translate } from "@/lib/work-tasks";
 
 const SIDE_CHAT_DRAFT_RE = /^\/(side|btw)(?:\s+([\s\S]*))?$/i;
 const SIDE_CHAT_NAMES = new Set(["btw", "side"]);
@@ -66,6 +67,18 @@ export function hasCompletedAssistantReply(transcript: TranscriptState | undefin
     if (item?.kind === "assistant_message" && item.status === "completed") return true;
   }
   return false;
+}
+
+export function withSplitCommand(commands: readonly SlashCommand[], t: Translate): SlashCommand[] {
+  return [
+    {
+      name: "swarm",
+      description: t("work.splitDesc"),
+      argumentHint: t("work.splitArgument"),
+      kind: "command",
+    },
+    ...commands.filter((command) => command.name.toLowerCase() !== "swarm"),
+  ];
 }
 
 /**

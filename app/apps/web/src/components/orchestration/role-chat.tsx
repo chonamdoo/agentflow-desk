@@ -40,6 +40,7 @@ import {
 } from "@/lib/offline-guard";
 import { useEnabledProviders, useProject, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { useViewport } from "@/lib/viewport";
+import { parseSplitDraft, splitRequest, useWorkTasksAvailable } from "@/lib/work-tasks";
 import { type Draft, draftActionAllowed, getDraft, useComposerStore } from "@/stores/composer";
 import {
   getComposerDraftAuthEpoch,
@@ -212,12 +213,14 @@ export function StartComposer({
   const enabledProviders = useEnabledProviders(selectedModel?.provider ?? undefined);
   const provider = selectedModel?.provider ?? enabledProviders[0]?.id ?? defaultProvider;
   const sideChatDisabledReason = t("composer.sideChatNeedsReply");
+  const canSplit = useWorkTasksAvailable() && role === "pm";
   const { ref, setCaret, suggestions, pick } = useComposerSuggestions(key, draft.text, {
     kind: "role",
     role,
     projectId: effectiveProjectId,
     provider,
     sideChatDisabledReason,
+    canSplit,
   });
   const activeItem = suggestions.items[suggestions.active];
   const [startedAt, setStartedAt] = useState<number | null>(null);
@@ -425,8 +428,13 @@ export function StartComposer({
       toast.error(sideChatDisabledReason);
       return;
     }
+    const splitTask = canSplit ? parseSplitDraft(draft.text.trim()) : null;
+    if (splitTask === "") {
+      toast.error(t("work.splitNeedsTask"));
+      return;
+    }
     const input: UserInputInit = {
-      text: draft.text.trim(),
+      text: splitTask ? splitRequest(splitTask, t) : draft.text.trim(),
       attachments: toInputAttachments(draft.attachments),
     };
     const decision = activeHomeController?.checkIntercept(input);
@@ -769,7 +777,11 @@ export function RoleChat({
                 onDismiss={homeController.dismiss}
               />
             ) : projectId ? (
-              <SwarmApproval projectId={projectId} updatedAt={session.updatedAt} />
+              <SwarmApproval
+                projectId={projectId}
+                updatedAt={session.updatedAt}
+                session={session}
+              />
             ) : undefined
           }
           composerAboveBox={

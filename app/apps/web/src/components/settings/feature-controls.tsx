@@ -1,6 +1,7 @@
 import {
   type Capabilities,
   type CapabilityId,
+  type CapabilityState,
   type CapabilityUnavailableReason,
   capabilityState,
   type FeatureSettingReason,
@@ -12,6 +13,7 @@ import { useState } from "react";
 import { Switch } from "@/components/ui/switch";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
+import { workTasksCapability } from "@/lib/work-tasks";
 import { SettingRow, SettingsSection, useFeatureStatus, useSettings } from "./settings-ui";
 
 type Translate = (key: MessageKey, params?: Record<string, string | number>) => string;
@@ -68,16 +70,29 @@ function capabilityStatusSummary(
   configured: boolean | null | undefined,
   opts: { inheritWhenUnset?: boolean; envFallback?: boolean } = {},
 ): string {
-  const state = capabilityState(capabilities, capabilityId);
+  return stateSummary(
+    t,
+    capabilities === undefined ? undefined : capabilityState(capabilities, capabilityId),
+    configured,
+    opts,
+  );
+}
+
+function stateSummary(
+  t: Translate,
+  state: CapabilityState | undefined,
+  configured: boolean | null | undefined,
+  opts: { inheritWhenUnset?: boolean; envFallback?: boolean } = {},
+): string {
   const envEnabled =
     opts.envFallback === true &&
     (configured === undefined || configured === null) &&
-    state.state === "available";
+    state?.state === "available";
   const pref = configuredPreferenceText(t, configured, {
     inheritWhenUnset: opts.inheritWhenUnset,
     envEnabled,
   });
-  if (capabilities === undefined) {
+  if (state === undefined) {
     return `${pref} · ${t("settings.features.statusUnavailable")}`;
   }
   if (state.state === "available") {
@@ -177,6 +192,8 @@ export function GeneralFeatureControls() {
   const lspDirectDownloadValue = settings.lsp?.directDownload;
   const conversationQuoteValue = settings.sessions.conversationQuote;
   const approvedRecallValue = settings.sessions.approvedRecall;
+  const workTasks = workTasksCapability(capabilities);
+  const workTasksValue = settings.sessions.pmWorkTasks;
   const memoryRestoreReviewValue = settings.bots?.memoryRestoreReview;
 
   const featureStatusUnavailable = featureStatus.isError || featureStatus.isPending;
@@ -278,6 +295,17 @@ export function GeneralFeatureControls() {
           void commit("sessions.approvedRecall", { sessions: { approvedRecall: v } })
         }
       />
+      {workTasks ? (
+        <FeatureToggleRow
+          controlKey="sessions.pmWorkTasks"
+          label={t("work.settingLabel")}
+          help={t("work.settingHelp")}
+          statusLine={stateSummary(t, workTasks, workTasksValue)}
+          checked={workTasksValue === true}
+          disabled={sectionBusy}
+          onToggle={(v) => void commit("sessions.pmWorkTasks", { sessions: { pmWorkTasks: v } })}
+        />
+      ) : null}
       <FeatureToggleRow
         controlKey="bots.memoryRestoreReview"
         label={t("settings.features.memoryRestoreReview")}

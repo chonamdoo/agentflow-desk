@@ -137,6 +137,7 @@ import type {
   TerminalChannel,
 } from "./types";
 import type { UpdatesApi } from "./updates-api";
+import type { WorkTasksApi, WorkTasksArchiveChoice } from "./work-tasks-api";
 
 export type { AfCompositionsApi, SaveAfCompositionBody };
 
@@ -350,7 +351,10 @@ export interface CodeDenClient extends AfCompositionsApi {
    */
   exportSession(sessionId: string): Promise<SessionTranscriptExport>;
   /** Hide a session and remove its worktree (§9); `force` drops uncommitted changes. */
-  archiveSession(sessionId: string, opts?: { force?: boolean }): Promise<ArchiveSessionResponse>;
+  archiveSession(
+    sessionId: string,
+    opts?: { force?: boolean; workTasks?: WorkTasksArchiveChoice },
+  ): Promise<ArchiveSessionResponse>;
   unarchiveSession(sessionId: string): Promise<Session>;
   getSessionWorktreeRemoval(sessionId: string): Promise<WorktreeRemovalTarget>;
   removeSessionWorktree(
@@ -366,6 +370,7 @@ export interface CodeDenClient extends AfCompositionsApi {
   ): Promise<Session>;
   /** Messages waiting behind a running turn: list, edit, delete, send now. */
   readonly queue: QueueApi;
+  readonly workTasks?: WorkTasksApi;
   /** Full-text search over every transcript, archived sessions included (§13). */
   searchTranscripts(req: TranscriptSearchRequest): Promise<TranscriptSearchResponse>;
 

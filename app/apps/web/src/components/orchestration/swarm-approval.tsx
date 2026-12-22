@@ -1,8 +1,10 @@
+import type { Session } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RotateCcw } from "lucide-react";
 import { useRef } from "react";
 import { toast } from "sonner";
 import { Badge, Button, type DsStatusTone, Well } from "@/components/ui/design-system";
+import { WorkPlanCard } from "@/components/work/plan-card";
 import { useClient } from "@/lib/api";
 import type {
   SwarmBatchDetail,
@@ -19,6 +21,8 @@ import {
   settleSwarmBatchesRefresh,
   swarmBatchesQueryKey,
 } from "@/lib/swarm-batch-events";
+import { cn } from "@/lib/utils";
+import { useWorkBoard } from "@/lib/work-tasks";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 
 const VISIBLE_BATCH_STATES = new Set<SwarmBatchState>([
@@ -121,7 +125,16 @@ function scopeWarningReason(batch: SwarmBatchDetail, fallback: string): string |
   return null;
 }
 
-export function SwarmApproval({ projectId, updatedAt }: { projectId: string; updatedAt: string }) {
+export function SwarmApproval({
+  projectId,
+  updatedAt,
+  session,
+}: {
+  projectId: string;
+  updatedAt: string;
+  session?: Session;
+}) {
+  const work = useWorkBoard(session);
   const { lang, t } = useI18n();
   const { orchestration } = useClient();
   const cache = useQueryClient();
@@ -269,19 +282,34 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
   if (refreshFailed && !reconciledData) return loadErrorNotice;
 
   const visibleBatches = (reconciledData?.batches ?? []).filter((batch) =>
-    VISIBLE_BATCH_STATES.has(batch.state),
+    work.ownerId && batch.state === "active" ? false : VISIBLE_BATCH_STATES.has(batch.state),
   );
   if (!visibleBatches.length) return loadErrorNotice;
 
   return (
     <section
-      className="mx-auto max-h-72 w-full max-w-[46rem] overflow-auto px-4"
+      className={cn(
+        "mx-auto w-full max-w-[46rem] overflow-auto px-4",
+        work.ownerId ? "max-h-[50dvh]" : "max-h-72",
+      )}
       data-testid="swarm-batches-panel"
     >
       {loadErrorNotice}
       {visibleBatches.map((batch) => {
         const meta = batchMeta(batch.state);
         const isProposed = batch.state === "proposed";
+        if (isProposed && work.ownerId) {
+          return (
+            <WorkPlanCard
+              key={batch.planSha + batch.batchId}
+              batch={batch}
+              tasks={work.board?.tasks ?? []}
+              sessionId={work.ownerId}
+              disabled={isBusy || actionLocked}
+              onDecide={(action) => handleDecide(batch.batchId, batch.planSha, action)}
+            />
+          );
+        }
         const unknownCount = unknownSliceCount(batch);
         const scopeReason = isProposed
           ? null
