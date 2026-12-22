@@ -312,7 +312,7 @@ impl DynHarness {
 
 fn script_with_caps(version: &str, caps_json: &str) -> String {
     format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{{LOG}}'\ncmd=\"$1\"\nif [ \"$cmd\" = \"--version\" ]; then\n  echo 'af {version}'\n  exit 0\nfi\nif [ \"$cmd\" = \"capabilities\" ] && [ \"$2\" = \"--json\" ]; then\n  printf '%s\\n' '{caps_json}'\n  exit 0\nfi\nif [ \"$cmd\" = \"state-root\" ]; then\n  echo '{{\"resolved\":\"{{STATE_ROOT}}\"}}'\n  exit 0\nfi\nif [ \"$cmd\" = \"host\" ] && [ \"$2\" = \"id\" ]; then\n  echo '0190a1b2-c3d4-7e5f-8a9b-0000000000cc'\n  exit 0\nfi\nif [ \"$cmd\" = \"start\" ]; then\n  echo '{{\"run\":\"run-dyn-1\",\"status\":\"queued\",\"cost\":null}}'\n  exit 0\nfi\nif [ \"$cmd\" = \"review\" ] && [ \"$2\" = \"show\" ]; then\n  cat '{{SHOW}}'\n  exit 0\nfi\nif [ \"$cmd\" = \"review\" ] && [ \"$2\" = \"set\" ]; then\n  for arg in \"$@\"; do\n    if [ \"$arg\" = \"--policy-stdin\" ]; then\n      cat > '{{STDIN}}'\n    fi\n  done\n  echo '{{\"ok\":true}}'\n  exit 0\nfi\necho '{{}}'\n"
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{{LOG}}'\ncmd=\"$1\"\nif [ \"$cmd\" = \"--version\" ]; then\n  echo 'af {version}'\n  exit 0\nfi\nif [ \"$cmd\" = \"capabilities\" ] && [ \"$2\" = \"--json\" ]; then\n  printf '%s\\n' '{caps_json}'\n  exit 0\nfi\nif [ \"$cmd\" = \"state-root\" ]; then\n  echo '{{\"resolved\":\"{{STATE_ROOT}}\"}}'\n  exit 0\nfi\nif [ \"$cmd\" = \"host\" ] && [ \"$2\" = \"id\" ]; then\n  echo '0190a1b2-c3d4-7e5f-8a9b-0000000000cc'\n  exit 0\nfi\nif [ \"$cmd\" = \"start\" ] || [ \"$cmd\" = \"pm-start\" ]; then\n  echo '{{\"run\":\"run-dyn-1\",\"status\":\"queued\",\"cost\":null}}'\n  exit 0\nfi\nif [ \"$cmd\" = \"review\" ] && [ \"$2\" = \"show\" ]; then\n  cat '{{SHOW}}'\n  exit 0\nfi\nif [ \"$cmd\" = \"review\" ] && [ \"$2\" = \"set\" ]; then\n  wrote_stdin=0\n  for arg in \"$@\"; do\n    if [ \"$arg\" = \"--policy-stdin\" ]; then\n      cat > '{{STDIN}}'\n      wrote_stdin=1\n    fi\n  done\n  if [ \"$wrote_stdin\" = \"1\" ] && [ ! -f '{{SHOW}}.freeze' ]; then\n    node -e 'const fs=require(\"fs\"); const [showPath, stdinPath]=process.argv.slice(1); const show=JSON.parse(fs.readFileSync(showPath,\"utf8\")); const pol=JSON.parse(fs.readFileSync(stdinPath,\"utf8\")); show.policy=pol; show.revision=pol.revision; fs.writeFileSync(showPath, JSON.stringify(show));' '{{SHOW}}' '{{STDIN}}'\n  fi\n  echo '{{\"ok\":true}}'\n  exit 0\nfi\necho '{{}}'\n"
     )
 }
 
@@ -388,6 +388,51 @@ async fn af_cli_stage_models() {
         start_line.contains("--stage-model review=claude:claude-sonnet-4-6"),
         "{start_line}"
     );
+    let (st, bad_stage) = http_req(
+        port,
+        Method::POST,
+        "/api/af/start",
+        Some(json!({
+            "project": h.repo_dir.display().to_string(),
+            "provider": "claude",
+            "composition": "core-stage1",
+            "stageModels": {
+                "bogus_stage": "claude-opus-5-5"
+            },
+            "task": "unknown stage"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_stage}");
+
+    let (st, disabled_stage_prov) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "providers": {
+                "disabled": ["claude"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{disabled_stage_prov}");
+    h.clear_log();
+    let (st, denied) = http_req(
+        port,
+        Method::POST,
+        "/api/af/start",
+        Some(json!({
+            "project": h.repo_dir.display().to_string(),
+            "stageModels": {
+                "plan": { "provider": "claude", "model": "claude-opus-5-5" }
+            },
+            "task": "disabled provider stage"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{denied}");
+    assert_eq!(h.start_call_count(), 0);
     h.shutdown().await;
 
     let h_unsup = DynHarness::start("stage-unsup", &script_unsupported_v2()).await;
@@ -412,6 +457,33 @@ async fn af_cli_stage_models() {
     assert_eq!(resp["error"]["capability"], json!("af.stage_models"));
     assert_eq!(resp["error"]["reason"], json!("disabled"));
     assert_eq!(h_unsup.start_call_count(), 0);
+
+    h_unsup.clear_log();
+    let (st, pm_resp) = http_req(
+        h_unsup.server.port(),
+        Method::POST,
+        "/api/af/pm-start",
+        Some(json!({
+            "project": h_unsup.repo_dir.display().to_string(),
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "effort": "max",
+            "task": "pm effort unsupported"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{pm_resp}");
+    assert_eq!(pm_resp["error"]["code"], json!("capability_unavailable"));
+    assert_eq!(pm_resp["error"]["capability"], json!("af.effort_max"));
+    assert_eq!(pm_resp["error"]["reason"], json!("disabled"));
+    assert_eq!(
+        h_unsup
+            .read_log()
+            .iter()
+            .filter(|l| l.starts_with("pm-start "))
+            .count(),
+        0
+    );
     h_unsup.shutdown().await;
 }
 
@@ -464,6 +536,40 @@ async fn af_cli_parallel_review() {
         h.read_log()
             .iter()
             .any(|l| l.starts_with("review show --json"))
+    );
+
+    fs::write(format!("{}.freeze", h.show_json_path.display()), "1").expect("freeze show");
+    h.write_show(&afdesk9_show_payload(json!({
+        "revision": "rev-1",
+        "parallel": true,
+        "max_rounds": 3,
+        "slots": [{
+            "id": "s1",
+            "primary": { "provider": "claude", "account_id": "acc-c1", "model": "claude-opus-5-5", "effort": "high" },
+            "backups": []
+        }]
+    })));
+    let (mismatch_st, mismatch_resp) = http_req(
+        port,
+        Method::PUT,
+        "/api/af/review/config",
+        Some(json!({
+            "projectId": pid,
+            "revision": "rev-1",
+            "parallel": true,
+            "maxRounds": 2,
+            "slots": [{
+                "id": "s1",
+                "primary": { "provider": "claude", "accountId": "acc-c1", "model": "claude-opus-5-5", "effort": "high" },
+                "backups": []
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(mismatch_st, StatusCode::BAD_GATEWAY, "{mismatch_resp}");
+    assert_eq!(
+        mismatch_resp["error"]["code"],
+        json!("review_verify_failed")
     );
     h.shutdown().await;
 
@@ -556,6 +662,65 @@ async fn af_cli_effort_max() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{dup}");
+
+    for bad_argv in [
+        json!(["--effort", "reviewer=max"]),
+        json!(["--effort=reviewer=max"]),
+    ] {
+        let (st, bad_arg_role) = http_req(
+            port,
+            Method::POST,
+            "/api/af/start",
+            Some(json!({
+                "project": h.repo_dir.display().to_string(),
+                "provider": "claude",
+                "model": "claude-opus-5-5",
+                "argv": bad_argv,
+                "task": "bad argv role"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_arg_role}");
+    }
+
+    h.clear_log();
+    let (st, eq_ok) = http_req(
+        port,
+        Method::POST,
+        "/api/af/start",
+        Some(json!({
+            "project": h.repo_dir.display().to_string(),
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "argv": ["--effort=max"],
+            "task": "eq effort role"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{eq_ok}");
+    let eq_line = h
+        .read_log()
+        .into_iter()
+        .find(|l| l.starts_with("start "))
+        .expect("eq start call");
+    assert!(eq_line.contains("--effort=worker=max"), "{eq_line}");
+
+    let both_json = r#"{"schema":1,"version":"2.5.0","capabilities":{"stage_models":{"supported":true,"syntax":"stage_model_flag"},"effort_max":{"supported":true,"syntax":"role_prefixed"}}}"#;
+    h.replace_af(&script_with_caps("2.5.0", both_json));
+    let (st, no_worker_model) = http_req(
+        port,
+        Method::POST,
+        "/api/af/start",
+        Some(json!({
+            "project": h.repo_dir.display().to_string(),
+            "provider": "claude",
+            "effort": "max",
+            "stageModels": { "plan": "claude-opus-5-5" },
+            "task": "worker effort max without worker model"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{no_worker_model}");
     h.shutdown().await;
 
     let plain_json = r#"{"schema":1,"version":"2.5.0","capabilities":{"effort_max":{"supported":true,"syntax":"plain"}}}"#;
@@ -584,6 +749,30 @@ async fn af_cli_effort_max() {
         start_line.contains("--effort max") && !start_line.contains("--effort worker=max"),
         "{start_line}"
     );
+    h_plain.clear_log();
+    let (st, eq_plain) = http_req(
+        h_plain.server.port(),
+        Method::POST,
+        "/api/af/start",
+        Some(json!({
+            "project": h_plain.repo_dir.display().to_string(),
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "argv": ["--effort=worker=max"],
+            "task": "eq plain effort"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{eq_plain}");
+    let eq_plain_line = h_plain
+        .read_log()
+        .into_iter()
+        .find(|l| l.starts_with("start "))
+        .expect("eq plain start call");
+    assert!(
+        eq_plain_line.contains("--effort=max") && !eq_plain_line.contains("--effort=worker=max"),
+        "{eq_plain_line}"
+    );
     h_plain.shutdown().await;
 
     let h_unsup = DynHarness::start("effort-unsup", &script_unsupported_v2()).await;
@@ -606,13 +795,44 @@ async fn af_cli_effort_max() {
     assert_eq!(resp["error"]["capability"], json!("af.effort_max"));
     assert_eq!(resp["error"]["reason"], json!("disabled"));
     assert_eq!(h_unsup.start_call_count(), 0);
+
+    h_unsup.clear_log();
+    let (st, pm_resp) = http_req(
+        h_unsup.server.port(),
+        Method::POST,
+        "/api/af/pm-start",
+        Some(json!({
+            "project": h_unsup.repo_dir.display().to_string(),
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "effort": "max",
+            "task": "pm effort unsupported"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{pm_resp}");
+    assert_eq!(pm_resp["error"]["code"], json!("capability_unavailable"));
+    assert_eq!(pm_resp["error"]["capability"], json!("af.effort_max"));
+    assert_eq!(pm_resp["error"]["reason"], json!("disabled"));
+    assert_eq!(
+        h_unsup
+            .read_log()
+            .iter()
+            .filter(|l| l.starts_with("pm-start "))
+            .count(),
+        0
+    );
     h_unsup.shutdown().await;
 }
 
 #[tokio::test]
 async fn af_cli_managed_model_cost() {
     let supported_json = r#"{"schema":1,"version":"2.9.0","capabilities":{"managed_cost_observation":{"supported":true,"codex_usage_observed":true}}}"#;
-    let h = DynHarness::start("cost-ok", &script_with_caps("2.9.0", supported_json)).await;
+    let h = DynHarness::start(
+        "cost-keep-disabled",
+        &script_with_caps("2.9.0", supported_json),
+    )
+    .await;
     h.clear_log();
     let (st, resp) = http_req(
         h.server.port(),
@@ -623,36 +843,20 @@ async fn af_cli_managed_model_cost() {
             "provider": "codex",
             "model": "gpt-5.4",
             "managed": true,
-            "task": "codex managed ok"
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{resp}");
-    assert_eq!(h.start_call_count(), 1);
-    assert_ne!(resp["json"]["cost"], json!(0));
-    h.shutdown().await;
-
-    let missing_flag_json = r#"{"schema":1,"version":"2.9.0","capabilities":{"managed_cost_observation":{"supported":true,"codex_usage_observed":false}}}"#;
-    let h_no_obs =
-        DynHarness::start("cost-no-obs", &script_with_caps("2.9.0", missing_flag_json)).await;
-    h_no_obs.clear_log();
-    let (st, resp) = http_req(
-        h_no_obs.server.port(),
-        Method::POST,
-        "/api/af/start",
-        Some(json!({
-            "project": h_no_obs.repo_dir.display().to_string(),
-            "provider": "codex",
-            "model": "gpt-5.4",
-            "managed": true,
-            "task": "codex managed refused"
+            "task": "codex managed must remain refused under contract 30.7"
         })),
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{resp}");
     assert_eq!(resp["error"]["code"], json!("managed_cost_unobserved"));
-    assert_eq!(h_no_obs.start_call_count(), 0);
-    h_no_obs.shutdown().await;
+    assert_eq!(h.start_call_count(), 0);
+    let (snap_st, snap) = http_req(h.server.port(), Method::GET, "/api/snapshot", None).await;
+    assert_eq!(snap_st, StatusCode::OK);
+    assert_eq!(
+        snap["capabilities"]["items"]["af.unverified_start_models"],
+        json!({"state": "unavailable", "reason": "disabled"})
+    );
+    h.shutdown().await;
 }
 
 #[tokio::test]
@@ -679,18 +883,17 @@ async fn af_cli_probe_invalid_json() {
     assert_eq!(resp["error"]["reason"], json!("missing_dependency"));
     let (snap_st, snap) = http_req(h.server.port(), Method::GET, "/api/snapshot", None).await;
     assert_eq!(snap_st, StatusCode::OK);
-    for id in [
-        "af.stage_models",
-        "af.parallel_review",
-        "af.effort_max",
-        "af.unverified_start_models",
-    ] {
+    for id in ["af.stage_models", "af.parallel_review", "af.effort_max"] {
         assert_eq!(
             snap["capabilities"]["items"][id],
             json!({"state": "unavailable", "reason": "missing_dependency"}),
             "{id}"
         );
     }
+    assert_eq!(
+        snap["capabilities"]["items"]["af.unverified_start_models"],
+        json!({"state": "unavailable", "reason": "disabled"})
+    );
     h.shutdown().await;
 }
 
@@ -835,8 +1038,17 @@ async fn af_cli_probe_same_version_different_digest() {
 async fn af_cli_probe_concurrent_snapshot() {
     let caps = r#"{"schema":1,"version":"2.5.0","capabilities":{"effort_max":{"supported":true,"syntax":"role_prefixed"}}}"#;
     let h = DynHarness::start("concurrent", &script_with_caps("2.5.0", caps)).await;
-    h.clear_log();
     let port = h.server.port();
+    for _ in 0..40 {
+        if h.capability_probe_count() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let fresh_script = script_with_caps("2.5.1", caps);
+    h.replace_af(&fresh_script);
+    h.clear_log();
     let reqs = (0..6).map(|_| {
         http_req(
             port,

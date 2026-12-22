@@ -1113,6 +1113,16 @@ impl AfPort for AfInvokerPort {
             {
                 body.insert("composition".to_string(), json!(composition));
             }
+            if let Some(err_msg) = crate::features::af_cli::cli::factory_start_stage_overrides_error(
+                &self.home_dir,
+                req.composition.as_deref(),
+                req.provider.as_deref(),
+            ) {
+                return Err(PortError::AfUnavailable {
+                    code: "capability_unavailable".to_string(),
+                    message: err_msg,
+                });
+            }
             let (argv, _) = build_af_op_argv("start", &Value::Object(body))
                 .map_err(|(code, message)| PortError::InvalidInput(format!("{code}: {message}")))?
                 .ok_or_else(|| {

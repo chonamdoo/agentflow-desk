@@ -3,6 +3,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -23,7 +24,11 @@ pub(crate) const PROBE_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 pub(crate) const POSITIVE_CACHE_TTL: Duration = Duration::from_secs(300);
 pub(crate) const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(15);
 const MAX_LOCK_READ_BYTES: u64 = 1024 * 1024;
+const MAX_BINARY_DIGEST_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 16;
 const AFDESK_PARALLEL_REVIEW_KIT_CAP: &str = "afdesk/9";
+
+type FileStatTuple = ((u64, u64), u64, u128);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FeatureSupport {
@@ -250,13 +255,20 @@ impl AfProbeRunner for ProcessAfProbeRunner {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BinaryFingerprint {
+    home_dir: PathBuf,
     executable_path: PathBuf,
     file_id: (u64, u64),
     len: u64,
     mtime_nanos: u128,
     sha256: String,
-    lock_path: Option<PathBuf>,
+    lock_stat: Option<(PathBuf, FileStatTuple)>,
     lock_digest: Option<String>,
+    state_root: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    executable_path: PathBuf,
     state_root: Option<PathBuf>,
 }
 
@@ -273,12 +285,23 @@ struct CacheEntry {
     fingerprint: Option<BinaryFingerprint>,
     caps: AfCliCapabilities,
     expires_at: Instant,
+    stored_at: Instant,
+}
+
+struct RefreshGuard(Arc<AtomicBool>);
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 pub(crate) struct AfCliCapabilityProbe {
     data_dir: Option<PathBuf>,
     runner: Arc<dyn AfProbeRunner>,
-    cache: Mutex<Option<CacheEntry>>,
+    cache: Mutex<HashMap<CacheKey, CacheEntry>>,
+    last_primary_key: Mutex<Option<CacheKey>>,
+    refreshing: Arc<AtomicBool>,
     in_flight: Mutex<HashMap<InFlightKey, Arc<tokio::sync::Mutex<()>>>>,
     timeout: Duration,
     max_output_bytes: usize,
@@ -305,7 +328,9 @@ impl AfCliCapabilityProbe {
         Self {
             data_dir,
             runner,
-            cache: Mutex::new(None),
+            cache: Mutex::new(HashMap::new()),
+            last_primary_key: Mutex::new(None),
+            refreshing: Arc::new(AtomicBool::new(false)),
             in_flight: Mutex::new(HashMap::new()),
             timeout: PROBE_TIMEOUT,
             max_output_bytes: PROBE_MAX_OUTPUT_BYTES,
@@ -330,31 +355,67 @@ impl AfCliCapabilityProbe {
     }
 
     pub(crate) fn cached_capabilities(&self) -> Option<AfCliCapabilities> {
+        let key = self
+            .last_primary_key
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.as_ref()?;
+        let entry = guard.get(&key)?;
         if Instant::now() >= entry.expires_at {
+            guard.remove(&key);
             return None;
         }
         if let Some(ref fp) = entry.fingerprint
             && !quick_stat_matches(fp)
         {
-            *guard = None;
+            guard.remove(&key);
             return None;
         }
         Some(entry.caps.clone())
     }
 
-    pub(crate) fn cached_summary(&self) -> Option<AfCliCapabilitySummary> {
-        self.cached_capabilities().map(|caps| caps.summary())
+    pub(crate) fn cached_summary(self: &Arc<Self>) -> Option<AfCliCapabilitySummary> {
+        let summary = self.cached_capabilities().map(|caps| caps.summary());
+        if summary.is_none() {
+            self.spawn_refresh();
+        }
+        summary
     }
 
     pub(crate) fn spawn_refresh(self: &Arc<Self>) {
         let Some(data_dir) = self.data_dir.clone() else {
             return;
         };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if self
+            .refreshing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let guard = RefreshGuard(Arc::clone(&self.refreshing));
         let probe = Arc::clone(self);
         tokio::spawn(async move {
-            let _ = probe.probe_or_cached(&data_dir, &data_dir, None).await;
+            let _guard = guard;
+            if let Ok((exe_path, state_root)) =
+                super::cli::resolve_af_launch_for_probe(&data_dir, &data_dir, None, false).await
+            {
+                let _ = probe
+                    .probe_or_cached_with_launch(
+                        &data_dir,
+                        &data_dir,
+                        &exe_path,
+                        state_root.as_deref(),
+                        false,
+                    )
+                    .await;
+            } else {
+                let _ = probe.probe_or_cached(&data_dir, &data_dir, None).await;
+            }
         });
     }
 
@@ -388,6 +449,25 @@ impl AfCliCapabilityProbe {
         .await
     }
 
+    pub(crate) async fn probe_or_cached_with_launch(
+        &self,
+        home_dir: &Path,
+        cwd: &Path,
+        exe_path: &Path,
+        state_root: Option<&Path>,
+        isolation_active: bool,
+    ) -> AfCliCapabilities {
+        self.probe_resolved_executable(
+            home_dir,
+            cwd,
+            exe_path,
+            state_root.map(Path::to_path_buf),
+            isolation_active,
+            false,
+        )
+        .await
+    }
+
     pub(crate) async fn probe_or_cached_with_env(
         &self,
         req: ProbeRequest<'_>,
@@ -406,7 +486,11 @@ impl AfCliCapabilityProbe {
                     String::new(),
                     FeatureSupport::MissingDependency,
                 );
-                self.store_cache(None, caps.clone());
+                let key = CacheKey {
+                    executable_path: PathBuf::new(),
+                    state_root: req.state_root_hint.map(Path::to_path_buf),
+                };
+                self.store_cache(key, None, caps.clone());
                 return caps;
             }
         };
@@ -416,24 +500,56 @@ impl AfCliCapabilityProbe {
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
         });
-        let (lock_path, lock_digest) = resolve_lock_snapshot(req.home_dir, state_root.as_deref());
-        let fp = match compute_file_fingerprint(&exe_path, lock_path, lock_digest, state_root) {
-            Ok(fp) => fp,
-            Err(_) => {
+        self.probe_resolved_executable(
+            req.home_dir,
+            req.cwd,
+            &exe_path,
+            state_root,
+            req.isolation_active,
+            req.force_refresh,
+        )
+        .await
+    }
+
+    async fn probe_resolved_executable(
+        &self,
+        home_dir: &Path,
+        cwd: &Path,
+        exe_path: &Path,
+        state_root: Option<PathBuf>,
+        isolation_active: bool,
+        force_refresh: bool,
+    ) -> AfCliCapabilities {
+        let cache_key = CacheKey {
+            executable_path: exe_path.to_path_buf(),
+            state_root: state_root.clone(),
+        };
+        if !force_refresh && let Some(cached) = self.lookup_fresh_by_stat(&cache_key) {
+            return cached;
+        }
+
+        let home_owned = home_dir.to_path_buf();
+        let exe_owned = exe_path.to_path_buf();
+        let sr_owned = state_root.clone();
+        let fp = match tokio::task::spawn_blocking(move || {
+            compute_file_fingerprint(&home_owned, &exe_owned, sr_owned)
+        })
+        .await
+        {
+            Ok(Ok(fp)) => fp,
+            Ok(Err(_)) | Err(_) => {
                 let caps = AfCliCapabilities::unavailable_all(
-                    exe_path,
+                    exe_path.to_path_buf(),
                     String::new(),
                     String::new(),
                     FeatureSupport::MissingDependency,
                 );
-                self.store_cache(None, caps.clone());
+                self.store_cache(cache_key, None, caps.clone());
                 return caps;
             }
         };
 
-        if !req.force_refresh
-            && let Some(cached) = self.lookup_fresh(&fp)
-        {
+        if !force_refresh && let Some(cached) = self.lookup_fresh(&cache_key, &fp) {
             return cached;
         }
 
@@ -452,13 +568,11 @@ impl AfCliCapabilityProbe {
         };
         let _guard = gate.lock().await;
 
-        let result = if !req.force_refresh
-            && let Some(cached) = self.lookup_fresh(&fp)
-        {
+        let result = if !force_refresh && let Some(cached) = self.lookup_fresh(&cache_key, &fp) {
             cached
         } else {
-            let caps = self.execute_probe(&fp, req.cwd, req.isolation_active).await;
-            self.store_cache(Some(fp), caps.clone());
+            let caps = self.execute_probe(&fp, cwd, isolation_active).await;
+            self.store_cache(cache_key, Some(fp), caps.clone());
             caps
         };
 
@@ -471,9 +585,24 @@ impl AfCliCapabilityProbe {
         result
     }
 
-    fn lookup_fresh(&self, fp: &BinaryFingerprint) -> Option<AfCliCapabilities> {
+    fn lookup_fresh_by_stat(&self, key: &CacheKey) -> Option<AfCliCapabilities> {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get(key)?;
+        if Instant::now() >= entry.expires_at {
+            guard.remove(key);
+            return None;
+        }
+        let fp = entry.fingerprint.as_ref()?;
+        if !quick_stat_matches(fp) {
+            guard.remove(key);
+            return None;
+        }
+        Some(entry.caps.clone())
+    }
+
+    fn lookup_fresh(&self, key: &CacheKey, fp: &BinaryFingerprint) -> Option<AfCliCapabilities> {
         let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.as_ref()?;
+        let entry = guard.get(key)?;
         if Instant::now() >= entry.expires_at {
             return None;
         }
@@ -483,18 +612,42 @@ impl AfCliCapabilityProbe {
         Some(entry.caps.clone())
     }
 
-    fn store_cache(&self, fingerprint: Option<BinaryFingerprint>, caps: AfCliCapabilities) {
+    fn store_cache(
+        &self,
+        key: CacheKey,
+        fingerprint: Option<BinaryFingerprint>,
+        caps: AfCliCapabilities,
+    ) {
         let ttl = if caps.has_probe_failure() {
             self.negative_ttl
         } else {
             self.positive_ttl
         };
+        let now = Instant::now();
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(CacheEntry {
-            fingerprint,
-            caps,
-            expires_at: Instant::now() + ttl,
-        });
+        if !guard.contains_key(&key)
+            && guard.len() >= MAX_CACHE_ENTRIES
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.stored_at)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(
+            key.clone(),
+            CacheEntry {
+                fingerprint,
+                caps,
+                expires_at: now + ttl,
+                stored_at: now,
+            },
+        );
+        drop(guard);
+        *self
+            .last_primary_key
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(key);
     }
 
     async fn execute_probe(
@@ -950,26 +1103,24 @@ fn parse_effort_max_from_help(out: &AfProbeOutput) -> (FeatureSupport, Option<Ef
     (FeatureSupport::Unsupported, None)
 }
 
-fn resolve_lock_snapshot(
+fn resolve_lock_stat(
     home_dir: &Path,
     state_root_hint: Option<&Path>,
-) -> (Option<PathBuf>, Option<String>) {
+) -> Option<(PathBuf, FileStatTuple)> {
     let home_lock = home_dir.join("tools.lock.json");
-    if std::fs::symlink_metadata(&home_lock).is_ok() {
-        let digest = sha256_file_bounded(&home_lock, MAX_LOCK_READ_BYTES).ok();
-        return (Some(home_lock), digest);
+    if let Ok(stat) = file_stat_tuple(&home_lock) {
+        return Some((home_lock, stat));
     }
     if let Some(root) = state_root_hint {
         let root_lock = root.join("tools.lock.json");
-        if std::fs::symlink_metadata(&root_lock).is_ok() {
-            let digest = sha256_file_bounded(&root_lock, MAX_LOCK_READ_BYTES).ok();
-            return (Some(root_lock), digest);
+        if let Ok(stat) = file_stat_tuple(&root_lock) {
+            return Some((root_lock, stat));
         }
     }
-    (None, None)
+    None
 }
 
-fn file_stat_tuple(path: &Path) -> Result<((u64, u64), u64, u128), String> {
+fn file_stat_tuple(path: &Path) -> Result<FileStatTuple, String> {
     let meta = std::fs::metadata(path).map_err(|err| format!("metadata failed: {err}"))?;
     let mtime_nanos = meta
         .modified()
@@ -996,26 +1147,25 @@ fn sha256_file_bounded(path: &Path, max_bytes: u64) -> Result<String, String> {
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|err| format!("read failed: {err}"))?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
-}
-
 fn compute_file_fingerprint(
+    home_dir: &Path,
     exe_path: &Path,
-    lock_path: Option<PathBuf>,
-    lock_digest: Option<String>,
     state_root: Option<PathBuf>,
 ) -> Result<BinaryFingerprint, String> {
     let (file_id, len, mtime_nanos) = file_stat_tuple(exe_path)?;
-    let sha256 = sha256_file(exe_path)?;
+    let sha256 = sha256_file_bounded(exe_path, MAX_BINARY_DIGEST_BYTES)?;
+    let lock_stat = resolve_lock_stat(home_dir, state_root.as_deref());
+    let lock_digest = lock_stat
+        .as_ref()
+        .and_then(|(path, _)| sha256_file_bounded(path, MAX_LOCK_READ_BYTES).ok());
     Ok(BinaryFingerprint {
+        home_dir: home_dir.to_path_buf(),
         executable_path: exe_path.to_path_buf(),
         file_id,
         len,
         mtime_nanos,
         sha256,
-        lock_path,
+        lock_stat,
         lock_digest,
         state_root,
     })
@@ -1028,16 +1178,7 @@ fn quick_stat_matches(fp: &BinaryFingerprint) -> bool {
     if file_id != fp.file_id || len != fp.len || mtime_nanos != fp.mtime_nanos {
         return false;
     }
-    match (&fp.lock_path, &fp.lock_digest) {
-        (Some(lock_path), Some(expected)) => {
-            sha256_file_bounded(lock_path, MAX_LOCK_READ_BYTES)
-                .ok()
-                .as_deref()
-                == Some(expected.as_str())
-        }
-        (None, None) => true,
-        _ => false,
-    }
+    resolve_lock_stat(&fp.home_dir, fp.state_root.as_deref()) == fp.lock_stat
 }
 
 #[cfg(test)]
@@ -1281,6 +1422,7 @@ mod tests {
         );
 
         mode.store(1, Ordering::SeqCst);
+        let _exe_v2 = write_locked_fake_af(&dir, "#!/bin/sh\necho truncated\n");
         let trunc_caps = probe
             .probe_or_cached_with_env(ProbeRequest {
                 home_dir: &dir,
@@ -1289,7 +1431,7 @@ mod tests {
                 af_bin_env: None,
                 state_root_env: None,
                 isolation_active: false,
-                force_refresh: true,
+                force_refresh: false,
             })
             .await;
         assert_eq!(trunc_caps.effort_max, FeatureSupport::ProbeFailed);
@@ -1302,6 +1444,7 @@ mod tests {
         );
 
         mode.store(2, Ordering::SeqCst);
+        let _exe_v3 = write_locked_fake_af(&dir, "#!/bin/sh\necho invalid-json-binary\n");
         let invalid_caps = probe
             .probe_or_cached_with_env(ProbeRequest {
                 home_dir: &dir,
@@ -1310,10 +1453,165 @@ mod tests {
                 af_bin_env: None,
                 state_root_env: None,
                 isolation_active: false,
-                force_refresh: true,
+                force_refresh: false,
             })
             .await;
         assert_eq!(invalid_caps.stage_models, FeatureSupport::ProbeFailed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn managed_cost_observation_requires_explicit_codex_usage_flag() {
+        let dir = temp_dir("managed-cost");
+        let _exe = write_locked_fake_af(&dir, "#!/bin/sh\necho ok\n");
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_clone = Arc::clone(&mode);
+        let runner = Arc::new(FakeRunner {
+            calls: Arc::new(AtomicUsize::new(0)),
+            caps_calls: Arc::new(AtomicUsize::new(0)),
+            caps_delay: Duration::ZERO,
+            handler: Arc::new(move |args| match args {
+                ["--version"] => ok_out("af 2.9.0\n"),
+                ["capabilities", "--json"] => match mode_clone.load(Ordering::SeqCst) {
+                    0 => ok_out(
+                        r#"{"schema":1,"version":"2.9.0","capabilities":{"managed_cost_observation":{"supported":true,"codex_usage_observed":true}}}"#,
+                    ),
+                    _ => ok_out(
+                        r#"{"schema":1,"version":"2.9.0","capabilities":{"managed_cost_observation":{"supported":true,"codex_usage_observed":false}}}"#,
+                    ),
+                },
+                _ => ok_out(""),
+            }),
+        });
+        let probe = AfCliCapabilityProbe::with_runner(Some(dir.clone()), runner);
+        assert_eq!(
+            probe
+                .probe_or_cached_with_env(ProbeRequest {
+                    home_dir: &dir,
+                    cwd: &dir,
+                    state_root_hint: None,
+                    af_bin_env: None,
+                    state_root_env: None,
+                    isolation_active: false,
+                    force_refresh: false,
+                })
+                .await
+                .managed_cost_observation,
+            FeatureSupport::Supported
+        );
+
+        mode.store(1, Ordering::SeqCst);
+        let _exe_v2 = write_locked_fake_af(&dir, "#!/bin/sh\necho no-codex-usage\n");
+        assert_eq!(
+            probe
+                .probe_or_cached_with_env(ProbeRequest {
+                    home_dir: &dir,
+                    cwd: &dir,
+                    state_root_hint: None,
+                    af_bin_env: None,
+                    state_root_env: None,
+                    isolation_active: false,
+                    force_refresh: false,
+                })
+                .await
+                .managed_cost_observation,
+            FeatureSupport::Unsupported
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn newly_created_lock_file_invalidates_quick_stat_cache() {
+        let dir = temp_dir("new-lock");
+        let exe = dir.join("af");
+        std::fs::write(&exe, "#!/bin/sh\necho ok\n").expect("write af");
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let runner = Arc::new(FakeRunner {
+            calls: Arc::new(AtomicUsize::new(0)),
+            caps_calls: Arc::new(AtomicUsize::new(0)),
+            caps_delay: Duration::ZERO,
+            handler: Arc::new(|args| match args {
+                ["--version"] => ok_out("af 2.9.0\n"),
+                ["capabilities", "--json"] => ok_out(
+                    r#"{"schema":1,"version":"2.9.0","capabilities":{"effort_max":{"supported":true,"syntax":"role_prefixed"}}}"#,
+                ),
+                _ => ok_out(""),
+            }),
+        });
+        let probe = AfCliCapabilityProbe::with_runner(Some(dir.clone()), runner);
+        let caps = probe
+            .probe_or_cached_with_env(ProbeRequest {
+                home_dir: &dir,
+                cwd: &dir,
+                state_root_hint: None,
+                af_bin_env: Some(exe.to_str().expect("utf8")),
+                state_root_env: None,
+                isolation_active: false,
+                force_refresh: false,
+            })
+            .await;
+        assert_eq!(caps.effort_max, FeatureSupport::Supported);
+        assert!(probe.cached_capabilities().is_some());
+
+        std::fs::write(
+            dir.join("tools.lock.json"),
+            json!({ "schema": 1, "af": { "path": exe.display().to_string() } }).to_string(),
+        )
+        .expect("create lock");
+        assert!(probe.cached_capabilities().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cached_summary_triggers_background_refresh_after_ttl_expiry() {
+        let dir = temp_dir("ttl-refresh");
+        let _exe = write_locked_fake_af(&dir, "#!/bin/sh\necho ok\n");
+        let caps_calls = Arc::new(AtomicUsize::new(0));
+        let runner = Arc::new(FakeRunner {
+            calls: Arc::new(AtomicUsize::new(0)),
+            caps_calls: Arc::clone(&caps_calls),
+            caps_delay: Duration::ZERO,
+            handler: Arc::new(|args| match args {
+                ["--version"] => ok_out("af 2.9.0\n"),
+                ["capabilities", "--json"] => ok_out(
+                    r#"{"schema":1,"version":"2.9.0","capabilities":{"effort_max":{"supported":true,"syntax":"role_prefixed"}}}"#,
+                ),
+                _ => ok_out(""),
+            }),
+        });
+        let probe = Arc::new(
+            AfCliCapabilityProbe::with_runner(Some(dir.clone()), runner).with_limits(
+                Duration::from_secs(2),
+                PROBE_MAX_OUTPUT_BYTES,
+                Duration::from_millis(120),
+                Duration::from_millis(40),
+            ),
+        );
+        let initial = probe.probe_or_cached(&dir, &dir, None).await;
+        assert_eq!(initial.effort_max, FeatureSupport::Supported);
+        assert_eq!(caps_calls.load(Ordering::SeqCst), 1);
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(probe.cached_summary().is_none());
+        let mut refreshed = false;
+        for _ in 0..50 {
+            if caps_calls.load(Ordering::SeqCst) >= 2 && probe.cached_capabilities().is_some() {
+                refreshed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            refreshed,
+            "background refresh must repopulate cache after TTL expiry"
+        );
+        assert_eq!(
+            probe
+                .cached_summary()
+                .expect("refreshed summary")
+                .effort_max,
+            FeatureSupport::Supported
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

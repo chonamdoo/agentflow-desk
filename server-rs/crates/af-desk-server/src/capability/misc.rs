@@ -306,7 +306,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::AfUnverifiedStartModels,
         routes: &[],
-        state: af_unverified_start_models_state,
+        state: disabled,
     },
     Row {
         capability: Capability::LspManager,
@@ -405,14 +405,6 @@ fn af_effort_max_state(probe: &ProbeCtx<'_>) -> State {
         .af_cli_capabilities()
         .map_or(State::Unavailable(Reason::Disabled), |caps| {
             caps.effort_max.to_capability_state()
-        })
-}
-
-fn af_unverified_start_models_state(probe: &ProbeCtx<'_>) -> State {
-    probe
-        .af_cli_capabilities()
-        .map_or(State::Unavailable(Reason::Disabled), |caps| {
-            caps.managed_cost_observation.to_capability_state()
         })
 }
 

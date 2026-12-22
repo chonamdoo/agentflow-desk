@@ -387,7 +387,7 @@ pub async fn handle(
         } else {
             Value::Null
         };
-        let stage_overrides = if op == "start" {
+        let stage_overrides = if op == "start" || op == "pm-start" {
             match parse_stage_model_overrides(&body, &stage_settings, &resolve) {
                 Ok(overrides) => overrides,
                 Err((code, message)) => {
@@ -403,21 +403,50 @@ pub async fn handle(
         } else {
             BTreeMap::new()
         };
-        let effort_is_max = op == "start"
-            && (requested_effort_is_max(&body, &argv)
-                || stage_overrides
-                    .values()
-                    .any(|entry| entry.effort.as_deref() == Some("max")));
+        let worker_effort_is_max =
+            (op == "start" || op == "pm-start") && requested_effort_is_max(&body, &argv);
+        let stage_effort_is_max = stage_overrides
+            .values()
+            .any(|entry| entry.effort.as_deref() == Some("max"));
+        let effort_is_max = worker_effort_is_max || stage_effort_is_max;
         let mut started_host_id: Option<String> = None;
-        let mut probed_caps: Option<super::cli_capabilities::AfCliCapabilities> = None;
-        if op == "start" {
+        if op == "start" || op == "pm-start" {
             let needs_probe = !stage_overrides.is_empty() || effort_is_max;
             if needs_probe {
+                let launch = match resolve_af_launch_for_probe(
+                    ctx.data_dir,
+                    &cwd,
+                    None,
+                    publish_cred.is_some(),
+                )
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        let cap = if !stage_overrides.is_empty() {
+                            crate::capability::Capability::AfStageModels
+                        } else {
+                            crate::capability::Capability::AfEffortMax
+                        };
+                        return Some(crate::capability::unavailable_response(
+                            cap,
+                            crate::capability::Reason::MissingDependency,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                };
                 let caps = match ctx.server_state.as_deref() {
                     Some(state) => {
                         state
                             .af_cli_probe
-                            .probe_or_cached(ctx.data_dir, &cwd, publish_cred)
+                            .probe_or_cached_with_launch(
+                                ctx.data_dir,
+                                &cwd,
+                                &launch.0,
+                                launch.1.as_deref(),
+                                publish_cred.is_some(),
+                            )
                             .await
                     }
                     None => super::cli_capabilities::AfCliCapabilities::unavailable_all(
@@ -427,6 +456,19 @@ pub async fn handle(
                         FeatureSupport::Unsupported,
                     ),
                 };
+                if caps.executable_path != launch.0 {
+                    let cap = if !stage_overrides.is_empty() {
+                        crate::capability::Capability::AfStageModels
+                    } else {
+                        crate::capability::Capability::AfEffortMax
+                    };
+                    return Some(crate::capability::unavailable_response(
+                        cap,
+                        crate::capability::Reason::MissingDependency,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
                 if !stage_overrides.is_empty()
                     && (caps.stage_models != FeatureSupport::Supported
                         || caps.stage_model_syntax.is_none())
@@ -457,11 +499,11 @@ pub async fn handle(
                         ctx.skip_csp,
                     ));
                 }
-                if effort_is_max
-                    && requested_start_model(&body).is_none()
-                    && !argv.iter().any(|a| a == "--model")
-                    && stage_overrides.is_empty()
-                {
+                let has_worker_model = requested_start_model(&body).is_some()
+                    || argv
+                        .iter()
+                        .any(|a| a == "--model" || a.starts_with("--model="));
+                if worker_effort_is_max && !has_worker_model {
                     return Some(json_error_opts(
                         StatusCode::BAD_REQUEST,
                         "invalid_request",
@@ -476,7 +518,6 @@ pub async fn handle(
                     if stage_overrides
                         .values()
                         .any(|entry| entry.provider == SupportedProvider::Codex)
-                        && caps.managed_cost_observation != FeatureSupport::Supported
                     {
                         return Some(json_error_opts(
                             StatusCode::CONFLICT,
@@ -493,8 +534,9 @@ pub async fn handle(
                 {
                     argv = apply_effort_max_syntax(argv, syntax);
                 }
-                probed_caps = Some(caps);
             }
+        }
+        if op == "start" {
             let Some(host_id) = desk_host_id(ctx.data_dir, &cwd, publish_cred).await else {
                 return Some(json_error_opts(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -559,8 +601,12 @@ pub async fn handle(
                 .flatten()
                 .or_else(|| crate::policy_shadow::extract_explicit_worker_model(&argv));
             let start_explicit_model = requested_explicit_model.clone();
+            let stage_policy_targets: Vec<(String, String)> = stage_overrides
+                .values()
+                .map(|entry| (entry.provider.id().to_string(), entry.model.clone()))
+                .collect();
             let policy_check = run_db(ctx.db, move |db| {
-                Ok(crate::policy_shadow::enforce_af_start_policy(
+                let mut res = crate::policy_shadow::enforce_af_start_policy(
                     crate::policy_shadow::AfStartPolicyParams {
                         db,
                         data_dir: &start_data_dir,
@@ -572,7 +618,28 @@ pub async fn handle(
                         write_target: Some(&start_cwd),
                     },
                 )
-                .map(|_| ()))
+                .map(|_| ());
+                if res.is_ok() {
+                    for (stage_provider, stage_model) in &stage_policy_targets {
+                        res = crate::policy_shadow::enforce_af_start_policy(
+                            crate::policy_shadow::AfStartPolicyParams {
+                                db,
+                                data_dir: &start_data_dir,
+                                host_mode: start_host_mode,
+                                scope_paused: false,
+                                project_paused: false,
+                                explicit_provider: Some(stage_provider.as_str()),
+                                explicit_model: Some(stage_model.as_str()),
+                                write_target: Some(&start_cwd),
+                            },
+                        )
+                        .map(|_| ());
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Ok(res)
             })
             .await;
             if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(policy_check) {
@@ -581,27 +648,13 @@ pub async fn handle(
             if op == "start"
                 && let Some((code, message)) = codex_managed_start_refusal(&argv)
             {
-                let managed_cost_supported = if let Some(ref caps) = probed_caps {
-                    caps.managed_cost_observation == FeatureSupport::Supported
-                } else if let Some(state) = ctx.server_state.as_deref() {
-                    state
-                        .af_cli_probe
-                        .probe_or_cached(ctx.data_dir, &cwd, publish_cred)
-                        .await
-                        .managed_cost_observation
-                        == FeatureSupport::Supported
-                } else {
-                    false
-                };
-                if !managed_cost_supported {
-                    return Some(json_error_opts(
-                        StatusCode::CONFLICT,
-                        code,
-                        &message,
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
+                return Some(json_error_opts(
+                    StatusCode::CONFLICT,
+                    code,
+                    &message,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
             }
             let shadow_db = Arc::clone(ctx.db);
             let shadow_data_dir = ctx.data_dir.to_path_buf();
@@ -2214,23 +2267,7 @@ fn build_af_op_argv_with_mode(
                 }
             }
             if let Some(effort) = non_empty_body_str(body, &["effort"]) {
-                let normalized = if let Some(rest) = effort.strip_prefix("worker=") {
-                    if rest.is_empty() || rest.contains('=') {
-                        return Err((
-                            "invalid_request",
-                            "`effort`에는 `worker=` 말고 다른 역할이나 중복 접두사를 붙일 수 없습니다."
-                                .to_string(),
-                        ));
-                    }
-                    rest
-                } else if effort.contains('=') {
-                    return Err((
-                        "invalid_request",
-                        "`effort`에는 `worker=` 말고 다른 역할을 붙일 수 없습니다.".to_string(),
-                    ));
-                } else {
-                    effort
-                };
+                let normalized = normalize_worker_effort_value(effort)?;
                 out.push("--effort".to_string());
                 out.push(format!("worker={normalized}"));
             }
@@ -2250,8 +2287,15 @@ fn build_af_op_argv_with_mode(
             }
             if let Some(extra) = body.get("argv").and_then(Value::as_array) {
                 let mut seen_effort = out.iter().any(|a| a == "--effort");
+                let mut expect_effort_val = false;
                 for item in extra {
                     if let Some(s) = item.as_str() {
+                        if expect_effort_val {
+                            let _ = normalize_worker_effort_value(s)?;
+                            expect_effort_val = false;
+                            out.push(s.to_string());
+                            continue;
+                        }
                         if s == "--host" || s.starts_with("--host=") {
                             return Err((
                                 "invalid_request",
@@ -2266,7 +2310,7 @@ fn build_af_op_argv_with_mode(
                                     .to_string(),
                             ));
                         }
-                        if s == "--effort" || s.starts_with("--effort=") {
+                        if s == "--effort" {
                             if seen_effort {
                                 return Err((
                                     "invalid_request",
@@ -2274,9 +2318,25 @@ fn build_af_op_argv_with_mode(
                                 ));
                             }
                             seen_effort = true;
+                            expect_effort_val = true;
+                        } else if let Some(val) = s.strip_prefix("--effort=") {
+                            if seen_effort {
+                                return Err((
+                                    "invalid_request",
+                                    "`--effort` 인자를 중복 지정할 수 없습니다.".to_string(),
+                                ));
+                            }
+                            let _ = normalize_worker_effort_value(val)?;
+                            seen_effort = true;
                         }
                         out.push(s.to_string());
                     }
+                }
+                if expect_effort_val {
+                    return Err((
+                        "invalid_request",
+                        "`--effort`에는 값이 필요합니다.".to_string(),
+                    ));
                 }
             }
             if let Some(task) = non_empty_body_str(body, &["task", "prompt"]) {
@@ -3060,6 +3120,26 @@ pub async fn invoke_af_with_options_and_stdin(
     run_af_with_launch(opts, launch, stdin_bytes).await
 }
 
+pub(crate) async fn resolve_af_launch_for_probe(
+    home_dir: &Path,
+    cwd: &Path,
+    state_root_override: Option<&Path>,
+    isolation_active: bool,
+) -> Result<(PathBuf, Option<PathBuf>), AfInvokeError> {
+    let (af_bin_env, effective_state_root_env) =
+        read_effective_af_env(home_dir, state_root_override)?;
+    let launch = resolve_af_launch(
+        home_dir,
+        cwd,
+        state_root_override,
+        af_bin_env.as_deref(),
+        effective_state_root_env.as_deref(),
+        isolation_active,
+    )
+    .await?;
+    Ok((launch.exe_path, launch.state_root))
+}
+
 struct AfLaunch {
     exe_path: PathBuf,
     state_root: Option<PathBuf>,
@@ -3461,6 +3541,54 @@ fn grade_d_error_to_refusal(err: GradeDPresetError) -> (&'static str, String) {
     (code, err.to_string())
 }
 
+fn normalize_worker_effort_value(raw: &str) -> Result<&str, (&'static str, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err((
+            "invalid_request",
+            "`effort` 값은 비워 둘 수 없습니다.".to_string(),
+        ));
+    }
+    if let Some(rest) = trimmed.strip_prefix("worker=") {
+        if rest.is_empty() || rest.contains('=') {
+            return Err((
+                "invalid_request",
+                "`effort`에는 `worker=` 말고 다른 역할이나 중복 접두사를 붙일 수 없습니다."
+                    .to_string(),
+            ));
+        }
+        Ok(rest)
+    } else if trimmed.contains('=') {
+        Err((
+            "invalid_request",
+            "`effort`에는 `worker=` 말고 다른 역할을 붙일 수 없습니다.".to_string(),
+        ))
+    } else {
+        Ok(trimmed)
+    }
+}
+
+pub(crate) fn factory_start_stage_overrides_error(
+    home_dir: &Path,
+    composition: Option<&str>,
+    provider: Option<&str>,
+) -> Option<String> {
+    let comp = composition.map(str::trim).filter(|s| !s.is_empty())?;
+    let settings = af_desk_db::read_settings_json(home_dir);
+    let mut body = serde_json::Map::new();
+    body.insert("composition".to_string(), json!(comp));
+    if let Some(prov) = provider.map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("provider".to_string(), json!(prov));
+    }
+    match parse_stage_model_overrides(&Value::Object(body), &settings, &|_, _| None) {
+        Ok(overrides) if !overrides.is_empty() => {
+            Some("Configured workflow step overrides require verified af.stage_models support before factory start.".to_string())
+        }
+        Err((_, msg)) => Some(msg),
+        Ok(_) => None,
+    }
+}
+
 fn strip_worker_model_effort_flags(argv: Vec<String>) -> Vec<String> {
     let mut out = Vec::with_capacity(argv.len());
     let mut iter = argv.into_iter().peekable();
@@ -3470,7 +3598,15 @@ fn strip_worker_model_effort_flags(argv: Vec<String>) -> Vec<String> {
             || (arg == "--effort" && iter.peek().is_some_and(|v| v.eq_ignore_ascii_case("max")));
         if is_worker_flag {
             iter.next();
-        } else {
+            continue;
+        }
+        let is_eq_worker_flag = arg
+            .strip_prefix("--effort=")
+            .is_some_and(|v| v.starts_with("worker=") || v.eq_ignore_ascii_case("max"))
+            || arg
+                .strip_prefix("--model=")
+                .is_some_and(|v| v.starts_with("worker="));
+        if !is_eq_worker_flag {
             out.push(arg);
         }
     }
@@ -3581,6 +3717,8 @@ fn parse_stage_model_overrides(
     resolve: &dyn Fn(SupportedProvider, &str) -> Option<String>,
 ) -> Result<BTreeMap<String, StageModelOverride>, (&'static str, String)> {
     let default_provider = non_empty_body_str(body, &["provider"]);
+    let flow_key_opt = non_empty_body_str(body, &["composition", "flow"]);
+    let known_steps = flow_key_opt.and_then(super::compositions::known_composition_step_ids);
     let explicit_field = body.get("stageModels").or_else(|| body.get("stage_models"));
     if let Some(val) = explicit_field
         && !val.is_null()
@@ -3594,6 +3732,17 @@ fn parse_stage_model_overrides(
         let mut out = BTreeMap::new();
         for (raw_stage, spec) in map {
             let stage_id = raw_stage.trim();
+            if let Some(ref allowed_steps) = known_steps
+                && !allowed_steps.iter().any(|s| s == stage_id)
+            {
+                return Err((
+                    "invalid_request",
+                    format!(
+                        "Unknown stage id '{stage_id}' for composition '{}'",
+                        flow_key_opt.unwrap_or("")
+                    ),
+                ));
+            }
             let entry = match spec {
                 Value::String(model) => validate_stage_model_entry(
                     stage_id,
@@ -3728,6 +3877,18 @@ fn apply_effort_max_syntax(mut argv: Vec<String>, syntax: EffortMaxSyntax) -> Ve
             }
             i += 2;
             continue;
+        }
+        if let Some(val) = argv[i].strip_prefix("--effort=") {
+            let is_worker_max = val.eq_ignore_ascii_case("max")
+                || val
+                    .strip_prefix("worker=")
+                    .is_some_and(|rhs| rhs.eq_ignore_ascii_case("max"));
+            if is_worker_max {
+                argv[i] = match syntax {
+                    EffortMaxSyntax::RolePrefixed => "--effort=worker=max".to_string(),
+                    EffortMaxSyntax::Plain => "--effort=max".to_string(),
+                };
+            }
         }
         i += 1;
     }
