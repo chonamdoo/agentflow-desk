@@ -47,7 +47,7 @@ function useOpenRoleChat() {
   return (session: Session) =>
     session.role === "pm" && session.projectId
       ? navigate({ to: "/projects/$projectId/pm", params: { projectId: session.projectId } })
-      : navigate({ to: "/" });
+      : navigate({ to: "/home" });
 }
 
 /**
@@ -209,11 +209,7 @@ export function ArchivedRoleNotice({ session }: { session: Session }) {
             >
               Open the current one
             </Link>
-          ) : (
-            <Link to="/" className="text-foreground underline-offset-2 hover:underline">
-              Open the current one
-            </Link>
-          )}
+          ) : null}
         </span>
       </p>
     </div>

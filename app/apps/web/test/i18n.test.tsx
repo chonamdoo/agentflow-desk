@@ -195,8 +195,8 @@ describe("Shell and page controls", () => {
 
     renderWithClient(<Sidebar width={260} />, client, { withRouter: true });
 
-    expect(await screen.findByText("Home")).toBeTruthy();
-    expect(screen.getByText("Confirm")).toBeTruthy();
+    expect(await screen.findByText("Confirm")).toBeTruthy();
+    expect(screen.queryByText("Home")).toBeNull();
     expect(screen.getByText("Projects")).toBeTruthy();
     expect(screen.getByTestId("sidebar-bots-section")).toBeTruthy();
 
@@ -205,7 +205,7 @@ describe("Shell and page controls", () => {
     fireEvent.click(await screen.findByTestId("sidebar-language-toggle"));
 
     await waitFor(() => {
-      expect(screen.getByText("홈")).toBeTruthy();
+      expect(screen.queryByText("홈")).toBeNull();
       expect(screen.getByText("확인")).toBeTruthy();
       expect(screen.getByText("프로젝트")).toBeTruthy();
       expect(screen.getByTestId("sidebar-bots-section").textContent).toContain("봇");

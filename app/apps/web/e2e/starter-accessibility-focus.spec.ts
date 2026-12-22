@@ -630,7 +630,7 @@ test("wide coarse-pointer new-conversation role starts (/ and /pm) suppress moun
     });
 
     await page.goto(server.launchUrl);
-    await page.goto(`${server.url}/`, { waitUntil: "networkidle" });
+    await page.goto(`${server.url}/home`, { waitUntil: "networkidle" });
 
     await expect(page.getByTestId("role-chat-start")).toBeVisible();
     await expect(page.getByTestId("app-sidebar")).toBeVisible();

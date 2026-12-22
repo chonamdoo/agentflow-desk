@@ -366,7 +366,7 @@ for (const displayName of ["Discovered Claude", "Lite"]) {
         content: "상태",
       });
       await page.goto(server.launchUrl);
-      for (const path of ["/", `/projects/${project.id}`]) {
+      for (const path of ["/home", `/projects/${project.id}`]) {
         await page.goto(server.url + path);
         const tools = page.locator(".message-tools");
         const model = tools.locator('[data-composer-picker="model"]');
@@ -722,7 +722,7 @@ for (const theme of ["dark", "light"] as const) {
 
       await test.step("neutral Home shows 3 cards and produces 0 writes", async () => {
         await page.setViewportSize({ width: 1280, height: 800 });
-        await page.goto(`${server.url}/`);
+        await page.goto(`${server.url}/home`);
         await expect(page.getByTestId("home-d-guide")).toBeVisible();
         await expect
           .poll(() => page.locator("html").evaluate((el) => el.classList.contains("dark")))
@@ -1221,7 +1221,7 @@ for (const theme of ["dark", "light"] as const) {
       });
 
       await test.step("home routes to the selected PM, with durable proof and working links", async () => {
-        await page.goto(`${server.url}/`);
+        await page.goto(`${server.url}/home`);
         const message = page.getByLabel("메시지", { exact: true });
         const remove = page.getByRole("button", { name: "Remove note.png" });
         await expect(remove).toBeVisible();
@@ -1285,7 +1285,7 @@ for (const theme of ["dark", "light"] as const) {
         await expect(page.getByText(content, { exact: true }).first()).toBeVisible();
       });
       await test.step("Home sends one selected mention to that bot only", async () => {
-        await page.goto(`${server.url}/`);
+        await page.goto(`${server.url}/home`);
         await resize({ width: 360, height: 740 });
         const field = page.getByLabel("메시지", { exact: true });
         await expect(field).toHaveValue("");

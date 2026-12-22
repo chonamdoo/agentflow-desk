@@ -267,10 +267,11 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     expect(await screen.findByTestId("statusbar-stop-empty")).toBeTruthy();
   });
 
-  it("renders flat ADR-0005 4-noun Sidebar (Home, Confirm, Projects, Bots) with Search & Settings footer and relocates global stop", async () => {
+  it("renders flat ADR-0005 Sidebar (Confirm, Projects, Bots) without a Home entry with Search & Settings footer and relocates global stop", async () => {
     renderWithClient(<Sidebar width={260} />, createMockClient(), { withRouter: true });
 
-    expect(await screen.findByTestId("sidebar-home")).toBeTruthy();
+    expect(await screen.findByTestId("sidebar-inbox")).toBeTruthy();
+    expect(screen.queryByRole("link", { name: /^(Home|홈)$/ })).toBeNull();
     const mark = screen.getByTestId("app-sidebar").querySelector('[data-slot="brand-logo"]');
     expect(mark?.getAttribute("width")).toBe(String(shellMetrics.sidebar.logo));
     expect(mark?.getAttribute("height")).toBe(String(shellMetrics.sidebar.logo));

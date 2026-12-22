@@ -84,7 +84,7 @@ process.stdout.write(JSON.stringify({
     });
 
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(`${server.url}/`, { waitUntil: "networkidle" });
+    await page.goto(`${server.url}/home`, { waitUntil: "networkidle" });
     const emptyHomeComposer = page.locator(".message-box").first();
     await assertNoStandaloneComposerContextBetweenModelAndMic(
       emptyHomeComposer,
@@ -105,7 +105,7 @@ process.stdout.write(JSON.stringify({
       { label: "narrow-390", width: 390, height: 844 },
     ]) {
       await page.setViewportSize({ width: vp.width, height: vp.height });
-      await page.goto(`${server.url}/`, { waitUntil: "networkidle" });
+      await page.goto(`${server.url}/home`, { waitUntil: "networkidle" });
       const homeComposer = page.locator(".message-box").first();
       await assertNoStandaloneComposerContextBetweenModelAndMic(homeComposer, `home-${vp.label}`);
       await assertDirectPlusAttachPreserved(homeComposer, `home-${vp.label}`);

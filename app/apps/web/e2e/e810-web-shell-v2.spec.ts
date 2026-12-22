@@ -46,13 +46,13 @@ async function ensureProject(page: Page): Promise<string> {
   return created.project.id;
 }
 
-test("e810 web shell v2: exact 360x740 & 390x844 3-tab geometry, short-viewport keyboard hide, and settings drawer", async ({
+test("e810 web shell v2: exact 360x740 & 390x844 2-tab geometry, short-viewport keyboard hide, and settings drawer", async ({
   page,
 }) => {
   await authenticateAndCompleteSetup(page);
 
   await page.setViewportSize({ width: 360, height: 740 });
-  await page.goto(`${env("CODEDEN_E2E_URL")}/`);
+  await page.goto(`${env("CODEDEN_E2E_URL")}/inbox`);
 
   const nav = page.getByTestId("mobile-bottom-nav");
   const pill = page.getByTestId("mobile-bottom-nav-pill");
@@ -87,29 +87,18 @@ test("e810 web shell v2: exact 360x740 & 390x844 3-tab geometry, short-viewport 
       };
     }),
   );
-  expect(slots360).toHaveLength(3);
-  expect(slots360.map((s) => s.testId)).toEqual([
-    "mobile-tab-home",
-    "mobile-tab-inbox",
-    "mobile-tab-projects",
-  ]);
+  expect(slots360.map((s) => s.testId)).toEqual(["mobile-tab-inbox", "mobile-tab-projects"]);
   expect(slots360.map((s) => [s.x, s.y, s.w, s.h])).toEqual([
-    [20, 666, 106.7, 54],
-    [126.7, 666, 106.7, 54],
-    [233.3, 666, 106.7, 54],
+    [20, 666, 160, 54],
+    [180, 666, 160, 54],
   ]);
   expect(slots360[0]?.ariaCurrent).toBe("page");
   expect(slots360[0]?.radius).toBe("999px");
   const pillRadius = await pill.evaluate((el) => getComputedStyle(el).borderRadius);
   expect(pillRadius).toBe("999px");
 
-  const composer = page.locator("textarea").first();
-  const composerBox = await requireBox(composer, "composer@360");
-  expect(composerBox.y + composerBox.height).toBeLessThanOrEqual(pillBox360.y + 1);
-
   await page.setViewportSize({ width: 360, height: 520 });
   await expect(nav).toBeHidden();
-  await expect(composer).toBeVisible();
 
   await page.setViewportSize({ width: 360, height: 740 });
   await expect(nav).toBeVisible();
@@ -158,13 +147,12 @@ test("e810 web shell v2: exact 360x740 & 390x844 3-tab geometry, short-viewport 
     }),
   );
   expect(slots390.map((s) => [s.x, s.y, s.w, s.h])).toEqual([
-    [20, 770, 116.7, 54],
-    [136.7, 770, 116.7, 54],
-    [253.3, 770, 116.7, 54],
+    [20, 770, 175, 54],
+    [195, 770, 175, 54],
   ]);
-  expect(slots390.map((s) => s.ariaCurrent)).toEqual([null, null, null]);
+  expect(slots390.map((s) => s.ariaCurrent)).toEqual([null, null]);
   await page.goBack();
-  await expect(page.getByTestId("mobile-tab-home")).toHaveAttribute("aria-current", "page");
+  await expect(page.getByTestId("mobile-tab-inbox")).toHaveAttribute("aria-current", "page");
 });
 
 test("e810 web shell v2: 639/640/767/768px transitions preserve textarea DOM node, focus, draft, Korean IME, and mutually exclusive chrome", async ({
@@ -172,7 +160,7 @@ test("e810 web shell v2: 639/640/767/768px transitions preserve textarea DOM nod
 }) => {
   await authenticateAndCompleteSetup(page);
   await page.setViewportSize({ width: 768, height: 900 });
-  await page.goto(`${env("CODEDEN_E2E_URL")}/`);
+  await page.goto(`${env("CODEDEN_E2E_URL")}/home`);
 
   const composer = page.locator("textarea").first();
   await expect(composer).toBeVisible();
