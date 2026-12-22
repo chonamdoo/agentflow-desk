@@ -1444,6 +1444,7 @@ pub async fn try_handle_batch2(
             && !trimmed.contains("/automations")
             && !trimmed.contains("/github")
         || trimmed == "/settings"
+        || trimmed == "/settings/feature-status"
         || trimmed == "/shutdown"
         || trimmed == "/files"
         || trimmed == "/files/walkthrough"

@@ -241,6 +241,11 @@ fn build_manager_with_fake_lsp(
 ) -> (Arc<LspManager>, watch::Sender<bool>) {
     let data = root.join("data");
     fs::create_dir_all(&data).expect("mkdir data");
+    fs::write(
+        data.join("settings.json"),
+        serde_json::to_vec(&json!({ "lsp": { "enabled": true } })).expect("settings"),
+    )
+    .expect("write settings.json");
     let mut cfg = LspManagerConfig {
         path_override: Some(OsString::new()),
         ..Default::default()

@@ -298,6 +298,8 @@ pub struct ServerDiscoverySnapshot {
     pub required_runtime: Option<String>,
     pub runtime_available: bool,
     pub direct_install_supported: bool,
+    #[serde(flatten)]
+    pub availability: af_protocol::feature_discovery::LspServerAvailability,
     pub manual_guide: ManualInstallGuide,
     pub install_state: InstallLifecycleState,
     pub last_install_error: Option<String>,
@@ -611,12 +613,23 @@ impl LspManager {
         shutdown: watch::Receiver<bool>,
         db: Option<Arc<DeskDb>>,
     ) -> Arc<Self> {
+        let config = LspManagerConfig::default();
+        let enforcement_grade = config
+            .enforcement_grade_override
+            .unwrap_or_else(EnforcementGrade::detect);
+        let policy_disabled = config.memory_policy == MemoryEnforcementPolicy::RequireHardCap
+            && !enforcement_grade.supports_hard_memory_cap();
+        let artifact_source = VerifiedHttpsArtifactSource::for_manager(
+            data_dir.clone(),
+            config.disabled_override,
+            policy_disabled,
+        );
         Self::start_with_options(
             data_dir,
             host_id,
-            LspManagerConfig::default(),
+            config,
             Arc::new(SystemRssSampler),
-            VerifiedHttpsArtifactSource::default_transport(),
+            artifact_source,
             shutdown,
             db,
         )
@@ -693,9 +706,57 @@ impl LspManager {
     }
 
     pub fn is_disabled(&self) -> bool {
-        self.config
+        match self.config.disabled_override {
+            Some(forced) => forced,
+            None => {
+                is_lsp_disabled()
+                    || !crate::capability::misc::lsp_opt_in_enabled(Some(&self.data_dir), None)
+            }
+        }
+    }
+
+    pub fn is_bridge_disabled(&self) -> bool {
+        if self.is_disabled() || self.is_policy_disabled() {
+            return true;
+        }
+        crate::capability::misc::resolve_explicit_bool_setting(
+            Some(&self.data_dir),
+            None,
+            "/lsp/bridgeEnabled",
+        ) == Some(false)
+    }
+
+    pub fn is_direct_download_enabled(&self) -> bool {
+        let runtime_disabled = self
+            .config
             .disabled_override
-            .unwrap_or_else(is_lsp_disabled)
+            .unwrap_or_else(is_lsp_disabled);
+        crate::capability::misc::lsp_direct_download_status(
+            Some(&self.data_dir),
+            None,
+            runtime_disabled,
+            self.is_policy_disabled(),
+        )
+        .effective
+    }
+
+    pub async fn on_settings_patched(&self, lsp_patch: Option<&Value>) {
+        let Some(patch) = lsp_patch.and_then(Value::as_object) else {
+            return;
+        };
+        let disables_manager = patch.get("enabled").and_then(Value::as_bool) == Some(false)
+            || self.is_disabled()
+            || self.is_policy_disabled();
+        let disables_direct_download = patch.get("directDownload").and_then(Value::as_bool)
+            == Some(false)
+            || !self.is_direct_download_enabled();
+        if disables_manager {
+            self.policy_generation.fetch_add(1, Ordering::AcqRel);
+            self.shutdown_all_for_estop().await;
+        } else if disables_direct_download {
+            self.policy_generation.fetch_add(1, Ordering::AcqRel);
+            self.installs.cancel_all_active();
+        }
     }
 
     pub fn is_policy_disabled(&self) -> bool {
@@ -793,24 +854,58 @@ impl LspManager {
         let disabled = self.is_disabled();
         let policy_disabled = self.is_policy_disabled();
         let estop_active = self.check_estop_active();
-        let servers = if disabled || policy_disabled || estop_active {
+        let manager_enabled = !disabled && !policy_disabled && !estop_active;
+        let class_b_off = crate::capability::misc::is_lsp_class_b_off();
+        let lsp_off = crate::capability::misc::is_lsp_off_flag();
+        let direct_download_enabled = manager_enabled && self.is_direct_download_enabled();
+        let servers = if !manager_enabled {
             LspLanguage::all()
                 .iter()
-                .map(|&lang| ServerDiscoverySnapshot {
-                    language: lang,
-                    server_name: lang.server_name().to_string(),
-                    installed: false,
-                    binary_path: None,
-                    origin: None,
-                    compatibility: CompatibilityState::NotInstalled,
-                    compatibility_reason: None,
-                    detected_version: None,
-                    required_runtime: lang.required_runtime().map(ToString::to_string),
-                    runtime_available: false,
-                    direct_install_supported: false,
-                    manual_guide: lang.manual_install_guide(),
-                    install_state: InstallLifecycleState::NotInstalled,
-                    last_install_error: self.installs.last_error_for(lang),
+                .map(|&lang| {
+                    let platform_supported = install::is_platform_supported(lang);
+                    let required_runtime = lang.required_runtime().map(ToString::to_string);
+                    let availability =
+                        install::resolve_server_availability(install::ServerAvailabilityInput {
+                            platform_supported,
+                            manager_enabled: false,
+                            class_b_off,
+                            lsp_off,
+                            required_runtime_present: required_runtime.is_some(),
+                            runtime_available: false,
+                            direct_install_supported: false,
+                            direct_download_enabled: false,
+                            installed: false,
+                            compatibility: if platform_supported {
+                                CompatibilityState::NotInstalled
+                            } else {
+                                CompatibilityState::UnsupportedPlatform
+                            },
+                        });
+                    ServerDiscoverySnapshot {
+                        language: lang,
+                        server_name: lang.server_name().to_string(),
+                        installed: false,
+                        binary_path: None,
+                        origin: None,
+                        compatibility: if platform_supported {
+                            CompatibilityState::NotInstalled
+                        } else {
+                            CompatibilityState::UnsupportedPlatform
+                        },
+                        compatibility_reason: if platform_supported {
+                            None
+                        } else {
+                            Some("unsupported_platform:sourcekit_macos_only".to_string())
+                        },
+                        detected_version: None,
+                        required_runtime,
+                        runtime_available: false,
+                        direct_install_supported: false,
+                        availability,
+                        manual_guide: lang.manual_install_guide(),
+                        install_state: InstallLifecycleState::NotInstalled,
+                        last_install_error: self.installs.last_error_for(lang),
+                    }
                 })
                 .collect()
         } else {
@@ -877,6 +972,20 @@ impl LspManager {
                             }
                         }
                     };
+                    let platform_supported = install::is_platform_supported(lang);
+                    let availability =
+                        install::resolve_server_availability(install::ServerAvailabilityInput {
+                            platform_supported,
+                            manager_enabled: true,
+                            class_b_off,
+                            lsp_off,
+                            required_runtime_present: report.required_runtime.is_some(),
+                            runtime_available: report.runtime_available,
+                            direct_install_supported: report.direct_install_supported,
+                            direct_download_enabled,
+                            installed: report.installed,
+                            compatibility: report.compatibility,
+                        });
                     ServerDiscoverySnapshot {
                         language: lang,
                         server_name: lang.server_name().to_string(),
@@ -889,6 +998,7 @@ impl LspManager {
                         required_runtime: report.required_runtime,
                         runtime_available: report.runtime_available,
                         direct_install_supported: report.direct_install_supported,
+                        availability,
                         manual_guide: report.manual_guide,
                         install_state,
                         last_install_error: self.installs.last_error_for(lang),
@@ -898,7 +1008,13 @@ impl LspManager {
         };
 
         let disabled_reason = if disabled {
-            Some("Disabled by AFDESK_B_OFF=1 or AFDESK_LSP_OFF=1".to_string())
+            if class_b_off {
+                Some("Disabled by AFDESK_B_OFF=1".to_string())
+            } else if lsp_off {
+                Some("Disabled by AFDESK_LSP_OFF=1".to_string())
+            } else {
+                Some("Disabled by lsp.enabled setting (opt-in required)".to_string())
+            }
         } else if policy_disabled {
             Some("Hard memory enforcement requested but unsupported on this host".to_string())
         } else if estop_active {
@@ -908,7 +1024,7 @@ impl LspManager {
         };
 
         LspManagerStatus {
-            enabled: !disabled && !policy_disabled && !estop_active,
+            enabled: manager_enabled,
             disabled_reason,
             policy_disabled,
             enforcement_grade: self.enforcement_grade,
@@ -1554,7 +1670,7 @@ impl LspManager {
 
     pub async fn reap_once(&self) {
         let _lifecycle = self.lifecycle.read().await;
-        if self.check_estop_active() {
+        if self.check_estop_active() || self.is_disabled() || self.is_policy_disabled() {
             self.shutdown_all_for_estop().await;
             return;
         }
@@ -1607,7 +1723,7 @@ impl LspManager {
             return Err(LspError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "lsp_disabled",
-                "LSP manager is disabled via AFDESK_B_OFF or AFDESK_LSP_OFF",
+                "LSP manager is disabled via lsp.enabled, AFDESK_B_OFF, or AFDESK_LSP_OFF",
             )
             .with_fallback("Read/Grep/Glob"));
         }
@@ -1630,11 +1746,40 @@ impl LspManager {
         Ok(())
     }
 
+    fn ensure_enabled_for_spawn(&self) -> Result<(), LspError> {
+        if self.is_disabled() {
+            return Err(LspError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "lsp_disabled",
+                "LSP manager is disabled via lsp.enabled, AFDESK_B_OFF, or AFDESK_LSP_OFF",
+            )
+            .with_fallback("Read/Grep/Glob"));
+        }
+        if self.is_policy_disabled() {
+            return Err(LspError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "lsp_policy_disabled",
+                "Hard memory enforcement is required by policy but unavailable on this host",
+            )
+            .with_fallback("Read/Grep/Glob"));
+        }
+        Ok(())
+    }
+
     async fn shutdown_all_for_estop(&self) {
         let _budget_guard = self.spawn_budget_lock.lock().await;
         self.installs.cancel_all_active();
         let all = std::mem::take(&mut *self.instances.lock().await);
-        self.in_flight_spawns.lock().await.clear();
+        let flights: Vec<Arc<InFlightSpawn>> = self
+            .in_flight_spawns
+            .lock()
+            .await
+            .drain()
+            .map(|(_, flight)| flight)
+            .collect();
+        for flight in flights {
+            flight.retire();
+        }
         futures_util::future::join_all(all.into_values().map(|inst| async move {
             self.record_retired_metrics(&inst);
             inst.close_forcefully().await;
@@ -1720,6 +1865,7 @@ impl LspManager {
         probe_start_trips: Option<u32>,
     ) -> Result<Arc<ManagedInstance>, LspError> {
         flight.ensure_live()?;
+        self.ensure_enabled_for_spawn()?;
         if self.check_estop_active() {
             return Err(LspError::new(
                 StatusCode::FORBIDDEN,
@@ -1740,6 +1886,7 @@ impl LspManager {
 
         let _budget_guard = self.spawn_budget_lock.lock().await;
         flight.ensure_live()?;
+        self.ensure_enabled_for_spawn()?;
         if self.check_estop_active() {
             return Err(LspError::new(
                 StatusCode::FORBIDDEN,
@@ -1764,6 +1911,7 @@ impl LspManager {
         self.prepare_budget_for_new_instance(key.language).await?;
 
         flight.ensure_live()?;
+        self.ensure_enabled_for_spawn()?;
         let (child, stdin, stdout) =
             LspChildProcess::spawn(&binary, &args, root, &self.data_dir, key.language.as_str())?;
         let pid = child.pid();
@@ -1833,6 +1981,11 @@ impl LspManager {
         }
 
         let mut map = self.instances.lock().await;
+        if let Err(err) = self.ensure_enabled_for_spawn() {
+            drop(map);
+            instance.close_forcefully().await;
+            return Err(err);
+        }
         if self.check_estop_active() {
             drop(map);
             instance.close_forcefully().await;

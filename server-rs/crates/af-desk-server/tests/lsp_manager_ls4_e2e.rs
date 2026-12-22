@@ -278,6 +278,11 @@ impl BridgeFixture {
                 args: vec![script.display().to_string(), mode.to_string()],
             },
         );
+        fs::write(
+            data.join("settings.json"),
+            serde_json::to_vec(&json!({ "lsp": { "enabled": true } })).expect("settings"),
+        )
+        .expect("write settings.json");
         let manager = LspManager::start_with_options(
             data.clone(),
             format!("host-ls4-{mode}"),

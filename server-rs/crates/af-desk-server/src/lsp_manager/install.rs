@@ -29,8 +29,123 @@ const MAX_PENDING_INTENTS: usize = 64;
 const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
 const HASH_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const VERSION_PROBE_TIMEOUT_MS: u64 = 2_000;
-const DIRECT_DOWNLOAD_ENV: &str = "AFDESK_LSP_DIRECT_DOWNLOAD";
 pub const LSP_REDISCOVER_ENDPOINT: &str = "/api/lsp/rediscover";
+
+pub(crate) fn is_platform_supported_for_os(language: LspLanguage, is_macos: bool) -> bool {
+    match language {
+        LspLanguage::Swift => is_macos,
+        LspLanguage::Rust | LspLanguage::TypeScript | LspLanguage::Kotlin => true,
+    }
+}
+
+pub(crate) fn is_platform_supported(language: LspLanguage) -> bool {
+    is_platform_supported_for_os(language, cfg!(target_os = "macos"))
+}
+
+fn unsupported_platform_report(language: LspLanguage) -> HostDiscoveryReport {
+    HostDiscoveryReport {
+        installed: false,
+        binary_path: None,
+        origin: None,
+        compatibility: CompatibilityState::UnsupportedPlatform,
+        compatibility_reason: Some("unsupported_platform:sourcekit_macos_only".to_string()),
+        detected_version: None,
+        required_runtime: language.required_runtime().map(ToString::to_string),
+        runtime_available: false,
+        direct_install_supported: false,
+        manual_guide: language.manual_install_guide(),
+    }
+}
+
+pub(crate) struct ServerAvailabilityInput {
+    pub platform_supported: bool,
+    pub manager_enabled: bool,
+    pub class_b_off: bool,
+    pub lsp_off: bool,
+    pub required_runtime_present: bool,
+    pub runtime_available: bool,
+    pub direct_install_supported: bool,
+    pub direct_download_enabled: bool,
+    pub installed: bool,
+    pub compatibility: CompatibilityState,
+}
+
+pub(crate) fn resolve_server_availability(
+    input: ServerAvailabilityInput,
+) -> af_protocol::feature_discovery::LspServerAvailability {
+    use af_protocol::feature_discovery::{
+        LspInstallMode, LspServerAvailability, LspUnavailableCode,
+    };
+    if !input.platform_supported {
+        return LspServerAvailability {
+            platform_supported: false,
+            query_available: false,
+            direct_download_enabled: false,
+            install_mode: LspInstallMode::Unsupported,
+            unavailable_code: Some(LspUnavailableCode::UnsupportedPlatform),
+        };
+    }
+    if !input.manager_enabled {
+        let code = if input.class_b_off {
+            LspUnavailableCode::ClassBOff
+        } else if input.lsp_off {
+            LspUnavailableCode::LspOff
+        } else {
+            LspUnavailableCode::Disabled
+        };
+        return LspServerAvailability {
+            platform_supported: true,
+            query_available: false,
+            direct_download_enabled: false,
+            install_mode: LspInstallMode::Disabled,
+            unavailable_code: Some(code),
+        };
+    }
+    let runtime_ok = !input.required_runtime_present || input.runtime_available;
+    if !runtime_ok {
+        return LspServerAvailability {
+            platform_supported: true,
+            query_available: false,
+            direct_download_enabled: input.direct_download_enabled,
+            install_mode: LspInstallMode::Manual,
+            unavailable_code: Some(LspUnavailableCode::MissingRuntime),
+        };
+    }
+    let compatible = input.compatibility == CompatibilityState::Compatible;
+    let query_available = input.installed && compatible;
+    if input.direct_install_supported && input.direct_download_enabled {
+        let unavailable_code = if query_available {
+            None
+        } else if input.compatibility == CompatibilityState::Incompatible {
+            Some(LspUnavailableCode::Incompatible)
+        } else {
+            Some(LspUnavailableCode::NotInstalled)
+        };
+        return LspServerAvailability {
+            platform_supported: true,
+            query_available,
+            direct_download_enabled: true,
+            install_mode: LspInstallMode::Direct,
+            unavailable_code,
+        };
+    }
+    let unavailable_code = if query_available {
+        None
+    } else if input.compatibility == CompatibilityState::Incompatible {
+        Some(LspUnavailableCode::Incompatible)
+    } else if input.direct_install_supported && !input.direct_download_enabled {
+        Some(LspUnavailableCode::NetworkDownloadNotConfigured)
+    } else {
+        Some(LspUnavailableCode::NotInstalled)
+    };
+    LspServerAvailability {
+        platform_supported: true,
+        query_available,
+        direct_download_enabled: input.direct_download_enabled,
+        install_mode: LspInstallMode::Manual,
+        unavailable_code,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -600,19 +715,8 @@ fn fast_stat_discovery_report(
     let direct_install_supported =
         is_direct_install_supported_for_host(language, runtime_available);
 
-    if language == LspLanguage::Swift && cfg!(not(target_os = "macos")) {
-        return HostDiscoveryReport {
-            installed: false,
-            binary_path: None,
-            origin: None,
-            compatibility: CompatibilityState::UnsupportedPlatform,
-            compatibility_reason: Some("unsupported_platform:sourcekit_macos_only".to_string()),
-            detected_version: None,
-            required_runtime,
-            runtime_available: false,
-            direct_install_supported: false,
-            manual_guide,
-        };
+    if !is_platform_supported(language) {
+        return unsupported_platform_report(language);
     }
 
     if let Some(found) = discovered {
@@ -695,6 +799,10 @@ pub fn probe_server_host(
     let direct_install_supported =
         is_direct_install_supported_for_host(language, runtime_available);
 
+    if !is_platform_supported(language) {
+        return unsupported_platform_report(language);
+    }
+
     if let Some(bin) = override_binary {
         return HostDiscoveryReport {
             installed: true,
@@ -706,21 +814,6 @@ pub fn probe_server_host(
             required_runtime,
             runtime_available,
             direct_install_supported,
-            manual_guide,
-        };
-    }
-
-    if language == LspLanguage::Swift && cfg!(not(target_os = "macos")) {
-        return HostDiscoveryReport {
-            installed: false,
-            binary_path: None,
-            origin: None,
-            compatibility: CompatibilityState::UnsupportedPlatform,
-            compatibility_reason: Some("unsupported_platform:sourcekit_macos_only".to_string()),
-            detected_version: None,
-            required_runtime,
-            runtime_available: false,
-            direct_install_supported: false,
             manual_guide,
         };
     }
@@ -1232,9 +1325,25 @@ pub trait InstallArtifactSource: Send + Sync {
         partial_path: &'a Path,
         cancel_rx: &'a mut watch::Receiver<bool>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, LspError>> + Send + 'a>>;
+
+    fn direct_download_permitted_error(&self) -> Option<LspError> {
+        None
+    }
 }
 
 pub struct StrictOfflineRejectSource;
+
+impl StrictOfflineRejectSource {
+    fn offline_error(url: &str) -> LspError {
+        LspError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "network_download_not_configured",
+            format!(
+                "Unattended or external network download for `{url}` is disabled; install via host package manager or configured verified artifact transport"
+            ),
+        )
+    }
+}
 
 impl InstallArtifactSource for StrictOfflineRejectSource {
     fn fetch_to_partial<'a>(
@@ -1245,27 +1354,99 @@ impl InstallArtifactSource for StrictOfflineRejectSource {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, LspError>> + Send + 'a>>
     {
         let url = source.https_url.clone();
+        Box::pin(async move { Err(Self::offline_error(&url)) })
+    }
+
+    fn direct_download_permitted_error(&self) -> Option<LspError> {
+        Some(Self::offline_error("direct_download"))
+    }
+}
+
+pub struct RuntimePolicyArtifactSource {
+    data_dir: PathBuf,
+    disabled_override: Option<bool>,
+    policy_disabled: bool,
+    verified: Arc<dyn InstallArtifactSource>,
+    offline: Arc<dyn InstallArtifactSource>,
+}
+
+impl RuntimePolicyArtifactSource {
+    pub fn new(
+        data_dir: PathBuf,
+        disabled_override: Option<bool>,
+        policy_disabled: bool,
+        verified: Arc<dyn InstallArtifactSource>,
+        offline: Arc<dyn InstallArtifactSource>,
+    ) -> Self {
+        Self {
+            data_dir,
+            disabled_override,
+            policy_disabled,
+            verified,
+            offline,
+        }
+    }
+
+    fn is_direct_download_permitted(&self) -> bool {
+        let runtime_disabled = self
+            .disabled_override
+            .unwrap_or_else(super::is_lsp_disabled);
+        crate::capability::misc::lsp_direct_download_status(
+            Some(&self.data_dir),
+            None,
+            runtime_disabled,
+            self.policy_disabled,
+        )
+        .effective
+    }
+}
+
+impl InstallArtifactSource for RuntimePolicyArtifactSource {
+    fn fetch_to_partial<'a>(
+        &'a self,
+        source: &'a InstallSourceSpec,
+        partial_path: &'a Path,
+        cancel_rx: &'a mut watch::Receiver<bool>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, LspError>> + Send + 'a>>
+    {
+        let transport = if self.is_direct_download_permitted() {
+            Arc::clone(&self.verified)
+        } else {
+            Arc::clone(&self.offline)
+        };
+        let source = source.clone();
+        let partial = partial_path.to_path_buf();
         Box::pin(async move {
-            Err(LspError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "network_download_not_configured",
-                format!(
-                    "Unattended or external network download for `{url}` is disabled; install via host package manager or configured verified artifact transport"
-                ),
-            ))
+            transport
+                .fetch_to_partial(&source, &partial, cancel_rx)
+                .await
         })
+    }
+
+    fn direct_download_permitted_error(&self) -> Option<LspError> {
+        if self.is_direct_download_permitted() {
+            None
+        } else {
+            self.offline.direct_download_permitted_error()
+        }
     }
 }
 
 pub struct VerifiedHttpsArtifactSource;
 
 impl VerifiedHttpsArtifactSource {
-    pub fn default_transport() -> Arc<dyn InstallArtifactSource> {
-        if env::var(DIRECT_DOWNLOAD_ENV).ok().as_deref().map(str::trim) == Some("1") {
-            Arc::new(Self)
-        } else {
-            Arc::new(StrictOfflineRejectSource)
-        }
+    pub fn for_manager(
+        data_dir: PathBuf,
+        disabled_override: Option<bool>,
+        policy_disabled: bool,
+    ) -> Arc<dyn InstallArtifactSource> {
+        Arc::new(RuntimePolicyArtifactSource::new(
+            data_dir,
+            disabled_override,
+            policy_disabled,
+            Arc::new(Self),
+            Arc::new(StrictOfflineRejectSource),
+        ))
     }
 }
 
@@ -1936,7 +2117,7 @@ impl LspInstallCoordinator {
                 "Only the local desktop owner may create LSP install proposals",
             ));
         }
-        if input.language == LspLanguage::Swift && cfg!(not(target_os = "macos")) {
+        if !is_platform_supported(input.language) {
             return Err(LspError::new(
                 StatusCode::NOT_IMPLEMENTED,
                 "unsupported_platform",
@@ -2108,22 +2289,53 @@ impl LspInstallCoordinator {
     ) -> Result<InstallExecutionResult, LspError> {
         validate_owner_approval(&binding.owner, request.origin)?;
         let preview_lang = self.peek_intent_language(&request.approval_id);
-        if let Some(lang) = preview_lang
-            && self
+        if let Some(lang) = preview_lang {
+            if !is_platform_supported(lang) {
+                return Err(LspError::new(
+                    StatusCode::NOT_IMPLEMENTED,
+                    "unsupported_platform",
+                    "sourcekit-lsp with Apple SDK requires macOS Xcode Command Line Tools",
+                ));
+            }
+            let runtime_ok = check_host_runtime_available(lang, self.path_override.as_ref());
+            if !is_direct_install_supported_for_host(lang, runtime_ok) {
+                let guide = lang.manual_install_guide();
+                return Err(LspError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "manual_install_required",
+                    format!(
+                        "{}; follow {} ({}) then call {}",
+                        guide.reason,
+                        guide.official_url,
+                        guide.recommended_command,
+                        guide.rediscover_endpoint
+                    ),
+                ));
+            }
+            if self
                 .in_progress_servers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(&lang)
-        {
-            return Err(LspError::new(
-                StatusCode::CONFLICT,
-                "install_already_in_progress",
-                "An installation for this language server is already in progress",
-            ));
+            {
+                return Err(LspError::new(
+                    StatusCode::CONFLICT,
+                    "install_already_in_progress",
+                    "An installation for this language server is already in progress",
+                ));
+            }
         }
         let intent =
             self.consume_intent_cas(binding, &request.approval_id, &request.intent_hash)?;
         self.mark_approval_surfaces_replay_only(&intent.approval_id);
+        if let Some(err) = self.source.direct_download_permitted_error() {
+            self.restore_state_after_abort(
+                intent.language,
+                InstallLifecycleState::NotInstalled,
+                Some(err.message.clone()),
+            );
+            return Err(err);
+        }
         let mut in_progress =
             InProgressInstallGuard::try_acquire(self, intent.language, intent.approval_id.clone())?;
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
@@ -3191,5 +3403,177 @@ mod tests {
         assert_eq!(broken, Err("broken_rustup_proxy".to_string()));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r06_platform_predicate_and_availability_priority_table() {
+        use af_protocol::feature_discovery::{LspInstallMode, LspUnavailableCode};
+
+        assert!(is_platform_supported_for_os(LspLanguage::Swift, true));
+        assert!(!is_platform_supported_for_os(LspLanguage::Swift, false));
+        assert!(is_platform_supported_for_os(LspLanguage::Rust, false));
+        assert!(is_platform_supported_for_os(LspLanguage::TypeScript, false));
+        assert!(is_platform_supported_for_os(LspLanguage::Kotlin, false));
+
+        let swift_non_macos = resolve_server_availability(ServerAvailabilityInput {
+            platform_supported: false,
+            manager_enabled: false,
+            class_b_off: true,
+            lsp_off: true,
+            required_runtime_present: false,
+            runtime_available: false,
+            direct_install_supported: false,
+            direct_download_enabled: true,
+            installed: true,
+            compatibility: CompatibilityState::Compatible,
+        });
+        assert!(!swift_non_macos.platform_supported);
+        assert!(!swift_non_macos.query_available);
+        assert!(!swift_non_macos.direct_download_enabled);
+        assert_eq!(swift_non_macos.install_mode, LspInstallMode::Unsupported);
+        assert_eq!(
+            swift_non_macos.unavailable_code,
+            Some(LspUnavailableCode::UnsupportedPlatform)
+        );
+
+        let class_b_disabled = resolve_server_availability(ServerAvailabilityInput {
+            platform_supported: true,
+            manager_enabled: false,
+            class_b_off: true,
+            lsp_off: true,
+            required_runtime_present: false,
+            runtime_available: true,
+            direct_install_supported: true,
+            direct_download_enabled: true,
+            installed: false,
+            compatibility: CompatibilityState::NotInstalled,
+        });
+        assert_eq!(class_b_disabled.install_mode, LspInstallMode::Disabled);
+        assert_eq!(
+            class_b_disabled.unavailable_code,
+            Some(LspUnavailableCode::ClassBOff)
+        );
+
+        let lsp_off = resolve_server_availability(ServerAvailabilityInput {
+            platform_supported: true,
+            manager_enabled: false,
+            class_b_off: false,
+            lsp_off: true,
+            required_runtime_present: false,
+            runtime_available: true,
+            direct_install_supported: true,
+            direct_download_enabled: true,
+            installed: false,
+            compatibility: CompatibilityState::NotInstalled,
+        });
+        assert_eq!(lsp_off.unavailable_code, Some(LspUnavailableCode::LspOff));
+
+        let missing_runtime = resolve_server_availability(ServerAvailabilityInput {
+            platform_supported: true,
+            manager_enabled: true,
+            class_b_off: false,
+            lsp_off: false,
+            required_runtime_present: true,
+            runtime_available: false,
+            direct_install_supported: false,
+            direct_download_enabled: true,
+            installed: false,
+            compatibility: CompatibilityState::NotInstalled,
+        });
+        assert_eq!(missing_runtime.install_mode, LspInstallMode::Manual);
+        assert_eq!(
+            missing_runtime.unavailable_code,
+            Some(LspUnavailableCode::MissingRuntime)
+        );
+
+        let direct_ready = resolve_server_availability(ServerAvailabilityInput {
+            platform_supported: true,
+            manager_enabled: true,
+            class_b_off: false,
+            lsp_off: false,
+            required_runtime_present: false,
+            runtime_available: true,
+            direct_install_supported: true,
+            direct_download_enabled: true,
+            installed: false,
+            compatibility: CompatibilityState::NotInstalled,
+        });
+        assert_eq!(direct_ready.install_mode, LspInstallMode::Direct);
+        assert_eq!(
+            direct_ready.unavailable_code,
+            Some(LspUnavailableCode::NotInstalled)
+        );
+
+        let manual_no_consent = resolve_server_availability(ServerAvailabilityInput {
+            platform_supported: true,
+            manager_enabled: true,
+            class_b_off: false,
+            lsp_off: false,
+            required_runtime_present: false,
+            runtime_available: true,
+            direct_install_supported: true,
+            direct_download_enabled: false,
+            installed: false,
+            compatibility: CompatibilityState::NotInstalled,
+        });
+        assert_eq!(manual_no_consent.install_mode, LspInstallMode::Manual);
+        assert_eq!(
+            manual_no_consent.unavailable_code,
+            Some(LspUnavailableCode::NetworkDownloadNotConfigured)
+        );
+
+        let installed_ok = resolve_server_availability(ServerAvailabilityInput {
+            platform_supported: true,
+            manager_enabled: true,
+            class_b_off: false,
+            lsp_off: false,
+            required_runtime_present: false,
+            runtime_available: true,
+            direct_install_supported: true,
+            direct_download_enabled: false,
+            installed: true,
+            compatibility: CompatibilityState::Compatible,
+        });
+        assert!(installed_ok.query_available);
+        assert_eq!(installed_ok.install_mode, LspInstallMode::Manual);
+        assert_eq!(installed_ok.unavailable_code, None);
+
+        let incompatible_direct = resolve_server_availability(ServerAvailabilityInput {
+            platform_supported: true,
+            manager_enabled: true,
+            class_b_off: false,
+            lsp_off: false,
+            required_runtime_present: false,
+            runtime_available: true,
+            direct_install_supported: true,
+            direct_download_enabled: true,
+            installed: true,
+            compatibility: CompatibilityState::Incompatible,
+        });
+        assert!(!incompatible_direct.query_available);
+        assert_eq!(incompatible_direct.install_mode, LspInstallMode::Direct);
+        assert_eq!(
+            incompatible_direct.unavailable_code,
+            Some(LspUnavailableCode::Incompatible)
+        );
+
+        let incompatible_manual = resolve_server_availability(ServerAvailabilityInput {
+            platform_supported: true,
+            manager_enabled: true,
+            class_b_off: false,
+            lsp_off: false,
+            required_runtime_present: false,
+            runtime_available: true,
+            direct_install_supported: true,
+            direct_download_enabled: false,
+            installed: true,
+            compatibility: CompatibilityState::Incompatible,
+        });
+        assert!(!incompatible_manual.query_available);
+        assert_eq!(incompatible_manual.install_mode, LspInstallMode::Manual);
+        assert_eq!(
+            incompatible_manual.unavailable_code,
+            Some(LspUnavailableCode::Incompatible)
+        );
     }
 }

@@ -958,6 +958,11 @@ async fn ls2_class_b_afdesk_lsp_bridge_readonly_allowlist_worktree_estop_and_pro
             args: vec![fake_script.display().to_string()],
         },
     );
+    fs::write(
+        data.join("settings.json"),
+        serde_json::to_vec(&json!({ "lsp": { "enabled": true } })).expect("settings"),
+    )
+    .expect("write settings.json");
     let manager = LspManager::start_with_options(
         data.clone(),
         "host-ls2-bridge".into(),
@@ -1572,6 +1577,11 @@ async fn ls2_r2_rediscover_operational_gates_zero_probes_and_non_blocking_status
         let fake_bin = root.join("bin");
         fs::create_dir_all(&data).expect("mkdir data");
         fs::create_dir_all(&fake_bin).expect("mkdir bin");
+        fs::write(
+            data.join("settings.json"),
+            serde_json::to_vec(&json!({ "lsp": { "enabled": true } })).expect("settings"),
+        )
+        .expect("write settings.json");
         let marker = root.join("probe-count.log");
         make_executable(
             &fake_bin.join("rust-analyzer"),
@@ -1641,6 +1651,11 @@ async fn ls2_r2_rediscover_operational_gates_zero_probes_and_non_blocking_status
     );
     let path_override = OsString::from(fake_bin.as_os_str());
     let db = open_test_db(&root);
+    fs::write(
+        data.join("settings.json"),
+        serde_json::to_vec(&json!({ "lsp": { "enabled": true } })).expect("settings"),
+    )
+    .expect("write settings.json");
 
     let (_tx_pol, rx_pol) = watch::channel(false);
     let pol_cfg = LspManagerConfig {
@@ -2035,6 +2050,11 @@ async fn ls2_typescript_7_without_tsserver_reports_incompatible_while_ts6_projec
         path_override: Some(path_override.clone()),
         ..Default::default()
     };
+    fs::write(
+        data.join("settings.json"),
+        serde_json::to_vec(&json!({ "lsp": { "enabled": true } })).expect("settings"),
+    )
+    .expect("write settings.json");
     let manager = LspManager::start_with_options(
         data.clone(),
         "host-ls2-ts702".into(),
@@ -2488,6 +2508,11 @@ while True:
         path_override: Some(OsString::from(global_bin.as_os_str())),
         ..Default::default()
     };
+    fs::write(
+        data.join("settings.json"),
+        serde_json::to_vec(&json!({ "lsp": { "enabled": true } })).expect("settings"),
+    )
+    .expect("write settings.json");
     let manager = LspManager::start_with_options(
         data.clone(),
         "host-ts6-query".into(),

@@ -422,6 +422,47 @@ pub async fn handle(
         }
     }
 
+    if path == "/settings/feature-status" && *method == Method::GET {
+        if let Some(resp) =
+            feature_status_owner_guard(ctx.ingress_mode, ctx.actor, ctx.csp_host, ctx.skip_csp)
+        {
+            return Some(resp);
+        }
+        let settings = af_desk_db::read_settings_json(ctx.data_dir);
+        let (lsp_runtime_disabled, lsp_policy_disabled) = match ctx.server_state.as_deref() {
+            Some(srv) => (
+                srv.lsp_manager.is_disabled(),
+                srv.lsp_manager.is_policy_disabled(),
+            ),
+            None => (crate::lsp_manager::is_lsp_disabled(), false),
+        };
+        let payload = af_protocol::feature_discovery::FeatureStatusResponse {
+            schema: af_protocol::feature_discovery::FEATURE_STATUS_SCHEMA,
+            lsp_direct_download: crate::capability::misc::lsp_direct_download_status(
+                Some(ctx.data_dir),
+                Some(&settings),
+                lsp_runtime_disabled,
+                lsp_policy_disabled,
+            ),
+            claude_force_live_preflight:
+                crate::capability::misc::claude_force_live_preflight_status(
+                    Some(ctx.data_dir),
+                    Some(&settings),
+                ),
+            claude_subscription_verification_required:
+                crate::providers::claude_auth::is_claude_subscription_verification_required(
+                    ctx.data_dir,
+                    Some(&settings),
+                ),
+        };
+        let mut resp = json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp);
+        resp.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store"),
+        );
+        return Some(resp);
+    }
+
     if path == "/settings" && *method == Method::PATCH {
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
@@ -479,6 +520,8 @@ pub async fn handle(
             None => false,
             Some(Value::Object(p)) => {
                 p.contains_key("agyReadOnlySandbox")
+                    || p.contains_key("multiAccountLogin")
+                    || p.contains_key("claudeForceLivePreflight")
                     || p.contains_key("allowlist")
                     || p.contains_key("defaultModels")
                     || p.contains_key("blackboxModels")
@@ -509,6 +552,14 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
+        if let Some(resp) = release_prerequisite_unmet_response_for(
+            &body,
+            crate::capability::misc::MULTI_ACCOUNT_LOGIN_PREREQUISITES_VERIFIED,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ) {
+            return Some(resp);
+        }
         if crate::providers::is_agy_read_only_patch_settings(ctx.data_dir, &body) {
             return Some(crate::providers::agy_read_only_unavailable_response(
                 Some(ctx.data_dir),
@@ -519,6 +570,7 @@ pub async fn handle(
         let data_dir = ctx.data_dir.to_path_buf();
         let personal_state = std::sync::Arc::clone(ctx.state);
         let data_dir_for_write = data_dir.clone();
+        let lsp_patch = body.get("lsp").cloned();
         let res = run_db(ctx.db, move |db| {
             crate::personal_access::change_owner_settings(
                 db,
@@ -534,6 +586,13 @@ pub async fn handle(
                 ctx.state
                     .provider_update
                     .sync_auto_update_consent_from_settings(&data_dir, &settings, "owner");
+                if lsp_patch.is_some()
+                    && let Some(ref srv) = ctx.server_state
+                {
+                    srv.lsp_manager
+                        .on_settings_patched(lsp_patch.as_ref())
+                        .await;
+                }
                 json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
             }
             Err(err) => db_error_response(err, &b1),
@@ -583,6 +642,54 @@ pub async fn handle(
         ));
     }
 
+    None
+}
+
+fn feature_status_owner_guard(
+    ingress_mode: &crate::auth::IngressMode,
+    actor: &str,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> Option<Response<Full<Bytes>>> {
+    let is_local_desktop_owner = matches!(ingress_mode, crate::auth::IngressMode::Local)
+        && actor.starts_with("desktop_owner:");
+    if is_local_desktop_owner {
+        return None;
+    }
+    let mut resp = json_error_opts(
+        StatusCode::FORBIDDEN,
+        "owner_required",
+        "Only the local desktop owner can read feature status.",
+        csp_host,
+        skip_csp,
+    );
+    resp.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
+    Some(resp)
+}
+
+fn release_prerequisite_unmet_response_for(
+    body: &Value,
+    multi_account_login_prerequisites_verified: bool,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> Option<Response<Full<Bytes>>> {
+    if body
+        .pointer("/providers/multiAccountLogin")
+        .and_then(Value::as_bool)
+        == Some(true)
+        && !multi_account_login_prerequisites_verified
+    {
+        return Some(json_error_opts(
+            StatusCode::CONFLICT,
+            "release_prerequisite_unmet",
+            "Release prerequisites for providers.multiAccountLogin are not yet verified.",
+            csp_host,
+            skip_csp,
+        ));
+    }
     None
 }
 
@@ -1377,5 +1484,91 @@ mod tests {
         assert_eq!(custom_det["defaultBranch"], "stable");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn release_prerequisite_gate_and_feature_status_owner_only() {
+        use super::{feature_status_owner_guard, release_prerequisite_unmet_response_for};
+        use http::StatusCode;
+        use http_body_util::BodyExt;
+        use serde_json::{Value, json};
+
+        let blocked = release_prerequisite_unmet_response_for(
+            &json!({ "providers": { "multiAccountLogin": true } }),
+            false,
+            None,
+            true,
+        )
+        .expect("must reject when prerequisite unmet");
+        assert_eq!(blocked.status(), StatusCode::CONFLICT);
+        let bytes = blocked
+            .into_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body["error"]["code"], "release_prerequisite_unmet");
+
+        assert!(
+            release_prerequisite_unmet_response_for(
+                &json!({ "providers": { "multiAccountLogin": false } }),
+                false,
+                None,
+                true,
+            )
+            .is_none()
+        );
+        assert!(
+            release_prerequisite_unmet_response_for(
+                &json!({ "providers": { "multiAccountLogin": true } }),
+                true,
+                None,
+                true,
+            )
+            .is_none()
+        );
+
+        assert!(
+            feature_status_owner_guard(
+                &crate::auth::IngressMode::Local,
+                "desktop_owner:local",
+                None,
+                true,
+            )
+            .is_none()
+        );
+        for (actor, ingress) in [
+            ("mobile:standard:dev-1", crate::auth::IngressMode::Local),
+            ("mobile:readonly:dev-2", crate::auth::IngressMode::Local),
+            (
+                "ssh_attach:session-1",
+                crate::auth::IngressMode::SshAttach { attach_port: 1234 },
+            ),
+            (
+                "desktop_owner:remote",
+                crate::auth::IngressMode::TailscaleServe {
+                    host: "desk.tail.ts.net".to_string(),
+                },
+            ),
+        ] {
+            let resp = feature_status_owner_guard(&ingress, actor, None, true)
+                .expect("non-local-owner must be rejected");
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "actor={actor}");
+            assert_eq!(
+                resp.headers()
+                    .get(http::header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes();
+            let err_body: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(err_body["error"]["code"], "owner_required");
+        }
     }
 }

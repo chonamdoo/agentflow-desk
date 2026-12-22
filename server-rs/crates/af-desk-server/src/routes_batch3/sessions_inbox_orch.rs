@@ -926,7 +926,10 @@ async fn dispatch_session_turn_action_locked(
             {
                 return Err(crate::provider_update::provider_update_in_progress_db_error());
             }
-            if crate::capability::misc::is_multi_account_login_available() {
+            if crate::capability::misc::is_multi_account_login_available(
+                None,
+                Some(&data_dir_for_db),
+            ) {
                 if let Some(aid) = req_account {
                     let is_sub_cli = db
                         .get_provider_account(aid)
@@ -2439,7 +2442,7 @@ pub async fn handle(
                 );
             }
             let explicit_req_account_for_headroom = explicit_req_account.clone();
-            if crate::capability::misc::is_multi_account_login_available() {
+            if crate::capability::misc::is_multi_account_login_available(None, Some(&data_dir)) {
                 let chosen_explicit = explicit_req_account.or(project_default_account);
                 let all_accounts = db.list_provider_accounts().unwrap_or_default();
                 let active_provider_accounts: Vec<&Value> = all_accounts
@@ -4105,7 +4108,8 @@ async fn handle_session_switch_account(
         None
     };
 
-    let multi_account_available = crate::capability::misc::is_multi_account_login_available();
+    let multi_account_available =
+        crate::capability::misc::is_multi_account_login_available(None, Some(ctx.data_dir));
     let probes = crate::provider_secrets_store::read_probes_map(ctx.data_dir);
     let target_probe = account_id.as_deref().and_then(|aid| probes.get(aid));
     let target_verification_state =
