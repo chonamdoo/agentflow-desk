@@ -19,6 +19,12 @@ final class PhoneActionsRealServerTests: XCTestCase {
         }
     }
 
+    private static func storeWithoutComputers(api: AgentFlowAPIClient) async throws -> RemoteProfileStore {
+        let store = RemoteProfileStore(tokenStore: RealServerTokenStore(), apiClient: api)
+        for leftover in await store.loadProfiles() { try await store.deleteProfile(id: leftover.id) }
+        return store
+    }
+
     private struct Desk: Sendable {
         let baseURL: URL
         let token: String
@@ -83,7 +89,12 @@ final class PhoneActionsRealServerTests: XCTestCase {
             deviceName: "iOS \(scope.rawValue)"
         )
         let api = phone?.api ?? AgentFlowAPIClient(connectionIdStore: RealtimeConnectionIdStore())
-        let profiles = phone?.profiles ?? RemoteProfileStore(tokenStore: RealServerTokenStore(), apiClient: api)
+        let profiles: RemoteProfileStore
+        if let phone {
+            profiles = phone.profiles
+        } else {
+            profiles = try await Self.storeWithoutComputers(api: api)
+        }
         let profile = RemoteHostProfile(
             id: "\(scope.rawValue)-\(server.baseURL.absoluteString)",
             label: scope.rawValue,
