@@ -178,7 +178,7 @@ pub struct ServerState {
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
     pub lsp_manager: Arc<LspManager>,
     qa_browser: Option<Arc<QaBrowserManager>>,
-    pub live_browser: Option<Arc<LiveBrowserManager>>,
+    live_browser: Option<Arc<LiveBrowserManager>>,
     pub direct_api: Arc<crate::direct_api::DirectApiRuntimeState>,
     pub executed_startup_steps: Vec<StartupStep>,
     pub shutdown_tx: watch::Sender<bool>,

@@ -6184,24 +6184,16 @@ async fn handle_bot_subroute(
                         crate::bot_chat_runner::BotSelectionGate::DirectApi(_) => {
                             return Ok(None);
                         }
-                        crate::bot_chat_runner::BotSelectionGate::InstalledConflict => {
-                            return Err(crate::bot_chat_runner::binding_selection_conflict_error());
-                        }
                         crate::bot_chat_runner::BotSelectionGate::Unavailable(
                             capability,
                             reason,
                         ) => {
-                            return Err(af_desk_db::DbError::CapabilityUnavailable {
-                                capability,
-                                reason,
-                                message: format!(
-                                    "Direct API runtime {} is unavailable ({})",
-                                    capability.id(),
-                                    reason.as_str()
-                                ),
-                            });
+                            return Err(crate::bot_chat_runner::direct_api_unavailable_db_error(
+                                capability, reason,
+                            ));
                         }
-                        crate::bot_chat_runner::BotSelectionGate::Unchanged => {}
+                        crate::bot_chat_runner::BotSelectionGate::InstalledConflict
+                        | crate::bot_chat_runner::BotSelectionGate::Unchanged => {}
                     }
                     match crate::bot_chat_runner::resolve_bot_provider(db, &bid_lookup) {
                         Ok((provider, model, _)) => Ok(Some((provider, model))),

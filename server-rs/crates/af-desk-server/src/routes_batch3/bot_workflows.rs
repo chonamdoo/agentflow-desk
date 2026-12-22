@@ -261,15 +261,9 @@ pub async fn handle_bot_workflows_subroute(
                     return Err(crate::bot_chat_runner::binding_selection_conflict_error());
                 }
                 crate::bot_chat_runner::BotSelectionGate::Unavailable(capability, reason) => {
-                    return Err(af_desk_db::DbError::CapabilityUnavailable {
-                        capability,
-                        reason,
-                        message: format!(
-                            "Direct API runtime {} is unavailable ({})",
-                            capability.id(),
-                            reason.as_str()
-                        ),
-                    });
+                    return Err(crate::bot_chat_runner::direct_api_unavailable_db_error(
+                        capability, reason,
+                    ));
                 }
                 crate::bot_chat_runner::BotSelectionGate::Unchanged => {}
             }

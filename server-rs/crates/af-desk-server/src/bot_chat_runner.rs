@@ -1047,7 +1047,7 @@ pub(crate) fn direct_api_selection_gate_with_probe(
     })
 }
 
-fn direct_api_unavailable_db_error(
+pub(crate) fn direct_api_unavailable_db_error(
     capability: af_protocol::capabilities::CapabilityId,
     reason: af_protocol::capabilities::CapabilityUnavailableReason,
 ) -> DbError {

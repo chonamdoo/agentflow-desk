@@ -1,4 +1,3 @@
-#[cfg(any(test, feature = "test-support"))]
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +25,23 @@ pub(crate) const ANTHROPIC_MESSAGES_APPROVED: bool = false;
 pub(crate) const OPENAI_RESPONSES_APPROVED: bool = false;
 pub(crate) const GOOGLE_GENERATE_CONTENT_APPROVED: bool = false;
 
+fn production_approved_runtimes() -> HashSet<DirectApiRuntime> {
+    [
+        (
+            DirectApiRuntime::AnthropicMessages,
+            ANTHROPIC_MESSAGES_APPROVED,
+        ),
+        (DirectApiRuntime::OpenaiResponses, OPENAI_RESPONSES_APPROVED),
+        (
+            DirectApiRuntime::GoogleGenerateContent,
+            GOOGLE_GENERATE_CONTENT_APPROVED,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(runtime, approved)| approved.then_some(runtime))
+    .collect()
+}
+
 pub struct DirectApiRuntimeState {
     boot_reconciled: AtomicBool,
     schema_ready: AtomicBool,
@@ -37,7 +53,6 @@ pub struct DirectApiRuntimeState {
     keystore: Mutex<Option<Arc<dyn MasterKeyStore>>>,
     #[cfg(any(test, feature = "test-support"))]
     key_provider_override: Mutex<Option<Arc<dyn DirectApiKeyProvider>>>,
-    #[cfg(any(test, feature = "test-support"))]
     approved_runtimes: Mutex<HashSet<DirectApiRuntime>>,
     #[cfg(any(test, feature = "test-support"))]
     vault_accessible_override: Mutex<Option<bool>>,
@@ -53,20 +68,6 @@ impl Default for DirectApiRuntimeState {
         )
         .ok()
         .map(|t| Arc::new(t) as Arc<dyn DirectApiTransport>);
-        #[cfg(any(test, feature = "test-support"))]
-        let approved_runtimes = {
-            let mut set = HashSet::new();
-            if ANTHROPIC_MESSAGES_APPROVED {
-                set.insert(DirectApiRuntime::AnthropicMessages);
-            }
-            if OPENAI_RESPONSES_APPROVED {
-                set.insert(DirectApiRuntime::OpenaiResponses);
-            }
-            if GOOGLE_GENERATE_CONTENT_APPROVED {
-                set.insert(DirectApiRuntime::GoogleGenerateContent);
-            }
-            set
-        };
         Self {
             boot_reconciled: AtomicBool::new(false),
             schema_ready: AtomicBool::new(false),
@@ -78,8 +79,7 @@ impl Default for DirectApiRuntimeState {
             keystore: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             key_provider_override: Mutex::new(None),
-            #[cfg(any(test, feature = "test-support"))]
-            approved_runtimes: Mutex::new(approved_runtimes),
+            approved_runtimes: Mutex::new(production_approved_runtimes()),
             #[cfg(any(test, feature = "test-support"))]
             vault_accessible_override: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -205,7 +205,6 @@ impl DirectApiRuntimeState {
                 self.refresh_vault_accessible(data_dir, keystore)
             }
         });
-        #[cfg(any(test, feature = "test-support"))]
         let (anthropic_approved, openai_approved, google_approved) = {
             let approved = self
                 .approved_runtimes
@@ -217,12 +216,6 @@ impl DirectApiRuntimeState {
                 approved.contains(&DirectApiRuntime::GoogleGenerateContent),
             )
         };
-        #[cfg(not(any(test, feature = "test-support")))]
-        let (anthropic_approved, openai_approved, google_approved) = (
-            ANTHROPIC_MESSAGES_APPROVED,
-            OPENAI_RESPONSES_APPROVED,
-            GOOGLE_GENERATE_CONTENT_APPROVED,
-        );
 
         DirectApiCapabilityProbe {
             anthropic_impl_ready: transport_ready,

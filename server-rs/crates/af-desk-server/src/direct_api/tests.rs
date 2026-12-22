@@ -82,6 +82,17 @@ fn test_rates() -> DirectApiTokenRates {
     }
 }
 
+fn all_runtimes_catalog() -> StaticDirectApiPricingCatalog {
+    [
+        (DirectApiRuntime::AnthropicMessages, "claude-test-model"),
+        (DirectApiRuntime::OpenaiResponses, "gpt-5"),
+        (DirectApiRuntime::GoogleGenerateContent, "gemini-2.5-flash"),
+    ]
+    .into_iter()
+    .map(|(runtime, model)| (runtime, model.to_string(), test_rates()))
+    .collect()
+}
+
 struct OpenGate;
 
 impl DirectApiCapabilityGate for OpenGate {
@@ -671,26 +682,7 @@ fn direct_api_production_capabilities_fail_closed_without_probe_and_open_when_re
         ),
         crate::capability::State::Available
     );
-    let test_catalog: StaticDirectApiPricingCatalog = [
-        (
-            DirectApiRuntime::AnthropicMessages,
-            "claude-test-model".to_string(),
-            test_rates(),
-        ),
-        (
-            DirectApiRuntime::OpenaiResponses,
-            "gpt-5".to_string(),
-            test_rates(),
-        ),
-        (
-            DirectApiRuntime::GoogleGenerateContent,
-            "gemini-2.5-flash".to_string(),
-            test_rates(),
-        ),
-    ]
-    .into_iter()
-    .collect();
-    state.set_test_pricing(Arc::new(test_catalog));
+    state.set_test_pricing(Arc::new(all_runtimes_catalog()));
     let ready = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
     let ready_ctx = crate::capability::ProbeCtx::default().with_direct_api(ready);
     for runtime in [
@@ -716,26 +708,7 @@ fn direct_api_production_capabilities_fail_closed_without_probe_and_open_when_re
             crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
         );
     }
-    let test_catalog_again: StaticDirectApiPricingCatalog = [
-        (
-            DirectApiRuntime::AnthropicMessages,
-            "claude-test-model".to_string(),
-            test_rates(),
-        ),
-        (
-            DirectApiRuntime::OpenaiResponses,
-            "gpt-5".to_string(),
-            test_rates(),
-        ),
-        (
-            DirectApiRuntime::GoogleGenerateContent,
-            "gemini-2.5-flash".to_string(),
-            test_rates(),
-        ),
-    ]
-    .into_iter()
-    .collect();
-    state.set_test_pricing(Arc::new(test_catalog_again));
+    state.set_test_pricing(Arc::new(all_runtimes_catalog()));
     state.set_test_runtime_enabled(DirectApiRuntime::OpenaiResponses, false);
     let one_off = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
     let one_off_ctx = crate::capability::ProbeCtx::default().with_direct_api(one_off);
@@ -2203,9 +2176,23 @@ fn backup_restore_sanitization_disables_direct_api_budgets() {
 
 #[test]
 fn direct_api_production_approval_constants_are_all_false() {
-    assert!(!super::activation::ANTHROPIC_MESSAGES_APPROVED);
-    assert!(!super::activation::OPENAI_RESPONSES_APPROVED);
-    assert!(!super::activation::GOOGLE_GENERATE_CONTENT_APPROVED);
+    assert_eq!(
+        [
+            super::activation::ANTHROPIC_MESSAGES_APPROVED,
+            super::activation::OPENAI_RESPONSES_APPROVED,
+            super::activation::GOOGLE_GENERATE_CONTENT_APPROVED,
+        ],
+        [false; 3]
+    );
+    let fresh = super::DirectApiRuntimeState::default().probe_snapshot(None, None, None);
+    assert_eq!(
+        [
+            fresh.anthropic_approved,
+            fresh.openai_approved,
+            fresh.google_approved,
+        ],
+        [false; 3]
+    );
 }
 
 #[test]
@@ -2302,82 +2289,84 @@ fn lookup_verified_rates_rejects_missing_blank_and_invalid_rates() {
     assert_eq!(err.http_status(), 503);
 }
 
-#[test]
-fn service_tier_is_pinned_for_openai_and_rejected_when_mismatched() {
-    let req = DirectApiRequest {
-        model: "gpt-5".to_string(),
-        system: None,
-        messages: vec![DirectApiMessage::UserText("hello".to_string())],
-        tools: Vec::new(),
-        max_output_tokens: 64,
-        max_input_tokens: None,
-    };
-    let encoded: Value =
-        serde_json::from_slice(&super::openai_responses::encode_request(&req).unwrap())
-            .expect("json");
-    assert_eq!(encoded["service_tier"], "default");
-
-    let openai_default = DirectApiHttpResponse {
-        status: 200,
-        body: serde_json::to_vec(&json!({
-            "status": "completed",
-            "service_tier": "default",
-            "output": [{
-                "type": "message",
-                "content": [{ "type": "output_text", "text": "ok" }]
-            }],
-            "usage": { "input_tokens": 10, "output_tokens": 5 }
-        }))
-        .expect("json"),
-    };
-    assert!(super::openai_responses::parse_response(&openai_default).is_ok());
-
-    let openai_priority = DirectApiHttpResponse {
-        status: 200,
-        body: serde_json::to_vec(&json!({
-            "status": "completed",
-            "service_tier": "priority",
-            "output": [{
-                "type": "message",
-                "content": [{ "type": "output_text", "text": "fast" }]
-            }],
-            "usage": { "input_tokens": 10, "output_tokens": 5 }
-        }))
-        .expect("json"),
-    };
-    let err = super::openai_responses::parse_response(&openai_priority)
-        .expect_err("priority service_tier must be rejected");
-    assert_eq!(err.code(), "direct_api_invalid_response");
-
-    let anthropic_standard = DirectApiHttpResponse {
-        status: 200,
-        body: serde_json::to_vec(&json!({
-            "stop_reason": "end_turn",
-            "content": [{ "type": "text", "text": "ok" }],
-            "usage": {
-                "input_tokens": 10,
-                "output_tokens": 5,
-                "service_tier": "standard"
+#[tokio::test]
+async fn direct_api_service_tier_is_pinned_and_other_tier_keeps_unknown_outcome() {
+    for (runtime, requested, standard) in [
+        (
+            DirectApiRuntime::AnthropicMessages,
+            "standard_only",
+            "standard",
+        ),
+        (DirectApiRuntime::OpenaiResponses, "default", "default"),
+    ] {
+        let answer = |tier: Value| {
+            let mut body = happy_response(runtime);
+            match runtime {
+                DirectApiRuntime::AnthropicMessages => body["usage"]["service_tier"] = tier,
+                _ => body["service_tier"] = tier,
             }
-        }))
-        .expect("json"),
-    };
-    assert!(super::anthropic_messages::parse_response(&anthropic_standard).is_ok());
-
-    let anthropic_priority = DirectApiHttpResponse {
-        status: 200,
-        body: serde_json::to_vec(&json!({
-            "stop_reason": "end_turn",
-            "content": [{ "type": "text", "text": "fast" }],
-            "usage": {
-                "input_tokens": 10,
-                "output_tokens": 5,
-                "service_tier": "priority"
-            }
-        }))
-        .expect("json"),
-    };
-    let err = super::anthropic_messages::parse_response(&anthropic_priority)
-        .expect_err("non-standard Anthropic service_tier must be rejected");
-    assert_eq!(err.code(), "direct_api_invalid_response");
+            StubAction::Json { status: 200, body }
+        };
+        let fixture = Fixture::new(&format!("tier-{}", runtime.as_str()), runtime, 50_000);
+        let stub = StubServer::start(vec![
+            answer(json!(standard)),
+            answer(json!("priority")),
+            answer(json!(7)),
+        ])
+        .await;
+        let transport = Arc::new(
+            LoopbackDirectApiTransport::for_loopback(
+                stub.addr,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .expect("loopback"),
+        );
+        let keys = Arc::new(StaticKeys::new(&fixture.account_id, sentinel_for(runtime)));
+        let executor = fixture.executor(transport, keys);
+        let outcome = executor
+            .execute(
+                &fixture.context("t-standard", 0),
+                &fixture.request(200),
+                None,
+            )
+            .await
+            .expect("standard tier settles");
+        assert!(matches!(outcome, DirectApiCallOutcome::Executed { .. }));
+        for turn in ["t-priority", "t-not-a-string"] {
+            let err = executor
+                .execute(&fixture.context(turn, 0), &fixture.request(200), None)
+                .await
+                .expect_err("another tier has no verified rate");
+            assert_eq!(
+                err.code(),
+                "direct_api_invalid_response",
+                "{runtime:?} {turn}"
+            );
+            let rec = fixture
+                .db
+                .direct_api_call(&DirectApiCallId {
+                    bot_id: fixture.bot_id.clone(),
+                    turn_id: turn.to_string(),
+                    call_index: 0,
+                })
+                .expect("call lookup")
+                .expect("record exists");
+            assert_eq!(
+                rec.status,
+                DirectApiCallStatus::UnknownOutcome,
+                "{runtime:?} {turn}"
+            );
+        }
+        for sent in stub.recorded() {
+            assert_eq!(sent.body["service_tier"], requested, "{runtime:?}");
+        }
+        let budget = fixture
+            .db
+            .direct_api_budget(&fixture.bot_id)
+            .expect("budget");
+        assert_eq!(budget.settled_micro_usd, expected_happy_charge(runtime));
+        assert_eq!(budget.reserved_micro_usd, 0);
+        assert!(budget.unknown_micro_usd > 0);
+    }
 }

@@ -2006,6 +2006,67 @@ async fn direct_api_binding_rejects_missing_or_mismatched_vault_key() {
         resp["error"]["code"], "direct_api_binding_invalid",
         "{resp}"
     );
+
+    let save = async |account: &str, model: &str| {
+        let (status, resp) = srv
+            .send(
+                "PUT",
+                "/api/bots/provider-bindings/bind-vault-order",
+                Some(&json!({
+                    "harness": kind,
+                    "accountId": account,
+                    "model": model,
+                    "authMode": "vault_ref"
+                })),
+            )
+            .await;
+        (status.as_u16(), resp["error"]["code"].clone())
+    };
+    assert_eq!(
+        save("acc-not-registered", "gpt-unpriced").await,
+        (404, json!("provider_account_not_found"))
+    );
+    assert_eq!(
+        save(account_id, "gpt-unpriced").await,
+        (409, json!("account_unavailable")),
+        "a missing key is reported before a missing price"
+    );
+    let patch_hosts = async |hosts: Value| {
+        let (status, resp) = srv
+            .send(
+                "PATCH",
+                "/api/settings",
+                Some(&json!({ "providers": { "httpEndpointHosts": hosts } })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+    };
+    patch_hosts(json!([])).await;
+    assert_eq!(
+        save(account_id, model).await,
+        (409, json!("direct_api_host_not_allowed")),
+        "the fixed host is checked before the key"
+    );
+    patch_hosts(json!([host])).await;
+    srv.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE provider_accounts SET enabled = 0 WHERE id = ?1",
+                [account_id],
+            )?;
+            Ok(())
+        })
+        .expect("disable account");
+    assert_eq!(
+        save(account_id, model).await,
+        (400, json!("direct_api_binding_invalid")),
+        "a disabled account is a request error, not account_unavailable"
+    );
+    assert!(srv.bindings().await.iter().all(|b| {
+        !b["bindingId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("bind-vault-"))
+    }));
     srv.shutdown();
 }
 

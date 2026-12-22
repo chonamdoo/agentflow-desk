@@ -3730,6 +3730,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ## 변경 기록
 
+### 2026-12-22 · #2421 (#2358) 직접 API 바인딩 저장의 키·단가 검사와 정책 조회의 단가 부재 응답
+
+§26.6의 바인딩 저장 순서에 (7) 전용 키 파일 확인(`409 account_unavailable`)과 (8) 검증된 단가 확인(`503 direct_api_pricing_unavailable`)을 더하고, §30.2의 `POST /api/policy/evaluate`가 단가 부재를 실행 지점 순서 9와 같은 코드로 답하게 했다. 실행할 수 없는 계정·모델을 저장이나 조회에서 허용으로 보이지 않게 하기 위함이다. 요청 오류(400)와 기존 (1)–(6)의 순서는 바뀌지 않는다. 세 런타임 표지는 계속 `disabled`다. 영향 범위는 `af-desk-server`다.
+
 ### 2026-12-22 · #2525 고객 프로젝트 완료 검사 계약 확정 (`ADR-0038`)
 
 2026-12-22 소유자가 결정 13개를 승인해 `§51` 초안 머리글을 제거하고 [`ADR-0038`](../../docs/adr/0038-customer-project-completion-checks.md)을 채택했다. `§28`에 `sessions.completion_checks`(기본 `disabled`, `GET`/`PUT` 정적 게이트 `/api/projects/*/completion-checks`, `DELETE` 철회 예외, `capabilities.schema` `1` 유지) 포인터를 추가했다. 1–3라운드 리뷰(`#2546`)와 macOS 실측(`sh -c "sleep 5"`의 `exec` 뒤 `comm` 변경 및 시스템 셸 환경 변수 읽기 불가)을 반영해 프로세스 그룹 정리를 규칙 A·B·C로 단순화했다: (1) 규칙 A: 살아 있는 서버는 보유한 미수확 자식 핸들과 `reap_process_group_async`로 모든 중단·시간 초과를 즉시 정리한다. (2) 규칙 B: 재시작 뒤 저장된 `check_pgid`에만 `check_boot_id`·`check_restore_generation`·`check_leader_lstart` 3조건(`SIGKILL` 직전 재검증 포함)을 적용하고 `check_leader_exe`·`check_owner_marker`·`AFDESK_CHECK_OWNER`를 삭제했다. (3) 규칙 C: 다른 부팅·복원·다른 `lstart`면 신호 0건으로 4열을 비우고 이동하고, 같은 부팅·세대에서 그룹 생존·신원 미확인이면 신호 0건으로 4열을 유지한 채 그룹 종료까지 프로젝트 새 검사를 막는다(기한 만료 시 `interrupted`, `stop_detail = 'check_group_unverified'`, 차단 유지). (4) 빠른 종료 캡처 경합, `projects.kill_switch` 두 번째 쓰기 경로(`PATCH /api/projects/:id` → `update_project`) 및 §30.3 예외, `stopDetail`의 `interrupted`·`check_group_unverified` 허용, 열린 연쇄의 승인 불일치 결과 단일화(`stopped`/`approval_changed`), 범용 대기 턴 소비자 차단(fence), §51.9 서버 시험 목록 보강(`remote_host`, 깨끗한 환경 변수 등)을 반영했다. 형식 모델 `design/model/src/bin/completion_check_model.rs`(`design/model/completion_check_output.txt`): 757,521상태·1,730,880전이·반례 0·순환 0·도달 가능성 `29 / 29`·변이 `38 / 38` 검출(`결과: 기대대로`).

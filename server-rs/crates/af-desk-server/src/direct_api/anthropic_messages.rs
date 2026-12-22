@@ -84,6 +84,7 @@ pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, Dire
         "model": model,
         "max_tokens": request.max_output_tokens,
         "stream": false,
+        "service_tier": "standard_only",
         "messages": messages,
     });
     if let Some(system) = request.system.as_deref().filter(|s| !s.is_empty()) {
