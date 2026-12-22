@@ -1,0 +1,1581 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::providers::drivers::TestProviderExecEnv;
+use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
+use af_desk_server::setup_status::SetupProbeEnv;
+use af_desk_server::vault::{InMemoryKeyStore, MapEnvLookup, ServerVault};
+use futures_util::StreamExt;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+const TEST_TOKEN: &str = "pm-work-tasks-e2e-token-0123456789abcdef";
+const TIMEOUT: Duration = Duration::from_secs(20);
+const POLL: Duration = Duration::from_millis(40);
+
+const SCRIPTED_PROVIDER: &str = r#"#!__PY__
+import json, os, sys, time, urllib.request
+log = "__LOG__"
+argv = sys.argv[1:]
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+if argv == ["--version"]:
+    print("2.1.353 (Claude Code)", flush=True)
+    sys.exit(0)
+if argv[:2] == ["auth", "status"]:
+    emit({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "apiKeySource": "none", "subscriptionType": "max"})
+    sys.exit(0)
+codex = "exec" in argv
+if not codex and "-p" not in argv:
+    sys.exit(0)
+servers = {}
+for i, arg in enumerate(argv):
+    if arg == "--mcp-config" and i + 1 < len(argv):
+        servers.update(json.load(open(argv[i + 1])).get("mcpServers", {}))
+    if arg.startswith("mcp_servers.") and "=" in arg:
+        key, value = arg.split("=", 1)
+        _, name, prop = key.split(".", 2)
+        if prop == "url":
+            servers.setdefault(name, {})["url"] = json.loads(value)
+        if prop == "bearer_token_env_var":
+            servers.setdefault(name, {})["headers"] = {"Authorization": "Bearer " + os.environ[json.loads(value)]}
+prompt = (sys.stdin.read() if argv[-1] == "-" else argv[-1]) if codex else argv[argv.index("-p") + 1]
+said = prompt.rsplit("\n[User Message]\n", 1)[-1]
+
+def rpc(name, method, params):
+    if name not in servers:
+        return {"missing_server": name}
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    headers = dict(servers[name].get("headers", {}))
+    headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(servers[name]["url"], data=body, method="POST", headers=headers)
+    try:
+        return json.loads(urllib.request.urlopen(req, timeout=20).read().decode())
+    except Exception as exc:
+        return {"transport_error": str(exc)}
+
+rule = {}
+rules = os.path.join(log, "rules")
+for name in sorted(os.listdir(rules)):
+    if not name.endswith(".json"):
+        continue
+    path = os.path.join(rules, name)
+    try:
+        candidate = json.load(open(path))
+        if candidate["when"] not in said:
+            continue
+        os.rename(path, path + ".used")
+    except (FileNotFoundError, ValueError):
+        continue
+    rule = candidate
+    break
+
+sid = "%s-%d" % ("codex" if codex else "claude", os.getpid())
+if codex:
+    emit({"type": "thread.started", "thread_id": sid})
+else:
+    emit({"type": "system", "subtype": "init", "session_id": sid})
+results = []
+record = os.path.join(log, "turn-%020d-%d.json" % (time.time_ns(), os.getpid()))
+
+def save(finished):
+    turn = {"when": rule.get("when"), "finished": finished, "provider": "codex" if codex else "claude", "prompt": prompt, "results": results}
+    tmp = os.path.join(log, ".turn-%d.tmp" % os.getpid())
+    json.dump(turn, open(tmp, "w"))
+    os.replace(tmp, record)
+
+for step in rule.get("steps", []):
+    if "todos" in step:
+        emit({"type": "assistant", "message": {"id": "todo-" + sid, "content": [{"type": "tool_use", "id": "tu-" + sid, "name": "TodoWrite", "input": {"todos": step["todos"]}}]}})
+        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu-" + sid, "is_error": False, "content": "Todos updated"}]}})
+    if "hold" in step:
+        save(False)
+        open(os.path.join(log, "ready-" + step["hold"]), "w").write("1")
+        deadline = time.time() + 60
+        while not os.path.exists(os.path.join(log, "go-" + step["hold"])) and time.time() < deadline:
+            time.sleep(0.03)
+    if "list" in step:
+        results.append(rpc(step["list"], "tools/list", {}))
+    if "tool" in step:
+        results.append(rpc(step["server"], "tools/call", {"name": step["tool"], "arguments": step["arguments"]}))
+save(True)
+if rule.get("fail"):
+    sys.stderr.write("synthetic failure\n")
+    sys.exit(3)
+text = rule.get("say", "ok")
+if codex:
+    emit({"type": "item.completed", "item": {"type": "agent_message", "text": text}})
+    emit({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}})
+else:
+    emit({"type": "assistant", "message": {"id": "m-" + sid, "content": [{"type": "text", "text": text}]}})
+    emit({"type": "result", "subtype": "success", "session_id": sid, "result": text})
+"#;
+
+const FAKE_AF: &str = r#"#!/bin/sh
+set -eu
+printf '%s human=%s\n' "$*" "${AF_HUMAN_SURFACE-unset}" >> "__ROOT__/af.log"
+case "${1:-}" in
+  host) printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d' ;;
+  state-root) exit 1 ;;
+  start)
+    n=$(grep -c '^start ' "__ROOT__/af.log")
+    printf '{"run":"run-%s","branch":"af/run-%s","worktree":"__ROOT__/wt"}\n' "$n" "$n"
+    ;;
+  status)
+    if [ "${2:-}" = "--all" ] && [ -f "__ROOT__/board.json" ]; then cat "__ROOT__/board.json"; else
+      printf '%s\n' '{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}'
+    fi
+    ;;
+esac
+"#;
+
+fn write_exec(path: &Path, body: &str) {
+    fs::write(path, body).expect("write executable");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = af_desk_server::git_env::git_std_command()
+        .args([
+            "-c",
+            "user.name=pm-work",
+            "-c",
+            "user.email=pm-work@example.com",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn python3_path() -> String {
+    let out = Command::new("python3")
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .expect("python3");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[derive(Default)]
+struct Outbox {
+    bodies: Mutex<Vec<Value>>,
+}
+
+async fn spawn_fake_slack() -> (SocketAddr, Arc<Outbox>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind slack");
+    let addr = listener.local_addr().expect("slack addr");
+    let outbox = Arc::new(Outbox::default());
+    let seen = Arc::clone(&outbox);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 8192];
+            let body = loop {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                if let Some((_, body)) = text.split_once("\r\n\r\n")
+                    && let Ok(body) = serde_json::from_str::<Value>(body)
+                {
+                    break Some(body);
+                }
+                if n == 0 {
+                    break None;
+                }
+            };
+            if let Some(body) = body {
+                seen.bodies.lock().expect("bodies").push(body);
+            }
+            let answer = r#"{"ok":true,"ts":"1733600000.000100"}"#;
+            let _ = sock
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                        answer.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+    });
+    (addr, outbox)
+}
+
+struct Fx {
+    root: PathBuf,
+    server: Option<RunningServer>,
+    slack: SocketAddr,
+    keystore: Arc<InMemoryKeyStore>,
+    outbox: Arc<Outbox>,
+}
+
+impl Drop for Fx {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Fx {
+    async fn start(label: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("af-pm-work-{label}-{}", uuid::Uuid::new_v4()));
+        for dir in ["bin", "home", "lock", "data", "logs/rules", "wt"] {
+            fs::create_dir_all(root.join(dir)).expect("mkdir");
+        }
+        for name in ["claude", "codex"] {
+            write_exec(
+                &root.join("bin").join(name),
+                &SCRIPTED_PROVIDER
+                    .replace("__PY__", &python3_path())
+                    .replace("__LOG__", &root.join("logs").display().to_string()),
+            );
+        }
+        let af = root.join("fake-af.sh");
+        write_exec(
+            &af,
+            &FAKE_AF.replace("__ROOT__", &root.display().to_string()),
+        );
+        fs::write(
+            root.join("data/tools.lock.json"),
+            json!({ "schema": 1, "af": { "path": af.display().to_string() } }).to_string(),
+        )
+        .expect("tools lock");
+        let (slack, outbox) = spawn_fake_slack().await;
+        let mut fx = Self {
+            root,
+            server: None,
+            slack,
+            keystore: Arc::new(InMemoryKeyStore::new()),
+            outbox,
+        };
+        fx.boot().await;
+        fx
+    }
+
+    async fn boot(&mut self) {
+        let (bin_dir, home_dir) = (self.root.join("bin"), self.root.join("home"));
+        let data_dir = self.root.join("data");
+        let config = Config {
+            port: 0,
+            host: "127.0.0.1".to_string(),
+            token: TEST_TOKEN.to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            lock_home: self.root.join("lock"),
+            data_dir: Some(data_dir.clone()),
+            web_dir: None,
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+            version: "0.0.0-pm-work".to_string(),
+            instance_id: "pm-work".to_string(),
+            attach_port: None,
+            headless_host: false,
+            host_mode: HostMode::Normal,
+            resume_cmd: None,
+        };
+        let server =
+            spawn_server_with_isolated_discovery(config, home_dir.clone(), bin_dir.clone(), true)
+                .await
+                .expect("spawn server");
+        server.set_test_setup_probe_env(
+            Some(SetupProbeEnv::for_isolated_path(
+                bin_dir.clone(),
+                home_dir.clone(),
+                Duration::from_millis(600),
+            )),
+            Some(Duration::from_secs(60)),
+        );
+        server.set_test_provider_exec_env(Some(TestProviderExecEnv {
+            bin_dir: bin_dir.clone(),
+            home_dir: home_dir.clone(),
+            child_env: BTreeMap::from([
+                (
+                    "PATH".to_string(),
+                    format!("{}:/usr/bin:/bin", bin_dir.display()),
+                ),
+                ("HOME".to_string(), home_dir.display().to_string()),
+            ]),
+            stripped_env_prefixes: ["ANTHROPIC_", "OPENAI_", "CLAUDE_", "CODEX_", "AGY_"]
+                .map(str::to_string)
+                .to_vec(),
+        }));
+        let vault = Arc::new(ServerVault::with_backends(
+            Some(data_dir),
+            Arc::clone(&self.keystore) as Arc<_>,
+            Arc::new(MapEnvLookup::empty()),
+        ));
+        let _ = vault.load_persisted();
+        server.replace_test_vault(vault);
+        server.set_connector_egress_override("connector.test.example:80", self.slack);
+        self.server = Some(server);
+    }
+
+    async fn restart(&mut self) {
+        self.server.take().expect("running").shutdown().await;
+        self.boot().await;
+    }
+
+    fn port(&self) -> u16 {
+        self.server.as_ref().expect("running").port()
+    }
+
+    async fn call_as(
+        &self,
+        token: &str,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let stream = TcpStream::connect(("127.0.0.1", self.port()))
+            .await
+            .expect("connect");
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let payload = body.map(|value| value.to_string()).unwrap_or_default();
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{}", self.port()))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Full::new(bytes::Bytes::from(payload)))
+            .expect("request");
+        let response = tx.send_request(request).await.expect("send");
+        let status = response.status();
+        let raw = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
+    }
+
+    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.call_as(TEST_TOKEN, method, path, body).await
+    }
+
+    async fn ok(&self, method: Method, path: &str, body: Option<Value>) -> Value {
+        let (status, value) = self.call(method, path, body).await;
+        assert!(status.is_success(), "{path}: {status} {value}");
+        value
+    }
+
+    async fn refused(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        want: (StatusCode, &str),
+    ) -> Value {
+        let (status, value) = self.call(method, path, body).await;
+        assert_eq!(
+            (status, value["error"]["code"].as_str()),
+            (want.0, Some(want.1)),
+            "{path}: {value}"
+        );
+        value
+    }
+
+    async fn turn_on(&self) {
+        self.ok(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "sessions": { "pmWorkTasks": true } })),
+        )
+        .await;
+    }
+
+    async fn project(&self, name: &str) -> Desk {
+        let dir = self.root.join(name);
+        fs::create_dir_all(dir.join("src")).expect("repo");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        fs::write(dir.join("src/a.rs"), "fn a() {}\n").expect("seed");
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "seed"]);
+        let created = self
+            .ok(
+                Method::POST,
+                "/api/projects",
+                Some(json!({ "name": name, "path": dir.display().to_string() })),
+            )
+            .await;
+        let project_id = created["project"]["id"].as_str().expect("id").to_string();
+        let role = self
+            .ok(
+                Method::POST,
+                &format!("/api/orchestration/projects/{project_id}/pm"),
+                Some(json!({ "provider": "claude" })),
+            )
+            .await;
+        self.write_board(json!([{
+            "id": project_id,
+            "path": dir.display().to_string(),
+            "cards": [],
+            "runs": [],
+        }]));
+        Desk {
+            pm: role["session"]["id"].as_str().expect("pm").to_string(),
+            head: git(&dir, &["rev-parse", "HEAD"]),
+            project_id,
+            dir,
+        }
+    }
+
+    fn rule(&self, when: &str, steps: Value) {
+        self.rule_with(json!({ "when": when, "steps": steps }));
+    }
+
+    fn rule_with(&self, rule: Value) {
+        let dir = self.root.join("logs/rules");
+        let count = fs::read_dir(&dir).expect("rules").count();
+        let part = dir.join(format!("{count:04}.part"));
+        fs::write(&part, rule.to_string()).expect("rule");
+        fs::rename(&part, dir.join(format!("{count:04}.json"))).expect("publish rule");
+    }
+
+    fn release(&self, hold: &str) {
+        fs::write(self.root.join("logs").join(format!("go-{hold}")), "1").expect("release");
+    }
+
+    async fn held(&self, hold: &str) {
+        let path = self.root.join("logs").join(format!("ready-{hold}"));
+        tokio::time::timeout(TIMEOUT, async {
+            while !path.exists() {
+                tokio::time::sleep(POLL).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{hold} never started"));
+    }
+
+    fn turns(&self) -> Vec<Value> {
+        let mut names: Vec<PathBuf> = fs::read_dir(self.root.join("logs"))
+            .expect("logs")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("turn-"))
+            })
+            .collect();
+        names.sort();
+        names
+            .iter()
+            .map(|path| serde_json::from_slice(&fs::read(path).expect("turn")).expect("turn json"))
+            .collect()
+    }
+
+    async fn turn(&self, when: &str) -> Value {
+        self.turn_matching(when, true).await
+    }
+
+    async fn turn_matching(&self, when: &str, finished: bool) -> Value {
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                if let Some(turn) =
+                    self.turns().into_iter().rev().find(|turn| {
+                        turn["when"] == when && (!finished || turn["finished"] == true)
+                    })
+                {
+                    return turn;
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no turn for {when}"))
+    }
+
+    fn af_calls(&self, verb: &str) -> Vec<String> {
+        fs::read_to_string(self.root.join("af.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.starts_with(&format!("{verb} ")))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn board(&self, desk: &Desk, task_id: &str, run: &str, state: Value) {
+        let mut entry = json!({
+            "run": run,
+            "origin": format!("card:{task_id}"),
+            "desired": "live",
+            "provider": "claude",
+            "worktree": self.root.join("wt").display().to_string(),
+        });
+        for (key, value) in state.as_object().expect("state") {
+            entry[key] = value.clone();
+        }
+        self.write_board(json!([{
+            "id": desk.project_id,
+            "path": desk.dir.display().to_string(),
+            "cards": [{
+                "key": format!("card:{task_id}"),
+                "origin": format!("card:{task_id}"),
+                "card_state": entry["card_state"],
+                "run": run,
+            }],
+            "runs": [entry],
+        }]));
+    }
+
+    fn write_board(&self, projects: Value) {
+        let board = json!({ "schema": "af-board/1", "projects": projects, "global": {} });
+        fs::write(self.root.join("board.part"), board.to_string()).expect("board");
+        fs::rename(self.root.join("board.part"), self.root.join("board.json")).expect("board");
+    }
+
+    async fn say(&self, session_id: &str, text: &str) {
+        self.ok(
+            Method::POST,
+            &format!("/api/sessions/{session_id}/messages"),
+            Some(json!({ "text": text })),
+        )
+        .await;
+    }
+
+    async fn tasks(&self, desk: &Desk) -> Value {
+        self.ok(Method::GET, &desk.tasks_path(), None).await
+    }
+
+    async fn until(&self, desk: &Desk, what: &str, ready: impl Fn(&Value) -> bool) -> Value {
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        loop {
+            let view = self.tasks(desk).await;
+            if ready(&view) {
+                return view;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out: {what}\n{view:#}\nlast turn: {:#}",
+                self.turns().last().unwrap_or(&Value::Null)
+            );
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    async fn until_status(&self, desk: &Desk, wanted: &[(&str, &str, Option<&str>)]) -> Value {
+        self.until(desk, &format!("{wanted:?}"), |view| {
+            wanted.iter().all(|(slice, status, reason)| {
+                let task = task(view, slice);
+                task["status"] == *status && task["reason"].as_str() == *reason
+            })
+        })
+        .await
+    }
+
+    async fn plan(&self, desk: &Desk, slices: Value) -> Value {
+        self.rule(
+            "나눠서 해 줘",
+            json!([
+                { "list": "afdesk_pm" },
+                {
+                    "server": "afdesk_pm",
+                    "tool": "plan_slices",
+                    "arguments": { "baseOid": desk.head, "slices": slices },
+                }
+            ]),
+        );
+        self.say(&desk.pm, "나눠서 해 줘").await;
+        let turn = self.turn("나눠서 해 줘").await;
+        let planned = turn["results"][1]["result"]["structuredContent"].clone();
+        fs::remove_file(self.last_turn_file()).expect("consume plan turn");
+        planned
+    }
+
+    fn last_turn_file(&self) -> PathBuf {
+        fs::read_dir(self.root.join("logs"))
+            .expect("logs")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("turn-"))
+            })
+            .max()
+            .expect("turn file")
+    }
+
+    async fn approve(&self, desk: &Desk, plan: &Value) -> (StatusCode, Value) {
+        let data = &plan["data"];
+        self.call(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{}/approve",
+                desk.project_id,
+                data["plan_id"].as_str().expect("plan id")
+            ),
+            Some(json!({ "planSha": data["plan_sha"] })),
+        )
+        .await
+    }
+
+    async fn answer(&self, task: &Value, response: Value) -> (StatusCode, Value) {
+        self.call(
+            Method::POST,
+            &format!(
+                "/api/sessions/{}/respond",
+                task["request"]["sessionId"].as_str().expect("session")
+            ),
+            Some(json!({ "requestId": task["request"]["id"], "response": response })),
+        )
+        .await
+    }
+
+    async fn inbox(&self, request_id: &str) -> Option<Value> {
+        let inbox = self.ok(Method::GET, "/api/inbox", None).await;
+        let rows = inbox.as_array().or_else(|| inbox["items"].as_array());
+        rows.expect("inbox rows")
+            .iter()
+            .find(|row| row["id"] == request_id)
+            .cloned()
+    }
+
+    async fn send_channel(&self) {
+        self.ok(
+            Method::POST,
+            "/api/connectors",
+            Some(json!({
+                "id": "team-channel",
+                "kind": "slack",
+                "label": "홍보 채널",
+                "accountLabel": "홍보 채널",
+                "apiBaseUrl": "http://connector.test.example/api",
+                "rememberSecrets": true,
+                "secrets": { "botToken": "synthetic-channel-value" }
+            })),
+        )
+        .await;
+        self.ok(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "publisher",
+                "slug": "publisher",
+                "displayName": "publisher",
+                "agentHarness": "codex",
+                "subagentConfig": { "mode": "off" }
+            })),
+        )
+        .await;
+        self.ok(
+            Method::PUT,
+            "/api/connectors/bots/publisher/bindings/team-channel",
+            Some(json!({ "mode": "send_with_approval", "ownerOnlyChat": true })),
+        )
+        .await;
+    }
+}
+
+struct Desk {
+    project_id: String,
+    pm: String,
+    head: String,
+    dir: PathBuf,
+}
+
+impl Desk {
+    fn tasks_path(&self) -> String {
+        format!("/api/sessions/{}/work-tasks", self.pm)
+    }
+
+    fn action(&self, task: &Value, action: &str) -> String {
+        format!(
+            "{}/{}/{action}",
+            self.tasks_path(),
+            task["id"].as_str().expect("task id")
+        )
+    }
+}
+
+fn task(view: &Value, slice: &str) -> Value {
+    view["tasks"]
+        .as_array()
+        .expect("tasks")
+        .iter()
+        .find(|task| task["ref"] == slice)
+        .unwrap_or_else(|| panic!("no {slice} in {view:#}"))
+        .clone()
+}
+
+fn work_tool(name: &str, arguments: Value) -> Value {
+    json!({
+        "server": "afdesk_work_items",
+        "tool": format!("desk.session.work.{name}"),
+        "arguments": arguments,
+    })
+}
+
+fn slice(name: &str, provider: &str, extra: Value) -> Value {
+    let mut slice = json!({
+        "ref": name,
+        "task": format!("{name} 작업을 해요"),
+        "title": name,
+        "provider": provider,
+        "model": if provider == "codex" { "gpt-5.5" } else { "claude-sonnet-4-5" },
+    });
+    for (key, value) in extra.as_object().expect("extra") {
+        slice[key] = value.clone();
+    }
+    slice
+}
+
+fn four_slices() -> Value {
+    json!([
+        slice(
+            "app",
+            "claude",
+            json!({
+                "kind": "dev", "completion": "checks",
+                "ownedPaths": ["src/a.rs"], "acceptanceCommand": "cargo test"
+            })
+        ),
+        slice(
+            "poster",
+            "claude",
+            json!({ "kind": "design", "completion": "human_choice" })
+        ),
+        slice(
+            "copy",
+            "codex",
+            json!({ "kind": "ad", "completion": "human_approval" })
+        ),
+        slice(
+            "post",
+            "claude",
+            json!({
+                "kind": "ad", "completion": "human_approval", "dependsOn": ["poster", "copy"]
+            })
+        ),
+    ])
+}
+
+#[tokio::test]
+async fn one_conversation_plans_runs_reviews_restarts_and_publishes() {
+    let mut fx = Fx::start("journey").await;
+    fx.turn_on().await;
+    fx.send_channel().await;
+    let desk = fx.project("alpha").await;
+    let mut request = format!("ws://127.0.0.1:{}/ws", fx.port())
+        .into_client_request()
+        .expect("ws request");
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TEST_TOKEN}").parse().expect("header"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.expect("ws");
+
+    let posters = json!([
+        { "title": "따뜻한 색", "format": "svg", "content": "<svg id='warm'/>" },
+        { "title": "차가운 색", "format": "svg", "content": "<svg id='cool'/>" }
+    ]);
+    fx.rule_with(json!({
+        "when": "# poster",
+        "steps": [
+            { "list": "afdesk_work_items" },
+            { "todos": [
+                { "content": "자료 읽기", "status": "completed", "activeForm": "자료 읽기" },
+                { "content": "시안 그리기", "status": "in_progress", "activeForm": "시안 그리기" }
+            ] },
+            { "hold": "poster" },
+            work_tool("submit_result", json!({ "title": "시안을 골라 주세요", "options": posters }))
+        ],
+        "say": "작업을 완료했어요",
+    }));
+    fx.rule(
+        "# copy",
+        json!([
+            { "hold": "copy" },
+            work_tool("ask_owner", json!({ "question": "말투는 어떻게 할까요?", "options": ["편하게", "정중하게"] }))
+        ]),
+    );
+
+    let plan = fx.plan(&desk, four_slices()).await;
+    assert_eq!(
+        plan["data"]["accepted"].as_array().map(Vec::len),
+        Some(4),
+        "{plan}"
+    );
+    let before = fx
+        .until_status(
+            &desk,
+            &[
+                ("app", "not_started", Some("plan_not_approved")),
+                ("poster", "not_started", Some("plan_not_approved")),
+                ("copy", "not_started", Some("plan_not_approved")),
+                ("post", "not_started", Some("plan_not_approved")),
+            ],
+        )
+        .await;
+    assert!(fx.af_calls("start").is_empty());
+    assert!(
+        before["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["sessionId"].is_null())
+    );
+
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    fx.held("poster").await;
+    fx.held("copy").await;
+    let running = fx
+        .until_status(
+            &desk,
+            &[
+                ("app", "running", None),
+                ("poster", "running", None),
+                ("copy", "running", None),
+                ("post", "waiting", Some("dependency")),
+            ],
+        )
+        .await;
+    assert_eq!(fx.af_calls("start").len(), 1);
+    assert!(fx.af_calls("start")[0].ends_with("human=unset"));
+    assert_eq!(task(&running, "copy")["provider"], "codex");
+    let waiting_for: Vec<&str> = running["tasks"][3]["waitingFor"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|other| other["ref"].as_str())
+        .collect();
+    assert_eq!(waiting_for, ["poster", "copy"]);
+    let poster_now = fx
+        .until(&desk, "poster todo", |view| {
+            task(view, "poster")["todo"]["total"] == 2
+        })
+        .await;
+    assert_eq!(
+        task(&poster_now, "poster")["todo"],
+        json!({ "done": 1, "total": 2 })
+    );
+    assert_eq!(task(&poster_now, "poster")["activity"], "시안 그리기");
+    println!("work-tasks sample\n{poster_now:#}");
+
+    let detail = fx
+        .ok(Method::GET, &format!("/api/sessions/{}", desk.pm), None)
+        .await;
+    assert_eq!(detail["workTasks"]["schema"], "desk-work-tasks/1");
+    assert_eq!(
+        detail["workTasks"]["tasks"].as_array().map(Vec::len),
+        Some(4)
+    );
+    let poster_session = task(&running, "poster")["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let poster_detail = fx
+        .ok(
+            Method::GET,
+            &format!("/api/sessions/{poster_session}"),
+            None,
+        )
+        .await;
+    assert_eq!(poster_detail["session"]["purpose"], "work_task");
+    assert_eq!(poster_detail["session"]["parentSessionId"], desk.pm);
+    assert!(poster_detail.get("workTasks").is_none());
+
+    fx.release("poster");
+    let review = fx
+        .until_status(&desk, &[("poster", "needs_review", Some("result"))])
+        .await;
+    let poster = task(&review, "poster");
+    let poster_turn = fx.turn("# poster").await;
+    let tools: Vec<&str> = poster_turn["results"][0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(
+        tools.contains(&"desk.session.work.submit_result"),
+        "{tools:?}"
+    );
+    assert!(
+        !tools.iter().any(|tool| tool.contains("plan_slices")),
+        "{tools:?}"
+    );
+    let request_id = poster["request"]["id"].as_str().unwrap().to_string();
+    let row = fx.inbox(&request_id).await.expect("inbox row");
+    assert_eq!(row["requestId"], request_id.as_str());
+    let one = fx
+        .ok(
+            Method::GET,
+            &format!("{}/{}", desk.tasks_path(), poster["id"].as_str().unwrap()),
+            None,
+        )
+        .await;
+    assert_eq!(
+        one["request"]["content"]["options"][1]["content"],
+        "<svg id='cool'/>"
+    );
+    println!("work-task detail sample\n{one:#}");
+
+    fx.release("copy");
+    let asked = fx
+        .until_status(&desk, &[("copy", "needs_review", Some("question"))])
+        .await;
+    let (status, _) = fx
+        .answer(
+            &poster,
+            json!({ "kind": "answer", "answers": { "choice": ["option-9"] } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, chosen) = fx
+        .answer(
+            &poster,
+            json!({ "kind": "answer", "answers": { "choice": ["option-2"] } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{chosen}");
+    fx.until_status(
+        &desk,
+        &[
+            ("poster", "done", None),
+            ("post", "waiting", Some("dependency")),
+        ],
+    )
+    .await;
+    let (status, twice) = fx
+        .answer(
+            &poster,
+            json!({ "kind": "answer", "answers": { "choice": ["option-1"] } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{twice}");
+    assert!(
+        fx.inbox(&request_id)
+            .await
+            .is_none_or(|row| row["status"] != "open" && row["status"] != "pending")
+    );
+
+    let app_id = task(&asked, "app")["id"].as_str().unwrap().to_string();
+    fx.board(
+        &desk,
+        &app_id,
+        "run-1",
+        json!({ "card_state": "WAITING", "waiting": { "kind": "human" } }),
+    );
+    fx.until_status(&desk, &[("app", "needs_review", Some("run_needs_you"))])
+        .await;
+    fx.board(&desk, &app_id, "run-1", json!({ "card_state": "WORKING" }));
+    fx.until_status(&desk, &[("app", "running", None)]).await;
+    let app = task(&asked, "app");
+    fx.ok(Method::POST, &desk.action(&app, "pause"), None).await;
+    assert!(
+        fx.af_calls("pause")[0].contains("run-1 human=1"),
+        "{:?}",
+        fx.af_calls("pause")
+    );
+    fx.until_status(
+        &desk,
+        &[
+            ("app", "paused", Some("user")),
+            ("copy", "needs_review", Some("question")),
+        ],
+    )
+    .await;
+    fx.ok(Method::POST, &desk.action(&app, "resume"), None)
+        .await;
+    assert_eq!(fx.af_calls("resume").len(), 1);
+
+    fx.rule(
+        "편하게",
+        json!([
+            { "hold": "rewrite" },
+            work_tool("submit_result", json!({ "title": "끊긴 결과", "content": "끊긴 결과" }))
+        ]),
+    );
+    let copy = task(&asked, "copy");
+    let (status, answered) = fx
+        .answer(
+            &copy,
+            json!({ "kind": "answer", "answers": { "answer": ["편하게"] } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    fx.held("rewrite").await;
+    fx.until_status(&desk, &[("copy", "running", None)]).await;
+
+    let paused = fx
+        .ok(Method::POST, &desk.action(&copy, "pause"), None)
+        .await;
+    assert_eq!(paused["task"]["status"], "paused", "{paused}");
+    assert_eq!(paused["task"]["reason"], "user");
+    fx.until_status(&desk, &[("app", "running", None), ("poster", "done", None)])
+        .await;
+    fx.rule("이어서", json!([{ "hold": "again" }]));
+    fx.ok(Method::POST, &desk.action(&copy, "resume"), None)
+        .await;
+    fx.held("again").await;
+
+    let starts_before = fx.af_calls("start").len();
+    fx.restart().await;
+    let after = fx
+        .until_status(
+            &desk,
+            &[
+                ("app", "running", None),
+                ("poster", "done", None),
+                ("copy", "paused", Some("server_restarted")),
+                ("post", "waiting", Some("dependency")),
+            ],
+        )
+        .await;
+    assert_eq!(fx.af_calls("start").len(), starts_before);
+    assert_eq!(task(&after, "copy")["sessionId"], copy["sessionId"]);
+
+    fx.rule(
+        "더 짧게",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "문구를 확인해 주세요", "content": "봄맞이 할인, 이번 주까지" })
+        )]),
+    );
+    let copy_session = copy["sessionId"].as_str().unwrap();
+    fx.say(copy_session, "더 짧게 써 줘").await;
+    let review = fx
+        .until_status(&desk, &[("copy", "needs_review", Some("result"))])
+        .await;
+
+    fx.rule("상황 알려 줘", json!([]));
+    fx.say(&desk.pm, "상황 알려 줘").await;
+    let pm_prompt = fx.turn("상황 알려 줘").await["prompt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        pm_prompt.contains("status=needs_review reason=result"),
+        "{pm_prompt}"
+    );
+    assert!(
+        pm_prompt.contains("owner_said_in_task=\"더 짧게 써 줘\""),
+        "{pm_prompt}"
+    );
+
+    fx.rule(
+        "# post",
+        json!([
+            work_tool("request_send", json!({ "recipients": ["C1"], "body": "x" })),
+            work_tool(
+                "request_send",
+                json!({
+                    "connectorId": "team-channel",
+                    "recipients": ["C_PROMO"],
+                    "body": "봄맞이 할인, 이번 주까지"
+                })
+            )
+        ]),
+    );
+    let (status, answer) = fx
+        .answer(
+            &task(&review, "copy"),
+            json!({ "kind": "approval", "decision": "allow_once" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let sending = fx
+        .until_status(
+            &desk,
+            &[
+                ("copy", "done", None),
+                ("post", "needs_review", Some("send")),
+            ],
+        )
+        .await;
+    let post_turn = fx.turn("# post").await;
+    assert!(
+        post_turn["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("<svg id='cool'/>")
+    );
+    assert!(
+        !post_turn["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("<svg id='warm'/>")
+    );
+    assert!(post_turn["results"][0].to_string().contains("team-channel"));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(fx.outbox.bodies.lock().unwrap().is_empty());
+    let (status, sent) = fx
+        .answer(
+            &task(&sending, "post"),
+            json!({ "kind": "approval", "decision": "allow_once" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    fx.until_status(&desk, &[("post", "done", None)]).await;
+    assert_eq!(
+        *fx.outbox.bodies.lock().unwrap(),
+        [json!({ "channel": "C_PROMO", "text": "봄맞이 할인, 이번 주까지" })]
+    );
+
+    fx.board(
+        &desk,
+        &app_id,
+        "run-1",
+        json!({ "card_state": "DONE", "desired": "done", "completed_at": "2026-12-23T06:00:00.000Z" }),
+    );
+    fx.until_status(&desk, &[("app", "done", None)]).await;
+    fx.ok(
+        Method::POST,
+        &format!("/api/sessions/{}/archive", desk.pm),
+        None,
+    )
+    .await;
+
+    let mut frames = Vec::new();
+    while let Ok(Some(Ok(frame))) =
+        tokio::time::timeout(Duration::from_millis(300), ws.next()).await
+    {
+        if let Message::Text(text) = frame
+            && let Ok(frame) = serde_json::from_str::<Value>(&text)
+            && frame["type"] == "work_tasks"
+        {
+            frames.push(frame);
+        }
+    }
+    assert!(frames.len() > 3, "{frames:?}");
+    assert!(frames.iter().all(|frame| {
+        frame["sessionId"] == desk.pm
+            && frame["projectId"] == desk.project_id
+            && frame["revision"]
+                .as_str()
+                .is_some_and(|revision| revision.len() == 16)
+    }));
+    println!("work_tasks frame sample\n{:#}", frames[0]);
+}
+
+#[tokio::test]
+async fn the_flag_off_keeps_the_plan_tool_and_reads_as_before() {
+    let fx = Fx::start("off").await;
+    let desk = fx.project("alpha").await;
+    let refused = fx.plan(&desk, four_slices()).await;
+    assert_eq!(refused["error"]["code"], "invalid_params", "{refused}");
+    fx.refused(
+        Method::GET,
+        &desk.tasks_path(),
+        None,
+        (StatusCode::SERVICE_UNAVAILABLE, "capability_unavailable"),
+    )
+    .await;
+    let detail = fx
+        .ok(Method::GET, &format!("/api/sessions/{}", desk.pm), None)
+        .await;
+    assert!(detail.get("workTasks").is_none());
+    let plain = json!(["a", "b"].map(|name| json!({
+        "ref": name,
+        "task": format!("{name} 작업"),
+        "ownedPaths": [format!("src/{name}.rs")],
+        "acceptanceCommand": "cargo test",
+        "provider": "claude",
+        "model": "claude-sonnet-4-5",
+    })));
+    let plan = fx.plan(&desk, plain).await;
+    assert_eq!(
+        plan["data"]["accepted"].as_array().map(Vec::len),
+        Some(2),
+        "{plan}"
+    );
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(fx.af_calls("start").len(), 2, "{approved}");
+}
+
+fn seven_drafts() -> Value {
+    Value::Array(
+        (1..=7)
+            .map(|n| {
+                slice(
+                    &format!("draft{n}"),
+                    "claude",
+                    json!({ "kind": "design", "completion": "human_approval" }),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn count(view: &Value, status: &str, reason: Option<&str>) -> usize {
+    view["tasks"]
+        .as_array()
+        .expect("tasks")
+        .iter()
+        .filter(|task| task["status"] == status && task["reason"].as_str() == reason)
+        .count()
+}
+
+#[tokio::test]
+async fn a_full_pool_waits_and_a_freed_slot_starts_the_next_task() {
+    let fx = Fx::start("slots").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    for n in 1..=7 {
+        fx.rule(
+            &format!("# draft{n}"),
+            json!([{ "hold": format!("draft{n}") }]),
+        );
+    }
+    let plan = fx.plan(&desk, seven_drafts()).await;
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    let full = fx
+        .until(&desk, "six running, one waiting", |view| {
+            count(view, "running", None) == 6 && count(view, "waiting", Some("slot")) == 1
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let still = fx.tasks(&desk).await;
+    assert_eq!(count(&still, "running", None), 6, "{still:#}");
+    let running = full["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["status"] == "running")
+        .unwrap()["ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fx.release(&running);
+    let next = fx
+        .until(&desk, "the seventh starts", |view| {
+            count(view, "running", None) == 6 && count(view, "waiting", Some("slot")) == 0
+        })
+        .await;
+    let finished = task(&next, &running);
+    assert_eq!(finished["status"], "needs_review", "{finished:#}");
+    assert_eq!(finished["reason"], "no_result");
+    for n in 1..=7 {
+        fx.release(&format!("draft{n}"));
+    }
+    fx.until(&desk, "nothing is complete without a person", |view| {
+        count(view, "needs_review", Some("no_result")) == 7
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stop_archive_other_projects_and_agents_are_all_refused() {
+    let fx = Fx::start("refused").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let other = fx.project("beta").await;
+    fx.rule(
+        "# one",
+        json!([
+            work_tool("submit_result", json!({ "title": "보세요", "content": "첫 결과", "taskId": "other" })),
+            work_tool("submit_result", json!({ "title": "보세요", "options": [
+                { "title": "가", "content": "가" }, { "title": "나", "content": "나" }
+            ] })),
+            work_tool("submit_result", json!({ "title": "보세요", "content": "첫 결과" })),
+            { "hold": "one" }
+        ]),
+    );
+    fx.rule("# two", json!([{ "hold": "two" }]));
+    let approval = |name: &str, extra: Value| {
+        let mut fields = json!({ "completion": "human_approval" });
+        for (key, value) in extra.as_object().expect("extra") {
+            fields[key] = value.clone();
+        }
+        slice(name, "claude", fields)
+    };
+    for (slices, code) in [
+        (json!([approval("one", json!({}))]), "plan_needs_two_tasks"),
+        (
+            json!([
+                approval("one", json!({ "dependsOn": ["two"] })),
+                approval("two", json!({ "dependsOn": ["one"] }))
+            ]),
+            "invalid_dependency",
+        ),
+        (
+            json!([
+                approval("one", json!({ "ownedPaths": ["src/a.rs"] })),
+                approval("two", json!({}))
+            ]),
+            "invalid_params",
+        ),
+        (
+            json!([
+                approval("one", json!({ "completion": "self_report" })),
+                approval("two", json!({}))
+            ]),
+            "invalid_params",
+        ),
+    ] {
+        let refused = fx.plan(&desk, slices).await;
+        assert_eq!(refused["error"]["code"], code, "{refused}");
+    }
+    assert!(
+        fx.tasks(&desk).await["tasks"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let two = json!([
+        slice("one", "claude", json!({ "completion": "human_approval" })),
+        slice("two", "codex", json!({ "completion": "human_approval" })),
+        slice(
+            "three",
+            "claude",
+            json!({ "completion": "human_approval", "dependsOn": ["two"] })
+        ),
+    ]);
+    let plan = fx.plan(&desk, two).await;
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    fx.held("one").await;
+    fx.held("two").await;
+    let view = fx
+        .until_status(
+            &desk,
+            &[
+                ("one", "needs_review", Some("result")),
+                ("two", "running", None),
+            ],
+        )
+        .await;
+    let (one, two) = (task(&view, "one"), task(&view, "two"));
+
+    fx.refused(
+        Method::GET,
+        &format!("{}/{}", other.tasks_path(), one["id"].as_str().unwrap()),
+        None,
+        (StatusCode::NOT_FOUND, "work_task_not_found"),
+    )
+    .await;
+    fx.refused(
+        Method::POST,
+        &other.action(&one, "pause"),
+        None,
+        (StatusCode::NOT_FOUND, "work_task_not_found"),
+    )
+    .await;
+    fx.refused(
+        Method::GET,
+        &format!(
+            "/api/sessions/{}/work-tasks",
+            one["sessionId"].as_str().unwrap()
+        ),
+        None,
+        (StatusCode::NOT_FOUND, "work_tasks_not_found"),
+    )
+    .await;
+
+    let phone = fx.phone("mobile:standard", &other.project_id).await;
+    let reader = fx.phone("mobile:readonly", &desk.project_id).await;
+    let (status, denied) = fx
+        .call_as(&phone, Method::GET, &desk.tasks_path(), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    let respond = format!(
+        "/api/sessions/{}/respond",
+        one["sessionId"].as_str().unwrap()
+    );
+    let allow = json!({ "requestId": one["request"]["id"], "response": { "kind": "approval", "decision": "allow_once" } });
+    for token in [&phone, &reader] {
+        let (status, denied) = fx
+            .call_as(token, Method::POST, &respond, Some(allow.clone()))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+        let (status, denied) = fx
+            .call_as(token, Method::POST, &desk.action(&two, "pause"), None)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    }
+    let inbox_id = one["request"]["id"].as_str().unwrap();
+    let (status, kept) = fx
+        .call(
+            Method::POST,
+            &format!("/api/inbox/{inbox_id}/resolve"),
+            Some(json!({ "resolution": "allow_once" })),
+        )
+        .await;
+    assert!(status.is_client_error(), "{status} {kept}");
+
+    let archive = format!("/api/sessions/{}/archive", desk.pm);
+    let blocked = fx
+        .refused(
+            Method::POST,
+            &archive,
+            None,
+            (StatusCode::CONFLICT, "work_tasks_active"),
+        )
+        .await;
+    assert_eq!(
+        blocked["tasks"].as_array().map(Vec::len),
+        Some(3),
+        "{blocked}"
+    );
+
+    fx.ok(
+        Method::POST,
+        "/api/bots/estop",
+        Some(json!({ "reason": "synthetic stop" })),
+    )
+    .await;
+    fx.until_status(
+        &desk,
+        &[
+            ("one", "needs_review", Some("result")),
+            ("three", "paused", Some("estop")),
+        ],
+    )
+    .await;
+    fx.refused(
+        Method::POST,
+        &desk.action(&task(&view, "three"), "resume"),
+        None,
+        (StatusCode::CONFLICT, "estop_active"),
+    )
+    .await;
+    fx.ok(
+        Method::POST,
+        "/api/bots/estop",
+        Some(json!({ "active": false })),
+    )
+    .await;
+    fx.rule("이어서", json!([{ "hold": "two-again" }]));
+    fx.ok(Method::POST, &desk.action(&two, "resume"), None)
+        .await;
+    fx.held("two-again").await;
+    let resumed = fx.until_status(&desk, &[("two", "running", None)]).await;
+    assert_eq!(task(&resumed, "two")["sessionId"], two["sessionId"]);
+    fx.release("two-again");
+    fx.release("one");
+    fx.release("two");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let stopped = fx.tasks(&desk).await;
+    assert_eq!(task(&stopped, "three")["reason"], "estop", "{stopped:#}");
+    let one_turn = fx.turn_matching("# one", false).await;
+    let refused: Vec<bool> = one_turn["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| result["result"]["isError"] == true || result.get("error").is_some())
+        .collect();
+    assert_eq!(refused, [true, true, false], "{one_turn:#}");
+
+    fx.ok(Method::POST, &archive, Some(json!({ "workTasks": "stop" })))
+        .await;
+    let shelved = fx.tasks(&desk).await;
+    assert_eq!(count(&shelved, "done", None), 0, "{shelved:#}");
+    assert_eq!(task(&shelved, "three")["reason"], "user", "{shelved:#}");
+    assert!(fx.af_calls("start").is_empty());
+}
+
+impl Fx {
+    async fn phone(&self, scope: &str, project_id: &str) -> String {
+        let pair = self
+            .ok(
+                Method::POST,
+                "/api/network/mobile-pair",
+                Some(json!({
+                    "allowLoopback": true,
+                    "scope": scope,
+                    "projectIds": [project_id],
+                })),
+            )
+            .await;
+        let device = self
+            .ok(
+                Method::POST,
+                "/api/auth/pair/exchange",
+                Some(json!({
+                    "code": pair["code"],
+                    "env": pair["environmentId"],
+                    "deviceId": format!("phone-{scope}"),
+                    "deviceName": "Phone",
+                    "platform": "ios",
+                })),
+            )
+            .await;
+        device["sessionToken"].as_str().expect("token").to_string()
+    }
+}
+
+#[tokio::test]
+async fn turning_the_flag_off_stops_new_work_and_keeps_the_tasks() {
+    let fx = Fx::start("switch").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.rule(
+        "# first",
+        json!([
+            { "hold": "first" },
+            work_tool("submit_result", json!({ "title": "결과", "content": "늦은 결과" }))
+        ]),
+    );
+    let plan = json!([
+        slice("first", "claude", json!({ "completion": "human_approval" })),
+        slice(
+            "second",
+            "codex",
+            json!({ "completion": "human_approval", "dependsOn": ["first"] })
+        ),
+    ]);
+    let plan = fx.plan(&desk, plan).await;
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    fx.held("first").await;
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "pmWorkTasks": false } })),
+    )
+    .await;
+    fx.release("first");
+    let late = fx.turn("# first").await;
+    assert!(
+        late["results"][0].to_string().contains("turned off"),
+        "{late:#}"
+    );
+    fx.refused(
+        Method::GET,
+        &desk.tasks_path(),
+        None,
+        (StatusCode::SERVICE_UNAVAILABLE, "capability_unavailable"),
+    )
+    .await;
+    fx.turn_on().await;
+    fx.until_status(
+        &desk,
+        &[
+            ("first", "needs_review", Some("no_result")),
+            ("second", "waiting", Some("dependency")),
+        ],
+    )
+    .await;
+}

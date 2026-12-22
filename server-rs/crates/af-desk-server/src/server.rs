@@ -491,7 +491,11 @@ impl ServerState {
                 let mut opened = DeskDb::open(&db_path, migrations_dir.as_deref())?;
                 if config.legacy_upstream.is_none() {
                     opened.start_personal_drafts();
-                    opened.recover_pm_swarm_slices_on_restart()?;
+                    if crate::capability::pm_work_tasks_enabled_for_data_dir(Some(dir)) {
+                        opened.recover_pm_work_tasks_on_restart()?;
+                    } else {
+                        opened.recover_pm_swarm_slices_on_restart()?;
+                    }
                     if config.host_mode == HostMode::Normal {
                         crate::chat_attachments::recover_bot_uploads_on_boot(&opened, dir)?;
                     }
@@ -988,6 +992,19 @@ impl ServerState {
                         shutdown_tx.subscribe(),
                     );
                 }
+            }
+            if config.legacy_upstream.is_none()
+                && let Some(work_db) = &db
+            {
+                crate::orchestration::pm_work::spawn_work_supervisor(
+                    crate::orchestration::pm_work::WorkSupervisor {
+                        db: Arc::clone(work_db),
+                        state: Arc::clone(&batch3_state),
+                        realtime: Arc::clone(&batch4_state),
+                        data_dir: dir.clone(),
+                        shutdown: shutdown_tx.subscribe(),
+                    },
+                );
             }
             if config.host_mode == HostMode::Normal
                 && let Some(fleet_db) = &db
@@ -2365,6 +2382,7 @@ where
     if let Some(manager) = &state.live_browser {
         manager.shutdown().await;
     }
+    state.batch3_state.work_tasks().stopped().await;
     state.lsp_manager.shutdown().await;
     state.batch4_state.pty_sessions.shutdown_all().await;
     state.computer_use.terminate_all_helpers().await;
@@ -4471,6 +4489,7 @@ async fn dispatch_authenticated(
             capability_probe: capability_probe(state),
             recall_scope: batch1_recall_scope,
             subagent_control: batch1_subagent_control,
+            work_tasks: Some(Arc::clone(state.batch3_state.work_tasks())),
         };
         if let Some(resp) = try_handle_batch1(
             &parts.method,

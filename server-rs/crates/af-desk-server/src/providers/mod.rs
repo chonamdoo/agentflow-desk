@@ -2016,6 +2016,14 @@ impl SessionWorkItemsMcpAttachment {
             && !crate::mcp_schema_compat::is_class_b_off()
     }
 
+    pub(crate) fn allowed_when_read_only(&self) -> bool {
+        self.is_report_only()
+            || self
+                .allowed_tool_names
+                .iter()
+                .any(|name| name == crate::orchestration::pm_work_tools::SUBMIT_RESULT)
+    }
+
     /// Returns the ACP `mcpServers` HTTP entry object for AGY sessions.
     pub fn acp_server_entry(&self) -> Value {
         json!({
