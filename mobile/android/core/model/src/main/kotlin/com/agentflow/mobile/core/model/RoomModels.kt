@@ -127,6 +127,20 @@ enum class RoomOwnerCardKind(
     }
 }
 
+private const val MANUAL_HALT = "manual_halt"
+
+fun roomHaltReasonKo(reason: String): String = when (reason.trim().lowercase().substringBefore(':')) {
+    MANUAL_HALT, "owner_stopped" -> "사용자가 직접 멈췄습니다."
+    "max_hops_exceeded" -> "봇끼리 주고받을 수 있는 횟수를 넘어 멈췄습니다."
+    "duplicate_edge", "duplicate_brief" -> "같은 전달이 되풀이되어 멈췄습니다."
+    "max_bot_visits_exceeded" -> "한 봇에게 전달이 너무 많이 몰려 멈췄습니다."
+    "token_budget_exceeded" -> "이번 대화에 쓸 수 있는 토큰을 모두 써서 멈췄습니다."
+    "estop_active" -> "전체 봇 멈춤이 켜져 멈췄습니다."
+    else -> serverErrorMessageKo(reason.trim().substringBefore(':'), reason) ?: "이유를 확인하지 못했습니다."
+}
+
+fun isManualRoomHalt(reason: String?): Boolean = reason?.trim().equals(MANUAL_HALT, ignoreCase = true)
+
 @Serializable
 enum class RoomOwnerCardStatus(
     val wire: String,
@@ -238,6 +252,19 @@ data class RoomOwnerCard(
     }
 
     fun isActionable(nowMs: Long): Boolean = !effectiveStatus(nowMs).isSettled
+
+    val isManualHalt: Boolean
+        get() = kind == RoomOwnerCardKind.HALTED_LOOP && isManualRoomHalt(reason)
+
+    val titleKo: String
+        get() = if (isManualHalt) "직접 멈춤" else kind.labelKo
+
+    val reasonKo: String
+        get() = when (kind) {
+            RoomOwnerCardKind.HALTED_LOOP, RoomOwnerCardKind.HALTED_BUDGET ->
+                if (reason.isBlank()) "" else roomHaltReasonKo(reason)
+            else -> reason
+        }
 }
 
 @Immutable
@@ -487,6 +514,9 @@ sealed interface DeskRealtimeEvent {
         override val timestampEpochMs: Long,
         val hasConnectionId: Boolean = false,
     ) : DeskRealtimeEvent
+
+    @Immutable
+    data class EstopChanged(val active: Boolean, override val timestampEpochMs: Long) : DeskRealtimeEvent
 
     @Immutable
     data class PersonalStyleChanged(override val timestampEpochMs: Long) : DeskRealtimeEvent

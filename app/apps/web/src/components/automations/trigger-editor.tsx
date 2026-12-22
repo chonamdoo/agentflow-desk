@@ -9,9 +9,10 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { Field } from "./form-bits";
-import { EVENT_LABEL } from "./meta";
+import { describeEventOption, EVENT_LABEL } from "./meta";
 import { SchedulePicker } from "./schedule-picker";
 
 type EventTrigger = Extract<AutomationTrigger, { type: "event" }>;
@@ -47,6 +48,7 @@ function EventFields({
   disabled?: boolean;
 }) {
   const id = useId();
+  const { lang } = useI18n();
   const setFilter = (key: keyof Filter, value: string) => {
     const next: Filter = { ...trigger.filter, [key]: parseList(value) };
     if (next[key]?.length === 0) delete next[key];
@@ -68,8 +70,7 @@ function EventFields({
           <SelectContent>
             {(Object.keys(EVENT_LABEL) as AutomationEventName[]).map((e) => (
               <SelectItem key={e} value={e}>
-                When {EVENT_LABEL[e].charAt(0).toLowerCase()}
-                {EVENT_LABEL[e].slice(1)}
+                {describeEventOption(e, lang)}
               </SelectItem>
             ))}
           </SelectContent>

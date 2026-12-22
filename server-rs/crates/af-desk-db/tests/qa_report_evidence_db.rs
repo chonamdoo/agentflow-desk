@@ -271,6 +271,9 @@ fn qa_evidence_reads_prefer_structured_host_columns_over_record_json() {
                 "ev-conflict-1",
                 json!({
                     "evidenceId": "ev-conflict-1",
+                    "projectId": "spoofed-project",
+                    "runId": "spoofed-run",
+                    "layer": "store_decision",
                     "hostCli": "spoofed-cli",
                     "externalManualHandoff": false,
                     "submittedBy": "spoofed-user",
@@ -286,7 +289,11 @@ fn qa_evidence_reads_prefer_structured_host_columns_over_record_json() {
 
     let one = db
         .get_qa_evidence("ev-conflict-1")
-        .expect("get_qa_evidence");
+        .expect("get_qa_evidence")
+        .expect("stored row");
+    assert_eq!(one["projectId"], "proj-ev");
+    assert_eq!(one["runId"], "run-ev");
+    assert_eq!(one["layer"], "release_build");
     assert_eq!(one["hostCli"], "codex");
     assert_eq!(one["externalManualHandoff"], true);
     assert_eq!(one["submittedBy"], "owner-host");
@@ -294,12 +301,35 @@ fn qa_evidence_reads_prefer_structured_host_columns_over_record_json() {
     assert_eq!(one["verdict"]["status"], "pass");
 
     let listed = db
-        .list_qa_evidence(Some("proj-ev"), Some("run-ev"), Some("release_build"))
+        .list_qa_evidence(
+            Some("proj-ev"),
+            Some("run-ev"),
+            Some("release_build"),
+            |_| true,
+        )
         .expect("list_qa_evidence");
     assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0], one);
     assert_eq!(listed[0]["hostCli"], "codex");
     assert_eq!(listed[0]["externalManualHandoff"], true);
     assert_eq!(listed[0]["submittedBy"], "owner-host");
     assert_ne!(listed[0]["submittedAt"], "1970-01-01T00:00:00Z");
     assert_eq!(listed[0]["verdict"]["status"], "pass");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE qa_evidence_records SET record_json = '[]', run_id = NULL",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("replace record_json with a non-object");
+    let bare = db
+        .get_qa_evidence("ev-conflict-1")
+        .expect("get_qa_evidence")
+        .expect("stored row");
+    assert_eq!(bare["projectId"], "proj-ev");
+    assert_eq!(bare["runId"], serde_json::Value::Null);
+    assert_eq!(bare["layer"], "release_build");
+    assert_eq!(db.get_qa_evidence("ev-missing").expect("read"), None);
 }

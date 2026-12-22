@@ -77,7 +77,7 @@ class AgUiEventParserAndReducerTest {
             """{"type":"RUN_ERROR","threadId":"bot-1","runId":"run-1","code":"runner_offline","message":"Runner disconnected","timestamp":117}""",
         )
         val errored = AgUiStateReducer.reduce(state, errEvent)
-        assertEquals("runner_offline: Runner disconnected", errored.lastError)
+        assertEquals("처리하지 못했습니다 (runner_offline)", errored.lastError)
 
         val resumed = AgUiStateReducer.reduce(
             errored,
@@ -105,7 +105,7 @@ class AgUiEventParserAndReducerTest {
         assertEquals(2, state.activities.size)
         assertNotNull(state.activeInterrupt)
         assertEquals(listOf("deploy"), state.activeSteps)
-        assertEquals("stream_drop: Disconnected", state.lastError)
+        assertEquals("처리하지 못했습니다 (stream_drop)", state.lastError)
 
         val reconnected = AgUiStateReducer.reduce(
             state,

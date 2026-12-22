@@ -10,6 +10,7 @@ import { type ReactNode, useRef } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
+import { ApiRequestError } from "@/lib/api/http";
 import { t } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
@@ -27,6 +28,17 @@ export function useFeatureStatus(opts: { enabled?: boolean } = {}) {
     enabled: opts.enabled ?? true,
     retry: false,
   });
+}
+
+function formatSettingsSaveError(e: unknown): string {
+  if (
+    e instanceof ApiRequestError &&
+    e.code === "capability_unavailable" &&
+    (e.capability === "text_only_one_shot" || e.message.includes("text_only_one_shot"))
+  ) {
+    return t("settings.utility.oneShotUnavailableError");
+  }
+  return e instanceof Error ? e.message : String(e);
 }
 
 /** Current settings plus a patch function (validated server-side by re-parsing). */
@@ -88,7 +100,7 @@ export function useSettings(): {
       ]);
     },
     onError: async (e) => {
-      toast.error(t("settings.saveError"), { description: e.message });
+      toast.error(t("settings.saveError"), { description: formatSettingsSaveError(e) });
       await Promise.allSettled([
         queryClient.cancelQueries({ queryKey: snapshotKey }),
         queryClient.cancelQueries({ queryKey: featureStatusKey }),
