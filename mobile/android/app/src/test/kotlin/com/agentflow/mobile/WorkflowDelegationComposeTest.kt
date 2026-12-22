@@ -23,8 +23,6 @@ import com.agentflow.mobile.domain.repository.BotFlow
 import com.agentflow.mobile.domain.repository.CatalogTool
 import com.agentflow.mobile.domain.repository.ChannelPairingsOverview
 import com.agentflow.mobile.domain.repository.ChannelTicket
-import com.agentflow.mobile.domain.repository.CompactionChange
-import com.agentflow.mobile.domain.repository.CompactionPolicy
 import com.agentflow.mobile.domain.repository.ImageEngine
 import com.agentflow.mobile.domain.repository.InstalledTool
 import com.agentflow.mobile.domain.repository.ProjectQuery
@@ -61,8 +59,6 @@ class WorkflowDelegationComposeTest {
             Result.success(ChannelPairingsOverview())
         override suspend fun flows(host: HostProfile, bot: String): Result<List<BotFlow>> = Result.success(emptyList())
         override suspend fun imageEngines(host: HostProfile): Result<List<ImageEngine>> = Result.success(emptyList())
-        override suspend fun compaction(host: HostProfile) = Result.success(CompactionPolicy(null, null))
-        override suspend fun changeCompaction(host: HostProfile, change: CompactionChange): Result<CompactionPolicy> = error("Unexpected compaction change")
         override suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?): Result<WorkspacePage<TranscriptHit>> =
             Result.success(WorkspacePage(emptyList(), null))
         override suspend fun archive(host: HostProfile, project: String, cursor: String?): Result<WorkspacePage<ProjectSessionSummary>> =

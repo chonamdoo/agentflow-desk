@@ -24,6 +24,8 @@ import com.agentflow.mobile.domain.repository.AnswerTone
 import com.agentflow.mobile.domain.repository.BotBrowserRepository
 import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.BotOperationsRepository
+import com.agentflow.mobile.domain.repository.CompactionChange
+import com.agentflow.mobile.domain.repository.CompactionPolicy
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
@@ -66,6 +68,12 @@ internal interface TestWorkspace : Workspace {
 
     override suspend fun changeLimitRetry(host: HostProfile, enabled: Boolean): Result<Boolean> =
         error("Unexpected changeLimitRetry($enabled)")
+
+    override suspend fun compaction(host: HostProfile): Result<CompactionPolicy> =
+        Result.success(CompactionPolicy(null, null))
+
+    override suspend fun changeCompaction(host: HostProfile, change: CompactionChange): Result<CompactionPolicy> =
+        error("Unexpected changeCompaction($change)")
 }
 
 internal interface TestProjectSessionRepository : ProjectSessionRepository {

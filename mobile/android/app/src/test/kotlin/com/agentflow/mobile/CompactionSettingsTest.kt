@@ -7,11 +7,13 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertHasNoClickAction
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -21,6 +23,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ComposerUsage
 import com.agentflow.mobile.core.model.HostMode
@@ -125,17 +128,19 @@ class CompactionSettingsTest {
     fun turningIdleCompactionOnShowsItsLevelAndSavesOnlyTheChangedField() {
         open()
         awaitText("모델에 맡겨요.")
-        compose.onNodeWithText("1시간 캐시를 기록한 Claude 대화에서만 작동해요.", substring = true).performScrollTo().assertIsDisplayed()
+        listOf("AI가 읽어 둔 파일은 다시 읽어야 할 수 있어요.", "지금은 Claude 대화에만 적용돼요.").forEach {
+            compose.onNodeWithText(it, substring = true).performScrollTo().assertIsDisplayed()
+        }
         compose.onAllNodesWithTag("compaction-idle-percent").fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
-        compose.onNodeWithTag("compaction-idle-switch").assertIsOff().performClick()
-        awaitText("50% 이상 찬 대화")
+        compose.onNodeWithTag("compaction-idle-switch").assertHeightIsAtLeast(44.dp).assertWidthIsAtLeast(44.dp).assertIsOff().performClick()
+        awaitText("50% 이상. 이보다 적게 찬 대화는 그대로 둬요.")
         compose.onNodeWithTag("compaction-idle-switch").assertIsOn()
         compose.onNodeWithTag("compaction-idle-percent").performScrollTo().performClick()
         compose.onNodeWithTag("compaction-percent-input").performScrollTo().performTextInput("39")
         compose.onNodeWithText("저장").assertIsNotEnabled()
         compose.onNodeWithText("75%").performScrollTo().performClick()
         compose.onNodeWithText("저장").performClick()
-        awaitText("75% 이상 찬 대화")
+        awaitText("75% 이상.")
         assertEquals(
             listOf("""{"compaction":{"idleCompactEnabled":true}}""", """{"compaction":{"idleCompactMinUsedPercent":75}}"""),
             patches.toList(),
@@ -174,7 +179,7 @@ class CompactionSettingsTest {
     fun aReadonlyDeviceSeesTheValuesAndIsSentToTheMac() {
         compaction = """{"idleCompactEnabled":true,"idleCompactMinUsedPercent":60}"""
         open(writable = false)
-        awaitText("60% 이상 찬 대화")
+        awaitText("60% 이상.")
         compose.onNodeWithText("Mac에서 바꾸기").performScrollTo().assertIsDisplayed()
         compose.onNodeWithTag("compaction-idle-switch").assertIsOn().assertIsNotEnabled()
         compose.onNodeWithTag("compaction-auto").assertHasNoClickAction()

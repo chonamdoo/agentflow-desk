@@ -66,50 +66,50 @@ internal fun CompactionSettings(host: HostProfile, workspace: WorkspaceViewModel
             val current = policy
             if (current == null) {
                 if (failure == null) SettingsRow("자동 압축", subtitle = "확인 중")
-                return@Column
-            }
-            val open = { target: CompactionEditor -> if (writable && !saving) ({ editor = target }) else null }
-            SettingsRow(
-                "자동 압축",
-                Modifier.testTag("compaction-auto"),
-                subtitle = (current.autoPercent?.let { "$it%가 차면 이전 내용을 요약해요." } ?: "모델에 맡겨요.") + " 봇 대화에는 적용되지 않아요.",
-                onClick = open(CompactionEditor.AUTO),
-            )
-            current.idle?.let { idle ->
+            } else {
+                val open = { target: CompactionEditor -> if (writable && !saving) ({ editor = target }) else null }
                 SettingsRow(
-                    "쉬는 대화 미리 압축",
-                    subtitle = "1시간 넘게 쉰 긴 대화에 다시 말하면 이전 내용을 먼저 요약해서 비용을 줄여요. 1시간 캐시를 기록한 Claude 대화에서만 작동해요.",
-                    trailing = {
-                        DsSwitch(
-                            checked = idle.enabled,
-                            onCheckedChange = { enabled ->
-                                saving = true
-                                scope.launch {
-                                    try {
-                                        workspace.changeCompaction(host, CompactionChange.IdleEnabled(enabled))
-                                            .onSuccess { policy = it; failure = null }
-                                            .onFailure { failure = it.message }
-                                    } finally {
-                                        saving = false
-                                    }
-                                }
-                            },
-                            modifier = Modifier.testTag("compaction-idle-switch")
-                                .semantics { contentDescription = "쉬는 대화 미리 압축" },
-                            enabled = writable && !saving,
-                        )
-                    },
+                    "자동 압축",
+                    Modifier.testTag("compaction-auto"),
+                    subtitle = (current.autoPercent?.let { "$it%가 차면 이전 내용을 요약해요." } ?: "모델에 맡겨요.") + " 봇 대화에는 적용되지 않아요.",
+                    onClick = open(CompactionEditor.AUTO),
                 )
-                if (idle.enabled) {
+                current.idle?.let { idle ->
                     SettingsRow(
-                        "미리 압축할 대화",
-                        Modifier.testTag("compaction-idle-percent"),
-                        subtitle = "${idle.minUsedPercent}% 이상 찬 대화",
-                        onClick = open(CompactionEditor.IDLE),
+                        "쉬는 대화 미리 압축",
+                        subtitle = "1시간 넘게 쉰 긴 대화에 다시 말하면 전체 대신 요약과 최근 대화만 보내요. AI가 읽어 둔 파일은 다시 읽어야 할 수 있어요. 지금은 Claude 대화에만 적용돼요.",
+                        trailing = {
+                            DsSwitch(
+                                checked = idle.enabled,
+                                onCheckedChange = { enabled ->
+                                    saving = true
+                                    scope.launch {
+                                        try {
+                                            workspace.changeCompaction(host, CompactionChange.IdleEnabled(enabled))
+                                                .onSuccess { policy = it; failure = null }
+                                                .onFailure { failure = it.message }
+                                        } finally {
+                                            saving = false
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.testTag("compaction-idle-switch")
+                                    .semantics { contentDescription = "쉬는 대화 미리 압축" },
+                                enabled = writable && !saving,
+                            )
+                        },
                     )
+                    if (idle.enabled) {
+                        SettingsRow(
+                            "압축할 대화",
+                            Modifier.testTag("compaction-idle-percent"),
+                            subtitle = "${idle.minUsedPercent}% 이상. 이보다 적게 찬 대화는 그대로 둬요.",
+                            onClick = open(CompactionEditor.IDLE),
+                        )
+                    }
                 }
+                if (!writable) SettingsRow("Mac에서 바꾸기", subtitle = "이 기기는 보기만 할 수 있어요. Mac의 설정에서 바꿔 주세요.")
             }
-            if (!writable) SettingsRow("Mac에서 바꾸기", subtitle = "이 기기는 보기만 할 수 있어요. Mac의 설정에서 바꿔 주세요.")
         }
         val current = policy
         val close = { editor = null }
@@ -132,7 +132,7 @@ internal fun CompactionSettings(host: HostProfile, workspace: WorkspaceViewModel
                 save = { save(CompactionChange.Auto(it)) },
             )
             CompactionEditor.IDLE -> PercentDialog(
-                title = "미리 압축할 대화",
+                title = "압축할 대화",
                 detail = "이보다 적게 찬 대화는 그대로 둬요.",
                 initial = current?.idle?.minUsedPercent,
                 presets = IDLE_PRESETS,
