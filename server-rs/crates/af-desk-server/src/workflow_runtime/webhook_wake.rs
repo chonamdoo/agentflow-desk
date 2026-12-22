@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -283,11 +283,26 @@ impl WebhookWakeRunner for RealBotWebhookWakeRunner {
     }
 }
 
+struct WebhookInFlightGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for WebhookInFlightGuard {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.key);
+    }
+}
+
 pub struct WebhookWakeWorker {
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
     runner: Arc<dyn WebhookWakeRunner>,
     lease_owner: String,
+    in_flight: Arc<Mutex<HashSet<String>>>,
 }
 
 impl WebhookWakeWorker {
@@ -302,7 +317,15 @@ impl WebhookWakeWorker {
             realtime,
             runner,
             lease_owner: lease_owner.into(),
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    pub fn mark_in_flight_for_test(&self, delivery_key: &str) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(delivery_key.to_string());
     }
 
     pub async fn recover_stale_wakes(
@@ -319,6 +342,14 @@ impl WebhookWakeWorker {
         let mut recovered = Vec::new();
         for job in jobs {
             if job.status != "claimed" {
+                continue;
+            }
+            if self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&job.delivery_key)
+            {
                 continue;
             }
             let input = FailWebhookBotWakeInput {
@@ -353,6 +384,14 @@ impl WebhookWakeWorker {
         .await?;
         let mut completed = 0usize;
         for job in claimed {
+            self.in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(job.delivery_key.clone());
+            let _guard = WebhookInFlightGuard {
+                set: Arc::clone(&self.in_flight),
+                key: job.delivery_key.clone(),
+            };
             if job.taint_level != 1 || job.authority_ceiling > 1 {
                 let fail_input = FailWebhookBotWakeInput {
                     delivery_key: job.delivery_key.clone(),
@@ -465,7 +504,7 @@ pub fn spawn_webhook_wake_worker(
         let s = Arc::clone(sem);
         tokio::spawn(async move {
             for _ in 0..50 {
-                let Ok(permit) = s.clone().acquire_owned().await else {
+                let Ok(permit) = s.clone().try_acquire_owned() else {
                     break;
                 };
                 let now = now_millis();
@@ -487,9 +526,18 @@ pub fn spawn_webhook_wake_worker(
                     drop(permit);
                     break;
                 };
+                w.in_flight
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(job.delivery_key.clone());
+                let inflight_set = Arc::clone(&w.in_flight);
                 let w_job = Arc::clone(&w);
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let _guard = WebhookInFlightGuard {
+                        set: inflight_set,
+                        key: job.delivery_key.clone(),
+                    };
                     let finish_now = now_millis().max(now);
                     if job.taint_level != 1 || job.authority_ceiling > 1 {
                         let fail_input = FailWebhookBotWakeInput {

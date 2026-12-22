@@ -1906,7 +1906,6 @@ pub(crate) fn resolve_routine_prompt(routine_id: &str, meta: &Value) -> String {
     }
 }
 
-/// Collects due routine slots while honoring `settings.automations.enabled`.
 fn reset_all_run_once_on_wake_cursors_disabled(db: &DeskDb, now_ms: i64) {
     use af_desk_db::RoutineWakeCursorStore;
     if let Ok(routines) = db.list_all_bot_routines() {
@@ -1937,6 +1936,26 @@ fn reset_all_run_once_on_wake_cursors_disabled(db: &DeskDb, now_ms: i64) {
     }
 }
 
+pub fn restore_pending_run_once_on_wake_slot(
+    db: &DeskDb,
+    bot_id: &str,
+    routine_id: &str,
+    slot_ms: i64,
+    now_ms: i64,
+) {
+    let _ = db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE routine_wake_cursors \
+             SET last_claimed_slot_ms = NULL, pending_slot_ms = ?3, \
+                 claimed_run_id = NULL, status = 'deferred_quiet', updated_at = ?4 \
+             WHERE bot_id = ?1 AND routine_id = ?2 AND last_claimed_slot_ms = ?3",
+            af_desk_db::rusqlite::params![bot_id, routine_id, slot_ms, now_ms],
+        )?;
+        Ok(())
+    });
+}
+
+/// Collects due routine slots while honoring `settings.automations.enabled`.
 pub fn collect_due_routine_slots_in_dir(
     db: &DeskDb,
     data_dir: &Path,
@@ -3708,6 +3727,17 @@ pub async fn run_routine_scheduler_tick(
     power_gate.refresh().await;
     let current_power = power_gate.power();
     if !current_power.check_full_wake() || current_power.current_epoch() != initial_epoch {
+        for slot in &due_slots {
+            if slot.trigger_source == "run_once_on_wake" {
+                restore_pending_run_once_on_wake_slot(
+                    &runtime.db,
+                    &slot.bot_id,
+                    &slot.routine_id,
+                    slot.slot_ms,
+                    now_millis(),
+                );
+            }
+        }
         return;
     }
     let mut interrupted = false;
@@ -3718,11 +3748,21 @@ pub async fn run_routine_scheduler_tick(
             .flatten()
             .ok_or(())
         else {
+            if slot.trigger_source == "run_once_on_wake" {
+                restore_pending_run_once_on_wake_slot(
+                    &runtime.db,
+                    &slot.bot_id,
+                    &slot.routine_id,
+                    slot.slot_ms,
+                    now_millis(),
+                );
+            }
             interrupted = true;
             break;
         };
         let slot_key = (slot.bot_id.clone(), slot.routine_id.clone());
         let slot_ms = slot.slot_ms;
+        let is_wake_once = slot.trigger_source == "run_once_on_wake";
         let rt = BotChatRuntime {
             db: Arc::clone(&runtime.db),
             state: Arc::clone(&runtime.state),
@@ -3746,6 +3786,14 @@ pub async fn run_routine_scheduler_tick(
                 .entry(slot_key)
                 .and_modify(|prev| *prev = (*prev).max(slot_ms))
                 .or_insert(slot_ms);
+        } else if is_wake_once {
+            restore_pending_run_once_on_wake_slot(
+                &runtime.db,
+                &slot_key.0,
+                &slot_key.1,
+                slot_ms,
+                now_millis(),
+            );
         }
     }
     if !interrupted {
@@ -5682,8 +5730,10 @@ mod tests {
             "paused": false,
             "promptMd": "wake ping",
         });
-        db.create_bot_routine(&bot_id, &meta)
+        let rt = db
+            .create_bot_routine(&bot_id, &meta)
             .expect("create routine");
+        let routine_id = rt["routineId"].as_str().expect("routineId").to_string();
 
         let mut s1 = RoutineSchedulerState::new(start_ms);
         let first = collect_due_routine_slots(&db, &mut s1, start_ms).expect("init tick");
@@ -5710,10 +5760,23 @@ mod tests {
             "restart at same time must execute 0 times"
         );
 
+        super::restore_pending_run_once_on_wake_slot(
+            &db,
+            &bot_id,
+            &routine_id,
+            after_100_missed,
+            after_100_missed + 1_000,
+        );
+        let mut s_retry = RoutineSchedulerState::new(after_100_missed + 2_000);
+        let retried = collect_due_routine_slots(&db, &mut s_retry, after_100_missed + 2_000)
+            .expect("retry wake tick");
+        assert_eq!(retried.len(), 1, "restored pending slot must re-fire once");
+        assert_eq!(retried[0].slot_ms, after_100_missed);
+
         let mut qh_meta = meta.clone();
         qh_meta["quietHours"] = json!({ "start": "00:00", "end": "23:59", "timezone": "UTC" });
         let qh_ms = after_100_missed + 5 * 60_000;
-        db.patch_bot_routine(&bot_id, "rt-wake", &qh_meta)
+        db.patch_bot_routine(&bot_id, &routine_id, &qh_meta)
             .expect("patch quiet hours");
         let mut s4 = RoutineSchedulerState::new(qh_ms);
         assert!(

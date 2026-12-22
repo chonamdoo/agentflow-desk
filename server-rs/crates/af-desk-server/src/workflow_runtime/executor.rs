@@ -593,11 +593,31 @@ impl WorkflowExecutor {
             pinned_skill_audit: skill_audit.clone(),
         };
 
-        let runner_res = self
-            .runner
-            .execute_step(&step_req)
+        let remaining_ms = claimed
+            .claim
+            .lease_expires_at
+            .saturating_sub(now_millis().max(req.now_ms));
+        let runner_res = if remaining_ms <= 0 {
+            Err(WorkflowStepRunError::deterministic(
+                "workflow_lease_expired_before_exec",
+                "Claimed workflow handoff lease expired before model execution started",
+            ))
+        } else {
+            match tokio::time::timeout(
+                Duration::from_millis(remaining_ms as u64),
+                self.runner.execute_step(&step_req),
+            )
             .await
-            .and_then(|res| res.validate_for_claim(expected_kind, claimed.claim.generation));
+            {
+                Ok(res) => res.and_then(|out| {
+                    out.validate_for_claim(expected_kind, claimed.claim.generation)
+                }),
+                Err(_) => Err(WorkflowStepRunError::uncertain(
+                    "turn_timeout",
+                    "Workflow step execution exceeded remaining claim lease",
+                )),
+            }
+        };
 
         let finish_now = now_millis().max(req.now_ms);
         match runner_res {
@@ -724,6 +744,66 @@ impl WorkflowExecutor {
         ready
     }
 
+    pub async fn recover_expired_unclaimed_handoffs(
+        &self,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<usize, DbError> {
+        let cap = limit.clamp(1, 100) as i64;
+        let db_exp = Arc::clone(&self.db);
+        let transitioned = run_db(&db_exp, move |db| {
+            db.with_conn(|conn| {
+                with_immediate_tx(conn, |tx| {
+                    let mut stmt = tx.prepare(
+                        "SELECT h.handoff_id, h.workflow_run_id, h.step_index \
+                         FROM workflow_handoffs h \
+                         JOIN workflow_runs r ON r.workflow_run_id = h.workflow_run_id \
+                         WHERE h.kind IN ('ai', 'review') \
+                           AND h.state IN ('queued', 'dispatched') \
+                           AND h.deadline_at <= ?1 \
+                           AND r.status = 'WAITING_HANDOFF' \
+                           AND h.step_index = r.current_step_index \
+                           AND NOT EXISTS ( \
+                             SELECT 1 FROM workflow_model_handoff_claims c \
+                             WHERE c.workflow_run_id = h.workflow_run_id \
+                               AND c.step_index = h.step_index \
+                               AND c.generation = h.generation \
+                           ) \
+                         ORDER BY h.deadline_at ASC LIMIT ?2",
+                    )?;
+                    let rows: Vec<(String, String, i64)> = stmt
+                        .query_map(params![now_ms, cap], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut count = 0usize;
+                    for (hid, rid, step_idx) in rows {
+                        let changed = tx.execute(
+                            "UPDATE workflow_handoffs SET state = 'expired', updated_at = ?2 \
+                             WHERE handoff_id = ?1 AND state IN ('queued', 'dispatched')",
+                            params![hid, now_ms],
+                        )?;
+                        if changed == 1 {
+                            tx.execute(
+                                "UPDATE workflow_runs \
+                                 SET status = 'NEEDS_YOU', state_seq = state_seq + 1, updated_at = ?2 \
+                                 WHERE workflow_run_id = ?1 AND status = 'WAITING_HANDOFF' AND current_step_index = ?3",
+                                params![rid, now_ms, step_idx],
+                            )?;
+                            count += 1;
+                        }
+                    }
+                    Ok(count)
+                })
+            })
+        })
+        .await?;
+        if transitioned > 0 {
+            sync_db_events_and_notify(&self.db, &self.realtime).await;
+        }
+        Ok(transitioned)
+    }
+
     pub async fn recover_stale_handoffs(
         &self,
         stale_before_ms: Option<i64>,
@@ -823,11 +903,24 @@ pub fn spawn_workflow_runtime(
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_WORKFLOW_STEPS));
     let in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
+    struct WorkflowInFlightGuard {
+        set: Arc<Mutex<HashSet<String>>>,
+        key: String,
+    }
+    impl Drop for WorkflowInFlightGuard {
+        fn drop(&mut self) {
+            self.set
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&self.key);
+        }
+    }
+
     let spawn_ready = |exec: &Arc<WorkflowExecutor>,
                        sem: &Arc<Semaphore>,
                        in_flight: &Arc<Mutex<HashSet<String>>>,
                        requests: Vec<ExecuteHandoffRequest>| {
-        for req in requests {
+        for mut req in requests {
             let key = format!("{}:{}", req.workflow_run_id, req.handoff_id);
             {
                 let mut set = in_flight.lock().unwrap_or_else(|p| p.into_inner());
@@ -839,12 +932,13 @@ pub fn spawn_workflow_runtime(
             let sem_c = Arc::clone(sem);
             let inflight_c = Arc::clone(in_flight);
             tokio::spawn(async move {
+                let _guard = WorkflowInFlightGuard {
+                    set: inflight_c,
+                    key,
+                };
                 let _permit = sem_c.acquire().await;
+                req.now_ms = now_millis();
                 let _ = exec_c.execute_handoff(req).await;
-                inflight_c
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&key);
             });
         }
     };
@@ -865,6 +959,9 @@ pub fn spawn_workflow_runtime(
         }
         let boot_now = now_millis();
         let _ = executor.recover_stale_handoffs(None, 100, boot_now).await;
+        let _ = executor
+            .recover_expired_unclaimed_handoffs(boot_now, 100)
+            .await;
         let ready = executor.list_ready_handoff_requests(50, boot_now).await;
         spawn_ready(&executor, &sem, &in_flight, ready);
 
@@ -889,6 +986,7 @@ pub fn spawn_workflow_runtime(
                     }
                     let now = now_millis();
                     let _ = executor.recover_stale_handoffs(Some(now), 100, now).await;
+                    let _ = executor.recover_expired_unclaimed_handoffs(now, 100).await;
                     let _ = crate::workflow_runtime::triggers::evaluate_workflow_triggers_tick(
                         &db,
                         &realtime,
@@ -908,10 +1006,15 @@ pub fn spawn_workflow_runtime(
                             if ev.seq > cursors.last_event_seq {
                                 cursors.last_event_seq = ev.seq;
                             }
-                            if crate::workflow_runtime::triggers::is_workflow_or_webhook_origin_event(
-                                &ev.event_type,
-                                &ev.payload,
-                            ) {
+                            if ev.event_type == "bot.chat.message"
+                                && ev
+                                    .payload
+                                    .get("conversationId")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|cid| {
+                                        cid.starts_with("wf-run-") || cid.starts_with("webhook-")
+                                    })
+                            {
                                 continue;
                             }
                             let origin_run = ev.payload.get("workflowRunId").and_then(Value::as_str);

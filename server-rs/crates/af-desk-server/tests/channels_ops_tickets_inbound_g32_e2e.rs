@@ -5569,3 +5569,72 @@ async fn webhook_real_runner_isolates_conversation_from_owner_default() {
     assert_eq!(owner_hits, 0);
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn webhook_in_flight_job_survives_periodic_recovery() {
+    let data_root = temp_data_dir("wh-inflight-keep");
+    let h = Harness::start_with_dir(data_root, true).await;
+    let db = Arc::new(h.db());
+    let now = af_desk_db::write::now_millis();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO external_connectors \
+             (id, kind, label, transport_mode, state, vault_ref, config_json_nonsecret, cursor_json, allowlist_json, created_at, updated_at) \
+             VALUES ('slack', 'slack', 'Slack Inflight', 'webhook', 'connected', 'vault:connector.slack.if', '{}', '{}', '{}', ?1, ?1)",
+            [now],
+        )?;
+        conn.execute(
+            "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, state, policy_epoch, created_at, updated_at) \
+             VALUES ('bot-if', 'bot-if', 'Bot If', 'specialist', 'assistant', ?1, 'active', 1, ?2, ?2)",
+            af_desk_db::rusqlite::params![af_desk_db::write::sha256_lower_hex(b"bot-if"), now],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_channel_bindings (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
+             VALUES ('bot-if', 'slack', 'owner_chat', 0, '{}', ?1, ?1)",
+            [now],
+        )?;
+        Ok(())
+    })
+    .expect("seed");
+    let key = "slack:slack:bot-if:dlv-if-1";
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO webhook_bot_wake_jobs \
+             (delivery_key, connector_id, bot_id, payload_json, taint_level, authority_ceiling, status, lease_owner, error_code, created_at, claimed_at, completed_at) \
+             VALUES (?1, 'slack', 'bot-if', '{}', 1, 1, 'claimed', 'worker-live', NULL, ?2, ?2, NULL)",
+            af_desk_db::rusqlite::params![key, now - 180_000],
+        )?;
+        Ok(())
+    })
+    .expect("insert claimed job");
+    let rt = Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let worker = af_desk_server::workflow_runtime::WebhookWakeWorker::new(
+        Arc::clone(&db),
+        Arc::clone(&rt),
+        Arc::new(RecordingWebhookRunner {
+            woken: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }),
+        "worker-live",
+    );
+    worker.mark_in_flight_for_test(key);
+    let recovered = worker
+        .recover_stale_wakes(now - 120_000, 10, now)
+        .await
+        .expect("recover check");
+    assert!(
+        recovered.is_empty(),
+        "in-flight job must not be killed by periodic recovery"
+    );
+    let status: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT status FROM webhook_bot_wake_jobs WHERE delivery_key = ?1",
+                [key],
+                |r| r.get(0),
+            )
+            .map_err(af_desk_db::migrate::DbError::from)
+        })
+        .expect("status");
+    assert_eq!(status, "claimed");
+    h.shutdown().await;
+}

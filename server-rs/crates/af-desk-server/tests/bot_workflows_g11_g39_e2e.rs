@@ -5233,3 +5233,66 @@ async fn workflow_real_runner_isolates_conversation_and_disables_deep_drill() {
     drop(db);
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn workflow_expired_unclaimed_handoff_transitions_to_needs_you() {
+    let h = TestHarness::start("exp-unclaimed", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-exp-uncl").await;
+    let wf_id = create_delegate_workflow(
+        &h,
+        &bot_id,
+        json!([
+            { "kind": "ai", "stepName": "exp_step", "goalPrompt": "Expires unclaimed", "outputKey": "out" }
+        ]),
+    )
+    .await;
+    let db = std::sync::Arc::new(h.open_db());
+    let rt = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let started = db
+        .start_bot_workflow_run_with_delegate_af(&bot_id, &wf_id, &json!({ "dryRun": false }))
+        .expect("start");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run")
+        .to_string();
+    let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("hid")
+        .to_string();
+    let now = now_millis();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE workflow_handoffs SET deadline_at = ?2 WHERE handoff_id = ?1",
+            af_desk_db::rusqlite::params![hid, now - 1_000],
+        )?;
+        Ok(())
+    })
+    .expect("expire unclaimed handoff");
+    let exec = af_desk_server::workflow_runtime::WorkflowExecutor::new(
+        std::sync::Arc::clone(&db),
+        std::sync::Arc::clone(&rt),
+        h.data_dir.join("bots"),
+        std::sync::Arc::new(ScriptedWorkflowRunner {
+            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            responder: std::sync::Arc::new(|req| {
+                Ok(af_desk_server::workflow_runtime::WorkflowStepResult::ai(
+                    req.generation,
+                    "never",
+                    json!({}),
+                ))
+            }),
+        }),
+        "exec-exp",
+    );
+    let moved = exec
+        .recover_expired_unclaimed_handoffs(now, 10)
+        .await
+        .expect("recover expired");
+    assert_eq!(moved, 1);
+    let trace = db.list_workflow_steps(&run_id).expect("trace");
+    assert_eq!(trace["workflowRun"]["status"], "NEEDS_YOU", "{trace}");
+    let h_state = trace["handoffs"][0]["state"].as_str().unwrap_or("");
+    assert_eq!(h_state, "expired");
+    drop(db);
+    h.shutdown().await;
+}
