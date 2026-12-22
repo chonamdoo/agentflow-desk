@@ -1021,3 +1021,153 @@ async fn backup_restore_pauses_automation_and_blocks_revoked_reuse() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+async fn start_server_binary(root: &Path, migrations: &Path) -> (Option<i32>, String, bool) {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let token_path = root.join("token.txt");
+    fs::write(&token_path, format!("{TOKEN}\n")).expect("write token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token");
+    }
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_af-desk-server"))
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .args(["--host", "127.0.0.1", "--port", "0", "--token-file"])
+        .arg(&token_path)
+        .arg("--lock-home")
+        .arg(root.join("lock"))
+        .arg("--data-dir")
+        .arg(root.join("data"))
+        .arg("--migrations-dir")
+        .arg(migrations)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn af-desk-server");
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().expect("stdout"))
+        .read_line(&mut ready)
+        .await
+        .expect("read ready line");
+    if !ready.is_empty() {
+        child.kill().await.expect("stop server");
+        return (None, String::new(), true);
+    }
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .await
+        .expect("read stderr");
+    let status = child.wait().await.expect("wait for server");
+    (status.code(), stderr, false)
+}
+
+#[tokio::test]
+async fn unknown_migration_stops_the_server_binary_before_any_database_write() {
+    use af_desk_db::test_support::{
+        FUTURE_MIGRATION, db_file_bytes, future_rows, migrations_dir, seed_crashed_newer_db,
+    };
+
+    let root = temp_root("unknown-migration-boot");
+    fs::create_dir_all(root.join("lock")).expect("lock dir");
+    fs::create_dir_all(root.join("data")).expect("data dir");
+    let db_path = root.join("data").join("agentflow.db");
+    let newer = seed_crashed_newer_db(&root, &db_path);
+    let before = db_file_bytes(&db_path);
+    assert!(before.1.as_ref().is_some_and(|wal| !wal.is_empty()));
+
+    for _ in 0..2 {
+        let (code, stderr, ready) = start_server_binary(&root, &migrations_dir()).await;
+        assert!(!ready, "older server must not become ready");
+        assert_eq!(
+            code,
+            Some(i32::from(af_protocol::host_mode::EXIT_UNKNOWN_MIGRATIONS)),
+            "{stderr}"
+        );
+        assert!(stderr.contains(FUTURE_MIGRATION), "{stderr}");
+        assert!(
+            before == db_file_bytes(&db_path),
+            "refused database changed"
+        );
+    }
+
+    let (_, _, ready) = start_server_binary(&root, &newer).await;
+    assert!(
+        ready,
+        "the server version that made the database must start"
+    );
+    assert_eq!(future_rows(&db_path, &newer), 3);
+
+    fs::write(&db_path, b"not a sqlite database").expect("corrupt database");
+    for suffix in ["-wal", "-shm"] {
+        let _ = fs::remove_file(format!("{}{suffix}", db_path.display()));
+    }
+    let (code, stderr, _) = start_server_binary(&root, &newer).await;
+    assert_eq!(code, Some(1), "other failures stay retryable: {stderr}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn unknown_migration_backup_is_refused_and_a_matching_backup_recovers_the_host() {
+    use af_desk_db::storage_maintenance::vacuum_into_verified_from_path;
+    use af_desk_db::test_support::{
+        FUTURE_MIGRATION, db_file_bytes, future_rows, migrations_dir, seed_crashed_newer_db,
+    };
+
+    let root = temp_root("unknown-migration-restore");
+    let home = root.join("home");
+    fs::create_dir_all(&home).expect("home");
+    let live = home.join("agentflow.db");
+    let newer = seed_crashed_newer_db(&root, &live);
+    let newer_backup = root.join("newer-backup.db");
+    vacuum_into_verified_from_path(&root.join("newer-live.sqlite"), &newer_backup)
+        .expect("newer backup");
+    let own = root.join("own.db");
+    drop(DeskDb::open(&own, Some(&migrations_dir())).expect("own database"));
+    let own_backup = root.join("own-backup.db");
+    vacuum_into_verified_from_path(&own, &own_backup).expect("own backup");
+
+    let live_before = db_file_bytes(&live);
+    let mut adopt = AdoptRestoredHostOptions::new(
+        home.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    );
+    adopt.lock_home = Some(root.join("lock"));
+    adopt.migrations_dir = Some(migrations_dir());
+    let err = adopt_restored_host(adopt).expect_err("adopt must refuse a newer database");
+    assert!(err.message.contains(FUTURE_MIGRATION), "{}", err.message);
+    assert!(
+        live_before == db_file_bytes(&live),
+        "adopt changed the database"
+    );
+
+    let restore = |backup: &Path| {
+        let mut opts = OfflineBackupRestoreOptions::new(home.clone(), backup.to_path_buf());
+        opts.lock_home = Some(root.join("lock"));
+        opts.migrations_dir = Some(migrations_dir());
+        restore_backup_offline(opts)
+    };
+    let backup_before = db_file_bytes(&newer_backup);
+    let err = restore(&newer_backup).expect_err("a newer backup must be refused");
+    assert!(err.message.contains(FUTURE_MIGRATION), "{}", err.message);
+    assert!(
+        backup_before == db_file_bytes(&newer_backup),
+        "refused backup changed"
+    );
+    assert_eq!(future_rows(&live, &newer), 3);
+
+    restore(&own_backup).expect("a matching backup replaces the newer database");
+    DeskDb::open(&live, Some(&migrations_dir())).expect("older server opens the restored database");
+    let _ = fs::remove_dir_all(&root);
+}
