@@ -22,7 +22,6 @@ import {
 } from "../src/components/bots/bot-board-projection.hot";
 import { BotCreateModal } from "../src/components/bots/bot-create-modal";
 import { BotPackGallery } from "../src/components/bots/bot-pack-gallery";
-import { BotTemplateLinkImport } from "../src/components/bots/bot-template-link-import";
 import type { BotTemplatesResponse } from "../src/components/bots/bot-templates-api";
 import { BotTemplatesModal } from "../src/components/bots/bot-templates-modal";
 import { type BotRosterItem, BotWorkspace } from "../src/components/bots/bot-workspace";
@@ -636,9 +635,23 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
     expect(collectPrimaryTextExcludingDiagnostics(container)).not.toMatch(PROHIBITED_PRIMARY_UI_RE);
 
     const linkRender = render(
-      <BotTemplateLinkImport open onPreviewReady={() => {}} onClose={() => {}} />,
+      <BotTemplatesModal
+        open
+        data={makeTemplatesData()}
+        onClose={() => {}}
+        onOpenBlankBot={() => {}}
+        onPreviewReady={() => {}}
+      />,
     );
-    expect(collectPrimaryTextExcludingDiagnostics(linkRender.container)).not.toContain("SHA-256");
+    const linkModal = within(linkRender.container);
+    fireEvent.click(linkModal.getByTestId("templates-from-link-toggle"));
+    const linkPanel = linkModal.getByTestId("bot-import-panel");
+    expect(within(linkPanel).getByTestId("from-a-link-panel")).toBeTruthy();
+    expect(within(linkPanel).getByLabelText("선택적 무결성 해시")).toBeTruthy();
+    expect(linkPanel.textContent).toContain("안전 모드로 검토한 뒤 추가합니다");
+    expect(linkPanel.textContent).not.toContain("SHA-256");
+    expect(linkPanel.textContent).not.toMatch(PROHIBITED_PRIMARY_UI_RE);
+    linkRender.unmount();
 
     const onOpenCreateBot = vi.fn();
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
