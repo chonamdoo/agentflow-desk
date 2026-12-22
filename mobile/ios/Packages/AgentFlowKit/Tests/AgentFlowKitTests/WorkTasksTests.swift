@@ -195,7 +195,7 @@ final class WorkTasksTests: XCTestCase {
         )
         XCTAssertEqual(try detail("questionOpen").context, "두 곳의 자료가 있어요")
         XCTAssertEqual(try detail("sendOpen").review, .send(WorkSend(
-            account: "홍보 채널", recipients: ["#launch"], subject: "신청 안내", body: "내일 10시에 신청을 엽니다.", threadId: "thread-1"
+            account: "홍보 메일", recipients: ["press@example.com", "partner@example.com"], subject: "신청 안내", body: "내일 10시에 신청을 엽니다.", threadId: "thread-1"
         )))
         XCTAssertEqual(try detail("sendCheckOpen").review, .send(WorkSend(
             account: "홍보 채널", recipients: ["#launch"], subject: nil, body: "내일 10시에 신청을 엽니다.", threadId: nil
@@ -485,6 +485,24 @@ final class WorkTasksTests: XCTestCase {
         XCTAssertTrue(screen.press("work-task-resume-t-dev"))
         XCTAssertFalse(screen.press("work-task-resume-t-dev"))
         await waitForScreen("다시 시작한 작업") { model.board?.tasks[2].status == .running }
+        XCTAssertEqual(desk.server.requests(resume).count, 1)
+    }
+
+    func testResumingATaskThatAlreadyEndedSaysSoAndReadsTheListAgain() async throws {
+        let desk = try await ScreenActionDesk()
+        replyWithSessions(desk)
+        desk.server.reply(resume, status: 409, #"{"error":{"code":"task_already_done","message":"The work task is already complete"}}"#)
+        let model = WorkTasksModel()
+        let ui = ui(desk, model)
+        model.bind(ui.binding(pmSessionId: "s-pm"), repository: ui.repository, viewing: "s-pm")
+        await waitForScreen("목록") { model.board != nil }
+        let loads = desk.server.requests(list).count
+        desk.server.reply(list, tasksJSON(paused: false))
+        model.resume(try XCTUnwrap(model.board?.tasks.first { $0.id == "t-dev" }))
+        await waitForScreen("이미 끝난 작업") { model.errorMessage == "이미 끝난 작업이에요." }
+        XCTAssertEqual(model.board?.tasks[2].canResume, false)
+        XCTAssertNil(model.resumingTaskId)
+        XCTAssertEqual(desk.server.requests(list).count, loads + 1)
         XCTAssertEqual(desk.server.requests(resume).count, 1)
     }
 
