@@ -399,6 +399,15 @@ fn claimed_session_row_on_conn(
     conn: &Connection,
     claim: &WorktreeRetirementClaim,
 ) -> Result<ClaimedSessionRow, DbError> {
+    let still_claimed = claimed_paths()
+        .iter()
+        .any(|entry| entry.token == claim.token);
+    if !still_claimed {
+        return Err(conflict(
+            "worktree_retiring",
+            "Worktree retirement claim is no longer active",
+        ));
+    }
     let row: Option<(
         Option<String>,
         Option<String>,
@@ -487,6 +496,34 @@ fn claimed_session_row_on_conn(
         updated_at,
         pr,
     })
+}
+
+fn ensure_claim_finishable_on_conn(
+    conn: &Connection,
+    claim: &WorktreeRetirementClaim,
+    row: &ClaimedSessionRow,
+) -> Result<(), DbError> {
+    let retire_state = WorktreeRetireState::from_db(&row.retire_state_raw);
+    if retire_state != claim.initial_retire_state
+        && matches!(
+            retire_state,
+            WorktreeRetireState::Missing | WorktreeRetireState::Replaced
+        )
+    {
+        return Err(conflict(
+            "worktree_binding_mismatch",
+            "Worktree retirement state changed before completion",
+        ));
+    }
+    let recorded = recorded_identity_on_conn(conn, &claim.session_id, &claim.worktree_path)?;
+    if recorded.as_deref() != Some(claim.verified_fingerprint.as_str()) {
+        return Err(conflict(
+            "worktree_identity_mismatch",
+            "Recorded worktree fingerprint changed before completion",
+        ));
+    }
+    get_session_on_conn(conn, &claim.session_id)?.validate_wire_role()?;
+    Ok(())
 }
 
 fn is_shared_worktree_on_conn(
@@ -1241,50 +1278,26 @@ impl DeskDb {
         let ClaimIntentKind::Ttl { cutoff } = &claim.intent_kind else {
             return Ok(());
         };
-        let row = self.with_conn(|conn| claimed_session_row_on_conn(conn, claim))?;
-        ensure_ttl_eligible(
-            WorktreeRetireState::from_db(&row.retire_state_raw),
-            &row.updated_at,
-            row.pr.as_deref(),
-            cutoff,
-        )
+        self.with_conn(|conn| {
+            let row = claimed_session_row_on_conn(conn, claim)?;
+            ensure_ttl_eligible(
+                WorktreeRetireState::from_db(&row.retire_state_raw),
+                &row.updated_at,
+                row.pr.as_deref(),
+                cutoff,
+            )?;
+            ensure_claim_finishable_on_conn(conn, claim, &row)
+        })
     }
 
     pub fn finish_worktree_retirement(
         &self,
         claim: &WorktreeRetirementClaim,
     ) -> Result<SessionRecord, DbError> {
-        let still_claimed = claimed_paths()
-            .iter()
-            .any(|entry| entry.token == claim.token);
-        if !still_claimed {
-            return Err(conflict(
-                "worktree_retiring",
-                "Worktree retirement claim is no longer active",
-            ));
-        }
         let now = now_iso();
         self.with_write_tx(|tx| {
-            let retire_state_raw = claimed_session_row_on_conn(tx, claim)?.retire_state_raw;
-            let retire_state = WorktreeRetireState::from_db(&retire_state_raw);
-            if retire_state != claim.initial_retire_state
-                && matches!(
-                    retire_state,
-                    WorktreeRetireState::Missing | WorktreeRetireState::Replaced
-                )
-            {
-                return Err(conflict(
-                    "worktree_binding_mismatch",
-                    "Worktree retirement state changed before completion",
-                ));
-            }
-            let recorded = recorded_identity_on_conn(tx, &claim.session_id, &claim.worktree_path)?;
-            if recorded.as_deref() != Some(claim.verified_fingerprint.as_str()) {
-                return Err(conflict(
-                    "worktree_identity_mismatch",
-                    "Recorded worktree fingerprint changed before completion",
-                ));
-            }
+            let row = claimed_session_row_on_conn(tx, claim)?;
+            ensure_claim_finishable_on_conn(tx, claim, &row)?;
             let affected = tx.execute(
                 "UPDATE sessions \
                  SET worktree_removed_at = ?2, \
@@ -1302,7 +1315,7 @@ impl DeskDb {
                     now,
                     claim.project_id,
                     claim.db_worktree_path,
-                    retire_state_raw,
+                    row.retire_state_raw,
                     i64::from(claim.requires_desk_created())
                 ],
             )?;
@@ -1313,7 +1326,6 @@ impl DeskDb {
                 ));
             }
             let updated = get_session_on_conn(tx, &claim.session_id)?;
-            updated.validate_wire_role()?;
             let updated_val = serialize_session_record_value(&updated)?;
             append_event_on_conn(
                 tx,
@@ -2769,6 +2781,32 @@ mod tests {
             fixture.set_session_column(&owner, column, original);
             assert_eq!(fixture.recheck_code(&claim), None, "{column} restored");
         }
+    }
+
+    #[test]
+    fn ttl_recheck_refuses_a_recorded_fingerprint_changed_after_the_claim() {
+        let fixture = Fixture::new();
+        let owner = fixture.desk_created_session();
+        fixture.archive(&owner);
+        let claim = fixture.ttl_claim(&owner);
+        let recorded = fixture.recorded(&owner).expect("recorded");
+
+        fixture.set_identity(&owner, &format!("{recorded}-changed"));
+        assert_eq!(
+            fixture.recheck_code(&claim),
+            Some("worktree_identity_mismatch")
+        );
+        assert!(matches!(
+            fixture.db.finish_worktree_retirement(&claim),
+            Err(DbError::Conflict {
+                code: "worktree_identity_mismatch",
+                ..
+            })
+        ));
+        assert!(!fixture.is_detached(&owner));
+
+        fixture.set_identity(&owner, &recorded);
+        assert_eq!(fixture.recheck_code(&claim), None);
     }
 
     #[test]
