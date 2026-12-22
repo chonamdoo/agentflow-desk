@@ -316,11 +316,11 @@
 
 소유자 결정 3과 ADR-0035 §5·`CONTRACTS.md` §28에 따라 Mac 앱(`experiments/desk-gpui/`)에서 화면이 존재하는 7개 미배선·보류 표면을 서버 정본 능력 표지(`unavailable(disabled)`)로 가립니다(`bots.routine_run_once_on_wake`·`automations.extended_guards`·`channels.webhook_bot_wake`는 Mac 앱에 해당 화면이 없어 해당 없음). 코드·DB 열·설정 키는 지우지 않으며, 효과 여정이 통과하는 후속 PR(PR17 이후)에서 표지를 켭니다.
 
-워크플로의 AI·검토·위임 단계(`bots.workflow_handoff_steps`, ADR-0035 §5.1 (L186))는 조건부 표시이므로 아래 표에 넣지 않습니다. 현재 서버 표지 행(`server-rs/crates/af-desk-server/src/capability/bots.rs`)의 상태는 `available`입니다.
+워크플로의 AI·검토·위임 단계(`bots.workflow_handoff_steps`, ADR-0035 §5.1 (L186))는 단계마다 표시 규칙이 달라 아래 표에 넣지 않습니다. 현재 서버 표지 행(`server-rs/crates/af-desk-server/src/capability/bots.rs`)의 상태는 `available`입니다.
 
-- `gpui-id:wf-add-step-palette`의 `ai`·`review`·`delegate_af` 추가 칩은 표지가 `available`일 때 모두 보입니다.
-- 표지가 `unavailable(disabled)`이거나 능력 목록을 받지 못하면 세 칩을 모두 숨기고, 세 단계의 추가 요청도 반영하지 않습니다.
-- 칩이 보여도 실행 가능을 뜻하지 않습니다. 서버는 `server-rs/crates/af-desk-server/src/features/af_cli/delegation.rs:1261–1262`에서 `ai`·`review`를 항상 실행 불가로, `delegate_af`를 표지가 `available`일 때만 실행 가능으로 판정합니다.
+- 단계 추가 팔레트(`gpui-id:wf-add-step-palette`)는 표지가 `available`일 때만 `delegate_af` 칩을 표시하고 추가를 허용합니다. `ai`·`review`는 표지 상태와 무관하게 칩을 숨기고 추가 요청도 무시합니다.
+- 표지가 `unavailable`(사유 무관)이거나 능력 목록을 받지 못하면 `delegate_af`도 칩을 숨기고 추가 요청을 무시합니다. 이미 저장된 세 종류의 단계는 표지 상태 때문에 지우거나 바꾸지 않으며, 편집 후 저장해도 유지합니다.
+- 칩 표시나 저장된 단계의 유지가 실행 가능을 뜻하지는 않습니다. 서버는 `server-rs/crates/af-desk-server/src/features/af_cli/delegation.rs:1261–1262`에서 `ai`·`review`를 항상 실행 불가로, `delegate_af`를 표지가 `available`일 때만 실행 가능으로 판정합니다.
 - 승인은 완료가 아닙니다.
 
 | 기능 | 능력 표지 ID | 숨긴 선택자 | ADR §5 근거 | 상태 |
