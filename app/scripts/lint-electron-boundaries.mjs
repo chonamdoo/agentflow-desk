@@ -50,6 +50,12 @@ const REMEDIATION = Object.freeze({
 
 const LAYER_ROOTS = ["apps/web/src"];
 
+const SSOT_JSON_DATA_FILES = new Set([
+  "../design/tokens/preview.json",
+  "../design/tokens/web-shell.json",
+  "../design/ui/agentflow/assets/profiles/names.json",
+]);
+
 function parserFilenameFor(relPosix) {
   const ext = extname(relPosix).toLowerCase();
   if (ext === ".tsx" || ext === ".jsx" || ext === ".ts" || ext === ".js") return relPosix;
@@ -416,7 +422,11 @@ function extractModuleReferences(ast, ctx) {
   const refs = [];
   walkEstree(ast.program, (node) => {
     if (node.type === "ImportDeclaration" && typeof node.source?.value === "string") {
-      refs.push({ specifier: node.source.value, offset: node.source.start ?? node.start ?? 0 });
+      refs.push({
+        specifier: node.source.value,
+        offset: node.source.start ?? node.start ?? 0,
+        importDeclaration: node,
+      });
       return;
     }
     if (
@@ -544,7 +554,39 @@ function checkRendererSpecifier(relPosix, rawSpecifier) {
   return null;
 }
 
+function isJsonImportAttribute(attr) {
+  const key = attr?.key?.type === "Identifier" ? attr.key.name : attr?.key?.value;
+  return key === "type" && attr?.value?.value === "json";
+}
+
+function isVerifiedSsotJsonDataRef(relPosix, ref, rootDir) {
+  const declaration = ref.importDeclaration;
+  if (!rootDir || !declaration || declaration.phase != null) return false;
+  const attributes = declaration.attributes ?? [];
+  if (!Array.isArray(attributes) || !attributes.every(isJsonImportAttribute)) return false;
+  const target = resolveRelativeSpecifier(relPosix, ref.specifier);
+  if (!SSOT_JSON_DATA_FILES.has(target)) return false;
+  const depth = relPosix.split("/").length - 1;
+  if (ref.specifier !== `${"../".repeat(depth)}${target}`) return false;
+  const importerPath = resolve(rootDir, relPosix);
+  const dataPath = resolve(rootDir, target);
+  try {
+    if (realpathSync(importerPath) !== importerPath || realpathSync(dataPath) !== dataPath) {
+      return false;
+    }
+    if (!statSync(dataPath).isFile()) return false;
+    JSON.parse(readFileSync(dataPath, "utf8"));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function scanSourceForElectronBoundaries(source, relPosix) {
+  return scanRendererSource(source, relPosix);
+}
+
+function scanRendererSource(source, relPosix, rootDir = null) {
   const normalizedRel = relPosix.replaceAll("\\", "/");
   if (!isRendererFile(normalizedRel)) return [];
 
@@ -571,7 +613,7 @@ export function scanSourceForElectronBoundaries(source, relPosix) {
   const refs = extractModuleReferences(ast, ctx);
   for (const ref of refs) {
     const match = checkRendererSpecifier(normalizedRel, ref.specifier);
-    if (match) {
+    if (match && !isVerifiedSsotJsonDataRef(normalizedRel, ref, rootDir)) {
       const pos = positionAt(source, ref.offset);
       violations.push({
         ruleId: match.ruleId,
@@ -695,7 +737,7 @@ export function scanElectronBoundaries(options = {}) {
   const violations = [];
   for (const { fullPath, relPosix } of files) {
     const raw = readFileSync(fullPath, "utf8");
-    violations.push(...scanSourceForElectronBoundaries(raw, relPosix));
+    violations.push(...scanRendererSource(raw, relPosix, rootDir));
   }
 
   const sorted = sortViolations(violations);
