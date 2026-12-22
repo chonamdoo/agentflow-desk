@@ -5705,7 +5705,7 @@ async fn next_pass_after_saving(setting: &str, limits: &Value) -> Value {
             env.af.set_diff(
                 &env.pid,
                 "main",
-                &"a".repeat(40),
+                "a".repeat(40),
                 Ok(format!(
                     "{}{}",
                     single_file_patch("src/a.rs"),
