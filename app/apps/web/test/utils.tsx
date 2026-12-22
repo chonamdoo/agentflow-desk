@@ -17,7 +17,7 @@ export function ClientWrapper({ children }: { children: ReactNode }) {
     () =>
       new QueryClient({
         defaultOptions: {
-          queries: { retry: false },
+          queries: { retry: false, gcTime: Number.POSITIVE_INFINITY },
           mutations: { retry: false },
         },
       }),
