@@ -2794,6 +2794,117 @@ mod tests {
         }
     }
 
+    #[test]
+    fn declared_feature_flags_match_what_each_feature_does_today() {
+        let home = std::env::temp_dir().join(format!("af-declared-{}", uuid::Uuid::new_v4()));
+        for skills in [
+            ".claude/skills",
+            ".codex/skills",
+            ".gemini/antigravity-cli/skills",
+        ] {
+            let skill = home.join(skills).join("probe");
+            std::fs::create_dir_all(&skill).expect("skill dir");
+            std::fs::write(skill.join("SKILL.md"), "---\nname: probe\n---\n").expect("skill");
+        }
+        for (path, switched_off) in [
+            (
+                ".claude/settings.json",
+                r#"{"skillOverrides":{"probe":"off"}}"#,
+            ),
+            (
+                ".codex/config.toml",
+                "[[skills.config]]\nname = \"probe\"\nenabled = false\n",
+            ),
+        ] {
+            std::fs::write(home.join(path), switched_off).expect("switch");
+        }
+        let skills =
+            crate::agent_instructions::discover_agent_skills_with_overrides(&home, None, None);
+        let hooks = crate::agent_instructions::discover_hooks_with_sources(&home, None, None, None);
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(skills.iter().any(|skill| skill["enabled"] == true));
+
+        let db =
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db");
+        let coordinator = crate::subagent_control::SubagentControlCoordinator::default();
+        for provider in SupportedProvider::ALL {
+            let id = provider.id();
+            let declared = provider.descriptor().capabilities;
+            assert_eq!(
+                skills
+                    .iter()
+                    .any(|skill| skill["provider"] == id && skill["enabled"] == false),
+                declared.skill_switches,
+                "{id} skills"
+            );
+            assert_eq!(
+                hooks["sources"]
+                    .as_array()
+                    .expect("hook sources")
+                    .iter()
+                    .any(|source| source["provider"] == id),
+                declared.hooks,
+                "{id} hooks"
+            );
+
+            let session = db
+                .create_session(
+                    &json!({"provider": id, "cwd": "/tmp"}),
+                    af_desk_db::UsageInitiatorKind::Owner,
+                )
+                .expect("create session")
+                .0;
+            assert_eq!(session.provider, id);
+            let refused = db
+                .create_live_session_user_question_unless_estopped(
+                    &af_desk_db::CreateLiveSessionQuestionInput {
+                        session_id: &session.id,
+                        turn_id: "turn-1",
+                        request_id: "request-1",
+                        title: "title",
+                        body: "body",
+                        questions: &[json!({
+                            "id": "q1",
+                            "question": "Which?",
+                            "options": [{"label": "A"}, {"label": "B"}],
+                        })],
+                    },
+                )
+                .expect_err("the session has no turn to attach a question to");
+            let unsupported = matches!(
+                refused,
+                af_desk_db::DbError::Conflict {
+                    code: "unsupported_provider",
+                    ..
+                }
+            );
+            assert_eq!(
+                !unsupported, declared.interactive_question,
+                "{id} question: {refused:?}"
+            );
+
+            assert_eq!(
+                coordinator.register_local_agent_handle(
+                    crate::subagent_control::SubagentTargetBinding {
+                        project_id: None,
+                        session_id: session.id.clone(),
+                        parent_thread_id: "root".to_string(),
+                        turn_id: "turn-1".to_string(),
+                        item_id: "item-1".to_string(),
+                        child_thread_id: "child-1".to_string(),
+                        provider: id.to_string(),
+                        task_id: "task-1".to_string(),
+                        execution_gen: 0,
+                    },
+                    crate::subagent_control::claude_control_channel().0,
+                ),
+                declared.subagent_stop,
+                "{id} subagent stop"
+            );
+        }
+    }
+
     #[cfg(not(feature = "synthetic-provider"))]
     #[test]
     fn default_server_build_excludes_synthetic_provider() {

@@ -1498,6 +1498,16 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
         .filter_map(|p| p["id"].as_str())
         .collect();
     assert_eq!(snap_ids, all_ids);
+    for provider in SupportedProvider::ALL {
+        let path = format!("/api/providers/{}/history", provider.id());
+        let (status, body) = http_req(port, Method::GET, &path, None).await;
+        let expected = if provider.descriptor().capabilities.history_hide {
+            StatusCode::OK
+        } else {
+            StatusCode::CONFLICT
+        };
+        assert_eq!(status, expected, "{path}: {body}");
+    }
 
     for (provider, dto) in SupportedProvider::ALL
         .into_iter()
