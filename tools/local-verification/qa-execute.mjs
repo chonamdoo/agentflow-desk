@@ -266,7 +266,7 @@ function receiptProbes(context) {
     receipts:{[digest('run-a')]:digest(JSON.stringify([envelope.payload,envelope.signature]))}}
   return contractProbes(context,{file,test,kind:'receipt_binding',valid:'current',
     invalid:['reissued','revoked','other_run','other_base','failure'],
-    corrupt:text=>text.replace('return receipts[id]===receiptId(envelope)','return true'),
+    corrupt:text=>text.replace('return receipts[id] === receiptId(envelope)','return true'),
     observe:(path,value)=>{
       const folder=mkdtempSync(join(context.scratch,'receipt-'))
       try {
