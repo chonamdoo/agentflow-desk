@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PATCH_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NAME_STATUS_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(any(test, feature = "test-support"))]
 const MAX_REVPARSE_BYTES: usize = 1024;
 pub const MAX_VIOLATIONS_IN_RECEIPT: usize = 50;
 
@@ -301,6 +302,7 @@ pub async fn commit_diff(
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn resolve_head_commit(repo: &Path) -> Option<String> {
     let out = run_git(
         repo,
