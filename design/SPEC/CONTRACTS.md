@@ -1319,7 +1319,7 @@ gates:
 
 ### 23.1 Desk 서버의 판 배치와 자동 복귀 (`#2575`, 상위 `#2564`)
 
-> **초안. 소유자 승인 전이고 구현 전이다.** 구현은 `#2574`(모르는 DB 거절)와 `#2576`(호스트 명령)이 한다. 그 전까지 §38의 수동 배포가 그대로 적용된다.
+> **승인됨(2026-12-22). 구현 전이다.** 소유자가 `#2599`의 초안과 결정 6가지를 승인했다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2575#issuecomment-7946845525), `#2575#issuecomment-7946845525`). ① 이 절과 §38의 5번을 정식 계약으로 한다. ② DB를 바꾼 판을 확정한 뒤에는 옛 백업으로 되돌리지 않는다. ③ 서버가 멈춘 동안 모바일 알림이 오지 않는 것을 받아들인다. ④ GCP에 배포할 때마다 IAP SSH 방화벽 규칙을 잠깐 열고 끝나면 닫는다. ⑤ DB 구조가 같으면 `#2574`의 거절 기능이 없는 옛 판으로도 자동 복귀한다. ⑥ `deploy`는 `main`에서 만든 더 새 판만 받는다. 선행 `#2574`(모르는 DB 거절)는 PR `#2603`으로 병합됐다. `#2576`(호스트 명령), `#2577`(배포 결과 API), `#2578`(배포 결과 화면)은 아직 구현 전이다. 구현될 때까지 §38의 수동 배포가 그대로 적용된다.
 
 위의 배치는 `af`의 것이다. 이 절은 **Linux VM의 Desk 서버**(`af-desk-server`)만 다룬다. Mac 앱과 모바일 앱, `af` 자체의 판 교체는 다루지 않는다. 모델을 부르지 않으므로 어느 프로바이더를 써도 결과가 같다. 배포 코드는 프로바이더와 모델 이름을 읽지 않는다.
 
@@ -1418,9 +1418,13 @@ gates:
 | `rollback --restore-db`: `fallback.backup`이 있다. 확정했거나 복귀한 뒤에는 비어 있다 | `restore_not_allowed` |
 | 끝나지 않은 배포가 없다 | `deploy_in_progress` |
 | `af status --all --board`에서 진행 중인 run이 0건이다. 읽지 못하면 0건으로 보지 않는다 | `active_runs` |
-| `deploy`: DB에 적용된 마이그레이션을 새 판이 모두 안다. `#2574`와 같이 이름이나 해시 하나가 맞으면 아는 것이다(`server-rs/crates/af-desk-db/src/migrate.rs:474`). 서버를 멈추기 전에 먼저 거르는 확인이다 | `unknown_migration` |
+| `deploy`: DB에 적용된 마이그레이션을 새 판이 모두 안다. 판정은 `#2574`와 똑같고 아래에 적는다. 서버를 멈추기 전에 먼저 거르는 확인이다 | `unknown_migration` |
 | 백업을 둘 공간이 DB 크기의 2배보다 크다 | `insufficient_space` |
 
+- **`unknown_migration`의 판정은 `#2574`와 똑같다.** 서버가 여는 DB를 배포 명령이 거절하지 않고, 서버가 거절하는 DB를 배포 명령이 통과시키지 않는다. 판정 함수는 `unknown_migrations`(`server-rs/crates/af-desk-db/src/migrate.rs:318`) 하나를 함께 쓴다. 서버는 `reject_unknown_migrations`(`server-rs/crates/af-desk-db/src/migrate.rs:278`)를 거쳐 이 함수를 부른다. 새 권한이나 자동 동작은 없다.
+  - 이름이 새 판의 목록에 있으면 아는 것이다. 폐기된 마이그레이션 6개(`RETIRED_MIGRATIONS`, `server-rs/crates/af-desk-db/src/migrate.rs:17-24`)도 아는 것으로 본다.
+  - 이름이 없는 옛 줄(`name IS NULL`)은 세지 않는다.
+  - 이름이 바뀐 마이그레이션은 해시로 찾되 하나씩만 짝지운다. 이미 이름으로 맞은 마이그레이션의 해시는 다시 쓰지 않는다.
 - 확인과 멈춤 사이에 run이 시작될 수 있다. 그래서 서버를 멈춘 뒤 다시 세고, 0건이 아니면 취소한다.
 - 세션과 봇의 진행 중인 턴은 배포를 막지 않는다. 일반 재시작과 같이 끊기고 기존 부팅 복구가 정리한다. `hostctl`은 시작 전에 이 사실을 출력한다.
 - 서버가 멈췄다는 것은 유닛의 `MainPID`가 0, `<home>/desk.server.lock`의 소유 프로세스가 없음, 포트 4317·4327을 듣는 프로세스가 없음을 모두 뜻한다. **증명하지 못하면** `starting`을 기록하기 전에는 취소하고, 기록한 뒤에는 `server-hold`를 둔 채 멈춘다(`stop_failed`).
@@ -1445,7 +1449,7 @@ gates:
 | 다르다 | 같거나 다르다 | 멈춤(`migration_present`) |
 
 - **구조 지문**은 `sqlite_master`의 `type`, `name`, `tbl_name`, `sql`(`sqlite_`로 시작하는 이름 제외), `PRAGMA user_version`, `__drizzle_migrations`의 이름과 해시를 정렬해 만든 SHA-256이다. 언제나 서버를 멈춘 뒤에 잰다.
-- 목록만 비교하면 부족하다. 서버는 마이그레이션 없이도 표와 열을 만든다(`server-rs/crates/af-desk-db/src/migrate.rs:252`의 `finish_schema`).
+- 목록만 비교하면 부족하다. 서버는 마이그레이션 없이도 표와 열을 만든다(`server-rs/crates/af-desk-db/src/migrate.rs:352`의 `finish_schema`).
 - **알려진 한계.** 세 표는 기동할 때가 아니라 처음 쓸 때 생긴다: `conversation_recall_audit`(`server-rs/crates/af-desk-db/src/conversation_recall.rs:729`), `runner_stream_checkpoints`·`runner_stream_digests`(`server-rs/crates/af-desk-db/src/write_realtime.rs:229`). 새 판에서 처음 쓰이면 지문이 달라져 자동 복귀 대신 멈춘다. 안전한 쪽으로 틀린다. 비교에 예외를 두지 않는다. `#2576` 전에 세 표를 `finish_schema`에서 만들게 옮기면 없어진다.
 - 자동 복귀는 배포 하나에 **한 번**이다. 돌아간 판도 120초 안에 확정되지 않으면 멈춘다(`return_failed`). 그래서 두 판을 오가지 않는다.
 - 자동으로 DB를 복원하지 않는다.
@@ -2804,7 +2808,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
      - `(제품, 플랫폼, 채널, 현재 빌드 버전)`이 모두 일치하는 공식 배포 정보만 비교한다. 비-SemVer(`"dev"`, `"unknown"`, 빈 값)·피드 미설정·출처 불명·오프라인·채널 불일치·기기별 미배포 시 `updateAvailable = false`이며 "최신 버전" 또는 "설치 가능"으로 표시하지 않는다.
      - `error != null`이면 직전 캐시가 있어도 오류 상태를 우선 표시하고 설치/적용 버튼을 숨긴다. 진행 중 중복 요청은 차단하고 늦은 응답은 시퀀스/요청 ID로 버린다.
      - 상태 표시는 미확인(조회 전/미설정) · 조회 실패/오프라인 · 스토어 단계적 미배포 · 설치 완료(재기동·재로딩 뒤 실행 중 버전 재확인 후에만)를 구분한다. "나중에"는 현재 실행 세션의 해당 버전에만 숨기며 설정에서 즉시 해제할 수 있어야 한다.
-5. **Desk 서버의 배포 결과 (`#2575` 초안, 소유자 승인 전. 구현은 `#2577`·`#2578`).**
+5. **Desk 서버의 배포 결과 (`#2575`, 2026-12-22 소유자 승인. 구현 전: `#2577`·`#2578`).**
    - 배포와 복귀는 §23.1의 호스트 명령으로만 한다. `app.self_update`는 계속 `disabled`이고 `POST /api/updates/{install,restart,rollback}`은 계속 `503`이다. `canRollback`도 `false`를 유지한다. 웹에 설치와 되돌리기 버튼을 만들지 않는다.
    - 결과는 새 읽기 전용 경로 `GET /api/updates/deployment`가 준다. 결정 1의 `GET /api/updates` 21개 키는 바꾸지 않는다. 소유자 세션만 읽는다. 모바일과 `qa:node` 토큰은 `403 forbidden`이다.
    - 표지 `updates.server_deployment`로 이 경로를 닫는다(§28의 정적 라우트 게이트). `#2577`이 기본 `disabled`(`503 capability_unavailable`)로 등록하고, `#2578`이 실제 VM의 기록부터 화면까지 이어진 것을 확인한 뒤 연다. 그 전에는 화면에서 숨긴다.
@@ -3971,7 +3975,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ## 52. 배포 뒤 문제 감지와 되돌리기: 고객 프로젝트 (`#2564`, `#2566`)
 
-> **승인됨(2026-12-22).** 소유자가 커밋 `27a4fde10`의 §52를 승인했다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2566#issuecomment-7940914031)). 승인한 것은 이 절의 계약과 새 GitHub 쓰기 하나다. 공장 루프는 `gh pr revert <번호> --draft`로 되돌리기 PR 초안을 만들 수 있다. 병합과 초안 해제는 사람이 한다. 문구를 다듬는 것은 이 승인 안에 있다. **권한, 자동 동작, 사람이 결정하는 범위가 달라지면 다시 승인을 받는다.** `#2567` 이후의 구현은 이 계약이 `main`에 병합된 뒤 시작한다. 승인 뒤에 더한 판정 규칙은 모르는 것을 "확인 못 함"이나 사람 확인으로 두는 쪽만 골랐다. 권한과 자동 동작은 늘지 않고 사람이 정하는 것은 줄지 않는다. 근거, 대안 비교, 뒤로 미룬 제안은 [설계 노트](notes/post-deploy-rollback.md)에 있다. Desk 서버 자체의 복귀는 `#2575`에서 정한다.
+> **승인됨(2026-12-22).** 소유자가 커밋 `27a4fde10`의 §52를 승인했다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2566#issuecomment-7940914031)). 승인한 것은 이 절의 계약과 새 GitHub 쓰기 하나다. 공장 루프는 `gh pr revert <번호> --draft`로 되돌리기 PR 초안을 만들 수 있다. 병합과 초안 해제는 사람이 한다. 문구를 다듬는 것은 이 승인 안에 있다. **권한, 자동 동작, 사람이 결정하는 범위가 달라지면 다시 승인을 받는다.** `#2567` 이후의 구현은 이 계약이 `main`에 병합된 뒤 시작한다. 승인 뒤에 더한 판정 규칙은 모르는 것을 "확인 못 함"이나 사람 확인으로 두는 쪽만 골랐다. 권한과 자동 동작은 늘지 않고 사람이 정하는 것은 줄지 않는다. 근거, 대안 비교, 뒤로 미룬 제안은 [설계 노트](notes/post-deploy-rollback.md)에 있다. Desk 서버 자체의 복귀는 2026-12-22에 승인된 §23.1과 §38의 5번을 따른다(`#2575`).
 
 ### 52.1 범위와 원칙
 
@@ -4264,9 +4268,9 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 `§52`를 추가했다. 공장 루프가 병합 뒤 신호를 보고, 실패하면 멈추고, 모델 없이 `gh pr revert`로 되돌리기 PR 초안을 만든다. Claude, Codex, agy, 앞으로 추가되는 프로바이더에서 같게 동작하도록 판정 입력에서 프로바이더를 뺐다. §7.7의 닫힌 `af` 동사 집합은 바꾸지 않았고, GitHub 접근 문장에 새 쓰기 예외 하나를 적었다. 소유자가 2026-12-22에 커밋 `27a4fde10`의 §52와 `gh pr revert --draft` 쓰기를 승인했다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2566#issuecomment-7940914031)). 그 뒤에는 시험으로 판정할 수 있게 규칙을 채웠다: 신호별 통과와 실패, 마이그레이션 경로, 비교에 쓰는 읽기, 조건 6개의 판정법. 모르는 것은 "확인 못 함"이나 사람 확인으로 둔다. 권한과 자동 동작은 늘지 않는다. `limits` 저장 경로에 소유자 검사가 없다는 사실과 `#2568`이 더할 검사를 적고, `§28`에 `factory.regression_watch`를 적었다. 권한, 자동 동작, 사람이 결정하는 범위를 바꾸려면 다시 승인을 받는다. 모델은 `post_merge_watch_model`(615,624상태, 4,020,264전이에서 반례 0, 순환 0, 도달 27/27, 변이 44/44)이다.
 
-### 2026-12-22 · #2575 (#2564) Desk 서버의 판 배치와 자동 복귀 계약 초안
+### 2026-12-22 · #2575 (#2564) Desk 서버의 판 배치와 자동 복귀 계약
 
-§23.1을 새로 쓰고 §38에 5번을 더했다. **소유자 승인 전 초안이고 제품 코드는 0줄이다.** 판 디렉터리와 `current` 링크, `server-hold`, 배포 기록의 전이, 확정 조건(120초 안에 같은 프로세스가 연속 3회), DB 구조가 같을 때만 하는 한 번의 자동 복귀, 멈춤에서 사람이 고를 수 있는 것, 배포 결과의 읽기 전용 응답(표지 `updates.server_deployment`, 기본 `disabled`)을 정했다. `app.self_update`는 `disabled`를 유지한다. 1라운드 리뷰(`#2599`)를 반영해 돌아갈 판·구조 지문·백업을 `fallback` 한 묶음으로 합치고 `rollback`의 경로를 하나로 줄였다. 더 옛 판의 `deploy` 거절, 멈춤을 증명하지 못했을 때의 처리, 복원 순서(`boot-hold` 먼저), 부팅 때의 복구 순서, `afdesk` 사용자로 실행할 명령을 정했다. 2라운드 리뷰를 반영해 확정할 때도 백업을 비우고, 멈춤에서 시작한 복귀는 항상 `boot-hold`로 띄우고, 끝나지 않은 배포 중의 `resume`을 거절했다. 형식 모델 `design/model/src/bin/server_release_model.rs`(`design/model/server_release_output.txt`): 3,577,970상태·9,104,080전이와 803,569상태·2,050,206전이·반례 0·순환 0·도달 가능성 23/23·변이 36/36. 영향 이슈는 `#2574`, `#2576`, `#2577`, `#2578`이다.
+§23.1을 새로 쓰고 §38에 5번을 더했다. **소유자가 2026-12-22에 `#2599`의 초안과 결정 6가지를 승인했다**([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2575#issuecomment-7946845525), `#2575#issuecomment-7946845525`. 6가지는 §23.1 머리에 있다). **구현 전이고 제품 코드는 0줄이다.** 선행 `#2574`는 PR `#2603`으로 병합됐고 `#2576`, `#2577`, `#2578`은 구현 전이다. 판 디렉터리와 `current` 링크, `server-hold`, 배포 기록의 전이, 확정 조건(120초 안에 같은 프로세스가 연속 3회), DB 구조가 같을 때만 하는 한 번의 자동 복귀, 멈춤에서 사람이 고를 수 있는 것, 배포 결과의 읽기 전용 응답(표지 `updates.server_deployment`, 기본 `disabled`)을 정했다. `app.self_update`는 `disabled`를 유지한다. 1라운드 리뷰(`#2599`)를 반영해 돌아갈 판·구조 지문·백업을 `fallback` 한 묶음으로 합치고 `rollback`의 경로를 하나로 줄였다. 더 옛 판의 `deploy` 거절, 멈춤을 증명하지 못했을 때의 처리, 복원 순서(`boot-hold` 먼저), 부팅 때의 복구 순서, `afdesk` 사용자로 실행할 명령을 정했다. 2라운드 리뷰를 반영해 확정할 때도 백업을 비우고, 멈춤에서 시작한 복귀는 항상 `boot-hold`로 띄우고, 끝나지 않은 배포 중의 `resume`을 거절했다. 형식 모델 `design/model/src/bin/server_release_model.rs`(`design/model/server_release_output.txt`): 3,577,970상태·9,104,080전이와 803,569상태·2,050,206전이·반례 0·순환 0·도달 가능성 23/23·변이 36/36. 영향 이슈는 `#2574`, `#2576`, `#2577`, `#2578`이다.
 
 ### 2026-12-22 · #2421 (#2358) 직접 API 바인딩 저장의 키·단가 검사와 정책 조회의 단가 부재 응답
 

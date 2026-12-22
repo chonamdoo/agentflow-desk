@@ -93,6 +93,7 @@ import {
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { isViewOnlyReason, VIEW_ONLY_CHANGE_REASON, VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
+import { useBotConversationSendStore, useBotSendPending } from "@/stores/bot-conversation-send";
 import {
   useBotConversationStopLocked,
   useBotConversationStopStore,
@@ -710,34 +711,6 @@ const BOT_WORKSPACE_COMMANDS: ReadonlyArray<BotSlashEntry> = [
     kind: "command",
   },
 ];
-
-const uploadRequests = new WeakMap<
-  readonly ComposerAttachment[],
-  { key: string; clientMessageId: string }
->();
-
-function prepareBotUpload(
-  files: readonly ComposerAttachment[],
-  botId: string,
-  text: string,
-  material?: MaterialRef,
-  modelSelection?: BotModelSelection | null,
-): BotUpload {
-  const key = JSON.stringify([
-    botId,
-    text,
-    material,
-    modelSelection
-      ? [modelSelection.provider, modelSelection.accountId, modelSelection.model]
-      : null,
-  ]);
-  let request = uploadRequests.get(files);
-  if (request?.key !== key) {
-    request = { key, clientMessageId: roomRequestId() };
-    uploadRequests.set(files, request);
-  }
-  return { clientMessageId: request.clientMessageId, attachments: toInputAttachments([...files]) };
-}
 
 function canEditBotPrompt(epoch: number) {
   return epoch === getComposerDraftAuthEpoch() && !draftsLocked(useConnectionStore.getState());
@@ -1451,14 +1424,6 @@ export function BotWorkspace({
   const [roomStartedAt] = useState<number>(() => Date.now());
   const snapshotHostMode = useOptionalSnapshotData((s) => s.hostMode ?? "normal", "normal");
 
-  useEffect(() => {
-    if (runBusy) {
-      setRunBusyStartedAt((prev) => prev ?? Date.now());
-    } else {
-      setRunBusyStartedAt(null);
-    }
-  }, [runBusy]);
-
   const streamingMessageId = streamingChatMessage?.messageId ?? null;
   useEffect(() => {
     if (streamingMessageId) {
@@ -1565,6 +1530,14 @@ export function BotWorkspace({
     [orderedBots, effectiveBotId],
   );
   const activeBotId = activeBot?.botId ?? null;
+  const sendBusy = useBotSendPending(activeBotId) || runBusy;
+  useEffect(() => {
+    if (sendBusy) {
+      setRunBusyStartedAt((prev) => prev ?? Date.now());
+    } else {
+      setRunBusyStartedAt(null);
+    }
+  }, [sendBusy]);
   const authEpoch = useBotDraftStore((state) => state.authEpoch);
   const [claimedHandle, setClaimedHandle] = useState<BotDraftHandle | null>(null);
   useLayoutEffect(() => {
@@ -1640,7 +1613,6 @@ export function BotWorkspace({
     void selectedView;
     if (promptEpoch !== draftEpoch) {
       setPromptEpoch(draftEpoch);
-      useBotDraftStore.getState().purgeAll();
     }
     setStarterUndo(null);
   }, [activeBotId, selectedView, draftEpoch, promptEpoch]);
@@ -1665,7 +1637,7 @@ export function BotWorkspace({
 
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const changesLocked = estopActive || viewOnly;
-  const runPromptInputDisabled = promptLocked || changesLocked || runBusy;
+  const runPromptInputDisabled = promptLocked || changesLocked || sendBusy;
   const canEditRunPrompt = () =>
     !runPromptInputDisabled &&
     !useConnectionStore.getState().viewOnly &&
@@ -1706,7 +1678,7 @@ export function BotWorkspace({
     botSendLocked ||
     disconnected ||
     changesLocked ||
-    runBusy ||
+    sendBusy ||
     Boolean(controlledBotId && controlledBotId !== activeBotId);
   const activeBotModelScopeKey =
     selectedView === "bot" && activeBotId && !promptLocked
@@ -1725,9 +1697,15 @@ export function BotWorkspace({
     activeBotModelScopeKey && botModelSelectionState?.scopeKey === activeBotModelScopeKey
       ? botModelSelectionState.value
       : null;
+  const failedModelSelection = activeBotDraftEntry?.failedSend?.modelSelection;
   useLayoutEffect(() => {
-    setBotModelSelectionState((prev) => (prev?.scopeKey === activeBotModelScopeKey ? prev : null));
-  }, [activeBotModelScopeKey]);
+    setBotModelSelectionState((prev) => {
+      if (prev?.scopeKey === activeBotModelScopeKey) return prev;
+      return activeBotModelScopeKey && failedModelSelection
+        ? { scopeKey: activeBotModelScopeKey, value: failedModelSelection }
+        : null;
+    });
+  }, [activeBotModelScopeKey, failedModelSelection]);
   const handleBotModelChange = useCallback(
     (targetScopeKey: string, next: BotModelSelection | null) => {
       if (
@@ -1741,8 +1719,9 @@ export function BotWorkspace({
         return;
       }
       setBotModelSelectionState(next ? { scopeKey: targetScopeKey, value: next } : null);
+      useBotDraftStore.getState().writeFailedSendModel(activeHandle, next ?? undefined);
     },
-    [draftEpoch],
+    [activeHandle, draftEpoch],
   );
 
   const prevFocusBotTriggerRef = useRef(focusBotTrigger);
@@ -2138,7 +2117,7 @@ export function BotWorkspace({
   const activeBotIdForStop = activeBot?.botId ?? null;
   const activeBotStopMessageId =
     liveBotProgress?.messageId?.trim() || scopedStreamingChatMessage?.messageId?.trim() || null;
-  const hasActiveBotAnswer = Boolean(scopedStreamingChatMessage || liveBotProgress || runBusy);
+  const hasActiveBotAnswer = Boolean(scopedStreamingChatMessage || liveBotProgress || sendBusy);
   const botStopPending = useBotConversationStopLocked(
     activeBotIdForStop,
     stopConversationId,
@@ -3399,7 +3378,7 @@ export function BotWorkspace({
       streamingMessageLength ||
       liveProgressPhase ||
       liveProgressLabel ||
-      runBusy
+      sendBusy
     ) {
       scrollBotChatToBottom();
     }
@@ -3412,7 +3391,7 @@ export function BotWorkspace({
     streamingMessageLength,
     liveProgressPhase,
     liveProgressLabel,
-    runBusy,
+    sendBusy,
     scrollBotChatToBottom,
   ]);
 
@@ -3473,8 +3452,6 @@ export function BotWorkspace({
     scrollBotChatToBottom();
     requestAnimationFrame(scrollBotChatToBottom);
     const submittedBotId = activeBot.botId;
-    const submittedHandle = activeHandle;
-    const submittedDraft = runPrompt;
     const attachedBotMaterial = botMaterialRef;
     const submittedModelEntry =
       activeBotModelScopeKey && botModelSelectionState?.scopeKey === activeBotModelScopeKey
@@ -3483,27 +3460,33 @@ export function BotWorkspace({
     const submittedModelSelection = submittedModelEntry?.value;
     setBotMaterialBlocked(null);
     const material = attachedBotMaterial ? toWireMaterialRef(attachedBotMaterial) : undefined;
+    const retryKey = JSON.stringify([material, submittedModelSelection]);
+    const clientMessageId =
+      live.failedSend?.key === retryKey ? live.failedSend.clientMessageId : roomRequestId();
     const upload = botFiles?.length
-      ? prepareBotUpload(botFiles, submittedBotId, trimmed, material, submittedModelSelection)
+      ? { clientMessageId, attachments: toInputAttachments([...botFiles]) }
       : undefined;
-    const submitToken =
-      attachedBotMaterial && !upload ? null : useBotDraftStore.getState().beginSubmit(activeHandle);
+    const submitToken = useBotDraftStore.getState().beginSubmit(activeHandle);
+    if (!submitToken) return;
+    const sendToken = useBotConversationSendStore
+      .getState()
+      .beginSend(submittedBotId, clientMessageId);
+    if (sendToken === null) return;
     setPendingStarter(null);
     setStarterUndo(null);
     setSlashDismissedAt(null);
-    const restoreSubmittedDraft = () => {
-      if (
-        !submitToken ||
-        draftEpoch !== getComposerDraftAuthEpoch() ||
-        useConnectionStore.getState().auth === "unauthorized"
-      ) {
-        return;
-      }
-      useBotDraftStore.getState().restoreFailedSubmit(submitToken);
+    const restoreSubmittedDraft = (error: string | null) => {
+      useBotConversationSendStore.getState().endSend(sendToken);
+      useBotDraftStore.getState().restoreFailedSubmit(submitToken, {
+        error,
+        key: retryKey,
+        clientMessageId,
+        modelSelection: submittedModelSelection,
+      });
     };
     const handleSendOutcome = (outcome: unknown) => {
       if (outcome === false) {
-        restoreSubmittedDraft();
+        restoreSubmittedDraft(null);
         return;
       }
       if (outcome && typeof outcome === "object" && "ok" in outcome) {
@@ -3514,7 +3497,7 @@ export function BotWorkspace({
           statusCode?: number;
         };
         if (!res.ok) {
-          restoreSubmittedDraft();
+          restoreSubmittedDraft(res.error ?? null);
           const materialReason = attachedBotMaterial ? classifyMaterialApiError(res) : null;
           if (attachedBotMaterial && materialReason) {
             setBotMaterialBlocked({
@@ -3527,14 +3510,11 @@ export function BotWorkspace({
           return;
         }
       }
+      useBotConversationSendStore.getState().endSend(sendToken);
       if (submittedModelEntry) {
         setBotModelSelectionState((prev) => (prev === submittedModelEntry ? null : prev));
       }
       if (attachedBotMaterial) {
-        const currentEntry = useBotDraftStore.getState().readDraft(submittedHandle);
-        if (!upload && currentEntry?.text === submittedDraft) {
-          useBotDraftStore.getState().clearDraftWithHandle(submittedHandle);
-        }
         setBotMaterialBlocked(null);
         const liveBotMaterial = botMaterialRefRef.current;
         if (
@@ -3557,13 +3537,13 @@ export function BotWorkspace({
           : attachedBotMaterial
             ? onRunBot(submittedBotId, trimmed, undefined, material)
             : onRunBot(submittedBotId, trimmed);
-    } catch {
-      restoreSubmittedDraft();
+    } catch (err) {
+      restoreSubmittedDraft(err instanceof Error ? err.message : null);
       return;
     }
     if (result && typeof (result as PromiseLike<unknown>).then === "function") {
-      void (result as PromiseLike<unknown>).then(handleSendOutcome, () => {
-        restoreSubmittedDraft();
+      void (result as PromiseLike<unknown>).then(handleSendOutcome, (err: unknown) => {
+        restoreSubmittedDraft(err instanceof Error ? err.message : null);
       });
     } else {
       handleSendOutcome(result);
@@ -4173,7 +4153,7 @@ export function BotWorkspace({
               chronologicalRuns.length === 0 &&
               !streamingChatMessage &&
               !liveBotProgress &&
-              !runBusy ? (
+              !sendBusy ? (
                 <div
                   className={`${AF_SURFACE_WELL} flex flex-col items-center justify-center gap-1.5 px-4 py-8 text-center text-xs text-muted-foreground`}
                 >
@@ -4568,7 +4548,7 @@ export function BotWorkspace({
                           testId="bot-chat-working-card"
                         />
                       </li>
-                    ) : runBusy ? (
+                    ) : sendBusy ? (
                       <li
                         key={`working-${activeBot.botId}-busy`}
                         data-testid="bot-chat-working"
@@ -4714,7 +4694,7 @@ export function BotWorkspace({
                     lang={lang}
                     material={botMaterialRef}
                     blocked={botMaterialBlocked}
-                    busy={runBusy}
+                    busy={sendBusy}
                     onUnlink={() => {
                       setBotMaterialBlocked(null);
                       onChangeBotMaterialRef?.(null);
@@ -5122,7 +5102,7 @@ export function BotWorkspace({
                                 (activeBot.status === "paused" &&
                                   !isPausedAllowedLocalCommand(runPrompt))
                               }
-                              aria-label={runBusy ? "전송 중..." : "보내기"}
+                              aria-label={sendBusy ? "전송 중..." : "보내기"}
                               className="ds-press"
                             />
                           )}
