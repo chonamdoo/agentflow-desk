@@ -80,7 +80,6 @@ import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.repository.UpdatesRepository
-import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
@@ -346,7 +345,7 @@ class UpdatesSettingsViewModelAndUiTest {
         }
     }
 
-    private class FakeWorkspace : Workspace {
+    private class FakeWorkspace : TestWorkspace {
         var edits = 0
         var note: suspend (ProjectQuery.Note) -> Result<ProjectRecord> = { Result.success(ProjectRecord.Note("")) }
         override suspend fun record(host: HostProfile, project: String, query: ProjectQuery) = note(query as ProjectQuery.Note)

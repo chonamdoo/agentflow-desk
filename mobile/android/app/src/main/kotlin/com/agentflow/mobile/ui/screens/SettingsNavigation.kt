@@ -167,7 +167,7 @@ internal fun QuietRangeDialog(prefs: DevicePrefsState, dismiss: () -> Unit, save
 }
 
 @Composable
-private fun PreferenceDialog(
+internal fun PreferenceDialog(
     title: String,
     enabled: Boolean,
     close: () -> Unit,

@@ -3,6 +3,7 @@ package com.agentflow.mobile.e2e
 import android.net.Uri
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
@@ -21,6 +22,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ActivityScenario
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.MainActivity
@@ -56,6 +58,7 @@ import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
 import com.agentflow.mobile.data.repository.RoomOutbox
 import com.agentflow.mobile.data.repository.RoomRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionParityRepositoryImpl
+import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.PersonalAssistResult
 import com.agentflow.mobile.domain.repository.SessionExpiry
@@ -66,6 +69,7 @@ import com.agentflow.mobile.personal.DeviceSelectedContactReader
 import com.agentflow.mobile.personal.SelectedContactReadResult
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.LastChat
+import com.agentflow.mobile.ui.screens.AnswerToneSettings
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
@@ -76,6 +80,7 @@ import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
+import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.io.File
 import java.nio.file.Files
 import java.security.Security
@@ -135,6 +140,10 @@ class AndroidWiringServerTest {
         val sessions = ProjectSessionRepositoryImpl(hosts, api)
         val parity = SessionParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
         val personal = PersonalAssistRepositoryImpl(hosts, registry, expiry, NetworkModule.providePersonalAssistApi(retrofit))
+        val workspace = WorkspaceViewModel(
+            WorkspaceRepository(hosts, registry, NetworkModule.provideWorkspaceApi(retrofit), expiry) { error("Unexpected note") },
+            DevicePrefs(RuntimeEnvironment.getApplication()),
+        )
         val rooms = RoomRepositoryImpl(
             hosts,
             api,
@@ -314,6 +323,40 @@ class AndroidWiringServerTest {
         sqlite.outputStream.bufferedWriter().use { it.write(sql) }
         val output = sqlite.inputStream.bufferedReader().readText()
         check(sqlite.waitFor() == 0) { output }
+    }
+
+    @Test
+    fun theRealServerSavesThePhonesAnswerToneAndRefusesAReadonlyPhone() {
+        val owner = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val refused = Device(pairedToken(MobileScope.MOBILE_READONLY), MobileScope.MOBILE_STANDARD.wire)
+        var device by mutableStateOf(refused)
+        compose.setContent {
+            AgentFlowTheme {
+                key(device) {
+                    AnswerToneSettings(device.host, device.workspace, writable = true)
+                }
+            }
+        }
+        fun saved() = call("GET", "/api/settings")["responseStyle"]?.jsonObject
+        fun shown(text: String) = compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
+        fun writeTone(text: String) {
+            await { compose.onAllNodesWithTag("answer-tone").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("answer-tone").performClick()
+            compose.onNodeWithTag("answer-tone-custom").performScrollTo().performClick()
+            compose.onNodeWithTag("answer-tone-text").performScrollTo().performTextReplacement(text)
+            compose.onNodeWithText("저장").performClick()
+        }
+        val before = saved()
+        writeTone("핵심부터 짧게")
+        await { shown("Mac에서 바꿔 주세요.") }
+        assertEquals(before, saved())
+
+        compose.runOnIdle { device = owner }
+        compose.waitForIdle()
+        writeTone("핵심부터 짧게")
+        await { shown("내가 적은 말투로 답해요.") && !shown("원하는 말투") }
+        assertEquals("custom", saved()!!.text("preset"))
+        assertEquals("핵심부터 짧게", saved()!!.text("customText"))
     }
 
     @Test

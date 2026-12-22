@@ -10,6 +10,8 @@ import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.CatalogTool
 import com.agentflow.mobile.domain.repository.InstalledTool
+import com.agentflow.mobile.domain.repository.AnswerTone
+import com.agentflow.mobile.domain.repository.AnswerTonePreset
 import com.agentflow.mobile.domain.repository.ChannelPairingsOverview
 import com.agentflow.mobile.domain.repository.ChannelTicket
 import com.agentflow.mobile.domain.repository.ImageEngine
@@ -32,6 +34,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import retrofit2.Response
@@ -206,6 +209,26 @@ class WorkspaceRepository @Inject constructor(
         }
     }
 
+    private suspend fun changedSettings(binding: HostBinding, patch: JsonObject): JsonObject {
+        val response = api.updateSettings(binding, patch)
+        if (response.code() == 403) {
+            response.errorBody()?.close()
+            throw Rejected("이 기기에서는 바꿀 수 없어요. Mac에서 바꿔 주세요.")
+        }
+        response.value()
+        return api.settings(binding).value()
+    }
+
+    override suspend fun answerTone(host: HostProfile) = request(host) { binding -> answerTone(api.settings(binding).value()) }
+
+    override suspend fun changeAnswerTone(host: HostProfile, tone: AnswerTone) = request(host, write = true) { binding ->
+        val saved = answerTone(changedSettings(binding, answerTonePatch(tone)))
+        if (saved == null || saved.preset != tone.preset || (tone.preset == AnswerTonePreset.CUSTOM && saved.customText != tone.customText)) {
+            throw Rejected("말투가 저장되지 않았어요. 다시 확인해 주세요.")
+        }
+        saved
+    }
+
     override suspend fun edit(host: HostProfile, change: WorkspaceEdit) = request(host, write = true) { binding ->
         when (change) {
             is WorkspaceEdit.Add -> api.create(binding, buildJsonObject {
@@ -267,6 +290,20 @@ class WorkspaceRepository @Inject constructor(
                 DAILY_ALERT
             }
         }
+    }
+}
+
+internal fun answerTone(settings: JsonObject): AnswerTone? {
+    val style = settings["responseStyle"] as? JsonObject ?: return null
+    val wire = (style["preset"] as? JsonPrimitive)?.contentOrNull
+    val preset = AnswerTonePreset.entries.firstOrNull { it.wire == wire } ?: return null
+    return AnswerTone(preset, (style["customText"] as? JsonPrimitive)?.contentOrNull.orEmpty())
+}
+
+internal fun answerTonePatch(tone: AnswerTone) = buildJsonObject {
+    putJsonObject("responseStyle") {
+        put("preset", tone.preset.wire)
+        if (tone.preset == AnswerTonePreset.CUSTOM) put("customText", tone.customText)
     }
 }
 
