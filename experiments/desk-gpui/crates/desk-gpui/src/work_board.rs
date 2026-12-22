@@ -148,9 +148,9 @@ fn flag(value: &Value, key: &str) -> bool {
     value.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
-fn epoch_ms(value: &Value, key: &str) -> Option<i64> {
-    text(value, key)
-        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(&raw).ok())
+pub(crate) fn epoch_ms(raw: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
         .map(|at| at.timestamp_millis())
 }
 
@@ -180,6 +180,7 @@ pub struct WorkTask {
     ended_ms: Option<i64>,
     elapsed_ms: Option<i64>,
     pub can_resume: bool,
+    pub parent_archived: bool,
     pub request: Option<WorkRequestRef>,
 }
 
@@ -218,10 +219,11 @@ impl WorkTask {
             model: text(value, "model").unwrap_or_default(),
             session_id: text(value, "sessionId"),
             run_id: text(value, "runId"),
-            started_ms: epoch_ms(value, "startedAt"),
-            ended_ms: epoch_ms(value, "endedAt"),
+            started_ms: text(value, "startedAt").as_deref().and_then(epoch_ms),
+            ended_ms: text(value, "endedAt").as_deref().and_then(epoch_ms),
             elapsed_ms: value.get("elapsedMs").and_then(Value::as_i64),
             can_resume: flag(value, "canResume"),
+            parent_archived: flag(value, "parentArchived"),
             request: value.get("request").and_then(|request| {
                 Some(WorkRequestRef {
                     id: text(request, "id")?,
@@ -230,6 +232,14 @@ impl WorkTask {
             }),
             id,
         })
+    }
+
+    pub fn list_from_wire(values: &[Value]) -> Vec<Self> {
+        values.iter().filter_map(Self::from_wire).collect()
+    }
+
+    pub fn start_is_unknown(&self) -> bool {
+        self.reason.as_deref() == Some("start_unknown")
     }
 
     pub fn detail(&self) -> String {
@@ -277,13 +287,17 @@ impl WorkTask {
             Some(ended) => self.elapsed_ms.unwrap_or(ended - started),
             None => now_ms - started,
         };
-        let minutes = elapsed.max(0) / 60_000;
-        Some(match (minutes / 60, minutes % 60) {
-            (0, 0) => "1분 미만".to_string(),
-            (0, minutes) => format!("{minutes}분"),
-            (hours, 0) => format!("{hours}시간"),
-            (hours, minutes) => format!("{hours}시간 {minutes}분"),
-        })
+        Some(duration_ko(elapsed))
+    }
+}
+
+pub(crate) fn duration_ko(elapsed_ms: i64) -> String {
+    let minutes = elapsed_ms.max(0) / 60_000;
+    match (minutes / 60, minutes % 60) {
+        (0, 0) => "1분 미만".to_string(),
+        (0, minutes) => format!("{minutes}분"),
+        (hours, 0) => format!("{hours}시간"),
+        (hours, minutes) => format!("{hours}시간 {minutes}분"),
     }
 }
 

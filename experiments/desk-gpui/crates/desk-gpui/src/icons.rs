@@ -51,6 +51,7 @@ pub enum IconName {
     Pencil,
     Link,
     Trash,
+    Archive,
     Calendar,
     History,
     Dots,
@@ -58,7 +59,7 @@ pub enum IconName {
 }
 
 impl IconName {
-    pub const ALL: [IconName; 42] = [
+    pub const ALL: [IconName; 43] = [
         IconName::Home,
         IconName::Folder,
         IconName::File,
@@ -97,6 +98,7 @@ impl IconName {
         IconName::Pencil,
         IconName::Link,
         IconName::Trash,
+        IconName::Archive,
         IconName::Calendar,
         IconName::History,
         IconName::Dots,
@@ -153,6 +155,7 @@ impl IconName {
             IconName::Pencil => "icons/pencil.svg",
             IconName::Link => "icons/link.svg",
             IconName::Trash => "icons/trash.svg",
+            IconName::Archive => "icons/archive.svg",
             IconName::Calendar => "icons/calendar.svg",
             IconName::History => "icons/history.svg",
             IconName::Dots => "icons/dots.svg",
@@ -202,6 +205,7 @@ impl IconName {
             IconName::Pencil => include_bytes!("../../../assets/icons/pencil.svg"),
             IconName::Link => include_bytes!("../../../assets/icons/link.svg"),
             IconName::Trash => include_bytes!("../../../assets/icons/trash.svg"),
+            IconName::Archive => include_bytes!("../../../assets/icons/archive.svg"),
             IconName::Calendar => include_bytes!("../../../assets/icons/calendar.svg"),
             IconName::History => include_bytes!("../../../assets/icons/history.svg"),
             IconName::Dots => include_bytes!("../../../assets/icons/dots.svg"),

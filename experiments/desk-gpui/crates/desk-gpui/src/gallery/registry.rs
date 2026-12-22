@@ -86,6 +86,12 @@ screens! {
         frame: Center,
         required: [Typical, Blocked, LongText],
     },
+    WorkArchive => {
+        key: "modal.work-archive",
+        entries: fixtures::work_archive::ENTRIES,
+        frame: Modal,
+        required: [Typical, Dense, Blocked, LongText],
+    },
     ProjectHeader => {
         key: "project.header",
         entries: fixtures::project_header::ENTRIES,
@@ -615,7 +621,7 @@ navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
 });
 
 navigation_table!(ProjectTab, PROJECT_TABS, project_tab_screens, {
-    Chat => [ThreadComposer, ThreadWorkingCard, TodoList, WorkChatCards, WorkPanel, WorkRequests],
+    Chat => [ThreadComposer, ThreadWorkingCard, TodoList, WorkArchive, WorkChatCards, WorkPanel, WorkRequests],
     TasksPr => [],
     Qa => [QaPane, QaBrowserPanel],
 });

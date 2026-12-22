@@ -635,6 +635,8 @@ pub mod work_panel_layout {
     pub const DRAFT_MIN_WIDTH: f32 = 240.0;
     pub const DRAFT_PICTURE_HEIGHT: f32 = 120.0;
     pub const SEND_LABEL_WIDTH: f32 = 72.0;
+    pub const ARCHIVE_CARD_WIDTH: f32 = 520.0;
+    pub const ARCHIVE_LIST_HEIGHT: f32 = 320.0;
 }
 
 pub mod thread_layout {

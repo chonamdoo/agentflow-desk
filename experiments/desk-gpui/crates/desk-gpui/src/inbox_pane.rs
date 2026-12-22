@@ -30,6 +30,8 @@ use crate::ui_components::{
     explain_bot_approval_reason_ko, explain_inbox_approval_reason_ko,
     render_approval_reason_callout,
 };
+use crate::work_board::duration_ko;
+use crate::work_panel::{lane_text, one_line_text, secondary_text};
 use crate::work_request::is_work_request_id;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -140,6 +142,23 @@ impl InboxItemView {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkRequestPlace {
+    pub project: String,
+    pub task: String,
+    pub asked_ms: Option<i64>,
+}
+
+impl WorkRequestPlace {
+    fn line(&self) -> String {
+        [self.project.as_str(), self.task.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
 pub fn filter_open_inbox_items(items: Vec<InboxItemView>) -> Vec<InboxItemView> {
     items.into_iter().filter(|item| item.is_open()).collect()
 }
@@ -205,6 +224,7 @@ pub struct InboxPane {
     pub selected_bot_question_options: HashMap<String, String>,
     pub question_metas: HashMap<String, SessionQuestionMeta>,
     pub malformed_question_ids: HashSet<String>,
+    work_places: HashMap<String, WorkRequestPlace>,
     pub question_drafts: SessionQuestionDraftStore,
     pub attach_retry: AttachRetryState,
     pub active_filter: InboxFilter,
@@ -243,6 +263,7 @@ impl InboxPane {
             selected_bot_question_options: HashMap::new(),
             question_metas: HashMap::new(),
             malformed_question_ids: HashSet::new(),
+            work_places: HashMap::new(),
             question_drafts: SessionQuestionDraftStore::default(),
             attach_retry: AttachRetryState::default(),
             active_filter: InboxFilter::All,
@@ -293,6 +314,10 @@ impl InboxPane {
         self.question_metas = metas;
         let open_refs: Vec<&SessionQuestionMeta> = self.question_metas.values().collect();
         self.question_drafts.retain_open(&open_refs);
+    }
+
+    pub fn set_work_places(&mut self, places: HashMap<String, WorkRequestPlace>) {
+        self.work_places = places;
     }
 
     pub fn set_malformed_question_ids(&mut self, ids: HashSet<String>) {
@@ -773,9 +798,15 @@ impl Render for InboxPane {
                         .child(render_bot_approval_inbox_card(ix, card, self, palette, cx)),
                 );
             }
-            for (ix, item) in filtered.iter().enumerate() {
-                queue_col = queue_col.child(render_inbox_row(ix, item.clone(), self, palette, cx));
+            let (work_requests, others): (Vec<_>, Vec<_>) = filtered
+                .into_iter()
+                .partition(InboxItemView::is_work_request);
+            for (ix, item) in others.into_iter().enumerate() {
+                queue_col = queue_col.child(render_inbox_row(ix, item, self, palette, cx));
             }
+            queue_col = queue_col.when(!work_requests.is_empty(), |col| {
+                col.child(render_work_requests(work_requests, self, palette, cx))
+            });
             list_col = list_col.child(
                 div()
                     .flex_1()
@@ -1003,7 +1034,6 @@ fn render_inbox_detail(
     let question_meta = pane.question_meta_for(&item).cloned();
     let is_malformed_question = pane.is_malformed_question(&item) && question_meta.is_none();
     let is_session_question = question_meta.is_some() || is_malformed_question;
-    let work_request = item.is_work_request();
     let attach_retry_target = pane.attach_retry_target_for(&item);
     let can_attach_retry =
         is_open && attach_retry_target.is_some() && !is_busy && !pane.gate_blocked;
@@ -1382,10 +1412,6 @@ fn render_inbox_detail(
                         "자동 검증으로 기록된 항목입니다. 다시 붙이기로 워커 연결 제한을 해제할 수 있습니다."
                     } else if af_managed {
                         "자동 검증으로 기록된 항목입니다. 작업 화면에서 상태를 확인할 수 있습니다."
-                    } else if work_request && !is_session_question {
-                        "작업 대화를 열어 내용을 보고 승인해 주세요."
-                    } else if work_request {
-                        "답하면 작업이 이어져요. 자세한 내용은 작업 대화에 있어요."
                     } else {
                         "질문 내용과 맥락 요약을 확인한 뒤 승인 또는 거절을 선택하세요."
                     },
@@ -1448,6 +1474,96 @@ fn render_authority_kv(
                 .text_color(rgb(palette.fg))
                 .child(value.into()),
         )
+}
+
+fn render_work_requests(
+    items: Vec<InboxItemView>,
+    pane: &InboxPane,
+    palette: &'static ThemePalette,
+    cx: &mut Context<InboxPane>,
+) -> gpui::Div {
+    let heading = div()
+        .flex()
+        .gap(px(space::S1_5U))
+        .text_size(px(type_scale::TITLE))
+        .line_height(px(type_scale::LH_TITLE))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(palette.fg))
+        .child("작업에서 확인할 일")
+        .child(
+            div()
+                .text_color(rgb(palette.fg2))
+                .child(items.len().to_string()),
+        );
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U))
+        .pt(px(space::S3U))
+        .child(heading)
+        .children(
+            items
+                .into_iter()
+                .map(|item| render_work_request_row(item, now_ms, pane, palette, cx)),
+        )
+}
+
+fn render_work_request_row(
+    item: InboxItemView,
+    now_ms: i64,
+    pane: &InboxPane,
+    palette: &'static ThemePalette,
+    cx: &mut Context<InboxPane>,
+) -> gpui::Stateful<gpui::Div> {
+    let place = pane.work_places.get(&item.id).cloned().unwrap_or_default();
+    let waited = place
+        .asked_ms
+        .map(|asked_ms| duration_ko(now_ms - asked_ms));
+    let fg3 = Hsla::from(rgb(palette.fg3));
+    let session_id = item.session_id;
+    div()
+        .id(gpui::SharedString::from(format!("inbox-work-{}", item.id)))
+        .w_full()
+        .p(px(space::S2U))
+        .rounded(px(radius::MD))
+        .flex()
+        .items_center()
+        .gap(px(space::S3U))
+        .when_some(session_id, |row, session_id| {
+            row.tab_index(0)
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(palette.s2)))
+                .focus(|style| style.shadow(palette.settings_outline(rgb(palette.ring).into())))
+                .on_click(
+                    cx.listener(move |this, _, _, _| (this.on_jump_session)(session_id.clone())),
+                )
+        })
+        .child(icon_svg(
+            IconName::Sessions,
+            component_size::ICON_MD,
+            Hsla::from(rgb(palette.fg2)),
+        ))
+        .child(lane_text(
+            item.title,
+            secondary_text(palette)
+                .w_full()
+                .child(one_line_text(place.line(), type_scale::LH_UI)),
+            false,
+            palette,
+        ))
+        .children(waited.map(|waited| {
+            secondary_text(palette)
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .child(waited)
+        }))
+        .child(icon_svg(
+            IconName::ChevronRight,
+            component_size::ICON_SM,
+            fg3,
+        ))
 }
 
 fn render_inbox_row(
@@ -2299,6 +2415,14 @@ mod tests {
             assert!(!item.can_approve_deny());
             assert!(!item.can_dismiss());
         }
+        let mut place = WorkRequestPlace {
+            project: "독서 모임".to_string(),
+            task: "모집 문구".to_string(),
+            asked_ms: None,
+        };
+        assert_eq!(place.line(), "독서 모임 · 모집 문구");
+        place.project.clear();
+        assert_eq!(place.line(), "모집 문구");
     }
 
     #[test]

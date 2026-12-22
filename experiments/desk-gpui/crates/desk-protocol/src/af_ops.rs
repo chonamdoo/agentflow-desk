@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::client::{DeskClient, decode_json_response};
 use crate::error::DeskError;
 use crate::types::{AfAttachBlocked, AfAttachState};
+use crate::work_tasks::UnfinishedWork;
 
 const AF_PROJECT_ADD_TIMEOUT: Duration = Duration::from_secs(60);
 const AF_START_RUN_TIMEOUT: Duration = Duration::from_secs(120);
@@ -1378,6 +1379,8 @@ struct ProjectRemoveBody<'a> {
     id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     force_cleanup: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    work_tasks: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -2126,7 +2129,8 @@ impl DeskClient {
         &self,
         project_id: &str,
     ) -> Result<AfOperationResult, DeskError> {
-        self.remove_af_project_with_options(project_id, false).await
+        self.remove_af_project_with_options(project_id, false, false)
+            .await
     }
 
     /// Removes an `af`-managed project via `POST /api/af/project-remove`, optionally requesting `forceCleanup`.
@@ -2134,6 +2138,7 @@ impl DeskClient {
         &self,
         project_id: &str,
         force_cleanup: bool,
+        stop_work: bool,
     ) -> Result<AfOperationResult, DeskError> {
         let clean_id = validate_project_id(project_id)?;
         let endpoint = self.config().http_url("api/af/project-remove")?;
@@ -2143,6 +2148,7 @@ impl DeskClient {
             .json(&ProjectRemoveBody {
                 id: &clean_id,
                 force_cleanup: force_cleanup.then_some(true),
+                work_tasks: stop_work.then(|| UnfinishedWork::Stop.wire()),
             })
             .send()
             .await
@@ -3463,7 +3469,9 @@ mod tests {
                 } else {
                     assert_eq!(
                         parsed,
-                        serde_json::json!({ "id": "proj-1", "forceCleanup": true })
+                        serde_json::json!({
+                            "id": "proj-1", "forceCleanup": true, "workTasks": "stop"
+                        })
                     );
                     serde_json::json!({ "code": 0 }).to_string()
                 };
@@ -3508,7 +3516,7 @@ mod tests {
         );
 
         let forced = client
-            .remove_af_project_with_options("proj-1", true)
+            .remove_af_project_with_options("proj-1", true, true)
             .await
             .unwrap();
         assert_eq!(

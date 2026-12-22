@@ -26,7 +26,7 @@ pub enum UnfinishedWork {
 }
 
 impl UnfinishedWork {
-    const fn wire(self) -> &'static str {
+    pub(crate) const fn wire(self) -> &'static str {
         match self {
             Self::Keep => "keep",
             Self::Stop => "stop",
@@ -34,7 +34,7 @@ impl UnfinishedWork {
     }
 }
 
-pub fn unfinished_work_titles(err: &DeskError) -> Option<Vec<String>> {
+pub fn unfinished_work_tasks(err: &DeskError) -> Option<Vec<Value>> {
     let DeskError::HttpStatus {
         status: 409,
         message,
@@ -46,14 +46,7 @@ pub fn unfinished_work_titles(err: &DeskError) -> Option<Vec<String>> {
     if body["error"]["code"] != "work_tasks_active" {
         return None;
     }
-    let titles = body["tasks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|task| task["title"].as_str())
-        .map(str::to_string)
-        .collect();
-    Some(titles)
+    Some(body["tasks"].as_array().cloned().unwrap_or_default())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -3521,7 +3521,7 @@ fn render_sidebar_project_task_row(
                     .size(px(space::legacy::PX18))
                     .flex_shrink_0()
                     .rounded(px(radius::legacy::R4))
-                    .hover(|s| s.bg(danger_bg))
+                    .hover(|s| s.bg(rgb(palette.s3)))
                     .active(|s| s.bg(rgb(palette.s2)))
                     .flex()
                     .items_center()
@@ -3535,7 +3535,7 @@ fn render_sidebar_project_task_row(
                         this.handle_task_delete_click(&del_pid, &sid, cx);
                     }))
                     .child(icon_svg(
-                        IconName::Trash,
+                        IconName::Archive,
                         10.5,
                         Hsla::from(rgb(palette.fg4)),
                     )),

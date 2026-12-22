@@ -1633,7 +1633,7 @@ impl DeskClient {
     }
 
     /// Calls `DELETE /api/projects/:id` to remove a non-`af` project from the project list.
-    pub async fn delete_project(&self, project_id: &str) -> Result<(), DeskError> {
+    pub async fn delete_project(&self, project_id: &str, stop_work: bool) -> Result<(), DeskError> {
         let clean_id = project_id.trim();
         if clean_id.is_empty() {
             return Err(DeskError::InvalidConfig(
@@ -1644,13 +1644,18 @@ impl DeskClient {
         url.path_segments_mut()
             .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
             .push(clean_id);
-        let response = self
-            .authorized_request(Method::DELETE, url)?
-            .send()
-            .await
-            .map_err(|err| DeskError::Transport(err.to_string()))?;
-        let _: serde_json::Value = decode_json_response(response).await?;
-        Ok(())
+        let body = stop_work.then(|| {
+            serde_json::json!({
+                "workTasks": crate::work_tasks::UnfinishedWork::Stop.wire()
+            })
+        });
+        self.bots_send_json::<serde_json::Value, serde_json::Value>(
+            Method::DELETE,
+            url,
+            body.as_ref(),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Calls `POST /api/orchestration/orchestrator` to ensure the Home orchestrator session.
@@ -3031,6 +3036,7 @@ mod tests {
                 req_text2.starts_with("DELETE /api/projects/proj-legacy HTTP/1.1"),
                 "unexpected delete project request: {req_text2}"
             );
+            assert!(req_text2.ends_with(r#"{"workTasks":"stop"}"#));
             let del_resp = json!({ "ok": true }).to_string();
             let http_resp2 = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -3044,13 +3050,13 @@ mod tests {
         let client = DeskClient::new(cfg).unwrap();
 
         assert!(client.archive_session("  ", false).await.is_err());
-        assert!(client.delete_project("  ").await.is_err());
+        assert!(client.delete_project("  ", false).await.is_err());
 
         let archived = client.archive_session("sess-1", false).await.unwrap();
         assert_eq!(archived.session.id, "sess-1");
         assert!(archived.session.archived_at.is_some());
 
-        client.delete_project("proj-legacy").await.unwrap();
+        client.delete_project("proj-legacy", true).await.unwrap();
 
         server.await.unwrap();
     }

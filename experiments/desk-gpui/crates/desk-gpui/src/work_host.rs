@@ -2,14 +2,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use desk_protocol::inbox::InboxItem;
+use desk_protocol::state::DeskState;
 use desk_protocol::types::{CapabilityState, CapabilityUnavailableReason, Snapshot};
 use gpui::{
-    App, Context, Div, FocusHandle, InteractiveElement, ParentElement, Stateful,
+    App, Context, Div, FocusHandle, InteractiveElement, MouseButton, ParentElement, Stateful,
     StatefulInteractiveElement, Styled, Window, div, px, rgba,
 };
 
 use crate::backend::ResumeFailure;
 use crate::diff_pane::InspectorTab;
+use crate::inbox_pane::WorkRequestPlace;
 use crate::selectable_text::SharedChatTextSelection;
 use crate::swarm_batches::SwarmBatchPresentation;
 use crate::theme::{ThemePalette, radius, space, work_panel_layout};
@@ -18,8 +21,12 @@ use crate::thread_pane::slash_commands::{
 };
 use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
 use crate::todo_list::TodoList;
+use crate::ui_components::render_modal_scrim;
+use crate::work_archive::{
+    ArchiveAction, ArchiveCard, ArchiveFlow, ArchiveHandler, ArchiveTarget, render_archive_card,
+};
 use crate::work_board::{
-    PM_WORK_TASKS_CAPABILITY, WorkBoardRequest, WorkBoardState, board_owner,
+    PM_WORK_TASKS_CAPABILITY, WorkBoardRequest, WorkBoardState, WorkTask, board_owner, epoch_ms,
     pm_work_tasks_available,
 };
 use crate::work_panel::{
@@ -28,7 +35,7 @@ use crate::work_panel::{
 };
 use crate::work_request::{WorkRequestLoad, WorkRequestState, is_work_request_id};
 use crate::work_request_card::{WorkRequestAction, WorkRequestHandler, WorkRequestView};
-use crate::{CenterMode, DeskApp};
+use crate::{CenterMode, DeleteConfirmBackendAction, DeskApp};
 
 #[derive(Default)]
 pub(crate) struct WorkHost {
@@ -45,6 +52,7 @@ pub(crate) struct WorkHost {
     requests_height: f32,
     request_focus: HashMap<String, (FocusHandle, FocusHandle)>,
     request_selection: SharedChatTextSelection,
+    archive: ArchiveFlow,
 }
 
 fn latest_todo(items: &[ThreadItemView]) -> Option<Arc<TodoList>> {
@@ -52,6 +60,33 @@ fn latest_todo(items: &[ThreadItemView]) -> Option<Arc<TodoList>> {
         ThreadRoleKind::TodoList(list) => Some(Arc::clone(list)),
         _ => None,
     })
+}
+
+pub(crate) fn work_request_places(state: &DeskState) -> HashMap<String, WorkRequestPlace> {
+    let Some(snapshot) = &state.snapshot else {
+        return HashMap::new();
+    };
+    let place = |item: &InboxItem| WorkRequestPlace {
+        project: snapshot
+            .projects
+            .iter()
+            .find(|project| item.project_id.as_deref() == Some(project.id.as_str()))
+            .map(|project| project.name.clone())
+            .unwrap_or_default(),
+        task: snapshot
+            .sessions
+            .iter()
+            .find(|session| item.session_id.as_deref() == Some(session.id.as_str()))
+            .and_then(|session| session.title.clone())
+            .unwrap_or_default(),
+        asked_ms: epoch_ms(&item.created_at),
+    };
+    state
+        .inbox
+        .iter()
+        .filter(|item| is_work_request_id(&item.id))
+        .map(|item| (item.id.clone(), place(item)))
+        .collect()
 }
 
 fn epoch_ms_now() -> i64 {
@@ -343,6 +378,101 @@ impl DeskApp {
         }
         self.refresh_work_board();
         cx.notify();
+    }
+
+    pub(crate) fn archive_card_open(&self) -> bool {
+        self.work.archive.card().is_some()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn archive_card(&self) -> Option<&ArchiveCard> {
+        self.work.archive.card()
+    }
+
+    pub(crate) fn close_archive_card(&mut self, cx: &mut Context<Self>) {
+        self.work.archive.close();
+        self.schedule_workspace_focus();
+        cx.notify();
+    }
+
+    pub(crate) fn finish_archive_choice(&mut self, id: &str) {
+        if self.work.archive.archived(id) {
+            self.pending_delete_confirm_focus = true;
+        }
+    }
+
+    pub(crate) fn refuse_archive_choice(&mut self, id: &str) {
+        self.work.archive.refused(id);
+    }
+
+    pub(crate) fn ask_about_unfinished_work(
+        &mut self,
+        target: ArchiveTarget,
+        tasks: Vec<WorkTask>,
+    ) {
+        self.work.archive.ask(target, tasks);
+        self.pending_delete_confirm_focus = true;
+    }
+
+    pub(crate) fn act_on_archive_card(&mut self, action: ArchiveAction, cx: &mut Context<Self>) {
+        match action {
+            ArchiveAction::Choose(choice) => {
+                let action = match self.work.archive.choose(choice) {
+                    Some(ArchiveTarget::Conversation {
+                        project_id,
+                        session_id,
+                    }) => DeleteConfirmBackendAction::ArchiveSession {
+                        project_id,
+                        session_id,
+                        unfinished: Some(choice),
+                    },
+                    Some(ArchiveTarget::Project {
+                        project_id,
+                        is_af_managed,
+                    }) => DeleteConfirmBackendAction::RemoveProject {
+                        project_id,
+                        is_af_managed,
+                        stop_work: true,
+                    },
+                    None => return,
+                };
+                self.run_delete_action(action, cx);
+            }
+            ArchiveAction::Close => self.close_archive_card(cx),
+            ArchiveAction::OpenArchive => {
+                if let Some(ArchiveCard::Done {
+                    archive_of: Some(project_id),
+                    ..
+                }) = self.work.archive.close()
+                {
+                    self.open_archive_of(project_id, cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn render_archive_modal(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let card = self.work.archive.card()?;
+        let app = cx.entity();
+        let on_action: ArchiveHandler = Arc::new(move |action, cx| {
+            app.update(cx, |this, cx| this.act_on_archive_card(action, cx));
+        });
+        Some(render_modal_scrim(
+            palette,
+            render_archive_card(
+                card,
+                epoch_ms_now(),
+                &self.delete_confirm_focus_handle,
+                palette,
+                &on_action,
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+        ))
     }
 
     fn has_started_work(&self) -> bool {

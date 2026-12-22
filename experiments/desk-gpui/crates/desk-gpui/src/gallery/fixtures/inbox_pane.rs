@@ -5,7 +5,7 @@ use gpui::{AppContext, IntoElement, ParentElement, Styled, div};
 
 use super::{gallery_entries, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
-use crate::inbox_pane::{InboxItemView, InboxPane};
+use crate::inbox_pane::{InboxItemView, InboxPane, WorkRequestPlace};
 
 const SOURCES: &[&str] = &["inbox_pane.rs"];
 const LONG_TITLE: &str = "긴승인제목-외부저장소동기화및워크플로우승인요청검토안내-20261208";
@@ -15,6 +15,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(InboxPane, SOURCES;
     "typical", Typical, typical, || sv(&["결정 1건이 기다립니다", "파일 수정 승인"]), None;
     "empty", Empty, empty, || sv(&["확인이 필요한 항목이 없습니다", "승인 요청이나 에이전트 알림이 도착하면 여기에 표시됩니다."]), None;
     "dense", Dense, dense, || sv(&["결정 4건이 기다립니다", "병합 검토", "스펙 승인", "코딩"]), None;
+    "work-requests", Dense, work_requests, || sv(&["작업에서 확인할 일", "신청 표에 마감일 칸을 추가할까요?", "독서 모임 · 신청 화면에 모집 기간과 남은 자리 표시", "파일 수정 승인"]), None;
     "blocked", Blocked, blocked, || sv(&["결정 1건이 기다립니다", "서버 연결이 일시적으로 중단되었습니다."]), None;
     "long-text", LongText, long_text, || sv(&["결정 1건이 기다립니다", LONG_TITLE]), None;
 );
@@ -114,6 +115,51 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
             ),
         ]);
         pane.set_bot_approvals(vec![sample_bot_card()]);
+    })
+}
+
+fn work_requests(fx: &mut FixtureCx) -> GalleryView {
+    let asked = [
+        (
+            "wreq-1",
+            "question",
+            "신청 표에 마감일 칸을 추가할까요?",
+            "신청 화면에 모집 기간과 남은 자리 표시",
+        ),
+        (
+            "wreq-2",
+            "approval",
+            "모집 문구를 확인해 주세요",
+            "모집 문구",
+        ),
+        ("wreq-3", "approval", LONG_TITLE, LONG_BODY),
+    ];
+    build_pane(fx, move |pane| {
+        let mut items: Vec<_> = asked
+            .iter()
+            .map(|(id, kind, title, _)| sample_item(id, kind, "high", title, ""))
+            .collect();
+        items.push(sample_item(
+            "inbox-1",
+            "approval",
+            "high",
+            "파일 수정 승인",
+            "테스트 실행 후 변경 사항을 적용할까요?",
+        ));
+        pane.set_items(items);
+        pane.set_work_places(
+            asked
+                .iter()
+                .map(|(id, _, _, task)| {
+                    let place = WorkRequestPlace {
+                        project: "독서 모임".to_string(),
+                        task: (*task).to_string(),
+                        asked_ms: None,
+                    };
+                    ((*id).to_string(), place)
+                })
+                .collect(),
+        );
     })
 }
 

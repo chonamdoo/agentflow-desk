@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
 use desk_protocol::bots::BotSubagentConfig;
 use desk_protocol::realtime::{BotChatProgress, ProviderLimitReachedNotice};
-use desk_protocol::work_tasks::{UnfinishedWork, WorkTaskControl, unfinished_work_titles};
+use desk_protocol::work_tasks::{UnfinishedWork, WorkTaskControl, unfinished_work_tasks};
 use desk_protocol::{
     AbortTarget, AccountLoginCommandResponse, ActiveComputerSessionDto, AdvanceRoomRequest,
     AfAbortOutcome, AfAttachRetryRequest, AfCheckCompositionResponse, AfCompositionListResponse,
@@ -78,6 +78,7 @@ use crate::server_host::{
 };
 use crate::thread_pane::{ThreadExportFormat, ThreadItemView, ThreadRoleKind};
 use crate::todo_list::TodoList;
+use crate::work_board::WorkTask;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionMode {
@@ -584,6 +585,11 @@ pub enum BackendMsg {
     ProjectRemoved {
         project_id: String,
         result: Result<(), String>,
+    },
+    ProjectHasWork {
+        project_id: String,
+        is_af_managed: bool,
+        tasks: Vec<WorkTask>,
     },
     ProjectRemoveBlocked {
         project_id: String,
@@ -4450,7 +4456,7 @@ impl BackendController {
                     refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
                     Ok(())
                 }
-                Err(err) => Err(archive_failure(&err, unfinished)),
+                Err(err) => Err(archive_failure(&err)),
             };
             let _ = tx
                 .send(BackendMsg::SessionArchived {
@@ -4462,15 +4468,20 @@ impl BackendController {
         });
     }
 
-    pub fn remove_project(&self, project_id: String, is_af_managed: bool) {
-        self.remove_project_with_force(project_id, is_af_managed, false);
+    pub fn remove_project(&self, project_id: String, is_af_managed: bool, stop_work: bool) {
+        self.remove_project_with_options(project_id, is_af_managed, false, stop_work);
     }
 
-    pub fn remove_project_with_force(
+    pub fn remove_project_with_force(&self, project_id: String, is_af_managed: bool) {
+        self.remove_project_with_options(project_id, is_af_managed, true, false);
+    }
+
+    fn remove_project_with_options(
         &self,
         project_id: String,
         is_af_managed: bool,
         force_cleanup: bool,
+        stop_work: bool,
     ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::ProjectRemoved {
@@ -4487,6 +4498,7 @@ impl BackendController {
                 &project_id,
                 is_af_managed,
                 force_cleanup,
+                stop_work,
             )
             .await
             {
@@ -4505,6 +4517,15 @@ impl BackendController {
                             project_id,
                             is_af_managed,
                             blocker,
+                        })
+                        .await;
+                }
+                Err(ProjectRemoveFailure::WorkLeft(tasks)) => {
+                    let _ = tx
+                        .send(BackendMsg::ProjectHasWork {
+                            project_id,
+                            is_af_managed,
+                            tasks,
                         })
                         .await;
                 }
@@ -12028,17 +12049,19 @@ fn jittered_snapshot_backoff(attempt: usize, policy: SnapshotRetryPolicy, seed: 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArchiveFailure {
-    WorkUnfinished,
-    WorkNotStopped(Vec<String>),
+    WorkLeft(Vec<WorkTask>),
     Refused(String),
 }
 
-fn archive_failure(err: &DeskError, asked: Option<UnfinishedWork>) -> ArchiveFailure {
-    match (unfinished_work_titles(err), asked) {
-        (Some(titles), Some(_)) => ArchiveFailure::WorkNotStopped(titles),
-        (Some(_), None) => ArchiveFailure::WorkUnfinished,
-        (None, _) => ArchiveFailure::Refused(format_archive_session_error(err)),
-    }
+fn work_left(err: &DeskError) -> Option<Vec<WorkTask>> {
+    unfinished_work_tasks(err).map(|tasks| WorkTask::list_from_wire(&tasks))
+}
+
+fn archive_failure(err: &DeskError) -> ArchiveFailure {
+    work_left(err).map_or_else(
+        || ArchiveFailure::Refused(format_archive_session_error(err)),
+        ArchiveFailure::WorkLeft,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12093,15 +12116,15 @@ fn format_archive_session_error(err: &DeskError) -> String {
         DeskError::HttpStatus { status, message } => {
             let lower = message.to_ascii_lowercase();
             if lower.contains("af_run_not_ended") {
-                return "진행 중인 작업은 삭제할 수 없습니다. 먼저 작업을 중단하거나 완료해 주세요."
+                return "진행 중인 작업이 있는 대화는 보관할 수 없습니다. 먼저 작업을 중단하거나 완료해 주세요."
                     .to_string();
             }
             if lower.contains("not_archivable") {
-                return "이 대화는 삭제할 수 없습니다.".to_string();
+                return "이 대화는 보관할 수 없습니다.".to_string();
             }
-            format!("대화를 삭제하지 못했습니다 (HTTP {status}).")
+            format!("대화를 보관하지 못했습니다 (HTTP {status}).")
         }
-        _ => "대화를 삭제하지 못했습니다.".to_string(),
+        _ => "대화를 보관하지 못했습니다.".to_string(),
     }
 }
 
@@ -12253,7 +12276,15 @@ pub(crate) fn format_work_item_error_ko(err: &DeskError) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectRemoveFailure {
     Blocked(ProjectRemoveBlocker),
+    WorkLeft(Vec<WorkTask>),
     Message(String),
+}
+
+fn project_delete_failure(err: &DeskError) -> ProjectRemoveFailure {
+    work_left(err).map_or_else(
+        || ProjectRemoveFailure::Message(format_project_delete_error(err)),
+        ProjectRemoveFailure::WorkLeft,
+    )
 }
 
 fn format_project_delete_error(err: &DeskError) -> String {
@@ -12282,10 +12313,11 @@ async fn execute_remove_project(
     project_id: &str,
     is_af_managed: bool,
 ) -> Result<(), String> {
-    execute_remove_project_with_options(client, project_id, is_af_managed, false)
+    execute_remove_project_with_options(client, project_id, is_af_managed, false, false)
         .await
         .map_err(|failure| match failure {
             ProjectRemoveFailure::Blocked(blocker) => blocker.message,
+            ProjectRemoveFailure::WorkLeft(tasks) => format!("작업 {}개", tasks.len()),
             ProjectRemoveFailure::Message(msg) => msg,
         })
 }
@@ -12295,10 +12327,11 @@ async fn execute_remove_project_with_options(
     project_id: &str,
     is_af_managed: bool,
     force_cleanup: bool,
+    stop_work: bool,
 ) -> Result<(), ProjectRemoveFailure> {
     if is_af_managed {
         match client
-            .remove_af_project_with_options(project_id, force_cleanup)
+            .remove_af_project_with_options(project_id, force_cleanup, stop_work)
             .await
         {
             Ok(op) => {
@@ -12308,11 +12341,10 @@ async fn execute_remove_project_with_options(
                 match classify_project_remove_op(&op) {
                     AfProjectRemoveOutcome::Removed => Ok(()),
                     AfProjectRemoveOutcome::Busy(msg) => Err(ProjectRemoveFailure::Message(msg)),
-                    AfProjectRemoveOutcome::NotRegistered => {
-                        client.delete_project(project_id).await.map_err(|err| {
-                            ProjectRemoveFailure::Message(format_project_delete_error(&err))
-                        })
-                    }
+                    AfProjectRemoveOutcome::NotRegistered => client
+                        .delete_project(project_id, stop_work)
+                        .await
+                        .map_err(|err| project_delete_failure(&err)),
                     AfProjectRemoveOutcome::Failed(msg) => Err(ProjectRemoveFailure::Message(msg)),
                 }
             }
@@ -12320,9 +12352,12 @@ async fn execute_remove_project_with_options(
                 status: 404 | 405 | 501 | 503,
                 ..
             }) => client
-                .delete_project(project_id)
+                .delete_project(project_id, stop_work)
                 .await
-                .map_err(|err| ProjectRemoveFailure::Message(format_project_delete_error(&err))),
+                .map_err(|err| project_delete_failure(&err)),
+            Err(ref err) if unfinished_work_tasks(err).is_some() => {
+                Err(project_delete_failure(err))
+            }
             Err(DeskError::HttpStatus {
                 status: _,
                 ref message,
@@ -12342,14 +12377,14 @@ async fn execute_remove_project_with_options(
             ))),
         }
     } else {
-        match client.delete_project(project_id).await {
+        match client.delete_project(project_id, stop_work).await {
             Ok(()) => Ok(()),
             Err(DeskError::HttpStatus {
                 status: 409,
                 ref message,
             }) if message.to_ascii_lowercase().contains("af_project_managed") => {
                 match client
-                    .remove_af_project_with_options(project_id, force_cleanup)
+                    .remove_af_project_with_options(project_id, force_cleanup, stop_work)
                     .await
                 {
                     Ok(op) => {
@@ -12388,9 +12423,7 @@ async fn execute_remove_project_with_options(
                     ))),
                 }
             }
-            Err(err) => Err(ProjectRemoveFailure::Message(format_project_delete_error(
-                &err,
-            ))),
+            Err(err) => Err(project_delete_failure(&err)),
         }
     }
 }
@@ -16246,19 +16279,35 @@ Idle: 2
         ))
         .expect("shared responses");
         let row = shared["list"]["tasks"][0].clone();
-        let title = row["title"].as_str().expect("title").to_string();
+        let tasks = WorkTask::list_from_wire(std::slice::from_ref(&row));
+        assert_eq!(tasks.len(), 1);
         let left = conflict(serde_json::json!({
             "error": {"code": "work_tasks_active", "message": "Some work tasks are not finished"},
             "tasks": [row],
         }));
-        assert_eq!(archive_failure(&left, None), ArchiveFailure::WorkUnfinished);
         assert_eq!(
-            archive_failure(&left, Some(UnfinishedWork::Stop)),
-            ArchiveFailure::WorkNotStopped(vec![title])
+            archive_failure(&left),
+            ArchiveFailure::WorkLeft(tasks.clone())
+        );
+        assert_eq!(
+            project_delete_failure(&left),
+            ProjectRemoveFailure::WorkLeft(tasks)
+        );
+        let ProjectRemoveFailure::WorkLeft(blocked) =
+            project_delete_failure(&conflict(shared["archiveBlocked"].clone()))
+        else {
+            panic!("the shared refusal must name the work that is left");
+        };
+        assert_eq!(
+            blocked
+                .iter()
+                .map(|task| (task.title.as_str(), task.parent_archived))
+                .collect::<Vec<_>>(),
+            [("경쟁 상품 조사", false), ("신청 화면", false)]
         );
         let other = conflict(serde_json::json!({"error": {"code": "af_run_not_ended"}}));
         assert!(matches!(
-            archive_failure(&other, Some(UnfinishedWork::Stop)),
+            archive_failure(&other),
             ArchiveFailure::Refused(reason) if reason.contains("진행 중인 작업")
         ));
     }
@@ -16302,7 +16351,7 @@ Idle: 2
         };
         assert_eq!(
             format_archive_session_error(&non_archivable),
-            "이 대화는 삭제할 수 없습니다."
+            "이 대화는 보관할 수 없습니다."
         );
 
         let revoked = format_archive_session_error(&DeskError::SessionRevoked);
@@ -16537,6 +16586,100 @@ Idle: 2
             .await
             .expect("legacy project uses DELETE directly");
 
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn removing_a_project_names_unfinished_work_and_stops_it_only_when_asked() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let left = serde_json::json!({
+            "error": {"code": "work_tasks_active"},
+            "tasks": [{"id": "t-1", "title": "모집 문구", "status": "running"}]
+        });
+        let held = serde_json::json!({
+            "error": {"code": "work_tasks_active"},
+            "tasks": [{
+                "id": "t-1", "title": "모집 문구", "status": "needs_review",
+                "reason": "start_unknown"
+            }]
+        });
+        let busy = left.clone();
+        let server = tokio::spawn(async move {
+            let done = serde_json::json!({ "ok": true, "code": 0 });
+            let exchanges = [
+                (
+                    "DELETE /api/projects/plain",
+                    "\r\n\r\n",
+                    409u16,
+                    busy.clone(),
+                ),
+                (
+                    "DELETE /api/projects/plain",
+                    r#"{"workTasks":"stop"}"#,
+                    409,
+                    held,
+                ),
+                (
+                    "DELETE /api/projects/plain",
+                    r#"{"workTasks":"stop"}"#,
+                    200,
+                    done.clone(),
+                ),
+                (
+                    "POST /api/af/project-remove",
+                    r#"{"id":"managed"}"#,
+                    409,
+                    busy,
+                ),
+                (
+                    "POST /api/af/project-remove",
+                    r#"{"id":"managed","workTasks":"stop"}"#,
+                    200,
+                    done,
+                ),
+            ];
+            for (head, sent, status, body) in exchanges {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]);
+                assert!(request.starts_with(head), "expected {head}: {request}");
+                assert!(request.ends_with(sent), "expected {sent}: {request}");
+                let body = body.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client =
+            DeskClient::new(DeskConfig::new(format!("http://{addr}"), "test-token").unwrap())
+                .unwrap();
+        let unfinished = |outcome: Result<(), ProjectRemoveFailure>| match outcome {
+            Err(ProjectRemoveFailure::WorkLeft(tasks)) => tasks,
+            other => panic!("unfinished work must come back as a list: {other:?}"),
+        };
+
+        let asked =
+            execute_remove_project_with_options(&client, "plain", false, false, false).await;
+        assert_eq!(unfinished(asked)[0].title, "모집 문구");
+        let retried =
+            execute_remove_project_with_options(&client, "plain", false, false, true).await;
+        assert!(unfinished(retried)[0].start_is_unknown());
+        execute_remove_project_with_options(&client, "plain", false, false, true)
+            .await
+            .expect("the project goes away after its work stops");
+        let asked =
+            execute_remove_project_with_options(&client, "managed", true, false, false).await;
+        assert_eq!(unfinished(asked).len(), 1);
+        execute_remove_project_with_options(&client, "managed", true, false, true)
+            .await
+            .expect("a managed project goes away the same way");
         server.await.unwrap();
     }
 

@@ -632,7 +632,7 @@ pub(crate) fn state_dot(state: WorkState, palette: &ThemePalette) -> Div {
         .bg(rgb(state.color(palette)))
 }
 
-fn one_line_text(text: String, line_height: f32) -> impl IntoElement {
+pub(crate) fn one_line_text(text: String, line_height: f32) -> impl IntoElement {
     canvas(
         move |bounds, window, cx| {
             let mut line = div().w_full().truncate().child(text).into_any_element();
@@ -645,7 +645,7 @@ fn one_line_text(text: String, line_height: f32) -> impl IntoElement {
     .h(px(line_height))
 }
 
-fn lane_text(title: String, detail: Div, selected: bool, palette: &ThemePalette) -> Div {
+pub(crate) fn lane_text(title: String, detail: Div, selected: bool, palette: &ThemePalette) -> Div {
     div()
         .flex_1()
         .min_w_0()

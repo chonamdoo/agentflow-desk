@@ -94,6 +94,7 @@ pub(crate) mod theme;
 pub(crate) mod thread_pane;
 pub(crate) mod todo_list;
 mod ui_components;
+pub(crate) mod work_archive;
 pub(crate) mod work_board;
 mod work_host;
 pub(crate) mod work_panel;
@@ -108,6 +109,7 @@ use crate::ui_components::{
     render_fill_column_dense, render_fill_column_sm, render_fill_row, render_fill_row_clip,
     render_settings_summary_card,
 };
+use crate::work_archive::ArchiveTarget;
 use desk_protocol::work_tasks::UnfinishedWork;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -1517,15 +1519,6 @@ pub(crate) enum PendingDeleteConfirm {
         session_id: String,
         task_title: String,
     },
-    UnfinishedWork {
-        project_id: String,
-        session_id: String,
-    },
-    WorkNotStopped {
-        project_id: String,
-        session_id: String,
-        titles: Vec<String>,
-    },
     Bot {
         bot_id: String,
         bot_name: String,
@@ -1564,6 +1557,7 @@ enum DeleteConfirmBackendAction {
     RemoveProject {
         project_id: String,
         is_af_managed: bool,
+        stop_work: bool,
     },
     ArchiveSession {
         project_id: String,
@@ -1584,6 +1578,7 @@ fn resolve_delete_confirm_action(confirm: PendingDeleteConfirm) -> DeleteConfirm
         } => DeleteConfirmBackendAction::RemoveProject {
             project_id,
             is_af_managed,
+            stop_work: false,
         },
         PendingDeleteConfirm::Task {
             project_id,
@@ -1593,23 +1588,6 @@ fn resolve_delete_confirm_action(confirm: PendingDeleteConfirm) -> DeleteConfirm
             project_id,
             session_id,
             unfinished: None,
-        },
-        PendingDeleteConfirm::UnfinishedWork {
-            project_id,
-            session_id,
-        } => DeleteConfirmBackendAction::ArchiveSession {
-            project_id,
-            session_id,
-            unfinished: Some(UnfinishedWork::Stop),
-        },
-        PendingDeleteConfirm::WorkNotStopped {
-            project_id,
-            session_id,
-            ..
-        } => DeleteConfirmBackendAction::ArchiveSession {
-            project_id,
-            session_id,
-            unfinished: Some(UnfinishedWork::Keep),
         },
         PendingDeleteConfirm::Bot { bot_id, .. } => {
             DeleteConfirmBackendAction::DeleteBot { bot_id }
@@ -1664,42 +1642,19 @@ pub(crate) fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> Delet
             } else {
                 task_title.as_str()
             };
-            let suffix = " 대화만 삭제합니다. 파일은 디스크에 그대로 남아 있습니다.";
-            let start = PREFIX.len();
-            let end = start + target.len();
+            let object = if target.ends_with("대화") {
+                "를"
+            } else {
+                " 대화를"
+            };
             DeleteConfirmDialogCopy {
-                title: "대화 삭제",
-                body: format!("{PREFIX}{target}{suffix}"),
-                secondary_body: None,
-                highlight_range: start..end,
-                confirm_label: "삭제",
-            }
-        }
-        PendingDeleteConfirm::UnfinishedWork { .. } => {
-            let target = "끝나지 않은 작업";
-            let prefix = "이 대화에서 나눈 일 가운데 ";
-            DeleteConfirmDialogCopy {
-                title: "작업을 어떻게 할까요?",
+                title: "대화 보관",
                 body: format!(
-                    "{prefix}{target}이 있어요. 대화를 삭제하면 이 작업을 어떻게 할지 골라 주세요."
+                    "{target}{object} 보관함으로 옮겨요. 하던 답변은 멈추고, 작성 중인 답장은 지워져요."
                 ),
-                secondary_body: None,
-                highlight_range: prefix.len()..prefix.len() + target.len(),
-                confirm_label: "모두 멈추기",
-            }
-        }
-        PendingDeleteConfirm::WorkNotStopped { titles, .. } => {
-            let target = titles.join(", ");
-            let prefix = "멈추지 못한 작업: ";
-            DeleteConfirmDialogCopy {
-                title: "멈추지 못한 작업이 있어요",
-                body: format!("{prefix}{target}"),
-                secondary_body: Some(
-                    "나머지는 멈췄고 대화는 아직 삭제하지 않았어요. 삭제하면 이 작업은 계속돼요."
-                        .to_string(),
-                ),
-                highlight_range: prefix.len()..prefix.len() + target.len(),
-                confirm_label: "작업은 두고 삭제",
+                secondary_body: Some("이 대화만 쓰던 작업 폴더는 정리될 수 있어요.".to_string()),
+                highlight_range: 0..target.len(),
+                confirm_label: "보관",
             }
         }
         PendingDeleteConfirm::Bot { bot_name, .. } => {
@@ -1742,10 +1697,6 @@ fn prune_pending_delete_confirm(
                     .iter()
                     .any(|t| t.session_id.as_deref() == Some(session_id.as_str()))
         }),
-        Some(
-            PendingDeleteConfirm::UnfinishedWork { project_id, .. }
-            | PendingDeleteConfirm::WorkNotStopped { project_id, .. },
-        ) => projects.iter().any(|p| p.id == *project_id),
         Some(PendingDeleteConfirm::Bot { .. }) => true,
     };
     if keep {
@@ -6311,9 +6262,11 @@ impl DeskApp {
             DeleteConfirmBackendAction::RemoveProject {
                 project_id,
                 is_af_managed,
+                stop_work,
             } => {
                 self.pending_removing_project_id = Some(project_id.clone());
-                self.backend.remove_project(project_id, is_af_managed);
+                self.backend
+                    .remove_project(project_id, is_af_managed, stop_work);
             }
             DeleteConfirmBackendAction::ArchiveSession {
                 project_id,
@@ -6445,7 +6398,13 @@ impl DeskApp {
             ..Default::default()
         };
 
-        let (on_danger_fg, danger_bg) = palette.danger_solid_colors();
+        let (submit_fg, submit_bg) = match confirm {
+            PendingDeleteConfirm::Task { .. } => {
+                let (bg, fg) = theme::primary_action_style(palette, true);
+                (fg, bg)
+            }
+            _ => palette.danger_solid_colors(),
+        };
         render_modal_scrim(
             palette,
             div()
@@ -6531,16 +6490,15 @@ impl DeskApp {
                                 }))
                                 .child("취소"),
                         )
-                        .children(self.render_keep_work_button(confirm, palette, cx))
                         .child(
                             div()
                                 .id("delete-confirm-submit")
                                 .px(px(space::S4U))
                                 .py(px(space::S2U))
                                 .rounded(px(radius::MD))
-                                .bg(danger_bg)
+                                .bg(submit_bg)
                                 .text_size(px(type_scale::legacy::T13))
-                                .text_color(on_danger_fg)
+                                .text_color(submit_fg)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .shadow(palette.lift_1())
                                 .hover(|s| s.shadow(palette.lift_2()))
@@ -6561,40 +6519,6 @@ impl DeskApp {
                 cx.stop_propagation();
                 cx.notify();
             }),
-        )
-    }
-
-    fn render_keep_work_button(
-        &self,
-        confirm: &PendingDeleteConfirm,
-        palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<gpui::Div>> {
-        let PendingDeleteConfirm::UnfinishedWork {
-            project_id,
-            session_id,
-        } = confirm
-        else {
-            return None;
-        };
-        let (project_id, session_id) = (project_id.clone(), session_id.clone());
-        Some(
-            ui_components::render_secondary_button(
-                "delete-confirm-keep-work",
-                "작업은 계속",
-                palette,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.pending_delete_confirm = None;
-                this.run_delete_action(
-                    DeleteConfirmBackendAction::ArchiveSession {
-                        project_id: project_id.clone(),
-                        session_id: session_id.clone(),
-                        unfinished: Some(UnfinishedWork::Keep),
-                    },
-                    cx,
-                );
-            })),
         )
     }
 
@@ -8454,6 +8378,7 @@ impl DeskApp {
             || self.show_add_account_modal
             || self.show_mcp_install_modal
             || self.pending_delete_confirm.is_some()
+            || self.archive_card_open()
         {
             return false;
         }
@@ -15308,31 +15233,22 @@ impl DeskApp {
                             session_slot,
                             cx,
                         );
+                        self.finish_archive_choice(&session_id);
                         cx.notify();
                     }
                     Err(err) => {
-                        let ask = match err {
-                            backend::ArchiveFailure::WorkUnfinished => {
-                                Some(PendingDeleteConfirm::UnfinishedWork {
+                        match err {
+                            backend::ArchiveFailure::WorkLeft(tasks) => {
+                                let target = ArchiveTarget::Conversation {
                                     project_id,
                                     session_id: session_id.clone(),
-                                })
-                            }
-                            backend::ArchiveFailure::WorkNotStopped(titles) => {
-                                Some(PendingDeleteConfirm::WorkNotStopped {
-                                    project_id,
-                                    session_id: session_id.clone(),
-                                    titles,
-                                })
+                                };
+                                self.ask_about_unfinished_work(target, tasks);
                             }
                             backend::ArchiveFailure::Refused(reason) => {
+                                self.refuse_archive_choice(&session_id);
                                 self.action_notice = Some((reason, true));
-                                None
                             }
-                        };
-                        if ask.is_some() {
-                            self.pending_delete_confirm = ask;
-                            self.pending_delete_confirm_focus = true;
                         }
                         if needs_rollback {
                             if let Some(prev) = rollback
@@ -15438,9 +15354,11 @@ impl DeskApp {
                             self.sync_thread_pending_approvals(cx);
                             self.sync_sidebar_selection(cx);
                         }
+                        self.finish_archive_choice(&project_id);
                         cx.notify();
                     }
                     Err(err) => {
+                        self.refuse_archive_choice(&project_id);
                         if let Some(blocker) = self.project_delete_blocker.as_mut()
                             && blocker.project_id == project_id
                         {
@@ -15451,11 +15369,31 @@ impl DeskApp {
                     }
                 }
             }
+            BackendMsg::ProjectHasWork {
+                project_id,
+                is_af_managed,
+                tasks,
+            } => {
+                if self.pending_removing_project_id.as_deref() == Some(project_id.as_str()) {
+                    self.pending_removing_project_id = None;
+                }
+                self.project_delete_blocker
+                    .take_if(|blocker| blocker.project_id == project_id);
+                self.ask_about_unfinished_work(
+                    ArchiveTarget::Project {
+                        project_id,
+                        is_af_managed,
+                    },
+                    tasks,
+                );
+                cx.notify();
+            }
             BackendMsg::ProjectRemoveBlocked {
                 project_id,
                 is_af_managed,
                 blocker,
             } => {
+                self.refuse_archive_choice(&project_id);
                 if self.pending_removing_project_id.as_deref() == Some(project_id.as_str()) {
                     self.pending_removing_project_id = None;
                 }
@@ -16399,6 +16337,7 @@ impl DeskApp {
             })
             .collect();
 
+        let work_places = work_host::work_request_places(&state);
         let mut question_metas: HashMap<String, crate::session_question_card::SessionQuestionMeta> =
             HashMap::new();
         let mut malformed_question_ids: HashSet<String> = HashSet::new();
@@ -16452,6 +16391,7 @@ impl DeskApp {
             .collect();
         let actionable_confirm_count = self.inbox_pane.update(cx, |pane, cx| {
             pane.set_items(inbox_views);
+            pane.set_work_places(work_places);
             pane.set_question_metas(question_metas);
             pane.set_malformed_question_ids(malformed_question_ids);
             pane.set_attach_retry_targets(attach_retry_targets);
@@ -17541,6 +17481,7 @@ impl DeskApp {
             || self.show_global_search_modal
             || self.show_target_switcher_menu
             || self.pending_delete_confirm.is_some()
+            || self.archive_card_open()
             || self.pending_starter_prompt.is_some()
             || self.remote_attach_progress.is_some()
             || self.limit_switch_modal.is_open()
@@ -19868,9 +19809,12 @@ impl DeskApp {
     }
 
     fn open_project_archive(&mut self, cx: &mut Context<Self>) {
-        let Some(pid) = self.active_project_id.clone() else {
-            return;
-        };
+        if let Some(pid) = self.active_project_id.clone() {
+            self.open_archive_of(pid, cx);
+        }
+    }
+
+    fn open_archive_of(&mut self, pid: String, cx: &mut Context<Self>) {
         let load = project_archive_entries(
             self.backend.clone(),
             pid.clone(),
@@ -23943,7 +23887,7 @@ impl Render for DeskApp {
         }
         if self.pending_delete_confirm_focus {
             self.pending_delete_confirm_focus = false;
-            if self.pending_delete_confirm.is_some() {
+            if self.pending_delete_confirm.is_some() || self.archive_card_open() {
                 self.delete_confirm_focus_handle.focus(window);
             }
         }
@@ -24219,8 +24163,7 @@ impl Render for DeskApp {
                             b.retrying = true;
                         }
                         this.pending_removing_project_id = Some(pid.clone());
-                        this.backend
-                            .remove_project_with_force(pid, force_is_af, true);
+                        this.backend.remove_project_with_force(pid, force_is_af);
                         cx.notify();
                     });
                 },
@@ -24322,6 +24265,11 @@ impl Render for DeskApp {
                     this.schedule_workspace_focus();
                     cx.stop_propagation();
                     cx.notify();
+                    return;
+                }
+                if this.archive_card_open() && event.keystroke.key == "escape" {
+                    this.close_archive_card(cx);
+                    cx.stop_propagation();
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusTasks, window, cx| {
@@ -24548,6 +24496,7 @@ impl Render for DeskApp {
         if let Some(confirm) = self.pending_delete_confirm.clone() {
             root = root.child(self.render_delete_confirm_modal(&confirm, palette, cx));
         }
+        root = root.children(self.render_archive_modal(palette, cx));
         if let Some(pending) = self.pending_starter_prompt.clone() {
             let app_append = cx.entity();
             let app_overwrite = cx.entity();
@@ -26950,12 +26899,15 @@ mod tests {
             task_title: "결제 웹훅 정리".into(),
         };
         let task_copy = build_delete_confirm_copy(&task_confirm);
-        assert_eq!(task_copy.title, "대화 삭제");
-        assert_eq!(task_copy.confirm_label, "삭제");
-        assert_eq!(task_copy.secondary_body, None);
+        assert_eq!(task_copy.title, "대화 보관");
+        assert_eq!(task_copy.confirm_label, "보관");
+        assert_eq!(
+            task_copy.secondary_body.as_deref(),
+            Some("이 대화만 쓰던 작업 폴더는 정리될 수 있어요.")
+        );
         assert_eq!(
             task_copy.body,
-            "이 작업은 결제 웹훅 정리 대화만 삭제합니다. 파일은 디스크에 그대로 남아 있습니다."
+            "결제 웹훅 정리 대화를 보관함으로 옮겨요. 하던 답변은 멈추고, 작성 중인 답장은 지워져요."
         );
         assert_eq!(
             &task_copy.body[task_copy.highlight_range.clone()],
@@ -26968,12 +26920,12 @@ mod tests {
             task_title: "모바일 앱 대화".into(),
         };
         let pm_copy = build_delete_confirm_copy(&pm_confirm);
-        assert_eq!(pm_copy.title, "대화 삭제");
-        assert_eq!(pm_copy.confirm_label, "삭제");
-        assert_eq!(pm_copy.secondary_body, None);
+        assert_eq!(pm_copy.title, "대화 보관");
+        assert_eq!(pm_copy.confirm_label, "보관");
+        assert_eq!(pm_copy.secondary_body, task_copy.secondary_body);
         assert_eq!(
             pm_copy.body,
-            "이 작업은 모바일 앱 대화 대화만 삭제합니다. 파일은 디스크에 그대로 남아 있습니다."
+            "모바일 앱 대화를 보관함으로 옮겨요. 하던 답변은 멈추고, 작성 중인 답장은 지워져요."
         );
         assert_eq!(
             &pm_copy.body[pm_copy.highlight_range.clone()],
@@ -27124,6 +27076,7 @@ mod tests {
             DeleteConfirmBackendAction::RemoveProject {
                 project_id: "proj-1".into(),
                 is_af_managed: true,
+                stop_work: false,
             }
         );
     }
