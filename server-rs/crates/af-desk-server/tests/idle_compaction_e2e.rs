@@ -53,6 +53,13 @@ case "$latest" in
     while [ -d "__ROOT__" ] && [ ! -f "__ROOT__/release" ]; do sleep 0.05; done
     ;;
 esac
+case "$latest" in
+  *no-usage*)
+    printf '{"type":"assistant","message":{"id":"msg-%s","model":"claude-sonnet-4-6"}}\n' "$count"
+    printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s","result":"reply-%s"}\n' "$session" "$count"
+    exit 0
+    ;;
+esac
 write=1000
 read=$((tokens - write))
 if [ "$short" = 1 ]; then w5=$write; w1=0; else w5=0; w1=$write; fi
@@ -608,6 +615,52 @@ async fn usage_threshold_wins_and_a_failed_first_turn_is_not_counted_twice() {
     let recovered = desk.say(&failing, "tokens-20000 recovered", 3).await;
     assert!(!recovered.contains("--resume"), "{recovered}");
     assert_counts(&desk.compaction(&failing).await, 1, 1, 0, 1);
+    desk.finish();
+}
+
+#[tokio::test]
+async fn provider_drop_is_counted_when_the_token_count_repeats_after_an_idle_compaction() {
+    let desk = Desk::start("drops", false);
+    desk.set_compaction(json!({ "idleCompactEnabled": true }))
+        .await;
+    let repeated = desk.new_session().await;
+    desk.say(&repeated, "tokens-120000 long", 1).await;
+    desk.age(&repeated, 61 * MINUTE_MS);
+    desk.say(&repeated, "tokens-20000 compacted", 2).await;
+    desk.say(&repeated, "tokens-120000 same-size-again", 3)
+        .await;
+    assert_counts(&desk.compaction(&repeated).await, 1, 1, 0, 1);
+    let dropped = desk
+        .say(&repeated, "tokens-20000 provider-dropped", 4)
+        .await;
+    assert!(dropped.contains("--resume"), "{dropped}");
+    assert_counts(&desk.compaction(&repeated).await, 2, 1, 1, 1);
+    desk.finish();
+}
+
+#[tokio::test]
+async fn compacted_turn_without_usage_is_not_counted_as_a_provider_drop_later() {
+    let desk = Desk::start("unmeasured", false);
+    desk.set_compaction(json!({ "idleCompactEnabled": true }))
+        .await;
+    let unmeasured = desk.new_session().await;
+    desk.say(&unmeasured, "tokens-120000 long", 1).await;
+    desk.age(&unmeasured, 61 * MINUTE_MS);
+    let silent = desk.say(&unmeasured, "no-usage compacted", 2).await;
+    assert!(!silent.contains("--resume"), "{silent}");
+    let latest: i64 = desk
+        .conn()
+        .query_row(
+            "SELECT last_context_tokens FROM usage_ledger WHERE session_id = ?1
+             ORDER BY updated_at DESC, ts DESC, rowid DESC LIMIT 1",
+            [&unmeasured],
+            |r| r.get(0),
+        )
+        .expect("latest usage");
+    assert_eq!(latest, 120_000);
+    let measured = desk.say(&unmeasured, "tokens-20000 measured", 3).await;
+    assert!(measured.contains("--resume"), "{measured}");
+    assert_counts(&desk.compaction(&unmeasured).await, 1, 1, 0, 1);
     desk.finish();
 }
 

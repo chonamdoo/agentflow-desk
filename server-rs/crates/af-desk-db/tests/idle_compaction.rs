@@ -437,7 +437,7 @@ fn idle_compaction_is_counted_as_one_desk_compaction_and_old_counts_keep_their_b
     assert_eq!(idle.provider_compact_count, 0);
     assert_eq!(idle.idle_compact_count, 1);
     let explains = |tokens| {
-        db.idle_compaction_explains_context_drop(SID, tokens)
+        db.idle_compaction_explains_context_drop(SID, Some(NEXT_TURN), tokens)
             .expect("explains")
     };
     assert!(explains(Some(120_000)));
@@ -537,4 +537,74 @@ fn settings_patch_validates_persists_and_resets_idle_fields() {
     assert_eq!(read(), before);
     assert_eq!(read_idle_compaction_policy(Some(&dir)), None);
     fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+#[test]
+fn broken_stored_idle_setting_stays_off_when_a_compaction_setting_is_saved() {
+    let on_disk = |dir: &std::path::Path| {
+        serde_json::from_slice::<Value>(&fs::read(dir.join("settings.json")).expect("read file"))
+            .expect("parse file")["compaction"]
+            .clone()
+    };
+    let mut saved = Vec::new();
+    for (label, stored, patch) in [
+        (
+            "threshold only",
+            json!({ "idleCompactEnabled": true, "idleCompactMinUsedPercent": 5 }),
+            json!({ "autoCompactThresholdPercent": 80 }),
+        ),
+        (
+            "percent only",
+            json!({ "idleCompactEnabled": true, "idleCompactMinUsedPercent": 5 }),
+            json!({ "idleCompactMinUsedPercent": 60 }),
+        ),
+        (
+            "broken switch",
+            json!({ "idleCompactEnabled": "yes", "idleCompactMinUsedPercent": 70 }),
+            json!({ "autoCompactThresholdPercent": 80 }),
+        ),
+        (
+            "turned on by the user",
+            json!({ "idleCompactEnabled": true, "idleCompactMinUsedPercent": 5 }),
+            json!({ "idleCompactEnabled": true }),
+        ),
+    ] {
+        let dir = temp_dir("broken");
+        let db = DeskDb::open(
+            &dir.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db");
+        fs::write(
+            dir.join("settings.json"),
+            json!({ "compaction": stored }).to_string(),
+        )
+        .expect("write file");
+        let shown = try_read_settings_json(&dir).expect("read")["compaction"].clone();
+        assert_eq!(
+            shown,
+            json!({ "idleCompactEnabled": false, "idleCompactMinUsedPercent": 50 }),
+            "{label}"
+        );
+        db.patch_settings_json(&dir, &json!({ "compaction": patch }))
+            .expect("save");
+        let file = on_disk(&dir);
+        saved.push((
+            label,
+            file["idleCompactEnabled"].clone(),
+            file["idleCompactMinUsedPercent"].clone(),
+            read_idle_compaction_policy(Some(&dir)).is_some(),
+        ));
+        drop(db);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+    assert_eq!(
+        saved,
+        [
+            ("threshold only", json!(false), json!(50), false),
+            ("percent only", json!(false), json!(60), false),
+            ("broken switch", json!(false), json!(50), false),
+            ("turned on by the user", json!(true), json!(50), true),
+        ]
+    );
 }

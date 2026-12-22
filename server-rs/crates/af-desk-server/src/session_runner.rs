@@ -5439,7 +5439,7 @@ async fn resolve_session_resume_decision(
             context_tokens: observed_compaction_tokens,
         });
         let mut drop_baseline_tokens = prev_last_context_tokens;
-        if d.idle_compaction_explains_context_drop(&sid, prev_last_context_tokens)? {
+        if d.idle_compaction_explains_context_drop(&sid, Some(&tid), prev_last_context_tokens)? {
             drop_baseline_tokens = None;
         }
         if decision.reseed_reason.is_none()

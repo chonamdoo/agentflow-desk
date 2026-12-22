@@ -3015,7 +3015,7 @@ pub fn project_settings_for_read(raw: &Value) -> Value {
     normalize_af_attach_in_place(&mut view);
     normalize_account_failover_in_place(&mut view);
     normalize_projects_in_place(&mut view);
-    crate::idle_compaction::normalize_idle_compaction_for_read(&mut view);
+    crate::idle_compaction::normalize_idle_compaction_fields(&mut view);
     sync_appearance_fields(&mut view, None);
     sync_setup_completion_fields(&mut view, None, false);
     crate::settings_contract::sanitize_settings_contract_for_read(&mut view);

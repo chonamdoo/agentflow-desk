@@ -90,33 +90,30 @@ fn write_idle_fields(settings: &mut Value, enabled: bool, min_used_percent: u8) 
     section[MIN_USED_PERCENT_KEY] = json!(min_used_percent);
 }
 
-pub(crate) fn settle_idle_compaction_fields(settings: &mut Value, patch: &Value) {
-    if patch.get(SECTION_KEY).is_none() {
-        return;
-    }
-    let section = settings.get(SECTION_KEY);
-    let enabled = parse_enabled(section.and_then(|s| s.get(ENABLED_KEY))).unwrap_or(false);
-    let min_used_percent =
-        parse_min_used_percent(section.and_then(|s| s.get(MIN_USED_PERCENT_KEY)))
-            .unwrap_or(IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT);
-    write_idle_fields(settings, enabled, min_used_percent);
-}
-
-pub(crate) fn normalize_idle_compaction_for_read(settings: &mut Value) {
+fn effective_idle_fields(settings: &Value) -> (bool, u8) {
     let section = settings.get(SECTION_KEY);
     let enabled = parse_enabled(section.and_then(|s| s.get(ENABLED_KEY)));
     let min_used_percent =
         parse_min_used_percent(section.and_then(|s| s.get(MIN_USED_PERCENT_KEY)));
     match (enabled, min_used_percent) {
-        (Some(enabled), Some(pct)) => write_idle_fields(settings, enabled, pct),
-        _ => write_idle_fields(settings, false, IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT),
+        (Some(enabled), Some(pct)) => (enabled, pct),
+        _ => (false, IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT),
+    }
+}
+
+pub(crate) fn normalize_idle_compaction_fields(settings: &mut Value) {
+    let (enabled, min_used_percent) = effective_idle_fields(settings);
+    write_idle_fields(settings, enabled, min_used_percent);
+}
+
+pub(crate) fn settle_idle_compaction_fields(settings: &mut Value, patch: &Value) {
+    if patch.get(SECTION_KEY).is_some() {
+        normalize_idle_compaction_fields(settings);
     }
 }
 
 pub fn read_idle_compaction_policy_from_settings(settings: &Value) -> Option<IdleCompactionPolicy> {
-    let enabled = parse_enabled(settings.pointer("/compaction/idleCompactEnabled"))?;
-    let min_used_percent =
-        parse_min_used_percent(settings.pointer("/compaction/idleCompactMinUsedPercent"))?;
+    let (enabled, min_used_percent) = effective_idle_fields(settings);
     enabled.then_some(IdleCompactionPolicy { min_used_percent })
 }
 
@@ -464,6 +461,34 @@ fn judge_usage_and_lifetime(status: &IdleCompactionStatus) -> IdleCompactionVerd
     IdleCompactionVerdict::Ready
 }
 
+fn has_usage_since_last_compaction(
+    conn: &Connection,
+    session_id: &str,
+    exclude_turn_id: Option<&str>,
+) -> Result<bool, DbError> {
+    let compacted_at_ms: Option<i64> = conn
+        .query_row(
+            "SELECT CAST(updated_at AS INTEGER) FROM desk_flags WHERE key = ?1 LIMIT 1",
+            [format!("session_compact_counts:{}", session_id.trim())],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let measured_at: Option<String> = conn
+        .query_row(
+            "SELECT COALESCE(updated_at, ts) FROM usage_ledger
+             WHERE session_id = ?1 AND (?2 IS NULL OR turn_id != ?2)
+             ORDER BY updated_at DESC, ts DESC, rowid DESC
+             LIMIT 1",
+            params![session_id, exclude_turn_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let measured_at_ms = measured_at.as_deref().and_then(parse_rfc3339_millis);
+    Ok(compacted_at_ms
+        .zip(measured_at_ms)
+        .is_some_and(|(compacted, measured)| measured > compacted))
+}
+
 impl DeskDb {
     pub fn evaluate_idle_compaction(
         &self,
@@ -476,6 +501,7 @@ impl DeskDb {
     pub fn idle_compaction_explains_context_drop(
         &self,
         session_id: &str,
+        exclude_turn_id: Option<&str>,
         previous_context_tokens: Option<i64>,
     ) -> Result<bool, DbError> {
         let Some(previous) = previous_context_tokens else {
@@ -483,10 +509,16 @@ impl DeskDb {
         };
         self.with_conn(|conn| {
             let counts = read_session_compaction_counts_on_conn(conn, session_id)?;
-            Ok(
-                counts.last_reason.as_deref() == Some(IDLE_COMPACTION_REASON)
-                    && counts.last_context_tokens == Some(previous),
-            )
+            if counts.last_reason.as_deref() != Some(IDLE_COMPACTION_REASON)
+                || counts.last_context_tokens != Some(previous)
+            {
+                return Ok(false);
+            }
+            Ok(!has_usage_since_last_compaction(
+                conn,
+                session_id,
+                exclude_turn_id,
+            )?)
         })
     }
 }
