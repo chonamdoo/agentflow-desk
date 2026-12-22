@@ -51,6 +51,7 @@ class ChatStartShellTest {
     val composeRule = createEmptyComposeRule()
 
     private val requests = CopyOnWriteArrayList<String>()
+    @Volatile private var refusal: Pair<Int, String>? = null
     private var scenario: ActivityScenario<MainActivity>? = null
     private val prefs get() = DevicePrefs(RuntimeEnvironment.getApplication())
     private val store by lazy {
@@ -95,6 +96,8 @@ class ChatStartShellTest {
                     path == "/api/orchestration/home/project-request" -> MockResponse().setBody(
                         """{"kind":"delivered","bindingId":"b-1","homeMessageId":"m-1","projectId":"p-empty","sessionId":"s-old"}""",
                     )
+                    detail != null && refusal != null -> MockResponse().setResponseCode(refusal!!.first)
+                        .setBody("""{"error":{"code":"${refusal!!.second}","message":"denied"}}""")
                     path == "/api/sessions/s-old" && openTurn != null -> MockResponse().setBody(openTurn.orEmpty())
                     detail != null -> MockResponse().setBody("""{"session":$detail,"items":[]}""")
                     else -> MockResponse().setResponseCode(404).setBody("""{"error":{"code":"not_found","message":"missing"}}""")
@@ -223,6 +226,32 @@ class ChatStartShellTest {
             composeRule.onAllNodes(hasText("정리했어요.", substring = true)).fetchSemanticsNodes().isNotEmpty()
         }
         assertNull(spoken())
+    }
+
+    private fun awaitUnavailable() {
+        composeRule.waitUntil(30_000) {
+            composeRule.waitForIdle()
+            composeRule.onAllNodes(hasText("이 휴대폰에서 볼 수 없거나 없어진 대화예요.")).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("Alpha 첫 대화").assertDoesNotExist()
+        composeRule.onNode(hasSetTextAction()).assertDoesNotExist()
+    }
+
+    @Test
+    fun aHiddenProjectLooksTheSameAsADeletedConversation() {
+        refusal = 403 to "project_forbidden"
+        launch(LastChat("p-alpha", "s-old"))
+        awaitUnavailable()
+    }
+
+    @Test
+    fun aDeletedConversationCanBeCheckedAgain() {
+        refusal = 404 to "session_not_found"
+        launch(LastChat("p-alpha", "s-old"))
+        awaitUnavailable()
+        refusal = null
+        composeRule.onNodeWithText("다시 확인").performClick()
+        awaitChat("Alpha", "Alpha 첫 대화")
     }
 
     @Test

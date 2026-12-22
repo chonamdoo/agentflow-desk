@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.domain.repository.ConversationUnavailableException
 import com.agentflow.mobile.domain.repository.RecentProjectMaterial
 import android.content.Context
 import com.agentflow.mobile.core.model.AfActionRef
@@ -721,6 +722,21 @@ internal inline fun <T> runSuspendCatching(block: () -> T): Result<T> = try {
     Result.failure(e)
 }
 
+private val AUTH_LOSS_CODES = setOf(
+    "mobile_readonly",
+    "readonly_forbidden",
+    "forbidden_origin",
+    "token_revoked",
+    "unauthorized",
+    "sign_in_required",
+)
+
+private fun isConversationUnavailable(status: Int, code: String?): Boolean = when (status) {
+    403 -> code !in AUTH_LOSS_CODES
+    404 -> code == "session_not_found" || code == "project_not_found"
+    else -> false
+}
+
 private suspend fun fetchSessionDetailWithSnapshot(
     hostRepository: HostConnectionRepository,
     api: AgentFlowApiService,
@@ -732,6 +748,7 @@ private suspend fun fetchSessionDetailWithSnapshot(
     val body = response.body()
     if (!response.isSuccessful || body == null) {
         val err = parseApiError(response.errorBody()?.string())
+        if (isConversationUnavailable(response.code(), err?.code)) throw ConversationUnavailableException()
         throw IllegalStateException(
             err?.message?.takeIf { it.isNotBlank() }
                 ?: "대화를 불러오지 못했습니다 (HTTP ${response.code()})",

@@ -26,6 +26,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import com.agentflow.mobile.domain.repository.ConversationUnavailableException
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -129,6 +130,46 @@ class ProjectSessionViewModelTest {
         assertEquals("상태 알려줘", vm.state.value.messages.last().content)
 
         vm.closeSession("sess-1")
+        runCurrent()
+    }
+
+    @Test
+    fun aConversationThisPhoneMayNoLongerSeeIsForgottenUntilItCanBeReadAgain() = runTest(testDispatcher) {
+        var visible = true
+        var loads = 0
+        val repo = object : TestProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
+                loads += 1
+                if (!visible) return Result.failure(ConversationUnavailableException())
+                return Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary(sessionId = sessionId, projectId = "p", title = "비공개 계획", status = "idle"),
+                        messages = listOf(ProjectSessionMessage("m1", BotChatRole.ASSISTANT, "저장된 내용")).toImmutableList(),
+                    ),
+                )
+            }
+        }
+        val vm = ProjectSessionViewModel(repo)
+        vm.openSession("s-1", projectName = "비공개")
+        runCurrent()
+        vm.editInput("쓰던 글")
+        visible = false
+        advanceTimeBy(5_001L)
+        runCurrent()
+        assertTrue(vm.state.value.isUnavailable)
+        assertTrue(vm.state.value.messages.isEmpty())
+        assertNull(vm.state.value.session)
+        assertEquals("", vm.state.value.projectName)
+        val stopped = loads
+        advanceTimeBy(60_000L)
+        assertEquals(stopped, loads)
+
+        visible = true
+        vm.refresh()
+        runCurrent()
+        assertFalse(vm.state.value.isUnavailable)
+        assertEquals("저장된 내용", vm.state.value.messages.single().content)
+        vm.closeSession("s-1")
         runCurrent()
     }
 

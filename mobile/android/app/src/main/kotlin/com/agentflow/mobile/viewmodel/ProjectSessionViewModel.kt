@@ -37,6 +37,7 @@ import com.agentflow.mobile.core.model.StarterIssuesStatus
 import com.agentflow.mobile.core.model.TransitionSessionWorkItemRequest
 import com.agentflow.mobile.domain.mvi.ComposerDraftSnapshot
 import com.agentflow.mobile.domain.recall.ConversationRecallRepository
+import com.agentflow.mobile.domain.repository.ConversationUnavailableException
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
@@ -166,6 +167,7 @@ data class ProjectSessionUiState(
     val scrollToLatestSignal: Int = 0,
     val errorMessage: String? = null,
     val isConnectionLost: Boolean = false,
+    val isUnavailable: Boolean = false,
     val submittedChoiceMessageId: String? = null,
     val workItems: SessionWorkItemsUiState = SessionWorkItemsUiState(),
     val starter: ProjectSessionStarterUiState = ProjectSessionStarterUiState(),
@@ -236,6 +238,7 @@ class ProjectSessionViewModel internal constructor(
         APPLIED,
         SUPERSEDED,
         FAILED,
+        UNAVAILABLE,
     }
 
     private val mutableState = MutableStateFlow(ProjectSessionUiState())
@@ -2960,6 +2963,7 @@ class ProjectSessionViewModel internal constructor(
                 LoadOutcome.FAILED -> {
                     ensurePolling(sessionId, forceActive = forcePoll)
                 }
+                LoadOutcome.UNAVAILABLE -> pollJob?.cancel()
                 LoadOutcome.SUPERSEDED -> Unit
             }
         }
@@ -2987,6 +2991,10 @@ class ProjectSessionViewModel internal constructor(
             outcome = LoadOutcome.APPLIED
         }.onFailure { error ->
             if (error is CancellationException) throw error
+            if (error is ConversationUnavailableException) {
+                forgetConversation(sessionId)
+                return LoadOutcome.UNAVAILABLE
+            }
             val offlineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
             val clearedSubagents = if (offlineError || error is UnauthorizedSessionException) {
                 cancelSubagentStopJobs()
@@ -3013,6 +3021,18 @@ class ProjectSessionViewModel internal constructor(
             }
         }
         return outcome
+    }
+
+    private fun forgetConversation(sessionId: String) {
+        saveCurrentSessionDraft()
+        workItemsJob?.cancel()
+        workItemsHistoryJob?.cancel()
+        starterIssuesJob?.cancel()
+        cancelRecallJobs(resetIdempotency = true)
+        cancelSubagentStopJobs()
+        subagentCoordinator.reset(sessionId)
+        expectActivePollsRemaining = 0
+        mutableState.value = ProjectSessionUiState(sessionId = sessionId, isUnavailable = true)
     }
 
     private fun resolveTurnStartMs(serverUpdatedAtEpochMs: Long): Long {
@@ -3090,6 +3110,7 @@ class ProjectSessionViewModel internal constructor(
             session = mergedSession,
             messages = detail.messages,
             isLoading = false,
+            isUnavailable = false,
             liveProgressLabel = if (turnActive) current.liveProgressLabel else null,
             turnStartedAtEpochMs = resolvedTurnStart,
             errorMessage = null,
@@ -3172,6 +3193,7 @@ class ProjectSessionViewModel internal constructor(
                         LoadOutcome.FAILED -> {
                             consecutiveFailures += 1
                         }
+                        LoadOutcome.UNAVAILABLE -> break
                     }
                 }
             } finally {

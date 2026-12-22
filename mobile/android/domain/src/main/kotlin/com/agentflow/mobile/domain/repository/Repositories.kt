@@ -119,6 +119,8 @@ class UnauthorizedSessionException(
     message: String = "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
 ) : IllegalStateException(message)
 
+class ConversationUnavailableException : IllegalStateException("이 휴대폰에서 볼 수 없거나 없어진 대화예요.")
+
 interface DeskSnapshotRepository {
     suspend fun fetchSnapshot(): Result<DeskSnapshot>
 }
