@@ -248,7 +248,7 @@ async fn dispatch_lsp_bridge_rpc(turn: &BoundLspBridgeTurn, body: &Bytes) -> Mcp
         );
     };
 
-    if turn.manager.is_disabled() || turn.manager.is_policy_disabled() {
+    if turn.manager.is_bridge_disabled() {
         return rpc_json(
             StatusCode::OK,
             &json!({
@@ -654,4 +654,128 @@ fn bridge_tool_schemas(
     }
 
     Value::Array(tools)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lsp_manager::install::StrictOfflineRejectSource;
+    use crate::lsp_manager::{LspManagerConfig, SystemRssSampler};
+    use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+    use http_body_util::BodyExt;
+    use tokio::sync::watch;
+
+    #[tokio::test]
+    async fn o02_bridge_disables_independently_on_existing_attachment() {
+        let root = std::env::temp_dir().join(format!("af-o02-bridge-{}", Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let worktree = root.join("worktree");
+        std::fs::create_dir_all(&data_dir).expect("mkdir data");
+        std::fs::create_dir_all(&worktree).expect("mkdir worktree");
+        std::fs::write(worktree.join("Cargo.toml"), "[package]\nname = \"x\"\n").expect("cargo");
+        std::fs::write(
+            data_dir.join("settings.json"),
+            serde_json::to_vec(&json!({ "lsp": { "enabled": true, "bridgeEnabled": true } }))
+                .expect("settings"),
+        )
+        .expect("write settings");
+
+        let (_tx, rx) = watch::channel(false);
+        let manager = LspManager::start_with_options(
+            data_dir.clone(),
+            "test-host".to_string(),
+            LspManagerConfig::default(),
+            Arc::new(SystemRssSampler),
+            Arc::new(StrictOfflineRejectSource),
+            rx,
+            None,
+        );
+        let permission = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            false,
+        );
+        let active = maybe_prepare_session_lsp_bridge_mcp(SessionLspBridgeInput {
+            manager: &manager,
+            data_dir: &data_dir,
+            settings: None,
+            session_id: "sess-o02",
+            project_id: None,
+            worktree_root: &worktree,
+            provider: SupportedProvider::Codex,
+            isolation: IsolationScope::Session,
+            permission,
+        })
+        .await
+        .expect("bridge attached when enabled");
+
+        let turn = BoundLspBridgeTurn {
+            manager: Arc::clone(&manager),
+            session_id: "sess-o02".to_string(),
+            project_id: None,
+            worktree_root: worktree
+                .canonicalize()
+                .expect("canon")
+                .display()
+                .to_string(),
+            token: active.attachment.token.clone(),
+            port: 0,
+        };
+        let list_req = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            }))
+            .expect("req"),
+        );
+        let ok_resp = dispatch_lsp_bridge_rpc(&turn, &list_req).await;
+        let ok_bytes = ok_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let ok_json: Value = serde_json::from_slice(&ok_bytes).expect("json");
+        assert!(ok_json.get("result").is_some(), "{ok_json}");
+
+        std::fs::write(
+            data_dir.join("settings.json"),
+            serde_json::to_vec(&json!({ "lsp": { "enabled": true, "bridgeEnabled": false } }))
+                .expect("settings off"),
+        )
+        .expect("write settings off");
+
+        assert!(!manager.is_disabled());
+        assert!(manager.is_bridge_disabled());
+        let off_resp = dispatch_lsp_bridge_rpc(&turn, &list_req).await;
+        let off_bytes = off_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("body off")
+            .to_bytes();
+        let off_json: Value = serde_json::from_slice(&off_bytes).expect("json off");
+        assert_eq!(off_json["error"]["code"], -32003);
+        assert_eq!(off_json["error"]["data"]["code"], "lsp_disabled");
+        assert_eq!(off_json["error"]["data"]["status"], "disabled_fallback");
+
+        let denied_attach = maybe_prepare_session_lsp_bridge_mcp(SessionLspBridgeInput {
+            manager: &manager,
+            data_dir: &data_dir,
+            settings: None,
+            session_id: "sess-o02-2",
+            project_id: None,
+            worktree_root: &worktree,
+            provider: SupportedProvider::Codex,
+            isolation: IsolationScope::Session,
+            permission,
+        })
+        .await;
+        assert!(denied_attach.is_none());
+
+        drop(active);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

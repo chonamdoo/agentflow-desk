@@ -517,6 +517,11 @@ async fn ls7_three_provider_attachment_partial_capabilities_bounded_evidence_and
             args: vec![fake_script.display().to_string()],
         },
     );
+    fs::write(
+        data.join("settings.json"),
+        serde_json::to_vec(&json!({ "lsp": { "enabled": true } })).expect("settings"),
+    )
+    .expect("write settings.json");
     let manager = LspManager::start_with_options(
         data.clone(),
         "host-ls7".into(),
@@ -1191,6 +1196,11 @@ async fn ls7_disabled_and_estop_fallback_preserves_normal_work_and_diagnostics_s
             args: vec![fake_diag.display().to_string()],
         },
     );
+    fs::write(
+        data.join("settings.json"),
+        serde_json::to_vec(&json!({ "lsp": { "enabled": true } })).expect("settings"),
+    )
+    .expect("write settings.json");
     let diag_manager = LspManager::start_with_options(
         data.clone(),
         "host-ls7-diag".into(),

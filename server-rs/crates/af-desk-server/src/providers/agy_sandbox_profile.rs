@@ -307,13 +307,16 @@ pub(crate) fn agy_pm_sandbox_support_for_settings(
 }
 
 pub(crate) fn agy_pm_sandbox_support_for_opt_in(opted_in: Option<bool>) -> AgyPmSandboxSupport {
-    if opted_in == Some(true) {
-        return probe_agy_pm_sandbox_support();
+    match opted_in {
+        Some(false) => {
+            AgyPmSandboxSupport::Unsupported(AgyPmSandboxUnsupportedReason::OptInDisabled)
+        }
+        Some(true) => probe_agy_pm_sandbox_support(),
+        None => agy_pm_sandbox_effective_support_with(
+            std::env::var(AGY_PM_SANDBOX_OPT_IN_ENV).ok().as_deref(),
+            probe_agy_pm_sandbox_support(),
+        ),
     }
-    agy_pm_sandbox_effective_support_with(
-        std::env::var(AGY_PM_SANDBOX_OPT_IN_ENV).ok().as_deref(),
-        probe_agy_pm_sandbox_support(),
-    )
 }
 
 pub fn parse_token_file_arg_from<I, S>(args: I) -> Option<PathBuf>

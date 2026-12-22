@@ -26,7 +26,6 @@ pub const CLAUDE_OFFICIAL_LOGIN_ARGS: &[&str] = &["auth", "login"];
 pub const CLAUDE_OFFICIAL_STATUS_ARGS: &[&str] = &["auth", "status"];
 pub const CLAUDE_OFFICIAL_LOGOUT_ARGS: &[&str] = &["auth", "logout"];
 pub const CLAUDE_AUTH_STATE_FILE_NAME: &str = "claude-account-auth.json";
-const CLAUDE_LIVE_PREFLIGHT_ENV: &str = "AFDESK_CLAUDE_LIVE_PREFLIGHT";
 const CANARY_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_PROJECT_SETTINGS_ANCESTOR_DEPTH: usize = 16;
 
@@ -1149,9 +1148,14 @@ fn build_claude_probe_env(
     (extra_env, env_remove)
 }
 
-fn inflight_key(data_dir: &Path, account_id: &str) -> String {
+fn inflight_key(data_dir: &Path, account_id: &str, force_canary_recheck: bool) -> String {
     let canonical = canonicalize_or_normalize(data_dir);
-    format!("{}::{account_id}", canonical.display())
+    let tier = if force_canary_recheck {
+        "force"
+    } else {
+        "cached"
+    };
+    format!("{}::{account_id}::{tier}", canonical.display())
 }
 
 struct InflightSlotGuard {
@@ -1204,7 +1208,7 @@ async fn probe_claude_subscription_account_with_options(
         .and_then(Value::as_str)
         .unwrap_or("default:claude")
         .to_string();
-    let key = inflight_key(data_dir, &account_id);
+    let key = inflight_key(data_dir, &account_id, force_canary_recheck);
     let follower_wait = env
         .command_timeout
         .saturating_mul(2)
@@ -1974,8 +1978,14 @@ pub async fn preflight_claude_subscription_turn(
         .unwrap_or("default:claude")
         .to_string();
     let isolated = account.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
-    let result =
-        probe_claude_subscription_account_with_options(account, data_dir, env, false).await;
+    let force_canary_recheck = is_claude_force_live_preflight_enabled(data_dir, None);
+    let result = probe_claude_subscription_account_with_options(
+        account,
+        data_dir,
+        env,
+        force_canary_recheck,
+    )
+    .await;
     match result.record.verification_state {
         ClaudeVerificationState::Verified => {
             if isolated && result.record.isolation_status != ClaudeIsolationStatus::IsolatedVerified
@@ -2055,8 +2065,36 @@ pub fn record_claude_turn_auth_failure(
     ClaudeStaleErrorDisposition::MarkedNeedsLogin
 }
 
+pub(crate) fn is_claude_force_live_preflight_enabled(
+    data_dir: &Path,
+    settings: Option<&Value>,
+) -> bool {
+    crate::capability::misc::claude_force_live_preflight_status(Some(data_dir), settings).requested
+}
+
+pub(crate) fn is_claude_subscription_verification_required(
+    data_dir: &Path,
+    settings: Option<&Value>,
+) -> bool {
+    if is_claude_force_live_preflight_enabled(data_dir, settings) {
+        return true;
+    }
+    if !read_claude_auth_store(data_dir).is_empty() {
+        return true;
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        false
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        std::env::var("AFDESK_TEST").ok().as_deref() != Some("1")
+            && isolated_bin_dir_from_env().is_none()
+    }
+}
+
 pub fn should_run_live_claude_preflight(data_dir: &Path, account_id: &str) -> bool {
-    if std::env::var(CLAUDE_LIVE_PREFLIGHT_ENV).ok().as_deref() == Some("1") {
+    if is_claude_force_live_preflight_enabled(data_dir, None) {
         return true;
     }
     if get_claude_account_auth_record(data_dir, account_id).is_some() {
@@ -2690,6 +2728,41 @@ exit 0
             second.record.identity_email_hash,
             first.record.identity_email_hash
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inflight_key_separates_forced_and_cached_tiers() {
+        let dir = Path::new("/tmp/af-inflight-tier-test");
+        let cached = inflight_key(dir, "acc-1", false);
+        let forced = inflight_key(dir, "acc-1", true);
+        assert_ne!(cached, forced);
+        assert!(cached.ends_with("::cached"));
+        assert!(forced.ends_with("::force"));
+    }
+
+    #[test]
+    fn force_live_preflight_setting_respects_explicit_false_and_true() {
+        let root = unique_tmp_dir("force-preflight-setting");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+
+        let off = json!({ "providers": { "claudeForceLivePreflight": false } });
+        let on = json!({ "providers": { "claudeForceLivePreflight": true } });
+        assert!(!is_claude_force_live_preflight_enabled(
+            &data_dir,
+            Some(&off)
+        ));
+        assert!(is_claude_force_live_preflight_enabled(&data_dir, Some(&on)));
+        assert!(is_claude_subscription_verification_required(
+            &data_dir,
+            Some(&on)
+        ));
+        assert!(!is_claude_subscription_verification_required(
+            &data_dir,
+            Some(&off)
+        ));
 
         let _ = fs::remove_dir_all(&root);
     }

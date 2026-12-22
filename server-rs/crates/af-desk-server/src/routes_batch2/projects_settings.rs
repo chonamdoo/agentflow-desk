@@ -422,6 +422,58 @@ pub async fn handle(
         }
     }
 
+    if path == "/settings/feature-status" && *method == Method::GET {
+        let is_local_desktop_owner = matches!(ctx.ingress_mode, crate::auth::IngressMode::Local)
+            && ctx.actor.starts_with("desktop_owner:");
+        if !is_local_desktop_owner {
+            let mut resp = json_error_opts(
+                StatusCode::FORBIDDEN,
+                "owner_required",
+                "Only the local desktop owner can read feature status.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+            resp.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-store"),
+            );
+            return Some(resp);
+        }
+        let settings = af_desk_db::read_settings_json(ctx.data_dir);
+        let (lsp_runtime_disabled, lsp_policy_disabled) = match ctx.server_state.as_deref() {
+            Some(srv) => (
+                srv.lsp_manager.is_disabled(),
+                srv.lsp_manager.is_policy_disabled(),
+            ),
+            None => (crate::lsp_manager::is_lsp_disabled(), false),
+        };
+        let payload = af_protocol::feature_discovery::FeatureStatusResponse {
+            schema: af_protocol::feature_discovery::FEATURE_STATUS_SCHEMA,
+            lsp_direct_download: crate::capability::misc::lsp_direct_download_status(
+                Some(ctx.data_dir),
+                Some(&settings),
+                lsp_runtime_disabled,
+                lsp_policy_disabled,
+            ),
+            claude_force_live_preflight:
+                crate::capability::misc::claude_force_live_preflight_status(
+                    Some(ctx.data_dir),
+                    Some(&settings),
+                ),
+            claude_subscription_verification_required:
+                crate::providers::claude_auth::is_claude_subscription_verification_required(
+                    ctx.data_dir,
+                    Some(&settings),
+                ),
+        };
+        let mut resp = json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp);
+        resp.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store"),
+        );
+        return Some(resp);
+    }
+
     if path == "/settings" && *method == Method::PATCH {
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
@@ -479,6 +531,8 @@ pub async fn handle(
             None => false,
             Some(Value::Object(p)) => {
                 p.contains_key("agyReadOnlySandbox")
+                    || p.contains_key("multiAccountLogin")
+                    || p.contains_key("claudeForceLivePreflight")
                     || p.contains_key("allowlist")
                     || p.contains_key("defaultModels")
                     || p.contains_key("blackboxModels")
@@ -519,6 +573,7 @@ pub async fn handle(
         let data_dir = ctx.data_dir.to_path_buf();
         let personal_state = std::sync::Arc::clone(ctx.state);
         let data_dir_for_write = data_dir.clone();
+        let lsp_patch = body.get("lsp").cloned();
         let res = run_db(ctx.db, move |db| {
             crate::personal_access::change_owner_settings(
                 db,
@@ -534,6 +589,13 @@ pub async fn handle(
                 ctx.state
                     .provider_update
                     .sync_auto_update_consent_from_settings(&data_dir, &settings, "owner");
+                if lsp_patch.is_some()
+                    && let Some(ref srv) = ctx.server_state
+                {
+                    srv.lsp_manager
+                        .on_settings_patched(lsp_patch.as_ref())
+                        .await;
+                }
                 json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
             }
             Err(err) => db_error_response(err, &b1),
