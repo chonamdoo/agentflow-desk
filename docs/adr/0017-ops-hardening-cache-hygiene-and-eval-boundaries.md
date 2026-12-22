@@ -50,7 +50,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
 - **검증 명령**:
   ```bash
   cargo test --manifest-path server-rs/Cargo.toml -p af-desk-db --test doctor_probe
-  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --test desk_doctor_cli
+  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test desk_doctor_cli
   ```
 
 ### 3.2 D2 — `#194` ADR-0014 외부 모듈 그래프 어댑터 및 CI Stage 9 강제
@@ -108,7 +108,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
 - **검증 명령**:
   ```bash
   cargo test --manifest-path server-rs/Cargo.toml -p af-desk-db --test usage_cache_metrics
-  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --test cache_prefix_hygiene --test bot_resume_reseed_e2e
+  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test cache_prefix_hygiene --test bot_resume_reseed_e2e
   ```
 
 ### 3.4 D4 — `#169`/`#170` `qa:node` 스코프 격리, 세션 바인딩, 원자적 아티팩트, `deploy/vm` 순수 Rust 전환 및 `af-qa-node` 분리
@@ -145,7 +145,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
   ```bash
   bash deploy/vm/test-static.sh
   bash deploy/vm/test-bk1.sh
-  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --test qa_node_security_and_artifacts --test host_boot_hold_and_adopt --test host_cli
+  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test qa_node_security_and_artifacts --test host_boot_hold_and_adopt --test host_cli
   ```
 
 ### 3.5 D5 — `#193` 오프라인 유계 스킬 힐클라이밍 경계
