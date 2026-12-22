@@ -5297,6 +5297,7 @@ impl DeskDb {
         status: &str,
         resolution: Option<&Value>,
     ) -> Result<usize, DbError> {
+        crate::pm_swarm::work::refuse_direct_inbox_change(ids.iter().map(String::as_str))?;
         let owned_ids = ids.to_vec();
         let target_status = status.to_string();
         let res_str = json_text(resolution);
@@ -5332,6 +5333,7 @@ impl DeskDb {
     }
 
     pub fn retry_inbox_item(&self, id: &str) -> Result<InboxItemRecord, DbError> {
+        crate::pm_swarm::work::refuse_direct_inbox_change([id])?;
         let iid = id.to_string();
         let now = now_iso();
         self.with_conn(|conn| {
