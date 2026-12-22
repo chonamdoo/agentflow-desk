@@ -32,12 +32,14 @@ use crate::theme::{
     panel_border, primary_action_style, radius, space, type_scale,
 };
 use crate::thread_pane::{MessageBlock, parse_message_blocks, render_inline_markdown};
+use crate::work_panel::{WorkPanel, WorkPanelEvent, WorkPanelView};
 use crate::workbench_git_pane::{WorkbenchGitCallbacks, WorkbenchGitPane};
 
 actions!(desk_diff, [DiffFilterPaste]);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
+    Work,
     Files,
     Changes,
     Browser,
@@ -46,6 +48,7 @@ pub enum InspectorTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InspectorBody {
+    Work,
     Workspace,
     Empty,
     Browser,
@@ -55,6 +58,7 @@ enum InspectorBody {
 impl InspectorTab {
     fn body(self, no_workspace: bool) -> InspectorBody {
         match self {
+            Self::Work => InspectorBody::Work,
             Self::Browser => InspectorBody::Browser,
             Self::Workbench => InspectorBody::Workbench,
             _ if no_workspace => InspectorBody::Empty,
@@ -239,6 +243,9 @@ pub struct DiffPane {
     callbacks: DiffPaneCallbacks,
     pub browser: Entity<QaBrowserPanel>,
     pub workbench_git: Entity<WorkbenchGitPane>,
+    pub work_panel: Entity<WorkPanel>,
+    work_available: bool,
+    work_tab_hidden: bool,
     workbench_git_dirty: bool,
     live_enabled: bool,
     live_runtime: Option<Arc<tokio::runtime::Runtime>>,
@@ -272,6 +279,19 @@ impl DiffPane {
                 },
             )
         });
+        let work_panel = cx.new(|_| WorkPanel::new());
+        cx.observe(&workbench_git, |this: &mut Self, _, cx| {
+            this.sync_work_prs(cx)
+        })
+        .detach();
+        cx.subscribe(&work_panel, |this, _, event: &WorkPanelEvent, cx| {
+            if let WorkPanelEvent::MergePr(number) = event {
+                let number = *number;
+                this.workbench_git
+                    .update(cx, |git, cx| git.merge_pr(number, cx));
+            }
+        })
+        .detach();
         let pane = Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
@@ -328,6 +348,9 @@ impl DiffPane {
             callbacks,
             browser,
             workbench_git,
+            work_panel,
+            work_available: false,
+            work_tab_hidden: false,
             workbench_git_dirty: false,
             live_enabled: std::env::var_os("AFDESK_BOXING_URL").is_some(),
             live_runtime: None,
@@ -881,10 +904,54 @@ impl DiffPane {
         let project = self.browser_project.clone();
         let session = self.session_id.clone();
         let git_status = self.git_status.clone();
+        let load_prs = self.inspector_visible && self.active_tab == InspectorTab::Work;
         self.workbench_git.update(cx, |wb, cx| {
             wb.set_theme(theme, cx);
             wb.set_context(client, project, session, git_status, cx);
+            if load_prs {
+                wb.ensure_github_loaded(cx);
+            }
         });
+        self.work_panel
+            .update(cx, |panel, cx| panel.set_theme(theme, cx));
+    }
+
+    pub fn set_work_tab_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        if self.work_tab_hidden != hidden {
+            self.work_tab_hidden = hidden;
+            cx.notify();
+        }
+    }
+
+    pub fn set_work_view(&mut self, view: Option<WorkPanelView>, cx: &mut Context<Self>) {
+        let available = view.is_some();
+        if self.work_available != available {
+            self.work_available = available;
+            self.active_tab = match self.active_tab {
+                InspectorTab::Files if available => InspectorTab::Work,
+                InspectorTab::Work if !available => InspectorTab::Files,
+                tab => tab,
+            };
+            self.sync_workbench_git(cx);
+            cx.notify();
+        }
+        self.work_panel.update(cx, |panel, cx| {
+            panel.set_view(view.unwrap_or_default(), cx);
+        });
+        self.sync_work_prs(cx);
+    }
+
+    fn sync_work_prs(&mut self, cx: &mut Context<Self>) {
+        if !self.work_available {
+            return;
+        }
+        let feed = self.workbench_git.read(cx).work_pr_feed();
+        let linked = self.work_panel.update(cx, |panel, cx| {
+            panel.set_prs(feed, cx);
+            panel.linked_numbers()
+        });
+        self.workbench_git
+            .update(cx, |git, cx| git.load_line_counts(&linked, cx));
     }
 
     pub fn total_stats(&self) -> (u64, u64) {
@@ -2069,6 +2136,14 @@ impl Render for DiffPane {
         let body = self.active_tab.body(self.is_no_workspace_state());
         if body != InspectorBody::Workspace {
             let content = match body {
+                InspectorBody::Work => div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(self.work_panel.clone()),
                 InspectorBody::Browser => div()
                     .flex_1()
                     .min_h_0()
@@ -2247,6 +2322,7 @@ impl Render for DiffPane {
                     .children(self.live_strip(palette, cx))
                     .child(self.browser.clone()),
             ),
+            InspectorTab::Work => workspace_body.child(self.work_panel.clone()),
             InspectorTab::Workbench => workspace_body.child(self.workbench_git.clone()),
             InspectorTab::Changes => workspace_body.child(self.render_changes_tab(
                 window,
@@ -2632,7 +2708,7 @@ impl DiffPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let tabs = [
+        let mut tabs = vec![
             (InspectorTab::Files, "inspector-tab-files", "폴더"),
             (InspectorTab::Changes, "inspector-tab-changes", "변경"),
             (InspectorTab::Browser, "inspector-tab-browser", "브라우저"),
@@ -2641,8 +2717,14 @@ impl DiffPane {
                 "inspector-tab-workbench",
                 "Git · 터미널",
             ),
-        ]
-        .map(|(tab, id, label)| {
+        ];
+        if self.work_available {
+            tabs.swap(0, 1);
+            if !self.work_tab_hidden {
+                tabs.insert(0, (InspectorTab::Work, "inspector-tab-work", "작업"));
+            }
+        }
+        let tabs = tabs.into_iter().map(|(tab, id, label)| {
             let selected = self.active_tab == tab;
             div()
                 .id(id)
@@ -5044,6 +5126,8 @@ mod tests {
     #[test]
     fn browser_tab_bypasses_the_workspace_requirement() {
         let empty = has_no_workspace_state(false, false, false, false, false);
+        assert_eq!(InspectorTab::Work.body(empty), InspectorBody::Work);
+        assert_eq!(InspectorTab::Work.body(!empty), InspectorBody::Work);
         assert_eq!(InspectorTab::Browser.body(empty), InspectorBody::Browser);
         assert_eq!(InspectorTab::Browser.body(!empty), InspectorBody::Browser);
         assert_eq!(

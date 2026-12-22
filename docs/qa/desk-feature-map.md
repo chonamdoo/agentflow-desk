@@ -341,6 +341,7 @@
 - 워크플로 트리거·스킬 지정(`bots.workflow_triggers_skills`): `gpui-id:wf-trigger-section`, `gpui-id:wf-cron-field`, `gpui-id:wf-skills-section`은 서버 표지가 `available`일 때 조건부로 노출됩니다.
 - `prFeedback` 설정(`sessions.pr_feedback`): `gpui-id:settings-pr-feedback-row`는 서버 표지가 `available`일 때 노출됩니다.
 - 보조 모델 설정(`settings.utility_model`): `gpui-id:settings-utility-model-section`은 서버 표지가 `available`일 때 노출됩니다.
+- 작업 패널(`sessions.pm_work_tasks`, `#2631`): `gpui-id:inspector-tab-work`, `gpui-id:work-panel`, `gpui-id:work-brief-bar`, `gpui-id:work-back-to-pm`, `gpui-id:work-resume`는 서버 표지가 `available`일 때만 노출됩니다. 서버에 이 표지가 아직 없어 지금은 모두 숨습니다. 창 폭이 1180보다 좁으면 `gpui-id:inspector-tab-work`를 숨기고 대화 위의 `gpui-id:work-brief-bar`를 눌러 목록을 폅니다.
 - 승인은 완료가 아닙니다.
 
 단계별 모델 설정·배지(`af.stage_models`, ADR-0035 §5.1 (L197))와 노력 수준 `max` 선택지(`af.effort_max`, ADR-0035 §5.1 (L199))는 조건부 표시이므로 아래 표에 넣지 않습니다. 서버는 `server-rs/crates/af-desk-server/src/capability/misc.rs:387–401`에서 `af` CLI 능력 조회 결과로 두 표지의 상태를 각각 정합니다. 조회 결과가 없으면 둘 다 `unavailable(disabled)`입니다.

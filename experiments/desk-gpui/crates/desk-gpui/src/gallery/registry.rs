@@ -74,6 +74,12 @@ screens! {
         frame: Center,
         required: [Typical, Dense, Blocked, LongText],
     },
+    WorkChatCards => {
+        key: "thread.work-cards",
+        entries: fixtures::work_panel::CHAT_ENTRIES,
+        frame: Center,
+        required: [Typical, Blocked, LongText],
+    },
     ProjectHeader => {
         key: "project.header",
         entries: fixtures::project_header::ENTRIES,
@@ -313,6 +319,12 @@ screens! {
         entries: fixtures::composer::ENTRIES,
         frame: Center,
         required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    WorkPanel => {
+        key: "inspector.work-panel",
+        entries: fixtures::work_panel::ENTRIES,
+        frame: Center,
+        required: [Typical, Dense, Empty, Blocked, LongText, Busy],
     },
     DiffInspector => {
         key: "inspector.diff",
@@ -597,7 +609,7 @@ navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
 });
 
 navigation_table!(ProjectTab, PROJECT_TABS, project_tab_screens, {
-    Chat => [ThreadComposer, ThreadWorkingCard, TodoList],
+    Chat => [ThreadComposer, ThreadWorkingCard, TodoList, WorkChatCards, WorkPanel],
     TasksPr => [],
     Qa => [QaPane, QaBrowserPanel],
 });

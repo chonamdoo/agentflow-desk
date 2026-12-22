@@ -9,6 +9,7 @@ use anyhow::{Result, bail};
 use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
 use desk_protocol::bots::BotSubagentConfig;
 use desk_protocol::realtime::{BotChatProgress, ProviderLimitReachedNotice};
+use desk_protocol::work_tasks::{UnfinishedWork, WorkTaskControl};
 use desk_protocol::{
     AbortTarget, AccountLoginCommandResponse, ActiveComputerSessionDto, AdvanceRoomRequest,
     AfAbortOutcome, AfAttachRetryRequest, AfCheckCompositionResponse, AfCompositionListResponse,
@@ -427,6 +428,15 @@ pub enum BackendMsg {
         result: Result<(), SwarmDecisionAnswerError>,
     },
     SwarmBatchRealtime(desk_protocol::SwarmBatchRealtimeEvent),
+    WorkTasksLoaded {
+        request: crate::work_board::WorkBoardRequest,
+        result: Result<serde_json::Value, String>,
+    },
+    WorkTaskControlled {
+        task_id: String,
+        result: Result<(), String>,
+    },
+    WorkTasksUpdated(desk_protocol::work_tasks::WorkTasksUpdated),
     SelectSession(String),
     JumpToSearchHit {
         session_id: String,
@@ -3998,6 +4008,49 @@ impl BackendController {
         });
     }
 
+    pub fn load_work_tasks(self: &Arc<Self>, request: crate::work_board::WorkBoardRequest) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let result = match backend.live_client() {
+                Some(client) => client
+                    .session_work_tasks(&request.session_id)
+                    .await
+                    .map_err(|err| work_tasks_error_ko(&err).to_string()),
+                None => Err("서버와 연결이 끊겼어요. 다시 연결되면 새로 읽을게요.".to_string()),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::WorkTasksLoaded { request, result })
+                .await;
+        });
+    }
+
+    pub fn resume_work_task(self: &Arc<Self>, session_id: String, task_id: String) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let result = match backend.live_client() {
+                Some(client) => client
+                    .control_work_task(&session_id, &task_id, WorkTaskControl::Resume)
+                    .await
+                    .map_err(|err| work_tasks_error_ko(&err).to_string()),
+                None => Err("서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.".to_string()),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::WorkTaskControlled { task_id, result })
+                .await;
+        });
+    }
+
+    fn live_client(&self) -> Option<DeskClient> {
+        self.client_slot
+            .lock()
+            .expect("client")
+            .as_ref()
+            .filter(|client| !client.gate().is_revoked())
+            .cloned()
+    }
+
     pub fn inspect_swarm_batch(
         self: &Arc<Self>,
         project_id: String,
@@ -4315,7 +4368,12 @@ impl BackendController {
         });
     }
 
-    pub fn archive_session(&self, project_id: String, session_id: String) {
+    pub fn archive_session(
+        &self,
+        project_id: String,
+        session_id: String,
+        unfinished: Option<UnfinishedWork>,
+    ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionArchived {
                 project_id,
@@ -4327,8 +4385,12 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
-            let result = match client.archive_session(&session_id, false).await {
-                Ok(_) => {
+            let archived = match unfinished {
+                Some(choice) => client.archive_session_with_work(&session_id, choice).await,
+                None => client.archive_session(&session_id, false).await.map(|_| ()),
+            };
+            let result = match archived {
+                Ok(()) => {
                     refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
                     Ok(())
                 }
@@ -11908,6 +11970,22 @@ fn jittered_snapshot_backoff(attempt: usize, policy: SnapshotRetryPolicy, seed: 
     Duration::from_millis(jittered.min(max_ms))
 }
 
+pub const WORK_TASKS_ACTIVE_MESSAGE: &str = "아직 끝나지 않은 작업이 있어요.";
+
+fn work_tasks_error_ko(err: &DeskError) -> &'static str {
+    let code = match err {
+        DeskError::HttpStatus { message, .. } => message.to_ascii_lowercase(),
+        DeskError::Transport(_) => {
+            return "서버와 통신하지 못했어요. 연결을 확인해 주세요.";
+        }
+        _ => String::new(),
+    };
+    if code.contains("estop_active") {
+        return "전체 정지 중이에요. 전체 정지를 푼 뒤 눌러 주세요.";
+    }
+    "서버가 요청을 처리하지 못했어요. 잠시 뒤 다시 해 주세요."
+}
+
 fn format_archive_session_error(err: &DeskError) -> String {
     match err {
         DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
@@ -11916,6 +11994,9 @@ fn format_archive_session_error(err: &DeskError) -> String {
         }
         DeskError::HttpStatus { status, message } => {
             let lower = message.to_ascii_lowercase();
+            if lower.contains("work_tasks_active") {
+                return WORK_TASKS_ACTIVE_MESSAGE.to_string();
+            }
             if lower.contains("af_run_not_ended") {
                 return "진행 중인 작업은 삭제할 수 없습니다. 먼저 작업을 중단하거나 완료해 주세요."
                     .to_string();
@@ -12527,6 +12608,7 @@ pub fn map_realtime_notice_to_backend_msg(
             device_id,
         }),
         RealtimeNotice::SwarmBatchUpdated(ev) => Some(BackendMsg::SwarmBatchRealtime(ev)),
+        RealtimeNotice::WorkTasksUpdated(ev) => Some(BackendMsg::WorkTasksUpdated(ev)),
         RealtimeNotice::ConnectionChanged(conn_state) => {
             Some(BackendMsg::RealtimeConnectionChanged(conn_state))
         }

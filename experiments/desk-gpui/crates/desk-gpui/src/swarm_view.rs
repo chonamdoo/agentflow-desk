@@ -131,31 +131,6 @@ fn reveal_delta_y(viewport: Bounds<Pixels>, target: Bounds<Pixels>, edge: Reveal
     Pixels::ZERO
 }
 
-fn compact_batch_id(batch_id: &str, narrow: bool) -> String {
-    let max_chars = if narrow { 16 } else { 22 };
-    if batch_id.chars().nth(max_chars).is_none() {
-        return batch_id.to_string();
-    }
-    let prefix_len = if narrow { 8 } else { 12 };
-    let suffix_len = 6;
-    let prefix_end = batch_id
-        .char_indices()
-        .nth(prefix_len)
-        .map_or(batch_id.len(), |(idx, _)| idx);
-    let suffix_start = batch_id
-        .char_indices()
-        .rev()
-        .nth(suffix_len - 1)
-        .map_or(0, |(idx, _)| idx);
-    let mut out = String::with_capacity(
-        prefix_end + '…'.len_utf8() + (batch_id.len() - suffix_start),
-    );
-    out.push_str(&batch_id[..prefix_end]);
-    out.push('…');
-    out.push_str(&batch_id[suffix_start..]);
-    out
-}
-
 fn question_scope_key(session_id: &str, request_id: &str) -> String {
     format!("{session_id}\0{request_id}")
 }
@@ -384,7 +359,7 @@ fn render_slice_row<V: 'static>(
 
     if slice.scope_drift_count > 0 {
         title_group = title_group.child(render_tone_pill(
-            format!("범위 이탈 {}건", slice.scope_drift_count),
+            format!("맡은 범위 밖 변경 {}건", slice.scope_drift_count),
             StatusTone::Refusal,
             narrow,
             palette,
@@ -410,7 +385,7 @@ fn render_slice_row<V: 'static>(
             if slice.selected_for_retry {
                 "✓ 선택됨".to_string()
             } else {
-                "재시도 선택".to_string()
+                "다시 할 작업으로 고르기".to_string()
             },
             slice.selected_for_retry,
             can_mutate,
@@ -425,7 +400,7 @@ fn render_slice_row<V: 'static>(
         let retry_ref = slice.slice_ref.clone();
         retry_controls = retry_controls.child(render_action_button(
             SharedString::from(format!("swarm-slice-retry-{}-{idx}", batch.batch_id)),
-            "이 작업 재시도".to_string(),
+            "이 작업 다시 하기".to_string(),
             false,
             can_mutate,
             palette,
@@ -524,7 +499,7 @@ fn render_slice_row<V: 'static>(
                     .w_full()
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.text_tertiary))
-                    .child(format!("계획 모델: {}", slice.model_summary)),
+                    .child(format!("맡길 모델: {}", slice.model_summary)),
             );
         }
         if !slice.acceptance_command.trim().is_empty() {
@@ -538,34 +513,16 @@ fn render_slice_row<V: 'static>(
                     .font_family(MONO_FONT_FAMILY)
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.text_secondary))
-                    .child(format!("수락 명령: {}", slice.acceptance_command)),
+                    .child(format!("끝났는지 보는 검사: {}", slice.acceptance_command)),
             );
         }
-    } else if let Some(run_id) = slice.af_run_id.as_deref() {
-        row = row.child(
-            div()
-                .w_full()
-                .font_family(MONO_FONT_FAMILY)
-                .text_size(px(type_scale::XS2))
-                .text_color(rgb(palette.text_tertiary))
-                .child(format!("실행 ID: {run_id}")),
-        );
-    } else if !slice.slice_id.trim().is_empty() {
-        row = row.child(
-            div()
-                .w_full()
-                .font_family(MONO_FONT_FAMILY)
-                .text_size(px(type_scale::XS2))
-                .text_color(rgb(palette.text_tertiary))
-                .child(format!("조각 ID: {}", slice.slice_id)),
-        );
     }
 
     if !batch.is_proposed && slice.unknown_submission {
         let hint = if slice.retryable {
-            "서버가 실행 부재를 확인해 재시도를 허용했어요."
+            "시작하지 않은 것을 확인했어요. 다시 시작할 수 있어요."
         } else {
-            "제출 여부가 미확정이에요. 서버가 부재를 확인하기 전까지 재전송할 수 없어요."
+            "시작했는지 아직 몰라요. 시작하지 않은 것이 확인되면 다시 시작할 수 있어요."
         };
         row = row.child(
             div()
@@ -714,7 +671,7 @@ pub(crate) fn render_swarm_batches_panel<V: 'static>(
 
     if props.unsupported_server {
         panel_content = panel_content.child(render_notice_well(
-            "이 서버에서는 묶음 작업 검토 및 실행 API를 지원하지 않아요.".to_string(),
+            "이 서버에서는 일을 나눠서 할 수 없어요. 서버를 업데이트해 주세요.".to_string(),
             StatusTone::Needs,
             palette,
         ));
@@ -753,10 +710,14 @@ pub(crate) fn render_swarm_batches_panel<V: 'static>(
                     || (props.selected_batch_id.is_none() && idx == 0);
                 let select_cb = Arc::clone(&callbacks.on_select_batch);
                 let batch_id = item.batch_id.clone();
-                let compact_id = compact_batch_id(&item.batch_id, narrow);
                 switcher = switcher.child(render_action_button(
                     SharedString::from(format!("swarm-batch-tab-{idx}")),
-                    format!("{} {} ({})", item.badge.glyph, compact_id, item.badge.label),
+                    format!(
+                        "{} {}번째 계획 ({})",
+                        item.badge.glyph,
+                        idx + 1,
+                        item.badge.label
+                    ),
                     is_selected,
                     true,
                     palette,
@@ -810,7 +771,7 @@ pub(crate) fn render_swarm_batches_panel<V: 'static>(
                     }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.text_primary))
-                    .child(selected_batch.title),
+                    .child(selected_batch.title.clone()),
             )
             .child(render_status_badge(selected_batch.badge, narrow, palette))
             .child(render_tone_pill(
@@ -844,21 +805,10 @@ pub(crate) fn render_swarm_batches_panel<V: 'static>(
 
         card = card.child(top_bar);
 
-        if !selected_batch.batch_id.trim().is_empty() {
-            card = card.child(
-                div()
-                    .w_full()
-                    .font_family(MONO_FONT_FAMILY)
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.text_tertiary))
-                    .child(format!("묶음 ID: {}", selected_batch.batch_id)),
-            );
-        }
-
         if selected_batch.unknown_count > 0 {
             card = card.child(render_notice_well(
                 format!(
-                    "제출 여부가 확정되지 않은 작업이 {}건 있어요. 서버가 부재를 확인하기 전까지 재전송하지 않아요.",
+                    "시작했는지 모르는 작업이 {}건 있어요. 시작하지 않은 것이 확인되기 전에는 다시 보내지 않아요.",
                     selected_batch.unknown_count
                 ),
                 StatusTone::Needs,
@@ -868,7 +818,7 @@ pub(crate) fn render_swarm_batches_panel<V: 'static>(
 
         if let Some(reason) = selected_batch.completion_withheld_reason.as_deref() {
             card = card.child(render_notice_well(
-                format!("통합 보류 · {reason}"),
+                format!("합치기 전에 확인해 주세요 · {reason}"),
                 StatusTone::Refusal,
                 palette,
             ));
@@ -928,13 +878,13 @@ pub(crate) fn render_swarm_batches_panel<V: 'static>(
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.text_secondary))
                             .child(format!(
-                                "작업 연결 근거가 없는 열린 질문 {}건은 확인함에서 처리할 수 있어요.",
+                                "어느 작업의 질문인지 모르는 질문이 {}건 있어요. 확인에서 답할 수 있어요.",
                                 selected_batch.unlinked_open_project_questions
                             )),
                     )
                     .child(render_action_button(
                         SharedString::from("swarm-open-inbox-questions"),
-                        "확인함에서 보기".to_string(),
+                        "확인에서 보기".to_string(),
                         false,
                         true,
                         palette,
@@ -960,7 +910,7 @@ pub(crate) fn render_swarm_batches_panel<V: 'static>(
                     .gap(px(space::S1_5U))
                     .child(render_action_button(
                         SharedString::from("swarm-batch-approve"),
-                        "승인하고 실행".to_string(),
+                        "나눠서 동시에 시작".to_string(),
                         true,
                         selected_batch.can_approve,
                         palette,
@@ -976,7 +926,7 @@ pub(crate) fn render_swarm_batches_panel<V: 'static>(
                     ))
                     .child(render_action_button(
                         SharedString::from("swarm-batch-reject"),
-                        "거절".to_string(),
+                        "나누지 않기".to_string(),
                         false,
                         selected_batch.can_reject,
                         palette,
@@ -1008,7 +958,7 @@ pub(crate) fn render_swarm_batches_panel<V: 'static>(
                 let count = refs.len();
                 retry_bar = retry_bar.child(render_action_button(
                     SharedString::from("swarm-batch-retry-selected"),
-                    format!("선택한 {count}개 재시도"),
+                    format!("고른 {count}개 다시 하기"),
                     true,
                     props.can_mutate,
                     palette,
@@ -1025,7 +975,7 @@ pub(crate) fn render_swarm_batches_panel<V: 'static>(
                 let count = refs.len();
                 retry_bar = retry_bar.child(render_action_button(
                     SharedString::from("swarm-batch-retry-failed"),
-                    format!("실패한 {count}개 모두 재시도"),
+                    format!("실패한 {count}개 모두 다시 하기"),
                     selected_batch.selected_retry_refs.is_empty(),
                     props.can_mutate,
                     palette,

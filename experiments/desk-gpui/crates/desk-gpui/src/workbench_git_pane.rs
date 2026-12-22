@@ -2,7 +2,7 @@ use crate::theme::{border, component_size, dim};
 use crate::ui_components::{
     render_fill_column, render_fill_column_compact, render_mono_caption, render_wrap_row_tight,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -28,6 +28,7 @@ use crate::theme::{
     primary_action_style, radius, space, status_pill, type_scale,
 };
 use crate::ui_components::{ChildLayoutProbe, probe_div_children, render_block_scroll_viewport};
+use crate::work_panel::WorkPrFeed;
 
 fn evaluate_github_response_guard(
     current_gen: u64,
@@ -48,6 +49,7 @@ const MAX_TERMINAL_LINES: usize = 500;
 const MAX_TERMINAL_LINE_BYTES: usize = 4096;
 const MAX_TERMINAL_SCROLLBACK_BYTES: usize = 256 * 1024;
 const MAX_GITHUB_LIST_ITEMS: usize = 200;
+const MAX_LINE_COUNT_PRS: usize = 10;
 const MAX_CSI_PARAM_BYTES: usize = 64;
 const ANSI_BASE_COLORS: u32 = 16;
 
@@ -513,6 +515,10 @@ pub struct WorkbenchGitPane {
     terminal_scroll: ScrollHandle,
     github_dirty: bool,
     github_loading: bool,
+    merging: Option<i64>,
+    merge_error: Option<String>,
+    line_counts: HashMap<i64, (u64, u64)>,
+    line_count_requests: HashSet<(i64, Option<String>)>,
     callbacks: WorkbenchGitCallbacks,
     pub(crate) layout_probe: Option<ChildLayoutProbe>,
 }
@@ -562,6 +568,10 @@ impl WorkbenchGitPane {
             terminal_scroll: ScrollHandle::new(),
             github_dirty: false,
             github_loading: false,
+            merging: None,
+            merge_error: None,
+            line_counts: HashMap::new(),
+            line_count_requests: HashSet::new(),
             callbacks,
             layout_probe: None,
         }
@@ -619,6 +629,10 @@ impl WorkbenchGitPane {
             self.github_loading = false;
             self.issues.clear();
             self.prs.clear();
+            self.merging = None;
+            self.merge_error = None;
+            self.line_counts.clear();
+            self.line_count_requests.clear();
             self.issues_sync = None;
             self.prs_sync = None;
             self.issues_error = None;
@@ -653,6 +667,64 @@ impl WorkbenchGitPane {
             self.terminal_buf.push_output(line);
             self.terminal_buf.push_output("\n");
         }
+    }
+
+    pub fn ensure_github_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.github_dirty && !self.github_loading && self.client.is_some() {
+            self.reload_github(cx);
+        }
+    }
+
+    pub fn work_pr_feed(&self) -> WorkPrFeed {
+        WorkPrFeed {
+            records: self.prs.clone(),
+            lines: self.line_counts.clone(),
+            merging: self.merging,
+            error: self.merge_error.clone().or_else(|| self.prs_error.clone()),
+        }
+    }
+
+    pub fn load_line_counts(&mut self, numbers: &[i64], cx: &mut Context<Self>) {
+        let (Some(client), Some(project)) = (self.client.clone(), self.project_id.clone()) else {
+            return;
+        };
+        let wanted = self
+            .prs
+            .iter()
+            .filter(|pr| numbers.contains(&pr.number))
+            .take(MAX_LINE_COUNT_PRS)
+            .filter(|pr| {
+                self.line_count_requests
+                    .insert((pr.number, pr.head_sha.clone()))
+            })
+            .map(|pr| {
+                let id = pr.id.clone().unwrap_or_else(|| pr.number.to_string());
+                (pr.number, id)
+            })
+            .collect::<Vec<_>>();
+        if wanted.is_empty() {
+            return;
+        }
+        let expected = self.project_id.clone();
+        let (tx, rx) = async_channel::bounded(wanted.len());
+        self.runtime.spawn(async move {
+            for (number, id) in wanted {
+                if let Ok(Some(lines)) = client.github_pr_line_counts(&id, &project).await {
+                    let _ = tx.send((number, lines)).await;
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            while let Ok((number, lines)) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    if pane.project_id == expected {
+                        pane.line_counts.insert(number, lines);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn reload_github(&mut self, cx: &mut Context<Self>) {
@@ -971,7 +1043,7 @@ impl WorkbenchGitPane {
         .detach();
     }
 
-    fn merge_pr(&mut self, number: i64, cx: &mut Context<Self>) {
+    pub fn merge_pr(&mut self, number: i64, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -983,6 +1055,9 @@ impl WorkbenchGitPane {
         let pid = self.project_id.clone();
         self.busy = true;
         self.error_message = None;
+        self.merging = Some(number);
+        self.merge_error = None;
+        cx.notify();
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -995,13 +1070,18 @@ impl WorkbenchGitPane {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
                     pane.busy = false;
+                    pane.merging = None;
                     match res {
                         Ok(_) => {
                             pane.error_message = None;
                             pane.status_message = Some(format!("PR #{number} 병합 완료"));
                             pane.reload_github(cx);
                         }
-                        Err(err) => pane.error_message = Some(err),
+                        Err(err) => {
+                            pane.merge_error =
+                                Some(format!("PR #{number}을 병합하지 못했어요. {err}"));
+                            pane.error_message = Some(err);
+                        }
                     }
                     cx.notify();
                 });
@@ -2127,12 +2207,8 @@ impl EntityInputHandler for WorkbenchGitPane {
 
 impl Render for WorkbenchGitPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.github_dirty
-            && self.active_tab == WorkbenchSectionTab::GitAndGithub
-            && !self.github_loading
-            && self.client.is_some()
-        {
-            self.reload_github(cx);
+        if self.active_tab == WorkbenchSectionTab::GitAndGithub {
+            self.ensure_github_loaded(cx);
         }
         let palette = ThemePalette::for_mode(self.theme_mode);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);

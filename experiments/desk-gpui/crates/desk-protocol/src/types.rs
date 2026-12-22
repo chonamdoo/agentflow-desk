@@ -1155,6 +1155,14 @@ pub enum WsServerMessage {
         #[serde(default)]
         at: String,
     },
+    WorkTasks {
+        #[serde(default)]
+        action: String,
+        #[serde(default, rename = "sessionId")]
+        session_id: String,
+        #[serde(default)]
+        revision: String,
+    },
     Pong {
         id: String,
     },
