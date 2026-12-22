@@ -136,6 +136,8 @@ public struct WorkTask: Identifiable, Sendable, Equatable, Hashable {
         self.batchId = batchId
     }
 
+    public var startIsUnknown: Bool { reason == "start_unknown" }
+
     public var awaitsPlanApproval: Bool { status == .notStarted && reason == "plan_not_approved" }
 
     public var progressLabel: String? {
@@ -143,10 +145,11 @@ public struct WorkTask: Identifiable, Sendable, Equatable, Hashable {
         return "\(todoDone)/\(todoTotal)"
     }
 
+    public var detail: String? { activity ?? reasonNote }
+
     public var note: String {
-        let doing = activity ?? reasonNote
-        guard status.labelsItsNote else { return doing ?? status.label }
-        return [status.label, doing].compactMap { $0 }.joined(separator: " · ")
+        guard status.labelsItsNote else { return detail ?? status.label }
+        return [status.label, detail].compactMap { $0 }.joined(separator: " · ")
     }
 
     public func elapsedLabel(now: Date) -> String? {
@@ -183,6 +186,16 @@ public struct WorkTask: Identifiable, Sendable, Equatable, Hashable {
         default: nil
         }
     }
+}
+
+public enum OpenTasksChoice: String, Encodable, Sendable {
+    case keep
+    case stop
+}
+
+public enum SessionArchiveAttempt: Sendable, Equatable {
+    case archived(SessionArchiveOutcome)
+    case openTasks([WorkTask])
 }
 
 public struct WorkTaskBoard: Sendable, Equatable, Hashable {
