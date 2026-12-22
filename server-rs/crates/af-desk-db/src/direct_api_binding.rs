@@ -9,7 +9,8 @@ use crate::read_bots::{
     stored_provider_preference_on_conn,
 };
 use crate::settings::{read_http_endpoint_hosts, try_read_settings_json};
-use crate::write_bots::inspect_text_clean;
+use crate::write::with_write_tx;
+use crate::write_bots::{ProviderBindingWrite, inspect_text_clean, persist_provider_binding_on_tx};
 
 pub const DIRECT_API_BINDING_INVALID: &str = "direct_api_binding_invalid";
 pub const DIRECT_MODEL_REQUIRED: &str = "direct_model_required";
@@ -387,6 +388,281 @@ pub(crate) fn bot_runtime_selection_on_conn(
         account_id: trimmed_some(binding.account_id.as_deref()),
         conflict,
     }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectApiBindingAuthorization {
+    actor: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectApiBindingSnapshot {
+    pub bot_id: String,
+    pub binding_id: String,
+    pub binding_generation: i64,
+    pub policy_epoch: i64,
+    pub runtime: String,
+    pub model: String,
+    pub account_id: String,
+    pub vault_ref: String,
+    pub key_generation: i64,
+}
+
+fn validate_owner_actor(raw: &str) -> Result<String, DbError> {
+    let actor = raw.trim();
+    let Some(suffix) = actor.strip_prefix("desktop_owner:") else {
+        return Err(DbError::Forbidden {
+            code: "owner_required",
+            message: "Direct API binding writes require a desktop owner actor".to_string(),
+        });
+    };
+    if suffix.trim().is_empty() {
+        return Err(DbError::Forbidden {
+            code: "owner_required",
+            message: "Direct API binding writes require a non-empty desktop owner actor"
+                .to_string(),
+        });
+    }
+    inspect_text_clean(actor)?;
+    Ok(actor.to_string())
+}
+
+pub trait DirectApiBindingStore {
+    fn owner_authorization(actor: &str) -> Result<DirectApiBindingAuthorization, DbError>;
+
+    fn upsert_verified_direct_api_binding(
+        &self,
+        binding_id: &str,
+        body: &Value,
+        authorization: &DirectApiBindingAuthorization,
+    ) -> Result<Value, DbError>;
+
+    fn load_verified_direct_api_binding(
+        &self,
+        bot_id: &str,
+    ) -> Result<DirectApiBindingSnapshot, DbError>;
+}
+
+impl DirectApiBindingStore for DeskDb {
+    fn owner_authorization(actor: &str) -> Result<DirectApiBindingAuthorization, DbError> {
+        Ok(DirectApiBindingAuthorization {
+            actor: validate_owner_actor(actor)?,
+        })
+    }
+
+    fn upsert_verified_direct_api_binding(
+        &self,
+        binding_id: &str,
+        body: &Value,
+        authorization: &DirectApiBindingAuthorization,
+    ) -> Result<Value, DbError> {
+        validate_owner_actor(&authorization.actor)?;
+        let request = parse_direct_binding_request(binding_id, body)?;
+        let bid = binding_id.trim().to_string();
+        let vault_ref = direct_api_vault_ref(&request.account_id);
+        let host_allowed = direct_api_host_allowed(self.data_dir(), &request.harness);
+        let now = chrono::Utc::now().timestamp_millis();
+        let affected_bots = self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                ensure_direct_account_on_conn(tx, &request.account_id, &request.harness)?;
+                if !host_allowed {
+                    return Err(DbError::Conflict {
+                        code: DIRECT_API_HOST_NOT_ALLOWED,
+                        message: format!(
+                            "Runtime {} needs its fixed host in providers.httpEndpointHosts",
+                            request.harness
+                        ),
+                    });
+                }
+                ensure_linked_bots_owner_only_on_conn(tx, &bid)?;
+                persist_provider_binding_on_tx(
+                    tx,
+                    self.data_dir(),
+                    &ProviderBindingWrite {
+                        binding_id: &bid,
+                        harness: &request.harness,
+                        model: &request.model,
+                        auth_mode: "vault_ref",
+                        vault_ref: Some(&vault_ref),
+                        endpoint: None,
+                        adapter: None,
+                        account_id: Some(&request.account_id),
+                        account_key_present: true,
+                        write_mode_actor: None,
+                    },
+                    now,
+                )
+            })
+        })?;
+        Ok(json!({
+            "bindingId": bid,
+            "harness": request.harness,
+            "model": request.model,
+            "authMode": "vault_ref",
+            "vaultRef": vault_ref,
+            "endpoint": Value::Null,
+            "adapter": Value::Null,
+            "accountId": request.account_id,
+            "affectedBots": affected_bots,
+        }))
+    }
+
+    fn load_verified_direct_api_binding(
+        &self,
+        bot_id: &str,
+    ) -> Result<DirectApiBindingSnapshot, DbError> {
+        let host_check_dir = self.data_dir();
+        self.with_conn(|conn| {
+            let bot_row: Option<(String, String, Option<String>, i64, i64)> = conn
+                .query_row(
+                    "SELECT bot_id, state, binding_id, binding_generation, policy_epoch \
+                     FROM bots WHERE bot_id = ?1 OR slug = ?1 \
+                     ORDER BY bot_id = ?1 DESC LIMIT 1",
+                    [bot_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let Some((canonical_bot_id, bot_state, binding_id, binding_generation, policy_epoch)) =
+                bot_row
+            else {
+                return Err(DbError::NotFound {
+                    code: "bot_not_found",
+                    message: format!("Bot {bot_id} not found"),
+                });
+            };
+            if bot_state == "archived" {
+                return Err(DbError::Conflict {
+                    code: "bot_archived",
+                    message: format!("Bot {canonical_bot_id} is archived"),
+                });
+            }
+            if bot_state == "estopped" {
+                return Err(DbError::Forbidden {
+                    code: "estop_active",
+                    message: format!("Bot {canonical_bot_id} is estopped"),
+                });
+            }
+            let Some(binding_id) = binding_id.filter(|s| !s.trim().is_empty()) else {
+                return Err(DbError::Conflict {
+                    code: "bot_binding_missing",
+                    message: format!("Bot {canonical_bot_id} has no provider binding"),
+                });
+            };
+            let row: Option<(
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            )> = conn
+                .query_row(
+                    "SELECT harness, model, auth_mode, vault_ref, endpoint, adapter, account_id \
+                     FROM provider_bindings WHERE binding_id = ?1 LIMIT 1",
+                    [&binding_id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((harness, model, auth_mode, vault_ref, endpoint, adapter, account_id)) = row
+            else {
+                return Err(DbError::NotFound {
+                    code: "binding_not_found",
+                    message: format!("Provider binding {binding_id} not found"),
+                });
+            };
+            if direct_api_fixed_host(&harness).is_none() {
+                return Err(invalid(format!(
+                    "Binding {binding_id} harness '{harness}' is not a direct API runtime"
+                )));
+            }
+            if auth_mode != "vault_ref" || endpoint.is_some() || adapter.is_some() {
+                return Err(invalid(format!(
+                    "Direct API binding {binding_id} must use vault_ref with no endpoint or adapter"
+                )));
+            }
+            let model = model.trim().to_string();
+            if model.is_empty() || model.eq_ignore_ascii_case("default") {
+                return Err(DbError::InvalidInput {
+                    code: DIRECT_MODEL_REQUIRED,
+                    message: "Direct API bindings need an explicit model".to_string(),
+                });
+            }
+            let Some(account_id) = trimmed_some(account_id.as_deref()) else {
+                return Err(invalid(format!(
+                    "Direct API binding {binding_id} requires accountId"
+                )));
+            };
+            let expected_vault_ref = direct_api_vault_ref(&account_id);
+            if vault_ref.as_deref() != Some(expected_vault_ref.as_str()) {
+                return Err(invalid(format!(
+                    "Direct API binding {binding_id} vaultRef mismatch"
+                )));
+            }
+            ensure_direct_account_on_conn(conn, &account_id, &harness)?;
+            if !direct_api_host_allowed(host_check_dir, &harness) {
+                return Err(DbError::Conflict {
+                    code: DIRECT_API_HOST_NOT_ALLOWED,
+                    message: format!(
+                        "Runtime {harness} needs its fixed host in providers.httpEndpointHosts"
+                    ),
+                });
+            }
+            let slug: String = conn.query_row(
+                "SELECT slug FROM bots WHERE bot_id = ?1 LIMIT 1",
+                [&canonical_bot_id],
+                |r| r.get(0),
+            )?;
+            if channel_bindings_open_on_conn(conn, &canonical_bot_id, &slug)? {
+                let reason = OwnerOnlyReason::DirectApi;
+                return Err(DbError::ForbiddenForBot {
+                    code: reason.code(),
+                    message: format!(
+                        "{} on all channel bindings (botId: {canonical_bot_id})",
+                        reason.message()
+                    ),
+                    bot_id: canonical_bot_id,
+                });
+            }
+            let key_generation: Option<i64> = conn
+                .query_row(
+                    "SELECT generation FROM provider_account_key_generations \
+                     WHERE account_id = ?1 AND registration_id IS NOT NULL LIMIT 1",
+                    [&account_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(key_generation) = key_generation.filter(|g| *g >= 1) else {
+                return Err(DbError::Conflict {
+                    code: "provider_account_key_missing",
+                    message: format!(
+                        "Direct API account {account_id} has no registered key generation"
+                    ),
+                });
+            };
+            Ok(DirectApiBindingSnapshot {
+                bot_id: canonical_bot_id,
+                binding_id,
+                binding_generation,
+                policy_epoch,
+                runtime: harness,
+                model,
+                account_id,
+                vault_ref: expected_vault_ref,
+                key_generation,
+            })
+        })
+    }
 }
 
 impl DeskDb {

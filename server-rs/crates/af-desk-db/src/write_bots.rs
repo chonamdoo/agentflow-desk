@@ -1806,6 +1806,147 @@ fn ensure_bot_channel_bindings_allow_auth_on_conn(
     }
 }
 
+pub(crate) struct ProviderBindingWrite<'a> {
+    pub(crate) binding_id: &'a str,
+    pub(crate) harness: &'a str,
+    pub(crate) model: &'a str,
+    pub(crate) auth_mode: &'a str,
+    pub(crate) vault_ref: Option<&'a str>,
+    pub(crate) endpoint: Option<&'a str>,
+    pub(crate) adapter: Option<&'a str>,
+    pub(crate) account_id: Option<&'a str>,
+    pub(crate) account_key_present: bool,
+    pub(crate) write_mode_actor: Option<&'a str>,
+}
+
+pub(crate) fn persist_provider_binding_on_tx(
+    tx: &Connection,
+    data_dir: Option<&Path>,
+    input: &ProviderBindingWrite<'_>,
+    now: i64,
+) -> Result<Vec<String>, DbError> {
+    struct PrevBinding {
+        harness: String,
+        model: String,
+        auth_mode: String,
+        vault_ref: Option<String>,
+        endpoint: Option<String>,
+        adapter: Option<String>,
+        account_id: Option<String>,
+    }
+    let prev_row: Option<PrevBinding> = tx
+        .query_row(
+            "SELECT harness, model, auth_mode, vault_ref, endpoint, adapter, account_id \
+             FROM provider_bindings WHERE binding_id = ?1 LIMIT 1",
+            [input.binding_id],
+            |r| {
+                Ok(PrevBinding {
+                    harness: r.get(0)?,
+                    model: r.get(1)?,
+                    auth_mode: r.get(2)?,
+                    vault_ref: r.get(3)?,
+                    endpoint: r.get(4)?,
+                    adapter: r.get(5)?,
+                    account_id: r.get(6)?,
+                })
+            },
+        )
+        .optional()?;
+    let next_account_id = if input.account_key_present {
+        input.account_id.map(ToString::to_string)
+    } else {
+        prev_row
+            .as_ref()
+            .filter(|old| old.harness == input.harness)
+            .and_then(|old| old.account_id.clone())
+    };
+    let changed_existing = prev_row.as_ref().is_some_and(|old| {
+        old.harness != input.harness
+            || old.model != input.model
+            || old.auth_mode != input.auth_mode
+            || old.vault_ref.as_deref() != input.vault_ref
+            || old.endpoint.as_deref() != input.endpoint
+            || old.adapter.as_deref() != input.adapter
+            || old.account_id != next_account_id
+    });
+    tx.execute(
+        "INSERT INTO provider_bindings (binding_id, harness, model, auth_mode, vault_ref, endpoint, adapter, account_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+         ON CONFLICT(binding_id) DO UPDATE SET \
+         harness = excluded.harness, model = excluded.model, auth_mode = excluded.auth_mode, \
+         vault_ref = excluded.vault_ref, endpoint = excluded.endpoint, adapter = excluded.adapter, \
+         account_id = excluded.account_id",
+        params![
+            input.binding_id,
+            input.harness,
+            input.model,
+            input.auth_mode,
+            input.vault_ref,
+            input.endpoint,
+            input.adapter,
+            next_account_id,
+        ],
+    )?;
+    let mut bumped_bots = Vec::new();
+    if prev_row.is_some() {
+        let mut linked: BTreeMap<String, bool> = BTreeMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT bot_id, state = 'archived' FROM bots WHERE binding_id = ?1 \
+                 UNION SELECT b.bot_id, b.state = 'archived' FROM bot_route_steps brs \
+                 INNER JOIN bots b ON b.bot_id = brs.bot_id \
+                 WHERE brs.binding_id = ?1",
+            )?;
+            let rows = stmt.query_map([input.binding_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+            })?;
+            for r in rows {
+                let (linked_bot_id, archived) = r?;
+                linked.insert(linked_bot_id, archived);
+            }
+        }
+        let linked_ids: Vec<String> = linked.keys().cloned().collect();
+        ensure_bots_channel_bindings_allow_auth_on_conn(tx, data_dir, &linked_ids)?;
+        let sorted_ids: Vec<String> = linked
+            .into_iter()
+            .filter(|(_, archived)| changed_existing && !archived)
+            .map(|(linked_bot_id, _)| linked_bot_id)
+            .collect();
+        for affected_bot_id in sorted_ids {
+            tx.execute(
+                "UPDATE bots SET binding_generation = binding_generation + 1, \
+                 policy_epoch = policy_epoch + 1, updated_at = ?2 WHERE bot_id = ?1",
+                params![affected_bot_id, now],
+            )?;
+            tx.execute(
+                "UPDATE bot_approvals SET status = 'void' \
+                 WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
+                [&affected_bot_id],
+            )?;
+            if let Some(actor) = input.write_mode_actor {
+                crate::write::set_policy_flag_on_tx(
+                    tx,
+                    &format!("bot_write_mode_actor:{affected_bot_id}"),
+                    actor,
+                    now,
+                )?;
+            }
+            append_event_on_conn(
+                tx,
+                None,
+                "bot.binding.changed",
+                &json!({
+                    "botId": affected_bot_id,
+                    "bindingId": input.binding_id,
+                    "reason": "provider_binding_updated"
+                }),
+            )?;
+            bumped_bots.push(affected_bot_id);
+        }
+    }
+    Ok(bumped_bots)
+}
+
 fn ensure_bots_channel_bindings_allow_auth_on_conn(
     conn: &Connection,
     data_dir: Option<&Path>,
@@ -6113,119 +6254,31 @@ impl DeskDb {
                         });
                     }
                 }
-                struct PrevBinding {
-                    harness: String,
-                    model: String,
-                    auth_mode: String,
-                    vault_ref: Option<String>,
-                    endpoint: Option<String>,
-                    adapter: Option<String>,
-                    account_id: Option<String>,
-                }
-                let prev_row: Option<PrevBinding> = tx
-                    .query_row(
-                        "SELECT harness, model, auth_mode, vault_ref, endpoint, adapter, account_id \
-                         FROM provider_bindings WHERE binding_id = ?1 LIMIT 1",
-                        [bid],
-                        |r| {
-                            Ok(PrevBinding {
-                                harness: r.get(0)?,
-                                model: r.get(1)?,
-                                auth_mode: r.get(2)?,
-                                vault_ref: r.get(3)?,
-                                endpoint: r.get(4)?,
-                                adapter: r.get(5)?,
-                                account_id: r.get(6)?,
-                            })
-                        },
-                    )
-                    .optional()?;
-                let account_id = if account_key_present {
-                    account_id.clone()
-                } else {
-                    prev_row
-                        .as_ref()
-                        .filter(|old| old.harness == harness)
-                        .and_then(|old| old.account_id.clone())
-                };
-                let changed_existing = prev_row.as_ref().is_some_and(|old| {
-                    old.harness != harness
-                        || old.model != model
-                        || old.auth_mode != auth_mode
-                        || old.vault_ref != vault_ref
-                        || old.endpoint != endpoint
-                        || old.adapter != adapter
-                        || old.account_id != account_id
-                });
-                tx.execute(
-                    "INSERT INTO provider_bindings (binding_id, harness, model, auth_mode, vault_ref, endpoint, adapter, account_id) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
-                     ON CONFLICT(binding_id) DO UPDATE SET \
-                     harness = excluded.harness, model = excluded.model, auth_mode = excluded.auth_mode, \
-                     vault_ref = excluded.vault_ref, endpoint = excluded.endpoint, adapter = excluded.adapter, \
-                     account_id = excluded.account_id",
-                    params![bid, harness, model, auth_mode, vault_ref, endpoint, adapter, account_id],
+                let bumped_bots = persist_provider_binding_on_tx(
+                    tx,
+                    self.data_dir(),
+                    &ProviderBindingWrite {
+                        binding_id: bid,
+                        harness: &harness,
+                        model: &model,
+                        auth_mode: &auth_mode,
+                        vault_ref: vault_ref.as_deref(),
+                        endpoint: endpoint.as_deref(),
+                        adapter: adapter.as_deref(),
+                        account_id: account_id.as_deref(),
+                        account_key_present,
+                        write_mode_actor,
+                    },
+                    now,
                 )?;
-                let mut bumped_bots = Vec::new();
-                if prev_row.is_some() {
-                    let mut linked: BTreeMap<String, bool> = BTreeMap::new();
-                    {
-                        let mut stmt = tx.prepare(
-                            "SELECT bot_id, state = 'archived' FROM bots WHERE binding_id = ?1 \
-                             UNION SELECT b.bot_id, b.state = 'archived' FROM bot_route_steps brs \
-                             INNER JOIN bots b ON b.bot_id = brs.bot_id \
-                             WHERE brs.binding_id = ?1",
-                        )?;
-                        let rows = stmt
-                            .query_map([bid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?;
-                        for r in rows {
-                            let (linked_bot_id, archived) = r?;
-                            linked.insert(linked_bot_id, archived);
-                        }
-                    }
-                    let linked_ids: Vec<String> = linked.keys().cloned().collect();
-                    ensure_bots_channel_bindings_allow_auth_on_conn(
-                        tx,
-                        self.data_dir(),
-                        &linked_ids,
-                    )?;
-                    let sorted_ids: Vec<String> = linked
-                        .into_iter()
-                        .filter(|(_, archived)| changed_existing && !archived)
-                        .map(|(linked_bot_id, _)| linked_bot_id)
-                        .collect();
-                    for affected_bot_id in sorted_ids {
-                        tx.execute(
-                            "UPDATE bots SET binding_generation = binding_generation + 1, \
-                             policy_epoch = policy_epoch + 1, updated_at = ?2 WHERE bot_id = ?1",
-                            params![affected_bot_id, now],
-                        )?;
-                        tx.execute(
-                            "UPDATE bot_approvals SET status = 'void' \
-                             WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
-                            [&affected_bot_id],
-                        )?;
-                        if let Some(actor) = write_mode_actor {
-                            crate::write::set_policy_flag_on_tx(
-                                tx,
-                                &format!("bot_write_mode_actor:{affected_bot_id}"),
-                                actor,
-                                now,
-                            )?;
-                        }
-                        append_event_on_conn(
-                            tx,
-                            None,
-                            "bot.binding.changed",
-                            &json!({
-                                "botId": affected_bot_id,
-                                "bindingId": bid,
-                                "reason": "provider_binding_updated"
-                            }),
-                        )?;
-                        bumped_bots.push(affected_bot_id);
-                    }
-                }
+                let final_account_id: Option<String> = tx
+                    .query_row(
+                        "SELECT account_id FROM provider_bindings WHERE binding_id = ?1 LIMIT 1",
+                        [bid],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
                 Ok(json!({
                     "bindingId": bid,
                     "harness": harness,
@@ -6234,7 +6287,7 @@ impl DeskDb {
                     "vaultRef": vault_ref,
                     "endpoint": endpoint,
                     "adapter": adapter,
-                    "accountId": account_id,
+                    "accountId": final_account_id,
                     "affectedBots": bumped_bots
                 }))
             })
