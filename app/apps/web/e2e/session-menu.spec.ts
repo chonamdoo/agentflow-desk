@@ -73,8 +73,10 @@ test("archive a session from the sidebar, find it under archived, unarchive it",
     const dialog = page.getByTestId(`delete-task-dialog-${started.sessionId}`);
     await expect(dialog).toBeVisible();
     await dialog.getByTestId("confirm-task-delete-btn").click();
-    await expect(page.getByText("대화가 삭제되었습니다")).toBeVisible();
+    await expect(page.getByText(/대화를 보관했어요|Chat archived/)).toBeVisible();
     await expect(row).toHaveCount(0);
+    await page.getByRole("button", { name: /^(?:보관함 열기|Open the archive)$/ }).click();
+    await expect(page).toHaveURL(/tab=work.*archived=true/);
   });
 
   await test.step("the project lists it under archived", async () => {
