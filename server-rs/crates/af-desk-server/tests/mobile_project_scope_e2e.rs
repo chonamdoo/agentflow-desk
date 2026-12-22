@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -446,6 +446,46 @@ fn materialize_route_pattern(pattern: &str) -> String {
         .replace('*', "sample-id")
 }
 
+fn collect_server_route_reads(src_dir: &Path) -> BTreeMap<String, String> {
+    let mut files = Vec::new();
+    collect_rs_files(src_dir, &mut files);
+    let mut out = BTreeMap::new();
+    for file in files {
+        let source = strip_cfg_test_section(&fs::read_to_string(&file).expect("read source"));
+        for marker in ["path == \"/", "trimmed == \"/"] {
+            for (at, _) in source.match_indices(marker) {
+                let literal = source[at + marker.len() - 1..]
+                    .split('"')
+                    .next()
+                    .expect("route literal");
+                let before = source[..at].rsplit([';', '{', '}']).next().unwrap_or("");
+                let after = source[at..].split(['{', ';']).next().unwrap_or("");
+                let mentions = |verb: &str| {
+                    let token = format!("Method::{verb}");
+                    before.contains(&token) || after.contains(&token)
+                };
+                if ["POST", "PUT", "PATCH", "DELETE"].into_iter().any(mentions)
+                    && !["GET", "HEAD"].into_iter().any(mentions)
+                {
+                    continue;
+                }
+                let is_absolute = source[..at].ends_with("decoded_");
+                let route = if is_absolute || literal == "/api" || literal.starts_with("/api/") {
+                    literal.to_string()
+                } else {
+                    format!("/api{literal}")
+                };
+                if !route.starts_with("/api/") {
+                    continue;
+                }
+                out.entry(route)
+                    .or_insert_with(|| file.to_string_lossy().into_owned());
+            }
+        }
+    }
+    out
+}
+
 #[test]
 fn exhaustive_mobile_read_routes_declare_project_scope_policy() {
     let root = repo_root();
@@ -547,6 +587,42 @@ fn exhaustive_mobile_read_routes_declare_project_scope_policy() {
     assert!(
         unclassified_cap_reads.is_empty(),
         "capability GET/Any routes missing MOBILE_READ_ROUTE_POLICIES entry: {unclassified_cap_reads:?}"
+    );
+
+    let server_paths_without_a_mobile_read = [
+        "/api/af",
+        "/api/af/review",
+        "/api/auth/device/exchange",
+        "/api/auth/device/issue",
+        "/api/host/resume",
+        "/api/mobile/push-token",
+        "/api/oncall",
+        "/api/runner",
+        "/api/schedules/parse",
+        "/api/stt",
+        "/api/tts",
+        "/api/utility/speech-summary",
+        "/api/v1/messages",
+        "/api/v1/responses",
+        "/api/voice",
+        "/api/ws/browser",
+    ];
+    let server_reads =
+        collect_server_route_reads(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+    for known in ["/api/activity", "/api/snapshot", "/api/settings"] {
+        assert!(
+            server_reads.contains_key(known),
+            "server route scan must see {known}: {server_reads:?}"
+        );
+    }
+    let unclassified_server_reads: BTreeMap<_, _> = server_reads
+        .iter()
+        .filter(|(route, _)| !server_paths_without_a_mobile_read.contains(&route.as_str()))
+        .filter(|(route, _)| classify_mobile_read_route(route).is_none())
+        .collect();
+    assert!(
+        unclassified_server_reads.is_empty(),
+        "server read routes missing MOBILE_READ_ROUTE_POLICIES entry: {unclassified_server_reads:?}"
     );
 }
 
@@ -1448,6 +1524,7 @@ const BRAVO_RUN: &str = "0190a1b2-c3d4-7e5f-8a9b-0000000000b2";
 
 const FAKE_BOARD_AF: &str = r#"#!/bin/sh
 here="$(cd "$(dirname "$0")" && pwd)"
+printf '%s\n' "$*" >> "$here/calls.log"
 cmd="${1:-}"
 [ $# -gt 0 ] && shift
 case "$cmd" in
@@ -2932,5 +3009,76 @@ async fn scoped_phone_project_filters_answer_foreign_like_missing() {
         assert_eq!(owner_status, StatusCode::OK, "{path}: {owner_raw}");
         assert_eq!(status, owner_status, "{path}: {raw}");
     }
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn scoped_phone_delete_leaves_a_foreign_project_and_its_ledgers_untouched() {
+    let fx = start_scope_fixture("delete").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let calls = fx.root.join("bin/calls.log");
+    let board = fx.root.join("bin/board.json");
+    let removal_events = || {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT count(*) FROM events WHERE type IN ('project.archived', 'project.removed')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .expect("count removal events")
+    };
+    let project = || {
+        serde_json::to_value(db.get_project("proj-bravosecret").expect("bravo project"))
+            .expect("project json")
+    };
+    let (project_before, board_before) = (project(), fs::read(&board).expect("board"));
+
+    for (token, scope, projects) in restricted_phones() {
+        for foreign in [
+            "proj-bravosecret",
+            "pub-bravosecret",
+            "proj%2Dbravosecret",
+            "proj%252Dbravosecret",
+        ] {
+            let context = format!("{scope} {projects:?} DELETE {foreign}");
+            let path = format!("/api/projects/{foreign}");
+            let (status, body, raw) = send_json(fx.port, token, "DELETE", &path, None).await;
+            let (missing_status, missing, _) =
+                send_json(fx.port, token, "DELETE", "/api/projects/missing-2616", None).await;
+            let expected = if scope == "mobile:standard" {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            assert_eq!(status, expected, "{context}: {raw}");
+            assert_eq!(status, missing_status, "{context}: {raw}");
+            assert_eq!(body["error"]["code"], missing["error"]["code"], "{context}");
+            assert!(!raw.contains("Bravo Secret"), "{context}: {raw}");
+        }
+    }
+    assert_eq!(project(), project_before);
+    assert_eq!(removal_events(), 0);
+    assert_eq!(fs::read(&board).expect("board"), board_before);
+    let log = fs::read_to_string(&calls).expect("af calls");
+    assert!(
+        !log.lines().any(|line| line.starts_with("project")),
+        "a denied delete must not reach af: {log}"
+    );
+    let (status, body, raw) = fx.get(TEST_TOKEN, "/api/projects/proj-bravosecret").await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(body["name"], "Bravo Secret Project", "{raw}");
+
+    let (status, _, raw) = send_json(
+        fx.port,
+        UNRESTRICTED_PHONE,
+        "DELETE",
+        "/api/projects/pub-bravosecret",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_ne!(project(), project_before);
+    assert_eq!(removal_events(), 2);
     fx.stop().await;
 }
