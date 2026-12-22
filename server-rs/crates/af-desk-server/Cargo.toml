@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 workspace = true
 
 [features]
-test-support = ["af-test-support-guard/test-support"]
+test-support = ["af-test-support-guard/enabled-by-af-desk-server"]
 skills-sync = ["dep:af-skills-sync"]
 
 [dependencies]

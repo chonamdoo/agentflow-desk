@@ -586,7 +586,7 @@ class SameContentRuns(unittest.TestCase):
     def test_whole_environment_is_keyed_except_volatile_names(self):
         self.check()
         for name in ("PWD", "OLDPWD", "SHLVL", "_", "TERM_SESSION_ID", "SSH_TTY", "TMUX_PANE", "COLUMNS", "LINES",
-                     "WINDOWID"):
+                     "WINDOWID", "CARGO_INCREMENTAL"):
             with self.subTest(volatile=name), patch.dict(os.environ, {name: "changed"}):
                 self.assertTrue(self.check()[1]["cached"])
         for name in ("SOME_UNKNOWN_SETTING", "XDG_STATE_HOME", "TMPDIR", "CI", "CODEX_HOME"):
@@ -1022,7 +1022,10 @@ class GpuiObserveGate(unittest.TestCase):
         self.addCleanup(self.api_patch.stop)
 
     def test_server_tests_get_the_feature_only_when_the_server_crate_is_selected(self):
-        (self.root / "server-rs").mkdir()
+        for crate in ("af-desk-server", "af-desk-db"):
+            (self.root / "server-rs" / crate).mkdir(parents=True)
+            (self.root / "server-rs" / crate / "Cargo.toml").write_text(f'[package]\nname = "{crate}"\n')
+        (self.root / "server-rs/Cargo.toml").write_text('[workspace]\nmembers = ["af-desk-*"]\n')
         feature = ["--features", "af-desk-server/test-support"]
         for args, extra in [
             ([], feature),
@@ -1033,6 +1036,14 @@ class GpuiObserveGate(unittest.TestCase):
             (["-p", "af-desk-db", "--lib"], []),
             (["-p", "af-desk-db", "--", "-p", "af-desk-server"], []),
             (["--workspace", "--exclude", "af-desk-server"], []),
+            (["--manifest-path", "af-desk-db/Cargo.toml", "--lib"], []),
+            (["--manifest-path=af-desk-server/Cargo.toml", "--lib"], feature),
+            (["--manifest-path", "Cargo.toml"], feature),
+            (["--manifest-path", "af-desk-db/Cargo.toml", "--workspace"], feature),
+            (["-p", "path+file:///x/server-rs/crates/af-desk-server#0.1.0"], feature),
+            (["-p", "path+file:///x/renamed#af-desk-server@0.1.0"], feature),
+            (["-p", "path+file:///x/af-desk-server#af-desk-db@0.1.0"], []),
+            (["-p", "af-desk-server@0.1.0"], feature),
         ]:
             with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(RUN("server", args, 0, False, self.folder), 0)

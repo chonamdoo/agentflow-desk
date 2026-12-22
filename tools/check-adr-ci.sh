@@ -118,6 +118,7 @@ GENERATED_CONTRACTS_DIR="$REPO_ROOT/$GENERATED_CONTRACTS_REL"
 ADR_LINT_PKG="af-adr-lint"
 DESK_PROTOCOL_PKG="desk-protocol"
 DESK_SERVER_PKG="af-desk-server"
+DESK_SERVER_TEST_FEATURES=(--features test-support)
 PINNED_AF_TEST_TARGET="pinned_af_capability_contract"
 G1_WIRING_TEST_TARGET="g1_wiring_gate"
 ARCH_LINT_PKG="af-arch-lint"
@@ -359,6 +360,7 @@ STAGE10_SERVER_ISOLATED_E2E_SUMMARY="$(join_by '+' ${STAGE10_SERVER_ISOLATED_E2E
 ci_test_run() {
   local manifest="$1" pkg="$2"
   shift 2
+  [ "$pkg" != "$DESK_SERVER_PKG" ] || set -- "${DESK_SERVER_TEST_FEATURES[@]}" ${1+"$@"}
   CI_TEST_RUNS+=("${manifest}|${pkg}|flags:$(join_by '+' ${1+"$@"})")
 }
 
@@ -521,7 +523,7 @@ EOF
 }
 
 desk_server_test() {
-  cargo test --locked --manifest-path "$SERVER_MANIFEST" --features test-support -p "$DESK_SERVER_PKG" "$@"
+  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${DESK_SERVER_TEST_FEATURES[@]}" "$@"
 }
 
 run_stage_4() {

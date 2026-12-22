@@ -8,4 +8,4 @@ license = "MIT OR Apache-2.0"
 unsafe_code = "forbid"
 
 [features]
-test-support = []
+enabled-by-af-desk-server = []
