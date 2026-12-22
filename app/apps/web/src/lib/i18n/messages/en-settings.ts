@@ -21,10 +21,10 @@ export const enSettings = {
   "settings.cap.level.supervised": "Asks before editing files or running commands.",
   "settings.cap.level.auto": "Edits files in the working folder without asking.",
   "settings.cap.level.full": "Runs everything without asking.",
-  "settings.cap.factory":
-    "This limit does not apply to work a factory runs. Check the permissions set for each project.",
+  "settings.cap.coding":
+    "This limit does not apply to coding tasks yet. They follow the project's permissions.",
   "settings.cap.project":
-    "The limit is {level}. Sessions stay within it. Work a factory runs does not follow it.",
+    "The limit is {level}. Sessions stay within it. Coding tasks do not yet: they follow this project's permissions.",
   "settings.cap.lowerOnly": "A session can only be set lower than this.",
   "settings.cap.fullWarning": "It can also delete things or do hard-to-undo work without asking.",
   "settings.cap.noAsk": "A provider that cannot ask does not edit files instead.",

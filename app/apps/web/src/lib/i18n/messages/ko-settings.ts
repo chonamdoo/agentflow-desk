@@ -22,10 +22,9 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.cap.level.supervised": "파일을 고치거나 명령을 실행하기 전에 물어봐요.",
   "settings.cap.level.auto": "작업 폴더 안의 파일은 묻지 않고 고쳐요.",
   "settings.cap.level.full": "묻지 않고 모두 실행해요.",
-  "settings.cap.factory":
-    "팩토리가 맡은 작업에는 이 상한이 적용되지 않아요. 프로젝트마다 정한 권한을 확인하세요.",
+  "settings.cap.coding": "코딩 작업에는 아직 이 상한이 적용되지 않아요. 프로젝트 권한을 따라요.",
   "settings.cap.project":
-    "지금 상한은 {level}이에요. 대화는 상한까지만 하고, 팩토리가 맡은 작업에는 상한이 적용되지 않아요.",
+    "지금 상한은 {level}이에요. 대화는 상한까지만 하고, 코딩 작업은 아직 상한 없이 이 프로젝트 권한을 따라요.",
   "settings.cap.lowerOnly": "대화에서는 이보다 낮게만 바꿀 수 있어요.",
   "settings.cap.fullWarning": "지우거나 되돌리기 어려운 일도 묻지 않고 실행할 수 있어요.",
   "settings.cap.noAsk": "묻는 기능이 없는 프로바이더는 묻는 대신 파일을 고치지 않아요.",
