@@ -1026,7 +1026,17 @@ impl AutomationsPane {
         .detach();
     }
 
-    fn load_export_json(&mut self, cx: &mut Context<Self>) {
+    #[cfg(feature = "test-support")]
+    pub(crate) fn exported(&self) -> &str {
+        &self.export_json
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    pub(crate) fn load_export_json(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             let fallback = serde_json::to_string_pretty(&json!({
                 "automations": self.automations

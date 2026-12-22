@@ -9,12 +9,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{ConfirmChannelPairingBody, DeskClient, DeskConfig, RequestChannelPairingBody};
 use gpui::{
-    AnyWindowHandle, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity,
-    IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions,
-    canvas, div, point, px, size,
+    AnyWindowHandle, App, AppContext, Application, AsyncApp, AvailableSpace, Bounds, Context,
+    Entity, IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowBounds,
+    WindowOptions, canvas, div, point, px, size,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
+use crate::automations_pane::{AutomationsPane, AutomationsPaneCallbacks};
 use crate::channels_ops_view::{ChannelsOpsTab, ChannelsOpsView, TicketsLoadState};
 use crate::theme::{ThemeMode, ThemePalette, space};
 
@@ -386,6 +387,58 @@ impl Render for JourneyRoot {
     }
 }
 
+async fn check_automation_export(
+    cx: &mut AsyncApp,
+    runtime: Arc<tokio::runtime::Runtime>,
+    client: DeskClient,
+) {
+    let names = ["아침 요약", "주간 정리"];
+    for name in names {
+        let request = serde_json::from_value(json!({
+            "name": name, "enabled": true, "trigger": {"type": "manual"},
+            "action": {"type": "session", "prompt": format!("{name}를 써 줘")},
+            "target": {"type": "all_projects"}, "guards": {}
+        }))
+        .expect("automation request");
+        runtime
+            .block_on(client.create_automation(&request))
+            .expect("create an automation on the real server");
+    }
+    let pane = cx
+        .new(|cx| {
+            let callbacks = AutomationsPaneCallbacks {
+                on_open_schedule: Arc::new(|| {}),
+                on_open_session: Arc::new(|_| {}),
+            };
+            let mut pane = AutomationsPane::new(cx, Arc::clone(&runtime), callbacks);
+            pane.set_context(Some(client.clone()), None, None, cx);
+            pane
+        })
+        .expect("automations pane");
+    pane.update(cx, |pane, cx| pane.load_export_json(cx))
+        .expect("press export");
+    wait_for_pane(cx, &pane).await;
+    let exported = pane
+        .read_with(cx, |pane, _| pane.exported().to_string())
+        .expect("read the export");
+    for name in names {
+        assert!(exported.contains(name), "{name} is missing: {exported}");
+    }
+}
+
+async fn wait_for_pane(cx: &mut AsyncApp, pane: &Entity<AutomationsPane>) {
+    let started = Instant::now();
+    while pane
+        .read_with(cx, |pane, _| pane.is_busy())
+        .expect("read the automations pane")
+    {
+        assert!(started.elapsed() < Duration::from_secs(10), "never settled");
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+}
+
 pub fn run() {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -422,6 +475,7 @@ pub fn run() {
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
     let seeded = seed_real_pairings_and_verify_501(&runtime, &base_url, token);
     let client_for_revoke = seeded.client.clone();
+    let client_for_export = seeded.client.clone();
     let client_slot = Arc::new(Mutex::new(Some(seeded.client)));
     let confirmed_id = seeded.confirmed_id;
     let pending_id = seeded.pending_id;
@@ -557,6 +611,8 @@ pub fn run() {
                     ));
                 })
                 .expect("assert second reload_all state");
+
+            check_automation_export(cx, runtime_revoke, client_for_export).await;
 
             if let Ok(mut guard) = server_guard_exit.lock() {
                 drop(guard.take());
