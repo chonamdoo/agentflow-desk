@@ -82,11 +82,11 @@ fn forward(mut from: TcpStream, mut to: TcpStream, gates: &Held) {
 }
 
 fn notice(pane: &AutomationsPane) -> Option<&str> {
-    pane.error_message.as_deref()
+    pane.editor_notice.as_deref()
 }
 
 fn saving(pane: &AutomationsPane) -> bool {
-    pane.busy
+    pane.saving
 }
 
 struct Screen<'a> {

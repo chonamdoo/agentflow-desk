@@ -150,6 +150,7 @@ fn parse_run_automation_value(val: Value) -> Result<RunAutomationOutcome, String
     Ok(RunAutomationOutcome::Started { run, session_id })
 }
 
+const ACTION_KIND: &str = "동작 종류";
 const DELETED_NOTICE: &str = "자동화가 삭제되어 목록을 새로 고쳤습니다.";
 
 fn is_not_found_error(err: &desk_protocol::DeskError) -> bool {
@@ -448,6 +449,25 @@ impl AutomationDraft {
         }
     }
 
+    fn creation(&self, target: Value) -> CreateAutomationRequest {
+        CreateAutomationRequest {
+            name: self.name.trim().to_string(),
+            description: Some(self.description.trim().to_string()).filter(|d| !d.is_empty()),
+            enabled: self.enabled,
+            trigger: new_trigger(
+                self.kind.unwrap_or(TriggerKindFilter::Manual),
+                self.cron.trim(),
+            ),
+            action: json!({
+                "type": "prompt",
+                "prompt": self.prompt.trim(),
+            }),
+            target,
+            guards: json!({}),
+            work_key: None,
+        }
+    }
+
     fn rebase(
         &self,
         base: &AutomationRecord,
@@ -501,12 +521,12 @@ impl AutomationDraft {
         } else if latest.trigger != base.trigger {
             clashes.push("조건");
         }
-        let was_prompt = takes_prompt(&base.action);
-        if !was_prompt || self.prompt == before.prompt {
+        if self.prompt == before.prompt {
             next.prompt = now.prompt;
         } else if !takes_prompt(&latest.action) {
-            next.prompt = now.prompt;
-            clashes.push("동작");
+            if takes_prompt(&base.action) {
+                clashes.push(ACTION_KIND);
+            }
         } else {
             next.prompt = pick(
                 &self.prompt,
@@ -520,8 +540,18 @@ impl AutomationDraft {
     }
 }
 
+fn with_edits(base: &AutomationRecord, edits: UpdateAutomationRequest) -> AutomationRecord {
+    let mut next = base.clone();
+    next.name = edits.name.unwrap_or(next.name);
+    next.description = edits.description.or(next.description);
+    next.enabled = edits.enabled.unwrap_or(next.enabled);
+    next.trigger = edits.trigger.unwrap_or(next.trigger);
+    next.action = edits.action.unwrap_or(next.action);
+    next
+}
+
 enum EditOutcome {
-    Saved,
+    Saved(Box<AutomationRecord>),
     Unchanged,
     Clash {
         latest: Box<AutomationRecord>,
@@ -547,17 +577,34 @@ async fn send_edits(
         });
     }
     let edits = merged.edits(&latest);
-    if edits != nothing {
-        client.update_automation(&base.id, &edits).await?;
-    }
-    Ok(EditOutcome::Saved)
+    let saved = if edits == nothing {
+        latest
+    } else {
+        client.update_automation(&base.id, &edits).await?
+    };
+    Ok(EditOutcome::Saved(Box::new(saved)))
 }
 
 fn clash_message(labels: &[&str]) -> String {
-    format!(
-        "편집하는 동안 다른 곳에서 {} 값을 바꿨습니다. 아직 저장하지 않았습니다. 내용을 확인하고 다시 저장하면 이 화면의 값으로 바뀝니다.",
-        labels.join(", ")
-    )
+    let values: Vec<&str> = labels
+        .iter()
+        .copied()
+        .filter(|label| *label != ACTION_KIND)
+        .collect();
+    let mut parts = Vec::new();
+    if !values.is_empty() {
+        parts.push(format!(
+            "편집하는 동안 다른 곳에서 {} 값을 바꿨습니다. 아직 저장하지 않았습니다. 내용을 확인하고 다시 저장하면 이 화면의 값으로 바뀝니다.",
+            values.join(", ")
+        ));
+    }
+    if values.len() != labels.len() {
+        parts.push(
+            "다른 곳에서 동작 종류를 바꿔서 여기서 쓴 요청은 저장할 수 없습니다. 아직 저장하지 않았습니다. 다시 저장하면 요청을 뺀 나머지만 저장됩니다."
+                .to_string(),
+        );
+    }
+    parts.join(" ")
 }
 
 /// Maps an automation run status to a Korean label and semantic [`StatusTone`].
@@ -601,12 +648,14 @@ pub struct AutomationsPane {
     pub(crate) loading: bool,
     pub(crate) busy: bool,
     pub(crate) edit_loading: bool,
+    pub(crate) saving: bool,
     request_gen: u64,
     edit_request_gen: u64,
     pub(crate) error_message: Option<String>,
     load_error: Option<String>,
     pub(crate) status_message: Option<String>,
     pub(crate) editor_open: bool,
+    pub(crate) editor_notice: Option<String>,
     editing: Option<AutomationRecord>,
     draft_enabled: bool,
     draft_trigger_type: Option<TriggerKindFilter>,
@@ -653,12 +702,14 @@ impl AutomationsPane {
             loading: false,
             busy: false,
             edit_loading: false,
+            saving: false,
             request_gen: 0,
             edit_request_gen: 0,
             error_message: None,
             load_error: None,
             status_message: None,
             editor_open: false,
+            editor_notice: None,
             editing: None,
             draft_enabled: true,
             draft_trigger_type: Some(TriggerKindFilter::Manual),
@@ -896,10 +947,8 @@ impl AutomationsPane {
     }
 
     pub(crate) fn open_create_editor(&mut self, cx: &mut Context<Self>) {
-        self.edit_request_gen = self.edit_request_gen.wrapping_add(1);
-        self.edit_loading = false;
+        self.close_editor();
         self.editor_open = true;
-        self.editing = None;
         self.draft_enabled = true;
         self.draft_trigger_type = Some(TriggerKindFilter::Manual);
         set_composer(&mut self.name_composer, "");
@@ -946,22 +995,24 @@ impl AutomationsPane {
         }
     }
 
-    fn adopt_latest(&mut self, latest: AutomationRecord) {
-        let next = match &self.editing {
-            Some(base) => self.draft().rebase(base, &latest).0,
-            None => AutomationDraft::of(&latest),
-        };
+    fn adopt_latest(
+        &mut self,
+        base: &AutomationRecord,
+        latest: AutomationRecord,
+    ) -> Vec<&'static str> {
+        let (next, labels) = self.draft().rebase(base, &latest);
         self.show_draft(next);
         self.editing = Some(latest);
+        labels
     }
 
     pub(crate) fn open_edit_editor(&mut self, auto: &AutomationRecord, cx: &mut Context<Self>) {
         let target_id = auto.id.clone();
+        self.close_editor();
         self.editor_open = true;
-        self.editing = None;
-        self.adopt_latest(auto.clone());
+        self.show_draft(AutomationDraft::of(auto));
+        self.editing = Some(auto.clone());
         self.error_message = None;
-        self.edit_request_gen = self.edit_request_gen.wrapping_add(1);
         let edit_gen = self.edit_request_gen;
         if let Some(client) = self.client.clone() {
             self.edit_loading = true;
@@ -973,26 +1024,26 @@ impl AutomationsPane {
                     .map_err(|err| (is_not_found_error(&err), err.to_string()));
                 let _ = tx.send(res).await;
             });
-            let expected_id = auto.id.clone();
+            let base = auto.clone();
             cx.spawn(async move |this, cx| {
                 if let Ok(res) = rx.recv().await {
                     let _ = this.update(cx, |pane, cx| {
-                        if pane.edit_request_gen != edit_gen
-                            || pane.editing.as_ref().map(|auto| auto.id.as_str())
-                                != Some(expected_id.as_str())
-                        {
+                        if pane.edit_request_gen != edit_gen {
                             return;
                         }
                         pane.edit_loading = false;
                         match res {
                             Ok(fresh) => {
-                                pane.adopt_latest(fresh);
+                                let labels = pane.adopt_latest(&base, fresh);
+                                if !labels.is_empty() {
+                                    pane.editor_notice = Some(clash_message(&labels));
+                                }
                             }
                             Err((true, _)) => {
                                 pane.leave_deleted(cx);
                             }
                             Err((false, err)) => {
-                                pane.error_message = Some(err);
+                                pane.editor_notice = Some(err);
                             }
                         }
                         cx.notify();
@@ -1013,76 +1064,62 @@ impl AutomationsPane {
     pub(crate) fn close_editor(&mut self) {
         self.edit_request_gen = self.edit_request_gen.wrapping_add(1);
         self.edit_loading = false;
+        self.saving = false;
         self.editor_open = false;
+        self.editor_notice = None;
         self.editing = None;
     }
 
     pub(crate) fn save_editor(&mut self, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         if self.edit_loading {
             self.status_message = Some("최신 자동화 정의를 불러오는 중입니다.".to_string());
             cx.notify();
             return;
         }
         let Some(client) = self.client.clone() else {
-            self.error_message = Some("Desk 서버에 연결되지 않았습니다.".to_string());
+            self.editor_notice = Some("Desk 서버에 연결되지 않았습니다.".to_string());
             cx.notify();
             return;
         };
         let draft = self.draft();
-        let name = draft.name.trim().to_string();
-        if name.is_empty() {
-            self.error_message = Some("자동화 이름을 입력해 주세요.".to_string());
+        if draft.name.trim().is_empty() {
+            self.editor_notice = Some("자동화 이름을 입력해 주세요.".to_string());
             cx.notify();
             return;
         }
-        if let Some(base) = self.editing.clone() {
-            self.save_edits(client, base, draft, cx);
-            return;
-        }
-        let description = Some(draft.description.trim().to_string()).filter(|d| !d.is_empty());
-        let trigger = new_trigger(
-            draft.kind.unwrap_or(TriggerKindFilter::Manual),
-            draft.cron.trim(),
-        );
-        let action = json!({
-            "type": "prompt",
-            "prompt": draft.prompt.trim(),
-        });
+        let base = self.editing.clone();
         let target = match self.active_project_id.as_deref() {
             Some(pid) => json!({ "projectId": pid }),
             None => json!({}),
         };
 
-        self.busy = true;
+        self.saving = true;
+        self.editor_notice = None;
         self.error_message = None;
+        let edit_gen = self.edit_request_gen;
         let (tx, rx) = async_channel::bounded(1);
+        let (sent, sent_base) = (draft.clone(), base.clone());
         self.runtime.spawn(async move {
-            let res = client
-                .create_automation(&CreateAutomationRequest {
-                    name,
-                    description,
-                    enabled: draft.enabled,
-                    trigger,
-                    action,
-                    target,
-                    guards: json!({}),
-                    work_key: None,
-                })
-                .await
-                .map(|_| "새 자동화를 만들었습니다.".to_string());
-            let _ = tx.send(res.map_err(|e| e.to_string())).await;
+            let res = match &base {
+                Some(base) => send_edits(&client, base, &draft).await,
+                None => client
+                    .create_automation(&draft.creation(target))
+                    .await
+                    .map(|created| EditOutcome::Saved(Box::new(created))),
+            };
+            let _ = tx.send(res).await;
         });
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
-                    pane.busy = false;
-                    match res {
-                        Ok(msg) => {
-                            pane.close_editor();
-                            pane.status_message = Some(msg);
-                            pane.reload(cx);
-                        }
-                        Err(err) => pane.error_message = Some(err),
+                    if pane.edit_request_gen == edit_gen {
+                        pane.finish_save(sent, sent_base, res, cx);
+                    } else {
+                        let name = sent_base.map_or(sent.name, |base| base.name);
+                        pane.finish_closed_save(&name, res, cx);
                     }
                     cx.notify();
                 });
@@ -1092,58 +1129,80 @@ impl AutomationsPane {
         cx.notify();
     }
 
-    fn save_edits(
+    fn finish_save(
         &mut self,
-        client: DeskClient,
-        base: AutomationRecord,
-        draft: AutomationDraft,
+        sent: AutomationDraft,
+        base: Option<AutomationRecord>,
+        res: Result<EditOutcome, desk_protocol::DeskError>,
         cx: &mut Context<Self>,
     ) {
-        self.busy = true;
-        self.error_message = None;
-        let edit_gen = self.edit_request_gen;
-        let (tx, rx) = async_channel::bounded(1);
-        self.runtime.spawn(async move {
-            let _ = tx.send(send_edits(&client, &base, &draft).await).await;
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.recv().await {
-                let _ = this.update(cx, |pane, cx| {
-                    pane.busy = false;
-                    let still_open = pane.edit_request_gen == edit_gen;
-                    match res {
-                        Ok(EditOutcome::Clash { latest, labels }) => {
-                            if still_open {
-                                pane.adopt_latest(*latest);
-                                pane.error_message = Some(clash_message(&labels));
-                            }
-                        }
-                        Ok(outcome) => {
-                            if still_open {
-                                pane.close_editor();
-                            }
-                            pane.status_message = Some(
-                                match outcome {
-                                    EditOutcome::Unchanged => "바뀐 내용이 없습니다.",
-                                    _ => "자동화를 수정했습니다.",
-                                }
-                                .to_string(),
-                            );
-                            pane.reload(cx);
-                        }
-                        Err(err) if is_not_found_error(&err) => {
-                            if still_open {
-                                pane.leave_deleted(cx);
-                            }
-                        }
-                        Err(err) => pane.error_message = Some(err.to_string()),
-                    }
-                    cx.notify();
-                });
+        self.saving = false;
+        let (saved, done) = match (res, &base) {
+            (Ok(EditOutcome::Clash { latest, labels }), Some(base)) => {
+                let now = self.adopt_latest(base, *latest);
+                self.editor_notice =
+                    Some(clash_message(if now.is_empty() { &labels } else { &now }));
+                return;
             }
-        })
-        .detach();
-        cx.notify();
+            (Ok(EditOutcome::Clash { .. }), None) => return,
+            (Ok(EditOutcome::Saved(saved)), Some(_)) => (Some(*saved), "자동화를 수정했습니다."),
+            (Ok(EditOutcome::Saved(saved)), None) => (Some(*saved), "새 자동화를 만들었습니다."),
+            (Ok(EditOutcome::Unchanged), _) => (base.clone(), "바뀐 내용이 없습니다."),
+            (Err(err), Some(_)) if is_not_found_error(&err) => {
+                self.leave_deleted(cx);
+                return;
+            }
+            (Err(err), _) => {
+                self.editor_notice = Some(err.to_string());
+                return;
+            }
+        };
+        match saved {
+            Some(saved) if self.draft() != sent => {
+                let written = match &base {
+                    Some(base) => with_edits(base, sent.edits(base)),
+                    None => saved.clone(),
+                };
+                let labels = self.adopt_latest(&written, saved);
+                let mut text =
+                    "저장을 누른 뒤에 더 입력한 내용은 아직 저장하지 않았습니다. 다시 저장해 주세요."
+                        .to_string();
+                if !labels.is_empty() {
+                    text = format!("{text} {}", clash_message(&labels));
+                }
+                self.editor_notice = Some(text);
+                self.refresh(cx);
+            }
+            _ => {
+                self.close_editor();
+                self.status_message = Some(done.to_string());
+                self.reload(cx);
+            }
+        }
+    }
+
+    fn finish_closed_save(
+        &mut self,
+        name: &str,
+        res: Result<EditOutcome, desk_protocol::DeskError>,
+        cx: &mut Context<Self>,
+    ) {
+        let failure = match res {
+            Ok(EditOutcome::Saved(_) | EditOutcome::Unchanged) => None,
+            Ok(EditOutcome::Clash { .. }) => Some(format!(
+                "닫은 자동화 '{name}'은(는) 다른 곳에서 먼저 바뀌어 저장하지 않았습니다."
+            )),
+            Err(err) if is_not_found_error(&err) => Some(format!(
+                "닫은 자동화 '{name}'이(가) 삭제되어 바꾼 내용을 저장하지 못했습니다."
+            )),
+            Err(err) => Some(format!(
+                "닫은 자동화 '{name}'을(를) 저장하지 못했습니다: {err}"
+            )),
+        };
+        if failure.is_some() {
+            self.error_message = failure;
+        }
+        self.refresh(cx);
     }
 
     pub(crate) fn toggle_enabled(
@@ -1869,7 +1928,7 @@ impl AutomationsPane {
         &self,
         auto: &AutomationRecord,
         palette: &'static ThemePalette,
-    ) -> gpui::Div {
+    ) -> Option<gpui::Div> {
         let kind = trigger_kind(&auto.trigger);
         let trigger = if self.draft_trigger_type != kind {
             String::new()
@@ -1889,27 +1948,30 @@ impl AutomationsPane {
             ("대상", kept_values(&auto.target, &[])),
             ("보호 설정", kept_values(&auto.guards, &[])),
         ];
-        div()
-            .w_full()
-            .min_w_0()
-            .p(px(space::S2_5U))
-            .rounded(px(radius::MD))
-            .bg(rgb(palette.s2))
-            .flex()
-            .flex_col()
-            .gap(px(space::S1U))
-            .child(
-                self.render_note(
-                    "아래 값은 이 화면에서 고칠 수 없습니다. 저장해도 그대로 남습니다.".to_string(),
+        rows.iter().any(|(_, value)| !value.is_empty()).then(|| {
+            div()
+                .w_full()
+                .min_w_0()
+                .p(px(space::S2_5U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U))
+                .child(
+                    self.render_note(
+                        "아래 값은 이 화면에서 고칠 수 없습니다. 저장해도 그대로 남습니다."
+                            .to_string(),
+                    )
+                    .text_color(rgb(palette.fg3)),
                 )
-                .text_color(rgb(palette.fg3)),
-            )
-            .children(rows.into_iter().filter(|(_, value)| !value.is_empty()).map(
-                |(label, value)| {
-                    self.render_note(format!("{label} — {value}"))
-                        .text_color(rgb(palette.fg2))
-                },
-            ))
+                .children(rows.into_iter().filter(|(_, value)| !value.is_empty()).map(
+                    |(label, value)| {
+                        self.render_note(format!("{label} — {value}"))
+                            .text_color(rgb(palette.fg2))
+                    },
+                ))
+        })
     }
 
     fn render_editor_card(
@@ -1923,7 +1985,7 @@ impl AutomationsPane {
         } else {
             "새 자동화 만들기"
         };
-        let (save_bg, save_fg) = primary_action_style(palette, !self.busy);
+        let (save_bg, save_fg) = primary_action_style(palette, !self.saving);
 
         let mut trig_row = div()
             .flex()
@@ -2043,6 +2105,7 @@ impl AutomationsPane {
             .editing
             .as_ref()
             .is_none_or(|auto| takes_prompt(&auto.action))
+            || !self.prompt_composer.text().is_empty()
         {
             card = card.child(self.render_input_box(
                 "auto-field-prompt",
@@ -2069,7 +2132,7 @@ impl AutomationsPane {
                     .text_color(rgb(palette.needs)),
                 );
             }
-            card = card.child(self.render_kept_values(auto, palette));
+            card = card.children(self.render_kept_values(auto, palette));
         }
 
         card.child(
@@ -2118,7 +2181,7 @@ impl AutomationsPane {
                         .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::SEMIBOLD)
                         .whitespace_nowrap()
-                        .when(!self.edit_loading, |d| {
+                        .when(!self.edit_loading && !self.saving, |d| {
                             d.cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| this.save_editor(cx)))
                         })
@@ -2995,7 +3058,7 @@ impl Render for AutomationsPane {
             .overflow_hidden()
             .child(self.render_top_bar(palette, cx));
 
-        if let Some(err) = &self.error_message {
+        for err in self.editor_notice.iter().chain(&self.error_message) {
             root = root.child(
                 div()
                     .w_full()
@@ -3009,7 +3072,11 @@ impl Render for AutomationsPane {
                     .text_color(danger_fg)
                     .child(err.clone()),
             );
-        } else if let Some(msg) = &self.status_message {
+        }
+        if self.editor_notice.is_none()
+            && self.error_message.is_none()
+            && let Some(msg) = &self.status_message
+        {
             root = root.child(
                 div()
                     .w_full()
