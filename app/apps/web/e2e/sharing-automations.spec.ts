@@ -76,7 +76,7 @@ test("create an automation in the editor, export it, delete it and import it bac
     await expect(editor.locator(".cm-content")).toContainText("{{project.name}}");
     await editor
       .getByTestId("permissions-field")
-      .getByRole("button", { name: /Read-only/ })
+      .getByRole("button", { name: /읽기 전용/ })
       .click();
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page).toHaveURL(/\/automations\/(?!new)[^/]+$/);

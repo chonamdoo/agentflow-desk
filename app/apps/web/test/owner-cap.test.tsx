@@ -83,6 +83,26 @@ describe("the owner's permission limit", () => {
   });
 });
 
+describe("what each level says", () => {
+  it("uses one text in settings and in the composer", async () => {
+    const client = await setup("full");
+    renderWithClient(
+      <>
+        <AutonomySettings />
+        <AutonomyPicker value="auto" onChange={() => {}} />
+      </>,
+      client,
+    );
+    const cards = within(await screen.findByTestId("owner-cap-cards")).getAllByRole("button");
+    const said = cards.map((card) => card.textContent);
+    fireEvent.keyDown(screen.getByRole("button", { name: "Permissions" }), { key: "Enter" });
+    const items = await screen.findAllByRole("menuitem");
+    expect(items.map((item) => item.textContent)).toEqual(said);
+    expect(said[1]).toContain("cannot ask");
+    expect(said[2]).toContain("depends on the provider");
+  });
+});
+
 describe("changing every open session", () => {
   it("asks first, says how many go up, and reports what did not change", async () => {
     const client = await setup("auto", ["full", "supervised", "auto"]);

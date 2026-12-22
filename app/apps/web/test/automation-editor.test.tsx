@@ -104,7 +104,10 @@ describe("the automation editor", () => {
     fireEvent.click(within(field).getByRole("button", { name: /Read-only/ }));
     expect(onDraft.mock.lastCall?.[0].action.autonomy).toBe("read_only");
     fireEvent.click(within(field).getByRole("button", { name: /Full/ }));
-    expect(screen.getByText(/Full never asks before acting/)).toBeTruthy();
+    expect(screen.getByText(/even while nobody is watching/)).toBeTruthy();
+    expect(within(field).getByRole("button", { name: /Supervised/ }).textContent).toMatch(
+      /does not ask/,
+    );
   });
 
   it("disables Read-only for a provider that can't enforce it", () => {

@@ -44,7 +44,6 @@ export function AutonomySettings() {
               {t("settings.cap.fullWarning")}
             </p>
           )}
-          {cap === "supervised" && <p>{t("settings.cap.noAsk")}</p>}
           {cap === "read_only" && <p>{t("settings.cap.noReadOnly")}</p>}
         </div>
       </SettingsSection>
@@ -99,7 +98,7 @@ function LevelCards({
             onClick={() => {
               if (!active) onPick(level);
             }}
-            className="pick flex-col items-stretch justify-start whitespace-normal font-normal transition-colors hover:bg-[var(--s2)]"
+            className="pick !flex flex-col items-stretch justify-start whitespace-normal font-normal transition-colors hover:bg-[var(--s2)]"
           >
             <span className="flex w-full items-center gap-[var(--s2_5u)]">
               <Icon
@@ -111,7 +110,7 @@ function LevelCards({
               </span>
             </span>
             <span className="t-2xs ink3 mt-[var(--s2u)] block leading-relaxed">
-              {t(`settings.cap.level.${level}`)}
+              {t(`composer.levelHint.${level}`)}
             </span>
           </Button>
         );

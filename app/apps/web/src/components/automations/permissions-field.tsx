@@ -2,6 +2,7 @@ import type { AutonomyLevel } from "@codeden/contracts";
 import { AlertTriangle } from "lucide-react";
 import { AUTONOMY } from "@/components/thread/autonomy";
 import { levelsWithin, useOwnerCap, withinCap } from "@/lib/autonomy-cap";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 /**
@@ -20,12 +21,13 @@ export function PermissionsField({
   disabled?: boolean;
   readOnlySupported?: boolean;
 }) {
+  const { t } = useI18n();
   const cap = useOwnerCap();
   const shown = withinCap(value, cap);
   return (
     <div className="space-y-2">
       <fieldset
-        aria-label="Permissions"
+        aria-label={t("composer.permissions")}
         className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4"
         data-testid="permissions-field"
       >
@@ -43,10 +45,12 @@ export function PermissionsField({
               className="pick !flex flex-col items-start gap-1 !px-3.5 !py-3 transition-colors hover:bg-[var(--s2)] disabled:pointer-events-none disabled:opacity-55"
             >
               <span className="flex items-center gap-1.5 t-ui font-medium text-fg">
-                <o.icon className={cn("size-3.5", o.tone)} /> {o.label}
+                <o.icon className={cn("size-3.5", o.tone)} /> {t(`composer.level.${level}`)}
               </span>
               <span className="t-3xs leading-snug ink3">
-                {unavailable ? "This provider can't enforce read-only." : o.description}
+                {unavailable
+                  ? t("composer.noReadOnly")
+                  : t(`composer.levelHint.${level === "supervised" ? "unattended" : level}`)}
               </span>
             </button>
           );
@@ -55,7 +59,7 @@ export function PermissionsField({
       {shown === "full" && (
         <p className="flex items-start gap-1.5 text-2xs text-status-waiting">
           <AlertTriangle className="mt-px size-3.5 shrink-0" />
-          Full never asks before acting, even unattended. Use it only for work you trust.
+          {t("composer.levelFullUnattended")}
         </p>
       )}
     </div>

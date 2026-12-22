@@ -17,17 +17,12 @@ export const enSettings = {
   "settings.cap.title": "What agents can do alone",
   "settings.cap.desc":
     "Sessions, automations and bots cannot go above this limit. A change applies from the next answer.",
-  "settings.cap.level.read_only": "Only looks at files and screens.",
-  "settings.cap.level.supervised": "Asks before editing files or running commands.",
-  "settings.cap.level.auto": "Edits files in the working folder without asking.",
-  "settings.cap.level.full": "Runs everything without asking.",
   "settings.cap.coding":
     "This limit does not apply to coding tasks yet. They follow the project's permissions.",
   "settings.cap.project":
     "The limit is {level}. Sessions stay within it. Coding tasks do not yet: they follow this project's permissions.",
   "settings.cap.lowerOnly": "A session can only be set lower than this.",
   "settings.cap.fullWarning": "It can also delete things or do hard-to-undo work without asking.",
-  "settings.cap.noAsk": "A provider that cannot ask does not edit files instead.",
   "settings.cap.noReadOnly": "A provider that cannot enforce read-only does not start an answer.",
   "settings.cap.defaultTitle": "Default permissions for new sessions",
   "settings.cap.defaultDesc":
