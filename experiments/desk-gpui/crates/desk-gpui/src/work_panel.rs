@@ -554,14 +554,14 @@ fn lane_list() -> Div {
     div().w_full().flex().flex_col().gap(px(space::S0_5U))
 }
 
-fn secondary_text(palette: &ThemePalette) -> Div {
+pub(crate) fn secondary_text(palette: &ThemePalette) -> Div {
     div()
         .text_size(px(type_scale::UI))
         .line_height(px(type_scale::LH_UI))
         .text_color(rgb(palette.fg2))
 }
 
-fn problem_text(message: String, palette: &ThemePalette) -> Div {
+pub(crate) fn problem_text(message: String, palette: &ThemePalette) -> Div {
     secondary_text(palette)
         .px(px(space::S2U))
         .text_color(rgb(palette.failed))
@@ -624,7 +624,7 @@ fn mark_tile() -> Div {
         .justify_center()
 }
 
-fn state_dot(state: WorkState, palette: &ThemePalette) -> Div {
+pub(crate) fn state_dot(state: WorkState, palette: &ThemePalette) -> Div {
     div()
         .size(px(STATE_DOT))
         .flex_shrink_0()

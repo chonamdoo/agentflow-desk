@@ -7,15 +7,19 @@ use serde_json::{Value, json};
 
 use super::{gallery_entries, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
+use crate::selectable_text::ChatTextSelection;
 use crate::theme::{ThemePalette, space};
 use crate::todo_list::TodoList;
 use crate::work_board::WorkBoard;
 use crate::work_panel::{
     WorkHeaderActions, WorkPanel, WorkPanelView, WorkPrFeed, render_brief_bar, render_work_header,
 };
+use crate::work_request::{WorkAnswer, WorkRequestState};
+use crate::work_request_card::WorkRequestView;
 
 const SOURCES: &[&str] = &["work_panel.rs", "todo_list.rs"];
 const CHAT_SOURCES: &[&str] = &["work_panel.rs", "work_host.rs"];
+const REQUEST_SOURCES: &[&str] = &["work_request_card.rs"];
 const NOW_MS: i64 = 1_798_002_360_000;
 const PM: &str = "pm-1";
 const LONG_TITLE: &str = "신청 화면에 모집 기간과 남은 자리를 함께 보여 주고 마감된 뒤에는 다음 모집 일정을 안내하도록 바꾸는 작업";
@@ -36,6 +40,20 @@ pub const CHAT_ENTRIES: &[GalleryEntry] = gallery_entries!(WorkChatCards, CHAT_S
     "typical", Typical, chat_cards, || sv(&["작업 4개", "확인 필요 1 · 진행 중 2 · 대기 1", "PM 대화로 돌아가기 · 새 답 2"]), None;
     "stopped", Blocked, chat_stopped, || sv(&["멈춤", "이어서 하기"]), None;
     "long-text", LongText, chat_long_text, || sv(&[LONG_TITLE]), None;
+);
+
+pub const REQUEST_ENTRIES: &[GalleryEntry] = gallery_entries!(WorkRequests, REQUEST_SOURCES;
+    "choice", Typical, request_choice, || sv(&["모집 포스터 시안 2장", "시안을 골라 주세요", "이걸로 고르기", "브라우저에서 보기", "고칠 점 말하기"]), None;
+    "approval", Typical, request_approval, || sv(&["문구를 확인해 주세요", "승인"]), None;
+    "question", Typical, request_question, || sv(&["어느 지역을 볼까요?", "서울", "부산", "직접 답하기"]), None;
+    "send", Dense, request_send, || sv(&["보내는 계정", "받는 곳", "승인하고 보내기", "보내지 않기"]), None;
+    "send-check", Typical, request_send_check, || sv(&["보내졌어요", "보내지지 않았어요"]), None;
+    "writing", Dense, request_writing, || sv(&["고칠 점 보내기", "닫기"]), None;
+    "sending", Busy, request_sending, || sv(&["답을 보내는 중이에요."]), None;
+    "loading", Busy, request_loading, || sv(&["내용을 불러오는 중이에요."]), None;
+    "failed", Blocked, request_failed, || sv(&["다시 불러오기"]), None;
+    "refused", Blocked, request_refused, || sv(&["전체 정지 중이에요. 전체 정지를 푼 뒤 눌러 주세요.", "승인하고 보내기"]), None;
+    "long-text", LongText, request_long_text, || sv(&[LONG_TITLE]), None;
 );
 
 fn task(id: &str, kind: &str, title: &str, status: &str, provider: &str) -> Value {
@@ -317,4 +335,177 @@ fn chat_stopped(fx: &mut FixtureCx) -> GalleryView {
 
 fn chat_long_text(fx: &mut FixtureCx) -> GalleryView {
     cards(fx, vec![long_task()], Some(true), 0)
+}
+
+const POSTER_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='360' height='240'><rect width='360' height='240' fill='#f4e3c1'/><circle cx='280' cy='60' r='34' fill='#d9703f'/><rect x='32' y='150' width='180' height='14' fill='#5a4632'/><rect x='32' y='176' width='120' height='10' fill='#8a7660'/></svg>";
+
+fn request_body(kind: &str, title: &str, content: Value, options: Value) -> Value {
+    json!({
+        "task": {"id": "poster", "title": "모집 포스터 시안 2장"},
+        "request": {
+            "id": "wreq-poster", "type": kind, "sessionId": "s-poster", "title": title,
+            "options": options, "content": content
+        },
+        "result": null
+    })
+}
+
+fn request(
+    fx: &mut FixtureCx,
+    body: Option<Result<Value, String>>,
+    configure: impl FnOnce(&mut WorkRequestState),
+) -> GalleryView {
+    let palette = ThemePalette::for_mode(fx.theme);
+    let mut state = WorkRequestState::default();
+    let title = body
+        .as_ref()
+        .and_then(|body| body.as_ref().ok())
+        .map_or(json!("시안을 골라 주세요"), |body| {
+            body["request"]["title"].clone()
+        });
+    let board = board(vec![with(
+        task(
+            "poster",
+            "design",
+            "모집 포스터 시안 2장",
+            "needs_review",
+            "codex",
+        ),
+        json!({"request": {"id": "wreq-poster", "title": title}}),
+    )]);
+    for load in state.sync(Some(&board)) {
+        if let Some(body) = &body {
+            state.loaded(&load, body.clone());
+        }
+    }
+    configure(&mut state);
+    let view = WorkRequestView {
+        selection: ChatTextSelection::shared(),
+        text_focus: fx.app.focus_handle(),
+        input_focus: fx.app.focus_handle(),
+        shows_task: true,
+        index: 0,
+        on_action: Arc::new(|_, _, _| {}),
+    };
+    Box::new(move || {
+        view.selection.borrow_mut().begin_frame();
+        div()
+            .w_full()
+            .p(px(space::S4U))
+            .children(state.cards().iter().map(|card| view.render(card, palette)))
+            .into_any_element()
+    })
+}
+
+fn choice_body() -> Value {
+    request_body(
+        "result",
+        "시안을 골라 주세요",
+        json!({
+            "summary": "두 가지 색으로 그렸어요",
+            "options": [
+                {"id": "option-1", "title": "따뜻한 색", "format": "svg", "content": POSTER_SVG},
+                {"id": "option-2", "title": "차가운 색", "format": "html", "content": "<p>차가운 색</p>"}
+            ]
+        }),
+        json!([{"id": "option-1", "title": "따뜻한 색"}, {"id": "option-2", "title": "차가운 색"}]),
+    )
+}
+
+fn approval_body(content: &str) -> Value {
+    request_body(
+        "result",
+        "문구를 확인해 주세요",
+        json!({"summary": null, "format": "markdown", "content": content}),
+        json!([]),
+    )
+}
+
+fn send_content() -> Value {
+    json!({
+        "connectorId": "team", "kind": "slack", "accountLabel": "홍보 채널", "botId": "publisher",
+        "recipients": ["#launch", "#general"], "subject": "신청 안내",
+        "body": "내일 10시에 신청을 엽니다.\n자리는 스무 개예요.", "threadId": null
+    })
+}
+
+fn send_body() -> Value {
+    request_body(
+        "send",
+        "홍보 채널(으)로 보낼까요?",
+        send_content(),
+        json!([]),
+    )
+}
+
+fn request_choice(fx: &mut FixtureCx) -> GalleryView {
+    request(fx, Some(Ok(choice_body())), |_| {})
+}
+
+fn request_approval(fx: &mut FixtureCx) -> GalleryView {
+    let copy = "## 봄밤 낭독회\n\n**내일** 오전 10시에 신청을 열어요.\n\n- 함께 읽을 스무 분\n- [신청하기](https://example.com/apply)";
+    request(fx, Some(Ok(approval_body(copy))), |_| {})
+}
+
+fn request_question(fx: &mut FixtureCx) -> GalleryView {
+    let body = request_body(
+        "question",
+        "어느 지역을 볼까요?",
+        json!({"context": "두 곳의 자료가 있어요"}),
+        json!([{"id": "option-1", "title": "서울"}, {"id": "option-2", "title": "부산"}]),
+    );
+    request(fx, Some(Ok(body)), |_| {})
+}
+
+fn request_send(fx: &mut FixtureCx) -> GalleryView {
+    request(fx, Some(Ok(send_body())), |_| {})
+}
+
+fn request_send_check(fx: &mut FixtureCx) -> GalleryView {
+    let body = request_body(
+        "send_check",
+        "보냈는지 확인해 주세요",
+        send_content(),
+        json!([{"id": "sent", "title": "보내졌어요"}, {"id": "not_sent", "title": "보내지지 않았어요"}]),
+    );
+    request(fx, Some(Ok(body)), |_| {})
+}
+
+fn request_writing(fx: &mut FixtureCx) -> GalleryView {
+    request(fx, Some(Ok(choice_body())), |state| {
+        state.write("wreq-poster", true);
+        state.type_text("wreq-poster", "날짜를 더 크게 써 주세요".into());
+    })
+}
+
+fn request_sending(fx: &mut FixtureCx) -> GalleryView {
+    request(fx, Some(Ok(choice_body())), |state| {
+        state.begin("wreq-poster", WorkAnswer::Pick("option-1".into()));
+    })
+}
+
+fn request_loading(fx: &mut FixtureCx) -> GalleryView {
+    request(fx, None, |_| {})
+}
+
+fn request_failed(fx: &mut FixtureCx) -> GalleryView {
+    let message = "서버와 통신하지 못했어요. 연결을 확인해 주세요.";
+    request(fx, Some(Err(message.into())), |_| {})
+}
+
+fn request_refused(fx: &mut FixtureCx) -> GalleryView {
+    request(fx, Some(Ok(send_body())), |state| {
+        state.begin("wreq-poster", WorkAnswer::Allow);
+        state.finish(
+            "wreq-poster",
+            Err("전체 정지 중이에요. 전체 정지를 푼 뒤 눌러 주세요.".into()),
+        );
+    })
+}
+
+fn request_long_text(fx: &mut FixtureCx) -> GalleryView {
+    let mut body = approval_body(&format!("{LONG_TITLE}\n\n{LONG_BRANCH}"));
+    body["request"]["title"] = LONG_TITLE.into();
+    body["request"]["content"]["summary"] = LONG_TITLE.into();
+    request(fx, Some(Ok(body)), |_| {})
 }

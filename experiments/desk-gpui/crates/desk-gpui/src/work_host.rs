@@ -3,9 +3,13 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use desk_protocol::types::{CapabilityState, CapabilityUnavailableReason, Snapshot};
-use gpui::{App, Context, Div, ParentElement, Styled, Window, div, px, rgba};
+use gpui::{
+    App, Context, Div, FocusHandle, InteractiveElement, ParentElement, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, px, rgba,
+};
 
 use crate::diff_pane::InspectorTab;
+use crate::selectable_text::SharedChatTextSelection;
 use crate::swarm_batches::SwarmBatchPresentation;
 use crate::theme::{ThemePalette, radius, space, work_panel_layout};
 use crate::thread_pane::slash_commands::{
@@ -21,6 +25,8 @@ use crate::work_panel::{
     WorkAction, WorkHeaderActions, WorkPanelEvent, WorkPanelView, render_brief_bar,
     render_work_header,
 };
+use crate::work_request::{WorkRequestLoad, WorkRequestState, is_work_request_id};
+use crate::work_request_card::{WorkRequestAction, WorkRequestHandler, WorkRequestView};
 use crate::{CenterMode, DeskApp};
 
 #[derive(Default)]
@@ -34,6 +40,10 @@ pub(crate) struct WorkHost {
     narrow: bool,
     folded_list_open: bool,
     folded_list_height: f32,
+    requests: WorkRequestState,
+    requests_height: f32,
+    request_focus: HashMap<String, (FocusHandle, FocusHandle)>,
+    request_selection: SharedChatTextSelection,
 }
 
 fn latest_todo(items: &[ThreadItemView]) -> Option<Arc<TodoList>> {
@@ -114,6 +124,7 @@ impl DeskApp {
             .and_then(|session| self.work.owners.get(session).cloned());
         let request = self.work.board.select(owner);
         self.request_work_board(request);
+        self.sync_work_requests(cx);
         self.work
             .board
             .mark_viewing(self.active_session_id.as_deref());
@@ -149,6 +160,7 @@ impl DeskApp {
         if !self.work.board.apply(request, result, viewing.as_deref()) {
             return;
         }
+        self.sync_work_requests(cx);
         if self.diff_manual_override.is_none()
             && !self.right_panel.diff_open
             && self.has_started_work()
@@ -158,6 +170,152 @@ impl DeskApp {
         }
         self.push_work_view(cx);
         cx.notify();
+    }
+
+    fn sync_work_requests(&mut self, cx: &mut Context<Self>) {
+        let board = self.work.board.board().cloned();
+        for load in self.work.requests.sync(board.as_deref()) {
+            self.backend.load_work_request(load);
+        }
+        let open = &self.work.requests;
+        self.work
+            .request_focus
+            .retain(|id, _| open.cards().iter().any(|card| card.request_id() == id));
+        for card in open.cards() {
+            self.work
+                .request_focus
+                .entry(card.request_id().to_string())
+                .or_insert_with(|| (cx.focus_handle(), cx.focus_handle()));
+        }
+    }
+
+    pub(crate) fn finish_work_request_load(
+        &mut self,
+        load: &WorkRequestLoad,
+        result: Result<serde_json::Value, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.work.requests.loaded(load, result) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn finish_work_answer(
+        &mut self,
+        request_id: &str,
+        result: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.work.requests.finish(request_id, result);
+        self.refresh_work_board();
+        cx.notify();
+    }
+
+    pub(crate) fn act_on_work_request(
+        &mut self,
+        request_id: &str,
+        action: WorkRequestAction,
+        cx: &mut Context<Self>,
+    ) {
+        let requests = &mut self.work.requests;
+        let answer = match action {
+            WorkRequestAction::Answer(answer) => requests.begin(request_id, answer),
+            WorkRequestAction::SendTyped => requests.begin_typed(request_id),
+            WorkRequestAction::Write(writing) => {
+                requests.write(request_id, writing);
+                None
+            }
+            WorkRequestAction::Type(typed) => {
+                requests.type_text(request_id, typed);
+                None
+            }
+            WorkRequestAction::Reload => {
+                if let Some(load) = requests.reload(request_id) {
+                    self.backend.load_work_request(load);
+                }
+                None
+            }
+            WorkRequestAction::OpenInBrowser(draft_id) => {
+                match requests.write_draft_page(request_id, &draft_id) {
+                    Some(url) => cx.open_url(&url),
+                    None => requests.fail(
+                        request_id,
+                        "브라우저에서 열지 못했어요. 잠시 뒤 다시 해 주세요.".to_string(),
+                    ),
+                }
+                None
+            }
+        };
+        if let Some((session_id, answer)) = answer {
+            self.backend.answer_work_request(
+                session_id,
+                request_id.to_string(),
+                answer.into_response(),
+            );
+        }
+        cx.notify();
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn work_requests(&self) -> &WorkRequestState {
+        &self.work.requests
+    }
+
+    pub(crate) fn work_card_answers(&self, inbox_id: &str) -> bool {
+        self.work_tasks_enabled() && is_work_request_id(inbox_id)
+    }
+
+    fn render_work_requests(
+        &self,
+        viewing: &str,
+        in_pm_conversation: bool,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        self.work.request_selection.borrow_mut().begin_frame();
+        let app = cx.entity();
+        let on_action: WorkRequestHandler = Arc::new(move |request_id, action, cx| {
+            app.update(cx, |this, cx| {
+                this.act_on_work_request(request_id, action, cx)
+            });
+        });
+        let cards: Vec<_> = self
+            .work
+            .requests
+            .cards()
+            .iter()
+            .enumerate()
+            .filter(|(_, card)| in_pm_conversation || card.session_id.as_deref() == Some(viewing))
+            .filter_map(|(index, card)| {
+                let (text_focus, input_focus) =
+                    self.work.request_focus.get(card.request_id())?.clone();
+                let view = WorkRequestView {
+                    selection: self.work.request_selection.clone(),
+                    text_focus,
+                    input_focus,
+                    shows_task: in_pm_conversation,
+                    index,
+                    on_action: Arc::clone(&on_action),
+                };
+                Some(view.render(card, palette))
+            })
+            .collect();
+        (!cards.is_empty()).then(|| {
+            div()
+                .id("work-requests")
+                .w_full()
+                .max_h(px(self.work.requests_height))
+                .mt(px(space::S2U))
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S2U))
+                        .children(cards),
+                )
+        })
     }
 
     pub(crate) fn finish_work_resume(
@@ -179,6 +337,11 @@ impl DeskApp {
             .board
             .board()
             .is_some_and(|board| board.is_started())
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn work_board(&self) -> Option<&Arc<WorkBoard>> {
+        self.work.board.board()
     }
 
     #[cfg(feature = "test-support")]
@@ -268,6 +431,7 @@ impl DeskApp {
 
     pub(crate) fn set_work_window(&mut self, width: f32, height: f32, cx: &mut Context<Self>) {
         self.work.folded_list_height = height * work_panel_layout::FOLDED_LIST_SHARE;
+        self.work.requests_height = height * work_panel_layout::REQUESTS_SHARE;
         self.work.narrow =
             self.work_tasks_enabled() && width < work_panel_layout::SIDE_PANEL_MIN_WINDOW;
         let narrow = self.work.narrow;
@@ -386,14 +550,19 @@ impl DeskApp {
                 .border_color(rgba(palette.line))
                 .child(self.diff_pane.read(cx).work_panel.clone())
         });
-        if viewing == board.session_id {
+        let in_pm_conversation = viewing == board.session_id;
+        let requests = (!list_open)
+            .then(|| self.render_work_requests(viewing, in_pm_conversation, palette, cx))
+            .flatten();
+        if in_pm_conversation {
             let fold = self.work.narrow.then_some(list_open);
             return Some(
                 frame
                     .child(render_brief_bar(board, fold, palette, move |_, cx| {
                         app.update(cx, |this, cx| this.open_work_panel(cx));
                     }))
-                    .children(folded_list),
+                    .children(folded_list)
+                    .children(requests),
             );
         }
         let task = board.task_for_session(viewing)?;
@@ -425,6 +594,6 @@ impl DeskApp {
                 }),
             },
         );
-        Some(frame.child(header).children(folded_list))
+        Some(frame.child(header).children(folded_list).children(requests))
     }
 }

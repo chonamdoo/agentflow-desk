@@ -63,6 +63,15 @@ impl DeskClient {
             .await
     }
 
+    pub async fn session_work_task(
+        &self,
+        session_id: &str,
+        task_id: &str,
+    ) -> Result<Value, DeskError> {
+        self.get_url_json(self.work_tasks_url(session_id, &[task_id])?)
+            .await
+    }
+
     pub async fn control_work_task(
         &self,
         session_id: &str,

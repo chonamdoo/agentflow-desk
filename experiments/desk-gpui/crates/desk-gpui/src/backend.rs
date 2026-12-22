@@ -437,6 +437,14 @@ pub enum BackendMsg {
         result: Result<(), String>,
     },
     WorkTasksUpdated(desk_protocol::work_tasks::WorkTasksUpdated),
+    WorkRequestLoaded {
+        load: crate::work_request::WorkRequestLoad,
+        result: Result<serde_json::Value, String>,
+    },
+    WorkRequestAnswered {
+        request_id: String,
+        result: Result<(), String>,
+    },
     SelectSession(String),
     JumpToSearchHit {
         session_id: String,
@@ -4038,6 +4046,50 @@ impl BackendController {
             let _ = backend
                 .ui_tx
                 .send(BackendMsg::WorkTaskControlled { task_id, result })
+                .await;
+        });
+    }
+
+    pub fn load_work_request(self: &Arc<Self>, load: crate::work_request::WorkRequestLoad) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let result = match backend.live_client() {
+                Some(client) => client
+                    .session_work_task(&load.owner, &load.task_id)
+                    .await
+                    .map_err(|err| work_tasks_error_ko(&err).to_string()),
+                None => Err("서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.".to_string()),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::WorkRequestLoaded { load, result })
+                .await;
+        });
+    }
+
+    pub fn answer_work_request(
+        self: &Arc<Self>,
+        session_id: String,
+        request_id: String,
+        response: RuntimeResponse,
+    ) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let result = match backend.live_client() {
+                Some(client) => {
+                    let answered = client
+                        .respond_session_request(&session_id, &request_id, response)
+                        .await
+                        .map_err(|err| work_tasks_error_ko(&err).to_string());
+                    refresh_snapshot_and_emit(&client, &backend.realtime_slot, &backend.ui_tx)
+                        .await;
+                    answered
+                }
+                None => Err("서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.".to_string()),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::WorkRequestAnswered { request_id, result })
                 .await;
         });
     }
@@ -11982,6 +12034,12 @@ fn work_tasks_error_ko(err: &DeskError) -> &'static str {
     };
     if code.contains("estop_active") {
         return "전체 정지 중이에요. 전체 정지를 푼 뒤 눌러 주세요.";
+    }
+    if err.is_request_already_settled() || err.is_request_not_found() {
+        return "이미 끝난 요청이에요. 목록을 새로 읽었어요.";
+    }
+    if err.is_forbidden() || err.is_read_only_device() || code.contains("owner_required") {
+        return "이 연결로는 답할 수 없어요. 소유자 기기에서 답해 주세요.";
     }
     "서버가 요청을 처리하지 못했어요. 잠시 뒤 다시 해 주세요."
 }

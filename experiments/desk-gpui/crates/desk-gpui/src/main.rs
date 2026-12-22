@@ -97,6 +97,8 @@ mod ui_components;
 pub(crate) mod work_board;
 mod work_host;
 pub(crate) mod work_panel;
+pub(crate) mod work_request;
+pub(crate) mod work_request_card;
 pub(crate) mod workbench_git_pane;
 pub(crate) mod working_card;
 
@@ -7069,14 +7071,16 @@ impl DeskApp {
     fn sync_thread_pending_approvals(&mut self, cx: &mut Context<Self>) {
         let (matching, matching_questions) = {
             let inbox = self.inbox_pane.read(cx);
-            let approvals = filter_session_pending_approvals(
+            let mut approvals = filter_session_pending_approvals(
                 &inbox.open_items,
                 self.active_session_id.as_deref(),
             );
-            let questions = filter_session_pending_questions(
+            let mut questions = filter_session_pending_questions(
                 &inbox.question_metas,
                 self.active_session_id.as_deref(),
             );
+            approvals.retain(|item| !self.work_card_answers(&item.id));
+            questions.retain(|meta| !self.work_card_answers(&meta.inbox_id));
             (approvals, questions)
         };
         self.thread_pane.update(cx, |pane, cx| {
@@ -10276,6 +10280,12 @@ impl DeskApp {
                 self.finish_work_resume(task_id, result, cx);
             }
             BackendMsg::WorkTasksUpdated(event) => self.on_work_tasks_updated(&event),
+            BackendMsg::WorkRequestLoaded { load, result } => {
+                self.finish_work_request_load(&load, result, cx);
+            }
+            BackendMsg::WorkRequestAnswered { request_id, result } => {
+                self.finish_work_answer(&request_id, result, cx);
+            }
             BackendMsg::SwarmBatchDetailLoaded {
                 project_id,
                 batch_id,

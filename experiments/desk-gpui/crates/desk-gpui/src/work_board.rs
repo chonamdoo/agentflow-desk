@@ -135,7 +135,7 @@ fn completion_ko(raw: &str) -> &'static str {
     }
 }
 
-fn text(value: &Value, key: &str) -> Option<String> {
+pub(crate) fn text(value: &Value, key: &str) -> Option<String> {
     value
         .get(key)
         .and_then(Value::as_str)
@@ -152,6 +152,12 @@ fn epoch_ms(value: &Value, key: &str) -> Option<i64> {
     text(value, key)
         .and_then(|raw| chrono::DateTime::parse_from_rfc3339(&raw).ok())
         .map(|at| at.timestamp_millis())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkRequestRef {
+    pub id: String,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +180,7 @@ pub struct WorkTask {
     ended_ms: Option<i64>,
     elapsed_ms: Option<i64>,
     pub can_resume: bool,
+    pub request: Option<WorkRequestRef>,
 }
 
 impl WorkTask {
@@ -215,6 +222,12 @@ impl WorkTask {
             ended_ms: epoch_ms(value, "endedAt"),
             elapsed_ms: value.get("elapsedMs").and_then(Value::as_i64),
             can_resume: flag(value, "canResume"),
+            request: value.get("request").and_then(|request| {
+                Some(WorkRequestRef {
+                    id: text(request, "id")?,
+                    title: text(request, "title").unwrap_or_default(),
+                })
+            }),
             id,
         })
     }
@@ -499,6 +512,47 @@ mod tests {
             "revision": revision, "pm": {"answerCount": answers, "latestAnswerAt": null},
             "tasks": tasks
         })
+    }
+
+    #[test]
+    fn the_shared_list_and_event_are_read_as_the_server_writes_them() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../../design/fixtures/pm-work-tasks/responses.json"
+        ))
+        .expect("shared response fixture");
+        let parsed = WorkBoard::from_wire(&fixture["list"]).expect("shared list");
+        let wire = fixture["list"]["tasks"].as_array().expect("tasks");
+        assert_eq!(parsed.tasks.len(), wire.len());
+        for (task, wire) in parsed.tasks.iter().zip(wire) {
+            assert_eq!(wire["id"], task.id.as_str());
+            assert_eq!(wire["title"], task.title.as_str());
+            assert_eq!(wire["sessionId"].as_str(), task.session_id.as_deref());
+            assert_eq!(
+                wire["request"]["id"].as_str(),
+                task.request.as_ref().map(|request| request.id.as_str())
+            );
+            let known = matches!(
+                wire["status"].as_str(),
+                Some("needs_review" | "waiting" | "running" | "done")
+            );
+            assert!(known, "{wire}");
+        }
+        assert_eq!(
+            parsed.brief_summary(),
+            format!(
+                "확인 필요 {} · 대기 {}",
+                parsed.count(WorkState::NeedsReview),
+                parsed.count(WorkState::Waiting)
+            )
+        );
+
+        let mut state = WorkBoardState::default();
+        let owner = fixture["event"]["sessionId"].as_str().expect("event owner");
+        let revision = fixture["event"]["revision"].as_str().expect("revision");
+        let request = state.select(Some(owner.to_string())).expect("first read");
+        assert!(state.apply(&request, Ok(fixture["list"].clone()), None));
+        assert_eq!(state.on_event(owner, revision), None);
+        assert!(state.on_event(owner, "a-newer-one").is_some());
     }
 
     #[test]

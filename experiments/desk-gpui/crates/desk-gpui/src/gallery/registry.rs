@@ -80,6 +80,12 @@ screens! {
         frame: Center,
         required: [Typical, Blocked, LongText],
     },
+    WorkRequests => {
+        key: "thread.work-requests",
+        entries: fixtures::work_panel::REQUEST_ENTRIES,
+        frame: Center,
+        required: [Typical, Blocked, LongText],
+    },
     ProjectHeader => {
         key: "project.header",
         entries: fixtures::project_header::ENTRIES,
@@ -609,7 +615,7 @@ navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
 });
 
 navigation_table!(ProjectTab, PROJECT_TABS, project_tab_screens, {
-    Chat => [ThreadComposer, ThreadWorkingCard, TodoList, WorkChatCards, WorkPanel],
+    Chat => [ThreadComposer, ThreadWorkingCard, TodoList, WorkChatCards, WorkPanel, WorkRequests],
     TasksPr => [],
     Qa => [QaPane, QaBrowserPanel],
 });
