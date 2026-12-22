@@ -228,24 +228,25 @@ fn conflict_db(code: &'static str, msg: impl Into<String>) -> DbError {
     }
 }
 
-fn emit_guard_audit_event(
-    db: &DeskDb,
-    automation_id: &str,
-    decision: &str,
-    reason: &str,
-    timezone: Option<&str>,
+struct GuardAuditEvent<'a> {
+    automation_id: &'a str,
+    decision: &'a str,
+    reason: &'a str,
+    timezone: Option<&'a str>,
     limit: Option<i64>,
     observed: Option<i64>,
-    next_eligible_at: Option<&str>,
-) {
+    next_eligible_at: Option<&'a str>,
+}
+
+fn emit_guard_audit_event(db: &DeskDb, event: GuardAuditEvent<'_>) {
     let payload = json!({
-        "automationId": automation_id,
-        "decision": decision,
-        "reason": reason,
-        "timezone": timezone,
-        "limit": limit,
-        "observed": observed,
-        "nextEligibleAt": next_eligible_at,
+        "automationId": event.automation_id,
+        "decision": event.decision,
+        "reason": event.reason,
+        "timezone": event.timezone,
+        "limit": event.limit,
+        "observed": event.observed,
+        "nextEligibleAt": event.next_eligible_at,
     });
     let _ = db.append_event(None, "automation.guard.decision", &payload);
 }
@@ -253,33 +254,21 @@ fn emit_guard_audit_event(
 fn emit_guard_audit_event_for_slot(
     sched_state: &mut AutomationSchedulerState,
     db: &DeskDb,
-    automation_id: &str,
     scope_key: &str,
     slot_key: &str,
-    decision: &str,
-    reason: &str,
-    timezone: Option<&str>,
-    limit: Option<i64>,
-    observed: Option<i64>,
-    next_eligible_at: Option<&str>,
+    event: GuardAuditEvent<'_>,
 ) {
     let key = format!(
-        "{automation_id}|{scope_key}|{slot_key}|{decision}|{reason}|{}",
-        next_eligible_at.unwrap_or("")
+        "{}|{scope_key}|{slot_key}|{}|{}|{}",
+        event.automation_id,
+        event.decision,
+        event.reason,
+        event.next_eligible_at.unwrap_or("")
     );
     if !sched_state.should_emit_audit(key) {
         return;
     }
-    emit_guard_audit_event(
-        db,
-        automation_id,
-        decision,
-        reason,
-        timezone,
-        limit,
-        observed,
-        next_eligible_at,
-    );
+    emit_guard_audit_event(db, event);
 }
 
 fn read_cursor_snapshot(
@@ -1942,7 +1931,6 @@ pub(crate) async fn execute_automation_run_at(
     trigger_context: Option<&Value>,
     slot_work_key: Option<&str>,
     now_ms: i64,
-    force: bool,
 ) -> Result<AutomationRunRecord, AutomationExecuteError> {
     execute_automation_run_inner(
         runtime,
@@ -1952,8 +1940,8 @@ pub(crate) async fn execute_automation_run_at(
             triggered_by,
             trigger_context,
             slot_work_key,
-            check_overlap: !force && triggered_by == "manual",
-            force,
+            check_overlap: triggered_by == "manual",
+            force: false,
             allow_when_disabled: triggered_by == "manual",
             promote_run_id: None,
             now_ms: Some(now_ms),
@@ -2174,13 +2162,15 @@ async fn execute_automation_run_inner(
                 let decision = if record_skip_run { "skipped" } else { "deferred" };
                 emit_guard_audit_event(
                     &db,
-                    &auto.id,
-                    decision,
-                    effective_reason.as_str(),
-                    tz_label,
-                    audit.limit,
-                    audit.observed,
-                    next_eligible.as_deref(),
+                    GuardAuditEvent {
+                        automation_id: &auto.id,
+                        decision,
+                        reason: effective_reason.as_str(),
+                        timezone: tz_label,
+                        limit: audit.limit,
+                        observed: audit.observed,
+                        next_eligible_at: next_eligible.as_deref(),
+                    },
                 );
                 if effective_reason == AutomationGuardDenyReason::DuplicateSlot && trig == "cron" {
                     return Err(bad_db("automation_slot_taken", "Cron slot already recorded").into());
@@ -2854,15 +2844,17 @@ pub async fn run_automation_scheduler_tick(
                 emit_guard_audit_event_for_slot(
                     sched_state,
                     &runtime.db,
-                    &auto_id,
                     scope_key,
                     &format!("wait:{wait_run_id}"),
-                    "deferred",
-                    reason,
-                    timezone.as_deref(),
-                    limit,
-                    observed,
-                    next_eligible_at.as_deref(),
+                    GuardAuditEvent {
+                        automation_id: &auto_id,
+                        decision: "deferred",
+                        reason,
+                        timezone: timezone.as_deref(),
+                        limit,
+                        observed,
+                        next_eligible_at: next_eligible_at.as_deref(),
+                    },
                 );
             }
         }
@@ -2982,15 +2974,17 @@ pub async fn run_automation_scheduler_tick(
                 emit_guard_audit_event_for_slot(
                     sched_state,
                     &runtime.db,
-                    &auto.id,
                     scope_key,
                     "invalid_guards",
-                    "skipped",
-                    "invalid_guards",
-                    tz_name,
-                    None,
-                    None,
-                    None,
+                    GuardAuditEvent {
+                        automation_id: &auto.id,
+                        decision: "skipped",
+                        reason: "invalid_guards",
+                        timezone: tz_name,
+                        limit: None,
+                        observed: None,
+                        next_eligible_at: None,
+                    },
                 );
                 continue;
             };
@@ -3031,15 +3025,17 @@ pub async fn run_automation_scheduler_tick(
                     emit_guard_audit_event_for_slot(
                         sched_state,
                         &runtime.db,
-                        &auto.id,
                         scope_key,
                         &live_due.to_string(),
-                        "skipped",
-                        "missed_policy_skip",
-                        tz_name,
-                        None,
-                        Some(downtime_count as i64),
-                        None,
+                        GuardAuditEvent {
+                            automation_id: &auto.id,
+                            decision: "skipped",
+                            reason: "missed_policy_skip",
+                            timezone: tz_name,
+                            limit: None,
+                            observed: Some(downtime_count as i64),
+                            next_eligible_at: None,
+                        },
                     );
                 }
                 (vec![live_due], true)
@@ -3083,15 +3079,17 @@ pub async fn run_automation_scheduler_tick(
                 emit_guard_audit_event_for_slot(
                     sched_state,
                     &runtime.db,
-                    &auto.id,
                     scope_key,
                     &now_ms.div_euclid(60_000).to_string(),
-                    "skipped",
-                    "missed_policy_skip",
-                    tz_name,
-                    None,
-                    Some(observed),
-                    None,
+                    GuardAuditEvent {
+                        automation_id: &auto.id,
+                        decision: "skipped",
+                        reason: "missed_policy_skip",
+                        timezone: tz_name,
+                        limit: None,
+                        observed: Some(observed),
+                        next_eligible_at: None,
+                    },
                 );
             }
             let Some(latest_due) = cursor_res.candidate_slot_ms else {
@@ -3118,15 +3116,17 @@ pub async fn run_automation_scheduler_tick(
                             emit_guard_audit_event_for_slot(
                                 sched_state,
                                 &runtime.db,
-                                &auto.id,
                                 scope_key,
                                 &slot_key,
-                                "deferred",
-                                "quiet_hours",
-                                jstr(qh, "timezone").or(quiet_tz_name),
-                                None,
-                                None,
-                                next_eligible.as_deref(),
+                                GuardAuditEvent {
+                                    automation_id: &auto.id,
+                                    decision: "deferred",
+                                    reason: "quiet_hours",
+                                    timezone: jstr(qh, "timezone").or(quiet_tz_name),
+                                    limit: None,
+                                    observed: None,
+                                    next_eligible_at: next_eligible.as_deref(),
+                                },
                             );
                             continue;
                         }
@@ -3135,15 +3135,17 @@ pub async fn run_automation_scheduler_tick(
                         emit_guard_audit_event_for_slot(
                             sched_state,
                             &runtime.db,
-                            &auto.id,
                             scope_key,
                             &slot_key,
-                            "skipped",
-                            "invalid_quiet_hours",
-                            jstr(qh, "timezone").or(quiet_tz_name),
-                            None,
-                            None,
-                            None,
+                            GuardAuditEvent {
+                                automation_id: &auto.id,
+                                decision: "skipped",
+                                reason: "invalid_quiet_hours",
+                                timezone: jstr(qh, "timezone").or(quiet_tz_name),
+                                limit: None,
+                                observed: None,
+                                next_eligible_at: None,
+                            },
                         );
                         continue;
                     }
@@ -3166,15 +3168,17 @@ pub async fn run_automation_scheduler_tick(
                     emit_guard_audit_event_for_slot(
                         sched_state,
                         &runtime.db,
-                        &auto.id,
                         scope_key,
                         &slot_key,
-                        "deferred",
-                        "max_concurrent",
-                        tz_name,
-                        Some(effective_max_concurrent),
-                        Some(active_reserved),
-                        None,
+                        GuardAuditEvent {
+                            automation_id: &auto.id,
+                            decision: "deferred",
+                            reason: "max_concurrent",
+                            timezone: tz_name,
+                            limit: Some(effective_max_concurrent),
+                            observed: Some(active_reserved),
+                            next_eligible_at: None,
+                        },
                     );
                     continue;
                 }
@@ -3250,15 +3254,17 @@ pub async fn run_automation_scheduler_tick(
                     emit_guard_audit_event_for_slot(
                         sched_state,
                         &runtime.db,
-                        &auto.id,
                         scope_key,
                         &slot_key,
-                        "skipped",
-                        "quiet_hours",
-                        jstr(qh, "timezone").or(quiet_tz_name),
-                        None,
-                        None,
-                        next_eligible.as_deref(),
+                        GuardAuditEvent {
+                            automation_id: &auto.id,
+                            decision: "skipped",
+                            reason: "quiet_hours",
+                            timezone: jstr(qh, "timezone").or(quiet_tz_name),
+                            limit: None,
+                            observed: None,
+                            next_eligible_at: next_eligible.as_deref(),
+                        },
                     );
                 }
                 let base_wk = normalize_work_key(auto.work_key.as_deref(), &auto.id);
@@ -3310,7 +3316,6 @@ pub async fn run_automation_scheduler_tick(
                 None,
                 Some(&slot_key),
                 now_ms,
-                false,
             )
             .await
             {
@@ -4029,44 +4034,50 @@ mod tests {
         emit_guard_audit_event_for_slot(
             &mut dedup_state,
             &runtime.db,
-            &auto.id,
             &pid,
             "slot-1",
-            "deferred",
-            "quiet_hours",
-            Some("UTC"),
-            None,
-            None,
-            Some("2026-06-10T05:00:00Z"),
+            GuardAuditEvent {
+                automation_id: &auto.id,
+                decision: "deferred",
+                reason: "quiet_hours",
+                timezone: Some("UTC"),
+                limit: None,
+                observed: None,
+                next_eligible_at: Some("2026-06-10T05:00:00Z"),
+            },
         );
         let c1 = runtime.db.list_events_after(0, 200).unwrap().len();
         emit_guard_audit_event_for_slot(
             &mut dedup_state,
             &runtime.db,
-            &auto.id,
             &pid,
             "slot-1",
-            "deferred",
-            "quiet_hours",
-            Some("UTC"),
-            None,
-            None,
-            Some("2026-06-10T05:00:00Z"),
+            GuardAuditEvent {
+                automation_id: &auto.id,
+                decision: "deferred",
+                reason: "quiet_hours",
+                timezone: Some("UTC"),
+                limit: None,
+                observed: None,
+                next_eligible_at: Some("2026-06-10T05:00:00Z"),
+            },
         );
         let c2 = runtime.db.list_events_after(0, 200).unwrap().len();
         assert_eq!(c1, c2);
         emit_guard_audit_event_for_slot(
             &mut dedup_state,
             &runtime.db,
-            &auto.id,
             &pid,
             "slot-2",
-            "deferred",
-            "quiet_hours",
-            Some("UTC"),
-            None,
-            None,
-            Some("2026-06-11T05:00:00Z"),
+            GuardAuditEvent {
+                automation_id: &auto.id,
+                decision: "deferred",
+                reason: "quiet_hours",
+                timezone: Some("UTC"),
+                limit: None,
+                observed: None,
+                next_eligible_at: Some("2026-06-11T05:00:00Z"),
+            },
         );
         let c3 = runtime.db.list_events_after(0, 200).unwrap().len();
         assert_eq!(c3, c2 + 1);
