@@ -433,15 +433,6 @@ impl McpToolOutput {
         }
     }
 
-    pub fn with_images(structured: Value, images: Vec<PngImageBlock>) -> Self {
-        Self {
-            structured,
-            images,
-            invalid_image_count: 0,
-            is_error: false,
-        }
-    }
-
     pub fn invalid_image(structured: Value) -> Self {
         Self {
             structured,

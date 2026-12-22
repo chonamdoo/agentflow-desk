@@ -71,7 +71,7 @@ impl Default for Batch4State {
 }
 
 impl Batch4State {
-    pub fn set_ws_reconcile_interval(&self, interval: Option<Duration>) {
+    pub(crate) fn set_ws_reconcile_interval(&self, interval: Option<Duration>) {
         if let Ok(mut guard) = self.ws_reconcile_interval.lock() {
             *guard = interval;
         }

@@ -6,7 +6,9 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use af_desk_db::{DeskDb, ProjectionReader};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(any(test, feature = "test-support"))]
+use serde_json::json;
 use thiserror::Error;
 use tokio::process::Command;
 
@@ -160,6 +162,7 @@ impl PublishCredentialHandle {
     }
 
     /// Returns safe, non-secret metadata suitable for diagnostics or JSON responses.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn to_metadata_json(&self) -> Value {
         json!({
             "configured": true,
@@ -182,6 +185,7 @@ impl PublishCredentialHandle {
     }
 
     /// Produces a child environment map with scoped publish credentials injected.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn apply_to_env_map(
         &self,
         base_env: &BTreeMap<String, String>,
@@ -248,6 +252,7 @@ fn is_publish_credential_env_active() -> bool {
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn always_stripped_publish_env_keys() -> &'static [&'static str] {
     &ALWAYS_STRIPPED_PUBLISH_ENV_KEYS
 }

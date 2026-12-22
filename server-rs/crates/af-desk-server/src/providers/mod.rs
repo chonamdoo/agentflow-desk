@@ -695,6 +695,7 @@ impl TurnExecutionEvidence {
         self.readonly_mcp_calls.extend(records.iter().cloned());
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn subtool_calls_server(&self) -> usize {
         self.readonly_mcp_calls.len()
     }
@@ -2381,6 +2382,7 @@ impl TurnTransport {
     }
 
     /// Extracts the underlying `ProcessSpec` regardless of transport variant.
+    #[cfg(any(test, feature = "test-support"))]
     pub const fn spawn_spec(&self) -> &ProcessSpec {
         match self {
             Self::OneShotCli { spawn, .. } => spawn,

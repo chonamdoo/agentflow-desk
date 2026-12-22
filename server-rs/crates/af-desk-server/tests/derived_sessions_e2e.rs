@@ -1415,14 +1415,23 @@ async fn disabled_class_b_omits_project_learnings_at_provider_entry() {
         .await;
     assert_eq!(st, StatusCode::OK);
     let project_state = format!("/api/projects/{pid}/self-improvement");
-    let (st, lesson) = harness
+    let (st, err) = harness
         .call(
             Method::POST,
             &format!("{project_state}/lessons"),
-            Some(json!({"text":"Previously saved sentinel lesson"})),
+            Some(json!({"text":"Blocked sentinel lesson"})),
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{lesson}");
+    assert_eq!(st, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["error"]["code"], "class_b_disabled");
+    harness
+        .server()
+        .state()
+        .db
+        .as_ref()
+        .expect("server db")
+        .upsert_self_improvement_lesson(pid, "Previously saved sentinel lesson", None)
+        .expect("seed lesson");
     let (st, state) = harness.call(Method::GET, &project_state, None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(state["slopMeter"]["activeLessonCount"], 1);

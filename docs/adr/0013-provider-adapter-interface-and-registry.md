@@ -136,6 +136,8 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 
 ## 부록 A. 4번째 프로바이더 추가 체크리스트
 
+모델 이름이나 프로바이더 ID로 호출부에서 분기하지 않는다는 규칙(계약·불변식)은 아래 종료 훅, 서버 쪽 완료 검사, 스킬 참조 파일, 사용량 항목에도 똑같이 적용한다(`#2524`).
+
 | 단계 | 작업 | 컴파일러/테스트 피드백 |
 | --- | --- | --- |
 | 1 | `server-rs/crates/af-desk-server/src/providers/mod.rs`의 `supported_providers!`에 `Foo => FooAdapter` 추가 | 매크로 위임 `match`와 `rustc`(`E0004`, `E0412`) 검증 |
@@ -147,4 +149,9 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | 7 | `server-rs/crates/af-desk-server/tests/fixtures/snapshot_providers.golden.json` 갱신 | 적합성 테스트 ⑥ 및 `desk-protocol` 스냅샷 역직렬화 실패 |
 | 8 | GPUI 확인(`experiments/desk-gpui`: `setup_view.rs`, `add_bot_modal`, `agent_config_pane.rs`, `mcp_marketplace.rs`, `bots_pane.rs`) | 별도 프로바이더 하드코딩 추가 **0건 목표** — `/api/snapshot` `providers[]` 소비 확인(아이콘이 필요할 때만 `icons.rs` 보완, UI 실측 검증 수행) |
 | 9 | `af start` 위임 여부 검토 | 기본 `af_coding_delegation: false`(`POST /api/af/start`는 `false` 시 `400` 거부, 워크플로 스텝과는 분리). 활성화하려면 먼저 `design/SPEC/CONTRACTS.md` 개정 및 합의 필요 |
-| 10 | 통과 기준 확인 | `cargo test -p af-desk-db`, `-p af-desk-server --lib`, `provider_conformance` ①~⑥, 기존 회귀 테스트, `cargo clippy -- -D warnings`, `sh tools/lint-diff.sh --staged` 전부 통과 |
+| 10 | 종료 훅 확인: 지원 여부, 설정 파일, 계속 시키는 형식, 오류 시 막는지 여부, 제한 시간(미지원이면 재시도 없이 미검증 종료) | 세 CLI 공통 훅 `tools/dev-stop-hook.sh`의 어댑터 추가, 스모크 시험 `tools/test-dev-stop-hook-smoke.sh`, 목록에서 빠지면 실패하는 `tools/local-verification/provider-parity.test.mjs`(`#2523`) |
+| 11 | 서버 쪽 완료 검사 확인: 같은 세션에 다음 턴을 보낼 수 있는지, 취소와 정지(비상 정지·일시 정지·새 사용자 메시지)가 되는지 | 담당 `#2526`(`ProviderDescriptor` 필수 필드 여부와 `SupportedProvider::ALL` 순회 시험은 `#2526`에서 확정) |
+| 12 | 스킬 참조 파일 확인: 읽기 전용 폴더 접근(`extra_readable_dirs`), MCP 자원 읽기(`resources/read`), 둘 다 없을 때의 동작(`NoTools`·`UnattendedReject` 폴백 포함) | 기존 격리 시험 `three_providers_enforce_readonly_skills_dir_no_write_and_no_mcp_leak`(`server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3129`), `provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_worker_and_no_tools`(`server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:523`), 참조 파일 공통 읽기 시험은 담당 `#2528` |
+| 13 | 사용량 확인: `Capabilities.usage_mode`(`UsageMode`, `server-rs/crates/af-desk-server/src/providers/mod.rs:1103-1120`) 지정 및 입력·출력·캐시 토큰 기록 여부(관측값이 없으면 `unknown`으로 기록) | 필드·분기 누락 시 `rustc` `E0063`·`E0004`, 새 분기가 `None`만 돌려주면 컴파일러와 아래 시험이 잡지 못하므로 새 프로바이더의 사용량 사례를 `usage_ledger_e2e.rs`와 `c37_usage_unknown_vs_zero_e2e.rs`에 직접 추가한다. 기존 시험 `n02_response_style_and_usage_unknown_vs_zero_contract_holds_for_all_official_providers`(`server-rs/crates/af-desk-server/tests/provider_contract_n02_e2e.rs:278`), `parses_claude_codex_and_agy_cli_usage_snapshots`(`server-rs/crates/af-desk-server/tests/usage_ledger_e2e.rs:333`), `c58_unknown_vs_zero_and_codex_model_switch_real_tokens_across_providers`(`server-rs/crates/af-desk-server/tests/c37_usage_unknown_vs_zero_e2e.rs:1168`) |
+| 14 | 통과 기준 확인 | `cargo test -p af-desk-db`, `-p af-desk-server --lib`, `provider_conformance` ①~⑥, 기존 회귀 테스트, `cargo clippy -- -D warnings`, `sh tools/lint-diff.sh --staged` 전부 통과 |
+| 별도 (직접 API) | 직접 API 런타임(`anthropic-messages`, `openai-responses`, `google-generate-content`)은 `SupportedProvider`가 아니다(`§2.4`, `CONTRACTS.md §26.6`). CLI 종료 훅·읽기 전용 스킬 폴더 대상에서 제외하고, 자동 완료 검사 재시도는 요금이 드는 호출이므로 별도 승인 없이 시작하지 않는다 | 비활성 표지 `direct_api_production_capabilities_remain_disabled`(`server-rs/crates/af-desk-server/src/direct_api/tests.rs:583`)·`t8_direct_api_runtime_capabilities_are_always_disabled`(`server-rs/crates/af-desk-server/tests/capability_contract.rs:1043`), 사용량 예약·정산·자동 재시도 금지 `direct_api_all_three_adapters_reserve_dispatch_and_settle_exact_micro_usd`(`server-rs/crates/af-desk-server/src/direct_api/tests.rs:691`)·`direct_api_redirect_and_post_dispatch_failures_retain_ceiling_without_retry`(`server-rs/crates/af-desk-server/src/direct_api/tests.rs:998`), 서버 쪽 완료 검사 미재시도는 `#2526`(활성화 순서 `#2420`·`#2421`) |

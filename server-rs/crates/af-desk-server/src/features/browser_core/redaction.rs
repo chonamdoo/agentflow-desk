@@ -275,6 +275,7 @@ fn parse_tag_attrs(attrs: &str, is_input: bool, signals: &mut HtmlInputSignals) 
     }
 }
 
+#[cfg(test)]
 pub fn validate_redaction_box(b: &RedactionBox) -> Result<(), RedactionError> {
     validate_scaled_redaction_box(b, 1.0)
 }

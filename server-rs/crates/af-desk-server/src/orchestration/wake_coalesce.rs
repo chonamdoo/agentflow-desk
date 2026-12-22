@@ -131,6 +131,7 @@ impl WakeCoalesceConfig {
     }
 
     /// Builds configuration from an explicit optional `AFDESK_B_OFF` value.
+    #[cfg(test)]
     pub fn from_env_value(raw: Option<&str>) -> Self {
         Self {
             class_b_off: is_class_b_disabled_value(raw),
@@ -139,6 +140,7 @@ impl WakeCoalesceConfig {
     }
 
     /// Returns a copy with `class_b_off` updated.
+    #[cfg(test)]
     pub fn with_passthrough(mut self, off: bool) -> Self {
         self.class_b_off = off;
         self
@@ -201,11 +203,13 @@ impl WakeCoalescer {
     }
 
     /// Returns the number of projects currently holding buffered transition notices.
+    #[cfg(test)]
     pub fn buffered_project_count(&self) -> usize {
         self.buckets.len()
     }
 
     /// Returns the earliest flush deadline across all buffered project buckets.
+    #[cfg(test)]
     pub fn next_deadline(&self) -> Option<Instant> {
         self.buckets.values().map(|b| b.flush_at).min()
     }
@@ -250,17 +254,6 @@ impl WakeCoalescer {
             }
         }
         out
-    }
-
-    /// Immediately flushes and returns any buffered transition wake for `project_id`.
-    pub fn flush_project(&mut self, project_id: &str) -> Option<CoalescedWake> {
-        self.buckets.remove(project_id).map(|bucket| {
-            finalize_bucket(
-                project_id.to_string(),
-                bucket,
-                self.config.summary_max_bytes,
-            )
-        })
     }
 
     /// Flushes and returns all buffered project wakes in deterministic project order.

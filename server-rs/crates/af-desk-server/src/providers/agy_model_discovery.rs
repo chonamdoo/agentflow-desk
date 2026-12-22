@@ -62,6 +62,7 @@ pub fn verify_acp_discovery_protocol_version(init: &Value) -> Result<(), String>
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn is_agy_reviewer_allowed_model(model_id: &str) -> bool {
     let trimmed = model_id.trim();
     model_id == trimmed
@@ -128,6 +129,7 @@ impl AgyModelDiscoveryOptions {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_class_b_off(mut self, off: bool) -> Self {
         self.class_b_off = Some(off);
         self
@@ -378,6 +380,7 @@ pub fn validate_agy_model_effort_pair(
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn is_valid_agy_model_effort_pair(
     model_id: &str,
     effort: Option<&str>,

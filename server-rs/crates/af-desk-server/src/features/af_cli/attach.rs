@@ -322,6 +322,7 @@ impl CappedLogWriter {
     }
 }
 
+#[cfg(test)]
 pub fn build_headless_worker_argv(
     provider_bin: &Path,
     provider: SupportedProvider,

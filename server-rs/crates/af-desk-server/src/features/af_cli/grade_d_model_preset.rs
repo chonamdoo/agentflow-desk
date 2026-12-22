@@ -209,14 +209,8 @@ pub fn build_grade_d_exec_args_with_passthrough(
     }))
 }
 
-/// Resolves a Grade D `(provider, model, effort)` spec reading `AFDESK_B_OFF`.
-pub fn build_grade_d_exec_args(
-    spec: &GradeDModelSpec,
-) -> Result<GradeDExecResolution, GradeDPresetError> {
-    build_grade_d_exec_args_with_passthrough(spec, is_class_b_off())
-}
-
 /// Compares a card's pinned model string against an observed runtime model string.
+#[cfg(test)]
 pub fn evaluate_model_observation(
     pinned_model: &str,
     observed_model: Option<&str>,
@@ -236,6 +230,7 @@ pub fn evaluate_model_observation(
 }
 
 /// Compares a `GradeDModelSpec`'s pinned model against an observed runtime model string.
+#[cfg(test)]
 pub fn evaluate_spec_observation(
     spec: &GradeDModelSpec,
     observed_model: Option<&str>,

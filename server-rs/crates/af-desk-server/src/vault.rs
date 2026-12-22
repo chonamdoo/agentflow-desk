@@ -42,6 +42,7 @@ impl ServerVault {
     }
 
     /// Creates a server vault with explicit injectable keystore and env lookup backends.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_backends(
         data_dir: Option<PathBuf>,
         keystore: Arc<dyn MasterKeyStore>,
