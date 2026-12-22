@@ -1654,6 +1654,7 @@ impl DeskDb {
         let overrides = load_price_overrides(self.data_dir());
         let effective_filters = UsageReportFilters {
             project_id: filters.project_id.map(str::trim).filter(|s| !s.is_empty()),
+            allowed_project_ids: filters.allowed_project_ids,
             provider: filters.provider.map(str::trim).filter(|s| !s.is_empty()),
             model: filters.model.map(str::trim).filter(|s| !s.is_empty()),
             role: parse_usage_role_filter(filters.role),
@@ -2148,6 +2149,7 @@ impl DeskDb {
         let overrides = load_price_overrides(self.data_dir());
         let effective_filters = UsageReportFilters {
             project_id: filters.project_id.map(str::trim).filter(|s| !s.is_empty()),
+            allowed_project_ids: filters.allowed_project_ids,
             provider: filters.provider.map(str::trim).filter(|s| !s.is_empty()),
             model: filters.model.map(str::trim).filter(|s| !s.is_empty()),
             role: parse_usage_role_filter(filters.role),
@@ -2180,7 +2182,11 @@ impl DeskDb {
             }
 
             let (where_sql, args) =
-                build_af_run_usage_where(&range, effective_filters.project_id);
+                build_af_run_usage_where(
+                    &range,
+                    effective_filters.project_id,
+                    effective_filters.allowed_project_ids,
+                );
             let sql = format!(
                 "SELECT u.session_id, u.provider, u.model, COALESCE(NULLIF(TRIM(u.project_id), ''), NULLIF(TRIM(s.project_id), '')), u.role, u.source, u.automation_id, u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens, u.reported_cost_usd, u.ts, u.cache_write_5m_tokens, u.cache_write_1h_tokens, {AF_RUN_SQL_EXPR}, {AF_TASK_SQL_EXPR}
                  FROM usage_ledger u
@@ -2469,6 +2475,17 @@ impl DeskDb {
         project_id: Option<&str>,
         tz_offset_minutes: i32,
     ) -> Result<String, DbError> {
+        self.usage_csv_for_projects(from, to, project_id, None, tz_offset_minutes)
+    }
+
+    pub fn usage_csv_for_projects(
+        &self,
+        from: &str,
+        to: &str,
+        project_id: Option<&str>,
+        allowed_project_ids: Option<&[String]>,
+        tz_offset_minutes: i32,
+    ) -> Result<String, DbError> {
         struct UsageCsvRow {
             ts: String,
             session_id: String,
@@ -2498,7 +2515,7 @@ impl DeskDb {
 
         let range = resolve_usage_date_range(from, to, tz_offset_minutes)?;
         self.with_conn(|conn| {
-            let (where_sql, args) = build_usage_where(&range, project_id);
+            let (where_sql, args) = build_usage_where(&range, project_id, allowed_project_ids);
             let sql = format!(
                 "SELECT ts, session_id, turn_id, project_id, provider, model, role, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, source, thread_id, turn_kind, api_request_count, last_context_tokens, cache_write_5m_tokens, cache_write_1h_tokens, idle_gap_ms, prefix_sha256, peak_context_tokens, started_at
                  FROM usage_ledger{where_sql} ORDER BY ts ASC"
@@ -3190,15 +3207,24 @@ impl DeskDb {
     }
 
     pub fn usage_project(&self, project_id: &str) -> Result<UsageProjectSummary, DbError> {
+        self.usage_project_with_ids(project_id, &[project_id.to_string()])
+    }
+
+    pub fn usage_project_with_ids(
+        &self,
+        project_id: &str,
+        ledger_project_ids: &[String],
+    ) -> Result<UsageProjectSummary, DbError> {
+        let ledger_project_ids = json!(ledger_project_ids).to_string();
         self.with_conn(|conn| {
             let overrides = load_price_overrides(self.data_dir());
             let mut totals = empty_totals();
             let mut sessions = HashSet::new();
             let mut stmt = conn.prepare(
                 "SELECT session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, cache_write_5m_tokens, cache_write_1h_tokens
-                 FROM usage_ledger WHERE project_id = ?1",
+                 FROM usage_ledger WHERE project_id IN (SELECT value FROM json_each(?1))",
             )?;
-            let rows = stmt.query_map([project_id], |r| {
+            let rows = stmt.query_map([ledger_project_ids], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -4455,6 +4481,7 @@ pub(crate) fn extract_item_search_text_from_raw(kind: &str, raw_data: &str) -> S
 #[derive(Debug, Clone, Default)]
 pub struct UsageReportFilters<'a> {
     pub project_id: Option<&'a str>,
+    pub allowed_project_ids: Option<&'a [String]>,
     pub provider: Option<&'a str>,
     pub model: Option<&'a str>,
     pub role: Option<&'a str>,
@@ -5035,7 +5062,8 @@ fn load_ledger_report_rows(
     range: &UsageDateRange,
     filters: &UsageReportFilters<'_>,
 ) -> Result<Vec<LedgerReportRow>, DbError> {
-    let (where_sql, args) = build_usage_where(range, filters.project_id);
+    let (where_sql, args) =
+        build_usage_where(range, filters.project_id, filters.allowed_project_ids);
     let sql = format!(
         "SELECT session_id, provider, model, project_id, role, source, automation_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, initiator_kind
          FROM usage_ledger{where_sql} ORDER BY ts ASC"
@@ -5458,7 +5486,26 @@ pub(crate) fn parse_ledger_ts_utc(raw: &str) -> Option<DateTime<Utc>> {
     None
 }
 
-fn build_usage_where(range: &UsageDateRange, project_id: Option<&str>) -> (String, Vec<SqlValue>) {
+fn push_allowed_projects_clause(
+    clauses: &mut Vec<String>,
+    args: &mut Vec<SqlValue>,
+    project_expr: &str,
+    allowed_project_ids: Option<&[String]>,
+) {
+    if let Some(allowed) = allowed_project_ids {
+        args.push(SqlValue::Text(json!(allowed).to_string()));
+        clauses.push(format!(
+            "{project_expr} IN (SELECT value FROM json_each(?{}))",
+            args.len()
+        ));
+    }
+}
+
+fn build_usage_where(
+    range: &UsageDateRange,
+    project_id: Option<&str>,
+    allowed_project_ids: Option<&[String]>,
+) -> (String, Vec<SqlValue>) {
     let mut clauses = Vec::new();
     let mut args: Vec<SqlValue> = Vec::new();
     if let Some(start) = range.start_utc {
@@ -5482,6 +5529,7 @@ fn build_usage_where(range: &UsageDateRange, project_id: Option<&str>) -> (Strin
             clauses.push(format!("project_id = ?{}", args.len()));
         }
     }
+    push_allowed_projects_clause(&mut clauses, &mut args, "project_id", allowed_project_ids);
     let where_sql = if clauses.is_empty() {
         String::new()
     } else {
@@ -5546,6 +5594,7 @@ fn usage_row_matches_filters(
 fn build_af_run_usage_where(
     range: &UsageDateRange,
     project_id: Option<&str>,
+    allowed_project_ids: Option<&[String]>,
 ) -> (String, Vec<SqlValue>) {
     let mut clauses = vec![format!("({AF_RUN_SQL_EXPR}) IS NOT NULL")];
     let mut args: Vec<SqlValue> = Vec::new();
@@ -5573,6 +5622,12 @@ fn build_af_run_usage_where(
             ));
         }
     }
+    push_allowed_projects_clause(
+        &mut clauses,
+        &mut args,
+        "COALESCE(NULLIF(TRIM(u.project_id), ''), NULLIF(TRIM(s.project_id), ''))",
+        allowed_project_ids,
+    );
     (format!("WHERE {}", clauses.join(" AND ")), args)
 }
 
