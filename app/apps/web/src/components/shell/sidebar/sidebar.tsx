@@ -280,7 +280,14 @@ export function Sidebar({
     };
     const offBot = onBotEvent(refresh);
     const offLive = onLiveEvent((env) => {
-      if (isBotEnvelope(env)) refresh();
+      if (
+        isBotEnvelope(env) ||
+        env.type === "room.updated" ||
+        env.type === "room.completed" ||
+        env.type === "room.chain_completed"
+      ) {
+        refresh();
+      }
     });
     return () => {
       offBot();

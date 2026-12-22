@@ -1969,6 +1969,9 @@ export function normalizeRoomSummary(raw: unknown): BotRoomSummary {
     ...(readOptionalTrimmedString(obj.state)
       ? { state: readOptionalTrimmedString(obj.state) ?? undefined }
       : {}),
+    ...(obj.mode === "coordinator" && readOptionalTrimmedString(obj.coordinatorBotId)
+      ? { coordinatorBotId: readOptionalTrimmedString(obj.coordinatorBotId) ?? undefined }
+      : {}),
     ...(obj.mode === "pipeline" &&
     typeof obj.maxHops === "number" &&
     Number.isSafeInteger(obj.maxHops) &&
@@ -2262,19 +2265,27 @@ export async function postStopBotConversation(
   }
 }
 
-export async function postStopBotRoom(
-  roomId: string,
-  turnSeq?: number,
+export interface BotRoomChange {
+  readonly memberBotIds?: readonly string[];
+  readonly maxHops?: number;
+  readonly turnSeq?: number;
+}
+
+async function writeBotRoom(
+  method: "POST" | "PATCH",
+  path: string,
+  payload: BotRoomChange,
+  fallback: string,
 ): Promise<PostStopBotRoomResult> {
   try {
-    const res = await fetch(`${serverOrigin}/api/bots/rooms/${encodeURIComponent(roomId)}/stop`, {
-      method: "POST",
+    const res = await fetch(`${serverOrigin}/api/bots/rooms/${path}`, {
+      method,
       credentials: "include",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ turnSeq }),
+      body: JSON.stringify(payload),
     });
     if (!res.ok) {
-      const parsedErr = await readApiErrorDetails(res, "그룹 대화를 멈추지 못했습니다.");
+      const parsedErr = await readApiErrorDetails(res, fallback);
       return {
         ok: false,
         error: parsedErr.message,
@@ -2289,6 +2300,36 @@ export async function postStopBotRoom(
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }
+}
+
+export function postStopBotRoom(roomId: string, turnSeq?: number): Promise<PostStopBotRoomResult> {
+  return writeBotRoom(
+    "POST",
+    `${encodeURIComponent(roomId)}/stop`,
+    { turnSeq },
+    "그룹 대화를 멈추지 못했습니다.",
+  );
+}
+
+export function patchBotRoom(
+  roomId: string,
+  change: BotRoomChange,
+): Promise<PostStopBotRoomResult> {
+  return writeBotRoom(
+    "PATCH",
+    encodeURIComponent(roomId),
+    change,
+    "그룹 설정을 저장하지 못했습니다.",
+  );
+}
+
+export function postEndBotRoom(roomId: string): Promise<PostStopBotRoomResult> {
+  return writeBotRoom(
+    "POST",
+    `${encodeURIComponent(roomId)}/archive`,
+    {},
+    "그룹을 끝내지 못했습니다.",
+  );
 }
 
 function normalizeCommitPrefill(raw: unknown): CommitRoomCardPrefill | null {

@@ -3,6 +3,31 @@ export const enPages = {
   "bots.pauseScope":
     "Only {name} will pause. Other bots and schedule settings will stay unchanged.",
   "bots.pauseAction": "Pause",
+  "bots.group.settings": "Group settings",
+  "bots.group.about": "Choose who is in {name} and how they talk.",
+  "bots.group.members": "Members {count}",
+  "bots.group.first": "Answers first",
+  "bots.group.remove": "Remove",
+  "bots.group.removeNamed": "Remove {name}",
+  "bots.group.add": "Add a member",
+  "bots.group.put": "Add",
+  "bots.group.putNamed": "Add {name}",
+  "bots.group.allIn": "Every bot you can add is already here.",
+  "bots.group.busy":
+    "You can't change this while a bot is answering or waiting for your decision. Try again once the conversation finishes or stops.",
+  "bots.group.hops": "Bots answering in a row",
+  "bots.group.hopsNote": "When they run out of turns, they stop and wait for you.",
+  "bots.group.times": "{count} times",
+  "bots.group.notEligible":
+    "This bot can't join a group. It only runs on a schedule, or it is stopped.",
+  "bots.group.changed":
+    "The group changed in the meantime. The latest version is loaded, so try again.",
+  "bots.group.ended": "This group has already ended.",
+  "bots.group.end": "End here",
+  "bots.group.endTitle": "End {name}?",
+  "bots.group.endBody":
+    "The group leaves your list and can't be continued. Its messages are not deleted, but you can't open them here again. The bots stay.",
+  "bots.group.endConfirm": "End group",
   "home.readonlyBadge": "Read-only home",
   "home.heading": "How can I help?",
   "home.subtitle": "A place to work with your AI teammates.",

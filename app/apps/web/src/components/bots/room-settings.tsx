@@ -1,0 +1,264 @@
+import { Plus } from "lucide-react";
+import { useState } from "react";
+import type { BotRoomSummary } from "@/components/bots/bot-workspace";
+import type { BotRoomChange, PostStopBotRoomResult } from "@/components/bots/bots-api";
+import { ActionSheetDialog } from "@/components/ui/action-sheet-dialog";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { type MessageKey, useI18n } from "@/lib/i18n";
+
+const HOP_CHOICES = [2, 4, 6];
+
+const REFUSALS: Record<string, MessageKey> = {
+  room_member_not_eligible: "bots.group.notEligible",
+  room_turn_active: "bots.group.busy",
+  turn_seq_conflict: "bots.group.changed",
+  room_not_active: "bots.group.ended",
+};
+
+interface RoomBot {
+  readonly botId: string;
+  readonly name: string;
+  readonly role?: string | null;
+}
+
+function BotRow({ bot, children }: { bot: RoomBot; children?: React.ReactNode }) {
+  return (
+    <li className="flex items-center gap-3 border-line border-b py-2 last:border-b-0">
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="truncate font-medium text-foreground text-sm">{bot.name}</span>
+        {bot.role && <span className="truncate text-muted-foreground text-xs">{bot.role}</span>}
+      </span>
+      {children}
+    </li>
+  );
+}
+
+export function RoomSettings({
+  room,
+  bots,
+  onChange,
+}: {
+  room: BotRoomSummary;
+  bots: readonly RoomBot[];
+  onChange: (roomId: string, change: BotRoomChange) => Promise<PostStopBotRoomResult>;
+}) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const members = room.members ?? [];
+  const lead = room.coordinatorBotId ?? members[0];
+  const locked = room.activeChainStatus === "running";
+  const addable = bots.filter((bot) => !members.includes(bot.botId));
+  const hops = room.pipelineMaxHops;
+
+  async function save(change: BotRoomChange) {
+    setSaving(true);
+    setError(null);
+    const result = await onChange(room.roomId, { ...change, turnSeq: room.turnSeq });
+    setSaving(false);
+    if (result.ok) return;
+    const known = result.code ? REFUSALS[result.code] : undefined;
+    setError(known ? t(known) : result.error);
+  }
+
+  function show(next: boolean) {
+    setOpen(next);
+    setAdding(false);
+    setError(null);
+  }
+
+  return (
+    <>
+      <Button variant="outline" size="sm" onClick={() => show(true)}>
+        {t("bots.group.settings")}
+      </Button>
+      <ActionSheetDialog
+        open={open}
+        onOpenChange={show}
+        testId="room-settings"
+        title={t("bots.group.settings")}
+        description={t("bots.group.about", { name: room.name })}
+      >
+        {error && (
+          <p role="alert" className="text-destructive text-sm">
+            {error}
+          </p>
+        )}
+        <section aria-label={t("bots.group.members", { count: members.length })}>
+          <h3 className="font-semibold text-sm">
+            {t("bots.group.members", { count: members.length })}
+          </h3>
+          <ul>
+            {members.map((botId) => {
+              const bot = bots.find((item) => item.botId === botId) ?? { botId, name: botId };
+              return (
+                <BotRow key={botId} bot={bot}>
+                  {botId === lead ? (
+                    <Badge plain>{t("bots.group.first")}</Badge>
+                  ) : (
+                    !locked && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={saving}
+                        aria-label={t("bots.group.removeNamed", { name: bot.name })}
+                        onClick={() =>
+                          void save({ memberBotIds: members.filter((id) => id !== botId) })
+                        }
+                      >
+                        {t("bots.group.remove")}
+                      </Button>
+                    )
+                  )}
+                </BotRow>
+              );
+            })}
+          </ul>
+        </section>
+        {locked ? (
+          <p className="text-muted-foreground text-sm">{t("bots.group.busy")}</p>
+        ) : addable.length === 0 ? (
+          <p className="text-muted-foreground text-sm">{t("bots.group.allIn")}</p>
+        ) : adding ? (
+          <section aria-label={t("bots.group.add")}>
+            <h3 className="font-semibold text-sm">{t("bots.group.add")}</h3>
+            <ul>
+              {addable.map((bot) => (
+                <BotRow key={bot.botId} bot={bot}>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={saving}
+                    aria-label={t("bots.group.putNamed", { name: bot.name })}
+                    onClick={() => void save({ memberBotIds: [...members, bot.botId] })}
+                  >
+                    {t("bots.group.put")}
+                  </Button>
+                </BotRow>
+              ))}
+            </ul>
+          </section>
+        ) : (
+          <Button
+            variant="outline"
+            size="sm"
+            className="self-start"
+            onClick={() => setAdding(true)}
+          >
+            <Plus aria-hidden="true" />
+            {t("bots.group.add")}
+          </Button>
+        )}
+        {hops !== undefined && !locked && (
+          <section className="flex items-center gap-3 border-line border-t pt-4">
+            <span className="flex min-w-0 flex-1 flex-col">
+              <span className="font-medium text-foreground text-sm">{t("bots.group.hops")}</span>
+              <span className="text-muted-foreground text-xs">{t("bots.group.hopsNote")}</span>
+            </span>
+            <Select
+              value={String(hops)}
+              disabled={saving}
+              onValueChange={(next) => void save({ maxHops: Number(next) })}
+            >
+              <SelectTrigger size="sm" aria-label={t("bots.group.hops")}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {[...new Set([...HOP_CHOICES, hops])]
+                  .sort((a, b) => a - b)
+                  .map((count) => (
+                    <SelectItem key={count} value={String(count)}>
+                      {t("bots.group.times", { count })}
+                    </SelectItem>
+                  ))}
+              </SelectContent>
+            </Select>
+          </section>
+        )}
+      </ActionSheetDialog>
+    </>
+  );
+}
+
+export function EndRoomButton({
+  room,
+  onEnd,
+}: {
+  room: BotRoomSummary;
+  onEnd: (roomId: string) => Promise<PostStopBotRoomResult>;
+}) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const [ending, setEnding] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function end() {
+    setEnding(true);
+    setError(null);
+    const result = await onEnd(room.roomId);
+    setEnding(false);
+    if (result.ok) setOpen(false);
+    else setError(result.error);
+  }
+
+  return (
+    <AlertDialog
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        setError(null);
+      }}
+    >
+      <AlertDialogTrigger asChild>
+        <Button variant="outline" size="sm">
+          {t("bots.group.end")}
+        </Button>
+      </AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{t("bots.group.endTitle", { name: room.name })}</AlertDialogTitle>
+          <AlertDialogDescription>{t("bots.group.endBody")}</AlertDialogDescription>
+        </AlertDialogHeader>
+        {error && (
+          <p role="alert" className="text-destructive text-sm">
+            {error}
+          </p>
+        )}
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={ending}>{t("ambient.cancel")}</AlertDialogCancel>
+          <AlertDialogAction
+            variant="destructive"
+            disabled={ending}
+            onClick={(event) => {
+              event.preventDefault();
+              void end();
+            }}
+          >
+            {t("bots.group.endConfirm")}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
