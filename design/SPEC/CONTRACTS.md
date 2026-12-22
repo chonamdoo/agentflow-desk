@@ -737,7 +737,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
   - **`status`**: `af status --board`(§3.7·§19 관측), `af status --run <run> --summary`(§3.7 완료 sha 조회). 읽기 전용·무잠금.
   - **`cost`**: `af cost --since <RFC3339>` 또는 `af cost --run <run>`(`af:crates/af-cli/src/cost.rs`, `af-cost/1`). 읽기 전용·무잠금. 일일·항목 예산 집계에 읽을 세부 필드 해석은 구현 단계(S8 R5 실측)에서 고정하며, 예산 초과 시에도 `af abort`를 보내지 않고 보류(`held`)와 INBOX로만 알린다(H6).
   - **`start`**: `af start --request-id <uuid> --origin issue:<번호> --host <호스트 id> --title <글> [--provider claude|codex] [--composition <이름>] <작업>`.
-  - **`publish`**: `af publish --run <run>`(§3.8). 헤드리스 호스트의 `publish` 전용 자격 경계는 §7.1을 그대로 따르며, 1차 공장의 GitHub 읽기(`gh`)는 사용자가 `gh auth login`을 해 둔 기계에서만 연다(H5; 미인증 시 `worker.reason = "gh_unauthenticated"`).
+  - **`publish`**: `af publish --run <run>`(§3.8). 헤드리스 호스트의 `publish` 전용 자격 경계는 §7.1을 그대로 따르며, 1차 공장의 GitHub 읽기(`gh`)는 사용자가 `gh auth login`을 해 둔 기계에서만 연다(H5; 미인증 시 `worker.reason = "gh_unauthenticated"`). 공장 루프가 스스로 하는 `gh` 쓰기는 감시를 켠 프로젝트의 되돌리기 PR 초안 생성(`gh pr revert --draft`) 하나다(§52.4, 2026-12-22 승인).
   - **`abort`**: `af abort --run <run> --cause user`(§3.5). 전역 또는 프로젝트 `kill switch`로 미발행 빌드를 멈출 때만 부른다. `--cause` 집합(`user|hold`, §3.5)은 넓히지 않는다.
   - **금지 동사.** **`af merge --expect`(§16.6, 사람 주체 전용 — 1차 자동 병합 금지, `autoMerge: true`는 `409 auto_merge_unavailable`)**, `continue`(특히 `--approve`), `spec approve`, `decision answer`, `pause`, `resume`, `hold`, `project`, `install`, `gc`, `review set`, `skill`·`stack` 쓰기 동사 등 위 다섯 종 밖의 모든 `af` 동사는 공장 루프가 부를 수 없다. 자동 병합은 3차(S12)에서 §16.6 별도 계약 개정 뒤에만 연다.
 - **호출의 유일한 근거는 `board`.** 공장 루프는 직전 `af` 호출의 표준 출력이나 서버 DB 행을 근거로 다음 `af` 동사를 이어 부르지 않는다. 모든 쓰기 호출은 해당 pass에서 새로 읽은 `af status --board`의 **안정 필드**(§19; 진단 필드 금지)로 전제를 확인한 뒤 단발 멱등 호출로 낸다:
@@ -1533,7 +1533,7 @@ gates:
   - 모델 호출의 정책 판정은 §30(모델 호출 시작마다)이 맡고, 호출 전송·호출 예약·정수 금액 원장·재시작 복구·시험 전용 루프백 경계는 아래 "직접 API 호출 예약·정산과 시험 경계 (#2418)"가 정한다. DB CHECK(`provider_bindings_harness_chk`)·`HarnessIdSchema`·Rust 검증은 13종을 안다(`#1412`). §28의 직접 API 표지가 `disabled`인 동안 서버는 이 하네스의 바인딩을 만들지 않는다. 바인딩 저장은 아래 저장 순서 (1)–(2)에서 닫히고, DB 쓰기 함수(`upsert_provider_binding_as`)도 3종을 `unsupported_harness`로 거절한다.
   - 이 절이 정한 규범의 구현 상태는 다음과 같다. 구현됨: `POST /api/policy/evaluate`의 3종 인식(정지·끄기 뒤 `503 capability_unavailable`, `policy_api.rs:83`), 직접 API `providerKind` 계정의 소유자 전용(`403 owner_required`, `providers_secrets.rs:53`), `providers.httpEndpointHosts`의 소유자 전용(`server-rs/crates/af-desk-server/src/routes_batch2/projects_settings.rs:409`)은 `#1397`, 직접 API 바인딩 저장의 소유자 확인과 표지 닫힘은 `#1412`. 직접 API 계정의 소유자 생성·수정(라벨, `enabled`, 키 교체)·삭제와 전용 키 파일 분기((2)), 키 세대 카운터((5))는 `#1419`(아래 "직접 API 계정 등록과 키 세대"). (4) `bot_requires_owner_only_chat_on_conn` 계열이 직접 API 하네스나 직접 API 계정을 (선호·서브에이전트·바인딩·라우트 단계 중 어디서든) 참조하는 봇을 owner-only 필요 봇으로 판정하고(서브에이전트 모드가 `off`이면 서브에이전트 참조는 세지 않는다) 검사 지점 (1)–(8)과 시작 보정에서 `direct_api_owner_only_chat_required`로 거절·보정하는 것은 `#1500`(`server-rs/crates/af-desk-db/src/read_bots.rs`의 `bot_owner_only_reason_with_disabled_on_conn`). `update_bot`의 바인딩 전환을 같은 트랜잭션에서 검사해 거절 시 함께 되돌리는 것, 값이 같은 공유 바인딩 재저장에서도 owner-only 검사 지점 (2)를 검사하는 것(값이 바뀌지 않은 재저장은 연결된 봇의 `binding_generation`을 올리지 않는다), 읽을 수 없는(JSON 해석 실패) 서브에이전트 설정을 모든 계정을 참조하는 owner-only 필요 설정으로 닫는 것은 `#1505`(`read_bots.rs`의 `stored_subagent_config_on_conn`). 이 경우 거절 코드는 봇에 다른 직접 API 참조가 없으면 `subscription_owner_only_required`이고, 검사 지점 (7)에서 바뀌는 계정이 직접 API 계정이면 `direct_api_owner_only_chat_required`다.
 - **런타임 종류.** 이 개정에서 "설치형 런타임"은 기존 실행 해석이 아는 프로바이더 `claude`·`codex`·`agy`(`SupportedProvider`)이고 "직접 API 런타임"은 위 3종이다. 그 밖의 봇 하네스 id(`gemini`, `grok`, `ollama`, `lmstudio`, `acp`, `openai-compat`, `http-media`)는 이 개정으로 실행 경로가 생기지 않으며 기존 판정을 그대로 따른다. 모르는 id는 경로별 기존 코드로 거절하고 새 코드 `runtime_unknown`은 만들지 않는다. 바인딩 저장(`PUT /api/bots/provider-bindings/:bindingId`)은 기존 `400 unsupported_harness`(`write_bots.rs:5699`)이며 3종 id는 아래 저장 순서가 먼저 적용되고, `POST /api/policy/evaluate`는 기존 `unknown_provider`(`policy_api.rs:87`)이며 3종 id는 §30.2 순서 1–3이 먼저 적용되고, 실행 지점은 §30.2 표 앞의 입력 해석에서 `unknown_provider`로 거절한다. 3종 id를 모르는 판(`#1412` 이전)의 서버는 이 세 경로에서 각각 같은 기존 코드로 거절하며, 이 경우 아래 저장 순서의 `503 capability_unavailable`은 나오지 않는다.
-- **직접 API 바인딩 규칙.** 비코딩 봇 바인딩에서 직접 API 하네스는 아래를 모두 지킨다. 바인딩 저장(`PUT`)은 실행 지점이 아니므로 §30.2가 아니라 다음 순서로 검사하고 첫 거절에서 멈춘다. (1) 요청자가 소유자가 아니면 `403 owner_required`(`mobile:standard` 포함, `P22`). (2) 해당 런타임 표지(§28)가 꺼져 있으면 `503 capability_unavailable`(reason `disabled`, 키 저장소를 쓸 수 없으면 `missing_dependency`). (3) 형태 위반은 `direct_api_binding_invalid`(400), 모델이 `default`·빈 값이면 `direct_model_required`(400). (4) `accountId`가 가리키는 계정이 없으면 기존 `404 provider_account_not_found`(`write_bots.rs:5848`), 있지만 소유자·활성 상태·`providerKind`·`authMode: "api_key"`가 맞지 않으면 `direct_api_binding_invalid`(400). (5) 고정 호스트가 소유자 `httpEndpointHosts`에 없으면 `direct_api_host_not_allowed`(409). (6) 이미 봇에 연결된 공유 바인딩의 재저장이면 연결된 모든 봇과 라우트 단계의 채널 바인딩 owner-only를 검사해 위반 시 `direct_api_owner_only_chat_required`(403). 소유자 허용 목록(§30.4)은 저장 시점에 검사하지 않고 실행 시점(§30.2 순서 6)에만 판정한다. 바인딩 생성은 봇을 받지 않으므로 (6)을 적용하지 않는다.
+- **직접 API 바인딩 규칙.** 비코딩 봇 바인딩에서 직접 API 하네스는 아래를 모두 지킨다. 바인딩 저장(`PUT`)은 실행 지점이 아니므로 §30.2가 아니라 다음 순서로 검사하고 첫 거절에서 멈춘다. (1) 요청자가 소유자가 아니면 `403 owner_required`(`mobile:standard` 포함, `P22`). (2) 해당 런타임 표지(§28)가 꺼져 있으면 `503 capability_unavailable`(reason `disabled`, 키 저장소를 쓸 수 없으면 `missing_dependency`). (3) 형태 위반은 `direct_api_binding_invalid`(400), 모델이 `default`·빈 값이면 `direct_model_required`(400). (4) `accountId`가 가리키는 계정이 없으면 기존 `404 provider_account_not_found`(`write_bots.rs:5848`), 있지만 소유자·활성 상태·`providerKind`·`authMode: "api_key"`가 맞지 않으면 `direct_api_binding_invalid`(400). (5) 고정 호스트가 소유자 `httpEndpointHosts`에 없으면 `direct_api_host_not_allowed`(409). (6) 이미 봇에 연결된 공유 바인딩의 재저장이면 연결된 모든 봇과 라우트 단계의 채널 바인딩 owner-only를 검사해 위반 시 `direct_api_owner_only_chat_required`(403). (7) 전용 키 파일에 해당 계정의 등록 식별자와 일치하는 키가 없으면 `409 account_unavailable`. (8) 공유 단가 카탈로그에 `(runtime, model)`의 검증된 정수 단가가 없으면 `503 direct_api_pricing_unavailable`. 소유자 허용 목록(§30.4)은 저장 시점에 검사하지 않고 실행 시점(§30.2 순서 6)에만 판정한다. 바인딩 생성은 봇을 받지 않으므로 (6)을 적용하지 않는다.
   - `accountId`가 필수다. 소유자가 등록한 같은 런타임의 직접 API 계정(`providerKind`가 하네스 id와 같고 `authMode: "api_key"`)이어야 하며, 서버가 위 (4)의 순서로 존재·소유자·활성 상태·런타임 일치를 검사한다.
   - **owner-only의 정의 (`P19`).** `ownerOnlyChat`은 봇의 속성이 아니라 채널 바인딩(`bot_channel_bindings.owner_only_chat`)의 속성이다(`write_bots.rs:1725`). 직접 API가 묶인 봇은 그 봇의 모든 채널 바인딩이 owner-only(`owner_only_chat`이 참이고 `allowlist.ownerOnlyChat`이 거짓이 아님)일 때만 허용하고, 채널 바인딩이 하나도 없는 봇은 충족한 것으로 본다. 바인딩 생성(`PUT /api/bots/provider-bindings/:bindingId`)은 봇을 받지 않으므로 이 조건을 검사하지 않는다. 직접 API 바인딩이 어떤 봇에든 묶여 있으면 그 봇은 구독 로그인 봇과 같이 owner-only 필요 봇이다.
   - **owner-only 검사 지점(전수).** 구독 경계가 `bot_requires_owner_only_chat_on_conn` 계열을 쓰는 모든 지점이 직접 API에도 같은 검사를 한다. 위반은 모두 기존 `subscription_owner_only_required`와 같은 403인 `direct_api_owner_only_chat_required`로 거절한다. (1) 봇 수정(`update_bot`): 하네스·계정·서브에이전트를 바꾸거나 보관 봇을 재활성화할 때(`write_bots.rs:2548`). `ownerOnlyChat` 자체는 봇 수정의 필드가 아니다. (2) 공유 바인딩 재저장: 그 바인딩에 연결된 모든 봇과 라우트 단계(`write_bots.rs:5924`). (3) 봇 바인딩 전환 `PUT|POST /api/bots/:id/binding`(`write_bots.rs:6015`). (4) 라우트 단계 교체(`write_bots.rs:6296`). (5) 채널 바인딩 저장 `PUT /api/connectors/bots/:botId/bindings/:connectorId`(`upsert_bot_channel_binding`, `write_bots.rs:5618`)에서 `ownerOnlyChat`이 거짓인 채널 바인딩을 만들거나 고치는 경우. (6) 티켓 기반 채널 연결(`upsert_bot_channel_binding_atomic`, `channel_tickets.rs:1153`)에서 같은 경우. (7) 직접 API 계정의 생성·수정·삭제(`create_provider_account`·`update_provider_account_for_actor`·`delete_provider_account`가 부르는 `ensure_open_channel_bindings_for_account_change_on_conn`, `write_bots.rs:1786`)로 열린 채널 바인딩의 봇이 영향을 받는 경우. (8) 프로바이더 끄기가 열린 채널 바인딩 봇의 선호 하네스를 끄는 경우(`ensure_open_channel_bindings_allow_disabled_providers_on_conn`, `write_bots.rs:1817`). 시작 시 `backfill_subscription_bot_channel_bindings_on_conn`(`write_bots.rs:1846`)은 거절하지 않고 채널 바인딩을 owner-only로 올리며, 직접 API 봇에도 같은 보정을 적용한다. `api_key` 계정을 공유 가능한 비구독으로 보는 기존 판정은 직접 API 런타임에 적용하지 않는다. 실행 시점의 `direct_api_owner_only_required`(§26.7)는 이 규칙과 별개의 이중 방어다.
@@ -2005,6 +2005,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **에이전트 설정 hooks·skills 읽기 전용 표지.** `GET /api/agent-config/hooks`와 `GET /api/agent-config/skills`는 읽기 전용 목록이다. 스냅숏 전용 표지 `agent_config.hooks_skills_write`는 `unavailable`(`disabled`)다. 인증된 `POST /api/agent-config/hooks`, `POST /api/agent-config/hooks/diff`, `POST /api/agent-config/skills`, `POST /api/agent-config/skills/diff`는 `501 read_only_config`를 반환한다. `agent_config.diff`는 `GET /api/agent-config/diff`를 뜻하며 hooks·skills 편집을 뜻하지 않는다.
 - **옵트인 설정 우선순위와 읽기 전용 사전 탐색 (`#2371`, `ADR-0037`).** `capabilities.schema`는 `1`을 유지하고 새 표지 ID나 `available` 항목 내부 메타데이터를 추가하지 않는다. 설정 우선순위, `GET /api/settings/feature-status`, `GET /api/lsp/status` 확장 필드(`R-06`), `POST /api/personal-connections/device/discovery`(`R-07`)는 §50을 따른다.
 - **고객 프로젝트 완료 검사 표지 (`#2525`, `ADR-0038`, §51.8, `NotBuilt == 0` 래칫 준수).** `sessions.completion_checks`(`CapabilityId::SessionsCompletionChecks`)를 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 정적 라우트 게이트는 `GET`/`PUT /api/projects/*/completion-checks`다(`DELETE /api/projects/*/completion-checks`는 표지가 `disabled`일 때도 소유자가 기존 승인을 철회할 수 있도록 게이트 예외다). `#2526` 서버 구현과 네 앱(`#2547`–`#2550`) 결과 표시 검증이 끝날 때까지 `disabled`를 유지한다. `capabilities.schema`는 `1`을 유지한다.
+- **배포 뒤 감시 표지 (`#2566`, §52.5, `NotBuilt == 0` 래칫 준수).** `factory.regression_watch`(`CapabilityId::FactoryRegressionWatch`)를 `#2568`이 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. 새 라우트가 없으므로 정적 라우트 게이트는 없다. `limits`를 저장하는 두 경로의 핸들러가 `postMergeWatch.enabled: true`일 때만 이 표지를 본다. 여는 조건은 §52.5를 따른다. `capabilities.schema`는 `1`을 유지한다.
 
 ---
 
@@ -2040,7 +2041,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 인증된 호출자는 `POST /api/policy/evaluate`로 실행 전 결정을 조회한다. 필수 필드는 `provider`와 `surface`다. 선택 필드는 `model`, `accountId`, `autonomy`, `projectId`, `cwd`, `worktreePath`, `writeTarget`, `role`, `parentSessionId`, `planMode`, `automationId`다. 서버가 인증 정보에서 권한을 결정한다. 조회는 실행을 시작하거나 설정·원장을 쓰지 않는다.
 
-`GET /api/snapshot`의 `executionMatrix[provider][surface]`는 선택 필드를 생략한 조회와 같다. 공급자는 `claude`, `codex`, `agy`로 고정한다(설치형 구독 CLI의 요약). 직접 API 런타임은 `executionMatrix`에 행을 넣지 않으며 행 추가는 후속 절에서 정한다. 직접 API의 결정은 `POST /api/policy/evaluate`의 `provider`에 런타임 id(§26.6)를 넣어 조회한다. 이 조회 요청에는 봇·방·발신자를 식별하는 입력이 없으므로 순서 4(시작 주체)·순서 5(선호·바인딩 일치와 후속 호출 고정)는 이 조회에서 판정하지 않고 실행 지점에서만 판정한다. 조회는 순서 1–3과 6–8까지만 답하며 요청 계약은 바꾸지 않는다. 실행 표면은 `session`, `bot`, `room`, `automation`, `workflow`, `swarm`이다. 허용 시 `allowed=true`와 `effectiveAutonomy`를 반환한다. 거부 시 `allowed=false`, `code`, `reason`을 반환한다. 해당하지 않는 필드는 `null`이다.
+`GET /api/snapshot`의 `executionMatrix[provider][surface]`는 선택 필드를 생략한 조회와 같다. 공급자는 `claude`, `codex`, `agy`로 고정한다(설치형 구독 CLI의 요약). 직접 API 런타임은 `executionMatrix`에 행을 넣지 않으며 행 추가는 후속 절에서 정한다. 직접 API의 결정은 `POST /api/policy/evaluate`의 `provider`에 런타임 id(§26.6)를 넣어 조회한다. 이 조회 요청에는 봇·방·발신자를 식별하는 입력이 없으므로 순서 4(시작 주체)·순서 5(선호·바인딩 일치와 후속 호출 고정)는 이 조회에서 판정하지 않고 실행 지점에서만 판정한다. 조회는 순서 1–3과 6–8까지만 답하며 요청 계약은 바꾸지 않는다. 다만 직접 API 요청이 앞선 검사를 모두 통과했는데 공유 단가 카탈로그에 `(runtime, model)`의 검증된 정수 단가가 없으면 `allowed=false`, `code: "direct_api_pricing_unavailable"`로 답한다(바인딩 저장 (8)·실행 지점 순서 9와 같은 조회 함수). 실행 표면은 `session`, `bot`, `room`, `automation`, `workflow`, `swarm`이다. 허용 시 `allowed=true`와 `effectiveAutonomy`를 반환한다. 거부 시 `allowed=false`, `code`, `reason`을 반환한다. 해당하지 않는 필드는 `null`이다.
 
 §30.2 판정을 통과한 실행의 유효 권한이 `read_only`이면 §28의 호스트 기능 잠금을 적용한다. 도구를 차단한 `UnattendedReject`도 이 권한에 해당한다. 무인 쓰기 작업의 `supervised`와 `auto`에는 §30.5의 승인 질문 거절 규칙을 적용한다. 필요한 기능이 없으면 조회 결과는 `capability_unavailable`이다. macOS 소유자는 `providers.agyReadOnlySandbox=true`로 Seatbelt를 켤 수 있다. 기존 `AFDESK_AGY_PM_SANDBOX=1`도 지원한다. 두 경로 모두 실행 가능한 `/usr/bin/sandbox-exec`가 필요하며 Class B 차단을 따른다.
 
@@ -2060,7 +2061,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 | 6 | 모델 해석 (§30.4) | 요청 (경유 프로바이더, 모델, 계정), 소유자 허용 목록(예비 계정 자동 전환은 §26.7·§30.4 `#1982`로 비활성) | `direct_model_required`(400, 직접 API만), `model_not_allowed`(409), `account_unavailable`(기존 상태 코드). 이 순서로 판정하며 직접 API는 `account_unavailable`을 순서 7·8보다 먼저 낸다 |
 | 7 | 보호 경로 (§30.6) | 요청의 쓰기 대상 | `protected_path`(403) |
 | 8 | 권한 (§30.5) | 요청 권한과 상한들 | 거부하지 않고 좁힌다 |
-| 9 | 실행 지점 예약 단계: 직접 API 비용 예약 (순수 `effective_policy` 허용 직후, 직접 API만, §26.6, `#2418`) | 고정 `rate_revision`, 토큰 상한, 봇 누적 정수 예산, `budget_locked`, `(bot_id, turn_id, call_index)` | `direct_api_pricing_unavailable`(503), `direct_api_budget_unavailable`(409), `direct_api_budget_exceeded`(409), `direct_api_call_conflict`(409) |
+| 9 | 실행 지점 예약 단계: 직접 API 비용 예약 (순수 `effective_policy` 허용 직후, 직접 API만, §26.6, `#2418`). 단가 부재 판정은 바인딩 저장 (8)과 `POST /api/policy/evaluate`도 같은 조회 함수로 반환한다 | 고정 `rate_revision`, 토큰 상한, 봇 누적 정수 예산, `budget_locked`, `(bot_id, turn_id, call_index)` | `direct_api_pricing_unavailable`(503), `direct_api_budget_unavailable`(409), `direct_api_budget_exceeded`(409), `direct_api_call_conflict`(409) |
 
 - 동기 요청의 거부는 `{"error":{"code","message"}}` 봉투로 돌려준다. 비동기 시작(일정, 깨우기, 루틴, 자동화, 워크플로, 봇 턴, 방 턴)의 거부는 순서 2b의 구독 계정 거절 코드(`account_selection_required`·`account_identity_unverified`·`account_login_required`·`account_multi_login_unsupported`·`account_concurrent_unsupported`)를 포함해 그 실행의 종결 사유에 같은 코드를 남기고 다른 구독 계정으로 자동 재시도하지 않는다. `estop_active`로 닫히는 봇 run의 종결 상태는 `ESTOPPED`(§26.3)이고, 그 밖의 거부는 실패 종결이다.
 - 이 코드들은 §11의 표와 층이 다르다(§11은 `af`의 종료 코드, 이 표는 Desk 서버의 거부).
@@ -3734,6 +3735,153 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ---
 
+## 52. 배포 뒤 문제 감지와 되돌리기: 고객 프로젝트 (`#2564`, `#2566`)
+
+> **승인됨(2026-12-22).** 소유자가 커밋 `27a4fde10`의 §52를 승인했다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2566#issuecomment-7940914031)). 승인한 것은 이 절의 계약과 새 GitHub 쓰기 하나다. 공장 루프는 `gh pr revert <번호> --draft`로 되돌리기 PR 초안을 만들 수 있다. 병합과 초안 해제는 사람이 한다. 문구를 다듬는 것은 이 승인 안에 있다. **권한, 자동 동작, 사람이 결정하는 범위가 달라지면 다시 승인을 받는다.** `#2567` 이후의 구현은 이 계약이 `main`에 병합된 뒤 시작한다. 승인 뒤에 더한 판정 규칙은 모르는 것을 "확인 못 함"이나 사람 확인으로 두는 쪽만 골랐다. 권한과 자동 동작은 늘지 않고 사람이 정하는 것은 줄지 않는다. 근거, 대안 비교, 뒤로 미룬 제안은 [설계 노트](notes/post-deploy-rollback.md)에 있다. Desk 서버 자체의 복귀는 `#2575`에서 정한다.
+
+### 52.1 범위와 원칙
+
+- **대상.** 공장 루프(§7.7)가 병합을 관측한 PR이고, 감시를 켠 프로젝트다. 꺼진 프로젝트는 지금처럼 바로 `merged`로 닫고 추가 조회는 0건이다.
+- **모델 호출 0회.** 감시, 판정, 정지, PR 생성, 비교, 알림은 `af start`와 프로바이더를 부르지 않는다. 판정 입력에 프로바이더와 모델이 없다.
+- **모든 프로바이더 공통.** 등록된 모든 `SupportedProvider`에서 같은 입력은 같은 상태, INBOX, `gh` 인자를 낸다. 프로바이더 이름, 모델 이름, `af_coding_delegation`으로 분기하지 않는다. `af start`의 코딩 작업자 제한(§7.7 `--provider`)은 이 절에 적용되지 않는다.
+- **장부.** `run.done`과 `af` 원장을 바꾸지 않는다. 기록은 공장 항목의 기존 상태 JSON에 선택 필드로 두고 새 표를 만들지 않는다. 필드가 없는 옛 기록도 읽는다.
+
+### 52.2 신호와 판정
+
+| 신호 | 읽는 곳 | 켜는 조건 |
+|---|---|---|
+| `ci` | 병합 커밋의 워크플로 결과 | 감시를 켠 프로젝트 |
+| `deployment` | GitHub Deployments의 병합 커밋 환경 상태 | 환경 이름을 적은 프로젝트 |
+| `health` | 등록한 HTTPS 주소의 응답 | 주소를 등록한 프로젝트 |
+
+- 병합 커밋은 GitHub가 알려 준 `mergeCommit`이다. PR head로 대신하지 않는다. 아직 모르면 다음 pass로 미룬다.
+- 켜진 신호가 모두 통과하면 `passed`, 하나라도 실패하면 `failed`다. 취소와 대기는 실패가 아니다.
+- 신호마다 아래처럼 판정한다. 통과도 실패도 아니면 모두 "모름"이다. 앞으로 생길 새 값도 모름이다.
+
+| 신호 | 통과 | 실패 |
+|---|---|---|
+| `ci` | 실행이 1개 이상이고, 모두 끝났고, 결과가 모두 `success`, `neutral`, `skipped` 중 하나이고, `success`가 1개 이상이다 | 결과가 `failure`인 실행이 1개 이상이다 |
+| `deployment` | 적은 환경마다 병합 커밋의 가장 새 배포의 가장 새 상태가 `success`다 | 그 상태가 하나라도 `failure`나 `error`다 |
+| `health` | 감시를 시작한 때부터 기한이 지난 뒤의 첫 확인까지 응답이 모두 `2xx`다. 기한 전에는 통과로 판정하지 않는다 | `5xx` 응답이 연속 3회다 |
+
+- `ci`는 실행마다 가장 새 시도만 본다. `cancelled`, `timed_out`, `action_required`, `startup_failure`, `stale`은 모름이다. 읽은 실행 수가 요청한 한도와 같으면 목록을 다 읽지 못한 것이고 통과로 보지 않는다. PR 검사용 `evaluate_ci`와 `parse_check_conclusion`은 이 가운데 일부를 실패로 바꾸므로 그대로 쓰지 않는다.
+- `deployment`의 `inactive`, `pending`, `queued`, `in_progress`와 배포 없음은 모름이다.
+- 읽지 못했거나 결과가 없으면 통과로 보지 않는다. 기한에 마지막으로 한 번 더 읽고 그래도 모르면 `unknown`이다.
+- `health`는 등록한 주소에 `GET`을 60초 이상 간격으로 보낸다. 제한 시간은 10초다. 사설 주소와 리디렉션을 거절하고, 요청할 때마다 풀린 IP를 다시 검사한다.
+- `health`에서 `2xx`와 `5xx`가 아닌 것은 모두 모름이다. `1xx`, `3xx`, `4xx`, 시간 초과, 이름 풀이 실패, 연결 실패, 인증서 오류, 거절한 IP가 여기에 든다. 두 확인 사이나 감시 시작과 첫 확인 사이가 180초를 넘어도 모름 1회로 센다. `2xx`나 모름이 나오면 연속 실패는 0부터 다시 센다. 모름이나 `5xx`가 한 번이라도 있었으면 통과가 아니다. 감시 중에 주소가 바뀌면 연속 실패는 0부터 세고 통과로 보지 않는다. 연속 실패 횟수와 모름이 있었는지는 항목에 저장하므로 재시작해도 이어진다.
+- 감시 시간은 웹의 기존 설정 `watchTimeoutMin`(기본 120분)이다. 서버에는 같은 뜻의 `limits.mainCiWatchSeconds`(기본 7,200초)가 이미 있다. `#2562`가 둘을 하나로 합친다. 남는 이름은 `limits.mainCiWatchSeconds`이고 웹은 분에 60을 곱해 이 이름으로 저장한다. 서버는 `watchTimeoutMin`을 읽지 않는다.
+- 서버 시계가 바뀌면 기한이 당겨지거나 미뤄질 뿐이다. 시간만으로 `passed`나 `failed`가 되지 않는다.
+- `merged`나 `reverted`로 끝난 항목은 뒤에 온 결과로 바뀌지 않는다. 늦은 실패는 정지도 PR도 만들지 않는다.
+
+### 52.3 상태
+
+| 상황 | 항목 단계 | `postMerge.result` | 공장 |
+|---|---|---|---|
+| 감시 중 | `watching` | `watching` | 계속 |
+| 모두 통과 | `merged` | `passed` | 계속 |
+| 기한까지 모름 | `merged` | `unknown` | 계속 |
+| 실패 확정 | `watching` | `failed` | `paused(regression)` |
+| 되돌리기 PR 병합 관측 | `reverted` | `failed` | 사람이 재개할 때까지 정지 |
+| 되돌릴 PR이 없고 사람이 재개 | `merged` | `failed` | 계속 |
+
+- 실패 확정, 정지, INBOX 1건은 한 트랜잭션으로 기록한다. 재시작해도 늘지 않는다.
+- 정지 중 새 `af start`는 0건이다. 재개는 기존 `factory/resume`만 한다. 재개한 뒤 같은 실패로 다시 멈추지 않는다.
+- 실패를 확정한 pass의 남은 시작도 0건이다. 예산이나 연속 실패로 이미 멈춘 공장도 `regression`으로 바뀐다. 날짜가 바뀌거나 되돌리기 PR이 병합돼도 풀리지 않는다.
+- 같은 실패는 같은 항목의 실패다. 다른 항목이 실패하면 다시 멈춘다. 이미 `regression`으로 멈춰 있으면 그 항목의 INBOX 1건만 더한다.
+- 앞 병합을 감시하는 동안 뒤 병합도 실패하면 앞은 `later_merge`다. 뒤의 직전 커밋이 앞 병합이면 뒤는 `previous_not_green`이다. 둘 다 PR을 만들지 않는다.
+- PR을 만들기 전에 사람이 재개하면 PR을 만들지 않고 닫는다. 생성을 호출한 기록이 있고 연결한 PR이 없으면 표식으로 한 번 더 찾는다. 있으면 연결하고, 없으면 닫는다. 목록을 읽지 못하면 닫지 않고 다음 pass에서 다시 찾는다.
+- `watching`은 지금처럼 동시 작업 수와 열린 PR 수에 세지 않는다. 감시 중에 원래 이슈가 닫혀도 항목은 바뀌지 않는다.
+- 되돌리기 PR이 열려 있으면 재개한 뒤에도 병합이나 닫힘을 계속 관측한다.
+- 항목을 만든 저장소와 프로젝트의 지금 원격이 다르면 그 항목의 `gh` 호출은 0건이다. 감시 중이면 신호는 모름이고 기한에 `unknown`이다. 실패가 확정된 뒤면 `repo_changed`로 사람이 확인하고, 재개하면 닫는다.
+- `boot-hold`, `estop`, `!enabled`, `kill switch`, `!autonomous_mode`는 §7.7의 문지기 순서대로 먼저 적용된다. 그동안 조회와 쓰기는 0건이다. 기한이 그사이 지났으면 풀린 뒤 첫 pass에서 마지막으로 읽는다.
+
+### 52.4 되돌리기 PR
+
+공장 루프에 GitHub 쓰기 하나를 더한다. `gh pr revert <PR 번호> --repo <owner/repo> --draft --title <글> --body <글>`이다. 다른 `gh` 쓰기와 `af merge`는 계속 금지한다.
+
+아래가 모두 참일 때만 만든다. 만들기 직전에 다시 확인한다. 확인하지 못한 조건은 참이 아니다. 여러 개가 거짓이면 표에서 먼저 나온 이유를 쓴다. 정지 장치도 만들기 직전에 다시 확인한다. 켜져 있으면 만들지 않고, 풀린 뒤 1부터 다시 한다.
+
+| 조건 | 거짓일 때 `humanReason` |
+|---|---|
+| 병합 직전 커밋은 같은 신호가 통과였다 | `previous_not_green` |
+| 이 병합 뒤 다른 병합이 없다 | `later_merge` |
+| DB 마이그레이션을 바꾸지 않았다 | `migration_changed` |
+| 보호 경로를 바꾸지 않았다 | `protected_path` |
+| 이 병합이 되돌리기 PR이 아니다 | `is_revert` |
+| 여러 커밋을 옮긴 rebase 병합이 아니다 | `multi_commit_rebase` |
+
+조건은 아래처럼 판정한다. 읽지 못하면 거짓이다.
+
+- **`previous_not_green`.** 직전 커밋은 병합 커밋의 첫 번째 부모다. 실패한 신호가 모두 그 커밋에서 §52.2의 통과여야 한다. 직전 커밋의 `health`는 읽을 방법이 없다. 그래서 `health`가 실패하면 PR을 만들지 않고 사람이 확인한다.
+- **`later_merge`.** 기본 브랜치의 끝이 병합 커밋과 같아야 참이다. 직접 push로 커밋이 더해져도 거짓이다.
+- **바뀐 파일.** 원래 PR의 파일 목록에서 새 이름과 옛 이름을 모두 본다. 읽은 파일 수가 PR의 `changedFiles`와 다르면 다 읽지 못한 것이다.
+- **`migration_changed`.** 아래 중 하나면 거짓이다. 대소문자는 구분하지 않는다.
+  1. 바뀐 경로의 폴더 이름에 `migrations`, `migration`, `migrate`, `alembic`, `changelog`, `changelogs`, `flyway`, `liquibase` 중 하나가 있다. 또는 파일이 `.sql`이나 `.prisma`로 끝나거나 이름이 `schema.rb`다.
+  2. 바뀐 경로가 프로젝트가 적은 `migrationPaths`(§52.5)에 맞는다. 경로 규칙은 `protectedPaths`와 같다.
+  3. 배치를 모른다. `migrationPaths`가 `null`이고, 병합 커밋의 전체 파일에 1에 맞는 경로가 하나도 없거나 전체 파일을 다 읽지 못한 경우다. DB가 없는 프로젝트는 소유자가 `[]`를 저장해 "없음"을 알린다.
+- **`protected_path`.** 바뀐 경로를 병합 전 게이트와 같은 보호 경로 규칙(`build_protected_path_policy_with_vision`)으로 본다.
+- **`is_revert`.** 아래 중 하나면 거짓이다. 대소문자는 구분하지 않는다. PR 본문에 `<!-- afdesk-revert:`가 있다. PR 제목이 `revert`로 시작한다. PR 본문에 `Reverts #<번호>`나 `Reverts <owner>/<repo>#<번호>`가 있다. 병합 커밋이나 PR 커밋의 글에 `This reverts commit <SHA>`가 있다.
+- **`multi_commit_rebase`.** 병합 커밋의 부모가 2개이거나 PR 커밋이 1개면 참이다. 부모가 1개이고 PR 커밋이 2개 이상이면, 병합 커밋 하나의 변경 파일(이름, 더한 줄 수, 지운 줄 수)이 PR 전체와 같을 때만 스쿼시로 보고 참이다.
+
+만드는 순서는 아래와 같다.
+
+1. 의도를 먼저 저장한다. 그다음 본문 표식 `<!-- afdesk-revert:<항목 id> -->`으로 열린 PR과 닫힌 PR을 찾는다. 있으면 연결하고 새로 만들지 않는다. 여럿이면 번호가 가장 작은 PR을 연결한다. 검색 색인이 아니라 PR 목록을 읽는다. 목록을 다 읽지 못하면 없다고 보지 않는다. 만들지 않고 `create_failed`로 사람이 확인한다. `gh`를 쓸 수 없는 것이 이유면 3의 값을 쓴다.
+2. 없으면 한 번 만든다. **항목 하나에 생성 호출은 많아야 한 번이다.** 호출하기 직전에 호출했다고 기록하고, 이 기록이 있으면 재시작한 뒤에도 찾기만 한다. 다시 만들면 늦게 끝난 첫 요청과 겹쳐 PR이 둘이 되기 때문이다. 결과를 모르는 오류(시간 초과, 연결 끊김)는 다음 pass에서 표식으로 찾는다. 3번 찾아도 모르면 `create_failed`다. 목록을 읽지 못한 pass도 1번으로 센다. 만들지 못한 것이 확실하면 호출 기록을 지운다. 그래도 다시 만들지 않는다.
+3. `gh`가 없거나 명령을 지원하지 않으면 `gh_unavailable`, 쓰기 권한이 없으면 `gh_permission`, 충돌이면 `conflict`, 그 밖에 만들지 못한 것이 확실하면 `create_failed`다. 다른 방법이나 다른 모델로 대신하지 않는다.
+4. PR이 정확한 역인지 비교한다. 기본 브랜치 끝에 병합의 역을 적용한 트리와 PR head의 트리가 같아야 `exact`다. PR head나 기본 브랜치가 바뀌면 다시 비교한다. 비교한 두 SHA를 함께 저장한다. PR을 만든 뒤 기본 브랜치에 커밋이 더해지면 관계없는 변경이어도 `different`가 된다.
+   - **읽는 방법.** 병합 커밋, 그 첫 번째 부모, 기본 브랜치 끝, PR head의 파일 목록(경로, 모드, 객체 id)을 `gh api`의 읽기로 얻는다. `git fetch`는 쓰지 않고 프로젝트의 `.git`에 아무것도 쓰지 않는다.
+   - **계산.** 병합이 바꾸지 않은 경로는 기본 브랜치 끝의 값이어야 한다. 병합이 바꾼 경로는 기본 브랜치 끝이 병합 커밋과 같을 때 첫 번째 부모의 값이어야 한다. 병합이 바꾼 경로를 뒤의 커밋이 또 바꿨으면 계산하지 않고 `pending`이다.
+   - **순서.** PR의 `mergeable`이 `CONFLICTING`이면 `conflict`다. 다음으로 하나라도 읽지 못했거나 목록이 잘렸거나(`truncated`) 계산하지 못하면 `pending`이다. 그다음 모든 경로가 같으면 `exact`, 아니면 `different`다.
+5. `exact`일 때만 INBOX에 "되돌리기 준비됨"(`pr_review`)을 올린다. 그 밖의 `different`, `conflict`, `pending`은 사람 확인(`message`)이다. `exact`였다가 바뀌거나 PR이 닫히면 "되돌리기 준비됨"을 그 pass에서 사람 확인으로 바꾼다. INBOX는 지금처럼 항목마다 한 줄이고, 비교 결과가 바뀌면 그 줄을 바꾼다. 항목이 끝나면 닫는다.
+6. 병합과 초안 해제는 사람이 한다. 사람이 PR을 닫으면 `revert_closed`다. 항목이 끝나기 전에 다시 열면 같은 PR을 이어 본다. 닫힌 PR 대신 새 PR을 만들지 않는다.
+
+모델 비용이 0이므로 일일 예산은 이 PR을 막지 않는다. 병합 하나에 PR은 하나다.
+
+### 52.5 API와 설정
+
+- **읽기.** `postMerge`를 `GET /api/projects/:id/factory`의 `items[].item.postMerge`와 `GET /api/projects/:id/factory/items/:itemId`의 `item.postMerge`에 더한다. 값은 `null` 또는 아래와 같다. 모르는 값은 화면에서 "확인 못 함"이다.
+
+```json
+{
+  "result": "watching | passed | unknown | failed",
+  "source": "ci | deployment | health | null",
+  "since": "<RFC3339>",
+  "until": "<RFC3339>",
+  "humanReason": "<§52.4의 이유 | null>",
+  "revert": { "number": 12, "url": "<PR 주소>", "check": "pending | exact | different | conflict" }
+}
+```
+
+- `source`는 실패한 신호다. 여러 신호가 함께 실패하면 §52.2 표에서 먼저 나온 것이다. `revert`는 연결한 PR이 없으면 `null`이다.
+- `humanReason`은 §52.4 표의 6개와 `repo_changed`, `gh_unavailable`, `gh_permission`, `conflict`, `create_failed`, `revert_closed`다. `repo_changed`는 표의 이유보다 먼저 쓴다. 열린 되돌리기 PR의 비교 결과는 `revert.check`로 본다.
+- **설정.** 프로젝트 `limits`에 `postMergeWatch: {"enabled": false, "environments": [], "healthUrl": null, "migrationPaths": null}`을 더한다. `migrationPaths`는 `null`(모름) 또는 경로 규칙의 목록이다. `postMergeWatch` 안의 모르는 필드와 틀린 형식은 `400 invalid_request`로 거절한다.
+- **권한.** 저장은 소유자만 한다. **지금은 이 검사가 없다.** `limits`를 저장하는 `PUT /api/projects/:id/autonomy`(`server-rs/crates/af-desk-server/src/factory/mod.rs:409`)와 `PATCH /api/projects/:id`의 `factoryLimits`(`server-rs/crates/af-desk-db/src/write.rs:552`)는 요청한 사람을 보지 않는다. `mobile:standard` 세션도 막히지 않는다(`server-rs/crates/af-desk-server/src/auth.rs:1033`). `#2568`이 아래를 두 경로에 모두 더한다.
+  1. 저장된 `postMergeWatch`를 바꾸는 요청은 `is_owner_approval_actor`가 참일 때만 받는다. 아니면 `403 owner_required`이고 요청 전체를 저장하지 않는다.
+  2. `limits`를 통째로 바꾸거나 `null`로 지우는 요청에 `postMergeWatch`가 없으면 저장된 값을 그대로 둔다.
+  3. 소유자는 저장되고 `mobile:standard`는 거절되는 것을 같은 요청으로 시험한다. `postMergeWatch`를 바꾸지 않는 다른 `limits` 저장은 지금과 같다.
+- **표지.** `factory.regression_watch`(`CapabilityId::FactoryRegressionWatch`, §28)를 등록한다. 기본은 `disabled`다. 표지가 꺼져 있으면 `enabled: true`를 저장할 수 없고(§28 `503 capability_unavailable`) 화면에서 숨긴다. 서버(`#2568`–`#2570`)와 화면(`#2571`, `#2572`), 모바일 확인(`#2573`)이 끝난 뒤 연다.
+- **알림.** 정지 알림은 기존 `message`, 준비된 PR은 기존 `pr_review` 종류다. 제목은 내부 이름이 아니라 한글 문구다.
+
+### 52.6 화면
+
+| 앱 | 설정 | 상태와 PR |
+|---|---|---|
+| 웹(`#2571`) | 입력 | 공장 화면, INBOX |
+| Mac(`#2572`) | 읽기만 | 공장 화면, INBOX의 "막힘 · 오류" |
+| Android, iOS(`#2573`) | 없음 | 기존 INBOX. 공장 화면은 만들지 않는다 |
+
+### 52.7 부류, 끄기, 모델 밖
+
+- 상태 전이, 되돌리기 조건, 비교, PR 1개 보장은 Class A다. 신호를 읽는 폴링은 Class B다. 코어가 배포 결과 사건을 직접 주면 폴링을 지운다.
+- `AFDESK_B_OFF=1`이거나 표지나 프로젝트의 `enabled`가 꺼지면 새 감시와 PR 생성은 0건이다. 감시 중인 항목은 신호를 읽지 않고 `unknown`으로 닫는다. 이미 실패한 항목과 정지는 그대로 두고 사람이 재개한다. **이미 만든 되돌리기 PR은 계속 관측한다.** 읽기와 알림만 하고 GitHub에 쓰지 않는다. 관측을 멈추면 사람이 병합해도 `reverted`로 닫히지 않는다.
+- 모델은 `design/model/src/bin/post_merge_watch_model.rs`다. 615,624상태, 4,020,264전이에서 반례 0, 순환 0, 도달 27/27, 변이 44/44다.
+- 모델은 GitHub 응답 해석, 조건 6개 각각의 계산, 파일 목록 비교, 연속 3회 계산, IP 검사, SQLite 트랜잭션을 다루지 않는다. `#2567`–`#2570`의 시험이 맡는다.
+- 알려진 한계는 세 가지다. 셋 다 병합은 사람이 하므로 자동으로 되돌려지지 않는다.
+  1. 배치가 알려진 프로젝트가 §52.4의 이름과 다른 곳에도 마이그레이션을 두고 `migrationPaths`에 적지 않으면 알아채지 못한다.
+  2. 재개한 뒤의 마지막 찾기보다 늦게 생긴 PR은 연결되지 않는다.
+  3. 옛 백업을 복원해 호출 기록이 없으면, 이미 있던 PR은 조건 6개가 참일 때만 찾는다.
+- `[미확인]` `gh pr revert`가 충돌과 rebase 병합에서 내는 결과. `#2569`가 시험용 저장소에서 먼저 확인한다.
+
 ## 53. 프로바이더 중립 코딩 작업자 (`#2564`에서 나눈 별도 작업, `ADR-0039`)
 
 > 방향은 2026-12-22 소유자가 정했다. **이 절은 구현 전 계약이다. 이 절만으로 어떤 프로바이더도 새로 열리지 않는다.** 여는 순서는 §53.8이다. 근거와 대안은 [`ADR-0039`](../../docs/adr/0039-provider-neutral-coding-workers.md)다.
@@ -3869,6 +4017,14 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
+
+### 2026-12-22 · #2566 배포 뒤 문제 감지와 되돌리기 계약
+
+`§52`를 추가했다. 공장 루프가 병합 뒤 신호를 보고, 실패하면 멈추고, 모델 없이 `gh pr revert`로 되돌리기 PR 초안을 만든다. Claude, Codex, agy, 앞으로 추가되는 프로바이더에서 같게 동작하도록 판정 입력에서 프로바이더를 뺐다. §7.7의 닫힌 `af` 동사 집합은 바꾸지 않았고, GitHub 접근 문장에 새 쓰기 예외 하나를 적었다. 소유자가 2026-12-22에 커밋 `27a4fde10`의 §52와 `gh pr revert --draft` 쓰기를 승인했다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2566#issuecomment-7940914031)). 그 뒤에는 시험으로 판정할 수 있게 규칙을 채웠다: 신호별 통과와 실패, 마이그레이션 경로, 비교에 쓰는 읽기, 조건 6개의 판정법. 모르는 것은 "확인 못 함"이나 사람 확인으로 둔다. 권한과 자동 동작은 늘지 않는다. `limits` 저장 경로에 소유자 검사가 없다는 사실과 `#2568`이 더할 검사를 적고, `§28`에 `factory.regression_watch`를 적었다. 권한, 자동 동작, 사람이 결정하는 범위를 바꾸려면 다시 승인을 받는다. 모델은 `post_merge_watch_model`(615,624상태, 4,020,264전이에서 반례 0, 순환 0, 도달 27/27, 변이 44/44)이다.
+
+### 2026-12-22 · #2421 (#2358) 직접 API 바인딩 저장의 키·단가 검사와 정책 조회의 단가 부재 응답
+
+§26.6의 바인딩 저장 순서에 (7) 전용 키 파일 확인(`409 account_unavailable`)과 (8) 검증된 단가 확인(`503 direct_api_pricing_unavailable`)을 더하고, §30.2의 `POST /api/policy/evaluate`가 단가 부재를 실행 지점 순서 9와 같은 코드로 답하게 했다. 실행할 수 없는 계정·모델을 저장이나 조회에서 허용으로 보이지 않게 하기 위함이다. 요청 오류(400)와 기존 (1)–(6)의 순서는 바뀌지 않는다. 세 런타임 표지는 계속 `disabled`다. 영향 범위는 `af-desk-server`다.
 
 ### 2026-12-22 · 프로바이더 중립 코딩 작업자 계약 초안 (`ADR-0039`, `#2564`에서 나눈 별도 작업)
 
