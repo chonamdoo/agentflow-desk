@@ -15,6 +15,7 @@ import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -263,6 +264,43 @@ class AndroidWiringServerTest {
         desk = desk,
     ).text("sessionId")
 
+    private fun newProject(name: String): String {
+        val path = File(root, "work/$name").apply { mkdirs() }
+        return call("POST", "/api/projects", """{"name":"$name","path":"${path.absolutePath}"}""")
+            .let { it["project"]?.jsonObject ?: it }.text("id")
+    }
+
+    private fun newConversation(projectId: String, title: String, role: String = "agent"): String = call(
+        "POST",
+        "/api/sessions",
+        """{"provider":"claude","role":"$role","projectId":"$projectId","title":"$title"}""",
+    ).text("sessionId")
+
+    private fun awaitText(text: String) = await {
+        compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
+    }
+
+    private fun onPhone(last: LastChat, journey: (ActivityScenario<MainActivity>, HostProfile) -> Unit) {
+        Security.addProvider(SoftwareAndroidKeyStore)
+        val context = RuntimeEnvironment.getApplication()
+        val token = pairedToken(MobileScope.MOBILE_STANDARD)
+        val host = Device(token, MobileScope.MOBILE_STANDARD.wire).host
+        val store = EncryptedHostProfileStore(context, KeystoreTokenCipher(), json)
+        runBlocking {
+            store.saveProfiles(listOf(host))
+            store.saveToken(host.id, token)
+        }
+        DevicePrefs(context).setLastChat(host.id, last)
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { journey(it, host) }
+        } finally {
+            runBlocking {
+                store.saveProfiles(emptyList())
+                store.saveToken(host.id, null)
+            }
+        }
+    }
+
     private fun seedPersonalConnection() {
         val sql = """
             .timeout 10000
@@ -400,33 +438,13 @@ class AndroidWiringServerTest {
 
     @Test
     fun theAppOpensTheLastRealConversationAndTheTitleSwitchesProjects() {
-        Security.addProvider(SoftwareAndroidKeyStore)
-        val context = RuntimeEnvironment.getApplication()
-        fun project(name: String): String {
-            val path = File(root, "work/$name").apply { mkdirs() }
-            return call("POST", "/api/projects", """{"name":"$name","path":"${path.absolutePath}"}""")
-                .let { it["project"]?.jsonObject ?: it }.text("id")
-        }
-        fun conversation(projectId: String, title: String) = call(
-            "POST",
-            "/api/sessions",
-            """{"provider":"claude","role":"agent","projectId":"$projectId","title":"$title"}""",
-        ).text("sessionId")
-        val reading = project("reading-club")
-        val atlas = project("atlas-api")
-        project("empty-room")
-        val saved = conversation(reading, "모임 준비")
-        conversation(reading, "나중에 만든 대화")
-        val other = conversation(atlas, "회귀 점검")
-        val token = pairedToken(MobileScope.MOBILE_STANDARD)
-        val owner = Device(token, MobileScope.MOBILE_STANDARD.wire)
-        val store = EncryptedHostProfileStore(context, KeystoreTokenCipher(), json)
-        runBlocking {
-            store.saveProfiles(listOf(owner.host))
-            store.saveToken(owner.host.id, token)
-        }
-        val prefs = DevicePrefs(context)
-        prefs.setLastChat(owner.host.id, LastChat(reading, saved))
+        val reading = newProject("reading-club")
+        val atlas = newProject("atlas-api")
+        newProject("empty-room")
+        val saved = newConversation(reading, "모임 준비")
+        newConversation(reading, "나중에 만든 대화")
+        val other = newConversation(atlas, "회귀 점검")
+        val prefs = DevicePrefs(RuntimeEnvironment.getApplication())
 
         fun awaitHeader(project: String, subtitle: String) = await {
             compose.onAllNodes(hasText(project) and hasText(subtitle) and hasTestTag("home-project-target-picker"))
@@ -437,18 +455,14 @@ class AndroidWiringServerTest {
             compose.waitForIdle()
             compose.onNode(hasText(project) and hasText(detail)).performClick()
         }
-        ActivityScenario.launch(MainActivity::class.java).use {
+        onPhone(LastChat(reading, saved)) { _, host ->
             awaitHeader("reading-club", "모임 준비")
             compose.onNode(isSelectable() and hasText("대화")).assertIsSelected()
             switchTo("atlas-api", "대화 1개")
             awaitHeader("atlas-api", "회귀 점검")
-            await { prefs.lastChat(owner.host.id) == LastChat(atlas, other) }
+            await { prefs.lastChat(host.id) == LastChat(atlas, other) }
             switchTo("empty-room", "대화 0개")
             awaitHeader("empty-room", "새 대화")
-        }
-        runBlocking {
-            store.saveProfiles(emptyList())
-            store.saveToken(owner.host.id, null)
         }
     }
 
