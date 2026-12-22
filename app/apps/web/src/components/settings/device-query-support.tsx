@@ -19,7 +19,7 @@ export function DeviceQuerySupport({ status }: { status: NetworkStatus }) {
   const [selectedDeviceId, setSelectedDeviceId] = useState(standardDevices[0]?.id ?? "");
   const [botId, setBotId] = useState("");
   const [conversationId, setConversationId] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [pendingSeq, setPendingSeq] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<{ scopeKey: string; data: DeviceDiscoveryResponse } | null>(
     null,
@@ -33,6 +33,7 @@ export function DeviceQuerySupport({ status }: { status: NetworkStatus }) {
     return null;
   }
 
+  const loading = pendingSeq !== null;
   const activeDeviceId = standardDevices.some((d) => d.id === selectedDeviceId)
     ? selectedDeviceId
     : (standardDevices[0]?.id ?? "");
@@ -44,12 +45,19 @@ export function DeviceQuerySupport({ status }: { status: NetworkStatus }) {
     botId.trim().length > 0 &&
     conversationId.trim().length > 0;
 
+  const resetForScopeChange = () => {
+    seqRef.current += 1;
+    setPendingSeq(null);
+    setResult(null);
+    setError(null);
+  };
+
   const checkSupport = async () => {
     if (!canCheck) return;
     seqRef.current += 1;
     const seq = seqRef.current;
     const targetScope = scopeKey;
-    setLoading(true);
+    setPendingSeq(seq);
     setError(null);
     try {
       const data = await client.discoverDeviceQueries({
@@ -64,9 +72,7 @@ export function DeviceQuerySupport({ status }: { status: NetworkStatus }) {
       setResult(null);
       setError(err instanceof Error ? err.message : t("settings.features.deviceDiscoveryError"));
     } finally {
-      if (seq === seqRef.current) {
-        setLoading(false);
-      }
+      setPendingSeq((current) => (current === seq ? null : current));
     }
   };
 
@@ -83,10 +89,8 @@ export function DeviceQuerySupport({ status }: { status: NetworkStatus }) {
             data-testid="device-discovery-select"
             value={activeDeviceId}
             onChange={(e) => {
-              seqRef.current += 1;
+              resetForScopeChange();
               setSelectedDeviceId(e.target.value);
-              setResult(null);
-              setError(null);
             }}
             className="in h-8 px-2.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
           >
@@ -102,10 +106,8 @@ export function DeviceQuerySupport({ status }: { status: NetworkStatus }) {
             placeholder={t("settings.features.deviceDiscoveryBotId")}
             value={botId}
             onChange={(e) => {
-              seqRef.current += 1;
+              resetForScopeChange();
               setBotId(e.target.value);
-              setResult(null);
-              setError(null);
             }}
             className="h-8 w-40 text-xs"
           />
@@ -115,10 +117,8 @@ export function DeviceQuerySupport({ status }: { status: NetworkStatus }) {
             placeholder={t("settings.features.deviceDiscoveryConversationId")}
             value={conversationId}
             onChange={(e) => {
-              seqRef.current += 1;
+              resetForScopeChange();
               setConversationId(e.target.value);
-              setResult(null);
-              setError(null);
             }}
             className="h-8 w-44 text-xs"
           />

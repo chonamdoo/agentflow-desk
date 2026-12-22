@@ -12,7 +12,7 @@ test.afterAll(async () => {
 });
 
 test.describe("Owner opt-in feature controls live E2E (#2371)", () => {
-  test("verifies general + provider opt-in toggles, R-06 LSP installMode, refused write, and 390x844 layout against real server", async ({
+  test("verifies general + provider opt-in toggles, R-06 LSP installMode, R-07 device discovery fail-closed, refused write, and 390x844 layout against real server", async ({
     page,
   }) => {
     await page.goto(server.launchUrl);
@@ -46,12 +46,14 @@ test.describe("Owner opt-in feature controls live E2E (#2371)", () => {
     const quoteOnPatch = page.waitForResponse(
       (res) => res.url().endsWith("/api/settings") && res.request().method() === "PATCH",
     );
-    const quoteOnSnapshot = page.waitForResponse(
-      (res) => res.url().endsWith("/api/snapshot") && res.request().method() === "GET",
-    );
     await quoteToggle.click();
     expect((await quoteOnPatch).status()).toBe(200);
-    const snapAfterQuoteOn = (await (await quoteOnSnapshot).json()) as {
+    await expect(quoteToggle).toHaveAttribute("aria-checked", "true");
+    await expect(quoteStatus).toContainText(/Available|사용 가능/);
+
+    const snapAfterQuoteOn = (await (
+      await page.request.get(`${server.url}/api/snapshot`)
+    ).json()) as {
       settings: { sessions: { conversationQuote?: boolean } };
       capabilities?: { items?: Record<string, { state: string; reason?: string }> };
     };
@@ -59,18 +61,18 @@ test.describe("Owner opt-in feature controls live E2E (#2371)", () => {
     expect(snapAfterQuoteOn.capabilities?.items?.["sessions.conversation_quote"]?.state).toBe(
       "available",
     );
-    await expect(quoteToggle).toHaveAttribute("aria-checked", "true");
-    await expect(quoteStatus).toContainText(/Available|사용 가능/);
 
     const quoteOffPatch = page.waitForResponse(
       (res) => res.url().endsWith("/api/settings") && res.request().method() === "PATCH",
     );
-    const quoteOffSnapshot = page.waitForResponse(
-      (res) => res.url().endsWith("/api/snapshot") && res.request().method() === "GET",
-    );
+    await expect(quoteToggle).toBeEnabled();
     await quoteToggle.click();
     expect((await quoteOffPatch).status()).toBe(200);
-    const snapAfterQuoteOff = (await (await quoteOffSnapshot).json()) as {
+    await expect(quoteToggle).toHaveAttribute("aria-checked", "false");
+
+    const snapAfterQuoteOff = (await (
+      await page.request.get(`${server.url}/api/snapshot`)
+    ).json()) as {
       settings: { sessions: { conversationQuote?: boolean } };
       capabilities?: { items?: Record<string, { state: string; reason?: string }> };
     };
@@ -81,7 +83,6 @@ test.describe("Owner opt-in feature controls live E2E (#2371)", () => {
     expect(snapAfterQuoteOff.capabilities?.items?.["sessions.conversation_quote"]?.reason).toBe(
       "disabled",
     );
-    await expect(quoteToggle).toHaveAttribute("aria-checked", "false");
 
     const lspToggle = page.getByTestId("feature-toggle-lsp.enabled");
     const bridgeToggle = page.getByTestId("feature-toggle-lsp.bridgeEnabled");
@@ -91,12 +92,9 @@ test.describe("Owner opt-in feature controls live E2E (#2371)", () => {
     const lspOnPatch = page.waitForResponse(
       (res) => res.url().endsWith("/api/settings") && res.request().method() === "PATCH",
     );
-    const lspOnSnapshot = page.waitForResponse(
-      (res) => res.url().endsWith("/api/snapshot") && res.request().method() === "GET",
-    );
+    await expect(lspToggle).toBeEnabled();
     await lspToggle.click();
     expect((await lspOnPatch).status()).toBe(200);
-    await lspOnSnapshot;
     await expect(lspToggle).toHaveAttribute("aria-checked", "true");
     await expect(bridgeToggle).toBeEnabled();
     await expect(bridgeToggle).toHaveAttribute("aria-checked", "true");
@@ -114,11 +112,12 @@ test.describe("Owner opt-in feature controls live E2E (#2371)", () => {
       }[];
     };
     expect(lspStatusManual.enabled).toBe(true);
-    const directCapable = lspStatusManual.servers.find((s) => s.directInstallSupported);
-    if (directCapable) {
-      expect(directCapable.directDownloadEnabled).toBe(false);
-      expect(directCapable.installMode).toBe("manual");
-    }
+    const directCapable = lspStatusManual.servers.find(
+      (s) => s.directInstallSupported && s.platformSupported,
+    );
+    expect(directCapable).toBeDefined();
+    expect(directCapable?.directDownloadEnabled).toBe(false);
+    expect(directCapable?.installMode).toBe("manual");
 
     const directToggle = page.getByTestId("feature-toggle-lsp.directDownload");
     await expect(directToggle).toHaveAttribute("aria-checked", "false");
@@ -127,19 +126,18 @@ test.describe("Owner opt-in feature controls live E2E (#2371)", () => {
     const directOnPatch = page.waitForResponse(
       (res) => res.url().endsWith("/api/settings") && res.request().method() === "PATCH",
     );
-    const directOnStatus = page.waitForResponse(
-      (res) =>
-        res.url().includes("/api/settings/feature-status") && res.request().method() === "GET",
-    );
     await directToggle.click();
     expect((await directOnPatch).status()).toBe(200);
-    const statusAfterDirectOn = (await (await directOnStatus).json()) as {
+    await expect(directToggle).toHaveAttribute("aria-checked", "true");
+
+    const statusAfterDirectOn = (await (
+      await page.request.get(`${server.url}/api/settings/feature-status`)
+    ).json()) as {
       lspDirectDownload: { requested: boolean; effective: boolean; source: string };
     };
     expect(statusAfterDirectOn.lspDirectDownload.requested).toBe(true);
     expect(statusAfterDirectOn.lspDirectDownload.effective).toBe(true);
     expect(statusAfterDirectOn.lspDirectDownload.source).toBe("settings");
-    await expect(directToggle).toHaveAttribute("aria-checked", "true");
 
     const lspStatusDirectRes = await page.request.get(`${server.url}/api/lsp/status`);
     expect(lspStatusDirectRes.status()).toBe(200);
@@ -152,39 +150,35 @@ test.describe("Owner opt-in feature controls live E2E (#2371)", () => {
         platformSupported?: boolean;
       }[];
     };
-    const directCapableAfter = lspStatusDirect.servers.find((s) => s.directInstallSupported);
-    if (directCapableAfter?.platformSupported) {
-      expect(directCapableAfter.directDownloadEnabled).toBe(true);
-      expect(directCapableAfter.installMode).toBe("direct");
-    }
+    const directCapableAfter = lspStatusDirect.servers.find(
+      (s) => s.language === directCapable?.language,
+    );
+    expect(directCapableAfter).toBeDefined();
+    expect(directCapableAfter?.directDownloadEnabled).toBe(true);
+    expect(directCapableAfter?.installMode).toBe("direct");
 
     const directOffPatch = page.waitForResponse(
       (res) => res.url().endsWith("/api/settings") && res.request().method() === "PATCH",
     );
-    const directOffStatus = page.waitForResponse(
-      (res) =>
-        res.url().includes("/api/settings/feature-status") && res.request().method() === "GET",
-    );
     await expect(directToggle).toBeEnabled();
     await directToggle.click();
     expect((await directOffPatch).status()).toBe(200);
-    const statusAfterDirectOff = (await (await directOffStatus).json()) as {
+    await expect(directToggle).toHaveAttribute("aria-checked", "false");
+
+    const statusAfterDirectOff = (await (
+      await page.request.get(`${server.url}/api/settings/feature-status`)
+    ).json()) as {
       lspDirectDownload: { requested: boolean; source: string };
     };
     expect(statusAfterDirectOff.lspDirectDownload.requested).toBe(false);
     expect(statusAfterDirectOff.lspDirectDownload.source).toBe("settings");
-    await expect(directToggle).toHaveAttribute("aria-checked", "false");
 
     const lspOffPatch = page.waitForResponse(
       (res) => res.url().endsWith("/api/settings") && res.request().method() === "PATCH",
     );
-    const lspOffSnapshot = page.waitForResponse(
-      (res) => res.url().endsWith("/api/snapshot") && res.request().method() === "GET",
-    );
     await expect(lspToggle).toBeEnabled();
     await lspToggle.click();
     expect((await lspOffPatch).status()).toBe(200);
-    await lspOffSnapshot;
     await expect(lspToggle).toHaveAttribute("aria-checked", "false");
     await expect(bridgeToggle).toBeDisabled();
 
@@ -192,6 +186,19 @@ test.describe("Owner opt-in feature controls live E2E (#2371)", () => {
       data: { lsp: { enabled: "not-a-boolean" } },
     });
     expect(invalidPatchRes.status()).toBe(400);
+
+    const deviceDiscoveryRes = await page.request.post(
+      `${server.url}/api/personal-connections/device/discovery`,
+      {
+        data: {
+          deviceId: "paired-device-1",
+          botId: "bot-1",
+          conversationId: "conv-1",
+        },
+      },
+    );
+    expect(deviceDiscoveryRes.status()).toBe(503);
+    expect(deviceDiscoveryRes.headers()["cache-control"]).toContain("no-store");
 
     await page.goto(`${server.url}/settings/providers`);
     const providerSection = page.getByTestId("settings-optin-providers");
@@ -204,18 +211,17 @@ test.describe("Owner opt-in feature controls live E2E (#2371)", () => {
     const preflightOnPatch = page.waitForResponse(
       (res) => res.url().endsWith("/api/settings") && res.request().method() === "PATCH",
     );
-    const preflightOnStatus = page.waitForResponse(
-      (res) =>
-        res.url().includes("/api/settings/feature-status") && res.request().method() === "GET",
-    );
     await forcePreflightToggle.click();
     expect((await preflightOnPatch).status()).toBe(200);
-    const preflightStatusOn = (await (await preflightOnStatus).json()) as {
+    await expect(forcePreflightToggle).toHaveAttribute("aria-checked", "true");
+
+    const preflightStatusOn = (await (
+      await page.request.get(`${server.url}/api/settings/feature-status`)
+    ).json()) as {
       claudeForceLivePreflight: { requested: boolean; source: string };
     };
     expect(preflightStatusOn.claudeForceLivePreflight.requested).toBe(true);
     expect(preflightStatusOn.claudeForceLivePreflight.source).toBe("settings");
-    await expect(forcePreflightToggle).toHaveAttribute("aria-checked", "true");
 
     const preflightOffPatch = page.waitForResponse(
       (res) => res.url().endsWith("/api/settings") && res.request().method() === "PATCH",

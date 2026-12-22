@@ -309,16 +309,26 @@ export function CodeIntelPanel({
     status?.kind === "ready" ? status.data.servers.find((s) => s.language === language) : undefined;
   const availability =
     server && status?.kind === "ready" ? resolveLspServerAvailability(server, status.data) : null;
+  const envOverrideCode =
+    status?.kind === "ready" &&
+    (status.data.disabledReason === "class_b_off" || status.data.disabledReason === "lsp_off")
+      ? status.data.disabledReason
+      : availability?.unavailableCode === "class_b_off" ||
+          availability?.unavailableCode === "lsp_off"
+        ? availability.unavailableCode
+        : null;
   const statusFailure: LspFailure | null =
     status && status.kind !== "ready"
       ? status
-      : status?.kind === "ready" && (!status.data.enabled || status.data.policyDisabled)
-        ? {
-            kind: "disabled",
-            code: availability?.unavailableCode ?? status.data.disabledReason ?? "lsp_disabled",
-            fallback: null,
-          }
-        : null;
+      : envOverrideCode !== null
+        ? { kind: "disabled", code: envOverrideCode, fallback: null }
+        : status?.kind === "ready" && (!status.data.enabled || status.data.policyDisabled)
+          ? {
+              kind: "disabled",
+              code: availability?.unavailableCode ?? status.data.disabledReason ?? "lsp_disabled",
+              fallback: null,
+            }
+          : null;
   const statusFailureText = statusFailure
     ? statusFailure.kind === "disabled" &&
       (statusFailure.code === "class_b_off" || statusFailure.code === "lsp_off")

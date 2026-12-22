@@ -86,6 +86,7 @@ export function lspUnavailableReasonText(
     case "class_b_off":
       return "전역 안전 스위치로 코드 분석이 비활성화되어 있습니다.";
     case "lsp_off":
+      return "서버 실행 환경 설정으로 코드 분석이 비활성화되어 있습니다.";
     case "disabled":
       return "코드 분석이 설정에서 꺼져 있습니다.";
     case "missing_runtime":

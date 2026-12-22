@@ -6,6 +6,7 @@ import type {
   LspServerDiscovery,
   NetworkStatus,
 } from "@codeden/contracts";
+import { QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -22,7 +23,10 @@ import { ApiRequestError } from "@/lib/api/http";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { t } from "@/lib/i18n";
+import { snapshotKey } from "@/lib/queries";
+import { startRealtime } from "@/lib/realtime";
 import { useLocaleStore } from "@/stores/locale";
+import { createMockWebSocketClass, stubSnapshotFetch } from "./support/realtime";
 import { renderWithClient } from "./utils";
 
 function makeServer(over: Partial<LspServerDiscovery> = {}): LspServerDiscovery {
@@ -292,10 +296,22 @@ describe("Owner opt-in feature controls (#2371)", () => {
       }
     });
 
-    fireEvent.click(screen.getByTestId("feature-toggle-lsp.directDownload"));
-    await waitFor(() => {
-      expect(client.updateSettings).toHaveBeenCalledWith({ lsp: { directDownload: false } });
-    });
+    const expectedPatches: Record<(typeof envKeys)[number], Record<string, unknown>> = {
+      "lsp.enabled": { lsp: { enabled: false } },
+      "lsp.directDownload": { lsp: { directDownload: false } },
+      "providers.multiAccountLogin": { providers: { multiAccountLogin: false } },
+      "providers.agyReadOnlySandbox": { providers: { agyReadOnlySandbox: false } },
+      "providers.claudeForceLivePreflight": { providers: { claudeForceLivePreflight: false } },
+    };
+
+    for (const key of envKeys) {
+      const toggle = screen.getByTestId(`feature-toggle-${key}`) as HTMLButtonElement;
+      await waitFor(() => expect(toggle.disabled).toBe(false));
+      fireEvent.click(toggle);
+      await waitFor(() => {
+        expect(client.updateSettings).toHaveBeenCalledWith(expectedPatches[key]);
+      });
+    }
   });
 
   it("refreshes snapshot capabilities and feature-status after toggling and disables sibling switches while pending", async () => {
@@ -384,10 +400,39 @@ describe("Owner opt-in feature controls (#2371)", () => {
 
   it("fails closed when feature-status errors even after prior cached success", async () => {
     const client = makeClient({
-      featureStatusError: new ApiRequestError(403, "owner_required", "Owner required"),
+      featureStatus: {
+        schema: 1,
+        lspDirectDownload: {
+          requested: false,
+          effective: false,
+          source: "default",
+          reason: "disabled",
+        },
+        claudeForceLivePreflight: {
+          requested: true,
+          effective: true,
+          source: "settings",
+          reason: null,
+        },
+        claudeSubscriptionVerificationRequired: true,
+      },
     });
 
-    renderWithClient(<ProviderFeatureControls />, client);
+    const { queryClient } = renderWithClient(<ProviderFeatureControls />, client);
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("feature-status-providers.claudeForceLivePreflight").textContent,
+      ).toContain("Active");
+      expect(
+        screen.getByTestId("feature-extra-providers.claudeForceLivePreflight").textContent,
+      ).toContain("Mandatory account verification active");
+    });
+
+    client.setFeatureStatusError(new ApiRequestError(403, "owner_required", "Owner required"));
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["settings", "feature-status"] });
+    });
 
     await waitFor(() => {
       expect(
@@ -397,6 +442,42 @@ describe("Owner opt-in feature controls (#2371)", () => {
         screen.getByTestId("feature-extra-providers.claudeForceLivePreflight").textContent,
       ).toBe("Status unavailable");
     });
+  });
+
+  it("invalidates snapshot, feature-status, and lsp-status queries on settings.updated realtime frame", async () => {
+    const { MockWebSocket, sockets } = createMockWebSocketClass();
+    const snapshot = await createMockClient().getSnapshot();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(snapshotKey, snapshot);
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    stubSnapshotFetch(vi.fn<typeof fetch>().mockResolvedValue(Response.json(snapshot)));
+    const stop = startRealtime(createHttpClient("http://localhost"), queryClient);
+    try {
+      await waitFor(() => expect(sockets.length).toBeGreaterThan(0));
+      const ws = sockets[0];
+      if (!ws) throw new Error("Expected active WebSocket");
+      ws.open();
+      ws.receive({
+        type: "events",
+        events: [
+          {
+            seq: snapshot.seq + 1,
+            ts: new Date().toISOString(),
+            sessionId: null,
+            type: "settings.updated",
+            payload: { settings: snapshot.settings },
+          },
+        ],
+      });
+      await waitFor(() => {
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: snapshotKey });
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["settings", "feature-status"] });
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["lsp-status"] });
+      });
+    } finally {
+      stop();
+    }
   });
 
   it("parses getFeatureStatus and discoverDeviceQueries via HTTP client schemas", async () => {
@@ -518,6 +599,100 @@ describe("Owner opt-in feature controls (#2371)", () => {
 
     fireEvent.change(convInput, { target: { value: "conv-2" } });
     expect(screen.queryByTestId("device-discovery-result")).toBeNull();
+  });
+
+  it("hides DeviceQuerySupport when personal_assist.device_query is unavailable and clears loading on mid-request scope change", async () => {
+    const status: NetworkStatus = {
+      enabled: true,
+      passwordSet: true,
+      passwordSetAt: "2026-12-22T00:00:00.000Z",
+      listening: "loopback",
+      port: 4318,
+      addresses: [],
+      candidates: [],
+      remote: false,
+      devices: [
+        {
+          id: "dev-std-1",
+          label: "Owner Phone",
+          address: null,
+          platform: "ios",
+          scope: "mobile:standard",
+          createdAt: "2026-12-22T00:00:00.000Z",
+          lastSeenAt: "2026-12-22T00:00:00.000Z",
+          expiresAt: "2026-12-23T00:00:00.000Z",
+          current: false,
+        },
+      ],
+    };
+
+    const disabledClient = makeClient({
+      capabilities: {
+        "personal_assist.device_query": { state: "unavailable", reason: "disabled" },
+      },
+    });
+    const hiddenView = renderWithClient(<DeviceQuerySupport status={status} />, disabledClient);
+    await waitFor(() => {
+      expect(disabledClient.getSnapshot).toHaveBeenCalled();
+    });
+    expect(screen.queryByTestId("settings-device-query-support")).toBeNull();
+    hiddenView.unmount();
+
+    let resolveFirst: ((value: unknown) => void) | null = null;
+    const firstPromise = new Promise((resolve) => {
+      resolveFirst = resolve;
+    });
+    const discoverDeviceQueries = vi
+      .fn()
+      .mockImplementationOnce(() => firstPromise)
+      .mockResolvedValueOnce({
+        schema: 1 as const,
+        deviceId: "dev-std-1",
+        online: true,
+        supportedKinds: ["contact_selected" as const],
+        allowedKinds: ["contact_selected" as const],
+        availableKinds: ["contact_selected" as const],
+        presenceExpiresInMs: 15000,
+      });
+    const enabledClient = {
+      ...makeClient({
+        capabilities: {
+          "personal_assist.device_query": { state: "available" },
+        },
+      }),
+      discoverDeviceQueries,
+    };
+
+    renderWithClient(<DeviceQuerySupport status={status} />, enabledClient);
+    const botInput = await screen.findByTestId("device-discovery-bot-id");
+    const convInput = screen.getByTestId("device-discovery-conversation-id");
+    const checkBtn = screen.getByTestId("device-discovery-check") as HTMLButtonElement;
+
+    fireEvent.change(botInput, { target: { value: "bot-1" } });
+    fireEvent.change(convInput, { target: { value: "conv-1" } });
+    fireEvent.click(checkBtn);
+    await waitFor(() => expect(checkBtn.disabled).toBe(true));
+
+    fireEvent.change(convInput, { target: { value: "conv-2" } });
+    expect(checkBtn.disabled).toBe(false);
+
+    await act(async () => {
+      resolveFirst?.({
+        schema: 1,
+        deviceId: "dev-std-1",
+        online: true,
+        supportedKinds: ["calendar_busy"],
+        allowedKinds: ["calendar_busy"],
+        availableKinds: ["calendar_busy"],
+        presenceExpiresInMs: 30000,
+      });
+    });
+    expect(screen.queryByTestId("device-discovery-result")).toBeNull();
+
+    fireEvent.click(checkBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId("device-discovery-available").textContent).toBe("contact_selected");
+    });
   });
 
   it("fails closed on older server LSP responses, hides raw unsupported_platform code, and renders LspInstallCard strictly by installMode", () => {
