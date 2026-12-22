@@ -110,6 +110,8 @@ assert_not_grep "server unit does not invoke legacy codeden" '/usr/local/bin/cod
 assert_not_grep "server unit does not pass legacy --no-open flag" '--no-open' "$SERVER_UNIT"
 assert_not_grep "server unit does not pass legacy --tailscale-mobile flag" '--tailscale-mobile' "$SERVER_UNIT"
 assert_grep "server unit Restart=always" '^Restart=always$' "$SERVER_UNIT"
+refusal_exit=$(sed -n 's/^pub const EXIT_UNKNOWN_MIGRATIONS: u8 = \([0-9][0-9]*\);$/\1/p' "$SCRIPT_DIR/../../server-rs/crates/af-protocol/src/host_mode.rs")
+assert_grep "server unit does not restart after the unknown migration refusal" "^RestartPreventExitStatus=${refusal_exit:?}\$" "$SERVER_UNIT"
 assert_not_grep "server unit does not enable remoteAccess" 'AFDESK_REMOTE_ACCESS' "$SERVER_UNIT"
 assert_not_grep "server unit has no plaintext AFDESK_VAULT_KEY fallback" 'AFDESK_VAULT_KEY' "$SERVER_UNIT"
 if [ ! -e "$SCRIPT_DIR/systemd/user/afdesk-runner.service" ]; then

@@ -2101,6 +2101,7 @@ mod tests {
                 feedback: None,
                 rounds: 1,
             }),
+            post_merge: None,
             data: StageData::Queued {
                 request_id: "req-20".to_string(),
                 resume_required: false,
@@ -2131,6 +2132,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Queued {
                 request_id: "req-21".to_string(),
                 resume_required: false,
@@ -2181,6 +2183,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Queued {
                 request_id: "req-23".to_string(),
                 resume_required: false,
