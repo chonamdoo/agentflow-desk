@@ -751,6 +751,34 @@ impl ProviderDescriptor {
                 .any(|alias| alias.eq_ignore_ascii_case(key))
     }
 
+    /// Returns the settings directories this provider keeps under a home or project root.
+    pub fn settings_dirs(&self) -> impl Iterator<Item = &'static str> + use<> {
+        let config_dir = self.config_root.map(|spec| spec.dir);
+        let sync_dir = self
+            .cli_sync
+            .map(|spec| spec.user_dir)
+            .filter(|dir| Some(*dir) != config_dir);
+        config_dir.into_iter().chain(sync_dir)
+    }
+
+    /// Returns credential files as `<settings dir>/<file>` paths.
+    pub fn credential_files(&self) -> impl Iterator<Item = String> + use<> {
+        self.config_root.into_iter().flat_map(|spec| {
+            spec.blocked_files
+                .iter()
+                .map(move |file| format!("{}/{file}", spec.dir))
+        })
+    }
+
+    /// Returns environment variables that can carry this provider's credentials or billing route.
+    pub fn credential_env_vars(&self) -> impl Iterator<Item = &'static str> + use<> {
+        self.account_env
+            .subscription_env_removals
+            .iter()
+            .copied()
+            .chain([self.account_env.api_key.api_key_var])
+    }
+
     /// Converts this static descriptor and live enabled flag into the `/api/snapshot` wire DTO.
     pub fn to_dto(&self, enabled: bool) -> ProviderDescriptorDto {
         self.to_dto_with_lock(
@@ -1248,6 +1276,61 @@ pub struct ProviderCapabilitiesDto {
     pub latest_version_check: bool,
     #[serde(default)]
     pub opt_in_auto_update: bool,
+}
+
+const fn is_guardable_settings_dir(dir: &str) -> bool {
+    let bytes = dir.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'.' {
+        return false;
+    }
+    let mut index = 1;
+    while index < bytes.len() {
+        if matches!(bytes[index], b'/' | b'\\' | b'A'..=b'Z') {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const fn has_guardable_settings_dirs(descriptor: &ProviderDescriptor) -> bool {
+    let config_ok = match descriptor.config_root {
+        Some(spec) => is_guardable_settings_dir(spec.dir),
+        None => descriptor.cli_sync.is_some(),
+    };
+    let sync_ok = match descriptor.cli_sync {
+        Some(spec) => is_guardable_settings_dir(spec.user_dir),
+        None => true,
+    };
+    config_ok && sync_ok
+}
+
+const _: () = {
+    let mut index = 0;
+    while index < SupportedProvider::ALL.len() {
+        assert!(
+            has_guardable_settings_dirs(SupportedProvider::ALL[index].descriptor()),
+            "every provider needs config_root or cli_sync with a lowercase single-segment dot directory"
+        );
+        index += 1;
+    }
+};
+
+pub(crate) fn registered_descriptors() -> impl Iterator<Item = &'static ProviderDescriptor> {
+    let registered = SupportedProvider::ALL
+        .into_iter()
+        .map(SupportedProvider::descriptor);
+    #[cfg(test)]
+    let registered = registered.chain([&tests::SYNTHETIC_DESCRIPTOR]);
+    registered
+}
+
+pub(crate) fn settings_dirs_of_other_providers(
+    owner: SupportedProvider,
+) -> impl Iterator<Item = &'static str> {
+    registered_descriptors()
+        .filter(move |descriptor| descriptor.id != owner.descriptor().id)
+        .flat_map(ProviderDescriptor::settings_dirs)
 }
 
 /// Returns the ordered wire DTO list for all supported providers using the current disabled list.
@@ -2463,8 +2546,66 @@ impl SupportedProvider {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) static SYNTHETIC_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "synthetic",
+        aliases: &[],
+        cli_sync: None,
+        config_root: Some(ConfigRootSpec {
+            dir: ".synthetic",
+            blocked_files: &["synthetic-login.json"],
+        }),
+        account_env: AccountEnvSpec {
+            profile_dir: ProfileDirEnv::CodexHome,
+            subscription_env_removals: &["SYNTHETIC_OAUTH_TOKEN"],
+            isolated_only_subscription_removals: &[],
+            api_key: ApiKeyEnv {
+                api_key_var: "SYNTHETIC_API_KEY",
+                base_url_var: None,
+                clear_vars_without_endpoint: &[],
+                always_clear_vars: &[],
+            },
+        },
+        ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
+    };
+
+    #[test]
+    fn every_registered_provider_declares_guardable_dirs_and_credential_env_vars() {
+        for descriptor in registered_descriptors() {
+            assert!(has_guardable_settings_dirs(descriptor), "{}", descriptor.id);
+            assert_ne!(descriptor.settings_dirs().count(), 0, "{}", descriptor.id);
+            assert!(
+                descriptor
+                    .credential_env_vars()
+                    .any(|key| key == descriptor.account_env.api_key.api_key_var),
+                "{}",
+                descriptor.id
+            );
+        }
+        assert_eq!(
+            registered_descriptors().count(),
+            SupportedProvider::ALL.len() + 1
+        );
+        let undeclared = ProviderDescriptor {
+            cli_sync: None,
+            config_root: None,
+            ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
+        };
+        assert!(!has_guardable_settings_dirs(&undeclared));
+        for rejected in [
+            "",
+            ".",
+            "plain",
+            ".config/nested",
+            ".config\\nested",
+            ".Mixed",
+        ] {
+            assert!(!is_guardable_settings_dir(rejected), "{rejected}");
+        }
+        assert!(is_guardable_settings_dir(".synthetic-cli"));
+    }
 
     #[test]
     fn response_style_delivery_table_covers_every_provider_resume_and_style_state() {

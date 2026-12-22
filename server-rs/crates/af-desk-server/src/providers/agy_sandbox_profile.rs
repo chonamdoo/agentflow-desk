@@ -6,6 +6,8 @@ use std::path::{Component, Path, PathBuf};
 use tokio::process::Command;
 use uuid::Uuid;
 
+use crate::providers::{SupportedProvider, settings_dirs_of_other_providers};
+
 pub const AGY_PM_SANDBOX_OPT_IN_ENV: &str = "AFDESK_AGY_PM_SANDBOX";
 
 pub const AGY_PM_SANDBOX_UNAVAILABLE_CODE: &str = "agy_pm_sandbox_unavailable";
@@ -55,8 +57,6 @@ const HOME_SENSITIVE_CREDENTIAL_SUBPATHS: &[&str] = &[
     ".npmrc",
     ".pypirc",
     ".git-credentials",
-    ".codex",
-    ".claude",
     ".claude.json",
     ".gradle/gradle.properties",
     ".android",
@@ -1355,7 +1355,11 @@ pub fn collect_default_read_policy_for(
 
     let allow_keychain_auth = !force_file_token_storage;
     for home in &home_dirs {
-        for subpath in HOME_SENSITIVE_CREDENTIAL_SUBPATHS {
+        for subpath in HOME_SENSITIVE_CREDENTIAL_SUBPATHS
+            .iter()
+            .copied()
+            .chain(settings_dirs_of_other_providers(SupportedProvider::Agy))
+        {
             push_denied_path_with_symlink_targets(&mut denied_read_paths, &home.join(subpath))?;
         }
         if !allow_keychain_auth {
@@ -2196,6 +2200,19 @@ mod tests {
                 .iter()
                 .any(|p| path_eq_ci(p, &canon_home.join(".claude")))
         );
+        for descriptor in crate::providers::registered_descriptors() {
+            let is_other = descriptor.id != SupportedProvider::Agy.descriptor().id;
+            for dir in descriptor.settings_dirs() {
+                assert_eq!(
+                    policy
+                        .denied_read_paths
+                        .iter()
+                        .any(|p| path_eq_ci(p, &canon_home.join(dir))),
+                    is_other,
+                    "{dir}"
+                );
+            }
+        }
         assert!(
             policy
                 .denied_read_paths

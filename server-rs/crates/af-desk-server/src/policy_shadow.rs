@@ -3275,6 +3275,29 @@ mod tests {
     }
 
     #[test]
+    fn login_dirs_cover_every_provider_settings_dir_and_not_its_siblings() {
+        let home = "/af-login-dirs-home";
+        let login_dirs = collect_protected_login_dirs_from_env(None, Some(home), &[]);
+        for provider in crate::providers::SupportedProvider::ALL {
+            for dir in provider.descriptor().settings_dirs() {
+                let root = format!("{home}/{dir}");
+                let login = login_dirs
+                    .iter()
+                    .find(|login| **login == root || login.starts_with(&format!("{root}/")))
+                    .unwrap_or_else(|| panic!("{provider:?} {root}: {login_dirs:?}"));
+                assert!(af_protocol::policy::is_protected_write_target(
+                    &format!("{login}/login"),
+                    &login_dirs
+                ));
+                assert!(!af_protocol::policy::is_protected_write_target(
+                    &format!("{root}-notes/login"),
+                    &login_dirs
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn provider_home_env_vars_match_provider_descriptors() {
         use crate::providers::{ProfileDirEnv, SupportedProvider};
 
