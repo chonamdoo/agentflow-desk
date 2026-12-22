@@ -504,11 +504,15 @@ public struct RoomDetailView: View {
             }
             #endif
 
+            if let error = state.errorMessage, !Self.isOfflineConnectionError(error) {
+                RefusalNoticeBanner(title: "그룹 대화 오류", detail: error)
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                    .padding(.top, AgentFlowSpace.u2)
+                    .accessibilityIdentifier("room-error-banner")
+            }
+
             ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                if let error = state.errorMessage, !Self.isOfflineConnectionError(error) {
-                    RefusalNoticeBanner(title: "그룹 대화 오류", detail: error)
-                }
 
                 if let room {
                     let isIdleStarterRoom = room.messages.isEmpty
@@ -534,13 +538,19 @@ public struct RoomDetailView: View {
                         ($0.kind == .haltedLoop || $0.kind == .haltedBudget) && $0.isActionable(at: now)
                     }
                     if room.isHalted {
-                        let haltReason = room.haltReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let haltDetail = UserFacingCopy.roomHaltReasonLabelKo(room.haltReason)
+                            ?? UserFacingCopy.roomStateLabelKo(room.state, haltReason: room.haltReason)
+                        let haltTitle: String = {
+                            if room.isManualHalt { return "그룹 대화를 멈췄습니다" }
+                            if room.isHaltedBudget { return "토큰 예산 한도로 중단되었습니다" }
+                            return "그룹 대화가 중단되었습니다"
+                        }()
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                             InlineNotice(
                                 tone: .needs,
                                 icon: "exclamationmark.triangle",
-                                title: room.isHaltedBudget ? "토큰 예산 한도로 중단되었습니다" : "그룹 대화가 중단되었습니다",
-                                detail: haltReason.isEmpty ? UserFacingCopy.roomStateLabelKo(room.state) : haltReason
+                                title: haltTitle,
+                                detail: haltDetail
                             )
                             .accessibilityIdentifier("room-halt-reason-banner")
 
@@ -825,7 +835,7 @@ public struct RoomDetailView: View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(spacing: AgentFlowSpace.u2) {
                 KindTag(room.roomMode.labelKo)
-                Text(UserFacingCopy.roomStateLabelKo(room.state))
+                Text(UserFacingCopy.roomStateLabelKo(room.state, haltReason: room.haltReason))
                     .font(AgentFlowFont.xxxs.weight(.semibold))
                     .foregroundStyle(palette.badgeTextColor(for: tone, isDark: isDark))
                     .padding(.horizontal, AgentFlowSpace.u2)
@@ -1074,7 +1084,7 @@ public struct RoomDetailView: View {
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(spacing: AgentFlowSpace.u2) {
-                Text(card.kind.labelKo)
+                Text(card.displayKindLabelKo)
                     .font(AgentFlowFont.ui.weight(.semibold))
                     .foregroundStyle(palette.fg)
                 Text(effectiveStatus.labelKo)
@@ -1097,8 +1107,8 @@ public struct RoomDetailView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            if !card.reason.isEmpty {
-                Text(card.reason)
+            if let reasonText = card.displayReasonKo, !reasonText.isEmpty {
+                Text(reasonText)
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1415,7 +1425,16 @@ public struct RoomDetailView: View {
             }
             return tools
         }()
+        let disabledComposerNotice: String? = {
+            guard !canCompose else { return nil }
+            if estopActive { return "전체 정지 상태에서는 메시지를 보낼 수 없습니다." }
+            if sessionScope == .readonly { return "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다." }
+            if sessionScope == nil { return "Desk 연결을 확인한 뒤 메시지를 보낼 수 있습니다." }
+            if room?.isArchived == true { return "보관된 그룹 대화에는 메시지를 보낼 수 없습니다." }
+            return nil
+        }()
         let resolvedWorkspaceFooter: String? = {
+            if let disabledComposerNotice { return disabledComposerNotice }
             guard let label = Self.resolvedFooterLabel(for: room) else { return nil }
             let roomTitle = room?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return label == roomTitle ? nil : label

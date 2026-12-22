@@ -2258,7 +2258,7 @@ public struct BotLiveRunView: View {
                                     .foregroundStyle(palette.badgeTextColor(for: .running, isDark: colorScheme == .dark))
                             }
                             if let nextRun = routine.nextRunDate {
-                                Text("다음: \(nextRun.formatted(date: .abbreviated, time: .shortened))")
+                                Text("다음: \(UserFacingCopy.formatDateTimeKo(nextRun, dateStyle: .abbreviated))")
                                     .font(AgentFlowFont.monoXxs)
                                     .foregroundStyle(palette.fg3)
                             } else if let cron = routine.cron, !cron.isEmpty {

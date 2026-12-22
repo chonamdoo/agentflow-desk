@@ -214,5 +214,24 @@ final class HostSwitchWiringTests: XCTestCase {
         XCTAssertNil(state.activeProfile)
         XCTAssertNotEqual(state.computerKey, before)
     }
+
+    func testHostScopeRejectsNilHost() {
+        let nilScope = HostScope { nil }
+        XCTAssertFalse(nilScope.isCurrent)
+        var delivered = 0
+        let receive = nilScope.limit { (_: Int) in delivered += 1 }
+        receive(1)
+        XCTAssertEqual(delivered, 0)
+
+        var active: String? = "desk-1"
+        let validScope = HostScope { active }
+        XCTAssertTrue(validScope.isCurrent)
+        validScope.limit { (_: Int) in delivered += 1 }(2)
+        XCTAssertEqual(delivered, 1)
+        active = nil
+        XCTAssertFalse(validScope.isCurrent)
+        validScope.limit { (_: Int) in delivered += 1 }(3)
+        XCTAssertEqual(delivered, 1)
+    }
 }
 #endif

@@ -943,7 +943,7 @@ private struct EvidenceImageView: View {
                     phase = .failed("이미지를 해석하지 못했습니다.")
                 }
             } catch {
-                phase = .failed(error.localizedDescription)
+                phase = .failed(UserFacingCopy.errorMessageKo(error))
             }
         }
     }

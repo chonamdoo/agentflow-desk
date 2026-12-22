@@ -87,7 +87,7 @@ struct BotMemoryEditSheet: View {
 
     static func details(_ note: BotMemoryNote) -> String {
         let expiry = note.expiresAt.map {
-            Date(timeIntervalSince1970: TimeInterval($0) / 1000).formatted(date: .numeric, time: .shortened)
+            UserFacingCopy.formatDateTimeKo(Date(timeIntervalSince1970: TimeInterval($0) / 1000))
         }
         return [
             "상단 고정: \(note.pinned ? "켜짐" : "꺼짐")",

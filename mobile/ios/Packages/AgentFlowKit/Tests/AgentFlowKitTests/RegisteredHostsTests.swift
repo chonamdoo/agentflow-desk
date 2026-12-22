@@ -142,7 +142,8 @@ final class RegisteredHostsTests: XCTestCase {
         let revoke = "desk.tail.ts.net DELETE /api/mobile/devices/current"
         desk.server.reply("DELETE /api/mobile/devices/current", status: 500, #"{"error":{"code":"internal","message":"오류"}}"#)
         store.send(.disconnectThisDevice)
-        await waitForScreen("연결 해제 실패") { store.state.devicesError != nil }
+        await waitForScreen("연결 해제 실패") { store.state.disconnectError != nil }
+        XCTAssertNil(store.state.devicesError)
         XCTAssertTrue(store.state.canChangeProfiles)
         XCTAssertEqual(store.state.activeProfile?.id, desk.profile.id)
 

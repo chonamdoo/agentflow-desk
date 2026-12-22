@@ -907,7 +907,7 @@ private struct QaArtifactCardView: View {
                     phase = .textPreview(preview)
                 }
             } catch {
-                phase = .failed(error.localizedDescription)
+                phase = .failed(UserFacingCopy.errorMessageKo(error))
             }
         }
     }

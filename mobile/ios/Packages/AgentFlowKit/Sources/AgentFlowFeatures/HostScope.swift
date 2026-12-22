@@ -8,7 +8,10 @@ struct HostScope {
         self.currentHost = currentHost
     }
 
-    var isCurrent: Bool { host == currentHost() }
+    var isCurrent: Bool {
+        guard let host else { return false }
+        return host == currentHost()
+    }
 
     func limit<Value>(_ receive: @escaping @MainActor (Value) -> Void) -> @MainActor (Value) -> Void {
         { value in

@@ -78,6 +78,7 @@ public final class AppRouter {
         didSet { if selectedTab == .bots && oldValue != botsPath { presentationID = UUID() } }
     }
     public var isPairingPresented: Bool = false
+    public var linkNavigationEpoch: UInt64 = 0
     public var pendingDeepLinkURI: String?
     public private(set) var pendingAppLink: AppLink?
     public var linkNotice: String?
@@ -193,6 +194,8 @@ public final class AppRouter {
     }
 
     public func openQaAnchor(_ anchor: QaResumeAnchor) {
+        isPairingPresented = false
+        linkNavigationEpoch &+= 1
         selectedTab = .projects
         let target = AppRoute.qaDetail(
             afRun: anchor.afRun,
@@ -249,6 +252,8 @@ public final class AppRouter {
             linkNotice = "지금 연결된 컴퓨터의 링크가 아닙니다. 설정에서 해당 컴퓨터로 전환한 뒤 다시 열어 주세요."
             return
         }
+        isPairingPresented = false
+        linkNavigationEpoch &+= 1
         switch link.target {
         case .approval(let id):
             open(.approval(approvalId: id))

@@ -17,7 +17,9 @@ public struct InboxState: Sendable, Equatable {
     public var pendingSubmissionIds: Set<String>
     /// Server-accepted decisions still waiting for the next authoritative snapshot to drop them.
     public var acceptedMessages: [String: String]
+    public fileprivate(set) var acceptedDecisions: [String: ApprovalResolution] = [:]
     public fileprivate(set) var resolvedMessages: [String: String] = [:]
+    public fileprivate(set) var resolvedDecisions: [String: ApprovalResolution] = [:]
     public fileprivate(set) var resolvedOrder: [String] = []
     public fileprivate(set) var submissionKeys: [String: ApprovalDraftKey] = [:]
     public fileprivate(set) var submissionAttempts: [String: Int] = [:]
@@ -69,6 +71,10 @@ public struct InboxState: Sendable, Equatable {
         acceptedMessages[approvalId] ?? resolvedMessages[approvalId]
     }
 
+    public func settledDecision(for approvalId: String) -> ApprovalResolution? {
+        acceptedDecisions[approvalId] ?? resolvedDecisions[approvalId]
+    }
+
     fileprivate mutating func forgetSubmission(_ approvalId: String) {
         pendingSubmissionIds.remove(approvalId)
         pendingDecisions[approvalId] = nil
@@ -92,10 +98,12 @@ public struct InboxState: Sendable, Equatable {
 
     fileprivate mutating func forgetOutcome(_ approvalId: String) {
         acceptedMessages[approvalId] = nil
+        acceptedDecisions[approvalId] = nil
         refusals[approvalId] = nil
         decisionErrors[approvalId] = nil
         outcomeKeys[approvalId] = nil
         resolvedMessages[approvalId] = nil
+        resolvedDecisions[approvalId] = nil
         resolvedOrder.removeAll { $0 == approvalId }
     }
 
@@ -104,11 +112,14 @@ public struct InboxState: Sendable, Equatable {
             resolvedOrder.removeAll { $0 == id }
             resolvedOrder.append(id)
             resolvedMessages[id] = acceptedMessages[id]
+            resolvedDecisions[id] = acceptedDecisions[id]
         }
         resolvedOrder = Array(resolvedOrder.filter { !liveIds.contains($0) }.suffix(Self.resolvedMessageLimit))
         let kept = Set(resolvedOrder)
         resolvedMessages = resolvedMessages.filter { kept.contains($0.key) }
+        resolvedDecisions = resolvedDecisions.filter { kept.contains($0.key) }
         acceptedMessages = acceptedMessages.filter { liveIds.contains($0.key) }
+        acceptedDecisions = acceptedDecisions.filter { liveIds.contains($0.key) }
     }
 
     fileprivate mutating func pruneOutcomeKeys() {
@@ -246,6 +257,7 @@ public struct InboxReducer: MviReducer {
             }
             next.refusals[key.requestId] = nil
             next.acceptedMessages[key.requestId] = outcome.message
+            next.acceptedDecisions[key.requestId] = outcome.decision
             next.setDenialDraft(key, nil)
             let fetch = next.fetchApprovals()
             return ReduceResult(state: next, effects: [fetch])
@@ -1765,6 +1777,11 @@ public struct PendingOrchestratorPrompt: Sendable, Equatable {
     }
 }
 
+public enum OrchestratorErrorKind: Sendable, Equatable {
+    case load
+    case send
+}
+
 public struct OrchestratorState: Sendable, Equatable {
     public var sessionId: String?
     public var sessionStatus: String?
@@ -1804,6 +1821,14 @@ public struct OrchestratorState: Sendable, Equatable {
     public var confirmedChoiceCount: Int
     public var nextSendToken: Int
     public var errorMessage: String?
+    public var errorKind: OrchestratorErrorKind = .send
+
+    public var errorTitleKo: String {
+        switch errorKind {
+        case .load: return "대화를 불러오지 못했습니다"
+        case .send: return "지시를 보내지 못했습니다"
+        }
+    }
 
     public init(
         sessionId: String? = nil,
@@ -2055,6 +2080,7 @@ public struct OrchestratorReducer: MviReducer {
             guard generation == next.loadGeneration else { return ReduceResult(state: next) }
             next.isFetching = false
             next.isLoading = false
+            next.errorKind = .load
             next.errorMessage = message
             return ReduceResult(state: next)
 
@@ -2263,6 +2289,7 @@ public struct OrchestratorReducer: MviReducer {
         case .submitPrompt:
             guard !next.isSending else { return ReduceResult(state: next) }
             if next.needsTargetReselection {
+                next.errorKind = .send
                 next.errorMessage = "선택한 프로젝트가 목록에 없습니다. 받는 곳을 다시 선택하세요."
                 return ReduceResult(state: next)
             }
@@ -2273,6 +2300,7 @@ public struct OrchestratorReducer: MviReducer {
             let hasSelectedProject = targetProjectId?.isEmpty == false
             let parsedDirective = hasSelectedProject ? nil : parseHomeProjectDirective(trimmed)
             if (hasSelectedProject || parsedDirective != nil) && !next.attachments.isEmpty {
+                next.errorKind = .send
                 next.errorMessage = "프로젝트 담당자에게는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼거나 홈에서 먼저 보내 주세요."
                 return ReduceResult(state: next)
             }
@@ -2509,6 +2537,7 @@ public struct OrchestratorReducer: MviReducer {
                 next.draftsByTarget.setDraft(next.currentDraftSnapshot, for: next.activeDraftTarget)
             }
             next.materialSendRefusal = refusal
+            next.errorKind = .send
             next.errorMessage = message
             return ReduceResult(state: next)
 
@@ -2930,6 +2959,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var questionDrafts: [String: SessionQuestionDraft]
     public var questionPhases: [String: SessionQuestionPhase]
     public var isRealtimeConnected: Bool
+    public var isOffline: Bool = false
     public var selectedModel: ComposerModel?
     public var composerText: String
     public var attachments: [ChatAttachmentDraft]
@@ -3311,6 +3341,7 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.isFetching = false
             next.isLoading = false
+            next.isOffline = false
             next.errorMessage = nil
             let sameAfRun = next.session?.afRun != nil && next.session?.afRun == detail.session.afRun
             let resolvedCardState: CardState?
@@ -3379,6 +3410,9 @@ public struct ProjectSessionReducer: MviReducer {
             next.isFetching = false
             next.isLoading = false
             next.errorMessage = message
+            if Self.looksOfflineError(message) {
+                next.isOffline = true
+            }
             if next.hasPendingResync, !next.sessionId.isEmpty {
                 next.hasPendingResync = false
                 next.loadGeneration += 1
@@ -3853,6 +3887,7 @@ public struct ProjectSessionReducer: MviReducer {
             guard next.sessionId == settledSessionId, next.questionPhases[requestId] == .sending else {
                 return ReduceResult(state: next)
             }
+            next.isOffline = false
             next.questionPhases[requestId] = .sent
             return Self.scheduleSubagentResync(in: next)
 
@@ -4081,6 +4116,16 @@ public struct ProjectSessionReducer: MviReducer {
         }
         let sanitized = SessionObservedSubagent.sanitizedControls(incoming, sessionId: sessionId)
         state.observedSubagents = sanitized.map { applyControlEligibility(to: $0, in: state) }
+    }
+
+    private static func looksOfflineError(_ message: String) -> Bool {
+        let lower = message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let markers = [
+            "timed out", "offline", "could not connect", "cannot connect",
+            "network connection was lost", "not connected to the internet",
+            "연결할 수 없", "연결이 끊어", "응답 시간이 초과", "네트워크 오류", "서버 주소를 찾을 수 없", "오프라인"
+        ]
+        return markers.contains { lower.contains($0) }
     }
 
     private static func scheduleSubagentResync(

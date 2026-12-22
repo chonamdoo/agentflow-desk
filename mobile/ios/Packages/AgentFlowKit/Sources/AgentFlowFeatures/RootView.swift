@@ -376,6 +376,20 @@ public struct RootView: View {
             }
             openPendingAppLink()
         }
+        .onChange(of: router.linkNavigationEpoch) { _, _ in
+            projectDrawerPresented = false
+            #if canImport(UIKit)
+            for scene in UIApplication.shared.connectedScenes {
+                guard let windowScene = scene as? UIWindowScene else { continue }
+                for window in windowScene.windows where window.isKeyWindow {
+                    if let presented = window.rootViewController?.presentedViewController,
+                       !(presented is UIAlertController) {
+                        window.rootViewController?.dismiss(animated: false)
+                    }
+                }
+            }
+            #endif
+        }
         .onChange(of: stores.connection.state.hasCheckedDevices) { _, _ in openPendingAppLink() }
         .alert(
             "링크를 열 수 없습니다",

@@ -709,8 +709,14 @@ struct SettingsDisconnectGate: View {
     let connection: ConnectionStore
 
     var body: some View {
-        if connection.state.activeProfile != nil {
-            SettingsDisconnectGateView(connection: connection)
+        let state = connection.state
+        if state.activeProfile != nil {
+            SettingsDisconnectGateView(
+                connection: connection,
+                isDisconnecting: state.isDisconnecting,
+                canDisconnect: state.canChangeProfiles,
+                disconnectError: state.disconnectError
+            )
                 .equatable()
                 .id("settings-disconnect-gate")
         }
@@ -719,32 +725,61 @@ struct SettingsDisconnectGate: View {
 
 private struct SettingsDisconnectGateView: View, Equatable {
     let connection: ConnectionStore
+    let isDisconnecting: Bool
+    let canDisconnect: Bool
+    let disconnectError: String?
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         ObjectIdentifier(lhs.connection) == ObjectIdentifier(rhs.connection)
+            && lhs.isDisconnecting == rhs.isDisconnecting
+            && lhs.canDisconnect == rhs.canDisconnect
+            && lhs.disconnectError == rhs.disconnectError
     }
 
     var body: some View {
-        SettingsDisconnectContent(onDisconnect: { connection.send(.disconnectThisDevice) })
+        SettingsDisconnectContent(
+            isDisconnecting: isDisconnecting,
+            canDisconnect: canDisconnect,
+            disconnectError: disconnectError,
+            onDisconnect: { connection.send(.disconnectThisDevice) }
+        )
     }
 }
 
 private struct SettingsDisconnectContent: View {
     @Environment(\.colorScheme) private var colorScheme
+    let isDisconnecting: Bool
+    let canDisconnect: Bool
+    let disconnectError: String?
     let onDisconnect: () -> Void
     @State private var confirmingDisconnect = false
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            Button("연결 해제") { confirmingDisconnect = true }
+            if let disconnectError {
+                RefusalNoticeBanner(title: "연결을 해제하지 못했습니다", detail: disconnectError)
+                    .accessibilityIdentifier("settings-disconnect-error")
+            }
+            Button {
+                confirmingDisconnect = true
+            } label: {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    if isDisconnecting { ProgressView() }
+                    Text(isDisconnecting ? "연결 해제 중…" : "연결 해제")
+                }
+            }
                 .buttonStyle(SurfaceSecondaryButtonStyle())
+                .disabled(!canDisconnect || isDisconnecting)
+                .accessibilityIdentifier("settings-disconnect-button")
             Text("이 모바일 기기의 연결만 해제합니다. 호스트 CLI 로그인과 계정은 유지됩니다.")
                 .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
         }
-        .confirmationDialog("이 기기를 연결 해제할까요?", isPresented: $confirmingDisconnect, titleVisibility: .visible) {
+        .alert("이 기기를 연결 해제할까요?", isPresented: $confirmingDisconnect) {
             Button("연결 해제", role: .destructive, action: onDisconnect)
             Button("취소", role: .cancel) {}
+        } message: {
+            Text("이 모바일 기기의 연결만 해제합니다. 호스트 CLI 로그인과 계정은 유지됩니다.")
         }
     }
 }

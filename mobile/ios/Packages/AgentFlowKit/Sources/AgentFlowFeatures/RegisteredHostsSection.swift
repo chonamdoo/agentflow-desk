@@ -35,10 +35,9 @@ struct RegisteredHostsSection: View {
             .onChange(of: Self.canStillDelete(pendingDeletion, in: state)) { _, canDelete in
                 if !canDelete { pendingDeletion = nil }
             }
-            .confirmationDialog(
+            .alert(
                 "이 컴퓨터를 삭제할까요?",
                 isPresented: Binding(get: { Self.canStillDelete(pendingDeletion, in: state) }, set: { if !$0 { pendingDeletion = nil } }),
-                titleVisibility: .visible,
                 presenting: pendingDeletion
             ) { profile in
                 Button("삭제", role: .destructive) { connection.send(.deleteProfile(profile.id)) }

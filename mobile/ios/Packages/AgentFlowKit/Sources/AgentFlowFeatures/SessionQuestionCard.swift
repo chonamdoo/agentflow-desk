@@ -106,8 +106,20 @@ public struct SessionQuestionCard: View {
                     axis: .vertical
                 )
                 .lineLimit(1...5)
-                .textFieldStyle(.roundedBorder)
+                .textFieldStyle(.plain)
                 .font(AgentFlowFont.ui)
+                .foregroundStyle(palette.fg)
+                .padding(.horizontal, AgentFlowSpace.u2_5)
+                .padding(.vertical, AgentFlowSpace.u2)
+                .frame(minHeight: AgentFlowLayout.controlMinHeight, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+                        .fill(palette.s2)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+                        .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
+                )
                 .disabled(!acceptsInput)
                 .accessibilityIdentifier("session-question-text-\(question.id)")
             }

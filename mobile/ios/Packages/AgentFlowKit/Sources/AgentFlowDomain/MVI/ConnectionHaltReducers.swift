@@ -74,6 +74,8 @@ public struct ConnectionState: Sendable, Equatable {
     public var pushRegistration: PushRegistrationStatus
     public var hostEnvironment: HostEnvironmentState
     public var devicesError: String?
+    public var disconnectError: String?
+    public var biometricRegistrationError: String?
     public var errorMessage: String?
     public var requiresRepair: Bool
     public var isSigningOut: Bool
@@ -104,6 +106,8 @@ public struct ConnectionState: Sendable, Equatable {
         pushRegistration: PushRegistrationStatus = .notRegistered,
         hostEnvironment: HostEnvironmentState = .idle,
         devicesError: String? = nil,
+        disconnectError: String? = nil,
+        biometricRegistrationError: String? = nil,
         errorMessage: String? = nil,
         requiresRepair: Bool = false,
         isSigningOut: Bool = false,
@@ -128,6 +132,8 @@ public struct ConnectionState: Sendable, Equatable {
         self.pushRegistration = pushRegistration
         self.hostEnvironment = hostEnvironment
         self.devicesError = devicesError
+        self.disconnectError = disconnectError
+        self.biometricRegistrationError = biometricRegistrationError
         self.errorMessage = errorMessage
         self.requiresRepair = requiresRepair
         self.isSigningOut = isSigningOut
@@ -137,6 +143,11 @@ public struct ConnectionState: Sendable, Equatable {
 
     public var canChangeProfiles: Bool {
         profileAction == nil && !isSigningOut && !isPairing
+    }
+
+    public var isDisconnecting: Bool {
+        if case .disconnect = profileAction { return true }
+        return false
     }
 
     public var hasCheckedDevices: Bool {
@@ -251,6 +262,7 @@ public struct ConnectionReducer: MviReducer {
             let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
             next.startNewPairingAttempt()
             next.pairingInput = trimmed
+            next.biometricRegistrationError = nil
             next.errorMessage = nil
             guard !trimmed.isEmpty else {
                 next.pendingConfirmation = nil
@@ -288,6 +300,7 @@ public struct ConnectionReducer: MviReducer {
                 )
                 next.hostEnvironment = .idle
                 next.stage = .scanned
+                next.biometricRegistrationError = nil
                 next.errorMessage = nil
             } catch {
                 next.errorMessage = error.localizedDescription
@@ -306,6 +319,7 @@ public struct ConnectionReducer: MviReducer {
                 )
                 next.pendingConfirmation = pending
                 next.pairingRetry = nil
+                next.biometricRegistrationError = nil
                 next.errorMessage = nil
                 if payload.bearerToken != nil, payload.pairingCode == nil {
                     next.hostEnvironment = .idle
@@ -358,16 +372,22 @@ public struct ConnectionReducer: MviReducer {
 
         case .scopeAccepted:
             guard next.stage == .scope else { return ReduceResult(state: next) }
+            next.biometricRegistrationError = nil
+            next.errorMessage = nil
             next.stage = .permissions
             return ReduceResult(state: next)
 
         case .biometricRegistration(let registered):
             next.biometricRegistered = registered
-            if registered { next.errorMessage = nil }
+            if registered {
+                next.biometricRegistrationError = nil
+                next.errorMessage = nil
+            }
             return ReduceResult(state: next)
 
         case .biometricRegistrationFailed(let message):
             next.biometricRegistered = false
+            next.biometricRegistrationError = message
             next.errorMessage = message
             return ReduceResult(state: next)
 
@@ -381,6 +401,7 @@ public struct ConnectionReducer: MviReducer {
             }
             next.stage = .connecting
             next.isPairing = true
+            next.biometricRegistrationError = nil
             next.errorMessage = nil
             return ReduceResult(state: next, effects: [.pairURI(pending.rawURI, attemptId: next.pairingAttemptId)])
 
@@ -389,6 +410,8 @@ public struct ConnectionReducer: MviReducer {
             next.pendingConfirmation = nil
             next.pairingRetry = nil
             next.hostEnvironment = .idle
+            next.biometricRegistrationError = nil
+            next.errorMessage = nil
             next.stage = .idle
             return ReduceResult(state: next)
 
@@ -397,6 +420,7 @@ public struct ConnectionReducer: MviReducer {
             next.pendingConfirmation = nil
             next.pairingRetry = nil
             next.hostEnvironment = .idle
+            next.biometricRegistrationError = nil
             next.stage = .idle
             next.errorMessage = nil
             return ReduceResult(state: next)
@@ -583,29 +607,30 @@ public struct ConnectionReducer: MviReducer {
         case .disconnectThisDevice:
             guard let active = next.activeProfile, next.canChangeProfiles else { return ReduceResult(state: next) }
             next.profileAction = .disconnect(active.id)
-            next.devicesError = nil
+            next.disconnectError = nil
             return ReduceResult(state: next, effects: [.disconnectCurrent(profileId: active.id)])
 
         case .disconnectFailed(let message):
             next.profileAction = nil
-            next.devicesError = message
+            next.disconnectError = message
             return ReduceResult(state: next)
 
         case .signOutThisDevice:
             guard let active = next.activeProfile, next.canChangeProfiles else { return ReduceResult(state: next) }
             next.isSigningOut = true
-            next.devicesError = nil
+            next.disconnectError = nil
             return ReduceResult(state: next, effects: [.signOutCurrent(profileId: active.id)])
 
         case .signOutFailed(let message):
             next.isSigningOut = false
-            next.devicesError = message
+            next.disconnectError = message
             return ReduceResult(state: next)
 
         case .disconnected(let id):
             let previousId = next.activeProfile?.id
             next.profileAction = nil
             next.isSigningOut = false
+            next.disconnectError = nil
             next.profiles.removeAll { $0.id == id }
             guard previousId == id else { return ReduceResult(state: next) }
             next.activeProfileId = next.profiles.first?.id
@@ -619,10 +644,12 @@ public struct ConnectionReducer: MviReducer {
         var next = state
         next.health = nil
         next.isCheckingHealth = false
+        next.biometricRegistrationError = nil
         next.errorMessage = nil
         next.requiresRepair = false
         next.devices = []
         next.devicesError = nil
+        next.disconnectError = nil
         next.serverPush = nil
         next.pushRegistration = .notRegistered
         guard let active = next.activeProfile else { return ReduceResult(state: next) }

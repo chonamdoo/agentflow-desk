@@ -372,6 +372,9 @@ struct HostSetupStatusSectionView: View {
                 Button(isLoading ? "확인 중..." : "다시 점검") {
                     Task { await load(refresh: true, expectedScope: scope) }
                 }
+                .font(AgentFlowFont.ui.weight(.medium))
+                .frame(minHeight: AgentFlowLayout.controlMinHeight)
+                .contentShape(Rectangle())
                 .disabled(isLoading || connection.state.workspace == nil)
                 .accessibilityIdentifier("setup-status-refresh")
             }
@@ -384,7 +387,7 @@ struct HostSetupStatusSectionView: View {
                 KeyValueCard(rows: [
                     ("전체 준비", status.isVerifiedReady ? "준비 완료" : "조치 필요"),
                     ("설정 완료", status.setupCompleted ? "예" : "아니오"),
-                    ("점검 시각", status.checkedAt)
+                    ("점검 시각", UserFacingCopy.formatIsoDateTimeKo(status.checkedAt))
                 ])
                 ForEach(status.checks) { check in
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
@@ -527,7 +530,7 @@ struct HarnessProgressSectionView: View {
                                     .foregroundStyle(palette.fg3)
                             }
                             if let observed = run.lastObservedAt {
-                                Text("최근 관측: \(observed.formatted(date: .abbreviated, time: .shortened))")
+                                Text("최근 관측: \(UserFacingCopy.formatDateTimeKo(observed, dateStyle: .abbreviated))")
                                     .font(AgentFlowFont.xxs)
                                     .foregroundStyle(palette.fg3)
                             }

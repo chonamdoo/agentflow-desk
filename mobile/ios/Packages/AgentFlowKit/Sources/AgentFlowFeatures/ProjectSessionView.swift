@@ -201,7 +201,12 @@ public struct ProjectSessionView: View {
 
                 let choiceSession = state.session ?? cachedSession
                 let choiceTurnInFlight = state.isTurnInFlight || (state.session == nil && cachedSession?.isActiveTurn == true)
-                let disconnected = connectionStore.map { $0.state.activeProfile == nil || $0.state.requiresRepair } ?? false
+                let connectionOffline = connectionStore.map {
+                    $0.state.activeProfile == nil
+                        || $0.state.requiresRepair
+                        || ($0.state.health == nil && !$0.state.isCheckingHealth && $0.state.errorMessage != nil)
+                } ?? false
+                let disconnected = connectionOffline || state.isOffline
                 let choiceBlocked = disconnected || sessionScope == nil || choiceSession?.isArchived == true || choiceTurnInFlight || state.isSending || state.isAwaitingReply
                 let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
                 questionCards(after: nil, state: state, isConnected: !disconnected)

@@ -1774,7 +1774,7 @@ public struct BotMemoryGraphSummary: Sendable, Equatable, Hashable {
             if let ref = note.scopeRef?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty {
                 scopeLabel = "범위 · \(ref)"
             } else {
-                scopeLabel = "봇 전용 · \(botId)"
+                scopeLabel = "봇 전용"
             }
             if seenScopes.insert(scopeLabel).inserted {
                 scopes.append(scopeLabel)
@@ -1833,12 +1833,18 @@ public struct BotMemoryGraphSummary: Sendable, Equatable, Hashable {
                 scopes.append(scopeLabel)
             }
             let isRevoked = !global.isActive
+            let sourceSessionLabel = UserFacingCopy.isOpaqueIdentifier(global.sourceSessionId)
+                ? "연결된 대화"
+                : "세션 \(global.sourceSessionId)"
+            let memoryTitle = UserFacingCopy.isOpaqueIdentifier(global.memoryId)
+                ? "승인된 기억"
+                : "기억 \(global.memoryId)"
             edges.append(
                 BotMemoryGraphEdge(
                     id: "global:\(global.memoryId)",
                     scopeLabel: scopeLabel,
-                    sourceLabel: "세션 \(global.sourceSessionId)",
-                    targetTitle: "기억 \(global.memoryId)",
+                    sourceLabel: sourceSessionLabel,
+                    targetTitle: memoryTitle,
                     injectionStateLabel: isRevoked ? "철회됨(재주입 차단)" : "승인 지속 기억",
                     tone: isRevoked ? .refusal : .done
                 )
@@ -1928,10 +1934,12 @@ public enum BotDashboardMemoryPolicy {
                     return "대시보드 미리보기 상태가 바뀌었습니다. 최신 상태를 다시 불러온 뒤 확정해 주세요."
                 case "draft_replace_requires_explicit_confirm":
                     return "작성 중인 초안을 덮어쓰려면 명시적 확인이 필요합니다."
+                case "note_forgotten", "invalid_note_status":
+                    return "이미 철회되었거나 바꿀 수 없는 기억입니다."
                 case "memory_revision_conflict", "revision_conflict", "stale_revision", "conflict", "http_409":
                     return "다른 기기나 턴에서 먼저 변경되었습니다. 최신 목록을 다시 불러와 확인해 주세요."
                 default:
-                    return message.isEmpty ? "요청이 거절되었습니다(\(code))." : message
+                    return UserFacingCopy.refusalMessageKo(code: code, fallback: message)
                 }
             case .transportFailure:
                 return "서버에 연결할 수 없습니다. 네트워크 상태를 확인한 뒤 다시 시도해 주세요."
@@ -1939,7 +1947,7 @@ public enum BotDashboardMemoryPolicy {
                 return domainError.userFacingMessageKo
             }
         }
-        return error.localizedDescription
+        return UserFacingCopy.errorMessageKo(error)
     }
 
     public static func isMemoryConflict(_ error: Error) -> Bool {

@@ -188,7 +188,10 @@ public enum SessionQuestionPhase: Sendable, Equatable, Hashable {
         case "invalid_question_answer", "invalid_runtime_response":
             return .failed("서버가 이 답을 받지 않았습니다. 답을 고쳐 다시 보내 주세요.")
         default:
-            return .failed(message)
+            if let code, !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .failed(UserFacingCopy.refusalMessageKo(code: code, fallback: message))
+            }
+            return .failed(UserFacingCopy.sanitizeRawMessageKo(message, defaultMessage: "답을 보내지 못했습니다."))
         }
     }
 }

@@ -44,7 +44,13 @@ public struct ApprovalDetailView: View {
                 if let approval = current {
                     content(approval, state: state, palette: palette)
                 } else if let message = state.settledMessage(for: approvalId) {
-                    InlineNotice(tone: .done, icon: "checkmark", title: "접수됨", detail: message)
+                    let denied = state.settledDecision(for: approvalId) == .deny
+                    InlineNotice(
+                        tone: denied ? .idle : .done,
+                        icon: denied ? "xmark.circle" : "checkmark",
+                        title: denied ? "거절됨" : "접수됨",
+                        detail: message
+                    )
                 } else if state.isLoading || requestedId != approvalId {
                     ProgressView()
                 } else {
@@ -208,8 +214,14 @@ public struct ApprovalDetailView: View {
 
             let phase = Self.phase(for: approval, state: state)
             if case .accepted = phase {
-                InlineNotice(tone: .done, icon: "checkmark", title: "접수됨", detail: state.acceptedMessages[approval.id] ?? "접수했습니다. 다음 상태에서 반영됩니다.")
-                ResultButton(title: "승인", phase: .awaitingSnapshot) {}
+                let denied = state.settledDecision(for: approval.id) == .deny
+                InlineNotice(
+                    tone: denied ? .idle : .done,
+                    icon: denied ? "xmark.circle" : "checkmark",
+                    title: denied ? "거절됨" : "접수됨",
+                    detail: state.acceptedMessages[approval.id] ?? (denied ? "요청을 거절했습니다. 다음 상태에서 반영됩니다." : "접수했습니다. 다음 상태에서 반영됩니다.")
+                )
+                ResultButton(title: denied ? "거절" : "승인", phase: .awaitingSnapshot) {}
             } else {
                 if case .refused(let code) = phase, let refusal = state.refusals[approval.id] {
                     RefusalNoticeBanner(
@@ -389,7 +401,7 @@ public struct ApprovalDetailView: View {
         facts.append(AuthorityFact(label: "영향", value: approval.reversible ? "되돌릴 수 있음" : "되돌릴 수 없음"))
         if let summary {
             facts.append(AuthorityFact(label: "요청 봇", value: summary.botName))
-            facts.append(AuthorityFact(label: "요청 시각", value: summary.createdAt.formatted(date: .abbreviated, time: .shortened)))
+            facts.append(AuthorityFact(label: "요청 시각", value: UserFacingCopy.formatDateTimeKo(summary.createdAt, dateStyle: .abbreviated)))
         }
         return facts
     }

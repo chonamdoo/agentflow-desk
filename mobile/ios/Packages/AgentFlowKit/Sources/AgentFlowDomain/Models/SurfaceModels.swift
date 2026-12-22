@@ -1063,6 +1063,17 @@ public struct RoomOwnerCard: Identifiable, Sendable, Equatable, Hashable, Codabl
         return .pending
     }
 
+    public var displayKindLabelKo: String {
+        if kind == .haltedLoop && UserFacingCopy.isManualHaltReason(reason) {
+            return "직접 멈춤"
+        }
+        return kind.labelKo
+    }
+
+    public var displayReasonKo: String? {
+        UserFacingCopy.roomHaltReasonLabelKo(reason)
+    }
+
     public func isActionable(at now: Date) -> Bool {
         !effectiveStatus(at: now).isSettled
     }
@@ -1390,6 +1401,10 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
             || normalizedState == "ESTOPPED"
     }
 
+    public var isManualHalt: Bool {
+        isHalted && UserFacingCopy.isManualHaltReason(haltReason)
+    }
+
     public var isHaltedBudget: Bool {
         normalizedState == "HALTED_BUDGET"
     }
@@ -1474,7 +1489,7 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     }
 
     public var metaLine: String {
-        "구성원 \(memberCount)명 · \(roomMode.labelKo) · \(UserFacingCopy.roomStateLabelKo(state))"
+        "구성원 \(memberCount)명 · \(roomMode.labelKo) · \(UserFacingCopy.roomStateLabelKo(state, haltReason: haltReason))"
     }
 
     public func applying(_ patch: RoomSummaryPatch) -> RoomSummary {
@@ -1822,9 +1837,9 @@ public struct PairedDevice: Identifiable, Sendable, Equatable, Hashable {
     public var scopeLabel: String? {
         guard let scope else { return nil }
         switch MobileScope(rawValue: scope) {
-        case .standard?: return "승인·검토 (\(scope))"
-        case .readonly?: return "보기만 (\(scope))"
-        case nil: return scope
+        case .standard?: return "승인·검토"
+        case .readonly?: return "보기 전용"
+        case nil: return "권한 확인 필요"
         }
     }
 }

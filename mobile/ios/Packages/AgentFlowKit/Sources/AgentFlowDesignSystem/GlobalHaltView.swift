@@ -85,6 +85,8 @@ public struct GlobalHaltView: View {
         .navigationTitle("전체 정지")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(palette.bg, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
         #endif
         .confirmationDialog("전체 정지를 해제할까요?", isPresented: $confirmingIntent, titleVisibility: .visible) {
             Button("멈춤 해제 진행") {

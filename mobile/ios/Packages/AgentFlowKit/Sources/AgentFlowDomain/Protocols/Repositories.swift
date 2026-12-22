@@ -69,10 +69,28 @@ public enum DomainError: Error, LocalizedError, Sendable, Equatable {
 
     public var userFacingMessageKo: String {
         switch self {
+        case .noActiveProfile:
+            return "연결된 Desk 호스트가 없습니다."
+        case .keychainLocked:
+            return "기기 잠금 해제가 필요합니다. 잠금을 해제한 뒤 다시 시도하세요."
+        case .biometricRequired:
+            return "이 작업은 Face ID 확인이 필요합니다."
+        case .biometricFailed(let reason):
+            return UserFacingCopy.sanitizeRawMessageKo(reason, defaultMessage: "Face ID 확인을 완료하지 못했습니다.")
+        case .actionForbiddenOnMobile:
+            return "이 기기에서는 이 작업을 할 수 없습니다."
+        case .approvalExpired:
+            return "확인 유효 시간이 지나 처리할 수 없습니다."
         case .serverRefused(let code, let message):
             return UserFacingCopy.refusalMessageKo(code: code, fallback: message)
-        default:
-            return errorDescription ?? "요청을 처리하지 못했습니다."
+        case .networkFailure(let message):
+            return UserFacingCopy.sanitizeRawMessageKo(message, defaultMessage: "네트워크 오류로 요청을 처리하지 못했습니다.")
+        case .transportFailure(let kind, _):
+            return UserFacingCopy.transportErrorMessageKo(kind)
+        case .unauthorized:
+            return "인증이 필요합니다. 기기를 다시 연결해 주세요."
+        case .invalidInput(let message):
+            return UserFacingCopy.sanitizeRawMessageKo(message, defaultMessage: "입력 내용을 확인해 주세요.")
         }
     }
 }

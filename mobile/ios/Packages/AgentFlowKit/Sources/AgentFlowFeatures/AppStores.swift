@@ -484,8 +484,9 @@ public final class AppStores {
         self.board = board
         access.onRevoke = { [weak inbox, weak board] error in
             if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
-            inbox?.send(.accessLost(error.localizedDescription))
-            board?.send(.approvalAccessLost(error.localizedDescription))
+            let message = Self.errorMessage(error)
+            inbox?.send(.accessLost(message))
+            board?.send(.approvalAccessLost(message))
         }
 
         let checklistEpoch = checklistConnection
@@ -520,21 +521,21 @@ public final class AppStores {
                     } catch {
                         guard botConnectionIsCurrent() else { return }
                         notifyIfUnauthorized(error)
-                        dispatch(.loadFailed(error.localizedDescription))
+                        dispatch(.loadFailed(Self.errorMessage(error)))
                     }
                 case .fetchRooms:
                     do {
                         dispatch(.roomsLoaded(try await botRepo.fetchRooms()))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.detailFailed("룸을 불러오지 못했습니다: \(error.localizedDescription)"))
+                        dispatch(.detailFailed("룸을 불러오지 못했습니다: \(Self.errorMessage(error))"))
                     }
                 case .fetchDeliverables(let botId):
                     do {
                         dispatch(.deliverablesLoaded(try await botRepo.fetchDeliverables(botId: botId)))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.detailFailed("산출물을 불러오지 못했습니다: \(error.localizedDescription)"))
+                        dispatch(.detailFailed("산출물을 불러오지 못했습니다: \(Self.errorMessage(error))"))
                     }
                 case .fetchBotDetail(let botId):
                     guard botConnectionIsCurrent() else { return }
@@ -545,14 +546,14 @@ public final class AppStores {
                     } catch {
                         guard botConnectionIsCurrent() else { return }
                         notifyIfUnauthorized(error)
-                        dispatch(.detailFailed("봇 상세 정보를 불러오지 못했습니다: \(error.localizedDescription)"))
+                        dispatch(.detailFailed("봇 상세 정보를 불러오지 못했습니다: \(Self.errorMessage(error))"))
                     }
                 case .fetchRunDiff(let runId):
                     do {
                         dispatch(.diffLoaded(try await botRepo.fetchRunDiff(runId: runId)))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.detailFailed("Diff를 불러오지 못했습니다: \(error.localizedDescription)"))
+                        dispatch(.detailFailed("Diff를 불러오지 못했습니다: \(Self.errorMessage(error))"))
                     }
                 case .dispatchPrompt(let botId, let prompt, let conversationId, let model, let attachments, let deepDrill):
                     do {
@@ -1033,20 +1034,12 @@ public final class AppStores {
                     } catch {
                         notifyIfUnauthorized(error)
                         if case DomainError.serverRefused(let code, _) = error {
-                            if code == "card_already_settled" || code == "http_409" {
-                                dispatch(.ownerCardCommitSettledRemotely(cardId: cardId, status: .committed, message: "이미 처리된 카드입니다.", roomId: roomId))
-                                return
-                            }
                             if code == "card_expired" || code == "http_410" {
                                 dispatch(.ownerCardCommitSettledRemotely(cardId: cardId, status: .expired, message: "만료된 카드입니다.", roomId: roomId))
                                 return
                             }
                         }
                         if case DomainError.networkFailure(let message) = error {
-                            if message == "HTTP 409" {
-                                dispatch(.ownerCardCommitSettledRemotely(cardId: cardId, status: .committed, message: "이미 처리된 카드입니다.", roomId: roomId))
-                                return
-                            }
                             if message == "HTTP 410" {
                                 dispatch(.ownerCardCommitSettledRemotely(cardId: cardId, status: .expired, message: "만료된 카드입니다.", roomId: roomId))
                                 return
@@ -1688,10 +1681,7 @@ public final class AppStores {
     }
 
     private static func errorMessage(_ error: Error) -> String {
-        if let domainError = error as? DomainError {
-            return domainError.userFacingMessageKo
-        }
-        return error.localizedDescription
+        UserFacingCopy.errorMessageKo(error)
     }
 
     private static func homeProjectRequestErrorMessage(_ error: Error) -> String {
@@ -1703,7 +1693,7 @@ public final class AppStores {
                 return domainError.userFacingMessageKo
             }
         }
-        return error.localizedDescription
+        return UserFacingCopy.errorMessageKo(error)
     }
 
     static func roomPostFailure(_ error: Error, roomId: String) -> RoomDetailIntent {
@@ -1756,10 +1746,10 @@ public final class AppStores {
             case .success:
                 connection.send(.biometricRegistration(true))
             case .failure(let error):
-                connection.send(.biometricRegistrationFailed(error.localizedDescription))
+                connection.send(.biometricRegistrationFailed(Self.errorMessage(error)))
             }
         } catch {
-            connection.send(.biometricRegistrationFailed(error.localizedDescription))
+            connection.send(.biometricRegistrationFailed(Self.errorMessage(error)))
         }
     }
 
@@ -1794,7 +1784,7 @@ public final class AppStores {
     private func pushTokenArrived(_ result: Result<String, DomainError>) {
         switch result {
         case .success(let token): registerPush(token: token)
-        case .failure(let error): connection.send(.pushRegistration(.failed(error.localizedDescription)))
+        case .failure(let error): connection.send(.pushRegistration(.failed(Self.errorMessage(error))))
         }
     }
 
@@ -1813,9 +1803,9 @@ public final class AppStores {
 
     private static func refusal(_ error: Error) -> (code: String?, message: String) {
         if case DomainError.serverRefused(let code, let message) = error {
-            return (code, message)
+            return (code, UserFacingCopy.refusalMessageKo(code: code, fallback: message))
         }
-        return (nil, error.localizedDescription)
+        return (nil, Self.errorMessage(error))
     }
 
     static func makeHaltStore(
@@ -1834,27 +1824,27 @@ public final class AppStores {
                 case .fetchEstop:
                     do {
                         dispatch(.updated(try await estopRepo.fetchEstopState()))
-                        onStatusChange()
+                        if scope.isCurrent { onStatusChange() }
                     } catch DomainError.noActiveProfile {
                         return
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.failed("정지 상태를 확인하지 못했습니다: \(error.localizedDescription)"))
+                        dispatch(.failed("정지 상태를 확인하지 못했습니다: \(Self.errorMessage(error))"))
                     }
                 case .engageEstop(let reason):
                     do {
                         dispatch(.updated(try await haltUseCase.engage(reason: reason)))
-                        onStatusChange()
+                        if scope.isCurrent { onStatusChange() }
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.failed(error.localizedDescription))
+                        dispatch(.failed(Self.errorMessage(error)))
                     }
                 case .releaseEstop:
                     do {
                         dispatch(.updated(try await haltUseCase.release()))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.failed(error.localizedDescription))
+                        dispatch(.failed(Self.errorMessage(error)))
                     }
                 }
             }
@@ -1876,7 +1866,7 @@ public final class AppStores {
                 case .fetchHostStatus:
                     do {
                         dispatch(.statusLoaded(try await hostModeRepo.fetchHostStatus()))
-                        onStatusChange()
+                        if scope.isCurrent { onStatusChange() }
                     } catch {
                         notifyIfUnauthorized(error)
                         let (code, message) = refusal(error)
@@ -1897,7 +1887,7 @@ public final class AppStores {
 
     public static func makeProjectSessionStore(
         projectRepo: any ProjectRepository,
-        currentHost: @escaping @MainActor () -> String? = { nil },
+        currentHost: @escaping @MainActor () -> String? = { "default" },
         notifyIfUnauthorized: @escaping @MainActor (Error) -> Void = { _ in },
         onClearRealtimeConnectionId: @escaping @Sendable () -> Void = {}
     ) -> ProjectSessionStore {
@@ -2139,14 +2129,14 @@ public final class AppStores {
                         _ = try await connectionRepo.selectProfile(id: id)
                         dispatch(.profileSelected(id))
                     } catch {
-                        dispatch(.profileActionFailed("컴퓨터를 전환하지 못했습니다: \(error.localizedDescription)"))
+                        dispatch(.profileActionFailed("컴퓨터를 전환하지 못했습니다: \(Self.errorMessage(error))"))
                     }
                 case .removeProfile(let id):
                     do {
                         try await connectionRepo.deleteProfile(id: id)
                         dispatch(.profileDeleted(id, activeId: await connectionRepo.activeProfile()?.id))
                     } catch {
-                        dispatch(.profileActionFailed("컴퓨터를 삭제하지 못했습니다: \(error.localizedDescription)"))
+                        dispatch(.profileActionFailed("컴퓨터를 삭제하지 못했습니다: \(Self.errorMessage(error))"))
                     }
                 case .probeHealth(let profile):
                     do {
@@ -2154,7 +2144,7 @@ public final class AppStores {
                     } catch DomainError.unauthorized {
                         dispatchForHost(.sessionUnauthorized)
                     } catch {
-                        dispatchForHost(.healthFailed(error.localizedDescription))
+                        dispatchForHost(.healthFailed(Self.errorMessage(error)))
                     }
                 case .fetchDevices:
                     do {
@@ -2172,7 +2162,7 @@ public final class AppStores {
                     } catch DomainError.unauthorized {
                         dispatchForHost(.sessionUnauthorized)
                     } catch {
-                        dispatchForHost(.devicesFailed(error.localizedDescription))
+                        dispatchForHost(.devicesFailed(Self.errorMessage(error)))
                     }
                 case .fetchHostEnvironment(let url, let attemptId):
                     do {
@@ -2190,7 +2180,7 @@ public final class AppStores {
                         } catch DomainError.unauthorized {
                             dispatchForHost(.sessionUnauthorized)
                         } catch {
-                            dispatchForHost(.pushRegistration(.failed(error.localizedDescription)))
+                            dispatchForHost(.pushRegistration(.failed(Self.errorMessage(error))))
                         }
                     } else if await NotificationPermission.isAuthorized() {
                         await MainActor.run {
@@ -2203,7 +2193,7 @@ public final class AppStores {
                         try await connectionRepo.deleteProfile(id: profileId)
                         dispatch(.disconnected(profileId))
                     } catch {
-                        dispatch(.disconnectFailed("연결을 해제하지 못했습니다: \(error.localizedDescription)"))
+                        dispatch(.disconnectFailed("연결을 해제하지 못했습니다: \(Self.errorMessage(error))"))
                     }
                 case .signOutCurrent(let profileId):
                     do {
@@ -2221,7 +2211,7 @@ public final class AppStores {
                         try await connectionRepo.deleteProfile(id: profileId)
                         dispatch(.disconnected(profileId))
                     } catch {
-                        dispatch(.signOutFailed("로그아웃하지 못했습니다: \(error.localizedDescription)"))
+                        dispatch(.signOutFailed("로그아웃하지 못했습니다: \(Self.errorMessage(error))"))
                     }
                 }
             }
@@ -2232,7 +2222,7 @@ public final class AppStores {
 
     public static func makeAccountFailoverStore(
         accountFailoverRepo: any AccountFailoverRepository,
-        currentHost: @escaping @MainActor () -> String? = { nil },
+        currentHost: @escaping @MainActor () -> String? = { "default" },
         notifyIfUnauthorized: @escaping @MainActor (Error) -> Void = { _ in }
     ) -> AccountFailoverStore {
         @MainActor final class FetchBox { var activeFetch: Task<Void, Never>? }
@@ -2274,7 +2264,7 @@ public final class AppStores {
             } catch DomainError.unauthorized {
                 send(.sessionUnauthorized)
             } catch {
-                send(.pushRegistration(.failed(error.localizedDescription)))
+                send(.pushRegistration(.failed(Self.errorMessage(error))))
             }
         }
     }
