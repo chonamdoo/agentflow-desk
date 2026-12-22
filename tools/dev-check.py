@@ -63,14 +63,14 @@ RUST_SLOT_CPUS = 4
 RUST_SLOT_BYTES = 10 * 2**30
 SYSTEM_BYTES = 8 * 2**30
 
-RUST_TARGETS = ("server-rs/target", "experiments/desk-gpui/target")
-CARGO_TAG = b"Signature: 8a477f597d28d172789f06886806bc55"
-USE_LOCK = "af-dev-check.lock"
-TRASH = "af-dev-check-trash"
+GALLERY_TARGET = "experiments/desk-gpui/target/gallery"
+RUST_TARGETS = ("server-rs/target", "experiments/desk-gpui/target",
+                f"{GALLERY_TARGET}/observe-target", f"{GALLERY_TARGET}/base-observe-target")
+CACHE_FOLDERS = (".fingerprint", "incremental", "deps", "build")
 SWEEP_EVERY = 1800
-TARGET_IDLE = 12 * 3600
-TARGET_GRACE = 3600
-TARGET_BUDGET = 100 * 2**30
+CACHE_IDLE = 12 * 3600
+CACHE_GRACE = 3600
+CACHE_BUDGET = 100 * 2**30
 
 
 def rust_slots(cpus, memory):
@@ -167,193 +167,149 @@ def git(*args, feed=b""):
     return done.returncode, done.stdout
 
 
-def git_path(root, *args):
-    code, out = git("-C", str(root), "rev-parse", "--path-format=absolute", *args)
-    return None if code else Path(os.path.realpath(os.fsdecode(out.rstrip(b"\n"))))
+def common_git_dir():
+    code, out = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    return None if code else Path(os.fsdecode(out.rstrip(b"\n")))
 
 
-def stamp(handle):
-    handle.seek(0)
-    handle.write(b"%d" % time.time())
-
-
-def hold_targets(stack, deadline):
-    folder = git_path(ROOT, "--git-dir")
-    if folder is None:
-        return
-    try:
-        handle = stack.enter_context(lock_file(folder / USE_LOCK))
-    except OSError:
-        return
-    acquire_blocking(handle, fcntl.LOCK_SH, "build-folder", deadline)
-    stamp(handle)
-    stack.callback(stamp, handle)
-
-
-def linked_git_dir(root, common):
-    folder = git_path(root, "--git-dir")
-    if folder is None or folder.parent != common / "worktrees" or (folder / "locked").exists():
-        return None
-    owner = os.fsdecode((folder / "gitdir").read_bytes().rstrip(b"\n"))
-    return folder if os.path.realpath(owner) == os.path.realpath(root / ".git") else None
-
-
-def linked_worktrees(common):
+def linked_worktrees():
     code, out = git("worktree", "list", "--porcelain", "-z")
-    paths = [Path(os.fsdecode(block.split(b"\0")[0][len(b"worktree "):]))
-             for block in ([] if code else out.split(b"\0\0")) if block]
-    return [path for path in paths if path.is_dir() and linked_git_dir(path, common)]
+    found = []
+    for block in [] if code else out.split(b"\0\0"):
+        fields = block.split(b"\0")
+        path = Path(os.fsdecode(fields[0][len(b"worktree "):]))
+        if block and (path / ".git").is_file() and not any(field.split(b" ")[0] == b"locked" for field in fields):
+            found.append(path)
+    return found
 
 
-def cargo_target(root, name):
-    target = Path(os.path.realpath(root)) / name
-    if os.path.realpath(target) != str(target) or not target.is_dir():
-        return None
+def cache_profiles(root):
+    root = Path(os.path.realpath(root))
+    folders = [root / name / profile for name in RUST_TARGETS for profile in ("debug", "release")]
+    return [folder for folder in folders
+            if os.path.realpath(folder) == str(folder) and (folder / ".cargo-lock").is_file()]
+
+
+def caches(profile):
+    return [profile / name for name in CACHE_FOLDERS if (profile / name).is_dir()]
+
+
+def last_use(profile):
+    return max(path.stat().st_mtime for path in [profile, *caches(profile)])
+
+
+def mark_used(directory):
     try:
-        tagged = (target / "CACHEDIR.TAG").read_bytes().startswith(CARGO_TAG)
-    except FileNotFoundError:
-        return None
-    code, kept = git("-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "--", name)
-    return target if tagged and not code and not kept else None
+        os.utime(ROOT / (directory or "") / "target/debug")
+    except OSError:
+        pass
 
 
-def newest_folder(folder, depth=4):
-    newest = os.stat(folder).st_mtime
-    if depth:
-        for entry in os.scandir(folder):
-            if entry.is_dir(follow_symlinks=False):
-                newest = max(newest, newest_folder(entry.path, depth - 1))
-    return newest
+def disk_bytes(folders):
+    if not folders:
+        return 0
+    done = subprocess.run(["du", "-sk", "--", *map(str, folders)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return sum(int(line.split(b"\t")[0]) for line in done.stdout.splitlines()) * 1024
 
 
-def last_use(folder, target):
-    try:
-        stamped = int((folder / USE_LOCK).read_bytes() or 0)
-    except FileNotFoundError:
-        stamped = 0
-    return max(stamped, newest_folder(target))
-
-
-def disk_bytes(targets):
-    if not targets:
-        return {}
-    done = subprocess.run(["du", "-sk", "--", *map(str, targets)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    rows = (line.split(b"\t", 1) for line in done.stdout.splitlines())
-    return {Path(os.fsdecode(path)): int(size) * 1024 for size, path in rows}
-
-
-def running_paths():
+def process_paths():
     done = subprocess.run(["lsof", "-nP", "-a", "-u", str(os.getuid()), "-d", "cwd,txt", "-F0pcfn"],
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    builds, programs, seen = [], [], False
-    command = kind = b""
+    programs, builders = [], {}
+    pid = command = kind = ""
+    seen = False
     for field in done.stdout.split(b"\0"):
-        field = field.lstrip(b"\n")
-        tag, value = field[:1], field[1:]
-        if tag == b"p":
-            seen = seen or value == str(os.getpid()).encode()
-        elif tag == b"c":
+        text = os.fsdecode(field.lstrip(b"\n"))
+        tag, value = text[:1], text[1:]
+        if tag == "p":
+            pid = value
+            seen = seen or value == str(os.getpid())
+        elif tag == "c":
             command = value
-        elif tag == b"f":
+        elif tag == "f":
             kind = value
-        elif tag == b"n" and kind == b"txt":
-            programs.append(os.fsdecode(value))
-        elif tag == b"n" and command.startswith((b"cargo", b"rustc")):
-            builds.append(os.fsdecode(value))
+        elif tag == "n" and kind == "txt":
+            programs.append(value)
+        elif tag == "n" and command.startswith(("cargo", "rustc")):
+            builders[pid] = value
     if not seen:
         raise OSError("lsof did not list this process")
-    return builds, programs
+    if builders:
+        done = subprocess.run(["ps", "-ww", "-o", "pid=,command=", "-p", ",".join(builders)], stdout=subprocess.PIPE)
+        for line in done.stdout.splitlines():
+            pid, *words = os.fsdecode(line).split()
+            programs += [os.path.realpath(os.path.join(builders[pid], word.split("=")[-1]))
+                         for word in words if "/" in word]
+    return programs, list(builders.values())
 
 
-def cargo_idle(stack, target):
-    for path in target.glob("*/.cargo-lock"):
+def clean_profile(root, profile, idle):
+    with lock_file(profile / ".cargo-lock", create=False) as handle:
         try:
-            fcntl.flock(stack.enter_context(lock_file(path, create=False)), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return False
-    return True
-
-
-def discard(root, name, common, running, idle):
-    with ExitStack() as stack:
-        folder = linked_git_dir(root, common)
-        if folder is None:
-            return False
-        try:
-            fcntl.flock(stack.enter_context(lock_file(folder / USE_LOCK)), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return False
-        target = cargo_target(root, name)
-        if target is None or time.time() - last_use(folder, target) <= idle:
-            return False
-        builds, programs = running
-        if (any(covers(os.path.realpath(root), path) for path in builds)
-                or any(covers(str(target), path) for path in programs) or not cargo_idle(stack, target)):
-            return False
-        (folder / TRASH).mkdir(exist_ok=True)
-        os.rename(target, folder / TRASH / str(time.time_ns()))
-        return True
+            return
+        if root not in linked_worktrees() or time.time() - last_use(profile) <= idle:
+            return
+        programs, folders = process_paths()
+        checkout = os.path.realpath(root)
+        if any(covers(checkout, path) for path in folders) or any(
+                covers(str(profile), path) or covers(checkout, path) and path.endswith("/Cargo.toml") for path in programs):
+            return
+        for folder in caches(profile):
+            shutil.rmtree(folder)
 
 
 def sweep_report(**fields):
     print(json.dumps({"event": "af-dev-check-sweep", "timestamp": int(time.time()), **fields}), flush=True)
 
 
-def attempt(path, action, *args):
-    try:
-        return action(*args)
-    except (OSError, ValueError) as exc:
-        sweep_report(skipped=str(path), error=str(exc))
-        return None
-
-
 def sweep():
-    common = git_path(ROOT, "--git-common-dir")
+    common = common_git_dir()
     if common is None:
-        return
+        raise ValueError("sweep needs a Git repository")
     with lock_file(common / "af-dev-check-sweep.lock") as gate:
         try:
             fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            sweep_report(skipped="another sweep is running")
             return
-        now = time.time()
-        gate.seek(0)
-        if now - float(gate.read() or 0) < SWEEP_EVERY:
-            return
-        stamp(gate)
-        roots = linked_worktrees(common)
-        targets = {}
-        for root in roots:
-            for name in RUST_TARGETS:
-                target = attempt(root / name, cargo_target, root, name)
-                used = target and attempt(target, last_use, linked_git_dir(root, common) or common, target)
-                if used is not None:
-                    targets[target] = used, root, name
-        sizes = disk_bytes(targets)
-        total, freed, running = sum(sizes.values()), 0, None
-        for target, (used, root, name) in sorted(targets.items(), key=lambda item: item[1][0]):
-            idle = TARGET_GRACE if total > TARGET_BUDGET else TARGET_IDLE
-            if now - used <= idle:
+        os.utime(gate.fileno())
+        found, freed = [], 0
+        for root in linked_worktrees():
+            for profile in cache_profiles(root):
+                try:
+                    found.append((last_use(profile), root, profile, disk_bytes(caches(profile))))
+                except OSError as exc:
+                    sweep_report(skipped=str(profile), error=str(exc))
+        total = sum(size for *_, size in found)
+        for used, root, profile, size in sorted(found):
+            idle = CACHE_GRACE if total > CACHE_BUDGET else CACHE_IDLE
+            if not size or time.time() - used <= idle:
                 continue
-            running = running or running_paths()
-            if attempt(target, discard, root, name, common, running, idle):
-                total -= sizes.get(target, 0)
-                freed += sizes.get(target, 0)
-        for root in roots:
-            trash = (linked_git_dir(root, common) or common) / TRASH
-            if trash.is_dir():
-                attempt(trash, shutil.rmtree, trash)
-        if freed:
-            sweep_report(freed_bytes=freed, kept_bytes=total)
+            try:
+                clean_profile(root, profile, idle)
+            except OSError as exc:
+                sweep_report(skipped=str(profile), error=str(exc))
+            left = disk_bytes(caches(profile))
+            total -= size - left
+            freed += size - left
+        sweep_report(freed_bytes=freed, kept_bytes=total)
 
 
 def start_sweep():
-    common = git_path(ROOT, "--git-common-dir")
+    common = common_git_dir()
     if common is None:
         return
     try:
+        if time.time() - (common / "af-dev-check-sweep.lock").stat().st_mtime < SWEEP_EVERY:
+            return
+    except FileNotFoundError:
+        pass
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    try:
         with open(common / "af-dev-check-sweep.log", "ab") as log:
-            subprocess.Popen([sys.executable, str(ROOT / "tools" / "dev-check.py"), "sweep"], cwd=common,
+            subprocess.Popen([sys.executable, str(ROOT / "tools" / "dev-check.py"), "sweep"], cwd=common, env=env,
                              stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
     except OSError as exc:
         print(f"dev-check: build folder sweep not started: {exc}", file=sys.stderr)
@@ -761,8 +717,6 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                     spent.append(waited)
                 report(task=task, lane=lane, cached=True, exit=0, wait_s=waited)
                 return 0
-            if lane == "rust":
-                hold_targets(stack, start + wait)
             level, shared = admit(stack, folder, lane, parallel, start + wait)
         except TimeoutError as exc:
             report(task=task, waiting_for=str(exc), wait_s=round(time.monotonic() - start, 3), exit=75)
@@ -780,6 +734,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
            wait_s=round(admitted - start, 3), run_s=round(time.monotonic() - admitted, 3),
            cpu_s=cpu, max_rss_bytes=rss)
     if lane == "rust":
+        mark_used(directory)
         start_sweep()
     return code
 
