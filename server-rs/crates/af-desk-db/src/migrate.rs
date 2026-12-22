@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
+use std::time::Duration;
 
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -12,6 +13,14 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 const AF_DELEGATION_APPROVALS_MIGRATION: &str = "20261126121645_af_delegation_approvals_run_step";
+const RETIRED_MIGRATIONS: &[&str] = &[
+    "20261122163108_af_project_bindings",
+    "20261122163913_snapshot_pagination_indexes",
+    "20261123005307_af_session_fields",
+    "20261124183124_p4_p45_bot_platform",
+    "20261217100000_provider_account_key_generations",
+    "20261217110000_provider_account_key_registration_ids",
+];
 const AF_DELEGATION_APPROVALS_MILLIS: i64 = 1_795_695_405_000;
 
 #[derive(Debug, Error)]
@@ -24,6 +33,11 @@ pub enum DbError {
     Json(#[from] serde_json::Error),
     #[error("drizzle migrations directory not found")]
     MigrationsNotFound,
+    #[error(
+        "database was created by a newer or different server version (unknown migrations: {0}); \
+         use that server version or restore a matching backup"
+    )]
+    UnknownMigrations(String),
     #[error("foreign key check failed after migrations: {0}")]
     ForeignKeyCheck(String),
     #[error("not found: {code}: {message}")]
@@ -202,6 +216,7 @@ pub(crate) fn apply_migrations_to_staging_conn(
         "PRAGMA foreign_keys = OFF;
          PRAGMA busy_timeout = 5000;",
     )?;
+    reject_unknown_migrations(conn, migrations_dir)?;
     migrate_directory(conn, migrations_dir)?;
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
@@ -216,6 +231,8 @@ pub(crate) fn init_connection(
     migrations_dir: Option<&Path>,
     data_dir: Option<&Path>,
 ) -> Result<bool, DbError> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    reject_unknown_migrations(conn, migrations_dir)?;
     configure_connection(conn)?;
     migrate_directory(conn, migrations_dir)?;
     finish_connection(conn, data_dir)
@@ -241,6 +258,38 @@ fn configure_connection(conn: &Connection) -> Result<(), DbError> {
     )?;
 
     Ok(())
+}
+
+fn reject_unknown_migrations(
+    conn: &Connection,
+    migrations_dir: Option<&Path>,
+) -> Result<(), DbError> {
+    if !has_table(conn, "__drizzle_migrations")?
+        || !table_columns(conn, "__drizzle_migrations")?.contains("name")
+    {
+        return Ok(());
+    }
+    let mut unknown: Vec<(String, String)> = conn
+        .prepare("SELECT name, hash FROM __drizzle_migrations WHERE name IS NOT NULL ORDER BY id")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let dir = find_migrations_dir(migrations_dir)?;
+    unknown.retain(|(name, _)| {
+        !RETIRED_MIGRATIONS.contains(&name.as_str())
+            && !dir.join(name).join("migration.sql").is_file()
+    });
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    for migration in read_migrations(&dir)? {
+        let hash = sha256_hex(migration?.sql.as_bytes());
+        unknown.retain(|(_, applied)| *applied != hash);
+    }
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = unknown.into_iter().map(|(name, _)| name).collect();
+    Err(DbError::UnknownMigrations(names.join(", ")))
 }
 
 fn migrate_directory(conn: &Connection, migrations_dir: Option<&Path>) -> Result<(), DbError> {
