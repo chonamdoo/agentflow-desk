@@ -31,6 +31,23 @@ export const enShell = {
   "nav.filterProjects": "Filter projects",
   "nav.showProjects": "View all {count} projects",
   "nav.foldProjects": "Collapse projects",
+  "hostHold.title": "Stopped after the computer restarted",
+  "hostHold.body":
+    "Check it and start again. Until then, no new tasks, bots or schedules start. You can still read, cancel and approve.",
+  "hostHold.fold": "Leave it stopped",
+  "hostHold.unfold": "Show more",
+  "hostHold.resume": "Start again",
+  "hostHold.resuming": "Starting again…",
+  "hostHold.resumed":
+    "Asked the server to start again. The connection drops for a moment while it restarts.",
+  "hostHold.resumeError": "Couldn't start again",
+  "hostHold.lockedTitle": "Read-only for now",
+  "hostHold.lockedBody":
+    "This storage belongs to another computer. You can't unlock it here. Retire the original computer, then run this in the remote computer's terminal:",
+  "hostHold.originalId": "original instance ID",
+  "hostHold.checkingTitle": "Checking the data that was moved here",
+  "hostHold.checkingBody":
+    "It is read-only for now. To finish, run these in order in the remote computer's terminal:",
   "ambient.actions": "Workspace menu",
   "nav.botsAndRooms": "My bots and groups",
   "nav.pinned": "Pinned",

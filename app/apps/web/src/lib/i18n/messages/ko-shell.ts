@@ -36,6 +36,22 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "nav.filterProjects": "목록 필터",
   "nav.showProjects": "전체 {count}개 보기",
   "nav.foldProjects": "목록 접기",
+  "hostHold.title": "컴퓨터를 다시 켠 뒤 멈춰 있어요",
+  "hostHold.body":
+    "확인하고 다시 시작하세요. 그동안 새 작업, 봇, 예약은 시작하지 않아요. 내용 보기, 취소, 승인은 할 수 있어요.",
+  "hostHold.fold": "멈춘 채로 두기",
+  "hostHold.unfold": "펼치기",
+  "hostHold.resume": "다시 시작",
+  "hostHold.resuming": "다시 시작하는 중…",
+  "hostHold.resumed": "다시 시작을 요청했어요. 서버가 새로 켜지는 동안 연결이 잠깐 끊겨요.",
+  "hostHold.resumeError": "다시 시작하지 못했어요",
+  "hostHold.lockedTitle": "읽기만 할 수 있어요",
+  "hostHold.lockedBody":
+    "저장 공간이 다른 컴퓨터의 것이에요. 여기서는 풀 수 없어요. 원래 컴퓨터를 없앤 뒤 원격 컴퓨터의 터미널에서 실행하세요:",
+  "hostHold.originalId": "원래 컴퓨터 번호",
+  "hostHold.checkingTitle": "옮겨 온 데이터를 확인하고 있어요",
+  "hostHold.checkingBody":
+    "지금은 읽기만 할 수 있어요. 원격 컴퓨터의 터미널에서 차례로 실행하면 끝나요:",
   "ambient.actions": "작업 공간 메뉴",
   "nav.botsAndRooms": "내 봇과 그룹",
   "nav.pinned": "고정됨",
