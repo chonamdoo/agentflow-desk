@@ -970,10 +970,7 @@ impl AutomationsPane {
                                 pane.adopt_latest(fresh);
                             }
                             Err((true, _)) => {
-                                pane.close_editor();
-                                pane.error_message =
-                                    Some("자동화가 삭제되어 목록을 새로 고쳤습니다.".to_string());
-                                pane.reload(cx);
+                                pane.leave_deleted(cx);
                             }
                             Err((false, err)) => {
                                 pane.error_message = Some(err);
@@ -986,6 +983,12 @@ impl AutomationsPane {
             .detach();
         }
         cx.notify();
+    }
+
+    fn leave_deleted(&mut self, cx: &mut Context<Self>) {
+        self.close_editor();
+        self.reload(cx);
+        self.error_message = Some("자동화가 삭제되어 목록을 새로 고쳤습니다.".to_string());
     }
 
     fn close_editor(&mut self) {
@@ -1108,6 +1111,9 @@ impl AutomationsPane {
                                 .to_string(),
                             );
                             pane.reload(cx);
+                        }
+                        Err(err) if still_open && is_not_found_error(&err) => {
+                            pane.leave_deleted(cx);
                         }
                         Err(err) => pane.error_message = Some(err.to_string()),
                     }

@@ -375,6 +375,33 @@ async fn edits_from_elsewhere_survive(screen: &Screen<'_>, cx: &mut AsyncApp) {
     screen.remove(&seeded.id);
 }
 
+async fn deleted_elsewhere_is_explained(screen: &Screen<'_>, cx: &mut AsyncApp) {
+    for delete_before_opening in [true, false] {
+        let seeded = screen.seed(cron_trigger(), session_action());
+        if delete_before_opening {
+            screen.remove(&seeded.id);
+            screen.act(cx, |pane, _, cx| pane.open_edit_editor(&seeded, cx));
+        } else {
+            screen.open(cx, &seeded.id).await;
+            screen.remove(&seeded.id);
+            screen.retype(cx, AutoField::Name, "before", "after");
+            screen.act(cx, |pane, _, cx| pane.save_editor(cx));
+        }
+        screen
+            .wait(cx, "the deletion to be explained", |pane| {
+                !pane.busy
+                    && !pane.loading
+                    && !pane.editor_open
+                    && pane.automations.is_empty()
+                    && pane
+                        .error_message
+                        .as_deref()
+                        .is_some_and(|text| text.contains("삭제되어"))
+            })
+            .await;
+    }
+}
+
 async fn create_toggle_and_delete_still_work(screen: &Screen<'_>, cx: &mut AsyncApp) {
     screen.act(cx, |pane, _, cx| pane.open_create_editor(cx));
     screen.retype(cx, AutoField::Name, "", "made here");
@@ -468,6 +495,7 @@ pub(super) async fn verify(
     edits_change_only_what_was_touched(&screen, cx).await;
     trigger_changes_only_when_its_kind_is_picked(&screen, cx).await;
     edits_from_elsewhere_survive(&screen, cx).await;
+    deleted_elsewhere_is_explained(&screen, cx).await;
     create_toggle_and_delete_still_work(&screen, cx).await;
     println!("automation_edit_journey: PASSED");
 }
