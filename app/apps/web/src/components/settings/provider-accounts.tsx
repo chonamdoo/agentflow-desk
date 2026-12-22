@@ -11,6 +11,8 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   ChevronRight,
   KeyRound,
   LogOut,
@@ -442,6 +444,13 @@ export function ProviderAccountsSettings({
       toast.error(message);
     },
   });
+  const reorderMutation = useMutation({
+    networkMode: "always",
+    mutationFn: (orderedIds: string[]) => client.providerAccounts.reorder(orderedIds),
+    onError: (error) =>
+      toast.error(formatProviderAccountMutationError(error, t("providers.reorderFailed"))),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: providerAccountsKey }),
+  });
   const { data, isLoading, isError } = useProviderAccountsList();
   const { data: usageLimits } = useProviderUsageLimits();
   const snapshotProjects = useOptionalSnapshotData((s) => s.projects, [] as Project[]);
@@ -517,8 +526,8 @@ export function ProviderAccountsSettings({
       )
       .sort(
         (a, b) =>
-          (a.account.defaultDisplayNumber ?? a.account.priority + 1) -
-            (b.account.defaultDisplayNumber ?? b.account.priority + 1) ||
+          a.account.priority - b.account.priority ||
+          (a.account.defaultDisplayNumber ?? 0) - (b.account.defaultDisplayNumber ?? 0) ||
           a.account.id.localeCompare(b.account.id),
       );
 
@@ -577,6 +586,18 @@ export function ProviderAccountsSettings({
     void queryClient.invalidateQueries({ queryKey: failoverSettingsKey });
     void queryClient.invalidateQueries({ queryKey: usageKeys.limits });
     void queryClient.invalidateQueries({ queryKey: snapshotKey });
+  };
+
+  const moveAccount = (
+    group: readonly ProviderAccountWithStatus[],
+    index: number,
+    step: 1 | -1,
+  ) => {
+    const ids = group.map((entry) => entry.account.id);
+    const [moved] = ids.splice(index, 1);
+    if (!moved) return;
+    ids.splice(index + step, 0, moved);
+    reorderMutation.mutate(ids);
   };
 
   const handleToggle = async (item: ProviderAccountWithStatus, enabled: boolean) => {
@@ -1059,7 +1080,7 @@ export function ProviderAccountsSettings({
                           </p>
                         ) : (
                           <ul className="divide-y divide-[var(--line-subtle)]">
-                            {group.map((item) => {
+                            {group.map((item, index) => {
                               const { account, status } = item;
                               const displayName = effectiveAccountDisplayName(item, group);
                               const quota = isBOff ? null : accountQuotaSummary(item);
@@ -1168,6 +1189,38 @@ export function ProviderAccountsSettings({
                                     <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
                                   </button>
                                   <div className="ml-auto flex items-center gap-[var(--s1_5u)]">
+                                    {group.length > 1 && (
+                                      <>
+                                        <Button
+                                          type="button"
+                                          variant="ghost"
+                                          size="icon"
+                                          className="size-7"
+                                          disabled={index === 0 || reorderMutation.isPending}
+                                          aria-label={t("providers.moveAccountUp", {
+                                            name: displayName,
+                                          })}
+                                          onClick={() => moveAccount(group, index, -1)}
+                                        >
+                                          <ArrowUp className="size-3.5" />
+                                        </Button>
+                                        <Button
+                                          type="button"
+                                          variant="ghost"
+                                          size="icon"
+                                          className="size-7"
+                                          disabled={
+                                            index === group.length - 1 || reorderMutation.isPending
+                                          }
+                                          aria-label={t("providers.moveAccountDown", {
+                                            name: displayName,
+                                          })}
+                                          onClick={() => moveAccount(group, index, 1)}
+                                        >
+                                          <ArrowDown className="size-3.5" />
+                                        </Button>
+                                      </>
+                                    )}
                                     {account.authMode === "subscription_cli" && (
                                       <Button
                                         type="button"
