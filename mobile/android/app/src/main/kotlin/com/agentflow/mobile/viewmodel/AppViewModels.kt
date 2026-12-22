@@ -2362,6 +2362,7 @@ class ConnectionViewModel @Inject constructor(
     }
 
     fun switchHost(profileId: String) {
+        if (mutableState.value.isBusy) return
         dispatch(ConnectionUiIntent.BeginWork)
         viewModelScope.launch {
             val switched = hostRepository.switchActiveHost(profileId)
@@ -2375,6 +2376,8 @@ class ConnectionViewModel @Inject constructor(
     }
 
     fun removeHost(profileId: String) {
+        if (mutableState.value.isBusy) return
+        dispatch(ConnectionUiIntent.BeginWork)
         viewModelScope.launch {
             hostRepository.removeProfile(profileId)
             dispatch(ConnectionUiIntent.OperationSucceeded("호스트 프로필 삭제됨"))
@@ -3384,6 +3387,9 @@ class SettingsViewModel @Inject constructor(
     private val mutableLimitNotice = MutableStateFlow<DeskRealtimeEvent.ProviderLimitReached?>(null)
     val activeLimitNotice: StateFlow<DeskRealtimeEvent.ProviderLimitReached?> = mutableLimitNotice.asStateFlow()
 
+    private val estopChannel = Channel<Boolean>(Channel.BUFFERED)
+    val estopChanges: Flow<Boolean> = estopChannel.receiveAsFlow()
+
     private var failoverSnapshot = AccountFailoverSnapshot()
     private var providerErrors = emptyMap<AccountFailoverProvider, String?>()
     private var realtimeJob: Job? = null
@@ -3414,6 +3420,7 @@ class SettingsViewModel @Inject constructor(
                 when (event) {
                     is DeskRealtimeEvent.ProviderFailover -> mutableFailoverToast.value = event
                     is DeskRealtimeEvent.ProviderLimitReached -> mutableLimitNotice.value = event
+                    is DeskRealtimeEvent.EstopChanged -> estopChannel.trySend(event.active)
                     else -> Unit
                 }
             }
