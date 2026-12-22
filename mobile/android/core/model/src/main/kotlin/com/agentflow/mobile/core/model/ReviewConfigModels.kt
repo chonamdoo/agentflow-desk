@@ -412,12 +412,12 @@ object ReviewPolicyDrafts {
     }
 
     fun describeError(code: String, message: String): ReviewConfigError = when (code) {
-        "kit_too_old" -> ReviewConfigError(code, "구버전 kit에서는 확장 리뷰 정책을 저장할 수 없습니다", "프로젝트 kit에 afdesk/9 지원이 필요합니다. ($message)", isConflict = false, isKitTooOld = true)
+        "kit_too_old" -> ReviewConfigError(code, "구버전 kit에서는 확장 리뷰 정책을 저장할 수 없습니다", "프로젝트 kit에 afdesk/9 지원이 필요합니다.", isConflict = false, isKitTooOld = true)
         "review_revision_conflict" -> ReviewConfigError(code, "다른 기기나 세션에서 리뷰 정책이 먼저 변경되었습니다", "입력 중인 초안은 덮어쓰지 않고 유지했습니다. 최신 정책을 다시 불러온 뒤 반영하세요.", isConflict = true, isKitTooOld = false)
         "stack_conflict" -> ReviewConfigError(code, "스택별 리뷰 정책이 서로 다릅니다", "모든 스택이 같은 정책을 가리키도록 최신 정책을 확인한 뒤 전체 정책을 다시 저장하세요.", isConflict = true, isKitTooOld = false)
         "saved_policy_unconfirmed" -> ReviewConfigError(code, "저장 응답에서 정책을 확인할 수 없습니다", "저장 성공으로 표시하지 않았습니다. 최신 정책을 다시 불러와 확인하세요.", isConflict = true, isKitTooOld = false)
         "review_policy_required" -> ReviewConfigError(code, "확장 정책을 지원하는 실행기가 필요합니다", message, isConflict = false, isKitTooOld = true)
-        "unauthorized_account" -> ReviewConfigError(code, "허용되지 않은 계정입니다", "소유자에게 허용된 실행기 계정만 선택할 수 있습니다. ($message)", isConflict = false, isKitTooOld = false)
+        "unauthorized_account" -> ReviewConfigError(code, "허용되지 않은 계정입니다", "소유자에게 허용된 실행기 계정만 선택할 수 있습니다.", isConflict = false, isKitTooOld = false)
         "duplicate_primary_candidate", "duplicate_slot_candidate", "duplicate_slot_id" ->
             ReviewConfigError(code, "중복된 슬롯 또는 리뷰어 후보가 있습니다", message, isConflict = false, isKitTooOld = false)
         "unsupported_combination", "invalid_model", "invalid_effort" ->
