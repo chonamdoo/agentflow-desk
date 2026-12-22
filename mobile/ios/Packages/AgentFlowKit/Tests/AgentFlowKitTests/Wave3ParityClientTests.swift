@@ -558,6 +558,14 @@ final class SessionArchiveClientTests: XCTestCase {
         )
         XCTAssertEqual(notices, ["Uncommitted changes preserved"])
         XCTAssertEqual(reloadCount, 1)
+        SessionArchiveOutcomeHandler.handle(
+            preserved,
+            tasksNote: "작업 2개는 계속하고 있어요.",
+            onNotice: { notices.append($0) },
+            reload: { reloadCount += 1 }
+        )
+        XCTAssertEqual(notices.last, "대화를 보관했어요. 작업 2개는 계속하고 있어요.\nUncommitted changes preserved")
+        XCTAssertEqual(reloadCount, 2)
 
         let clean = SessionArchiveOutcome(
             session: session,

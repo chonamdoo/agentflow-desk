@@ -62,11 +62,36 @@ package struct WorkspaceClient: Sendable {
                 baseURL: context.profile.baseURL, path: "/api/sessions/\(try segment(session.id))/\(action)",
                 body: EmptyBody(), bearerToken: context.token
             )
-            let outcome = Wave3ParityMapper.mapArchiveReceipt(receipt)
-            guard outcome.session.id == session.id, outcome.session.projectId == session.projectId,
-                  outcome.session.isArchived == archived else { throw Self.mismatch }
-            return outcome
+            return try Self.checked(receipt, for: session, archived: archived)
         }
+    }
+
+    package func archive(_ session: ProjectSessionSummary, openTasks choice: OpenTasksChoice? = nil) async throws -> SessionArchiveAttempt {
+        try await execute(write: true) { context in
+            let reply = try await api.postRawAllowingStatuses(
+                baseURL: context.profile.baseURL, path: "/api/sessions/\(try segment(session.id))/archive",
+                body: ArchiveRequestDTO(workTasks: choice), bearerToken: context.token, acceptedErrorStatuses: [409]
+            )
+            guard reply.statusCode == 409 else {
+                let receipt = try JSONDecoder().decode(ArchiveReceiptDTO.self, from: reply.data)
+                return .archived(try Self.checked(receipt, for: session, archived: true))
+            }
+            let refusal = (try? JSONDecoder().decode(ApiErrorEnvelope.self, from: reply.data))?.error
+            let code = refusal?.code ?? "http_409"
+            if code == "work_tasks_active", let open = try? JSONDecoder().decode(OpenWorkTasksDTO.self, from: reply.data), !open.tasks.isEmpty {
+                return .openTasks(open.toDomain())
+            }
+            throw DomainError.serverRefused(code: code, message: refusal?.message ?? "Server returned status 409")
+        }
+    }
+
+    private static func checked(
+        _ receipt: ArchiveReceiptDTO, for session: ProjectSessionSummary, archived: Bool
+    ) throws -> SessionArchiveOutcome {
+        let outcome = Wave3ParityMapper.mapArchiveReceipt(receipt)
+        guard outcome.session.id == session.id, outcome.session.projectId == session.projectId,
+              outcome.session.isArchived == archived else { throw mismatch }
+        return outcome
     }
 
     package func setArchived(_ archived: Bool, session: ProjectSessionSummary) async throws {
