@@ -133,9 +133,13 @@ describe("work task text", () => {
     const startedAt = "2026-12-23T00:00:00.000Z";
     const now = Date.parse("2026-12-23T03:05:00.000Z");
     expect(elapsedLabel(task({ startedAt }), now, ko)).toBe("3시간 5분");
-    expect(elapsedLabel(task({ startedAt, elapsedMs: null, endedAt: "2026-12-23T00:12:00.000Z" }), now, ko)).toBe(
-      "12분",
-    );
+    expect(
+      elapsedLabel(
+        task({ startedAt, elapsedMs: null, endedAt: "2026-12-23T00:12:00.000Z" }),
+        now,
+        ko,
+      ),
+    ).toBe("12분");
     expect(elapsedLabel(task(), now, ko)).toBeNull();
   });
 });
@@ -243,7 +247,9 @@ describe("whose list a session shows", () => {
       "pm-1",
     );
     expect(workBoardOwnerId(session({ parentSessionId: "pm-1" }))).toBeNull();
-    expect(workBoardOwnerId(session({ role: "pm", archivedAt: "2026-12-23" }))).toBeNull();
+    expect(workBoardOwnerId(session({ id: "pm-1", role: "pm", archivedAt: "2026-12-23" }))).toBe(
+      "pm-1",
+    );
     expect(workBoardOwnerId(session({ role: "orchestrator" }))).toBeNull();
   });
 

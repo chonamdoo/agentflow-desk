@@ -1,7 +1,6 @@
 import type { Session, Snapshot } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "@tanstack/react-router";
-import { Archive } from "lucide-react";
+import { useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import { toast } from "sonner";
 import {
@@ -135,10 +134,10 @@ export function useStartFresh(session: Session, running: boolean) {
         });
         return;
       }
-      toast.success("Started a fresh orchestrator conversation", {
-        description: "The earlier one is archived and read-only.",
+      toast.success(t("thread.freshHome"), {
+        description: t("thread.freshHomeNote"),
         action: {
-          label: "Open earlier",
+          label: t("thread.openEarlier"),
           onClick: () =>
             void navigate({ to: "/sessions/$sessionId", params: { sessionId: archivedId } }),
         },
@@ -263,38 +262,3 @@ function StartFreshDialog({
     </AlertDialog>
   );
 }
-
-/**
- * In place of the composer on an archived orchestrator or PM conversation: it is read-only
- * (a newer session holds the role), with a link to the current one.
- */
-export function ArchivedRoleNotice({ session }: { session: Session }) {
-  const name = session.role === "pm" ? "project manager" : "orchestrator";
-  return (
-    <div className="mx-auto flex w-full max-w-[46rem] items-center gap-2.5 px-6 pb-4">
-      <p className="flex flex-1 items-center gap-2 rounded-xl border border-dashed border-border px-3.5 py-2.5 text-xs text-muted-foreground">
-        <Archive className="size-3.5 shrink-0" />
-        <span className="min-w-0 flex-1">
-          An earlier {name} conversation, archived and read-only.{" "}
-          {session.role === "pm" && session.projectId ? (
-            <Link
-              to="/projects/$projectId/pm"
-              params={{ projectId: session.projectId }}
-              className="text-foreground underline-offset-2 hover:underline"
-            >
-              Open the current one
-            </Link>
-          ) : (
-            <Link to="/" className="text-foreground underline-offset-2 hover:underline">
-              Open the current one
-            </Link>
-          )}
-        </span>
-      </p>
-    </div>
-  );
-}
-
-/** An archived orchestrator or PM conversation: read-only (§8.1). */
-export const isArchivedRole = (session: Pick<Session, "role" | "archivedAt">) =>
-  isRole(session) && Boolean(session.archivedAt);

@@ -7,7 +7,6 @@ import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
 import { SessionComposer } from "@/components/composer/composer";
 import type { HomeProjectInterceptDecision } from "@/components/orchestration/home-project-request-controller";
-import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/start-fresh";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { WorkRequests } from "@/components/work/work-request";
@@ -34,6 +33,7 @@ import { useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
 import { useNewSessionStore } from "@/stores/new-session";
 import { useTranscriptsStore } from "@/stores/transcripts";
+import { ArchivedNotice, isRoleSession } from "./archived-notice";
 import { FirstMessage } from "./first-message";
 import { McpNotice } from "./mcp-notice";
 import { QueuedMessages } from "./queued-messages";
@@ -324,8 +324,11 @@ export function ThreadView({
         </div>
       )}
       {!history &&
-        (isArchivedRole(session) ? (
-          <ArchivedRoleNotice session={session} />
+        (session.archivedAt && (!archived || isRoleSession(session)) ? (
+          <div className="shrink-0 pt-4">
+            <WorkStrip session={session} />
+            <ArchivedNotice session={session} />
+          </div>
         ) : (
           <>
             {followups && !running && !archived && (

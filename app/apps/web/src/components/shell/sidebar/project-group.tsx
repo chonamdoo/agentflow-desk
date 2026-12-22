@@ -207,16 +207,18 @@ function SessionTaskMenuRow({
   onRequestDelete: () => void;
 }) {
   const actions = useSessionActions(session);
+  const { t } = useI18n();
   const menu = useRowMenu();
   const [renaming, setRenaming] = useState(false);
   const renameDoneRef = useRef(false);
   const renameFocusedRef = useRef(false);
   const rowRef = useRef<HTMLDivElement>(null);
-  const entries = sessionMenuEntries(actions, () => {
+  const startRename = () => {
     renameDoneRef.current = false;
     renameFocusedRef.current = false;
     setRenaming(true);
-  });
+  };
+  const entries = sessionMenuEntries(actions, startRename, t);
 
   const finishRename = (next: string | null, byKey: boolean) => {
     if (renameDoneRef.current) return;

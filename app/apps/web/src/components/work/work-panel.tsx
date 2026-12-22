@@ -274,6 +274,7 @@ function BoardTasks({ board, sessionId }: { board: WorkTaskBoard; sessionId: str
       </header>
       <PmChatLink
         projectId={board.projectId}
+        ownerId={board.sessionId}
         data-testid="work-pm-chat"
         className={cn(ROW_LINK, viewingPm && "bg-s2 shadow-[inset_0_0_0_1px_var(--line)]")}
       >

@@ -1,6 +1,6 @@
 import type { ArchiveSessionResponse, Session } from "@codeden/contracts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ArchivedSessionsList, SessionsList } from "@/components/project/lists";
 import type { RowMenuAction, RowMenuEntry } from "@/components/shell/sidebar/row-menu";
 import { sessionMenuEntries } from "@/components/shell/sidebar/session-menu";
@@ -8,6 +8,7 @@ import { forkableTurn } from "@/components/thread/fork-from-here";
 import { createMockClient } from "@/lib/api/mock";
 import { sessions as fixtureSessions } from "@/lib/api/mock/fixtures/sessions";
 import { compactBlocked, compactSupported } from "@/lib/compact-session";
+import { type MessageParams, translate } from "@/lib/i18n";
 import {
   announceArchive,
   canPushFirst,
@@ -76,6 +77,9 @@ async function actionsFor(target: Session, client = createMockClient()) {
   if (!latest) throw new Error("not rendered");
   return { actions: latest, client };
 }
+
+const en = (key: Parameters<typeof translate>[1], params?: MessageParams) =>
+  translate("en", key, params);
 
 const labels = (entries: RowMenuEntry[]) => entries.map((e) => (e === "separator" ? "—" : e.label));
 const action = (entries: RowMenuEntry[], label: string) =>
@@ -553,7 +557,7 @@ describe("session row menu", () => {
   });
 
   it("lists Open, Rename, Copy link, the Markdown exports, Stop while working, then Archive", () => {
-    expect(labels(sessionMenuEntries(fake({ canStop: true }), vi.fn()))).toEqual([
+    expect(labels(sessionMenuEntries(fake({ canStop: true }), vi.fn(), en))).toEqual([
       "Open",
       "Rename",
       "Copy link",
@@ -561,11 +565,11 @@ describe("session row menu", () => {
       "Download as Markdown",
       "Copy as JSON",
       "Download as JSON",
-      "Stop",
+      "Stop session",
       "—",
-      "Archive",
+      "Archive session",
     ]);
-    expect(labels(sessionMenuEntries(fake({}), vi.fn()))).toEqual([
+    expect(labels(sessionMenuEntries(fake({}), vi.fn(), en))).toEqual([
       "Open",
       "Rename",
       "Copy link",
@@ -574,13 +578,13 @@ describe("session row menu", () => {
       "Copy as JSON",
       "Download as JSON",
       "—",
-      "Archive",
+      "Archive session",
     ]);
   });
 
   it("copies and downloads the transcript as Markdown and JSON, saying secrets are redacted", () => {
     const actions = fake({});
-    const entries = sessionMenuEntries(actions, vi.fn());
+    const entries = sessionMenuEntries(actions, vi.fn(), en);
     action(entries, "Copy as Markdown")?.onSelect();
     expect(actions.copyMarkdown).toHaveBeenCalled();
     action(entries, "Download as Markdown")?.onSelect();
@@ -598,10 +602,10 @@ describe("session row menu", () => {
   it("offers Unarchive for archived sessions and keeps focus for Rename", () => {
     const actions = fake({ archived: true });
     const rename = vi.fn();
-    const entries = sessionMenuEntries(actions, rename);
+    const entries = sessionMenuEntries(actions, rename, en);
     action(entries, "Unarchive")?.onSelect();
     expect(actions.unarchive).toHaveBeenCalled();
-    expect(action(entries, "Archive")).toBeUndefined();
+    expect(action(entries, "Archive session")).toBeUndefined();
     expect(action(entries, "Rename")?.keepFocus).toBe(true);
     action(entries, "Rename")?.onSelect();
     expect(rename).toHaveBeenCalled();
@@ -609,6 +613,8 @@ describe("session row menu", () => {
 });
 
 describe("archived sessions", () => {
+  beforeEach(() => useLocaleStore.getState().setLanguage("en"));
+
   const archivedAt = "2026-11-08T08:00:00.000Z";
   const list = fixtureSessions.map((s) =>
     s.id === "s-deps" || s.id === "s-a11y" ? { ...s, archivedAt } : s,

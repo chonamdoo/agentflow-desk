@@ -2,6 +2,8 @@ import {
   type ArchiveSessionResponse,
   describeUnpushedWork,
   type HandoffSessionRequest,
+  isSideChatSession,
+  isWorkTaskSession,
   type Session,
   type Snapshot,
   type UnpushedWork,
@@ -212,7 +214,6 @@ export function useForkSession(session: Session) {
 }
 
 /** The second line under Copy and Download as Markdown: the export hides secrets (§13). */
-export const EXPORT_HINT = "Secrets redacted";
 
 /**
  * What you can do to a session from its row menu, the thread header's ⋯ menu or the command
@@ -261,7 +262,14 @@ export function useSessionActions(session: Session) {
     mutationFn: () => client.unarchiveSession(session.id),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
-      toast.success("Session restored to the sidebar");
+      const where = isWorkTaskSession(session)
+        ? t("thread.restoredWork")
+        : isSideChatSession(session)
+          ? undefined
+          : t("thread.restoredList");
+      toast.success(t("thread.restored", { title: session.title ?? session.purpose }), {
+        description: where,
+      });
     },
     onError,
   });

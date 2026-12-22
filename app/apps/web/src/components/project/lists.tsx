@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { ArchiveRestore, FolderX, Loader2 } from "lucide-react";
 import { IssueBadge, PrBadge, ProviderMark } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
+import { isRoleSession } from "@/components/thread/archived-notice";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useArchivedSessions } from "@/lib/archived-sessions";
@@ -31,14 +32,25 @@ function ArchivedSessionRowActions({ session }: { session: Session }) {
           <FolderX /> {t("worktree.removal.review")}
         </Button>
       )}
-      <Button
-        size="xs"
-        variant="outline"
-        onClick={actions.unarchive}
-        aria-label={`Unarchive ${session.title ?? session.purpose}`}
-      >
-        <ArchiveRestore /> Unarchive
+      <Button asChild size="xs" variant="outline">
+        <Link
+          to="/sessions/$sessionId"
+          params={{ sessionId: session.id }}
+          aria-label={t("thread.openNamed", { title: session.title ?? session.purpose })}
+        >
+          {t("thread.open")}
+        </Link>
       </Button>
+      {isRoleSession(session) ? null : (
+        <Button
+          size="xs"
+          variant="outline"
+          onClick={actions.unarchive}
+          aria-label={t("thread.unarchiveNamed", { title: session.title ?? session.purpose })}
+        >
+          <ArchiveRestore /> {t("thread.unarchive")}
+        </Button>
+      )}
     </span>
   );
 }
@@ -53,17 +65,14 @@ const emptyBox =
 export function ArchivedSessionsList({ projectId }: { projectId: string }) {
   const { data, error, isPending, hasNextPage, isFetchingNextPage, fetchNextPage } =
     useArchivedSessions(projectId);
+  const { t } = useI18n();
   const sessions = data?.pages.flatMap((p) => p.sessions) ?? [];
   if (isPending) return <Skeleton className="h-24 rounded-xl" />;
   if (error && sessions.length === 0) {
-    return <p className={emptyBox}>Couldn't load the archived sessions: {error.message}</p>;
+    return <p className={emptyBox}>{t("project.archivedError", { message: error.message })}</p>;
   }
   if (sessions.length === 0) {
-    return (
-      <p className={emptyBox}>
-        No archived sessions. Archive one from its menu to tidy the sidebar.
-      </p>
-    );
+    return <p className={emptyBox}>{t("project.archivedEmpty")}</p>;
   }
   return (
     <>
@@ -77,7 +86,7 @@ export function ArchivedSessionsList({ projectId }: { projectId: string }) {
             disabled={isFetchingNextPage}
           >
             {isFetchingNextPage && <Loader2 className="animate-spin" />}
-            Load more
+            {t("project.archivedMore")}
           </Button>
         </div>
       )}
@@ -121,9 +130,7 @@ export function SessionsList({ sessions }: { sessions: Session[] }) {
             <span className="hidden items-center gap-1.5 text-2xs text-[var(--fg4)] md:flex">
               <ProviderMark provider={s.provider} /> {startedBy[s.startedBy.kind]}
             </span>
-            {s.archivedAt && (s.role === "orchestrator" || s.role === "pm") ? (
-              <span className="text-right text-2xs text-[var(--fg4)]">Read-only</span>
-            ) : s.archivedAt ? (
+            {s.archivedAt ? (
               <ArchivedSessionRowActions session={s} />
             ) : (
               <span className="w-11 text-right font-mono text-2xs text-[var(--fg4)] tabular-nums">

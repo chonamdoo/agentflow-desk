@@ -127,7 +127,7 @@ export const koWork = {
   "work.stillNotStopped": "다시 확인했어요. 아직 멈추지 못했어요.",
   "work.retryStop": "다시 시도",
   "work.sessionTitle": "이 작업은 아직 끝나지 않았어요",
-  "work.sessionBody": "작업 세션을 보관하면 이 작업은 더 이어갈 수 없어요. 바뀐 파일은 남아요.",
+  "work.sessionBody": "보관한 동안에는 이 작업을 이어갈 수 없어요. 바뀐 파일은 남아요.",
   "work.sessionStop": "작업을 멈추고 보관하기",
   "work.sessionLeftStart":
     "시작됐는지 확인하지 못한 작업이에요. 그래서 세션을 아직 보관하지 않았어요.",

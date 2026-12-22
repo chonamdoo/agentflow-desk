@@ -35,7 +35,7 @@ export function useWorkTasksAvailable(): boolean {
 }
 
 export function workBoardOwnerId(session: Session | undefined): string | null {
-  if (!session || session.archivedAt) return null;
+  if (!session) return null;
   if (session.role === "pm") return session.id;
   return isWorkTaskSession(session) ? (session.parentSessionId ?? null) : null;
 }
@@ -65,7 +65,9 @@ export function useWorkBoard(session: Session | undefined): WorkBoardView {
     staleTime: 10_000,
     retry: (count, error) => !isMissingBoard(error) && count < 2,
   });
-  const missing = query.isError && isMissingBoard(query.error);
+  const missing =
+    (query.isError && isMissingBoard(query.error)) ||
+    Boolean(session?.archivedAt && !query.isError && !query.data?.tasks.length);
   return {
     ownerId: missing ? null : ownerId,
     board: missing || ownerId === null ? undefined : query.data,

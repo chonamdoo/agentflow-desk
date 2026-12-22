@@ -60,7 +60,7 @@ async function openRenameInput(title: string, sessionId: string) {
   const menuBtn = await screen.findByRole("button", { name: `${title} actions` });
   fireEvent.pointerDown(menuBtn, { button: 0, ctrlKey: false });
   fireEvent.click(menuBtn);
-  const renameItem = await screen.findByRole("menuitem", { name: "Rename" });
+  const renameItem = await screen.findByRole("menuitem", { name: /^(Rename|이름 바꾸기)$/ });
   fireEvent.click(renameItem);
   return screen.findByTestId(`sidebar-project-task-rename-input-${sessionId}`);
 }

@@ -90,8 +90,11 @@ test("archive a session from the sidebar, find it under archived, unarchive it",
   });
 
   await test.step("unarchive brings it back to the sidebar", async () => {
-    await page.getByRole("button", { name: `Unarchive ${title}` }).click();
-    await expect(page.getByText("Session restored to the sidebar")).toBeVisible();
+    await page
+      .getByRole("button", { name: `Unarchive ${title}` })
+      .or(page.getByRole("button", { name: `${title} 보관 해제` }))
+      .click();
+    await expect(page.getByText(/^Restored .+\.$|대화를 되돌렸어요\.$/)).toBeVisible();
     await expect(row).toBeVisible();
     await expect(page.locator("main").getByText(title)).toHaveCount(0);
     expect(await archivedCount(page, project)).toBe(before);

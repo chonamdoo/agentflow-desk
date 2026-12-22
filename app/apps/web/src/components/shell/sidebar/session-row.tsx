@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { IssueBadge, PrBadge } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { ageShort, statusTone } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { useSessionActions } from "@/lib/session-actions";
 import { cn } from "@/lib/utils";
 import { childRow, NavRow, rowBase } from "./nav-row";
@@ -54,13 +55,14 @@ function RenameField({
  */
 export function SessionRow({ session }: { session: Session }) {
   const actions = useSessionActions(session);
+  const { t } = useI18n();
   const menu = useRowMenu();
   const [renaming, setRenaming] = useState(false);
   const row = useRef<HTMLDivElement>(null);
   const tone = statusTone[session.status];
   const settled = tone === "done" || tone === "idle";
   const title = session.title ?? session.purpose;
-  const entries = sessionMenuEntries(actions, () => setRenaming(true));
+  const entries = sessionMenuEntries(actions, () => setRenaming(true), t);
 
   return (
     <RowMenu menu={menu} entries={entries}>

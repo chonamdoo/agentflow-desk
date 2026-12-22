@@ -127,8 +127,7 @@ export const enWork = {
   "work.stillNotStopped": "Checked again. It still hasn't stopped.",
   "work.retryStop": "Try again",
   "work.sessionTitle": "This task isn't finished yet",
-  "work.sessionBody":
-    "Once you archive a task's session, the task can't continue. Changed files stay.",
+  "work.sessionBody": "This task can't continue while its session is archived. Changed files stay.",
   "work.sessionStop": "Stop the task and archive",
   "work.sessionLeftStart":
     "We couldn't confirm whether this work started, so the session isn't archived yet.",

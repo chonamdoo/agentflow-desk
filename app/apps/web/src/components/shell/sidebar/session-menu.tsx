@@ -9,7 +9,8 @@ import {
   Pencil,
   Square,
 } from "lucide-react";
-import { EXPORT_HINT, type SessionActions } from "@/lib/session-actions";
+import type { SessionActions } from "@/lib/session-actions";
+import type { Translate } from "@/lib/work-tasks";
 import type { RowMenuEntry } from "./row-menu";
 
 /**
@@ -19,42 +20,44 @@ import type { RowMenuEntry } from "./row-menu";
 export function sessionMenuEntries(
   actions: SessionActions,
   startRename: () => void,
+  t: Translate,
 ): RowMenuEntry[] {
   const entries: RowMenuEntry[] = [
-    { label: "Open", icon: <ExternalLink />, onSelect: actions.open },
-    { label: "Rename", icon: <Pencil />, onSelect: startRename, keepFocus: true },
-    { label: "Copy link", icon: <Link2 />, onSelect: () => void actions.copyLink() },
+    { label: t("thread.open"), icon: <ExternalLink />, onSelect: actions.open },
+    { label: t("thread.rename"), icon: <Pencil />, onSelect: startRename, keepFocus: true },
+    { label: t("thread.copyLink"), icon: <Link2 />, onSelect: () => void actions.copyLink() },
     {
-      label: "Copy as Markdown",
-      hint: EXPORT_HINT,
+      label: t("thread.copyMarkdown"),
+      hint: t("thread.secretsHidden"),
       icon: <ClipboardCopy />,
       onSelect: actions.copyMarkdown,
     },
     {
-      label: "Download as Markdown",
-      hint: EXPORT_HINT,
+      label: t("thread.downloadMarkdown"),
+      hint: t("thread.secretsHidden"),
       icon: <FileDown />,
       onSelect: actions.downloadMarkdown,
     },
     {
-      label: "Copy as JSON",
-      hint: EXPORT_HINT,
+      label: t("thread.copyJson"),
+      hint: t("thread.secretsHidden"),
       icon: <FileCode2 />,
       onSelect: actions.copyJson,
     },
     {
-      label: "Download as JSON",
-      hint: EXPORT_HINT,
+      label: t("thread.downloadJson"),
+      hint: t("thread.secretsHidden"),
       icon: <FileDown />,
       onSelect: actions.downloadJson,
     },
   ];
-  if (actions.canStop) entries.push({ label: "Stop", icon: <Square />, onSelect: actions.stop });
+  if (actions.canStop)
+    entries.push({ label: t("thread.stopSession"), icon: <Square />, onSelect: actions.stop });
   entries.push(
     "separator",
     actions.archived
-      ? { label: "Unarchive", icon: <ArchiveRestore />, onSelect: actions.unarchive }
-      : { label: "Archive", icon: <Archive />, onSelect: actions.archive },
+      ? { label: t("thread.unarchive"), icon: <ArchiveRestore />, onSelect: actions.unarchive }
+      : { label: t("thread.archiveSession"), icon: <Archive />, onSelect: actions.archive },
   );
   return entries;
 }

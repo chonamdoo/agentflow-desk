@@ -55,6 +55,7 @@ export function WorkSessionHeader({ session }: { session: Session }) {
       {open ? null : (
         <PmChatLink
           projectId={board.projectId}
+          ownerId={board.sessionId}
           data-testid="work-back-to-pm"
           className="flex w-fit items-center gap-1.5 rounded-[var(--r-md)] px-2 py-1 text-[length:var(--t-ui)] font-medium text-fg2 hover:bg-s2 hover:text-fg pointer-coarse:min-h-[var(--sz-control-lg)]"
         >
@@ -74,7 +75,7 @@ export function WorkSessionHeader({ session }: { session: Session }) {
             {[assigned, task.model, taskLine(task, t)].filter(Boolean).join(" · ")}
           </p>
         </div>
-        {task.status === "paused" && task.canResume ? (
+        {task.status === "paused" && task.canResume && !session.archivedAt ? (
           <Button size="sm" disabled={resume.isPending} onClick={() => resume.mutate()}>
             {t("work.resume")}
           </Button>

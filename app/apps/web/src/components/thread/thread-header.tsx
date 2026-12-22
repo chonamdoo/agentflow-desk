@@ -45,7 +45,7 @@ import { statusLabel } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useProject, useSession } from "@/lib/queries";
 import { useRightPanelView } from "@/lib/right-panel";
-import { EXPORT_HINT, useSessionActions } from "@/lib/session-actions";
+import { useSessionActions } from "@/lib/session-actions";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -267,28 +267,28 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
               <ClipboardCopy />
               <span className="flex min-w-0 flex-col">
                 {t("thread.copyMarkdown")}
-                <span className="text-2xs text-muted-foreground">{EXPORT_HINT}</span>
+                <span className="text-2xs text-muted-foreground">{t("thread.secretsHidden")}</span>
               </span>
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={actions.downloadMarkdown}>
               <FileDown />
               <span className="flex min-w-0 flex-col">
                 {t("thread.downloadMarkdown")}
-                <span className="text-2xs text-muted-foreground">{EXPORT_HINT}</span>
+                <span className="text-2xs text-muted-foreground">{t("thread.secretsHidden")}</span>
               </span>
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={actions.copyJson} data-testid="thread-copy-json">
               <FileCode2 />
               <span className="flex min-w-0 flex-col">
                 {t("thread.copyJson")}
-                <span className="text-2xs text-muted-foreground">{EXPORT_HINT}</span>
+                <span className="text-2xs text-muted-foreground">{t("thread.secretsHidden")}</span>
               </span>
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={actions.downloadJson} data-testid="thread-download-json">
               <FileDown />
               <span className="flex min-w-0 flex-col">
                 {t("thread.downloadJson")}
-                <span className="text-2xs text-muted-foreground">{EXPORT_HINT}</span>
+                <span className="text-2xs text-muted-foreground">{t("thread.secretsHidden")}</span>
               </span>
             </DropdownMenuItem>
             {!everyday && (
