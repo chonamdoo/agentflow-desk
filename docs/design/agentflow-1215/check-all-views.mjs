@@ -62,7 +62,7 @@ try {
   const added = ids.filter(id => !base.has(id));
   const setup = added.filter(id => id.startsWith("setup-"));
   const flows = added.filter(id => !id.startsWith("setup-"));
-  assert.equal(base.size, 278);
+  assert.equal(base.size, 323);
   assert.equal(new Set(ids).size, ids.length);
   assert.deepEqual(new Set(ids), new Set([...base, ...added]));
   assert.deepEqual(new Set(setup), new Set(Object.keys(setupStates).map(s => "setup-" + s)));
@@ -104,6 +104,11 @@ try {
         });
         assert.deepEqual(actual.slice(0, 4), [rgb(colors.bg), rgb(colors.fg), colors.ring, 0], label);
         if (!step) assert.equal(actual[4], true, label);
+        if (id.startsWith("g-")) assert.equal(await frame.locator('.afg:is([data-page="' + id.slice(2) + '"],[data-page="panel-' + id.slice(2) + '"])').count(), 1, label + " opened another screen");
+        assert.deepEqual(await frame.locator("button.af-switch:visible").evaluateAll((switches) => switches.flatMap((el) => {
+          const track = el.getBoundingClientRect(), knob = el.firstElementChild.getBoundingClientRect();
+          return [Math.round(track.width), Math.round(track.height), Math.round(knob.top + knob.bottom - track.top - track.bottom)];
+        })).then((sizes) => sizes.filter((value, index) => value !== [44, 26, 0][index % 3])), [], label + " switch shape");
         byKind[step ? "setup" : routes.has(id) ? "base" : "flow"]++;
         assert.deepEqual(await frame.locator("body").evaluate(() => [innerWidth,innerHeight]), [width,height], label);
       }
@@ -114,11 +119,11 @@ try {
   }));
   assert.deepEqual(errors, []);
   const total = key => counts.reduce((sum, part) => sum + part[key], 0);
-  assert.equal(total("base"), 1678);
+  assert.equal(total("base"), 1970);
   assert.equal(total("setup"), 78);
   assert.equal(total("flow"), 24);
   const count = total("base") + total("setup") + total("flow");
-  assert.equal(count, 1780);
+  assert.equal(count, 2072);
   console.log(count, "light and dark gallery routes passed");
 } finally {
   await browser.close();
