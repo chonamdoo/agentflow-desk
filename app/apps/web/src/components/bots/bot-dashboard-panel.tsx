@@ -260,7 +260,6 @@ export function BotDashboardPanel({
 
   return (
     <details
-      open
       data-testid="inspector-disclosure-dashboard"
       className="rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
     >

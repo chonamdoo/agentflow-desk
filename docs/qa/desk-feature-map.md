@@ -658,7 +658,7 @@
 
 | 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
 | --- | --- | --- | --- |
-| 봇 인스펙터 대시보드 | `testid:bot-dashboard-preview-form`, `testid:bot-dashboard-goal-input`, `testid:bot-dashboard-milestone-input`, `testid:bot-dashboard-preview-btn` | 시험용 봇을 고른다. 보기 전용·변경 잠금·시작 확인 중이면 폼이 숨는다. | 목표를 입력하면 미리보기 버튼이 켜진다. 마일스톤은 선택이다. 제출하면 미리보기를 요청하고 대시보드를 다시 불러온다. |
+| 봇 인스펙터 대시보드 | `testid:bot-dashboard-preview-form`, `testid:bot-dashboard-goal-input`, `testid:bot-dashboard-milestone-input`, `testid:bot-dashboard-preview-btn` | 시험용 봇을 고르고 대시보드 접힘 영역을 연다. 보기 전용·변경 잠금·시작 확인 중이면 폼이 숨는다. | 목표를 입력하면 미리보기 버튼이 켜진다. 마일스톤은 선택이다. 제출하면 미리보기를 요청하고 대시보드를 다시 불러온다. |
 | 봇 인스펙터 대시보드 | `testid:bot-dashboard-confirm-btn` | 미리보기 상자가 보이고 보기 전용이 아니어야 한다. | 확정을 누르면 미리보기 해시로 확정을 요청한다. 실패하면 상태 줄에 오류 문구가 뜬다. 처리 중에는 버튼이 꺼진다. |
 | 봇 인스펙터 대시보드 | `testid:bot-dashboard-metric-form`, `testid:bot-dashboard-metric-id-input`, `testid:bot-dashboard-metric-value-input`, `testid:bot-dashboard-metric-label-input`, `testid:bot-dashboard-metric-unit-input`, `testid:bot-dashboard-metric-submit-btn` | 보기 전용이 아니어야 폼이 보인다. | 지표 ID를 넣어야 추가 버튼이 켜진다. 값이 비면 null로, 숫자가 아니면 상태 줄 오류가 뜬다. 성공하면 칸이 비워진다. |
 | 봇 인스펙터 대시보드 | `testid:bot-dashboard-decision-form`, `testid:bot-dashboard-decision-title-input`, `testid:bot-dashboard-decision-reason-input`, `testid:bot-dashboard-decision-submit-btn` | 보기 전용이 아니어야 폼이 보인다. | 제목을 넣어야 추가 버튼이 켜진다. 이유는 선택이다. 결정은 open 상태로 보내진다. 성공하면 두 칸이 비워진다. |
