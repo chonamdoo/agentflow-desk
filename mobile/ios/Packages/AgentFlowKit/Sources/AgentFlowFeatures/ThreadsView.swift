@@ -994,6 +994,7 @@ public struct BotLiveRunView: View {
             hasInterrupt: state.activeInterrupt != nil,
             isRunning: state.isRunning
         )
+        let badge = Self.headerBadge(for: header.card, isKnownBot: botSummary != nil)
         let transcript = ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 HStack(spacing: AgentFlowSpace.u3) {
@@ -1002,7 +1003,8 @@ public struct BotLiveRunView: View {
                         preset: botSummary?.avatarPreset,
                         state: header.character,
                         size: 38,
-                        groundColor: palette.bg
+                        groundColor: palette.bg,
+                        showPip: badge != nil
                     )
                     VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                         Text(botName).font(AgentFlowFont.title).foregroundStyle(palette.fg)
@@ -1011,7 +1013,7 @@ public struct BotLiveRunView: View {
                             .foregroundStyle(palette.fg3)
                     }
                     Spacer(minLength: 0)
-                    if let badge = Self.headerBadge(for: header.card, isKnownBot: botSummary != nil) {
+                    if let badge {
                         CardStateBadge(state: badge)
                     }
                 }
