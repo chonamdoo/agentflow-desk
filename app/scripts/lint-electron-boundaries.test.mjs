@@ -185,6 +185,24 @@ describe("lint-electron-boundaries static AST analyzer", () => {
     ]);
   });
 
+  it("rejects direct and subpath @codeden/desktop imports while allowing @codeden/contracts", () => {
+    const src = [
+      'import type { CodedenDesktopApi } from "@codeden/contracts";',
+      'import { legacyDesktop } from "@codeden/desktop";',
+      'import { preloadApi } from "@codeden/desktop/preload";',
+      'import { mainWin } from "../../../desktop/src/main/window";',
+      "export type Api = CodedenDesktopApi;",
+      "export const used = [legacyDesktop, preloadApi, mainWin];",
+    ].join("\n");
+
+    const violations = scanSourceForElectronBoundaries(src, "apps/web/src/components/bad-desk.ts");
+    expect(violationSummary(violations)).toEqual([
+      serverOrRunner("apps/web/src/components/bad-desk.ts", 2, "@codeden/desktop"),
+      serverOrRunner("apps/web/src/components/bad-desk.ts", 3, "@codeden/desktop/preload"),
+      serverOrRunner("apps/web/src/components/bad-desk.ts", 4, "../../../desktop/src/main/window"),
+    ]);
+  });
+
   it("catches direct createRequire()() invocation, shadowed const folding, destructured getBuiltinModule, TS import types, and re-exports", () => {
     const sneakyRenderer = [
       'export { startServer } from "@codeden/server";',
