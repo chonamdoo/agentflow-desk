@@ -11,7 +11,7 @@ interface PendingSend {
 interface BotConversationSendStoreState {
   pending: readonly PendingSend[];
   beginSend: (botId: string, clientMessageId: string) => number | null;
-  endSend: (token: number) => boolean;
+  endSend: (token: number) => void;
   purgeAll: () => void;
 }
 
@@ -30,13 +30,8 @@ export const useBotConversationSendStore = create<BotConversationSendStoreState>
     set(({ pending }) => ({ pending: [...pending, { token, botId, clientMessageId }] }));
     return token;
   },
-  endSend: (token) => {
-    const { pending } = get();
-    const rest = pending.filter((send) => send.token !== token);
-    if (rest.length === pending.length) return false;
-    set({ pending: rest });
-    return true;
-  },
+  endSend: (token) =>
+    set(({ pending }) => ({ pending: pending.filter((send) => send.token !== token) })),
   purgeAll: () => set({ pending: [] }),
 }));
 

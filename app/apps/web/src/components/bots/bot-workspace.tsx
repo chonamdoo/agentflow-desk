@@ -3476,7 +3476,7 @@ export function BotWorkspace({
     setStarterUndo(null);
     setSlashDismissedAt(null);
     const restoreSubmittedDraft = (error: string | null) => {
-      if (!useBotConversationSendStore.getState().endSend(sendToken)) return;
+      useBotConversationSendStore.getState().endSend(sendToken);
       useBotDraftStore.getState().restoreFailedSubmit(submitToken, {
         error,
         key: retryKey,

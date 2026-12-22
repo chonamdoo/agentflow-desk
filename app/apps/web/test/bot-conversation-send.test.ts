@@ -71,13 +71,12 @@ describe("bot send store", () => {
     expect(isPending("bot-b")).toBe(false);
     const other = begin("bot-b");
 
-    expect(send().endSend(token)).toBe(true);
-    expect(send().endSend(token)).toBe(false);
+    send().endSend(token);
     expect(isPending("bot-a")).toBe(false);
     expect(isPending("bot-b")).toBe(true);
-    expect(send().endSend(other)).toBe(true);
+    send().endSend(other);
     const next = begin("bot-a");
-    expect(send().endSend(token)).toBe(false);
+    send().endSend(token);
     expect(isPending("bot-a")).toBe(true);
     send().endSend(next);
   });
@@ -180,11 +179,14 @@ describe("bot send store", () => {
         });
       },
     ],
-  ])("drops the lock and the late refusal on %s", (_name, change) => {
+  ])("drops the lock and ignores the late end on %s", (_name, change) => {
     const token = begin("bot-a");
     change();
     expect(send().pending).toEqual([]);
-    expect(send().endSend(token)).toBe(false);
+    useConnectionStore.getState().setAuth("ok");
+    begin("bot-a");
+    send().endSend(token);
+    expect(isPending("bot-a")).toBe(true);
   });
 
   it("keeps the lock while the same user is verified again and refuses to start signed out", () => {
@@ -192,7 +194,8 @@ describe("bot send store", () => {
     useConnectionStore.setState({ draftScope: null, checkingDrafts: true });
     useConnectionStore.setState({ draftScope: SCOPE_A, checkingDrafts: false });
     expect(isPending("bot-a")).toBe(true);
-    expect(send().endSend(token)).toBe(true);
+    send().endSend(token);
+    expect(isPending("bot-a")).toBe(false);
 
     useConnectionStore.getState().setAuth("unauthorized");
     expect(send().beginSend("bot-a", "cmid-2")).toBeNull();
