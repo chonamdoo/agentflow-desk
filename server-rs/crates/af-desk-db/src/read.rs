@@ -90,6 +90,10 @@ fn parse_forked_from(raw: Option<String>) -> Option<Value> {
 }
 
 pub(crate) fn row_to_project(row: &Row<'_>) -> rusqlite::Result<ProjectRecord> {
+    let mut factory_limits = parse_json_opt(row.get(13)?);
+    if let Some(limits) = factory_limits.as_mut() {
+        af_factory_core::FactoryLimits::retain_known_names(limits);
+    }
     let kind: String = row.get(1)?;
     let github = parse_json_opt(row.get(20)?);
     let remote_warning = parse_json_opt(row.get(21)?);
@@ -112,7 +116,7 @@ pub(crate) fn row_to_project(row: &Row<'_>) -> rusqlite::Result<ProjectRecord> {
         autonomy: row.get(10)?,
         autonomy_mode: row.get(11)?,
         vision_path: row.get(12)?,
-        factory_limits: parse_json_opt(row.get(13)?),
+        factory_limits,
         kill_switch: row.get::<_, i64>(14)? != 0,
         timezone: row.get(15)?,
         agent_ci_env: row.get::<_, i64>(16)? != 0,

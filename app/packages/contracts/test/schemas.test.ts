@@ -226,7 +226,11 @@ describe("persisted events", () => {
         payload: { session: sampleSession, originalProjectId: "pre-rekey-project" },
       },
       { type: "inbox.created", sessionId: "s1", payload: { item: sampleInboxItem } },
-      { type: "automation.saved", sessionId: null, payload: { automation: sampleAutomation } },
+      {
+        type: "automation.created",
+        sessionId: null,
+        payload: { automationId: sampleAutomation.id },
+      },
       {
         type: "automation.updated",
         sessionId: null,

@@ -2892,7 +2892,7 @@ async fn ready_t10_head_drift_returns_to_verifying_gates_and_resolves_ready_inbo
 async fn ready_verifying_pr_merged_transitions_to_merged_without_leaking_open_pr_slot() {
     let env = BuildEnv::new_with_db_inbox(
         "ready-verifying-merged",
-        json!({ "dailyBudgetUsd": 20.0, "maxOpenPrs": 1, "maxConcurrent": 1 }),
+        json!({ "dailyBudgetUsd": 20.0, "maxOpenPrs": 1, "maxConcurrentBuilds": 1 }),
     )
     .await;
     let sha_gates = "e".repeat(40);
@@ -4843,7 +4843,7 @@ async fn retry_mode_semantics_and_structured_409_conflicts() {
 async fn scout_and_tick_routes_execute_real_intake_and_report_accurate_counts() {
     let env = BuildEnv::new(
         "scout-tick-real",
-        json!({ "dailyBudgetUsd": 40.0, "maxConcurrent": 1 }),
+        json!({ "dailyBudgetUsd": 40.0, "maxConcurrentBuilds": 1 }),
     )
     .await;
 
@@ -4865,7 +4865,7 @@ async fn scout_and_tick_routes_execute_real_intake_and_report_accurate_counts() 
         &format!("/api/projects/{}/autonomy", env.pid),
         Some(json!({
             "mode": "dark_factory",
-            "limits": { "dailyBudgetUsd": 40.0, "maxConcurrent": 1 }
+            "limits": { "dailyBudgetUsd": 40.0, "maxConcurrentBuilds": 1 }
         })),
     )
     .await;
@@ -5304,5 +5304,338 @@ async fn start_throttle_reports_unverified_cost_only_and_clears_otherwise() {
     assert_eq!(env.pass().await.builds_started, 1);
     assert_eq!(env.starts().len(), 1);
     assert_eq!(factory_status(&env).await["startThrottle"], Value::Null);
+    env.finish().await;
+}
+
+fn dialog_limits(change: Value) -> Value {
+    let mut limits = json!({
+        "maxConcurrentBuilds": 1,
+        "maxOpenPrs": 2,
+        "dailyBudgetUsd": 50.0,
+        "consecutiveFailureLimit": 3,
+        "maxReviewableLines": 1000,
+        "maxReviewableFiles": 50,
+        "protectedPaths": [],
+        "trustedAuthors": [],
+        "specApproval": false
+    });
+    if let (Some(all), Some(changed)) = (limits.as_object_mut(), change.as_object()) {
+        all.extend(changed.clone());
+    }
+    limits
+}
+
+async fn put_autonomy(env: &BuildEnv, body: Value) -> (StatusCode, Value) {
+    http_req(
+        env.srv.port(),
+        &env.token,
+        Method::PUT,
+        &format!("/api/projects/{}/autonomy", env.pid),
+        Some(body),
+    )
+    .await
+}
+
+fn stored_limits(env: &BuildEnv) -> Value {
+    env.db()
+        .get_project(&env.pid)
+        .expect("project")
+        .factory_limits
+        .expect("limits")
+}
+
+fn seed_queued(env: &BuildEnv, num: u64) {
+    env.seed(
+        num,
+        StageData::Queued {
+            request_id: format!("req-{num}"),
+            resume_required: false,
+        },
+        &format!("req-{num}"),
+    );
+}
+
+async fn next_pass_after_saving(setting: &str, limits: &Value) -> Value {
+    let env = BuildEnv::new(&format!("saved-{setting}"), dialog_limits(json!({}))).await;
+    let (st, saved) = put_autonomy(
+        &env,
+        json!({ "mode": "software_factory", "limits": limits }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{setting}: {saved}");
+    assert_eq!(&saved["factoryLimits"], limits, "{setting}");
+    assert_eq!(&stored_limits(&env), limits, "{setting}");
+
+    match setting {
+        "maxConcurrentBuilds" | "specApproval" => {
+            seed_queued(&env, 701);
+            seed_queued(&env, 702);
+        }
+        "maxOpenPrs" => {
+            seed_queued(&env, 701);
+            seed_diff(&env, 703, "a", "src/ok.rs");
+        }
+        "maxReviewableLines" | "protectedPaths" => seed_diff(&env, 703, "a", "src/ok.rs"),
+        "maxReviewableFiles" => {
+            seed_diff(&env, 703, "a", "src/ok.rs");
+            env.af.set_diff(
+                &env.pid,
+                "main",
+                &"a".repeat(40),
+                Ok(format!(
+                    "{}{}",
+                    single_file_patch("src/a.rs"),
+                    single_file_patch("src/b.rs")
+                )),
+            );
+        }
+        "trustedAuthors" => env.gh.upsert_issue(
+            &env.repo,
+            issue(704, "teammate", "Add retry metric", 1_764_892_820),
+        ),
+        "dailyBudgetUsd" => {
+            seed_queued(&env, 701);
+            env.af.set_cost(
+                &env.pid,
+                Ok(CostSnapshot::known(1_764_892_800, 6.0, Default::default())),
+            );
+        }
+        "itemBudgetUsd" => {
+            env.seed_build(705, "req-705", Some("run-705"));
+            env.set_runs(vec![board_run("run-705", 705, BoardRunDesired::Live)]);
+            env.af.set_cost(
+                &env.pid,
+                Ok(CostSnapshot::known(
+                    1_764_892_800,
+                    6.0,
+                    std::collections::BTreeMap::from([("run-705".to_string(), 6.0)]),
+                )),
+            );
+        }
+        "consecutiveFailureLimit" => {
+            env.seed_build(706, "req-706", Some("run-706"));
+            env.set_runs(vec![BoardRunEntry {
+                card_state: "FAILED".to_string(),
+                ..board_run("run-706", 706, BoardRunDesired::Aborted)
+            }]);
+        }
+        other => panic!("no consumer scenario for {other}"),
+    }
+    let report = env.pass().await;
+    let observed = match setting {
+        "maxConcurrentBuilds" | "maxOpenPrs" | "specApproval" | "dailyBudgetUsd" => {
+            json!(env.starts().len())
+        }
+        "trustedAuthors" => json!(report.intaken_queued),
+        "consecutiveFailureLimit" => json!(report.phase == LoopPhase::Paused),
+        "itemBudgetUsd" => json!(matches!(
+            env.item(705).state.data,
+            StageData::Held {
+                reason: HeldReason::ItemBudget,
+                ..
+            }
+        )),
+        "protectedPaths" => json!(env.item(703).state.protected_touched),
+        _ => json!(matches!(
+            env.item(703).state.data,
+            StageData::Held {
+                reason: HeldReason::TooLarge,
+                ..
+            }
+        )),
+    };
+    env.finish().await;
+    observed
+}
+
+#[tokio::test]
+async fn every_saved_dialog_limit_changes_the_next_factory_pass() {
+    for (setting, value, before, after) in [
+        ("maxConcurrentBuilds", json!(2), json!(1), json!(2)),
+        ("maxOpenPrs", json!(1), json!(1), json!(0)),
+        ("specApproval", json!(true), json!(1), json!(0)),
+        ("dailyBudgetUsd", json!(5.0), json!(1), json!(0)),
+        ("itemBudgetUsd", json!(5.0), json!(false), json!(true)),
+        (
+            "consecutiveFailureLimit",
+            json!(1),
+            json!(false),
+            json!(true),
+        ),
+        ("maxReviewableLines", json!(1), json!(false), json!(true)),
+        ("maxReviewableFiles", json!(1), json!(false), json!(true)),
+        (
+            "protectedPaths",
+            json!(["src/**"]),
+            json!(false),
+            json!(true),
+        ),
+        ("trustedAuthors", json!(["teammate"]), json!(0), json!(1)),
+    ] {
+        let unchanged = dialog_limits(json!({}));
+        let changed = dialog_limits(json!({ setting: value }));
+        assert_eq!(
+            next_pass_after_saving(setting, &unchanged).await,
+            before,
+            "{setting} before"
+        );
+        assert_eq!(
+            next_pass_after_saving(setting, &changed).await,
+            after,
+            "{setting} after"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unknown_factory_settings_are_refused_and_known_ones_save_once() {
+    let saved = dialog_limits(json!({}));
+    let env = BuildEnv::new("unknown-setting", saved.clone()).await;
+    let project = format!("/api/projects/{}", env.pid);
+
+    for name in [
+        "allowDeploys",
+        "budgetScope",
+        "dailyBudget",
+        "itemBudget",
+        "maxConcurrentSessions",
+        "maxMergesPerDay",
+        "mergePolicy",
+        "pauseAfterConsecutiveFailures",
+        "maxChangedLines",
+    ] {
+        let limits = dialog_limits(json!({ name: 1, "maxOpenPrs": 9 }));
+        let (st, err) = put_autonomy(
+            &env,
+            json!({ "mode": "software_factory", "limits": limits }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "limits.{name}: {err}");
+        assert_eq!(err["error"]["code"], "invalid_request");
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(name)),
+            "{err}"
+        );
+        let (st, err) = http_req(
+            env.srv.port(),
+            &env.token,
+            Method::PATCH,
+            &project,
+            Some(json!({ "factoryLimits": limits })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "PATCH {name}: {err}");
+        assert_eq!(stored_limits(&env), saved, "{name}");
+    }
+    for name in [
+        "specApproval",
+        "maxOpenPrs",
+        "maxChangedLines",
+        "maxChangedFiles",
+        "watchTimeoutMin",
+        "maxFixAttempts",
+        "requireCi",
+        "auditCommand",
+        "learnFromReviews",
+        "builderProvider",
+        "builderModel",
+        "reviewerModel",
+        "scoutModel",
+        "minBacklog",
+    ] {
+        let (st, err) = put_autonomy(
+            &env,
+            json!({
+                "mode": "software_factory",
+                "tuning": { "spotCheckPercent": 40, name: 1 }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "tuning.{name}: {err}");
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(&format!("tuning.{name}"))),
+            "{err}"
+        );
+    }
+    let (st, err) = put_autonomy(
+        &env,
+        json!({ "mode": "software_factory", "specApproval": true }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+    let (_, state) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::GET,
+        &format!("{project}/factory"),
+        None,
+    )
+    .await;
+    assert_eq!(state["loop"]["loop"]["limits"], saved);
+    assert!(state["loop"]["loop"].get("tuning").is_none(), "{state}");
+
+    let wanted = dialog_limits(json!({ "maxOpenPrs": 9 }));
+    let (st, ok) = put_autonomy(
+        &env,
+        json!({
+            "mode": "software_factory",
+            "limits": wanted,
+            "tuning": { "spotCheckPercent": 40 }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok}");
+    assert_eq!(ok["loop"]["tuning"], json!({ "spotCheckPercent": 40 }));
+    assert_eq!(stored_limits(&env), wanted);
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn limits_saved_under_retired_names_can_be_read_and_sent_back() {
+    let env = BuildEnv::new("retired-names", dialog_limits(json!({}))).await;
+    let retired = json!({
+        "dailyBudgetUsd": 20.0,
+        "maxOpenPrs": 3,
+        "dailyBudget": { "usd": 20 },
+        "allowDeploys": false
+    });
+    let conn = af_desk_db::rusqlite::Connection::open(env.db().db_path().expect("db path"))
+        .expect("open db");
+    conn.execute(
+        "UPDATE projects SET factory_limits = ?1 WHERE id = ?2",
+        af_desk_db::rusqlite::params![retired.to_string(), env.pid],
+    )
+    .expect("seed project limits");
+    conn.execute(
+        "UPDATE factory_loops SET loop = json_set(loop, '$.limits', json(?1)) WHERE project_id = ?2",
+        af_desk_db::rusqlite::params![retired.to_string(), env.pid],
+    )
+    .expect("seed loop limits");
+
+    let known = json!({ "dailyBudgetUsd": 20.0, "maxOpenPrs": 3 });
+    assert_eq!(stored_limits(&env), known);
+    let (_, state) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::GET,
+        &format!("/api/projects/{}/factory", env.pid),
+        None,
+    )
+    .await;
+    assert_eq!(state["loop"]["loop"]["limits"], known);
+
+    let mut sent_back = stored_limits(&env);
+    sent_back["specApproval"] = json!(true);
+    let (st, saved) = put_autonomy(
+        &env,
+        json!({ "mode": "software_factory", "limits": sent_back }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    assert_eq!(stored_limits(&env), sent_back);
     env.finish().await;
 }

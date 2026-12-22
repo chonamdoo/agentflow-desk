@@ -28,7 +28,6 @@ import {
 } from "./bots/schemas";
 import { Id, ProviderId, Timestamp } from "./common";
 import { Artifact } from "./entities/artifact";
-import { Automation, AutomationRun } from "./entities/automation";
 import { InboxItem } from "./entities/inbox";
 import { Project } from "./entities/project";
 import { Session } from "./entities/session";
@@ -571,6 +570,17 @@ function globalEvent<T extends string, P extends z.ZodType>(type: T, payload: P)
   return z.object({ ...base, type: z.literal(type), payload });
 }
 
+export const AUTOMATION_RUN_EVENT_TYPES = [
+  "automation.run.waiting",
+  "automation.run.admitted",
+  "automation.run.started",
+  "automation.run.updated",
+  "automation.run.completed",
+  "automation.run.failed",
+  "automation.run.cancelled",
+  "automation.reservation.released",
+] as const;
+
 function agentEvent<T extends string, P extends z.ZodType>(type: T, payload: P) {
   return z.object({ ...sessionBase, type: z.literal(`agent.${type}` as `agent.${T}`), payload });
 }
@@ -764,9 +774,15 @@ const EventEnvelopeUnion = z.discriminatedUnion("type", [
   globalEvent("session.updated", z.object({ session: Session, originalProjectId: Id.optional() })),
   globalEvent("inbox.created", z.object({ item: InboxItem })),
   globalEvent("inbox.updated", z.object({ item: InboxItem })),
-  globalEvent("automation.saved", z.object({ automation: Automation })),
+  globalEvent("automation.created", z.object({ automationId: Id })),
+  globalEvent("automation.imported", z.object({ ids: z.array(Id) })),
+  globalEvent("automation.guard.denied", z.object({ automationId: Id })),
   globalEvent("automation.deleted", z.object({ automationId: Id })),
-  globalEvent("automation_run.updated", z.object({ run: AutomationRun })),
+  z.object({
+    ...base,
+    type: z.enum(AUTOMATION_RUN_EVENT_TYPES),
+    payload: z.object({ runId: Id, status: z.string().optional() }),
+  }),
   /**
    * Scheduler state of an automation in a project changed (paused, resumed, next run skipped
    * or advanced, per-project override), or a project's automation switch (`automationId` null).
@@ -774,7 +790,7 @@ const EventEnvelopeUnion = z.discriminatedUnion("type", [
    */
   globalEvent(
     "automation.updated",
-    z.object({ automationId: Id.nullable(), projectId: Id.nullable() }),
+    z.object({ automationId: Id.nullable(), projectId: Id.nullable().default(null) }),
   ),
   globalEvent(
     "schedule.updated",

@@ -248,9 +248,6 @@ export function applyDomainEvent(snap: Snapshot, env: EventEnvelope): Snapshot {
     case "inbox.updated":
       next.inbox = upsert(snap.inbox, env.payload.item);
       break;
-    case "automation.saved":
-      next.automations = upsert(snap.automations, env.payload.automation);
-      break;
     case "automation.deleted":
       next.automations = snap.automations.filter((a) => a.id !== env.payload.automationId);
       break;

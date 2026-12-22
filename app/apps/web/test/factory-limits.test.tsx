@@ -1,9 +1,11 @@
-import type { Project, SetAutonomyModeResponse } from "@codeden/contracts";
+import { Project, type SetAutonomyModeResponse } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { toast } from "sonner";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AutonomyDialog } from "@/components/factory/autonomy-dialog";
+import { httpFactoryApi } from "@/lib/api/factory-api";
+import { createFetcher } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { projects } from "@/lib/api/mock/fixtures/world";
 import { renderWithClient } from "./utils";
@@ -21,6 +23,8 @@ function LiveProject({ onOpenChange }: { onOpenChange: (open: boolean) => void }
     </>
   );
 }
+
+afterEach(() => vi.unstubAllGlobals());
 
 describe("factory settings in the autonomy dialog", () => {
   it("announces the change even if a live snapshot arrives before the save response", async () => {
@@ -85,122 +89,103 @@ describe("factory settings in the autonomy dialog", () => {
     }
   });
 
-  it("shows the size limits, saves an empty box as no limit and keeps valid trusted authors", async () => {
-    const success = vi.spyOn(toast, "success").mockImplementation(() => "t");
-    const client = createMockClient();
-    const setMode = vi.spyOn(client.factory, "setMode");
-    renderWithClient(<AutonomyDialog project={storefront} open onOpenChange={() => {}} />, client, {
-      withRouter: true,
+  const stored = {
+    dailyBudgetUsd: 25,
+    maxConcurrentBuilds: 3,
+    maxOpenPrs: 2,
+    consecutiveFailureLimit: 3,
+    maxReviewableLines: 1_000,
+    maxReviewableFiles: 50,
+    protectedPaths: ["infra/**"],
+    trustedAuthors: ["octocat"],
+    specApproval: false,
+    intakeBatchLimit: 7,
+    ciGraceSeconds: 45,
+    mainCiWatchSeconds: 900,
+  };
+  const CONTROLS = [
+    ["Spot-check share of automatic merges (%)", "25", { tuning: { spotCheckPercent: 25 } }],
+    ["Approve specs before building", null, { limits: { ...stored, specApproval: true } }],
+    [
+      "Trusted authors",
+      "@my-teammate\n-not-a-login!\noctocat",
+      { limits: { ...stored, trustedAuthors: ["my-teammate", "octocat"] } },
+    ],
+    ["Daily budget (USD)", "40", { limits: { ...stored, dailyBudgetUsd: 40 } }],
+    ["Per-item cap (USD)", "5", { limits: { ...stored, itemBudgetUsd: 5 } }],
+    ["Agents at once", "4", { limits: { ...stored, maxConcurrentBuilds: 4 } }],
+    ["PRs open at most", "6", { limits: { ...stored, maxOpenPrs: 6 } }],
+    ["Pause after failures", "8", { limits: { ...stored, consecutiveFailureLimit: 8 } }],
+    [
+      "Protected paths",
+      "**/auth/**\n\ninfra/**",
+      { limits: { ...stored, protectedPaths: ["**/auth/**", "infra/**"] } },
+    ],
+    ["Largest change (lines)", "700", { limits: { ...stored, maxReviewableLines: 700 } }],
+    ["Most files changed", "12", { limits: { ...stored, maxReviewableFiles: 12 } }],
+  ] as const;
+
+  async function openSaved(mode: "software_factory" | "dark_factory") {
+    const project = Project.parse({ ...storefront, autonomyMode: mode, factoryLimits: stored });
+    const send = vi.fn(async (_url: string, init: RequestInit) => {
+      const { limits } = JSON.parse(String(init.body));
+      return Response.json({
+        ok: true,
+        projectId: project.id,
+        mode,
+        autonomyMode: mode,
+        factoryLimits: limits,
+      });
     });
+    vi.stubGlobal("fetch", send);
+    const client = createMockClient();
+    client.factory.setMode = httpFactoryApi(createFetcher("http://localhost")).setMode;
+    const status = await client.factory.status(project.id);
+    vi.spyOn(client.factory, "status").mockResolvedValue({
+      ...status,
+      tuning: { ...status.tuning, spotCheckPercent: null },
+    });
+    const onOpenChange = vi.fn();
+    renderWithClient(
+      <AutonomyDialog project={project} open onOpenChange={onOpenChange} />,
+      client,
+      { withRouter: true },
+    );
+    await screen.findByLabelText("Spot-check share of automatic merges (%)");
+    return { send, onOpenChange };
+  }
 
-    const lines = (await screen.findByLabelText("Largest change (lines)")) as HTMLInputElement;
-    await waitFor(() => expect(lines.value).toBe("5000"));
-    const files = screen.getByLabelText("Most files changed") as HTMLInputElement;
-    expect(files.value).toBe("");
-    expect(files.placeholder).toBe("No limit");
-    expect(screen.getByText(/Lockfiles and generated files don't count/)).toBeTruthy();
-
-    fireEvent.change(lines, { target: { value: "" } });
-    fireEvent.change(files, { target: { value: "120" } });
-    const authors = screen.getByLabelText("Trusted authors") as HTMLTextAreaElement;
-    fireEvent.change(authors, { target: { value: "@octocat\n-not-a-login!\nmy-teammate" } });
+  it.each(CONTROLS)("sends %s under the name the server stores", async (label, value, changed) => {
+    const success = vi.spyOn(toast, "success").mockReturnValue("t");
+    const { send, onOpenChange } = await openSaved("software_factory");
+    const control = screen.getByLabelText(label);
+    if (value === null) fireEvent.click(control);
+    else fireEvent.change(control, { target: { value } });
     fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
-
-    await waitFor(() => expect(setMode).toHaveBeenCalled());
-    expect(setMode.mock.calls[0]?.[1]).toMatchObject({
-      mode: "dark_factory",
-      limits: { autoMerge: false, trustedAuthors: ["octocat", "my-teammate"] },
-      tuning: { maxChangedLines: null, maxChangedFiles: 120, requireCi: true },
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[0]).toBe(`http://localhost/api/projects/${storefront.id}/autonomy`);
+    expect(JSON.parse(String(send.mock.calls[0]?.[1].body))).toEqual({
+      mode: "software_factory",
+      limits: stored,
+      tuning: { spotCheckPercent: null },
+      ...changed,
     });
     success.mockRestore();
   });
 
-  it("edits the scout's backlog threshold and the other knobs without resetting the rest", async () => {
-    const success = vi.spyOn(toast, "success").mockImplementation(() => "t");
-    const client = createMockClient();
-    const setMode = vi.spyOn(client.factory, "setMode");
-    renderWithClient(<AutonomyDialog project={storefront} open onOpenChange={() => {}} />, client, {
-      withRouter: true,
-    });
-
-    const backlog = (await screen.findByLabelText("Review when fewer than")) as HTMLInputElement;
-    await waitFor(() => expect(backlog.value).toBe("2"));
-    expect(screen.getByText("issues wait for an agent.")).toBeTruthy();
-    fireEvent.change(backlog, { target: { value: "0" } });
-    expect(screen.getByText("Off: only Run scout now starts a round.")).toBeTruthy();
-    // A negative number isn't a threshold: on blur the box is clamped to 0, with a note.
-    fireEvent.change(backlog, { target: { value: "-3" } });
-    fireEvent.blur(backlog);
-    expect(backlog.value).toBe("0");
-    expect(screen.getByText("The least is 0.")).toBeTruthy();
-    const fixes = screen.getByLabelText("Revise rounds") as HTMLInputElement;
-    fireEvent.change(fixes, { target: { value: "4" } });
-    fireEvent.blur(fixes);
-    expect(fixes.value).toBe("2");
-    expect(screen.getByText("The most is 2.")).toBeTruthy();
-    fireEvent.change(screen.getByLabelText("Watch main CI (minutes)"), { target: { value: "45" } });
-    fireEvent.change(screen.getByLabelText("When the reviewer's provider is unavailable"), {
-      target: { value: "wait" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
-
-    await waitFor(() => expect(setMode).toHaveBeenCalled());
-    const tuning = setMode.mock.calls[0]?.[1].tuning;
-    expect(tuning).toMatchObject({
-      minBacklog: 0,
-      maxFixAttempts: 2,
-      watchTimeoutMin: 45,
-      // Unchanged knobs keep their saved values.
-      discoveryIntervalMin: 360,
-      maxIssuesPerRound: 3,
-      maxChangedLines: 5000,
-      requireCi: true,
-      reviewerFallback: "wait",
-      reviewerProvider: "auto",
-      reviewerModel: null,
-    });
-    // Knobs the editor doesn't show aren't sent, so the server keeps what it has.
-    expect(tuning).not.toHaveProperty("areas");
-    expect(tuning).not.toHaveProperty("idleGraceMin");
-    success.mockRestore();
-  });
-
-  it("routes docs builds and the scout to a provider and model of their own (#384)", async () => {
-    const success = vi.spyOn(toast, "success").mockImplementation(() => "t");
-    const client = createMockClient();
-    const setMode = vi.spyOn(client.factory, "setMode");
-    renderWithClient(<AutonomyDialog project={storefront} open onOpenChange={() => {}} />, client, {
-      withRouter: true,
-    });
-
-    const docs = (await screen.findByLabelText("Docs builder provider")) as HTMLSelectElement;
-    // The providers come from the runner's list in the snapshot.
-    await waitFor(() => expect(docs.querySelector('option[value="claude"]')).toBeTruthy());
-    expect(docs.value).toBe("");
-    expect(docs.selectedOptions[0]?.textContent).toBe("Same as builders");
-    const docsModel = screen.getByLabelText("Docs builder model") as HTMLSelectElement;
-    expect(docsModel.disabled).toBe(true);
-    fireEvent.change(docs, { target: { value: "claude" } });
-    fireEvent.change(docsModel, { target: { value: "haiku" } });
-
-    const scout = screen.getByLabelText("Scout provider") as HTMLSelectElement;
-    expect(scout.value).toBe("auto");
-    fireEvent.change(scout, { target: { value: "codex" } });
-    fireEvent.change(screen.getByLabelText("Scout model"), {
-      target: { value: "gpt-6.1-sol-mini" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
-
-    await waitFor(() => expect(setMode).toHaveBeenCalled());
-    expect(setMode.mock.calls[0]?.[1].tuning).toMatchObject({
-      docsBuilderProvider: "claude",
-      docsBuilderModel: "haiku",
-      scoutProvider: "codex",
-      scoutModel: "gpt-6.1-sol-mini",
-      // Feature and bug builds keep the builder's choice.
-      builderProvider: "auto",
-      builderModel: null,
-    });
-    success.mockRestore();
-  });
+  it.each(["software_factory", "dark_factory"] as const)(
+    "shows only controls the server stores in %s",
+    async (mode) => {
+      await openSaved(mode);
+      const editor = screen.getByTestId("limits-editor");
+      const shown = [...editor.querySelectorAll("input, select, textarea, [role=switch]")];
+      const known = CONTROLS.map(([label]) => within(editor).getByLabelText(label));
+      expect(new Set(shown)).toEqual(new Set(known));
+      expect(shown).toHaveLength(CONTROLS.length);
+      expect(screen.getByRole("dialog").textContent).not.toMatch(
+        /auto-merge|merge automatically|deploy|learn from reviews|builder provider|reviewer/i,
+      );
+    },
+  );
 });

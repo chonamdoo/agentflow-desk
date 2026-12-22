@@ -1,6 +1,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 pub const DEFAULT_MAX_CONCURRENT_BUILDS: u32 = 1;
 pub const DEFAULT_MAX_OPEN_PRS: u32 = 2;
@@ -86,6 +87,21 @@ impl Default for FactoryLimits {
 }
 
 impl FactoryLimits {
+    pub fn unknown_names(raw: &Map<String, Value>) -> Vec<&str> {
+        let known = known_limit_names();
+        raw.keys()
+            .filter(|name| !known.contains_key(*name))
+            .map(String::as_str)
+            .collect()
+    }
+
+    pub fn retain_known_names(raw: &mut Value) {
+        if let Value::Object(fields) = raw {
+            let known = known_limit_names();
+            fields.retain(|name, _| known.contains_key(name));
+        }
+    }
+
     pub fn has_valid_daily_budget(&self) -> bool {
         self.daily_budget_usd
             .is_some_and(|budget| budget.is_finite() && budget > 0.0)
@@ -153,6 +169,13 @@ pub fn validate_limits_for_mode(
         return Err(LimitValidationError::InvalidItemBudget);
     }
     Ok(())
+}
+
+fn known_limit_names() -> Map<String, Value> {
+    match serde_json::to_value(FactoryLimits::default()) {
+        Ok(Value::Object(fields)) => fields,
+        _ => Map::new(),
+    }
 }
 
 fn default_max_concurrent_builds() -> u32 {

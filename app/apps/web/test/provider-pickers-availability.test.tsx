@@ -104,36 +104,17 @@ describe("hand-off dialog and provider availability (#255)", () => {
 });
 
 describe("factory builder and reviewer providers and availability (#255)", () => {
-  it("marks providers that aren't signed in, and says so when one is chosen", async () => {
-    const client = createMockClient();
-    renderWithClient(<AutonomyDialog project={storefront} open onOpenChange={() => {}} />, client, {
-      withRouter: true,
-    });
-
-    const reviewer = (await screen.findByLabelText("Reviewer provider")) as HTMLSelectElement;
-    await waitFor(
-      () => {
-        const codex = within(reviewer).getByRole("option", { name: /Codex/ });
-        expect(codex.textContent).toMatch(/not signed in/i);
-      },
-      { timeout: 2000 },
+  it("offers no provider choice, because the server starts builds on the project's own", async () => {
+    renderWithClient(
+      <AutonomyDialog project={storefront} open onOpenChange={() => {}} />,
+      createMockClient(),
+      { withRouter: true },
     );
-    const builder = screen.getByLabelText("Builder provider") as HTMLSelectElement;
-    expect(within(builder).getByRole("option", { name: /Codex/ }).textContent).toMatch(
-      /not signed in/i,
-    );
-    // Ready providers are listed by name alone.
-    expect(within(reviewer).getByRole("option", { name: "OpenCode" })).toBeTruthy();
-
-    fireEvent.change(reviewer, { target: { value: "codex" } });
-    expect(screen.getByText(/codex login/)).toBeTruthy();
-    // It says what happens until Codex can run: the fallback chosen below.
-    expect(
-      screen.getByText(/Until it can run, reviews run on the builder's provider/),
-    ).toBeTruthy();
-    fireEvent.change(screen.getByLabelText("When the reviewer's provider is unavailable"), {
-      target: { value: "wait" },
-    });
-    expect(screen.getByText(/Until it can run, reviews wait/)).toBeTruthy();
+    await screen.findByLabelText("Agents at once");
+    for (const role of ["Builder", "Docs builder", "Reviewer", "Scout"]) {
+      expect(screen.queryByLabelText(`${role} provider`)).toBeNull();
+      expect(screen.queryByLabelText(`${role} model`)).toBeNull();
+    }
+    expect(screen.queryByLabelText("When the reviewer's provider is unavailable")).toBeNull();
   });
 });

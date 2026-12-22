@@ -119,8 +119,45 @@ export const FactoryLimits = z.object({
    * are listed as ignored and only taken on when you, or the PM at your request, let one in.
    */
   trustedAuthors: z.array(GithubLogin).max(200).default([]),
+  maxOpenPrs: z.int().nonnegative().default(2),
+  maxReviewableLines: z.int().nonnegative().default(1_000),
+  maxReviewableFiles: z.int().nonnegative().default(50),
+  specApproval: z.boolean().default(false),
+  intakeBatchLimit: z.int().nonnegative().optional(),
+  ciGraceSeconds: z.int().nonnegative().optional(),
+  mainCiWatchSeconds: z.int().nonnegative().optional(),
 });
 export type FactoryLimits = z.infer<typeof FactoryLimits>;
+
+function readServerLimits(raw: unknown): unknown {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw;
+  const {
+    dailyBudgetUsd,
+    itemBudgetUsd,
+    maxConcurrentBuilds,
+    consecutiveFailureLimit,
+    dailyBudget,
+    itemBudget,
+    ...rest
+  } = raw as Record<string, unknown>;
+  const isSet = (value: unknown) =>
+    value !== null && value !== undefined && !(typeof value === "number" && value <= 0);
+  const budget = (saved: unknown, usd: unknown) =>
+    isSet(usd) ? { ...(saved as object | undefined), usd } : saved;
+  return {
+    ...rest,
+    dailyBudget: budget(dailyBudget, dailyBudgetUsd),
+    itemBudget: budget(itemBudget, itemBudgetUsd),
+    maxConcurrentSessions: isSet(maxConcurrentBuilds)
+      ? maxConcurrentBuilds
+      : (rest.maxConcurrentSessions ?? 1),
+    ...(isSet(consecutiveFailureLimit)
+      ? { pauseAfterConsecutiveFailures: consecutiveFailureLimit }
+      : {}),
+  };
+}
+
+export const SavedFactoryLimits = z.preprocess(readServerLimits, FactoryLimits);
 
 /**
  * State of a project's factory loop. `draining`: the kill switch's "Finish current work, then

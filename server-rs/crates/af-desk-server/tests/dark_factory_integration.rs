@@ -671,7 +671,7 @@ async fn autonomy_kill_switch_gates_tick_scout_hygiene_and_snapshot_automations(
         token,
         Method::PUT,
         &format!("/api/projects/{pid}/autonomy"),
-        Some(json!({ "mode": "autopilot", "limits": { "maxConcurrent": 2, "dailyBudgetUsd": 20.0 } })),
+        Some(json!({ "mode": "autopilot", "limits": { "maxConcurrentBuilds": 2, "dailyBudgetUsd": 20.0 } })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -915,7 +915,7 @@ async fn autonomy_kill_switch_gates_tick_scout_hygiene_and_snapshot_automations(
     assert_eq!(tick_honest["queuedCount"], 1);
     assert_eq!(
         tick_honest["loop"]["limits"],
-        json!({ "maxConcurrent": 2, "dailyBudgetUsd": 20.0 })
+        json!({ "maxConcurrentBuilds": 2, "dailyBudgetUsd": 20.0 })
     );
 
     srv.shutdown().await;

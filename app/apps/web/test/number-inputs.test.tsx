@@ -19,27 +19,40 @@ describe("number fields in the factory settings", () => {
       createMockClient(),
       { withRouter: true },
     );
-    const backlog = (await screen.findByLabelText("Review when fewer than")) as HTMLInputElement;
-    await waitFor(() => expect(backlog.value).toBe("2"));
-    return backlog;
+    const agents = (await screen.findByLabelText("Agents at once")) as HTMLInputElement;
+    await waitFor(() => expect(agents.value).toBe("3"));
+    return agents;
   }
 
   it("can be cleared while editing", async () => {
-    const backlog = await openSettings();
+    const agents = await openSettings();
 
     // Backspace over the only digit.
-    fireEvent.change(backlog, { target: { value: "" } });
-    expect(backlog.value).toBe("");
+    fireEvent.change(agents, { target: { value: "" } });
+    expect(agents.value).toBe("");
   });
 
   it("never keeps a leading zero", async () => {
     await openSettings();
-    const areas = screen.getByLabelText("Review areas per round") as HTMLInputElement;
+    const cap = screen.getByLabelText("Per-item cap (USD)") as HTMLInputElement;
 
     // The field shows "0" (as it does once cleared); the caret sits after it and the user types 2.
-    fireEvent.change(areas, { target: { value: "0" } });
-    fireEvent.change(areas, { target: { value: "02" } });
-    fireEvent.blur(areas);
-    expect(areas.value).toBe("2");
+    fireEvent.change(cap, { target: { value: "0" } });
+    fireEvent.change(cap, { target: { value: "02" } });
+    fireEvent.blur(cap);
+    expect(cap.value).toBe("2");
   });
+});
+
+it("clamps to the least allowed value on blur, with a note", async () => {
+  renderWithClient(
+    <AutonomyDialog project={storefront} open onOpenChange={() => {}} />,
+    createMockClient(),
+    { withRouter: true },
+  );
+  const prs = (await screen.findByLabelText("PRs open at most")) as HTMLInputElement;
+  fireEvent.change(prs, { target: { value: "-3" } });
+  fireEvent.blur(prs);
+  expect(prs.value).toBe("1");
+  expect(screen.getByText("The least is 1.")).toBeTruthy();
 });

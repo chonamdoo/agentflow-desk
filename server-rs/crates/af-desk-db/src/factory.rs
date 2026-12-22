@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use af_factory_core::{
-    EventRecord, InboxKind, ItemCostRecord, ItemEvent, ItemState, MergedCommit, MetricsExtras,
-    REVERT_WINDOW_SECONDS, RevertCommit, StageData, compute_metrics_with_extras,
+    EventRecord, FactoryLimits, InboxKind, ItemCostRecord, ItemEvent, ItemState, MergedCommit,
+    MetricsExtras, REVERT_WINDOW_SECONDS, RevertCommit, StageData, compute_metrics_with_extras,
     next as next_factory_item_state, shas_match,
 };
 use af_protocol::factory::{SpotCheckVerdict, pending_spot_check_sample};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
@@ -704,9 +705,37 @@ fn append_factory_item_event_on_conn(
 }
 
 fn parse_existing_loop_object(raw: Option<String>) -> Value {
-    raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    let mut loop_obj = raw
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}))
+        .unwrap_or_else(|| json!({}));
+    if let Some(limits) = loop_obj.get_mut("limits") {
+        FactoryLimits::retain_known_names(limits);
+    }
+    loop_obj
+}
+
+pub(crate) fn encode_factory_limits(limits: &Value) -> Result<Option<String>, DbError> {
+    let invalid = |message: String| DbError::InvalidInput {
+        code: "invalid_request",
+        message,
+    };
+    if limits.is_null() {
+        return Ok(None);
+    }
+    let fields = limits
+        .as_object()
+        .ok_or_else(|| invalid("limits must be an object or null".to_string()))?;
+    let unknown = FactoryLimits::unknown_names(fields);
+    if !unknown.is_empty() {
+        return Err(invalid(format!(
+            "Unknown factory limits: {}",
+            unknown.join(", ")
+        )));
+    }
+    FactoryLimits::deserialize(limits)
+        .map_err(|err| invalid(format!("Invalid factory limits: {err}")))?;
+    Ok(Some(serde_json::to_string(limits)?))
 }
 
 impl DeskDb {
@@ -765,11 +794,7 @@ impl DeskDb {
                     params![canonical_mode, now, pid],
                 )?;
                 if let Some(lim) = limits_clone.as_ref() {
-                    let encoded = if lim.is_null() {
-                        None
-                    } else {
-                        Some(serde_json::to_string(lim)?)
-                    };
+                    let encoded = encode_factory_limits(lim)?;
                     tx.execute(
                         "UPDATE projects SET factory_limits = ?1, updated_at = ?2 WHERE id = ?3",
                         params![encoded, now, pid],
@@ -1856,6 +1881,9 @@ impl DeskDb {
                 let mut parsed =
                     serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
                 filter_closed_unmerged_merge_checks(&mut parsed);
+                if let Some(limits) = parsed.get_mut("limits") {
+                    FactoryLimits::retain_known_names(limits);
+                }
                 json!({
                     "projectId": pid,
                     "state": state,
@@ -3552,16 +3580,22 @@ mod tests {
             .set_project_factory_mode(
                 &proj.id,
                 "dark_factory",
-                Some(&json!({ "maxConcurrent": 2 })),
+                Some(&json!({ "maxConcurrentBuilds": 2 })),
             )
             .expect("set dark_factory");
         assert_eq!(updated["mode"], "dark_factory");
         assert_eq!(updated["state"], "idle");
-        assert_eq!(updated["factoryLimits"], json!({ "maxConcurrent": 2 }));
+        assert_eq!(
+            updated["factoryLimits"],
+            json!({ "maxConcurrentBuilds": 2 })
+        );
 
         let reloaded = db.get_project(&proj.id).expect("reload project");
         assert_eq!(reloaded.autonomy_mode, "dark_factory");
-        assert_eq!(reloaded.factory_limits, Some(json!({ "maxConcurrent": 2 })));
+        assert_eq!(
+            reloaded.factory_limits,
+            Some(json!({ "maxConcurrentBuilds": 2 }))
+        );
 
         let state = db
             .get_factory_project_state(&proj.id)
@@ -3681,8 +3715,12 @@ mod tests {
             .create_project(&json!({ "name": "Atomic Probe", "path": "/tmp/probe" }))
             .expect("create project");
 
-        db.set_project_factory_mode(&proj.id, "autopilot", Some(&json!({ "maxConcurrent": 3 })))
-            .expect("set autopilot -> software_factory");
+        db.set_project_factory_mode(
+            &proj.id,
+            "autopilot",
+            Some(&json!({ "maxConcurrentBuilds": 3 })),
+        )
+        .expect("set autopilot -> software_factory");
         assert_eq!(
             db.get_project(&proj.id).expect("reload").autonomy_mode,
             "software_factory"
@@ -3704,7 +3742,7 @@ mod tests {
             .expect("atomic tick probe");
         assert_eq!(probe["state"], "idle");
         assert_eq!(probe["queuedCount"], 1);
-        assert_eq!(probe["loop"]["limits"], json!({ "maxConcurrent": 3 }));
+        assert_eq!(probe["loop"]["limits"], json!({ "maxConcurrentBuilds": 3 }));
 
         db.set_project_kill_switch(&proj.id, true)
             .expect("stop project");
@@ -3792,7 +3830,7 @@ mod tests {
         db.set_project_factory_mode_at(
             &proj.id,
             "software_factory",
-            Some(&json!({ "dailyBudgetUsd": 25.0, "maxConcurrent": 2 })),
+            Some(&json!({ "dailyBudgetUsd": 25.0, "maxConcurrentBuilds": 2 })),
             1_764_892_800,
         )
         .expect("set initial limits");

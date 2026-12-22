@@ -7,8 +7,6 @@ import {
   type FactoryItem,
   FactoryItemResponse,
   FactoryItemStage,
-  type FactoryLesson,
-  FactoryLessonResponse,
   FactoryLimits,
   FactoryLoop,
   FactoryLoopState,
@@ -35,6 +33,7 @@ import {
   ProjectStopSetting,
   type PutVisionRequest,
   PutVisionResponse,
+  SavedFactoryLimits,
   type ScorecardDays,
   type SetAutonomyModeRequestInit,
   SetAutonomyModeResponse,
@@ -119,11 +118,6 @@ export interface FactoryApi {
     req: FactorySpecDecisionRequest,
   ): Promise<FactoryItem>;
   /**
-   * Forget one of the lessons the factory's reviewers recorded: it leaves the briefs and is never
-   * learned again. 404 `lesson_not_found`.
-   */
-  forgetLesson(projectId: string, lessonId: string): Promise<FactoryLesson>;
-  /**
    * "File issue": file one review follow-up of a merged item (by its position in `followUps`),
    * or link it to the open issue with the same title. Filing it again changes nothing; 400
    * `no_follow_up` when there is no such follow-up.
@@ -194,39 +188,28 @@ function parseOptionalTimestamp(v: unknown): string | null {
 }
 
 function adaptFactoryLimits(raw: unknown): FactoryLimits {
-  if (!isRecord(raw)) return FactoryLimits.parse({});
-  if (isRecord(raw.dailyBudget) || isRecord(raw.itemBudget)) {
-    const parsed = FactoryLimits.safeParse(raw);
-    if (parsed.success) return parsed.data;
-  }
-  const dailyUsd =
-    typeof raw.dailyBudgetUsd === "number" && raw.dailyBudgetUsd > 0
-      ? raw.dailyBudgetUsd
-      : undefined;
-  const itemUsd =
-    typeof raw.itemBudgetUsd === "number" && raw.itemBudgetUsd > 0 ? raw.itemBudgetUsd : undefined;
-  const maxConcurrent =
-    typeof raw.maxConcurrentBuilds === "number" &&
-    Number.isInteger(raw.maxConcurrentBuilds) &&
-    raw.maxConcurrentBuilds > 0
-      ? raw.maxConcurrentBuilds
-      : undefined;
-  const failureLimit =
-    typeof raw.consecutiveFailureLimit === "number" &&
-    Number.isInteger(raw.consecutiveFailureLimit) &&
-    raw.consecutiveFailureLimit > 0
-      ? raw.consecutiveFailureLimit
-      : undefined;
-  const parsed = FactoryLimits.safeParse({
-    ...(dailyUsd !== undefined ? { dailyBudget: { usd: dailyUsd } } : {}),
-    ...(itemUsd !== undefined ? { itemBudget: { usd: itemUsd } } : {}),
-    ...(maxConcurrent !== undefined ? { maxConcurrentSessions: maxConcurrent } : {}),
-    ...(failureLimit !== undefined ? { pauseAfterConsecutiveFailures: failureLimit } : {}),
-    ...(Array.isArray(raw.protectedPaths) ? { protectedPaths: raw.protectedPaths } : {}),
-    ...(Array.isArray(raw.trustedAuthors) ? { trustedAuthors: raw.trustedAuthors } : {}),
-    ...(typeof raw.autoMerge === "boolean" ? { autoMerge: raw.autoMerge } : {}),
-  });
+  const parsed = SavedFactoryLimits.safeParse(raw ?? {});
   return parsed.success ? parsed.data : FactoryLimits.parse({});
+}
+
+type LimitsInput = NonNullable<SetAutonomyModeRequestInit["limits"]>;
+
+function serverLimits(limits: LimitsInput) {
+  return {
+    dailyBudgetUsd: limits.dailyBudget?.usd,
+    itemBudgetUsd: limits.itemBudget?.usd,
+    maxConcurrentBuilds: limits.maxConcurrentSessions,
+    maxOpenPrs: limits.maxOpenPrs,
+    consecutiveFailureLimit: limits.pauseAfterConsecutiveFailures,
+    maxReviewableLines: limits.maxReviewableLines,
+    maxReviewableFiles: limits.maxReviewableFiles,
+    protectedPaths: limits.protectedPaths,
+    trustedAuthors: limits.trustedAuthors,
+    specApproval: limits.specApproval,
+    intakeBatchLimit: limits.intakeBatchLimit,
+    ciGraceSeconds: limits.ciGraceSeconds,
+    mainCiWatchSeconds: limits.mainCiWatchSeconds,
+  };
 }
 
 function mapRustItemStage(rawStage: unknown): FactoryWorkItem["stage"] {
@@ -408,6 +391,7 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
     killSwitch,
     globalKillSwitch,
     limits,
+    wip: { limit: Math.max(1, limits.maxOpenPrs) },
     tuning,
     spotChecks,
     spendToday,
@@ -443,27 +427,10 @@ function parseFactoryStatus(v: unknown): { status: FactoryStatus; adapted: boole
   throw status.error;
 }
 
-const savedFactoryLimits = FactoryLimits.extend({
-  dailyBudgetUsd: z.number().positive().nullish(),
-  itemBudgetUsd: z.number().positive().nullish(),
-  maxConcurrentBuilds: z.int().positive().optional(),
-  consecutiveFailureLimit: z.int().positive().optional(),
-}).transform(
-  ({ dailyBudgetUsd, itemBudgetUsd, maxConcurrentBuilds, consecutiveFailureLimit, ...limits }) => {
-    if (dailyBudgetUsd != null) limits.dailyBudget.usd = dailyBudgetUsd;
-    if (itemBudgetUsd != null) limits.itemBudget.usd = itemBudgetUsd;
-    if (maxConcurrentBuilds != null) limits.maxConcurrentSessions = maxConcurrentBuilds;
-    if (consecutiveFailureLimit != null) {
-      limits.pauseAfterConsecutiveFailures = consecutiveFailureLimit;
-    }
-    return limits;
-  },
-);
-
 const savedMode = SetAutonomyModeResponse.pick({ projectId: true, mode: true }).extend({
   ok: z.literal(true),
   autonomyMode: AutonomyMode,
-  factoryLimits: savedFactoryLimits.nullable(),
+  factoryLimits: SavedFactoryLimits.nullable(),
 });
 
 function parseSavedMode(value: unknown): SetAutonomyModeResponse {
@@ -526,6 +493,7 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
       return FactoryStatus.parse({
         ...parsed,
         limits,
+        wip: { ...parsed.wip, limit: Math.max(1, limits.maxOpenPrs) },
         killSwitch,
         globalKillSwitch,
         loopState: killSwitch || globalKillSwitch ? "stopped" : parsed.loopState,
@@ -548,19 +516,8 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
     scorecard: (id, days) =>
       get(`${p(id)}/factory/scorecard?days=${days}`, (v) => FactoryScorecard.parse(v)),
     setMode: async (id, req) => {
-      const { limits } = req;
-      const payload = limits
-        ? {
-            ...req,
-            limits: {
-              ...limits,
-              dailyBudgetUsd: limits.dailyBudget?.usd,
-              itemBudgetUsd: limits.itemBudget?.usd,
-              maxConcurrentBuilds: limits.maxConcurrentSessions,
-              consecutiveFailureLimit: limits.pauseAfterConsecutiveFailures,
-            },
-          }
-        : req;
+      const { limits, ...rest } = req;
+      const payload = limits ? { ...rest, limits: serverLimits(limits) } : rest;
       const saved = parseSavedMode(await call<unknown>("PUT", `${p(id)}/autonomy`, payload));
       if (saved.projectId !== id || saved.mode !== req.mode) {
         throw new Error("The server confirmed a different project or mode");
@@ -639,13 +596,6 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
     dismiss: (id, itemId, req = {}) =>
       post(`${p(id)}/factory/items/${enc(itemId)}/dismiss`, req, item),
     decideSpec: (id, itemId, req) => post(`${p(id)}/factory/items/${enc(itemId)}/spec`, req, item),
-    forgetLesson: (id, lessonId) =>
-      call(
-        "DELETE",
-        `${p(id)}/factory/lessons/${enc(lessonId)}`,
-        undefined,
-        (v) => FactoryLessonResponse.parse(v).lesson,
-      ),
     fileFollowUp: (id, itemId, index) =>
       post(
         `${p(id)}/factory/items/${enc(itemId)}/follow-ups/file`,

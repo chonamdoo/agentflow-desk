@@ -11,7 +11,13 @@ export async function startFactoryServer() {
     legacyFixture: true,
     env: (base, env) => {
       writeFileSync(join(base, "af-state", "cost.json"), JSON.stringify({ usd: 0 }));
-      return { ...env, AF_STUB_HOST_ID: host };
+      const gh = join(base, "gh");
+      writeFileSync(
+        gh,
+        `#!/bin/sh\nif [ "$1 $2" = "api user" ]; then echo '{"login":"e2e-owner"}'; else echo '[]'; fi\n`,
+        { mode: 0o755 },
+      );
+      return { ...env, AF_STUB_HOST_ID: host, AFDESK_TEST_GH_BIN: gh };
     },
   });
 }

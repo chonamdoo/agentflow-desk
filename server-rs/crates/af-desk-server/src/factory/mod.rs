@@ -87,6 +87,29 @@ fn validate_project_stop_body(body: &Value) -> bool {
     })
 }
 
+fn unknown_autonomy_fields(body: &Value) -> Vec<String> {
+    let outside = |value: Option<&Value>, prefix: &str, known: &[&str]| {
+        value
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|fields| fields.keys())
+            .filter(|name| !known.contains(&name.as_str()))
+            .map(|name| format!("{prefix}{name}"))
+            .collect::<Vec<_>>()
+    };
+    let mut unknown = outside(
+        Some(body),
+        "",
+        &["mode", "autonomyMode", "limits", "factoryLimits", "tuning"],
+    );
+    unknown.extend(outside(
+        body.get("tuning"),
+        "tuning.",
+        &["spotCheckPercent"],
+    ));
+    unknown
+}
+
 fn extract_vision_text(body: &Value) -> Option<&str> {
     body.as_str().or_else(|| {
         body.get("vision")
@@ -416,6 +439,14 @@ async fn handle_project_autonomy_put(
         Ok(v) => v,
         Err(r) => return *r,
     };
+    let unknown = unknown_autonomy_fields(&body);
+    if !unknown.is_empty() {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            &format!("Unknown factory settings: {}", unknown.join(", ")),
+        );
+    }
     let raw_mode = body
         .get("mode")
         .or_else(|| body.get("autonomyMode"))

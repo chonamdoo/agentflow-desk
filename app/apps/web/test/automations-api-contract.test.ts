@@ -338,3 +338,34 @@ describe("httpAutomationsApi contract alignment (#1176)", () => {
     expect(calls[1]?.path).toBe("/automations/triage/report");
   });
 });
+
+describe("automation events the server sends", () => {
+  it.each([
+    ["automation.created", { automationId: "auto-1" }],
+    ["automation.updated", { automationId: "auto-1" }],
+    ["automation.deleted", { automationId: "auto-1" }],
+    ["automation.imported", { count: 1, ids: ["auto-1"] }],
+    ["automation.guard.denied", { automationId: "auto-1", skippedRunId: "run-1" }],
+    ["automation.run.waiting", { runId: "run-1", automationId: "auto-1" }],
+    ["automation.run.admitted", { runId: "run-1", automationId: "auto-1" }],
+    ["automation.run.started", { runId: "run-1", automationId: "auto-1" }],
+    ["automation.run.updated", { runId: "run-1", status: "running" }],
+    ["automation.run.completed", { runId: "run-1", status: "completed" }],
+    ["automation.run.failed", { runId: "run-1", status: "failed" }],
+    ["automation.run.cancelled", { runId: "run-1" }],
+    ["automation.reservation.released", { runId: "run-1", status: "failed" }],
+  ])("%s refreshes the automation views", (type, payload) => {
+    const event = EventEnvelope.parse({
+      seq: 7,
+      ts: "2026-12-22T00:00:00.000Z",
+      sessionId: null,
+      type,
+      payload,
+    });
+    const queryClient = new QueryClient();
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    invalidateAutomations(queryClient, event);
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: automationKeys.all });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["project-status"] });
+  });
+});

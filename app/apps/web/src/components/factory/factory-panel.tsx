@@ -18,7 +18,6 @@ import { ChecksColumn, IgnoredColumn, RecentColumn } from "./factory-columns";
 import { FactoryGuideButton } from "./factory-guide";
 import { FactoryNotConnectedNotice } from "./factory-not-connected";
 import { KillSwitchButton } from "./kill-switch";
-import { LessonsCard } from "./lessons-card";
 import { LOOP_LABEL } from "./meta";
 import { PipelineDiagram } from "./pipeline-diagram";
 import { PullRequestsCard } from "./pull-requests-card";
@@ -297,11 +296,6 @@ export function FactoryPanel({ project }: { project: Project }) {
           spotChecks={f.spotChecks}
           focus={hash === SPOT_CHECKS_ANCHOR}
         />
-        <LessonsCard
-          projectId={projectId}
-          lessons={f.lessons}
-          learning={f.tuning.learnFromReviews}
-        />
         <ScorecardCard projectId={projectId} />
         {f.lastDigest && (
           <details className="rounded-lg border border-border bg-surface px-3 py-2 text-2xs">
@@ -325,13 +319,9 @@ export function FactoryPanel({ project }: { project: Project }) {
             .filter(Boolean)
             .map((l) => `@${l}`)
             .join(", ") || "the GitHub account"}{" "}
-          · auto-merge {f.limits.autoMerge ? "on" : "off"} · protected:{" "}
-          {f.limits.protectedPaths.join(", ") || "from the vision"} · deploys{" "}
-          {f.limits.allowDeploys ? "allowed" : "off"} · CI{" "}
-          {f.tuning.requireCi ? "required" : "optional"} ·{" "}
-          {f.tuning.maxChangedLines !== null
-            ? `up to ${f.tuning.maxChangedLines.toLocaleString()} changed lines`
-            : "no size limit"}
+          · protected: {f.limits.protectedPaths.join(", ") || "from the vision"} · up to{" "}
+          {f.limits.maxReviewableLines.toLocaleString()} changed lines in{" "}
+          {f.limits.maxReviewableFiles.toLocaleString()} files
           {/* As of the panel's last refresh: on factory events, every 30 s while work is in
               flight, every 5 min while idle (`useFactoryStatus`). */}
           {f.lastTickAt && ` · last check ${ago(f.lastTickAt)}`}

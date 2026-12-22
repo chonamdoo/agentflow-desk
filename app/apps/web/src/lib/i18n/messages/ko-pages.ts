@@ -375,10 +375,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "소프트웨어 팩토리에 정기 점검을 추가해요. 앱과 프로젝트 목표를 비교해 이슈를 자동으로 등록해요.",
   "project.modeRoles.manual": "할 일 찾기: 나 · 병합: 나",
   "project.modeRoles.assisted": "할 일 찾기: 나, 프로젝트 담당자, 자동화 · 병합: 나",
-  "project.modeRoles.software_factory":
-    "할 일 찾기: 나와 신뢰하는 사람 · 병합: 나 또는 자동 병합을 켠 경우 AgentFlow",
-  "project.modeRoles.dark_factory":
-    "할 일 찾기: 정기 점검, 나와 신뢰하는 사람 · 병합: 나 또는 자동 병합을 켠 경우 AgentFlow",
+  "project.modeRoles.software_factory": "할 일 찾기: 나와 신뢰하는 사람 · 병합: 나",
+  "project.modeRoles.dark_factory": "할 일 찾기: 정기 점검, 나와 신뢰하는 사람 · 병합: 나",
   "project.modeGitHub": "GitHub 프로젝트",
   "project.modeNoRemote":
     "— 이 폴더는 GitHub에 연결되지 않아 이슈를 가져오거나 풀 리퀘스트를 병합할 수 없어요.",

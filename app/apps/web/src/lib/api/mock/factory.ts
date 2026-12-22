@@ -2,7 +2,6 @@ import {
   AutonomyMode,
   type FactoryItem,
   type FactoryItemCost,
-  type FactoryLesson,
   FactoryLimits,
   FactoryLoop,
   FactorySpotCheckResponse,
@@ -12,7 +11,6 @@ import {
   type GitHubIssueRef,
   type Investigation,
   isFactoryMode,
-  lessonKey,
   type ReviewVerdict,
   type SpecApproval,
 } from "@codeden/contracts";
@@ -295,7 +293,7 @@ export function mockFactoryApi(world: MockWorld): FactoryApi {
         reviewerNote: null,
         verdict: null,
       })),
-      lessons: isFactoryMode(f.mode) ? demoLessons(projectId) : [],
+      lessons: [],
       spotChecks: demoSpotChecks(f.mode, tuning, f.recent.map(toWork)),
       lastDigest: null,
       lastTickAt: now(),
@@ -628,13 +626,6 @@ export function mockFactoryApi(world: MockWorld): FactoryApi {
       }
       return delay(item(id, itemId));
     },
-    forgetLesson: async (id, lessonId) => {
-      const s = status(id);
-      const lesson = s.lessons.find((l) => l.id === lessonId);
-      if (!lesson) throw new Error(`No lesson ${lessonId}`);
-      world.factory.set(id, { ...s, lessons: s.lessons.filter((l) => l.id !== lessonId) });
-      return delay({ ...lesson, removedAt: now() });
-    },
     async fileFollowUp(id, itemId, index) {
       const it = item(id, itemId);
       if (!it.followUps[index]) throw new Error(`No follow-up ${index}`);
@@ -683,37 +674,4 @@ const DROPPED_LESSONS = {
 function demoReview(itemId: string): ReviewVerdict {
   if (itemId !== DROPPED_LESSONS.itemId) return MOCK_APPROVAL;
   return { ...MOCK_APPROVAL, lessons: [DROPPED_LESSONS.lesson] };
-}
-
-/** Lessons the demo factory's reviewers recorded: one in briefs, one new and still waiting. */
-function demoLessons(projectId: string): FactoryLesson[] {
-  const lesson = (n: number, text: string, prNumber: number, times: number, ago: number) => ({
-    id: `lesson-${n}`,
-    projectId,
-    text,
-    key: lessonKey(text),
-    itemId: `fw-l${n}`,
-    prNumber,
-    reviewerProvider: "codex",
-    times,
-    createdAt: minutesAgo(times > 1 ? 3 * 24 * 60 : ago),
-    lastSeenAt: minutesAgo(ago),
-    removedAt: null,
-  });
-  return [
-    lesson(
-      1,
-      "Every user-facing change adds a changelog fragment in changes/<issue>-<slug>.md; never edit CHANGELOG.md.",
-      214,
-      3,
-      40,
-    ),
-    lesson(
-      2,
-      "Put unit tests next to their package in test/, not beside the source file.",
-      209,
-      1,
-      180,
-    ),
-  ];
 }

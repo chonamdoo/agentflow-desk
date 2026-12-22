@@ -706,7 +706,7 @@ export function AmbientStatusFooter({
         setLastFailover(env.payload);
         return;
       }
-      if (env.type === "session.updated" || env.type === "automation_run.updated") {
+      if (env.type === "session.updated" || env.type.startsWith("automation.run.")) {
         syncToday();
         void queryClient.invalidateQueries({ queryKey: ["usage", "report"] });
       }

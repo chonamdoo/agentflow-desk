@@ -550,11 +550,7 @@ impl DeskDb {
                     });
                 }
                 if let Some(val) = patch_clone.get("factoryLimits") {
-                    let s = if val.is_null() {
-                        None
-                    } else {
-                        Some(serde_json::to_string(val)?)
-                    };
+                    let s = crate::factory::encode_factory_limits(val)?;
                     tx.execute(
                         "UPDATE projects SET factory_limits = ?1, updated_at = ?2 WHERE id = ?3",
                         params![s, now, pid],

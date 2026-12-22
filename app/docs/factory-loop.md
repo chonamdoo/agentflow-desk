@@ -305,22 +305,23 @@ A round that runs over 3 hours is closed. No round starts at the open pull reque
 | **Check now** | Runs a pass right away instead of waiting up to 30 seconds. Providers skipped because they [weren't signed in](#reviewers-and-providers) are tried again, and checked again in the background. |
 | **Run scout now** | Dark factory: starts a scout round now, skipping the interval and the backlog threshold. Not while a round runs, the loop is paused or over budget, at the open pull request limit, without a free agent, or with a kill switch on. |
 | **Digest** | Today's digest, now, in your inbox. |
-| **Settings** | The limits below, the merge checks, the agents and the scout. |
+| **Settings** | The limits below. |
 
 The limits that shape the loop:
 
 | Setting | Default |
 |---|---|
-| Daily budget (USD and/or tokens) | Required. The loop pauses until the next day when it's spent |
-| Per-item cap (USD and/or tokens) | Off. An item that spends it stops and waits for you |
-| Agents at once | 2 |
-| PRs open at most | Same as Agents at once |
-| Auto-merges per day | 5 |
+| Daily budget (USD) | Required. The loop pauses until the next day when it's spent |
+| Per-item cap (USD) | Off. An item that spends it stops and waits for you |
+| Agents at once | 1 |
+| PRs open at most | 2 |
 | Pause after failures | 3 in a row |
-| Revise rounds | 2 |
-| Watch main CI | 120 minutes |
-| Scout: Review when fewer than / Every | 2 waiting / 6 hours |
-| Scout: Review areas / Issues per round | 2 / 3 |
+| Largest change (lines) | 1,000. A larger pull request waits for you |
+| Most files changed | 50. A pull request with more waits for you |
+| Approve specs before building | Off |
+| Trusted authors | None besides the account AgentFlow uses on GitHub |
+| Protected paths | None besides the vision's protected areas |
+| Spot-check share of automatic merges | 10% in a dark factory, off otherwise |
 
 ## Glossary
 

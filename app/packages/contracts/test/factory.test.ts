@@ -20,6 +20,45 @@ describe("autonomy modes and dark factory (§10.1)", () => {
     expect(project.factoryLimits.protectedPaths).toEqual([]);
   });
 
+  it("reads the limits under the names the server stores", () => {
+    const read = (factoryLimits: unknown) =>
+      Project.parse({ ...sampleProject, factoryLimits }).factoryLimits;
+    expect(
+      read({
+        dailyBudgetUsd: 12,
+        itemBudgetUsd: 3,
+        maxConcurrentBuilds: 4,
+        consecutiveFailureLimit: 6,
+        maxOpenPrs: 5,
+        maxReviewableLines: 700,
+        maxReviewableFiles: 30,
+        specApproval: true,
+        ciGraceSeconds: 45,
+      }),
+    ).toMatchObject({
+      dailyBudget: { usd: 12 },
+      itemBudget: { usd: 3 },
+      maxConcurrentSessions: 4,
+      pauseAfterConsecutiveFailures: 6,
+      maxOpenPrs: 5,
+      maxReviewableLines: 700,
+      maxReviewableFiles: 30,
+      specApproval: true,
+      ciGraceSeconds: 45,
+    });
+    expect(read({ dailyBudgetUsd: null, itemBudgetUsd: null })).toMatchObject({
+      dailyBudget: {},
+      itemBudget: {},
+      maxConcurrentSessions: 1,
+      maxOpenPrs: 2,
+      maxReviewableLines: 1_000,
+      maxReviewableFiles: 50,
+    });
+    expect(
+      Project.safeParse({ ...sampleProject, factoryLimits: { maxOpenPrs: "2" } }).success,
+    ).toBe(false);
+  });
+
   it("validates limits and loop states", () => {
     expect(FactoryLimits.safeParse({ maxConcurrentSessions: 0 }).success).toBe(false);
     expect(FactoryLimits.parse({ dailyBudget: { tokens: 1_000_000 } }).dailyBudget.tokens).toBe(

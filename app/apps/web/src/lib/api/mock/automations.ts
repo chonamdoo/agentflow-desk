@@ -117,8 +117,23 @@ export function mockAutomationsApi(world: MockWorld): AutomationsApi {
     path: a.source === "project_file" ? `.codeden/automations/${a.templateId}.md` : null,
     readOnly: a.source !== "database",
   });
+  const store = (a: Automation) => {
+    const existing = world.snapshot.automations;
+    const known = existing.some((x) => x.id === a.id);
+    world.snapshot = {
+      ...world.snapshot,
+      automations: known ? existing.map((x) => (x.id === a.id ? a : x)) : [...existing, a],
+    };
+    if (known) touched(a.id, projectOf(a));
+    else
+      world.emitDomain({
+        type: "automation.created",
+        sessionId: null,
+        payload: { automationId: a.id },
+      });
+  };
   const save = (a: Automation) => {
-    world.emitDomain({ type: "automation.saved", sessionId: null, payload: { automation: a } });
+    store(a);
     return item(a);
   };
   const touched = (automationId: string | null, projectId: string) =>
@@ -215,7 +230,11 @@ export function mockAutomationsApi(world: MockWorld): AutomationsApi {
         error: null,
       };
       runs.unshift(run);
-      world.emitDomain({ type: "automation_run.updated", sessionId: null, payload: { run } });
+      world.emitDomain({
+        type: "automation.run.started",
+        sessionId: null,
+        payload: { runId: run.id, status: run.status },
+      });
       return { status: "started", run, sessionId: run.sessionId };
     },
     async pause(id, projectId) {
@@ -273,7 +292,7 @@ export function mockAutomationsApi(world: MockWorld): AutomationsApi {
     async starterSet(projectId, enable) {
       const automations = TEMPLATES.filter((t) => t.starter).map((t) => {
         const a = fromTemplate(t.id, projectId, enable);
-        world.emitDomain({ type: "automation.saved", sessionId: null, payload: { automation: a } });
+        store(a);
         return a;
       });
       return { automations };

@@ -1,8 +1,9 @@
-import type {
-  AutomationListItem,
-  AutomationState,
-  EventEnvelope,
-  RunAutomationResponse,
+import {
+  AUTOMATION_RUN_EVENT_TYPES,
+  type AutomationListItem,
+  type AutomationState,
+  type EventEnvelope,
+  type RunAutomationResponse,
 } from "@codeden/contracts";
 import { type QueryClient, useQuery } from "@tanstack/react-query";
 import { useClient } from "./api";
@@ -20,10 +21,12 @@ export const automationKeys = {
 };
 
 const AUTOMATION_EVENTS = new Set<string>([
-  "automation.saved",
+  "automation.created",
+  "automation.imported",
   "automation.deleted",
   "automation.updated",
-  "automation_run.updated",
+  "automation.guard.denied",
+  ...AUTOMATION_RUN_EVENT_TYPES,
   "schedule.updated",
   "settings.updated",
   "project.created",
@@ -35,9 +38,7 @@ export function invalidateAutomations(queryClient: QueryClient, env: EventEnvelo
   if (!AUTOMATION_EVENTS.has(env.type)) return;
   void queryClient.invalidateQueries({ queryKey: automationKeys.all });
   // The PM digest and Now / Next include the next scheduled runs.
-  if (env.type !== "automation.saved") {
-    void queryClient.invalidateQueries({ queryKey: ["project-status"] });
-  }
+  void queryClient.invalidateQueries({ queryKey: ["project-status"] });
 }
 
 export function useAutomations(projectId?: string) {
