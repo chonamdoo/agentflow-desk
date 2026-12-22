@@ -38,6 +38,7 @@ pub enum IconName {
     Moon,
     ExternalLink,
     Shield,
+    ShieldCheck,
     Check,
     Close,
     Pause,
@@ -58,7 +59,7 @@ pub enum IconName {
 }
 
 impl IconName {
-    pub const ALL: [IconName; 42] = [
+    pub const ALL: [IconName; 43] = [
         IconName::Home,
         IconName::Folder,
         IconName::File,
@@ -84,6 +85,7 @@ impl IconName {
         IconName::Moon,
         IconName::ExternalLink,
         IconName::Shield,
+        IconName::ShieldCheck,
         IconName::Check,
         IconName::Close,
         IconName::Pause,
@@ -140,6 +142,7 @@ impl IconName {
             IconName::Moon => "icons/moon.svg",
             IconName::ExternalLink => "icons/external-link.svg",
             IconName::Shield => "icons/shield.svg",
+            IconName::ShieldCheck => "icons/shield-check.svg",
             IconName::Check => "icons/check.svg",
             IconName::Close => "icons/close.svg",
             IconName::Pause => "icons/pause.svg",
@@ -189,6 +192,7 @@ impl IconName {
             IconName::Moon => include_bytes!("../../../assets/icons/moon.svg"),
             IconName::ExternalLink => include_bytes!("../../../assets/icons/external-link.svg"),
             IconName::Shield => include_bytes!("../../../assets/icons/shield.svg"),
+            IconName::ShieldCheck => include_bytes!("../../../assets/icons/shield-check.svg"),
             IconName::Check => include_bytes!("../../../assets/icons/check.svg"),
             IconName::Close => include_bytes!("../../../assets/icons/close.svg"),
             IconName::Pause => include_bytes!("../../../assets/icons/pause.svg"),

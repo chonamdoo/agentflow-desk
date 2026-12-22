@@ -11,7 +11,7 @@ use crate::theme::{ThemeMode, ThemePalette};
 use crate::{
     CenterMode, ConfirmedSessionModelPatch, EmptyProjectSessionFallback, PendingDeleteConfirm,
     ProjectOverview, ProjectSelectionTarget, ProjectTaskItem, SessionModelMeta,
-    apply_session_model_patch_confirmed, apply_session_model_patch_failed,
+    WorkspaceEmptyState, apply_session_model_patch_confirmed, apply_session_model_patch_failed,
     build_delete_confirm_copy, build_sidebar_project_items, home_start_fresh_button_label,
     next_session_for_project, resolve_active_session_selection_with_source,
     resolve_empty_project_session_fallback, resolve_project_selection_target,
@@ -464,8 +464,10 @@ fn home_start_fresh_and_theme_tokens_comply_with_adr0008_and_zero_external_brand
     let ui_strings = [
         home_start_fresh_button_label(false),
         home_start_fresh_button_label(true),
-        workspace_empty_subtitle(false),
-        workspace_empty_subtitle(true),
+        workspace_empty_subtitle(WorkspaceEmptyState::Opening),
+        workspace_empty_subtitle(WorkspaceEmptyState::WaitingForServer),
+        workspace_empty_subtitle(WorkspaceEmptyState::NoProjects),
+        workspace_empty_subtitle(WorkspaceEmptyState::PickProject),
         project_delete_copy.title,
         project_delete_copy.body.as_str(),
         task_delete_copy.title,
