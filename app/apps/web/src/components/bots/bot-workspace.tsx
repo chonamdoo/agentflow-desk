@@ -93,11 +93,7 @@ import {
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { isViewOnlyReason, VIEW_ONLY_CHANGE_REASON, VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
-import {
-  buildBotSendSignature,
-  useBotConversationSendLocked,
-  useBotConversationSendStore,
-} from "@/stores/bot-conversation-send";
+import { useBotConversationSendStore, useBotSendPending } from "@/stores/bot-conversation-send";
 import {
   useBotConversationStopLocked,
   useBotConversationStopStore,
@@ -715,34 +711,6 @@ const BOT_WORKSPACE_COMMANDS: ReadonlyArray<BotSlashEntry> = [
     kind: "command",
   },
 ];
-
-const uploadRequests = new WeakMap<
-  readonly ComposerAttachment[],
-  { key: string; clientMessageId: string }
->();
-
-function prepareBotUpload(
-  files: readonly ComposerAttachment[],
-  botId: string,
-  text: string,
-  material?: MaterialRef,
-  modelSelection?: BotModelSelection | null,
-): BotUpload {
-  const key = JSON.stringify([
-    botId,
-    text,
-    material,
-    modelSelection
-      ? [modelSelection.provider, modelSelection.accountId, modelSelection.model]
-      : null,
-  ]);
-  let request = uploadRequests.get(files);
-  if (request?.key !== key) {
-    request = { key, clientMessageId: roomRequestId() };
-    uploadRequests.set(files, request);
-  }
-  return { clientMessageId: request.clientMessageId, attachments: toInputAttachments([...files]) };
-}
 
 function canEditBotPrompt(epoch: number) {
   return epoch === getComposerDraftAuthEpoch() && !draftsLocked(useConnectionStore.getState());
@@ -1575,7 +1543,7 @@ export function BotWorkspace({
   }, [botMessages]);
   const activeBotConversationId =
     activeConversationId?.trim() || chronologicalMessages.at(-1)?.conversationId?.trim() || null;
-  const botSendPending = useBotConversationSendLocked(activeBotId, activeBotConversationId);
+  const botSendPending = useBotSendPending(activeBotId);
   const authEpoch = useBotDraftStore((state) => state.authEpoch);
   const [claimedHandle, setClaimedHandle] = useState<BotDraftHandle | null>(null);
   useLayoutEffect(() => {
@@ -1715,7 +1683,6 @@ export function BotWorkspace({
   const directSendDisabled =
     botFilesBusy ||
     botSendLocked ||
-    botSendPending ||
     disconnected ||
     changesLocked ||
     runBusy ||
@@ -3479,70 +3446,34 @@ export function BotWorkspace({
     scrollBotChatToBottom();
     requestAnimationFrame(scrollBotChatToBottom);
     const submittedBotId = activeBot.botId;
-    const submittedConversationId = activeBotConversationId;
-    const submittedHandle = activeHandle;
-    const submittedDraft = runPrompt;
     const attachedBotMaterial = botMaterialRef;
     const submittedModelEntry =
       activeBotModelScopeKey && botModelSelectionState?.scopeKey === activeBotModelScopeKey
         ? botModelSelectionState
         : null;
     const submittedModelSelection = submittedModelEntry?.value;
-    const sendStore = useBotConversationSendStore.getState();
-    if (sendStore.isLocked(submittedBotId, submittedConversationId)) {
-      return;
-    }
     setBotMaterialBlocked(null);
     const material = attachedBotMaterial ? toWireMaterialRef(attachedBotMaterial) : undefined;
-    const upload = botFiles?.length
-      ? prepareBotUpload(botFiles, submittedBotId, trimmed, material, submittedModelSelection)
-      : undefined;
-    const sendSignature = buildBotSendSignature({
-      botId: submittedBotId,
-      conversationId: submittedConversationId,
-      text: trimmed,
-      attachments: botFiles,
-      material,
-      modelSelection: submittedModelSelection,
-    });
+    const retryKey = JSON.stringify([material, submittedModelSelection]);
     const clientMessageId =
-      upload?.clientMessageId ??
-      sendStore.resolveRetryClientMessageId(
-        submittedBotId,
-        submittedConversationId,
-        sendSignature,
-      ) ??
-      roomRequestId();
-    const submitToken =
-      attachedBotMaterial && !upload ? null : useBotDraftStore.getState().beginSubmit(activeHandle);
-    const sendHandle = useBotConversationSendStore
+      live.retry?.key === retryKey ? live.retry.clientMessageId : roomRequestId();
+    const upload = botFiles?.length
+      ? { clientMessageId, attachments: toInputAttachments([...botFiles]) }
+      : undefined;
+    const submitToken = useBotDraftStore.getState().beginSubmit(activeHandle);
+    if (!submitToken) return;
+    const sendToken = useBotConversationSendStore
       .getState()
-      .beginSend(submittedBotId, submittedConversationId, clientMessageId, sendSignature);
-    if (!sendHandle) {
-      if (submitToken) {
-        useBotDraftStore.getState().restoreFailedSubmit(submitToken);
-      }
-      return;
-    }
+      .beginSend(submittedBotId, activeBotConversationId, clientMessageId);
+    if (sendToken === null) return;
     setPendingStarter(null);
     setStarterUndo(null);
     setSlashDismissedAt(null);
     const restoreSubmittedDraft = (error: string | null) => {
-      if (
-        sendHandle.authEpoch !== useBotConversationSendStore.getState().authEpoch ||
-        useConnectionStore.getState().auth === "unauthorized"
-      ) {
-        return;
-      }
-      useBotConversationSendStore.getState().failSend(sendHandle, error);
-      if (
-        !submitToken ||
-        draftEpoch !== getComposerDraftAuthEpoch() ||
-        useConnectionStore.getState().auth === "unauthorized"
-      ) {
-        return;
-      }
-      useBotDraftStore.getState().restoreFailedSubmit(submitToken);
+      if (!useBotConversationSendStore.getState().failSend(sendToken, error)) return;
+      useBotDraftStore
+        .getState()
+        .restoreFailedSubmit(submitToken, { key: retryKey, clientMessageId });
     };
     const handleSendOutcome = (outcome: unknown) => {
       if (outcome === false) {
@@ -3570,15 +3501,11 @@ export function BotWorkspace({
           return;
         }
       }
-      useBotConversationSendStore.getState().completeSend(sendHandle);
+      useBotConversationSendStore.getState().completeSend(sendToken);
       if (submittedModelEntry) {
         setBotModelSelectionState((prev) => (prev === submittedModelEntry ? null : prev));
       }
       if (attachedBotMaterial) {
-        const currentEntry = useBotDraftStore.getState().readDraft(submittedHandle);
-        if (!upload && currentEntry?.text === submittedDraft) {
-          useBotDraftStore.getState().clearDraftWithHandle(submittedHandle);
-        }
         setBotMaterialBlocked(null);
         const liveBotMaterial = botMaterialRefRef.current;
         if (
@@ -6595,7 +6522,6 @@ export function BotWorkspace({
                   readOnly={viewOnly || changesLocked || bootHold}
                   currentDraft={runPrompt}
                   onApplyStarterDraft={(nextDraft) => {
-                    if (!canEditRunPrompt()) return;
                     useBotDraftStore
                       .getState()
                       .writeDraft(activeHandle, nextDraft, nextDraft.length);

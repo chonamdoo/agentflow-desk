@@ -430,7 +430,7 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
     expect(input.selectionStart).toBe(9);
   });
 
-  it("does not steal focus when blurred or on cold-boot hostInstanceId discovery, and rejects stale 500 restore", async () => {
+  it("does not steal focus when blurred or on cold-boot hostInstanceId discovery, and locks the input until a late 500 restores the text", async () => {
     useConnectionStore.setState({ auth: "ok", hostInstanceId: null, accountScope: null });
     installViewportMock(1280);
 

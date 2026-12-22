@@ -1100,11 +1100,17 @@ export type BotModelSelection = Pick<BrowserDecisionModel, "provider" | "account
 export const BOT_MESSAGE_SEND_TIMEOUT_MS = 30_000;
 export const BOT_MESSAGE_TIMEOUT_ERROR = "Send bot message timed out";
 
-class BotMessageTimeoutError extends Error {
-  constructor() {
-    super(BOT_MESSAGE_TIMEOUT_ERROR);
-    this.name = "TimeoutError";
-  }
+function startBotSendDeadline() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), BOT_MESSAGE_SEND_TIMEOUT_MS);
+  return {
+    signal: controller.signal,
+    clear: () => clearTimeout(timer),
+    failure: () =>
+      controller.signal.aborted
+        ? { ok: false as const, error: BOT_MESSAGE_TIMEOUT_ERROR, code: "send_timeout" }
+        : { ok: false as const, error: SERVER_UNREACHABLE_MESSAGE },
+  };
 }
 
 export async function postBotMessage(
@@ -1117,7 +1123,6 @@ export async function postBotMessage(
     readonly projectId?: string;
     readonly materialRef?: MaterialRef;
     readonly modelSelection?: BotModelSelection | null;
-    readonly timeoutMs?: number;
   },
 ): Promise<
   | BotSendMessageResult
@@ -1129,19 +1134,11 @@ export async function postBotMessage(
       fallbackToRuns?: boolean;
     }
 > {
-  const timeoutMs = payload.timeoutMs ?? BOT_MESSAGE_SEND_TIMEOUT_MS;
-  const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      controller.abort();
-      reject(new BotMessageTimeoutError());
-    }, timeoutMs);
-  });
+  const deadline = startBotSendDeadline();
   try {
-    const fetchPromise = fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/messages`, {
+    const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/messages`, {
       method: "POST",
-      signal: controller.signal,
+      signal: deadline.signal,
       credentials: "include",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -1163,8 +1160,6 @@ export async function postBotMessage(
           : {}),
       }),
     });
-    fetchPromise.catch(() => undefined);
-    const res = await Promise.race([fetchPromise, timeoutPromise]);
     if (res.status === 404 || res.status === 405) {
       const parsedErr = await readApiErrorDetails(res, "Bot chat route unavailable");
       return {
@@ -1193,6 +1188,7 @@ export async function postBotMessage(
       statusCode?: string;
       reasonCode?: string | null;
     } | null;
+    if (deadline.signal.aborted) return deadline.failure();
     if (!body?.userMessage || !body?.assistantMessage) {
       return {
         ok: false,
@@ -1214,15 +1210,10 @@ export async function postBotMessage(
       statusCode: body.statusCode,
       reasonCode: body.reasonCode,
     };
-  } catch (err) {
-    if (err instanceof BotMessageTimeoutError) {
-      return { ok: false, error: BOT_MESSAGE_TIMEOUT_ERROR, code: "send_timeout" };
-    }
-    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  } catch {
+    return deadline.failure();
   } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-    }
+    deadline.clear();
   }
 }
 
@@ -1405,9 +1396,11 @@ export async function postBotRun(
 ): Promise<
   { ok: true; run: BotRunSummaryRow } | { ok: false; error: string; readonly statusCode?: number }
 > {
+  const deadline = startBotSendDeadline();
   try {
     const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/runs`, {
       method: "POST",
+      signal: deadline.signal,
       credentials: "include",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -1428,7 +1421,9 @@ export async function postBotRun(
     }
     return { ok: true, run: body.run };
   } catch {
-    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+    return deadline.failure();
+  } finally {
+    deadline.clear();
   }
 }
 

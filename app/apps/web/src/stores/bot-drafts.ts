@@ -17,6 +17,12 @@ export interface BotDraftEntry {
   readonly wasFocused: boolean;
   readonly attachments: readonly ComposerAttachment[];
   readonly generation: number;
+  readonly retry?: BotDraftRetry;
+}
+
+export interface BotDraftRetry {
+  readonly key: string;
+  readonly clientMessageId: string;
 }
 
 export interface BotDraftSubmitToken {
@@ -109,7 +115,7 @@ interface BotDraftStoreState {
   discardComposition: (handle: BotDraftHandle) => void;
   flushComposition: (handle: BotDraftHandle | null) => boolean;
   beginSubmit: (handle: BotDraftHandle | null) => BotDraftSubmitToken | null;
-  restoreFailedSubmit: (token: BotDraftSubmitToken | null) => boolean;
+  restoreFailedSubmit: (token: BotDraftSubmitToken | null, retry?: BotDraftRetry) => boolean;
   prefillIfEmpty: (
     callerHandle: BotDraftHandle | null,
     targetBotId: string,
@@ -207,13 +213,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
     set((current) => ({
       entries: {
         ...current.entries,
-        [key]: {
-          text: prev.text,
-          caret: clamped,
-          wasFocused: prev.wasFocused,
-          attachments: prev.attachments,
-          generation: prev.generation,
-        },
+        [key]: { ...prev, caret: clamped },
       },
     }));
   },
@@ -232,13 +232,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
     set((current) => ({
       entries: {
         ...current.entries,
-        [key]: {
-          text: prev.text,
-          caret: prev.caret,
-          wasFocused,
-          attachments: prev.attachments,
-          generation: prev.generation,
-        },
+        [key]: { ...prev, wasFocused },
       },
     }));
   },
@@ -371,7 +365,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
       attachments,
     };
   },
-  restoreFailedSubmit: (token) => {
+  restoreFailedSubmit: (token, retry) => {
     if (!token) return false;
     const state = get();
     const key = resolveValidHandleKey(token.handle, state, false);
@@ -389,6 +383,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
           wasFocused: current.wasFocused,
           attachments: token.attachments,
           generation: restoredGeneration,
+          retry,
         },
       },
     }));

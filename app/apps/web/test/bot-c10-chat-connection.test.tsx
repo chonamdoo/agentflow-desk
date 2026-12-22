@@ -1212,7 +1212,10 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
         phase: pending ? "pending" : "done",
         isFinal: !pending,
       });
-    const server = { rows: [row("u-0", 1, "user"), row("m-0", 2, "assistant")] };
+    const server: { rows: BotChatMessageRow[]; hold: Promise<void> | null } = {
+      rows: [row("u-0", 1, "user"), row("m-0", 2, "assistant")],
+      hold: null,
+    };
     const sends: {
       readonly clientMessageId: string;
       readonly reply: PromiseWithResolvers<Response>;
@@ -1242,6 +1245,7 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
         });
       }
       if (pathname === "/api/bots/bot-dup/messages" && method === "GET") {
+        await server.hold;
         return jsonResponse({
           ok: true,
           botId: "bot-dup",
@@ -1343,6 +1347,7 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
       view,
       row,
       server,
+      sends,
       stopPosts,
       input,
       stopBtn,
@@ -1420,6 +1425,101 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     });
     expect(page.stopPosts).toHaveLength(0);
     if (name !== "another conversation") await page.expectNextAnswerUntouched();
+    page.view.unmount();
+  });
+
+  const attachNote = () =>
+    fireEvent.change(screen.getByTestId("bot-attach-input"), {
+      target: { files: [new File(["hello"], "note.txt", { type: "text/plain" })] },
+    });
+
+  it("restores text and attachment without a stop when a stopped send is refused", async () => {
+    const page = mountBotPage();
+    await page.ready();
+    attachNote();
+    const refused = await page.submit("거절될 원문");
+    expect(page.input().value).toBe("");
+    expect(page.input().disabled).toBe(true);
+    fireEvent.click(page.stopBtn());
+    await page.settle(refused, jsonResponse({ error: { message: "refused by host" } }, 500));
+
+    expect(page.input().value).toBe("거절될 원문");
+    expect(page.input().disabled).toBe(false);
+    expect(screen.getByText("note.txt")).toBeTruthy();
+    expect(screen.getByTestId("bots-dispatch-error").textContent).toBe("refused by host");
+    expect(page.stopPosts).toHaveLength(0);
+    expect(useBotConversationStopStore.getState().entries).toEqual({});
+
+    const retry = await page.submit("거절될 원문");
+    expect(retry.clientMessageId).toBe(refused.clientMessageId);
+    const answer = page.row("m-1", 4, "assistant");
+    await page.settle(retry, page.accepted(page.row("u-1", 3, "user"), answer));
+    expect(page.input().value).toBe("");
+    expect(page.input().disabled).toBe(false);
+    expect(screen.queryByText("note.txt")).toBeNull();
+    expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
+    expect(page.sends).toHaveLength(2);
+    page.view.unmount();
+  });
+
+  it("keeps the lock and shows the refusal after leaving, before the conversation has loaded", async () => {
+    const page = mountBotPage();
+    await page.ready();
+    const send = await page.submit("떠난 뒤 거절");
+    page.view.unmount();
+    const hold = Promise.withResolvers<void>();
+    page.server.hold = hold.promise;
+    const back = renderWithClient(<BotsPage routeBotId="bot-dup" />);
+    await waitFor(() => expect(page.input()).toBeTruthy());
+    expect(page.input().disabled).toBe(true);
+
+    await page.settle(send, jsonResponse({ error: { message: "refused by host" } }, 500));
+    expect(page.input().disabled).toBe(false);
+    expect(page.input().value).toBe("떠난 뒤 거절");
+    expect(screen.getByTestId("bots-dispatch-error").textContent).toBe("refused by host");
+    expect(page.sends).toHaveLength(1);
+    await act(async () => {
+      hold.resolve();
+      await hold.promise;
+    });
+    back.unmount();
+  });
+
+  it("reuses the message id for an untouched first message and not for text typed again", async () => {
+    const page = mountBotPage();
+    const hold = Promise.withResolvers<void>();
+    page.server.hold = hold.promise;
+    await waitFor(() => expect(page.input()).toBeTruthy());
+    const first = await page.submit("계속");
+    await page.settle(first, new TypeError("network lost after server commit"));
+    hold.resolve();
+    await page.ready();
+
+    const retry = await page.submit("계속");
+    expect(retry.clientMessageId).toBe(first.clientMessageId);
+    await page.settle(retry, new TypeError("network lost again"));
+    fireEvent.change(page.input(), { target: { value: "" } });
+    const typedAgain = await page.submit("계속");
+    expect(typedAgain.clientMessageId).not.toBe(first.clientMessageId);
+    await page.settle(typedAgain, new TypeError("network lost"));
+    page.view.unmount();
+  });
+
+  it("gives the next user neither the text nor the error of a send refused after the switch", async () => {
+    const page = mountBotPage();
+    await page.ready();
+    const send = await page.submit("이전 사용자 원문");
+    act(() => {
+      useConnectionStore.setState({ accountScope: "user-2" });
+      useComposerDraftAuthEpoch.setState((epoch) => epoch + 1);
+    });
+    await page.ready();
+    expect(page.input().disabled).toBe(false);
+    await page.settle(send, jsonResponse({ error: { message: "refused by host" } }, 500));
+    expect(page.input().value).toBe("");
+    expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
+    fireEvent.change(page.input(), { target: { value: "새 사용자 글" } });
+    expect(page.input().value).toBe("새 사용자 글");
     page.view.unmount();
   });
 

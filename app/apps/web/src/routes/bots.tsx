@@ -728,11 +728,6 @@ function ScopedBotsPage({
       const result = applyLatestBotMessagesPage(latest, req, messagesRes);
       if (!result.applied) return;
       commitTranscript(botId, result.state);
-      if (current.conversationId === null && result.state.conversationId !== null) {
-        useBotConversationSendStore
-          .getState()
-          .rekeyDefaultConversation(botId, result.state.conversationId);
-      }
       setStreamingMessageByBotId((prev) => {
         const stream = prev[botId] ?? null;
         if (!stream || !shouldReleaseBotStream(stream, result.state.rows, null)) {
@@ -800,11 +795,6 @@ function ScopedBotsPage({
         const result = applyLatestBotMessagesPage(latest, messagesReq, messagesRes);
         if (result.applied) {
           commitTranscript(botId, result.state);
-          if (current.conversationId === null && result.state.conversationId !== null) {
-            useBotConversationSendStore
-              .getState()
-              .rekeyDefaultConversation(botId, result.state.conversationId);
-          }
           setStreamingMessageByBotId((prev) => {
             const stream = prev[botId] ?? null;
             if (!stream || !shouldReleaseBotStream(stream, result.state.rows, null)) {
@@ -1591,7 +1581,6 @@ function ScopedBotsPage({
             statusCode: outcome.statusCode,
           };
         }
-        if (!mountedRef.current) return true;
         const result = outcome.result;
         if (mountedRef.current) {
           setBotRunsByBotId((prev) => {

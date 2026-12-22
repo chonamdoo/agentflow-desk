@@ -1,6 +1,5 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { type ReactNode, useState } from "react";
+import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type BotCardItem, type CardTicketDispatch, safeAfHref } from "@/components/bots/bot-cards";
 import {
@@ -217,25 +216,11 @@ const SAMPLE_CARDS: BotCardItem[] = [
   },
 ];
 
-function ClientWrapper({ children }: { children: ReactNode }) {
-  const [client] = useState(() => createMockClient());
-  const [queryClient] = useState(
-    () =>
-      new QueryClient({
-        defaultOptions: {
-          queries: { retry: false },
-          mutations: { retry: false },
-        },
-      }),
-  );
-  return (
-    <ClientProvider client={client}>
-      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
-    </ClientProvider>
-  );
+function withClientWrapper(children: ReactNode) {
+  return <ClientProvider client={createMockClient()}>{children}</ClientProvider>;
 }
 
-const clientWrapper = ClientWrapper;
+const clientWrapper = ({ children }: { children: ReactNode }) => withClientWrapper(children);
 
 describe("P4-7 BotWorkspace & BotCardView", () => {
   it("renders conversational BotWorkspace with zero nested aside, separates Desk ActionDescriptor summary from bot prose, renders af items link-only, keeps right settings drawer closed by default, and exercises settings tabs & live computer", () => {
