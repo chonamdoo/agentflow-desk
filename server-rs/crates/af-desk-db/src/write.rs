@@ -2328,9 +2328,14 @@ impl DeskDb {
                 &fallback
             }
         };
+        let admission_state = if spec.status == "queued" {
+            crate::automation_guards_pr_feedback::AUTOMATION_ADMISSION_WAITING
+        } else {
+            crate::automation_guards_pr_feedback::AUTOMATION_ADMISSION_RESERVED
+        };
         tx.execute(
-            "INSERT INTO automation_runs (id, automation_id, project_id, status, triggered_by, started_by, purpose, work_key, scope, skip_reason, session_id, started_at, finished_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![run_id, auto.id, pid, spec.status, spec.triggered_by, started_by, auto.name, work_key, scope_json, spec.skip_reason, spec.session_id, now, finished_at],
+            "INSERT INTO automation_runs (id, automation_id, project_id, status, triggered_by, started_by, purpose, work_key, scope, skip_reason, session_id, started_at, finished_at, admission_state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![run_id, auto.id, pid, spec.status, spec.triggered_by, started_by, auto.name, work_key, scope_json, spec.skip_reason, spec.session_id, now, finished_at, admission_state],
         )?;
         append_event_on_conn(
             tx,
