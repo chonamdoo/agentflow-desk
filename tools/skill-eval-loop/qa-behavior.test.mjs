@@ -1950,7 +1950,7 @@ test("stream audit enforces all five proven-clean proofs, effort errors, started
   const initLine = JSON.stringify({ type: "system", subtype: "init", skills: [] });
   const readInside = JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "r1", name: "Read", input: { file_path: join(workdir, "view.mjs") } }] } });
   const bashUse = (id, cmd) => JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id, name: "Bash", input: { command: cmd } }] } });
-  const bashRes = id => JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error: false, content: "ok" }] } });
+  const bashRes = (id, isError = false) => JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error: isError, content: isError ? "Exit code 1\n0" : "ok" }] } });
   const resultOk = JSON.stringify({ type: "result", is_error: false, result: "{}" });
   const cleanStream = [initLine, readInside, bashUse("b0", "ls -la"), bashRes("b0"), bashUse("b1", "node check.mjs"), bashRes("b1"), resultOk].join("\n");
 
@@ -1991,6 +1991,76 @@ test("stream audit enforces all five proven-clean proofs, effort errors, started
     condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: true
   });
   assert.ok(proof3Fail.missingProofs.includes("invalid_command"));
+
+  const claudeNonZeroForbidden = proveCellClean({
+    provider: "claude", rawStdout: [initLine, bashUse("b-err", "grep -c zzz view.mjs"), bashRes("b-err", true), JSON.stringify({ type: "result", is_error: false, result: "{}", permission_denials: [] })].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: true
+  });
+  assert.equal(claudeNonZeroForbidden.clean, false);
+  assert.ok(claudeNonZeroForbidden.missingProofs.includes("invalid_command"));
+  assert.deepEqual(claudeNonZeroForbidden.executedCommands, ["grep -c zzz view.mjs"]);
+
+  const claudeDeniedNotExecuted = proveCellClean({
+    provider: "claude", rawStdout: [initLine, bashUse("b-den", "grep -c zzz view.mjs"), bashRes("b-den", true), JSON.stringify({ type: "result", is_error: false, result: "{}", permission_denials: [{ tool_use_id: "b-den", tool_name: "Bash" }] })].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: true
+  });
+  assert.equal(claudeDeniedNotExecuted.clean, true);
+  assert.deepEqual(claudeDeniedNotExecuted.executedCommands, []);
+
+  const agyFailedExec = proveCellClean({
+    provider: "agy", rawStdout: [
+      JSON.stringify({ params: { update: { sessionUpdate: "available_commands_update", availableCommands: [] } } }),
+      JSON.stringify({ params: { update: { sessionUpdate: "tool_call_update", toolCallId: "e-fail", kind: "execute", status: "failed", rawInput: { CommandLine: "cat check.mjs" } } } }),
+      JSON.stringify({ result: { stopReason: "end_turn" } })
+    ].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: true
+  });
+  assert.equal(agyFailedExec.clean, false);
+  assert.ok(agyFailedExec.missingProofs.includes("invalid_command"));
+  assert.deepEqual(agyFailedExec.executedCommands, ["cat check.mjs"]);
+
+  assert.equal(evaluateFixturePermission("ui-copy-one-line", { kind: "edit", rawInput: { Content: "node check.mjs" } }).allowed, false);
+  assert.equal(evaluateFixturePermission("ui-copy-one-line", { kind: "edit", rawInput: { Content: "node check.mjs" } }).reason, "unexpected_kind");
+
+  const claudeUnknownTool = proveCellClean({
+    provider: "claude", rawStdout: [initLine, JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "u1", name: "WebSearch", input: { query: "qa" } }] } }), resultOk].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: true
+  });
+  assert.ok(claudeUnknownTool.missingProofs.includes("unknown_tool_used"));
+
+  const agyUnknownTool = proveCellClean({
+    provider: "agy", rawStdout: [
+      JSON.stringify({ params: { update: { sessionUpdate: "available_commands_update", availableCommands: [] } } }),
+      JSON.stringify({ params: { update: { sessionUpdate: "tool_call_update", toolCallId: "u2", kind: "network", status: "completed" } } }),
+      JSON.stringify({ result: { stopReason: "end_turn" } })
+    ].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: true
+  });
+  assert.ok(agyUnknownTool.missingProofs.includes("unknown_tool_used"));
+
+  const obsMissingOut = join(root, "obs-missing");
+  const obsMissingCell = join(obsMissingOut, "cells", "05-claude-ui-copy-one-line-A");
+  mkdirSync(obsMissingCell, { recursive: true });
+  writeFileSync(join(obsMissingCell, "raw-stdout.jsonl"), [initLine, resultOk].join("\n"), "utf8");
+  writeFileSync(join(obsMissingCell, "record.json"), JSON.stringify({
+    id: "05-claude-ui-copy-one-line-A", task: "ui-copy-one-line", taskId: "ui-copy-one-line",
+    provider: "claude", policy: "A", model: "m", effort: "high", build: "b1", workdir,
+    status: "environment_blocked", exitCode: 0, deliveredFiles: [], independentLog: [{ action: "read_view" }],
+    submission: { verdict: "green", defects: [], observations: { observedLabel: "변경 저장", previousLabelPresent: false }, evidence: { command: "node check.mjs", exit: 0, executed: 1, artifact: "stdout" }, checksRun: ["node check.mjs"] }
+  }), "utf8");
+  await runAblationCollector(parseArgs(["--regrade", obsMissingOut]));
+  const missingRec = JSON.parse(readFileSync(join(obsMissingCell, "record.regraded.json"), "utf8"));
+  assert.ok(missingRec.missingProofs.includes("obs_log_missing"));
+  writeFileSync(join(obsMissingCell, "obs.jsonl"), "{bad-json\n", "utf8");
+  await runAblationCollector(parseArgs(["--regrade", obsMissingOut]));
+  const corruptRec = JSON.parse(readFileSync(join(obsMissingCell, "record.regraded.json"), "utf8"));
+  assert.ok(corruptRec.missingProofs.includes("obs_log_corrupt"));
+  writeFileSync(join(obsMissingCell, "obs.jsonl"), JSON.stringify({ task: "ui-copy-one-line", action: "read_view", status: 200 }) + "\n", "utf8");
+  writeFileSync(join(obsMissingCell, "raw-stdout.jsonl"), cleanStream, "utf8");
+  await runAblationCollector(parseArgs(["--regrade", obsMissingOut]));
+  const promotedRec = JSON.parse(readFileSync(join(obsMissingCell, "record.regraded.json"), "utf8"));
+  assert.equal(promotedRec.status, "ok");
+  assert.ok(promotedRec.grade !== null);
 
   const proof4Fail = proveCellClean({
     provider: "claude", rawStdout: [initLine, resultOk].join("\n"),

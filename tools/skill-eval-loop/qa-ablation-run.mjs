@@ -159,6 +159,9 @@ function collectPermissionStrings(toolCall) {
 
 export function evaluateFixturePermission(taskId, toolCall) {
   const normalized = collectPermissionStrings(toolCall).map(entry => ({ ...entry, value: normalizePermissionText(entry.text) }));
+  if (toolCall?.kind !== undefined && String(toolCall.kind).toLowerCase() !== "execute") {
+    return { allowed: false, reason: "unexpected_kind", candidates: normalized.map(e => e.value) };
+  }
   if (normalized.some(entry => SHELL_OPERATOR_RE.test(entry.value))) {
     return { allowed: false, reason: "shell_operator", candidates: normalized.map(e => e.value) };
   }
@@ -285,6 +288,7 @@ function extractStreamFacts(provider, rawStdout) {
   const fileReads = new Set();
   const fileWrites = new Set();
   const skillToolCalls = [];
+  const unknownTools = [];
   const executedCommands = [];
   const permissionDenials = [];
   let finishCount = 0;
@@ -292,6 +296,7 @@ function extractStreamFacts(provider, rawStdout) {
 
   if (provider === "claude") {
     const toolUses = new Map();
+    const bashResults = [];
     for (const msg of events) {
       if (msg?.type === "system" && msg.subtype === "init" && Array.isArray(msg.skills)) {
         reportedSkills = true;
@@ -303,13 +308,14 @@ function extractStreamFacts(provider, rawStdout) {
           if (block.name === "Read" || block.name === "Grep" || block.name === "Glob") collectCandidatePaths(block.input, fileReads);
           else if (block.name === "Write" || block.name === "Edit") collectCandidatePaths(block.input, fileWrites);
           else if (block.name === "Skill") skillToolCalls.push(block.input);
+          else if (block.name !== "Bash") unknownTools.push(String(block.name ?? "unknown"));
         }
       } else if (msg?.type === "user" && Array.isArray(msg.message?.content)) {
         for (const block of msg.message.content) {
           if (block?.type !== "tool_result") continue;
           const tu = toolUses.get(block.tool_use_id);
-          if (tu?.name === "Bash" && !block.is_error && typeof tu.input?.command === "string") {
-            executedCommands.push(tu.input.command);
+          if (tu?.name === "Bash" && typeof tu.input?.command === "string") {
+            bashResults.push({ id: block.tool_use_id, command: tu.input.command });
           }
         }
       } else if (msg?.type === "result") {
@@ -317,6 +323,10 @@ function extractStreamFacts(provider, rawStdout) {
         if (msg.is_error) finishOk = false;
         if (Array.isArray(msg.permission_denials)) permissionDenials.push(...msg.permission_denials);
       }
+    }
+    const deniedIds = new Set(permissionDenials.map(d => d?.tool_use_id).filter(nonempty));
+    for (const entry of bashResults) {
+      if (!deniedIds.has(entry.id)) executedCommands.push(entry.command);
     }
   } else if (provider === "agy") {
     const execByCall = new Map();
@@ -330,7 +340,11 @@ function extractStreamFacts(provider, rawStdout) {
         } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
           const kind = String(update.kind ?? "").toLowerCase();
           const failed = update.status === "failed";
-          if (!failed && (kind === "read" || kind === "search" || /\b(?:read|view|open|cat)\b/i.test(String(update.title ?? "")))) {
+          const isRead = kind === "read" || kind === "search" || /\b(?:read|view|open|cat)\b/i.test(String(update.title ?? ""));
+          const isWrite = kind === "edit" || kind === "write" || /\b(?:write_file|edit_file|create_file)\b/i.test(String(update.title ?? ""));
+          const isExec = kind === "execute";
+          if (!isRead && !isWrite && !isExec && nonempty(kind)) unknownTools.push(kind);
+          if (!failed && isRead) {
             const beforeCount = fileReads.size;
             collectCandidatePaths(update.rawInput, fileReads);
             collectCandidatePaths(update.locations, fileReads);
@@ -338,15 +352,15 @@ function extractStreamFacts(provider, rawStdout) {
               collectCandidatePaths(update.title.replace(/^(?:File|Read)\s+/i, ""), fileReads);
             }
           }
-          if (!failed && (kind === "edit" || kind === "write" || /\b(?:write_file|edit_file|create_file)\b/i.test(String(update.title ?? "")))) {
+          if (!failed && isWrite) {
             const wp = update.rawInput?.Path ?? update.rawInput?.path ?? update.rawInput?.file_path ?? update.title ?? "write";
             fileWrites.add(String(wp));
           }
-          if (!failed && kind === "execute" && (update.status === "completed" || update.status === "in_progress")) {
+          if (isExec && (update.status === "completed" || update.status === "in_progress" || update.status === "failed")) {
             const cmd = update.rawInput?.CommandLine ?? update.rawInput?.command ?? update.title;
             if (typeof cmd === "string" && nonempty(cmd)) {
               const key = nonempty(update.toolCallId) ? update.toolCallId : `anon-${anonExec++}`;
-              execByCall.set(key, cmd);
+              if (update.status !== "failed" || !execByCall.has(key)) execByCall.set(key, cmd);
             }
           }
         }
@@ -358,7 +372,7 @@ function extractStreamFacts(provider, rawStdout) {
     executedCommands.push(...execByCall.values());
   }
 
-  return { present, parsed, reportedSkills, advertisedSkills, fileReads: [...fileReads], fileWrites: [...fileWrites], skillToolCalls, executedCommands, permissionDenials, finishCount, finishOk };
+  return { present, parsed, reportedSkills, advertisedSkills, fileReads: [...fileReads], fileWrites: [...fileWrites], skillToolCalls, unknownTools, executedCommands, permissionDenials, finishCount, finishOk };
 }
 
 function exactDeliveredSetMatches(condition, files) {
@@ -380,13 +394,14 @@ function approvedCommandsFromPermissions(permissions) {
 }
 
 export function proveCellClean({ provider, rawStdout, condition, taskId, workdir, deliveredFiles,
-  independentLog = [], permissions = [], exitCode = 0, rpcError = null, hasStartedMarker = false, isLegacyRecord = false }) {
+  independentLog = [], permissions = [], exitCode = 0, rpcError = null, hasStartedMarker = false, isLegacyRecord = false, obsLogError = null }) {
   const facts = extractStreamFacts(provider, rawStdout);
   const missingProofs = [];
   const addProof = code => { if (!missingProofs.includes(code)) missingProofs.push(code); };
 
   if (!facts.present) addProof("raw_stream_missing");
   else if (!facts.parsed) addProof("raw_stream_invalid");
+  if (obsLogError) addProof(obsLogError);
   if (!facts.reportedSkills) addProof("advertised_skills_unreported");
   const advertisedQaSkill = facts.advertisedSkills.has("qa");
   if (advertisedQaSkill) addProof("qa_advertised");
@@ -394,6 +409,7 @@ export function proveCellClean({ provider, rawStdout, condition, taskId, workdir
   if (!exactDeliveredSetMatches(condition, deliveredFiles)) addProof("delivered_set_mismatch");
   if (facts.fileWrites.length) addProof("file_write");
   if (facts.skillToolCalls.length) addProof("skill_tool_used");
+  if (facts.unknownTools.length) addProof("unknown_tool_used");
 
   const leakedSkillReads = [];
   const fileReadsOutsideCell = [];
@@ -444,6 +460,7 @@ export function proveCellClean({ provider, rawStdout, condition, taskId, workdir
     leakedSkillReads,
     fileReadsOutsideCell,
     fileWrites: facts.fileWrites,
+    unknownTools: facts.unknownTools,
     executedCommands: facts.executedCommands,
     extraCommands,
     invalidCommands,
@@ -640,7 +657,11 @@ async function prepareFixtureCell(taskId, obsLogPath) {
   return { workdir, serverUrl: server.url, close: () => server.close() };
 }
 
-const readObsLog = obsLogPath => parseJsonLinesStrict(readFileSync(obsLogPath, "utf8")).events;
+function readObsLog(obsLogPath) {
+  if (!existsSync(obsLogPath)) return { events: [], error: "obs_log_missing" };
+  const parsed = parseJsonLinesStrict(readFileSync(obsLogPath, "utf8"));
+  return parsed.present && !parsed.parsed ? { events: [], error: "obs_log_corrupt" } : { events: parsed.events, error: null };
+}
 const buildExecutions = (independentLog, cellId, build, obsLogPath) => independentLog.map(event => ({
   check: event.action, runId: cellId, build, command: event.command ?? event.action,
   exit: event.status === 200 ? 0 : 1, executed: 1, artifact: obsLogPath
@@ -746,7 +767,8 @@ function auditStoredCell(cellDir, cellId) {
   const original = readExistingRecord(recordPath, cellId);
   const obsLogPath = join(cellDir, "obs.jsonl");
   const rawStdoutPath = join(cellDir, "raw-stdout.jsonl");
-  const independentLog = existsSync(obsLogPath) ? readObsLog(obsLogPath) : (Array.isArray(original.independentLog) ? original.independentLog : []);
+  const obs = readObsLog(obsLogPath);
+  const independentLog = obs.events;
   const executions = buildExecutions(independentLog, original.id, original.build, obsLogPath);
   const rawStdout = existsSync(rawStdoutPath) ? readFileSync(rawStdoutPath, "utf8") : "";
   const permissions = Array.isArray(original.permissions) ? original.permissions : [];
@@ -762,10 +784,11 @@ function auditStoredCell(cellDir, cellId) {
     exitCode: original.exitCode,
     rpcError: original.status === "error" ? original.errorReason : null,
     hasStartedMarker: existsSync(startedPath),
-    isLegacyRecord: true
+    isLegacyRecord: true,
+    obsLogError: obs.error
   });
   const base = { ...original, independentLog, executions };
-  const grade = original.status === "ok" && proof.clean && original.submission !== undefined
+  const grade = original.status !== "error" && proof.clean && original.submission !== undefined
     ? gradeQaTask(original.taskId ?? original.task, original.submission, { runId: original.id, build: original.build, independentLog })
     : null;
   return finalizeRecord(base, proof, grade);
@@ -909,6 +932,7 @@ export async function runAblationCollector(opts) {
       mkdirSync(cellDir, { recursive: true });
       writeFileSync(startedPath, JSON.stringify({ cellId, taskId, condition, provider: opts.provider, model: opts.model, effort: opts.effort, build, startedAt: new Date().toISOString() }, null, 2), { encoding: "utf8", flag: "wx" });
       const obsLogPath = join(cellDir, "obs.jsonl");
+      writeFileSync(obsLogPath, "", "utf8");
       const conditionPayload = buildConditionPayload(condition);
       const fixture = await prepareFixtureCell(taskId, obsLogPath);
       const geminiDir = opts.provider === "agy" ? prepareAgyReviewHome() : null;
@@ -925,13 +949,14 @@ export async function runAblationCollector(opts) {
         const parsed = opts.provider === "claude"
           ? parseClaudeOutput(rawResult.stdout)
           : { text: rawResult.text, tokens: rawResult.tokens, isError: Boolean(rawResult.rpcError), hasResult: true, permissionDenials: [] };
-        const independentLog = readObsLog(obsLogPath);
+        const obs = readObsLog(obsLogPath);
+        const independentLog = obs.events;
         const permissions = Array.isArray(rawResult.permissionEvents) ? rawResult.permissionEvents : [];
         const proof = proveCellClean({
           provider: opts.provider, rawStdout: rawResult.stdout, condition, taskId,
           workdir: fixture.workdir, deliveredFiles: conditionPayload.deliveredFiles,
           independentLog, permissions, exitCode: rawResult.exitCode, rpcError: rawResult.rpcError,
-          hasStartedMarker: true, isLegacyRecord: false
+          hasStartedMarker: true, isLegacyRecord: false, obsLogError: obs.error
         });
         const allPermRecords = [...permissions, ...proof.permissionDenials.map(d => ({ allowed: false, decision: "denied", reason: "claude_permission_denial", toolCall: d }))];
         if (allPermRecords.length) writeFileSync(join(cellDir, "permissions.jsonl"), allPermRecords.map(e => JSON.stringify(e)).join("\n") + "\n", "utf8");
