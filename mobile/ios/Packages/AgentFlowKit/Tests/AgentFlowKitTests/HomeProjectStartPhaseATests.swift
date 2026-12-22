@@ -220,7 +220,7 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         XCTAssertEqual(oState.composerText, "Alpha 초안")
         XCTAssertEqual(oState.attachments, [alphaAtt])
         XCTAssertTrue(oState.needsTargetReselection)
-        XCTAssertEqual(oState.errorMessage, "선택한 프로젝트가 목록에 없습니다. 받는 곳을 다시 선택하세요.")
+        XCTAssertEqual(oState.errorMessage, "선택한 프로젝트가 목록에 없습니다. 위쪽 제목에서 프로젝트를 다시 선택하세요.")
 
         let sessionReducer = ProjectSessionReducer()
         var sState = sessionReducer.reduce(
@@ -265,38 +265,9 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         XCTAssertEqual(bState.draftsByBotId["bot-2"]?.text, "봇 2 초안")
     }
 
-    func testHomeVoiceOverFooterOmitsWorkspacePrefixWhenNoProjectIsSelected() {
-        let homeLabel = HomeComposerStateHelper.footerAccessibilityLabel(
-            footerText: "홈 에이전트 · 읽기 전용 · 파일이 바뀌지 않습니다.",
-            selectedProjectName: nil,
-            hasDirective: false,
-            needsTarget: false,
-            estopActive: false,
-            canEditWorkspace: true
-        )
-        XCTAssertEqual(homeLabel, "홈 에이전트 · 읽기 전용 · 파일이 바뀌지 않습니다.")
-        XCTAssertFalse(homeLabel.contains("작업 폴더"))
-
-        let estopLabel = HomeComposerStateHelper.footerAccessibilityLabel(
-            footerText: "긴급 중지 중입니다.",
-            selectedProjectName: "Alpha",
-            hasDirective: false,
-            needsTarget: false,
-            estopActive: true,
-            canEditWorkspace: true
-        )
-        XCTAssertEqual(estopLabel, "긴급 중지 중입니다.")
-        XCTAssertFalse(estopLabel.contains("작업 폴더"))
-
-        let projectLabel = HomeComposerStateHelper.footerAccessibilityLabel(
-            footerText: "Alpha · 담당 PM에게 요청",
-            selectedProjectName: "Alpha",
-            hasDirective: false,
-            needsTarget: false,
-            estopActive: false,
-            canEditWorkspace: true
-        )
-        XCTAssertEqual(projectLabel, "작업 폴더 Alpha · 담당 PM에게 요청")
+    func testComposerFooterReadsAWarningWithoutTheFolderPrefix() {
+        XCTAssertEqual(ComposerFooterStyle.status.accessibilityLabel(for: "전체 정지 중입니다."), "전체 정지 중입니다.")
+        XCTAssertEqual(ComposerFooterStyle.workspace.accessibilityLabel(for: "Alpha"), "작업 폴더 Alpha")
 
         XCTAssertFalse(TargetSheetDismissPolicy.shouldFocusComposer(didSelectTarget: false))
         XCTAssertTrue(TargetSheetDismissPolicy.shouldFocusComposer(didSelectTarget: true))
@@ -529,7 +500,7 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         XCTAssertEqual(keptDraft.composerText, "작성 중인 요청")
         XCTAssertEqual(keptDraft.attachments, [projectAtt])
         XCTAssertTrue(keptDraft.needsTargetReselection)
-        XCTAssertEqual(keptDraft.errorMessage, "선택한 프로젝트가 목록에 없습니다. 받는 곳을 다시 선택하세요.")
+        XCTAssertEqual(keptDraft.errorMessage, "선택한 프로젝트가 목록에 없습니다. 위쪽 제목에서 프로젝트를 다시 선택하세요.")
 
         let blockedWhileNeedsTarget = reducer.reduce(state: keptDraft, intent: .submitPrompt)
         XCTAssertTrue(blockedWhileNeedsTarget.effects.isEmpty)

@@ -107,26 +107,19 @@ public struct ProjectSessionView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
-                    if !projectName.isEmpty {
-                        Text(projectName)
-                            .font(AgentFlowFont.xxs.weight(.semibold))
-                            .foregroundStyle(palette.fg3)
+                AgentFlowWrapLayout(spacing: AgentFlowLegacySpace.v7) {
+                    StatusPill(
+                        text: session?.statusLabelKo ?? "대기",
+                        tone: session?.statusTone ?? .idle
+                    )
+                    if let linkedCardState = session?.linkedCardState {
+                        CardStateBadge(state: linkedCardState)
                     }
-                    AgentFlowWrapLayout(spacing: AgentFlowLegacySpace.v7) {
-                        StatusPill(
-                            text: session?.statusLabelKo ?? "대기",
-                            tone: session?.statusTone ?? .idle
-                        )
-                        if let linkedCardState = session?.linkedCardState {
-                            CardStateBadge(state: linkedCardState)
-                        }
-                        if let provider = session?.provider {
-                            KindTag(ComposerModelFormatters.providerDisplayName(provider))
-                        }
-                        if let model = session?.model {
-                            KindTag(model)
-                        }
+                    if let provider = session?.provider {
+                        KindTag(ComposerModelFormatters.providerDisplayName(provider))
+                    }
+                    if let model = session?.model {
+                        KindTag(model)
                     }
                 }
 

@@ -30,18 +30,13 @@ final class StateJourneyRealServerUITests: XCTestCase {
             project.tap()
             let card = app.buttons["project-start-suggestion-" + expected].firstMatch
             let visible = card.waitForExistence(timeout: 12)
-            XCTAssertTrue(app.buttons["main-tab-projects"].isSelected)
+            XCTAssertTrue(home.isSelected)
             XCTAssertTrue(app.buttons["project-start-material"].exists)
             XCTAssertTrue(app.staticTexts["project-start-title"].exists)
             save("project-" + tag)
             XCTAssertTrue(visible)
             XCTAssertGreaterThanOrEqual(card.frame.height, 44)
             XCTAssertEqual(card.frame.minX, app.windows.firstMatch.frame.maxX - card.frame.maxX, accuracy: 1.5)
-            if tag == "event" {
-                home.tap()
-                XCTAssertTrue(home.isSelected)
-                XCTAssertFalse(app.buttons["project-start-material"].exists)
-            }
             if tag == "writing" {
                 app.swipeUp()
                 save("project-scrolled")

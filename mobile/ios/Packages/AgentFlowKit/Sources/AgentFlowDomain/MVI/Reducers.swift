@@ -2142,7 +2142,7 @@ public struct OrchestratorReducer: MviReducer {
                 next.pendingStarterPrompt = nil
             } else {
                 next.needsTargetReselection = true
-                next.errorMessage = "선택한 프로젝트가 목록에 없습니다. 받는 곳을 다시 선택하세요."
+                next.errorMessage = "선택한 프로젝트가 목록에 없습니다. 위쪽 제목에서 프로젝트를 다시 선택하세요."
             }
             return ReduceResult(state: next)
 
@@ -2298,7 +2298,7 @@ public struct OrchestratorReducer: MviReducer {
             guard !next.isSending else { return ReduceResult(state: next) }
             if next.needsTargetReselection {
                 next.errorKind = .send
-                next.errorMessage = "선택한 프로젝트가 목록에 없습니다. 받는 곳을 다시 선택하세요."
+                next.errorMessage = "선택한 프로젝트가 목록에 없습니다. 위쪽 제목에서 프로젝트를 다시 선택하세요."
                 return ReduceResult(state: next)
             }
             let rawText = next.composerText

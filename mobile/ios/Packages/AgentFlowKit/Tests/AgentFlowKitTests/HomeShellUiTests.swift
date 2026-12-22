@@ -7,21 +7,21 @@ import XCTest
 @testable import AgentFlowFeatures
 
 final class HomeShellUiTests: XCTestCase {
-    func testHomeRecipientFollowsProjectSelectionAndLostAccessWithoutDroppingDraft() {
+    func testProjectTitleFollowsProjectSelectionAndLostAccessWithoutDroppingDraft() {
         let reducer = OrchestratorReducer()
         let home = OrchestratorState()
-        XCTAssertEqual(HomeStartCopy.recipientTitle(home), "받는 곳 · 프로젝트 선택")
+        XCTAssertEqual(HomeStartCopy.projectTitle(home), "프로젝트 선택")
         for name in ["atlas-web", "atlas-api", String(repeating: "긴 프로젝트 이름 ", count: 12) + "서울"] {
             let pick = OrchestratorIntent.selectProjectTarget(id: "p", name: name)
             let selected = reducer.reduce(state: home, intent: pick).state
-            XCTAssertEqual(HomeStartCopy.recipientTitle(selected), "받는 곳 · " + name)
+            XCTAssertEqual(HomeStartCopy.projectTitle(selected), name)
             let edit = reducer.reduce(state: selected, intent: .updateComposer("초안")).state
             let missing = reducer.reduce(state: edit, intent: .syncAvailableProjects([])).state
-            XCTAssertEqual(HomeStartCopy.recipientTitle(missing), "받는 곳 · 다시 선택")
+            XCTAssertEqual(HomeStartCopy.projectTitle(missing), "프로젝트 다시 선택")
             let clear = reducer.reduce(state: missing, intent: .selectProjectTarget(id: nil, name: nil)).state
-            XCTAssertEqual(HomeStartCopy.recipientTitle(clear), HomeStartCopy.recipientTitle(home))
+            XCTAssertEqual(HomeStartCopy.projectTitle(clear), HomeStartCopy.projectTitle(home))
             let restored = reducer.reduce(state: clear, intent: pick).state
-            XCTAssertEqual(HomeStartCopy.recipientTitle(restored), "받는 곳 · " + name)
+            XCTAssertEqual(HomeStartCopy.projectTitle(restored), name)
             XCTAssertEqual(restored.composerText, "초안")
         }
     }
@@ -200,18 +200,15 @@ final class HomeShellUiTests: XCTestCase {
         ])
     }
 
-    func testHomeTargetShowsOnlySelectedProjectOrReselectionAndPreservesMentionDraft() {
+    func testLeavingAProjectRestoresTheEarlierMentionDraft() {
         let reducer = OrchestratorReducer()
         let text = "@qa-review 이번 변경을 확인해 줘"
         let home = reducer.reduce(state: OrchestratorState(), intent: .updateComposer(text)).state
-        XCTAssertNil(HomeComposerStateHelper.targetTitle(home))
         let selected = reducer.reduce(state: home, intent: .selectProjectTarget(id: "p1", name: "여름도서관")).state
-        XCTAssertEqual(HomeComposerStateHelper.targetTitle(selected), "여름도서관")
         let draft = reducer.reduce(state: selected, intent: .updateComposer("프로젝트 초안")).state
         let missing = reducer.reduce(state: draft, intent: .syncAvailableProjects([])).state
-        XCTAssertEqual(HomeComposerStateHelper.targetTitle(missing), "받는 곳 다시 선택")
+        XCTAssertTrue(missing.needsTargetReselection)
         let restored = reducer.reduce(state: missing, intent: .selectProjectTarget(id: nil, name: nil)).state
-        XCTAssertNil(HomeComposerStateHelper.targetTitle(restored))
         XCTAssertEqual(restored.composerText, text)
         XCTAssertEqual(
             reducer.reduce(state: restored, intent: .submitPrompt).effects,
@@ -276,7 +273,7 @@ final class HomeShellUiTests: XCTestCase {
         XCTAssertEqual(HomeComposerStateHelper.trimmedPrompt("  안녕  \n"), "안녕")
 
         let connectedActions = HomeComposerStateHelper.quickActions(isConnected: true)
-        XCTAssertEqual(connectedActions.prefix(2).map(\.destination), [.openBots, .chooseProject])
+        XCTAssertEqual(connectedActions.first?.destination, .openBots)
         XCTAssertTrue(connectedActions.contains { $0.destination == .openConfirmations })
         XCTAssertTrue(connectedActions.contains { $0.destination == .openProjects })
 
