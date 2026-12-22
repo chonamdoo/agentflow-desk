@@ -6,6 +6,7 @@ use std::time::Duration;
 use af_desk_db::migrate::DbError;
 use af_desk_db::rusqlite::{OptionalExtension, params};
 use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
+use af_desk_db::write_bots::is_estop_on_conn;
 use af_desk_db::{
     BotWorkflowModelHandoffStore, ClaimWorkflowModelHandoffInput, DeskDb,
     FailWorkflowModelHandoffInput, FinishWorkflowModelHandoffInput,
@@ -305,16 +306,7 @@ pub fn approve_review_handoff_for_execution(
     let expires_at = now_ms.saturating_add(600_000);
     db.with_conn(|conn| {
         with_immediate_tx(conn, |tx| {
-            let estop_active: i64 = tx
-                .query_row(
-                    "SELECT CASE WHEN LOWER(COALESCE(value,'0')) IN ('1','true') THEN 1 ELSE 0 END \
-                     FROM desk_flags WHERE key='estop_active' LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .unwrap_or(0);
-            if estop_active != 0 {
+            if is_estop_on_conn(tx)? {
                 return Err(DbError::Forbidden {
                     code: "estop_active",
                     message: "Emergency stop is active".to_string(),
