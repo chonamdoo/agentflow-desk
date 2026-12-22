@@ -4387,7 +4387,7 @@ impl DeskApp {
                         backend_for_room_halt.stop_room(room_id);
                     }),
                     on_update_room: Arc::new(move |room_id, req| {
-                        backend_for_room_update.update_room(room_id, req);
+                        backend_for_room_update.update_room_members(room_id, req);
                     }),
                     on_archive_room: Arc::new(move |room_id| {
                         backend_for_room_archive.archive_room(room_id);
@@ -12076,6 +12076,15 @@ impl DeskApp {
                 }) {
                     self.handle_backend_msg(BackendMsg::RoomDetailLoaded(detail), session_slot, cx);
                 }
+            }
+            BackendMsg::RoomMembersSaved { room_id, result } => {
+                let refused = result.as_ref().err().cloned();
+                if result.is_ok() {
+                    self.handle_backend_msg(BackendMsg::RoomActionResult(result), session_slot, cx);
+                }
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.finish_room_members_save(&room_id, refused, cx);
+                });
             }
             BackendMsg::RoomDetailLoaded(result) | BackendMsg::RoomActionResult(result) => {
                 match result {

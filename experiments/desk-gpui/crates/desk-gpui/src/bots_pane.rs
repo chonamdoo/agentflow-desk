@@ -2769,6 +2769,7 @@ pub struct BotsPane {
     room_members_editor_open: bool,
     room_members_editor_room_id: Option<String>,
     room_members_draft_ids: Vec<String>,
+    room_members_saving: bool,
     room_send_mode_by_room: HashMap<String, RoomSendModeArm>,
     room_reply_target_by_room: HashMap<String, RoomReplyTarget>,
     room_reply_picker_open: bool,
@@ -2999,6 +3000,7 @@ impl BotsPane {
             room_members_editor_open: false,
             room_members_editor_room_id: None,
             room_members_draft_ids: Vec::new(),
+            room_members_saving: false,
             room_send_mode_by_room: HashMap::new(),
             room_reply_target_by_room: HashMap::new(),
             room_reply_picker_open: false,
@@ -5255,9 +5257,7 @@ impl BotsPane {
         self.close_composer_tools();
         let changed = self.selection.active_room_id() != room_id.as_deref();
         if changed {
-            self.room_members_editor_open = false;
-            self.room_members_editor_room_id = None;
-            self.room_members_draft_ids.clear();
+            self.close_room_members_editor();
             self.reset_room_list_state();
             if room_id.is_none() {
                 self.reset_bot_list_state();
@@ -5537,9 +5537,7 @@ impl BotsPane {
             self.room_reply_target_by_room.clear();
             self.room_deep_drill_by_room.clear();
             self.room_reply_picker_open = false;
-            self.room_members_editor_open = false;
-            self.room_members_editor_room_id = None;
-            self.room_members_draft_ids.clear();
+            self.close_room_members_editor();
             self.error_message = None;
             self.text_selection.borrow_mut().clear();
             self.active_conversation_id_by_bot.clear();
@@ -5945,15 +5943,68 @@ impl BotsPane {
         if self.room_members_editor_open
             && self.room_members_editor_room_id.as_deref() == Some(room.room_id.as_str())
         {
-            self.room_members_editor_open = false;
-            self.room_members_editor_room_id = None;
-            self.room_members_draft_ids.clear();
+            self.close_room_members_editor();
         } else {
+            self.close_room_members_editor();
             self.room_members_editor_open = true;
             self.room_members_editor_room_id = Some(room.room_id.clone());
             self.room_members_draft_ids = room.member_bot_ids();
         }
         cx.notify();
+    }
+
+    fn close_room_members_editor(&mut self) {
+        self.room_members_editor_open = false;
+        self.room_members_editor_room_id = None;
+        self.room_members_draft_ids.clear();
+        self.room_members_saving = false;
+    }
+
+    pub(crate) fn save_room_members(&mut self, room: &RoomSummary, cx: &mut Context<Self>) {
+        if self.room_members_saving {
+            return;
+        }
+        let Some(req) = build_update_room_members_request(
+            &self.room_members_draft_ids,
+            room.coordinator_bot_id.as_deref(),
+        ) else {
+            return;
+        };
+        self.room_members_saving = true;
+        self.error_message = None;
+        (self.callbacks.on_update_room)(room.room_id.clone(), req);
+        cx.notify();
+    }
+
+    pub(crate) fn finish_room_members_save(
+        &mut self,
+        room_id: &str,
+        refused: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.room_members_editor_room_id.as_deref() == Some(room_id) {
+            if refused.is_none() {
+                self.close_room_members_editor();
+            }
+            self.room_members_saving = false;
+        }
+        if refused.is_some() {
+            self.set_error(refused, cx);
+        }
+        cx.notify();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn choose_room_members(&mut self, room: &RoomSummary, members: &[&str]) {
+        self.room_members_editor_open = true;
+        self.room_members_editor_room_id = Some(room.room_id.clone());
+        self.room_members_draft_ids = members.iter().map(ToString::to_string).collect();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn chosen_room_members(&self) -> Option<&[String]> {
+        self.room_members_editor_open
+            .then_some(self.room_members_draft_ids.as_slice())
     }
 
     fn active_room_and_messages(&self) -> Option<(RoomSummary, Vec<RoomMessage>)> {
@@ -13874,6 +13925,9 @@ impl BotsPane {
                     .gap(px(space::legacy::PX5))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.room_members_saving {
+                            return;
+                        }
                         toggle_room_member_id(&mut this.room_members_draft_ids, &bot_id);
                         cx.notify();
                     }))
@@ -13907,9 +13961,10 @@ impl BotsPane {
             let can_save_members = self.connected
                 && !gate_blocked
                 && !is_running
+                && !self.room_members_saving
                 && !self.room_members_draft_ids.is_empty();
             let (save_bg, save_fg) = primary_action_style(palette, can_save_members);
-            let save_room_id = room.room_id.clone();
+            let room_to_save = room.clone();
 
             header = header.child(
                 div()
@@ -13972,9 +14027,7 @@ impl BotsPane {
                                     .text_color(rgb(palette.fg2))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.room_members_editor_open = false;
-                                        this.room_members_editor_room_id = None;
-                                        this.room_members_draft_ids.clear();
+                                        this.close_room_members_editor();
                                         cx.notify();
                                     }))
                                     .child("취소"),
@@ -13990,21 +14043,11 @@ impl BotsPane {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(save_fg)
                                     .when(can_save_members, |d| {
-                                        d.cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(req) = build_update_room_members_request(
-                                                &this.room_members_draft_ids,
-                                            ) {
-                                                (this.callbacks.on_update_room)(
-                                                    save_room_id.clone(),
-                                                    req,
-                                                );
-                                                this.room_members_editor_open = false;
-                                                this.room_members_editor_room_id = None;
-                                                this.room_members_draft_ids.clear();
-                                                cx.notify();
-                                            }
-                                        }))
+                                        d.cursor_pointer().on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                this.save_room_members(&room_to_save, cx);
+                                            },
+                                        ))
                                     })
                                     .child("멤버 저장"),
                             ),
@@ -22009,16 +22052,20 @@ pub fn toggle_room_member_id(member_ids: &mut Vec<String>, bot_id: &str) {
     }
 }
 
-pub fn build_update_room_members_request(member_ids: &[String]) -> Option<UpdateRoomRequest> {
+pub fn build_update_room_members_request(
+    member_ids: &[String],
+    coordinator: Option<&str>,
+) -> Option<UpdateRoomRequest> {
     let cleaned: Vec<String> = member_ids
         .iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    if cleaned.is_empty() {
-        return None;
-    }
+    let first = cleaned.first()?.clone();
+    let coordinator_removed =
+        coordinator.is_some_and(|current| cleaned.iter().all(|id| id != current));
     Some(UpdateRoomRequest {
+        coordinator_bot_id: coordinator_removed.then_some(first),
         member_bot_ids: Some(cleaned),
         ..Default::default()
     })
@@ -24133,12 +24180,26 @@ mod tests {
         toggle_room_member_id(&mut draft, "bot-b");
         toggle_room_member_id(&mut draft, "bot-c");
         assert_eq!(draft, vec!["bot-a", "bot-c"]);
-        let req = build_update_room_members_request(&draft).expect("non-empty update req");
+        let sent = |members: &[&str], coordinator: Option<&str>| {
+            let members: Vec<String> = members.iter().map(ToString::to_string).collect();
+            build_update_room_members_request(&members, coordinator)
+                .map(|req| (req.member_bot_ids.expect("members"), req.coordinator_bot_id))
+        };
+        let list = |members: &[&str]| members.iter().map(ToString::to_string).collect::<Vec<_>>();
         assert_eq!(
-            req.member_bot_ids.as_deref(),
-            Some(&["bot-a".to_string(), "bot-c".to_string()][..])
+            sent(&["bot-a", "bot-c"], Some("bot-a")),
+            Some((list(&["bot-a", "bot-c"]), None))
         );
-        assert_eq!(build_update_room_members_request(&[]), None);
+        assert_eq!(
+            sent(&["bot-c", "bot-a"], Some("bot-a")),
+            Some((list(&["bot-c", "bot-a"]), None))
+        );
+        assert_eq!(
+            sent(&["bot-b", "bot-c"], Some("bot-a")),
+            Some((list(&["bot-b", "bot-c"]), Some("bot-b".to_string())))
+        );
+        assert_eq!(sent(&["bot-b"], None), Some((list(&["bot-b"]), None)));
+        assert_eq!(sent(&[], Some("bot-a")), None);
     }
 
     fn sample_bots_test_registry() -> ProviderRegistry {
