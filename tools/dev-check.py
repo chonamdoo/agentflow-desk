@@ -138,13 +138,25 @@ def admit(stack, folder, lane, parallel, deadline):
     acquire_any(lane_files[::-1], lane, deadline)
     with lock_file(Path(f"{prefix}-admission.lock")) as gate:
         acquire_blocking(gate, fcntl.LOCK_EX, "admission", deadline)
-        acquire_blocking(legacy, fcntl.LOCK_SH if parallel else fcntl.LOCK_EX, "af-heavy", deadline)
-        level = pressure() if parallel else None
-        shared = parallel and level == 1
-        if parallel and not shared:
-            fcntl.flock(legacy, fcntl.LOCK_UN)
+        if not parallel:
             acquire_blocking(legacy, fcntl.LOCK_EX, "af-heavy", deadline)
-    return level, shared
+            return None, False
+        while (level := pressure()) != 1:
+            if level is None:
+                acquire_blocking(legacy, fcntl.LOCK_EX, "af-heavy", deadline)
+                return None, False
+            try:
+                fcntl.flock(legacy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                delay = deadline - time.monotonic()
+                if delay <= 0:
+                    raise TimeoutError("af-heavy") from None
+                time.sleep(min(delay, 1))
+                continue
+            acquire_blocking(legacy, fcntl.LOCK_SH, "af-heavy", deadline)
+            return level, False
+        acquire_blocking(legacy, fcntl.LOCK_SH, "af-heavy", deadline)
+        return level, True
 
 
 def git(*args, feed=b""):

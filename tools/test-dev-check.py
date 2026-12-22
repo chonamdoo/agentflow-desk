@@ -87,6 +87,30 @@ class BuildChecks(unittest.TestCase):
                 with contextlib.ExitStack() as second, self.assertRaisesRegex(TimeoutError, "af-heavy"):
                     self.enter(second, "rust")
 
+    def test_run_admitted_under_pressure_shares_again_when_pressure_ends(self):
+        with contextlib.ExitStack() as first:
+            with patch.dict(API, pressure=lambda: 2):
+                self.assertEqual(self.enter(first, "rust"), (2, False))
+            with patch.dict(API, pressure=lambda: 1), contextlib.ExitStack() as second:
+                self.assertEqual(self.enter(second, "rust"), (1, True))
+                with contextlib.ExitStack() as serial, self.assertRaisesRegex(TimeoutError, "af-heavy"):
+                    self.enter(serial, "client", False)
+
+    def test_run_waiting_on_pressure_enters_as_soon_as_it_ends(self):
+        levels = [2, 2, 1]
+        with contextlib.ExitStack() as first, contextlib.ExitStack() as second:
+            with patch.dict(API, pressure=lambda: 1):
+                self.enter(first, "rust")
+            with patch.dict(API, pressure=lambda: levels.pop(0)), patch.object(API["time"], "sleep"):
+                self.assertEqual(API["admit"](second, self.folder, "rust", True, time.monotonic() + 60), (1, True))
+
+    def test_run_with_unknown_pressure_stays_alone(self):
+        with contextlib.ExitStack() as first:
+            with patch.dict(API, pressure=lambda: None):
+                self.assertEqual(self.enter(first, "rust"), (None, False))
+            with patch.dict(API, pressure=lambda: 1), contextlib.ExitStack() as second, self.assertRaises(TimeoutError):
+                self.enter(second, "rust")
+
     def test_serial_rust_run_waits_for_a_parallel_rust_run(self):
         with patch.dict(API, pressure=lambda: 1), contextlib.ExitStack() as first:
             self.assertEqual(self.enter(first, "rust"), (1, True))
