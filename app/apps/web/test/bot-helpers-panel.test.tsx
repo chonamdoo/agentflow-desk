@@ -1,0 +1,206 @@
+import type { ProviderAccount, Snapshot } from "@codeden/contracts";
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { BotHelpersPanel } from "@/components/bots/bot-helpers-panel";
+import { createMockClient } from "@/lib/api/mock";
+import { renderWithClient } from "./utils";
+
+const PICKED = {
+  harness: "alpha",
+  model: "model-a",
+  accountId: "acct-1",
+  role: "Reads the sources",
+  effort: "high",
+};
+
+const SAVED = { mode: "manual", maxConcurrency: 2, failoverOnLimit: true, subAgents: [PICKED] };
+
+const MODELS = {
+  models: [
+    { provider: "beta", accountId: "acct-2", model: "model-b", label: "Work · model-b" },
+    { provider: "alpha", accountId: "acct-1", model: "model-a", label: "Home · model-a" },
+    { provider: "beta", accountId: "host:beta", model: "model-b", label: "Hidden · model-b" },
+    { provider: "delta", accountId: "host:delta", model: "model-d", label: "This computer" },
+  ],
+};
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+
+function serveBot(config: unknown, status = "valid", refusal?: string) {
+  let bot = { subagentConfig: config, subagentConfigStatus: status };
+  const saved: unknown[] = [];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    if (String(input).endsWith("/chat-models")) return json(MODELS);
+    if (init?.method === "PATCH") {
+      const { subagentConfig } = JSON.parse(String(init.body)) as { subagentConfig: unknown };
+      saved.push(subagentConfig);
+      if (refusal) return json({ error: { code: refusal, message: "raw server text" } }, 403);
+      bot = {
+        subagentConfig: subagentConfig ?? null,
+        subagentConfigStatus: subagentConfig ? "valid" : "missing",
+      };
+    }
+    return json({ bot });
+  });
+  return saved;
+}
+
+async function openPanel(enabled: readonly boolean[] = [true, true], readOnly = false) {
+  const base = createMockClient();
+  const snapshot = await base.getSnapshot();
+  const next: Snapshot = {
+    ...snapshot,
+    providers: [
+      { id: "alpha", capabilities: { autoFallback: true } },
+      { id: "beta", capabilities: { autoFallback: true } },
+      { id: "gamma", capabilities: { autoFallback: false } },
+    ],
+  };
+  const account = (id: string, providerKind: string, on: boolean) => ({
+    account: { id, providerKind, label: `Label ${id}`, enabled: on, archivedAt: null },
+  });
+  const list = {
+    accounts: [
+      account("acct-1", "alpha", enabled[0] ?? false),
+      account("acct-2", "beta", enabled[1] ?? false),
+      account("acct-3", "gamma", true),
+    ] as unknown as { account: ProviderAccount }[],
+  };
+  const client = {
+    ...base,
+    getSnapshot: async () => next,
+    providerAccounts: { ...base.providerAccounts, list: async () => list },
+  } as unknown as typeof base;
+  const onSaved = vi.fn();
+  renderWithClient(<BotHelpersPanel botId="bot-1" readOnly={readOnly} onSaved={onSaved} />, client);
+  const panel = screen.getByTestId("bot-helpers-panel") as HTMLDetailsElement;
+  panel.open = true;
+  fireEvent(panel, new Event("toggle"));
+  return onSaved;
+}
+
+const pressed = (testId: string) =>
+  within(screen.getByTestId(testId))
+    .getAllByRole("button")
+    .filter((button) => button.getAttribute("aria-pressed") === "true")
+    .map((button) => button.textContent);
+
+const press = (testId: string, name: string) =>
+  fireEvent.click(within(screen.getByTestId(testId)).getByRole("button", { name }));
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+describe("bot helpers", () => {
+  it("keeps every saved value it does not show", async () => {
+    const saved = serveBot(SAVED);
+    const onSaved = await openPanel();
+    await screen.findByTestId("bot-helpers-list");
+    expect(pressed("bot-helpers-mode")).toEqual(["Choose"]);
+    expect(pressed("bot-helpers-max")).toEqual(["2"]);
+    expect(await screen.findByText("Label acct-1 · Reads the sources")).toBeTruthy();
+
+    press("bot-helpers-max", "3");
+    await waitFor(() => expect(pressed("bot-helpers-max")).toEqual(["3"]));
+    expect(saved).toEqual([{ ...SAVED, maxConcurrency: 3 }]);
+    expect(onSaved).toHaveBeenCalledTimes(1);
+  });
+
+  it("adds a chosen model and removes it again", async () => {
+    const saved = serveBot(SAVED);
+    await openPanel();
+    const add = await screen.findByTestId("bot-helpers-add");
+    fireEvent.keyDown(within(add).getByRole("button"), { key: "ArrowDown" });
+    const menu = await screen.findByTestId("bot-model-picker-menu");
+    fireEvent.click(await within(menu).findByRole("menuitem", { name: "Work · model-b" }));
+    expect(within(menu).queryByText(/Bot default/)).toBeNull();
+    await waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0]).toEqual({
+      ...SAVED,
+      subAgents: [PICKED, { harness: "beta", accountId: "acct-2", model: "model-b" }],
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Remove helper 1" }));
+    await waitFor(() => expect(saved).toHaveLength(2));
+    expect(saved[1]).toEqual({
+      ...SAVED,
+      subAgents: [{ harness: "beta", accountId: "acct-2", model: "model-b" }],
+    });
+  });
+
+  it("stores this computer's own login without an account the server cannot look up", async () => {
+    const saved = serveBot({ ...SAVED, subAgents: [] });
+    await openPanel();
+    const add = await screen.findByTestId("bot-helpers-add");
+    fireEvent.keyDown(within(add).getByRole("button"), { key: "ArrowDown" });
+    const own = await screen.findByRole("menuitem", { name: "This computer" });
+    expect(screen.queryByRole("menuitem", { name: "Hidden · model-b" })).toBeNull();
+    fireEvent.click(own);
+    await waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0]).toEqual({
+      ...SAVED,
+      subAgents: [{ harness: "delta", accountId: null, model: "model-d" }],
+    });
+  });
+
+  it("starts switched off and says when automatic splitting cannot work", async () => {
+    const saved = serveBot(null, "missing");
+    await openPanel([true, false]);
+    await screen.findByTestId("bot-helpers-mode");
+    expect(pressed("bot-helpers-mode")).toEqual(["Off"]);
+    expect(screen.queryByTestId("bot-helpers-max")).toBeNull();
+
+    press("bot-helpers-mode", "Auto");
+    const note = await screen.findByTestId("bot-helpers-auto-note");
+    expect(note.textContent).toBe(
+      "Splitting work needs at least 2 active accounts registered in Settings. You have 1.",
+    );
+    expect(saved).toEqual([
+      { mode: "auto", maxConcurrency: 2, failoverOnLimit: false, subAgents: [] },
+    ]);
+  });
+
+  it("counts only accounts whose provider can take split work", async () => {
+    serveBot({ ...SAVED, mode: "auto", subAgents: [] });
+    await openPanel();
+    const note = await screen.findByTestId("bot-helpers-auto-note");
+    expect(note.textContent).toBe("Work is split across 2 of your registered accounts.");
+  });
+
+  it("explains a refusal and keeps the saved choice", async () => {
+    serveBot(SAVED, "valid", "subscription_owner_only_required");
+    const onSaved = await openPanel();
+    await screen.findByTestId("bot-helpers-mode");
+    press("bot-helpers-mode", "Auto");
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Limit the channel to yourself");
+    expect(alert.textContent).not.toContain("raw server text");
+    expect(pressed("bot-helpers-mode")).toEqual(["Choose"]);
+    expect(onSaved).not.toHaveBeenCalled();
+  });
+
+  it("offers only a reset when the saved settings cannot be read", async () => {
+    const saved = serveBot(null, "corrupt");
+    await openPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Reset" }));
+    await screen.findByTestId("bot-helpers-mode");
+    expect(saved).toEqual([null]);
+    expect(pressed("bot-helpers-mode")).toEqual(["Off"]);
+  });
+
+  it("lets a view-only device read but not change", async () => {
+    serveBot(SAVED);
+    await openPanel([true, true], true);
+    await screen.findByTestId("bot-helpers-list");
+    expect(screen.queryByTestId("bot-helpers-add")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Remove helper 1" })).toBeNull();
+    for (const button of within(screen.getByTestId("bot-helpers-mode")).getAllByRole("button"))
+      expect((button as HTMLButtonElement).disabled).toBe(true);
+  });
+});

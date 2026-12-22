@@ -1,0 +1,253 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { expect, type Page, test } from "@playwright/test";
+import { discoveredModel } from "./support/claude-discovery";
+import { type E2eServer, startE2eServer } from "./support/server";
+
+const HELPER_MODEL = "claude-sonnet-4-6";
+
+let server: E2eServer;
+let callLog = "";
+
+function fakeProvider(base: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const binDir = join(base, "af-bin");
+  const provider = join(binDir, "helpers-provider");
+  const discovery = join(binDir, "claude-discovery");
+  callLog = join(base, "helper-calls.log");
+  writeFileSync(callLog, "");
+  const result = (text: string) =>
+    JSON.stringify({ type: "result", subtype: "success", session_id: "s-helpers", result: text });
+  const reply = (name: string, text: string) => {
+    const file = join(base, `${name}.json`);
+    writeFileSync(file, `${result(text)}\n`);
+    return file;
+  };
+  const plan = reply(
+    "plan",
+    `<subagent_plan>${JSON.stringify({
+      tasks: [{ slot: 0, task: "Read the first half" }],
+    })}</subagent_plan>`,
+  );
+  const part = reply("part", "HELPER FINDING");
+  const joined = reply("joined", "JOINED ANSWER");
+  const alone = reply("alone", "SOLO ANSWER");
+  writeFileSync(
+    provider,
+    [
+      "#!/bin/sh",
+      'args="$*"',
+      'model=""',
+      'while [ "$#" -gt 0 ]; do',
+      '  case "$1" in --model|-m) model="$2"; shift ;; --model=*) model="$' +
+        '{1#--model=}" ;; esac',
+      "  shift",
+      "done",
+      'all="$args $(/bin/cat)"',
+      'case "$all" in',
+      `  *"하위 에이전트 분석 결과"*) kind=joined; out='${joined}' ;;`,
+      `  *"Execution boundary"*) kind=helper; out='${part}' ;;`,
+      `  *"subagent_plan"*) kind=plan; out='${plan}' ;;`,
+      `  *) kind=alone; out='${alone}' ;;`,
+      "esac",
+      `printf '%s %s\\n' "$kind" "$model" >> '${callLog}'`,
+      '/bin/cat "$out"',
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  const response = JSON.stringify({
+    type: "control_response",
+    response: {
+      subtype: "success",
+      request_id: "req_1",
+      response: {
+        models: [discoveredModel, HELPER_MODEL].map((value) => ({
+          value,
+          displayName: value,
+          supportedEffortLevels: ["high"],
+        })),
+      },
+    },
+  });
+  const claude = [
+    "#!/bin/sh",
+    'if [ "$1" = "--version" ]; then echo "2.1.300 (Claude Code)"; exit 0; fi',
+    'if [ "$1" = "auth" ]; then',
+    `  echo '{"loggedIn":true,"authMethod":"oauth","subscriptionType":"pro","email":"e2e@example.invalid"}'`,
+    "  exit 0",
+    "fi",
+    'if [ -f "$0.json" ]; then read -r line; /bin/cat "$0.json"; exit 0; fi',
+    `exec '${provider}' "$@"`,
+    "",
+  ].join("\n");
+  writeFileSync(`${discovery}.json`, `${response}\n`);
+  for (const bin of [discovery, join(binDir, "claude")])
+    writeFileSync(bin, claude, { mode: 0o755 });
+  const skipped = ["path", "af_state_root", "af_home", "afdesk_disable_live_model_discovery"];
+  return {
+    ...Object.fromEntries(
+      Object.entries(env).filter(([key]) => !skipped.includes(key.toLowerCase())),
+    ),
+    PATH: [binDir, "/usr/bin", "/bin"].join(":"),
+    AFDESK_ISOLATED_BIN_DIR: binDir,
+    AF_STUB_HOST_ID: "0190a1b2-c3d4-7e5f-8a9b-0000000000aa",
+    AFDESK_TEST_DISCOVERY_BIN_CLAUDE: discovery,
+    AFDESK_TEST_DISCOVERY_BIN_CODEX: join(base, "absent"),
+    AFDESK_TEST_DISCOVERY_BIN_AGY: join(base, "absent"),
+    AFDESK_TEST_PROVIDER_BIN: provider,
+  };
+}
+
+test.beforeAll(async () => {
+  test.setTimeout(120_000);
+  server = await startE2eServer({ pinPath: true, env: fakeProvider });
+});
+
+test.afterAll(async () => {
+  await server?.stop();
+});
+
+async function call(page: Page, method: string, path: string, data?: object) {
+  const res = await page.request.fetch(`${server.url}/api${path}`, {
+    method,
+    headers: { authorization: `Bearer ${server.token}` },
+    data,
+  });
+  expect(res.ok(), `${method} ${path} ${res.status()}`).toBe(true);
+  return res.json();
+}
+
+const savedHelpers = async (page: Page, botId: string) =>
+  (await call(page, "GET", `/bots/${botId}`)).bot.subagentConfig;
+
+const takeCalls = () => {
+  const lines = readFileSync(callLog, "utf8").trim().split("\n").filter(Boolean);
+  writeFileSync(callLog, "");
+  return lines;
+};
+
+async function createBot(page: Page, botId: string, displayName: string) {
+  await call(page, "POST", "/bots", {
+    botId,
+    slug: botId,
+    displayName,
+    role: "assistant",
+    agentHarness: "claude",
+    model: discoveredModel,
+    subagentConfig: { mode: "off" },
+  });
+  return botId;
+}
+
+async function openHelpers(page: Page, botId: string) {
+  await page.goto(`${server.url}/bots/${botId}`);
+  await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+  await page.getByTestId("toggle-inspector-btn").click();
+  const panel = page.getByTestId("bot-helpers-panel");
+  await panel.locator("summary").click();
+  await expect(panel.getByTestId("bot-helpers-mode")).toBeVisible();
+  return panel;
+}
+
+async function ask(page: Page, botId: string, text: string) {
+  await page.goto(`${server.url}/bots/${botId}`);
+  const form = page.getByTestId("bot-run-form");
+  await form.getByTestId("bot-run-prompt-input").fill(text);
+  await form.locator("button[data-composer-submit]").click();
+}
+
+test("a helper chosen on the bot page takes part of the work until helpers are turned off", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await page.goto(server.launchUrl);
+  await call(page, "POST", "/setup/complete", {});
+  await call(page, "GET", "/setup/status?refresh=1");
+  await call(page, "POST", "/providers/claude/refresh-models", {});
+  await call(page, "PATCH", "/settings", {
+    appearance: { language: "ko" },
+    providers: {
+      allowlist: [discoveredModel, HELPER_MODEL].map((model) => ({
+        provider: "claude",
+        account: "default",
+        model,
+      })),
+    },
+  });
+  const botId = await createBot(page, "helper-bot", "Helper Bot");
+
+  let panel = await openHelpers(page, botId);
+  const mode = panel.getByTestId("bot-helpers-mode");
+  await expect(mode.getByRole("button", { name: "끄기" })).toHaveAttribute("aria-pressed", "true");
+  await mode.getByRole("button", { name: "직접 고르기" }).click();
+  await expect(panel.getByText("도우미를 골라야 일을 나눠 맡겨요.")).toBeVisible();
+  await panel.getByTestId("bot-helpers-add").getByRole("button").click();
+  await page
+    .getByTestId("bot-model-picker-menu")
+    .getByRole("menuitem", { name: HELPER_MODEL })
+    .click();
+  await expect(panel.getByRole("button", { name: "도우미 1 빼기" })).toBeVisible();
+  await panel.getByTestId("bot-helpers-max").getByRole("button", { name: "3개" }).click();
+  await expect(
+    panel.getByTestId("bot-helpers-max").getByRole("button", { name: "3개" }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await panel.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: test.info().outputPath("helpers-wide.png") });
+  expect(await savedHelpers(page, botId)).toMatchObject({
+    mode: "manual",
+    maxConcurrency: 3,
+    subAgents: [{ harness: "claude", model: HELPER_MODEL }],
+  });
+
+  takeCalls();
+  await ask(page, botId, "Compare both halves");
+  await expect(page.getByText("JOINED ANSWER").first()).toBeVisible({ timeout: 30_000 });
+  expect(takeCalls()).toEqual([
+    `plan ${discoveredModel}`,
+    `helper ${HELPER_MODEL}`,
+    `joined ${discoveredModel}`,
+  ]);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  panel = await openHelpers(page, botId);
+  await panel.scrollIntoViewIfNeeded();
+  await expect(panel.getByRole("button", { name: "도우미 1 빼기" })).toBeInViewport();
+  await page.screenshot({ path: test.info().outputPath("helpers-narrow.png") });
+  await panel.getByTestId("bot-helpers-mode").getByRole("button", { name: "끄기" }).click();
+  await expect(panel.getByText("혼자서 해요.")).toBeVisible();
+
+  await ask(page, botId, "Now do it alone");
+  await expect(page.getByText("SOLO ANSWER").first()).toBeVisible({ timeout: 30_000 });
+  expect(takeCalls()).toEqual([`alone ${discoveredModel}`]);
+  expect((await savedHelpers(page, botId)).subAgents).toHaveLength(1);
+});
+
+test("settings that cannot be read are reset from the same place the warning points to", async ({
+  page,
+}) => {
+  await page.goto(server.launchUrl);
+  await call(page, "POST", "/setup/complete", {});
+  await call(page, "PATCH", "/settings", { appearance: { language: "ko" } });
+  const botId = await createBot(page, "unreadable-bot", "Unreadable Bot");
+  const db = new DatabaseSync(join(server.home, "agentflow.db"));
+  try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.prepare("UPDATE desk_flags SET value = '{not json' WHERE key = ?").run(
+      `bot_subagent_config:${botId}`,
+    );
+  } finally {
+    db.close();
+  }
+
+  await page.goto(`${server.url}/bots/${botId}`);
+  await page.getByTestId("toggle-inspector-btn").click();
+  const banner = page.getByTestId("bot-subagent-config-corrupt-banner");
+  await expect(banner).toBeVisible();
+  const panel = page.getByTestId("bot-helpers-panel");
+  await panel.locator("summary").click();
+  await panel.getByRole("button", { name: "처음 값으로 되돌리기" }).click();
+  await expect(panel.getByText("혼자서 해요.")).toBeVisible();
+  await expect(banner).toBeHidden();
+  expect(await savedHelpers(page, botId)).toBeNull();
+});

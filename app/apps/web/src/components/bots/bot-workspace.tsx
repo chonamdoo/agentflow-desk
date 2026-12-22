@@ -163,6 +163,7 @@ import {
   tonePillStyle,
   toneSurfaceStyle,
 } from "./bot-design-tokens";
+import { BotHelpersPanel } from "./bot-helpers-panel";
 import { BotMemoryPanel } from "./bot-memory-panel";
 import { BotMessageSearch } from "./bot-message-search";
 import { BotModelPicker } from "./bot-model-picker";
@@ -6738,6 +6739,13 @@ export function BotWorkspace({
                   key={activeBot.botId}
                   botId={activeBot.botId}
                   estopActive={changesLocked}
+                />
+
+                <BotHelpersPanel
+                  key={`helpers:${activeBot.botId}`}
+                  botId={activeBot.botId}
+                  readOnly={changesLocked || bootHold}
+                  onSaved={() => onRefreshWorkspace?.()}
                 />
 
                 <details

@@ -39,12 +39,16 @@ function extractAccountLabel(label: string | undefined, model: string): string |
 export function BotModelPicker({
   botId,
   defaultLabel,
+  allowDefault = true,
+  accepts,
   value,
   disabled,
   onChange,
 }: {
   botId: string;
   defaultLabel: string;
+  allowDefault?: boolean;
+  accepts?: (model: BotModelSelection) => boolean;
   value: BotModelSelection | null;
   disabled: boolean;
   onChange: (next: BotModelSelection | null) => void;
@@ -126,7 +130,11 @@ export function BotModelPicker({
       : fallback
     : null;
   const models: readonly BrowserDecisionModel[] =
-    !isLoading && !modelsQuery.isError && modelsQuery.data ? modelsQuery.data : [];
+    !isLoading && !modelsQuery.isError && modelsQuery.data
+      ? accepts
+        ? modelsQuery.data.filter(accepts)
+        : modelsQuery.data
+      : [];
   const selectedKey = value ? tupleKey(value) : null;
   const selected = selectedKey ? models.find((o) => tupleKey(o) === selectedKey) : undefined;
   const selectedAccount = value
@@ -190,17 +198,21 @@ export function BotModelPicker({
         className="max-h-80 w-72 max-w-[calc(100vw-1rem)]"
         data-testid="bot-model-picker-menu"
       >
-        <DropdownMenuItem
-          onSelect={() => {
-            setRememberedAccount(null);
-            onChange(null);
-          }}
-          title={defaultItemText}
-          className={value === null ? "font-medium" : undefined}
-        >
-          <span className="min-w-0 flex-1 truncate">{defaultItemText}</span>
-        </DropdownMenuItem>
-        <DropdownMenuSeparator />
+        {allowDefault ? (
+          <>
+            <DropdownMenuItem
+              onSelect={() => {
+                setRememberedAccount(null);
+                onChange(null);
+              }}
+              title={defaultItemText}
+              className={value === null ? "font-medium" : undefined}
+            >
+              <span className="min-w-0 flex-1 truncate">{defaultItemText}</span>
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+          </>
+        ) : null}
         {isLoading || errorMessage !== null ? (
           <div
             role={errorMessage !== null && !isLoading ? "alert" : "status"}

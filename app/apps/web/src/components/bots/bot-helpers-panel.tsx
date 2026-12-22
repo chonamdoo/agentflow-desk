@@ -1,0 +1,292 @@
+import type { ProviderAccount, SnapshotProviderDescriptor } from "@codeden/contracts";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { X } from "lucide-react";
+import { useState } from "react";
+import { Segmented } from "@/components/settings/settings-ui";
+import { Button } from "@/components/ui/button";
+import { useProviderAccountsList } from "@/lib/api/provider-accounts-api";
+import { useI18n } from "@/lib/i18n";
+import { useSnapshotData } from "@/lib/queries";
+import { AF_BTN_SECONDARY } from "./bot-design-tokens";
+import {
+  botHelpersKey,
+  fetchBotHelpers,
+  type HelperConfig,
+  type HelperMode,
+  type HelperSpec,
+  HelpersOwnerOnlyError,
+  MAX_HELPERS,
+  saveBotHelpers,
+} from "./bot-helpers-api";
+import { BotModelPicker } from "./bot-model-picker";
+import type { BotModelSelection } from "./bots-api";
+
+const EMPTY_DESCRIPTORS: SnapshotProviderDescriptor[] = [];
+const EMPTY_DISABLED: string[] = [];
+
+function selectionOf(spec: HelperSpec): BotModelSelection | null {
+  return spec.model
+    ? { provider: spec.harness, accountId: spec.accountId ?? "", model: spec.model }
+    : null;
+}
+
+function descriptorOf(descriptors: readonly SnapshotProviderDescriptor[], provider: string) {
+  return descriptors.find((d) => d.id === provider || d.aliases?.includes(provider));
+}
+
+export interface BotHelpersPanelProps {
+  readonly botId: string;
+  readonly readOnly: boolean;
+  readonly onSaved?: () => void;
+}
+
+export function BotHelpersPanel(props: BotHelpersPanelProps) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  return (
+    <details
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+      data-testid="bot-helpers-panel"
+      className="rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--sunk)] px-3 py-2"
+    >
+      <summary className="cursor-pointer list-none text-xs font-semibold text-foreground">
+        {t("bots.helpers.title")}
+      </summary>
+      {open ? <HelpersBody {...props} /> : null}
+    </details>
+  );
+}
+
+function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
+  const { t } = useI18n();
+  const queryClient = useQueryClient();
+  const queryKey = botHelpersKey(botId);
+  const helpers = useQuery({
+    queryKey,
+    queryFn: ({ signal }) => fetchBotHelpers(botId, t("bots.helpers.loadFailed"), signal),
+    retry: false,
+  });
+  const accounts = useProviderAccountsList();
+  const descriptors = useSnapshotData((s) => s.providers ?? EMPTY_DESCRIPTORS, EMPTY_DESCRIPTORS);
+  const save = useMutation({
+    mutationFn: (config: HelperConfig | null) =>
+      saveBotHelpers(botId, config, t("bots.helpers.saveFailed")),
+    onSuccess: (next) => {
+      queryClient.setQueryData(queryKey, next);
+      onSaved?.();
+    },
+  });
+
+  if (helpers.isPending || accounts.isPending) {
+    return (
+      <p role="status" className="mt-2 text-xs text-muted-foreground">
+        {t("bots.helpers.loading")}
+      </p>
+    );
+  }
+  if (helpers.isError || accounts.isError) {
+    return (
+      <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+        <p className="min-w-0 flex-1 text-destructive">
+          {helpers.error?.message ?? t("bots.helpers.accountsFailed")}
+        </p>
+        <button
+          type="button"
+          className={AF_BTN_SECONDARY}
+          onClick={() => {
+            void helpers.refetch();
+            void accounts.refetch();
+          }}
+        >
+          {t("inbox.tryAgain")}
+        </button>
+      </div>
+    );
+  }
+
+  const { config, corrupt } = helpers.data;
+  const slots = config.subAgents.map((spec, at) => ({ id: `helper-${at}`, at, spec }));
+  const noteOf = (spec: HelperSpec) =>
+    [registered.find((account) => account.id === spec.accountId)?.label, spec.role]
+      .filter(Boolean)
+      .join(" · ");
+  const registered = accounts.data.accounts.map(({ account }) => account);
+  const isRegistered = (accountId: string) => registered.some(({ id }) => id === accountId);
+  const providerId = (provider: string) => descriptorOf(descriptors, provider)?.id ?? provider;
+  const accepts = ({ provider, accountId }: BotModelSelection) =>
+    isRegistered(accountId) ||
+    !registered.some((account) => providerId(account.providerKind) === providerId(provider));
+  const specOf = ({ provider, accountId, model }: BotModelSelection): HelperSpec => ({
+    harness: provider,
+    accountId: isRegistered(accountId) ? accountId : null,
+    model,
+  });
+  const locked = readOnly || save.isPending;
+  const update = (patch: Partial<HelperConfig>) => save.mutate({ ...config, ...patch });
+  const setHelper = (index: number, next: BotModelSelection) =>
+    update({
+      subAgents: config.subAgents.map((spec, at) =>
+        at === index ? { ...spec, ...specOf(next), effort: null } : spec,
+      ),
+    });
+
+  return (
+    <div className="mt-2 flex flex-col gap-3 text-xs">
+      {corrupt ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2">
+          <p className="min-w-0 flex-1 text-destructive">{t("bots.helpers.corrupt")}</p>
+          <button
+            type="button"
+            className={AF_BTN_SECONDARY}
+            disabled={locked}
+            onClick={() => save.mutate(null)}
+          >
+            {t("bots.helpers.reset")}
+          </button>
+        </div>
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <p className="font-medium text-foreground">{t("bots.helpers.split")}</p>
+              <p className="mt-0.5 text-muted-foreground">
+                {t(config.mode === "off" ? "bots.helpers.offHint" : "bots.helpers.onHint")}
+              </p>
+            </div>
+            <Segmented<HelperMode>
+              testId="bot-helpers-mode"
+              value={config.mode}
+              onChange={(mode) => {
+                if (mode !== config.mode) update({ mode });
+              }}
+              options={[
+                { value: "auto", label: t("bots.helpers.auto"), disabled: locked },
+                { value: "manual", label: t("bots.helpers.manual"), disabled: locked },
+                { value: "off", label: t("bots.helpers.off"), disabled: locked },
+              ]}
+            />
+          </div>
+          {config.mode === "auto" ? (
+            <AutoNote config={config} accounts={registered} descriptors={descriptors} />
+          ) : null}
+          {config.mode === "manual" ? (
+            <ul className="flex flex-col gap-2" data-testid="bot-helpers-list">
+              {slots.map(({ id, at: index, spec }) => (
+                <li key={id} className="flex items-center gap-2">
+                  <div className="min-w-0 flex-1">
+                    <BotModelPicker
+                      botId={botId}
+                      defaultLabel={spec.model ?? spec.harness}
+                      allowDefault={false}
+                      accepts={accepts}
+                      value={selectionOf(spec)}
+                      disabled={locked}
+                      onChange={(next) => {
+                        if (next) setHelper(index, next);
+                      }}
+                    />
+                    {noteOf(spec) ? (
+                      <p className="mt-0.5 break-words text-muted-foreground">{noteOf(spec)}</p>
+                    ) : null}
+                  </div>
+                  {locked ? null : (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label={t("bots.helpers.remove", { n: index + 1 })}
+                      onClick={() =>
+                        update({ subAgents: config.subAgents.filter((_, at) => at !== index) })
+                      }
+                    >
+                      <X />
+                    </Button>
+                  )}
+                </li>
+              ))}
+              {config.subAgents.length < MAX_HELPERS && !readOnly ? (
+                <li data-testid="bot-helpers-add">
+                  <BotModelPicker
+                    botId={botId}
+                    defaultLabel={t("bots.helpers.add")}
+                    allowDefault={false}
+                    accepts={accepts}
+                    value={null}
+                    disabled={locked}
+                    onChange={(next) => {
+                      if (!next) return;
+                      update({
+                        subAgents: [...config.subAgents, specOf(next)],
+                      });
+                    }}
+                  />
+                </li>
+              ) : null}
+              {config.subAgents.length === 0 ? (
+                <li className="text-muted-foreground">{t("bots.helpers.manualEmpty")}</li>
+              ) : null}
+            </ul>
+          ) : null}
+          {config.mode === "off" ? null : (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="font-medium text-foreground">{t("bots.helpers.atOnce")}</p>
+              <Segmented
+                testId="bot-helpers-max"
+                value={String(config.maxConcurrency)}
+                onChange={(value) => {
+                  const maxConcurrency = Number(value);
+                  if (maxConcurrency !== config.maxConcurrency) update({ maxConcurrency });
+                }}
+                options={Array.from({ length: MAX_HELPERS }, (_, at) => ({
+                  value: String(at + 1),
+                  label: t("bots.helpers.count", { n: at + 1 }),
+                  disabled: locked,
+                }))}
+              />
+            </div>
+          )}
+        </>
+      )}
+      {save.isError ? (
+        <p role="alert" className="text-destructive">
+          {save.error instanceof HelpersOwnerOnlyError
+            ? t("bots.helpers.ownerOnly")
+            : save.error.message}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function AutoNote({
+  config,
+  accounts,
+  descriptors,
+}: {
+  readonly config: HelperConfig;
+  readonly accounts: readonly ProviderAccount[];
+  readonly descriptors: readonly SnapshotProviderDescriptor[];
+}) {
+  const { t } = useI18n();
+  const disabled = useSnapshotData((s) => s.settings.providers.disabled, EMPTY_DISABLED);
+  if (descriptors.length === 0) return null;
+
+  const splits = (provider: string) => {
+    const descriptor = descriptorOf(descriptors, provider);
+    return descriptor?.capabilities?.autoFallback === true && !disabled.includes(descriptor.id);
+  };
+  const ready = accounts.filter(
+    (account) => account.enabled && account.archivedAt === null && splits(account.providerKind),
+  ).length;
+  const chosen = config.subAgents.filter((spec) => splits(spec.harness)).length;
+  return (
+    <p data-testid="bot-helpers-auto-note" className="text-muted-foreground">
+      {chosen > 0
+        ? t("bots.helpers.autoChosen", { n: chosen })
+        : ready >= 2
+          ? t("bots.helpers.autoReady", { n: Math.min(ready, MAX_HELPERS) })
+          : t("bots.helpers.autoShort", { n: ready })}
+    </p>
+  );
+}
