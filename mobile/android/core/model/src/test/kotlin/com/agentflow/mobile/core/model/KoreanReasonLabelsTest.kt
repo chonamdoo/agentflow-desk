@@ -14,6 +14,7 @@ class KoreanReasonLabelsTest {
             "이 질문을 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요.",
             serverErrorMessageKo("request_not_found", "No pending request"),
         )
+        assertEquals("이미 끝난 작업이에요.", serverErrorMessageKo("task_already_done", "The work task is already complete"))
         assertEquals("처리하지 못했습니다 (brand_new_code)", serverErrorMessageKo("brand_new_code", "Something broke"))
         assertEquals("이 프로젝트에 답할 권한이 없습니다", serverErrorMessageKo("project_forbidden", "이 프로젝트에 답할 권한이 없습니다"))
         assertNull(serverErrorMessageKo(null, "Something broke"))

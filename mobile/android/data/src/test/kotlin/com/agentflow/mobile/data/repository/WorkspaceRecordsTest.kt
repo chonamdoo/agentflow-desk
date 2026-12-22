@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.WORK_TASKS_ACTIVE_KO
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
@@ -8,6 +9,7 @@ import com.agentflow.mobile.domain.repository.CommandEvent
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import java.io.IOException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonObject
@@ -86,6 +88,24 @@ class WorkspaceRecordsTest {
             registry.update(current.baseUrl, null, current.id, current.pairedAtEpochMs + 1)
             assertTrue(workspace.record(viewer, "p", git).isFailure)
             assertEquals(4, server.requestCount)
+        }
+    }
+
+    @Test
+    fun aConversationWithOpenTasksIsNotArchivedAndSaysWhy() = runBlocking {
+        MockWebServer().use { server ->
+            val current = host.copy(baseUrl = server.url("/").toString().trimEnd('/'))
+            hosts.activeProfile.value = current
+            val registry = ActiveHostRegistry().apply { update(current.baseUrl, null, current.id, current.pairedAtEpochMs) }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideWorkspaceApi(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            val workspace = WorkspaceRepository(hosts, registry, api, SessionExpiry()) { notes }
+            suspend fun refusal(code: String): String? {
+                server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":{"code":"$code","message":"no"},"tasks":[]}"""))
+                return workspace.edit(current, WorkspaceEdit.Archive("s", false)).exceptionOrNull()?.message
+            }
+            assertEquals(WORK_TASKS_ACTIVE_KO, refusal("work_tasks_active"))
+            assertEquals("항목이 바뀌었습니다. 목록을 새로 고치세요.", refusal("turn_running"))
         }
     }
 

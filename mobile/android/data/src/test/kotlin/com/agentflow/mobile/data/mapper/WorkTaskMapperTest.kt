@@ -125,9 +125,11 @@ class WorkTaskMapperTest {
         assertEquals("**내일** 신청하세요", (detail("approvalOpen").review as WorkTaskReview.Approval).document.content)
         assertEquals("두 곳의 자료가 있어요", detail("questionOpen").context)
         val send = detail("sendOpen").review as WorkTaskReview.Send
-        assertEquals("홍보 채널" to listOf("#launch"), send.account to send.recipients)
+        assertEquals("홍보 메일" to listOf("press@example.com", "partner@example.com"), send.account to send.recipients)
         assertEquals("신청 안내" to "내일 10시에 신청을 엽니다.", send.subject to send.body)
-        assertNull((detail("sendCheckOpen").review as WorkTaskReview.Send).subject)
+        val check = detail("sendCheckOpen").review as WorkTaskReview.Send
+        assertEquals("홍보 채널" to listOf("#launch"), check.account to check.recipients)
+        assertNull(check.subject)
         assertEquals("option-2", detail("choiceDone").outcome?.chosenId)
         names.filter { it.endsWith("Done") }.forEach { name ->
             assertNull(name, detail(name).requestId)

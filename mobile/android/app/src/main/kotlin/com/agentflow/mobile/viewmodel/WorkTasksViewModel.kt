@@ -66,7 +66,7 @@ class WorkTasksViewModel @Inject constructor(
         val next = if (host != null && pmSessionId != null) Binding(host, pmSessionId) else null
         this.viewingSessionId = viewingSessionId
         if (next == binding) {
-            _state.value.board?.let(::show)
+            _state.value.board?.let { show(it, null) }
             return
         }
         binding = next
@@ -91,7 +91,9 @@ class WorkTasksViewModel @Inject constructor(
         refresh()
     }
 
-    fun refresh() {
+    fun refresh() = load(null)
+
+    private fun load(notice: String?) {
         val current = binding ?: return
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
@@ -102,7 +104,7 @@ class WorkTasksViewModel @Inject constructor(
                         forgetDetails()
                         _state.value = WorkTasksUiState(current.pmSessionId)
                     } else {
-                        show(board)
+                        show(board, notice)
                     }
                 }
                 .onFailure { error ->
@@ -126,7 +128,11 @@ class WorkTasksViewModel @Inject constructor(
             val failure = repository.resume(current.host, current.pmSessionId, task.id).exceptionOrNull()
             if (binding != current) return@launch
             _state.update { it.copy(resumingTaskId = null) }
-            if (failure == null) refresh() else _state.update { it.copy(error = failure.message) }
+            if (failure == null || (failure as? ParityFailureException)?.httpStatus in SETTLED_STATUSES) {
+                load(failure?.message)
+            } else {
+                _state.update { it.copy(error = failure.message) }
+            }
         }
     }
 
@@ -199,11 +205,11 @@ class WorkTasksViewModel @Inject constructor(
         }
     }
 
-    private fun show(board: WorkTaskBoard) {
+    private fun show(board: WorkTaskBoard, notice: String?) {
         val seen = if (viewingSessionId == board.sessionId) board.pmAnswerCount else seenPmAnswers ?: board.pmAnswerCount
         seenPmAnswers = seen
         _state.update {
-            it.copy(board = board, unreadPmAnswers = (board.pmAnswerCount - seen).coerceAtLeast(0), error = null, refused = false)
+            it.copy(board = board, unreadPmAnswers = (board.pmAnswerCount - seen).coerceAtLeast(0), error = notice, refused = false)
         }
         loadDetail(board)
         loadPlans(board)

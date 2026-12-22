@@ -72,6 +72,7 @@ class WorkTasksShellTest {
     @Volatile private var proposed = false
     @Volatile private var plansStatus = 200
     @Volatile private var tasksStatus = 200
+    @Volatile private var alreadyDone = false
     @Volatile private var socket: WebSocket? = null
 
     private val store by lazy {
@@ -157,7 +158,12 @@ class WorkTasksShellTest {
                     }
                     path == "/api/sessions/s-pm/work-tasks/t-dev/resume" -> {
                         paused = false
-                        MockResponse().setBody("{}")
+                        if (alreadyDone) {
+                            MockResponse().setResponseCode(409)
+                                .setBody("""{"error":{"code":"task_already_done","message":"The work task is already complete"}}""")
+                        } else {
+                            MockResponse().setBody("{}")
+                        }
                     }
                     path == "/api/sessions/s-pm/work-tasks/t-poster" -> MockResponse().setBody(posterDetail())
                     path == "/api/sessions/s-pm/work-tasks/t-copy" -> MockResponse().setBody(
@@ -420,6 +426,22 @@ class WorkTasksShellTest {
         socket!!.send("""{"type":"work_tasks","action":"updated","projectId":"p","sessionId":"s-pm","revision":"$revision","at":"2026-12-23T00:00:00Z"}""")
         awaitText("확인 필요 1 · 작업 5개")
         assertTrue(requests.count { it == "GET /api/sessions/s-pm/work-tasks" } > loads)
+    }
+
+    @Test
+    fun resumingATaskThatAlreadyEndedSaysSoAndRefreshesTheList() {
+        alreadyDone = true
+        launch()
+        openList("확인 필요 2")
+        val loads = requests.count { it == "GET /api/sessions/s-pm/work-tasks" }
+        composeRule.onNodeWithTag("work-task-resume-t-dev").performScrollTo().performClick()
+        composeRule.waitUntil(10_000) {
+            composeRule.waitForIdle()
+            composeRule.onAllNodesWithTag("work-task-resume-t-dev").fetchSemanticsNodes().isEmpty()
+        }
+        awaitText("이미 끝난 작업이에요.")
+        assertTrue(requests.count { it == "GET /api/sessions/s-pm/work-tasks" } > loads)
+        assertEquals(1, requests.count { it == "POST /api/sessions/s-pm/work-tasks/t-dev/resume" })
     }
 
     @Test

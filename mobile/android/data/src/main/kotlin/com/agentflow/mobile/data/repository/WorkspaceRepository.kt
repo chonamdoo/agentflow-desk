@@ -2,6 +2,7 @@ package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.WORK_TASKS_ACTIVE_KO
 import com.agentflow.mobile.core.network.api.WorkspaceApi
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
@@ -78,6 +79,11 @@ class WorkspaceRepository @Inject constructor(
         if (code() == 409 && parseApiError(errorBody()?.string().orEmpty())?.code == "worktree_identity_mismatch") {
             throw Rejected("작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요.")
         }
+        return this
+    }
+
+    private fun <T> Response<T>.refusingOpenTasks(): Response<T> {
+        if (code() == 409 && errorBody()?.string().orEmpty().contains("\"work_tasks_active\"")) throw Rejected(WORK_TASKS_ACTIVE_KO)
         return this
     }
 
@@ -284,7 +290,7 @@ class WorkspaceRepository @Inject constructor(
                 val result = if (change.restore) {
                     api.restoreSession(binding, change.session).refusingReplacedFolder()
                 } else {
-                    api.archiveSession(binding, change.session)
+                    api.archiveSession(binding, change.session).refusingOpenTasks()
                 }
                 result.value().session.id
             }
