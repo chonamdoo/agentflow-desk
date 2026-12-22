@@ -64,6 +64,7 @@ const PHONES: [(&str, &str, &[&str]); 5] = [
 fn write_phones(data_dir: &Path, port: u16) {
     let devices: Vec<Value> = PHONES
         .iter()
+        .chain([&MULTI_PHONE])
         .map(|(token, scope, projects)| {
             json!({
                 "id": format!("dev-{token}"),
@@ -92,10 +93,24 @@ async fn start_test_server(
     Arc<ServerState>,
     tokio::task::JoinHandle<()>,
 ) {
+    start_test_server_prepared(label, |_, _| {}).await
+}
+
+async fn start_test_server_prepared(
+    label: &str,
+    prepare: impl FnOnce(&Path, &Path),
+) -> (
+    u16,
+    PathBuf,
+    PathBuf,
+    Arc<ServerState>,
+    tokio::task::JoinHandle<()>,
+) {
     let root = temp_dir(label);
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
     fs::create_dir_all(&data_dir).expect("mkdir data");
+    prepare(&root, &data_dir);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -450,6 +465,15 @@ fn exhaustive_mobile_read_routes_declare_project_scope_policy() {
                         "DeniedForMobile route {} (sample {}) must be denied by is_cds_denied_path for {scope}",
                         entry.pattern,
                         entry.sample_path
+                    );
+                }
+            }
+            MobileReadScopePolicy::DeniedWhenProjectScoped => {
+                for scope in ["mobile:standard", "mobile:readonly"] {
+                    assert!(
+                        !is_cds_denied_path(&Method::GET, entry.sample_path, scope),
+                        "{} must stay open to a {scope} session without a project limit",
+                        entry.pattern
                     );
                 }
             }
@@ -976,12 +1000,17 @@ async fn project_scoped_mobile_cannot_leak_projects_snapshot_transcripts_prs_qa_
             "/api/qa/mobile/devices/android/emu-1/screenshot",
         ] {
             let (st_qa, body_qa, _) = send_json(port, token, "GET", denied_qa, None).await;
-            assert_eq!(
-                st_qa,
-                StatusCode::FORBIDDEN,
-                "{label} {denied_qa} must be denied for mobile: {body_qa}"
-            );
-            assert_eq!(body_qa["error"]["code"], "forbidden");
+            if limited {
+                assert_eq!(
+                    st_qa,
+                    StatusCode::FORBIDDEN,
+                    "{label} {denied_qa} must be denied for a limited phone: {body_qa}"
+                );
+                assert_eq!(body_qa["error"]["code"], "forbidden");
+            } else {
+                let (st_owner, _, _) = send_json(port, TEST_TOKEN, "GET", denied_qa, None).await;
+                assert_eq!(st_qa, st_owner, "{label} {denied_qa}: {body_qa}");
+            }
         }
 
         let (st_bots, _, bots_raw) = send_json(port, token, "GET", "/api/bots", None).await;
@@ -1405,4 +1434,1146 @@ async fn project_scoped_mobile_ws_drops_foreign_events_and_frames_across_aliases
 
     srv_task.abort();
     let _ = fs::remove_dir_all(&root);
+}
+
+const MULTI_PHONE: (&str, &str, &[&str]) = (
+    "cds_2616_alpha_charlie",
+    "mobile:standard",
+    &["pub-alpha", "proj-charlie"],
+);
+const UNRESTRICTED_PHONE: &str = "cds_2616_unrestricted";
+const FAKE_HOST_ID: &str = "0190a1b2-c3d4-7e5f-8a9b-00000000f00d";
+const ALPHA_RUN: &str = "0190a1b2-c3d4-7e5f-8a9b-0000000000a1";
+const BRAVO_RUN: &str = "0190a1b2-c3d4-7e5f-8a9b-0000000000b2";
+
+const FAKE_BOARD_AF: &str = r#"#!/bin/sh
+here="$(cd "$(dirname "$0")" && pwd)"
+cmd="${1:-}"
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  state-root) printf '{"resolved":"%s"}\n' "$here/state" ;;
+  host) printf '0190a1b2-c3d4-7e5f-8a9b-00000000f00d\n' ;;
+  status)
+    case " $* " in
+      *" --all "*) cat "$here/board.json" ;;
+      *) printf '{"schema":"af-board/1","runs":[],"cards":[]}\n' ;;
+    esac ;;
+  scope)
+    run=""; status_file=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --) break ;;
+        --run) run="$2"; shift 2 ;;
+        --status-file) status_file="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    printf '{"scope":"admitted","run":"%s","leaf":"worker-1","pid":%s}\n' "$run" "$$" > "$status_file.tmp"
+    mv -f "$status_file.tmp" "$status_file"
+    exec sleep 120 ;;
+  *) exit 2 ;;
+esac
+"#;
+
+struct ScopeFixture {
+    port: u16,
+    root: PathBuf,
+    state: Arc<ServerState>,
+    server: tokio::task::JoinHandle<()>,
+    alpha_session: String,
+    alpha_public_session: String,
+    bravo_session: String,
+    foreign_ids: Vec<(&'static str, String)>,
+}
+
+impl ScopeFixture {
+    async fn owner(&self, method: &str, path: &str, body: Value) -> Value {
+        let (status, parsed, raw) =
+            send_json(self.port, TEST_TOKEN, method, path, Some(&body)).await;
+        assert!(status.is_success(), "{method} {path}: {status} {raw}");
+        parsed
+    }
+
+    async fn get(&self, token: &str, path: &str) -> (StatusCode, Value, String) {
+        send_json(self.port, token, "GET", path, None).await
+    }
+
+    fn foreign_markers(&self) -> Vec<String> {
+        let mut markers = vec![
+            "bravosecret".to_string(),
+            "Bravo Secret".to_string(),
+            BRAVO_RUN.to_string(),
+        ];
+        markers.extend(self.foreign_ids.iter().map(|(_, id)| id.clone()));
+        markers.sort();
+        markers.dedup();
+        markers
+    }
+
+    fn assert_no_foreign_data(&self, context: &str, raw: &str) {
+        for marker in self.foreign_markers() {
+            assert!(!raw.contains(&marker), "{context} leaked {marker}: {raw}");
+        }
+    }
+
+    async fn stop(self) {
+        if let Some(attach) = &self.state.af_attach {
+            attach.shutdown().await;
+        }
+        self.server.abort();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn restricted_phones() -> Vec<(&'static str, &'static str, &'static [&'static str])> {
+    PHONES
+        .into_iter()
+        .chain([MULTI_PHONE])
+        .filter(|(_, _, projects)| !projects.is_empty())
+        .collect()
+}
+
+fn install_fake_board_af(root: &Path, data_dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = root.join("bin");
+    fs::create_dir_all(bin.join("state")).expect("mkdir fake af");
+    let mut projects = Vec::new();
+    for (name, public, run) in [
+        ("work-alpha", "pub-alpha", ALPHA_RUN),
+        ("work-bravo", "pub-bravosecret", BRAVO_RUN),
+    ] {
+        let repo = root.join(name);
+        let worktree = root.join(format!("wt-{public}"));
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        fs::create_dir_all(&worktree).expect("mkdir worktree");
+        let card = format!("card:{public}");
+        projects.push(json!({
+            "id": public,
+            "path": repo.display().to_string(),
+            "kit": {"version": "1.0.0"},
+            "board": {
+                "schema": "af-board/1",
+                "runs": [{
+                    "run": run,
+                    "origin": card,
+                    "host": FAKE_HOST_ID,
+                    "provider": "claude",
+                    "desired": "live",
+                    "card_state": "IDLE",
+                    "attempt": {"task": "t1", "n": 1},
+                    "turns": 0,
+                    "worktree": worktree.display().to_string(),
+                    "branch": format!("af/{run}"),
+                    "exec_args": ["--permission-mode", "auto"]
+                }],
+                "cards": [{
+                    "key": card,
+                    "origin": card,
+                    "title": format!("Card {public}"),
+                    "provider": "claude",
+                    "card_state": "IDLE",
+                    "host": FAKE_HOST_ID,
+                    "run": run
+                }]
+            }
+        }));
+    }
+    fs::write(
+        bin.join("board.json"),
+        json!({
+            "schema": "af-board/1",
+            "projects": projects,
+            "global": {
+                "unregistered_scopes": [
+                    {"path": root.join("bravosecret-unregistered").display().to_string()}
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .expect("write board");
+    for (name, body) in [("af", FAKE_BOARD_AF), ("claude", "#!/bin/sh\nexit 0\n")] {
+        let path = bin.join(name);
+        fs::write(&path, body).expect("write fake bin");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake bin");
+    }
+    fs::write(
+        data_dir.join("tools.lock.json"),
+        json!({
+            "schema": 1,
+            "af": {"path": bin.join("af").display().to_string()},
+            "providers": {"claude": {"path": bin.join("claude").display().to_string()}}
+        })
+        .to_string(),
+    )
+    .expect("write tools lock");
+    fs::write(
+        data_dir.join("af-incidents.json"),
+        json!({
+            "drafts": {
+                "inc-bravosecret": {
+                    "status": "draft",
+                    "contract_id": "desk_projection_parity",
+                    "owner_repo": "desk",
+                    "data": {
+                        "projectId": "proj-bravosecret",
+                        "symptom": "bravosecret symptom",
+                        "summary": "bravosecret summary"
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write incidents");
+    fs::write(
+        data_dir.join("af-incidents-tracking.json"),
+        json!({"inc-bravosecret": {"status": "open", "summary": "bravosecret tracking"}})
+            .to_string(),
+    )
+    .expect("write incident tracking");
+}
+
+async fn start_scope_fixture(label: &str) -> ScopeFixture {
+    let (port, root, data_dir, state, server) =
+        start_test_server_prepared(label, install_fake_board_af).await;
+    let db = Arc::clone(state.db.as_ref().expect("db"));
+    let charlie_dir = root.join("work-charlie");
+    fs::create_dir_all(&charlie_dir).expect("mkdir charlie");
+    for (id, name, dir) in [
+        ("proj-alpha", "Alpha Visible", root.join("work-alpha")),
+        (
+            "proj-bravosecret",
+            "Bravo Secret Project",
+            root.join("work-bravo"),
+        ),
+        ("proj-charlie", "Charlie Visible", charlie_dir),
+    ] {
+        db.create_project(&json!({"id": id, "name": name, "path": dir.to_string_lossy()}))
+            .expect("create project");
+    }
+    let board: Value =
+        serde_json::from_slice(&fs::read(root.join("bin/board.json")).expect("read board"))
+            .expect("parse board");
+    assert!(
+        af_desk_db::ProjectionWriter::for_data_dir(&data_dir)
+            .apply_snapshot_value(&board)
+            .expect("apply projection")
+            .is_complete()
+    );
+    let session = |project: &str, title: &str, dir: &str| {
+        db.create_session(
+            &json!({
+                "provider": "claude",
+                "projectId": project,
+                "cwd": root.join(dir).to_string_lossy(),
+                "title": title
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create session")
+        .0
+        .id
+    };
+    let alpha_session = session("proj-alpha", "Alpha Session", "work-alpha");
+    let alpha_public_session = session("pub-alpha", "Alpha Public Session", "work-alpha");
+    let bravo_session = session("proj-bravosecret", "Bravo Secret Session", "work-bravo");
+    let charlie_session = session("proj-charlie", "Charlie Session", "work-charlie");
+
+    for (bot, project) in [
+        ("bot-alpha", "proj-alpha"),
+        ("bot-bravosecret", "proj-bravosecret"),
+    ] {
+        db.create_bot_with_actor(
+            &json!({"botId": bot, "slug": bot, "displayName": bot, "projectId": project}),
+            "desktop_owner:local-human",
+        )
+        .expect("create bot");
+    }
+    let now = "2026-12-22T00:00:00Z";
+    let ledger_rows = [
+        (&alpha_session, "proj-alpha", 100),
+        (&alpha_public_session, "pub-alpha", 20),
+        (&charlie_session, "proj-charlie", 3),
+        (&bravo_session, "proj-bravosecret", 5000),
+    ];
+    db.with_conn(|conn| {
+        for (sid, project, tokens) in ledger_rows {
+            conn.execute(
+                "INSERT INTO usage_ledger (session_id, turn_id, thread_id, project_id, provider, model, role, source, input_tokens, ts, updated_at) \
+                 VALUES (?1, 'turn-1', 'thread-1', ?2, 'claude', 'sample-model', 'coding', 'chat', ?3, ?4, ?4)",
+                af_desk_db::rusqlite::params![sid, project, tokens, now],
+            )?;
+        }
+        for (sid, project, tag) in [
+            (&alpha_session, "proj-alpha", "alpha"),
+            (&bravo_session, "proj-bravosecret", "bravosecret"),
+        ] {
+            conn.execute(
+                "INSERT INTO runners (id, backend, is_home, runner_id, project_id, session_id, state, created_at, last_error) \
+                 VALUES (?1, 'local', 0, ?1, ?2, ?3, 'connected', ?4, ?1)",
+                [format!("runner-{tag}").as_str(), project, sid.as_str(), now],
+            )?;
+            conn.execute(
+                "INSERT INTO inbox_items (id, kind, status, priority, notify, title, project_id, session_id, created_at, updated_at) \
+                 VALUES (?1, 'info', 'open', 'normal', 'needs_you', ?1, ?2, ?3, ?4, ?4)",
+                [format!("inbox-{tag}").as_str(), project, sid.as_str(), now],
+            )?;
+            conn.execute(
+                "INSERT INTO artifacts (id, kind, name, media_type, path, size_bytes, project_id, session_id, created_at) \
+                 VALUES (?1, 'file', ?1, 'text/plain', ?1, 1, ?2, ?3, ?4)",
+                [format!("artifact-{tag}").as_str(), project, sid.as_str(), now],
+            )?;
+            conn.execute(
+                "INSERT INTO channel_action_tickets (action_id, record_id, provider, channel_id, project, run, action_key, op, created_at, expires_at) \
+                 VALUES (?1, ?1, 'slack', ?1, ?2, ?1, ?1, 'approve', ?3, '2099-01-01T00:00:00Z')",
+                [format!("ticket-{tag}").as_str(), project, now],
+            )?;
+            conn.execute(
+                "INSERT INTO channel_pairings (id, pairing_id, provider, sender_id, display_name, provenance, scopes_json, allowed_projects_json, token_hash, created_at, expires_at) \
+                 VALUES (?1, ?1, 'slack', ?1, ?1, 'local', '[]', ?2, ?3, ?4, '2099-01-01T00:00:00Z')",
+                [
+                    format!("pairing-{tag}").as_str(),
+                    json!([project]).to_string().as_str(),
+                    sha256_lower_hex(tag.as_bytes()).as_str(),
+                    now,
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO session_tool_approvals (approval_id, session_id, turn_id, provider, request_id, tool_name, tool_input_json, risk_level, action_hash, created_at, expires_at) \
+                 VALUES (?1, ?2, 'turn-1', 'claude', ?1, ?1, '{}', 'low', ?3, ?4, '2099-01-01T00:00:00Z')",
+                [
+                    format!("approval-{tag}").as_str(),
+                    sid.as_str(),
+                    sha256_lower_hex(tag.as_bytes()).as_str(),
+                    now,
+                ],
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO mcp_marketplace_installs (install_id, catalog_id, name, title_ko, publisher, trust_tier, category, transport, risk_tier, pinned_version, spec_without_secrets_json, target_bot_ids_json, installed_at, updated_at) \
+             VALUES ('install-shared', 'sample', 'sample', 'sample', 'sample', 'verified_official', 'dev_code', 'stdio', 'read_only', '1.0.0', '{\"type\":\"stdio\",\"command\":\"true\",\"args\":[]}', '[\"bot-alpha\",\"bot-bravosecret\"]', 1, 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed rows");
+
+    let mut fixture = ScopeFixture {
+        port,
+        root,
+        state,
+        server,
+        alpha_session,
+        alpha_public_session,
+        bravo_session: bravo_session.clone(),
+        foreign_ids: vec![
+            ("projects", "proj-bravosecret".to_string()),
+            ("projects", "pub-bravosecret".to_string()),
+            ("sessions", bravo_session),
+            ("bots", "bot-bravosecret".to_string()),
+            ("rooms", "room-bravosecret".to_string()),
+            ("harness-progress", BRAVO_RUN.to_string()),
+            ("inbox", "inbox-bravosecret".to_string()),
+            ("artifacts", "artifact-bravosecret".to_string()),
+            ("drafts", "inc-bravosecret".to_string()),
+        ],
+    };
+
+    fixture
+        .owner(
+            "PATCH",
+            "/api/settings",
+            json!({
+                "projects": {
+                    "proj-alpha": {"autonomy": "read_only"},
+                    "proj-bravosecret": {"autonomy": "full"}
+                },
+                "providers": {"projects": {
+                    "proj-alpha": {"orchestrator": {"provider": "claude"}},
+                    "pub-bravosecret": {"orchestrator": {"provider": "claude"}}
+                }},
+                "imageGeneration": {"projects": {
+                    "pub-alpha": {"dailyLimit": 3},
+                    "proj-bravosecret": {"dailyLimit": 4}
+                }},
+                "tokenSaver": {"projects": {
+                    "proj-alpha": {"level": "lite"},
+                    "proj-bravosecret": {"level": "full"}
+                }}
+            }),
+        )
+        .await;
+    fixture
+        .owner(
+            "PUT",
+            "/api/usage/settings",
+            json!({"budgets": [
+                {"id": "budget-alpha", "projectId": "proj-alpha", "period": "daily", "limitUsd": 5.0},
+                {"id": "budget-bravosecret", "projectId": "proj-bravosecret", "period": "daily", "limitUsd": 6.0}
+            ]}),
+        )
+        .await;
+    fixture
+        .owner(
+            "POST",
+            "/api/af/diagnostics/render",
+            json!({"projectId": "proj-bravosecret", "note": "bravosecret trace"}),
+        )
+        .await;
+    for (tag, project) in [("alpha", "proj-alpha"), ("bravosecret", "proj-bravosecret")] {
+        fixture
+            .owner(
+                "POST",
+                &format!("/api/bots/bot-{tag}/routines"),
+                json!({
+                    "routineId": format!("routine-{tag}"),
+                    "name": format!("Routine {tag}"),
+                    "prompt": format!("prompt {tag}"),
+                    "scheduleType": "interval",
+                    "intervalSeconds": 3600
+                }),
+            )
+            .await;
+        fixture
+            .owner(
+                "POST",
+                "/api/bots/rooms",
+                json!({
+                    "roomId": format!("room-{tag}"),
+                    "name": format!("Room {tag}"),
+                    "mode": "coordinator",
+                    "members": [format!("bot-{tag}")],
+                    "autoRun": false
+                }),
+            )
+            .await;
+        let automation = fixture
+            .owner(
+                "POST",
+                "/api/automations",
+                json!({
+                    "name": format!("Automation {tag}"),
+                    "trigger": {},
+                    "action": {},
+                    "target": {"projectId": project}
+                }),
+            )
+            .await;
+        let request = db
+            .create_qa_request(&json!({
+                "projectId": project,
+                "commitSha": "deadbeef",
+                "afRun": if tag == "alpha" { ALPHA_RUN } else { BRAVO_RUN },
+                "cardKey": format!("card-{tag}")
+            }))
+            .expect("seed qa request");
+        if tag == "bravosecret" {
+            for (segment, value) in [
+                ("automations", &automation["id"]),
+                ("requests", &request["requestId"]),
+            ] {
+                fixture
+                    .foreign_ids
+                    .push((segment, value.as_str().expect("seeded id").to_string()));
+            }
+        }
+    }
+    fixture
+}
+
+#[tokio::test]
+async fn scoped_phone_af_state_keeps_allowed_runs_and_drops_foreign_attach_runs() {
+    let fx = start_scope_fixture("af-state").await;
+    let attach = Arc::clone(fx.state.af_attach.as_ref().expect("attach supervisor"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while attach.attach_status().active_runs.len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "both runs must attach: {:?}",
+            attach.attach_status()
+        );
+        let _ = attach.tick_once().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    for (token, scope, projects) in restricted_phones() {
+        for path in ["/api/af/state", "/api/snapshot"] {
+            let context = format!("{scope} {projects:?} {path}");
+            let (status, body, raw) = fx.get(token, path).await;
+            assert_eq!(status, StatusCode::OK, "{context}: {raw}");
+            fx.assert_no_foreign_data(&context, &raw);
+            let af = if path == "/api/snapshot" {
+                &body["af"]
+            } else {
+                &body
+            };
+            assert_eq!(af["attach"]["active_runs"], json!([ALPHA_RUN]), "{context}");
+            assert_eq!(af["runs"].as_array().map(Vec::len), Some(1), "{context}");
+            assert_eq!(af["runs"][0]["run"], ALPHA_RUN, "{context}");
+            assert_eq!(af["cards"].as_array().map(Vec::len), Some(1), "{context}");
+            assert_eq!(af["cards"][0]["run"], ALPHA_RUN, "{context}");
+            assert_eq!(af["projects"][0]["id"], "pub-alpha", "{context}");
+        }
+    }
+
+    let (status, body, _) = fx.get(UNRESTRICTED_PHONE, "/api/af/state").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["attach"]["active_runs"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(body["runs"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        body["unregistered_scopes"].as_array().map(Vec::len),
+        Some(1)
+    );
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn scoped_phone_settings_and_runners_hide_foreign_projects() {
+    let fx = start_scope_fixture("settings").await;
+    for (token, scope, projects) in restricted_phones() {
+        for path in ["/api/settings", "/api/snapshot"] {
+            let context = format!("{scope} {projects:?} {path}");
+            let (status, body, raw) = fx.get(token, path).await;
+            assert_eq!(status, StatusCode::OK, "{context}: {raw}");
+            fx.assert_no_foreign_data(&context, &raw);
+            let settings = if path == "/api/snapshot" {
+                assert_eq!(body["runners"][0]["id"], "runner-alpha", "{context}");
+                &body["settings"]
+            } else {
+                &body
+            };
+            assert_eq!(
+                settings["projects"]["proj-alpha"]["autonomy"], "read_only",
+                "{context}"
+            );
+            assert_eq!(
+                settings["imageGeneration"]["projects"]["pub-alpha"]["dailyLimit"], 3,
+                "{context}"
+            );
+            assert_eq!(
+                settings["tokenSaver"]["projects"]["proj-alpha"]["level"], "lite",
+                "{context}"
+            );
+            assert!(
+                settings["providers"]["projects"]["proj-alpha"].is_object(),
+                "{context}"
+            );
+        }
+    }
+    let (_, unrestricted, _) = fx.get(UNRESTRICTED_PHONE, "/api/settings").await;
+    let (_, owner, _) = fx.get(TEST_TOKEN, "/api/settings").await;
+    assert_eq!(unrestricted, owner);
+    assert_eq!(
+        unrestricted["projects"]["proj-bravosecret"]["autonomy"],
+        "full"
+    );
+    fx.stop().await;
+}
+
+fn foreign_paths(fx: &ScopeFixture, template: &str) -> Vec<(String, Option<(String, String)>)> {
+    let parts: Vec<&str> = template.split('/').collect();
+    let Some(slot) = parts.iter().position(|part| *part == "{param}") else {
+        return vec![(template.to_string(), None)];
+    };
+    let segment = parts[slot - 1];
+    let fill = |id: &str| {
+        parts
+            .iter()
+            .enumerate()
+            .map(|(idx, part)| match *part {
+                "{param}" if idx == slot => id.to_string(),
+                "{param}" => "sample-id".to_string(),
+                other => other.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    let candidates: Vec<_> = fx
+        .foreign_ids
+        .iter()
+        .filter(|(kind, _)| *kind == segment)
+        .map(|(_, id)| (fill(id), Some((id.clone(), fill("missing-2616")))))
+        .collect();
+    if candidates.is_empty() {
+        vec![(fill("sample-id"), None)]
+    } else {
+        candidates
+    }
+}
+
+#[tokio::test]
+async fn scoped_phone_client_reads_never_return_foreign_data_or_reveal_existence() {
+    let fx = start_scope_fixture("sweep").await;
+    let mut templates: BTreeSet<String> = collect_all_repo_calls(&repo_root())
+        .expect("collect client calls")
+        .into_iter()
+        .filter(|call| matches!(call.method.as_str(), "GET" | "HEAD"))
+        .map(|call| call.path)
+        .filter(|path| path.starts_with("/api/") && !path.ends_with("/stream"))
+        .collect();
+    templates.extend(
+        MOBILE_READ_ROUTE_POLICIES
+            .iter()
+            .filter(|entry| !entry.pattern.contains('*'))
+            .map(|entry| entry.pattern.to_string()),
+    );
+    templates.extend(
+        [
+            "/api/usage/projects/{param}",
+            "/api/usage/sessions/{param}",
+            "/api/usage/sessions/bot:bot-bravosecret",
+            "/api/usage/sessions/room:room-bravosecret",
+            "/api/af/review/status?projectId=proj-bravosecret",
+            "/api/af/incidents/drafts/{param}",
+            "/api/af/retro/proposals?project=proj-bravosecret",
+            "/api/usage/report?from=2026-12-01&to=2026-12-31",
+            "/api/usage/breakdown?from=2026-12-01&to=2026-12-31",
+            "/api/usage/export.csv?from=2026-12-01&to=2026-12-31",
+            "/api/schedules/calendar?start=1797897600000&end=1798502400000",
+            "/api/providers/claude/history",
+        ]
+        .map(str::to_string),
+    );
+    let phones = restricted_phones();
+    let mut problems = Vec::new();
+    for template in &templates {
+        for (path, compare) in foreign_paths(&fx, template) {
+            for (token, scope, projects) in [phones[0], phones[3], phones[4]] {
+                let context = format!("{scope} {projects:?} GET {path}");
+                let (status, _, raw) = fx.get(token, &path).await;
+                if let Some((id, missing_path)) = &compare {
+                    let (missing_status, _, missing_raw) = fx.get(token, missing_path).await;
+                    if status.is_success()
+                        || status != missing_status
+                        || raw.replace(id.as_str(), "") != missing_raw.replace("missing-2616", "")
+                    {
+                        problems.push(format!(
+                            "{context}: {status} {raw:.200} != missing {missing_status} {missing_raw:.200}"
+                        ));
+                    }
+                    continue;
+                }
+                let body = if status.is_success() {
+                    raw.clone()
+                } else {
+                    raw.replace("bot-bravosecret", "")
+                        .replace("room-bravosecret", "")
+                        .replace("proj-bravosecret", "")
+                };
+                for marker in fx.foreign_markers() {
+                    if body.contains(&marker) {
+                        problems.push(format!("{context}: {status} leaked {marker}: {body:.300}"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    problems.dedup();
+    assert!(
+        problems.is_empty(),
+        "{} scoped reads leak or reveal foreign data:\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn scoped_phone_usage_adds_every_allowed_project_and_id_form() {
+    let fx = start_scope_fixture("usage").await;
+    let range = "from=2026-12-01&to=2026-12-31";
+    for (token, _, projects) in restricted_phones() {
+        let expected = if projects.len() == 2 { 123 } else { 120 };
+        let (status, report, raw) = fx.get(token, &format!("/api/usage/report?{range}")).await;
+        assert_eq!(status, StatusCode::OK, "{projects:?}: {raw}");
+        assert_eq!(
+            report["totals"]["inputTokens"], expected,
+            "{projects:?}: {raw}"
+        );
+        let (status, _, csv) = fx
+            .get(token, &format!("/api/usage/export.csv?{range}"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{projects:?}");
+        assert!(csv.contains(&fx.alpha_session), "{projects:?}: {csv}");
+        assert!(
+            csv.contains(&fx.alpha_public_session),
+            "{projects:?}: {csv}"
+        );
+        assert!(!csv.contains(&fx.bravo_session), "{projects:?}: {csv}");
+        for requested in ["proj-alpha", "pub-alpha"] {
+            let (status, report, raw) = fx
+                .get(
+                    token,
+                    &format!("/api/usage/report?{range}&projectId={requested}"),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{projects:?} {requested}: {raw}");
+            assert_eq!(
+                report["totals"]["inputTokens"], 120,
+                "{projects:?} {requested}"
+            );
+        }
+        let (_, budgets, raw) = fx.get(token, "/api/usage/budgets").await;
+        assert_eq!(
+            budgets["budgets"].as_array().map(Vec::len),
+            Some(1),
+            "{projects:?}: {raw}"
+        );
+    }
+    let (_, report, _) = fx
+        .get(UNRESTRICTED_PHONE, &format!("/api/usage/report?{range}"))
+        .await;
+    assert_eq!(report["totals"]["inputTokens"], 5123);
+    let (_, exact, _) = fx
+        .get(
+            UNRESTRICTED_PHONE,
+            &format!("/api/usage/report?{range}&projectId=proj-alpha"),
+        )
+        .await;
+    assert_eq!(exact["totals"]["inputTokens"], 100);
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn unrestricted_phone_keeps_qa_and_provider_history_reads() {
+    let fx = start_scope_fixture("unrestricted").await;
+    for path in [
+        "/api/qa/browser/sessions",
+        "/api/qa/mobile/devices",
+        "/api/providers/claude/history",
+        "/api/af/diagnostics",
+        "/api/decision-metrics/summary",
+        "/api/af/incidents",
+        "/api/mobile/devices",
+    ] {
+        let (owner_status, _, _) = fx.get(TEST_TOKEN, path).await;
+        let (status, _, raw) = fx.get(UNRESTRICTED_PHONE, path).await;
+        assert_eq!(status, owner_status, "{path}: {raw}");
+        assert_ne!(status, StatusCode::FORBIDDEN, "{path}: {raw}");
+    }
+    for (token, scope, projects) in restricted_phones() {
+        for path in MOBILE_READ_ROUTE_POLICIES
+            .iter()
+            .filter(|entry| entry.policy == MobileReadScopePolicy::DeniedWhenProjectScoped)
+            .map(|entry| entry.sample_path)
+        {
+            let (status, body, raw) = fx.get(token, path).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{scope} {projects:?} {path}: {raw}"
+            );
+            assert_eq!(body["error"]["code"], "forbidden", "{path}: {raw}");
+        }
+    }
+    fx.stop().await;
+}
+
+async fn get_with_nbsp_bearer(port: u16, token: &str, path: &str) -> (StatusCode, String) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut value = format!("Bearer {token}").into_bytes();
+    value.push(0xA0);
+    let req = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header(
+            "authorization",
+            http::HeaderValue::from_bytes(&value).expect("header"),
+        )
+        .body(Full::new(bytes::Bytes::new()))
+        .expect("request");
+    let resp = sender.send_request(req).await.expect("send");
+    let status = resp.status();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes()
+        .to_vec();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test]
+async fn nonstandard_bearer_bytes_cannot_drop_the_project_limit() {
+    let fx = start_scope_fixture("bearer-bytes").await;
+    for (token, scope, projects) in restricted_phones() {
+        for path in [
+            "/api/projects",
+            "/api/sessions",
+            "/api/settings",
+            "/api/snapshot",
+            "/api/af/diagnostics",
+            "/api/af/incidents",
+            "/api/qa/mobile/devices",
+            "/api/unclassified-read-route-probe-2616",
+            "/api/usage/budgets",
+        ] {
+            let context = format!("{scope} {projects:?} {path} with 0xA0");
+            let (status, raw) = get_with_nbsp_bearer(fx.port, token, path).await;
+            fx.assert_no_foreign_data(&context, &raw);
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{context}: {raw}");
+        }
+    }
+    for path in ["/api/projects", "/api/sessions", "/api/snapshot"] {
+        let (status, raw) = get_with_nbsp_bearer(fx.port, UNRESTRICTED_PHONE, path).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {raw}");
+        assert!(raw.contains("Bravo Secret"), "{path}: {raw}");
+    }
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn scoped_phone_writes_and_encoded_ids_cannot_reach_foreign_resources() {
+    let fx = start_scope_fixture("writes").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let bravo = fx.bravo_session.clone();
+    for (token, scope, projects) in [restricted_phones()[0], restricted_phones()[4]] {
+        for (method, foreign, missing, body) in [
+            (
+                "PATCH",
+                format!("/api/sessions/{bravo}"),
+                "/api/sessions/missing-2616".to_string(),
+                json!({"title": "taken over"}),
+            ),
+            (
+                "POST",
+                format!("/api/sessions/{bravo}/archive"),
+                "/api/sessions/missing-2616/archive".to_string(),
+                json!({}),
+            ),
+            (
+                "POST",
+                format!("/api/sessions/{bravo}/messages"),
+                "/api/sessions/missing-2616/messages".to_string(),
+                json!({"input": {"text": "taken over"}}),
+            ),
+            (
+                "PATCH",
+                "/api/bots/bot-bravosecret".to_string(),
+                "/api/bots/missing-2616".to_string(),
+                json!({"displayName": "taken over"}),
+            ),
+            (
+                "PATCH",
+                "/api/projects/pub-bravosecret".to_string(),
+                "/api/projects/missing-2616".to_string(),
+                json!({"name": "taken over"}),
+            ),
+        ] {
+            let context = format!("{scope} {projects:?} {method} {foreign}");
+            let (status, _, raw) = send_json(fx.port, token, method, &foreign, Some(&body)).await;
+            let (missing_status, _, missing_raw) =
+                send_json(fx.port, token, method, &missing, Some(&body)).await;
+            assert!(!status.is_success(), "{context}: {raw}");
+            assert_eq!(status, missing_status, "{context}: {raw} / {missing_raw}");
+        }
+        let (status, _, raw) = send_json(
+            fx.port,
+            token,
+            "GET",
+            "/api/orchestration/orchestrator",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{scope} {projects:?}: {raw}");
+        for encoded in [
+            "/api/projects/proj%2Dbravosecret",
+            "/api/projects/proj%252Dbravosecret",
+            "/api/bots/bot%2Dbravosecret",
+            "/api/bots/bot%252Dbravosecret",
+        ] {
+            let (status, _, raw) = fx.get(token, encoded).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{scope} {encoded}: {raw}");
+        }
+    }
+    let untouched = db.get_session(&bravo).expect("bravo session");
+    assert_eq!(untouched.title.as_deref(), Some("Bravo Secret Session"));
+    let (_, bot, _) = fx.get(TEST_TOKEN, "/api/bots/bot-bravosecret").await;
+    assert!(!bot.to_string().contains("taken over"), "{bot}");
+
+    let (token, scope, projects) = restricted_phones()[0];
+    let (status, _, raw) = send_json(
+        fx.port,
+        token,
+        "PATCH",
+        &format!("/api/sessions/{}", fx.alpha_session),
+        Some(&json!({"title": "Alpha Renamed"})),
+    )
+    .await;
+    assert!(status.is_success(), "{scope} {projects:?}: {status} {raw}");
+    let (status, _, raw) = send_json(
+        fx.port,
+        token,
+        "PATCH",
+        "/api/settings",
+        Some(&json!({"tokenSaver": {"projects": {"proj-alpha": {"level": "full"}}}})),
+    )
+    .await;
+    if status.is_success() {
+        fx.assert_no_foreign_data("PATCH /api/settings", &raw);
+    }
+    fx.stop().await;
+}
+
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+#[tokio::test]
+async fn scoped_snapshot_keeps_the_shape_the_mobile_apps_decode() {
+    let fx = start_scope_fixture("snapshot-shape").await;
+    let (_, owner, _) = fx.get(TEST_TOKEN, "/api/snapshot").await;
+    let fixture: Value = serde_json::from_slice(
+        &fs::read(repo_root().join("design/fixtures/mobile-scope/scoped-snapshot.json"))
+            .expect("read app fixture"),
+    )
+    .expect("parse app fixture");
+    for (token, scope, projects) in restricted_phones() {
+        let context = format!("{scope} {projects:?}");
+        let (status, scoped, raw) = fx.get(token, "/api/snapshot").await;
+        assert_eq!(status, StatusCode::OK, "{context}: {raw}");
+        for (section, expected, actual, sample) in [
+            ("", &owner, &scoped, &fixture),
+            ("/af", &owner["af"], &scoped["af"], &fixture["af"]),
+        ] {
+            for (key, value) in expected.as_object().expect("owner section") {
+                assert_eq!(
+                    json_kind(&actual[key]),
+                    json_kind(value),
+                    "{context} {section}/{key}"
+                );
+                assert_eq!(
+                    json_kind(&sample[key]),
+                    json_kind(value),
+                    "app fixture {section}/{key}"
+                );
+            }
+        }
+    }
+    fx.stop().await;
+}
+
+fn seed_swarm_batch(db: &af_desk_db::DeskDb, project: &str, tag: &str) -> (String, String) {
+    let plan_id = format!("batch-{tag}");
+    let refs = ["first", "second"];
+    let body = json!({
+        "baseOid": "0123456789abcdef0123456789abcdef01234567",
+        "slices": refs.map(|slice| json!({
+            "ref": slice,
+            "task": format!("Plan step {slice} for {tag}"),
+            "ownedPaths": [format!("src/{tag}/{slice}.rs")],
+            "acceptanceCommand": format!("check {tag} {slice}"),
+            "provider": "claude",
+            "model": "sample-model",
+            "effort": null
+        }))
+    })
+    .to_string();
+    let plan_sha = sha256_lower_hex(body.as_bytes());
+    let slices = refs
+        .iter()
+        .map(|slice| af_desk_db::NewPmSwarmSlice {
+            slice_id: format!("slice-{tag}-{slice}"),
+            project_id: project.to_string(),
+            mode: af_desk_db::SliceMode::Plan,
+            provenance: af_desk_db::SliceProvenance::User,
+            declared_owned_paths_json: json!([format!("src/{tag}/{slice}.rs")]).to_string(),
+            plan_id: Some(plan_id.clone()),
+            plan_sha: Some(plan_sha.clone()),
+            authorized_estop_epoch: 0,
+            request_id: af_desk_db::plan_slice_request_id(&plan_id, slice, 0),
+            pinned_provider: "claude".to_string(),
+            pinned_model: "sample-model".to_string(),
+            pinned_effort: None,
+        })
+        .collect();
+    db.create_pm_plan_with_scoped_slices(project, &plan_id, &plan_sha, &body, slices)
+        .expect("seed swarm batch");
+    (plan_id, plan_sha)
+}
+
+#[tokio::test]
+async fn scoped_phone_swarm_batches_stay_inside_the_allowed_project() {
+    let fx = start_scope_fixture("swarm").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let (alpha_batch, _) = seed_swarm_batch(&db, "proj-alpha", "alpha");
+    let (bravo_batch, bravo_sha) = seed_swarm_batch(&db, "proj-bravosecret", "bravosecret");
+    let before = db.get_pm_plan(&bravo_batch).expect("read plan");
+    let lists = ["", "?state=proposed", "?state=all"];
+    let plan_text = |tag: &str| {
+        [
+            format!("Plan step first for {tag}"),
+            format!("Plan step second for {tag}"),
+            format!("src/{tag}/first.rs"),
+        ]
+    };
+
+    let allowed: &[(&str, &str)] = &[("proj-alpha", "alpha"), ("pub-alpha", "alpha")];
+    let everything: &[(&str, &str)] = &[
+        ("proj-alpha", "alpha"),
+        ("pub-alpha", "alpha"),
+        ("proj-bravosecret", "bravosecret"),
+        ("pub-bravosecret", "bravosecret"),
+    ];
+    let readers = [(TEST_TOKEN, everything), (UNRESTRICTED_PHONE, everything)]
+        .into_iter()
+        .chain(
+            restricted_phones()
+                .into_iter()
+                .map(|(token, _, _)| (token, allowed)),
+        );
+    for (token, projects) in readers {
+        for (project, tag) in projects {
+            let batches = format!("/api/projects/{project}/swarm/batches");
+            let reads = lists
+                .iter()
+                .map(|query| format!("{batches}{query}"))
+                .chain([format!("{batches}/batch-{tag}")]);
+            for path in reads {
+                let (status, _, raw) = fx.get(token, &path).await;
+                assert_eq!(status, StatusCode::OK, "{token} {path}: {raw}");
+                assert!(raw.contains(&format!("batch-{tag}")), "{token} {path}");
+                for text in plan_text(tag) {
+                    assert!(raw.contains(&text), "{token} {path} lost {text}: {raw}");
+                }
+                if *tag == "alpha" {
+                    fx.assert_no_foreign_data(&format!("{token} {path}"), &raw);
+                }
+            }
+        }
+    }
+
+    let taken_over = ["first", "second"].map(|slice| {
+        json!({
+            "ref": slice,
+            "task": "taken over",
+            "ownedPaths": [format!("src/{slice}.rs")],
+            "acceptanceCommand": "true",
+            "provider": "claude",
+            "model": "sample-model"
+        })
+    });
+    let revised = json!({"planSha": bravo_sha, "slices": taken_over});
+    let decision = json!({"planSha": bravo_sha});
+    for (token, scope, _) in restricted_phones() {
+        for foreign in ["proj-bravosecret", "pub-bravosecret"] {
+            let batches = format!("/api/projects/{foreign}/swarm/batches");
+            let missing_batches = "/api/projects/missing-2616/swarm/batches";
+            for (path, missing) in lists
+                .iter()
+                .map(|query| {
+                    (
+                        format!("{batches}{query}"),
+                        format!("{missing_batches}{query}"),
+                    )
+                })
+                .chain([
+                    (
+                        format!("{batches}/{bravo_batch}"),
+                        format!("{missing_batches}/{bravo_batch}"),
+                    ),
+                    (
+                        format!("{batches}/missing-batch"),
+                        format!("{missing_batches}/missing-batch"),
+                    ),
+                ])
+            {
+                let context = format!("{token} GET {path}");
+                let (status, body, raw) = fx.get(token, &path).await;
+                let (missing_status, _, missing_raw) = fx.get(token, &missing).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{context}: {raw}");
+                assert_eq!(body["error"]["code"], "project_not_found", "{context}");
+                assert_eq!(missing_status, status, "{context}: {missing_raw}");
+                assert_eq!(
+                    raw.replace(foreign, ""),
+                    missing_raw.replace("missing-2616", ""),
+                    "{context}"
+                );
+                fx.assert_no_foreign_data(&context, &raw.replace(foreign, ""));
+            }
+            let (_, _, existing) = fx.get(token, &format!("{batches}/{bravo_batch}")).await;
+            let (_, _, absent) = fx.get(token, &format!("{batches}/missing-batch")).await;
+            assert_eq!(existing, absent, "{token} {foreign}");
+        }
+        for allowed in ["proj-alpha", "pub-alpha"] {
+            let batches = format!("/api/projects/{allowed}/swarm/batches");
+            let context = format!("{token} GET {batches}/{bravo_batch}");
+            let (status, _, raw) = fx.get(token, &format!("{batches}/{bravo_batch}")).await;
+            let (missing_status, _, missing_raw) =
+                fx.get(token, &format!("{batches}/missing-batch")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{context}: {raw}");
+            assert_eq!((status, &raw), (missing_status, &missing_raw), "{context}");
+        }
+        for project in [
+            "proj-bravosecret",
+            "pub-bravosecret",
+            "proj-alpha",
+            "pub-alpha",
+        ] {
+            let foreign = project.ends_with("bravosecret");
+            for (method, action, body) in [
+                ("PATCH", "", &revised),
+                ("POST", "/retry", &decision),
+                ("POST", "/approve", &decision),
+                ("POST", "/reject", &decision),
+            ] {
+                let batches = format!("/api/projects/{project}/swarm/batches");
+                let path = format!("{batches}/{bravo_batch}{action}");
+                let context = format!("{token} {method} {path}");
+                let (status, _, raw) = send_json(fx.port, token, method, &path, Some(body)).await;
+                let missing = format!("{batches}/missing-batch{action}");
+                let (missing_status, _, missing_raw) =
+                    send_json(fx.port, token, method, &missing, Some(body)).await;
+                let expected = if foreign && scope == "mobile:standard" {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::FORBIDDEN
+                };
+                assert_eq!(status, expected, "{context}: {raw}");
+                assert_eq!((status, &raw), (missing_status, &missing_raw), "{context}");
+                fx.assert_no_foreign_data(&context, &raw.replace(project, ""));
+            }
+        }
+    }
+    assert_eq!(db.get_pm_plan(&bravo_batch).expect("read plan"), before);
+    let slices = db
+        .list_pm_plan_slices("proj-bravosecret", &bravo_batch)
+        .expect("read slices");
+    assert_eq!(slices.len(), 2);
+    assert!(
+        slices
+            .iter()
+            .all(|slice| slice.state == af_desk_db::SliceState::Scoped)
+    );
+    let (status, _, raw) = fx
+        .get(
+            TEST_TOKEN,
+            &format!("/api/projects/proj-bravosecret/swarm/batches/{alpha_batch}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "owner cross project: {raw}");
+    fx.stop().await;
 }
