@@ -60,7 +60,15 @@ async fn main() -> ExitCode {
         Ok(state) => Arc::new(state),
         Err(err) => {
             eprintln!("af-desk-server: failed to initialize server: {err}");
-            return ExitCode::from(1);
+            let unknown_migrations = matches!(
+                err.downcast_ref::<af_desk_db::DbError>(),
+                Some(af_desk_db::DbError::UnknownMigrations { .. })
+            );
+            return ExitCode::from(if unknown_migrations {
+                af_protocol::host_mode::EXIT_UNKNOWN_MIGRATIONS
+            } else {
+                1
+            });
         }
     };
 
