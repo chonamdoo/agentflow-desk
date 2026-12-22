@@ -45,7 +45,12 @@ async function workSession(client: CodeDenClient) {
   return {
     snapshot,
     parent,
-    session: { ...base, purpose: WORK_TASK_PURPOSE, parentSessionId: parent.id } as Session,
+    session: {
+      ...base,
+      role: "worker",
+      purpose: WORK_TASK_PURPOSE,
+      parentSessionId: parent.id,
+    } as Session,
   };
 }
 
@@ -101,7 +106,7 @@ describe("archiving a task's own session", () => {
     const archive = vi.spyOn(client, "archiveSession").mockRejectedValueOnce(active([task()]));
     renderWithClient(
       <>
-        <ThreadHeader session={{ ...session, role: "worker" }} running={false} />
+        <ThreadHeader session={session} running={false} />
         <ArchiveWorkDialog />
       </>,
       client,

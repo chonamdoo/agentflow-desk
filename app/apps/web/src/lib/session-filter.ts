@@ -1,5 +1,8 @@
 import { isWorkTaskSession, type Session, type Snapshot } from "@codeden/contracts";
 
+export const doesWork = (session: Session) =>
+  session.role === "agent" || isWorkTaskSession(session);
+
 /** Which of a project's sessions the project home lists. */
 export type SessionView = "active" | "archived";
 

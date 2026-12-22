@@ -1,9 +1,4 @@
-import {
-  type ForkOrigin,
-  isEverydaySession,
-  isWorkTaskSession,
-  type Session,
-} from "@codeden/contracts";
+import { type ForkOrigin, isEverydaySession, type Session } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import {
   Archive,
@@ -46,6 +41,7 @@ import { useI18n } from "@/lib/i18n";
 import { useProject, useSession } from "@/lib/queries";
 import { useRightPanelView } from "@/lib/right-panel";
 import { EXPORT_HINT, useSessionActions } from "@/lib/session-actions";
+import { doesWork } from "@/lib/session-filter";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -139,7 +135,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
   return (
     <header className="@container flex h-12 shrink-0 items-center gap-2.5 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/80 px-4">
       <MobileNavButton />
-      {session.role === "agent" ? (
+      {doesWork(session) ? (
         <StatusDot status={session.status} />
       ) : (
         <RoleBadge role={session.role} short />
@@ -364,7 +360,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
                 </DropdownMenuItem>
               </>
             )}
-            {(session.role === "agent" || isWorkTaskSession(session)) && (
+            {doesWork(session) && (
               <>
                 <DropdownMenuSeparator />
                 {actions.archived ? (

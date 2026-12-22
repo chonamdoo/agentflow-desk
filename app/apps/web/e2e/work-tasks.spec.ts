@@ -46,7 +46,14 @@ test("a plan is approved, answered and sent from the PM conversation", async ({ 
       provider: "claude",
     });
     const tasks = async (): Promise<
-      { ref: string; id: string; title: string; status: string; reason: string | null }[]
+      {
+        ref: string;
+        id: string;
+        title: string;
+        status: string;
+        reason: string | null;
+        sessionId: string | null;
+      }[]
     > => (await api("GET", `/sessions/${pm.id}/work-tasks`)).tasks;
     const state = async (ref: string) => {
       const task = (await tasks()).find((entry) => entry.ref === ref);
@@ -69,6 +76,9 @@ test("a plan is approved, answered and sent from the PM conversation", async ({ 
     await expect(page.getByTestId("work-panel")).toHaveCount(0);
     await page.getByTestId("swarm-batch-approve").click();
     await expect(page.getByTestId("work-panel")).toBeVisible({ timeout: 30_000 });
+    const [worker] = (await tasks()).filter((task) => task.ref === "poster");
+    const session = (await api("GET", `/sessions/${worker?.sessionId}`)).session;
+    expect([session.role, session.purpose]).toEqual(["worker", "work_task"]);
 
     const card = (type: string, title: string): Locator =>
       page.locator(`[data-testid^="work-request-"][data-request-type="${type}"]`, {

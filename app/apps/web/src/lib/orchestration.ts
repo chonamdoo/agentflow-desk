@@ -1,5 +1,6 @@
 import {
   isSideChatSession,
+  isWorkTaskSession,
   type ProjectStatus,
   type Session,
   type Snapshot,
@@ -9,6 +10,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useClient } from "./api";
 import { isActive } from "./format";
 import { useSnapshotData } from "./queries";
+import { doesWork } from "./session-filter";
 
 /** Query key of a project's status digest (`/api/orchestration/projects/:id/status`). */
 export const projectStatusKey = (projectId: string) => ["project-status", projectId] as const;
@@ -21,7 +23,7 @@ export function sessionWork(s: Session): WorkSummary {
     sessionId: s.id,
     projectId: s.projectId,
     startedBy: s.startedBy,
-    purpose: s.purpose,
+    purpose: isWorkTaskSession(s) ? (s.title ?? s.purpose) : s.purpose,
     workKey: s.workKey,
     scope: s.scope,
     progress: s.progress,
@@ -35,10 +37,7 @@ export function snapshotWork(snap: Snapshot, projectId: string): WorkSummary[] {
   return snap.sessions
     .filter(
       (s) =>
-        s.projectId === projectId &&
-        s.role === "agent" &&
-        !isSideChatSession(s) &&
-        isActive(s.status),
+        s.projectId === projectId && doesWork(s) && !isSideChatSession(s) && isActive(s.status),
     )
     .map(sessionWork);
 }

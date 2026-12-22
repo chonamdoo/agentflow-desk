@@ -31,6 +31,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { FactoryNotConnectedError } from "@/lib/api/factory-api";
 import { useFactoryStatus } from "@/lib/factory";
 import { useProject, useSessionLookups, useSnapshot, useSnapshotData } from "@/lib/queries";
+import { doesWork } from "@/lib/session-filter";
 
 const CHAT_KEY = "codeden.factoryView.chat";
 const noSessions: Session[] = [];
@@ -92,7 +93,7 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
       sessionList.filter(
         (s) =>
           s.projectId === projectId &&
-          s.role === "agent" &&
+          doesWork(s) &&
           isActiveSession(s) &&
           !factoryOwnedSet.has(s.id),
       ).length,

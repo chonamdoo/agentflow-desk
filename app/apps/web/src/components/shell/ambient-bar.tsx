@@ -53,6 +53,7 @@ import { useClientDisconnected } from "@/lib/offline-guard";
 import { useProject, useSession, useSnapshot } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
 import { runnerStatusText } from "@/lib/runner-status";
+import { doesWork } from "@/lib/session-filter";
 import { shellMetrics } from "@/lib/shell-metrics";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -114,7 +115,7 @@ export function AmbientTopBar({
   const openInbox = snapshot?.inbox.filter((i) => i.status === "open") ?? [];
   const runningCount =
     snapshot?.sessions.filter(
-      (s) => !s.archivedAt && s.role === "agent" && statusTone[s.status] === "running",
+      (s) => !s.archivedAt && doesWork(s) && statusTone[s.status] === "running",
     ).length ?? 0;
   const afHold = snapshot?.af?.hold ?? null;
   const scopeGrades =
@@ -738,7 +739,7 @@ export function AmbientStatusFooter({
   const openInboxCount = snapshot?.inbox.filter((i) => i.status === "open").length ?? 0;
   const activeAgentSessions =
     snapshot?.sessions.filter(
-      (s) => !s.archivedAt && s.role === "agent" && statusTone[s.status] === "running",
+      (s) => !s.archivedAt && doesWork(s) && statusTone[s.status] === "running",
     ).length ?? 0;
   const activeAfRuns =
     snapshot?.af?.runs?.filter((r) => r.card_state === "WORKING" || r.card_state === "QUEUED")
