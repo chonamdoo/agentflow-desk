@@ -4048,14 +4048,14 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 - **`previous_not_green`.** 직전 커밋은 병합 커밋의 첫 번째 부모다. 실패한 신호가 모두 그 커밋에서 §52.2의 통과여야 한다. 직전 커밋의 `health`는 읽을 방법이 없다. 그래서 `health`가 실패하면 PR을 만들지 않고 사람이 확인한다.
 - **`later_merge`.** 기본 브랜치의 끝이 병합 커밋과 같아야 참이다. 직접 push로 커밋이 더해져도 거짓이다.
-- **바뀐 파일.** 원래 PR의 파일 목록에서 새 이름과 옛 이름을 모두 본다. 읽은 파일 수가 PR의 `changedFiles`와 다르면 다 읽지 못한 것이다.
+- **바뀐 파일.** 원래 PR의 파일 목록에서 새 이름과 옛 이름을 모두 본다. 읽은 파일 수가 PR의 `changedFiles`와 다르거나, 이름이 바뀐 파일의 옛 이름을 읽지 못했으면 다 읽지 못한 것이다.
 - **`migration_changed`.** 아래 중 하나면 거짓이다. 대소문자는 구분하지 않는다.
   1. 바뀐 경로의 폴더 이름에 `migrations`, `migration`, `migrate`, `alembic`, `changelog`, `changelogs`, `flyway`, `liquibase` 중 하나가 있다. 또는 파일이 `.sql`이나 `.prisma`로 끝나거나 이름이 `schema.rb`다.
   2. 바뀐 경로가 프로젝트가 적은 `migrationPaths`(§52.5)에 맞는다. 경로 규칙은 `protectedPaths`와 같다.
   3. 배치를 모른다. `migrationPaths`가 `null`이고, 병합 커밋의 전체 파일에 1에 맞는 경로가 하나도 없거나 전체 파일을 다 읽지 못한 경우다. DB가 없는 프로젝트는 소유자가 `[]`를 저장해 "없음"을 알린다.
 - **`protected_path`.** 바뀐 경로를 병합 전 게이트와 같은 보호 경로 규칙(`build_protected_path_policy_with_vision`)으로 본다.
 - **`is_revert`.** 아래 중 하나면 거짓이다. 대소문자는 구분하지 않는다. PR 본문에 `<!-- afdesk-revert:`가 있다. PR 제목이 `revert`로 시작한다. PR 본문에 `Reverts #<번호>`나 `Reverts <owner>/<repo>#<번호>`가 있다. 병합 커밋이나 PR 커밋의 글에 `This reverts commit <SHA>`가 있다.
-- **`multi_commit_rebase`.** 병합 커밋의 부모가 2개이거나 PR 커밋이 1개면 참이다. 부모가 1개이고 PR 커밋이 2개 이상이면, 병합 커밋 하나의 변경 파일(이름, 더한 줄 수, 지운 줄 수)이 PR 전체와 같을 때만 스쿼시로 보고 참이다.
+- **`multi_commit_rebase`.** 병합 커밋 하나가 PR 전체라는 증거가 있을 때만 참이다. 부모가 1개이고 PR 커밋이 1개면 참이다. 그 밖에는 먼저 PR 커밋의 글을 모두 읽었고, 병합 커밋의 제목(글의 첫 줄)이 비어 있지 않고, 그 제목이 어느 PR 커밋의 제목과도 달라야 한다. rebase 병합은 커밋 글을 그대로 옮기므로 제목이 같으면 스쿼시인지 알 수 없다. 이때 부모가 2개면 참이다. 부모가 1개면 병합 커밋의 변경 파일이 개수와 파일마다의 이름, 옛 이름, 더한 줄 수, 지운 줄 수까지 PR 전체와 같을 때만 스쿼시로 보고 참이다.
 
 만드는 순서는 아래와 같다.
 
@@ -4065,7 +4065,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 4. PR이 정확한 역인지 비교한다. 기본 브랜치 끝에 병합의 역을 적용한 트리와 PR head의 트리가 같아야 `exact`다. PR head나 기본 브랜치가 바뀌면 다시 비교한다. 비교한 두 SHA를 함께 저장한다. PR을 만든 뒤 기본 브랜치에 커밋이 더해지면 관계없는 변경이어도 `different`가 된다.
    - **읽는 방법.** 병합 커밋, 그 첫 번째 부모, 기본 브랜치 끝, PR head의 파일 목록(경로, 모드, 객체 id)을 `gh api`의 읽기로 얻는다. `git fetch`는 쓰지 않고 프로젝트의 `.git`에 아무것도 쓰지 않는다.
    - **계산.** 병합이 바꾸지 않은 경로는 기본 브랜치 끝의 값이어야 한다. 병합이 바꾼 경로는 기본 브랜치 끝이 병합 커밋과 같을 때 첫 번째 부모의 값이어야 한다. 병합이 바꾼 경로를 뒤의 커밋이 또 바꿨으면 계산하지 않고 `pending`이다.
-   - **순서.** PR의 `mergeable`이 `CONFLICTING`이면 `conflict`다. 다음으로 하나라도 읽지 못했거나 목록이 잘렸거나(`truncated`) 계산하지 못하면 `pending`이다. 그다음 모든 경로가 같으면 `exact`, 아니면 `different`다.
+   - **순서.** PR의 `mergeable`이 `CONFLICTING`이면 `conflict`다. 다음으로 하나라도 읽지 못했거나, 목록이 잘렸거나(`truncated`), 계산하지 못하거나, 병합 커밋 하나가 PR 전체라는 증거(`multi_commit_rebase`의 판정)가 없으면 `pending`이다. 그다음 모든 경로가 같으면 `exact`, 아니면 `different`다.
 5. `exact`일 때만 INBOX에 "되돌리기 준비됨"(`pr_review`)을 올린다. 그 밖의 `different`, `conflict`, `pending`은 사람 확인(`message`)이다. `exact`였다가 바뀌거나 PR이 닫히면 "되돌리기 준비됨"을 그 pass에서 사람 확인으로 바꾼다. INBOX는 지금처럼 항목마다 한 줄이고, 비교 결과가 바뀌면 그 줄을 바꾼다. 항목이 끝나면 닫는다.
 6. 병합과 초안 해제는 사람이 한다. 사람이 PR을 닫으면 `revert_closed`다. 항목이 끝나기 전에 다시 열면 같은 PR을 이어 본다. 닫힌 PR 대신 새 PR을 만들지 않는다.
 
@@ -4255,6 +4255,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-22 · #2587 (#2586) 프로바이더 설명자 필드와 새 프로바이더의 한 번 채움
 
 클라이언트와 서버가 프로바이더 이름으로 차이를 판단하던 문제를 막는다. §28.1에 스냅샷의 새 필드 이름과 뜻을 정했다. 기존 필드와 `capabilities.schema`(`1`)는 바꾸지 않는다. §30.4에 새로 등록된 프로바이더를 허용 목록에 한 번만 넣는 규칙을 추가했다. 이전 규칙은 `providers.allowlist`가 이미 있는 설치에 새 프로바이더를 넣지 않아, 새 프로바이더가 `409 model_not_allowed`에 갇혔다. 적용 대상은 `af-policy`(등록부), `af-desk-db`(`settings.rs`, `write.rs`), `af-desk-server`(`providers/`, `model_discovery.rs`)다. 이 필드를 쓰도록 소비처를 바꾸는 일은 `#2586`의 다른 패키지가 맡는다.
+
+### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
+
+`§52.4`의 `multi_commit_rebase`에 병합 커밋의 제목, 파일의 옛 이름, 파일 수를 더하고, 비교도 같은 증거가 없으면 `pending`으로 두게 했다. 이름이 바뀐 파일의 옛 이름을 읽지 못하면 파일을 다 읽지 못한 것으로 본다. 파일 이름과 줄 수만 보면 rebase 병합의 마지막 커밋이 PR 전체처럼 보일 수 있기 때문이다. 되돌리기 PR을 만들지 않고 사람이 확인하는 경우만 늘어난다. 권한과 자동 동작은 늘지 않는다.
 
 ### 2026-12-22 · #2566 배포 뒤 문제 감지와 되돌리기 계약
 
