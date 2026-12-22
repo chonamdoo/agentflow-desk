@@ -5315,7 +5315,6 @@ impl ThreadPane {
             return;
         }
         if !self.can_send() {
-            self.explain_offline_send(cx);
             return;
         }
         let draft_text = self.composer.text().to_string();

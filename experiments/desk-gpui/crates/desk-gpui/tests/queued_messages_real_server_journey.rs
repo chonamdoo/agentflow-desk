@@ -16,12 +16,13 @@ use crate::backend::{BackendController, ConnectionMode};
 use crate::bench::BenchTracker;
 use crate::cli::Args;
 use crate::icons::DeskAssets;
+use crate::project_home_confirm::PreSendReadiness;
 use crate::scenarios::session_question_answer_real_server_journey::{
     HOST_TOKEN, Journey, draw_window, http_json, make_temp_dir, seed_settings,
     start_isolated_server, wait_for,
 };
 use crate::thread_pane::ThreadRoleKind;
-use crate::thread_pane::unsent_message::{SEND_OFFLINE_KO, UnsentMessage, UnsentState};
+use crate::thread_pane::unsent_message::{UnsentMessage, UnsentState};
 use crate::{CenterMode, DeskApp, build_app_keybindings, platform_titlebar_options};
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -561,8 +562,15 @@ impl Stage<'_> {
     }
 }
 
+fn connect_again(backend: &BackendController, world: &World) -> Result<(), String> {
+    let config = DeskConfig::new(&world.base_url, HOST_TOKEN).map_err(|err| err.to_string())?;
+    backend.connect_client(DeskClient::new(config).map_err(|err| err.to_string())?);
+    Ok(())
+}
+
 async fn words_sent_while_answering_wait_and_go_in_order(
     stage: &mut Stage<'_>,
+    backend: &BackendController,
     world: &World,
 ) -> Result<(), String> {
     let talk = &world.talks[0];
@@ -610,6 +618,15 @@ async fn words_sent_while_answering_wait_and_go_in_order(
     stage
         .until("the messages after coming back", |app, cx| {
             waiting(app, cx) == both
+        })
+        .await?;
+
+    let before = stage.read(|app, cx| app.thread_pane.read(cx).send_connection())?;
+    connect_again(backend, world)?;
+    stage
+        .until("the messages after connecting again", |app, cx| {
+            let now = app.thread_pane.read(cx).send_connection();
+            now.is_some() && now != before && waiting(app, cx) == both
         })
         .await?;
 
@@ -888,22 +905,24 @@ async fn a_lost_connection_keeps_the_draft(
     stage.capture("queue-8-server-gone")?;
 
     stage.type_draft(text)?;
-    let config = DeskConfig::new(&world.base_url, HOST_TOKEN).map_err(|err| err.to_string())?;
-    backend.connect_client(DeskClient::new(config).map_err(|err| err.to_string())?);
+    connect_again(backend, world)?;
     stage
         .until("the app connecting again", |app, cx| {
             app.thread_pane.read(cx).send_connection().is_none()
         })
         .await?;
     stage.press_enter()?;
-    let (draft, reason) = stage.read(|app, cx| {
-        let pane = app.thread_pane.read(cx);
-        (pane.composer.text().to_string(), pane.error_message.clone())
+    let (draft, readiness) = stage.read(|app, cx| {
+        (
+            app.thread_pane.read(cx).composer.text().to_string(),
+            *app.pre_send_readiness_slot.lock().unwrap(),
+        )
     })?;
     check(
-        draft == text && reason.as_deref() == Some(SEND_OFFLINE_KO),
-        &format!("the draft and the reason must stay: {draft:?} {reason:?}"),
+        draft == text && readiness == PreSendReadiness::BlockedOffline,
+        &format!("the draft and the reason must stay: {draft:?} {readiness:?}"),
     )?;
+    stage.shows(&["오프라인 상태예요. 다시 연결한 뒤 보내 주세요."], &[])?;
     stage.capture("queue-9-reconnecting")
 }
 
@@ -919,7 +938,7 @@ async fn run_journey(
             !app.projects.is_empty() && app.thread_pane.read(cx).displayed_session_id.is_some()
         })
         .await?;
-    words_sent_while_answering_wait_and_go_in_order(stage, world).await?;
+    words_sent_while_answering_wait_and_go_in_order(stage, backend, world).await?;
     passed("wait and go in order");
     a_waiting_message_can_be_cancelled(stage, world).await?;
     passed("cancel");

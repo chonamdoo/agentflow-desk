@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use desk_protocol::{QueuedMessage, SessionSnapshot};
+use desk_protocol::{SessionSnapshot, transcript::QueuedMessage};
 use gpui::{AppContext, Context, IntoElement};
 use serde_json::{Value, json};
 

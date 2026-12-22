@@ -40,11 +40,6 @@ unicode-width = "0.2"
 signal-hook = "0.4"
 
 [[test]]
-name = "queued_messages_real_server_journey"
-path = "tests/entrypoints/run_queued_messages_real_server_journey.rs"
-harness = false
-
-[[test]]
 name = "session_question_answer_real_server_journey"
 path = "tests/entrypoints/run_session_question_answer_real_server_journey.rs"
 harness = false
@@ -167,6 +162,11 @@ harness = false
 [[test]]
 name = "genui_thread_g57_real_server"
 path = "tests/entrypoints/run_genui_thread_g57_real_server.rs"
+harness = false
+
+[[test]]
+name = "queued_messages_real_server_journey"
+path = "tests/entrypoints/run_queued_messages_real_server_journey.rs"
 harness = false
 
 [[test]]

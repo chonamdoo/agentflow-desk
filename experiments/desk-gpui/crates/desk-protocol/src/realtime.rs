@@ -1601,6 +1601,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_change_in_the_waiting_messages_reloads_the_conversation() {
+        for event_type in ["message.queued", "message.dequeued", "message.edited"] {
+            let raw = RawEventEnvelope {
+                seq: 89,
+                session_id: Some("sess-1".into()),
+                event_type: event_type.into(),
+                payload: serde_json::json!({"sessionId": "sess-1", "messageId": "turn-42"}),
+                ts: String::new(),
+            };
+            assert_eq!(transcript_session_id(&raw), Some("sess-1"));
+        }
+    }
+
+    #[test]
     fn classifies_private_personal_assist_notices() {
         for (kind, seq, expected) in [
             (
@@ -1725,20 +1739,6 @@ mod tests {
             parse_bot_browser_ws_event(&wall_ev),
             Some(RealtimeNotice::BotBrowserWall(w)) if w.wall_kind == "captcha"
         ));
-    }
-
-    #[test]
-    fn a_change_in_the_waiting_messages_reloads_the_conversation() {
-        for event_type in ["message.queued", "message.dequeued", "message.edited"] {
-            let raw = RawEventEnvelope {
-                seq: 89,
-                session_id: Some("sess-1".into()),
-                event_type: event_type.into(),
-                payload: serde_json::json!({"sessionId": "sess-1", "messageId": "turn-42"}),
-                ts: String::new(),
-            };
-            assert_eq!(transcript_session_id(&raw), Some("sess-1"));
-        }
     }
 
     #[test]

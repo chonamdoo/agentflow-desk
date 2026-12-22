@@ -1,15 +1,12 @@
 use super::*;
 use crate::backend::sanitize_user_prompt;
 use crate::ui_components::render_secondary_button;
+use desk_protocol::transcript::QueuedMessage;
 use desk_protocol::{
-    DeskClient, Item, ItemRecord, ItemStatus, QueuedMessage, SessionSnapshot, SessionStatus,
-    TurnStatus,
+    DeskClient, Item, ItemRecord, ItemStatus, SessionSnapshot, SessionStatus, TurnStatus,
 };
 
 pub type CancelQueuedHandler = Arc<dyn Fn(String, String) + Send + Sync>;
-
-pub(crate) const SEND_OFFLINE_KO: &str =
-    "서버에 연결되지 않아 보내지 못했어요. 쓴 글은 그대로 있어요.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsentState {
@@ -252,15 +249,6 @@ impl ThreadPane {
                 Some((entry.intent.content.text.to_string(), reason))
             })
             .collect()
-    }
-
-    pub(super) fn explain_offline_send(&mut self, cx: &mut Context<Self>) {
-        let has_draft =
-            !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty();
-        if has_draft && self.send_connection().is_none() {
-            self.error_message = Some(SEND_OFFLINE_KO.to_string());
-            cx.notify();
-        }
     }
 }
 
