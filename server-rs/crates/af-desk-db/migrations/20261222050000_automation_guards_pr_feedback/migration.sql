@@ -1,5 +1,5 @@
 ALTER TABLE `automation_runs` ADD COLUMN `admission_state` text NOT NULL DEFAULT 'reserved' CHECK (`admission_state` IN ('waiting', 'reserved', 'released'));--> statement-breakpoint
-UPDATE `automation_runs` SET `admission_state` = 'waiting' WHERE `status` = 'queued' AND `session_id` IS NULL;--> statement-breakpoint
+UPDATE `automation_runs` SET `admission_state` = 'waiting' WHERE `status` = 'queued';--> statement-breakpoint
 ALTER TABLE `automation_runs` ADD COLUMN `slot_started_at_ms` integer;--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS `automation_runs_guard_admission` ON `automation_runs` (`automation_id`, `status`, `started_at`);--> statement-breakpoint
 CREATE TABLE IF NOT EXISTS `automation_schedule_cursors` (

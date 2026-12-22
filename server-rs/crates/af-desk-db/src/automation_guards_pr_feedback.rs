@@ -999,20 +999,31 @@ impl AutomationGuardAdmissionStore for DeskDb {
                     ))
                 })?;
 
-                let mut to_release: Vec<(String, String, &'static str, bool)> = Vec::new();
+                let mut candidates = Vec::new();
                 for row in rows {
-                    let (
-                        run_id,
-                        run_auto_id,
-                        slot_started_at_ms,
-                        started_at,
-                        run_session_id,
-                        sess_status,
-                        sess_archived_at,
-                        sess_ended_at,
-                    ) = row?;
+                    candidates.push(row?);
+                }
+                drop(stmt);
 
-                    if run_session_id.is_some() {
+                let mut to_release: Vec<(String, String, &'static str, bool)> = Vec::new();
+                for (
+                    run_id,
+                    run_auto_id,
+                    slot_started_at_ms,
+                    started_at,
+                    run_session_id,
+                    sess_status,
+                    sess_archived_at,
+                    sess_ended_at,
+                ) in candidates
+                {
+                    let started_ms = slot_started_at_ms.or_else(|| {
+                        DateTime::parse_from_rfc3339(&started_at)
+                            .ok()
+                            .map(|dt| dt.timestamp_millis())
+                    });
+
+                    if let Some(sid) = run_session_id.as_deref() {
                         let is_terminal = sess_status.is_none()
                             || sess_archived_at.is_some()
                             || sess_ended_at.is_some()
@@ -1027,20 +1038,44 @@ impl AutomationGuardAdmissionStore for DeskDb {
                                 _ => "cancelled",
                             };
                             to_release.push((run_id, run_auto_id, next_status, true));
+                            continue;
+                        }
+                        if matches!(sess_status.as_deref(), Some("idle" | "interrupted"))
+                            && started_ms.is_some_and(|ms| ms <= stale_before_ms)
+                        {
+                            let open_turns: i64 = tx.query_row(
+                                "SELECT COUNT(*) FROM turns
+                                 WHERE session_id = ?1
+                                   AND status IN ('running', 'starting', 'queued')",
+                                [sid],
+                                |row| row.get(0),
+                            )?;
+                            if open_turns == 0 {
+                                let last_turn_status: Option<String> = tx
+                                    .query_row(
+                                        "SELECT status FROM turns
+                                         WHERE session_id = ?1
+                                         ORDER BY rowid DESC
+                                         LIMIT 1",
+                                        [sid],
+                                        |row| row.get(0),
+                                    )
+                                    .optional()?;
+                                let next_status = match last_turn_status.as_deref() {
+                                    Some("completed") => "completed",
+                                    Some("failed") => "failed",
+                                    _ => "cancelled",
+                                };
+                                to_release.push((run_id, run_auto_id, next_status, true));
+                            }
                         }
                         continue;
                     }
 
-                    let started_ms = slot_started_at_ms.or_else(|| {
-                        DateTime::parse_from_rfc3339(&started_at)
-                            .ok()
-                            .map(|dt| dt.timestamp_millis())
-                    });
                     if started_ms.is_some_and(|ms| ms <= stale_before_ms) {
                         to_release.push((run_id, run_auto_id, "cancelled", false));
                     }
                 }
-                drop(stmt);
 
                 let mut released_run_ids = Vec::with_capacity(to_release.len());
                 let mut terminal_session_released = 0_usize;
@@ -1432,7 +1467,7 @@ impl SessionPrFeedbackStore for DeskDb {
                 }
 
                 let notification_count: i64 = tx.query_row(
-                    "SELECT COUNT(DISTINCT head_sha)
+                    "SELECT COUNT(*)
                      FROM session_pr_feedback_deliveries
                      WHERE repository = ?1 AND pr_number = ?2",
                     params![&repository, pr_number],
@@ -1569,27 +1604,13 @@ impl SessionPrFeedbackStore for DeskDb {
                     });
                 }
 
-                let head_already_counted: Option<i64> = tx
-                    .query_row(
-                        "SELECT 1
-                         FROM session_pr_feedback_deliveries
-                         WHERE repository = ?1 AND pr_number = ?2 AND head_sha = ?3
-                         LIMIT 1",
-                        params![&repository, pr_number, head_sha],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                let next_count = if head_already_counted.is_some() {
-                    notification_count
-                } else {
-                    if notification_count >= limit {
-                        return Ok(SessionPrFeedbackOutcome::CapReached {
-                            notification_count,
-                            limit,
-                        });
-                    }
-                    notification_count + 1
-                };
+                if notification_count >= limit {
+                    return Ok(SessionPrFeedbackOutcome::CapReached {
+                        notification_count,
+                        limit,
+                    });
+                }
+                let next_count = notification_count + 1;
 
                 let inbox_item_id = new_uuid();
                 tx.execute(
@@ -2396,6 +2417,29 @@ mod automation_guards_pr_feedback_tests {
         })
         .expect("bind second session same pr");
 
+        let capped_same_head = db
+            .record_session_pr_feedback_once(&SessionPrFeedbackInput {
+                session_id: "s-pr-2",
+                repository: "Owner/Repo",
+                pr_number: 42,
+                head_sha: "sha-1",
+                category: SessionPrFeedbackCategory::CiFailure,
+                project_id: Some("p1"),
+                title: "Second session same HEAD",
+                body: None,
+                pr_json: &pr_json,
+                summary_json: &json!({ "sha": "sha-1", "session": "s-pr-2" }),
+                max_notifications_per_pr: Some(10),
+            })
+            .expect("capped same head across sessions");
+        assert_eq!(
+            capped_same_head,
+            SessionPrFeedbackOutcome::CapReached {
+                notification_count: 3,
+                limit: 3,
+            }
+        );
+
         let capped = db
             .record_session_pr_feedback_once(&SessionPrFeedbackInput {
                 session_id: "s-pr-2",
@@ -2576,7 +2620,7 @@ mod automation_guards_pr_feedback_tests {
                             id, automation_id, project_id, status, triggered_by, started_by,
                             purpose, work_key, scope, session_id, started_at
                          ) VALUES ('legacy-wait', 'a-legacy', 'p1', 'queued', 'manual', '{\"kind\":\"user\"}',
-                                   'Legacy wait', 'wk:legacy', '{\"projectId\":\"p1\"}', NULL, '2026-12-22T01:00:00Z')",
+                                   'Legacy wait', 'wk:legacy', '{\"projectId\":\"p1\"}', 's-legacy-wait', '2026-12-22T01:00:00Z')",
                         [],
                     )?;
                     Ok(())
@@ -2597,6 +2641,21 @@ mod automation_guards_pr_feedback_tests {
             })
             .expect("read backfilled state");
         assert_eq!(backfilled_state, AUTOMATION_ADMISSION_WAITING);
+
+        let created_wait = db
+            .create_automation_run("a-legacy", Some("p1"))
+            .expect("create legacy queued run");
+        let created_wait_state: String = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT admission_state FROM automation_runs WHERE id = ?1",
+                    [&created_wait.id],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read created wait state");
+        assert_eq!(created_wait_state, AUTOMATION_ADMISSION_WAITING);
 
         let now_ms = Utc
             .with_ymd_and_hms(2026, 12, 22, 10, 0, 0)
@@ -2791,6 +2850,93 @@ mod automation_guards_pr_feedback_tests {
 
         let _ = db.close();
         drop(db);
+
+        let boot_dir = temp_db_dir("boot-recovery");
+        let boot_db_path = boot_dir.join("agentflow.db");
+        let boot_run_id = {
+            let boot_db = DeskDb::open(&boot_db_path, Some(&all_mig_dir)).expect("open boot db");
+            seed_automation(&boot_db, "a-boot", true, Some("wk:boot"));
+            seed_session(&boot_db, "s-boot", "p1");
+            boot_db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "INSERT INTO threads (session_id, id, created_at) VALUES ('s-boot', 'th-boot', '2026-12-22T10:00:00Z')",
+                        [],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES ('s-boot', 'tu-boot', 'th-boot', 'running', '2026-12-22T10:00:01Z')",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .expect("seed running turn");
+            let mut boot_req = base_admission_req("a-boot", now_ms);
+            boot_req.max_concurrent = 1;
+            boot_req.max_per_day = Some(1);
+            boot_req.session_id = Some("s-boot");
+            let rid = match boot_db
+                .try_admit_automation_run(&boot_req)
+                .expect("admit boot run")
+            {
+                AutomationAdmissionOutcome::Admitted { run_id, .. } => run_id,
+                other => panic!("expected boot admitted, got {other:?}"),
+            };
+            boot_db
+                .update_automation_run_state(&rid, "running", Some("s-boot"), None, false)
+                .expect("mark running");
+            boot_db.close().expect("close before simulated crash");
+            rid
+        };
+
+        let reopened_db =
+            DeskDb::open(&boot_db_path, Some(&all_mig_dir)).expect("reopen triggers boot recovery");
+        let sess_after_boot: String = reopened_db
+            .with_conn(|conn| {
+                conn.query_row("SELECT status FROM sessions WHERE id = 's-boot'", [], |r| {
+                    r.get(0)
+                })
+                .map_err(Into::into)
+            })
+            .expect("read s-boot status");
+        assert!(
+            matches!(sess_after_boot.as_str(), "idle" | "interrupted"),
+            "expected idle/interrupted after boot recovery, got {sess_after_boot}"
+        );
+
+        let boot_release = reopened_db
+            .release_stale_automation_reservations(Some("a-boot"), now_ms, now_ms + 601_000)
+            .expect("release stale idle session run after boot");
+        assert_eq!(boot_release.terminal_session_released, 1);
+        assert_eq!(boot_release.released_run_ids, vec![boot_run_id.clone()]);
+
+        let mut boot_day_cap = base_admission_req("a-boot", now_ms + 602_000);
+        boot_day_cap.max_concurrent = 1;
+        boot_day_cap.max_per_day = Some(1);
+        assert!(matches!(
+            reopened_db
+                .try_admit_automation_run(&boot_day_cap)
+                .expect("maxPerDay retains started recovered run"),
+            AutomationAdmissionOutcome::Denied(AutomationAdmissionAudit {
+                reason: AutomationGuardDenyReason::MaxPerDay,
+                limit: Some(1),
+                observed: Some(1),
+                ..
+            })
+        ));
+
+        let mut next_boot_req = base_admission_req("a-boot", now_ms + 603_000);
+        next_boot_req.max_concurrent = 1;
+        next_boot_req.max_per_day = None;
+        assert!(matches!(
+            reopened_db
+                .try_admit_automation_run(&next_boot_req)
+                .expect("maxConcurrent unblocked after boot recovery"),
+            AutomationAdmissionOutcome::Admitted { .. }
+        ));
+
+        let _ = reopened_db.close();
+        drop(reopened_db);
+        let _ = fs::remove_dir_all(&boot_dir);
         let _ = fs::remove_dir_all(&temp);
     }
 }
