@@ -617,6 +617,10 @@ export const enPages = {
   "thread.archivedReadonly":
     "This chat is archived, so you can only read it. Unarchive it to keep writing.",
   "thread.archivedRole": "This chat is archived, so you can only read it.",
+  "thread.archivedSend": "This chat was archived in the meantime.",
+  "thread.archivedDraft": "What you were writing is still here.",
+  "thread.copyDraft": "Copy what I wrote",
+  "thread.draftCopied": "Copied what you wrote",
   "thread.openCurrent": "Open the current one",
   "thread.openCurrentPm": "Open the current PM chat",
   "thread.unarchiveNamed": "Unarchive {title}",

@@ -14,9 +14,12 @@ import { WorkPanel } from "@/components/work/work-panel";
 import { WorkRequests } from "@/components/work/work-request";
 import { WorkSessionHeader } from "@/components/work/work-session";
 import type { CodeDenClient } from "@/lib/api";
+import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
+import { createAppQueryClient } from "@/lib/app-query-client";
 import { type MessageParams, translate } from "@/lib/i18n";
 import { useWorkBoard } from "@/lib/work-tasks";
+import { getDraft, useComposerStore } from "@/stores/composer";
 import { useLocaleStore } from "@/stores/locale";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { renderWithClient } from "./utils";
@@ -203,5 +206,35 @@ describe("the archived list", () => {
         .getAllByRole("button", { name: /보관 해제$/ })
         .map((b) => b.getAttribute("aria-label")),
     ).toEqual([t("thread.unarchiveNamed", { title: "agent" })]);
+  });
+
+  it("keeps what was being written when the server says the chat was archived meanwhile", async () => {
+    const client = createMockClient();
+    const live = (await client.getSnapshot()).sessions.find(
+      (s) =>
+        s.role === "agent" &&
+        s.projectId &&
+        !s.archivedAt &&
+        s.status !== "running" &&
+        s.status !== "waiting",
+    ) as Session;
+    const queryClient = createAppQueryClient();
+    vi.spyOn(client, "sendMessage").mockImplementation(async () => {
+      await archive(client, (s) => s.id === live.id);
+      throw new ApiRequestError(409, "session_archived", `Session ${live.id} is archived`);
+    });
+    const failed = vi.spyOn(toast, "error");
+    renderWithClient(<ThreadView sessionId={live.id} />, client, {
+      withRouter: true,
+      queryClient,
+    });
+    const box = await screen.findByRole("combobox", { name: "메시지" });
+    fireEvent.change(box, { target: { value: "아직 안 보낸 글" } });
+    fireEvent.click(screen.getByRole("button", { name: "전송" }));
+    const notice = await screen.findByTestId("archived-notice");
+    expect(notice.textContent).toContain("쓰던 글이 남아 있어요.");
+    expect(screen.queryByRole("combobox", { name: "메시지" })).toBeNull();
+    expect(getDraft(useComposerStore.getState(), live.id).text).toBe("아직 안 보낸 글");
+    expect(failed.mock.calls[0]?.[1]).toEqual({ description: "그사이 보관된 대화예요." });
   });
 });

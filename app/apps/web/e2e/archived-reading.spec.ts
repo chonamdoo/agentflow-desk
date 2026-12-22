@@ -94,3 +94,63 @@ test("an archived chat is read-only, comes back when asked, and keeps the work l
     await server.stop();
   }
 });
+
+test("a message sent just after another window archived the chat is kept", async ({
+  page,
+}, info) => {
+  const server = await startWorkTasksServer();
+  try {
+    const headers = { authorization: `Bearer ${server.token}` };
+    const api = async (method: string, path: string, data?: unknown) => {
+      const res = await page.request.fetch(`${server.url}/api${path}`, { method, headers, data });
+      expect(res.ok(), `${method} ${path}: ${await res.text()}`).toBe(true);
+      return res.json();
+    };
+    await api("POST", "/setup/complete", {});
+    await api("PATCH", "/settings", { appearance: { language: "ko" } });
+    const { project } = await api("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const { sessionId } = await api("POST", "/sessions", {
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      purpose: "회의록 정리",
+      workKey: "task:archived-elsewhere",
+    });
+    let quiet = false;
+    await page.routeWebSocket(/\/ws(\?|$)/, (socket) => {
+      const upstream = socket.connectToServer();
+      upstream.onMessage((message) => {
+        if (!quiet) socket.send(message);
+      });
+    });
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/sessions/${sessionId}`);
+    const message = page.getByRole("combobox", { name: "메시지" });
+    await expect(message).toBeEnabled();
+    quiet = true;
+    await api("POST", `/sessions/${sessionId}/archive`, {});
+    await message.fill("아직 안 보낸 글");
+    const answered = page.waitForResponse(`**/api/sessions/${sessionId}/messages`);
+    await page.getByRole("button", { name: "전송", exact: true }).click();
+    const refused = await answered;
+    expect(refused.status()).toBe(409);
+    expect((await refused.json()).error.code).toBe("session_archived");
+    const notice = page.getByTestId("archived-notice");
+    await expect(notice).toContainText("쓰던 글이 남아 있어요.");
+    await expect(message).toHaveCount(0);
+    await expect(page.getByText("그사이 보관된 대화예요.")).toBeVisible();
+    await page.screenshot({ path: info.outputPath("refused.png") });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(notice.getByRole("button", { name: "쓰던 글 복사" })).toBeInViewport({ ratio: 1 });
+    await expect(notice.getByRole("button", { name: "보관 해제" })).toBeInViewport({ ratio: 1 });
+    await page.screenshot({ path: info.outputPath("refused-narrow.png"), animations: "disabled" });
+    quiet = false;
+    await notice.getByRole("button", { name: "보관 해제" }).click();
+    await expect(message).toHaveValue("아직 안 보낸 글");
+    expect((await api("GET", `/sessions/${sessionId}`)).turns).toHaveLength(0);
+  } finally {
+    await server.stop();
+  }
+});

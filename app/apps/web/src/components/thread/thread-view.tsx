@@ -25,6 +25,7 @@ import {
   useSnapshotData,
   useTranscript,
 } from "@/lib/queries";
+import { sendErrorText } from "@/lib/send-to-session";
 import { checksRunning } from "@/lib/transcript/checks";
 import { activeTurn, hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { latestFollowups } from "@/lib/transcript/timeline";
@@ -66,7 +67,7 @@ function FollowupChips({
       }
       return client.sendMessage(sessionId, { text: prompt }, "send");
     },
-    onError: (e) => toast.error(t("role.sendError"), { description: e.message }),
+    onError: (e) => toast.error(t("role.sendError"), { description: sendErrorText(e, t) }),
     onSettled: () => {
       sendInFlightRef.current = false;
     },

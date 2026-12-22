@@ -18,9 +18,10 @@ import { createMockClient } from "@/lib/api/mock";
 export function renderWithClient(
   ui: ReactElement,
   client: CodeDenClient = createMockClient(),
-  opts: { withRouter?: boolean } = {},
+  opts: { withRouter?: boolean; queryClient?: QueryClient } = {},
 ) {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const queryClient =
+    opts.queryClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const content = opts.withRouter ? (
     <RouterProvider
       router={createRouter({

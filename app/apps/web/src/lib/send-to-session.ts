@@ -1,6 +1,7 @@
 import type { MaterialRef, Session, UserInputInit } from "@codeden/contracts";
 import type { CodeDenClient, SendMode } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
+import type { MessageKey } from "@/lib/i18n";
 
 export async function sendToSession(
   client: CodeDenClient,
@@ -26,3 +27,11 @@ export async function sendToSession(
     mode === "steer" ? "steer" : "queue",
   );
 }
+
+const ARCHIVED_CODES = new Set(["session_archived", "role_session_archived"]);
+
+export const isArchivedRefusal = (error: unknown): boolean =>
+  error instanceof ApiRequestError && error.status === 409 && ARCHIVED_CODES.has(error.code);
+
+export const sendErrorText = (error: Error, t: (key: MessageKey) => string): string =>
+  isArchivedRefusal(error) ? t("thread.archivedSend") : error.message;

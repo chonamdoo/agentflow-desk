@@ -24,7 +24,7 @@ import {
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
 import { useProjectArchived, useSnapshotData } from "@/lib/queries";
-import { sendToSession } from "@/lib/send-to-session";
+import { sendErrorText, sendToSession } from "@/lib/send-to-session";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { parseSplitDraft, splitRequest, workTasksAvailable } from "@/lib/work-tasks";
@@ -470,7 +470,7 @@ export function SessionComposer({
       if (epoch !== getComposerDraftAuthEpoch()) return;
       if (!deferClear) restore?.(e);
       onSendErrorRef.current?.(e);
-      toast.error(t("role.sendError"), { description: e.message });
+      toast.error(t("role.sendError"), { description: sendErrorText(e, t) });
     },
     onSettled: (_d, _e, { sessionId: targetSessionId }) => {
       inFlightSendSessionsRef.current.delete(targetSessionId);
