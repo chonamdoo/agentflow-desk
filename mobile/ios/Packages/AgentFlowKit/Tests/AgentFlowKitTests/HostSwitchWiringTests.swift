@@ -181,6 +181,22 @@ final class HostSwitchWiringTests: XCTestCase {
         XCTAssertNil(stores.qa.state.resumeAnchor, line: line)
     }
 
+    func testRequestsQueuedForTheOldComputerAreNotSentToTheNextOne() async throws {
+        for switches in [false, true] {
+            let (desk, studio) = try await prepare()
+            let stores = AppStores(receivesSystemNotifications: false)
+            let vpn = stores.connection.state.vpnStatus
+            stores.connection.send(.loaded(profiles: [desk.profile, studio], activeId: desk.profile.id, vpn: vpn))
+            stores.bots.send(.load)
+            stores.roomDetail.send(.open(roomId: "r-desk"))
+            if switches { stores.connection.send(.loaded(profiles: [desk.profile, studio], activeId: studio.id, vpn: vpn)) }
+            try await Task.sleep(for: .milliseconds(300))
+            for route in ["GET /api/bots/rooms", "GET /api/bots/rooms/r-desk"] {
+                XCTAssertEqual(desk.server.requests(route).count, switches ? 0 : 1, route)
+            }
+        }
+    }
+
     func testNoComputerAnswerIsDroppedAfterAComputerCameAndWent() throws {
         let desk = try ScreenActionDesk.host("desk")
         let reducer = ConnectionReducer()
