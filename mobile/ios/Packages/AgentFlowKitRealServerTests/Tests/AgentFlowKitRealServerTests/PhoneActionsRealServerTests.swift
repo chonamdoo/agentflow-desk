@@ -585,9 +585,9 @@ final class PhoneActionsRealServerTests: XCTestCase {
             coldRouter.homePath = [.botThread(botId: "linked", botName: "봇 대화", runId: nil)]
             try await wait("봇 목록보다 먼저 연 봇 화면의 이름") {
                 coldStores.bots.state.bots.contains { $0.id == "linked" }
-                    && self.labels(in: coldWindow).contains("\(botName)에게 말하기")
+                    && self.labels(in: coldWindow).contains("\(botName)에게 메시지 입력…")
             }
-            XCTAssertFalse(labels(in: coldWindow).contains("봇 대화에게 말하기"))
+            XCTAssertFalse(labels(in: coldWindow).contains("봇 대화에게 메시지 입력…"))
         }
     }
 
