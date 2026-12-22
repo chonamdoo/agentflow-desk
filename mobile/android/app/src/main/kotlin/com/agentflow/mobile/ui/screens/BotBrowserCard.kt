@@ -500,7 +500,7 @@ private fun BotBrowserWallCard(
                 )
             }
             Text(
-                text = "직접 확인이 필요합니다. 자동 우회는 수행하지 않습니다.",
+                text = BotBrowserWallAlert.GUIDE_KO,
                 style = MaterialTheme.typography.bodyMedium,
                 color = tokens.fg2,
             )
@@ -516,12 +516,6 @@ private fun BotBrowserWallCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
-                SecondaryActionButton(
-                    label = BotBrowserWallAlert.LATER_LABEL_KO,
-                    onClick = onLater,
-                    enabled = !isResolving,
-                    modifier = Modifier.weight(1f),
-                )
                 if (canResolve) {
                     SecondaryActionButton(
                         label = BotBrowserWallAlert.ABORT_LABEL_KO,
@@ -530,6 +524,12 @@ private fun BotBrowserWallCard(
                         modifier = Modifier.weight(1f),
                     )
                 }
+                SecondaryActionButton(
+                    label = BotBrowserWallAlert.LATER_LABEL_KO,
+                    onClick = onLater,
+                    enabled = !isResolving,
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
     }

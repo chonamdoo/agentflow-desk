@@ -129,6 +129,9 @@ data class BotBrowserWallAlert(
 
     companion object {
         const val HEADLINE_KO = "보안 확인이 필요해 브라우저 작업을 멈췄습니다"
+        const val GUIDE_KO =
+            "봇은 비밀번호를 입력하거나 보안 확인을 건너뛰지 않아요. " +
+                "로그인한 뒤 이 일을 이어서 하는 기능은 없어요. 그만두고 로그인이 필요 없는 방법으로 다시 시켜 주세요."
         const val ABORT_LABEL_KO = "그만두기"
         const val LATER_LABEL_KO = "나중에"
     }

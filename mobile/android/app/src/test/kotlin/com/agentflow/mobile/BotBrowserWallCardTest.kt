@@ -76,6 +76,7 @@ class BotBrowserWallCardTest {
     @Test
     fun givingUpCancelsTheRunInsteadOfRecordingItAsDone() {
         show(MobileScope.MOBILE_STANDARD)
+        compose.onNodeWithText("로그인한 뒤 이 일을 이어서 하는 기능은 없어요", substring = true).assertExists()
         compose.onNodeWithText("그만두기").performClick()
         assertEquals(listOf<Pair<String, String?>>("abort" to "run-1"), sent)
     }
