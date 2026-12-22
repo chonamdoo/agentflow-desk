@@ -61,13 +61,13 @@ fun BotParitySection(
     onClosePage: () -> Unit,
     onRevokePage: (String) -> Unit,
     onConfirmDashboard: (String) -> Unit,
-    onConfirmDecision: (String) -> Unit,
     onEditMemoryDraft: (BotMemoryDraft?) -> Unit,
     onSaveMemoryDraft: () -> Unit,
     onApproveMemory: (BotMemoryNote) -> Unit,
     onForgetMemory: (BotMemoryNote) -> Unit,
     onToggleChecklistItem: (String, Boolean, String?) -> Unit,
     onSelectChecklistBlock: (String) -> Unit = {},
+    onConfirmDecision: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var selectedTab by rememberSaveable(state.botId) { mutableStateOf(BotParityTab.DASHBOARD) }
