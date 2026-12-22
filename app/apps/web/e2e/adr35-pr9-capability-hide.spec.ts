@@ -298,6 +298,7 @@ test("ADR-0035 PR9: real af-desk-server capability flags decide which surfaces t
       const extendedGuards = page.getByTestId("automation-extended-guards");
       await expect(extendedGuards).toBeVisible();
       await expect(extendedGuards).toContainText(/UTC/);
+      await extendedGuards.scrollIntoViewIfNeeded();
       if (screenshotDir) {
         await page.screenshot({
           path: join(screenshotDir, "af-adr35-pr9-automations.png"),
