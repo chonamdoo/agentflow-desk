@@ -206,7 +206,24 @@ R5 때문에 필요한 GitHub 쓰기 하나와 계약 문구 전체는 C2 초안
 
 ## 7. 이슈
 
-이슈를 만든 뒤 번호를 적는다.
+상위 이슈는 [#2564](https://github.com/chonamdoo/agentflow-desk/issues/2564)다. 수락 조건과 명령은 각 이슈에 있다. 본문의 C1–C9, D1–D5는 아래 표의 순서대로다.
+
+| 이슈 | 내용 | 연결 범위 | 선행 |
+|---|---|---|---|
+| [#2565](https://github.com/chonamdoo/agentflow-desk/issues/2565) | 병합 커밋 저장 | 서버 안에서만 | 없음 |
+| [#2566](https://github.com/chonamdoo/agentflow-desk/issues/2566) | 고객 쪽 계약 | - | 없음 |
+| [#2567](https://github.com/chonamdoo/agentflow-desk/issues/2567) | 판정과 비교 | 서버 안에서만 | [#2566](https://github.com/chonamdoo/agentflow-desk/issues/2566) |
+| [#2568](https://github.com/chonamdoo/agentflow-desk/issues/2568) | 감시와 정지 | API까지 | [#2565](https://github.com/chonamdoo/agentflow-desk/issues/2565), [#2567](https://github.com/chonamdoo/agentflow-desk/issues/2567) |
+| [#2569](https://github.com/chonamdoo/agentflow-desk/issues/2569) | 되돌리기 PR | API까지, 모바일은 기존 알림 | [#2568](https://github.com/chonamdoo/agentflow-desk/issues/2568) |
+| [#2570](https://github.com/chonamdoo/agentflow-desk/issues/2570) | 배포 결과와 상태 확인 | API까지 | [#2568](https://github.com/chonamdoo/agentflow-desk/issues/2568) |
+| [#2571](https://github.com/chonamdoo/agentflow-desk/issues/2571) | Web | Web 화면 | [#2569](https://github.com/chonamdoo/agentflow-desk/issues/2569), [#2570](https://github.com/chonamdoo/agentflow-desk/issues/2570) |
+| [#2572](https://github.com/chonamdoo/agentflow-desk/issues/2572) | Mac | Mac 화면 | [#2569](https://github.com/chonamdoo/agentflow-desk/issues/2569) |
+| [#2573](https://github.com/chonamdoo/agentflow-desk/issues/2573) | 모바일 확인 | 기존 INBOX 확인 | [#2569](https://github.com/chonamdoo/agentflow-desk/issues/2569) |
+| [#2574](https://github.com/chonamdoo/agentflow-desk/issues/2574) | 모르는 DB 거절 | 서버 안에서만 | 없음 |
+| [#2575](https://github.com/chonamdoo/agentflow-desk/issues/2575) | Desk 쪽 계약 | - | 없음 |
+| [#2576](https://github.com/chonamdoo/agentflow-desk/issues/2576) | 배포와 복귀 명령 | 호스트 명령 | [#2574](https://github.com/chonamdoo/agentflow-desk/issues/2574), [#2575](https://github.com/chonamdoo/agentflow-desk/issues/2575) |
+| [#2577](https://github.com/chonamdoo/agentflow-desk/issues/2577) | 배포 결과 API | API까지 | [#2576](https://github.com/chonamdoo/agentflow-desk/issues/2576) |
+| [#2578](https://github.com/chonamdoo/agentflow-desk/issues/2578) | 배포 결과 화면 | Web 화면 | [#2577](https://github.com/chonamdoo/agentflow-desk/issues/2577) |
 
 ## 8. 남은 확인
 
