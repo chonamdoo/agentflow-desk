@@ -1662,17 +1662,14 @@ mod tests {
         fn insert_legacy_session(
             &self,
             id: &str,
-            project_id: Option<&str>,
             worktree_path: Option<&str>,
-            origin: &str,
-            retire_state: &str,
+            (origin, retire_state): (&str, &str),
             archived: bool,
             updated_at: &str,
             pr: Option<&str>,
         ) {
-            if let Some(pid) = project_id {
-                self.ensure_project(pid);
-            }
+            let project_id = "proj-a";
+            self.ensure_project(project_id);
             let archived_at = archived.then_some(updated_at);
             let status = if archived { "archived" } else { "idle" };
             let cwd = worktree_path.unwrap_or("/tmp");
@@ -2600,30 +2597,24 @@ mod tests {
         for i in 0..200 {
             fixture.insert_legacy_session(
                 &format!("ext-{i:03}"),
-                Some("proj-a"),
                 Some(&format!("/tmp/ext-{i}")),
-                "external",
-                "idle",
+                ("external", "idle"),
                 true,
                 "2026-01-01T00:00:00Z",
                 None,
             );
             fixture.insert_legacy_session(
                 &format!("unk-{i:03}"),
-                Some("proj-a"),
                 Some(&format!("/tmp/unk-{i}")),
-                "unknown",
-                "idle",
+                ("unknown", "idle"),
                 true,
                 "2026-01-01T00:00:00Z",
                 None,
             );
             fixture.insert_legacy_session(
                 &format!("live-{i:03}"),
-                Some("proj-a"),
                 Some(&format!("/tmp/live-{i}")),
-                "desk_created",
-                "idle",
+                ("desk_created", "idle"),
                 false,
                 "2026-01-01T00:00:00Z",
                 None,
@@ -2631,30 +2622,24 @@ mod tests {
         }
         fixture.insert_legacy_session(
             "miss-001",
-            Some("proj-a"),
             Some("/tmp/miss-1"),
-            "desk_created",
-            "missing",
+            ("desk_created", "missing"),
             true,
             "2026-01-01T00:00:00Z",
             None,
         );
         fixture.insert_legacy_session(
             "repl-001",
-            Some("proj-a"),
             Some("/tmp/repl-1"),
-            "desk_created",
-            "replaced",
+            ("desk_created", "replaced"),
             true,
             "2026-01-01T00:00:00Z",
             None,
         );
         fixture.insert_legacy_session(
             "target-ok",
-            Some("proj-a"),
             Some("/tmp/target-ok"),
-            "desk_created",
-            "idle",
+            ("desk_created", "idle"),
             true,
             "2026-01-02T00:00:00Z",
             None,
@@ -2674,10 +2659,8 @@ mod tests {
         for i in 0..205 {
             fixture.insert_legacy_session(
                 &format!("pr-{i:03}"),
-                Some("proj-a"),
                 Some(&format!("/tmp/pr-{i}")),
-                "desk_created",
-                "idle",
+                ("desk_created", "idle"),
                 true,
                 "2026-01-01T00:00:00Z",
                 Some(r#"{"state":"open"}"#),
@@ -2685,10 +2668,8 @@ mod tests {
         }
         fixture.insert_legacy_session(
             "eligible-after-pr",
-            Some("proj-a"),
             Some("/tmp/eligible"),
-            "desk_created",
-            "idle",
+            ("desk_created", "idle"),
             true,
             "2026-01-02T00:00:00Z",
             Some(r#"{"state":"merged"}"#),
@@ -2860,20 +2841,16 @@ mod tests {
         for i in 0..201 {
             fixture.insert_legacy_session(
                 &format!("open-pr-{i:03}"),
-                Some("proj-a"),
                 Some(&format!("/tmp/open-pr-{i}")),
-                "desk_created",
-                "idle",
+                ("desk_created", "idle"),
                 true,
                 "2026-01-01T00:00:00Z",
                 Some(r#"{"state":"open"}"#),
             );
             fixture.insert_legacy_session(
                 &format!("refused-{i:03}"),
-                Some("proj-a"),
                 Some(&format!("/tmp/refused-{i}")),
-                "desk_created",
-                "idle",
+                ("desk_created", "idle"),
                 true,
                 "2026-01-01T00:00:00Z",
                 None,
@@ -2881,10 +2858,8 @@ mod tests {
         }
         fixture.insert_legacy_session(
             "target-after-all",
-            Some("proj-a"),
             Some("/tmp/target-after-all"),
-            "desk_created",
-            "idle",
+            ("desk_created", "idle"),
             true,
             "2026-01-01T00:00:00Z",
             None,
@@ -3150,10 +3125,8 @@ mod tests {
         for id in ["drop-proj", "drop-wt", "set-af"] {
             fixture.insert_legacy_session(
                 id,
-                Some("proj-a"),
                 Some(&format!("/tmp/{id}")),
-                "desk_created",
-                "idle",
+                ("desk_created", "idle"),
                 true,
                 "2026-01-01T00:00:00Z",
                 None,
@@ -3161,10 +3134,8 @@ mod tests {
         }
         fixture.insert_legacy_session(
             "eligible-next",
-            Some("proj-a"),
             Some("/tmp/eligible-next"),
-            "desk_created",
-            "idle",
+            ("desk_created", "idle"),
             true,
             "2026-01-02T00:00:00Z",
             None,
@@ -3359,10 +3330,8 @@ mod tests {
         let id = "missing-no-fp";
         fixture.insert_legacy_session(
             id,
-            Some("proj-a"),
             Some(&fixture.root.join("gone").display().to_string()),
-            "external",
-            "idle",
+            ("external", "idle"),
             true,
             "2026-01-01T00:00:00Z",
             None,

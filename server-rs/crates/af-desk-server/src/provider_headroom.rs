@@ -1008,14 +1008,16 @@ mod tests {
         );
     }
 
-    fn base_two_provider_fixture() -> (
+    type TwoProviderFixture = (
         Vec<HeadroomProviderPolicy>,
         Vec<Value>,
         BTreeMap<String, AccountProbeSnapshot>,
         Vec<RateLimitWindowRecord>,
         HashMap<(String, String, String), WindowScopeMeta>,
         HashMap<String, (String, i64)>,
-    ) {
+    );
+
+    fn base_two_provider_fixture() -> TwoProviderFixture {
         let policies = vec![mk_policy("alpha"), mk_policy("beta")];
         let accounts = vec![
             mk_account("acc-a", "alpha", "subscription_cli", 2),
