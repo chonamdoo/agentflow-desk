@@ -123,7 +123,8 @@ test("changes the provider account order and keeps it after a reload", async ({ 
   expect(posts).toHaveLength(2);
   await page.reload();
   await expect.poll(rows).toEqual([...before].reverse());
-  await capture(page, section, info, "accounts");
+  const last = section.getByTestId(`provider-account-row-${before[0]}`);
+  await capture(page, last, info, "accounts");
 });
 
 test.describe("remote MCP list", () => {
