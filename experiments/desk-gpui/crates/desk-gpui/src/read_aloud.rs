@@ -431,6 +431,7 @@ mod tests {
         assert!(state.finish(first));
         assert_eq!(state.next(true).map(|(_, words)| words), Some("둘".into()));
         assert!(!state.finish(first), "an old end must not free the queue");
+        state.enqueue("t3", "셋".into());
         assert!(state.stop());
         assert!(state.next(true).is_none());
     }

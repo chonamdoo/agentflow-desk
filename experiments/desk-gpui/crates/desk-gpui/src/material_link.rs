@@ -306,6 +306,8 @@ mod tests {
         let check = links
             .begin_check(owner("bot-1"), "proj-1".into(), "mat-1".into())
             .expect("second check");
+        assert!(links.settle_check(1, Ok(sample_material("a"))).is_none());
+        assert!(links.is_checking(&owner("bot-1")));
         assert!(
             links
                 .settle_check(check.serial, Err("거절".into()))

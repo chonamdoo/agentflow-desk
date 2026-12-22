@@ -439,7 +439,10 @@ mod tests {
     #[test]
     fn a_new_approval_makes_every_enabled_cue_once() {
         let mut attention = seeded();
-        let items = [item("new", "approval", "needs_you", "open")];
+        let items = [
+            item("old", "approval", "needs_you", "open"),
+            item("new", "approval", "needs_you", "open"),
+        ];
         let cues = attention.sync(&items, &all_on(), false, 10_000);
         assert!(cues.chime);
         assert_eq!(cues.notices.len(), 1);

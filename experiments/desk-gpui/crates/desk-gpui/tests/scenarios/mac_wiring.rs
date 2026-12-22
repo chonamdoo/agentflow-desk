@@ -14,6 +14,7 @@ use gpui::{
     ScrollDelta, ScrollWheelEvent,
 };
 
+const MODEL: &str = "claude-sonnet-4-6";
 const CHOICE: &str = "wiring-choice";
 const CHECKLIST: &str = "wiring-checklist";
 const LONG: &str =
@@ -419,8 +420,9 @@ async fn stored_choice(
         .wait(cx, "answered card", |cx| screen.shows(cx, answered))
         .await?;
     screen.click(cx, Target::Text("안 A")).await?;
-    screen.click(cx, Target::Text("선택")).await?;
-    screen.requested(cx, &submit, 1).await?;
+    expect(!screen.shows(cx, Target::Text("선택"))?, || {
+        "an answered card still offers the choice".into()
+    })?;
     late_actions(cx, screen, late, &[LateBlock::Answered]).await?;
     let stored = server.sql(&format!(
         "SELECT count(*) FROM bot_approvals WHERE bot_id='{bot}'"
@@ -609,6 +611,7 @@ async fn material(
 }
 
 async fn connections(cx: &mut AsyncApp, screen: &Screen<'_>) -> Result<(), String> {
+    screen.click(cx, Target::Id("bots-inspector-tab-0")).await?;
     screen
         .click(cx, Target::Id("bots-open-mcp-marketplace"))
         .await?;
@@ -632,7 +635,7 @@ async fn fresh_pm(
         "POST",
         "/api/sessions",
         Some(json!({
-            "projectId": project, "role": "pm", "provider": "claude",
+            "projectId": project, "role": "pm", "provider": "claude", "model": MODEL,
             "purpose": "wiring pm", "title": "배선 PM"
         })),
     )?;
@@ -714,6 +717,8 @@ async fn fresh_pm(
 }
 
 fn inbox_state(
+    cx: &mut AsyncApp,
+    screen: &Screen<'_>,
     server: &Server<'_>,
     rows: &[(&str, &str, &str, Option<&str>)],
 ) -> Result<BackendMsg, String> {
@@ -731,9 +736,15 @@ fn inbox_state(
             .map_err(text)
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let (last_seq, resync_count) = screen.app(cx, |app, cx| {
+        let pane = app.task_pane.read(cx);
+        (pane.seq, pane.resync_count)
+    })?;
     Ok(BackendMsg::StateUpdated(Box::new(DeskState {
         snapshot: Some(snapshot),
         inbox,
+        last_seq,
+        resync_count,
         connection: desk_protocol::state::ConnectionState::Open,
         ..Default::default()
     })))
@@ -794,10 +805,12 @@ async fn notifications(
     })?;
 
     let session = Some(session);
-    screen.tell(inbox_state(server, &[])?)?;
+    screen.tell(inbox_state(cx, screen, server, &[])?)?;
     screen.settle(cx).await?;
     cues.take();
     screen.tell(inbox_state(
+        cx,
+        screen,
         server,
         &[("ask-1", "approval", "배포를 승인해 주세요", session)],
     )?)?;
@@ -840,6 +853,8 @@ async fn notifications(
         .await;
     cues.take();
     screen.tell(inbox_state(
+        cx,
+        screen,
         server,
         &[("ask-2", "approval", "두 번째 승인", session)],
     )?)?;
@@ -1156,6 +1171,7 @@ pub(super) async fn run(
         .block_on(server.client.start_session(&StartSessionRequest {
             project_id: Some(project.clone()),
             provider: Some("claude".into()),
+            model: Some(MODEL.into()),
             title: Some("읽어주기 확인".into()),
             create_worktree: Some(false),
             ..Default::default()

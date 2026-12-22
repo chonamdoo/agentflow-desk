@@ -111,10 +111,10 @@
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
-| GPUI (저장된 선택 카드) | `api:/api/bots/:botId/genui/:blockId/submit` | 봇 대화에 저장된 선택 카드, 소유자 권한, 전체 정지 해제 | 선택지를 누르고 카드의 `선택`을 누르면 요청이 한 번만 간다. 연결이 끊겼거나 읽기 전용이거나 봇이 멈춘 상태에서는 요청이 가지 않는다. |
-| GPUI (결과 체크리스트) | `gpui-id:bots-checklist-retry-{blockId}`, `api:/api/bots/:botId/result-checklists/:blockId` | 봇 대화에 저장된 체크리스트 카드, `bots.result_checklists` 지원 | 카드를 열면 저장된 체크 상태가 보인다. 항목을 누르면 서버에 저장되고 다시 열어도 유지된다. 저장이 거절되면 이전 상태로 돌아가고 이유가 보인다. 불러오기가 실패하면 다시 시도할 수 있다. |
-| GPUI (실행 모드) | `gpui-id:bots-inspector-toggle-btn`, `gpui-id:bots-execution-mode-single_pass`, `gpui-id:bots-execution-mode-rewrite_and_execute` | 기존 봇 선택, 봇 정보의 권한 탭 | 다른 모드를 누르면 저장 중 표시 뒤 새 값이 선택된다. 실패하면 이전 값이 남는다. |
-| GPUI (자료 첨부) | `gpui-id:bot-pages`, `gpui-id:bots-material-refresh`, `gpui-id:bots-material-unlink` | 프로젝트 선택, `projects.materials`와 `sessions.material_ref_guard` 지원 | 자료 화면에서 `대화에 첨부`를 누르면 입력창 위에 자료 이름이 보인다. 첨부한 뒤 파일이 바뀌면 전송이 거절되고 초안이 남는다. `gpui-id:bots-material-refresh`로 다시 확인한 뒤 보내면 한 번만 전송된다. |
+| GPUI (저장된 선택 카드) | `/api/bots/:botId/genui/:blockId/submit` | 봇 대화에 저장된 선택 카드, 소유자 권한, 전체 정지 해제 | 선택지를 누르고 카드의 `선택`을 누르면 요청이 한 번만 간다. 연결이 끊겼거나 읽기 전용이거나 봇이 멈춘 상태에서는 요청이 가지 않는다. |
+| GPUI (결과 체크리스트) | `bots-checklist-retry-{blockId}`, `/api/bots/:botId/result-checklists/:blockId` | 봇 대화에 저장된 체크리스트 카드, `bots.result_checklists` 지원 | 카드를 열면 저장된 체크 상태가 보인다. 항목을 누르면 서버에 저장되고 다시 열어도 유지된다. 저장이 거절되면 이전 상태로 돌아가고 이유가 보인다. 불러오기가 실패하면 다시 시도할 수 있다. |
+| GPUI (실행 모드) | `gpui-id:bots-inspector-toggle-btn`, `bots-execution-mode-single_pass`, `bots-execution-mode-rewrite_and_execute` | 기존 봇 선택, 봇 정보의 권한 탭 | 다른 모드를 누르면 저장 중 표시 뒤 새 값이 선택된다. 실패하면 이전 값이 남는다. |
+| GPUI (자료 첨부) | `bot-pages`, `bots-material-refresh`, `bots-material-unlink` | 프로젝트 선택, `projects.materials`와 `sessions.material_ref_guard` 지원 | 자료 화면에서 `대화에 첨부`를 누르면 입력창 위에 자료 이름이 보인다. 첨부한 뒤 파일이 바뀌면 전송이 거절되고 초안이 남는다. `bots-material-refresh`로 다시 확인한 뒤 보내면 한 번만 전송된다. |
 | GPUI (연결 관리) | `gpui-id:bots-open-mcp-marketplace` | 봇 정보 패널 | 누르면 연결 화면이 열린다. |
 
 ### 3.3 Mac 프로젝트 PM 대화 새로 시작 (#2561)
@@ -196,10 +196,10 @@
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
-| GPUI (알림) | `gpui-id:settings-notif-toasts`, `gpui-id:settings-notif-browser`, `gpui-id:settings-notif-sound` | 설정의 미디어 탭 | 새 승인이나 질문이 오면 켠 알림만 한 번씩 나온다. 앱을 켤 때 이미 있던 항목은 알리지 않는다. 시스템 알림은 창이 비활성일 때만 나오고, 켤 때 macOS 권한을 묻는다. 권한이 없으면 이유가 보인다. |
-| GPUI (음성) | `gpui-id:settings-voice-lang-cycle`, `gpui-id:settings-voice-ra-enabled`, `gpui-id:settings-voice-ra-summary`, `gpui-id:settings-voice-ra-full`, `gpui-id:settings-voice-ra-unfocused` | 설정의 미디어 탭 | 받아쓰기는 고른 언어로 시작한다. 읽어주기를 켜면 끝난 대화의 마지막 답변을 한 번 읽는다. 끄면 읽던 음성이 바로 멈춘다. 받아쓰기 엔진과 로컬 모델에는 `웹 전용` 표시가 있다. |
-| GPUI (후속 제안) | `gpui-id:thread-followup-0`, `gpui-id:settings-followups-enabled`, `gpui-id:settings-followups-send` | 마지막 답변에 후속 제안이 저장된 대화 | 입력창 위의 제안을 누르면 초안 뒤에 채워진다. 즉시 전송을 켰으면 한 번 전송된다. 연결이 끊기면 보내지 않고 이유가 보인다. |
-| GPUI (웹 화면 언어) | `gpui-id:settings-lang-ko`, `gpui-id:settings-lang-en` | 설정의 일반 탭 | 설명이 웹 화면에만 적용된다고 알린다. 값을 바꿔도 Mac 앱은 한국어로 남는다. |
+| GPUI (알림) | `settings-notif-toasts`, `settings-notif-browser`, `settings-notif-sound` | 설정의 `알림과 음성` 탭 | 새 승인이나 질문이 오면 켠 알림만 한 번씩 나온다. 앱을 켤 때 이미 있던 항목은 알리지 않는다. 시스템 알림은 창이 비활성일 때만 나오고, 켤 때 macOS 권한을 묻는다. 권한이 없으면 이유가 보인다. |
+| GPUI (음성) | `settings-voice-lang-cycle`, `settings-voice-ra-enabled`, `settings-voice-ra-summary`, `settings-voice-ra-full`, `settings-voice-ra-unfocused` | 설정의 `알림과 음성` 탭 | 받아쓰기는 고른 언어로 시작한다. 읽어주기를 켜면 끝난 대화의 마지막 답변을 한 번 읽는다. 끄면 읽던 음성이 바로 멈춘다. 받아쓰기 엔진과 로컬 모델에는 `웹 전용` 표시가 있다. |
+| GPUI (후속 제안) | `thread-followup-0`, `settings-followups-enabled`, `settings-followups-send` | 마지막 답변에 후속 제안이 저장된 대화 | 입력창 위의 제안을 누르면 초안 뒤에 채워진다. 즉시 전송을 켰으면 한 번 전송된다. 연결이 끊기면 보내지 않고 이유가 보인다. |
+| GPUI (웹 화면 언어) | `settings-lang-ko`, `settings-lang-en` | 설정의 일반 탭 | 설명이 웹 화면에만 적용된다고 알린다. 값을 바꿔도 Mac 앱은 한국어로 남는다. |
 
 ### 6.1 설정 단일 레일 탐색·전역 자동 압축·예약 일정 복구
 
