@@ -75,7 +75,7 @@ impl BotOriginAxis {
     pub const fn from_origin(origin: &BotChatOrigin) -> Self {
         match origin {
             BotChatOrigin::Direct => Self::Direct,
-            BotChatOrigin::Routine => Self::Routine,
+            BotChatOrigin::Routine | BotChatOrigin::WorkflowStep { .. } => Self::Routine,
             BotChatOrigin::Session { .. } => Self::SessionMention,
         }
     }

@@ -331,12 +331,14 @@ impl DeskProjectBriefBackend {
     }
 
     /// Overrides the timeout used when invoking `af status --board`.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_af_timeout(mut self, timeout: Duration) -> Self {
         self.af_timeout = Some(timeout);
         self
     }
 
     /// Overrides `AGENT_FLOW_STATE_ROOT` passed to `af status --board`.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_af_state_root(mut self, state_root: PathBuf) -> Self {
         self.af_state_root = Some(state_root);
         self
@@ -1029,6 +1031,7 @@ impl ReadOnlyBriefMcpServer {
     }
 
     /// Returns a clonable handle to control the turn gate and read the audit log.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn turn_gate(&self) -> ReadOnlyTurnGate {
         ReadOnlyTurnGate(Arc::clone(&self.shared))
     }
@@ -1090,6 +1093,7 @@ impl Drop for ActiveReadOnlyMcpSession {
 }
 
 /// Starts a per-turn `afdesk_ro` MCP server for `bot_id` when not estopped and `project.read` is granted.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn maybe_start_readonly_brief_mcp_for_bot(
     db: Arc<DeskDb>,
     data_dir: PathBuf,

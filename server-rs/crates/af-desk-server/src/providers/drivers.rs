@@ -1626,7 +1626,7 @@ pub fn probe_installed_provider_binary(
 }
 
 /// Resolves a `SupportedProvider` CLI binary using `AFDESK_TEST_PROVIDER_BIN` first, then the enriched `PATH` directories.
-pub fn resolve_provider_binary(
+pub(crate) fn resolve_provider_binary(
     provider: SupportedProvider,
     home_dir: Option<&Path>,
     env_path: Option<&str>,
