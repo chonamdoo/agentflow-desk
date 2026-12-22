@@ -1209,6 +1209,26 @@ impl DeskDb {
         })
     }
 
+    pub fn withdraw_unsent_outbound_approval(&self, approval_id: &str) -> Result<(), DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let withdrawn = tx.execute(
+                    "UPDATE outbound_send_approvals SET status = 'void' \
+                     WHERE approval_id = ?1 AND status = 'pending'",
+                    [approval_id],
+                )?;
+                if withdrawn > 0 {
+                    tx.execute(
+                        "UPDATE bot_approvals SET status = 'void' \
+                         WHERE approval_id = ?1 AND status IN ('pending', 'approved')",
+                        [approval_id],
+                    )?;
+                }
+                Ok(())
+            })
+        })
+    }
+
     pub fn void_failed_outbound_send(
         &self,
         approval_id: &str,

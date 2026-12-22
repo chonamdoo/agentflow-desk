@@ -2536,6 +2536,27 @@ pub async fn handle_connector_send_request(
     }
 }
 
+pub(crate) struct WorkSendShape {
+    pub(crate) recipients: usize,
+    pub(crate) subject: bool,
+    pub(crate) thread: bool,
+}
+
+pub(crate) fn work_send_shape(kind: &str) -> Option<WorkSendShape> {
+    let (recipients, subject, thread) = match kind {
+        "gmail" => (usize::MAX, true, true),
+        "slack" => (1, false, true),
+        "telegram" | "discord" | "whatsapp" | "linkedin" => (1, false, false),
+        "x" => (0, false, false),
+        _ => return None,
+    };
+    Some(WorkSendShape {
+        recipients,
+        subject,
+        thread,
+    })
+}
+
 fn build_outbound_send_spec(
     rec: &ConnectorRuntimeRecord,
     secrets: &Map<String, Value>,
@@ -3148,37 +3169,121 @@ async fn try_work_message(
         preview: preview.clone(),
         ttl_ms: None,
     };
-    let approval = run_db(db, move |db| {
-        let (approval, _) = db.create_outbound_send_approval(&input)?;
-        db.approve_bot_approval_only(&approval.bot_id, &approval.approval_id, "owner")?;
-        Ok(approval)
+    let (approval, _) = run_db(db, move |db| db.create_outbound_send_approval(&input))
+        .await
+        .map_err(refused)?;
+    let approval_id = approval.approval_id.clone();
+    let owner_choice = (approval.bot_id.clone(), approval.approval_id.clone());
+    let approved = run_db(db, move |db| {
+        db.approve_bot_approval_only(&owner_choice.0, &owner_choice.1, "owner")
     })
     .await
-    .map_err(refused)?;
+    .map_err(refused);
     let egress = HostEgress { state, data_dir };
-    deliver_outbound_send(
-        db,
-        &egress,
-        &host_mode,
-        &rec,
-        &preview,
-        OutboundClaim {
-            approval_id: approval.approval_id,
-            bot_id: approval.bot_id,
-            run_id,
-            policy_epoch: approval.policy_epoch,
-        },
-    )
-    .await
+    let delivered = match approved {
+        Ok(_) => {
+            deliver_outbound_send(
+                db,
+                &egress,
+                &host_mode,
+                &rec,
+                &preview,
+                OutboundClaim {
+                    approval_id: approval.approval_id,
+                    bot_id: approval.bot_id,
+                    run_id,
+                    policy_epoch: approval.policy_epoch,
+                },
+            )
+            .await
+        }
+        Err(failure) => Err(failure),
+    };
+    if delivered.is_err() {
+        let _ = run_db(db, move |db| {
+            db.withdraw_unsent_outbound_approval(&approval_id)
+        })
+        .await;
+    }
+    delivered
 }
 
 #[cfg(test)]
 mod tests {
-    use super::build_safe_curl_args;
+    use super::*;
     use std::process::Stdio;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::process::Command;
+
+    #[test]
+    fn a_work_send_shape_names_exactly_what_the_request_carries() {
+        let secrets = serde_json::Map::from_iter(
+            ["botToken", "accessToken", "phoneNumberId"]
+                .map(|key| (key.to_string(), json!("synthetic"))),
+        );
+        let request = |kind: &str, recipients: &[&str], subject: &str, thread: &str| {
+            let rec = ConnectorRuntimeRecord {
+                id: "team".to_string(),
+                kind: kind.to_string(),
+                label: "team".to_string(),
+                transport_mode: String::new(),
+                state: String::new(),
+                vault_ref: None,
+                config_nonsecret: json!({}),
+                cursor: json!({}),
+                allowlist: json!([]),
+                bound_bot_count: 0,
+                last_inbound_at: None,
+                last_outbound_at: None,
+                last_error: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            };
+            let preview = OutboundSendPreviewData {
+                connector_id: "team".to_string(),
+                kind: kind.to_string(),
+                account_label: "team".to_string(),
+                recipients_or_target: recipients.iter().map(ToString::to_string).collect(),
+                subject: Some(subject.to_string()),
+                body_preview: "body".to_string(),
+                attachment_count: 0,
+                attachment_sha256s: Vec::new(),
+                thread_id: Some(thread.to_string()),
+            };
+            let spec = build_outbound_send_spec(&rec, &secrets, &preview).expect(kind);
+            (spec.url, spec.body)
+        };
+        for kind in [
+            "slack", "telegram", "discord", "whatsapp", "gmail", "x", "linkedin",
+        ] {
+            let shape = work_send_shape(kind).expect(kind);
+            let base = request(kind, &["a"], "s", "t");
+            assert_eq!(
+                base != request(kind, &["b"], "s", "t"),
+                shape.recipients > 0,
+                "{kind} recipient"
+            );
+            assert_eq!(
+                base != request(kind, &["a", "b"], "s", "t"),
+                shape.recipients > 1,
+                "{kind} recipients"
+            );
+            assert_eq!(
+                base != request(kind, &["a"], "other", "t"),
+                shape.subject,
+                "{kind} subject"
+            );
+            assert_eq!(
+                base != request(kind, &["a"], "s", "other"),
+                shape.thread,
+                "{kind} thread"
+            );
+        }
+        for kind in ["threads", "imap_smtp"] {
+            assert!(work_send_shape(kind).is_none(), "{kind}");
+        }
+    }
 
     #[test]
     fn safe_curl_args_omit_proto_redir_and_enforce_proto_and_no_redirects() {

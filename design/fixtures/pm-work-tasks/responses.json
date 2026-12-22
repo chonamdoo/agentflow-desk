@@ -411,22 +411,23 @@
       "result": {
         "choice": null,
         "content": {
-          "accountLabel": "홍보 채널",
+          "accountLabel": "홍보 메일",
           "body": "내일 10시에 신청을 엽니다.",
           "botId": "publisher",
-          "connectorId": "team-channel",
-          "kind": "slack",
+          "connectorId": "team-mail",
+          "kind": "gmail",
           "recipients": [
-            "#launch"
+            "press@example.com",
+            "partner@example.com"
           ],
           "subject": "신청 안내",
           "threadId": "thread-1"
         },
-        "title": "홍보 채널(으)로 보낼까요?",
+        "title": "홍보 메일(으)로 보낼까요?",
         "type": "send"
       },
       "task": {
-        "activity": "홍보 채널(으)로 보낼까요?",
+        "activity": "홍보 메일(으)로 보낼까요?",
         "attempt": 1,
         "batchId": "plan",
         "canPause": false,
@@ -455,13 +456,14 @@
     "sendOpen": {
       "request": {
         "content": {
-          "accountLabel": "홍보 채널",
+          "accountLabel": "홍보 메일",
           "body": "내일 10시에 신청을 엽니다.",
           "botId": "publisher",
-          "connectorId": "team-channel",
-          "kind": "slack",
+          "connectorId": "team-mail",
+          "kind": "gmail",
           "recipients": [
-            "#launch"
+            "press@example.com",
+            "partner@example.com"
           ],
           "subject": "신청 안내",
           "threadId": "thread-1"
@@ -470,12 +472,12 @@
         "id": "wreq-mail",
         "options": [],
         "sessionId": "session-mail",
-        "title": "홍보 채널(으)로 보낼까요?",
+        "title": "홍보 메일(으)로 보낼까요?",
         "type": "send"
       },
       "result": null,
       "task": {
-        "activity": "홍보 채널(으)로 보낼까요?",
+        "activity": "홍보 메일(으)로 보낼까요?",
         "attempt": 1,
         "batchId": "plan",
         "canPause": true,
@@ -496,7 +498,7 @@
           "id": "wreq-mail",
           "options": [],
           "sessionId": "session-mail",
-          "title": "홍보 채널(으)로 보낼까요?",
+          "title": "홍보 메일(으)로 보낼까요?",
           "type": "send"
         },
         "runId": null,
@@ -645,7 +647,7 @@
         "waitingFor": []
       },
       {
-        "activity": "홍보 채널(으)로 보낼까요?",
+        "activity": "홍보 메일(으)로 보낼까요?",
         "attempt": 1,
         "batchId": "plan",
         "canPause": true,
@@ -666,7 +668,7 @@
           "id": "wreq-mail",
           "options": [],
           "sessionId": "session-mail",
-          "title": "홍보 채널(으)로 보낼까요?",
+          "title": "홍보 메일(으)로 보낼까요?",
           "type": "send"
         },
         "runId": null,

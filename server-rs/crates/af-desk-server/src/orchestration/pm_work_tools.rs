@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 
 use crate::mcp_contract::ToolAnnotations;
 use crate::routes_batch1::run_db;
+use crate::routes_batch3::connectors_runtime::{WorkSendShape, work_send_shape};
 
 pub(crate) const SUBMIT_RESULT: &str = "desk.session.work.submit_result";
 pub(crate) const ASK_OWNER: &str = "desk.session.work.ask_owner";
@@ -91,11 +92,11 @@ pub(crate) fn work_task_tool_descriptors() -> Vec<Value> {
                         "type": "array",
                         "minItems": 1,
                         "maxItems": MAX_RECIPIENTS,
-                        "items": text("Address or channel.", MAX_TITLE_CHARS)
+                        "items": text("Address or channel. Only email takes more than one.", MAX_TITLE_CHARS)
                     },
-                    "subject": text("Subject line for email.", MAX_TITLE_CHARS),
+                    "subject": text("Subject line. Email only.", MAX_TITLE_CHARS),
                     "body": text("The exact text to send.", MAX_SEND_CHARS),
-                    "threadId": text("Thread to reply in.", MAX_TITLE_CHARS)
+                    "threadId": text("Thread to reply in, when the channel has threads.", MAX_TITLE_CHARS)
                 },
                 "additionalProperties": false
             }
@@ -254,16 +255,23 @@ fn question_request(args: &Map<String, Value>) -> Result<NewWorkRequest, DbError
     })
 }
 
-fn channel_list(channels: &[WorkSendChannel]) -> String {
+fn channel_list(channels: &[(&WorkSendChannel, WorkSendShape)]) -> String {
     if channels.is_empty() {
         return "No channel can send. The owner must connect one and allow sending with approval."
             .to_string();
     }
     let names: Vec<String> = channels
         .iter()
-        .map(|channel| {
+        .map(|(channel, shape)| {
+            let recipients = match shape.recipients {
+                0 => "no `recipients`",
+                1 => "one recipient",
+                _ => "several recipients",
+            };
+            let subject = if shape.subject { ", `subject`" } else { "" };
+            let thread = if shape.thread { ", `threadId`" } else { "" };
             format!(
-                "{} ({}, {})",
+                "{} ({}, {}; takes {recipients}{subject}{thread})",
                 channel.connector_id, channel.kind, channel.label
             )
         })
@@ -280,17 +288,38 @@ fn send_request(
         &["connectorId", "recipients", "subject", "body", "threadId"],
     )?;
     let connector_id = text(args, "connectorId", MAX_TITLE_CHARS)?;
-    let channel = channels
+    let channels: Vec<(&WorkSendChannel, WorkSendShape)> = channels
         .iter()
-        .find(|channel| Some(&channel.connector_id) == connector_id.as_ref())
+        .filter_map(|channel| Some((channel, work_send_shape(&channel.kind)?)))
+        .collect();
+    let (channel, shape) = channels
+        .iter()
+        .find(|(channel, _)| Some(&channel.connector_id) == connector_id.as_ref())
         .ok_or_else(|| DbError::InvalidInput {
             code: "send_channel_unavailable",
-            message: channel_list(channels),
+            message: channel_list(&channels),
         })?;
+    for (key, taken) in [
+        ("recipients", shape.recipients > 0),
+        ("subject", shape.subject),
+        ("threadId", shape.thread),
+    ] {
+        if !taken && args.contains_key(key) {
+            return Err(invalid(format!(
+                "`{key}` is not delivered by {}. Leave it out",
+                channel.kind
+            )));
+        }
+    }
+    let most = shape.recipients.clamp(1, MAX_RECIPIENTS);
+    let given = items(args, "recipients", 1, most)?;
     let mut recipients = Vec::new();
-    for recipient in items(args, "recipients", 1, MAX_RECIPIENTS)?
-        .ok_or_else(|| invalid("`recipients` is required"))?
-    {
+    if shape.recipients == 0 {
+        recipients.push(channel.label.clone());
+    } else if given.is_none() {
+        return Err(invalid("`recipients` is required"));
+    }
+    for recipient in given.into_iter().flatten() {
         let holder = Map::from_iter([("recipients".to_string(), recipient.clone())]);
         let recipient = required(&holder, "recipients", MAX_TITLE_CHARS)?;
         if recipient.chars().any(char::is_control) {
@@ -463,11 +492,15 @@ mod tests {
         let args = map(
             json!({ "connectorId": "team", "recipients": ["C1"], "subject": "공지", "body": "봄맞이\n할인" }),
         );
-        let request = send_request(&args, &[channel()]).expect("send");
+        let mail = WorkSendChannel {
+            kind: "gmail".to_string(),
+            ..channel()
+        };
+        let request = send_request(&args, &[mail]).expect("send");
         assert!(request.body.contains("C1") && request.body.contains("공지"));
         assert!(request.body.ends_with("봄맞이\n할인"));
         assert_eq!(request.content["body"], "봄맞이\n할인");
-        assert_eq!(request.content["kind"], "slack");
+        assert_eq!(request.content["kind"], "gmail");
         for broken in [
             json!({ "connectorId": "team", "body": "x" }),
             json!({ "connectorId": "team", "recipients": [], "body": "x" }),
@@ -478,6 +511,55 @@ mod tests {
             assert_eq!(
                 code_of(send_request(&map(broken), &[channel()])),
                 "invalid_params"
+            );
+        }
+    }
+
+    #[test]
+    fn a_send_refuses_what_its_channel_would_drop() {
+        let ask = |kind: &str, extra: Value| {
+            let mut args = map(json!({ "connectorId": "team", "body": "본문" }));
+            args.extend(map(extra));
+            let channel = WorkSendChannel {
+                kind: kind.to_string(),
+                ..channel()
+            };
+            send_request(&args, &[channel])
+        };
+        let two = json!({ "recipients": ["a", "b"] });
+        let subject = json!({ "recipients": ["a"], "subject": "제목" });
+        let thread = json!({ "recipients": ["a"], "threadId": "t" });
+        for (kind, dropped) in [
+            ("slack", vec![&two, &subject]),
+            ("telegram", vec![&two, &subject, &thread]),
+            ("discord", vec![&two, &subject, &thread]),
+            ("whatsapp", vec![&two, &subject, &thread]),
+            ("linkedin", vec![&two, &subject, &thread]),
+            ("x", vec![&two, &subject, &thread]),
+        ] {
+            for extra in dropped {
+                assert_eq!(
+                    code_of(ask(kind, extra.clone())),
+                    "invalid_params",
+                    "{kind} {extra}"
+                );
+            }
+        }
+        for (kind, delivered) in [
+            ("gmail", vec![&two, &subject, &thread]),
+            ("slack", vec![&thread]),
+        ] {
+            for extra in delivered {
+                ask(kind, extra.clone()).unwrap_or_else(|err| panic!("{kind} {extra}: {err}"));
+            }
+        }
+        let feed = ask("x", json!({})).expect("a feed has no recipient to pick");
+        assert_eq!(feed.content["recipients"], json!(["홍보 채널"]));
+        for kind in ["threads", "matrix"] {
+            assert_eq!(
+                code_of(ask(kind, json!({ "recipients": ["a"] }))),
+                "send_channel_unavailable",
+                "{kind}"
             );
         }
     }

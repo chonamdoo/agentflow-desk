@@ -1995,8 +1995,13 @@ impl DeskPmBackend {
         let base_oid = body.base_oid.clone();
         let retry_plan_id = plan_id.clone();
         let retry_sha = sha.clone();
+        let needs_scope = !candidates.is_empty();
         let (created, scope_measure) = run_db(&self.db, move |db| {
-            let tracked = crate::swarm_scope_core::list_tracked_files_at_oid(&root, &base_oid);
+            let tracked = if needs_scope {
+                crate::swarm_scope_core::list_tracked_files_at_oid(&root, &base_oid)
+            } else {
+                Ok(Vec::new())
+            };
             let created = db.prepare_pm_batch_retry(
                 &project_id,
                 &retry_plan_id,
@@ -2021,7 +2026,7 @@ impl DeskPmBackend {
                             message: "Global hold is active".into(),
                         });
                     }
-                    if let Some(reason) = scope_measure.status.degraded.as_deref() {
+                    if needs_scope && let Some(reason) = scope_measure.status.degraded.as_deref() {
                         return Err(DbError::Conflict {
                             code: "scope_measurement_degraded",
                             message: format!(

@@ -5213,6 +5213,11 @@ async fn handle_orchestration(
             };
             let force_new = tail == "pm/start-fresh";
             if force_new {
+                if let Some(reply) =
+                    super::work_tasks::settle_before_fresh_start(&project_id, ctx).await
+                {
+                    return Some(reply);
+                }
                 let pid_cancel = project_id.clone();
                 if let Ok(Some(active_id)) = run_db(ctx.db, move |db| {
                     db.active_role_session_id("pm", Some(&pid_cancel))

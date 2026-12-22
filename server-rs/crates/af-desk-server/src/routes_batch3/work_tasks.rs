@@ -126,6 +126,14 @@ pub(crate) async fn handle_work_tasks(
     if !may_answer(ctx.actor) {
         return Some(owner_required(ctx));
     }
+    if !snapshot.is_unfinished(task) {
+        let (code, message) = if snapshot.is_done(task) {
+            ("task_already_done", "The work task is already complete")
+        } else {
+            ("work_task_not_running", "The work task is not running")
+        };
+        return Some(ctx.err(StatusCode::CONFLICT, code, message));
+    }
     if let Err(err) = change_pause(ctx, task, pause).await {
         return Some(db_error_response(err, &ctx.as_batch1()));
     }
@@ -264,6 +272,52 @@ pub(crate) async fn settle_before_archive(
     if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(ctx.data_dir)) {
         return None;
     }
+    settle_open_tasks(&[session_id.to_string()], ctx).await
+}
+
+pub(crate) async fn settle_before_fresh_start(
+    project_id: &str,
+    ctx: &Batch3Context<'_>,
+) -> Option<Reply> {
+    if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(ctx.data_dir)) {
+        return None;
+    }
+    let project_id = project_id.to_string();
+    let parents = run_db(ctx.db, move |db| {
+        let mut open = Vec::new();
+        for id in db.list_pm_work_parents()? {
+            let session = db.get_session(&id)?;
+            if session.archived_at.is_none()
+                && session.project_id.as_deref() == Some(project_id.as_str())
+            {
+                open.push(id);
+            }
+        }
+        Ok(open)
+    })
+    .await;
+    match parents {
+        Ok(parents) => settle_open_tasks(&parents, ctx).await,
+        Err(err) => Some(db_error_response(err, &ctx.as_batch1())),
+    }
+}
+
+fn tasks_active(ctx: &Batch3Context<'_>, tasks: &[Value]) -> Reply {
+    json_response_opts(
+        StatusCode::CONFLICT,
+        &json!({
+            "error": {
+                "code": "work_tasks_active",
+                "message": "Some work tasks of this conversation are not finished",
+            },
+            "tasks": tasks,
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
+async fn settle_open_tasks(session_ids: &[String], ctx: &Batch3Context<'_>) -> Option<Reply> {
     let db_reply = |err| Some(db_error_response(err, &ctx.as_batch1()));
     let body = match ctx.parse_json_or_empty() {
         Ok(body) => body,
@@ -273,15 +327,27 @@ pub(crate) async fn settle_before_archive(
         Ok(choice) => choice,
         Err(err) => return db_reply(err),
     };
-    let snapshot = match load_snapshot(ctx, session_id).await {
-        Ok(Some(snapshot)) => snapshot,
-        Ok(None) => return None,
-        Err(err) => return db_reply(err),
-    };
-    let open: Vec<&PmWorkTask> = snapshot
-        .tasks
+    let mut snapshots = Vec::new();
+    for session_id in session_ids {
+        match load_snapshot(ctx, session_id).await {
+            Ok(Some(snapshot)) => snapshots.push(snapshot),
+            Ok(None) => continue,
+            Err(err) => return db_reply(err),
+        }
+        if let Err(reply) = check_scope(ctx, session_id).await {
+            return Some(reply);
+        }
+    }
+    let now = chrono::Utc::now();
+    let open: Vec<(&PmWorkTask, Option<Value>)> = snapshots
         .iter()
-        .filter(|task| snapshot.is_unfinished(task))
+        .flat_map(|snapshot| {
+            snapshot
+                .tasks
+                .iter()
+                .filter(|task| snapshot.is_unfinished(task))
+                .map(move |task| (task, snapshot.one_task_json(&task.slice.slice_id, now)))
+        })
         .collect();
     if open.is_empty() {
         return None;
@@ -289,35 +355,26 @@ pub(crate) async fn settle_before_archive(
     match choice {
         ArchiveChoice::Keep => None,
         ArchiveChoice::Ask => {
-            let now = chrono::Utc::now();
-            let tasks: Vec<Value> = open
-                .iter()
-                .filter_map(|task| snapshot.one_task_json(&task.slice.slice_id, now))
-                .collect();
-            Some(json_response_opts(
-                StatusCode::CONFLICT,
-                &json!({
-                    "error": {
-                        "code": "work_tasks_active",
-                        "message": "Some work tasks of this conversation are not finished",
-                    },
-                    "tasks": tasks,
-                }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ))
+            let tasks: Vec<Value> = open.into_iter().filter_map(|(_, view)| view).collect();
+            Some(tasks_active(ctx, &tasks))
         }
         ArchiveChoice::Stop => {
-            for task in open {
-                if task.is_paused_by_user() {
+            if !may_answer(ctx.actor) {
+                return Some(owner_required(ctx));
+            }
+            let mut still_open = Vec::new();
+            for (task, view) in open {
+                if task.is_paused_by_user() && !task.has_active_turn() {
                     continue;
                 }
-                if let Err(err) = change_pause(ctx, task, true).await {
-                    return db_reply(err);
+                match change_pause(ctx, task, true).await {
+                    Ok(()) => {}
+                    Err(DbError::Conflict { .. }) => still_open.extend(view),
+                    Err(err) => return db_reply(err),
                 }
             }
             ctx.state.work_tasks().nudge();
-            None
+            (!still_open.is_empty()).then(|| tasks_active(ctx, &still_open))
         }
     }
 }
@@ -345,6 +402,7 @@ mod tests {
     };
     use crate::routes_batch2::Batch2State;
     use crate::routes_batch3::Batch3State;
+    use crate::routes_batch3::connectors_runtime::send_approved_work_message;
     use crate::routes_wave0::HostRuntimeState;
 
     const OWNER: &str = "desktop_owner:local-human";
@@ -497,6 +555,37 @@ mod tests {
             body
         }
 
+        fn connect_channels(&self) {
+            self.db
+                .create_bot(&json!({
+                    "botId": "publisher",
+                    "slug": "publisher",
+                    "displayName": "publisher",
+                    "agentHarness": "codex",
+                    "subagentConfig": { "mode": "off" },
+                }))
+                .expect("bot");
+            for (id, kind, label) in [
+                ("team-channel", "slack", "홍보 채널"),
+                ("team-mail", "gmail", "홍보 메일"),
+            ] {
+                self.db
+                    .upsert_connector(&json!({
+                        "id": id, "kind": kind, "label": label, "accountLabel": label,
+                    }))
+                    .expect("connector");
+                self.db
+                    .upsert_bot_channel_binding(
+                        "publisher",
+                        id,
+                        "send_with_approval",
+                        true,
+                        &json!({}),
+                    )
+                    .expect("binding");
+            }
+        }
+
         async fn detail(&self, name: &str) -> Value {
             self.read(&format!(
                 "/api/sessions/{}/work-tasks/slice-{name}",
@@ -582,6 +671,76 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn stopping_all_reaches_every_task_and_names_the_ones_it_could_not_stop() {
+        let checks = NewPmWorkTask {
+            completion: WorkCompletion::Checks,
+            ..planned("a-page")
+        };
+        let bench = Bench::new(vec![checks, planned("b-copy"), planned("c-mail")]);
+        bench
+            .db
+            .claim_pm_work_run("slice-a-page", &[])
+            .expect("claim");
+        let cut_off = bench
+            .db
+            .recover_pm_work_tasks_on_restart()
+            .expect("recover");
+        assert_eq!(cut_off[0].state, SliceState::Unknown);
+        bench.start("b-copy");
+        let archive = format!("/api/sessions/{}/archive", bench.pm);
+        let stop = json!({ "workTasks": "stop" });
+        for _ in 0..2 {
+            let (status, left) = bench.call(OWNER, Method::POST, &archive, Some(&stop)).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{left}");
+            assert_eq!(left["error"]["code"], "work_tasks_active", "{left}");
+            let names: Vec<&str> = left["tasks"]
+                .as_array()
+                .expect("tasks")
+                .iter()
+                .filter_map(|task| task["ref"].as_str())
+                .collect();
+            assert_eq!(names, ["a-page"], "{left}");
+            for name in ["b-copy", "c-mail"] {
+                assert_eq!(bench.detail(name).await["task"]["reason"], "user", "{name}");
+            }
+        }
+        let keep = json!({ "workTasks": "keep" });
+        let (status, reply) = bench.call(OWNER, Method::POST, &archive, Some(&keep)).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+
+    #[tokio::test]
+    async fn an_approval_that_sent_nothing_does_not_stay_usable() {
+        let bench = Bench::new(vec![planned("one"), planned("two")]);
+        bench.connect_channels();
+        let outcome = send_approved_work_message(
+            &bench.db,
+            &bench.b3,
+            &bench.dir,
+            "wreq-no-credentials",
+            &json!({
+                "connectorId": "team-mail",
+                "kind": "gmail",
+                "accountLabel": "홍보 메일",
+                "botId": "publisher",
+                "recipients": ["press@example.com"],
+                "body": "본문",
+            }),
+        )
+        .await;
+        assert!(
+            matches!(&outcome, WorkSendOutcome::NotSent { reason } if reason.contains("credentials")),
+            "{outcome:?}"
+        );
+        let approvals = bench
+            .db
+            .list_bot_approvals(Some("publisher"))
+            .expect("approvals");
+        assert_eq!(approvals.len(), 1, "{approvals:?}");
+        assert_eq!(approvals[0]["status"], "void", "{approvals:?}");
+    }
+
     const FIXED_TIME: &str = "2026-12-23T05:00:00.000000+00:00";
     const FIXED_REVISION: &str = "0123456789abcdef";
 
@@ -645,35 +804,7 @@ mod tests {
                 &["poster", "copy"],
             ),
         ]);
-        bench
-            .db
-            .upsert_connector(&json!({
-                "id": "team-channel",
-                "kind": "slack",
-                "label": "홍보 채널",
-                "accountLabel": "홍보 채널",
-            }))
-            .expect("connector");
-        bench
-            .db
-            .create_bot(&json!({
-                "botId": "publisher",
-                "slug": "publisher",
-                "displayName": "publisher",
-                "agentHarness": "codex",
-                "subagentConfig": { "mode": "off" },
-            }))
-            .expect("bot");
-        bench
-            .db
-            .upsert_bot_channel_binding(
-                "publisher",
-                "team-channel",
-                "send_with_approval",
-                true,
-                &json!({}),
-            )
-            .expect("binding");
+        bench.connect_channels();
 
         let mut ids = BTreeMap::from([
             (bench.pm.clone(), "session-pm".to_string()),
@@ -694,19 +825,6 @@ mod tests {
             ids.insert(session_id.clone(), format!("session-{name}"));
             sessions.insert(name, session_id);
         }
-        let send = |subject: Value, thread: Value| {
-            let mut args = json!({
-                "connectorId": "team-channel",
-                "recipients": ["#launch"],
-                "body": "내일 10시에 신청을 엽니다.",
-            });
-            for (key, value) in [("subject", subject), ("threadId", thread)] {
-                if !value.is_null() {
-                    args[key] = value;
-                }
-            }
-            args
-        };
         for (name, tool, args) in [
             (
                 "poster",
@@ -729,9 +847,23 @@ mod tests {
             (
                 "mail",
                 REQUEST_SEND,
-                send(json!("신청 안내"), json!("thread-1")),
+                json!({
+                    "connectorId": "team-mail",
+                    "recipients": ["press@example.com", "partner@example.com"],
+                    "subject": "신청 안내",
+                    "body": "내일 10시에 신청을 엽니다.",
+                    "threadId": "thread-1",
+                }),
             ),
-            ("notice", REQUEST_SEND, send(Value::Null, Value::Null)),
+            (
+                "notice",
+                REQUEST_SEND,
+                json!({
+                    "connectorId": "team-channel",
+                    "recipients": ["#launch"],
+                    "body": "내일 10시에 신청을 엽니다.",
+                }),
+            ),
         ] {
             bench.use_tool(&sessions[name], tool, args).await;
         }

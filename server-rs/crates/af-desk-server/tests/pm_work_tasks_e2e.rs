@@ -593,6 +593,15 @@ impl Fx {
     }
 
     async fn plan(&self, desk: &Desk, slices: Value) -> Value {
+        let has_checks = slices.as_array().expect("slices").iter().any(|slice| {
+            slice["completion"]
+                .as_str()
+                .is_none_or(|completion| completion == "checks")
+        });
+        let mut arguments = json!({ "slices": slices });
+        if has_checks {
+            arguments["baseOid"] = json!(desk.head);
+        }
         self.rule(
             "나눠서 해 줘",
             json!([
@@ -600,7 +609,7 @@ impl Fx {
                 {
                     "server": "afdesk_pm",
                     "tool": "plan_slices",
-                    "arguments": { "baseOid": desk.head, "slices": slices },
+                    "arguments": arguments,
                 }
             ]),
         );
@@ -1148,7 +1157,18 @@ async fn one_conversation_plans_runs_reviews_restarts_and_publishes() {
         "run-1",
         json!({ "card_state": "DONE", "desired": "done", "completed_at": "2026-12-23T06:00:00.000Z" }),
     );
-    fx.until_status(&desk, &[("app", "done", None)]).await;
+    let finished = fx.until_status(&desk, &[("app", "done", None)]).await;
+    let pauses = fx.af_calls("pause").len();
+    for action in ["pause", "resume"] {
+        fx.refused(
+            Method::POST,
+            &desk.action(&task(&finished, "app"), action),
+            None,
+            (StatusCode::CONFLICT, "task_already_done"),
+        )
+        .await;
+    }
+    assert_eq!(fx.af_calls("pause").len(), pauses);
     fx.ok(
         Method::POST,
         &format!("/api/sessions/{}/archive", desk.pm),
@@ -1589,6 +1609,126 @@ async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
         .call_as(&stranger, Method::GET, &desk.tasks_path(), None)
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+}
+
+#[tokio::test]
+async fn a_fresh_conversation_and_other_phones_cannot_drop_unfinished_tasks() {
+    let fx = Fx::start("fresh").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let other = fx.project("beta").await;
+    fx.rule("# one", json!([{ "hold": "one" }]));
+    let plan = json!([
+        slice("one", "claude", json!({ "completion": "human_approval" })),
+        slice(
+            "two",
+            "codex",
+            json!({ "completion": "human_approval", "dependsOn": ["one"] })
+        ),
+    ]);
+    let plan = fx.plan(&desk, plan).await;
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    fx.held("one").await;
+
+    let archive = format!("/api/sessions/{}/archive", desk.pm);
+    let fresh = format!(
+        "/api/orchestration/projects/{}/pm/start-fresh",
+        desk.project_id
+    );
+    let stranger = fx.phone("mobile:standard", &other.project_id).await;
+    for path in [&archive, &fresh] {
+        for choice in [json!({}), json!({ "workTasks": "stop" })] {
+            let (status, denied) = fx
+                .call_as(&stranger, Method::POST, path, Some(choice.clone()))
+                .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path} {choice}: {denied}");
+            assert!(denied.get("tasks").is_none(), "{path} {choice}: {denied}");
+        }
+        let blocked = fx
+            .refused(
+                Method::POST,
+                path,
+                None,
+                (StatusCode::CONFLICT, "work_tasks_active"),
+            )
+            .await;
+        assert_eq!(
+            blocked["tasks"].as_array().map(Vec::len),
+            Some(2),
+            "{path}: {blocked}"
+        );
+    }
+    let kept = fx
+        .until_status(
+            &desk,
+            &[
+                ("one", "running", None),
+                ("two", "waiting", Some("dependency")),
+            ],
+        )
+        .await;
+    assert_eq!(kept["sessionId"], desk.pm);
+    let own = fx
+        .ok(Method::GET, &format!("/api/sessions/{}", desk.pm), None)
+        .await;
+    assert!(own["session"]["archivedAt"].is_null(), "{own}");
+
+    let started = fx
+        .ok(Method::POST, &fresh, Some(json!({ "workTasks": "stop" })))
+        .await;
+    assert_eq!(started["archivedSessionId"], desk.pm, "{started}");
+    assert_ne!(started["session"]["id"], desk.pm, "{started}");
+    fx.until_status(
+        &desk,
+        &[
+            ("one", "paused", Some("user")),
+            ("two", "paused", Some("user")),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_task_withdrawn_while_the_flag_was_off_can_be_retried() {
+    let mut fx = Fx::start("retry").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.rule("# first", json!([{ "hold": "first" }]));
+    let plan = json!([
+        slice("first", "claude", json!({ "completion": "human_approval" })),
+        slice(
+            "second",
+            "codex",
+            json!({ "completion": "human_approval", "dependsOn": ["first"] })
+        ),
+    ]);
+    let plan = fx.plan(&desk, plan).await;
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    fx.held("first").await;
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "pmWorkTasks": false } })),
+    )
+    .await;
+    fx.restart().await;
+    fx.turn_on().await;
+    fx.until_status(&desk, &[("second", "failed", Some("withdrawn"))])
+        .await;
+    fx.ok(
+        Method::POST,
+        &format!(
+            "/api/projects/{}/swarm/batches/{}/retry",
+            desk.project_id,
+            plan["data"]["plan_id"].as_str().expect("plan id")
+        ),
+        Some(json!({ "planSha": plan["data"]["plan_sha"] })),
+    )
+    .await;
+    fx.until_status(&desk, &[("second", "waiting", Some("dependency"))])
+        .await;
 }
 
 #[tokio::test]
