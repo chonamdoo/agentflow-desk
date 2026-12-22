@@ -4,17 +4,17 @@ import { expect, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { type E2eServer, startE2eServer } from "./support/server";
 
-const SHOWN_CAPABILITY_IDS = [
+const AVAILABLE_CAPABILITY_IDS = [
   "bots.workflow_handoff_steps",
   "bots.workflow_triggers_skills",
   "bots.routine_run_once_on_wake",
+  "automations.extended_guards",
   "sessions.pr_feedback",
   "settings.utility_model",
   "channels.webhook_bot_wake",
 ] as const;
 
-const HIDDEN_CAPABILITY_IDS = [
-  "automations.extended_guards",
+const DISABLED_CAPABILITY_IDS = [
   "af.stage_models",
   "af.parallel_review",
   "af.effort_max",
@@ -32,7 +32,7 @@ async function api<T>(server: E2eServer, page: Page, method: string, path: strin
   return json;
 }
 
-test("ADR-0035 PR9: web shows the 6 available surfaces and hides the 5 disabled ones on a real af-desk-server", async ({
+test("ADR-0035 PR9: real af-desk-server capability flags decide which surfaces the web shows", async ({
   page,
 }) => {
   test.setTimeout(120_000);
@@ -46,14 +46,14 @@ test("ADR-0035 PR9: web shows the 6 available surfaces and hides the 5 disabled 
     const snap = await api<{
       capabilities?: { items?: Record<string, { state: string; reason?: string }> };
     }>(server, page, "GET", "/snapshot");
-    for (const id of SHOWN_CAPABILITY_IDS) {
-      expect(snap.capabilities?.items?.[id], id).toEqual({ state: "available" });
-    }
-    for (const id of HIDDEN_CAPABILITY_IDS) {
+    for (const id of DISABLED_CAPABILITY_IDS) {
       expect(snap.capabilities?.items?.[id]).toEqual({
         state: "unavailable",
         reason: "disabled",
       });
+    }
+    for (const id of AVAILABLE_CAPABILITY_IDS) {
+      expect(snap.capabilities?.items?.[id]).toEqual({ state: "available" });
     }
 
     const createdProject = await api<{ project?: { id: string }; id?: string }>(
@@ -221,7 +221,7 @@ test("ADR-0035 PR9: web shows the 6 available surfaces and hides the 5 disabled 
       }
     });
 
-    await test.step("Bots inspector shows the delegate step, trigger/skills sections, and routine run_once_on_wake as default", async () => {
+    await test.step("Bots inspector shows delegate steps, trigger/skills sections, and the run_once_on_wake routine default", async () => {
       await page.goto(`${server.url}/bots`);
       await expect(page.getByTestId("bot-workspace")).toBeVisible();
       const botLink = page
@@ -284,18 +284,67 @@ test("ADR-0035 PR9: web shows the 6 available surfaces and hides the 5 disabled 
       }
     });
 
-    await test.step("Automations editor hides extended guards while preserving overlapPolicy", async () => {
+    await test.step("Automations editor shows extended guards and saves every guard value it offers", async () => {
       await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}/automations`);
       await page
         .getByRole("link", { name: /New automation|새 자동화/ })
         .first()
         .click();
       await expect(page.getByTestId("automation-editor")).toBeVisible();
-      await expect(page.getByTestId("automation-extended-guards")).toHaveCount(0);
+      await page.getByTestId("advanced").locator("summary").click();
+      const extendedGuards = page.getByTestId("automation-extended-guards");
+      await expect(extendedGuards).toBeVisible();
+      await expect(extendedGuards).toContainText(/UTC/);
+      await extendedGuards.scrollIntoViewIfNeeded();
       if (screenshotDir) {
         await page.screenshot({
           path: join(screenshotDir, "af-adr35-pr9-automations.png"),
           fullPage: true,
+        });
+      }
+
+      const storedGuards = async (automationId: string) => {
+        const item = await api<{ automation: { guards: unknown } }>(
+          server,
+          page,
+          "GET",
+          `/automations/${encodeURIComponent(automationId)}?format=list`,
+        );
+        return item.automation.guards;
+      };
+      const policies = [
+        { label: "Skip if running", value: "skip-if-running" },
+        { label: "Queue behind", value: "queue" },
+        { label: "Run anyway", value: "run-anyway" },
+      ];
+      for (const [index, policy] of policies.entries()) {
+        await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}/automations/new`);
+        await page.getByRole("textbox", { name: "Name" }).fill(`Guards ${policy.value}`);
+        await page.locator('[contenteditable="true"]').first().click();
+        await page.keyboard.type("Run deterministic check.");
+        await page.getByTestId("advanced").locator("summary").click();
+        await page.getByRole("button", { name: policy.label, exact: true }).click();
+        const custom = index > 0;
+        if (custom) {
+          await page.getByLabel("Concurrent runs").fill("2");
+          await page.getByLabel("Most runs per day").fill("3");
+          await page.getByRole("switch", { name: "Quiet hours" }).click();
+          await page.getByRole("switch", { name: "Catch up a missed run" }).click();
+        }
+        const created = page.waitForResponse(
+          (res) =>
+            new URL(res.url()).pathname === "/api/automations" && res.request().method() === "POST",
+        );
+        await page.getByRole("button", { name: /^Save$/i }).click();
+        const response = await created;
+        expect(response.status()).toBe(201);
+        const { automation } = (await response.json()) as { automation: { id: string } };
+        expect(await storedGuards(automation.id)).toEqual({
+          overlapPolicy: policy.value,
+          maxConcurrent: custom ? 2 : 1,
+          maxPerDay: custom ? 3 : null,
+          quietHours: custom ? { start: "22:00", end: "07:00" } : null,
+          catchUpMissed: custom,
         });
       }
     });

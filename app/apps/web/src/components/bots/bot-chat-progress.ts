@@ -62,7 +62,11 @@ function parseEventEpoch(ts: string): number {
   return Number.isFinite(parsed) ? parsed : Date.now();
 }
 
-function isRememberedTerminal(botId: string, conversationId: string, messageId: string): boolean {
+export function isRememberedTerminal(
+  botId: string,
+  conversationId: string,
+  messageId: string,
+): boolean {
   return terminalEntries.some(
     (entry) =>
       entry.botId === botId &&

@@ -318,9 +318,14 @@
 - `testid:af-task-effort-select`의 `max` 선택지는 `af.effort_max`가 `available`이고 고른 모델이 `max`를 지원할 때만 보입니다. codex의 모델·노력 수준 선택은 아래 `af.unverified_start_models` 행대로 숨깁니다.
 - `testid:af-wf-default-effort-select`는 `testid:af-workflow-model-summary` 안에 있어 `af.stage_models`도 `available`이어야 보입니다. `max` 선택지는 `af.effort_max`가 `available`이 아니면 뺍니다.
 
+자동화 확장 가드(`automations.extended_guards`, ADR-0035 §5.1 (L191–L192))는 조건부 표시이므로 아래 표에 넣지 않습니다. 현재 서버 표지 행(`server-rs/crates/af-desk-server/src/capability/misc.rs`)의 상태는 `available`입니다(`routes: []`).
+
+- `testid:automation-extended-guards`는 `isCapabilityAvailable`이 `automations.extended_guards`를 `available`로 판정할 때만 보입니다.
+- `overlapPolicy`의 `queue`는 크론·이벤트 겹침을 `skip-if-running`처럼 `overlap`으로 건너뜁니다. 자동 대기 실행은 아직 없습니다.
+- `maxConcurrent`는 유효 프로젝트별 동시 실행 수(저장값 `1`은 `run-anyway`와 수동 `force`를 막지 않음), `maxPerDay`는 UTC 달력일 기준, `quietHours`는 기본 프로젝트 시간대의 일정·이벤트 실행 전용(`catchUpMissed=false`일 때 건너뛴 크론 슬롯을 `skipped`로 기록, 수동 실행·수동 대기 승격 제외, 시작과 끝이 같으면 빈 구간), `catchUpMissed`는 비활성화 시간을 제외한 다운타임 복구입니다.
+
 | 기능 | 능력 표지 ID | 숨긴 선택자 | ADR §5 근거 | 상태 |
 |---|---|---|---|---|
-| 자동화 확장 가드 (`maxConcurrent`·`maxPerDay`·`quietHours`·`catchUpMissed`) | `automations.extended_guards` | `testid:automation-extended-guards` (`overlapPolicy`만 표시; hidden: `automations.extended_guards`) | ADR-0035 §5.1 (L191–L192) | `hidden` |
 | 리뷰 패널·구독 슬롯·실행 리뷰어 배지·코드 리뷰 설정 | `af.parallel_review` | `testid:af-review-panel`, `testid:af-review-preflight-banner`, `testid:af-review-stage-summary`, `testid:af-run-reviewers`, `testid:af-run-review-independence`, `testid:code-review-settings`, `testid:code-review-project-select`, `testid:code-review-refresh-btn`, `testid:code-review-parallel-switch`, `testid:code-review-max-rounds-select`, `testid:code-review-floor-toggle-btn`, `testid:code-review-floor-confirm-btn`, `testid:code-review-floor-cancel-btn`, `testid:code-review-slot-add-btn`, `testid:code-review-slot-remove-btn`, `testid:code-review-backup-add-btn`, `testid:code-review-backup-up-btn`, `testid:code-review-backup-down-btn`, `testid:code-review-backup-remove-btn`, `testid:code-review-save-btn`, `testid:code-review-reset-btn`, `testid:code-review-reload-conflict-btn` (hidden: `af.parallel_review`) | ADR-0035 §5.1 (L198) | `hidden` |
 | `af start` codex 관리 모드 모델 선택 | `af.unverified_start_models` | codex일 때 `testid:af-task-model-select`·`testid:af-task-effort-select` 대신 `testid:af-start-codex-model-hidden`(사유 "codex 관리 모드 비용 미관측" 하나). claude 모델은 표지와 무관하게 서버 조회 목록(`runner.providers[].models`)을 그대로 보이고, 모델을 고르면 `testid:af-start-managed-notice`로 관리 모드를 알림(`CONTRACTS.md` §30.7; hidden: `af.unverified_start_models`) | ADR-0035 §5.2 (L225)·§5.3 (L231) | `hidden` |
 

@@ -1914,6 +1914,17 @@ async fn handle_automations(
                         ctx.skip_csp,
                     ));
                 }
+                if let Some(guards) = body.get("guards")
+                    && let Err(msg) = crate::automation_engine::validate_guards_spec(guards)
+                {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
                 let patch_actor = ctx.actor.to_string();
                 let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
                 let data_dir = ctx.data_dir.to_path_buf();

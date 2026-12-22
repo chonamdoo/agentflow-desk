@@ -15,6 +15,7 @@ pub mod mobile_crypto;
 pub mod mobile_parity;
 pub(crate) mod personal_management;
 pub(crate) mod personal_oauth;
+pub(crate) mod qa_evidence_contract;
 pub mod qa_summary_turn;
 pub mod room_summary;
 pub mod sessions_inbox_orch;
@@ -165,6 +166,7 @@ pub struct Batch3State {
     #[cfg(any(test, feature = "test-support"))]
     pub test_webhook_wake_runner:
         Mutex<Option<Arc<dyn crate::workflow_runtime::WebhookWakeRunner>>>,
+    pub(crate) direct_api: Arc<crate::direct_api::DirectApiRuntimeState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
