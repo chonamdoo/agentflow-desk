@@ -346,6 +346,18 @@ test("runs an approved on-call plan on a QA node and cleans it up", async ({ pag
   await expect(run.getByText("Cleaned up")).toBeVisible();
   expect(cleanups).toHaveLength(1);
   expect((await stored())?.cleanupReceipt).toBeTruthy();
+
+  const later = await plan("android", false);
+  await call("POST", `/oncall/repro-runs/${later}/decision`, { decision: "approve" });
+  await call("DELETE", "/network/devices");
+  const { nodes } = await call<{ nodes: { nodeId: string; state: string }[] }>("GET", "/qa/nodes");
+  expect(nodes).toMatchObject([{ nodeId: "node-e2e", state: "revoked" }]);
+  await page.reload();
+  await page.getByTestId("health-studio-tab-repro").click();
+  await page.getByTestId(`oncall-repro-item-${later}`).click();
+  await expect(page.getByTestId("oncall-run-no-node")).toBeVisible();
+  await expect(run.getByRole("button", { name: "Run", exact: true })).toBeDisabled();
+  await capture(page, run, info, "oncall-no-node");
 });
 
 test("gathers self-improvement drafts, records a review and hides one", async ({ page }, info) => {
