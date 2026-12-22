@@ -2177,29 +2177,24 @@ export function BotWorkspace({
     if (stopConversationId && onStopBotConversation) {
       return () => {
         if (useConnectionStore.getState().viewOnly) return;
-        const stopStore = useBotConversationStopStore.getState();
-        const handle = stopStore.beginStop(
-          activeBotIdForStop,
-          stopConversationId,
-          activeBotStopMessageId,
-          baselineAssistantMessageId,
-        );
-        if (!handle) return;
-        void (async () => {
-          let acked = false;
-          try {
-            acked = (await onStopBotConversation(handle.botId, handle.conversationId)) === true;
-          } catch {
-            toast.error("답변을 멈추지 못했습니다.");
-          } finally {
-            const latestStore = useBotConversationStopStore.getState();
-            if (acked) {
-              latestStore.acceptStop(handle);
-            } else {
-              latestStore.releaseStopOnFailure(handle);
-            }
-          }
-        })();
+        useBotConversationStopStore
+          .getState()
+          .requestStop(
+            activeBotIdForStop,
+            stopConversationId,
+            activeBotStopMessageId,
+            baselineAssistantMessageId,
+            async () => {
+              try {
+                return (
+                  (await onStopBotConversation(activeBotIdForStop, stopConversationId)) === true
+                );
+              } catch {
+                toast.error("답변을 멈추지 못했습니다.");
+                return false;
+              }
+            },
+          );
       };
     }
     if ((!onStopBotConversation || (!stopConversationId && runBusy)) && onToggleBotState) {
