@@ -6456,10 +6456,12 @@ async fn route_session_bot_mention(
             if committed && identity_matches {
                 let settings = read_settings_json(&runtime.data_dir);
                 crate::utility_model::spawn_post_turn_utility_jobs(
-                    Arc::clone(&runtime.db),
-                    Arc::clone(&runtime.state),
-                    Arc::clone(&runtime.realtime),
-                    runtime.data_dir.clone(),
+                    crate::automation_engine::AutomationRuntime {
+                        db: Arc::clone(&runtime.db),
+                        state: Arc::clone(&runtime.state),
+                        realtime: Arc::clone(&runtime.realtime),
+                        data_dir: runtime.data_dir.clone(),
+                    },
                     turn.session,
                     turn.turn_id,
                     &reply_preview,
@@ -10752,10 +10754,12 @@ pub fn spawn_session_turn_with_provenance(
                         if committed && identity_matches {
                             let utility_settings = read_settings_json(&data_dir);
                             crate::utility_model::spawn_post_turn_utility_jobs(
-                                Arc::clone(&db),
-                                Arc::clone(&state),
-                                Arc::clone(&realtime),
-                                data_dir.clone(),
+                                crate::automation_engine::AutomationRuntime {
+                                    db: Arc::clone(&db),
+                                    state: Arc::clone(&state),
+                                    realtime: Arc::clone(&realtime),
+                                    data_dir: data_dir.clone(),
+                                },
                                 &session,
                                 &turn_id,
                                 &reply_preview,

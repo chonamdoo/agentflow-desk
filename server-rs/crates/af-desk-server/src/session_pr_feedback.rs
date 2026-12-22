@@ -479,12 +479,14 @@ struct PrBackoffEntry {
     consecutive_failures: u32,
 }
 
+type PrLockMap = HashMap<(String, i64), Arc<tokio::sync::Mutex<()>>>;
+
 #[derive(Debug, Default)]
 pub(crate) struct PrFeedbackPollerState {
     backoff: HashMap<(String, i64), PrBackoffEntry>,
     project_last_reconcile_ms: HashMap<String, i64>,
     rate_limited_until_ms: i64,
-    pr_locks: Mutex<HashMap<(String, i64), Arc<tokio::sync::Mutex<()>>>>,
+    pr_locks: Mutex<PrLockMap>,
 }
 
 fn global_pr_feedback_poller_state() -> &'static Arc<Mutex<PrFeedbackPollerState>> {
@@ -575,8 +577,7 @@ impl PrFeedbackPollerState {
 }
 
 fn shared_pr_delivery_lock(repo: &str, pr_number: i64) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: std::sync::OnceLock<Mutex<HashMap<(String, i64), Arc<tokio::sync::Mutex<()>>>>> =
-        std::sync::OnceLock::new();
+    static LOCKS: std::sync::OnceLock<Mutex<PrLockMap>> = std::sync::OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (repo.to_ascii_lowercase(), pr_number);
     let mut guard = map
@@ -1265,7 +1266,7 @@ fn check_pr_delivery_eligibility(
         let mut cap_reached = 0usize;
         let total_for_pr: i64 = conn.query_row(
             "SELECT COUNT(*) FROM session_pr_feedback_deliveries WHERE repository = ?1 AND pr_number = ?2",
-            rusqlite_params(&repo_lower, pr_number),
+            (repo_lower.as_str(), pr_number),
             |row| row.get(0),
         )?;
         let mut remaining_cap =
@@ -1376,10 +1377,6 @@ async fn load_delivery_eligibility(
     .ok()
 }
 
-fn rusqlite_params<'a>(repo: &'a str, pr_number: i64) -> (&'a str, i64) {
-    (repo, pr_number)
-}
-
 fn enrich_created_open_delivery_summary(
     db: &DeskDb,
     session_id: &str,
@@ -1387,11 +1384,9 @@ fn enrich_created_open_delivery_summary(
     pr_number: i64,
     head_sha: &str,
     inbox_item_id: &str,
-    summary_text: &str,
-    origin_url: &str,
+    wrapped_summary: &str,
 ) -> Result<bool, DbError> {
     let repo_lower = repository.to_ascii_lowercase();
-    let wrapped_summary = wrap_untrusted_block(summary_text, origin_url, 200);
     let enriched = db.with_write_tx(|tx| {
         let existing_body: Option<Option<String>> = {
             let mut stmt = tx.prepare(
@@ -1990,8 +1985,13 @@ pub(crate) async fn poll_session_pr_feedback_once_with_executor(
                 let url_en = snapshot.url.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     enrich_created_open_delivery_summary(
-                        &db_enrich, &sid_en, &repo_en, pr_number, &head_en, &inbox_en, &sum_en,
-                        &url_en,
+                        &db_enrich,
+                        &sid_en,
+                        &repo_en,
+                        pr_number,
+                        &head_en,
+                        &inbox_en,
+                        &wrap_untrusted_block(&sum_en, &url_en, 200),
                     )
                 })
                 .await;
@@ -3163,11 +3163,11 @@ mod tests {
             1
         );
         assert_eq!(
-            latest_trusted_changes_requested(None, &[rev_cr.clone()]).len(),
+            latest_trusted_changes_requested(None, std::slice::from_ref(&rev_cr)).len(),
             1
         );
         assert_eq!(
-            latest_trusted_changes_requested(Some("none"), &[rev_cr.clone()]).len(),
+            latest_trusted_changes_requested(Some("none"), std::slice::from_ref(&rev_cr)).len(),
             1
         );
         assert!(
@@ -3177,9 +3177,16 @@ mod tests {
             )
             .is_empty()
         );
-        assert!(latest_trusted_changes_requested(Some("approved"), &[rev_cr.clone()]).is_empty());
+        assert!(
+            latest_trusted_changes_requested(Some("approved"), std::slice::from_ref(&rev_cr))
+                .is_empty()
+        );
         assert_eq!(
-            latest_trusted_changes_requested(Some("changes_requested"), &[rev_cr.clone()]).len(),
+            latest_trusted_changes_requested(
+                Some("changes_requested"),
+                std::slice::from_ref(&rev_cr)
+            )
+            .len(),
             1
         );
 
@@ -4000,8 +4007,11 @@ mod tests {
                 66,
                 "sha-enrich-1",
                 &inbox_item_id,
-                "Concise summary line",
-                "https://github.com/acme/demo/pull/66",
+                &wrap_untrusted_block(
+                    "Concise summary line",
+                    "https://github.com/acme/demo/pull/66",
+                    200,
+                ),
             )
             .expect("enrich")
         );

@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::automation_engine::AutomationRuntime;
 use crate::bot_chat_runner::resolve_account_runtime_env;
-use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::event_hub::sync_db_events_and_notify;
 use crate::providers::{
     AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
     SupportedProvider, TurnInstructions, TurnRequest,
@@ -653,6 +654,11 @@ pub(crate) struct UtilityJobResult {
     pub dedup_skipped: bool,
 }
 
+pub(crate) struct UtilityExecution<'a> {
+    pub dedup: Option<&'a UtilityDedupCache>,
+    pub executor: Option<&'a Arc<dyn UtilityModelExecutor>>,
+}
+
 pub(crate) async fn execute_utility_job(
     settings: &Value,
     job: UtilityJob,
@@ -660,8 +666,7 @@ pub(crate) async fn execute_utility_job(
     policy: &UtilityPolicy,
     prompt: &str,
     local_fallback: Option<&str>,
-    dedup: Option<&UtilityDedupCache>,
-    executor: Option<&Arc<dyn UtilityModelExecutor>>,
+    UtilityExecution { dedup, executor }: UtilityExecution<'_>,
 ) -> UtilityJobResult {
     let route = resolve_utility_route(settings, job, caller, policy);
     let fallback_text =
@@ -803,15 +808,18 @@ pub(crate) fn update_session_title_if_default(
 }
 
 pub(crate) fn spawn_post_turn_utility_jobs(
-    db: Arc<DeskDb>,
-    state: Arc<Batch3State>,
-    realtime: Arc<Batch4State>,
-    data_dir: PathBuf,
+    runtime: AutomationRuntime,
     session: &SessionRecord,
     turn_id: &str,
     assistant_text: &str,
     settings: Value,
 ) {
+    let AutomationRuntime {
+        db,
+        state,
+        realtime,
+        data_dir,
+    } = runtime;
     let session_id = session.id.clone();
     let project_id = session.project_id.clone();
     let turn_id_owned = turn_id.to_string();
@@ -844,8 +852,10 @@ pub(crate) fn spawn_post_turn_utility_jobs(
                 &policy,
                 &reply_owned,
                 local_title.as_deref(),
-                Some(dedup),
-                Some(&exec),
+                UtilityExecution {
+                    dedup: Some(dedup),
+                    executor: Some(&exec),
+                },
             )
             .await;
             if let Some(candidate) = title_res
@@ -884,8 +894,10 @@ pub(crate) fn spawn_post_turn_utility_jobs(
                 &policy,
                 &reply_owned,
                 None,
-                Some(dedup),
-                Some(&exec),
+                UtilityExecution {
+                    dedup: Some(dedup),
+                    executor: Some(&exec),
+                },
             )
             .await;
             if let Some(raw_followups) = followup_res.text {
@@ -1066,8 +1078,7 @@ pub(crate) async fn resolve_notice_summary_with_executor(
         &policy,
         raw_text,
         None,
-        dedup,
-        executor,
+        UtilityExecution { dedup, executor },
     )
     .await;
     res.text.and_then(|s| sanitize_utility_output(&s, 200))
@@ -1094,8 +1105,7 @@ pub(crate) async fn resolve_handoff_summary_with_executor(
         &policy,
         source_text,
         None,
-        dedup,
-        executor,
+        UtilityExecution { dedup, executor },
     )
     .await
     .text
@@ -1217,8 +1227,10 @@ mod tests {
                 &policy,
                 "prompt",
                 Some("local"),
-                None,
-                Some(&exec),
+                UtilityExecution {
+                    dedup: None,
+                    executor: Some(&exec),
+                },
             )
             .await;
             assert_eq!(res.source, "utility_model", "job={}", job.as_key());
@@ -1261,8 +1273,10 @@ mod tests {
             &auto_policy,
             "prompt",
             Some("local"),
-            None,
-            Some(&exec),
+            UtilityExecution {
+                dedup: None,
+                executor: Some(&exec),
+            },
         )
         .await;
         assert_eq!(auto_res.source, "local_fallback");
@@ -1345,8 +1359,10 @@ mod tests {
             &policy,
             "prompt",
             Some("raw notice"),
-            None,
-            Some(&exec),
+            UtilityExecution {
+                dedup: None,
+                executor: Some(&exec),
+            },
         )
         .await;
         assert_eq!(notice_res.source, "disabled");
@@ -1517,8 +1533,10 @@ mod tests {
             &disabled_policy,
             "prompt",
             Some("Local fallback title"),
-            None,
-            Some(&exec),
+            UtilityExecution {
+                dedup: None,
+                executor: Some(&exec),
+            },
         )
         .await;
         assert_eq!(res.source, "local_fallback");
@@ -1544,8 +1562,10 @@ mod tests {
             &allow_policy,
             "prompt",
             Some("Fallback"),
-            None,
-            Some(&exec),
+            UtilityExecution {
+                dedup: None,
+                executor: Some(&exec),
+            },
         )
         .await;
         assert_eq!(bad_model_res.source, "local_fallback");
@@ -1573,8 +1593,10 @@ mod tests {
             &short_policy,
             "prompt",
             Some("Fallback after timeout"),
-            None,
-            Some(&slow_exec),
+            UtilityExecution {
+                dedup: None,
+                executor: Some(&slow_exec),
+            },
         )
         .await;
         assert_eq!(timeout_res.source, "local_fallback");
@@ -1596,8 +1618,10 @@ mod tests {
             &allow_policy,
             "prompt",
             Some("Fallback after error"),
-            None,
-            Some(&err_exec),
+            UtilityExecution {
+                dedup: None,
+                executor: Some(&err_exec),
+            },
         )
         .await;
         assert_eq!(err_res.source, "local_fallback");
@@ -1617,8 +1641,10 @@ mod tests {
             &allow_policy,
             "prompt",
             Some("Fallback after explicit timeout"),
-            None,
-            Some(&explicit_timeout),
+            UtilityExecution {
+                dedup: None,
+                executor: Some(&explicit_timeout),
+            },
         )
         .await;
         assert_eq!(explicit_timeout_res.route_reason, "timeout");
@@ -1631,8 +1657,10 @@ mod tests {
             &allow_policy,
             "prompt",
             Some("Fallback"),
-            Some(&dedup),
-            Some(&exec),
+            UtilityExecution {
+                dedup: Some(&dedup),
+                executor: Some(&exec),
+            },
         )
         .await;
         let second = execute_utility_job(
@@ -1642,8 +1670,10 @@ mod tests {
             &allow_policy,
             "prompt",
             Some("Fallback"),
-            Some(&dedup),
-            Some(&exec),
+            UtilityExecution {
+                dedup: Some(&dedup),
+                executor: Some(&exec),
+            },
         )
         .await;
         assert_eq!(first.source, "utility_model");
