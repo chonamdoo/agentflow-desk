@@ -2,7 +2,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use af_desk_db::automation_events::canonical_automation_event_name;
-use af_desk_db::write::AutomationRunSpec;
 use af_desk_db::{
     AutomationRecord, AutomationRunRecord, DbError, DeskDb, ProjectRecord, UsageInitiatorKind,
 };
@@ -10,10 +9,10 @@ use af_protocol::policy::AutonomyLevel;
 use serde_json::{Value, json};
 
 use crate::automation_engine::{
-    AutomationExecuteError, AutomationRuntime, build_automation_prompt, jstr, lock_admission,
-    render_template_placeholders, resolve_effective_project_id,
+    AutomationRuntime, PreparedRun, bind_admitted_run_session, build_automation_prompt, jstr,
+    render_template_placeholders,
 };
-use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::event_hub::Batch4State;
 use crate::orchestration::role_wake::{WakeProvenance, message_existing_pm};
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
@@ -23,41 +22,39 @@ use crate::routes_batch3::sessions_inbox_orch::{
 
 pub(crate) const PM_MESSAGE_FROM_EXTERNAL_EVENTS: bool = false;
 
-#[derive(Clone)]
-pub(crate) struct ActionRequest {
-    pub automation_id: String,
-    pub project_id: Option<String>,
-    pub triggered_by: String,
-    pub context: Option<Value>,
-    pub slot_work_key: Option<String>,
-}
-
-pub(crate) struct IssueSession {
-    pub work_key: String,
-    pub action: Value,
-    pub autonomy: Option<AutonomyLevel>,
-    pub session: Value,
-}
-
 pub(crate) enum ActionPlan {
-    Session,
-    IssueSession(Box<IssueSession>),
-    Done(Box<AutomationRunRecord>),
+    Session(Option<Value>),
+    WithoutSession(ServerAction),
 }
 
-struct PmMessage {
-    run: AutomationRunRecord,
+impl ActionPlan {
+    pub(crate) fn starts_session(&self) -> bool {
+        matches!(self, Self::Session(_))
+    }
+}
+
+pub(crate) enum ServerAction {
+    MessagePm {
+        project_id: String,
+        provenance: WakeProvenance,
+        text: String,
+    },
+    TriageCard {
+        project_id: String,
+        number: i64,
+        card: Value,
+    },
+    Fail(Failure),
+}
+
+pub(crate) struct PmMessage {
+    run_id: String,
     project_id: String,
     provenance: WakeProvenance,
     text: String,
 }
 
-enum Prepared {
-    Plan(ActionPlan),
-    Message(Box<PmMessage>),
-}
-
-struct Failure {
+pub(crate) struct Failure {
     code: &'static str,
     message: &'static str,
 }
@@ -86,118 +83,148 @@ fn pm_message_provenance(triggered_by: &str, context: Option<&Value>) -> Option<
     (from_session || PM_MESSAGE_FROM_EXTERNAL_EVENTS).then_some(WakeProvenance::TransitionNotice)
 }
 
-pub(crate) fn event_limit(
+fn action_kind(auto: &AutomationRecord) -> &str {
+    jstr(&auto.action, "type").unwrap_or("start_session")
+}
+
+pub(crate) fn runs_a_session(auto: &AutomationRecord) -> bool {
+    !matches!(action_kind(auto), "message_pm" | "triage")
+}
+
+fn issue_number(context: Option<&Value>) -> Option<i64> {
+    context?["issue"]["number"].as_i64().filter(|&n| n > 0)
+}
+
+pub(crate) fn action_skip_reason(
     db: &DeskDb,
     auto: &AutomationRecord,
-    triggered_by: &str,
+    project_id: Option<&str>,
+    context: Option<&Value>,
 ) -> Result<Option<&'static str>, DbError> {
-    if triggered_by != "event" {
+    let (Some(pid), Some(number)) = (project_id, issue_number(context)) else {
+        return Ok(None);
+    };
+    if action_kind(auto) != "triage" {
         return Ok(None);
     }
-    db.automation_event_limit(
-        &auto.id,
-        auto.guards["maxPerDay"].as_i64(),
-        auto.guards["maxConcurrent"].as_i64(),
-    )
+    let project = db.get_project(pid)?;
+    if matches!(
+        project.autonomy_mode.as_str(),
+        "software_factory" | "dark_factory"
+    ) {
+        return Ok(Some("factory_intake"));
+    }
+    let busy = db.has_active_session_for_work_key(Some(pid), &issue_work_key(number))?;
+    Ok(busy.then_some("overlap"))
 }
 
-struct Admitted<'a> {
-    db: &'a DeskDb,
-    auto: &'a AutomationRecord,
-    project_id: Option<&'a str>,
-    request: &'a ActionRequest,
+pub(crate) fn plan_action(
+    db: &DeskDb,
+    auto: &mut AutomationRecord,
+    project_id: Option<&str>,
+    triggered_by: &str,
+    context: Option<&Value>,
+) -> Result<ActionPlan, DbError> {
+    let fail = |failure| Ok(ActionPlan::WithoutSession(ServerAction::Fail(failure)));
+    match (action_kind(auto), project_id) {
+        ("message_pm", project_id) => {
+            let Some(provenance) = pm_message_provenance(triggered_by, context) else {
+                return fail(PM_MESSAGE_UNAVAILABLE);
+            };
+            let Some(pid) = project_id else {
+                return fail(PROJECT_REQUIRED);
+            };
+            let text = build_automation_prompt(auto, context);
+            if let Some(sid) = db.active_role_session_id("pm", Some(pid))? {
+                let pm = db.get_session(&sid)?;
+                auto.action["provider"] = json!(pm.provider);
+                auto.action["model"] = json!(pm.model);
+                auto.action["accountId"] = json!(pm.account_id);
+            }
+            Ok(ActionPlan::WithoutSession(ServerAction::MessagePm {
+                project_id: pid.to_string(),
+                provenance,
+                text,
+            }))
+        }
+        ("triage", None) => fail(PROJECT_REQUIRED),
+        ("triage", Some(pid)) => {
+            let Some((context, number)) = context.zip(issue_number(context)) else {
+                return fail(ISSUE_REQUIRED);
+            };
+            let triage = IssueTriage::new(auto, &db.get_project(pid)?, context, number);
+            auto.action["provider"] = json!(triage.provider);
+            auto.action["model"] = json!(triage.model);
+            if !triage.auto_start {
+                return Ok(ActionPlan::WithoutSession(ServerAction::TriageCard {
+                    project_id: pid.to_string(),
+                    number,
+                    card: triage.card(),
+                }));
+            }
+            if let Some(level) = triage.autonomy {
+                auto.approved_autonomy = Some(level.as_str().to_string());
+            }
+            auto.action["prompt"] = json!(triage.prompt());
+            Ok(ActionPlan::Session(Some(triage.session_fields())))
+        }
+        _ => Ok(ActionPlan::Session(None)),
+    }
 }
 
-impl Admitted<'_> {
-    fn record(
-        &self,
-        status: &str,
-        skip_reason: Option<&str>,
-    ) -> Result<AutomationRunRecord, DbError> {
-        self.db
-            .create_automation_run_with_details(AutomationRunSpec {
-                automation_id: &self.auto.id,
-                project_id: self.project_id,
-                triggered_by: &self.request.triggered_by,
-                status,
-                session_id: None,
-                skip_reason,
-                work_key_override: self.request.slot_work_key.as_deref(),
-            })
-    }
-
-    fn skip(&self, reason: &str) -> Result<Prepared, DbError> {
-        Ok(done(self.record("skipped", Some(reason))?))
-    }
-
-    fn fail(&self, failure: &Failure) -> Result<Prepared, DbError> {
-        let run = self.record("running", None)?;
-        let error = json!({ "code": failure.code, "message": failure.message });
-        Ok(done(self.db.update_automation_run_state(
-            &run.id,
-            "failed",
-            None,
-            Some(&error),
-            true,
-        )?))
-    }
-
-    fn pm_message(&self) -> Result<Prepared, DbError> {
-        let context = self.request.context.as_ref();
-        let Some(provenance) = pm_message_provenance(&self.request.triggered_by, context) else {
-            return self.fail(&PM_MESSAGE_UNAVAILABLE);
-        };
-        let Some(project_id) = self.project_id else {
-            return self.fail(&PROJECT_REQUIRED);
-        };
-        Ok(Prepared::Message(Box::new(PmMessage {
-            run: self.record("running", None)?,
-            project_id: project_id.to_string(),
+pub(crate) fn finish_without_session(
+    db: &DeskDb,
+    run_id: &str,
+    action: ServerAction,
+) -> Result<PreparedRun, DbError> {
+    let failure = match action {
+        ServerAction::MessagePm {
+            project_id,
             provenance,
-            text: build_automation_prompt(self.auto, context),
-        })))
-    }
-
-    fn triage(&self) -> Result<Prepared, DbError> {
-        let null = Value::Null;
-        let context = self.request.context.as_ref().unwrap_or(&null);
-        let Some(project_id) = self.project_id else {
-            return self.fail(&PROJECT_REQUIRED);
-        };
-        let Some(number) = context["issue"]["number"].as_i64().filter(|&n| n > 0) else {
-            return self.fail(&ISSUE_REQUIRED);
-        };
-        let project = self.db.get_project(project_id)?;
-        if matches!(
-            project.autonomy_mode.as_str(),
-            "software_factory" | "dark_factory"
-        ) {
-            return self.skip("factory_intake");
+            text,
+        } => {
+            return Ok(PreparedRun::PmMessage(Box::new(PmMessage {
+                run_id: run_id.to_string(),
+                project_id,
+                provenance,
+                text,
+            })));
         }
-        let triage = IssueTriage::new(self.auto, &project, context, number);
-        if triage.auto_start {
-            return Ok(Prepared::Plan(ActionPlan::IssueSession(Box::new(
-                triage.session(),
-            ))));
-        }
-        let title = self
-            .db
-            .get_github_issue(project_id, number)
-            .ok()
-            .and_then(|issue| issue["title"].as_str().map(ToString::to_string))
-            .unwrap_or_default();
-        let (reported, _) = self.db.report_triage_ready(
+        ServerAction::TriageCard {
             project_id,
             number,
-            &title,
-            &triage.card(),
-            UsageInitiatorKind::Automation,
-        )?;
-        if reported["status"] == "already_running" {
-            return self.skip("overlap");
+            card,
+        } => {
+            let title = db
+                .get_github_issue(&project_id, number)
+                .ok()
+                .and_then(|issue| issue["title"].as_str().map(ToString::to_string))
+                .unwrap_or_default();
+            db.report_triage_ready(
+                &project_id,
+                number,
+                &title,
+                &card,
+                UsageInitiatorKind::Automation,
+            )
+            .err()
+            .map(|err| json!({ "message": err.to_string() }))
         }
-        Ok(done(self.record("completed", None)?))
-    }
+        ServerAction::Fail(failure) => {
+            Some(json!({ "code": failure.code, "message": failure.message }))
+        }
+    };
+    let status = if failure.is_some() {
+        "failed"
+    } else {
+        "completed"
+    };
+    let run = bind_admitted_run_session(db, run_id, None, status, true, failure.as_ref())?;
+    Ok(PreparedRun::Finished(Box::new(run)))
+}
+
+fn issue_work_key(number: i64) -> String {
+    format!("issue:{number}")
 }
 
 struct IssueTriage {
@@ -241,26 +268,23 @@ impl IssueTriage {
         json!({ "number": self.number, "url": self.url, "title": self.title })
     }
 
-    fn session(self) -> IssueSession {
-        let work_key = format!("issue:{}", self.number);
-        IssueSession {
-            action: json!({
-                "type": "start_session",
-                "prompt": issue_prompt(self.number, self.url.as_deref(), self.instructions.as_deref()),
-                "provider": self.provider,
-                "model": self.model,
-            }),
-            autonomy: self.autonomy,
-            session: json!({
-                "role": "agent",
-                "startedBy": { "kind": "automation" },
-                "title": format!("#{} {}", self.number, self.title),
-                "purpose": format!("Resolve #{}: {}", self.number, self.title),
-                "workKey": work_key,
-                "issue": self.issue(),
-            }),
-            work_key,
-        }
+    fn prompt(&self) -> String {
+        issue_prompt(
+            self.number,
+            self.url.as_deref(),
+            self.instructions.as_deref(),
+        )
+    }
+
+    fn session_fields(&self) -> Value {
+        json!({
+            "role": "agent",
+            "startedBy": { "kind": "automation" },
+            "title": format!("#{} {}", self.number, self.title),
+            "purpose": format!("Resolve #{}: {}", self.number, self.title),
+            "workKey": issue_work_key(self.number),
+            "issue": self.issue(),
+        })
     }
 
     fn card(&self) -> Value {
@@ -286,59 +310,7 @@ fn issue_prompt(number: i64, url: Option<&str>, instructions: Option<&str>) -> S
     prompt
 }
 
-fn done(run: AutomationRunRecord) -> Prepared {
-    Prepared::Plan(ActionPlan::Done(Box::new(run)))
-}
-
-fn prepare(
-    db: &DeskDb,
-    runtime: &AutomationRuntime,
-    request: &ActionRequest,
-) -> Result<Prepared, AutomationExecuteError> {
-    let auto = db.get_automation(&request.automation_id)?;
-    let kind = jstr(&auto.action, "type").unwrap_or("start_session");
-    if !matches!(kind, "message_pm" | "triage") {
-        return Ok(Prepared::Plan(ActionPlan::Session));
-    }
-    let project_id = resolve_effective_project_id(db, &auto, request.project_id.as_deref());
-    let settings = af_desk_db::read_settings_json(&runtime.data_dir);
-    let project_paused = match project_id.as_deref() {
-        Some(pid) => db.is_automation_project_paused(&auto.id, pid)?,
-        None => false,
-    };
-    crate::policy_shadow::enforce_stop_policy(
-        db,
-        runtime.state.current_host_mode(),
-        crate::policy_shadow::read_automations_globally_paused(&settings),
-        project_paused,
-    )
-    .map_err(AutomationExecuteError::PolicyDenied)?;
-    let _admission = lock_admission(db, &runtime.state)?;
-    if let Some(slot) = request.slot_work_key.as_deref()
-        && db.has_automation_run_for_work_key(&auto.id, slot)?
-    {
-        return Err(DbError::InvalidInput {
-            code: "automation_slot_taken",
-            message: "Automation slot already recorded".to_string(),
-        }
-        .into());
-    }
-    let admitted = Admitted {
-        db,
-        auto: &auto,
-        project_id: project_id.as_deref(),
-        request,
-    };
-    if let Some(reason) = event_limit(db, &auto, &request.triggered_by)? {
-        return Ok(admitted.skip(reason)?);
-    }
-    Ok(match kind {
-        "message_pm" => admitted.pm_message()?,
-        _ => admitted.triage()?,
-    })
-}
-
-async fn deliver_pm_message(
+pub(crate) async fn deliver_pm_message(
     runtime: &AutomationRuntime,
     message: PmMessage,
 ) -> Result<AutomationRunRecord, DbError> {
@@ -357,38 +329,19 @@ async fn deliver_pm_message(
     )
     .await
     .map_err(dispatch_error_pair);
-    let run_id = message.run.id;
-    run_db(&runtime.db, move |db| match delivered {
-        Ok(_) => db.update_automation_run_state(&run_id, "completed", None, None, true),
-        Err((code, text)) => {
-            let error = json!({ "code": code, "message": text });
-            db.update_automation_run_state(&run_id, "failed", None, Some(&error), true)
-        }
+    let run_id = message.run_id;
+    run_db(&runtime.db, move |db| {
+        let error = delivered
+            .err()
+            .map(|(code, text)| json!({ "code": code, "message": text }));
+        let status = if error.is_some() {
+            "failed"
+        } else {
+            "completed"
+        };
+        bind_admitted_run_session(db, &run_id, None, status, true, error.as_ref())
     })
     .await
-}
-
-pub(crate) async fn plan_action(
-    runtime: &AutomationRuntime,
-    request: ActionRequest,
-) -> Result<ActionPlan, AutomationExecuteError> {
-    let worker = runtime.clone();
-    let prepared = tokio::task::spawn_blocking(move || prepare(&worker.db, &worker, &request))
-        .await
-        .map_err(|err| DbError::Conflict {
-            code: "internal_error",
-            message: format!("automation action join failed: {err}"),
-        })??;
-    let plan = match prepared {
-        Prepared::Plan(plan) => plan,
-        Prepared::Message(message) => {
-            ActionPlan::Done(Box::new(deliver_pm_message(runtime, *message).await?))
-        }
-    };
-    if matches!(plan, ActionPlan::Done(_)) {
-        sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
-    }
-    Ok(plan)
 }
 
 pub(crate) fn triage_start_defaults(item_issue: Option<&Value>, body: &Value) -> Value {

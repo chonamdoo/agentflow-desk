@@ -2503,7 +2503,9 @@ impl DeskDb {
     ) -> Result<Vec<AutomationRunRecord>, DbError> {
         self.query_automation_runs(
             "WHERE status IN ('queued', 'running')
-               AND (automation_id = ?1 OR work_key = ?2)
+               AND (automation_id = ?1 OR work_key = ?2 OR automation_id IN (
+                     SELECT id FROM automations
+                     WHERE COALESCE(work_key, 'automation:' || id) = ?2))
                AND (?3 IS NULL OR project_id IS NULL OR project_id = ?3)
              ORDER BY started_at DESC",
             params![automation_id, work_key, project_id],
@@ -2520,33 +2522,6 @@ impl DeskDb {
                 conn, project_id, work_key,
             )?
             .is_some())
-        })
-    }
-
-    pub fn automation_event_limit(
-        &self,
-        automation_id: &str,
-        max_per_day: Option<i64>,
-        max_concurrent: Option<i64>,
-    ) -> Result<Option<&'static str>, DbError> {
-        let day_start = Utc::now().format("%Y-%m-%dT00:00:00").to_string();
-        self.with_conn(|conn| {
-            let (today, active): (i64, i64) = conn.query_row(
-                "SELECT COUNT(*) FILTER (WHERE r.status != 'skipped' AND r.started_at >= ?2),
-                        COUNT(*) FILTER (WHERE r.status IN ('queued', 'running')
-                            AND (s.id IS NULL OR s.status IN ('queued', 'starting', 'running')))
-                 FROM automation_runs r LEFT JOIN sessions s ON s.id = r.session_id
-                 WHERE r.automation_id = ?1",
-                params![automation_id, day_start],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            Ok(if max_per_day.is_some_and(|limit| today >= limit) {
-                Some("daily_cap")
-            } else if max_concurrent.is_some_and(|limit| active >= limit) {
-                Some("concurrency")
-            } else {
-                None
-            })
         })
     }
 

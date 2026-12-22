@@ -942,6 +942,47 @@ mod tests {
         (db, record.id, pm_session.id)
     }
 
+    #[tokio::test]
+    async fn an_automation_message_reaches_only_the_existing_pm_and_cannot_start_sessions() {
+        let (db, project_id, pm) = db_with_pm("automation-message");
+        let port = RecordingPort::new("must-not-be-ensured".to_string());
+        for provenance in [WakeProvenance::User, WakeProvenance::TransitionNotice] {
+            let sent = crate::orchestration::role_wake::message_existing_pm(
+                &port,
+                &db,
+                project_id.clone(),
+                provenance,
+                "A worker finished".to_string(),
+            )
+            .await
+            .expect("delivered");
+            assert_eq!(sent.session_id, pm);
+        }
+        let refused = crate::orchestration::role_wake::message_existing_pm(
+            &port,
+            &db,
+            "project-without-pm".to_string(),
+            WakeProvenance::User,
+            "Nobody listens".to_string(),
+        )
+        .await;
+        assert!(matches!(
+            refused,
+            Err(DbError::Conflict {
+                code: "pm_not_running",
+                ..
+            })
+        ));
+        let text = "A worker finished".to_string();
+        assert_eq!(
+            *port.deliveries.lock().unwrap(),
+            [
+                (pm.clone(), WakeProvenance::User, false, text.clone()),
+                (pm, WakeProvenance::TransitionNotice, false, text),
+            ]
+        );
+    }
+
     fn notice_wake(project_id: &str) -> CoalescedWake {
         let now = Instant::now();
         CoalescedWake {

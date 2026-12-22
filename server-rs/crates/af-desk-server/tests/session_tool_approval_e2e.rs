@@ -378,6 +378,7 @@ impl ApprovalFixture {
             Some(TEST_TOKEN),
             Some(&json!({
                 "name": "needs input",
+                "enabled": true,
                 "trigger": { "type": "event", "event": "session.needs_input" },
                 "action": { "type": "message_pm", "message": "A session waits" },
                 "guards": { "maxConcurrent": 20 },

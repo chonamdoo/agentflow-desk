@@ -1,7 +1,7 @@
 # 중단 프로토콜 모델 (7판)
 
 - `src/bin/abort_model.rs`: 외부 의존성 없는 Rust 전수 탐색기다(`src/lib.rs`의 `explore`/`found`/`report`). 네트워크와 모델 호출이 없다.
-- `output.txt`: `abort_model`(모델 1–4 + #135 모델 12 + 병렬 리뷰 모델 15 + #1747 개별 자식 멈춤)의 출력이다.
+- `output.txt`: `abort_model`(모델 1–4 + #135 모델 12 + 병렬 리뷰 모델 15 + #1747 개별 자식 멈춤 + #2316 웹 봇 대화 중단 외부 저장소)의 출력이다.
 - `src/bin/qa_lease_model.rs`: 모바일 QA 임대·결과·취소 모델(모델 13, #135)이다.
 - `qa_output.txt`: `qa_lease_model`의 출력이다.
 - `src/bin/custom_workflow_model.rs`: v2 커스텀 YAML phase 조합 모델(모델 14, ADR-0007, #166, `afdesk/5`)이다.
@@ -18,7 +18,7 @@
 - `src/bin/stream_fanout_model.rs`: 실시간 스트림 팬아웃(구독-선행 리플레이·페이지 배출·Lagged 복구), 단조 `estop_epoch`, `TerminalProgressGate`, 유한 봇 세마포어 4개 상태 기계(변이 18개)다.
 - `src/bin/delegation_model.rs`: 코딩 위임 종결 상태 기계(모델 16: 성질 17개, 변이 23개)와 일반 워크플로 `delegate_af` 대기·완료 검증 상태 기계(모델 16b, #2328: 성질 `W1`–`W7`, 변이 27개)다(`SPEC/CONTRACTS.md` §26.2·§26.3·§28, ADR-0033 WP-9).
 - `delegation_output.txt`: `delegation_model`의 출력이다.
-- `src/bin/swarm_board_model.rs`: PM 중심 멀티 프로바이더 스웜 보드 모델이다. 하위 모델 셋(17a 보드·소유권·입장 `B1`–`B9`, 17b 전역 스케줄러 `G1`–`G5`·`FL-L1`, 17c 홈 1:1 결속 `R1`–`R5`), 변이 56개, 겹침 확인 1개다.
+- `src/bin/swarm_board_model.rs`: PM 중심 멀티 프로바이더 스웜 보드 모델이다. 하위 모델 넷(17a 보드·소유권·입장 `B1`–`B9`, 17b 전역 스케줄러 `G1`–`G5`·`FL-L1`, 17c 홈 1:1 결속 `R1`–`R5`, 17d LSP 경고 `L1`–`L4`), 변이 56개, 겹침 확인 1개다.
 - `swarm_board_output.txt`: `swarm_board_model`의 출력이다.
 - `src/bin/policy_model.rs`: 유효 정책 결정 함수 모델(모델 18, `ADR-0035`)이다. 정지·프로바이더 끄기·모델 해석·권한 축소를 한 함수로 합친 결정표를 입력 전수(169,906,339개)로 검사한다(성질 `P1`–`P25`, 변이 92개).
 - `policy_model`의 `P4`는 소유자가 프로바이더를 켜거나 계정 기본 모델을 변경할 때 허용 목록을 갱신하는 경로를 포함한다. `1c4f682e0`에서 `write.rs`의 `apply_settings_patch_on_conn`·`append_account_default_model_on_conn`, `projects_settings.rs`·`providers_secrets.rs`의 HTTP 경로, `policy_provider_model_enforce_e2e.rs`의 소유자·비소유자 시험을 대조했다.
@@ -88,6 +88,7 @@ cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
 
 ## 결과
 
+- `src/bin/abort_model/web_stop.rs`는 #2316 웹 봇 대화 중단 외부 저장소를 전수 탐색한다(1,056 상태·6,232 전이, 반례 0, 순환 0). 중단 의사는 누른 전송에 묶이고, 그 전송이 끝날 때 한 번만 처리한다. 자기 답변이 진행 중이면 중단을 보내고, 아니면 지운다. 전송 결과는 `201`, 이미 끝난 답변을 돌려주는 중복 `200`, 실패, 응답 유실이다. 전송 중에는 다른 답변이 보이거나, 자기 답변이 `201`보다 먼저 보이거나 끝날 수 있다. 불변식은 `W1`(응답당 중단 수락 최대 1회·지연 실패의 새 잠금 해제 금지)·`W2`(종결 후 잠금 잔존 금지)·`W3`(이전 답변의 잠금이 다음 답변을 막지 않음)·`W4`(인증 경계·범위 불일치·확인 실패·봇·대화 격리)·`W5`(종결 이벤트 누락 뒤 재조회 및 실패 후 해제 활성)·`W6`(실패 시 봇 전체 정지 확대 금지)·`W7`(미취소 `200` 또는 미전송 의사로 같은 답변이 잠기는 상태 금지)·`W8`(중단 의사는 자기 전송의 답변만 멈추고 전송보다 오래 남지 않음)이다. 기존 화면 내부 잠금 음성 대조군(`W1`)을 포함한 변이 22종 모두 기대 성질이 나온다(`22 / 22`). 서버가 답변 행을 저장하고 취소 대상으로 등록하기 전에, 사용자가 이미 보이는 답변의 중단을 직접 누르는 경우는 모델에 없다.
 - `src/bin/abort_model/subagent.rs`는 #1747 개별 자식 멈춤 계약을 검사한다. 어댑터 네 종류(`ClaudeAgent`만 개방, `CodexSpawn`·`Agy`·`Other` 차단), 독립 제어·부모 일치·쓰기 권한의 여덟 조합, 첫 전달 전 상태 열한 종류(전송 전 `RunnerUnavailable`·`PersistFailed` 포함), 두 요청 사이의 상태 열두 종류(`ChildStopped`·`HandleLost`·`RunnerUnavailable` 포함), 제공자 결과 여섯 종류(`ControlError` 포함)를 조합해 25,344경로를 전수 검사한다. 각 경로에서 같은 멈춤을 두 번 요청하고, 재시작 시 `Requested→Unknown` 복원, 전송 뒤 단절 시 동일 연결 기존 접수 `202` 반환, 결과 불명·접수 직후 재시작·재연결·다른 연결·종료 뒤 중복 응답, 전송 전 실행기 단절·영속 실패 시 무호출·무영속 거절, 전송 전 선행 영속 순서, `ControlError` 뒤 무재시도·경로별 부모 `interrupt` 대체 금지, `child1` 멈춤 시 형제(`child2`)와 부모의 정상 완료 보존, 거부 시 상태 무오염을 확인하며 변이 30/30을 검출한다. 실제 제공자 지원은 `claude 2.1.353` `stop_task` 1회 실측(`#1747#issuecomment-7860673207`)으로 입증했고 `codex`·`agy`는 관찰 전용이다.
 
 - 설계(모든 장치 켬): 여섯 모델(1–4, 12, 15) 모두 반례 0, 순환 0.
@@ -204,7 +205,7 @@ cargo test --release --manifest-path design/model/Cargo.toml --bin factory_loop_
 |---|---|---|---|---|---|
 | 1 | 공장 루프 항목 상태 기계(종결 불변, 단일 run·`request_id` 선기록, `RunDone`/`MergedObserved` 완료 진실, 사람 중단·`kill switch` 재시작 차단, 보호 경로·`admitted` 자동 병합 금지, `kill switch` 중 `AfAbort` 전용, head 이동 재검증, `boot-hold`/`estop` 우선순위 `M07`, 크래시 복구 빌드 자리, 비종결 INBOX 정리, `StartDeferred` 미부착 복귀·빌드 슬롯 반환 `SLOT`, `queued`/`building` 닫힌 이슈 `IssueClosedObserved` 처리 `CLOSED`, `VISION.md` 누락·공백·정책오류 fail-closed 게이트 차단 `VISION`, 수동 admit `Admitted` 신뢰·로컬 저장소 격리 `SCOPE`·kill switch 중 입수 차단 `ADMIT`, 시작 전 `VISION.md` 보호 경로 해석 실패 시 `af start` 차단 `VISION_START`, 주석 금지 `held(comment_policy)` 게이트 `COMMENT_POLICY`, 일일 예산 정지 `BUDGET`, 연속 실패 3회 정지 `FAILURES`, `ready` 뒤 서명 증거 철회의 자동 재리뷰 `PROOF`, 그 기록 직전 정지 재확인 `STOP_WRITE`) | 345,664 | 1,478,212 | I1 I2 I3 I4 I5 I6 HEAD HOLD RECOVERY M07 INBOX SLOT CLOSED VISION VISION_START SCOPE ADMIT COMMENT_POLICY BUDGET FAILURES EVIDENCE PROOF STOP_WRITE (반례 0) | 40 / 40 |
 
-- #2505: `ready` 항목의 서명 증거가 철회되면 `verifying(gates)`로 돌아가 다시 검증한다. 정지 중에는 이 전이를 기록하지 않고 `ready`를 유지하며, 정지가 풀리면 증거를 다시 확인한다. 변이는 `mut_ready_ignores_revoked_proof`(PROOF), `mut_revocation_write_ignores_stop`(STOP_WRITE), `mut_revocation_rereview_skips_gates`(HEAD)다. 기록 직전 정지 재확인은 `loop_task.rs`에 아직 없다. #2505의 서버 변경이 이를 넣는다. 그전까지 `coverage.tsv`의 `sync_commit`은 올리지 않는다.
+- #2505: `ready` 항목의 서명 증거가 철회되면 `verifying(gates)`로 돌아가 다시 검증한다. 정지 중에는 이 전이를 기록하지 않고 `ready`를 유지하며, 정지가 풀리면 증거를 다시 확인한다. 변이는 `mut_ready_ignores_revoked_proof`(PROOF), `mut_revocation_write_ignores_stop`(STOP_WRITE), `mut_revocation_rereview_skips_gates`(HEAD)다. `cf268c1b5`(#2543)가 `loop_task.rs`의 `process_ready_item` 준비 실패 기록 직전과 `process_verifying_gates` 주석 정책 평가 직후에 `mid_pass_stop` 재확인을 반영했다.
 - #1664에서 CI 통과와 검사 없는 유예 만료를 같은 통과 입력으로 취급한다. 검증을 끄거나 현재 프로젝트·실행·커밋에 맞는 결과가 있을 때 병합 대기로 진행한다. 필수 결과가 없거나 맞지 않으면 같은 단계에서 기다린다. `mut_missing_receipt`는 이 대기를 생략해 `EVIDENCE` 반례를 만든다. 파일 판독과 실제 검토자 신원은 모델 범위 밖이다.
 - #836(`c7eadf317`): 공장 루프는 `af start` 직전에 `resolve_start_protected_paths`로 `VISION.md` 보호 경로를 해석해 시작 요청에 싣는다. 해석이 실패하면 `last_error`만 남기고 이번 패스의 시작을 멈춘다. 항목 상태는 바뀌지 않는다. 이 가드는 `queued`의 첫 시작과 `building(run 없음)`의 부팅 복구 재호출에 모두 걸린다. board에서 같은 `request_id` run을 채택하는 경로에는 걸리지 않는다. 모델은 두 시작 전이에 `vision_ok`를 조건으로 넣었다. `VISION_START`는 `vision_ok = 0`에서 `AfStart`가 나가면 반례를 낸다. 가드를 끈 변이는 `mut_start_ignores_vision`(VISION_START)이다. `RECOVERY` 끝 상태 검사는 `vision_ok = 1`일 때만 본다. 일일 예산 정지와 같이, `VISION.md`가 고쳐질 때까지 복구 재호출을 기다리는 것은 정상이다.
 
@@ -224,12 +225,8 @@ cargo test --release --manifest-path design/model/Cargo.toml --bin failover_mode
 
 ### 커버리지 기록 (`failover_model`, `coverage.tsv`)
 
-- `sync_commit`: 정본은 `design/model/coverage.tsv`다(이 판 `a209a7c74`).
-- 커버 대상 파일:
-  - `server-rs/crates/af-desk-db/src/settings.rs`
-  - `server-rs/crates/af-desk-server/src/account_failover.rs`
-  - `server-rs/crates/af-desk-server/src/bot_chat_runner.rs`
-  - `server-rs/crates/af-desk-server/tests/account_failover_bot_e2e.rs`
+- `sync_commit`: 정본은 `design/model/coverage.tsv`다.
+- 커버 대상 파일과 심볼: 정본은 `design/model/coverage.tsv`다.
 
 | 모델 동작 / 불변식 | 대응 코드 파일 및 함수 (`bfa3a9b51`) |
 |---|---|
@@ -296,7 +293,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin stream_fanout_
 | 3 | `TerminalProgressGate` (종결 전/후 에페메랄 하트비트 역전 차단·종결 이벤트 보장) | 38 | 94 | T1 T2 T3 T4 (반례 0, 순환 0) | 3 / 3 |
 | 4 | Bounded Bot Semaphore (동시성 상한·완료/취소/실패 시 허가증 무누출·이중 해제 방지) | 279 | 840 | B1 B2 B3 B4 (반례 0, 순환 0) | 5 / 5 |
 
-- #801(`81e2549e9`) 역할 필터 재전송: 서버는 `normalize_session_event_payload`가 숨긴 이벤트를 보내지 않는다. 그래도 서버 커서는 페이지의 마지막 이벤트까지 나아간다(`ws_hub.rs` `drain_ws_events_to_head`의 `*cursor_seq = last_seq`). 실시간 경로(`event_hub.rs` `Batch4State::publish_records`, SSE 재전송)도 같은 필터를 쓴다. 웹 클라이언트는 받은 이벤트의 `seq`로만 커서를 올린다(`app/apps/web/src/lib/api/realtime-socket.ts`의 `events` 처리). 모델 1은 커밋마다 보이는 이벤트와 숨긴 이벤트를 모두 탐색한다(`hidden_mask`). `server_cursor`는 숨긴 이벤트를 건너뛰어 나아가고, `visible_cursor`는 적용한 보이는 이벤트까지만 나아간다. `F1`은 보이는 이벤트 사이의 건너뜀만 본다. `F3`은 커밋된 보이는 이벤트가 모두 적용됐는지 본다. 숨긴 이벤트만 남은 꼬리는 미적용으로 세지 않는다. 새 성질 `F5`는 숨긴 이벤트가 클라이언트에 닿으면 반례를 낸다. 새 변이는 둘이다. `no_role_filter`(F5)는 필터를 끈다. `server_cursor_stops_at_last_visible`(F4)는 서버 커서를 마지막으로 보낸 이벤트에 멈춘다. 숨긴 이벤트로 찬 페이지에서 배출이 멈추므로 F4 반례가 난다.
+- #801(`81e2549e9`) 역할 필터 재전송: 서버는 `normalize_session_event_payload`가 숨긴 이벤트를 보내지 않는다. 그래도 서버 커서는 페이지의 마지막 이벤트까지 나아간다(`ws_hub.rs` `drain_ws_events_to_head`의 `*cursor_seq = last_seq`). 실시간 경로(`event_hub.rs` `sync_db_events_and_notify`·`Batch4State::publish_event`, SSE 재전송)도 같은 필터를 쓴다. 웹 클라이언트는 받은 이벤트의 `seq`로만 커서를 올린다(`app/apps/web/src/lib/api/realtime-socket.ts`의 `events` 처리). 모델 1은 커밋마다 보이는 이벤트와 숨긴 이벤트를 모두 탐색한다(`hidden_mask`). `server_cursor`는 숨긴 이벤트를 건너뛰어 나아가고, `visible_cursor`는 적용한 보이는 이벤트까지만 나아간다. `F1`은 보이는 이벤트 사이의 건너뜀만 본다. `F3`은 커밋된 보이는 이벤트가 모두 적용됐는지 본다. 숨긴 이벤트만 남은 꼬리는 미적용으로 세지 않는다. 새 성질 `F5`는 숨긴 이벤트가 클라이언트에 닿으면 반례를 낸다. 새 변이는 둘이다. `no_role_filter`(F5)는 필터를 끈다. `server_cursor_stops_at_last_visible`(F4)는 서버 커서를 마지막으로 보낸 이벤트에 멈춘다. 숨긴 이벤트로 찬 페이지에서 배출이 멈추므로 F4 반례가 난다.
 
 ## 위임 종결 모델 (`src/bin/delegation_model.rs`, ADR-0033 WP-9)
 
@@ -365,7 +362,7 @@ L1의 공정성 가정(명시): (1) 서버는 결국 살아 있고 estop은 결�
 
 ## 스웜 보드 모델 (`src/bin/swarm_board_model.rs`, PM 스웜 WP-S1)
 
-프로젝트 PM이 코딩 슬라이스를 `af` run으로 내보내는 스웜 보드, 여러 프로젝트의 전역 슬롯 배분, 홈 메시지의 프로젝트 결속을 검증한다. Desk 쪽 조율 상태라 `abort_model`·`gates_model`과 분리하고 탐색기(`explore`, `found`, `report`)만 공유한다. WP-S2에서 깨우기·결속·보드 저장소를 구현했다: `orchestration/role_wake.rs`(단일 깨우기, estop 거부, `provenance` 검사, 공유 턴 상한), `orchestration/home_binding.rs`(결속·모호 카드·트리아지 페이지), `af-desk-db/src/pm_swarm.rs`(1회 소비 CAS, 슬롯 배정 Tx, 턴 기록 Tx 안의 estop·epoch 재확인). 슬롯 입장·범위 코어·공정 상한(`admission`, `scope_core`, `fair_limits`)은 WP-S3에서 만든다.
+프로젝트 PM이 코딩 슬라이스를 `af` run으로 내보내는 스웜 보드, 여러 프로젝트의 전역 슬롯 배분, 홈 메시지의 프로젝트 결속을 검증한다. Desk 쪽 조율 상태라 `abort_model`·`gates_model`과 분리하고 탐색기(`explore`, `found`, `report`)만 공유한다. WP-S2에서 깨우기·결속·보드 저장소를 구현했다: `orchestration/role_wake.rs`(단일 깨우기, estop 거부, `provenance` 검사, 공유 턴 상한), `orchestration/home_binding.rs`(결속·모호 카드·트리아지 페이지), `af-desk-db/src/pm_swarm.rs`(1회 소비 CAS, 슬롯 배정 Tx, 턴 기록 Tx 안의 estop·epoch 재확인). 슬롯 입장(`orchestration/fleet_runtime.rs`)·범위 코어(`swarm_scope_core.rs`)·정원 검사(`orchestration/fair_limits.rs`의 `check_attach`)도 구현됐다. 다만 `G1`·`G2`·`FL-L1`·`G3`과 `G5`의 drain 확인은 제품에서 지켜지지 않는다(#2579). 이유는 아래 "제품에서 지켜지지 않는 규칙" 표에 있다.
 
 ```sh
 cargo run --release --manifest-path design/model/Cargo.toml --bin swarm_board_model > /tmp/sb.txt; echo "rc=$?"
@@ -456,7 +453,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin workflow_predi
 ```
 
 - **검증 결과 (`workflow_predicate_output.txt`)**: 작성 기본 행렬 128개(유효 18, 거절 110, 불일치 0), 작성·조회 조합 1,280개(`create`/`patch` 512: 유효 72·거절 440, `dry_run`/`start`/`resume` 768: 유효 108·거절 660, 합계 유효 180·거절 1,100, 불일치 0 — 탐색 종결 상태 수와 일치), 실행 조합 728개(입력 오류 128, 기대 결과 불일치 0 — 탐색 종결 상태 수와 일치), 구조 오류 거절 10/10·정상 구조 허용 3/3. 정상 설계 반례 0(`design_authoring_entry` 3,985상태·3,984전이, `design_runtime` 2,185상태·2,184전이, `design_direct_eval` 25상태·24전이, `design_runtime_numstr` 25상태·24전이), 역변이 10/10 검출(`M1`, `M2`, `M3` 3진입점, `M4a` 및 직접 평가, `M4b`, `M5`, `M6a`, `M6b` 작성·실행, `M7`, `M8`), 성질 `P1`–`P10` 독립 고정 진리표 검사(전 성질 검출 확인).
-- **구현 동기화 상태**: `coverage.tsv`의 `sync_commit` `bf56d0b5d`는 #2333–#2335 B안 구현 전 기준점이다. #2333(`af-desk-db`)·#2334(`af-desk-server`)·#2335(`app/packages/contracts`·`app/apps/web`) 병합 후 일치 검증 커밋 SHA로 `sync_commit`을 갱신한다.
+- **구현 동기화 상태**: `coverage.tsv`의 `sync_commit`은 `0fd53b98f`다. #2333(`94419b85c`)·#2334(`a1aab8bc2`)·#2335(`109270d5f`)·#2515(`3ada2ee2a`)의 엄격 검증(`req_pred`, `eval_pred`, `validate_steps` `thenNextIndex`/`elseNextIndex` 오류 반환, Zod 분기)과 일치한다.
 
 ## 고객 프로젝트 완료 검사 모델 (`completion_check_model`, #2525)
 
@@ -490,7 +487,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin completion_che
 - **검증 결과 (`completion_check_output.txt`)**: 757,521상태·1,730,880전이, 반례 0, 순환 0, 도달 가능성 29/29, 변이 검출 38/38.
 - **규칙 A·B·C, 미기록 재확인, 병합 항목**: 모델의 `Phase::AutoTurn`은 `retry_running`이다. 규칙 A는 `recorded_stop_event`의 `CheckRunning` 분기(`MutLiveCutLeavesChild`), 규칙 B·C는 `RESTART_CASES`(`SameBootMatch`, `DifferentBoot`, `RestoredCopy`, `SameBootWrongLstart`, `SameBootUnprovable`)로 검증한다. `Stop::UsageLimit`은 사건 시점에 기록하지 않고 `auto_start` 재확인만으로 막는다. `Stop::ProviderDisabled`, `Stop::PolicyDenied`(§30.2 순서 2a–7 거부 코드 병합), `Stop::ApprovalChanged`, 미기록 `Stop::ProjectPaused`, `RestoredCopy`의 `estop_epoch` 상승도 모두 `impl_stop` 없이 재확인만으로 방어해 각 변이가 실제 반례를 낸다(전체 대응표는 `ADR-0038` §5). `remote_host` 즉시 종료와 시작 시 코드 지문 실패는 모델 분기 밖이다.
 - **모델이 말하지 않는 것**: 명령 문자열의 해시 계산, 로그 8KB 자르기와 비밀 가리기, OS별 `boot_id`·`lstart` 실측 조회, `SIGTERM`→`SIGKILL` 유예 중 PID 재사용 재검증, SQLite 트랜잭션의 원자성, 화면 표시는 #2526 서버 시험과 화면 하위 이슈(`#2547`–`#2550`)의 시험이 검증한다. 모델은 "반환 횟수 증가와 자동 턴 넣기가 한 트랜잭션", "정지 처리기가 열린 연쇄에 정지 사유를 같은 트랜잭션으로 기록"을 원자 전이로 가정한다.
-- **구현 동기화 상태**: `coverage.tsv`의 `sync_commit` `3f39b2320`은 구현 전 기준점이다. #2526 병합 뒤 일치를 확인한 SHA와 새 심볼로 갱신한다.
+- **구현 동기화 상태**: `coverage.tsv`의 `sync_commit` `0fd53b98f`는 구현 전 기준점이다(`2ec69ce8a`와 `0fd53b98f`는 함수 가시성만 바꿨다). #2526 병합 뒤 일치를 확인한 SHA와 새 심볼로 갱신한다.
 
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
 
@@ -502,36 +499,65 @@ cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift -- --s
 cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 ```
 
-로컬 커버 파일·함수와 외부 경계의 전체 목록은 `coverage.tsv`가 정본이다. 아래 표는 `main` `646434439` 기준 요약이다.
+로컬 커버 파일·함수와 외부 경계의 전체 목록은 `coverage.tsv`가 정본이다. 아래 표는 `main` `0fd53b98f` 기준 요약이다.
+
+**커버리지 기준**: 모델의 모든 전이와 변이마다, 그 가드를 정의한 제품 파일과 심볼을 등록한다. 상태를 제약하는 마이그레이션(테이블·열·`UNIQUE`·트리거)도 등록한다. 가드를 부르기만 하는 파일(예: `af-desk-server/src/server.rs`의 부팅 호출)은 등록하지 않는다. 시험만 부르는 함수 대신 제품이 부르는 함수 이름을 등록한다. 제품에 연결되지 않은 규칙은 가드 함수를 그대로 등록하고 아래 표에 적는다. `check_model_drift`는 등록된 파일만 비교하므로, 빠진 파일은 스스로 찾지 못한다. 규칙과 파일의 대응은 사람이 대조한다.
+
+### 제품에서 지켜지지 않는 규칙
+
+`0fd53b98f`에서 모델 21개의 변이 749개와 전이를 대조했다. 규칙마다 두 가지를 확인했다. 첫째, 가드 함수가 시험이 아닌 제품 진입점에서 실제로 불리는가. 둘째, 가드가 읽는 값마다 제품 코드가 실제 데이터를 채우는가. 둘 중 하나라도 아니면 아래 표에 적는다. 모델의 반례 0은 이 규칙들이 제품에서 지켜진다는 증거가 아니다.
+
+`없음`은 규칙을 지키는 코드가 제품에서 실행되지 않는다는 뜻이다. `일부`는 규칙의 한 부분만 지켜진다는 뜻이다. `꺼짐`은 제품이 그 동작을 하지 않아 규칙이 깨질 일은 없지만, 가드도 실행되지 않는다는 뜻이다.
+
+| 모델 | 규칙 | 상태 | 제품에서 일어나는 일 |
+|---|---|---|---|
+| `swarm_board_model` | `G2`, `FL-L1` | 없음 | `select_next_admission`·`burst_cap`·`select_next_pm_admission`이 `#[cfg(test)]` 전용이다. 제품은 `check_attach`에서 보류와, 마지막 조회 때의 실행 수로 센 정원만 검사한다(#2579). |
+| `swarm_board_model` | `G3` | 없음 | `capacity_snapshots_from_fleet`가 사람을 기다리는 run도 `attached: true`로 넣고 `check_attach`는 이 수만 센다. 그래서 기다리는 run이 자리를 차지한다. 변이 `waiting_human_holds_slot`과 같다. `WaitingKind::occupies_capacity`가 정한 값은 시험 전용 `select_next_admission`만 읽는다(#2579). |
+| `swarm_board_model` | `G1` | 일부 | `check_attach`는 마지막 조회 때의 실행 수를 정원과 비교할 뿐, 정원을 보장하지 않는다. (1) 조회 뒤에 시작한 run을 세지 않는다. 이를 메울 `in_flight_reservations`는 시험 전용 `select_next_admission`만 채워 제품에서는 늘 비어 있다. 쉬는 프로젝트의 조회 간격은 15–120초라, 그 사이 이어진 시작이 전역·프로바이더 정원을 넘을 수 있다. (2) 아직 한 번도 조회하지 않은 프로젝트도 정상으로 보고 0으로 센다. (3) 읽지 못한(stale) 프로젝트는 `host_live_children`으로 세야 하지만 제품 코드가 이 값을 채우지 않아 0으로 센다. 변이 `stale_counts_as_zero`와 같다(#2579). |
+| `swarm_board_model` | `G5` | 일부 | 전체 정지로 생긴 보류 중에는 `admit_pm_slice`가 `hold_gate_denial`로 PM 슬라이스 입장을 거절한다. drain 확인 뒤 해제는 실행되지 않는다. `HoldMode::Cancel`을 만드는 곳과 `mark_project_drained`·`clear_global_hold`가 시험 전용이다. 제품은 전체 정지를 따라가는 일시정지 보류만 쓰고, drain 확인 없이 푼다(#2579). |
+| `review_gate_model` | `I3`, `I9` | 없음 | 실제 검토 경로(`tools/local-verification/verify.mjs` → `verify_change` → `review_pair`)는 `judge`에 빈 `RoundState`를 넘긴다. 이전 라운드의 반려 횟수와 지적을 보지 못한다. `apply_round_event`는 `af-review-gate` CLI에서만 불리고, 이 하위 명령을 부르는 서버·스크립트·CI가 없다(#2597). |
+| `review_gate_model` | `I6`, `I7`, `I8` | 없음 | `classify_tier_with_policy_sha`·`evaluate_eligibility`·`parse_principal`·`evaluate_breaker`도 `af-review-gate` CLI에서만 불린다. 부르는 서버·스크립트·CI가 없다(#2597). |
+| `review_gate_model` | 슬롯 `R1`–`R11` | 없음 | 후보 선택·시도 채택·라운드 유지 함수(`select_slot_reviewer_candidate`, `queue_slot_attempt`, `evaluate_merge_gate` 등)는 `af-policy`에만 있고 제품 호출처가 없다(#2597). |
+| `factory_loop_model` | `I5` | 꺼짐 | 제품에 자동 병합이 없다. `is_auto_merge_eligible`·`violates_auto_merge_exclusion`은 호출처가 없다(#2597). |
+| `failover_model` | `F1`, `F3`–`F7` | 꺼짐 | `is_bot_failover_candidate_allowed`가 입력을 보지 않고 항상 `false`를 돌려준다. 자동 전환·전환 알림·홉이 생기지 않고 이력은 기록만 하고 읽지 않는다. `F2`는 항상 거절해서 성립한다(#2597). |
+| `session_failover_model` | `F1`, `F3`·`F4`·`F7`의 자동 전환, `F5`, `F6` | 꺼짐 | `select_next_backup_account`는 항상 `OptInDisabled`, `recommend_manual_backup_account`는 항상 `None`을 돌려준다. 둘 다 시도한 계정과 한도 도달 이력을 읽지 않는다. 자동 전환이 없어 그 뒤의 알림, 홉, 기준점 갱신도 실행되지 않는다. 수동 전환(`apply_manual_session_switch_on_db`)도 한도 도달 이력을 확인하지 않는다(#2597). |
+| `delegation_model` | `T1` 소유자 예외 | 없음 | `evaluate_completion_tamper`가 `owner_override: None`을 넘긴다. 예외 대기와 1회용 소비가 코드에 없다(#2597). |
+| `policy_model` | `P4` 계정 준비 | 일부 | 허용 목록은 실제 데이터로 검사한다. 시작 경로는 `account_ready: true`를 상수로 넘긴다. `sessions_inbox_orch.rs`의 명시 계정 확인만 실제 값을 넘긴다. 그래서 그 밖의 시작에서는 `account_unavailable`을 정책이 판정하지 않는다(#2597). |
+| `policy_model` | `P10` | 없음 | 사람이 따르는 절차라 제품 코드가 없다. |
+| `policy_model` | `P11`·`P13`의 직접 API 부분, `P14`–`P16`, `P18`, `P20`, `P21` | 꺼짐 | `evaluate_pre_binding`·`verify_turn_pin`·`evaluate_selection_conflict`는 `DirectApiCallExecutor`만 부르고, 이 실행기는 제품 호출처가 없다(`#2421` 미병합). 지금은 `direct_api_selection_gate`가 봇의 직접 API 선택을 거절한다(#2597). |
+| `policy_model` | `P22` 연결 저장 | 꺼짐 | `owner_authorization`·`validate_owner_actor`·`upsert_verified_direct_api_binding`은 시험만 부른다. 제품의 저장 경로 `upsert_provider_binding_as`는 직접 API 연결을 `unsupported_harness`로 모두 거절한다(#2597). |
+| `worktree_retirement_model` | `T1` 열린 PR 제외 | 없음 | `has_open_pull_request`는 `sessions.pr`을 읽지만 이 열을 쓰는 제품 코드가 없다(시험만 쓴다). 열린 PR이 있는 작업 폴더도 보관하고 기한이 지나면 자동 정리 대상이 된다. 변이 `ttl_drop_pr`과 같다(#2596). |
+| `direct_api_call_model` | 호출 전체 | 꺼짐 | `#2421` 미병합이라 `DirectApiCallExecutor`의 제품 호출처가 없다. |
+| `completion_check_model` | 전체 | 없음 | `#2526` 미병합이라 구현 전이다. |
 
 | 모델 | `sync_commit` | 상태 |
 |---|---|---|
-| `abort_model` | `ec4316cf0` | 동기화됨 |
-| `gates_model` | `a209a7c74` | #2017 `boot_hold.rs`의 차단 시작 경로 목록에 `/personal-connections/host/schedules/run`을 추가했다. 부팅 보류 차단 불변식은 유지한다. |
-| `qa_lease_model` | `bfa3a9b51` | #1435 만료 경계의 원자적 회복과 취소 예외를 기존 Q6에 대조 |
-| `custom_workflow_model` | `ec4316cf0` | 동기화됨 |
-| `review_gate_model` | `bfa3a9b51` | #2341 M18 로컬 리뷰어 실행 시도 예산 분리 모델 추가(`coverage.tsv:6`은 신규 `drift` 방지를 위해 기존 `bfa3a9b51` 게이트 범위 유지; `#2342`/`#2343` 병합 시 신규 파일·심볼 추가와 `sync_commit` 상향 예정. `review_gate_output.txt`: M18 502,359상태·1,067,276전이·반례 0·도달 가능성 9/9·변이 9/9, 게이트 4,890상태·21,751전이·I1–I10·변이 10/10, 슬롯 변이 9/9) |
-| `factory_loop_model` | `9241c59e9` | #1702 `loop_task.rs`의 검증 경로 존재 판정을 `matches!`로 바꿨다. `NotFound`만 비활성인 판정은 같다. CI 전이와 중단 순서는 유지한다. |
-| `failover_model` | `a209a7c74` | #2063 구독 자동 전환 금지(`ban_subscription_auto_failover`)를 모델·출력·서버에 반영했다. #2408에서 실행 중 추천 신호(`I_HEADROOM_REC`)를 모델에 추가해 교차 제공자 추천의 자동 전환 금지(`F8`, `917/1,782`, 기존 `mut_allow_cross_provider_hop` `509/1,050`과 분리)와 같은 제공자 계정 자동 선택 금지(`F2, F3`, `917/1,826`) 변이를 검증했다(929상태·1,782전이·변이 14/14). #2063 이후 커버 파일 변경 없음. |
-| `resume_reseed_model` | `a209a7c74` | #1781·#1786 무상태 `visual_decision` 턴의 비재개·`through_seq` 결합 재시드 경로를 모델 2(81상태·117전이·변이 5/5)로 추가해 대조했고, #1827·#1951·#1953·#1956·#1958·#2035·#2072·#2107 변경이 모델 1(`V1`–`V7`)을 유지함을 확인했다. |
-| `stream_fanout_model` | `a209a7c74` | #1781·#1786·#1800·#1823·#1951·#1953·#1956·#1958·#1969·#1992·#2035·#2072·#2078·#2107 변경 확인. 개인 알림 프레임은 영속 커서(`cursor_seq`)를 전진시키지 않는 별도 경로로 전달되며, 영속 커서 배수와 `TerminalProgressGate` 전이는 유지한다. |
-| `session_failover_model` | `1fb49ff40` | #2063 구독 자동 전환 금지·무지정 전환·`autoSwitchOnLimit=true` 승격·`retryPrompt` 이전 거부를 반영했다. #2408에서 교차 제공자 새 작업 추천 격리(`F9`·`F2`: 읽기 전용, 같은 제공자 중복 제외, 부적격 제외, 미적용·확정 세션 비영향, `409 headroom_changed`, 추천 적용 세션 자동 재시도·재전송 차단)를 추가했다(46,198상태·108,149전이·변이 21/21). #2239 재대조에서 #2236(소유자 대기 턴 조회·편집·삭제·드롭 취소), #2252(#2222 `workKey` 중복 차단·충돌 저장소), #2258·#2260(Home/`materialRef` 바인딩 대기 턴 수정 차단·`home_bound_turn:` 플래그 정리)이 계정 전환·`--resume` 재시드·`F1`–`F8` 불변식을 유지함을 확인했다. |
-| `delegation_model` | `a209a7c74` | #1781·#1786·#1796·#1812·#1823·#1956·#2011·#2013·#2072 변경 대조. 기본 대화 ID 해석과 개인 액션 거부 연동이 추가됐으며 위임 시작·승인 CAS·완료 봉인·중단 전이는 유지한다. #2328에서 독립 일반 워크플로 `delegate_af` 모델(모델 16b: 396상태·468전이·반례 0·도달 가능성 10/10·변이 27/27·성질 7/7)과 `bot_workflows`·`read_bots`·`capability/bots.rs`·마이그레이션 3종 커버리지를 추가했다(주의: 현재 `a209a7c74` 구현은 승인 즉시 `SUCCEEDED`로 모델 16b를 위반하며, `#2329`·`#2330` 병합 및 일치 검증 후 `sync_commit`을 갱신한다). |
-| `swarm_board_model` | `0b5ba845a` | #2239 재대조에서 #2236·#2252(#2222 `workKey` 충돌 저장소)·#2258·#2260의 DB(`write_sessions.rs`)·라우트(`sessions_inbox_orch.rs` `change_queued_owner_turn`, `409 bound_turn_immutable`, `clear_queued_turn_wakes`) 변경을 대조하고 커버리지에 추가했다. #2263 재대조에서 #2248 `home_binding.rs` `ambiguous_target_card`가 선택적 `a2ui`만 추가하며 `candidates`와 `wakes: 0`은 불변임을 확인했다(`a2ui` UI 렌더링은 형식 모델 증명 범위 밖). 변이 56/56·겹침 1/1 전수 재검증 출력 바이트 동일, `pm_swarm_home_routing_e2e.rs` 실서버 3/3(`archived_and_recreated_dup_candidate_rejects_stale_and_replacement_confirm_without_wake`·`ambiguous_home_target_returns_card_without_wake_and_confirm_consumes_once`·`home_bound_queued_pm_turn_rejects_edit_and_preserves_bound_prompt_on_delivery`, 전체 6/6 중)으로 stale·재생성 거부, 1회 확정 소비, 바인딩 대기 턴 수정 거부를 확인했다. `B1`–`B9`·`G1`–`G5`·`R1`–`R5` 불변식은 유지한다. |
-| `policy_model` | `646434439` | #2063 `resolve_model` 구독 예비 계정 자동 전환 금지 반영 이후 #2239 재대조에서 #2237(`automation_engine.rs` `pub(crate) mod sharing`·`extract_zip_markdown_files` 22바이트 미만 ZIP 거부 가드, `sharing.rs`는 `covered_files` 범위 밖)과 #2258(`write.rs` `prune_orphaned_queued_turn_flags_on_conn` fail-closed 정리)을 확인했다. #2263 재대조에서 #2251 `providers_secrets.rs`의 setup recovery 소유자 opt-in(`GET /setup/status?recovery=1`), 스코프 불일치 거부(`409 setup_scope_changed`), 저장 실패 재시도(`500 setup_save_failed`)가 프로바이더 활성화·허용목록·모델 해석을 바꾸지 않음을 확인했다(setup UI 흐름 자체는 형식 모델 증명 범위 밖). 169,906,339입력·변이 92/92 전수 재검증 출력 바이트 동일, 실서버 3/3(`p3_p4_p5_enforces_disabled_allowlist_default_model_no_fallback_and_owner_only_settings`·`mc_owner_only_allowlist_auto_enroll_on_provider_enable_and_account_default_model_patch`·`setup_recovery_binds_opt_in_refusal_and_retry_to_the_installation`, 전체 6/6 중) 통과. `646434439` 재대조에서 `providers_secrets.rs` `build_default_legacy_probe_account`(`POST /api/provider-accounts/:id/probe` 레거시 별칭 수동 프로브 응답 DTO)가 `profileDir`·`vaultSecretRef`·`endpointUrl`·`defaultModel`·`defaultEffort`·`archivedAt`(`null`), `priority`(`0`), `createdAt`·`updatedAt`(`now_iso()`) 필드만 추가하며, DB 저장·프로필 디렉터리 생성·키 접근 없이 기존 수동 갱신 게이트(`has_explicit_manual_refresh`·`400 manual_refresh_required`), `profileIsolation: "host_default"`(`ensure_isolated_profile_dir` `Ok(None)`·`isolation_status: "host_shared"`), 활성 계정 선택 배제(`select_active_account_for_provider` 레거시 별칭 `None`)와 `policy_model` 입력·권한·세션 시작 판정을 바꾸지 않음을 확인했다. `--release policy_model` 실측에서 169,906,339입력·정상 반례 0·변이 92/92·성질 25/25, stdout 215줄이 `2098b9811`(#2264)와 `cmp` 바이트 동일했다. 형식 모델 밖 별도 검증(병합 전 후보 `8de37c60e`)으로 `setup_onboarding_api` 9/9(`manual_legacy_agy_probe_conforms_to_client_provider_account_dto` 포함)와 `--lib usage_summary` 4/4 통과를 확인했다(응답 DTO 직렬화 적합성은 형식 모델 범위 밖). `P1`–`P25` 불변식은 유지한다. |
-| `project_materials_model` | `1fb49ff40` | #2239 재대조에서 #2236(소유자 대기 턴 조회·편집·삭제)·#2252(#2222 `/conflicts/:id/resolve`의 `decide`가 저장된 시작 요청 또는 소유자가 보낸 호환 `start` 요청을 `POST /api/sessions`의 `validate_chat_attachments`·`verify_material_ref_for_send` 경로로 재검증)·#2260(`materialRef` 바인딩 대기 턴에 `home_bound_turn:` 플래그·`editable: false`를 기록해 `change_queued_owner_turn` `PATCH`를 `409 bound_turn_immutable`로 차단)을 대조하고 `sessions_inbox_orch/conflicts.rs`·`write_sessions.rs`와 `decide`·`change_queued_owner_turn`을 커버리지에 추가했다. 성질 `M1`–`M6`·`S1`–`S5`·`C1`–`C4` (15/15) 및 변이 19/19 불변식은 유지한다. |
-| `room_delivery_model` | `a209a7c74` | #1744 [원문과 수신자별 답장](room_delivery.md). `migration.sql`·`room_reply.rs`·`room_summary.rs`·`rooms.rs`·`room_runner.rs`·`bots_platform.rs`를 `coverage.tsv`에 등록했다. 서버 `progress`는 미연결 요청 잔존 시 `None`으로 숨겨 모델보다 보수적으로 실패-닫힘을 적용한다. |
-| `room_sender_model` | `a209a7c74` | #1743 [방 발신자](room_sender.md). §39.6 확정 구현(`room_sender.rs`·`room_summary.rs`·`bots_platform.rs`)에 맞춰 `Normalize` 보정 소유자 보류(`held=96`)·명시 재개(`owner_branches=72`, 변이 21/21)를 모델에 반영했다. |
-| `personal_access_model` | `a209a7c74` | #1999·#2006·#2009·#2010·#2011 `bot_workflows/personal.rs`·`connectors.rs`·`personal_connections/*`·`personal_oauth.rs`·`browser_live/{mod.rs,handoff.rs,handoff_state.rs}`·`routes_batch3/personal_management.rs`를 `coverage.tsv`에 등록하고 대조했다. |
-| `worktree_retirement_model` | `1ac441649` | #2324 (#2323) 구현 전 기준점(#2325·#2326 병합 후 일치 검증 SHA와 신규 심볼로 `sync_commit`을 갱신). `worktree_retirement_output.txt`: `provenance` 27상태·43전이, `retirement` 23,425상태·60,916전이, `ttl_order` 101상태·126전이, 반례 0, 도달 가능성 4/4, 변이 36/36, 성질 19/19. |
-| `workflow_predicate_model` | `bf56d0b5d` | #2332 (#2323, M15) B안 구현 전 기준점(#2333–#2335 병합 후 일치 검증 SHA로 `sync_commit`을 갱신). `workflow_predicate_output.txt`: 작성·조회 1,280개(유효 180·거절 1,100·불일치 0), 실행 728개(입력 오류 128·불일치 0), 구조 거절 10/10·허용 3/3, 정상 설계 반례 0, 역변이 10/10 검출(`P1`–`P10`). |
-| `direct_api_call_model` | `7476c46bd` | #2418 직접 API 호출별 재판정·정수 `micro_usd` 단일 올림·`(bot_id, turn_id, call_index)` 예약·정산·`budget_locked`·`UNKNOWN_OUTCOME` 보존(v1 런타임 `RELEASED`=`NeverAttempted`만 허용)·재시작 복구·턴 고정값(`key_gen`, `binding_gen`, `estop_epoch`)·표지 분리·루프백 시험 경계 구현 전 기준점(#2419–#2421 병합 후 일치 검증 SHA로 `sync_commit`을 갱신). `direct_api_call_output.txt`: 정수 산술 반례 0·변이 5/5, 상태 기계 6,282상태·22,862전이·반례 0·변이 25/25 검출. |
-| `completion_check_model` | `3f39b2320` | #2525 (`ADR-0038`). 완료 검사 연쇄의 구현 전 기준점(#2526 병합 후 일치 검증 SHA로 `sync_commit`을 갱신). `completion_check_output.txt`: 757,521상태·1,730,880전이·반례 0·순환 0·도달 가능성 29/29·변이 38/38. |
+| `abort_model` | `0fd53b98f` | `2e99bd540`·`6a7a04a03`는 `start`/`pm-start` 기능 탐지와 `FeatureSupport` import 이동만 다루며 중단 명령 조립 규칙은 같다. `0fd53b98f`(#2563)는 `write_bots.rs`의 `is_estop_on_conn`을 `pub`으로 바꾸기만 했고 판정은 같다. |
+| `gates_model` | `0fd53b98f` | `0b63dfd1f`가 `boot_hold.rs` 차단 시작 경로에 스웜 배치 `approve`/`retry`를 추가해 부팅 보류 차단을 유지·강화했다. `7f55c340d`는 D2 복구 시험만 추가했다. |
+| `qa_lease_model` | `0fd53b98f` | `248c86368`는 미사용 래퍼 제거와 시험 전용 가시성 축소뿐이며 임대 전이는 같다. |
+| `custom_workflow_model` | `0fd53b98f` | `2e99bd540`는 읽기 전용 단계 ID 조회 보조 함수만 추가했다. |
+| `review_gate_model` | `0fd53b98f` | #2341 M18 로컬 리뷰어 실행 시도 예산 분리 모델과 `signed_readiness.rs`(`MAX_EXECUTION_ATTEMPTS`, `MAX_TOTAL_EXECUTIONS`, `HISTORY_SCHEMA`)·`af-desk-tools/src/verify_change.rs`(`verify_managed_history_file`, `verify_with_managed`)를 `coverage.tsv`에 등록했다(`review_gate_output.txt`: M18 502,359상태·1,067,276전이·반례 0·도달 가능성 9/9·변이 9/9, 게이트 4,890상태·21,751전이·I1–I10·변이 10/10, 슬롯 변이 9/9). M18 규칙을 실행하는 `tools/local-verification/verify.mjs`와 슬롯 규칙의 `af-policy` `review_policy.rs`·`review_quota.rs`·`review_entitlement.rs`·`review_round.rs`도 커버한다. 실제 검토 경로의 `readiness.rs`(`review_pair`)를 추가했다. |
+| `factory_loop_model` | `0fd53b98f` | `bd5f04491`(#2513)의 증거 철회·정지 재확인 모델에 `cf268c1b5`(#2543) `loop_task.rs` `mid_pass_stop` 재확인이 반영됐다. `0913b9968`은 M18 서명 이력 검증을 추가했다(345,664상태·1,478,212전이·반례 0·변이 40/40). 범위·주석 가드를 제품이 부르는 `evaluate_gates_with_manifest`·`evaluate_project_diff_gates_with_manifest`·`lint_comments_in_diff_with_files`(`af-adr-lint`)로 바로잡았다. |
+| `failover_model` | `0fd53b98f` | `4d8ba9076`는 폐기된 자동 전환 설정 쓰기를 거절하고 `41e7e4f33`는 `auth_generation`을 전파한다. `provider_headroom.rs`·`multi_account.rs`·마이그레이션 2종을 `coverage.tsv`에 보강했다. `F1`–`F8` 불변식은 같다. |
+| `resume_reseed_model` | `0fd53b98f` | `6c1402547`(#2512)가 `complete_bot_chat_message_and_rotate_resume`에 `expected_estop_epoch` 검증을 추가해 모델의 `epoch_guard`와 일치한다. `0fd53b98f`(#2563)는 `write_bots.rs`의 `is_estop_on_conn`을 `pub`으로 바꾸기만 했고 판정은 같다. |
+| `stream_fanout_model` | `0fd53b98f` | `13f234b94`가 미사용 `Batch4State::publish_records`를 제거해 `coverage.tsv`를 `sync_db_events_and_notify`·`Batch4State::publish_event`로 갱신하고 `realtime-socket.ts`(`normalizeServerMessage`)를 추가했다. `normalize_session_event_payload` 역할 필터는 같다. `0fd53b98f`(#2563)는 `write_bots.rs`의 `is_estop_on_conn`을 `pub`으로 바꾸기만 했고 판정은 같다. |
+| `session_failover_model` | `0fd53b98f` | `a4b81ad0d`(#2480)·`568ad4440`(#2516)가 여유 계정 추천 격리(`F9`)와 세션 생성 직전 재확인을 반영해 `provider_headroom.rs`·`features/read_api/usage.rs`·`multi_account.rs`·마이그레이션 2종을 `coverage.tsv`에 추가했다. `41e7e4f33`·`4d8ba9076`은 `auth_generation` 전파와 폐기 설정 거절이다. |
+| `delegation_model` | `0fd53b98f` | `468f8cd9e`(#2336)·`c80b70d83`(#2337)·`7e3974a51`(#2518)가 `workflow_af_delegations`·`DONE_VERIFIED`·정의 변경 시 소비된 `delegate_af` 인계 무효화를 반영했다(모델 16b `DEF_RECREATE`·`W3`와 일치). `20261222010000_workflow_af_delegations/migration.sql`을 추가하고 테스트 전용 `create_af_delegation`을 `create_af_delegation_inner`로 교체했다. `0fd53b98f`(#2563)는 `approve_review_handoff_for_execution`이 저장되지 않는 `estop_active` 키 대신 `is_estop_on_conn`으로 전체 정지를 읽게 고쳤다. 정지 중 승인 거절을 강화하며 전이는 같다. `workflow_runtime/executor.rs`를 추가했다. |
+| `swarm_board_model` | `0fd53b98f` | `6b7286821`(#2506)·`0b63dfd1f`(#2514)가 단일 트랜잭션 계획 승인·소비, 배치 전체 검증, `host_boot_hold` 차단을 반영했다. 주석/테스트 전용 심볼 4개를 운영 심볼(`compute_project_scope_status_for_board`, `authorize_role_wake_with_host_mode`, `authorize_session_turn_with_host_mode`, `consume_bound_binding_on_conn`)로 교체하고 스웜 마이그레이션 2종을 추가했다. `L1` 가드 `lsp_manager/bridge.rs`(`maybe_prepare_session_lsp_bridge_mcp`)·`providers/mod.rs`(`allows_lsp_bridge`)를 추가했다. |
+| `policy_model` | `0fd53b98f` | `7476c46bd`·`152f71a41`은 `SettingsWriter` 3단 권한과 opt-in 정책을, `a4b81ad0d`는 클라이언트 `headroomSelectionConfirmed` 제거를 추가했다. `settings_contract.rs`·`20261222020000_rate_limit_window_auth_scope/migration.sql`을 추가했다. `P1`–`P25` 불변식은 같다. `0fd53b98f`(#2563)는 `write_bots.rs`의 `is_estop_on_conn`을 `pub`으로 바꾸기만 했고 판정은 같다. 연결 저장 가드 `upsert_provider_binding_as`를 추가했다. |
+| `project_materials_model` | `0fd53b98f` | 누락됐던 `project_materials.rs`(`verify_material_ref_for_send`), `bot_result_checklists.rs`(`handle_bot_result_checklist_route`·`get_bot_result_checklist`·`upsert_bot_result_checklist_item`), `20261214010000_bot_result_checklist_items/migration.sql`을 `coverage.tsv`에 추가했다. `1fb49ff40` 이후 자료 권한·재검증·체크리스트 규칙은 같다. |
+| `room_delivery_model` | `0fd53b98f` | `rooms.rs` 요약 필드·`room_runner.rs` `auth_generation` 전파·`bots_platform.rs` 위임 조회 필터·테스트 가시성 변경뿐이며 답장 전달 규칙은 같다. |
+| `room_sender_model` | `0fd53b98f` | `rooms.rs` 요약 필드·`room_runner.rs` `auth_generation` 전파·`bots_platform.rs` 위임 조회 필터·테스트 가시성 변경뿐이며 발신자·보류 규칙은 같다. |
+| `personal_access_model` | `0fd53b98f` | `72890652d`는 기기 탐색 API(`recheck_discovery_permits`)를 추가했고 `browser_live/mod.rs`는 테스트 헬퍼 가시성만 좁혔다. DB·서버 `personal_access.rs`를 `coverage.tsv`에 추가했다. 기존 개인 계정 모델 불변식은 같다. |
+| `worktree_retirement_model` | `0fd53b98f` | `3b0e1da7f`(#2325)·`584532b58`(#2326)·`a0884550d`(#2517)가 §49 출처·회수 상태·TTL 삭제 직전 재확인(`ensure_ttl_eligible`, `claimed_session_row_on_conn`)을 반영했다. 마이그레이션 2종(`20261108041036_session_worktree_cleanup`, `20261222010000_session_worktree_origin`)을 추가했다. |
+| `workflow_predicate_model` | `0fd53b98f` | `94419b85c`(#2333)·`a1aab8bc2`(#2334)·`109270d5f`(#2335)·`3ada2ee2a`(#2515)가 엄격 조건식 검증과 `decide_rule` 이동 번호 오류 거절을 반영했다. |
+| `direct_api_call_model` | `0fd53b98f` | `#2419`(`1bd0f5817`) `DirectApiBindingStore`·`direct_api_ledger.rs`(`DirectApiCallLedger`)와 `#2420`(`e16c4bbe7`) `direct_api/{executor,policy,transport,pricing,anthropic_messages,openai_responses,google_generate_content,types}.rs` 및 마이그레이션 3종(`20261215090000_direct_api_harness_ids`, `20261218090000_provider_account_key_registrations`, `20261222030000_direct_api_call_ledger`)을 대조해 `coverage.tsv`에 추가했다. **`#2421` 실전 배선은 아직 미병합이다.** 정지·정책 판정을 정의한 `af-policy/src/lib.rs`(`stop_decision`, `effective_policy`)를 추가했다. |
+| `completion_check_model` | `0fd53b98f` | 구현 전 기준점(`#2526` 미병합). `2ec69ce8a`는 `resolve_provider_binary`·`subtool_calls_server`·`spawn_spec`의 가시성 축소뿐이며 동작은 같다. `0fd53b98f`(#2563)는 `write_bots.rs`의 `is_estop_on_conn`을 `pub`으로 바꾸기만 했고 판정은 같다. |
 
 ## Rust 모델(pstack) 작성·유지 절차
 
 1. **실제 코드 먼저 확인**: 새 모델을 만들거나 기존 모델을 고칠 때는 추정하지 않고 대응하는 실제 Rust 파일·함수·분기 조건을 먼저 읽는다.
-2. **커버리지 기록과 `sync_commit` 갱신**: 모델이 다루는 로컬 파일·함수를 `design/model/coverage.tsv`와 이 `README.md`에 함께 적고, 외부 저장소(`agentFlow`) 코드는 `external_repo:` 접두사로 경계를 명시한다. `sync_commit`은 모델과 실제 코드가 일치함을 확인한 커밋 SHA로 기록한다.
+2. **커버리지 기록과 `sync_commit` 갱신**: 모델의 모든 전이·변이마다 가드를 정의한 로컬 파일·함수와 상태를 제약하는 마이그레이션을 `design/model/coverage.tsv`와 이 `README.md`에 함께 적고, 외부 저장소(`agentFlow`) 코드는 `external_repo:` 접두사로 경계를 명시한다. `sync_commit`은 모델과 실제 코드가 일치함을 확인한 커밋 SHA로 기록한다.
 3. **성질 비약화 및 변이 검증**: 안전성·활성 성질을 약하게 만들거나 skip하지 않는다. 새 가드를 추가하면 해당 가드를 끄는 변이(mutation)를 함께 넣어 기대한 반례가 실제로 검출되는지 확인한다.
 4. **반례의 실제 코드 재현**: 모델 탐색에서 반례가 나오면 곧바로 버그로 단정하지 않고, 먼저 실제 코드에 대한 재현 테스트로 리플레이해 진짜 결함인지 모델 추상화 오차인지 판별한다.
 5. **드리프트 점검**: 커버 대상 파일을 변경한 뒤에는 `cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift`를 실행한다. `"verification drift vs. code change"`가 출력되면 변경 diff를 검토해 모델을 갱신(또는 불변식 유지 확인)하고 전수 탐색·변이 검증을 다시 통과시킨 뒤 `sync_commit`을 올린다.

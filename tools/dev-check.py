@@ -59,7 +59,16 @@ EXTRA_FILES = {"android": ["mobile/android/local.properties"]}
 
 TTL = 86400
 
-LANE_SLOTS = {"rust": 2}
+RUST_SLOT_CPUS = 4
+RUST_SLOT_BYTES = 10 * 2**30
+SYSTEM_BYTES = 8 * 2**30
+
+
+def rust_slots(cpus, memory):
+    return max(2, min(cpus // RUST_SLOT_CPUS, (memory - SYSTEM_BYTES) // RUST_SLOT_BYTES))
+
+
+LANE_SLOTS = {"rust": rust_slots(os.cpu_count() or 1, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))}
 
 
 def pressure():
@@ -126,16 +135,17 @@ def admit(stack, folder, lane, parallel, deadline):
     slots = LANE_SLOTS.get(lane, 1) if parallel else 1
     names = [f"{prefix}-{lane}.lock"] + [f"{prefix}-{lane}-{n}.lock" for n in range(2, slots + 1)]
     lane_files = [stack.enter_context(lock_file(Path(name))) for name in names]
-    acquire_any(lane_files, lane, deadline)
+    acquire_any(lane_files[::-1], lane, deadline)
     with lock_file(Path(f"{prefix}-admission.lock")) as gate:
         acquire_blocking(gate, fcntl.LOCK_EX, "admission", deadline)
-        acquire_blocking(legacy, fcntl.LOCK_SH if parallel else fcntl.LOCK_EX, "af-heavy", deadline)
         level = pressure() if parallel else None
-        shared = parallel and level == 1
-        if parallel and not shared:
-            fcntl.flock(legacy, fcntl.LOCK_UN)
-            acquire_blocking(legacy, fcntl.LOCK_EX, "af-heavy", deadline)
-    return level, shared
+        if level == 1:
+            acquire_blocking(legacy, fcntl.LOCK_SH, "af-heavy", deadline)
+            return level, True
+        acquire_blocking(legacy, fcntl.LOCK_EX, "af-heavy", deadline)
+        if level is not None:
+            acquire_blocking(legacy, fcntl.LOCK_SH, "af-heavy", deadline)
+        return level, False
 
 
 def git(*args, feed=b""):

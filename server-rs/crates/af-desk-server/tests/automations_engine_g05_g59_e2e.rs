@@ -7,8 +7,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use af_desk_db::automation_guards_pr_feedback::{
+    AutomationAdmissionMode, AutomationAdmissionOutcome, AutomationAdmissionRequest,
+    AutomationGuardAdmissionStore,
+};
 use af_desk_db::write::AutomationRunSpec;
 use af_desk_db::write_sessions::TurnEffortPatch;
+use af_desk_db::{AutomationRunRecord, DeskDb};
 use af_desk_server::automation_engine::{
     AutomationRuntime, AutomationSchedulerState, dispatch_automation_event,
     run_automation_scheduler_tick,
@@ -1524,6 +1529,603 @@ async fn g05_g59_export_handles_marker_prefix_and_collisions_regression() {
     assert!(markdown.contains("AFPLACEHOLDER0X AFPLACEHOLDER0X1END"));
     assert!(!markdown.contains("supersecrettoken9876"));
     assert!(!markdown.contains(TOKEN));
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g05_catch_up_after_restart_executes_single_latest_slot_and_dedups() {
+    let (root, _port, state, srv_task, pid) = start_test_server("catchup-exec-once").await;
+    let db = state.db.as_ref().expect("db");
+    let auto = db
+        .create_automation(&json!({
+            "name": "CatchUp Real Exec",
+            "enabled": true,
+            "trigger": { "type": "cron", "expression": "0 * * * *", "timezone": "UTC" },
+            "action": { "type": "start_session", "prompt": "catch up" },
+            "guards": {
+                "overlapPolicy": "skip-if-running",
+                "maxConcurrent": 1,
+                "catchUpMissed": true,
+                "quietHours": { "start": "02:00", "end": "05:00", "timezone": "UTC" }
+            },
+            "target": { "type": "project", "projectId": pid }
+        }))
+        .expect("create auto");
+    let runtime = AutomationRuntime {
+        db: Arc::clone(db),
+        state: Arc::clone(&state.batch3_state),
+        realtime: Arc::clone(&state.batch4_state),
+        data_dir: state.data_dir.clone().expect("data_dir"),
+    };
+    let gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
+    let t0 = chrono::DateTime::parse_from_rfc3339("2026-06-10T00:15:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let t_quiet = chrono::DateTime::parse_from_rfc3339("2026-06-10T04:30:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let t_after_quiet = chrono::DateTime::parse_from_rfc3339("2026-06-10T05:01:00Z")
+        .unwrap()
+        .timestamp_millis();
+
+    let mut init = AutomationSchedulerState::new(t0);
+    let _ = run_automation_scheduler_tick(&runtime, &gate, &mut init, t0 + 1_000).await;
+
+    let mut restarted = AutomationSchedulerState::new(t_quiet - 1_000);
+    let deferred = run_automation_scheduler_tick(&runtime, &gate, &mut restarted, t_quiet).await;
+    assert!(deferred.is_empty());
+
+    let executed =
+        run_automation_scheduler_tick(&runtime, &gate, &mut restarted, t_after_quiet).await;
+    let auto_runs: Vec<_> = executed
+        .into_iter()
+        .filter(|r| r.automation_id == auto.id)
+        .collect();
+    assert_eq!(auto_runs.len(), 1);
+    assert_eq!(auto_runs[0].status, "running");
+
+    let replay =
+        run_automation_scheduler_tick(&runtime, &gate, &mut restarted, t_after_quiet + 15_000)
+            .await;
+    assert!(replay.iter().all(|r| r.automation_id != auto.id));
+
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g05_manual_run_bypasses_quiet_hours_while_cron_skips() {
+    let (root, port, state, srv_task, pid) = start_test_server("quiet-manual-e2e").await;
+    let db = state.db.as_ref().expect("db");
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let hour = now_ms.div_euclid(3_600_000).rem_euclid(24);
+    let start_h = (hour + 22).rem_euclid(24);
+    let end_h = (hour + 2).rem_euclid(24);
+    let auto = db
+        .create_automation(&json!({
+            "name": "Quiet Hours Manual Allowed",
+            "enabled": true,
+            "trigger": { "type": "cron", "expression": "* * * * *", "timezone": "UTC" },
+            "action": { "type": "start_session", "prompt": "run" },
+            "guards": {
+                "overlapPolicy": "skip-if-running",
+                "maxConcurrent": 1,
+                "catchUpMissed": false,
+                "quietHours": {
+                    "start": format!("{start_h:02}:00"),
+                    "end": format!("{end_h:02}:00"),
+                    "timezone": "UTC"
+                }
+            },
+            "target": { "type": "project", "projectId": pid }
+        }))
+        .expect("create auto");
+    let runtime = AutomationRuntime {
+        db: Arc::clone(db),
+        state: Arc::clone(&state.batch3_state),
+        realtime: Arc::clone(&state.batch4_state),
+        data_dir: state.data_dir.clone().expect("data_dir"),
+    };
+    let gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
+    let slot_base = now_ms.div_euclid(60_000) * 60_000;
+    let mut sched = AutomationSchedulerState::new(slot_base - 1_000);
+    let cron_runs =
+        run_automation_scheduler_tick(&runtime, &gate, &mut sched, slot_base + 1_000).await;
+    let cron_auto_runs: Vec<_> = cron_runs
+        .iter()
+        .filter(|r| r.automation_id == auto.id)
+        .collect();
+    assert_eq!(cron_auto_runs.len(), 1);
+    assert_eq!(cron_auto_runs[0].status, "skipped");
+    assert_eq!(
+        cron_auto_runs[0].skip_reason.as_deref(),
+        Some("quiet_hours")
+    );
+
+    let (st, manual) = send_req(
+        port,
+        "POST",
+        &format!("/api/automations/{}/run", auto.id),
+        Some(&json!({ "projectId": pid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{manual}");
+    assert_eq!(manual["status"], "started");
+    assert_eq!(manual["run"]["status"], "running");
+    assert_eq!(manual["run"]["triggeredBy"], "manual");
+
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn web_guards(
+    overlap: &str,
+    max_concurrent: i64,
+    max_per_day: Option<i64>,
+    quiet_hours: Value,
+    catch_up: bool,
+) -> Value {
+    json!({
+        "overlapPolicy": overlap,
+        "maxConcurrent": max_concurrent,
+        "maxPerDay": max_per_day,
+        "quietHours": quiet_hours,
+        "catchUpMissed": catch_up
+    })
+}
+
+struct WebGuardCase {
+    name: &'static str,
+    guards: Value,
+    active_before: usize,
+    first_tick: &'static str,
+    morning_tick: Option<&'static str>,
+    forced: Option<StatusCode>,
+}
+
+fn web_guard_cases() -> Vec<WebGuardCase> {
+    let none = Value::Null;
+    let editor_quiet = json!({ "start": "22:00", "end": "07:00" });
+    let ok = Some(StatusCode::OK);
+    let conflict = Some(StatusCode::CONFLICT);
+    let case = |name, guards, active_before, first_tick, morning_tick, forced| WebGuardCase {
+        name,
+        guards,
+        active_before,
+        first_tick,
+        morning_tick,
+        forced,
+    };
+    vec![
+        case(
+            "blank draft default starts",
+            web_guards("skip-if-running", 1, None, none.clone(), false),
+            0,
+            "running",
+            None,
+            ok,
+        ),
+        case(
+            "blank draft default skips overlap",
+            web_guards("skip-if-running", 1, None, none.clone(), false),
+            1,
+            "overlap",
+            None,
+            ok,
+        ),
+        case(
+            "skip-if-running with cap two still skips overlap",
+            web_guards("skip-if-running", 2, None, none.clone(), false),
+            1,
+            "overlap",
+            None,
+            ok,
+        ),
+        case(
+            "queue starts when idle",
+            web_guards("queue", 1, None, none.clone(), false),
+            0,
+            "running",
+            None,
+            ok,
+        ),
+        case(
+            "queue skips overlap",
+            web_guards("queue", 1, None, none.clone(), false),
+            1,
+            "overlap",
+            None,
+            ok,
+        ),
+        case(
+            "run-anyway with default one starts beside one",
+            web_guards("run-anyway", 1, None, none.clone(), false),
+            1,
+            "running",
+            None,
+            ok,
+        ),
+        case(
+            "run-anyway with default one starts beside three",
+            web_guards("run-anyway", 1, None, none.clone(), false),
+            3,
+            "running",
+            None,
+            ok,
+        ),
+        case(
+            "run-anyway with cap two fills the cap",
+            web_guards("run-anyway", 2, None, none.clone(), false),
+            1,
+            "running",
+            None,
+            conflict,
+        ),
+        case(
+            "run-anyway with cap two stops at the cap",
+            web_guards("run-anyway", 2, None, none.clone(), false),
+            2,
+            "concurrency",
+            None,
+            conflict,
+        ),
+        case(
+            "scheduled template default starts",
+            web_guards("skip-if-running", 1, Some(1), none.clone(), false),
+            0,
+            "running",
+            None,
+            None,
+        ),
+        case(
+            "daily cap one stops the second run",
+            web_guards("run-anyway", 1, Some(1), none.clone(), false),
+            1,
+            "daily_cap",
+            None,
+            None,
+        ),
+        case(
+            "daily cap two allows the second run",
+            web_guards("run-anyway", 1, Some(2), none.clone(), false),
+            1,
+            "running",
+            None,
+            None,
+        ),
+        case(
+            "quiet toggle default records a skip in project time",
+            web_guards("skip-if-running", 1, None, editor_quiet.clone(), false),
+            0,
+            "quiet_hours",
+            Some("none"),
+            ok,
+        ),
+        case(
+            "quiet toggle default with catch-up runs once in the morning",
+            web_guards("skip-if-running", 1, None, editor_quiet, true),
+            0,
+            "none",
+            Some("running"),
+            None,
+        ),
+        case(
+            "daytime quiet window is inactive at night",
+            web_guards(
+                "skip-if-running",
+                1,
+                None,
+                json!({ "start": "09:00", "end": "18:00" }),
+                false,
+            ),
+            0,
+            "running",
+            None,
+            None,
+        ),
+        case(
+            "stored quiet timezone wins over project time",
+            web_guards(
+                "skip-if-running",
+                1,
+                None,
+                json!({ "start": "22:00", "end": "07:00", "timezone": "UTC" }),
+                false,
+            ),
+            0,
+            "running",
+            None,
+            None,
+        ),
+        case(
+            "equal quiet start and end is an empty window",
+            web_guards(
+                "skip-if-running",
+                1,
+                None,
+                json!({ "start": "03:00", "end": "03:00" }),
+                false,
+            ),
+            0,
+            "running",
+            None,
+            None,
+        ),
+        case(
+            "catch-up toggle starts a live slot",
+            web_guards("skip-if-running", 1, None, none.clone(), true),
+            0,
+            "running",
+            None,
+            None,
+        ),
+        case(
+            "catch-up toggle does not turn an overlap into a later run",
+            web_guards("skip-if-running", 1, None, none.clone(), true),
+            1,
+            "overlap",
+            None,
+            None,
+        ),
+        case(
+            "catch-up toggle with queue skips overlap",
+            web_guards("queue", 1, None, none.clone(), true),
+            1,
+            "overlap",
+            None,
+            None,
+        ),
+        case(
+            "catch-up toggle defers a run-anyway slot over cap two",
+            web_guards("run-anyway", 2, None, none, true),
+            2,
+            "none",
+            None,
+            None,
+        ),
+    ]
+}
+
+fn tick_outcome(runs: &[AutomationRunRecord], automation_id: &str) -> String {
+    let own: Vec<_> = runs
+        .iter()
+        .filter(|r| r.automation_id == automation_id)
+        .collect();
+    assert!(own.len() <= 1, "one slot must yield at most one run");
+    own.first().map_or_else(
+        || "none".to_string(),
+        |run| {
+            run.skip_reason
+                .clone()
+                .unwrap_or_else(|| run.status.clone())
+        },
+    )
+}
+
+fn seed_active_run(db: &DeskDb, automation_id: &str, project_id: &str, now_ms: i64) {
+    let admitted = db
+        .try_admit_automation_run(&AutomationAdmissionRequest {
+            automation_id,
+            project_id: Some(project_id),
+            triggered_by: "manual",
+            slot_key: None,
+            work_key_override: None,
+            session_id: None,
+            now_ms,
+            max_concurrent: i64::MAX,
+            max_per_day: None,
+            quiet_hours_active: false,
+            overlap_policy_skip: false,
+            force: true,
+            allow_when_disabled: true,
+            mode: AutomationAdmissionMode::ReserveSlot,
+            promote_run_id: None,
+            record_skip_run: false,
+        })
+        .expect("seed active run");
+    assert!(matches!(
+        admitted,
+        AutomationAdmissionOutcome::Admitted { .. }
+    ));
+}
+
+#[tokio::test]
+async fn web_editor_guard_values_save_and_tick_matrix() {
+    let (root, port, state, srv_task, pid) = start_test_server("web-guards-matrix").await;
+    let db = state.db.as_ref().expect("db");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE projects SET timezone = 'Asia/Seoul' WHERE id = ?1",
+            [pid.as_str()],
+        )?;
+        Ok(())
+    })
+    .expect("project timezone");
+    let runtime = AutomationRuntime {
+        db: Arc::clone(db),
+        state: Arc::clone(&state.batch3_state),
+        realtime: Arc::clone(&state.batch4_state),
+        data_dir: state.data_dir.clone().expect("data_dir"),
+    };
+    let gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
+    let at = |raw: &str| {
+        chrono::DateTime::parse_from_rfc3339(raw)
+            .expect("timestamp")
+            .timestamp_millis()
+    };
+    let before = at("2026-06-10T02:59:30+09:00");
+    let night = at("2026-06-10T03:00:30+09:00");
+    let morning = at("2026-06-10T07:10:30+09:00");
+    let cases = web_guard_cases();
+
+    let (st, templates) = send_req(port, "GET", "/api/automations/templates", None).await;
+    assert_eq!(st, StatusCode::OK, "{templates}");
+    let templates = templates
+        .as_array()
+        .or_else(|| templates["templates"].as_array())
+        .expect("templates");
+    assert!(!templates.is_empty());
+    for template in templates {
+        assert!(
+            cases.iter().any(|case| case.guards == template["guards"]),
+            "template guards missing from the matrix: {template}"
+        );
+    }
+
+    for case in &cases {
+        let name = case.name;
+        let (st, created) = send_req(
+            port,
+            "POST",
+            "/api/automations",
+            Some(&json!({
+                "projectId": pid,
+                "name": name,
+                "enabled": true,
+                "trigger": { "type": "cron", "expression": "0 * * * *", "timezone": "UTC" },
+                "action": { "type": "start_session", "prompt": "run" },
+                "guards": case.guards
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{name}: {created}");
+        let id = created["id"].as_str().expect("automation id").to_string();
+        let (st, patched) = send_req(
+            port,
+            "PATCH",
+            &format!("/api/automations/{id}"),
+            Some(&json!({ "guards": case.guards })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{name}: {patched}");
+        assert_eq!(
+            db.get_automation(&id).expect("stored automation").guards,
+            case.guards,
+            "{name}: stored guards"
+        );
+
+        for _ in 0..case.active_before {
+            seed_active_run(db, &id, &pid, before);
+        }
+        let mut sched = AutomationSchedulerState::new(before);
+        let runs = run_automation_scheduler_tick(&runtime, &gate, &mut sched, night).await;
+        assert_eq!(tick_outcome(&runs, &id), case.first_tick, "{name}: tick");
+
+        if let Some(expected) = case.morning_tick {
+            let runs = run_automation_scheduler_tick(&runtime, &gate, &mut sched, morning).await;
+            assert_eq!(tick_outcome(&runs, &id), expected, "{name}: morning tick");
+        }
+        if let Some(expected) = case.forced {
+            let (st, forced) = send_req(
+                port,
+                "POST",
+                &format!("/api/automations/{id}/run"),
+                Some(&json!({
+                    "projectId": pid,
+                    "conflict": { "resolution": "force", "reason": "owner override" }
+                })),
+            )
+            .await;
+            assert_eq!(st, expected, "{name}: force {forced}");
+            if expected == StatusCode::OK {
+                assert_eq!(forced["status"], "started", "{name}: force");
+            } else {
+                assert_eq!(forced["error"]["code"], "max_concurrent", "{name}: force");
+            }
+        }
+        db.update_automation(&id, &json!({ "enabled": false }))
+            .expect("disable between cases");
+    }
+
+    for rejected in [
+        web_guards(
+            "skip-if-running",
+            1,
+            None,
+            json!({ "start": "", "end": "07:00" }),
+            false,
+        ),
+        web_guards("unknown-policy", 1, None, Value::Null, false),
+    ] {
+        let (st, body) = send_req(
+            port,
+            "POST",
+            "/api/automations",
+            Some(&json!({
+                "projectId": pid,
+                "name": "Rejected guards",
+                "trigger": { "type": "manual" },
+                "action": { "type": "start_session", "prompt": "run" },
+                "guards": rejected
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_request");
+    }
+
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn shared_work_key_cron_run_blocks_manual_with_conflict_card() {
+    let (root, port, state, srv_task, pid) = start_test_server("shared-key-card").await;
+    let db = state.db.as_ref().expect("db");
+    let mut ids = Vec::new();
+    for (name, trigger) in [
+        (
+            "Shared Cron",
+            json!({ "type": "cron", "expression": "* * * * *", "timezone": "UTC" }),
+        ),
+        ("Shared Manual", json!({ "type": "manual" })),
+    ] {
+        let (st, created) = send_req(
+            port,
+            "POST",
+            "/api/automations",
+            Some(&json!({
+                "projectId": pid,
+                "name": name,
+                "enabled": true,
+                "trigger": trigger,
+                "action": { "type": "start_session", "prompt": "run" },
+                "guards": web_guards("skip-if-running", 1, None, Value::Null, false),
+                "workKey": "wk:shared"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+        ids.push(created["id"].as_str().expect("id").to_string());
+    }
+    let runtime = AutomationRuntime {
+        db: Arc::clone(db),
+        state: Arc::clone(&state.batch3_state),
+        realtime: Arc::clone(&state.batch4_state),
+        data_dir: state.data_dir.clone().expect("data_dir"),
+    };
+    let gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
+    let base_ms = 1_765_300_020_000_i64;
+    let mut sched = AutomationSchedulerState::new(base_ms - 60_000);
+    let runs = run_automation_scheduler_tick(&runtime, &gate, &mut sched, base_ms).await;
+    assert_eq!(tick_outcome(&runs, &ids[0]), "running");
+
+    let (st, manual) = send_req(
+        port,
+        "POST",
+        &format!("/api/automations/{}/run", ids[1]),
+        Some(&json!({ "projectId": pid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{manual}");
+    assert_eq!(manual["status"], "conflict");
+    assert_eq!(manual["existing"].as_array().map(Vec::len), Some(1));
+
     let _ = state.shutdown_tx.send(true);
     srv_task.abort();
     let _ = fs::remove_dir_all(&root);

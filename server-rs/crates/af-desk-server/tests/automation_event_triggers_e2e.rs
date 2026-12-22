@@ -204,7 +204,7 @@ impl Fixture {
                 Method::POST,
                 "/api/automations",
                 json!({
-                    "name": "event test", "trigger": trigger, "action": action, "guards": guards,
+                    "name": "event test", "enabled": true, "trigger": trigger, "action": action, "guards": guards,
                     "target": { "projectId": self.project },
                 }),
             )
@@ -220,7 +220,7 @@ impl Fixture {
         self.automation(
             json!({ "type": "event", "event": event }),
             action,
-            json!({ "maxConcurrent": 20, "overlapPolicy": "allow" }),
+            json!({ "maxConcurrent": 20, "overlapPolicy": "run-anyway" }),
         )
         .await
     }
@@ -240,9 +240,10 @@ impl Fixture {
         loop {
             let runs = self.runs(automation);
             if runs.len() >= count
-                && runs
-                    .iter()
-                    .all(|run| run.session_id.is_some() || run.finished_at.is_some())
+                && runs.iter().all(|run| match run.session_id.as_deref() {
+                    Some(session) => !self.prompts(session).is_empty(),
+                    None => run.finished_at.is_some(),
+                })
             {
                 assert_eq!(runs.len(), count, "{runs:?}");
                 return runs;
@@ -250,6 +251,21 @@ impl Fixture {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "expected {count} runs, got {runs:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn wait_finished(&self, automation: &str) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while self
+            .runs(automation)
+            .iter()
+            .any(|run| run.finished_at.is_none())
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a run stayed active"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -345,7 +361,7 @@ async fn github_changes_start_each_automation_once_and_never_for_past_items_or_a
     for number in [1, 2, 3, 10] {
         fx.set_author(number, "OWNER");
     }
-    let prompt = "E={{event}} N={{issue.number}}{{pr.number}} T={{issue.title}}{{pr.title}} C={{comments}} L={{addedLabels}}";
+    let prompt = "E={{event}} P={{project.name}}";
     let mut automations = Vec::new();
     for (event, number) in [
         ("issue.opened", 10),
@@ -409,7 +425,8 @@ async fn github_changes_start_each_automation_once_and_never_for_past_items_or_a
     );
     for (event, number, id) in &automations {
         let text = fx.prompt_of(&fx.wait_runs(id, 1).await[0]);
-        assert!(text.contains(&format!("E={event} N={number} ")), "{text}");
+        assert!(text.contains(&format!("E={event} P=repo")), "{text}");
+        assert!(text.contains(&format!("\"number\":{number},")), "{text}");
     }
     let commented = fx.prompt_of(&fx.runs(&automations[2].2)[0]);
     assert!(commented.contains("please rerun"), "{commented}");
@@ -535,7 +552,17 @@ async fn a_real_session_end_starts_its_automation_once_for_every_provider() {
         fx.turn(&session).await;
         broken += 1;
         let runs = fx.wait_runs(&failed, broken).await;
-        assert_eq!(fx.wait_idle(&session).await, "failed", "{}", provider.id());
+        assert_eq!(
+            runs.iter()
+                .filter(|run| fx
+                    .prompt_of(run)
+                    .contains(&format!("E=session.failed S={session}")))
+                .count(),
+            1,
+            "{}",
+            provider.id()
+        );
+        fx.wait_idle(&session).await;
         for run in &runs {
             fx.wait_idle(run.session_id.as_deref().expect("session"))
                 .await;
@@ -607,6 +634,22 @@ async fn message_pm_goes_to_the_existing_pm_and_never_starts_a_worker() {
     .await;
     fx.wait_runs(&auto, 3).await;
     assert_eq!(fx.prompts(&pm).len(), 2, "a manual run reaches the same PM");
+
+    let sessions = fx.session_count();
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            &format!("/api/automations/{auto}/run"),
+            Some(json!({ "conflict": { "resolution": "wait" } })),
+        )
+        .await;
+    assert!(status.is_client_error(), "{status} {body}");
+    assert_eq!(body["error"]["code"], "invalid_conflict_action");
+    assert_eq!(
+        fx.session_count(),
+        sessions,
+        "a waiting PM message has no worker"
+    );
 
     fx.full_syncs(1).await;
     fx.set_author(31, "OWNER");
@@ -739,13 +782,70 @@ async fn issue_triage_applies_its_policy_and_instructions_for_every_provider() {
 }
 
 #[tokio::test]
+async fn one_issue_starts_one_session_and_a_factory_project_keeps_its_own_intake() {
+    let fx = Fixture::start("triage-once").await;
+    let triage = json!({
+        "type": "triage",
+        "policy": { "provider": "claude", "autoStart": true },
+    });
+    let first = fx.on_event("issue.opened", triage.clone()).await;
+    let second = fx.on_event("issue.opened", triage).await;
+    fx.full_syncs(1).await;
+    fs::write(fx.root.join("hold"), "").expect("hold");
+    fx.set_author(71, "OWNER");
+    fx.set_author(72, "OWNER");
+    let one = issue(71, "Same work", &stamp(2));
+    fx.set_github(std::slice::from_ref(&one), &[]);
+    let mut runs = fx.wait_runs(&first, 1).await;
+    runs.extend(fx.wait_runs(&second, 1).await);
+    let started: Vec<_> = runs.iter().filter(|run| run.session_id.is_some()).collect();
+    assert_eq!(started.len(), 1, "{runs:?}");
+    let skips: Vec<_> = runs
+        .iter()
+        .filter_map(|run| run.skip_reason.as_deref())
+        .collect();
+    assert_eq!(skips, ["overlap"]);
+    fs::remove_file(fx.root.join("hold")).expect("release");
+    fx.wait_idle(started[0].session_id.as_deref().expect("session"))
+        .await;
+
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        json!({ "factory": { "enabled": true } }),
+    )
+    .await;
+    fx.ok(
+        Method::PUT,
+        &format!("/api/projects/{}/vision", fx.project),
+        json!({ "vision": "# Goals\n- Safe intake only" }),
+    )
+    .await;
+    fx.ok(
+        Method::PUT,
+        &format!("/api/projects/{}/autonomy", fx.project),
+        json!({ "mode": "software_factory" }),
+    )
+    .await;
+    fx.set_github(&[one, issue(72, "Factory work", &stamp(2))], &[]);
+    for automation in [&first, &second] {
+        let runs = fx.wait_runs(automation, 2).await;
+        assert!(
+            runs.iter()
+                .any(|run| run.skip_reason.as_deref() == Some("factory_intake")),
+            "{runs:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn stop_estop_and_count_limits_hold_event_automations() {
     let fx = Fixture::start("stops").await;
     let auto = fx
         .automation(
             json!({ "type": "event", "event": "issue.opened" }),
             session_action("N={{issue.number}}"),
-            json!({ "maxConcurrent": 1, "maxPerDay": 2, "overlapPolicy": "allow" }),
+            json!({ "maxConcurrent": 2, "maxPerDay": 3, "overlapPolicy": "run-anyway" }),
         )
         .await;
     fx.full_syncs(1).await;
@@ -777,45 +877,43 @@ async fn stop_estop_and_count_limits_hold_event_automations() {
         "a paused event must not run later"
     );
 
+    let skipped = |runs: &[af_desk_db::AutomationRunRecord], reason: &str| {
+        runs.iter()
+            .filter(|run| run.skip_reason.as_deref() == Some(reason))
+            .count()
+    };
     fs::write(fx.root.join("hold"), "").expect("hold");
     open(52);
-    let first = fx.wait_runs(&auto, 1).await.remove(0);
+    fx.wait_runs(&auto, 1).await;
     open(53);
-    let runs = fx.wait_runs(&auto, 2).await;
-    assert_eq!(
-        runs.iter()
-            .filter(|run| run.skip_reason.as_deref() == Some("concurrency"))
-            .count(),
-        1
-    );
-    fs::remove_file(fx.root.join("hold")).expect("release");
-    fx.wait_idle(first.session_id.as_deref().expect("session"))
-        .await;
-
+    let held = fx.wait_runs(&auto, 2).await;
+    assert!(held.iter().all(|run| run.session_id.is_some()));
     open(54);
     let runs = fx.wait_runs(&auto, 3).await;
-    assert_eq!(
-        runs.iter().filter(|run| run.session_id.is_some()).count(),
-        2
-    );
+    assert_eq!(skipped(&runs, "concurrency"), 1, "{runs:?}");
+    fs::remove_file(fx.root.join("hold")).expect("release");
+    fx.wait_finished(&auto).await;
+
     open(55);
     let runs = fx.wait_runs(&auto, 4).await;
     assert_eq!(
-        runs.iter()
-            .filter(|run| run.skip_reason.as_deref() == Some("daily_cap"))
-            .count(),
-        1
+        runs.iter().filter(|run| run.session_id.is_some()).count(),
+        3
     );
+    fx.wait_finished(&auto).await;
+    open(56);
+    let runs = fx.wait_runs(&auto, 5).await;
+    assert_eq!(skipped(&runs, "daily_cap"), 1, "{runs:?}");
 
     let free = fx
         .on_event("issue.opened", session_action("N={{issue.number}}"))
         .await;
     fx.full_syncs(1).await;
-    open(56);
+    open(57);
     fx.wait_runs(&free, 1).await;
     fx.ok(Method::POST, "/api/bots/estop", json!({ "active": true }))
         .await;
-    open(57);
+    open(59);
     fx.full_syncs(2).await;
     assert_eq!(
         fx.runs(&free).len(),
@@ -824,7 +922,7 @@ async fn stop_estop_and_count_limits_hold_event_automations() {
     );
     fx.ok(Method::POST, "/api/bots/estop", json!({ "active": false }))
         .await;
-    open(58);
+    open(60);
     let runs = fx.wait_runs(&free, 2).await;
-    assert!(runs.iter().any(|run| fx.prompt_of(run).contains("N=58")));
+    assert!(runs.iter().any(|run| fx.prompt_of(run).contains("N=60")));
 }
