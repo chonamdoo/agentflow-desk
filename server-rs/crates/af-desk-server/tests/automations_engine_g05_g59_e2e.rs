@@ -159,6 +159,7 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
                 "enabled": true,
                 "trigger": { "type": "cron", "cron": "* * * * *" },
                 "action": { "type": "prompt", "prompt": "Summarize git status" },
+                "guards": { "maxConcurrent": 2 },
                 "target": { "projectId": pid }
             },
             {
@@ -1059,7 +1060,7 @@ async fn manual_and_two_scheduler_ticks_admit_one_session_and_replay_no_slot() {
         .update_automation(
             &auto.id,
             &json!({
-                "guards": { "overlapPolicy": "run-anyway" }
+                "guards": { "overlapPolicy": "run-anyway", "maxConcurrent": 2 }
             }),
         )
         .expect("explicit overlap");
@@ -1523,6 +1524,68 @@ async fn g05_g59_export_handles_marker_prefix_and_collisions_regression() {
     assert!(markdown.contains("AFPLACEHOLDER0X AFPLACEHOLDER0X1END"));
     assert!(!markdown.contains("supersecrettoken9876"));
     assert!(!markdown.contains(TOKEN));
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g05_catch_up_after_restart_executes_single_latest_slot_and_dedups() {
+    let (root, _port, state, srv_task, pid) = start_test_server("catchup-exec-once").await;
+    let db = state.db.as_ref().expect("db");
+    let auto = db
+        .create_automation(&json!({
+            "name": "CatchUp Real Exec",
+            "enabled": true,
+            "trigger": { "type": "cron", "expression": "0 * * * *", "timezone": "UTC" },
+            "action": { "type": "start_session", "prompt": "catch up" },
+            "guards": {
+                "overlapPolicy": "skip-if-running",
+                "maxConcurrent": 1,
+                "catchUpMissed": true,
+                "quietHours": { "start": "02:00", "end": "05:00", "timezone": "UTC" }
+            },
+            "target": { "type": "project", "projectId": pid }
+        }))
+        .expect("create auto");
+    let runtime = AutomationRuntime {
+        db: Arc::clone(db),
+        state: Arc::clone(&state.batch3_state),
+        realtime: Arc::clone(&state.batch4_state),
+        data_dir: state.data_dir.clone().expect("data_dir"),
+    };
+    let gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
+    let t0 = chrono::DateTime::parse_from_rfc3339("2026-06-10T00:15:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let t_quiet = chrono::DateTime::parse_from_rfc3339("2026-06-10T04:30:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let t_after_quiet = chrono::DateTime::parse_from_rfc3339("2026-06-10T05:01:00Z")
+        .unwrap()
+        .timestamp_millis();
+
+    let mut init = AutomationSchedulerState::new(t0);
+    let _ = run_automation_scheduler_tick(&runtime, &gate, &mut init, t0 + 1_000).await;
+
+    let mut restarted = AutomationSchedulerState::new(t_quiet - 1_000);
+    let deferred = run_automation_scheduler_tick(&runtime, &gate, &mut restarted, t_quiet).await;
+    assert!(deferred.is_empty());
+
+    let executed =
+        run_automation_scheduler_tick(&runtime, &gate, &mut restarted, t_after_quiet).await;
+    let auto_runs: Vec<_> = executed
+        .into_iter()
+        .filter(|r| r.automation_id == auto.id)
+        .collect();
+    assert_eq!(auto_runs.len(), 1);
+    assert_eq!(auto_runs[0].status, "running");
+
+    let replay =
+        run_automation_scheduler_tick(&runtime, &gate, &mut restarted, t_after_quiet + 15_000)
+            .await;
+    assert!(replay.iter().all(|r| r.automation_id != auto.id));
+
     let _ = state.shutdown_tx.send(true);
     srv_task.abort();
     let _ = fs::remove_dir_all(&root);

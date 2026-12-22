@@ -319,6 +319,216 @@ fn last_day_of_month(year: i32, month: u32) -> Option<u32> {
         .map(|d| d.day())
 }
 
+impl ParsedCron {
+    pub(crate) fn latest_due_in_range_tz(
+        &self,
+        start_ms_exclusive: i64,
+        end_ms_inclusive: i64,
+        tz_name: Option<&str>,
+    ) -> (Option<i64>, bool) {
+        if end_ms_inclusive <= start_ms_exclusive {
+            return (None, false);
+        }
+        let end_min = end_ms_inclusive.div_euclid(60_000) * 60_000;
+        let start_min = start_ms_exclusive.div_euclid(60_000) * 60_000 + 60_000;
+        if end_min < start_min {
+            return (None, false);
+        }
+        let iana_tz = tz_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<chrono_tz::Tz>().ok())
+            .or_else(|| {
+                tz_name.is_none().then(|| {
+                    std::env::var("TZ")
+                        .ok()
+                        .and_then(|env_tz| env_tz.trim().parse::<chrono_tz::Tz>().ok())
+                })?
+            });
+        let use_local = tz_name.is_none() && iana_tz.is_none();
+        let fixed_offset = resolve_timezone_offset(tz_name, 0);
+
+        let mut latest: Option<i64> = None;
+        let mut has_earlier = false;
+        let mut cur_ms = end_min;
+        let mut steps = 0usize;
+        let max_steps = 527_040_usize;
+        while cur_ms >= start_min && steps < max_steps {
+            steps += 1;
+            let Some(dt_utc) = DateTime::from_timestamp_millis(cur_ms) else {
+                cur_ms -= 60_000;
+                continue;
+            };
+            let (month, dom, dow, hour, minute) = match iana_tz {
+                Some(tz) => {
+                    let local = dt_utc.with_timezone(&tz);
+                    (
+                        local.month() as usize,
+                        local.day(),
+                        local.weekday().num_days_from_sunday(),
+                        local.hour() as usize,
+                        local.minute() as usize,
+                    )
+                }
+                None if use_local => {
+                    let local = dt_utc.with_timezone(&chrono::Local);
+                    (
+                        local.month() as usize,
+                        local.day(),
+                        local.weekday().num_days_from_sunday(),
+                        local.hour() as usize,
+                        local.minute() as usize,
+                    )
+                }
+                None => {
+                    let local = dt_utc.with_timezone(&fixed_offset);
+                    (
+                        local.month() as usize,
+                        local.day(),
+                        local.weekday().num_days_from_sunday(),
+                        local.hour() as usize,
+                        local.minute() as usize,
+                    )
+                }
+            };
+            if self.months[month]
+                && self.matches_day(dom, dow)
+                && self.hours[hour]
+                && self.minutes[minute]
+            {
+                if latest.is_none() {
+                    latest = Some(cur_ms);
+                } else {
+                    has_earlier = true;
+                    break;
+                }
+            } else if !self.minutes[minute] && minute > 0 {
+                if let Some(prev_m) = (0..minute).rev().find(|&m| self.minutes[m]) {
+                    let delta = (minute - prev_m) as i64;
+                    cur_ms -= delta * 60_000;
+                    continue;
+                }
+                cur_ms -= ((minute + 1) as i64) * 60_000;
+                continue;
+            }
+            cur_ms -= 60_000;
+        }
+        (latest, has_earlier)
+    }
+}
+
+pub(crate) fn parse_iana_timezone(tz_name: &str) -> Result<chrono_tz::Tz, String> {
+    tz_name
+        .trim()
+        .parse::<chrono_tz::Tz>()
+        .map_err(|_| format!("Invalid IANA timezone: {tz_name}"))
+}
+
+pub(crate) fn validate_quiet_hours_config(quiet: &Value) -> Result<(), String> {
+    if quiet.is_null() {
+        return Ok(());
+    }
+    let obj = quiet
+        .as_object()
+        .ok_or_else(|| "quietHours must be an object or null".to_string())?;
+    let start = parse_time_of_day(obj.get("start").and_then(Value::as_str))
+        .ok_or_else(|| "quietHours.start must be HH:MM".to_string())?;
+    let end = parse_time_of_day(obj.get("end").and_then(Value::as_str))
+        .ok_or_else(|| "quietHours.end must be HH:MM".to_string())?;
+    if start == end {
+        return Err("quietHours start and end must differ".to_string());
+    }
+    if let Some(tz_val) = obj.get("timezone").filter(|v| !v.is_null()) {
+        let tz_str = tz_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "quietHours.timezone must be a non-empty IANA string".to_string())?;
+        parse_iana_timezone(tz_str)?;
+    }
+    Ok(())
+}
+
+fn local_hour_minute_for_tz(
+    ts_ms: i64,
+    tz_name: Option<&str>,
+) -> Result<(u32, u32, String), String> {
+    let dt_utc = DateTime::from_timestamp_millis(ts_ms)
+        .ok_or_else(|| format!("Timestamp out of range: {ts_ms}"))?;
+    if let Some(name) = tz_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let tz = parse_iana_timezone(name)?;
+        let local = dt_utc.with_timezone(&tz);
+        return Ok((local.hour(), local.minute(), name.to_string()));
+    }
+    if let Ok(env_tz) = std::env::var("TZ")
+        && let Ok(tz) = env_tz.trim().parse::<chrono_tz::Tz>()
+    {
+        let local = dt_utc.with_timezone(&tz);
+        return Ok((local.hour(), local.minute(), env_tz.trim().to_string()));
+    }
+    let local = dt_utc.with_timezone(&chrono::Local);
+    Ok((local.hour(), local.minute(), "local".to_string()))
+}
+
+pub(crate) fn is_in_quiet_hours_tz(
+    now_ms: i64,
+    quiet: &Value,
+    default_tz: Option<&str>,
+) -> Result<bool, String> {
+    if quiet.is_null() {
+        return Ok(false);
+    }
+    validate_quiet_hours_config(quiet)?;
+    let obj = quiet.as_object().expect("validated object");
+    let start = parse_time_of_day(obj.get("start").and_then(Value::as_str)).expect("start");
+    let end = parse_time_of_day(obj.get("end").and_then(Value::as_str)).expect("end");
+    let start_mins = start.0 * 60 + start.1;
+    let end_mins = end.0 * 60 + end.1;
+    let tz_name = obj
+        .get("timezone")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(default_tz);
+    let (h, m, _) = local_hour_minute_for_tz(now_ms, tz_name)?;
+    let now_mins = h * 60 + m;
+    if start_mins < end_mins {
+        Ok(now_mins >= start_mins && now_mins < end_mins)
+    } else {
+        Ok(now_mins >= start_mins || now_mins < end_mins)
+    }
+}
+
+pub(crate) fn next_quiet_hours_exit_rfc3339(
+    now_ms: i64,
+    quiet: &Value,
+    default_tz: Option<&str>,
+) -> Option<String> {
+    if !is_in_quiet_hours_tz(now_ms, quiet, default_tz).unwrap_or(false) {
+        return None;
+    }
+    let tz_name = quiet
+        .get("timezone")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(default_tz);
+    let mut probe = now_ms.div_euclid(60_000) * 60_000 + 60_000;
+    for _ in 0..(26 * 60) {
+        if !is_in_quiet_hours_tz(probe, quiet, default_tz).unwrap_or(false) {
+            let dt_utc = DateTime::from_timestamp_millis(probe)?;
+            if let Some(name) = tz_name
+                && let Ok(tz) = name.parse::<chrono_tz::Tz>()
+            {
+                return Some(dt_utc.with_timezone(&tz).to_rfc3339());
+            }
+            return Some(dt_utc.to_rfc3339());
+        }
+        probe += 60_000;
+    }
+    None
+}
+
 fn max_days_in_month(month: u32) -> u32 {
     match month {
         2 => 29,
@@ -2533,19 +2743,27 @@ fn slot_in_quiet_hours(slot_ms: i64, quiet: &Value, default_offset: FixedOffset)
     if start_mins == end_mins {
         return false;
     }
-    let fallback_mins = default_offset.local_minus_utc() / 60;
-    let quiet_offset = quiet
-        .get("timezone")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|tz| resolve_timezone_offset(Some(tz), fallback_mins))
-        .unwrap_or(default_offset);
     let Some(dt_utc) = DateTime::from_timestamp_millis(slot_ms) else {
         return false;
     };
-    let local = dt_utc.with_timezone(&quiet_offset);
-    let slot_mins = local.hour() * 60 + local.minute();
+    let tz_str = quiet
+        .get("timezone")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let slot_mins = if let Some(tz_name) = tz_str
+        && let Ok(tz) = tz_name.parse::<chrono_tz::Tz>()
+    {
+        let local = dt_utc.with_timezone(&tz);
+        local.hour() * 60 + local.minute()
+    } else {
+        let fallback_mins = default_offset.local_minus_utc() / 60;
+        let quiet_offset = tz_str
+            .map(|tz| resolve_timezone_offset(Some(tz), fallback_mins))
+            .unwrap_or(default_offset);
+        let local = dt_utc.with_timezone(&quiet_offset);
+        local.hour() * 60 + local.minute()
+    };
     if start_mins < end_mins {
         slot_mins >= start_mins && slot_mins < end_mins
     } else {

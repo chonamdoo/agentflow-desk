@@ -277,6 +277,11 @@ pub fn resolve_create_automation_payload(
     {
         return Err((StatusCode::BAD_REQUEST, "invalid_request", msg));
     }
+    if let Some(guards) = resolved.get("guards")
+        && let Err(msg) = crate::automation_engine::validate_guards_spec(guards)
+    {
+        return Err((StatusCode::BAD_REQUEST, "invalid_request", msg));
+    }
     Ok(resolved)
 }
 

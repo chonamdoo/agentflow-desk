@@ -409,7 +409,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::AutomationsExtendedGuards,
         routes: &[],
-        state: disabled,
+        state: available,
     },
     Row {
         capability: Capability::AfStageModels,
