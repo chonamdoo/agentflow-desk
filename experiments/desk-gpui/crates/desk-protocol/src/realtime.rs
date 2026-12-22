@@ -915,6 +915,7 @@ fn transcript_session_id(raw: &RawEventEnvelope) -> Option<&str> {
         || ty.starts_with("agent.item.")
         || ty.starts_with("agent.thread.")
         || ty.starts_with("agent.session.")
+        || matches!(ty, "message.queued" | "message.dequeued" | "message.edited")
         || ty == "session.updated"
         || ty == "session.created"
         || ty == "session.work_items.updated";

@@ -842,6 +842,7 @@ mod tests {
                 )
             })
             .collect(),
+            queued_messages: Vec::new(),
             work_items: Vec::new(),
             earlier_turns: 0,
             has_more_turns: None,
@@ -960,6 +961,7 @@ mod tests {
                 None,
                 Some(control),
             )],
+            queued_messages: Vec::new(),
             work_items: Vec::new(),
             earlier_turns: 0,
             has_more_turns: None,
@@ -1003,6 +1005,7 @@ mod tests {
                     make_subagent_record("parent", "root", id, "in_progress", id, None, Some(id))
                 })
                 .into(),
+            queued_messages: Vec::new(),
             work_items: Vec::new(),
             earlier_turns: 0,
             has_more_turns: None,
@@ -1145,6 +1148,7 @@ mod tests {
                     "B 심볼 검색",
                 ),
             ],
+            queued_messages: Vec::new(),
             work_items: Vec::new(),
             earlier_turns: 0,
             has_more_turns: None,
@@ -1253,6 +1257,7 @@ mod tests {
                     "부모 최종 보고서 완성",
                 ),
             ],
+            queued_messages: Vec::new(),
             work_items: Vec::new(),
             earlier_turns: 0,
             has_more_turns: None,
@@ -1316,6 +1321,7 @@ mod tests {
                     Some("sess-child-ctrl"),
                 ),
             ],
+            queued_messages: Vec::new(),
             work_items: Vec::new(),
             earlier_turns: 0,
             has_more_turns: None,
@@ -1462,6 +1468,7 @@ mod tests {
                     None,
                 ),
             ],
+            queued_messages: Vec::new(),
             work_items: Vec::new(),
             earlier_turns: 0,
             has_more_turns: None,

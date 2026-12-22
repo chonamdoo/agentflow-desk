@@ -2583,6 +2583,7 @@ mod tests {
                     updated_at: "2026-12-13T00:00:00Z".to_string(),
                 },
             ],
+            queued_messages: Vec::new(),
             work_items: Vec::new(),
             earlier_turns: 0,
             has_more_turns: None,

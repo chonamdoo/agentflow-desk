@@ -258,6 +258,47 @@ impl BackendController {
     }
 }
 
+impl BackendController {
+    pub(crate) fn cancel_queued_message(&self, session_id: String, message_id: String) {
+        let connection = self.connection_generation();
+        let client = self.client_for_view(connection);
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = match client {
+                Some(client) => client
+                    .cancel_queued_message(&session_id, &message_id)
+                    .await
+                    .map_err(|error| cancel_failure(&error)),
+                None => Err(CANCEL_OFFLINE_KO),
+            };
+            let _ = tx
+                .send(BackendMsg::QueuedMessageCancelled {
+                    connection,
+                    session_id,
+                    result,
+                })
+                .await;
+        });
+    }
+}
+
+const CANCEL_OFFLINE_KO: &str = "서버에 연결되지 않아 취소하지 못했어요. 다시 눌러 주세요.";
+
+fn cancel_failure(error: &DeskError) -> &'static str {
+    let DeskError::HttpStatus { status, message } = error else {
+        return CANCEL_OFFLINE_KO;
+    };
+    match *status {
+        409 if message.contains("already_sent") => "이미 보낸 말이라 취소하지 못했어요.",
+        409 if message.contains("session_archived") => {
+            "보관한 대화라서 취소하지 못했어요. 대화를 되돌린 뒤 다시 눌러 주세요."
+        }
+        401 | 403 => "이 말을 취소할 권한이 없어요.",
+        404 => "서버에서 이 말을 찾지 못했어요.",
+        _ => "서버가 취소하지 못했어요. 다시 눌러 주세요.",
+    }
+}
+
 fn classify_send_error(error: DeskError) -> SendFailure {
     if let Some(reason) = crate::global_search_modal::recall::rejection(&error) {
         return SendFailure::Rejected(reason.into());
