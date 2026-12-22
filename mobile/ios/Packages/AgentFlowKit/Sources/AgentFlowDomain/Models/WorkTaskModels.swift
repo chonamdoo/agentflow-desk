@@ -73,7 +73,7 @@ public struct WorkTaskRequest: Identifiable, Sendable, Equatable, Hashable {
         let question: SessionQuestion
         switch kind {
         case .question:
-            question = SessionQuestion(id: "answer", prompt: title, allowsFreeText: true)
+            question = SessionQuestion(id: "answer", prompt: title, options: options, allowsFreeText: true)
         case .sendCheck:
             question = SessionQuestion(id: "choice", prompt: title, options: options.isEmpty ? Self.sendCheckOptions : options)
         case .result, .send, .unknown:
