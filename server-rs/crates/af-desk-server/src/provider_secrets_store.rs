@@ -115,14 +115,21 @@ impl AccountProbeSnapshot {
     }
 }
 
-pub(crate) fn read_probes_map(data_dir: &Path) -> BTreeMap<String, AccountProbeSnapshot> {
+pub(crate) fn read_probes_map_strict(
+    data_dir: &Path,
+) -> Result<BTreeMap<String, AccountProbeSnapshot>, ()> {
     let file = data_dir.join(PROBE_CACHE_FILE_NAME);
     match fs::read_to_string(&file) {
         Ok(raw) => {
-            serde_json::from_str::<BTreeMap<String, AccountProbeSnapshot>>(&raw).unwrap_or_default()
+            serde_json::from_str::<BTreeMap<String, AccountProbeSnapshot>>(&raw).map_err(|_| ())
         }
-        Err(_) => BTreeMap::new(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(_) => Err(()),
     }
+}
+
+pub(crate) fn read_probes_map(data_dir: &Path) -> BTreeMap<String, AccountProbeSnapshot> {
+    read_probes_map_strict(data_dir).unwrap_or_default()
 }
 
 pub(crate) fn account_probe_status(

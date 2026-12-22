@@ -195,6 +195,76 @@ pub async fn handle(
     }
 
     if path == "/usage/limits" {
+        let q = parse_query_map(ctx.raw_query);
+        if let Some(raw_headroom) = q
+            .get("headroom")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if raw_headroom != "new_task" {
+                return Some(crate::routes_wave0::json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "headroom query parameter must be 'new_task'",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            let recall_scope = match &ctx.recall_scope {
+                Ok(scope) => scope.clone(),
+                Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
+            };
+            let req_project_id = q
+                .get("projectId")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let data_dir_db = ctx.data_dir.to_owned();
+            let res = run_db(ctx.db, move |db| {
+                let aliases = super::registry::Registry::aliases(db)?;
+                let storage_project_id = req_project_id.map(|mut id| {
+                    aliases.storage_id(&mut id);
+                    id
+                });
+                if matches!(
+                    recall_scope,
+                    crate::approved_recall::RecallProjectScope::Projects(_)
+                ) && !recall_scope.allows(storage_project_id.as_deref(), &aliases)
+                {
+                    return Err(DbError::Forbidden {
+                        code: "forbidden",
+                        message: "Project access denied for headroom query".to_string(),
+                    });
+                }
+                let (limits, _) = db.usage_limits_with_accounts()?;
+                let (window_meta, _) =
+                    crate::quota_summary::load_active_window_meta_and_generations(db)?;
+                let enriched_windows =
+                    crate::quota_summary::enrich_windows(limits.windows, &window_meta);
+                let now = Utc::now();
+                let headroom = crate::provider_headroom::evaluate_new_task_headroom_from_db(
+                    db,
+                    &data_dir_db,
+                    storage_project_id.as_deref(),
+                    &std::collections::BTreeMap::new(),
+                    now,
+                )?;
+                Ok(json!({
+                    "windows": enriched_windows,
+                    "warnPercent": limits.warn_percent,
+                    "billing": limits.billing,
+                    "headroom": headroom,
+                }))
+            })
+            .await;
+            return Some(match res {
+                Ok(payload) => {
+                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(err) => db_error_response(err, ctx),
+            });
+        }
         let data_dir = ctx.data_dir.to_owned();
         let setup = std::sync::Arc::clone(setup);
         let host_providers: Vec<crate::providers::SupportedProvider> =

@@ -2341,6 +2341,7 @@ pub async fn handle(
         let has_initial_turn = extract_prompt_text(&body).is_some() || has_initial_attachments;
         let host_mode_create = ctx.host_state.current_mode();
         let create_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
+        let is_conflict_resolution = resolution_id.is_some();
         let top_blackbox_create = body.get("blackbox").and_then(Value::as_bool) == Some(true)
             || crate::policy_shadow::is_blackbox_start_meta(
                 body.get("startMeta").or_else(|| body.get("start_meta")),
@@ -2437,6 +2438,7 @@ pub async fn handle(
                     Value::String(default_acc_id.clone()),
                 );
             }
+            let explicit_req_account_for_headroom = explicit_req_account.clone();
             if crate::capability::misc::is_multi_account_login_available() {
                 let chosen_explicit = explicit_req_account.or(project_default_account);
                 let all_accounts = db.list_provider_accounts().unwrap_or_default();
@@ -2614,6 +2616,47 @@ pub async fn handle(
             } else {
                 None
             };
+            if let Some(raw_headroom_sel) =
+                crate::provider_headroom::extract_headroom_selection_value(&body_create)
+            {
+                let selection =
+                    crate::provider_headroom::parse_headroom_selection(raw_headroom_sel)?;
+                if !crate::provider_headroom::is_headroom_session_kind_supported(
+                    &body_create,
+                    is_conflict_resolution,
+                    is_everyday,
+                    role,
+                    top_blackbox_create,
+                ) {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_headroom_selection",
+                        message: "headroomSelection is not supported for this session kind"
+                            .to_string(),
+                    });
+                }
+                crate::provider_headroom::verify_headroom_selection_on_db(
+                    db,
+                    &data_dir,
+                    project_id,
+                    req_provider_check,
+                    explicit_req_account_for_headroom.as_deref(),
+                    &selection,
+                    chrono::Utc::now(),
+                )?;
+                if let Some(obj) = resolved.as_object_mut() {
+                    let meta = obj
+                        .entry("startMeta".to_string())
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                    if let Some(meta_obj) = meta.as_object_mut() {
+                        meta_obj.insert(
+                            crate::provider_headroom::HEADROOM_SELECTION_CONFIRMED_KEY.to_string(),
+                            Value::Bool(true),
+                        );
+                    }
+                    obj.remove("headroomSelection");
+                    obj.remove("headroom_selection");
+                }
+            }
             let create_provenance = crate::policy_shadow::TurnProvenance {
                 grant: effective_grant,
                 attended: autonomy_input.attended,

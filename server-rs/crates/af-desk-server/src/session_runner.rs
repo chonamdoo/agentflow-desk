@@ -9621,7 +9621,10 @@ pub fn spawn_session_turn_with_provenance(
                 }
             }
         };
-        if let Some(ref fallback_session) = active_claude_auto_fallback {
+        let headroom_confirmed = crate::provider_headroom::session_has_headroom_selection_confirmed(
+            session.start_meta.as_ref(),
+        );
+        if !headroom_confirmed && let Some(ref fallback_session) = active_claude_auto_fallback {
             let fallback_base = crate::approved_recall::memory_free_fallback_base(
                 &active_transport,
                 first_launch_prompt.is_some(),
@@ -9734,14 +9737,16 @@ pub fn spawn_session_turn_with_provenance(
                 .ok()
                 .map(|g| g.clone())
                 .unwrap_or_default();
-            if should_retry_session_not_found(
-                &ev_snapshot,
-                err.code,
-                session.resume_token.is_some(),
-                cancelled,
-                stop_active,
-                0,
-            ) {
+            if !headroom_confirmed
+                && should_retry_session_not_found(
+                    &ev_snapshot,
+                    err.code,
+                    session.resume_token.is_some(),
+                    cancelled,
+                    stop_active,
+                    0,
+                )
+            {
                 let sid_clear = session.id.clone();
                 let cleared = run_db(&db, move |d| d.clear_session_resume_token(&sid_clear))
                     .await
@@ -9919,7 +9924,8 @@ pub fn spawn_session_turn_with_provenance(
             }
         }
         let auto_retry_delays = resolve_session_auto_retry_delays(&state);
-        if read_sessions_settings(&read_settings_json(&data_dir)).auto_retry {
+        if !headroom_confirmed && read_sessions_settings(&read_settings_json(&data_dir)).auto_retry
+        {
             for delay in auto_retry_delays {
                 let Some(Err(ref err)) = maybe_outcome else {
                     break;
@@ -10233,102 +10239,125 @@ pub fn spawn_session_turn_with_provenance(
                     (switched.origin, switched.origin_reset),
                 )
             };
-            match run_session_account_failover(
-                fo_ctx,
-                &mut session,
-                &mut resolved_account_id,
-                first_reset.as_deref(),
-                &mut cancel_rx,
-            )
-            .await
-            {
-                SessionFailoverResult::Cancelled(backup_files) => {
-                    drop(slot_guard);
-                    cancel_failover_turn(backup_files.or(files), &session).await;
-                    return;
-                }
-                SessionFailoverResult::SwitchedSucceeded(switched) => {
-                    let (sw_out, sw_orig) = apply_switched(*switched);
-                    outcome = sw_out;
-                    failover_origin = Some(sw_orig);
-                }
-                SessionFailoverResult::TerminalLimit {
-                    last_err,
-                    mut meta,
-                    message_override,
-                    reset_override,
-                    last_scope,
-                    last_zero_side_effects,
-                } => {
-                    if let Some(err) = last_err {
-                        outcome = Err(err);
+            if headroom_confirmed {
+                let (sid, prov, acct, rst, sc) = (
+                    session.id.clone(),
+                    provider.id().to_string(),
+                    resolved_account_id.clone(),
+                    first_reset.clone(),
+                    first_limit_scope.clone(),
+                );
+                let _ = run_db(&db, move |d| {
+                    crate::account_failover::record_rate_limit_for_scope(
+                        d,
+                        &prov,
+                        acct.as_deref(),
+                        turn_auth_generation,
+                        &sc,
+                        rst.as_deref(),
+                        Some(&sid),
+                    );
+                    Ok(())
+                })
+                .await;
+            } else {
+                match run_session_account_failover(
+                    fo_ctx,
+                    &mut session,
+                    &mut resolved_account_id,
+                    first_reset.as_deref(),
+                    &mut cancel_rx,
+                )
+                .await
+                {
+                    SessionFailoverResult::Cancelled(backup_files) => {
+                        drop(slot_guard);
+                        cancel_failover_turn(backup_files.or(files), &session).await;
+                        return;
                     }
-                    match run_session_model_downgrade(
-                        fo_ctx,
-                        &session,
-                        resolved_account_id.as_deref(),
-                        (last_scope, last_zero_side_effects, reset_override.clone()),
-                        &mut attempted_models,
-                        &mut cancel_rx,
-                    )
-                    .await
-                    {
-                        SessionModelDowngradeResult::Cancelled(dg_files) => {
-                            drop(slot_guard);
-                            cancel_failover_turn(dg_files.or(files), &session).await;
-                            return;
-                        }
-                        SessionModelDowngradeResult::DowngradedSucceeded(
-                            switched,
-                            exec_model,
-                            reseeded,
-                        ) => {
-                            model_executed = Some(exec_model);
-                            model_downgrade_clear_stale_resume = reseeded;
-                            limit_failover_terminal = None;
-                            let (sw_out, sw_orig) = apply_switched(*switched);
-                            outcome = sw_out;
-                            model_downgrade_origin = Some(sw_orig);
-                        }
-                        SessionModelDowngradeResult::TerminalLimit {
-                            last_err: dg_last_err,
-                            all_fallback_models_limited,
-                            reset_override: dg_reset_override,
-                            final_scope,
-                            last_executed_model,
-                        } => {
-                            model_executed = last_executed_model.or(model_executed);
-                            if let Some(err) = dg_last_err {
-                                outcome = Err(err);
-                            }
-                            meta.all_fallback_models_limited = all_fallback_models_limited;
-                            meta.limit_scope = Some(final_scope.as_telemetry_str().to_string());
-                            terminal_limit_scope = Some(final_scope);
-                            limit_failover_terminal = Some((
-                                *meta,
-                                message_override,
-                                dg_reset_override.or(reset_override),
-                            ));
-                        }
-                        SessionModelDowngradeResult::TerminalOtherError {
-                            err,
-                            files: dg_files,
-                            last_executed_model,
-                        } => {
-                            model_executed = last_executed_model.or(model_executed);
+                    SessionFailoverResult::SwitchedSucceeded(switched) => {
+                        let (sw_out, sw_orig) = apply_switched(*switched);
+                        outcome = sw_out;
+                        failover_origin = Some(sw_orig);
+                    }
+                    SessionFailoverResult::TerminalLimit {
+                        last_err,
+                        mut meta,
+                        message_override,
+                        reset_override,
+                        last_scope,
+                        last_zero_side_effects,
+                    } => {
+                        if let Some(err) = last_err {
                             outcome = Err(err);
-                            files = dg_files;
-                            limit_usage_persisted = false;
+                        }
+                        match run_session_model_downgrade(
+                            fo_ctx,
+                            &session,
+                            resolved_account_id.as_deref(),
+                            (last_scope, last_zero_side_effects, reset_override.clone()),
+                            &mut attempted_models,
+                            &mut cancel_rx,
+                        )
+                        .await
+                        {
+                            SessionModelDowngradeResult::Cancelled(dg_files) => {
+                                drop(slot_guard);
+                                cancel_failover_turn(dg_files.or(files), &session).await;
+                                return;
+                            }
+                            SessionModelDowngradeResult::DowngradedSucceeded(
+                                switched,
+                                exec_model,
+                                reseeded,
+                            ) => {
+                                model_executed = Some(exec_model);
+                                model_downgrade_clear_stale_resume = reseeded;
+                                limit_failover_terminal = None;
+                                let (sw_out, sw_orig) = apply_switched(*switched);
+                                outcome = sw_out;
+                                model_downgrade_origin = Some(sw_orig);
+                            }
+                            SessionModelDowngradeResult::TerminalLimit {
+                                last_err: dg_last_err,
+                                all_fallback_models_limited,
+                                reset_override: dg_reset_override,
+                                final_scope,
+                                last_executed_model,
+                            } => {
+                                model_executed = last_executed_model.or(model_executed);
+                                if let Some(err) = dg_last_err {
+                                    outcome = Err(err);
+                                }
+                                meta.all_fallback_models_limited = all_fallback_models_limited;
+                                meta.limit_scope = Some(final_scope.as_telemetry_str().to_string());
+                                terminal_limit_scope = Some(final_scope);
+                                limit_failover_terminal = Some((
+                                    *meta,
+                                    message_override,
+                                    dg_reset_override.or(reset_override),
+                                ));
+                            }
+                            SessionModelDowngradeResult::TerminalOtherError {
+                                err,
+                                files: dg_files,
+                                last_executed_model,
+                            } => {
+                                model_executed = last_executed_model.or(model_executed);
+                                outcome = Err(err);
+                                files = dg_files;
+                                limit_usage_persisted = false;
+                            }
                         }
                     }
-                }
-                SessionFailoverResult::TerminalOtherError {
-                    err,
-                    files: backup_files,
-                } => {
-                    outcome = Err(err);
-                    files = backup_files;
-                    limit_usage_persisted = false;
+                    SessionFailoverResult::TerminalOtherError {
+                        err,
+                        files: backup_files,
+                    } => {
+                        outcome = Err(err);
+                        files = backup_files;
+                        limit_usage_persisted = false;
+                    }
                 }
             }
         }
@@ -10898,7 +10927,10 @@ pub fn spawn_session_turn_with_provenance(
                 })
                 .await;
                 sync_db_events_and_notify(&db, &realtime).await;
-                if error.code == "usage_limit_reached" && !is_compacted_turn(&session, &prompt) {
+                if !headroom_confirmed
+                    && error.code == "usage_limit_reached"
+                    && !is_compacted_turn(&session, &prompt)
+                {
                     maybe_schedule_usage_limit_auto_retry(
                         &db,
                         &state,
@@ -10950,6 +10982,11 @@ fn is_eligible_for_usage_limit_retry(
     failed_tid: &str,
 ) -> Result<bool, DbError> {
     let session = d.get_session(sid)?;
+    if crate::provider_headroom::session_has_headroom_selection_confirmed(
+        session.start_meta.as_ref(),
+    ) {
+        return Ok(false);
+    }
     if session.archived_at.is_some() || session.status != "idle" {
         return Ok(false);
     }
