@@ -1,5 +1,6 @@
 mod home;
 
+use crate::orchestration::fair_limits::AdmissionPermit;
 use crate::routes_batch3::sessions_inbox_orch::EnvRoleWakePort;
 use std::convert::Infallible;
 use std::net::Ipv4Addr;
@@ -242,9 +243,9 @@ pub struct PmAdmission {
     pub model: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum PmAdmissionVerdict {
-    Admitted,
+    Admitted(Option<AdmissionPermit>),
     Deferred { reason: String },
     Rejected { code: String, message: String },
 }
@@ -1327,7 +1328,7 @@ impl PmShared {
         }
         let owned_paths = scope.normalized_owned_paths;
 
-        match self
+        let _permit = match self
             .turn
             .backend
             .admit(PmAdmission {
@@ -1338,14 +1339,14 @@ impl PmShared {
             })
             .await
         {
-            PmAdmissionVerdict::Admitted => {}
+            PmAdmissionVerdict::Admitted(permit) => permit,
             PmAdmissionVerdict::Deferred { reason } => {
                 return Err(PmToolError::new("admission_deferred", reason));
             }
             PmAdmissionVerdict::Rejected { code, message } => {
                 return Err(PmToolError::new(code, message));
             }
-        }
+        };
         signals.disjoint_owned_paths = true;
         signals.frozen_untouched = true;
         signals.capacity_available = true;
@@ -1700,7 +1701,7 @@ impl PmShared {
                     model: slice.model.clone(),
                 })
                 .await;
-            capacity_available &= verdict == PmAdmissionVerdict::Admitted;
+            capacity_available &= matches!(verdict, PmAdmissionVerdict::Admitted(_));
         }
         let decision = decide(&EscalationSignals {
             code_change: true,
@@ -2021,7 +2022,7 @@ mod tests {
                 if let Some(barrier) = barrier {
                     barrier.wait().await;
                 }
-                PmAdmissionVerdict::Admitted
+                PmAdmissionVerdict::Admitted(None)
             })
         }
 

@@ -5727,3 +5727,257 @@ async fn attach_suppressed_by_estop_and_kill_switch() {
     fx.shutdown_server().await;
     let _ = fs::remove_dir_all(&root_marker);
 }
+
+const HOLD_UNTIL_GO: &str = "while [ ! -f go ]; do sleep 0.02; done; rm -f go";
+
+struct CapacityFixture {
+    fx: AttachFixture,
+    attach: Arc<AfAttachSupervisor>,
+}
+
+impl CapacityFixture {
+    async fn start(tag: &str) -> Self {
+        let fx = AttachFixture::start_with(
+            tag,
+            HostMode::Normal,
+            Some(manual_attach_config()),
+            HOLD_UNTIL_GO,
+            HOLD_UNTIL_GO,
+        )
+        .await;
+        fx.af.knob("turns_to_done", "100");
+        let attach = fx.server().af_attach().expect("attach supervisor");
+        Self { fx, attach }
+    }
+
+    fn run_in(&self, project: &str, card: &str, provider: &str) -> String {
+        let args: &[&str] = match provider {
+            "codex" => &["-a", "never", "-s", "workspace-write"],
+            _ => &["--permission-mode", "auto"],
+        };
+        let run =
+            self.fx
+                .start_fake_run(&format!("card:{card}"), Some(FAKE_HOST_ID), provider, args);
+        self.set_run_file(&run, "project", project);
+        self.project_knob(project, "registered", "1");
+        run
+    }
+
+    fn set_run_file(&self, run: &str, name: &str, value: &str) {
+        fs::write(self.fx.af.state.join("runs").join(run).join(name), value)
+            .expect("write run file");
+    }
+
+    fn project_knob(&self, project: &str, name: &str, value: &str) {
+        let dir = self.fx.af.state.join("projects").join(project);
+        fs::create_dir_all(&dir).expect("create fake project");
+        fs::write(dir.join(name), value).expect("write project knob");
+    }
+
+    fn make_readable(&self, project: &str) {
+        fs::remove_file(
+            self.fx
+                .af
+                .state
+                .join("projects")
+                .join(project)
+                .join("unreadable"),
+        )
+        .expect("make the project readable");
+    }
+
+    async fn end_worker(&self, run: &str) {
+        fs::write(self.fx.af.worktree(run).join("go"), "").expect("release worker");
+        wait_until_async("worker exits", || {
+            !self
+                .attach
+                .attach_status()
+                .active_runs
+                .contains(&run.to_string())
+        })
+        .await;
+    }
+
+    async fn tick(&self) -> Vec<String> {
+        self.attach.tick_once().await.attached_runs
+    }
+
+    fn worker_starts(&self, run: &str) -> usize {
+        self.fx
+            .af
+            .calls_of(("scope", "exec"))
+            .iter()
+            .filter(|call| call.flag("--run") == Some(run))
+            .count()
+    }
+
+    async fn blocked_codes(&self) -> Vec<(String, String)> {
+        let (st, state) = self
+            .fx
+            .request(Method::GET, "/api/af/state", Value::Null)
+            .await;
+        assert_eq!(st, StatusCode::OK, "{state}");
+        state["attach"]["blocked"]
+            .as_array()
+            .expect("blocked list")
+            .iter()
+            .map(|item| {
+                (
+                    item["run"].as_str().expect("run").to_string(),
+                    item["code"].as_str().expect("code").to_string(),
+                )
+            })
+            .collect()
+    }
+
+    async fn finish(mut self) {
+        self.fx.shutdown_server().await;
+    }
+}
+
+#[tokio::test]
+async fn capacity_waiting_run_frees_its_slot_and_is_checked_again_after_the_answer() {
+    let cx = CapacityFixture::start("cap-answer").await;
+    let asks = cx.run_in("fake", "a-asks", "claude");
+    let works = cx.run_in("fake", "b-works", "claude");
+    let third = cx.run_in("fake", "c-third", "claude");
+
+    assert_eq!(cx.tick().await, [asks.clone(), works.clone()]);
+    assert_eq!(
+        cx.blocked_codes().await,
+        [(third.clone(), "at_capacity".to_string())]
+    );
+    assert_eq!(cx.tick().await, Vec::<String>::new());
+    assert_eq!(cx.worker_starts(&asks), 1);
+    assert_eq!(cx.worker_starts(&works), 1);
+    assert_eq!(cx.worker_starts(&third), 0);
+
+    cx.set_run_file(&asks, "waiting_kind", "human");
+    assert_eq!(
+        cx.tick().await,
+        Vec::<String>::new(),
+        "a live worker keeps its slot while its run waits"
+    );
+    cx.end_worker(&asks).await;
+    assert_eq!(cx.tick().await, [third.clone()]);
+    assert!(cx.blocked_codes().await.is_empty());
+
+    cx.set_run_file(&asks, "waiting_kind", "");
+    assert_eq!(cx.tick().await, Vec::<String>::new());
+    assert_eq!(
+        cx.blocked_codes().await,
+        [(asks.clone(), "at_capacity".to_string())]
+    );
+    cx.end_worker(&works).await;
+    assert_eq!(cx.tick().await, [asks.clone()]);
+    assert_eq!(cx.worker_starts(&asks), 2);
+    cx.finish().await;
+}
+
+#[tokio::test]
+async fn capacity_counts_workers_of_an_unreadable_project_toward_the_global_limit() {
+    let cx = CapacityFixture::start("cap-global").await;
+    let mut held = Vec::new();
+    for (project, provider) in [
+        ("p1", "claude"),
+        ("p2", "claude"),
+        ("p3", "codex"),
+        ("p4", "codex"),
+    ] {
+        for card in ["a", "b"] {
+            held.push(cx.run_in(project, &format!("{project}-{card}"), provider));
+        }
+    }
+    let ninth = cx.run_in("p5", "p5-a", "claude");
+    let tenth = cx.run_in("p6", "p6-a", "codex");
+    let attached = cx.tick().await;
+    assert_eq!(attached.len(), 8, "{attached:?}");
+    let refused = cx.blocked_codes().await;
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert!(refused.iter().all(|(_, code)| code == "at_capacity"));
+    let (left_out, _) = refused.first().expect("one refused run").clone();
+    assert!(!attached.contains(&left_out));
+
+    cx.project_knob("p1", "unreadable", "1");
+    assert_eq!(cx.tick().await, Vec::<String>::new());
+    let ended = attached
+        .iter()
+        .find(|run| !held[..2].contains(run))
+        .expect("a worker outside p1");
+    cx.set_run_file(ended, "waiting_kind", "human");
+    cx.end_worker(ended).await;
+    assert_eq!(cx.tick().await.len(), 1);
+    assert_eq!(cx.blocked_codes().await.len(), 1);
+    assert_eq!(
+        [&ninth, &tenth]
+            .iter()
+            .map(|run| cx.worker_starts(run))
+            .sum::<usize>()
+            + held.iter().map(|run| cx.worker_starts(run)).sum::<usize>(),
+        9
+    );
+    cx.finish().await;
+}
+
+#[tokio::test]
+async fn capacity_unknown_blocks_new_workers_until_the_project_is_read() {
+    let cx = CapacityFixture::start("cap-unknown").await;
+    let run = cx.run_in("fake", "ready", "claude");
+    cx.project_knob("broken", "unreadable", "1");
+    assert_eq!(cx.tick().await, Vec::<String>::new());
+    assert_eq!(
+        cx.blocked_codes().await,
+        [(run.clone(), "capacity_unknown".to_string())]
+    );
+    assert_eq!(cx.worker_starts(&run), 0);
+
+    cx.make_readable("broken");
+    assert_eq!(cx.tick().await, [run.clone()]);
+    assert_eq!(cx.worker_starts(&run), 1);
+    assert!(cx.blocked_codes().await.is_empty());
+    cx.finish().await;
+}
+
+#[tokio::test]
+async fn capacity_gives_the_last_provider_slot_to_the_project_without_a_worker() {
+    let cx = CapacityFixture::start("cap-fair").await;
+    cx.run_in("a-busy", "a1", "claude");
+    for card in ["m1", "m2"] {
+        cx.run_in("m-first", card, "claude");
+        cx.run_in("n-second", &format!("n-{card}"), "claude");
+    }
+    assert_eq!(cx.tick().await.len(), 5);
+    let busy_second = cx.run_in("a-busy", "a2", "claude");
+    let newcomer = cx.run_in("z-new", "z1", "claude");
+    assert_eq!(cx.tick().await, [newcomer.clone()]);
+    assert_eq!(
+        cx.blocked_codes().await,
+        [(busy_second.clone(), "at_capacity".to_string())]
+    );
+    let other_provider = cx.run_in("z-new", "z2", "codex");
+    assert_eq!(cx.tick().await, [other_provider]);
+
+    cx.set_run_file(&newcomer, "waiting_kind", "human");
+    cx.end_worker(&newcomer).await;
+    assert_eq!(cx.tick().await, [busy_second]);
+    cx.finish().await;
+}
+
+#[tokio::test]
+async fn capacity_lowered_limit_keeps_live_workers_and_takes_turns_inside_a_project() {
+    let cx = CapacityFixture::start("cap-lowered").await;
+    let first = cx.run_in("fake", "a", "claude");
+    let second = cx.run_in("fake", "b", "claude");
+    let third = cx.run_in("fake", "c", "claude");
+    cx.fx.af.knob("next_refusal", "busy");
+    assert_eq!(cx.tick().await, [second.clone(), third.clone()]);
+
+    cx.project_knob("fake", "max_live_runs", "1");
+    cx.end_worker(&second).await;
+    assert_eq!(cx.tick().await, Vec::<String>::new());
+    assert_eq!(cx.attach.attach_status().active_runs, [third.clone()]);
+    cx.end_worker(&third).await;
+    assert_eq!(cx.tick().await, [first.clone()]);
+    assert_eq!(cx.worker_starts(&first), 2);
+    cx.finish().await;
+}

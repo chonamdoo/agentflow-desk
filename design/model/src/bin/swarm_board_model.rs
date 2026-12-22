@@ -918,6 +918,9 @@ const ARR: usize = 20;
 const XG: usize = 21;
 const NB: usize = 22;
 
+const ARR_WAITING: i32 = 1;
+const ARR_ADMITTED: i32 = 2;
+
 const XG_G2: i32 = 1;
 const XG_G5: i32 = 2;
 
@@ -936,8 +939,9 @@ const INIT_B: BState = [
 struct BCfg {
     stuck_possible: bool,
     no_global_cap: bool,
-    attach_unchecked: bool,
+    answered_skips_admission: bool,
     stale_counts_as_zero: bool,
+    unknown_counts_as_zero: bool,
     fifo_order: bool,
     no_burst_cap: bool,
     no_last_seq_tiebreak: bool,
@@ -956,8 +960,16 @@ fn sb(t: &mut BState, p: usize, f: usize, v: i32) {
     t[p * PW + f] = v;
 }
 
+const ST_KNOWN: i32 = 1;
+const ST_CLEARED: i32 = 2;
+const ST_UNKNOWN: i32 = 3;
+
 fn is_stuck(s: &BState, p: usize) -> bool {
-    p == 0 && s[ST] == 1
+    p == 0 && matches!(s[ST], ST_KNOWN | ST_UNKNOWN)
+}
+
+fn count_unknown(s: &BState) -> bool {
+    s[ST] == ST_UNKNOWN
 }
 
 fn counted(s: &BState, c: &BCfg, p: usize) -> i32 {
@@ -971,12 +983,12 @@ fn counted(s: &BState, c: &BCfg, p: usize) -> i32 {
 
 fn view(s: &BState, c: &BCfg, p: usize) -> i32 {
     if is_stuck(s, p) {
-        if c.stale_counts_as_zero {
+        if c.stale_counts_as_zero || count_unknown(s) {
             0
         } else if c.stale_snapshot_counted {
             s[SNAP]
         } else {
-            gb(s, p, WK)
+            gb(s, p, NI) + gb(s, p, WK)
         }
     } else {
         counted(s, c, p)
@@ -987,32 +999,12 @@ fn usage(s: &BState, c: &BCfg) -> i32 {
     (0..3).map(|p| view(s, c, p)).sum()
 }
 
-fn procs(s: &BState, c: &BCfg) -> i32 {
-    (0..3)
-        .map(|p| {
-            if is_stuck(s, p) && c.stale_counts_as_zero {
-                0
-            } else {
-                gb(s, p, WK)
-            }
-        })
-        .sum()
-}
-
 fn real_usage(s: &BState) -> i32 {
-    (0..3)
-        .map(|p| {
-            if is_stuck(s, p) {
-                gb(s, p, WK)
-            } else {
-                gb(s, p, NI) + gb(s, p, WK)
-            }
-        })
-        .sum()
+    (0..3).map(|p| gb(s, p, NI) + gb(s, p, WK)).sum()
 }
 
 fn reader_blocked(s: &BState, c: &BCfg) -> bool {
-    c.stuck_blocks_all && s[ST] == 1
+    c.stuck_blocks_all && is_stuck(s, 0)
 }
 
 fn base_eligible(s: &BState, c: &BCfg, p: usize) -> bool {
@@ -1021,6 +1013,7 @@ fn base_eligible(s: &BState, c: &BCfg, p: usize) -> bool {
         && !is_stuck(s, p)
         && counted(s, c, p) < CP
         && !reader_blocked(s, c)
+        && (!count_unknown(s) || c.unknown_counts_as_zero)
         && (c.no_global_cap || usage(s, c) < G)
 }
 
@@ -1056,8 +1049,9 @@ fn inv_b(s: &BState) -> Vec<&'static str> {
     if s[XG] & XG_G5 != 0 {
         out.push("G5 전역 보류 뒤 입장했거나 hold.drained 전에 보류가 풀렸다");
     }
-    if s[BY] > 1 {
-        out.push("FL-L1 늦게 온 프로젝트가 기다리는 동안 다른 프로젝트가 두 번 이상 먼저 입장했다");
+    let (by0, by1) = (s[BY] % 3, s[BY] / 3);
+    if by0 > 1 || by1 > 1 || (s[ARR] == ARR_WAITING && by0 + by1 > 1) {
+        out.push("FL-L1 슬롯 없이 기다리는 프로젝트를 다른 프로젝트가 두 번 이상 앞질러 입장했다");
     }
     out
 }
@@ -1096,25 +1090,20 @@ fn trans_b(s: &BState, c: &BCfg) -> Vec<Step<BState>> {
         if s[GH] == 1 {
             t[XG] |= XG_G5;
         }
-        t[BY] = if p == 2 {
-            0
-        } else if gb(s, 2, QQ) > 0 {
-            s[BY] + 1
-        } else {
-            s[BY]
-        };
+        if p == 2 {
+            t[BY] = 0;
+            t[ARR] = ARR_ADMITTED;
+        } else if gb(s, 2, QQ) > 0 && gb(s, 2, NI) + gb(s, 2, WK) == 0 {
+            t[BY] += if p == 0 { 1 } else { 3 };
+        }
         o.push(step(
-            format!("P:프로젝트{p} 입장(Desk 전역 관문)"),
+            format!("P:프로젝트{p} 입장(Desk 전역 관문, 붙일 run 선택)"),
             StepKind::Prog,
             t,
         ));
     }
     for p in 0..3 {
-        if gb(s, p, NI) > 0
-            && !is_stuck(s, p)
-            && !reader_blocked(s, c)
-            && (c.no_global_cap || c.attach_unchecked || procs(s, c) < G)
-        {
+        if gb(s, p, NI) > 0 && !is_stuck(s, p) && !reader_blocked(s, c) {
             let mut t = *s;
             sb(&mut t, p, NI, gb(s, p, NI) - 1);
             sb(&mut t, p, WK, gb(s, p, WK) + 1);
@@ -1144,7 +1133,8 @@ fn trans_b(s: &BState, c: &BCfg) -> Vec<Step<BState>> {
         if gb(s, p, WH) > 0 && !is_stuck(s, p) {
             let mut t = *s;
             sb(&mut t, p, WH, gb(s, p, WH) - 1);
-            sb(&mut t, p, NI, gb(s, p, NI) + 1);
+            let next = if c.answered_skips_admission { NI } else { QQ };
+            sb(&mut t, p, next, gb(s, p, next) + 1);
             o.push(step(
                 format!("E:사람이 프로젝트{p} run에 답함"),
                 StepKind::Env,
@@ -1166,17 +1156,24 @@ fn trans_b(s: &BState, c: &BCfg) -> Vec<Step<BState>> {
     }
     if c.stuck_possible && s[ST] == 0 {
         let mut t = *s;
-        t[ST] = 1;
+        t[ST] = ST_KNOWN;
         t[SNAP] = gb(s, 0, NI) + gb(s, 0, WK);
         o.push(step(
             "E:프로젝트0 저장소 lock 정체(stale)".to_string(),
             StepKind::Env,
             t,
         ));
-    }
-    if s[ST] == 1 {
         let mut t = *s;
-        t[ST] = 2;
+        t[ST] = ST_UNKNOWN;
+        o.push(step(
+            "E:프로젝트0 상태를 한 번도 읽지 못함(실행 수 모름)".to_string(),
+            StepKind::Env,
+            t,
+        ));
+    }
+    if is_stuck(s, 0) {
+        let mut t = *s;
+        t[ST] = ST_CLEARED;
         o.push(step(
             "E:프로젝트0 저장소 lock 정체 해소".to_string(),
             StepKind::Env,
@@ -1186,7 +1183,7 @@ fn trans_b(s: &BState, c: &BCfg) -> Vec<Step<BState>> {
     if s[ARR] == 0 {
         let mut t = *s;
         sb(&mut t, 2, QQ, 1);
-        t[ARR] = 1;
+        t[ARR] = ARR_WAITING;
         o.push(step(
             "E:프로젝트2 슬라이스 승인 도착".to_string(),
             StepKind::Env,
@@ -1230,12 +1227,12 @@ fn sinks_b(s: &BState) -> Vec<&'static str> {
     if !inv_b(s).is_empty() {
         return bad;
     }
-    let free = real_usage(s) < G;
+    let free = real_usage(s) < G && !count_unknown(s);
     let starving = (0..3).any(|p| {
         gb(s, p, QQ) > 0 && s[GH] == 0 && !is_stuck(s, p) && gb(s, p, NI) + gb(s, p, WK) < CP
     });
     if free && starving {
-        bad.push(if s[ST] == 1 { "G4" } else { "G3" });
+        bad.push(if is_stuck(s, 0) { "G4" } else { "G3" });
     }
     if s[GH] == 1 && (0..3).any(|p| !is_stuck(s, p) && gb(s, p, DR) == 0) {
         bad.push("G5");
@@ -1945,7 +1942,7 @@ fn run_b(show: bool, tally: &mut Tally) {
     let ck = |name: &str, cfg: &BCfg, must: &[&str]| check(&spec, name, cfg, must, show);
     tally.ok &= ck("설계(정체 없음)", &d(), &[]).0;
     tally.ok &= ck(
-        "설계(프로젝트0 lock 정체·해소, live_children 셈)",
+        "설계(프로젝트0 lock 정체·수 모름·해소, live_children 셈)",
         &st(),
         &[],
     )
@@ -1961,7 +1958,7 @@ fn run_b(show: bool, tally: &mut Tally) {
     )
     .0;
     println!("-- 변이: 지정한 성질만 반례가 나와야 한다");
-    let muts: [(BCfg, &str, &[&str]); 11] = [
+    let muts: [(BCfg, &str, &[&str]); 12] = [
         (
             BCfg {
                 no_global_cap: true,
@@ -1972,10 +1969,10 @@ fn run_b(show: bool, tally: &mut Tally) {
         ),
         (
             BCfg {
-                attach_unchecked: true,
+                answered_skips_admission: true,
                 ..d()
             },
-            "attach_unchecked 붙이기 지점 전역 정원 검사 끔",
+            "answered_skips_admission 답을 받은 run이 입장 관문을 건너뜀",
             &["G1"],
         ),
         (
@@ -1984,6 +1981,14 @@ fn run_b(show: bool, tally: &mut Tally) {
                 ..st()
             },
             "stale_counts_as_zero stale 프로젝트를 0으로 셈",
+            &["G1"],
+        ),
+        (
+            BCfg {
+                unknown_counts_as_zero: true,
+                ..st()
+            },
+            "unknown_counts_as_zero 실행 수를 모르는 프로젝트를 0으로 셈",
             &["G1"],
         ),
         (

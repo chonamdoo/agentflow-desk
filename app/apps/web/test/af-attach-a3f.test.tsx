@@ -486,6 +486,17 @@ describe("A3f board card attach blocked reason line", () => {
     expect(formatted).toContain("3회");
     expect(formatted).toContain("in 5 min");
     expect(formatted).not.toContain("2026-12-06T01:10:00.000Z");
+    const waiting = {
+      ...(byRawOrigin as NonNullable<typeof byRawOrigin>),
+      until: null,
+      count: null,
+    };
+    expect(formatAttachBlockedReason({ ...waiting, code: "at_capacity" })).toBe(
+      "실행 자리가 모두 차서 기다리는 중입니다. 자리가 나면 자동으로 붙습니다.",
+    );
+    expect(formatAttachBlockedReason({ ...waiting, code: "capacity_unknown" })).toBe(
+      "상태를 읽지 못한 프로젝트가 있어 실행 자리를 셀 수 없습니다. 그 프로젝트를 읽을 수 있게 되면 자동으로 붙습니다.",
+    );
   });
 
   it("renders blocked reason lines when snapshot.af.attach is present and hides them when attach is absent", async () => {

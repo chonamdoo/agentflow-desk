@@ -1213,9 +1213,9 @@ async fn check_home_contracts(provider: &str) {
 }
 
 #[tokio::test]
-async fn cancel_hold_blocks_home_relay_to_existing_pm() {
+async fn global_hold_blocks_home_relay_to_existing_pm() {
     use af_desk_server::orchestration::fleet_projector::HoldMode;
-    let h = Harness::start("home-cancel-hold").await;
+    let h = Harness::start("home-global-hold").await;
     let (project, _) = h.project("Alpha").await;
     let pm = pm_session(&h, &project).await;
     fs::write(
@@ -1226,7 +1226,7 @@ async fn cancel_hold_blocks_home_relay_to_existing_pm() {
     h.server
         .orchestration()
         .fleet
-        .with_projector(|p| p.activate_global_hold(1, HoldMode::Cancel))
+        .with_projector(|p| p.activate_global_hold(1, HoldMode::Pause { estop_epoch: 1 }))
         .unwrap();
     let (status, home) = h
         .req(

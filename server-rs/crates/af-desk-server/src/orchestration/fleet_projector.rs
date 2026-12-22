@@ -98,11 +98,9 @@ impl ProjectSyncHealth {
 pub enum HoldMode {
     /// E-STOP `pause` hold raised at `estop_epoch`; lifts without drain confirmation once a newer E-STOP epoch reports release.
     Pause { estop_epoch: u64 },
-    /// `cancel` hold; lifts only through the drain-verified clear (`G5`).
-    Cancel,
 }
 
-/// Class A global hold drain gate (`G5`), preserved even if all Class B modules are unshipped.
+/// Class A global hold gate mirroring E-STOP (`G5`), preserved even if all Class B modules are unshipped.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct GlobalHoldGate {
     active_generation: Option<u64>,
@@ -110,36 +108,17 @@ pub struct GlobalHoldGate {
     last_generation: u64,
     #[serde(default)]
     last_estop_observed: Option<(u64, bool)>,
-    drained_projects: BTreeSet<String>,
 }
 
-/// Errors returned when managing the Class A global hold drain gate (`G5`).
+/// Errors returned when managing the Class A global hold gate (`G5`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum HoldGateError {
-    /// Attempted to record drain or clear hold when no global hold is active.
+    /// Attempted to release a hold when no global hold is active.
     #[error("global hold is not active")]
     HoldNotActive,
     /// Attempted to activate a non-monotonic hold generation.
     #[error("global hold generation {got} must be greater than last generation {last}")]
     NonMonotonicGeneration { last: u64, got: u64 },
-    /// Drain confirmation or clear request targeted a stale or mismatched hold generation.
-    #[error("global hold generation mismatch: active={expected}, got={got}")]
-    GenerationMismatch { expected: u64, got: u64 },
-    /// Attempted to clear a global hold against an empty authoritative project registry.
-    #[error("cannot clear global hold with an empty authoritative project registry")]
-    EmptyProjectRegistry,
-    /// Attempted to mark or clear a degraded project while its repository lock/snapshot is stuck.
-    #[error("project {project_id} is degraded ({health:?}) and cannot confirm drain")]
-    DegradedProject {
-        project_id: String,
-        health: ProjectSyncHealth,
-    },
-    /// Attempted to clear a global hold before every registered project emitted `hold.drained`.
-    #[error("cannot clear global hold before all projects are drained: {missing:?}")]
-    UndrainedProjects { missing: Vec<String> },
-    /// Attempted to lift a `cancel` hold through the `pause` release path.
-    #[error("a cancel hold lifts only through the drain-verified clear")]
-    CancelHoldNeedsDrain,
     /// Observed an E-STOP release whose epoch is not newer than the epoch that raised the active pause hold.
     #[error(
         "stale E-STOP release at epoch {observed}; the active pause hold was raised at epoch {hold_epoch}"
@@ -168,7 +147,7 @@ impl GlobalHoldGate {
         self.last_generation
     }
 
-    /// Records an observed `(active, estop_epoch)` E-STOP reading and returns `true` when it should be applied; stale epochs are ignored across both activations and releases, while an unchanged active epoch may re-apply once a `cancel` hold clears.
+    /// Records an observed `(active, estop_epoch)` E-STOP reading and returns `true` when it should be applied; stale epochs are ignored across both activations and releases, while an unchanged active epoch may re-apply when no hold is active.
     pub fn note_estop_observation(&mut self, active: bool, estop_epoch: u64) -> bool {
         let (has_seen, seen_epoch, seen_active) = match self.last_estop_observed {
             Some((epoch, was_active)) => (true, epoch, was_active),
@@ -191,7 +170,7 @@ impl GlobalHoldGate {
         )
     }
 
-    /// Activates a strictly monotonic Class A global hold generation in `mode`, clearing prior drain records.
+    /// Activates a strictly monotonic Class A global hold generation in `mode`.
     pub fn activate(&mut self, generation: u64, mode: HoldMode) -> Result<(), HoldGateError> {
         if !super::hold_gate_scalars::can_activate_generation(self.last_generation, generation) {
             return Err(HoldGateError::NonMonotonicGeneration {
@@ -199,109 +178,28 @@ impl GlobalHoldGate {
                 got: generation,
             });
         }
-        if let HoldMode::Pause { estop_epoch } = mode {
-            let (has_seen, seen_epoch) = match self.last_estop_observed {
-                Some((epoch, _)) => (true, epoch),
-                None => (false, 0),
-            };
-            if super::hold_gate_scalars::should_record_estop_observation(
-                has_seen,
-                seen_epoch,
-                estop_epoch,
-            ) {
-                self.last_estop_observed = Some((estop_epoch, true));
-            }
+        let HoldMode::Pause { estop_epoch } = mode;
+        let (has_seen, seen_epoch) = match self.last_estop_observed {
+            Some((epoch, _)) => (true, epoch),
+            None => (false, 0),
+        };
+        if super::hold_gate_scalars::should_record_estop_observation(
+            has_seen,
+            seen_epoch,
+            estop_epoch,
+        ) {
+            self.last_estop_observed = Some((estop_epoch, true));
         }
         self.last_generation = generation;
         self.active_generation = Some(generation);
         self.active_mode = Some(mode);
-        self.drained_projects.clear();
         Ok(())
     }
 
-    /// Records `hold.drained` for `project_id` only when `generation` matches the active hold and the project is healthy.
-    #[cfg(test)]
-    pub fn mark_project_drained(
-        &mut self,
-        generation: u64,
-        project_id: impl Into<String>,
-        health: ProjectSyncHealth,
-    ) -> Result<(), HoldGateError> {
-        let Some(active) = self.active_generation else {
-            return Err(HoldGateError::HoldNotActive);
-        };
-        if active != generation {
-            return Err(HoldGateError::GenerationMismatch {
-                expected: active,
-                got: generation,
-            });
-        }
-        let pid = project_id.into();
-        if health.is_degraded() {
-            return Err(HoldGateError::DegradedProject {
-                project_id: pid,
-                health,
-            });
-        }
-        self.drained_projects.insert(pid);
-        Ok(())
-    }
-
-    /// Validates whether `generation` is active and every authoritative registered project is healthy and drained.
-    pub fn verify_all_drained(
-        &self,
-        generation: u64,
-        authoritative_projects: &BTreeMap<String, ProjectSyncHealth>,
-    ) -> Result<(), HoldGateError> {
-        let Some(active) = self.active_generation else {
-            return Err(HoldGateError::HoldNotActive);
-        };
-        if active != generation {
-            return Err(HoldGateError::GenerationMismatch {
-                expected: active,
-                got: generation,
-            });
-        }
-        if authoritative_projects.is_empty() {
-            return Err(HoldGateError::EmptyProjectRegistry);
-        }
-        for (pid, &health) in authoritative_projects {
-            if health.is_degraded() {
-                return Err(HoldGateError::DegradedProject {
-                    project_id: pid.clone(),
-                    health,
-                });
-            }
-        }
-        let missing: Vec<String> = authoritative_projects
-            .keys()
-            .filter(|pid| !self.drained_projects.contains(*pid))
-            .cloned()
-            .collect();
-        if !missing.is_empty() {
-            return Err(HoldGateError::UndrainedProjects { missing });
-        }
-        Ok(())
-    }
-
-    /// Clears the active Class A global hold only when `generation` matches and all authoritative projects are healthy and drained (`G5`).
-    pub fn clear(
-        &mut self,
-        generation: u64,
-        authoritative_projects: &BTreeMap<String, ProjectSyncHealth>,
-    ) -> Result<(), HoldGateError> {
-        self.verify_all_drained(generation, authoritative_projects)?;
-        self.active_generation = None;
-        self.active_mode = None;
-        self.drained_projects.clear();
-        Ok(())
-    }
-
-    /// Lifts the active `pause` hold without drain confirmation when `observed_estop_epoch` is newer than the epoch that raised it; `cancel` holds and stale releases are refused.
+    /// Lifts the active `pause` hold without drain confirmation when `observed_estop_epoch` is newer than the epoch that raised it; stale releases are refused.
     pub fn release_pause(&mut self, observed_estop_epoch: u64) -> Result<(), HoldGateError> {
         let (mode_tag, hold_epoch) = match self.active_mode {
             None => (super::hold_gate_scalars::HOLD_MODE_NONE, 0),
-            Some(HoldMode::Cancel) => (super::hold_gate_scalars::HOLD_MODE_CANCEL, 0),
             Some(HoldMode::Pause { estop_epoch }) => {
                 (super::hold_gate_scalars::HOLD_MODE_PAUSE, estop_epoch)
             }
@@ -325,11 +223,7 @@ impl GlobalHoldGate {
                 }
                 self.active_generation = None;
                 self.active_mode = None;
-                self.drained_projects.clear();
                 Ok(())
-            }
-            super::hold_gate_scalars::PAUSE_RELEASE_ERR_CANCEL_NEEDS_DRAIN => {
-                Err(HoldGateError::CancelHoldNeedsDrain)
             }
             super::hold_gate_scalars::PAUSE_RELEASE_ERR_STALE_ESTOP => {
                 Err(HoldGateError::StaleEstopRelease {
@@ -339,13 +233,6 @@ impl GlobalHoldGate {
             }
             _ => Err(HoldGateError::HoldNotActive),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn force_clear_unchecked_for_test(&mut self) {
-        self.active_generation = None;
-        self.active_mode = None;
-        self.drained_projects.clear();
     }
 }
 
@@ -392,15 +279,6 @@ pub struct ProjectExceptionItem {
     pub summary: String,
 }
 
-/// One live run on a project's board with the waiting state that decides whether it occupies an admission slot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LiveRunRef {
-    /// Run identifier exactly as reported by the board.
-    pub run_id: String,
-    /// Board waiting classification of the run.
-    pub waiting: af_factory_core::WaitingKind,
-}
-
 /// Snapshot returned by a per-project independent `af status --project <pid> --board` fetch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectBoardSnapshot {
@@ -410,9 +288,6 @@ pub struct ProjectBoardSnapshot {
     pub live_runs: usize,
     /// Number of queued requests awaiting admission in this project.
     pub queued_runs: usize,
-    /// Live runs retained so capacity attribution can match them exactly by run identifier.
-    #[serde(default)]
-    pub live_run_refs: Vec<LiveRunRef>,
     /// Exception items observed in this project's board snapshot.
     pub exceptions: Vec<ProjectExceptionItem>,
 }
@@ -708,15 +583,6 @@ impl FleetProjector {
         &self.hold_gate
     }
 
-    /// Returns an authoritative map of registered project IDs to their current sync health.
-    #[cfg(test)]
-    pub fn authoritative_project_health(&self) -> BTreeMap<String, ProjectSyncHealth> {
-        self.projects
-            .iter()
-            .map(|(pid, st)| (pid.clone(), st.health))
-            .collect()
-    }
-
     /// Activates a monotonic Class A global hold generation in `mode` (`G5`).
     pub fn activate_global_hold(
         &mut self,
@@ -724,29 +590,6 @@ impl FleetProjector {
         mode: HoldMode,
     ) -> Result<(), HoldGateError> {
         self.hold_gate.activate(generation, mode)
-    }
-
-    /// Records `hold.drained` for a registered project using its authoritative projector health (`G5`).
-    #[cfg(test)]
-    pub fn mark_project_drained(
-        &mut self,
-        generation: u64,
-        project_id: &str,
-    ) -> Result<(), HoldGateError> {
-        let health = self
-            .projects
-            .get(project_id)
-            .map(|st| st.health)
-            .unwrap_or(ProjectSyncHealth::Stale);
-        self.hold_gate
-            .mark_project_drained(generation, project_id, health)
-    }
-
-    /// Clears the active Class A global hold only after all registered projects are healthy and drained (`G5`).
-    #[cfg(test)]
-    pub fn clear_global_hold(&mut self, generation: u64) -> Result<(), HoldGateError> {
-        let authoritative = self.authoritative_project_health();
-        self.hold_gate.clear(generation, &authoritative)
     }
 
     /// Records an observed `(active, estop_epoch)` E-STOP reading on the hold gate and reports whether it should be applied.
@@ -1698,7 +1541,6 @@ mod tests {
                     project_id,
                     live_runs: usize::from(is_active),
                     queued_runs: 0,
-                    live_run_refs: Vec::new(),
                     exceptions: Vec::new(),
                 })
             })
@@ -1883,7 +1725,6 @@ mod tests {
                 project_id: "proj-a".to_string(),
                 live_runs: 1,
                 queued_runs: 0,
-                live_run_refs: Vec::new(),
                 exceptions: vec![ProjectExceptionItem {
                     category: TriageCategory::Conflict,
                     run_id: "r1".to_string(),
@@ -1905,7 +1746,6 @@ mod tests {
                 project_id: "proj-other".to_string(),
                 live_runs: 0,
                 queued_runs: 0,
-                live_run_refs: Vec::new(),
                 exceptions: Vec::new(),
             }),
             t0 + Duration::from_secs(5),
@@ -1937,7 +1777,6 @@ mod tests {
                 project_id: "p1".to_string(),
                 live_runs: 4,
                 queued_runs: 0,
-                live_run_refs: Vec::new(),
                 exceptions: vec![
                     ProjectExceptionItem {
                         category: TriageCategory::NeedsYou,
@@ -1975,7 +1814,6 @@ mod tests {
                 project_id: "p1".to_string(),
                 live_runs: 5,
                 queued_runs: 0,
-                live_run_refs: Vec::new(),
                 exceptions: vec![
                     ProjectExceptionItem {
                         category: TriageCategory::Conflict,
@@ -2024,16 +1862,9 @@ mod tests {
     }
 
     #[test]
-    fn pause_release_refuses_cancel_holds_and_stale_estop_epochs() {
+    fn pause_release_refuses_missing_holds_and_stale_estop_epochs() {
         let mut gate = GlobalHoldGate::default();
         assert_eq!(gate.release_pause(1), Err(HoldGateError::HoldNotActive));
-        gate.activate(1, HoldMode::Cancel).expect("cancel");
-        assert_eq!(
-            gate.release_pause(99),
-            Err(HoldGateError::CancelHoldNeedsDrain)
-        );
-        assert!(gate.is_active());
-        gate.force_clear_unchecked_for_test();
         gate.activate(2, HoldMode::Pause { estop_epoch: 7 })
             .expect("pause");
         assert_eq!(
@@ -2050,70 +1881,16 @@ mod tests {
     }
 
     #[test]
-    fn class_a_global_hold_gate_enforces_generation_registry_and_health() {
-        let now = Instant::now();
+    fn class_a_global_hold_gate_enforces_generation() {
         let mut projector = FleetProjector::new(FleetProjectorConfig::default());
         projector
-            .activate_global_hold(1, HoldMode::Cancel)
+            .activate_global_hold(1, HoldMode::Pause { estop_epoch: 1 })
             .expect("activate gen 1");
         assert!(matches!(
-            projector.activate_global_hold(1, HoldMode::Cancel),
+            projector.activate_global_hold(1, HoldMode::Pause { estop_epoch: 2 }),
             Err(HoldGateError::NonMonotonicGeneration { last: 1, got: 1 })
         ));
-        assert!(matches!(
-            projector.clear_global_hold(1),
-            Err(HoldGateError::EmptyProjectRegistry)
-        ));
-
-        projector.register_project("p0", now);
-        projector.register_project("p1", now);
-        assert!(matches!(
-            projector.mark_project_drained(99, "p0"),
-            Err(HoldGateError::GenerationMismatch {
-                expected: 1,
-                got: 99
-            })
-        ));
-        projector.mark_project_drained(1, "p0").expect("drain p0");
-        projector.apply_poll_result("p1", ProjectPollResult::TimedOut, now);
-        assert!(matches!(
-            projector.mark_project_drained(1, "p1"),
-            Err(HoldGateError::DegradedProject {
-                health: ProjectSyncHealth::Stale,
-                ..
-            })
-        ));
-        assert!(matches!(
-            projector.clear_global_hold(1),
-            Err(HoldGateError::DegradedProject {
-                health: ProjectSyncHealth::Stale,
-                ..
-            })
-        ));
-
-        projector.apply_poll_result(
-            "p1",
-            ProjectPollResult::Ok(ProjectBoardSnapshot {
-                project_id: "p1".to_string(),
-                live_runs: 0,
-                queued_runs: 0,
-                live_run_refs: Vec::new(),
-                exceptions: Vec::new(),
-            }),
-            now + Duration::from_secs(10),
-        );
-        projector
-            .mark_project_drained(1, "p1")
-            .expect("drain recovered p1");
-        assert!(matches!(
-            projector.clear_global_hold(2),
-            Err(HoldGateError::GenerationMismatch {
-                expected: 1,
-                got: 2
-            })
-        ));
-        projector.clear_global_hold(1).expect("clear gen 1");
-        assert!(!projector.hold_gate().is_active());
+        assert!(projector.hold_gate().is_active());
     }
 
     #[tokio::test]
@@ -2214,7 +1991,6 @@ mod tests {
                 project_id: "p-main".to_string(),
                 live_runs: 4,
                 queued_runs: 0,
-                live_run_refs: Vec::new(),
                 exceptions: vec![
                     ProjectExceptionItem {
                         category: TriageCategory::ReadyToMerge,
@@ -2300,7 +2076,6 @@ mod tests {
                 project_id: "p8".to_string(),
                 live_runs: 25,
                 queued_runs: 0,
-                live_run_refs: Vec::new(),
                 exceptions: items,
             }),
             now,
@@ -2379,7 +2154,6 @@ mod tests {
                 project_id: "proj:utf8".to_string(),
                 live_runs: 2,
                 queued_runs: 0,
-                live_run_refs: Vec::new(),
                 exceptions: vec![
                     ProjectExceptionItem {
                         category: TriageCategory::Conflict,
@@ -2446,7 +2220,6 @@ mod tests {
                 project_id: "proj-many".to_string(),
                 live_runs: 35,
                 queued_runs: 0,
-                live_run_refs: Vec::new(),
                 exceptions,
             }),
             now,
@@ -2484,7 +2257,6 @@ mod tests {
                 project_id: pid_a.to_string(),
                 live_runs: 2,
                 queued_runs: 0,
-                live_run_refs: Vec::new(),
                 exceptions: vec![
                     ProjectExceptionItem {
                         category: TriageCategory::Conflict,
@@ -2506,7 +2278,6 @@ mod tests {
                 project_id: pid_b.to_string(),
                 live_runs: 1,
                 queued_runs: 0,
-                live_run_refs: Vec::new(),
                 exceptions: vec![ProjectExceptionItem {
                     category: TriageCategory::Conflict,
                     run_id: "작업-3🚀".to_string(),
@@ -2689,14 +2460,10 @@ mod tests {
         assert!(gate.note_estop_observation(true, 5));
         assert!(!gate.note_estop_observation(true, 4));
         assert!(!gate.note_estop_observation(false, 5));
-        gate.activate(1, HoldMode::Cancel).expect("cancel");
-        assert!(!gate.note_estop_observation(true, 5));
-        let mut reg = BTreeMap::new();
-        reg.insert("p0".to_string(), ProjectSyncHealth::Healthy);
-        gate.mark_project_drained(1, "p0", ProjectSyncHealth::Healthy)
-            .expect("drain");
-        gate.clear(1, &reg).expect("clear");
         assert!(gate.note_estop_observation(true, 5));
+        gate.activate(1, HoldMode::Pause { estop_epoch: 5 })
+            .expect("pause");
+        assert!(!gate.note_estop_observation(true, 5));
         gate.activate(
             2,
             HoldMode::Pause {

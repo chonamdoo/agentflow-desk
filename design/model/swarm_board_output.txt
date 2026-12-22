@@ -59,32 +59,34 @@ retry_ignores_epoch 승인 estop_epoch와 다른 epoch에서 재시도 상태  3
 retry_unconfirmed_unknown 부재 미확인 Unknown을 재시도 상태  4752661  전이  28174973  반례: B7
     기대 성질 B7: 나옴  그 밖의 성질·순환: 안 나옴
 == 17b: 전역 스케줄러 (프로젝트 3, G=2, 프로젝트 상한 2, Burst Cap 1) ==
-설계(정체 없음)                                    상태     9345  전이     49261  반례 0
-설계(프로젝트0 lock 정체·해소, live_children 셈)        상태    53630  전이    287172  반례 0
+설계(정체 없음)                                    상태    18754  전이     81227  반례 0
+설계(프로젝트0 lock 정체·수 모름·해소, live_children 셈)   상태   125388  전이    569314  반례 0
 -- 겹침 확인: 꺼도 반례가 없어야 한다
-no_burst_cap Burst Cap만 끔((counted, last_seq) 정렬이 덮음) 상태    53630  전이    287172  반례 0
+no_burst_cap Burst Cap만 끔((counted, last_seq) 정렬이 덮음) 상태   125388  전이    569314  반례 0
 -- 변이: 지정한 성질만 반례가 나와야 한다
-no_global_cap 전역 정원 검사 끔                     상태    10027  전이     52072  반례: G1
+no_global_cap 전역 정원 검사 끔                     상태    27898  전이    131491  반례: G1
     기대 성질 G1: 나옴  그 밖의 성질·순환: 안 나옴
-attach_unchecked 붙이기 지점 전역 정원 검사 끔           상태    10027  전이     51441  반례: G1
+answered_skips_admission 답을 받은 run이 입장 관문을 건너뜀 상태    10027  전이     51441  반례: G1
     기대 성질 G1: 나옴  그 밖의 성질·순환: 안 나옴
-stale_counts_as_zero stale 프로젝트를 0으로 셈       상태    54408  전이    289132  반례: G1
+stale_counts_as_zero stale 프로젝트를 0으로 셈       상태   135181  전이    621847  반례: G1
     기대 성질 G1: 나옴  그 밖의 성질·순환: 안 나옴
-fifo_global 요청 순서대로 배정(counted 정렬·Burst Cap 끔) 상태     2549  전이     12664  반례: FL-L1, G2
+unknown_counts_as_zero 실행 수를 모르는 프로젝트를 0으로 셈 상태   133261  전이    613356  반례: G1
+    기대 성질 G1: 나옴  그 밖의 성질·순환: 안 나옴
+fifo_global 요청 순서대로 배정(counted 정렬·Burst Cap 끔) 상태    20484  전이     86777  반례: FL-L1, G2
     기대 성질 G2,FL-L1: 나옴  그 밖의 성질·순환: 안 나옴
-fifo_keeps_burst counted 정렬만 끄고 Burst Cap 유지 상태     8535  전이     43523  반례: FL-L1
+fifo_keeps_burst counted 정렬만 끄고 Burst Cap 유지 상태    20316  전이     86517  반례: FL-L1
     기대 성질 FL-L1: 나옴  그 밖의 성질·순환: 안 나옴
-no_last_seq_tiebreak 동률에서 last_seq 대신 고정 순서  상태     8535  전이     43523  반례: FL-L1
+no_last_seq_tiebreak 동률에서 last_seq 대신 고정 순서  상태    20316  전이     86517  반례: FL-L1
     기대 성질 FL-L1: 나옴  그 밖의 성질·순환: 안 나옴
-waiting_human_holds_slot waiting human run이 슬롯 점유 상태     2118  전이      8271  반례: G3
+waiting_human_holds_slot waiting human run이 슬롯 점유 상태     9400  전이     32885  반례: G3
     기대 성질 G3: 나옴  그 밖의 성질·순환: 안 나옴
-stale_snapshot_counted stale 프로젝트를 멈춘 스냅숏 counted로 셈 상태    53630  전이    286648  반례: G4
+stale_snapshot_counted stale 프로젝트를 멈춘 스냅숏 counted로 셈 상태   119190  전이    540945  반례: G4
     기대 성질 G4: 나옴  그 밖의 성질·순환: 안 나옴
-stuck_blocks_all 단일 순차 읽기가 정체 저장소에서 전체를 막음   상태    51440  전이    265427  반례: G4
+stuck_blocks_all 단일 순차 읽기가 정체 저장소에서 전체를 막음   상태   119190  전이    526411  반례: G4
     기대 성질 G4: 나옴  그 밖의 성질·순환: 안 나옴
-admit_ignores_hold 입장 관문이 보류를 보지 않음          상태    10478  전이     51569  반례: G5
+admit_ignores_hold 입장 관문이 보류를 보지 않음          상태    22122  전이     93897  반례: G5
     기대 성질 G5: 나옴  그 밖의 성질·순환: 안 나옴
-clear_before_drain hold.drained 전 --clear 수락 상태    73210  전이    340692  반례: G5
+clear_before_drain hold.drained 전 --clear 수락 상태   160444  전이    693474  반례: G5
     기대 성질 G5: 나옴  그 밖의 성질·순환: 안 나옴
 == 17c: 홈 1:1 결속 (메시지 1, 프로젝트 X·Y, X 재등록) ==
 설계(1메시지 = 1프로젝트 결속)                          상태      370  전이       690  반례 0
@@ -126,6 +128,6 @@ advisory_clears_class_a_hold 무관 수정 경고가 Class A 보류를 해제 �
     기대 성질 L3: 나옴  그 밖의 성질·순환: 안 나옴
 spawn_lsp_under_estop_or_b_off E-Stop·AFDESK_B_OFF 상태에서 LSP 기동 상태      257  전이       324  반례: L4
     기대 성질 L4: 나옴  그 밖의 성질·순환: 안 나옴
-변이 검출: 56 / 56
+변이 검출: 57 / 57
 성질별 반례가 나온 설정이 있는 성질: 24 / 24
 결과: 기대대로

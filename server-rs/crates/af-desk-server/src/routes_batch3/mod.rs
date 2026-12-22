@@ -634,6 +634,15 @@ impl Batch3State {
         }
     }
 
+    pub fn host_live_children(&self) -> Vec<crate::orchestration::fair_limits::HostLiveChild> {
+        self.af_attach
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .map(|attach| attach.host_live_children())
+            .unwrap_or_default()
+    }
+
     pub fn set_factory_supervisor(
         &self,
         supervisor: Option<Arc<crate::factory::loop_task::FactorySupervisor>>,

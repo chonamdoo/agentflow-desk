@@ -96,6 +96,10 @@ pub fn format_attach_blocked_reason(blocked: &AfAttachBlocked) -> String {
             "비대화형 권한 방식이 없어 대화형 세션이 필요합니다.".to_string()
         }
         "provider_not_locked" => "프로바이더 잠금 목록에 없어 워커를 붙일 수 없습니다.".to_string(),
+        "at_capacity" => {
+            "실행 자리가 모두 차서 기다리는 중입니다. 자리가 나면 자동으로 붙습니다.".to_string()
+        }
+        "capacity_unknown" => "상태를 읽지 못한 프로젝트가 있어 실행 자리를 셀 수 없습니다. 그 프로젝트를 읽을 수 있게 되면 자동으로 붙습니다.".to_string(),
         "backed_off" => {
             let mut parts = vec!["빠른 종료가 반복되어 잠시 쉬는 중입니다".to_string()];
             if let Some(count) = blocked.count {

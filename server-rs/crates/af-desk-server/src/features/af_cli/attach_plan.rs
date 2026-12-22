@@ -39,6 +39,8 @@ pub struct BoardProject {
     pub cards: Vec<BoardCard>,
     pub runs: Vec<BoardRun>,
     pub requests: Vec<BoardRequest>,
+    pub unreadable: bool,
+    pub max_live_runs: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -188,6 +190,8 @@ pub enum AttachSkipReason {
     BackedOff,
     SuppressedEstop,
     SuppressedKillSwitch,
+    AtCapacity,
+    CapacityUnknown,
 }
 
 impl AttachSkipReason {
@@ -206,6 +210,8 @@ impl AttachSkipReason {
             Self::BackedOff => "backed_off",
             Self::SuppressedEstop => "suppressed_estop",
             Self::SuppressedKillSwitch => "suppressed_factory_kill_switch",
+            Self::AtCapacity => "at_capacity",
+            Self::CapacityUnknown => "capacity_unknown",
         }
     }
 }
@@ -386,6 +392,12 @@ pub fn parse_all_board_snapshot(raw: &str) -> Result<BoardSnapshot, String> {
             cards,
             runs,
             requests,
+            unreadable: proj_val.get("error").is_some(),
+            max_live_runs: board_obj
+                .get("capacity")
+                .and_then(|capacity| capacity.get("max_live_runs"))
+                .and_then(Value::as_u64)
+                .and_then(|cap| usize::try_from(cap).ok()),
         });
     }
     Ok(BoardSnapshot { projects })
@@ -806,7 +818,7 @@ mod tests {
                         "codex",
                         &["-c", "approval_policy=\"never\""],
                     )],
-                    requests: vec![],
+                    ..BoardProject::default()
                 },
                 BoardProject {
                     id: "proj-a".to_string(),
@@ -818,7 +830,7 @@ mod tests {
                         "claude",
                         &["--permission-mode", "auto"],
                     )],
-                    requests: vec![],
+                    ..BoardProject::default()
                 },
             ],
         };
@@ -926,7 +938,7 @@ mod tests {
                         &["--permission-mode", "auto"],
                     ),
                 ],
-                requests: vec![],
+                ..BoardProject::default()
             }],
         };
 
@@ -989,7 +1001,7 @@ mod tests {
                     "claude",
                     &["--permission-mode", "auto"],
                 )],
-                requests: vec![],
+                ..BoardProject::default()
             }],
         };
 

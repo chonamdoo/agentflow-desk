@@ -1108,6 +1108,22 @@ fn attach_retry_response_and_read_only_error_helpers() {
         desk_protocol::format_attach_blocked_reason(&unknown_blocked),
         "붙이지 못함"
     );
+    for (code, text) in [
+        (
+            "at_capacity",
+            "실행 자리가 모두 차서 기다리는 중입니다. 자리가 나면 자동으로 붙습니다.",
+        ),
+        (
+            "capacity_unknown",
+            "상태를 읽지 못한 프로젝트가 있어 실행 자리를 셀 수 없습니다. 그 프로젝트를 읽을 수 있게 되면 자동으로 붙습니다.",
+        ),
+    ] {
+        let blocked = desk_protocol::AfAttachBlocked {
+            code: code.to_string(),
+            ..unknown_blocked.clone()
+        };
+        assert_eq!(desk_protocol::format_attach_blocked_reason(&blocked), text);
+    }
 }
 
 #[test]
