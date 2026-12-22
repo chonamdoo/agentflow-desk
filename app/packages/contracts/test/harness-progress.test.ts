@@ -3,10 +3,12 @@ import {
   HarnessRunProgressSnapshot,
   QA_EVIDENCE_SCHEMA_VERSION,
   QaArtifactRef,
+  QaEvidenceListResponse,
   QaEvidenceRecord,
   QaEvidenceSubmitRequest,
 } from "@codeden/contracts";
 import { describe, expect, it } from "vitest";
+import sharedQaFixture from "./fixtures/qa-evidence-strict-samples.json";
 
 const VALID_SHA256 = "a".repeat(64);
 const VALID_GIT_SHA = "b".repeat(40);
@@ -293,5 +295,51 @@ describe("harness-progress contracts", () => {
       },
     });
     expect(forgedApproval.success).toBe(false);
+  });
+
+  it("validates shared QA evidence strict samples fixture against zod schemas", () => {
+    const layers = [
+      "release_build",
+      "android_qa_observation",
+      "static_preflight",
+      "manual_verification",
+      "store_decision",
+    ] as const;
+
+    const validRecords = [];
+    for (const layer of layers) {
+      const submit = QaEvidenceSubmitRequest.safeParse(sharedQaFixture.validSubmitSamples[layer]);
+      expect(submit.success, `validSubmitSamples.${layer}`).toBe(true);
+
+      const record = QaEvidenceRecord.safeParse(sharedQaFixture.validRecordSamples[layer]);
+      expect(record.success, `validRecordSamples.${layer}`).toBe(true);
+      if (record.success) {
+        validRecords.push(record.data);
+      }
+    }
+
+    const listResp = QaEvidenceListResponse.safeParse({
+      schema: QA_EVIDENCE_SCHEMA_VERSION,
+      generatedAt: "2026-12-22T04:31:00.000Z",
+      records: validRecords,
+      countsByLayer: {
+        release_build: 1,
+        android_qa_observation: 1,
+        static_preflight: 1,
+        manual_verification: 1,
+        store_decision: 1,
+      },
+    });
+    expect(listResp.success).toBe(true);
+
+    for (const bad of sharedQaFixture.invalidSubmitCases) {
+      const parsed = QaEvidenceSubmitRequest.safeParse(bad.payload);
+      expect(parsed.success, `invalidSubmitCases.${bad.name}`).toBe(false);
+    }
+
+    for (const nonPassing of sharedQaFixture.nonPassingValidSubmitCases) {
+      const parsed = QaEvidenceSubmitRequest.safeParse(nonPassing.payload);
+      expect(parsed.success, `nonPassingValidSubmitCases.${nonPassing.name}`).toBe(true);
+    }
   });
 });

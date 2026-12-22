@@ -1,0 +1,991 @@
+{
+  "schema": "mobile-qa-evidence/1",
+  "validSubmitSamples": {
+    "release_build": {
+      "projectId": "proj-mobile",
+      "runId": "run-01",
+      "layer": "release_build",
+      "hostCli": "codex",
+      "externalManualHandoff": true,
+      "build": {
+        "platform": "android",
+        "packageName": "com.example.lowpoly",
+        "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "versionCode": 42,
+        "versionName": "1.2.0",
+        "buildVariant": "release",
+        "producer": "ci-release-signer"
+      },
+      "device": null,
+      "triage": null,
+      "transitions": [],
+      "staticPreflight": null,
+      "manualVerification": null,
+      "storeDecision": null,
+      "artifacts": [
+        {
+          "artifactId": "art-release-note",
+          "kind": "manual_checklist_note",
+          "relativePath": "release/notes.txt",
+          "mimeType": "text/plain",
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "sizeBytes": 128,
+          "capturedAt": "2026-12-22T04:30:00.000Z",
+          "humanExportApproved": true
+        }
+      ],
+      "unverifiedScopeNote": "Release metadata recorded only"
+    },
+    "android_qa_observation": {
+      "projectId": "proj-mobile",
+      "runId": "run-01",
+      "layer": "android_qa_observation",
+      "hostCli": "codex",
+      "externalManualHandoff": true,
+      "build": {
+        "platform": "android",
+        "packageName": "com.example.lowpoly",
+        "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "versionCode": 42,
+        "versionName": "1.2.0",
+        "buildVariant": "internal_test",
+        "producer": "play-internal"
+      },
+      "device": {
+        "deviceAlias": "pixel-lab-01",
+        "deviceSerialHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "dedicatedTestDevice": true,
+        "dedicatedTestAccount": true,
+        "notificationsDisabled": true,
+        "preCaptureConsentRecorded": true,
+        "screenWidthPx": 1080,
+        "screenHeightPx": 2400,
+        "resetAfterRunStatus": "pending_human_reset"
+      },
+      "triage": {
+        "playTrack": "internal",
+        "playReleaseStatus": "completed",
+        "playVersionCodes": [42],
+        "sentryRelease": "com.example.lowpoly@1.2.0+42",
+        "sentryOverriddenName": false,
+        "accessStatus": "matched"
+      },
+      "transitions": [
+        {
+          "stepId": "step-launch",
+          "actionSent": true,
+          "conditionPreexistingTrue": false,
+          "verificationMatched": true,
+          "observedBehaviorConfirmed": true,
+          "uiNodesAvailable": true,
+          "baselinePresent": true,
+          "baselineSerialHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "candidateSerialHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "baselineViewport": "1080x2400",
+          "candidateViewport": "1080x2400",
+          "note": "Home screen rendered after tap"
+        }
+      ],
+      "staticPreflight": null,
+      "manualVerification": null,
+      "storeDecision": null,
+      "artifacts": [
+        {
+          "artifactId": "art-strip",
+          "kind": "moru_record_frames_png_strip",
+          "relativePath": "android-qa/frames.png",
+          "mimeType": "image/png",
+          "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "sizeBytes": 2048,
+          "capturedAt": "2026-12-22T04:30:00.000Z",
+          "humanExportApproved": false,
+          "frameCount": 12,
+          "durationSec": 6,
+          "fps": 2
+        }
+      ],
+      "unverifiedScopeNote": null
+    },
+    "static_preflight": {
+      "projectId": "proj-mobile",
+      "runId": "run-01",
+      "layer": "static_preflight",
+      "hostCli": "manual_external",
+      "externalManualHandoff": true,
+      "build": {
+        "platform": "android",
+        "packageName": "com.example.lowpoly",
+        "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "versionCode": 42,
+        "versionName": "1.2.0",
+        "buildVariant": "release",
+        "producer": "ci-release-signer"
+      },
+      "device": null,
+      "triage": null,
+      "transitions": [],
+      "staticPreflight": {
+        "toolName": "app-store-compliance-guard",
+        "toolVersion": "45248a7",
+        "invocationMode": "standalone_guard",
+        "appDirId": "android-app",
+        "expectedPlatform": "android",
+        "actualPlatform": "android",
+        "exitCode": 0,
+        "blockingCount": 0,
+        "highSeverityRemaining": 0,
+        "uncheckedCount": 0,
+        "exceptionCount": 0,
+        "coverageComplete": true,
+        "executedAt": "2026-12-22T04:30:00.000Z",
+        "excludeFromModelMemoryAndRag": true
+      },
+      "manualVerification": null,
+      "storeDecision": null,
+      "artifacts": [],
+      "unverifiedScopeNote": null
+    },
+    "manual_verification": {
+      "projectId": "proj-mobile",
+      "runId": "run-01",
+      "layer": "manual_verification",
+      "hostCli": "agy_standalone_manual",
+      "externalManualHandoff": true,
+      "build": {
+        "platform": "android",
+        "packageName": "com.example.lowpoly",
+        "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "versionCode": 42,
+        "versionName": "1.2.0",
+        "buildVariant": "release",
+        "producer": "ci-release-signer"
+      },
+      "device": null,
+      "triage": null,
+      "transitions": [],
+      "staticPreflight": null,
+      "manualVerification": {
+        "checkKind": "play_external_web_deletion",
+        "checkedAt": "2026-12-22T04:30:00.000Z",
+        "targetBuildSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "targetBuildArtifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "declarationVersion": "2026-12",
+        "deviceAlias": "pixel-lab-01",
+        "webUrl": "https://example.com/delete-account",
+        "verifiedByHuman": true,
+        "summary": "Verified external deletion flow on target build"
+      },
+      "storeDecision": null,
+      "artifacts": [],
+      "unverifiedScopeNote": null
+    },
+    "store_decision": {
+      "projectId": "proj-mobile",
+      "runId": "run-01",
+      "layer": "store_decision",
+      "hostCli": "manual_external",
+      "externalManualHandoff": true,
+      "build": {
+        "platform": "android",
+        "packageName": "com.example.lowpoly",
+        "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "versionCode": 42,
+        "versionName": "1.2.0",
+        "buildVariant": "release",
+        "producer": "ci-release-signer"
+      },
+      "device": null,
+      "triage": null,
+      "transitions": [],
+      "staticPreflight": null,
+      "manualVerification": null,
+      "storeDecision": {
+        "store": "google_play",
+        "track": "production",
+        "decision": "approved",
+        "officialNoticeRef": "play-notice-2026-12-22",
+        "noticeDate": "2026-12-22T04:30:00.000Z",
+        "attribution": "official_notice_verified"
+      },
+      "artifacts": [],
+      "unverifiedScopeNote": null
+    }
+  },
+  "validRecordSamples": {
+    "release_build": {
+      "schema": "mobile-qa-evidence/1",
+      "evidenceId": "qa-release-1",
+      "projectId": "proj-mobile",
+      "runId": "run-01",
+      "layer": "release_build",
+      "hostCli": "codex",
+      "externalManualHandoff": true,
+      "submittedBy": "desktop_owner:local-human",
+      "submittedAt": "2026-12-22T04:31:00.000Z",
+      "build": {
+        "platform": "android",
+        "packageName": "com.example.lowpoly",
+        "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "versionCode": 42,
+        "versionName": "1.2.0",
+        "buildVariant": "release",
+        "producer": "ci-release-signer"
+      },
+      "device": null,
+      "triage": null,
+      "transitions": [],
+      "staticPreflight": null,
+      "manualVerification": null,
+      "storeDecision": null,
+      "artifacts": [
+        {
+          "artifactId": "art-release-note",
+          "kind": "manual_checklist_note",
+          "relativePath": "release/notes.txt",
+          "mimeType": "text/plain",
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "sizeBytes": 128,
+          "capturedAt": "2026-12-22T04:30:00.000Z",
+          "humanExportApproved": true
+        }
+      ],
+      "unverifiedScopeNote": "Release metadata recorded only",
+      "verdict": {
+        "status": "observed_valid",
+        "reasons": ["Release build identity recorded (not store approval)"],
+        "blockingAndIncompleteCoexist": false,
+        "isStoreApproval": false,
+        "isAfRunDone": false,
+        "isM6ObserveGate": false
+      }
+    },
+    "android_qa_observation": {
+      "schema": "mobile-qa-evidence/1",
+      "evidenceId": "qa-android-1",
+      "projectId": "proj-mobile",
+      "runId": "run-01",
+      "layer": "android_qa_observation",
+      "hostCli": "codex",
+      "externalManualHandoff": true,
+      "submittedBy": "desktop_owner:local-human",
+      "submittedAt": "2026-12-22T04:31:00.000Z",
+      "build": {
+        "platform": "android",
+        "packageName": "com.example.lowpoly",
+        "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "versionCode": 42,
+        "versionName": "1.2.0",
+        "buildVariant": "internal_test",
+        "producer": "play-internal"
+      },
+      "device": {
+        "deviceAlias": "pixel-lab-01",
+        "deviceSerialHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "dedicatedTestDevice": true,
+        "dedicatedTestAccount": true,
+        "notificationsDisabled": true,
+        "preCaptureConsentRecorded": true,
+        "screenWidthPx": 1080,
+        "screenHeightPx": 2400,
+        "resetAfterRunStatus": "pending_human_reset"
+      },
+      "triage": {
+        "playTrack": "internal",
+        "playReleaseStatus": "completed",
+        "playVersionCodes": [42],
+        "sentryRelease": "com.example.lowpoly@1.2.0+42",
+        "sentryOverriddenName": false,
+        "accessStatus": "matched"
+      },
+      "transitions": [
+        {
+          "stepId": "step-launch",
+          "actionSent": true,
+          "conditionPreexistingTrue": false,
+          "verificationMatched": true,
+          "observedBehaviorConfirmed": true,
+          "uiNodesAvailable": true,
+          "baselinePresent": true,
+          "baselineSerialHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "candidateSerialHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "baselineViewport": "1080x2400",
+          "candidateViewport": "1080x2400",
+          "note": "Home screen rendered after tap"
+        }
+      ],
+      "staticPreflight": null,
+      "manualVerification": null,
+      "storeDecision": null,
+      "artifacts": [
+        {
+          "artifactId": "art-strip",
+          "kind": "moru_record_frames_png_strip",
+          "relativePath": "android-qa/frames.png",
+          "mimeType": "image/png",
+          "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "sizeBytes": 2048,
+          "capturedAt": "2026-12-22T04:30:00.000Z",
+          "humanExportApproved": false,
+          "frameCount": 12,
+          "durationSec": 6,
+          "fps": 2
+        }
+      ],
+      "unverifiedScopeNote": null,
+      "verdict": {
+        "status": "observed_valid",
+        "reasons": ["Device QA observation recorded (external observation only; not af run.done or M6 observe gate)"],
+        "blockingAndIncompleteCoexist": false,
+        "isStoreApproval": false,
+        "isAfRunDone": false,
+        "isM6ObserveGate": false
+      }
+    },
+    "static_preflight": {
+      "schema": "mobile-qa-evidence/1",
+      "evidenceId": "qa-static-1",
+      "projectId": "proj-mobile",
+      "runId": "run-01",
+      "layer": "static_preflight",
+      "hostCli": "manual_external",
+      "externalManualHandoff": true,
+      "submittedBy": "desktop_owner:local-human",
+      "submittedAt": "2026-12-22T04:31:00.000Z",
+      "build": {
+        "platform": "android",
+        "packageName": "com.example.lowpoly",
+        "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "versionCode": 42,
+        "versionName": "1.2.0",
+        "buildVariant": "release",
+        "producer": "ci-release-signer"
+      },
+      "device": null,
+      "triage": null,
+      "transitions": [],
+      "staticPreflight": {
+        "toolName": "app-store-compliance-guard",
+        "toolVersion": "45248a7",
+        "invocationMode": "standalone_guard",
+        "appDirId": "android-app",
+        "expectedPlatform": "android",
+        "actualPlatform": "android",
+        "exitCode": 0,
+        "blockingCount": 0,
+        "highSeverityRemaining": 0,
+        "uncheckedCount": 0,
+        "exceptionCount": 0,
+        "coverageComplete": true,
+        "executedAt": "2026-12-22T04:30:00.000Z",
+        "excludeFromModelMemoryAndRag": true
+      },
+      "manualVerification": null,
+      "storeDecision": null,
+      "artifacts": [],
+      "unverifiedScopeNote": null,
+      "verdict": {
+        "status": "observed_valid",
+        "reasons": ["Standalone static preflight clear (not runtime or store approval)"],
+        "blockingAndIncompleteCoexist": false,
+        "isStoreApproval": false,
+        "isAfRunDone": false,
+        "isM6ObserveGate": false
+      }
+    },
+    "manual_verification": {
+      "schema": "mobile-qa-evidence/1",
+      "evidenceId": "qa-manual-1",
+      "projectId": "proj-mobile",
+      "runId": "run-01",
+      "layer": "manual_verification",
+      "hostCli": "agy_standalone_manual",
+      "externalManualHandoff": true,
+      "submittedBy": "desktop_owner:local-human",
+      "submittedAt": "2026-12-22T04:31:00.000Z",
+      "build": {
+        "platform": "android",
+        "packageName": "com.example.lowpoly",
+        "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "versionCode": 42,
+        "versionName": "1.2.0",
+        "buildVariant": "release",
+        "producer": "ci-release-signer"
+      },
+      "device": null,
+      "triage": null,
+      "transitions": [],
+      "staticPreflight": null,
+      "manualVerification": {
+        "checkKind": "play_external_web_deletion",
+        "checkedAt": "2026-12-22T04:30:00.000Z",
+        "targetBuildSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "targetBuildArtifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "declarationVersion": "2026-12",
+        "deviceAlias": "pixel-lab-01",
+        "webUrl": "https://example.com/delete-account",
+        "verifiedByHuman": true,
+        "summary": "Verified external deletion flow on target build"
+      },
+      "storeDecision": null,
+      "artifacts": [],
+      "unverifiedScopeNote": null,
+      "verdict": {
+        "status": "observed_valid",
+        "reasons": ["Human manual verification recorded for target build (not store approval)"],
+        "blockingAndIncompleteCoexist": false,
+        "isStoreApproval": false,
+        "isAfRunDone": false,
+        "isM6ObserveGate": false
+      }
+    },
+    "store_decision": {
+      "schema": "mobile-qa-evidence/1",
+      "evidenceId": "qa-store-1",
+      "projectId": "proj-mobile",
+      "runId": "run-01",
+      "layer": "store_decision",
+      "hostCli": "manual_external",
+      "externalManualHandoff": true,
+      "submittedBy": "desktop_owner:local-human",
+      "submittedAt": "2026-12-22T04:31:00.000Z",
+      "build": {
+        "platform": "android",
+        "packageName": "com.example.lowpoly",
+        "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "versionCode": 42,
+        "versionName": "1.2.0",
+        "buildVariant": "release",
+        "producer": "ci-release-signer"
+      },
+      "device": null,
+      "triage": null,
+      "transitions": [],
+      "staticPreflight": null,
+      "manualVerification": null,
+      "storeDecision": {
+        "store": "google_play",
+        "track": "production",
+        "decision": "approved",
+        "officialNoticeRef": "play-notice-2026-12-22",
+        "noticeDate": "2026-12-22T04:30:00.000Z",
+        "attribution": "official_notice_verified"
+      },
+      "artifacts": [],
+      "unverifiedScopeNote": null,
+      "verdict": {
+        "status": "observed_valid",
+        "reasons": ["External google_play notice recorded by human (approved)"],
+        "blockingAndIncompleteCoexist": false,
+        "isStoreApproval": false,
+        "isAfRunDone": false,
+        "isM6ObserveGate": false
+      }
+    }
+  },
+  "invalidSubmitCases": [
+    {
+      "name": "missing_layer",
+      "payload": {
+        "projectId": "proj-mobile",
+        "hostCli": "codex",
+        "build": {
+          "platform": "android",
+          "packageName": "com.example.lowpoly",
+          "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "versionCode": 42,
+          "versionName": "1.2.0",
+          "buildVariant": "release",
+          "producer": "ci"
+        }
+      }
+    },
+    {
+      "name": "forged_verdict_on_submit",
+      "payload": {
+        "projectId": "proj-mobile",
+        "layer": "release_build",
+        "hostCli": "codex",
+        "build": {
+          "platform": "android",
+          "packageName": "com.example.lowpoly",
+          "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "versionCode": 42,
+          "versionName": "1.2.0",
+          "buildVariant": "release",
+          "producer": "ci"
+        },
+        "verdict": {
+          "status": "observed_valid",
+          "reasons": ["forged"],
+          "blockingAndIncompleteCoexist": false,
+          "isStoreApproval": false,
+          "isAfRunDone": false,
+          "isM6ObserveGate": false
+        }
+      }
+    },
+    {
+      "name": "unknown_top_level_key",
+      "payload": {
+        "projectId": "proj-mobile",
+        "layer": "release_build",
+        "hostCli": "codex",
+        "extraKey": "nope",
+        "build": {
+          "platform": "android",
+          "packageName": "com.example.lowpoly",
+          "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "versionCode": 42,
+          "versionName": "1.2.0",
+          "buildVariant": "release",
+          "producer": "ci"
+        }
+      }
+    },
+    {
+      "name": "exclude_from_memory_false",
+      "payload": {
+        "projectId": "proj-mobile",
+        "layer": "static_preflight",
+        "hostCli": "manual_external",
+        "build": {
+          "platform": "android",
+          "packageName": "com.example.lowpoly",
+          "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "versionCode": 42,
+          "versionName": "1.2.0",
+          "buildVariant": "release",
+          "producer": "ci"
+        },
+        "staticPreflight": {
+          "toolName": "app-store-compliance-guard",
+          "toolVersion": "45248a7",
+          "invocationMode": "standalone_guard",
+          "appDirId": "android-app",
+          "expectedPlatform": "android",
+          "actualPlatform": "android",
+          "exitCode": 0,
+          "blockingCount": 0,
+          "highSeverityRemaining": 0,
+          "uncheckedCount": 0,
+          "exceptionCount": 0,
+          "coverageComplete": true,
+          "executedAt": "2026-12-22T04:30:00.000Z",
+          "excludeFromModelMemoryAndRag": false
+        }
+      }
+    },
+    {
+      "name": "store_decision_missing_decision",
+      "payload": {
+        "projectId": "proj-mobile",
+        "layer": "store_decision",
+        "hostCli": "manual_external",
+        "build": {
+          "platform": "android",
+          "packageName": "com.example.lowpoly",
+          "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "versionCode": 42,
+          "versionName": "1.2.0",
+          "buildVariant": "release",
+          "producer": "ci"
+        },
+        "storeDecision": {
+          "store": "google_play",
+          "track": "production",
+          "officialNoticeRef": "play-notice-1",
+          "noticeDate": "2026-12-22T04:30:00.000Z",
+          "attribution": "official_notice_verified"
+        }
+      }
+    },
+    {
+      "name": "unsafe_windows_reserved_path",
+      "payload": {
+        "projectId": "proj-mobile",
+        "layer": "release_build",
+        "hostCli": "codex",
+        "build": {
+          "platform": "android",
+          "packageName": "com.example.lowpoly",
+          "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "versionCode": 42,
+          "versionName": "1.2.0",
+          "buildVariant": "release",
+          "producer": "ci"
+        },
+        "artifacts": [
+          {
+            "artifactId": "art-con",
+            "kind": "moru_screenshot_jpeg",
+            "relativePath": "shots/CON.png",
+            "mimeType": "image/png",
+            "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "sizeBytes": 64,
+            "capturedAt": "2026-12-22T04:30:00.000Z",
+            "humanExportApproved": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "unsafe_ntfs_short_path",
+      "payload": {
+        "projectId": "proj-mobile",
+        "layer": "release_build",
+        "hostCli": "codex",
+        "build": {
+          "platform": "android",
+          "packageName": "com.example.lowpoly",
+          "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "versionCode": 42,
+          "versionName": "1.2.0",
+          "buildVariant": "release",
+          "producer": "ci"
+        },
+        "artifacts": [
+          {
+            "artifactId": "art-short",
+            "kind": "moru_screenshot_jpeg",
+            "relativePath": "shots/PROGRA~1.png",
+            "mimeType": "image/png",
+            "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "sizeBytes": 64,
+            "capturedAt": "2026-12-22T04:30:00.000Z",
+            "humanExportApproved": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "unsafe_agent_flow_path",
+      "payload": {
+        "projectId": "proj-mobile",
+        "layer": "release_build",
+        "hostCli": "codex",
+        "build": {
+          "platform": "android",
+          "packageName": "com.example.lowpoly",
+          "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "versionCode": 42,
+          "versionName": "1.2.0",
+          "buildVariant": "release",
+          "producer": "ci"
+        },
+        "artifacts": [
+          {
+            "artifactId": "art-af",
+            "kind": "moru_screenshot_jpeg",
+            "relativePath": ".agent-flow/ok.png",
+            "mimeType": "image/png",
+            "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "sizeBytes": 64,
+            "capturedAt": "2026-12-22T04:30:00.000Z",
+            "humanExportApproved": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "unsafe_curdir_path",
+      "payload": {
+        "projectId": "proj-mobile",
+        "layer": "release_build",
+        "hostCli": "codex",
+        "build": {
+          "platform": "android",
+          "packageName": "com.example.lowpoly",
+          "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "versionCode": 42,
+          "versionName": "1.2.0",
+          "buildVariant": "release",
+          "producer": "ci"
+        },
+        "artifacts": [
+          {
+            "artifactId": "art-dot",
+            "kind": "moru_screenshot_jpeg",
+            "relativePath": "shots/./ok.png",
+            "mimeType": "image/png",
+            "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "sizeBytes": 64,
+            "capturedAt": "2026-12-22T04:30:00.000Z",
+            "humanExportApproved": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "non_array_transitions",
+      "payload": {
+        "projectId": "proj-mobile",
+        "layer": "android_qa_observation",
+        "hostCli": "codex",
+        "build": {
+          "platform": "android",
+          "packageName": "com.example.lowpoly",
+          "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "versionCode": 42,
+          "versionName": "1.2.0",
+          "buildVariant": "release",
+          "producer": "ci"
+        },
+        "transitions": "not-an-array"
+      }
+    },
+    {
+      "name": "non_object_triage",
+      "payload": {
+        "projectId": "proj-mobile",
+        "layer": "android_qa_observation",
+        "hostCli": "codex",
+        "build": {
+          "platform": "android",
+          "packageName": "com.example.lowpoly",
+          "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "versionCode": 42,
+          "versionName": "1.2.0",
+          "buildVariant": "release",
+          "producer": "ci"
+        },
+        "triage": "bad-triage"
+      }
+    },
+    {
+      "name": "malformed_baseline_serial_hash",
+      "payload": {
+        "projectId": "proj-mobile",
+        "layer": "android_qa_observation",
+        "hostCli": "codex",
+        "build": {
+          "platform": "android",
+          "packageName": "com.example.lowpoly",
+          "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "versionCode": 42,
+          "versionName": "1.2.0",
+          "buildVariant": "release",
+          "producer": "ci"
+        },
+        "transitions": [
+          {
+            "stepId": "step-1",
+            "actionSent": true,
+            "conditionPreexistingTrue": false,
+            "verificationMatched": true,
+            "observedBehaviorConfirmed": true,
+            "uiNodesAvailable": true,
+            "baselinePresent": true,
+            "baselineSerialHash": "NOT_A_HASH",
+            "candidateSerialHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "baselineViewport": "1080x2400",
+            "candidateViewport": "1080x2400"
+          }
+        ]
+      }
+    },
+    {
+      "name": "missing_action_sent_on_transition",
+      "payload": {
+        "projectId": "proj-mobile",
+        "layer": "android_qa_observation",
+        "hostCli": "codex",
+        "build": {
+          "platform": "android",
+          "packageName": "com.example.lowpoly",
+          "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "versionCode": 42,
+          "versionName": "1.2.0",
+          "buildVariant": "release",
+          "producer": "ci"
+        },
+        "transitions": [
+          {
+            "stepId": "step-1",
+            "conditionPreexistingTrue": false,
+            "verificationMatched": true,
+            "observedBehaviorConfirmed": true,
+            "uiNodesAvailable": true,
+            "baselinePresent": true,
+            "baselineSerialHash": null,
+            "candidateSerialHash": null,
+            "baselineViewport": null,
+            "candidateViewport": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "svg_artifact_mime_rejected",
+      "payload": {
+        "projectId": "proj-mobile",
+        "layer": "release_build",
+        "hostCli": "codex",
+        "build": {
+          "platform": "android",
+          "packageName": "com.example.lowpoly",
+          "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "versionCode": 42,
+          "versionName": "1.2.0",
+          "buildVariant": "release",
+          "producer": "ci"
+        },
+        "artifacts": [
+          {
+            "artifactId": "svg-shot",
+            "kind": "moru_screenshot_jpeg",
+            "relativePath": "shots/xss.svg",
+            "mimeType": "image/svg+xml",
+            "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "sizeBytes": 64,
+            "capturedAt": "2026-12-22T04:30:00.000Z",
+            "humanExportApproved": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "uppercase_sha_rejected",
+      "payload": {
+        "projectId": "proj-mobile",
+        "layer": "release_build",
+        "hostCli": "codex",
+        "build": {
+          "platform": "android",
+          "packageName": "com.example.lowpoly",
+          "sourceCommitSha": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "versionCode": 42,
+          "versionName": "1.2.0",
+          "buildVariant": "release",
+          "producer": "ci"
+        }
+      }
+    }
+  ],
+  "nonPassingValidSubmitCases": [
+    {
+      "name": "static_preflight_expected_both_actual_android",
+      "expectedStatus": "blocked_or_incomplete",
+      "expectedCoexist": false,
+      "payload": {
+        "projectId": "proj-mobile",
+        "layer": "static_preflight",
+        "hostCli": "manual_external",
+        "build": {
+          "platform": "android",
+          "packageName": "com.example.lowpoly",
+          "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "versionCode": 42,
+          "versionName": "1.2.0",
+          "buildVariant": "release",
+          "producer": "ci"
+        },
+        "staticPreflight": {
+          "toolName": "app-store-compliance-guard",
+          "toolVersion": "45248a7",
+          "invocationMode": "standalone_guard",
+          "appDirId": "android-app",
+          "expectedPlatform": "both",
+          "actualPlatform": "android",
+          "exitCode": 0,
+          "blockingCount": 0,
+          "highSeverityRemaining": 0,
+          "uncheckedCount": 0,
+          "exceptionCount": 0,
+          "coverageComplete": true,
+          "executedAt": "2026-12-22T04:30:00.000Z",
+          "excludeFromModelMemoryAndRag": true
+        }
+      }
+    },
+    {
+      "name": "static_preflight_blocking_and_incomplete_coexist",
+      "expectedStatus": "blocked_or_incomplete",
+      "expectedCoexist": true,
+      "payload": {
+        "projectId": "proj-mobile",
+        "layer": "static_preflight",
+        "hostCli": "manual_external",
+        "build": {
+          "platform": "android",
+          "packageName": "com.example.lowpoly",
+          "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "versionCode": 42,
+          "versionName": "1.2.0",
+          "buildVariant": "release",
+          "producer": "ci"
+        },
+        "staticPreflight": {
+          "toolName": "app-store-compliance-guard",
+          "toolVersion": "45248a7",
+          "invocationMode": "standalone_guard",
+          "appDirId": "android-app",
+          "expectedPlatform": "android",
+          "actualPlatform": "android",
+          "exitCode": 2,
+          "blockingCount": 1,
+          "highSeverityRemaining": 1,
+          "uncheckedCount": 2,
+          "exceptionCount": 0,
+          "coverageComplete": false,
+          "executedAt": "2026-12-22T04:30:00.000Z",
+          "excludeFromModelMemoryAndRag": true
+        }
+      }
+    },
+    {
+      "name": "store_decision_unknown_outcome",
+      "expectedStatus": "user_reported_unverified",
+      "expectedCoexist": false,
+      "payload": {
+        "projectId": "proj-mobile",
+        "layer": "store_decision",
+        "hostCli": "manual_external",
+        "build": {
+          "platform": "android",
+          "packageName": "com.example.lowpoly",
+          "sourceCommitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "versionCode": 42,
+          "versionName": "1.2.0",
+          "buildVariant": "release",
+          "producer": "ci"
+        },
+        "storeDecision": {
+          "store": "google_play",
+          "track": "production",
+          "decision": "unknown",
+          "officialNoticeRef": "play-notice-1",
+          "noticeDate": "2026-12-22T04:30:00.000Z",
+          "attribution": "official_notice_verified"
+        }
+      }
+    }
+  ]
+}

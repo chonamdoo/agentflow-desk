@@ -1025,12 +1025,29 @@ async fn per_ingress_security_matrix_across_local_ssh_attach_and_tailscale_remot
     let mobile_qa_get = send_req(ts_port, "GET", "/api/qa-evidence", &ts_headers, None).await;
     assert_eq!(mobile_qa_get.status, StatusCode::OK);
 
+    let valid_qa_payload = json!({
+        "projectId": "proj-ssh",
+        "layer": "release_build",
+        "hostCli": "codex",
+        "build": {
+            "platform": "android",
+            "packageName": "com.example.ssh",
+            "sourceCommitSha": "a".repeat(40),
+            "artifactSha256": "b".repeat(64),
+            "versionCode": 1,
+            "versionName": "1.0.0",
+            "buildVariant": "release",
+            "producer": "ci"
+        },
+        "artifacts": []
+    });
+
     let attach_qa_post = send_req(
         attach_port,
         "POST",
         "/api/qa-evidence",
         &attach_headers,
-        Some(&json!({ "layer": "release_build", "artifacts": [] })),
+        Some(&valid_qa_payload),
     )
     .await;
     assert_eq!(attach_qa_post.status, StatusCode::CREATED);
@@ -1047,7 +1064,7 @@ async fn per_ingress_security_matrix_across_local_ssh_attach_and_tailscale_remot
         "POST",
         "/api/qa-evidence",
         &local_headers,
-        Some(&json!({ "layer": "release_build", "artifacts": [] })),
+        Some(&valid_qa_payload),
     )
     .await;
     assert_eq!(local_qa_post.status, StatusCode::CREATED);

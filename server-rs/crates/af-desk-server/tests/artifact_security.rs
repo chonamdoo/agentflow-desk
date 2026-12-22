@@ -222,24 +222,59 @@ async fn qa_evidence_image_enforces_sandbox_csp_and_nosniff_on_svg_spoofed_and_p
     fs::write(shots_dir.join("spoof.png"), spoof_bytes).expect("write spoof");
     fs::write(shots_dir.join("valid.png"), VALID_PNG).expect("write png");
 
-    let (st, svg_rec) = send_json(
+    let (st, svg_post_err) = send_json(
         port,
         "POST",
         "/api/qa-evidence",
         Some(&json!({
             "projectId": pid,
             "layer": "release_build",
+            "hostCli": "manual_external",
+            "build": {
+                "platform": "android",
+                "packageName": "com.example.sec",
+                "sourceCommitSha": "a".repeat(40),
+                "artifactSha256": "b".repeat(64),
+                "versionCode": 1,
+                "versionName": "1.0.0",
+                "buildVariant": "release",
+                "producer": "ci"
+            },
             "artifacts": [{
                 "artifactId": "svg-shot",
-                "kind": "screenshot",
+                "kind": "moru_screenshot_jpeg",
                 "mimeType": "image/svg+xml",
                 "relativePath": "shots/xss.svg",
-                "sha256": sha256_lower_hex(svg_bytes)
+                "sha256": sha256_lower_hex(svg_bytes),
+                "sizeBytes": svg_bytes.len(),
+                "capturedAt": "2026-12-22T04:30:00.000Z",
+                "humanExportApproved": false
             }]
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(svg_post_err["error"]["code"], "invalid_request");
+
+    let svg_rec = _state
+        .db
+        .as_ref()
+        .expect("server db")
+        .create_qa_evidence(
+            &json!({
+                "projectId": pid,
+                "layer": "release_build",
+                "artifacts": [{
+                    "artifactId": "svg-shot",
+                    "kind": "screenshot",
+                    "mimeType": "image/svg+xml",
+                    "relativePath": "shots/xss.svg",
+                    "sha256": sha256_lower_hex(svg_bytes)
+                }]
+            }),
+            "desktop_owner:local-human",
+        )
+        .expect("insert legacy svg record");
     let svg_id = svg_rec["evidenceId"].as_str().expect("svg evidenceId");
 
     let svg_resp = send_request(
@@ -271,12 +306,26 @@ async fn qa_evidence_image_enforces_sandbox_csp_and_nosniff_on_svg_spoofed_and_p
         Some(&json!({
             "projectId": pid,
             "layer": "release_build",
+            "hostCli": "manual_external",
+            "build": {
+                "platform": "android",
+                "packageName": "com.example.sec",
+                "sourceCommitSha": "a".repeat(40),
+                "artifactSha256": "b".repeat(64),
+                "versionCode": 1,
+                "versionName": "1.0.0",
+                "buildVariant": "release",
+                "producer": "ci"
+            },
             "artifacts": [{
                 "artifactId": "spoof-shot",
-                "kind": "screenshot",
+                "kind": "moru_screenshot_jpeg",
                 "mimeType": "image/png",
                 "relativePath": "shots/spoof.png",
-                "sha256": sha256_lower_hex(spoof_bytes)
+                "sha256": sha256_lower_hex(spoof_bytes),
+                "sizeBytes": spoof_bytes.len(),
+                "capturedAt": "2026-12-22T04:30:00.000Z",
+                "humanExportApproved": false
             }]
         })),
     )
@@ -313,12 +362,26 @@ async fn qa_evidence_image_enforces_sandbox_csp_and_nosniff_on_svg_spoofed_and_p
         Some(&json!({
             "projectId": pid,
             "layer": "release_build",
+            "hostCli": "manual_external",
+            "build": {
+                "platform": "android",
+                "packageName": "com.example.sec",
+                "sourceCommitSha": "a".repeat(40),
+                "artifactSha256": "b".repeat(64),
+                "versionCode": 1,
+                "versionName": "1.0.0",
+                "buildVariant": "release",
+                "producer": "ci"
+            },
             "artifacts": [{
                 "artifactId": "valid-shot",
-                "kind": "screenshot",
+                "kind": "moru_screenshot_jpeg",
                 "mimeType": "image/png",
                 "relativePath": "shots/valid.png",
-                "sha256": sha256_lower_hex(VALID_PNG)
+                "sha256": sha256_lower_hex(VALID_PNG),
+                "sizeBytes": VALID_PNG.len(),
+                "capturedAt": "2026-12-22T04:30:00.000Z",
+                "humanExportApproved": false
             }]
         })),
     )

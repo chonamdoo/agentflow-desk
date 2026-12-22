@@ -14,6 +14,12 @@ use serde_json::{Value, json};
 use crate::artifact_security::{safe_inline_content_type, with_sandboxed_artifact_headers};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
+use crate::routes_batch3::qa_evidence_contract::{
+    QaArtifactRef, artifact_relative_path, build_qa_evidence_list_response,
+    build_stored_record_from_submission, is_canonical_evidence_id, is_legacy_evidence_alias,
+    legacy_evidence_alias, now_iso_utc_millis, parse_qa_evidence_list_raw_query,
+    parse_qa_evidence_submission, parse_stored_qa_evidence_record,
+};
 use crate::routes_wave0::json_response_opts;
 
 pub async fn handle(
@@ -1965,7 +1971,6 @@ async fn workbench_git_push(
 }
 
 const MAX_QA_ARTIFACT_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_QA_ARTIFACTS_PER_SUBMISSION: usize = 64;
 
 fn is_allowed_qa_evidence_actor(actor: &str) -> bool {
     actor.starts_with("desktop_owner:") || actor.starts_with("ssh_attach:")
@@ -2087,86 +2092,76 @@ fn read_strict_qa_artifact_bytes(
     )
 }
 
-fn verify_and_normalize_qa_submission_artifacts(
+fn verify_typed_qa_artifacts(
     root: &Path,
-    body: &mut Value,
+    artifacts: &[QaArtifactRef],
     max_bytes: u64,
 ) -> Result<(), (StatusCode, &'static str, String)> {
-    let Some(obj) = body.as_object_mut() else {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Expected a JSON object".to_string(),
-        ));
-    };
-    let Some(raw_artifacts) = obj.get_mut("artifacts") else {
-        return Ok(());
-    };
-    let Some(artifacts) = raw_artifacts.as_array_mut() else {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "artifacts must be an array".to_string(),
-        ));
-    };
-    if artifacts.len() > MAX_QA_ARTIFACTS_PER_SUBMISSION {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            format!("Too many artifacts (maximum {MAX_QA_ARTIFACTS_PER_SUBMISSION})"),
-        ));
-    }
-    for artifact in artifacts.iter_mut() {
-        let Some(aobj) = artifact.as_object_mut() else {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "Each artifact must be a JSON object".to_string(),
-            ));
-        };
-        let rel_path = aobj
-            .get("relativePath")
-            .or_else(|| aobj.get("relPath"))
-            .or_else(|| aobj.get("path"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+    for artifact in artifacts {
         let bytes = read_strict_qa_artifact_bytes(
             root,
-            &rel_path,
+            artifact.relative_path.as_str(),
             max_bytes,
             StatusCode::BAD_REQUEST,
             "artifact_unverified",
             StatusCode::BAD_REQUEST,
         )?;
         let actual_sha = sha256_lower_hex(&bytes);
-        let expected_sha = aobj
-            .get("sha256")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if expected_sha.len() != 64
-            || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit())
-            || !expected_sha.eq_ignore_ascii_case(&actual_sha)
-        {
+        if artifact.sha256.as_str() != actual_sha {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "artifact_unverified",
-                "Artifact SHA-256 missing or does not match file on disk".to_string(),
+                "Artifact SHA-256 does not match file on disk".to_string(),
             ));
         }
-        if let Some(size_val) = aobj.get("sizeBytes")
-            && size_val.as_u64() != Some(bytes.len() as u64)
-        {
+        if artifact.size_bytes.get() != bytes.len() as u64 {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "artifact_unverified",
                 "Artifact sizeBytes does not match file on disk".to_string(),
             ));
         }
-        aobj.insert("sha256".to_string(), Value::String(actual_sha));
     }
     Ok(())
+}
+
+async fn fetch_qa_evidence_by_route_id(
+    ctx: &Batch3Context<'_>,
+    route_id: &str,
+) -> Result<Value, Response<Full<Bytes>>> {
+    let b1 = ctx.as_batch1();
+    if is_legacy_evidence_alias(route_id) {
+        let target = route_id.to_string();
+        let matches = run_db(ctx.db, move |db| {
+            db.find_qa_evidence_ids_matching(|row_id| {
+                !is_canonical_evidence_id(row_id) && legacy_evidence_alias(row_id) == target
+            })
+        })
+        .await
+        .map_err(|err| db_error_response(err, &b1))?;
+        return match matches.as_slice() {
+            [] => Err(ctx.err(
+                StatusCode::NOT_FOUND,
+                "evidence_not_found",
+                &format!("QA evidence not found: {route_id}"),
+            )),
+            [resolved_id] => {
+                let eid = resolved_id.clone();
+                run_db(ctx.db, move |db| db.get_qa_evidence(&eid))
+                    .await
+                    .map_err(|err| db_error_response(err, &b1))
+            }
+            _ => Err(ctx.err(
+                StatusCode::CONFLICT,
+                "evidence_id_ambiguous",
+                "Multiple legacy QA evidence records share this alias",
+            )),
+        };
+    }
+    let eid = route_id.to_string();
+    run_db(ctx.db, move |db| db.get_qa_evidence(&eid))
+        .await
+        .map_err(|err| db_error_response(err, &b1))
 }
 
 fn qa_evidence_artifact_root(ctx: &Batch3Context<'_>) -> PathBuf {
@@ -2240,20 +2235,24 @@ async fn handle_harness_qa_evidence(
 
     if path == "/qa-evidence" {
         if *method == Method::GET {
-            let pid = q.get("projectId").filter(|s| !s.is_empty()).cloned();
-            let rid = q.get("runId").filter(|s| !s.is_empty()).cloned();
-            let lyr = q.get("layer").filter(|s| !s.is_empty()).cloned();
+            let query = match parse_qa_evidence_list_raw_query(ctx.raw_query) {
+                Ok(parsed) => parsed,
+                Err(msg) => {
+                    return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", &msg));
+                }
+            };
+            let pid = query.project_id.clone();
+            let rid = query.run_id.clone();
+            let lyr = query.layer.map(|l| l.as_str().to_string());
             let res = run_db(ctx.db, move |db| {
                 db.list_qa_evidence(pid.as_deref(), rid.as_deref(), lyr.as_deref())
             })
             .await;
             return Some(match res {
-                Ok(items) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "items": items, "records": items }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(items) => {
+                    let payload = build_qa_evidence_list_response(&items, &query);
+                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -2265,21 +2264,25 @@ async fn handle_harness_qa_evidence(
                     "Submitting QA evidence is not permitted for this actor.",
                 ));
             }
-            let mut body = match ctx.parse_json() {
+            let raw_body = match ctx.parse_json() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let parsed_req = match parse_qa_evidence_submission(raw_body) {
+                Ok(v) => v,
+                Err(err) => return Some(ctx.err(StatusCode::BAD_REQUEST, err.code, &err.message)),
+            };
             let root = qa_evidence_artifact_root(ctx);
-            let verified_body = tokio::task::spawn_blocking(move || {
-                verify_and_normalize_qa_submission_artifacts(
-                    &root,
-                    &mut body,
-                    MAX_QA_ARTIFACT_BYTES,
-                )
-                .map(|()| body)
+            let verified_req = tokio::task::spawn_blocking(move || {
+                let artifacts = parsed_req
+                    .artifacts
+                    .as_ref()
+                    .map_or(&[][..], |v| v.as_slice());
+                verify_typed_qa_artifacts(&root, artifacts, MAX_QA_ARTIFACT_BYTES)
+                    .map(|()| parsed_req)
             })
             .await;
-            let body = match verified_body {
+            let parsed_req = match verified_req {
                 Ok(Ok(v)) => v,
                 Ok(Err((status, code, msg))) => return Some(ctx.err(status, code, &msg)),
                 Err(_) => {
@@ -2291,13 +2294,35 @@ async fn handle_harness_qa_evidence(
                 }
             };
             let submitted_by = ctx.actor.to_string();
+            let submitted_at = now_iso_utc_millis();
+            let evidence_id = format!("qa-{}", new_uuid());
+            let record_struct = match build_stored_record_from_submission(
+                parsed_req,
+                &evidence_id,
+                &submitted_by,
+                &submitted_at,
+            ) {
+                Ok(r) => r,
+                Err(err) => return Some(ctx.err(StatusCode::BAD_REQUEST, err.code, &err.message)),
+            };
+            let record_value = match serde_json::to_value(&record_struct) {
+                Ok(v) => v,
+                Err(_) => {
+                    return Some(ctx.err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        "Failed to serialize QA evidence record",
+                    ));
+                }
+            };
             let res = run_db(ctx.db, move |db| {
-                db.create_qa_evidence(&body, &submitted_by)
+                db.create_qa_evidence(&record_value, &submitted_by)
             })
             .await;
             return Some(match res {
                 Ok(record) => {
-                    json_response_opts(StatusCode::CREATED, &record, ctx.csp_host, ctx.skip_csp)
+                    let typed = parse_stored_qa_evidence_record(&record, None);
+                    json_response_opts(StatusCode::CREATED, &typed, ctx.csp_host, ctx.skip_csp)
                 }
                 Err(err) => db_error_response(err, &b1),
             });
@@ -2325,10 +2350,9 @@ async fn handle_harness_qa_evidence(
                     "Invalid artifactId",
                 ));
             }
-            let eid = evidence_id.to_string();
-            let record = match run_db(ctx.db, move |db| db.get_qa_evidence(&eid)).await {
+            let record = match fetch_qa_evidence_by_route_id(ctx, evidence_id).await {
                 Ok(r) => r,
-                Err(err) => return Some(db_error_response(err, &b1)),
+                Err(resp) => return Some(resp),
             };
             let artifacts = record
                 .get("artifacts")
@@ -2356,10 +2380,8 @@ async fn handle_harness_qa_evidence(
                 ));
             };
             let rel_path = artifact
-                .get("relativePath")
-                .or_else(|| artifact.get("relPath"))
-                .or_else(|| artifact.get("path"))
-                .and_then(Value::as_str)
+                .as_object()
+                .and_then(artifact_relative_path)
                 .unwrap_or("");
             if rel_path.is_empty() {
                 return Some(ctx.err(
@@ -2432,13 +2454,12 @@ async fn handle_harness_qa_evidence(
                     "Invalid evidenceId",
                 ));
             }
-            let eid = rest.to_string();
-            let res = run_db(ctx.db, move |db| db.get_qa_evidence(&eid)).await;
-            return Some(match res {
+            return Some(match fetch_qa_evidence_by_route_id(ctx, rest).await {
                 Ok(record) => {
-                    json_response_opts(StatusCode::OK, &record, ctx.csp_host, ctx.skip_csp)
+                    let typed = parse_stored_qa_evidence_record(&record, None);
+                    json_response_opts(StatusCode::OK, &typed, ctx.csp_host, ctx.skip_csp)
                 }
-                Err(err) => db_error_response(err, &b1),
+                Err(resp) => resp,
             });
         }
     }
@@ -2447,14 +2468,46 @@ async fn handle_harness_qa_evidence(
 
 #[cfg(test)]
 mod qa_evidence_security_tests {
-    use super::{
-        MAX_QA_ARTIFACTS_PER_SUBMISSION, is_allowed_qa_evidence_actor,
-        verify_and_normalize_qa_submission_artifacts,
+    use super::{is_allowed_qa_evidence_actor, verify_typed_qa_artifacts};
+    use crate::routes_batch3::qa_evidence_contract::{
+        MAX_QA_ARTIFACTS_PER_RECORD, parse_qa_evidence_submission,
     };
     use af_desk_db::write::{new_uuid, sha256_lower_hex};
     use http::StatusCode;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::fs;
+
+    fn submit_with_artifacts(artifacts: Value) -> Value {
+        json!({
+            "projectId": "proj-sec",
+            "layer": "release_build",
+            "hostCli": "codex",
+            "build": {
+                "platform": "android",
+                "packageName": "com.example.sec",
+                "sourceCommitSha": "a".repeat(40),
+                "artifactSha256": "b".repeat(64),
+                "versionCode": 1,
+                "versionName": "1.0.0",
+                "buildVariant": "release",
+                "producer": "ci"
+            },
+            "artifacts": artifacts
+        })
+    }
+
+    fn png_artifact(path: &str, sha256: &str, size_bytes: u64) -> Value {
+        json!({
+            "artifactId": "shot-1",
+            "kind": "moru_screenshot_jpeg",
+            "relativePath": path,
+            "mimeType": "image/png",
+            "sha256": sha256,
+            "sizeBytes": size_bytes,
+            "capturedAt": "2026-12-22T04:30:00.000Z",
+            "humanExportApproved": false
+        })
+    }
 
     #[test]
     fn qa_evidence_actor_allowlist_rejects_mobile_and_unknown_actors() {
@@ -2468,7 +2521,7 @@ mod qa_evidence_security_tests {
     }
 
     #[test]
-    fn qa_artifact_verifier_enforces_size_limit_nul_dir_symlink_count_and_sha_normalization() {
+    fn qa_artifact_verifier_enforces_size_limit_nul_dir_symlink_count_and_strict_sha() {
         let base = std::env::temp_dir().join(format!("af-qa-sec-{}", new_uuid()));
         let root = base.join("qa-evidence");
         let shots = root.join("shots");
@@ -2478,37 +2531,50 @@ mod qa_evidence_security_tests {
         let lower_sha = sha256_lower_hex(payload);
         let upper_sha = format!("  {}  ", lower_sha.to_ascii_uppercase());
 
-        let mut normalized = json!({
-            "artifacts": [{
-                "relativePath": "shots/ok.png",
-                "sha256": upper_sha
-            }]
-        });
-        verify_and_normalize_qa_submission_artifacts(&root, &mut normalized, 64)
-            .expect("valid uppercase sha");
-        assert_eq!(normalized["artifacts"][0]["sha256"], lower_sha);
+        let upper_err = parse_qa_evidence_submission(submit_with_artifacts(json!([png_artifact(
+            "shots/ok.png",
+            &upper_sha,
+            payload.len() as u64
+        )])))
+        .expect_err("uppercase padded sha rejected");
+        assert_eq!(upper_err.code, "artifact_unverified");
 
-        let mut too_big = json!({
-            "artifacts": [{
-                "relativePath": "shots/ok.png",
-                "sha256": lower_sha
-            }]
-        });
-        let err = verify_and_normalize_qa_submission_artifacts(&root, &mut too_big, 8)
+        let valid_req = parse_qa_evidence_submission(submit_with_artifacts(json!([png_artifact(
+            "shots/ok.png",
+            &lower_sha,
+            payload.len() as u64
+        )])))
+        .expect("valid lowercase sha");
+        let valid_artifacts = valid_req.artifacts.expect("artifacts");
+        verify_typed_qa_artifacts(&root, valid_artifacts.as_slice(), 64).expect("fits in limit");
+
+        let err = verify_typed_qa_artifacts(&root, valid_artifacts.as_slice(), 8)
             .expect_err("oversize rejected");
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
         assert_eq!(err.1, "artifact_unverified");
 
-        let mut nul_path = json!({
-            "artifacts": [{
-                "relativePath": "shots\u{0000}ok.png",
-                "sha256": lower_sha
-            }]
-        });
-        let err = verify_and_normalize_qa_submission_artifacts(&root, &mut nul_path, 64)
-            .expect_err("nul rejected");
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
-        assert_eq!(err.1, "invalid_path");
+        let nul_err = parse_qa_evidence_submission(submit_with_artifacts(json!([png_artifact(
+            "shots\u{0000}ok.png",
+            &lower_sha,
+            payload.len() as u64
+        )])))
+        .expect_err("nul rejected");
+        assert_eq!(nul_err.code, "invalid_path");
+
+        for unsafe_path in [
+            "shots/CON.png",
+            "shots/PROGRA~1.png",
+            ".agent-flow/ok.png",
+            "shots/./ok.png",
+        ] {
+            let err = parse_qa_evidence_submission(submit_with_artifacts(json!([png_artifact(
+                unsafe_path,
+                &lower_sha,
+                payload.len() as u64
+            )])))
+            .expect_err("unsafe path rejected");
+            assert_eq!(err.code, "invalid_path", "{unsafe_path}");
+        }
 
         #[cfg(unix)]
         {
@@ -2516,39 +2582,47 @@ mod qa_evidence_security_tests {
             fs::create_dir_all(&outside_dir).expect("mkdir outside");
             fs::write(outside_dir.join("leak.png"), payload).expect("write leak");
             std::os::unix::fs::symlink(&outside_dir, root.join("linked-dir")).expect("symlink dir");
-            let mut dir_sym = json!({
-                "artifacts": [{
-                    "relativePath": "linked-dir/leak.png",
-                    "sha256": lower_sha
-                }]
-            });
-            let err = verify_and_normalize_qa_submission_artifacts(&root, &mut dir_sym, 64)
-                .expect_err("intermediate dir symlink rejected");
+            let dir_sym_req =
+                parse_qa_evidence_submission(submit_with_artifacts(json!([png_artifact(
+                    "linked-dir/leak.png",
+                    &lower_sha,
+                    payload.len() as u64
+                )])))
+                .expect("syntactically valid path");
+            let err = verify_typed_qa_artifacts(
+                &root,
+                dir_sym_req.artifacts.expect("artifacts").as_slice(),
+                64,
+            )
+            .expect_err("intermediate dir symlink rejected");
             assert_eq!(err.0, StatusCode::BAD_REQUEST);
             assert_eq!(err.1, "invalid_path");
 
             std::os::unix::fs::symlink(&shots, root.join("in-root-alias"))
                 .expect("in-root symlink dir");
-            let mut in_root_sym = json!({
-                "artifacts": [{
-                    "relativePath": "in-root-alias/ok.png",
-                    "sha256": lower_sha
-                }]
-            });
-            let err = verify_and_normalize_qa_submission_artifacts(&root, &mut in_root_sym, 64)
-                .expect_err("in-root intermediate dir symlink rejected");
+            let in_root_req =
+                parse_qa_evidence_submission(submit_with_artifacts(json!([png_artifact(
+                    "in-root-alias/ok.png",
+                    &lower_sha,
+                    payload.len() as u64
+                )])))
+                .expect("syntactically valid path");
+            let err = verify_typed_qa_artifacts(
+                &root,
+                in_root_req.artifacts.expect("artifacts").as_slice(),
+                64,
+            )
+            .expect_err("in-root intermediate dir symlink rejected");
             assert_eq!(err.0, StatusCode::BAD_REQUEST);
             assert_eq!(err.1, "invalid_path");
         }
 
-        let many: Vec<_> = (0..=MAX_QA_ARTIFACTS_PER_SUBMISSION)
-            .map(|_| json!({ "relativePath": "shots/ok.png", "sha256": lower_sha }))
+        let many: Vec<_> = (0..=MAX_QA_ARTIFACTS_PER_RECORD)
+            .map(|_| png_artifact("shots/ok.png", &lower_sha, payload.len() as u64))
             .collect();
-        let mut too_many = json!({ "artifacts": many });
-        let err = verify_and_normalize_qa_submission_artifacts(&root, &mut too_many, 64)
+        let err = parse_qa_evidence_submission(submit_with_artifacts(Value::Array(many)))
             .expect_err("too many artifacts rejected");
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
-        assert_eq!(err.1, "invalid_request");
+        assert_eq!(err.code, "invalid_request");
 
         let _ = fs::remove_dir_all(&base);
     }
