@@ -9814,7 +9814,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             ..SubagentPoolResolution::empty()
         };
         let agy_cursor = agy_same_pool.begin_failover("agy", Some("acc-a1"), Some("acc-a1"));
-        assert_eq!(
+        assert!(
             agy_same_pool
                 .eligible_candidates_for_turn(
                     None,
@@ -9823,10 +9823,8 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                     BotTurnContext::Direct,
                     BotCwdKind::Isolated,
                 )
-                .iter()
-                .map(|c| c.harness.as_str())
-                .collect::<Vec<_>>(),
-            vec!["agy"]
+                .is_empty(),
+            "CONTRACTS §26.7 forbids automatic switching between accounts of one provider (#1981, #1982)"
         );
         assert!(
             agy_same_pool

@@ -2599,7 +2599,7 @@ async fn g11_connector_route_rejects_invalid_predicate() {
 }
 
 fn run_git(repo: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = af_desk_server::git_env::git_std_command()
         .arg("-C")
         .arg(repo)
         .args(args)

@@ -114,6 +114,7 @@ if [ "$1" = "state-root" ]; then
   printf '{"resolved":"%s/state-root"}\n' "$dir"
   exit 0
 fi
+case "$1" in --version|capabilities) exit 0 ;; esac
 printf 'ARGV %s\n' "$*" >> "$dir/calls.log"
 case "$3" in
   put)

@@ -528,7 +528,7 @@ describe("Owner opt-in feature controls (#2371)", () => {
     expect(status.lspDirectDownload.source).toBe("settings");
     expect(status.claudeSubscriptionVerificationRequired).toBe(true);
 
-    const discovery = await http.discoverDeviceQueries({
+    const discovery = await http.network.discoverDeviceQueries({
       deviceId: "dev-1",
       botId: "bot-1",
       conversationId: "conv-1",
@@ -552,7 +552,7 @@ describe("Owner opt-in feature controls (#2371)", () => {
       availableKinds: ["calendar_busy" as const],
       presenceExpiresInMs: 30000,
     }));
-    const client = { ...base, discoverDeviceQueries };
+    const client = { ...base, network: { ...base.network, discoverDeviceQueries } };
     const status: NetworkStatus = {
       enabled: true,
       passwordSet: true,
@@ -654,13 +654,14 @@ describe("Owner opt-in feature controls (#2371)", () => {
         availableKinds: ["contact_selected" as const],
         presenceExpiresInMs: 15000,
       });
+    const enabledBase = makeClient({
+      capabilities: {
+        "personal_assist.device_query": { state: "available" },
+      },
+    });
     const enabledClient = {
-      ...makeClient({
-        capabilities: {
-          "personal_assist.device_query": { state: "available" },
-        },
-      }),
-      discoverDeviceQueries,
+      ...enabledBase,
+      network: { ...enabledBase.network, discoverDeviceQueries },
     };
 
     renderWithClient(<DeviceQuerySupport status={status} />, enabledClient);

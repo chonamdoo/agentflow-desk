@@ -1089,6 +1089,7 @@ mod tests {
                     },
                 ],
                 wakes: 0,
+                a2ui: None,
             }),
             |_| None,
         );
@@ -1211,6 +1212,7 @@ mod tests {
                     },
                 ],
                 wakes: 0,
+                a2ui: None,
             }),
             |_| None,
         );
@@ -1259,6 +1261,7 @@ mod tests {
                     target_epoch: "ep-a".into(),
                 }],
                 wakes: 0,
+                a2ui: None,
             }),
             |_| None,
         );

@@ -130,7 +130,9 @@ fn handle_attach_retry(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     )
 }
 
-fn ctx_publish_credential<'a>(ctx: &'a Batch2Context<'_>) -> Option<&'a PublishCredentialHandle> {
+pub(super) fn ctx_publish_credential<'a>(
+    ctx: &'a Batch2Context<'_>,
+) -> Option<&'a PublishCredentialHandle> {
     ctx.server_state
         .as_deref()
         .and_then(|state| state.publish_credential.as_deref())
