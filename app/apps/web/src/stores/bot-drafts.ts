@@ -4,7 +4,8 @@ import { serverOrigin } from "@/lib/api";
 import { isViewOnlyReason } from "@/lib/view-only";
 import { useBotConversationSendStore } from "./bot-conversation-send";
 import type { ComposerAttachment } from "./composer";
-import { useConnectionStore } from "./connection";
+import { useComposerDraftAuthEpoch } from "./composer-draft-storage";
+import { draftsLocked, useConnectionStore } from "./connection";
 
 export interface BotDraftHandle {
   readonly scopeKey: string;
@@ -128,6 +129,10 @@ interface BotDraftStoreState {
     targetBotId: string,
     text: string,
   ) => { readonly applied: boolean; readonly existingNonEmpty: boolean };
+  writeFailedSendModel: (
+    handle: BotDraftHandle | null,
+    modelSelection: BotModelSelection | undefined,
+  ) => void;
   hasPendingComposition: () => boolean;
   rekeyScopeSegment: (
     segment: "host" | "account",
@@ -396,6 +401,14 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
     }));
     return true;
   },
+  writeFailedSendModel: (handle, modelSelection) => {
+    const state = get();
+    const key = resolveValidHandleKey(handle, state, true);
+    const prev = key ? state.entries[key] : undefined;
+    if (!key || !prev?.failedSend) return;
+    const failedSend = { ...prev.failedSend, modelSelection };
+    set((current) => ({ entries: { ...current.entries, [key]: { ...prev, failedSend } } }));
+  },
   prefillIfEmpty: (callerHandle, targetBotId, text) => {
     const state = get();
     const callerKey = resolveValidHandleKey(callerHandle, state, true);
@@ -495,6 +508,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
 
 export function useBotDraftSendError(botId: string | null): string | null {
   const key = useConnectionStore((state) => {
+    if (draftsLocked(state)) return null;
     const account = resolveCurrentAccount(state.auth, state.accountScope);
     return account && botId
       ? buildBotDraftScopeKey(resolveBotDraftHost(state.hostInstanceId), account, botId)
@@ -502,6 +516,8 @@ export function useBotDraftSendError(botId: string | null): string | null {
   });
   return useBotDraftStore((state) => (key && state.entries[key]?.failedSend?.error) || null);
 }
+
+useComposerDraftAuthEpoch.subscribe(() => useBotDraftStore.getState().purgeAll());
 
 useConnectionStore.subscribe((next, prev) => {
   if (!prev.viewOnly || next.viewOnly) return;

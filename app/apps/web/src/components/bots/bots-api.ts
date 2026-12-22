@@ -1098,11 +1098,19 @@ export interface BotUpload {
 export type BotModelSelection = Pick<BrowserDecisionModel, "provider" | "accountId" | "model">;
 
 export const BOT_MESSAGE_SEND_TIMEOUT_MS = 60_000;
+export const BOT_MESSAGE_UPLOAD_BYTES_PER_MS = 125;
 export const BOT_MESSAGE_TIMEOUT_ERROR = "Send bot message timed out";
 
-function startBotSendDeadline() {
+function startBotSendDeadline(attachments: readonly Attachment[] = []) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), BOT_MESSAGE_SEND_TIMEOUT_MS);
+  const uploadBytes = attachments.reduce(
+    (total, { source }) => total + (source?.type === "base64" ? source.data.length : 0),
+    0,
+  );
+  const timer = setTimeout(
+    () => controller.abort(),
+    BOT_MESSAGE_SEND_TIMEOUT_MS + uploadBytes / BOT_MESSAGE_UPLOAD_BYTES_PER_MS,
+  );
   return {
     signal: controller.signal,
     clear: () => clearTimeout(timer),
@@ -1134,7 +1142,7 @@ export async function postBotMessage(
       fallbackToRuns?: boolean;
     }
 > {
-  const deadline = startBotSendDeadline();
+  const deadline = startBotSendDeadline(payload.attachments);
   try {
     const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/messages`, {
       method: "POST",
@@ -2093,7 +2101,7 @@ export async function postBotRoomMessage(
   roomId: string,
   payload: PostBotRoomMessagePayload,
 ): Promise<PostBotRoomMessageResult> {
-  const deadline = startBotSendDeadline();
+  const deadline = startBotSendDeadline(payload.attachments);
   try {
     const res = await fetch(
       `${serverOrigin}/api/bots/rooms/${encodeURIComponent(roomId)}/messages`,
@@ -2128,6 +2136,7 @@ export async function postBotRoomMessage(
       };
     }
     const body = readRecord(await res.json().catch(() => null));
+    if (deadline.signal.aborted) return deadline.failure();
     const roomSource = readRecord(body?.room) ?? (body?.roomId ? body : null);
     const room = roomSource ? normalizeRoomSummary(roomSource) : null;
     const messageSource = readRecord(body?.message);

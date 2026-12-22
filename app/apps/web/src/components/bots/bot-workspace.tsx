@@ -1613,7 +1613,6 @@ export function BotWorkspace({
     void selectedView;
     if (promptEpoch !== draftEpoch) {
       setPromptEpoch(draftEpoch);
-      useBotDraftStore.getState().purgeAll();
     }
     setStarterUndo(null);
   }, [activeBotId, selectedView, draftEpoch, promptEpoch]);
@@ -1720,8 +1719,9 @@ export function BotWorkspace({
         return;
       }
       setBotModelSelectionState(next ? { scopeKey: targetScopeKey, value: next } : null);
+      useBotDraftStore.getState().writeFailedSendModel(activeHandle, next ?? undefined);
     },
-    [draftEpoch],
+    [activeHandle, draftEpoch],
   );
 
   const prevFocusBotTriggerRef = useRef(focusBotTrigger);

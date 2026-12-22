@@ -95,6 +95,8 @@ afterEach(() => {
     hostInstanceId: null,
     accountScope: null,
     viewOnly: false,
+    draftScope: null,
+    checkingDrafts: false,
   });
 });
 
@@ -1566,6 +1568,89 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     );
     expect(picker().textContent).not.toContain("unseen-1");
     back.unmount();
+  });
+
+  it.each([
+    ["as a new message with the default", false],
+    ["as the refused message with its model", true],
+  ])("keeps the default picked after a refusal, then sends %s", async (_name, pickAgain) => {
+    const page = mountBotPage();
+    await page.ready();
+    const form = () => screen.getByTestId("bot-run-form");
+    const picker = () => {
+      const trigger = form().querySelector<HTMLButtonElement>(
+        '.message-role-options button[aria-haspopup="menu"]',
+      );
+      if (!trigger) throw new Error("expected the model picker");
+      return trigger;
+    };
+    const pick = async (label: RegExp) => {
+      fireEvent.keyDown(picker(), { key: "Enter" });
+      fireEvent.click(await screen.findByRole("menuitem", { name: label }));
+    };
+    await pick(/Unseen One/);
+    const first = await page.submit("모델을 바꿀 글");
+    await page.settle(first, new TypeError("network lost"));
+    expect(picker().textContent).toContain("unseen-1");
+    await pick(/Bot default|봇 기본값/);
+    expect(picker().textContent).not.toContain("unseen-1");
+    page.view.unmount();
+
+    const back = renderWithClient(<BotsPage routeBotId="bot-dup" />);
+    await page.ready();
+    expect(page.input().value).toBe("모델을 바꿀 글");
+    expect(picker().textContent).not.toContain("unseen-1");
+    if (pickAgain) await pick(/Unseen One/);
+    const next = await page.submit("모델을 바꿀 글");
+    expect(next.modelSelection).toEqual(pickAgain ? UNSEEN_MODEL : undefined);
+    expect(next.clientMessageId === first.clientMessageId).toBe(pickAgain);
+    await page.settle(next, new TypeError("network lost"));
+    back.unmount();
+  });
+
+  it.each([
+    ["returns to the same device", "dev-1", true],
+    ["never reaches another device", "dev-2", false],
+  ])("hides a failed send while the user is checked, then it %s", async (_name, deviceId, kept) => {
+    const scope = {
+      origin: "http://127.0.0.1:4317",
+      hostEnvironmentId: "host-1",
+      accountScope: "user-1",
+      deviceId: "dev-1",
+    };
+    const page = mountBotPage();
+    act(() => useConnectionStore.setState({ draftScope: scope }));
+    await page.ready();
+    const send = await page.submit("확인 전 글");
+    await page.settle(send, jsonResponse({ error: { message: "refused by host" } }, 500));
+    expect(screen.getByTestId("bots-dispatch-error").textContent).toBe("refused by host");
+
+    act(() => useConnectionStore.setState({ draftScope: null, checkingDrafts: true }));
+    expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
+    expect(page.input().value).toBe("");
+
+    act(() =>
+      useConnectionStore.setState({ draftScope: { ...scope, deviceId }, checkingDrafts: false }),
+    );
+    await page.ready();
+    expect(page.input().value).toBe(kept ? "확인 전 글" : "");
+    expect(screen.queryByTestId("bots-dispatch-error") !== null).toBe(kept);
+    const next = await page.submit("확인 전 글");
+    expect(next.clientMessageId === send.clientMessageId).toBe(kept);
+    await page.settle(next, new TypeError("network lost"));
+    page.view.unmount();
+  });
+
+  it("drops a failed send when only the sign-in period changes", async () => {
+    const page = mountBotPage();
+    await page.ready();
+    const send = await page.submit("이전 로그인 글");
+    await page.settle(send, jsonResponse({ error: { message: "refused by host" } }, 500));
+    act(() => useComposerDraftAuthEpoch.setState((epoch) => epoch + 1));
+    await page.ready();
+    expect(page.input().value).toBe("");
+    expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
+    page.view.unmount();
   });
 
   it("drops the refusal when the restored text is edited", async () => {

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   BOT_MESSAGE_SEND_TIMEOUT_MS,
   BOT_MESSAGE_TIMEOUT_ERROR,
+  BOT_MESSAGE_UPLOAD_BYTES_PER_MS,
   postBotMessage,
   postBotRoomMessage,
 } from "@/components/bots/bots-api";
@@ -258,9 +259,37 @@ describe("bot send store", () => {
     expect(BOT_MESSAGE_SEND_TIMEOUT_MS).toBeGreaterThan(Number(seconds) * 1000);
   });
 
-  it("ends a room send at the time limit as a send whose result is unknown", async () => {
+  it.each<[string, typeof postBotMessage | typeof postBotRoomMessage]>([
+    ["1:1", postBotMessage],
+    ["room", postBotRoomMessage],
+  ])("gives a %s send with attachments time to upload them", async (_name, post) => {
     vi.useFakeTimers();
     vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => hanging(init?.signal));
+    const uploadMs = 10_000;
+    const data = "A".repeat(uploadMs * BOT_MESSAGE_UPLOAD_BYTES_PER_MS);
+    let outcome: unknown = null;
+    void post("a", {
+      content: "x",
+      clientMessageId: "cmid-1",
+      attachments: [{ type: "file", path: "big.txt", source: { type: "base64", data } }],
+    }).then((value) => {
+      outcome = value;
+    });
+    await vi.advanceTimersByTimeAsync(BOT_MESSAGE_SEND_TIMEOUT_MS + uploadMs - 1);
+    expect(outcome).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(outcome).toMatchObject({ ok: false, code: "send_timeout" });
+  });
+
+  it.each<[string, (init?: RequestInit) => Promise<Response>]>([
+    ["the response never starts", (init) => hanging(init?.signal)],
+    [
+      "the response body never ends",
+      async (init) => Object.assign(new Response(), { json: () => hanging(init?.signal) }),
+    ],
+  ])("ends a room send at the time limit when %s", async (_name, reply) => {
+    vi.useFakeTimers();
+    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => reply(init));
     let outcome: unknown = null;
     void postBotRoomMessage("room-a", { content: "x", clientMessageId: "cmid-1" }).then((value) => {
       outcome = value;
