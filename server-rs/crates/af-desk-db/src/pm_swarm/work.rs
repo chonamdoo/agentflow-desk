@@ -510,6 +510,28 @@ pub(super) fn refuse_plain_claim_on_conn(conn: &Connection, slice_id: &str) -> R
     Ok(())
 }
 
+fn check_place_on_conn(conn: &Connection, task: &PmWorkTask) -> Result<(), DbError> {
+    let (project_archived, session_archived): (bool, bool) = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND archived_at IS NOT NULL), \
+         EXISTS(SELECT 1 FROM sessions WHERE id = ?2 AND archived_at IS NOT NULL)",
+        params![task.slice.project_id, task.session_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if project_archived {
+        return Err(conflict(
+            "project_archived",
+            "The project of this work task is archived",
+        ));
+    }
+    if session_archived {
+        return Err(conflict(
+            "work_session_archived",
+            "The session of this work task is archived. Restore it first",
+        ));
+    }
+    Ok(())
+}
+
 fn check_startable(
     conn: &Connection,
     task: &PmWorkTask,
@@ -518,6 +540,7 @@ fn check_startable(
     if task.pause().is_some() {
         return Err(conflict("task_paused", "The work task is paused"));
     }
+    check_place_on_conn(conn, task)?;
     let siblings = list_on_conn(conn, &task.parent_session_id)?;
     let waiting = task.depends_on.iter().any(|needed| {
         !siblings.iter().any(|other| {
@@ -1311,6 +1334,7 @@ impl DeskDb {
             if is_estop_on_conn(conn)? {
                 return Err(conflict("estop_active", "Desk emergency stop is active"));
             }
+            check_place_on_conn(conn, &task)?;
             let epoch = estop_epoch_on_conn(conn)?;
             let now = now_iso();
             conn.execute(

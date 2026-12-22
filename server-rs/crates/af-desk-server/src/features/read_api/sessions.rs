@@ -46,10 +46,7 @@ async fn work_tasks_view(
     };
     let project_id = snapshot.project_id.clone();
     let scope = scope.clone();
-    let allowed = run_db(ctx.db, move |db| {
-        Ok(scope.allows(Some(&project_id), &Registry::aliases(db)?))
-    })
-    .await?;
+    let allowed = run_db(ctx.db, move |db| Ok(scope.project_filter(db)?(&project_id))).await?;
     Ok(allowed.then(|| snapshot.to_json(chrono::Utc::now())))
 }
 

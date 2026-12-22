@@ -94,7 +94,7 @@ pub(crate) fn work_task_tool_descriptors() -> Vec<Value> {
                         "maxItems": MAX_RECIPIENTS,
                         "items": text("Address or channel. Only email takes more than one.", MAX_TITLE_CHARS)
                     },
-                    "subject": text("Subject line. Email only.", MAX_TITLE_CHARS),
+                    "subject": text("Subject line. Email only, and email requires it.", MAX_TITLE_CHARS),
                     "body": text("The exact text to send.", MAX_SEND_CHARS),
                     "threadId": text("Thread to reply in, when the channel has threads.", MAX_TITLE_CHARS)
                 },
@@ -328,6 +328,12 @@ fn send_request(
         recipients.push(recipient.trim().to_string());
     }
     let subject = text(args, "subject", MAX_TITLE_CHARS)?;
+    if shape.subject && subject.is_none() {
+        return Err(invalid(format!(
+            "`subject` is required by {}",
+            channel.kind
+        )));
+    }
     if subject
         .as_deref()
         .is_some_and(|subject| subject.chars().any(char::is_control))
@@ -529,7 +535,9 @@ mod tests {
         let two = json!({ "recipients": ["a", "b"] });
         let subject = json!({ "recipients": ["a"], "subject": "제목" });
         let thread = json!({ "recipients": ["a"], "threadId": "t" });
+        let letter = json!({ "recipients": ["a", "b"], "subject": "제목", "threadId": "t" });
         for (kind, dropped) in [
+            ("gmail", vec![&two, &thread]),
             ("slack", vec![&two, &subject]),
             ("telegram", vec![&two, &subject, &thread]),
             ("discord", vec![&two, &subject, &thread]),
@@ -545,10 +553,7 @@ mod tests {
                 );
             }
         }
-        for (kind, delivered) in [
-            ("gmail", vec![&two, &subject, &thread]),
-            ("slack", vec![&thread]),
-        ] {
+        for (kind, delivered) in [("gmail", vec![&letter]), ("slack", vec![&thread])] {
             for extra in delivered {
                 ask(kind, extra.clone()).unwrap_or_else(|err| panic!("{kind} {extra}: {err}"));
             }

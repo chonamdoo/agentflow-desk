@@ -462,14 +462,8 @@ impl WorkSupervisor {
         self.state.work_tasks().track(async move {
             let sender = supervisor.clone();
             let sending = tokio::spawn(async move {
-                send_approved_work_message(
-                    &sender.db,
-                    &sender.state,
-                    &sender.data_dir,
-                    &request.id,
-                    &request.content,
-                )
-                .await
+                send_approved_work_message(&sender.db, &sender.state, &sender.data_dir, &request)
+                    .await
             });
             let outcome = sending.await.unwrap_or(WorkSendOutcome::Unknown);
             let _ = run_db(&supervisor.db, move |db| {

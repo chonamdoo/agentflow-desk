@@ -1950,7 +1950,7 @@ fn build_reconcile_argv(body: &Value) -> Result<Option<ScreenAfOpTarget>, Screen
     Ok(Some((out, needs_project)))
 }
 
-fn non_empty_body_str<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub(crate) fn non_empty_body_str<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
         if let Some(s) = body
             .get(*key)

@@ -1,4 +1,84 @@
 {
+  "archiveBlocked": {
+    "error": {
+      "code": "work_tasks_active",
+      "message": "Some work tasks of this conversation are not finished"
+    },
+    "tasks": [
+      {
+        "activity": "어느 지역을 볼까요?",
+        "attempt": 1,
+        "batchId": "plan",
+        "canPause": true,
+        "canResume": false,
+        "changedFiles": 0,
+        "completion": "human_approval",
+        "effort": null,
+        "elapsedMs": 60000,
+        "endedAt": null,
+        "id": "slice-survey",
+        "kind": "research",
+        "model": "model",
+        "parentArchived": false,
+        "parentSessionId": "session-pm",
+        "provider": "claude",
+        "reason": "question",
+        "ref": "survey",
+        "request": {
+          "createdAt": "2026-12-23T05:00:00.000000+00:00",
+          "id": "wreq-survey",
+          "options": [
+            {
+              "id": "option-1",
+              "title": "서울"
+            },
+            {
+              "id": "option-2",
+              "title": "부산"
+            }
+          ],
+          "sessionId": "session-survey",
+          "title": "어느 지역을 볼까요?",
+          "type": "question"
+        },
+        "runId": null,
+        "sessionId": "session-survey",
+        "startedAt": "2026-12-23T05:00:00.000000+00:00",
+        "status": "needs_review",
+        "title": "경쟁 상품 조사",
+        "todo": null,
+        "waitingFor": []
+      },
+      {
+        "activity": null,
+        "attempt": 1,
+        "batchId": "plan",
+        "canPause": true,
+        "canResume": false,
+        "changedFiles": null,
+        "completion": "checks",
+        "effort": null,
+        "elapsedMs": null,
+        "endedAt": null,
+        "id": "slice-page",
+        "kind": "dev",
+        "model": "model",
+        "parentArchived": false,
+        "parentSessionId": "session-pm",
+        "provider": "claude",
+        "reason": "slot",
+        "ref": "page",
+        "request": null,
+        "runId": null,
+        "sessionId": null,
+        "startedAt": null,
+        "status": "waiting",
+        "title": "신청 화면",
+        "todo": null,
+        "waitingFor": []
+      }
+    ]
+  },
   "details": {
     "approvalDone": {
       "request": null,

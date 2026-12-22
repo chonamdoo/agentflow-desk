@@ -82,6 +82,7 @@ use crate::qa_browser::QaBrowserManager;
 use crate::routes_batch1::{AfAttachReadView, Batch1Context, try_handle_batch1};
 use crate::routes_batch2::automations_github_qa::{QaContext, handle_local_qa};
 use crate::routes_batch2::{Batch2Context, Batch2State, try_handle_batch2};
+use crate::routes_batch3::work_tasks::settle_before_project_removal;
 use crate::routes_batch3::{Batch3Context, Batch3State, try_handle_batch3_with_headers};
 use crate::routes_batch4::{
     Batch4HttpContext, Batch4HttpOutcome, Batch4WsParams, NativeWsFuture, ReadyzContext,
@@ -4540,6 +4541,33 @@ async fn dispatch_authenticated(
                 .and_then(|val| val.to_str().ok()),
             body: &body_bytes,
         };
+        let batch3_ctx = Batch3Context {
+            model_discovery: &state.model_discovery,
+            db,
+            b2: &state.batch2_state,
+            state: &state.batch3_state,
+            realtime: &state.batch4_state,
+            data_dir,
+            host_state: &state.host_state,
+            ingress_mode: &ingress_mode,
+            actor: &actor,
+            install_token: &state.auth.token,
+            version: &state.config.version,
+            port: state.auth.port,
+            csp_host: csp_host_ref,
+            skip_csp,
+            bearer_token,
+            raw_query: parts.uri.query(),
+            body: &body_bytes,
+        };
+        if let Some(resp) =
+            settle_before_project_removal(&parts.method, &decoded_path, &batch3_ctx).await
+        {
+            return Ok(finalize_local_response(
+                attach_cookie(resp, set_cookie),
+                false,
+            ));
+        }
         if let Some(resp) = try_handle_batch2(&parts.method, &decoded_path, &batch2_ctx).await {
             if matches!(
                 parts.method,
@@ -4560,25 +4588,6 @@ async fn dispatch_authenticated(
                 parts.method == Method::HEAD,
             ));
         }
-        let batch3_ctx = Batch3Context {
-            model_discovery: &state.model_discovery,
-            db,
-            b2: &state.batch2_state,
-            state: &state.batch3_state,
-            realtime: &state.batch4_state,
-            data_dir,
-            host_state: &state.host_state,
-            ingress_mode: &ingress_mode,
-            actor: &actor,
-            install_token: &state.auth.token,
-            version: &state.config.version,
-            port: state.auth.port,
-            csp_host: csp_host_ref,
-            skip_csp,
-            bearer_token,
-            raw_query: parts.uri.query(),
-            body: &body_bytes,
-        };
         let request_grant = parts
             .extensions
             .get::<crate::personal_access::PersonalAssistGrant>()

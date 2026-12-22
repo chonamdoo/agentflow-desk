@@ -1,6 +1,7 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
-use af_desk_db::{DbError, PmWorkTask, SliceState};
+use af_desk_db::{DbError, DeskDb, PmWorkTask, SliceState};
 use af_protocol::host_mode::HostMode;
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -12,7 +13,8 @@ use super::Batch3Context;
 use super::sessions_inbox_orch::interrupt_work_session;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::af_cli::cli::{
-    AfCallKind, AfInvokeOptions, build_af_op_argv, invoke_af_with_options, resolve_af_project_cwd,
+    AfCallKind, AfInvokeOptions, build_af_op_argv, invoke_af_with_options, non_empty_body_str,
+    resolve_af_project_cwd,
 };
 use crate::features::read_api::registry::Registry;
 use crate::orchestration::pm_work::READ_BOARD_MAX_AGE;
@@ -59,6 +61,7 @@ async fn check_scope(ctx: &Batch3Context<'_>, session_id: &str) -> Result<(), Re
 pub(crate) async fn load_snapshot(
     ctx: &Batch3Context<'_>,
     session_id: &str,
+    max_age: Duration,
 ) -> Result<Option<WorkSnapshot>, DbError> {
     ctx.state
         .work_tasks()
@@ -67,7 +70,7 @@ pub(crate) async fn load_snapshot(
             ctx.data_dir,
             session_id,
             ctx.host_state.current_mode() != HostMode::Normal,
-            READ_BOARD_MAX_AGE,
+            max_age,
         )
         .await
 }
@@ -94,7 +97,12 @@ pub(crate) async fn handle_work_tasks(
     if let Err(reply) = check_scope(ctx, session_id).await {
         return Some(reply);
     }
-    let snapshot = match load_snapshot(ctx, session_id).await {
+    let max_age = if *method == Method::GET {
+        READ_BOARD_MAX_AGE
+    } else {
+        Duration::ZERO
+    };
+    let snapshot = match load_snapshot(ctx, session_id, max_age).await {
         Ok(Some(snapshot)) => snapshot,
         Ok(None) => {
             return Some(not_found(
@@ -139,7 +147,7 @@ pub(crate) async fn handle_work_tasks(
     }
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
     ctx.state.work_tasks().nudge();
-    Some(match load_snapshot(ctx, session_id).await {
+    Some(match load_snapshot(ctx, session_id, max_age).await {
         Ok(Some(changed)) => json_response_opts(
             StatusCode::OK,
             &json!({ "task": changed.one_task_json(task_id, chrono::Utc::now()) }),
@@ -265,41 +273,94 @@ pub(crate) fn archive_choice(body: &Value) -> Result<ArchiveChoice, DbError> {
     }
 }
 
+struct Leaving {
+    parents: Vec<String>,
+    only_task: Option<String>,
+    may_keep: bool,
+}
+
 pub(crate) async fn settle_before_archive(
     session_id: &str,
     ctx: &Batch3Context<'_>,
 ) -> Option<Reply> {
-    if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(ctx.data_dir)) {
-        return None;
-    }
-    settle_open_tasks(&[session_id.to_string()], ctx).await
+    settle_open_tasks(ctx, || {
+        let session_id = session_id.to_string();
+        move |db: &DeskDb| {
+            Ok(match db.pm_work_task_for_session(&session_id)? {
+                Some(task) => Leaving {
+                    parents: vec![task.parent_session_id],
+                    only_task: Some(task.slice.slice_id),
+                    may_keep: false,
+                },
+                None => Leaving {
+                    parents: vec![session_id],
+                    only_task: None,
+                    may_keep: true,
+                },
+            })
+        }
+    })
+    .await
 }
 
 pub(crate) async fn settle_before_fresh_start(
     project_id: &str,
     ctx: &Batch3Context<'_>,
 ) -> Option<Reply> {
-    if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(ctx.data_dir)) {
-        return None;
-    }
-    let project_id = project_id.to_string();
-    let parents = run_db(ctx.db, move |db| {
-        let mut open = Vec::new();
-        for id in db.list_pm_work_parents()? {
-            let session = db.get_session(&id)?;
-            if session.archived_at.is_none()
-                && session.project_id.as_deref() == Some(project_id.as_str())
-            {
-                open.push(id);
-            }
+    settle_open_tasks(ctx, || {
+        let project_id = project_id.to_string();
+        move |db: &DeskDb| {
+            Ok(Leaving {
+                parents: work_parents(db, &project_id, false)?,
+                only_task: None,
+                may_keep: true,
+            })
         }
-        Ok(open)
     })
-    .await;
-    match parents {
-        Ok(parents) => settle_open_tasks(&parents, ctx).await,
-        Err(err) => Some(db_error_response(err, &ctx.as_batch1())),
+    .await
+}
+
+pub(crate) async fn settle_before_project_removal(
+    method: &Method,
+    path: &str,
+    ctx: &Batch3Context<'_>,
+) -> Option<Reply> {
+    let target = if *method == Method::DELETE {
+        path.strip_prefix("/api/projects/")
+            .filter(|id| !id.is_empty() && !id.contains('/'))?
+            .to_string()
+    } else if *method == Method::POST && path == "/api/af/project-remove" {
+        let body = ctx.parse_json_or_empty().ok()?;
+        non_empty_body_str(&body, &["id", "project"])?.to_string()
+    } else {
+        return None;
+    };
+    settle_open_tasks(ctx, || {
+        move |db: &DeskDb| {
+            Ok(Leaving {
+                parents: match Registry::removal_id(db, target)? {
+                    Some(project_id) => work_parents(db, &project_id, true)?,
+                    None => Vec::new(),
+                },
+                only_task: None,
+                may_keep: false,
+            })
+        }
+    })
+    .await
+}
+
+fn work_parents(db: &DeskDb, project_id: &str, archived: bool) -> Result<Vec<String>, DbError> {
+    let mut parents = Vec::new();
+    for id in db.list_pm_work_parents()? {
+        let session = db.get_session(&id)?;
+        if (archived || session.archived_at.is_none())
+            && session.project_id.as_deref() == Some(project_id)
+        {
+            parents.push(id);
+        }
     }
+    Ok(parents)
 }
 
 fn tasks_active(ctx: &Batch3Context<'_>, tasks: &[Value]) -> Reply {
@@ -317,7 +378,13 @@ fn tasks_active(ctx: &Batch3Context<'_>, tasks: &[Value]) -> Reply {
     )
 }
 
-async fn settle_open_tasks(session_ids: &[String], ctx: &Batch3Context<'_>) -> Option<Reply> {
+async fn settle_open_tasks<F>(ctx: &Batch3Context<'_>, find: impl FnOnce() -> F) -> Option<Reply>
+where
+    F: FnOnce(&DeskDb) -> Result<Leaving, DbError> + Send + 'static,
+{
+    if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(ctx.data_dir)) {
+        return None;
+    }
     let db_reply = |err| Some(db_error_response(err, &ctx.as_batch1()));
     let body = match ctx.parse_json_or_empty() {
         Ok(body) => body,
@@ -327,9 +394,14 @@ async fn settle_open_tasks(session_ids: &[String], ctx: &Batch3Context<'_>) -> O
         Ok(choice) => choice,
         Err(err) => return db_reply(err),
     };
+    let leaving = match run_db(ctx.db, find()).await {
+        Ok(leaving) => leaving,
+        Err(err) => return db_reply(err),
+    };
     let mut snapshots = Vec::new();
-    for session_id in session_ids {
-        match load_snapshot(ctx, session_id).await {
+    let mut archived = Vec::new();
+    for session_id in &leaving.parents {
+        match load_snapshot(ctx, session_id, Duration::ZERO).await {
             Ok(Some(snapshot)) => snapshots.push(snapshot),
             Ok(None) => continue,
             Err(err) => return db_reply(err),
@@ -337,23 +409,47 @@ async fn settle_open_tasks(session_ids: &[String], ctx: &Batch3Context<'_>) -> O
         if let Err(reply) = check_scope(ctx, session_id).await {
             return Some(reply);
         }
+        let id = session_id.clone();
+        match run_db(ctx.db, move |db| Ok(db.get_session(&id)?.archived_at)).await {
+            Ok(archived_at) => archived.push(archived_at.is_some()),
+            Err(err) => return db_reply(err),
+        }
     }
     let now = chrono::Utc::now();
     let open: Vec<(&PmWorkTask, Option<Value>)> = snapshots
         .iter()
-        .flat_map(|snapshot| {
+        .zip(archived)
+        .flat_map(|(snapshot, parent_archived)| {
             snapshot
                 .tasks
                 .iter()
+                .filter(|task| {
+                    leaving
+                        .only_task
+                        .as_ref()
+                        .is_none_or(|only| *only == task.slice.slice_id)
+                })
                 .filter(|task| snapshot.is_unfinished(task))
-                .map(move |task| (task, snapshot.one_task_json(&task.slice.slice_id, now)))
+                .map(move |task| {
+                    let view = snapshot.one_task_json(&task.slice.slice_id, now);
+                    let view = view.map(|mut view| {
+                        view["parentSessionId"] = json!(task.parent_session_id);
+                        view["parentArchived"] = json!(parent_archived);
+                        view
+                    });
+                    (task, view)
+                })
         })
         .collect();
     if open.is_empty() {
         return None;
     }
     match choice {
-        ArchiveChoice::Keep => None,
+        ArchiveChoice::Keep if leaving.may_keep => None,
+        ArchiveChoice::Keep => db_reply(DbError::InvalidInput {
+            code: "invalid_work_tasks",
+            message: "These work tasks cannot continue here. Use stop".to_string(),
+        }),
         ArchiveChoice::Ask => {
             let tasks: Vec<Value> = open.into_iter().filter_map(|(_, view)| view).collect();
             Some(tasks_active(ctx, &tasks))
@@ -388,7 +484,8 @@ mod tests {
     use af_desk_db::write_sessions::TurnOrigin;
     use af_desk_db::{
         DeskDb, NewPmSwarmSlice, NewPmWorkTask, NewWorkRequest, PmWorkPlanInput, SliceMode,
-        SliceProvenance, WorkCompletion, WorkRequestType, WorkSendOutcome,
+        SliceProvenance, WorkCompletion, WorkRequest, WorkRequestPhase, WorkRequestType,
+        WorkSendOutcome,
     };
     use http_body_util::BodyExt;
 
@@ -402,8 +499,11 @@ mod tests {
     };
     use crate::routes_batch2::Batch2State;
     use crate::routes_batch3::Batch3State;
-    use crate::routes_batch3::connectors_runtime::send_approved_work_message;
+    use crate::routes_batch3::connectors_runtime::{
+        connector_vault_key, send_approved_work_message,
+    };
     use crate::routes_wave0::HostRuntimeState;
+    use crate::vault::{InMemoryKeyStore, MapEnvLookup, PersistenceMode, ServerVault};
 
     const OWNER: &str = "desktop_owner:local-human";
 
@@ -710,25 +810,84 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{reply}");
     }
 
+    fn approved_send(content: Value) -> WorkRequest {
+        WorkRequest {
+            id: "wreq-send".to_string(),
+            request_type: WorkRequestType::Send,
+            phase: WorkRequestPhase::Sending,
+            title: "보낼까요?".to_string(),
+            content,
+            options: Vec::new(),
+            created_at: FIXED_TIME.to_string(),
+            approved_epoch: Some(0),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_between_the_approval_and_the_send_keeps_the_send_back() {
+        let bench = Bench::new(vec![planned("one"), planned("two")]);
+        bench.connect_channels();
+        let vault = ServerVault::with_backends(
+            None,
+            Arc::new(InMemoryKeyStore::new()),
+            Arc::new(MapEnvLookup::empty()),
+        );
+        let key = connector_vault_key("team-channel").expect("key");
+        let secrets = json!({ "botToken": "synthetic-channel-value" }).to_string();
+        vault
+            .set_secret(&key, &secrets, PersistenceMode::MemoryOnly)
+            .expect("secret");
+        bench.b3.set_vault(Some(Arc::new(vault)));
+        bench
+            .db
+            .upsert_connector(&json!({
+                "id": "team-channel", "kind": "slack", "label": "홍보 채널",
+                "accountLabel": "홍보 채널", "apiBaseUrl": "http://connector.invalid/api",
+            }))
+            .expect("connector");
+        let session_id = bench.start("one");
+        bench
+            .use_tool(
+                &session_id,
+                REQUEST_SEND,
+                json!({ "connectorId": "team-channel", "recipients": ["C1"], "body": "본문" }),
+            )
+            .await;
+        bench
+            .answer(
+                "one",
+                json!({ "kind": "approval", "decision": "allow_once" }),
+            )
+            .await;
+        let request = bench
+            .db
+            .begin_pm_work_send("slice-one")
+            .expect("begin send")
+            .expect("approved send");
+        for stopped in [true, false] {
+            bench.db.set_estop(stopped).expect("stop and start again");
+        }
+        let outcome = send_approved_work_message(&bench.db, &bench.b3, &bench.dir, &request).await;
+        assert!(
+            matches!(&outcome, WorkSendOutcome::NotSent { reason } if reason.contains("estop_epoch_changed")),
+            "{outcome:?}"
+        );
+    }
+
     #[tokio::test]
     async fn an_approval_that_sent_nothing_does_not_stay_usable() {
         let bench = Bench::new(vec![planned("one"), planned("two")]);
         bench.connect_channels();
-        let outcome = send_approved_work_message(
-            &bench.db,
-            &bench.b3,
-            &bench.dir,
-            "wreq-no-credentials",
-            &json!({
-                "connectorId": "team-mail",
-                "kind": "gmail",
-                "accountLabel": "홍보 메일",
-                "botId": "publisher",
-                "recipients": ["press@example.com"],
-                "body": "본문",
-            }),
-        )
-        .await;
+        let request = approved_send(json!({
+            "connectorId": "team-mail",
+            "kind": "gmail",
+            "accountLabel": "홍보 메일",
+            "botId": "publisher",
+            "recipients": ["press@example.com"],
+            "subject": "안내",
+            "body": "본문",
+        }));
+        let outcome = send_approved_work_message(&bench.db, &bench.b3, &bench.dir, &request).await;
         assert!(
             matches!(&outcome, WorkSendOutcome::NotSent { reason } if reason.contains("credentials")),
             "{outcome:?}"
@@ -911,7 +1070,16 @@ mod tests {
             details.insert(key.to_string(), bench.detail(name).await);
         }
 
-        let mut served = json!({ "list": list, "event": event, "details": details });
+        let archive = format!("/api/sessions/{}/archive", bench.pm);
+        let (status, blocked) = bench.call(OWNER, Method::POST, &archive, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
+
+        let mut served = json!({
+            "list": list,
+            "event": event,
+            "details": details,
+            "archiveBlocked": blocked,
+        });
         for task in served["list"]["tasks"].as_array().expect("tasks") {
             if let Some(id) = task["request"]["id"].as_str() {
                 assert!(id.starts_with("wreq-"), "{id}");

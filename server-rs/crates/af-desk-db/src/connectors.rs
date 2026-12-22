@@ -170,6 +170,7 @@ pub struct ClaimOutboundSendInput {
     pub bot_id: String,
     pub run_id: String,
     pub policy_epoch: i64,
+    pub estop_epoch: Option<i64>,
     pub payload_sha256: String,
     pub effect_id: String,
 }
@@ -1033,6 +1034,14 @@ impl DeskDb {
                         code: "estop_active",
                         message: "Global E-Stop is active; outbound send execution is blocked"
                             .to_string(),
+                    });
+                }
+                if let Some(approved) = input.estop_epoch
+                    && approved != crate::write_bots::estop_epoch_on_conn(tx)?
+                {
+                    return Err(DbError::Conflict {
+                        code: "estop_epoch_changed",
+                        message: "Desk was stopped after this send was approved".to_string(),
                     });
                 }
                 let row = tx

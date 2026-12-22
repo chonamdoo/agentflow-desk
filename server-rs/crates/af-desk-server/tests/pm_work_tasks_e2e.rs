@@ -1784,3 +1784,304 @@ async fn turning_the_flag_off_stops_new_work_and_keeps_the_tasks() {
     )
     .await;
 }
+
+fn one_then_two() -> Value {
+    json!([
+        slice("one", "claude", json!({ "completion": "human_approval" })),
+        slice(
+            "two",
+            "codex",
+            json!({ "completion": "human_approval", "dependsOn": ["one"] })
+        ),
+    ])
+}
+
+impl Fx {
+    async fn run_plan(&self, desk: &Desk, slices: Value) {
+        let plan = self.plan(desk, slices).await;
+        let (status, approved) = self.approve(desk, &plan).await;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+    }
+}
+
+#[tokio::test]
+async fn a_work_session_and_its_project_are_not_put_away_over_unfinished_tasks() {
+    let fx = Fx::start("away").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let other = fx.project("beta").await;
+    fx.rule("# one", json!([{ "hold": "one" }]));
+    fx.run_plan(&desk, one_then_two()).await;
+    fx.held("one").await;
+    let one = task(&fx.tasks(&desk).await, "one");
+    let work = format!("/api/sessions/{}", one["sessionId"].as_str().unwrap());
+
+    let archive = format!("{work}/archive");
+    let removal = format!("/api/projects/{}", desk.project_id);
+    let stranger = fx.phone("mobile:standard", &other.project_id).await;
+    let ways = [
+        (Method::POST, archive.as_str(), json!({}), 1),
+        (Method::DELETE, removal.as_str(), json!({}), 2),
+        (
+            Method::POST,
+            "/api/af/project-remove",
+            json!({ "id": desk.project_id }),
+            2,
+        ),
+    ];
+    for (method, path, body, open) in &ways {
+        let with = |choice: Option<&str>| {
+            let mut body = body.clone();
+            if let Some(choice) = choice {
+                body["workTasks"] = json!(choice);
+            }
+            Some(body)
+        };
+        for choice in [None, Some("stop")] {
+            let (status, denied) = fx
+                .call_as(&stranger, method.clone(), path, with(choice))
+                .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {denied}");
+            assert!(denied.get("tasks").is_none(), "{path}: {denied}");
+        }
+        let blocked = fx
+            .refused(
+                method.clone(),
+                path,
+                with(None),
+                (StatusCode::CONFLICT, "work_tasks_active"),
+            )
+            .await;
+        assert_eq!(
+            blocked["tasks"].as_array().map(Vec::len),
+            Some(*open),
+            "{path}: {blocked}"
+        );
+        for left in blocked["tasks"].as_array().unwrap() {
+            assert_eq!(left["parentSessionId"], json!(desk.pm), "{path}: {left}");
+            assert_eq!(left["parentArchived"], json!(false), "{path}: {left}");
+        }
+        fx.refused(
+            method.clone(),
+            path,
+            with(Some("keep")),
+            (StatusCode::BAD_REQUEST, "invalid_work_tasks"),
+        )
+        .await;
+    }
+    fx.until_status(
+        &desk,
+        &[
+            ("one", "running", None),
+            ("two", "waiting", Some("dependency")),
+        ],
+    )
+    .await;
+    assert!(fx.af_calls("project").is_empty());
+    let listed = fx.ok(Method::GET, "/api/projects", None).await;
+    assert!(
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|project| project["id"] == json!(desk.project_id)),
+        "{listed}"
+    );
+
+    let stop = Some(json!({ "workTasks": "stop" }));
+    fx.ok(Method::POST, &archive, stop.clone()).await;
+    fx.until_status(
+        &desk,
+        &[
+            ("one", "paused", Some("user")),
+            ("two", "waiting", Some("dependency")),
+        ],
+    )
+    .await;
+    let resume = desk.action(&one, "resume");
+    fx.refused(
+        Method::POST,
+        &resume,
+        None,
+        (StatusCode::CONFLICT, "work_session_archived"),
+    )
+    .await;
+    fx.ok(Method::POST, &format!("{work}/unarchive"), None)
+        .await;
+    fx.rule("이어서", json!([{ "hold": "one-again" }]));
+    fx.ok(Method::POST, &resume, None).await;
+    fx.held("one-again").await;
+
+    fx.ok(Method::DELETE, &removal, stop).await;
+    fx.until_status(
+        &desk,
+        &[
+            ("one", "paused", Some("user")),
+            ("two", "paused", Some("user")),
+        ],
+    )
+    .await;
+    fx.refused(
+        Method::POST,
+        &resume,
+        None,
+        (StatusCode::CONFLICT, "project_archived"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn requests_of_a_kept_conversation_stay_answerable() {
+    let fx = Fx::start("kept").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.rule(
+        "# one",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "보세요", "content": "첫 결과" })
+        )]),
+    );
+    fx.rule("# two", json!([{ "hold": "two" }]));
+    fx.run_plan(&desk, one_then_two()).await;
+    let view = fx
+        .until_status(&desk, &[("one", "needs_review", Some("result"))])
+        .await;
+    fx.ok(
+        Method::POST,
+        &format!("/api/sessions/{}/archive", desk.pm),
+        Some(json!({ "workTasks": "keep" })),
+    )
+    .await;
+
+    let one = task(&view, "one");
+    let request_id = one["request"]["id"].as_str().unwrap();
+    let row = fx.inbox(request_id).await.expect("the request stays");
+    assert_eq!(row["status"], "open", "{row}");
+    assert_eq!(row["sessionId"], one["sessionId"], "{row}");
+    let (status, answered) = fx
+        .answer(
+            &one,
+            json!({ "kind": "approval", "decision": "allow_once" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    fx.held("two").await;
+    fx.until_status(&desk, &[("one", "done", None), ("two", "running", None)])
+        .await;
+
+    let removal = "/api/af/project-remove";
+    let blocked = fx
+        .refused(
+            Method::POST,
+            removal,
+            Some(json!({ "id": desk.project_id })),
+            (StatusCode::CONFLICT, "work_tasks_active"),
+        )
+        .await;
+    assert_eq!(blocked["tasks"][0]["ref"], "two", "{blocked}");
+    assert_eq!(blocked["tasks"][0]["parentSessionId"], json!(desk.pm));
+    assert_eq!(blocked["tasks"][0]["parentArchived"], json!(true));
+    assert!(fx.af_calls("project").is_empty());
+
+    let removed = fx
+        .ok(
+            Method::POST,
+            removal,
+            Some(json!({ "id": desk.project_id, "workTasks": "stop" })),
+        )
+        .await;
+    assert_eq!(removed["code"], 0, "{removed}");
+    let calls = fx.af_calls("project");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(
+        calls[0].starts_with(&format!("project remove {} ", desk.project_id)),
+        "{calls:?}"
+    );
+    fx.until_status(
+        &desk,
+        &[("one", "done", None), ("two", "paused", Some("user"))],
+    )
+    .await;
+    fx.refused(
+        Method::POST,
+        &desk.action(&task(&view, "two"), "resume"),
+        None,
+        (StatusCode::CONFLICT, "project_archived"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_phone_allowed_by_the_stored_id_reads_tasks_of_a_renamed_project() {
+    let fx = Fx::start("alias").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let phone = fx.phone("mobile:standard", &desk.project_id).await;
+    let renamed = json!([{
+        "id": "alpha-public",
+        "path": desk.dir.display().to_string(),
+        "board": { "cards": [], "runs": [] },
+    }]);
+    fx.write_board(renamed.clone());
+    let report = af_desk_db::ProjectionWriter::for_data_dir(&fx.root.join("data"))
+        .apply_snapshot_value(&json!({ "schema": "af-board/1", "projects": renamed }))
+        .expect("projection");
+    assert!(report.is_complete(), "{report:?}");
+    let view = fx
+        .until(&desk, "the public id", |view| {
+            view["projectId"] == "alpha-public"
+        })
+        .await;
+    assert_eq!(view["sessionId"], desk.pm);
+    for path in [format!("/api/sessions/{}", desk.pm), desk.tasks_path()] {
+        let (status, own) = fx.call_as(&phone, Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {own}");
+        let tasks = own.get("workTasks").unwrap_or(&own);
+        assert_eq!(tasks["schema"], "desk-work-tasks/1", "{path}: {own}");
+    }
+}
+
+#[tokio::test]
+async fn a_run_that_just_finished_is_not_paused_from_an_old_board() {
+    let fx = Fx::start("stale").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let app = json!({
+        "completion": "checks",
+        "ownedPaths": ["src/a.rs"],
+        "acceptanceCommand": "cargo test"
+    });
+    fx.rule("# copy", json!([{ "hold": "copy" }]));
+    let copy = json!({ "completion": "human_approval" });
+    fx.run_plan(
+        &desk,
+        json!([slice("app", "claude", app), slice("copy", "codex", copy)]),
+    )
+    .await;
+    fx.held("copy").await;
+    let started = fx.until_status(&desk, &[("app", "running", None)]).await;
+    let app = task(&started, "app");
+    let id = app["id"].as_str().unwrap();
+    fx.board(&desk, id, "run-1", json!({ "card_state": "WORKING" }));
+    fx.until(&desk, "the run on the board", |view| {
+        task(view, "app")["runId"] == "run-1"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    fx.tasks(&desk).await;
+    fx.board(
+        &desk,
+        id,
+        "run-1",
+        json!({ "card_state": "DONE", "desired": "done", "completed_at": "2026-12-23T06:00:00.000Z" }),
+    );
+    fx.refused(
+        Method::POST,
+        &desk.action(&app, "pause"),
+        None,
+        (StatusCode::CONFLICT, "task_already_done"),
+    )
+    .await;
+    assert!(fx.af_calls("pause").is_empty());
+}

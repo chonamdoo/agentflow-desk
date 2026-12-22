@@ -594,3 +594,44 @@ fn a_rejected_plan_is_not_listed() {
         .expect("reject");
     assert!(fx.db.list_pm_work_tasks(&fx.pm).expect("list").is_empty());
 }
+
+#[test]
+fn nothing_starts_or_resumes_in_an_archived_project_or_session() {
+    let mut tasks = poster_and_copy();
+    tasks.push(task("app", WorkCompletion::Checks, &[]));
+    let fixture = Fixture::new(&tasks);
+    fixture.approve();
+    let poster = fixture.start("poster").expect("start");
+    let session_id = poster.session_id.expect("session");
+    let resume = |slice_ref: &str| {
+        fixture
+            .db
+            .resume_pm_work_task(&format!("slice-{slice_ref}"))
+            .map(|_| ())
+    };
+    fixture
+        .db
+        .set_session_archived(&session_id, true)
+        .expect("archive session");
+    assert_eq!(
+        code_of(&resume("poster").expect_err("archived session")),
+        "work_session_archived"
+    );
+    fixture
+        .db
+        .set_session_archived(&session_id, false)
+        .expect("restore session");
+    resume("poster").expect("resume");
+
+    fixture.db.archive_project("proj-a").expect("archive");
+    for refused in [
+        fixture.start("copy").map(|_| ()),
+        fixture.db.claim_pm_work_run("slice-app", &[]).map(|_| ()),
+        resume("poster"),
+    ] {
+        assert_eq!(
+            code_of(&refused.expect_err("archived project")),
+            "project_archived"
+        );
+    }
+}

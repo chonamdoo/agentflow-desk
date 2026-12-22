@@ -9,9 +9,9 @@ use std::time::Duration;
 use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::{
     ClaimOutboundSendInput, ConnectorRuntimePatch, ConnectorRuntimeRecord,
-    CreateOutboundSendApprovalInput, DbError, DeskDb, OutboundSendPreviewData, WorkSendOutcome,
-    compute_outbound_send_payload_sha256, default_transport_mode_for_kind, is_valid_connector_id,
-    millis_to_iso_utc,
+    CreateOutboundSendApprovalInput, DbError, DeskDb, OutboundSendPreviewData, WorkRequest,
+    WorkSendOutcome, compute_outbound_send_payload_sha256, default_transport_mode_for_kind,
+    is_valid_connector_id, millis_to_iso_utc,
 };
 use bytes::Bytes;
 use http::StatusCode;
@@ -2846,6 +2846,7 @@ pub async fn handle_connector_send_execute(
         bot_id,
         run_id,
         policy_epoch,
+        estop_epoch: None,
     };
     let host_mode = || ctx.host_state.current_mode();
     match deliver_outbound_send(ctx.db, ctx, &host_mode, &rec, &preview, claim).await {
@@ -2875,6 +2876,7 @@ struct OutboundClaim {
     bot_id: String,
     run_id: String,
     policy_epoch: i64,
+    estop_epoch: Option<i64>,
 }
 
 struct OutboundDelivery {
@@ -3005,6 +3007,7 @@ async fn deliver_outbound_send(
         bot_id: claim.bot_id,
         run_id: claim.run_id,
         policy_epoch: claim.policy_epoch,
+        estop_epoch: claim.estop_epoch,
         payload_sha256: compute_outbound_send_payload_sha256(preview),
         effect_id: effect_id.clone(),
     };
@@ -3092,10 +3095,9 @@ pub(crate) async fn send_approved_work_message(
     db: &Arc<DeskDb>,
     state: &Arc<Batch3State>,
     data_dir: &Path,
-    request_id: &str,
-    content: &Value,
+    request: &WorkRequest,
 ) -> WorkSendOutcome {
-    let failure = match try_work_message(db, state, data_dir, request_id, content).await {
+    let failure = match try_work_message(db, state, data_dir, request).await {
         Ok(_) => return WorkSendOutcome::Sent,
         Err(failure) => failure,
     };
@@ -3112,9 +3114,16 @@ async fn try_work_message(
     db: &Arc<DeskDb>,
     state: &Arc<Batch3State>,
     data_dir: &Path,
-    request_id: &str,
-    content: &Value,
+    request: &WorkRequest,
 ) -> Result<OutboundDelivery, OutboundFailure> {
+    let content = &request.content;
+    let Some(approved_epoch) = request.approved_epoch else {
+        return Err(OutboundFailure::not_sent(
+            StatusCode::CONFLICT,
+            "approval_not_approved",
+            "This send has no owner approval",
+        ));
+    };
     let host_mode = || state.current_host_mode();
     let refused = |err| OutboundFailure::db(OutboundOutcome::NotSent, err);
     if let Some((code, message)) = connector_gate_block(db, &host_mode)
@@ -3129,7 +3138,7 @@ async fn try_work_message(
     }
     let text = |key: &str| content[key].as_str().unwrap_or_default().to_string();
     let (connector_id, bot_id) = (text("connectorId"), text("botId"));
-    let run_id = request_id.to_string();
+    let run_id = request.id.clone();
     let lookup = connector_id.clone();
     let rec = run_db(db, move |db| {
         if db.is_personal_connector(&lookup)? {
@@ -3193,6 +3202,7 @@ async fn try_work_message(
                     bot_id: approval.bot_id,
                     run_id,
                     policy_epoch: approval.policy_epoch,
+                    estop_epoch: Some(approved_epoch),
                 },
             )
             .await
