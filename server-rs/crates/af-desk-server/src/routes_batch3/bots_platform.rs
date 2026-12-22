@@ -5118,68 +5118,30 @@ pub async fn handle(
             let actor = ctx.actor.trim().to_string();
             let direct_api = Arc::clone(&ctx.state.direct_api);
             let data_dir = ctx.data_dir.to_path_buf();
-            let raw_runtime = raw.to_string();
             let res = run_db(ctx.db, move |db| {
                 use af_desk_db::direct_api_binding::DirectApiBindingStore;
                 let auth = af_desk_db::DeskDb::owner_authorization(&actor)?;
-                let has_only_allowed_keys = body.as_object().is_some_and(|obj| {
-                    obj.keys().all(|key| {
-                        matches!(
-                            key.as_str(),
-                            "bindingId" | "harness" | "model" | "authMode" | "accountId"
-                        )
-                    })
-                });
-                let auth_mode_ok = body
-                    .get("authMode")
-                    .and_then(Value::as_str)
-                    .is_some_and(|m| m.trim() == "vault_ref");
-                let binding_id_ok = match body.get("bindingId") {
-                    None => true,
-                    Some(Value::String(raw_bid)) => raw_bid.trim() == bid.trim(),
-                    Some(_) => false,
-                };
-                let explicit_model = body
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
-                let account_id_opt = body
-                    .get("accountId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if has_only_allowed_keys
-                    && auth_mode_ok
-                    && binding_id_ok
-                    && let Some(canonical_runtime) =
-                        af_desk_db::direct_api_binding::canonical_direct_api_harness(&raw_runtime)
-                    && let Some(account_id) = account_id_opt
-                    && db.get_provider_account(account_id).is_ok()
+                let checked = db.check_direct_api_binding(&bid, &body)?;
+                let canonical_runtime = checked["harness"].as_str().unwrap_or_default();
+                let account_id = checked["accountId"].as_str().unwrap_or_default();
+                let model = checked["model"].as_str().unwrap_or_default();
+                if !direct_api.is_account_ready(
+                    db,
+                    &data_dir,
+                    canonical_runtime,
+                    Some(account_id),
+                    direct_api.keystore(),
+                ) {
+                    return Err(af_desk_db::DbError::Conflict {
+                        code: "account_unavailable",
+                        message: "Direct API account credential is missing or does not match the registered key".to_string(),
+                    });
+                }
+                if let Some(runtime) =
+                    crate::direct_api::DirectApiRuntime::from_harness(canonical_runtime)
+                    && let Err(err) = direct_api.verified_rates(runtime, model)
                 {
-                    if !direct_api.is_account_ready(
-                        db,
-                        &data_dir,
-                        canonical_runtime,
-                        Some(account_id),
-                        direct_api.keystore(),
-                    ) {
-                        return Err(af_desk_db::DbError::Conflict {
-                            code: "account_unavailable",
-                            message: "Direct API account credential is missing or does not match the registered key".to_string(),
-                        });
-                    }
-                    if let Some(model) = explicit_model
-                        && af_desk_db::direct_api_binding::direct_api_host_allowed(
-                            Some(&data_dir),
-                            canonical_runtime,
-                        )
-                        && let Some(runtime) =
-                            crate::direct_api::DirectApiRuntime::from_harness(canonical_runtime)
-                        && let Err(err) = direct_api.verified_rates(runtime, model)
-                    {
-                        return Ok(Err(err));
-                    }
+                    return Ok(Err(err));
                 }
                 db.upsert_verified_direct_api_binding(&bid, &body, &auth)
                     .map(Ok)
@@ -6204,7 +6166,43 @@ async fn handle_bot_subroute(
                     || body.get("input").and_then(|v| v.get("effort")).is_some())
             {
                 let bid_lookup = bot_id.clone();
+                let direct_api_effort = Arc::clone(&ctx.state.direct_api);
+                let data_dir_effort = ctx.data_dir.to_path_buf();
                 let resolved_pair = match run_db(ctx.db, move |db| {
+                    let probe_data = direct_api_effort.probe_snapshot(
+                        Some(db),
+                        Some(&data_dir_effort),
+                        Some(direct_api_effort.keystore()),
+                    );
+                    let probe = crate::capability::ProbeCtx::default().with_direct_api(probe_data);
+                    match crate::bot_chat_runner::direct_api_selection_gate_with_probe(
+                        db,
+                        &bid_lookup,
+                        None,
+                        &probe,
+                    )? {
+                        crate::bot_chat_runner::BotSelectionGate::DirectApi(_) => {
+                            return Ok(None);
+                        }
+                        crate::bot_chat_runner::BotSelectionGate::InstalledConflict => {
+                            return Err(crate::bot_chat_runner::binding_selection_conflict_error());
+                        }
+                        crate::bot_chat_runner::BotSelectionGate::Unavailable(
+                            capability,
+                            reason,
+                        ) => {
+                            return Err(af_desk_db::DbError::CapabilityUnavailable {
+                                capability,
+                                reason,
+                                message: format!(
+                                    "Direct API runtime {} is unavailable ({})",
+                                    capability.id(),
+                                    reason.as_str()
+                                ),
+                            });
+                        }
+                        crate::bot_chat_runner::BotSelectionGate::Unchanged => {}
+                    }
                     match crate::bot_chat_runner::resolve_bot_provider(db, &bid_lookup) {
                         Ok((provider, model, _)) => Ok(Some((provider, model))),
                         Err(af_desk_db::DbError::Conflict {

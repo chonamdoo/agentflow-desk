@@ -1065,6 +1065,48 @@ async fn t8_direct_api_runtime_capabilities_track_dependencies_and_vault() {
         h.server.set_test_direct_api_runtime_enabled(runtime, true);
     }
     let items = h.snapshot_items().await;
+    assert_eq!(
+        items["providers.anthropic_messages"],
+        json!({ "state": "unavailable", "reason": "disabled" })
+    );
+    assert_eq!(
+        items["providers.openai_responses"],
+        json!({ "state": "available" })
+    );
+    assert_eq!(
+        items["providers.google_generate_content"],
+        json!({ "state": "available" })
+    );
+    let test_rates = af_desk_db::DirectApiTokenRates {
+        rate_revision: 1,
+        input_micro_usd_per_m: 1_000_000,
+        cache_read_micro_usd_per_m: 100_000,
+        cache_write_micro_usd_per_m: 1_000_000,
+        output_micro_usd_per_m: 2_000_000,
+        reasoning_micro_usd_per_m: 2_000_000,
+    };
+    let catalog: af_desk_server::direct_api::StaticDirectApiPricingCatalog = [
+        (
+            af_desk_server::direct_api::DirectApiRuntime::AnthropicMessages,
+            "claude-cap-test".to_string(),
+            test_rates,
+        ),
+        (
+            af_desk_server::direct_api::DirectApiRuntime::OpenaiResponses,
+            "gpt-5".to_string(),
+            test_rates,
+        ),
+        (
+            af_desk_server::direct_api::DirectApiRuntime::GoogleGenerateContent,
+            "gemini-2.5-flash".to_string(),
+            test_rates,
+        ),
+    ]
+    .into_iter()
+    .collect();
+    h.server
+        .set_test_direct_api_pricing(std::sync::Arc::new(catalog));
+    let items = h.snapshot_items().await;
     for id in [
         "providers.anthropic_messages",
         "providers.openai_responses",

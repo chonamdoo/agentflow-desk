@@ -443,11 +443,7 @@ fn db_code(err: &af_desk_db::DbError) -> &'static str {
             capability, reason, ..
         } => {
             assert_eq!(capability.id(), "providers.openai_responses");
-            assert!(
-                matches!(reason.as_str(), "disabled" | "missing_dependency"),
-                "unexpected reason: {}",
-                reason.as_str()
-            );
+            assert_eq!(reason.as_str(), "disabled");
             "capability_unavailable"
         }
         af_desk_db::DbError::Conflict { code, .. }
@@ -483,7 +479,7 @@ fn p18_direct_binding_with_empty_preference_never_falls_back_to_the_default_cli(
             ..
         }) => {
             assert_eq!(capability.id(), "providers.openai_responses");
-            assert_eq!(reason.as_str(), "missing_dependency");
+            assert_eq!(reason.as_str(), "disabled");
         }
         other => panic!("expected a 503 capability rejection, got {other:?}"),
     }
@@ -1978,6 +1974,38 @@ async fn direct_api_binding_rejects_missing_or_mismatched_vault_key() {
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{resp}");
     assert_eq!(resp["error"]["code"], "account_unavailable", "{resp}");
+    let (status, resp) = srv
+        .send(
+            "PUT",
+            "/api/bots/provider-bindings/bind-vault-default-model",
+            Some(&json!({
+                "harness": kind,
+                "accountId": account_id,
+                "model": "default",
+                "authMode": "vault_ref"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    assert_eq!(resp["error"]["code"], "direct_model_required", "{resp}");
+    let (status, resp) = srv
+        .send(
+            "PUT",
+            "/api/bots/provider-bindings/bind-vault-bad-shape",
+            Some(&json!({
+                "harness": kind,
+                "accountId": account_id,
+                "model": model,
+                "authMode": "vault_ref",
+                "endpoint": Value::Null
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    assert_eq!(
+        resp["error"]["code"], "direct_api_binding_invalid",
+        "{resp}"
+    );
     srv.shutdown();
 }
 
@@ -2093,7 +2121,7 @@ async fn policy_evaluate_denies_non_owner_actor_for_direct_api() {
 #[tokio::test]
 async fn direct_api_binding_policy_snapshot_and_execution_agree_on_pricing() {
     let fake = FakeProviderServer::start(vec![FakeStep::Json(final_text_payload(
-        DirectApiRuntime::AnthropicMessages,
+        DirectApiRuntime::OpenaiResponses,
         "never",
     ))])
     .await;
@@ -2116,15 +2144,31 @@ async fn direct_api_binding_policy_snapshot_and_execution_agree_on_pricing() {
         srv.state.direct_api.set_test_runtime_enabled(rt, true);
     }
 
+    let (st, snap_init) = srv.send("GET", "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK, "{snap_init}");
+    assert_eq!(
+        snap_init["capabilities"]["items"]["providers.anthropic_messages"],
+        json!({ "state": "unavailable", "reason": "disabled" })
+    );
+    let (st, anth_bind) = srv
+        .send(
+            "PUT",
+            "/api/bots/provider-bindings/bind-pa-anth-empty",
+            Some(&json!({
+                "harness": "anthropic-messages",
+                "accountId": "acc-pa-anth",
+                "model": "claude-sonnet-4-5",
+                "authMode": "vault_ref"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{anth_bind}");
+    assert_eq!(anth_bind["error"]["code"], "capability_unavailable");
+    assert_eq!(anth_bind["error"]["reason"], "disabled");
+
     let mut hosts = Vec::new();
     let mut allowlist = Vec::new();
     for (runtime, account_id, unpriced_model, cataloged_model) in [
-        (
-            DirectApiRuntime::AnthropicMessages,
-            "acc-pa-anth",
-            "claude-haiku-4-5",
-            "claude-sonnet-4-5",
-        ),
         (
             DirectApiRuntime::OpenaiResponses,
             "acc-pa-oai",
@@ -2279,14 +2323,14 @@ async fn direct_api_binding_policy_snapshot_and_execution_agree_on_pricing() {
         .send(
             "PUT",
             &format!("/api/bots/{bot_id}/binding"),
-            Some(&json!({ "bindingId": "bind-pa-ok-acc-pa-anth", "expectedBindingGeneration": binding_gen })),
+            Some(&json!({ "bindingId": "bind-pa-ok-acc-pa-oai", "expectedBindingGeneration": binding_gen })),
         )
         .await;
     assert_eq!(st, StatusCode::OK);
 
     let other_only: StaticDirectApiPricingCatalog = [(
-        DirectApiRuntime::AnthropicMessages,
-        "claude-other-only".to_string(),
+        DirectApiRuntime::OpenaiResponses,
+        "gpt-other-only".to_string(),
         e2e_rates(),
     )]
     .into_iter()
@@ -2296,7 +2340,7 @@ async fn direct_api_binding_policy_snapshot_and_execution_agree_on_pricing() {
     let (st, snap) = srv.send("GET", "/api/snapshot", None).await;
     assert_eq!(st, StatusCode::OK, "{snap}");
     assert_eq!(
-        snap["capabilities"]["items"]["providers.anthropic_messages"],
+        snap["capabilities"]["items"]["providers.openai_responses"],
         json!({ "state": "available" })
     );
     let (st, eval_after) = srv
@@ -2304,10 +2348,10 @@ async fn direct_api_binding_policy_snapshot_and_execution_agree_on_pricing() {
             "POST",
             "/api/policy/evaluate",
             Some(&json!({
-                "provider": "anthropic-messages",
+                "provider": "openai-responses",
                 "surface": "bot",
-                "model": "claude-sonnet-4-5",
-                "accountId": "acc-pa-anth"
+                "model": "gpt-5",
+                "accountId": "acc-pa-oai"
             })),
         )
         .await;
@@ -2322,7 +2366,7 @@ async fn direct_api_binding_policy_snapshot_and_execution_agree_on_pricing() {
         .send(
             "POST",
             &format!("/api/bots/{bot_id}/messages"),
-            Some(&json!({ "content": "should fail pricing", "clientMessageId": "cm-pa-exec" })),
+            Some(&json!({ "content": "should fail pricing", "effort": "low", "clientMessageId": "cm-pa-exec" })),
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{sent}");
@@ -2341,7 +2385,7 @@ async fn direct_api_binding_policy_snapshot_and_execution_agree_on_pricing() {
     let (st, snap_empty) = srv.send("GET", "/api/snapshot", None).await;
     assert_eq!(st, StatusCode::OK, "{snap_empty}");
     assert_eq!(
-        snap_empty["capabilities"]["items"]["providers.anthropic_messages"],
+        snap_empty["capabilities"]["items"]["providers.openai_responses"],
         json!({ "state": "unavailable", "reason": "disabled" })
     );
     let (st, eval_empty) = srv
@@ -2349,10 +2393,10 @@ async fn direct_api_binding_policy_snapshot_and_execution_agree_on_pricing() {
             "POST",
             "/api/policy/evaluate",
             Some(&json!({
-                "provider": "anthropic-messages",
+                "provider": "openai-responses",
                 "surface": "bot",
-                "model": "claude-sonnet-4-5",
-                "accountId": "acc-pa-anth"
+                "model": "gpt-5",
+                "accountId": "acc-pa-oai"
             })),
         )
         .await;

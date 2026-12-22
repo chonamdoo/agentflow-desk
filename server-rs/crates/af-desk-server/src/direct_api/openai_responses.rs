@@ -105,6 +105,7 @@ pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, Dire
         "model": model,
         "store": false,
         "stream": false,
+        "service_tier": "default",
         "max_output_tokens": request.max_output_tokens,
         "input": input_items,
     });
@@ -193,6 +194,13 @@ pub(crate) fn parse_response(
             "direct_api_provider_error",
             502,
             "OpenAI Responses returned failed status",
+        ));
+    }
+    if let Some(tier) = root.get("service_tier").filter(|v| !v.is_null())
+        && tier.as_str() != Some("default")
+    {
+        return Err(DirectApiError::invalid_response(
+            "Unexpected OpenAI service_tier in response",
         ));
     }
     let is_incomplete = status == Some("incomplete");

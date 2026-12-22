@@ -182,6 +182,35 @@ async fn direct_api_runtimes_close_at_capability_after_stop_and_provider_disable
         fx.server()
             .set_test_direct_api_runtime_enabled(runtime, true);
     }
+    let test_rates = af_desk_db::DirectApiTokenRates {
+        rate_revision: 1,
+        input_micro_usd_per_m: 1_000_000,
+        cache_read_micro_usd_per_m: 100_000,
+        cache_write_micro_usd_per_m: 1_000_000,
+        output_micro_usd_per_m: 2_000_000,
+        reasoning_micro_usd_per_m: 2_000_000,
+    };
+    let catalog: af_desk_server::direct_api::StaticDirectApiPricingCatalog = [
+        (
+            af_desk_server::direct_api::DirectApiRuntime::AnthropicMessages,
+            "claude-test-model".to_string(),
+            test_rates,
+        ),
+        (
+            af_desk_server::direct_api::DirectApiRuntime::OpenaiResponses,
+            "gpt-5".to_string(),
+            test_rates,
+        ),
+        (
+            af_desk_server::direct_api::DirectApiRuntime::GoogleGenerateContent,
+            "gemini-2.5-flash".to_string(),
+            test_rates,
+        ),
+    ]
+    .into_iter()
+    .collect();
+    fx.server()
+        .set_test_direct_api_pricing(std::sync::Arc::new(catalog));
     for (runtime, _) in DIRECT_API_RUNTIMES {
         for surface in ["session", "automation", "workflow", "room", "swarm"] {
             let (status, body) = evaluate_raw(&fx, runtime, surface).await;

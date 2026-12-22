@@ -621,15 +621,20 @@ fn direct_api_production_capabilities_fail_closed_without_probe_and_open_when_re
         DirectApiRuntime::OpenaiResponses,
         DirectApiRuntime::GoogleGenerateContent,
     ] {
+        let expected = if runtime == DirectApiRuntime::AnthropicMessages {
+            crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+        } else {
+            crate::capability::State::Unavailable(crate::capability::Reason::MissingDependency)
+        };
         assert_eq!(
             crate::capability::capability_state(runtime.capability(), &missing_dep_ctx),
-            crate::capability::State::Unavailable(crate::capability::Reason::MissingDependency)
+            expected,
+            "{runtime:?}"
         );
         state.set_test_runtime_enabled(runtime, false);
     }
     state.mark_boot_reconciled(true);
     state.refresh_schema_ready(&db);
-    use super::pricing::DirectApiPricingCatalog as _;
     let unapproved = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
     let unapproved_ctx = crate::capability::ProbeCtx::default().with_direct_api(unapproved);
     for runtime in [
@@ -643,6 +648,49 @@ fn direct_api_production_capabilities_fail_closed_without_probe_and_open_when_re
         );
         state.set_test_runtime_enabled(runtime, true);
     }
+    let default_ready = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
+    let default_ready_ctx = crate::capability::ProbeCtx::default().with_direct_api(default_ready);
+    assert_eq!(
+        crate::capability::capability_state(
+            DirectApiRuntime::AnthropicMessages.capability(),
+            &default_ready_ctx
+        ),
+        crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+    );
+    assert_eq!(
+        crate::capability::capability_state(
+            DirectApiRuntime::OpenaiResponses.capability(),
+            &default_ready_ctx
+        ),
+        crate::capability::State::Available
+    );
+    assert_eq!(
+        crate::capability::capability_state(
+            DirectApiRuntime::GoogleGenerateContent.capability(),
+            &default_ready_ctx
+        ),
+        crate::capability::State::Available
+    );
+    let test_catalog: StaticDirectApiPricingCatalog = [
+        (
+            DirectApiRuntime::AnthropicMessages,
+            "claude-test-model".to_string(),
+            test_rates(),
+        ),
+        (
+            DirectApiRuntime::OpenaiResponses,
+            "gpt-5".to_string(),
+            test_rates(),
+        ),
+        (
+            DirectApiRuntime::GoogleGenerateContent,
+            "gemini-2.5-flash".to_string(),
+            test_rates(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    state.set_test_pricing(Arc::new(test_catalog));
     let ready = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
     let ready_ctx = crate::capability::ProbeCtx::default().with_direct_api(ready);
     for runtime in [
@@ -650,18 +698,6 @@ fn direct_api_production_capabilities_fail_closed_without_probe_and_open_when_re
         DirectApiRuntime::OpenaiResponses,
         DirectApiRuntime::GoogleGenerateContent,
     ] {
-        assert!(
-            StaticDirectApiPricingCatalog::default_verified()
-                .lookup_rates(
-                    runtime,
-                    match runtime {
-                        DirectApiRuntime::AnthropicMessages => "claude-sonnet-4-5",
-                        DirectApiRuntime::OpenaiResponses => "gpt-5",
-                        DirectApiRuntime::GoogleGenerateContent => "gemini-2.5-flash",
-                    }
-                )
-                .is_some()
-        );
         assert_eq!(
             crate::capability::capability_state(runtime.capability(), &ready_ctx),
             crate::capability::State::Available
@@ -680,7 +716,26 @@ fn direct_api_production_capabilities_fail_closed_without_probe_and_open_when_re
             crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
         );
     }
-    state.set_test_pricing(Arc::new(StaticDirectApiPricingCatalog::default_verified()));
+    let test_catalog_again: StaticDirectApiPricingCatalog = [
+        (
+            DirectApiRuntime::AnthropicMessages,
+            "claude-test-model".to_string(),
+            test_rates(),
+        ),
+        (
+            DirectApiRuntime::OpenaiResponses,
+            "gpt-5".to_string(),
+            test_rates(),
+        ),
+        (
+            DirectApiRuntime::GoogleGenerateContent,
+            "gemini-2.5-flash".to_string(),
+            test_rates(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    state.set_test_pricing(Arc::new(test_catalog_again));
     state.set_test_runtime_enabled(DirectApiRuntime::OpenaiResponses, false);
     let one_off = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
     let one_off_ctx = crate::capability::ProbeCtx::default().with_direct_api(one_off);
@@ -2147,10 +2202,27 @@ fn backup_restore_sanitization_disables_direct_api_budgets() {
 }
 
 #[test]
+fn direct_api_production_approval_constants_are_all_false() {
+    assert!(!super::activation::ANTHROPIC_MESSAGES_APPROVED);
+    assert!(!super::activation::OPENAI_RESPONSES_APPROVED);
+    assert!(!super::activation::GOOGLE_GENERATE_CONTENT_APPROVED);
+}
+
+#[test]
 fn default_verified_drops_unsourced_and_tiered_models_and_covers_upper_bounds() {
     use super::pricing::DirectApiPricingCatalog as _;
 
     let catalog = StaticDirectApiPricingCatalog::default_verified();
+    assert!(
+        catalog
+            .lookup_rates(DirectApiRuntime::AnthropicMessages, "claude-sonnet-4-5")
+            .is_none(),
+        "retired claude-sonnet-4-5 must be excluded"
+    );
+    assert!(
+        !catalog.has_verified_rates(DirectApiRuntime::AnthropicMessages),
+        "anthropic catalog must stay empty and fail closed until an active priced model is proven"
+    );
     assert!(
         catalog
             .lookup_rates(DirectApiRuntime::GoogleGenerateContent, "gemini-2.5-pro")
@@ -2163,12 +2235,6 @@ fn default_verified_drops_unsourced_and_tiered_models_and_covers_upper_bounds() 
             .is_none(),
         "gpt-4.1 has no pricing source in the repo and must be excluded"
     );
-
-    let sonnet = catalog
-        .lookup_rates(DirectApiRuntime::AnthropicMessages, "claude-sonnet-4-5")
-        .expect("claude-sonnet-4-5 rates");
-    assert!(sonnet.cache_write_micro_usd_per_m >= sonnet.input_micro_usd_per_m * 2);
-    assert!(sonnet.reasoning_micro_usd_per_m >= sonnet.output_micro_usd_per_m);
 
     let gpt5 = catalog
         .lookup_rates(DirectApiRuntime::OpenaiResponses, "gpt-5")
@@ -2193,6 +2259,7 @@ fn default_verified_drops_unsourced_and_tiered_models_and_covers_upper_bounds() 
 fn lookup_verified_rates_rejects_missing_blank_and_invalid_rates() {
     let catalog = StaticDirectApiPricingCatalog::default_verified();
     for (runtime, model) in [
+        (DirectApiRuntime::AnthropicMessages, "claude-sonnet-4-5"),
         (DirectApiRuntime::GoogleGenerateContent, "gemini-2.5-pro"),
         (DirectApiRuntime::OpenaiResponses, "gpt-4.1"),
         (DirectApiRuntime::AnthropicMessages, "claude-haiku-4-5"),
@@ -2205,11 +2272,11 @@ fn lookup_verified_rates_rejects_missing_blank_and_invalid_rates() {
     }
     let ok = super::pricing::lookup_verified_rates(
         &catalog,
-        DirectApiRuntime::AnthropicMessages,
-        " claude-sonnet-4-5 ",
+        DirectApiRuntime::OpenaiResponses,
+        " gpt-5 ",
     )
     .expect("trimmed cataloged model must succeed");
-    assert_eq!(ok.cache_write_micro_usd_per_m, 6_000_000);
+    assert_eq!(ok.output_micro_usd_per_m, 10_000_000);
 
     let invalid_catalog: StaticDirectApiPricingCatalog = [(
         DirectApiRuntime::OpenaiResponses,
@@ -2233,4 +2300,84 @@ fn lookup_verified_rates_rejects_missing_blank_and_invalid_rates() {
     .expect_err("invalid rates must fail");
     assert_eq!(err.code(), af_desk_db::DIRECT_API_PRICING_UNAVAILABLE);
     assert_eq!(err.http_status(), 503);
+}
+
+#[test]
+fn service_tier_is_pinned_for_openai_and_rejected_when_mismatched() {
+    let req = DirectApiRequest {
+        model: "gpt-5".to_string(),
+        system: None,
+        messages: vec![DirectApiMessage::UserText("hello".to_string())],
+        tools: Vec::new(),
+        max_output_tokens: 64,
+        max_input_tokens: None,
+    };
+    let encoded: Value =
+        serde_json::from_slice(&super::openai_responses::encode_request(&req).unwrap())
+            .expect("json");
+    assert_eq!(encoded["service_tier"], "default");
+
+    let openai_default = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "status": "completed",
+            "service_tier": "default",
+            "output": [{
+                "type": "message",
+                "content": [{ "type": "output_text", "text": "ok" }]
+            }],
+            "usage": { "input_tokens": 10, "output_tokens": 5 }
+        }))
+        .expect("json"),
+    };
+    assert!(super::openai_responses::parse_response(&openai_default).is_ok());
+
+    let openai_priority = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "status": "completed",
+            "service_tier": "priority",
+            "output": [{
+                "type": "message",
+                "content": [{ "type": "output_text", "text": "fast" }]
+            }],
+            "usage": { "input_tokens": 10, "output_tokens": 5 }
+        }))
+        .expect("json"),
+    };
+    let err = super::openai_responses::parse_response(&openai_priority)
+        .expect_err("priority service_tier must be rejected");
+    assert_eq!(err.code(), "direct_api_invalid_response");
+
+    let anthropic_standard = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "stop_reason": "end_turn",
+            "content": [{ "type": "text", "text": "ok" }],
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "service_tier": "standard"
+            }
+        }))
+        .expect("json"),
+    };
+    assert!(super::anthropic_messages::parse_response(&anthropic_standard).is_ok());
+
+    let anthropic_priority = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "stop_reason": "end_turn",
+            "content": [{ "type": "text", "text": "fast" }],
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "service_tier": "priority"
+            }
+        }))
+        .expect("json"),
+    };
+    let err = super::anthropic_messages::parse_response(&anthropic_priority)
+        .expect_err("non-standard Anthropic service_tier must be rejected");
+    assert_eq!(err.code(), "direct_api_invalid_response");
 }

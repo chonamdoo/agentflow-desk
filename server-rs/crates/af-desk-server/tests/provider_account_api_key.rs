@@ -1766,6 +1766,24 @@ async fn direct_api_accounts_probe_checks_only_keystore_readiness() {
     let srv = TestServer::start("direct-probe-ready", |_| {}).await;
     let (status, resp) = create_direct(&srv, "ready-probe", DIRECT_KEY_A).await;
     assert_eq!(status, StatusCode::CREATED, "{resp}");
+    let (status, resp) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts/ready-probe/probe",
+            Some(&json!({"refresh": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{resp}");
+    assert_eq!(resp["error"]["code"], "capability_unavailable", "{resp}");
+    assert_eq!(
+        resp["error"]["capability"], "providers.openai_responses",
+        "{resp}"
+    );
+    assert_eq!(resp["error"]["reason"], "disabled", "{resp}");
+    srv.state.direct_api.set_test_runtime_enabled(
+        af_desk_server::direct_api::DirectApiRuntime::OpenaiResponses,
+        true,
+    );
     let reads_before = srv.keystore.operation_counts().0;
     let (status, resp) = srv
         .send(

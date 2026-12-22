@@ -24,18 +24,6 @@ impl StaticDirectApiPricingCatalog {
     pub fn default_verified() -> Self {
         [
             (
-                DirectApiRuntime::AnthropicMessages,
-                "claude-sonnet-4-5".to_string(),
-                DirectApiTokenRates {
-                    rate_revision: 2,
-                    input_micro_usd_per_m: 3_000_000,
-                    cache_read_micro_usd_per_m: 300_000,
-                    cache_write_micro_usd_per_m: 6_000_000,
-                    output_micro_usd_per_m: 15_000_000,
-                    reasoning_micro_usd_per_m: 15_000_000,
-                },
-            ),
-            (
                 DirectApiRuntime::OpenaiResponses,
                 "gpt-5".to_string(),
                 DirectApiTokenRates {

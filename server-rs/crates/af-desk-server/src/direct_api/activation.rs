@@ -22,12 +22,9 @@ use crate::capability::{Capability, DirectApiCapabilityProbe, ProbeCtx, Reason, 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-#[cfg(not(any(test, feature = "test-support")))]
-const ANTHROPIC_MESSAGES_APPROVED: bool = false;
-#[cfg(not(any(test, feature = "test-support")))]
-const OPENAI_RESPONSES_APPROVED: bool = false;
-#[cfg(not(any(test, feature = "test-support")))]
-const GOOGLE_GENERATE_CONTENT_APPROVED: bool = false;
+pub(crate) const ANTHROPIC_MESSAGES_APPROVED: bool = false;
+pub(crate) const OPENAI_RESPONSES_APPROVED: bool = false;
+pub(crate) const GOOGLE_GENERATE_CONTENT_APPROVED: bool = false;
 
 pub struct DirectApiRuntimeState {
     boot_reconciled: AtomicBool,
@@ -56,6 +53,20 @@ impl Default for DirectApiRuntimeState {
         )
         .ok()
         .map(|t| Arc::new(t) as Arc<dyn DirectApiTransport>);
+        #[cfg(any(test, feature = "test-support"))]
+        let approved_runtimes = {
+            let mut set = HashSet::new();
+            if ANTHROPIC_MESSAGES_APPROVED {
+                set.insert(DirectApiRuntime::AnthropicMessages);
+            }
+            if OPENAI_RESPONSES_APPROVED {
+                set.insert(DirectApiRuntime::OpenaiResponses);
+            }
+            if GOOGLE_GENERATE_CONTENT_APPROVED {
+                set.insert(DirectApiRuntime::GoogleGenerateContent);
+            }
+            set
+        };
         Self {
             boot_reconciled: AtomicBool::new(false),
             schema_ready: AtomicBool::new(false),
@@ -68,7 +79,7 @@ impl Default for DirectApiRuntimeState {
             #[cfg(any(test, feature = "test-support"))]
             key_provider_override: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
-            approved_runtimes: Mutex::new(HashSet::new()),
+            approved_runtimes: Mutex::new(approved_runtimes),
             #[cfg(any(test, feature = "test-support"))]
             vault_accessible_override: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]

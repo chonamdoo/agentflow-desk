@@ -492,7 +492,7 @@ pub(super) const ROWS: &[Row] = &[
 
 fn direct_api_state(probe: &ProbeCtx<'_>, runtime_id: &str) -> State {
     let Some(data) = probe.direct_api_probe() else {
-        return State::Unavailable(Reason::MissingDependency);
+        return State::Unavailable(Reason::Disabled);
     };
     let (impl_ready, pricing_ready, approved) = match runtime_id {
         "anthropic-messages" => (
