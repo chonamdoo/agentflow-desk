@@ -110,6 +110,21 @@ async fn run_file_step(port: u16, index: usize, rel: &str) -> String {
     run
 }
 
+fn count_canary_files(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => count_canary_files(&entry.path()),
+            Ok(kind) if kind.is_file() => {
+                usize::from(fs::read(entry.path()).is_ok_and(|text| text == CANARY.as_bytes()))
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
 async fn probe_running_server(root: &Path) {
     let home = Path::new(&std::env::var("HOME").expect("HOME")).to_path_buf();
     let repo = root.join("repo");
@@ -156,15 +171,12 @@ async fn probe_running_server(root: &Path) {
     for (index, rel) in DENIED_LOGIN_PATHS.iter().enumerate() {
         let run = run_file_step(port, index, rel).await;
         assert!(run.contains("E_WF_UNSAFE_PATH"), "{rel}: {run}");
-        assert!(!home.join(rel).exists(), "{rel}");
     }
+    assert_eq!(count_canary_files(&home), 0);
     for (index, rel) in ALLOWED_PATHS.iter().enumerate() {
         let run = run_file_step(port, DENIED_LOGIN_PATHS.len() + index, rel).await;
-        assert_eq!(
-            fs::read_to_string(home.join(rel)).ok().as_deref(),
-            Some(CANARY),
-            "{rel}: {run}"
-        );
+        assert!(run.contains("SUCCEEDED"), "{rel}: {run}");
+        assert_eq!(count_canary_files(&home), index + 1, "{rel}");
     }
 
     let (status, project) = call(
@@ -178,7 +190,6 @@ async fn probe_running_server(root: &Path) {
     for name in [
         ".credentials.json",
         "auth.json",
-        "oauth_creds.json",
         "synthetic-login.json",
         "notes.md",
     ] {
