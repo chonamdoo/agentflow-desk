@@ -17,7 +17,7 @@ final class SubagentStopRealServerTests: XCTestCase {
             .deletingLastPathComponent()
     }
 
-    private static func requestJSON(
+    static func requestJSON(
         method: String,
         url: URL,
         token: String?,
@@ -38,7 +38,7 @@ final class SubagentStopRealServerTests: XCTestCase {
         return (status, obj)
     }
 
-    private static func pairMobileToken(
+    static func pairMobileToken(
         baseURL: URL,
         ownerToken: String,
         scope: String,

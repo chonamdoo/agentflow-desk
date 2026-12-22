@@ -182,11 +182,12 @@ public struct ProjectSessionView: View {
                 let choiceBlocked = disconnected || sessionScope == nil || choiceSession?.isArchived == true || choiceTurnInFlight || state.isSending || state.isAwaitingReply
                 let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
                 ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
-                    let isLatest = offset == lastAssistantOffset && !state.messages[(offset + 1)...].contains { $0.role == .user }
+                    let isLatest = offset == lastAssistantOffset && !state.messages[(offset + 1)...].contains { $0.role == .user && $0.delivery == .sent }
                     messageCard(
                         message,
                         palette: palette,
-                        canChoose: isLatest && canCompose && !choiceBlocked
+                        canChoose: isLatest && canCompose && !choiceBlocked,
+                        draft: canCompose && choiceSession?.isArchived != true && !state.isSending ? state.composerText : nil
                     )
                 }
 
@@ -207,8 +208,8 @@ public struct ProjectSessionView: View {
                     .agentFlowCard()
                 } else if isTurnInFlight {
                     TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                        let fallbackStart = state.messages.last?.role == .user
-                            ? state.messages.last?.createdAt
+                        let fallbackStart = state.messages.lastSent?.role == .user
+                            ? state.messages.lastSent?.createdAt
                             : nil
                         let start = state.turnStartedAt ?? fallbackStart ?? context.date
                         let secs = max(0, Int(context.date.timeIntervalSince(start)))
@@ -379,10 +380,9 @@ public struct ProjectSessionView: View {
     }
 
     @ViewBuilder
-    private func messageCard(_ message: ProjectSessionMessage, palette: AgentFlowPalette, canChoose: Bool) -> some View {
+    private func messageCard(_ message: ProjectSessionMessage, palette: AgentFlowPalette, canChoose: Bool, draft: String?) -> some View {
         if message.role == .user {
-            HStack {
-                Spacer(minLength: AgentFlowSpace.u7)
+            VStack(alignment: .trailing, spacing: AgentFlowSpace.u1) {
                 Text(message.content)
                     .font(AgentFlowFont.ui)
                     .foregroundStyle(palette.fg)
@@ -397,7 +397,24 @@ public struct ProjectSessionView: View {
                         RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
                             .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
                     )
+                if let notice = message.unsentNotice {
+                    Text(notice)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityIdentifier("message-unsent-" + message.id)
+                }
+                if let draft, let unsent = message.returnableText {
+                    Button("입력창에 넣기") {
+                        store.send(.updateComposer(ProjectSessionMessage.returnedDraft(draft, unsent: unsent)))
+                        composerFocused = true
+                    }
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityIdentifier("message-return-" + message.id)
+                }
             }
+            .padding(.leading, AgentFlowSpace.u7)
+            .frame(maxWidth: .infinity, alignment: .trailing)
         } else if message.isError {
             RefusalNoticeBanner(title: "실행 오류", detail: message.content)
         } else {
