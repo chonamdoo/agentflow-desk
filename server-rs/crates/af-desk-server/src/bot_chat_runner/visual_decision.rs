@@ -44,8 +44,9 @@ pub(crate) fn supported_subscription(model: &ChatTurnModel) -> bool {
 
 impl DecisionFormat {
     fn new(provider: &str, dir: &Path) -> Result<Self, CliTurnError> {
-        match SupportedProvider::from_id(provider).map_err(|_| unsupported())? {
-            SupportedProvider::Codex => {
+        let provider = SupportedProvider::from_id(provider).map_err(|_| unsupported())?;
+        match provider.stream_dialect() {
+            Some(StreamDialect::CodexJsonl) => {
                 let path = dir.join(format!("choice-{}.json", uuid::Uuid::new_v4()));
                 let error = |_| {
                     CliTurnError::new("decision_schema_failed", "선택 형식을 준비할 수 없습니다.")
@@ -55,8 +56,8 @@ impl DecisionFormat {
                 file.write_all(SCHEMA.as_bytes()).map_err(error)?;
                 Ok(format)
             }
-            SupportedProvider::Claude => Ok(Self::ValidatedText),
-            SupportedProvider::Agy => Err(unsupported()),
+            Some(StreamDialect::ClaudeStreamJson) => Ok(Self::ValidatedText),
+            None => Err(unsupported()),
         }
     }
 

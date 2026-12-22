@@ -4756,13 +4756,18 @@ fn ensure_initial_provider_policy_seeded_on_conn(
     announce: SeedAnnounce,
 ) -> Result<crate::settings::ProviderPolicySeed, DbError> {
     let mut base = try_read_persisted_settings_json(data_dir)?;
+    let disabled = disabled_providers_from_settings(&base);
     if crate::settings::read_provider_allowlist(&base).is_some() {
+        let (changed, truncated) =
+            enroll_new_providers_on_conn(tx, data_dir, &mut base, &disabled)?;
+        if changed {
+            persist_seeded_settings_on_conn(tx, data_dir, &base, announce)?;
+        }
         return Ok(crate::settings::ProviderPolicySeed {
             settings: base,
-            truncated: Vec::new(),
+            truncated,
         });
     }
-    let disabled = disabled_providers_from_settings(&base);
     let (models_by_provider, accounts_by_provider) =
         collect_seed_models_and_accounts_on_conn(tx, data_dir, &base);
     let mut groups = Vec::new();
@@ -4787,16 +4792,100 @@ fn ensure_initial_provider_policy_seeded_on_conn(
         providers.insert("allowlist".to_string(), val);
     }
     crate::settings::normalize_provider_policy_in_place(&mut base);
-    match announce {
-        SeedAnnounce::Event => persist_settings_on_conn(tx, data_dir, &base)?,
-        SeedAnnounce::Silent => {
-            write_atomic_json_file(&data_dir.join("settings.json"), &base, true)?;
-        }
-    }
+    write_allowlist_seed_record_on_conn(tx, crate::settings::TRANSIT_PROVIDER_IDS)?;
+    persist_seeded_settings_on_conn(tx, data_dir, &base, announce)?;
     Ok(crate::settings::ProviderPolicySeed {
         settings: base,
         truncated,
     })
+}
+
+fn persist_seeded_settings_on_conn(
+    tx: &Connection,
+    data_dir: &Path,
+    settings: &Value,
+    announce: SeedAnnounce,
+) -> Result<(), DbError> {
+    match announce {
+        SeedAnnounce::Event => persist_settings_on_conn(tx, data_dir, settings),
+        SeedAnnounce::Silent => {
+            write_atomic_json_file(&data_dir.join("settings.json"), settings, true)
+        }
+    }
+}
+
+const ALLOWLIST_SEED_RECORD_KEY: &str = "provider_allowlist_seeded";
+
+fn read_allowlist_seed_record_on_conn(conn: &Connection) -> Result<BTreeSet<String>, DbError> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+            [ALLOWLIST_SEED_RECORD_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match stored {
+        Some(raw) => Ok(serde_json::from_str(&raw)?),
+        None => Ok(af_protocol::providers::ALLOWLIST_PREDATES_SEED_RECORD_IDS
+            .iter()
+            .map(ToString::to_string)
+            .collect()),
+    }
+}
+
+fn write_allowlist_seed_record_on_conn<S: AsRef<str>>(
+    conn: &Connection,
+    providers: impl IntoIterator<Item = S>,
+) -> Result<(), DbError> {
+    let ids: BTreeSet<String> = providers
+        .into_iter()
+        .map(|id| id.as_ref().to_string())
+        .collect();
+    set_policy_flag_on_tx(
+        conn,
+        ALLOWLIST_SEED_RECORD_KEY,
+        &serde_json::to_string(&ids)?,
+        Utc::now().timestamp_millis(),
+    )
+}
+
+fn enroll_new_providers_on_conn(
+    tx: &Connection,
+    data_dir: &Path,
+    settings: &mut Value,
+    disabled: &[String],
+) -> Result<(bool, Vec<crate::settings::ProviderAllowlistTruncation>), DbError> {
+    let mut seeded = read_allowlist_seed_record_on_conn(tx)?;
+    let recorded = seeded.len();
+    let unseeded: Vec<&str> = crate::settings::TRANSIT_PROVIDER_IDS
+        .iter()
+        .copied()
+        .filter(|id| !seeded.contains(*id))
+        .collect();
+    if unseeded.is_empty() {
+        return Ok((false, Vec::new()));
+    }
+    let (models, accounts) = collect_seed_models_and_accounts_on_conn(tx, data_dir, settings);
+    let mut changed = false;
+    let mut truncated = Vec::new();
+    for id in unseeded {
+        if !crate::settings::is_provider_disabled(id, disabled) {
+            let group = provider_allowlist_group(id, &models[id], &accounts[id]);
+            let (added, cut) = append_allowlist_groups(settings, vec![group]);
+            changed |= added;
+            truncated.extend(cut);
+            let enrolled = crate::settings::read_provider_allowlist(settings)
+                .is_some_and(|entries| entries.iter().any(|entry| entry.provider == id));
+            if !enrolled {
+                continue;
+            }
+        }
+        seeded.insert(id.to_string());
+    }
+    if seeded.len() > recorded {
+        write_allowlist_seed_record_on_conn(tx, &seeded)?;
+    }
+    Ok((changed, truncated))
 }
 
 fn bump_provider_account_key_generation_on_conn(
@@ -5019,6 +5108,9 @@ fn apply_settings_patch_on_conn_with_reply_style(
                 .into_iter()
                 .map(|p| provider_allowlist_group(p, &models[p], &accounts[p]))
                 .collect();
+            if crate::settings::read_provider_allowlist(&base).is_none() {
+                write_allowlist_seed_record_on_conn(tx, crate::settings::TRANSIT_PROVIDER_IDS)?;
+            }
             let (_, truncated) = append_allowlist_groups(&mut base, groups);
             log_allowlist_truncation("owner_provider_enable", &truncated);
         }

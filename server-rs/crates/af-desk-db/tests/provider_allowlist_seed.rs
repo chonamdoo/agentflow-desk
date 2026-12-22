@@ -9,6 +9,7 @@ use af_desk_db::{
     DeskDb, PROVIDER_ALLOWLIST_MAX_ENTRIES, ProviderAllowlistEntry, ProviderAllowlistTruncation,
     fair_share_provider_allowlist, read_provider_allowlist,
 };
+use af_protocol::providers::{AllowlistEnrollment, ProviderId};
 use serde_json::{Value, json};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -356,4 +357,188 @@ fn fair_share_splits_the_cap_evenly_and_reports_each_truncated_provider() {
         fair_share_provider_allowlist(vec![("codex".to_string(), entries("codex", 3))], 12);
     assert_eq!(all, entries("codex", 3));
     assert!(none.is_empty());
+}
+
+fn seed_record(db: &DeskDb) -> Vec<String> {
+    let raw: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT value FROM desk_flags WHERE key = 'provider_allowlist_seeded'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("seed record");
+    serde_json::from_str(&raw).expect("seed record JSON")
+}
+
+fn forget_provider_was_seeded(db: &DeskDb, provider: &str) {
+    let rest: Vec<String> = seed_record(db)
+        .into_iter()
+        .filter(|id| id != provider)
+        .collect();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE desk_flags SET value = ?1 WHERE key = 'provider_allowlist_seeded'",
+            [json!(rest).to_string()],
+        )?;
+        Ok(())
+    })
+    .expect("rewrite seed record");
+}
+
+fn remove_provider_from_allowlist(db: &DeskDb, dir: &Path, provider: &str) {
+    let kept: Vec<ProviderAllowlistEntry> = seeded_allowlist(dir)
+        .into_iter()
+        .filter(|entry| entry.provider != provider)
+        .collect();
+    db.patch_settings_json_for_actor(
+        dir,
+        &json!({"providers":{"allowlist": kept}}),
+        af_desk_db::SettingsWriter::LocalOwner,
+    )
+    .expect("owner edits allowlist");
+}
+
+fn allows(dir: &Path, provider: &str) -> bool {
+    seeded_allowlist(dir)
+        .iter()
+        .any(|entry| entry.provider == provider)
+}
+
+#[test]
+fn boot_fills_each_newly_registered_provider_once_and_respects_a_later_removal() {
+    for provider in ProviderId::ALL.iter().map(|p| p.id()) {
+        let dir = temp_dir("fill-once");
+        let db = open_db(&dir);
+        db.seed_initial_provider_policy_before_clients(&dir)
+            .expect("first boot");
+        remove_provider_from_allowlist(&db, &dir, provider);
+        db.seed_initial_provider_policy_before_clients(&dir)
+            .expect("reboot after removal");
+        assert!(!allows(&dir, provider), "{provider} came back");
+
+        forget_provider_was_seeded(&db, provider);
+        let others_before = seeded_allowlist(&dir);
+        db.seed_initial_provider_policy_before_clients(&dir)
+            .expect("boot that first sees the provider");
+        assert!(allows(&dir, provider), "{provider} was not filled");
+        let others_after: Vec<ProviderAllowlistEntry> = seeded_allowlist(&dir)
+            .into_iter()
+            .filter(|entry| entry.provider != provider)
+            .collect();
+        assert_eq!(others_after, others_before);
+
+        remove_provider_from_allowlist(&db, &dir, provider);
+        db.seed_initial_provider_policy_before_clients(&dir)
+            .expect("reboot after second removal");
+        assert!(!allows(&dir, provider), "{provider} was filled twice");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn boot_does_not_fill_a_disabled_new_provider_until_the_owner_enables_it() {
+    let dir = temp_dir("fill-disabled");
+    let db = open_db(&dir);
+    db.seed_initial_provider_policy_before_clients(&dir)
+        .expect("first boot");
+    remove_provider_from_allowlist(&db, &dir, "codex");
+    db.patch_settings_json_for_actor(
+        &dir,
+        &json!({"providers":{"disabled":["codex"]}}),
+        af_desk_db::SettingsWriter::LocalOwner,
+    )
+    .expect("disable");
+    forget_provider_was_seeded(&db, "codex");
+    db.seed_initial_provider_policy_before_clients(&dir)
+        .expect("reboot");
+    assert!(!allows(&dir, "codex"));
+    db.patch_settings_json_for_actor(
+        &dir,
+        &json!({"providers":{"disabled":[]}}),
+        af_desk_db::SettingsWriter::LocalOwner,
+    )
+    .expect("enable");
+    assert!(allows(&dir, "codex"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn install_without_a_seed_record_keeps_removals_and_only_fills_later_providers() {
+    let dir = temp_dir("fill-legacy");
+    let db = open_db(&dir);
+    write_settings(
+        &dir,
+        &json!({"providers":{"allowlist":[
+            {"provider":"claude","model":"default","account":"default"}
+        ]}}),
+    );
+    db.seed_initial_provider_policy_before_clients(&dir)
+        .expect("boot");
+    for provider in ProviderId::ALL {
+        let registration = provider.registration();
+        let expected = registration.id == "claude"
+            || registration.allowlist_enrollment == AllowlistEnrollment::FillOnce;
+        assert_eq!(
+            allows(&dir, registration.id),
+            expected,
+            "{}",
+            registration.id
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn full_allowlist_leaves_a_new_provider_pending_instead_of_recording_it_as_filled() {
+    let dir = temp_dir("fill-at-cap");
+    let db = open_db(&dir);
+    db.seed_initial_provider_policy_before_clients(&dir)
+        .expect("first boot");
+    forget_provider_was_seeded(&db, "codex");
+    let full: Vec<Value> = (0..PROVIDER_ALLOWLIST_MAX_ENTRIES)
+        .map(|i| json!({"provider":"claude","model":format!("claude-m{i}"),"account":"default"}))
+        .collect();
+    write_settings(&dir, &json!({"providers":{"allowlist": full}}));
+    let seed = db
+        .seed_initial_provider_policy_before_clients(&dir)
+        .expect("boot at cap");
+    assert_eq!(seed.truncated.len(), 1, "{:?}", seed.truncated);
+    assert!(!allows(&dir, "codex"));
+    write_settings(&dir, &json!({"providers":{"allowlist":[full[0].clone()]}}));
+    db.seed_initial_provider_policy_before_clients(&dir)
+        .expect("boot with room");
+    assert!(allows(&dir, "codex"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn registered_managed_clis_accept_the_auto_update_opt_in_and_other_ids_are_refused() {
+    let dir = temp_dir("auto-update-ids");
+    let db = open_db(&dir);
+    let mut accepted = Vec::new();
+    for id in ProviderId::ALL
+        .iter()
+        .map(|p| p.id())
+        .chain(["cursor", "gemini", "never-registered"])
+    {
+        let patch = json!({"providers":{"cliAutoUpdate":{id:{"enabled":true}}}});
+        let result =
+            db.patch_settings_json_for_actor(&dir, &patch, af_desk_db::SettingsWriter::LocalOwner);
+        if result.is_ok() {
+            assert!(af_desk_db::settings::read_provider_cli_auto_update_enabled(
+                &af_desk_db::read_settings_json(&dir),
+                id
+            ));
+            accepted.push(id);
+        }
+    }
+    let managed: Vec<&str> = ProviderId::ALL
+        .iter()
+        .filter(|p| p.registration().managed_local_cli)
+        .map(|p| p.id())
+        .collect();
+    assert_eq!(accepted, managed);
+    let _ = fs::remove_dir_all(&dir);
 }

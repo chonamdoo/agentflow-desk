@@ -1078,14 +1078,14 @@ pub fn classify_one_shot_session_not_found_code(
     if !resume_requested || !matches!(base_code, "cli_error" | "cli_exit_nonzero") {
         return None;
     }
-    let matched = match provider {
-        SupportedProvider::Claude => {
+    let matched = match provider.stream_dialect() {
+        Some(StreamDialect::ClaudeStreamJson) => {
             matches_claude_session_not_found_signature(stdout, stderr, signatures)
         }
-        SupportedProvider::Codex => {
+        Some(StreamDialect::CodexJsonl) => {
             matches_codex_session_not_found_signature(stdout, stderr, signatures)
         }
-        SupportedProvider::Agy => false,
+        None => false,
     };
     matched.then(|| ProviderError::SessionNotFound {
         provider: provider.id(),

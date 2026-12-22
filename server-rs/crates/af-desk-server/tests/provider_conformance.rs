@@ -20,7 +20,7 @@ use af_desk_server::config::{Config, HostMode};
 use af_desk_server::providers::{
     AccountRuntimeEnv, BotRouting, EffectiveInstructions, IsolationScope, LoginVerification,
     ResolvedPermission, SessionWorkItemsMcpAttachment, SupportedProvider, TurnInstructions,
-    TurnRequest, TurnTransport, all_provider_dtos,
+    TurnOutput, TurnRequest, TurnTransport, all_provider_dtos,
 };
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
@@ -364,6 +364,16 @@ async fn every_provider_injects_default_and_project_instructions() {
             extra_readable_dirs: &[],
             cwd: None,
         });
+        let launched = match &first {
+            TurnTransport::OneShotCli { dialect, .. } => TurnOutput::Stream(*dialect),
+            TurnTransport::AcpSession { .. } => TurnOutput::AcpEvents,
+        };
+        assert_eq!(
+            launched,
+            provider.descriptor().turn.output,
+            "{}",
+            provider.id()
+        );
         assert_instructions_delivered(
             provider,
             &first,
@@ -1505,6 +1515,39 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
             json!(expected_routing == BotRouting::DeskMcpTools)
         );
         assert_eq!(dto["displayName"], desc.display_name);
+        assert_eq!(dto["limitScope"], desc.limit_scope.as_str());
+        assert_eq!(dto["usageMode"], desc.capabilities.usage_mode.as_str());
+        assert_eq!(
+            dto["usageTokens"],
+            json!({
+                "inputIncludesCacheWrites":
+                    desc.capabilities.usage_tokens.input_includes_cache_writes,
+                "reasoningOutsideOutput":
+                    desc.capabilities.usage_tokens.reasoning_outside_output,
+            })
+        );
+        assert_eq!(dto["minUsageIntervalSecs"], desc.min_usage_interval_secs);
+        for (field, declared) in [
+            (
+                "interactiveQuestion",
+                desc.capabilities.interactive_question,
+            ),
+            ("subagentStop", desc.capabilities.subagent_stop),
+            ("historyHide", desc.capabilities.history_hide),
+            ("hooks", desc.capabilities.hooks),
+            ("skillSwitches", desc.capabilities.skill_switches),
+        ] {
+            assert_eq!(
+                dto["capabilities"][field],
+                declared,
+                "{} {field}",
+                provider.id()
+            );
+        }
+        assert_eq!(
+            dto["capabilities"]["visualDecision"],
+            json!(desc.models.visual_decision)
+        );
         assert_eq!(dto["setupLabel"], desc.setup.label);
         assert_eq!(dto["setupSubtitle"], desc.setup.subtitle);
         assert_eq!(

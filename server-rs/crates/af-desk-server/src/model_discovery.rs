@@ -989,6 +989,9 @@ impl ModelDiscoveryCache {
     }
 
     /// Builds non-blocking `runner.providers` entries for `GET /api/snapshot` from installed binaries and cached live state.
+    ///
+    /// Each model carries the context window, family and visual decision support the server knows,
+    /// so clients never derive them from a model name.
     pub fn snapshot_providers(&self, data_dir: &Path, accounts: &[Value]) -> Vec<Value> {
         let disabled = read_disabled_providers(data_dir);
         let (home_dir, env_path) = self.effective_env(data_dir);
@@ -1011,7 +1014,8 @@ impl ModelDiscoveryCache {
             let (models, status, error, fetched_at) = match (cached, current_fp) {
                 (Some(entry), Some(fp)) if entry.fingerprint == fp => {
                     if entry.status == "live" {
-                        (entry.models, "live", None, entry.fetched_at)
+                        let models = with_model_traits(provider, entry.models);
+                        (models, "live", None, entry.fetched_at)
                     } else {
                         (Vec::new(), "failed", entry.error, entry.fetched_at)
                     }
@@ -1047,6 +1051,34 @@ impl ModelDiscoveryCache {
         }
         out
     }
+}
+
+fn with_model_traits(provider: SupportedProvider, mut models: Vec<Value>) -> Vec<Value> {
+    for model in &mut models {
+        let Some(entry) = model.as_object_mut() else {
+            continue;
+        };
+        let name = ["resolvedId", "id"]
+            .into_iter()
+            .find_map(|key| non_empty_str(entry.get(key)))
+            .unwrap_or_default()
+            .to_string();
+        let traits = af_protocol::providers::model_traits(&name);
+        if entry.get("contextWindow").is_none_or(Value::is_null) {
+            entry.remove("contextWindow");
+            if let Some(tokens) = traits.context_window {
+                entry.insert("contextWindow".to_string(), json!(tokens));
+            }
+        }
+        if let Some(family) = traits.family {
+            entry.insert("family".to_string(), json!(family));
+        }
+        entry.insert(
+            "visualDecision".to_string(),
+            json!(provider.supports_visual_decision(&name)),
+        );
+    }
+    models
 }
 
 fn load_persisted_cache(data_dir: &Path) -> HashMap<String, CachedProviderModels> {
@@ -1736,6 +1768,9 @@ mod tests {
         assert_eq!(codex_live["capabilities"]["discoveryStatus"], "live");
         assert_eq!(codex_live["models"].as_array().expect("models").len(), 2);
         assert_eq!(codex_live["models"][1]["id"], "gpt-live-2");
+        assert_eq!(codex_live["models"][1]["family"], "gpt");
+        assert_eq!(codex_live["models"][1]["visualDecision"], true);
+        assert!(codex_live["models"][1].get("contextWindow").is_none());
 
         let agy_pending = snap.iter().find(|p| p["id"] == "agy").expect("agy pending");
         assert_eq!(agy_pending["capabilities"]["discoveryStatus"], "pending");
@@ -2046,6 +2081,38 @@ mod tests {
             None
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn model_traits_are_sent_when_known_and_omitted_when_unknown_for_every_provider() {
+        use crate::providers::{SupportedProvider, VisualDecisionSupport};
+
+        for provider in SupportedProvider::ALL {
+            let models = super::with_model_traits(
+                provider,
+                vec![
+                    json!({ "id": "alias", "resolvedId": "claude-opus-4-6" }),
+                    json!({ "id": "gemini-4-neon", "contextWindow": 7 }),
+                    json!({ "id": "never-seen", "contextWindow": null }),
+                ],
+            );
+            assert_eq!(models[0]["contextWindow"], 200_000, "{}", provider.id());
+            assert_eq!(models[0]["family"], "claude");
+            assert_eq!(models[1]["contextWindow"], 7);
+            assert_eq!(models[1]["family"], "gemini");
+            assert!(models[2].get("contextWindow").is_none());
+            assert!(models[2].get("family").is_none());
+            let visual: Vec<bool> = models
+                .iter()
+                .map(|model| model["visualDecision"].as_bool().expect("visualDecision"))
+                .collect();
+            let expected = match provider.descriptor().models.visual_decision {
+                VisualDecisionSupport::EveryModel => vec![true, true, true],
+                VisualDecisionSupport::ListedModels => vec![false, true, false],
+                VisualDecisionSupport::Unsupported => vec![false, false, false],
+            };
+            assert_eq!(visual, expected, "{}", provider.id());
+        }
     }
 
     #[test]

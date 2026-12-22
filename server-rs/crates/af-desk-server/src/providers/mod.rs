@@ -12,6 +12,8 @@ pub mod codex_auth;
 pub mod contract;
 pub mod drivers;
 pub mod live_progress;
+#[cfg(feature = "synthetic-provider")]
+pub mod synthetic;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -19,6 +21,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use af_desk_db::SessionRecord;
+use af_protocol::policy::ConfigWriteRoot;
+pub use af_protocol::providers::UsageMode;
+use af_protocol::providers::{LimitScope, ProviderId, UsageTokenOverlap};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -35,18 +40,34 @@ use self::agy::AgyAdapter;
 use self::claude::ClaudeAdapter;
 use self::codex::CodexAdapter;
 pub use self::live_progress::StructuredProgressSupport;
+#[cfg(feature = "synthetic-provider")]
+use self::synthetic::SyntheticAdapter;
 
 macro_rules! supported_providers {
-    ($($variant:ident => $adapter:ident),+ $(,)?) => {
+    ($($(#[$meta:meta])* $variant:ident => $adapter:ident),+ $(,)?) => {
         /// Closed set of official runtime conversation providers supported by AgentFlow Desk.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
         #[repr(usize)]
-        pub enum SupportedProvider { $($variant),+ }
+        pub enum SupportedProvider { $($(#[$meta])* $variant),+ }
 
         impl SupportedProvider {
             /// Canonical ordered list of all supported providers.
-            pub const ALL: [SupportedProvider; [$(stringify!($variant)),+].len()] =
-                [$(SupportedProvider::$variant),+];
+            pub const ALL: [SupportedProvider; ProviderId::ALL.len()] =
+                [$($(#[$meta])* SupportedProvider::$variant),+];
+
+            /// Returns the shared registration this provider was built from.
+            pub const fn provider_id(self) -> ProviderId {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => ProviderId::$variant),+
+                }
+            }
+
+            /// Returns the adapter side of a shared registration.
+            pub const fn from_provider_id(id: ProviderId) -> Self {
+                match id {
+                    $($(#[$meta])* ProviderId::$variant => SupportedProvider::$variant),+
+                }
+            }
 
             /// Zero-based index into `SupportedProvider::ALL` for fixed-size per-provider arrays.
             pub const fn ordinal(self) -> usize {
@@ -56,19 +77,19 @@ macro_rules! supported_providers {
             /// Returns the static descriptor for this provider.
             pub const fn descriptor(self) -> &'static ProviderDescriptor {
                 match self {
-                    $(SupportedProvider::$variant => &<$adapter as ProviderAdapter>::DESCRIPTOR),+
+                    $($(#[$meta])* SupportedProvider::$variant => &<$adapter as ProviderAdapter>::DESCRIPTOR),+
                 }
             }
 
             pub fn skill_transport(self) -> SkillTransport {
                 match self {
-                    $(SupportedProvider::$variant => <$adapter as ProviderAdapter>::SKILL_TRANSPORT),+
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::SKILL_TRANSPORT),+
                 }
             }
 
             pub const fn multi_account_capabilities(self) -> MultiAccountCapabilities {
                 match self {
-                    $(SupportedProvider::$variant => <$adapter as ProviderAdapter>::MULTI_ACCOUNT_CAPABILITIES),+
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::MULTI_ACCOUNT_CAPABILITIES),+
                 }
             }
 
@@ -77,10 +98,8 @@ macro_rules! supported_providers {
                     || self.multi_account_capabilities().individual_logout
             }
 
-            pub fn min_usage_fetch_interval_secs(self) -> u64 {
-                match self {
-                    $(SupportedProvider::$variant => $adapter.min_usage_fetch_interval_secs()),+
-                }
+            pub const fn min_usage_fetch_interval_secs(self) -> u64 {
+                self.descriptor().min_usage_interval_secs
             }
 
             pub async fn probe_account_identity(
@@ -88,7 +107,7 @@ macro_rules! supported_providers {
                 ctx: &AccountIdentityProbeContext<'_>,
             ) -> AccountIdentityProbeOutcome {
                 match self {
-                    $(SupportedProvider::$variant => $adapter.probe_account_identity(ctx).await),+
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.probe_account_identity(ctx).await),+
                 }
             }
 
@@ -97,14 +116,14 @@ macro_rules! supported_providers {
                 ctx: &AccountLogoutContext<'_>,
             ) -> Result<AccountLogoutResult, AccountLogoutError> {
                 match self {
-                    $(SupportedProvider::$variant => $adapter.logout_isolated_account(ctx).await),+
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.logout_isolated_account(ctx).await),+
                 }
             }
 
             /// Builds a `TurnTransport` for the given normalized `TurnRequest`.
             pub fn launch(self, request: &TurnRequest<'_>) -> TurnTransport {
                 match self {
-                    $(SupportedProvider::$variant => $adapter.launch(request)),+
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.launch(request)),+
                 }
             }
 
@@ -115,14 +134,14 @@ macro_rules! supported_providers {
             pub(crate) fn try_launch_in(self, data_dir: Option<&Path>, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
                 ensure_provider_supports_permission(data_dir, self, request.permission)?;
                 match self {
-                    $(SupportedProvider::$variant => $adapter.checked_launch(request)),+
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.checked_launch(request)),+
                 }
             }
 
             /// Probes installation and authentication status for this provider.
             pub async fn probe_setup(self, env: &SetupProbeEnv) -> SetupCheck {
                 match self {
-                    $(SupportedProvider::$variant => $adapter.probe(env).await),+
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.probe(env).await),+
                 }
             }
 
@@ -132,7 +151,7 @@ macro_rules! supported_providers {
                 ctx: &DiscoveryContext<'_>,
             ) -> Result<Vec<Value>, String> {
                 match self {
-                    $(SupportedProvider::$variant => $adapter.discover(ctx).await),+
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.discover(ctx).await),+
                 }
             }
 
@@ -146,6 +165,7 @@ macro_rules! supported_providers {
             ) -> Option<Vec<crate::session_runner::CliRateLimitWindow>> {
                 match self {
                     $(
+                        $(#[$meta])*
                         SupportedProvider::$variant => {
                             $adapter.probe_quota(data_dir, home, env_path, account).await
                         }
@@ -160,6 +180,8 @@ supported_providers! {
     Claude => ClaudeAdapter,
     Codex => CodexAdapter,
     Agy => AgyAdapter,
+    #[cfg(feature = "synthetic-provider")]
+    Synthetic => SyntheticAdapter,
 }
 
 pub const CAPABILITY_UNAVAILABLE_CODE: &str = "capability_unavailable";
@@ -732,6 +754,8 @@ pub struct ProviderDescriptor {
     pub instructions: InstructionPolicy,
     pub models: ModelPolicy,
     pub quota_refresh: QuotaRefreshPolicy,
+    pub limit_scope: LimitScope,
+    pub min_usage_interval_secs: u64,
     pub cli_sync: Option<CliSyncSpec>,
     pub config_root: Option<ConfigRootSpec>,
     pub account_env: AccountEnvSpec,
@@ -741,16 +765,6 @@ pub struct ProviderDescriptor {
 }
 
 impl ProviderDescriptor {
-    /// Returns `true` when `raw` matches the canonical id or any alias case-insensitively.
-    pub fn matches(&self, raw: &str) -> bool {
-        let key = raw.trim();
-        self.id.eq_ignore_ascii_case(key)
-            || self
-                .aliases
-                .iter()
-                .any(|alias| alias.eq_ignore_ascii_case(key))
-    }
-
     /// Converts this static descriptor and live enabled flag into the `/api/snapshot` wire DTO.
     pub fn to_dto(&self, enabled: bool) -> ProviderDescriptorDto {
         self.to_dto_with_lock(
@@ -806,7 +820,23 @@ impl ProviderDescriptor {
                 per_account_usage_source: multi.per_account_usage_source,
                 latest_version_check: multi.latest_version_check,
                 opt_in_auto_update: multi.opt_in_auto_update,
+                interactive_question: self.capabilities.interactive_question,
+                subagent_stop: self.capabilities.subagent_stop,
+                history_hide: self.capabilities.history_hide,
+                hooks: self.capabilities.hooks,
+                skill_switches: self.capabilities.skill_switches,
+                visual_decision: self.models.visual_decision,
             },
+            limit_scope: self.limit_scope.as_str().to_string(),
+            usage_mode: self.capabilities.usage_mode.as_str().to_string(),
+            usage_tokens: UsageTokensDto {
+                input_includes_cache_writes: self
+                    .capabilities
+                    .usage_tokens
+                    .input_includes_cache_writes,
+                reasoning_outside_output: self.capabilities.usage_tokens.reasoning_outside_output,
+            },
+            min_usage_interval_secs: self.min_usage_interval_secs,
             cli_sync_supported: self.cli_sync.is_some(),
             cli_sync_path: self
                 .cli_sync
@@ -1005,6 +1035,16 @@ impl InstructionChannel {
 pub struct ModelPolicy {
     pub refresh: ModelRefreshPolicy,
     pub reasoning_effort: bool,
+    pub visual_decision: VisualDecisionSupport,
+}
+
+/// Which of a provider's models may choose the next action from a screenshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualDecisionSupport {
+    EveryModel,
+    ListedModels,
+    Unsupported,
 }
 
 /// Whether live model discovery refreshes automatically in the background or only on manual trigger.
@@ -1035,6 +1075,7 @@ pub struct CliSyncSpec {
 pub struct ConfigRootSpec {
     pub dir: &'static str,
     pub blocked_files: &'static [&'static str],
+    pub write_root: ConfigWriteRoot,
 }
 
 /// Environment variable bindings for isolated profiles, subscription auth, and API keys.
@@ -1063,6 +1104,8 @@ pub enum ProfileDirEnv {
     ClaudeConfigDir,
     CodexHome,
     AgyHome,
+    #[cfg(feature = "synthetic-provider")]
+    SyntheticHome,
 }
 
 impl ProfileDirEnv {
@@ -1072,6 +1115,8 @@ impl ProfileDirEnv {
             Self::ClaudeConfigDir => "CLAUDE_CONFIG_DIR",
             Self::CodexHome => "CODEX_HOME",
             Self::AgyHome => "AGY_HOME",
+            #[cfg(feature = "synthetic-provider")]
+            Self::SyntheticHome => "SYNTHETIC_HOME",
         }
     }
 }
@@ -1089,6 +1134,14 @@ pub struct ApiKeyEnv {
 #[derive(Debug, Clone, Copy)]
 pub struct TurnSpec {
     pub startup_timeout: StartupTimeout,
+    pub output: TurnOutput,
+}
+
+/// Format of the text a provider process writes during a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnOutput {
+    Stream(StreamDialect),
+    AcpEvents,
 }
 
 /// Whether a provider uses standard turn timeout or an initial output startup guard.
@@ -1096,14 +1149,6 @@ pub struct TurnSpec {
 pub enum StartupTimeout {
     Standard,
     CodexAppServer,
-}
-
-/// How turn usage accounting aggregates token/cost records across turns in a thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UsageMode {
-    PerTurnDelta,
-    CumulativeThread,
-    DeduplicatedAcpSession,
 }
 
 /// Behavioral feature flags advertised to callers and the GPUI client.
@@ -1118,8 +1163,15 @@ pub struct Capabilities {
     pub supports_isolated_bot_resume: bool,
     pub read_only: ReadOnlySupport,
     pub usage_mode: UsageMode,
+    pub usage_tokens: UsageTokenOverlap,
     pub live_todo_stream: StructuredProgressSupport,
     pub live_subagent_stream: StructuredProgressSupport,
+    pub live_tool_approval: bool,
+    pub interactive_question: bool,
+    pub subagent_stop: bool,
+    pub history_hide: bool,
+    pub hooks: bool,
+    pub skill_switches: bool,
 }
 
 /// Bot/room routing communication mechanism used by a provider.
@@ -1147,6 +1199,18 @@ pub struct ProviderDescriptorDto {
     pub cli_sync_supported: bool,
     pub cli_sync_path: Option<String>,
     pub config_root: Option<String>,
+    pub limit_scope: String,
+    pub usage_mode: String,
+    pub usage_tokens: UsageTokensDto,
+    pub min_usage_interval_secs: u64,
+}
+
+/// Wire form of `UsageTokenOverlap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageTokensDto {
+    pub input_includes_cache_writes: bool,
+    pub reasoning_outside_output: bool,
 }
 
 /// Wire enum for `ProviderDescriptorDto.modelRefresh`.
@@ -1248,6 +1312,12 @@ pub struct ProviderCapabilitiesDto {
     pub latest_version_check: bool,
     #[serde(default)]
     pub opt_in_auto_update: bool,
+    pub interactive_question: bool,
+    pub subagent_stop: bool,
+    pub history_hide: bool,
+    pub hooks: bool,
+    pub skill_switches: bool,
+    pub visual_decision: VisualDecisionSupport,
 }
 
 /// Returns the ordered wire DTO list for all supported providers using the current disabled list.
@@ -1315,17 +1385,6 @@ pub trait ProviderAdapter:
     const MULTI_ACCOUNT_CAPABILITIES: MultiAccountCapabilities =
         MultiAccountCapabilities::DEFAULT_DISABLED;
     const DESCRIPTOR: ProviderDescriptor;
-
-    fn min_usage_fetch_interval_secs(&self) -> u64 {
-        if matches!(
-            SupportedProvider::from_id(Self::DESCRIPTOR.id),
-            Ok(SupportedProvider::Agy)
-        ) {
-            crate::account_auth_runtime::AGY_USAGE_MIN_INTERVAL_SECS
-        } else {
-            crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS
-        }
-    }
 
     fn probe_account_identity(
         &self,
@@ -2408,6 +2467,25 @@ impl SupportedProvider {
         self.descriptor().capabilities.supports_isolated_bot_resume
     }
 
+    /// Returns the CLI output dialect, or `None` when turns run over ACP.
+    pub const fn stream_dialect(self) -> Option<StreamDialect> {
+        match self.descriptor().turn.output {
+            TurnOutput::Stream(dialect) => Some(dialect),
+            TurnOutput::AcpEvents => None,
+        }
+    }
+
+    /// Returns `true` when `model` may choose the next action from a screenshot.
+    pub fn supports_visual_decision(self, model: &str) -> bool {
+        match self.descriptor().models.visual_decision {
+            VisualDecisionSupport::EveryModel => true,
+            VisualDecisionSupport::ListedModels => {
+                af_protocol::providers::model_traits(model).visual_decision
+            }
+            VisualDecisionSupport::Unsupported => false,
+        }
+    }
+
     pub const fn live_todo_stream_support(self) -> StructuredProgressSupport {
         self.descriptor().capabilities.live_todo_stream
     }
@@ -2418,12 +2496,10 @@ impl SupportedProvider {
 
     /// Resolves a provider id or official alias, failing fast for unsupported or legacy identifiers.
     pub fn from_id(raw: &str) -> Result<Self, ProviderError> {
-        let key = raw.trim();
-        Self::ALL
-            .into_iter()
-            .find(|provider| provider.descriptor().matches(key))
+        ProviderId::resolve(raw)
+            .map(Self::from_provider_id)
             .ok_or_else(|| ProviderError::Unsupported {
-                raw: key.to_owned(),
+                raw: raw.trim().to_owned(),
             })
     }
 
@@ -2458,6 +2534,8 @@ impl SupportedProvider {
                 IsolationScope::AfWorker => codex::CODEX_AF_WORKER_ISOLATION_ARGS.to_vec(),
             },
             Self::Agy => AGY_ACP_ARGS.to_vec(),
+            #[cfg(feature = "synthetic-provider")]
+            Self::Synthetic => synthetic::SYNTHETIC_ISOLATION_ARGS.to_vec(),
         }
     }
 }
@@ -2465,6 +2543,73 @@ impl SupportedProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_descriptor_repeats_its_shared_registration() {
+        let registered: Vec<SupportedProvider> = ProviderId::ALL
+            .iter()
+            .copied()
+            .map(SupportedProvider::from_provider_id)
+            .collect();
+        assert_eq!(registered, SupportedProvider::ALL);
+        for provider in SupportedProvider::ALL {
+            let registration = provider.provider_id().registration();
+            let descriptor = provider.descriptor();
+            assert_eq!(descriptor.id, registration.id);
+            assert_eq!(descriptor.aliases, registration.aliases);
+            assert_eq!(descriptor.display_name, registration.display_name);
+            assert_eq!(descriptor.limit_scope, registration.limit_scope);
+            assert_eq!(descriptor.capabilities.usage_mode, registration.usage_mode);
+            assert_eq!(
+                descriptor.capabilities.usage_tokens,
+                registration.usage_tokens
+            );
+            assert_eq!(
+                descriptor.cli_update.managed_local_cli,
+                registration.managed_local_cli
+            );
+        }
+    }
+
+    #[test]
+    fn declared_fields_match_the_rules_the_current_consumers_apply() {
+        for provider in SupportedProvider::ALL {
+            let descriptor = provider.descriptor();
+            for model in ["opus", "sonnet", "claude-opus-4-6", "gpt-5.4", "never-seen"] {
+                let window = crate::account_failover::model_window_id_for(provider.id(), model);
+                let scope = window.and_then(|id| descriptor.limit_scope.model_scope(id));
+                assert_eq!(
+                    window.is_some(),
+                    scope.is_some_and(|scope| model.contains(scope)),
+                    "{} {model}",
+                    provider.id()
+                );
+            }
+            for window in ["weekly", "5h", "weekly-opus", "weekly-sonnet"] {
+                if descriptor.limit_scope.model_scope(window).is_some() {
+                    assert!(!crate::account_failover::is_account_wide_window_id(window));
+                }
+            }
+            for model in ["gemini-4-neon", "claude-opus-4-6", "never-seen"] {
+                assert_eq!(
+                    provider.supports_visual_decision(model),
+                    crate::bot_chat_runner::visual_decision::supported_subscription(
+                        &af_desk_db::write_sessions::ChatTurnModel {
+                            provider: provider.id().to_string(),
+                            model: model.to_string(),
+                            account_id: None,
+                            effort: None,
+                            clear_effort: false,
+                            subscription_only: true,
+                            preserve_account_if_same_provider: false,
+                        }
+                    ),
+                    "{} {model}",
+                    provider.id()
+                );
+            }
+        }
+    }
 
     #[test]
     fn response_style_delivery_table_covers_every_provider_resume_and_style_state() {

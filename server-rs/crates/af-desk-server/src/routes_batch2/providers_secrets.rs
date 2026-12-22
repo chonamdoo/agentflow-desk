@@ -3194,6 +3194,16 @@ async fn probe_subscription_cli_account(
                 .await
                 .snapshot
         }
+        #[cfg(feature = "synthetic-provider")]
+        SupportedProvider::Synthetic => AccountProbeSnapshot {
+            auth_state: "unknown".to_string(),
+            last_checked_at: now_iso(),
+            quota_status: Some("manual_only".to_string()),
+            verification_state: Some("unverified".to_string()),
+            isolation_status: Some("host_shared".to_string()),
+            identity_source: Some("none".to_string()),
+            ..AccountProbeSnapshot::default()
+        },
     }
 }
 
@@ -4880,6 +4890,8 @@ fn build_login_command_payload(
                 &home_dir,
             )
         }
+        #[cfg(feature = "synthetic-provider")]
+        ProfileDirEnv::SyntheticHome => None,
         ProfileDirEnv::CodexHome => {
             let env_key = desc.account_env.profile_dir.env_var_name();
             let mut env = BTreeMap::new();

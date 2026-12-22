@@ -2134,20 +2134,11 @@ pub(crate) fn extract_codex_item_tool_event(item: &Value, out: &mut Vec<Value>) 
 
 /// Extracts assistant message text, optional resume token, and structured activity events from provider stdout.
 pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
-    match SupportedProvider::from_id(provider) {
-        Ok(SupportedProvider::Claude) => drivers::parse_captured_output_for_dialect(
-            StreamDialect::ClaudeStreamJson,
-            stdout,
-            false,
-            None,
-        ),
-        Ok(SupportedProvider::Codex) => drivers::parse_captured_output_for_dialect(
-            StreamDialect::CodexJsonl,
-            stdout,
-            false,
-            None,
-        ),
-        Ok(SupportedProvider::Agy) => parse_agy_captured_output(stdout, false, None),
+    match SupportedProvider::from_id(provider).map(SupportedProvider::stream_dialect) {
+        Ok(Some(dialect)) => {
+            drivers::parse_captured_output_for_dialect(dialect, stdout, false, None)
+        }
+        Ok(None) => parse_agy_captured_output(stdout, false, None),
         Err(_) => ParsedCliOutput {
             text: stdout.trim().to_string(),
             resume_token: None,
@@ -2461,14 +2452,9 @@ pub(crate) fn collect_rate_limits_from_value(val: &Value, out: &mut Vec<CliRateL
 }
 
 pub fn extract_cli_usage_snapshot(provider: &str, stdout: &str) -> Option<CliUsageSnapshot> {
-    match SupportedProvider::from_id(provider) {
-        Ok(SupportedProvider::Claude) => {
-            drivers::extract_usage_for_dialect(StreamDialect::ClaudeStreamJson, stdout)
-        }
-        Ok(SupportedProvider::Codex) => {
-            drivers::extract_usage_for_dialect(StreamDialect::CodexJsonl, stdout)
-        }
-        Ok(SupportedProvider::Agy) => extract_agy_usage_snapshot(stdout),
+    match SupportedProvider::from_id(provider).map(SupportedProvider::stream_dialect) {
+        Ok(Some(dialect)) => drivers::extract_usage_for_dialect(dialect, stdout),
+        Ok(None) => extract_agy_usage_snapshot(stdout),
         Err(_) => None,
     }
 }
@@ -5677,14 +5663,10 @@ pub(crate) fn capture_test_cli_stream(
     stdout: &str,
 ) -> (ParsedCliOutput, Option<Value>) {
     let sink = FileEvidenceSink::default();
-    let mut tracker = match SupportedProvider::from_id(provider) {
-        Ok(SupportedProvider::Claude) => {
-            drivers::StreamingUsageTracker::new(StreamDialect::ClaudeStreamJson, None)
-        }
-        Ok(SupportedProvider::Codex) => {
-            drivers::StreamingUsageTracker::new(StreamDialect::CodexJsonl, None)
-        }
-        Ok(SupportedProvider::Agy) => crate::providers::agy::new_agy_usage_tracker(None),
+    let dialect = SupportedProvider::from_id(provider).map(SupportedProvider::stream_dialect);
+    let mut tracker = match dialect {
+        Ok(Some(dialect)) => drivers::StreamingUsageTracker::new(dialect, None),
+        Ok(None) => crate::providers::agy::new_agy_usage_tracker(None),
         Err(_) => {
             return (
                 ParsedCliOutput {
@@ -5702,22 +5684,14 @@ pub(crate) fn capture_test_cli_stream(
     }
     tracker.finish();
     let files = std::mem::take(&mut *sink.lock().unwrap()).finish(false);
-    let parsed = match SupportedProvider::from_id(provider) {
-        Ok(SupportedProvider::Claude) => drivers::parse_captured_output_for_dialect(
-            StreamDialect::ClaudeStreamJson,
+    let parsed = match dialect {
+        Ok(Some(dialect)) => drivers::parse_captured_output_for_dialect(
+            dialect,
             stdout,
             false,
             Some(files.is_some()),
         ),
-        Ok(SupportedProvider::Codex) => drivers::parse_captured_output_for_dialect(
-            StreamDialect::CodexJsonl,
-            stdout,
-            false,
-            Some(files.is_some()),
-        ),
-        Ok(SupportedProvider::Agy) => {
-            parse_agy_captured_output(stdout, false, Some(files.is_some()))
-        }
+        Ok(None) => parse_agy_captured_output(stdout, false, Some(files.is_some())),
         Err(_) => unreachable!(),
     };
     (parsed, files)
@@ -11297,10 +11271,7 @@ fn is_transient_retryable_turn_error(err: &CliTurnError) -> bool {
 const PUBLIC_PROJECT_ID_LOOKUP_TIMEOUT: Duration = Duration::from_millis(500);
 
 const fn provider_supports_live_tool_approval(provider: SupportedProvider) -> bool {
-    match provider {
-        SupportedProvider::Claude | SupportedProvider::Agy => true,
-        SupportedProvider::Codex => false,
-    }
+    provider.descriptor().capabilities.live_tool_approval
 }
 
 const fn is_live_tool_approval_enabled(
