@@ -37,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -48,13 +49,13 @@ import com.agentflow.mobile.core.designsystem.components.BotProseCard
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
-import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -285,15 +286,20 @@ fun BotBrowserActivityCard(
 
         // CAPTCHA / Sign-in / 2FA Wall Banner (--ember left accent + 확인 필요, ZERO bypass button)
         if (activeWall != null) {
-            BotBrowserWallCard(
-                wall = activeWall,
-                canResolve = BotControlPolicy.canResolveBrowserWall(scope, estopActive, hostMode),
-                isResolving = isResolvingWall,
-                scope = scope,
-                estopActive = estopActive,
-                onFinish = { onResolveWall("finish", activeWall.runId, wallKey(activeWall)) },
-                onLater = { onResolveWall("later", activeWall.runId, wallKey(activeWall)) },
-            )
+            var postponed by rememberSaveable(wallKey(activeWall)) { mutableStateOf(false) }
+            if (postponed) {
+                PostponedWallRow(activeWall.wallKind.labelKo) { postponed = false }
+            } else {
+                BotBrowserWallCard(
+                    wall = activeWall,
+                    canResolve = BotControlPolicy.canResolveBrowserWall(scope, estopActive, hostMode),
+                    isResolving = isResolvingWall,
+                    scope = scope,
+                    estopActive = estopActive,
+                    onAbort = { onResolveWall("abort", activeWall.runId, wallKey(activeWall)) },
+                    onLater = { postponed = true },
+                )
+            }
         }
     }
 
@@ -409,13 +415,40 @@ private fun BrowserThumbnailBox(
 }
 
 @Composable
+private fun PostponedWallRow(kind: String, onOpen: () -> Unit) {
+    val tokens = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.lg)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(tokens.s1, shape)
+            .border(AgentFlowBorder.hairline, tokens.line, shape)
+            .clickable(role = Role.Button, onClickLabel = "다시 펴기", onClick = onOpen)
+            .heightIn(min = AgentFlowComponentSize.controlMd)
+            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)
+            .testTag("bot-browser-wall-postponed"),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            "나중에 하기로 했어요 · $kind",
+            Modifier.weight(1f),
+            style = MaterialTheme.typography.titleSmall,
+            color = tokens.fg,
+        )
+        Icon(DsIcons.ChevronDown, contentDescription = null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconSm))
+    }
+}
+
+@Composable
 private fun BotBrowserWallCard(
     wall: BotBrowserWallAlert,
     canResolve: Boolean,
     isResolving: Boolean,
     scope: String,
     estopActive: Boolean,
-    onFinish: () -> Unit,
+    onAbort: () -> Unit,
     onLater: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -478,20 +511,21 @@ private fun BotBrowserWallCard(
                     else -> "현재 호스트 상태에서는 브라우저 작업을 조작할 수 없습니다."
                 }
                 Text(reason, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                ) {
-                    PrimaryActionButton(
-                        label = BotBrowserWallAlert.FINISH_LABEL_KO,
-                        onClick = onFinish,
-                        enabled = !isResolving,
-                        modifier = Modifier.weight(1f),
-                    )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            ) {
+                SecondaryActionButton(
+                    label = BotBrowserWallAlert.LATER_LABEL_KO,
+                    onClick = onLater,
+                    enabled = !isResolving,
+                    modifier = Modifier.weight(1f),
+                )
+                if (canResolve) {
                     SecondaryActionButton(
-                        label = BotBrowserWallAlert.LATER_LABEL_KO,
-                        onClick = onLater,
+                        label = BotBrowserWallAlert.ABORT_LABEL_KO,
+                        onClick = onAbort,
                         enabled = !isResolving,
                         modifier = Modifier.weight(1f),
                     )
