@@ -127,10 +127,8 @@ export function FactoryPanel({ project }: { project: Project }) {
     (w) => w.step === "merge" && w.stage === "verifying",
   ).length;
   const budgetUsd = f.limits.dailyBudget.usd;
-  const budgetTokens = f.limits.dailyBudget.tokens;
   const spendUsd = spendTodayUsd(f.spendToday);
   const spendTokens = spendTodayTokens(f.spendToday);
-  const useTokenSpend = !budgetUsd && Boolean(budgetTokens) && spendTokens !== null;
   const spendUnverified = Boolean(f.startThrottle);
 
   return (
@@ -151,9 +149,7 @@ export function FactoryPanel({ project }: { project: Project }) {
             {f.mode === "dark_factory"
               ? "The scout and trusted issues feed the pipelines; "
               : "Trusted GitHub issues feed the pipelines; "}
-            {f.limits.autoMerge
-              ? "AgentFlow merges when every check passes."
-              : "you merge the pull requests."}
+            you merge the pull requests.
           </div>
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-1">
@@ -234,8 +230,8 @@ export function FactoryPanel({ project }: { project: Project }) {
         <div className="flex flex-wrap gap-2">
           <Meter
             label="Spend today"
-            value={spendUnverified ? null : useTokenSpend ? (spendTokens ?? 0) : spendUsd}
-            max={budgetUsd ?? (useTokenSpend ? (budgetTokens ?? 0) : 0)}
+            value={spendUnverified ? null : spendUsd}
+            max={budgetUsd ?? 0}
             display={
               spendUnverified
                 ? budgetUsd
@@ -243,9 +239,7 @@ export function FactoryPanel({ project }: { project: Project }) {
                   : SPEND_UNVERIFIED
                 : budgetUsd
                   ? `${usd(spendUsd)} / ${usd(budgetUsd)}`
-                  : useTokenSpend
-                    ? `${compact(spendTokens ?? 0)} / ${compact(budgetTokens ?? 0)}`
-                    : `${usd(spendUsd)}`
+                  : usd(spendUsd)
             }
           />
           <Meter
@@ -262,23 +256,13 @@ export function FactoryPanel({ project }: { project: Project }) {
             display={`${f.wip.openPrs} / ${f.wip.limit}`}
             warn={false}
           />
-          {f.limits.autoMerge ? (
-            <Meter
-              label="Merges today"
-              value={f.mergesToday}
-              max={f.limits.maxMergesPerDay}
-              display={`${f.mergesToday} / ${f.limits.maxMergesPerDay}`}
-              warn={false}
-            />
-          ) : (
-            <Meter
-              label="Ready for you"
-              value={readyCount}
-              max={Math.max(readyCount, 1)}
-              display={`${readyCount} PR${readyCount === 1 ? "" : "s"}`}
-              warn={false}
-            />
-          )}
+          <Meter
+            label="Ready for you"
+            value={readyCount}
+            max={Math.max(readyCount, 1)}
+            display={`${readyCount} PR${readyCount === 1 ? "" : "s"}`}
+            warn={false}
+          />
           <Meter
             label="Failures in a row"
             value={f.consecutiveFailures}
@@ -297,11 +281,7 @@ export function FactoryPanel({ project }: { project: Project }) {
           spotChecks={f.spotChecks}
           focus={hash === SPOT_CHECKS_ANCHOR}
         />
-        <LessonsCard
-          projectId={projectId}
-          lessons={f.lessons}
-          learning={f.tuning.learnFromReviews}
-        />
+        {f.lessons.length > 0 && <LessonsCard projectId={projectId} lessons={f.lessons} />}
         <ScorecardCard projectId={projectId} />
         {f.lastDigest && (
           <details className="rounded-lg border border-border bg-surface px-3 py-2 text-2xs">
@@ -325,13 +305,9 @@ export function FactoryPanel({ project }: { project: Project }) {
             .filter(Boolean)
             .map((l) => `@${l}`)
             .join(", ") || "the GitHub account"}{" "}
-          · auto-merge {f.limits.autoMerge ? "on" : "off"} · protected:{" "}
-          {f.limits.protectedPaths.join(", ") || "from the vision"} · deploys{" "}
-          {f.limits.allowDeploys ? "allowed" : "off"} · CI{" "}
-          {f.tuning.requireCi ? "required" : "optional"} ·{" "}
-          {f.tuning.maxChangedLines !== null
-            ? `up to ${f.tuning.maxChangedLines.toLocaleString()} changed lines`
-            : "no size limit"}
+          · protected: {f.limits.protectedPaths.join(", ") || "from the vision"} · up to{" "}
+          {f.limits.maxReviewableLines.toLocaleString()} lines and{" "}
+          {f.limits.maxReviewableFiles.toLocaleString()} files to review
           {/* As of the panel's last refresh: on factory events, every 30 s while work is in
               flight, every 5 min while idle (`useFactoryStatus`). */}
           {f.lastTickAt && ` · last check ${ago(f.lastTickAt)}`}

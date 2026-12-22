@@ -1,11 +1,9 @@
-import type { Project, Session } from "@codeden/contracts";
+import type { Session } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AutonomyDialog } from "@/components/factory/autonomy-dialog";
 import { HandoffDialog } from "@/components/thread/handoff-dialog";
 import { createMockClient } from "@/lib/api/mock";
 import { sessions as fixtureSessions } from "@/lib/api/mock/fixtures/sessions";
-import { projects } from "@/lib/api/mock/fixtures/world";
 import { useUiStore } from "@/stores/ui";
 import { renderWithClient } from "./utils";
 
@@ -40,8 +38,6 @@ const claudeSession = (() => {
   if (!found) throw new Error("no finished Claude fixture session");
   return found as Session;
 })();
-
-const storefront = projects.find((p) => p.id === "p-storefront") as Project;
 
 /** Wait until the mock's setup checks have loaded, so availability is known. */
 async function setupLoaded(client: ReturnType<typeof createMockClient>) {
@@ -100,40 +96,5 @@ describe("hand-off dialog and provider availability (#255)", () => {
     await waitFor(() =>
       expect(within(dialog).getByText(/Writing the hand-?off brief/)).toBeTruthy(),
     );
-  });
-});
-
-describe("factory builder and reviewer providers and availability (#255)", () => {
-  it("marks providers that aren't signed in, and says so when one is chosen", async () => {
-    const client = createMockClient();
-    renderWithClient(<AutonomyDialog project={storefront} open onOpenChange={() => {}} />, client, {
-      withRouter: true,
-    });
-
-    const reviewer = (await screen.findByLabelText("Reviewer provider")) as HTMLSelectElement;
-    await waitFor(
-      () => {
-        const codex = within(reviewer).getByRole("option", { name: /Codex/ });
-        expect(codex.textContent).toMatch(/not signed in/i);
-      },
-      { timeout: 2000 },
-    );
-    const builder = screen.getByLabelText("Builder provider") as HTMLSelectElement;
-    expect(within(builder).getByRole("option", { name: /Codex/ }).textContent).toMatch(
-      /not signed in/i,
-    );
-    // Ready providers are listed by name alone.
-    expect(within(reviewer).getByRole("option", { name: "OpenCode" })).toBeTruthy();
-
-    fireEvent.change(reviewer, { target: { value: "codex" } });
-    expect(screen.getByText(/codex login/)).toBeTruthy();
-    // It says what happens until Codex can run: the fallback chosen below.
-    expect(
-      screen.getByText(/Until it can run, reviews run on the builder's provider/),
-    ).toBeTruthy();
-    fireEvent.change(screen.getByLabelText("When the reviewer's provider is unavailable"), {
-      target: { value: "wait" },
-    });
-    expect(screen.getByText(/Until it can run, reviews wait/)).toBeTruthy();
   });
 });

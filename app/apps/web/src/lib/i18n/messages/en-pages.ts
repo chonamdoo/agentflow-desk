@@ -379,9 +379,8 @@ export const enPages = {
   "project.modeRoles.manual": "Finds work: You · Merges: You",
   "project.modeRoles.assisted": "Finds work: You, the PM, automations · Merges: You",
   "project.modeRoles.software_factory":
-    "Finds work: You and trusted authors on GitHub · Merges: You (or AgentFlow, with auto-merge)",
-  "project.modeRoles.dark_factory":
-    "Finds work: The scout, you and trusted authors · Merges: You (or AgentFlow, with auto-merge)",
+    "Finds work: You and trusted authors on GitHub · Merges: You",
+  "project.modeRoles.dark_factory": "Finds work: The scout, you and trusted authors · Merges: You",
   "project.modeGitHub": "A GitHub project",
   "project.modeNoRemote":
     "— this folder has no GitHub remote, so there are no issues or PRs to merge",

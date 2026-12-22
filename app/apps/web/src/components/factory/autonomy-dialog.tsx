@@ -69,7 +69,6 @@ export function AutonomyDialog({
   const vision = useVision(project.id);
   const [mode, setMode] = useState<AutonomyMode>(initialMode ?? project.autonomyMode);
   const [limits, setLimits] = useState<FactoryLimits>(project.factoryLimits);
-  // The loop's merge-check tuning (saved with the limits).
   const status = useFactoryStatus(project.id, open);
   const savedTuning = status.data?.tuning;
   const [tuning, setTuning] = useState<TuningDraft | null>(null);
@@ -96,7 +95,11 @@ export function AutonomyDialog({
         mode,
         ...(factory
           ? {
-              limits: mode === "dark_factory" ? { ...limits, specApproval: false } : limits,
+              limits: {
+                ...limits,
+                autoMerge: false,
+                ...(mode === "dark_factory" ? { specApproval: false } : {}),
+              },
               ...(tuning ? { tuning } : {}),
             }
           : {}),

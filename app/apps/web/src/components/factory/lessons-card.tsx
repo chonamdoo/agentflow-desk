@@ -16,12 +16,9 @@ import { ago, until } from "@/lib/format";
 export function LessonsCard({
   projectId,
   lessons,
-  learning,
 }: {
   projectId: string;
   lessons: FactoryLesson[];
-  /** "Learn from reviews" is on: lessons are asked for, kept and briefed. */
-  learning: boolean;
 }) {
   return (
     <details
@@ -32,24 +29,15 @@ export function LessonsCard({
         <Lightbulb className="size-3.5" aria-hidden />
         Lessons
         <span className="font-normal text-muted-foreground/80">
-          ·{" "}
-          {learning
-            ? "what reviews taught the factory; new builders and reviewers get them in their briefs"
-            : "learning from reviews is off: briefs carry none"}
+          · what reviews taught the factory
         </span>
         <span className="ml-auto tabular-nums">{lessons.length}</span>
       </summary>
-      {lessons.length === 0 ? (
-        <p className="border-t border-border px-2 py-3 text-center text-3xs text-muted-foreground/70">
-          None yet: reviewers add lessons as they review.
-        </p>
-      ) : (
-        <ul className="space-y-0.5 border-t border-border p-1.5">
-          {lessons.map((l) => (
-            <LessonRow key={l.id} projectId={projectId} lesson={l} />
-          ))}
-        </ul>
-      )}
+      <ul className="space-y-0.5 border-t border-border p-1.5">
+        {lessons.map((l) => (
+          <LessonRow key={l.id} projectId={projectId} lesson={l} />
+        ))}
+      </ul>
     </details>
   );
 }

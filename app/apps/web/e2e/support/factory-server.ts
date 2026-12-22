@@ -6,12 +6,14 @@ import { type E2eServer, startE2eServer } from "./server";
 
 const host = "0190a1b2-c3d4-7e5f-8a9b-0000000000aa";
 
-export async function startFactoryServer() {
+export async function startFactoryServer(
+  extraEnv: (base: string) => Record<string, string> = () => ({}),
+) {
   return startE2eServer({
     legacyFixture: true,
     env: (base, env) => {
       writeFileSync(join(base, "af-state", "cost.json"), JSON.stringify({ usd: 0 }));
-      return { ...env, AF_STUB_HOST_ID: host };
+      return { ...env, AF_STUB_HOST_ID: host, ...extraEnv(base) };
     },
   });
 }

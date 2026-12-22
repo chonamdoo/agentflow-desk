@@ -1,4 +1,4 @@
-import { FactoryLimits, FactoryStatus, type Project } from "@codeden/contracts";
+import { FactoryLimits, FactoryStatus, Project } from "@codeden/contracts";
 import { screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { FactoryPanel } from "@/components/factory/factory-panel";
@@ -72,7 +72,7 @@ describe("Factory spendToday scalar alignment (G-23)", () => {
     expect(nullPanel.textContent).toContain("$0.00 spent today");
   });
 
-  it("renders scalar and token-only spendToday safely in StatsStrip", () => {
+  it("renders spendToday in dollars even when only a token budget was saved", () => {
     const { container, rerender } = renderWithClient(
       <StatsStrip f={makeStatus({ spendToday: 12.5 })} />,
     );
@@ -88,8 +88,54 @@ describe("Factory spendToday scalar alignment (G-23)", () => {
         })}
       />,
     );
-    expect(container.querySelector('[data-stat="spend"]')?.textContent).toContain("50K");
-    expect(container.querySelector('[data-stat="spend"]')?.textContent).toContain("of 100K tokens");
+    expect(container.querySelector('[data-stat="spend"]')?.textContent).toContain("$0.00");
+    expect(container.querySelector('[data-stat="spend"]')?.textContent).toContain("no budget set");
+  });
+
+  it("reads the limits the server enforces, whichever client saved them", async () => {
+    const limits = {
+      dailyBudget: { usd: 5 },
+      dailyBudgetUsd: 25,
+      itemBudgetUsd: 4,
+      maxConcurrentSessions: 1,
+      maxConcurrentBuilds: 3,
+      consecutiveFailureLimit: 6,
+      maxOpenPrs: 1,
+      maxReviewableLines: 300,
+      maxReviewableFiles: 12,
+    };
+    const item = (id: string, stage: string) => ({ id, workKey: `issue:${id}`, stage, item: {} });
+    const body = {
+      projectId: storefront.id,
+      loop: {
+        state: "idle",
+        loop: { mode: "software_factory", worker: { attached: true }, spendToday: 0, limits },
+        updatedAt: "2026-12-07T09:00:00Z",
+      },
+      items: [item("1", "verifying"), item("2", "building"), item("3", "queued")],
+      worker: { attached: true, reason: "" },
+    };
+    const get = async <T,>(path: string, parse?: (v: unknown) => T) => {
+      const raw = path.endsWith("/factory")
+        ? body
+        : { projects: [{ id: storefront.id, factoryLimits: limits }] };
+      return parse ? parse(raw) : (raw as T);
+    };
+    const expected = {
+      dailyBudget: { usd: 25 },
+      itemBudget: { usd: 4 },
+      maxConcurrentSessions: 3,
+      pauseAfterConsecutiveFailures: 6,
+      maxOpenPrs: 1,
+      maxReviewableLines: 300,
+      maxReviewableFiles: 12,
+    };
+    const status = await httpFactoryApi({ get } as unknown as Fetcher).status(storefront.id);
+    expect(status.limits).toMatchObject(expected);
+    expect(status.wip).toMatchObject({ openPrs: 1, limit: 1, holding: true });
+    expect(Project.parse({ ...storefront, factoryLimits: limits }).factoryLimits).toMatchObject(
+      expected,
+    );
   });
 
   it("adapts attached real-server FactoryProjectState responses into FactoryStatus without losing detached-worker errors", async () => {
