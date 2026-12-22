@@ -649,7 +649,7 @@ case "$cmd" in
       *" -p af-journey-runner --test j09_fake_cost "*)
         [ "${MOCK_FAIL_STAGE:-}" = "10_journey_e2e" ] && exit 42
         ;;
-      *" -p af-desk-server --test agent_config_unified_api "*)
+      *" -p af-desk-server "*" --test agent_config_unified_api "*)
         [ "${MOCK_FAIL_STAGE:-}" = "10_server_isolated_e2e" ] && exit 42
         ;;
       *" -p af-journey-runner "*)
