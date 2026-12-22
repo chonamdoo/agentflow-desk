@@ -18,6 +18,7 @@ use crate::providers::{ProviderDescriptor, registered_descriptors};
 use crate::server::spawn_server;
 
 const CHILD_ROOT_ENV: &str = "AF_LOGIN_GUARD_CHILD_ROOT";
+const CHILD_FINISHED_FILE: &str = "child-finished";
 const TOKEN: &str = "login-guard-token-0123456789abcdef";
 const BOT_ID: &str = "login-guard";
 const CANARY: &str = "login-canary";
@@ -243,6 +244,7 @@ fn running_server_guards_every_provider_login_path() {
         tokio::runtime::Runtime::new()
             .expect("runtime")
             .block_on(probe_running_server(Path::new(&root)));
+        fs::write(Path::new(&root).join(CHILD_FINISHED_FILE), "").expect("mark finished");
         return;
     }
     let root = std::env::temp_dir().join(format!("af-login-guard-{}", uuid::Uuid::new_v4()));
@@ -262,10 +264,11 @@ fn running_server_guards_every_provider_login_path() {
         child.env_remove(key);
     }
     let output = child.output().expect("run child");
+    let finished = root.join(CHILD_FINISHED_FILE).is_file();
     let _ = fs::remove_dir_all(&root);
     assert!(
-        output.status.success(),
-        "{}{}",
+        output.status.success() && finished,
+        "finished={finished} {}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );

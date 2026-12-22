@@ -1330,26 +1330,46 @@ pub struct ProviderCapabilitiesDto {
     pub opt_in_auto_update: bool,
 }
 
-const fn is_guardable_settings_dir(dir: &str) -> bool {
+const fn is_guardable_login_dir(dir: &str) -> bool {
     let bytes = dir.as_bytes();
-    if bytes.len() < 2 || bytes[0] != b'.' || (bytes.len() == 2 && bytes[1] == b'.') {
+    if bytes.is_empty() || bytes[0] != b'.' {
         return false;
     }
-    let mut index = 1;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte < 0x20
-            || byte == 0x7f
-            || matches!(
-                byte,
-                b'/' | b'\\' | b'A'..=b'Z' | b'*' | b'?' | b' ' | b'\t' | b'\n' | b'\r'
-            )
-        {
+    let mut segment_start = 0;
+    let mut index = 0;
+    while index <= bytes.len() {
+        if index == bytes.len() || bytes[index] == b'/' {
+            let is_relative_segment = match index - segment_start {
+                0 => true,
+                1 => bytes[segment_start] == b'.',
+                2 => bytes[segment_start] == b'.' && bytes[segment_start + 1] == b'.',
+                _ => false,
+            };
+            if is_relative_segment {
+                return false;
+            }
+            segment_start = index + 1;
+        } else if matches!(
+            bytes[index],
+            0..=b' ' | 0x7f | b'\\' | b'A'..=b'Z' | b'*' | b'?'
+        ) {
             return false;
         }
         index += 1;
     }
     true
+}
+
+const fn is_guardable_settings_dir(dir: &str) -> bool {
+    let bytes = dir.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'/' {
+            return false;
+        }
+        index += 1;
+    }
+    is_guardable_login_dir(dir)
 }
 
 const fn has_guardable_settings_dirs(descriptor: &ProviderDescriptor) -> bool {
@@ -1364,12 +1384,30 @@ const fn has_guardable_settings_dirs(descriptor: &ProviderDescriptor) -> bool {
     config_ok && sync_ok
 }
 
+const fn has_guardable_login_dirs(descriptor: &ProviderDescriptor) -> bool {
+    let Some(spec) = descriptor.login_store else {
+        return true;
+    };
+    let mut index = 0;
+    while index < spec.home_dirs.len() {
+        if !is_guardable_login_dir(spec.home_dirs[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
 const _: () = {
     let mut index = 0;
     while index < SupportedProvider::ALL.len() {
         assert!(
             has_guardable_settings_dirs(SupportedProvider::ALL[index].descriptor()),
             "every provider needs config_root or cli_sync with a lowercase single-segment dot directory"
+        );
+        assert!(
+            has_guardable_login_dirs(SupportedProvider::ALL[index].descriptor()),
+            "login_store home_dirs must be lowercase dot paths without empty, `.` or `..` segments"
         );
         index += 1;
     }
@@ -2634,6 +2672,7 @@ pub(crate) mod tests {
     fn every_registered_provider_declares_guardable_dirs_and_credential_env_vars() {
         for descriptor in registered_descriptors() {
             assert!(has_guardable_settings_dirs(descriptor), "{}", descriptor.id);
+            assert!(has_guardable_login_dirs(descriptor), "{}", descriptor.id);
             assert_ne!(descriptor.settings_dirs().count(), 0, "{}", descriptor.id);
             assert_ne!(
                 descriptor.credential_files().count(),
@@ -2690,6 +2729,24 @@ pub(crate) mod tests {
             assert!(!is_guardable_settings_dir(rejected), "{rejected}");
         }
         assert!(is_guardable_settings_dir(".synthetic-cli"));
+        for rejected in [
+            "",
+            "synthetic/login",
+            "/.synthetic",
+            ".synthetic/",
+            ".synthetic//login",
+            ".synthetic/./login",
+            ".synthetic/../login",
+            ".synthetic/Login",
+            ".Synthetic/login",
+            ".synthetic\\login",
+            ".synthetic/*",
+        ] {
+            assert!(!is_guardable_login_dir(rejected), "{rejected}");
+        }
+        for accepted in [".synthetic", ".synthetic/login", ".config/synthetic"] {
+            assert!(is_guardable_login_dir(accepted), "{accepted}");
+        }
     }
 
     #[test]
