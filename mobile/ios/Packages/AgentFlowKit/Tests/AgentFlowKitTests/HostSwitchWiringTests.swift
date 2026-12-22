@@ -89,6 +89,13 @@ final class HostSwitchWiringTests: XCTestCase {
         XCTAssertEqual(summary(stores), expected(name, estopActive: estopActive), line: line)
     }
 
+    private func waitForFirstComputer(_ desk: ScreenActionDesk, in stores: AppStores) async {
+        await waitForScreen("컴퓨터를 안 뒤의 요청") {
+            stores.connection.state.activeProfile != nil && desk.server.requests("GET /api/bots/status").count >= 2
+        }
+        await waitFor("desk", estopActive: true, in: stores)
+    }
+
     func testAnswersRequestedBeforeTheComputerIsKnownNeverReachTheNextComputer() async throws {
         for unauthorized in [false, true] {
             let (desk, studio) = try await prepare()
@@ -120,7 +127,7 @@ final class HostSwitchWiringTests: XCTestCase {
             let stores = AppStores(receivesSystemNotifications: false)
             let screen = open(stores)
             defer { screen.close() }
-            await waitFor("desk", estopActive: true, in: stores)
+            await waitForFirstComputer(desk, in: stores)
             stores.roomDetail.send(.open(roomId: "r-desk"))
             await waitForScreen("방") { stores.roomDetail.state.room?.id == "r-desk" }
             let held = "\(deskHost) \(stopBot)"
@@ -144,7 +151,7 @@ final class HostSwitchWiringTests: XCTestCase {
         let stores = AppStores(receivesSystemNotifications: false)
         let screen = open(stores)
         defer { screen.close() }
-        await waitFor("desk", estopActive: true, in: stores)
+        await waitForFirstComputer(desk, in: stores)
         await waitForScreen("첫 컴퓨터에 푸시 등록") { stores.connection.state.pushRegistration == .registered }
         XCTAssertEqual(stores.board.state.cards, [])
         stores.qa.send(.resumeAnchorRestored(QaResumeAnchor(afRun: "run", requestId: "q-desk", platform: nil, attempt: nil)))
