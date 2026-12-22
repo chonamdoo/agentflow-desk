@@ -125,6 +125,60 @@ fn count_canary_files(dir: &Path) -> usize {
         .sum()
 }
 
+async fn probe_config_api(port: u16, repo: &Path) {
+    let (status, project) = call(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "id": "login-guard", "name": "Login Guard", "path": repo })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{project}");
+    for name in [
+        ".credentials.json",
+        "auth.json",
+        "synthetic-login.json",
+        "notes.md",
+    ] {
+        let expected = if name == "notes.md" {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        fs::write(repo.join(name), CANARY).expect("seed file");
+        let (status, read) = call(
+            port,
+            Method::GET,
+            &format!("/api/agent-config/file?root=project&projectId=login-guard&path={name}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, expected, "{name}: {read}");
+        assert_eq!(read.contains(CANARY), expected == StatusCode::OK, "{name}");
+        for endpoint in ["/api/agent-config/file", "/api/files"] {
+            fs::write(repo.join(name), CANARY).expect("seed file");
+            let (status, written) = call(
+                port,
+                Method::PUT,
+                endpoint,
+                Some(json!({
+                    "root": "project",
+                    "projectId": "login-guard",
+                    "path": name,
+                    "content": "overwritten"
+                })),
+            )
+            .await;
+            assert_eq!(status, expected, "{endpoint} {name}: {written}");
+            assert_eq!(
+                fs::read_to_string(repo.join(name)).expect("read file") == CANARY,
+                expected == StatusCode::FORBIDDEN,
+                "{endpoint} {name}"
+            );
+        }
+    }
+}
+
 async fn probe_running_server(root: &Path) {
     let home = Path::new(&std::env::var("HOME").expect("HOME")).to_path_buf();
     let repo = root.join("repo");
@@ -179,57 +233,7 @@ async fn probe_running_server(root: &Path) {
         assert_eq!(count_canary_files(&home), index + 1, "{rel}");
     }
 
-    let (status, project) = call(
-        port,
-        Method::POST,
-        "/api/projects",
-        Some(json!({ "id": "login-guard", "name": "Login Guard", "path": repo })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{project}");
-    for name in [
-        ".credentials.json",
-        "auth.json",
-        "synthetic-login.json",
-        "notes.md",
-    ] {
-        let expected = if name == "notes.md" {
-            StatusCode::OK
-        } else {
-            StatusCode::FORBIDDEN
-        };
-        fs::write(repo.join(name), CANARY).expect("seed file");
-        let (status, read) = call(
-            port,
-            Method::GET,
-            &format!("/api/agent-config/file?root=project&projectId=login-guard&path={name}"),
-            None,
-        )
-        .await;
-        assert_eq!(status, expected, "{name}: {read}");
-        assert_eq!(read.contains(CANARY), expected == StatusCode::OK, "{name}");
-        for endpoint in ["/api/agent-config/file", "/api/files"] {
-            fs::write(repo.join(name), CANARY).expect("seed file");
-            let (status, written) = call(
-                port,
-                Method::PUT,
-                endpoint,
-                Some(json!({
-                    "root": "project",
-                    "projectId": "login-guard",
-                    "path": name,
-                    "content": "overwritten"
-                })),
-            )
-            .await;
-            assert_eq!(status, expected, "{endpoint} {name}: {written}");
-            assert_eq!(
-                fs::read_to_string(repo.join(name)).expect("read file") == CANARY,
-                expected == StatusCode::FORBIDDEN,
-                "{endpoint} {name}"
-            );
-        }
-    }
+    probe_config_api(port, &repo).await;
     server.shutdown().await;
 }
 
