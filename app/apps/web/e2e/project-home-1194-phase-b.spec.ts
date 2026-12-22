@@ -147,6 +147,53 @@ async function createIsolatedMaterialProject(
   return { projectId, projectDir, draftNotePath };
 }
 
+async function createChecklistBot(
+  page: Page,
+  requestedBotId: string,
+  blockId: string,
+): Promise<string> {
+  const botRes = await api<{ bot?: { botId?: string }; botId?: string }>(page, "POST", "/bots", {
+    botId: requestedBotId,
+    slug: requestedBotId,
+    displayName: "행사 체크리스트 봇",
+    role: "ops",
+    kind: "assistant",
+    autonomyLevel: 1,
+  });
+  const botId = botRes.bot?.botId ?? botRes.botId ?? requestedBotId;
+  const genuiRes = await page.request.fetch(
+    `${server.url}/api/bots/${encodeURIComponent(botId)}/genui`,
+    {
+      method: "POST",
+      headers: { authorization: `Bearer ${server.token}` },
+      data: {
+        blockId,
+        content: {
+          blockId,
+          kind: "toggle_group",
+          title: "행사 준비 체크리스트",
+          toggles: [
+            {
+              id: "item-venue",
+              label: "장소 계약 확인",
+              detail: "계약서 최종 날인",
+              enabled: false,
+            },
+            {
+              id: "item-catering",
+              label: "다과 주문 확정",
+              detail: "참석 인원 재확인",
+              enabled: false,
+            },
+          ],
+        },
+      },
+    },
+  );
+  expect(genuiRes.status()).toBe(201);
+  return botId;
+}
+
 test.describe("Issue #1194 Phase B real-server E2E", () => {
   test.beforeAll(async () => {
     test.setTimeout(120_000);
@@ -403,47 +450,8 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
       "체크리스트 경계 폴더",
     );
 
-    const botRes = await api<{ bot?: { botId?: string }; botId?: string }>(page, "POST", "/bots", {
-      botId: "bot-phase-b-checklist",
-      slug: "bot-phase-b-checklist",
-      displayName: "행사 체크리스트 봇",
-      role: "ops",
-      kind: "assistant",
-      autonomyLevel: 1,
-    });
-    const botId = botRes.bot?.botId ?? botRes.botId ?? "bot-phase-b-checklist";
     const blockId = "blk-phase-b-checklist";
-
-    const genuiRes = await page.request.fetch(
-      `${server.url}/api/bots/${encodeURIComponent(botId)}/genui`,
-      {
-        method: "POST",
-        headers: { authorization: `Bearer ${server.token}` },
-        data: {
-          blockId,
-          content: {
-            blockId,
-            kind: "toggle_group",
-            title: "행사 준비 체크리스트",
-            toggles: [
-              {
-                id: "item-venue",
-                label: "장소 계약 확인",
-                detail: "계약서 최종 날인",
-                enabled: false,
-              },
-              {
-                id: "item-catering",
-                label: "다과 주문 확정",
-                detail: "참석 인원 재확인",
-                enabled: false,
-              },
-            ],
-          },
-        },
-      },
-    );
-    expect(genuiRes.status()).toBe(201);
+    const botId = await createChecklistBot(page, "bot-phase-b-checklist", blockId);
 
     const genuiSubmitCalls: string[] = [];
     page.on("request", (req) => {
@@ -562,6 +570,110 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
     expect(genuiSubmitCalls).toHaveLength(0);
     expect(pageErrors).toEqual([]);
   });
+
+  for (const { label, viewport } of [
+    { label: "default", viewport: null },
+    { label: "390x844", viewport: { width: 390, height: 844 } },
+  ]) {
+    test(`Scenario 3b (B2 §46.3 lost response, ${label}): checklist follows the saved server value after a reconnect without a page reload`, async ({
+      page,
+    }) => {
+      const pageErrors: string[] = [];
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+
+      if (viewport) await page.setViewportSize(viewport);
+      await authenticateAndConfigureKo(page);
+      const blockId = `blk-phase-b-lost-${label}`;
+      const botId = await createChecklistBot(page, `bot-phase-b-lost-${label}`, blockId);
+      const checklistPath = `/bots/${encodeURIComponent(botId)}/result-checklists/${encodeURIComponent(blockId)}`;
+      const itemPath = `${checklistPath}/items/item-venue`;
+      const savedVenue = async () => {
+        const saved = await api<{ items: { itemId: string; checked: boolean }[] }>(
+          page,
+          "GET",
+          checklistPath,
+        );
+        return saved.items.find((item) => item.itemId === "item-venue")?.checked;
+      };
+
+      const initialLoad = page.waitForResponse(
+        (res) => res.request().method() === "GET" && res.url().endsWith(`/api${checklistPath}`),
+      );
+      await page.goto(`${server.url}/bots/${encodeURIComponent(botId)}`);
+      await (await initialLoad).finished();
+      const pageStartedAt = await page.evaluate(() => performance.timeOrigin);
+
+      const toggleGroup = page
+        .getByTestId("bot-genui-mount")
+        .locator('[data-slot="genui-toggle-group"]');
+      const venueSwitch = toggleGroup.getByRole("switch", { name: "장소 계약 확인" });
+      const cateringSwitch = toggleGroup.getByRole("switch", { name: "다과 주문 확정" });
+      const rollbackNotice = page.getByTestId("bot-checklist-error");
+      await expect(venueSwitch).toHaveAttribute("aria-checked", "false");
+      await expect(rollbackNotice).toHaveCount(0);
+
+      const isVenuePatch = (method: string, url: string) =>
+        method === "PATCH" && new URL(url).pathname === `/api${itemPath}`;
+      const patchBodies: Record<string, unknown>[] = [];
+      page.on("request", (req) => {
+        if (isVenuePatch(req.method(), req.url())) {
+          patchBodies.push(req.postDataJSON() as Record<string, unknown>);
+        }
+      });
+      const forwardedStatuses: number[] = [];
+      await page.route(
+        (url) => url.pathname === `/api${itemPath}`,
+        async (route) => {
+          if (route.request().method() !== "PATCH") return route.fallback();
+          const saved = await route.fetch();
+          forwardedStatuses.push(saved.status());
+          await page.context().setOffline(true);
+          await route.abort("connectionreset");
+        },
+      );
+
+      try {
+        const lostResponse = page.waitForEvent("requestfailed", (req) =>
+          isVenuePatch(req.method(), req.url()),
+        );
+        await venueSwitch.click();
+        await lostResponse;
+        expect(forwardedStatuses).toEqual([200]);
+        expect(patchBodies).toHaveLength(1);
+        expect(patchBodies[0]?.checked).toBe(true);
+
+        await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(false);
+        await expect(rollbackNotice).toHaveText(
+          "체크 상태를 저장하지 못해 이전 상태로 되돌렸습니다.",
+        );
+        await expect(venueSwitch).toHaveAttribute("aria-checked", "false");
+        expect(await savedVenue()).toBe(true);
+
+        await page.context().setOffline(false);
+        await expect(venueSwitch).toHaveAttribute("aria-checked", "true", { timeout: 15_000 });
+        await expect(rollbackNotice).toHaveCount(0);
+        await expect(cateringSwitch).toHaveAttribute("aria-checked", "false");
+
+        await page.context().setOffline(true);
+        await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(false);
+        await api(page, "PATCH", itemPath, { ...patchBodies[0], checked: false });
+        expect(await savedVenue()).toBe(false);
+        await expect(venueSwitch).toHaveAttribute("aria-checked", "true");
+
+        await page.context().setOffline(false);
+        await expect(venueSwitch).toHaveAttribute("aria-checked", "false", { timeout: 15_000 });
+        await expect(cateringSwitch).toHaveAttribute("aria-checked", "false");
+        await expect(rollbackNotice).toHaveCount(0);
+      } finally {
+        await page.context().setOffline(false);
+      }
+
+      expect(await page.evaluate(() => performance.timeOrigin)).toBe(pageStartedAt);
+      expect(patchBodies).toHaveLength(1);
+      expect(forwardedStatuses).toHaveLength(1);
+      expect(pageErrors).toEqual([]);
+    });
+  }
 
   test("Scenario 4 (390 /new Korean Localization): renders localized Korean labels at 390x844 with zero English leaks", async ({
     page,
