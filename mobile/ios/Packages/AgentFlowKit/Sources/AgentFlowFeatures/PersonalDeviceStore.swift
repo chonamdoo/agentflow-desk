@@ -81,6 +81,7 @@ public struct PersonalDeviceQueriesSlice: Sendable, Equatable {
     public let calendars: [PersonalCalendarDescriptor]
     public let selectedCalendarIds: Set<String>
     public let pendingQueries: [PersonalDevicePendingRequest]
+    public let endedQueries: [PersonalDevicePendingRequest]
     public let isSubmitting: Bool
 
     public init(
@@ -89,6 +90,7 @@ public struct PersonalDeviceQueriesSlice: Sendable, Equatable {
         calendars: [PersonalCalendarDescriptor],
         selectedCalendarIds: Set<String>,
         pendingQueries: [PersonalDevicePendingRequest],
+        endedQueries: [PersonalDevicePendingRequest] = [],
         isSubmitting: Bool
     ) {
         self.canShareData = canShareData
@@ -96,6 +98,7 @@ public struct PersonalDeviceQueriesSlice: Sendable, Equatable {
         self.calendars = calendars
         self.selectedCalendarIds = selectedCalendarIds
         self.pendingQueries = pendingQueries
+        self.endedQueries = endedQueries
         self.isSubmitting = isSubmitting
     }
 }
@@ -137,6 +140,7 @@ public final class PersonalDeviceStore {
     public private(set) var capabilities: PersonalCapabilitiesSnapshot = .unverified
     public private(set) var connections: [PersonalConnectionAccessSummary] = []
     public private(set) var pendingQueries: [PersonalDevicePendingRequest] = []
+    public private(set) var endedQueries: [PersonalDevicePendingRequest] = []
     public private(set) var actions: [PersonalActionRecord] = []
     public private(set) var webHandoffStatus: PersonalWebHandoffStatus = .ownerHostGuidance(capability: .unverified)
     public private(set) var calendarAuth: PersonalCalendarAuthorizationState
@@ -171,6 +175,10 @@ public final class PersonalDeviceStore {
     @ObservationIgnored private var overviewSeq: UInt64 = 0
     @ObservationIgnored private var activeOverviewCount = 0
     @ObservationIgnored private var presenceSeq: UInt64 = 0
+    @ObservationIgnored private var presenceSentAt: Date?
+    @ObservationIgnored private var presenceRenewal: Task<Void, Never>?
+    @ObservationIgnored private var presenceChanges = 0
+    @ObservationIgnored private var answeredRequestIds: Set<String> = []
     @ObservationIgnored private var handoffSeq: UInt64 = 0
     @ObservationIgnored private var actionDetailSeq: UInt64 = 0
 
@@ -249,6 +257,7 @@ public final class PersonalDeviceStore {
             calendars: availableCalendars,
             selectedCalendarIds: selectedCalendarIds,
             pendingQueries: pendingQueries,
+            endedQueries: endedQueries,
             isSubmitting: isSubmittingQuery
         )
     }
@@ -376,10 +385,10 @@ public final class PersonalDeviceStore {
                 try await client.fetchOverview(webSessionId: sessionToCheck)
             }
             guard gate.isCurrent(token), overviewSeq == mySeq else { return }
-            let currentTime = now()
             capabilities = payload.capabilities
             connections = payload.connections
-            pendingQueries = payload.pendingQueries.filter { !$0.isExpired(at: currentTime) }
+            pendingQueries = answerable(payload.pendingQueries)
+            endedQueries = []
             actions = payload.actions
             webHandoffStatus = payload.webHandoffStatus
             deviceId = payload.deviceId
@@ -395,13 +404,15 @@ public final class PersonalDeviceStore {
             errorBanner = "보기 전용 또는 권한 미확인 기기에서는 기기 조회 상태를 변경할 수 없습니다."
             return
         }
+        presenceChanges += 1
+        defer { presenceChanges -= 1 }
+        await presenceRenewal?.value
+        guard canPerformMutations else { return }
         let token = gate.begin()
         presenceSeq &+= 1
         let mySeq = presenceSeq
         errorBanner = nil
-        let supported: [PersonalQueryKind] = calendarAuth.canReadBusyIntervals
-            ? [.calendarBusy, .contactSelected]
-            : [.contactSelected]
+        let supported = supportedQueryKinds
         do {
             let state = try await runTracked { [client] in
                 try await client.updatePresence(
@@ -412,12 +423,98 @@ public final class PersonalDeviceStore {
             }
             guard gate.isCurrent(token), presenceSeq == mySeq else { return }
             deviceId = state.deviceId
+            presenceSentAt = now()
             isPresenceOnline = state.online
+            if !state.online { showOpenQueries([]) }
             statusBanner = state.online ? "이 기기에서 조회 요청을 받을 수 있습니다." : "기기 조회 수신을 중지했습니다."
         } catch {
             guard gate.isCurrent(token), presenceSeq == mySeq else { return }
             handleNetworkError(error)
         }
+    }
+
+    private var supportedQueryKinds: [PersonalQueryKind] {
+        calendarAuth.canReadBusyIntervals ? [.calendarBusy, .contactSelected] : [.contactSelected]
+    }
+
+    public var isReceivingQueries: Bool { isPresenceOnline && canPerformMutations }
+
+    public func followPendingQueries(
+        pause: @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(3)) }
+    ) async {
+        while !Task.isCancelled, isReceivingQueries {
+            if presenceSentAt.map({ now().timeIntervalSince($0) >= 30 }) ?? true, presenceChanges == 0 {
+                let renewal = Task { await self.renewPresence() }
+                presenceRenewal = renewal
+                await renewal.value
+                presenceRenewal = nil
+            }
+            guard !Task.isCancelled, isReceivingQueries else { return }
+            await readPendingQueries()
+            do { try await pause() } catch { return }
+        }
+    }
+
+    private func renewPresence() async {
+        let token = gate.begin()
+        let mySeq = presenceSeq
+        let supported = supportedQueryKinds
+        do {
+            let state = try await runTracked { [client] in
+                try await client.updatePresence(online: true, supportedKinds: supported, ttlSecs: 60)
+            }
+            guard gate.isCurrent(token), presenceSeq == mySeq else { return }
+            presenceSentAt = now()
+            isPresenceOnline = state.online
+        } catch {
+            guard gate.isCurrent(token), presenceSeq == mySeq else { return }
+            stopReceivingIfRefused(error)
+        }
+    }
+
+    private func readPendingQueries() async {
+        let token = gate.begin()
+        let mySeq = overviewSeq
+        do {
+            let requests = try await runTracked { [client] in try await client.fetchPendingQueries().requests }
+            guard gate.isCurrent(token), overviewSeq == mySeq, !isSubmittingQuery else { return }
+            showOpenQueries(requests)
+        } catch {
+            guard gate.isCurrent(token), overviewSeq == mySeq else { return }
+            stopReceivingIfRefused(error)
+            if !isSubmittingQuery { showOpenQueries(pendingQueries) }
+        }
+    }
+
+    private func stopReceivingIfRefused(_ error: Error) {
+        guard let refusal = error as? DomainError else { return }
+        var refused = refusal.isPermissionRefusal
+        if case .serverRefused(let code, _) = refusal {
+            refused = refused || ["readonly_device_forbidden", "mobile_device_required", "device_id_mismatch"].contains(code)
+        }
+        guard refused || refusal == .unauthorized else { return }
+        isPresenceOnline = false
+        handleNetworkError(refusal)
+    }
+
+    private func answerable(_ requests: [PersonalDevicePendingRequest]) -> [PersonalDevicePendingRequest] {
+        let current = now()
+        return requests.filter { !$0.isExpired(at: current) && !answeredRequestIds.contains($0.requestId) }
+    }
+
+    private func showOpenQueries(_ requests: [PersonalDevicePendingRequest]) {
+        let open = answerable(requests)
+        let openIds = Set(open.map(\.requestId))
+        let ended = pendingQueries.filter { !openIds.contains($0.requestId) }
+        let endedIds = Set(ended.map(\.requestId))
+        if open != pendingQueries { pendingQueries = open }
+        if !ended.isEmpty {
+            endedQueries = ended
+        } else if !open.isEmpty, !endedQueries.isEmpty {
+            endedQueries = []
+        }
+        if let preview = activeConsentPreview, endedIds.contains(preview.request.requestId) { activeConsentPreview = nil }
+        if let picking = activeContactPickerRequest, endedIds.contains(picking.requestId) { activeContactPickerRequest = nil }
     }
 
     public func prepareCalendarConsent(for request: PersonalDevicePendingRequest) {
@@ -533,7 +630,7 @@ public final class PersonalDeviceStore {
     }
 
     public func confirmConsentAndSend() async {
-        guard let preview = activeConsentPreview else { return }
+        guard !isSubmittingQuery, let preview = activeConsentPreview else { return }
         guard canPerformMutations else {
             activeConsentPreview = nil
             gate.recordDiscard(.scopeBlocked)
@@ -572,7 +669,7 @@ public final class PersonalDeviceStore {
             guard gate.isCurrent(preview.token) else { return }
             overviewSeq &+= 1
             activeConsentPreview = nil
-            pendingQueries.removeAll { $0.requestId == preview.request.requestId }
+            markAnswered(preview.request.requestId)
             statusBanner = outcome.recorded
                 ? "승인한 최소 범위만 전달했습니다."
                 : "요청 응답 상태를 확인하세요."
@@ -589,6 +686,7 @@ public final class PersonalDeviceStore {
             errorBanner = "보기 전용 또는 권한 미확인 기기에서는 요청을 처리할 수 없습니다."
             return
         }
+        guard !isSubmittingQuery else { return }
         guard !request.isExpired(at: now()) else {
             discardExpiredRequest(request.requestId)
             return
@@ -610,7 +708,7 @@ public final class PersonalDeviceStore {
             if activeConsentPreview?.request.requestId == request.requestId {
                 activeConsentPreview = nil
             }
-            pendingQueries.removeAll { $0.requestId == request.requestId }
+            markAnswered(request.requestId)
             statusBanner = "기기 자료 조회 요청을 거절했습니다."
         } catch {
             guard gate.isCurrent(token) else { return }
@@ -957,6 +1055,9 @@ public final class PersonalDeviceStore {
             capabilities = .unverified
             connections = []
             pendingQueries = []
+            endedQueries = []
+            answeredRequestIds = []
+            presenceSentAt = nil
             actions = []
             actionAuditById = [:]
             deviceId = nil
@@ -967,8 +1068,15 @@ public final class PersonalDeviceStore {
         }
     }
 
+    private func markAnswered(_ requestId: String) {
+        answeredRequestIds.insert(requestId)
+        pendingQueries.removeAll { $0.requestId == requestId }
+        endedQueries.removeAll { $0.requestId == requestId }
+    }
+
     private func discardExpiredRequest(_ requestId: String) {
         gate.recordDiscard(.timedOut)
+        endedQueries = pendingQueries.filter { $0.requestId == requestId }
         pendingQueries.removeAll { $0.requestId == requestId }
         if activeConsentPreview?.request.requestId == requestId {
             activeConsentPreview = nil
@@ -1004,6 +1112,11 @@ public final class PersonalDeviceStore {
                     invalidateAndDiscard(reason: .permissionRevoked, clearLoadedState: false)
                     pendingQueries.removeAll { $0.requestId == requestId }
                     errorBanner = "권한이 변경되거나 철회되어 응답을 폐기했습니다."
+                    return
+                }
+                if code == "duplicate_response" {
+                    markAnswered(requestId)
+                    errorBanner = "이미 답한 질문이에요. 다시 보내지 않았어요."
                     return
                 }
                 if code == "request_expired" || code == "request_not_found" {
