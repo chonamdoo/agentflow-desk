@@ -89,10 +89,10 @@ pub use automation_guards_pr_feedback::{
     AUTOMATION_ADMISSION_RELEASED, AUTOMATION_ADMISSION_RESERVED, AUTOMATION_ADMISSION_WAITING,
     AdvanceAutomationCursorRequest, AdvanceAutomationCursorResult, AutomationAdmissionAudit,
     AutomationAdmissionMode, AutomationAdmissionOutcome, AutomationAdmissionRequest,
-    AutomationGuardAdmissionStore, AutomationGuardDenyReason, AutomationScheduleCursorRecord,
-    BindSessionPrLinkInput, MAX_PR_FEEDBACK_NOTIFICATIONS_PER_PR, SessionPrFeedbackCategory,
-    SessionPrFeedbackDeliveryRecord, SessionPrFeedbackInput, SessionPrFeedbackOutcome,
-    SessionPrFeedbackStore, SessionPrLinkRecord,
+    AutomationGuardAdmissionStore, AutomationGuardDenyReason, AutomationReservationReleaseReport,
+    AutomationScheduleCursorRecord, BindSessionPrLinkInput, MAX_PR_FEEDBACK_NOTIFICATIONS_PER_PR,
+    SessionPrFeedbackCategory, SessionPrFeedbackDeliveryRecord, SessionPrFeedbackInput,
+    SessionPrFeedbackOutcome, SessionPrFeedbackStore, SessionPrLinkRecord,
 };
 pub use bot_approvals::{
     AttachPendingApprovalMetaInput, BotApprovalCardsResult, ConsumeLiveSessionQuestionInput,

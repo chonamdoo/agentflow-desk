@@ -38,6 +38,17 @@ impl AutomationGuardDenyReason {
             Self::QuietHours => "quiet_hours",
         }
     }
+
+    pub const fn contract_skip_reason(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::DuplicateSlot => "overlap",
+            Self::Overlap => "overlap",
+            Self::MaxConcurrent => "concurrency",
+            Self::MaxPerDay => "daily_cap",
+            Self::QuietHours => "quiet_hours",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +197,13 @@ pub struct SessionPrFeedbackInput<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutomationReservationReleaseReport {
+    pub released_run_ids: Vec<String>,
+    pub terminal_session_released: usize,
+    pub expired_orphan_released: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionPrFeedbackOutcome {
     Created {
         delivery: SessionPrFeedbackDeliveryRecord,
@@ -193,6 +211,11 @@ pub enum SessionPrFeedbackOutcome {
         notification_count: i64,
     },
     UpdatedExistingHead {
+        delivery: SessionPrFeedbackDeliveryRecord,
+        inbox_item_id: String,
+        notification_count: i64,
+    },
+    UnchangedExistingHead {
         delivery: SessionPrFeedbackDeliveryRecord,
         inbox_item_id: String,
         notification_count: i64,
@@ -209,6 +232,13 @@ pub trait AutomationGuardAdmissionStore {
         &self,
         req: &AutomationAdmissionRequest<'_>,
     ) -> Result<AutomationAdmissionOutcome, DbError>;
+
+    fn release_stale_automation_reservations(
+        &self,
+        automation_id: Option<&str>,
+        stale_before_ms: i64,
+        now_ms: i64,
+    ) -> Result<AutomationReservationReleaseReport, DbError>;
 
     fn load_or_advance_automation_cursor(
         &self,
@@ -326,13 +356,13 @@ fn count_active_overlapping_slots(
     let count: i64 = tx.query_row(
         "SELECT COUNT(*)
          FROM automation_runs r
-         JOIN automations a ON a.id = r.automation_id
+         LEFT JOIN automations a ON a.id = r.automation_id
          WHERE r.status IN ('queued', 'running')
            AND r.admission_state = 'reserved'
            AND (
              r.automation_id = ?1
              OR r.work_key = ?2
-             OR COALESCE(a.work_key, 'automation:' || a.id) = ?2
+             OR COALESCE(a.work_key, 'automation:' || r.automation_id) = ?2
            )
            AND (?3 IS NULL OR r.project_id IS NULL OR r.project_id = ?3)
            AND (?4 IS NULL OR r.id != ?4)",
@@ -354,7 +384,7 @@ fn count_utc_day_runs(
          FROM automation_runs
          WHERE automation_id = ?1
            AND status != 'skipped'
-           AND admission_state = 'reserved'
+           AND admission_state != 'waiting'
            AND (?2 IS NULL OR id != ?2)",
     )?;
     let rows = stmt.query_map(params![automation_id, exclude_run_id], |row| {
@@ -369,12 +399,13 @@ fn count_utc_day_runs(
     let mut count = 0_i64;
     for row in rows {
         let (status, admission_state, slot_started_at_ms, started_at, session_id) = row?;
-        if admission_state == AUTOMATION_ADMISSION_WAITING
-            || admission_state == AUTOMATION_ADMISSION_RELEASED
-        {
+        if admission_state == AUTOMATION_ADMISSION_WAITING {
             continue;
         }
         if status == "cancelled" && session_id.is_none() {
+            continue;
+        }
+        if admission_state == AUTOMATION_ADMISSION_RELEASED && session_id.is_none() {
             continue;
         }
         let in_day = match slot_started_at_ms {
@@ -418,6 +449,7 @@ fn deny_with_audit(
     let skipped_run_id = if params_in.record_skip_run {
         let run_id = new_uuid();
         let scope_json = json!({ "projectId": params_in.project_id }).to_string();
+        let skip_reason = params_in.reason.contract_skip_reason();
         tx.execute(
             "INSERT INTO automation_runs (
                 id, automation_id, project_id, status, triggered_by, started_by,
@@ -433,7 +465,7 @@ fn deny_with_audit(
                 params_in.automation_name,
                 params_in.work_key,
                 scope_json,
-                params_in.reason.as_str(),
+                skip_reason,
                 params_in.now_iso,
                 AUTOMATION_ADMISSION_RELEASED,
             ],
@@ -455,6 +487,7 @@ fn deny_with_audit(
             "automationId": params_in.automation_id,
             "decision": decision,
             "reason": params_in.reason.as_str(),
+            "skipReason": params_in.reason.contract_skip_reason(),
             "limit": params_in.limit,
             "observed": params_in.observed,
             "skippedRunId": skipped_run_id,
@@ -611,18 +644,27 @@ impl AutomationGuardAdmissionStore for DeskDb {
                     .unwrap_or(&fallback_work_key);
                 let run_work_key = slot_key.unwrap_or(base_work_key);
 
+                let mut effective_project_id = project_id.map(ToString::to_string);
+                let mut effective_session_id = session_id.map(ToString::to_string);
                 if let Some(pid) = promote_run_id {
-                    let row: Option<(String, String, String)> = tx
+                    let row: Option<(String, String, String, Option<String>, Option<String>)> = tx
                         .query_row(
-                            "SELECT automation_id, status, admission_state
+                            "SELECT automation_id, status, admission_state, project_id, session_id
                              FROM automation_runs
                              WHERE id = ?1
                              LIMIT 1",
                             [pid],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                         )
                         .optional()?;
-                    let Some((row_auto_id, row_status, row_admission_state)) = row else {
+                    let Some((
+                        row_auto_id,
+                        row_status,
+                        row_admission_state,
+                        row_project_id,
+                        row_session_id,
+                    )) = row
+                    else {
                         return Err(DbError::NotFound {
                             code: "automation_run_not_found",
                             message: format!("No automation run {pid}"),
@@ -643,7 +685,15 @@ impl AutomationGuardAdmissionStore for DeskDb {
                             ),
                         });
                     }
+                    if row_project_id.is_some() {
+                        effective_project_id = row_project_id;
+                    }
+                    if effective_session_id.is_none() {
+                        effective_session_id = row_session_id;
+                    }
                 }
+                let project_id = effective_project_id.as_deref();
+                let session_id = effective_session_id.as_deref();
 
                 if auto_enabled == 0 && !req.allow_when_disabled {
                     return deny_with_audit(
@@ -916,6 +966,131 @@ impl AutomationGuardAdmissionStore for DeskDb {
         })
     }
 
+    fn release_stale_automation_reservations(
+        &self,
+        automation_id: Option<&str>,
+        stale_before_ms: i64,
+        now_ms: i64,
+    ) -> Result<AutomationReservationReleaseReport, DbError> {
+        let now_str = format_millis_rfc3339(now_ms)?;
+        let filter_auto_id = automation_id.map(str::trim).filter(|s| !s.is_empty());
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut stmt = tx.prepare(
+                    "SELECT r.id, r.automation_id, r.slot_started_at_ms, r.started_at, r.session_id,
+                            s.status, s.archived_at, s.ended_at
+                     FROM automation_runs r
+                     LEFT JOIN sessions s ON s.id = r.session_id
+                     WHERE r.status IN ('queued', 'running')
+                       AND r.admission_state = 'reserved'
+                       AND (?1 IS NULL OR r.automation_id = ?1)",
+                )?;
+                let rows = stmt.query_map(params![filter_auto_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
+                })?;
+
+                let mut to_release: Vec<(String, String, &'static str, bool)> = Vec::new();
+                for row in rows {
+                    let (
+                        run_id,
+                        run_auto_id,
+                        slot_started_at_ms,
+                        started_at,
+                        run_session_id,
+                        sess_status,
+                        sess_archived_at,
+                        sess_ended_at,
+                    ) = row?;
+
+                    if run_session_id.is_some() {
+                        let is_terminal = sess_status.is_none()
+                            || sess_archived_at.is_some()
+                            || sess_ended_at.is_some()
+                            || matches!(
+                                sess_status.as_deref(),
+                                Some("archived" | "stopped" | "completed" | "failed" | "cancelled")
+                            );
+                        if is_terminal {
+                            let next_status = match sess_status.as_deref() {
+                                Some("completed") => "completed",
+                                Some("failed") => "failed",
+                                _ => "cancelled",
+                            };
+                            to_release.push((run_id, run_auto_id, next_status, true));
+                        }
+                        continue;
+                    }
+
+                    let started_ms = slot_started_at_ms.or_else(|| {
+                        DateTime::parse_from_rfc3339(&started_at)
+                            .ok()
+                            .map(|dt| dt.timestamp_millis())
+                    });
+                    if started_ms.is_some_and(|ms| ms <= stale_before_ms) {
+                        to_release.push((run_id, run_auto_id, "cancelled", false));
+                    }
+                }
+                drop(stmt);
+
+                let mut released_run_ids = Vec::with_capacity(to_release.len());
+                let mut terminal_session_released = 0_usize;
+                let mut expired_orphan_released = 0_usize;
+                for (run_id, run_auto_id, next_status, is_terminal_session) in to_release {
+                    let updated = tx.execute(
+                        "UPDATE automation_runs
+                         SET status = ?1,
+                             admission_state = ?2,
+                             finished_at = COALESCE(finished_at, ?3)
+                         WHERE id = ?4
+                           AND status IN ('queued', 'running')
+                           AND admission_state = 'reserved'",
+                        params![next_status, AUTOMATION_ADMISSION_RELEASED, now_str, run_id],
+                    )?;
+                    if updated == 1 {
+                        if is_terminal_session {
+                            terminal_session_released += 1;
+                        } else {
+                            expired_orphan_released += 1;
+                        }
+                        let reason = if is_terminal_session {
+                            "terminal_session"
+                        } else {
+                            "expired_orphan"
+                        };
+                        append_event_on_conn(
+                            tx,
+                            None,
+                            "automation.reservation.released",
+                            &json!({
+                                "runId": run_id,
+                                "automationId": run_auto_id,
+                                "status": next_status,
+                                "reason": reason,
+                            }),
+                        )?;
+                        released_run_ids.push(run_id);
+                    }
+                }
+
+                Ok(AutomationReservationReleaseReport {
+                    released_run_ids,
+                    terminal_session_released,
+                    expired_orphan_released,
+                })
+            })
+        })
+    }
+
     fn load_or_advance_automation_cursor(
         &self,
         req: &AdvanceAutomationCursorRequest<'_>,
@@ -1108,7 +1283,8 @@ impl SessionPrFeedbackStore for DeskDb {
             });
         }
         let session_id = require_non_empty(input.session_id, "invalid_request", "session_id")?;
-        let repository = require_non_empty(input.repository, "invalid_request", "repository")?;
+        let repository = require_non_empty(input.repository, "invalid_request", "repository")?
+            .to_ascii_lowercase();
         let pr_number = validate_pr_number(input.pr_number)?;
         let now = now_iso();
 
@@ -1132,9 +1308,9 @@ impl SessionPrFeedbackStore for DeskDb {
                      VALUES (?1, ?2, ?3, ?4, NULL)
                      ON CONFLICT(session_id, repository, pr_number) DO UPDATE SET
                        closed_at = NULL",
-                    params![session_id, repository, pr_number, now],
+                    params![session_id, &repository, pr_number, now],
                 )?;
-                read_pr_link_row(tx, session_id, repository, pr_number)
+                read_pr_link_row(tx, session_id, &repository, pr_number)
             })
         })
     }
@@ -1153,7 +1329,7 @@ impl SessionPrFeedbackStore for DeskDb {
                      WHERE l.closed_at IS NULL
                        AND s.archived_at IS NULL
                        AND s.ended_at IS NULL
-                       AND s.status NOT IN ('archived', 'closed', 'ended', 'cancelled')
+                       AND s.status NOT IN ('archived', 'stopped', 'completed', 'failed', 'cancelled')
                        AND l.session_id = ?1
                      ORDER BY l.created_at ASC, l.repository ASC, l.pr_number ASC",
                 )?,
@@ -1164,7 +1340,7 @@ impl SessionPrFeedbackStore for DeskDb {
                      WHERE l.closed_at IS NULL
                        AND s.archived_at IS NULL
                        AND s.ended_at IS NULL
-                       AND s.status NOT IN ('archived', 'closed', 'ended', 'cancelled')
+                       AND s.status NOT IN ('archived', 'stopped', 'completed', 'failed', 'cancelled')
                      ORDER BY l.created_at ASC, l.repository ASC, l.pr_number ASC",
                 )?,
             };
@@ -1196,7 +1372,8 @@ impl SessionPrFeedbackStore for DeskDb {
         pr_number: i64,
     ) -> Result<bool, DbError> {
         let session_id = require_non_empty(session_id, "invalid_request", "session_id")?;
-        let repository = require_non_empty(repository, "invalid_request", "repository")?;
+        let repository =
+            require_non_empty(repository, "invalid_request", "repository")?.to_ascii_lowercase();
         let pr_number = validate_pr_number(pr_number)?;
         let now = now_iso();
         self.with_conn(|conn| {
@@ -1205,7 +1382,7 @@ impl SessionPrFeedbackStore for DeskDb {
                     "UPDATE session_pr_links
                      SET closed_at = COALESCE(closed_at, ?1)
                      WHERE session_id = ?2 AND repository = ?3 AND pr_number = ?4",
-                    params![now, session_id, repository, pr_number],
+                    params![now, session_id, &repository, pr_number],
                 )?;
                 Ok(updated > 0)
             })
@@ -1217,7 +1394,8 @@ impl SessionPrFeedbackStore for DeskDb {
         input: &SessionPrFeedbackInput<'_>,
     ) -> Result<SessionPrFeedbackOutcome, DbError> {
         let session_id = require_non_empty(input.session_id, "invalid_request", "session_id")?;
-        let repository = require_non_empty(input.repository, "invalid_request", "repository")?;
+        let repository = require_non_empty(input.repository, "invalid_request", "repository")?
+            .to_ascii_lowercase();
         let pr_number = validate_pr_number(input.pr_number)?;
         let head_sha = require_non_empty(input.head_sha, "invalid_request", "head_sha")?;
         let title = require_non_empty(input.title, "invalid_request", "title")?;
@@ -1243,9 +1421,9 @@ impl SessionPrFeedbackStore for DeskDb {
                            AND l.closed_at IS NULL
                            AND s.archived_at IS NULL
                            AND s.ended_at IS NULL
-                           AND s.status NOT IN ('archived', 'closed', 'ended', 'cancelled')
+                           AND s.status NOT IN ('archived', 'stopped', 'completed', 'failed', 'cancelled')
                          LIMIT 1",
-                        params![session_id, repository, pr_number],
+                        params![session_id, &repository, pr_number],
                         |row| row.get(0),
                     )
                     .optional()?;
@@ -1254,47 +1432,104 @@ impl SessionPrFeedbackStore for DeskDb {
                 }
 
                 let notification_count: i64 = tx.query_row(
-                    "SELECT COUNT(*)
+                    "SELECT COUNT(DISTINCT head_sha)
                      FROM session_pr_feedback_deliveries
-                     WHERE session_id = ?1 AND repository = ?2 AND pr_number = ?3",
-                    params![session_id, repository, pr_number],
+                     WHERE repository = ?1 AND pr_number = ?2",
+                    params![&repository, pr_number],
                     |row| row.get(0),
                 )?;
 
                 if let Some(existing) =
-                    read_delivery_row(tx, session_id, repository, pr_number, head_sha)?
+                    read_delivery_row(tx, session_id, &repository, pr_number, head_sha)?
                 {
-                    let updated_inbox = tx.execute(
-                        "UPDATE inbox_items
-                         SET title = ?1,
-                             body = ?2,
-                             pr = ?3,
-                             attempts = attempts + 1,
-                             updated_at = ?4
-                         WHERE id = ?5",
-                        params![title, input.body, pr_json, now, existing.inbox_item_id],
-                    )?;
-                    let (inbox_item_id, event_type) = if updated_inbox == 0 {
-                        let replacement_id = new_uuid();
+                    let existing_inbox: Option<(String, String, Option<String>, Option<String>)> =
+                        tx.query_row(
+                            "SELECT kind, title, body, pr FROM inbox_items WHERE id = ?1 LIMIT 1",
+                            [&existing.inbox_item_id],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                        )
+                        .optional()?;
+
+                    if let Some((cur_kind, cur_title, cur_body, cur_pr)) = existing_inbox {
+                        if existing.category == input.category.as_str()
+                            && existing.summary_json == summary_json
+                            && cur_kind == "pr_review"
+                            && cur_title == title
+                            && cur_body.as_deref() == input.body
+                            && cur_pr.as_deref() == Some(pr_json.as_str())
+                        {
+                            return Ok(SessionPrFeedbackOutcome::UnchangedExistingHead {
+                                inbox_item_id: existing.inbox_item_id.clone(),
+                                delivery: existing,
+                                notification_count,
+                            });
+                        }
                         tx.execute(
-                            "INSERT INTO inbox_items (
-                                id, kind, status, priority, notify, title, body,
-                                project_id, session_id, pr, attempts, created_at, updated_at
-                             ) VALUES (?1, 'pr_feedback', 'open', 'normal', 'needs_you', ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
+                            "UPDATE inbox_items
+                             SET kind = 'pr_review',
+                                 status = 'open',
+                                 title = ?1,
+                                 body = ?2,
+                                 pr = ?3,
+                                 attempts = CASE WHEN status = 'open' THEN attempts ELSE attempts + 1 END,
+                                 resolved_at = NULL,
+                                 resolution = NULL,
+                                 updated_at = ?4
+                             WHERE id = ?5",
+                            params![title, input.body, pr_json, now, existing.inbox_item_id],
+                        )?;
+                        tx.execute(
+                            "UPDATE session_pr_feedback_deliveries
+                             SET category = ?1,
+                                 summary_json = ?2,
+                                 updated_at = ?3
+                             WHERE session_id = ?4 AND repository = ?5 AND pr_number = ?6 AND head_sha = ?7",
                             params![
-                                replacement_id,
-                                title,
-                                input.body,
-                                project_id,
-                                session_id,
-                                pr_json,
+                                input.category.as_str(),
+                                summary_json,
                                 now,
+                                session_id,
+                                &repository,
+                                pr_number,
+                                head_sha,
                             ],
                         )?;
-                        (replacement_id, "inbox.created")
-                    } else {
-                        (existing.inbox_item_id.clone(), "inbox.updated")
-                    };
+                        let item = get_inbox_item_on_conn(tx, &existing.inbox_item_id)?;
+                        append_event_on_conn(
+                            tx,
+                            Some(session_id),
+                            "inbox.updated",
+                            &json!({ "item": item, "category": input.category.as_str(), "headSha": head_sha }),
+                        )?;
+                        let updated = SessionPrFeedbackDeliveryRecord {
+                            category: input.category.as_str().to_string(),
+                            summary_json,
+                            updated_at: now,
+                            ..existing
+                        };
+                        return Ok(SessionPrFeedbackOutcome::UpdatedExistingHead {
+                            inbox_item_id: updated.inbox_item_id.clone(),
+                            delivery: updated,
+                            notification_count,
+                        });
+                    }
+
+                    let replacement_id = new_uuid();
+                    tx.execute(
+                        "INSERT INTO inbox_items (
+                            id, kind, status, priority, notify, title, body,
+                            project_id, session_id, pr, attempts, created_at, updated_at
+                         ) VALUES (?1, 'pr_review', 'open', 'normal', 'needs_you', ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
+                        params![
+                            replacement_id,
+                            title,
+                            input.body,
+                            project_id,
+                            session_id,
+                            pr_json,
+                            now,
+                        ],
+                    )?;
                     tx.execute(
                         "UPDATE session_pr_feedback_deliveries
                          SET inbox_item_id = ?1,
@@ -1303,50 +1538,65 @@ impl SessionPrFeedbackStore for DeskDb {
                              updated_at = ?4
                          WHERE session_id = ?5 AND repository = ?6 AND pr_number = ?7 AND head_sha = ?8",
                         params![
-                            inbox_item_id,
+                            replacement_id,
                             input.category.as_str(),
                             summary_json,
                             now,
                             session_id,
-                            repository,
+                            &repository,
                             pr_number,
                             head_sha,
                         ],
                     )?;
-                    let item = get_inbox_item_on_conn(tx, &inbox_item_id)?;
+                    let item = get_inbox_item_on_conn(tx, &replacement_id)?;
                     append_event_on_conn(
                         tx,
                         Some(session_id),
-                        event_type,
+                        "inbox.created",
                         &json!({ "item": item, "category": input.category.as_str(), "headSha": head_sha }),
                     )?;
                     let updated = SessionPrFeedbackDeliveryRecord {
-                        inbox_item_id: inbox_item_id.clone(),
+                        inbox_item_id: replacement_id.clone(),
                         category: input.category.as_str().to_string(),
                         summary_json,
                         updated_at: now,
                         ..existing
                     };
                     return Ok(SessionPrFeedbackOutcome::UpdatedExistingHead {
-                        inbox_item_id,
+                        inbox_item_id: replacement_id,
                         delivery: updated,
                         notification_count,
                     });
                 }
 
-                if notification_count >= limit {
-                    return Ok(SessionPrFeedbackOutcome::CapReached {
-                        notification_count,
-                        limit,
-                    });
-                }
+                let head_already_counted: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1
+                         FROM session_pr_feedback_deliveries
+                         WHERE repository = ?1 AND pr_number = ?2 AND head_sha = ?3
+                         LIMIT 1",
+                        params![&repository, pr_number, head_sha],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let next_count = if head_already_counted.is_some() {
+                    notification_count
+                } else {
+                    if notification_count >= limit {
+                        return Ok(SessionPrFeedbackOutcome::CapReached {
+                            notification_count,
+                            limit,
+                        });
+                    }
+                    notification_count + 1
+                };
 
                 let inbox_item_id = new_uuid();
                 tx.execute(
                     "INSERT INTO inbox_items (
                         id, kind, status, priority, notify, title, body,
                         project_id, session_id, pr, attempts, created_at, updated_at
-                     ) VALUES (?1, 'pr_feedback', 'open', 'normal', 'needs_you', ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
+                     ) VALUES (?1, 'pr_review', 'open', 'normal', 'needs_you', ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
                     params![
                         inbox_item_id,
                         title,
@@ -1364,7 +1614,7 @@ impl SessionPrFeedbackStore for DeskDb {
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
                     params![
                         session_id,
-                        repository,
+                        &repository,
                         pr_number,
                         head_sha,
                         inbox_item_id,
@@ -1382,7 +1632,7 @@ impl SessionPrFeedbackStore for DeskDb {
                 )?;
                 let delivery = SessionPrFeedbackDeliveryRecord {
                     session_id: session_id.to_string(),
-                    repository: repository.to_string(),
+                    repository,
                     pr_number,
                     head_sha: head_sha.to_string(),
                     inbox_item_id: inbox_item_id.clone(),
@@ -1394,7 +1644,7 @@ impl SessionPrFeedbackStore for DeskDb {
                 Ok(SessionPrFeedbackOutcome::Created {
                     delivery,
                     inbox_item_id,
-                    notification_count: notification_count + 1,
+                    notification_count: next_count,
                 })
             })
         })
@@ -1971,8 +2221,104 @@ mod automation_guards_pr_feedback_tests {
         }
 
         let item = db.get_inbox_item(&first_inbox_id).expect("read inbox item");
-        assert_eq!(item.attempts, 2);
+        assert_eq!(item.kind, "pr_review");
+        assert_eq!(item.attempts, 1);
         assert_eq!(item.title, "CI and review update on #42");
+
+        let events_before: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM events WHERE type = 'inbox.updated'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("count updated events before");
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE inbox_items SET status = 'resolved', resolved_at = '2026-12-22T02:00:00Z' WHERE id = ?1",
+                [&first_inbox_id],
+            )?;
+            Ok(())
+        })
+        .expect("resolve inbox item");
+
+        match db
+            .record_session_pr_feedback_once(&SessionPrFeedbackInput {
+                session_id: "s-pr",
+                repository: "Owner/Repo",
+                pr_number: 42,
+                head_sha: "sha-1",
+                category: SessionPrFeedbackCategory::ChangesRequested,
+                project_id: Some("p1"),
+                title: "CI and review update on #42",
+                body: Some("please fix edge case"),
+                pr_json: &pr_json,
+                summary_json: &json!({ "checks": 1, "reviews": 1 }),
+                max_notifications_per_pr: Some(3),
+            })
+            .expect("unchanged same head feedback")
+        {
+            SessionPrFeedbackOutcome::UnchangedExistingHead {
+                inbox_item_id,
+                notification_count,
+                ..
+            } => {
+                assert_eq!(inbox_item_id, first_inbox_id);
+                assert_eq!(notification_count, 1);
+            }
+            other => panic!("expected unchanged existing head, got {other:?}"),
+        }
+
+        let still_resolved = db.get_inbox_item(&first_inbox_id).expect("still resolved");
+        assert_eq!(still_resolved.status, "resolved");
+        assert_eq!(still_resolved.attempts, 1);
+        let events_after: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM events WHERE type = 'inbox.updated'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("count updated events after");
+        assert_eq!(events_before, events_after);
+
+        match db
+            .record_session_pr_feedback_once(&SessionPrFeedbackInput {
+                session_id: "s-pr",
+                repository: "owner/repo",
+                pr_number: 42,
+                head_sha: "sha-1",
+                category: SessionPrFeedbackCategory::MergeConflict,
+                project_id: Some("p1"),
+                title: "Conflict on #42",
+                body: Some("rebase needed"),
+                pr_json: &pr_json,
+                summary_json: &json!({ "conflict": true }),
+                max_notifications_per_pr: Some(3),
+            })
+            .expect("changed same head reopens")
+        {
+            SessionPrFeedbackOutcome::UpdatedExistingHead {
+                inbox_item_id,
+                notification_count,
+                delivery,
+            } => {
+                assert_eq!(inbox_item_id, first_inbox_id);
+                assert_eq!(notification_count, 1);
+                assert_eq!(delivery.category, "merge_conflict");
+            }
+            other => panic!("expected reopened update, got {other:?}"),
+        }
+        let reopened_item = db.get_inbox_item(&first_inbox_id).expect("reopened item");
+        assert_eq!(reopened_item.status, "open");
+        assert!(reopened_item.resolved_at.is_none());
+        assert_eq!(reopened_item.attempts, 2);
+        assert_eq!(reopened_item.title, "Conflict on #42");
 
         db.with_conn(|conn| {
             conn.execute("DELETE FROM inbox_items WHERE id = ?1", [&first_inbox_id])?;
@@ -2041,10 +2387,19 @@ mod automation_guards_pr_feedback_tests {
             }
         }
 
+        seed_session(&db, "s-pr-2", "p1");
+        db.bind_session_verified_pr(&BindSessionPrLinkInput {
+            session_id: "s-pr-2",
+            repository: "Owner/Repo",
+            pr_number: 42,
+            server_verified: true,
+        })
+        .expect("bind second session same pr");
+
         let capped = db
             .record_session_pr_feedback_once(&SessionPrFeedbackInput {
-                session_id: "s-pr",
-                repository: "owner/repo",
+                session_id: "s-pr-2",
+                repository: "Owner/Repo",
                 pr_number: 42,
                 head_sha: "sha-4",
                 category: SessionPrFeedbackCategory::ChangesRequested,
@@ -2067,7 +2422,7 @@ mod automation_guards_pr_feedback_tests {
         let total_inbox: i64 = db
             .with_conn(|conn| {
                 conn.query_row(
-                    "SELECT COUNT(*) FROM inbox_items WHERE kind = 'pr_feedback'",
+                    "SELECT COUNT(*) FROM inbox_items WHERE kind = 'pr_review'",
                     [],
                     |r| r.get(0),
                 )
@@ -2103,6 +2458,45 @@ mod automation_guards_pr_feedback_tests {
             .expect("closed feedback");
         assert_eq!(closed_outcome, SessionPrFeedbackOutcome::LinkNotActive);
 
+        seed_session(&db, "s-stopped", "p1");
+        db.bind_session_verified_pr(&BindSessionPrLinkInput {
+            session_id: "s-stopped",
+            repository: "owner/repo",
+            pr_number: 77,
+            server_verified: true,
+        })
+        .expect("bind stopped session pr");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET status = 'stopped', ended_at = NULL WHERE id = 's-stopped'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("stop session");
+        assert!(
+            db.list_active_session_pr_links(Some("s-stopped"))
+                .expect("stopped session excluded")
+                .is_empty()
+        );
+        assert_eq!(
+            db.record_session_pr_feedback_once(&SessionPrFeedbackInput {
+                session_id: "s-stopped",
+                repository: "owner/repo",
+                pr_number: 77,
+                head_sha: "sha-stop",
+                category: SessionPrFeedbackCategory::CiFailure,
+                project_id: Some("p1"),
+                title: "Stopped session PR",
+                body: None,
+                pr_json: &pr_json,
+                summary_json: &json!({}),
+                max_notifications_per_pr: Some(3),
+            })
+            .expect("stopped feedback"),
+            SessionPrFeedbackOutcome::LinkNotActive
+        );
+
         seed_session(&db, "s-archived", "p1");
         db.bind_session_verified_pr(&BindSessionPrLinkInput {
             session_id: "s-archived",
@@ -2124,11 +2518,11 @@ mod automation_guards_pr_feedback_tests {
                 .expect("archived session excluded")
                 .is_empty()
         );
-        assert!(
-            db.list_active_session_pr_links(None)
-                .expect("all active links exclude archived")
-                .is_empty()
-        );
+        let remaining_active = db
+            .list_active_session_pr_links(None)
+            .expect("all active links exclude archived and stopped");
+        assert_eq!(remaining_active.len(), 1);
+        assert_eq!(remaining_active[0].session_id, "s-pr-2");
         assert_eq!(
             db.record_session_pr_feedback_once(&SessionPrFeedbackInput {
                 session_id: "s-archived",
@@ -2146,5 +2540,257 @@ mod automation_guards_pr_feedback_tests {
             .expect("archived feedback"),
             SessionPrFeedbackOutcome::LinkNotActive
         );
+    }
+
+    #[test]
+    fn legacy_queued_backfill_contract_skip_reasons_stale_release_and_deleted_overlap() {
+        let all_mig_dir = migrations_dir();
+        let temp = temp_db_dir("legacy-and-recovery");
+        let pre_mig_dir = temp.join("pre_migrations");
+        fs::create_dir_all(&pre_mig_dir).expect("create pre_migrations");
+        let target_mig = "20261222050000_automation_guards_pr_feedback";
+        for entry in fs::read_dir(&all_mig_dir).expect("read migrations dir") {
+            let entry = entry.expect("entry");
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !entry.file_type().expect("type").is_dir() || name_str.as_ref() >= target_mig {
+                continue;
+            }
+            let dst = pre_mig_dir.join(&name);
+            fs::create_dir_all(&dst).expect("dst dir");
+            fs::copy(
+                entry.path().join("migration.sql"),
+                dst.join("migration.sql"),
+            )
+            .expect("copy migration.sql");
+        }
+
+        let db_path = temp.join("agentflow.db");
+        {
+            let pre_db = DeskDb::open(&db_path, Some(&pre_mig_dir)).expect("open pre db");
+            seed_automation(&pre_db, "a-legacy", true, Some("wk:legacy"));
+            pre_db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "INSERT INTO automation_runs (
+                            id, automation_id, project_id, status, triggered_by, started_by,
+                            purpose, work_key, scope, session_id, started_at
+                         ) VALUES ('legacy-wait', 'a-legacy', 'p1', 'queued', 'manual', '{\"kind\":\"user\"}',
+                                   'Legacy wait', 'wk:legacy', '{\"projectId\":\"p1\"}', NULL, '2026-12-22T01:00:00Z')",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .expect("seed legacy queued wait");
+            pre_db.close().expect("close pre db");
+        }
+
+        let db = DeskDb::open(&db_path, Some(&all_mig_dir)).expect("upgrade db");
+        let backfilled_state: String = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT admission_state FROM automation_runs WHERE id = 'legacy-wait'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read backfilled state");
+        assert_eq!(backfilled_state, AUTOMATION_ADMISSION_WAITING);
+
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 12, 22, 10, 0, 0)
+            .single()
+            .expect("utc")
+            .timestamp_millis();
+
+        let mut admit_req = base_admission_req("a-legacy", now_ms);
+        admit_req.max_concurrent = 1;
+        admit_req.max_per_day = Some(2);
+        admit_req.record_skip_run = true;
+        let run1_id = match db
+            .try_admit_automation_run(&admit_req)
+            .expect("admit over legacy wait")
+        {
+            AutomationAdmissionOutcome::Admitted { run_id, .. } => run_id,
+            other => panic!("expected admitted over backfilled wait, got {other:?}"),
+        };
+
+        let conc_skip_id = match db
+            .try_admit_automation_run(&admit_req)
+            .expect("concurrency skip")
+        {
+            AutomationAdmissionOutcome::Denied(audit) => {
+                assert_eq!(audit.reason, AutomationGuardDenyReason::MaxConcurrent);
+                audit.skipped_run_id.expect("skipped id")
+            }
+            other => panic!("expected concurrency deny, got {other:?}"),
+        };
+        assert_eq!(
+            db.get_automation_run(&conc_skip_id)
+                .expect("read skip")
+                .skip_reason
+                .as_deref(),
+            Some("concurrency")
+        );
+
+        let mut quiet_req = base_admission_req("a-legacy", now_ms + 1_000);
+        quiet_req.quiet_hours_active = true;
+        quiet_req.record_skip_run = true;
+        let quiet_skip_id = match db.try_admit_automation_run(&quiet_req).expect("quiet skip") {
+            AutomationAdmissionOutcome::Denied(audit) => {
+                assert_eq!(audit.reason, AutomationGuardDenyReason::QuietHours);
+                audit.skipped_run_id.expect("skipped id")
+            }
+            other => panic!("expected quiet deny, got {other:?}"),
+        };
+        assert_eq!(
+            db.get_automation_run(&quiet_skip_id)
+                .expect("read quiet skip")
+                .skip_reason
+                .as_deref(),
+            Some("quiet_hours")
+        );
+
+        let audit_payload: String = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT payload FROM events WHERE type = 'automation.guard.denied' ORDER BY seq ASC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read audit payload");
+        let parsed_audit: Value = serde_json::from_str(&audit_payload).expect("parse audit");
+        assert_eq!(parsed_audit["reason"], "max_concurrent");
+        assert_eq!(parsed_audit["skipReason"], "concurrency");
+
+        let report_orphan = db
+            .release_stale_automation_reservations(Some("a-legacy"), now_ms - 1, now_ms + 10_000)
+            .expect("fresh orphan not released");
+        assert!(report_orphan.released_run_ids.is_empty());
+
+        let report_released = db
+            .release_stale_automation_reservations(Some("a-legacy"), now_ms, now_ms + 601_000)
+            .expect("expired orphan released");
+        assert_eq!(report_released.expired_orphan_released, 1);
+        assert_eq!(report_released.terminal_session_released, 0);
+        assert_eq!(report_released.released_run_ids, vec![run1_id]);
+
+        seed_session(&db, "s-term", "p1");
+        let mut started_req = base_admission_req("a-legacy", now_ms + 602_000);
+        started_req.max_concurrent = 1;
+        started_req.max_per_day = Some(1);
+        started_req.session_id = Some("s-term");
+        let started_id = match db
+            .try_admit_automation_run(&started_req)
+            .expect("admit started")
+        {
+            AutomationAdmissionOutcome::Admitted {
+                run_id, used_today, ..
+            } => {
+                assert_eq!(used_today, 1);
+                run_id
+            }
+            other => panic!("expected admitted after orphan release, got {other:?}"),
+        };
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET status = 'stopped' WHERE id = 's-term'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("stop session");
+
+        let report_term = db
+            .release_stale_automation_reservations(Some("a-legacy"), now_ms, now_ms + 603_000)
+            .expect("terminal session released");
+        assert_eq!(report_term.terminal_session_released, 1);
+        assert_eq!(report_term.released_run_ids, vec![started_id]);
+
+        let mut daily_skip_req = base_admission_req("a-legacy", now_ms + 604_000);
+        daily_skip_req.max_concurrent = 2;
+        daily_skip_req.max_per_day = Some(1);
+        daily_skip_req.record_skip_run = true;
+        let daily_skip_id = match db
+            .try_admit_automation_run(&daily_skip_req)
+            .expect("daily cap skip")
+        {
+            AutomationAdmissionOutcome::Denied(audit) => {
+                assert_eq!(audit.reason, AutomationGuardDenyReason::MaxPerDay);
+                assert_eq!(audit.observed, Some(1));
+                audit.skipped_run_id.expect("skipped id")
+            }
+            other => panic!("expected daily cap deny, got {other:?}"),
+        };
+        assert_eq!(
+            db.get_automation_run(&daily_skip_id)
+                .expect("read daily skip")
+                .skip_reason
+                .as_deref(),
+            Some("daily_cap")
+        );
+
+        seed_automation(&db, "a-del-1", true, Some("wk:orphan-overlap"));
+        seed_automation(&db, "a-del-2", true, Some("wk:orphan-overlap"));
+        let mut del_req = base_admission_req("a-del-1", now_ms + 605_000);
+        del_req.slot_key = Some("cron:a-del-1:p1:slot");
+        assert!(matches!(
+            db.try_admit_automation_run(&del_req).expect("admit del 1"),
+            AutomationAdmissionOutcome::Admitted { .. }
+        ));
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE automation_runs SET work_key = 'wk:orphan-overlap' WHERE automation_id = 'a-del-1'",
+                [],
+            )?;
+            conn.execute("DELETE FROM automations WHERE id = 'a-del-1'", [])?;
+            Ok(())
+        })
+        .expect("delete a-del-1");
+        let mut del_check = base_admission_req("a-del-2", now_ms + 606_000);
+        del_check.overlap_policy_skip = true;
+        del_check.force = false;
+        assert!(matches!(
+            db.try_admit_automation_run(&del_check)
+                .expect("overlap with deleted automation run"),
+            AutomationAdmissionOutcome::Denied(AutomationAdmissionAudit {
+                reason: AutomationGuardDenyReason::Overlap,
+                ..
+            })
+        ));
+
+        let mut wait_proj_req = base_admission_req("a-del-2", now_ms + 607_000);
+        wait_proj_req.project_id = Some("p1");
+        wait_proj_req.session_id = Some("s-stored");
+        wait_proj_req.mode = AutomationAdmissionMode::EnqueueWait;
+        let wait_proj_id = match db
+            .try_admit_automation_run(&wait_proj_req)
+            .expect("wait proj")
+        {
+            AutomationAdmissionOutcome::Admitted { run_id, .. } => run_id,
+            other => panic!("expected wait admitted, got {other:?}"),
+        };
+        let mut promote_mismatch = base_admission_req("a-del-2", now_ms + 608_000);
+        promote_mismatch.project_id = Some("p2");
+        promote_mismatch.session_id = None;
+        promote_mismatch.promote_run_id = Some(&wait_proj_id);
+        promote_mismatch.overlap_policy_skip = true;
+        promote_mismatch.force = false;
+        assert!(matches!(
+            db.try_admit_automation_run(&promote_mismatch)
+                .expect("promote uses stored project_id p1"),
+            AutomationAdmissionOutcome::Denied(AutomationAdmissionAudit {
+                reason: AutomationGuardDenyReason::Overlap,
+                ..
+            })
+        ));
+
+        let _ = db.close();
+        drop(db);
+        let _ = fs::remove_dir_all(&temp);
     }
 }
