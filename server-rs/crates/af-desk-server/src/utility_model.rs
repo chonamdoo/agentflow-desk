@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use af_desk_db::models::serialize_session_record_value;
@@ -423,7 +423,7 @@ pub(crate) trait UtilityModelExecutor: Send + Sync {
 
 pub(crate) struct HostUtilityModelExecutor {
     db: Arc<DeskDb>,
-    state: Arc<Batch3State>,
+    state: Weak<Batch3State>,
     data_dir: PathBuf,
 }
 
@@ -431,7 +431,7 @@ impl HostUtilityModelExecutor {
     pub(crate) fn new(db: Arc<DeskDb>, state: Arc<Batch3State>, data_dir: PathBuf) -> Self {
         Self {
             db,
-            state,
+            state: Arc::downgrade(&state),
             data_dir,
         }
     }
@@ -471,8 +471,12 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
                     "provider_missing_one_shot".to_string(),
                 ));
             }
-            let mut estop_rx = self.state.subscribe_estop_sweep();
-            let host_mode = self.state.current_host_mode();
+            let state = self
+                .state
+                .upgrade()
+                .ok_or_else(|| UtilityModelError::Failed("server_stopping".to_string()))?;
+            let mut estop_rx = state.subscribe_estop_sweep();
+            let host_mode = state.current_host_mode();
             crate::policy_shadow::enforce_stop_policy(&self.db, host_mode, false, false)
                 .map_err(|_| UtilityModelError::Failed("estop_active".to_string()))?;
             let settings = af_desk_db::read_settings_json(&self.data_dir);
@@ -501,8 +505,7 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
             .map_err(|reason| UtilityModelError::Failed(reason.as_str().to_string()))?;
             let resolved_model =
                 crate::policy_shadow::resolved_model_for_cli(&policy_resolved.resolved_model);
-            let _turn_guard = self
-                .state
+            let _turn_guard = state
                 .provider_update
                 .try_acquire_turn_guard(provider)
                 .map_err(|_| {
@@ -511,7 +514,7 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
                     )
                 })?;
             let cwd_guard = TempUtilityCwd::create();
-            let cli = ProviderCli::resolve(&self.state, provider, &self.data_dir, cwd_guard.path())
+            let cli = ProviderCli::resolve(&state, provider, &self.data_dir, cwd_guard.path())
                 .map_err(|_| UtilityModelError::Failed("provider_cli_unavailable".to_string()))?;
             let env_res = resolve_account_runtime_env(
                 &self.db,
@@ -572,7 +575,7 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
             let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
             let handles = TurnHandles {
                 provider_label: provider.id(),
-                heartbeat_interval: self.state.progress_heartbeat_interval(),
+                heartbeat_interval: state.progress_heartbeat_interval(),
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
