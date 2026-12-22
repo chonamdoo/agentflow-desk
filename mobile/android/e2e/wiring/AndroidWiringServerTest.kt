@@ -23,6 +23,9 @@ import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.SoftwareAndroidKeyStore
 import com.agentflow.mobile.core.designsystem.components.WorkingCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.BotBrowserActivityState
+import com.agentflow.mobile.core.model.BotBrowserWallAlert
+import com.agentflow.mobile.core.model.BotBrowserWallKind
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.DeviceCalendarOption
 import com.agentflow.mobile.core.model.DevicePermissionStatus
@@ -45,6 +48,7 @@ import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
 import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
 import com.agentflow.mobile.core.network.vpn.AndroidVpnTransportMonitor
+import com.agentflow.mobile.data.repository.BotBrowserRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
 import com.agentflow.mobile.data.repository.HostConnectionRepositoryImpl
@@ -61,12 +65,14 @@ import com.agentflow.mobile.personal.CalendarBusyReadResult
 import com.agentflow.mobile.personal.DeviceCalendarBusyProvider
 import com.agentflow.mobile.personal.DeviceSelectedContactReader
 import com.agentflow.mobile.personal.SelectedContactReadResult
+import com.agentflow.mobile.ui.screens.BotBrowserActivityCard
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.RegisteredHostsCard
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
+import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
@@ -75,7 +81,11 @@ import java.io.File
 import java.nio.file.Files
 import java.security.Security
 import java.util.concurrent.TimeUnit
+import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.collections.immutable.persistentSetOf
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -128,6 +138,7 @@ class AndroidWiringServerTest {
         private val api = NetworkModule.provideApiService(retrofit)
         val snapshots = DeskSnapshotRepositoryImpl(hosts, api)
         val sessions = ProjectSessionRepositoryImpl(hosts, api)
+        val browser = BotBrowserRepositoryImpl(hosts, api)
         val parity = SessionParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
         val personal = PersonalAssistRepositoryImpl(hosts, registry, expiry, NetworkModule.providePersonalAssistApi(retrofit))
         val rooms = RoomRepositoryImpl(
@@ -259,20 +270,23 @@ class AndroidWiringServerTest {
         desk = desk,
     ).text("sessionId")
 
-    private fun seedPersonalConnection() {
-        val sql = """
-            .timeout 10000
+    private fun sqlite(sql: String): String {
+        val process = ProcessBuilder("sqlite3", "-bail", File(root, "data/agentflow.db").absolutePath).redirectErrorStream(true).start()
+        process.outputStream.bufferedWriter().use { it.write(".timeout 10000\n$sql\n") }
+        val output = process.inputStream.bufferedReader().readText()
+        check(process.waitFor() == 0) { output }
+        return output.trim()
+    }
+
+    private fun seedPersonalConnection() = sqlite(
+        """
             INSERT INTO personal_assist_install_owner(singleton, account_id) VALUES (1, 'owner-2559') ON CONFLICT(singleton) DO NOTHING;
             INSERT INTO personal_connections(id, owner, binding, connector, account, status)
               SELECT 'pc-2559', account_id, binding_id, 'slack-2559', 'team-2559', 'active' FROM personal_assist_install_owner;
             INSERT INTO personal_connection_display(connection_id) VALUES ('pc-2559');
             INSERT INTO bot_conversations(conversation_id, bot_id, title, created_at, updated_at) VALUES ('conv-2559', 'bot-a', '개인 대화', 1, 1);
-        """.trimIndent()
-        val sqlite = ProcessBuilder("sqlite3", "-bail", File(root, "data/agentflow.db").absolutePath).redirectErrorStream(true).start()
-        sqlite.outputStream.bufferedWriter().use { it.write(sql) }
-        val output = sqlite.inputStream.bufferedReader().readText()
-        check(sqlite.waitFor() == 0) { output }
-    }
+        """.trimIndent(),
+    )
 
     @Test
     fun aRealSessionQuestionIsRefusedForReadonlyThenAnsweredOnceFromTheScreen() {
@@ -515,6 +529,63 @@ class AndroidWiringServerTest {
         val route = compose.runOnIdle { opened.single() } as NotificationEntryRoute.ProjectSession
         assertEquals(sessionId, route.sessionId)
         assertEquals("배포", runBlocking { owner.sessions.loadSession(route.sessionId).getOrThrow() }.session.title)
+    }
+
+    @Test
+    fun givingUpARealBrowserWallCancelsTheRunAndIsRefusedForReadonly() {
+        val owner = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val staleReadonly = Device(pairedToken(MobileScope.MOBILE_READONLY), MobileScope.MOBILE_STANDARD.wire)
+        val botId = call(
+            "POST",
+            "/api/bots",
+            """{"slug":"wall-bot","displayName":"로그인 봇","kind":"specialist","role":"ops"}""",
+        ).getValue("bot").jsonObject.text("botId")
+        val runId = call("POST", "/api/bots/$botId/runs", """{"prompt":"로그인이 필요한 일"}""").text("runId")
+        sqlite("UPDATE bot_runs SET state = 'WAITING_HUMAN_WALL' WHERE run_id = '$runId';")
+        fun runState() = sqlite("SELECT state FROM bot_runs WHERE run_id = '$runId';")
+
+        val screenshots = MutableStateFlow<ImmutableMap<String, EvidenceViewModel.ImageState>>(persistentMapOf())
+        val wall = BotBrowserWallAlert(
+            botId = botId,
+            runId = runId,
+            wallKind = BotBrowserWallKind.SIGN_IN,
+            url = "https://example.com/login",
+            origin = "https://example.com",
+            siteEtld1 = "example.com",
+            signal = "url:login",
+            message = BotBrowserWallAlert.HEADLINE_KO,
+        )
+        val answers = mutableListOf<Boolean>()
+        var device by mutableStateOf(staleReadonly)
+        compose.setContent {
+            AgentFlowTheme {
+                BotBrowserActivityCard(
+                    botId = botId,
+                    activity = BotBrowserActivityState(botId = botId, activeWall = wall),
+                    dismissedWallKeys = persistentSetOf(),
+                    screenshotsFlow = screenshots,
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    isResolvingWall = false,
+                    onLoadScreenshot = { _, _ -> },
+                    onResolveWall = { action, run, _ ->
+                        answers += runBlocking { device.browser.resolveWall(botId, action, run) }.isSuccess
+                    },
+                )
+            }
+        }
+        compose.onNodeWithText("나중에").performClick()
+        assertEquals("WAITING_HUMAN_WALL", runState())
+        compose.onNodeWithTag("bot-browser-wall-postponed").performClick()
+        compose.onNodeWithText("그만두기").performClick()
+        await { answers == listOf(false) }
+        assertEquals("WAITING_HUMAN_WALL", runState())
+
+        compose.runOnIdle { device = owner }
+        compose.onNodeWithText("그만두기").performClick()
+        await { answers == listOf(false, true) }
+        assertEquals("CANCELLED", runState())
     }
 
     @Test
