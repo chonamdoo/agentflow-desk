@@ -84,6 +84,7 @@ pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, Dire
         "model": model,
         "max_tokens": request.max_output_tokens,
         "stream": false,
+        "service_tier": "standard_only",
         "messages": messages,
     });
     if let Some(system) = request.system.as_deref().filter(|s| !s.is_empty()) {
@@ -157,6 +158,13 @@ pub(crate) fn parse_response(
         .ok_or_else(|| {
             DirectApiError::invalid_response("Missing usage object in Anthropic response")
         })?;
+    if let Some(tier) = usage_obj.get("service_tier").filter(|v| !v.is_null())
+        && tier.as_str() != Some("standard")
+    {
+        return Err(DirectApiError::invalid_response(
+            "Unexpected Anthropic service_tier in response",
+        ));
+    }
     let usage = DirectApiTokenUsage {
         input_tokens: required_non_negative_i64(usage_obj, "input_tokens")?,
         cache_read_tokens: optional_non_negative_i64(usage_obj, "cache_read_input_tokens")?,
