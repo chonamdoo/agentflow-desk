@@ -1738,8 +1738,141 @@ describe("Issue #1194 Phase B Web: B2 1:1 bot result-card checklist persistence"
       runAndFlush(() => {
         void view.queryClient.invalidateQueries({ queryKey: ["bot-result-checklist"] });
       });
-    return { server, readServer, onLoad, patches, venue, catering, runAndFlush, refetch };
+    const shownErrorCode = () =>
+      screen.queryByTestId("bot-checklist-error")?.getAttribute("data-error-code");
+    return {
+      server,
+      readServer,
+      onLoad,
+      onToggle,
+      patches,
+      venue,
+      catering,
+      runAndFlush,
+      refetch,
+      shownErrorCode,
+      queryClient: view.queryClient,
+    };
   }
+
+  const CONFLICT: BotResultChecklistResult = {
+    ok: false,
+    error: "approval block conflict",
+    statusCode: 409,
+    code: "checklist_approval_block_conflict",
+  };
+  const READ_ONLY: BotResultChecklistResult = {
+    ok: false,
+    error: "readonly token",
+    statusCode: 403,
+    code: "readonly_forbidden",
+  };
+
+  it("keeps a rejected item's notice and a sibling's saved value when both settle in the same tick", async () => {
+    const { server, readServer, patches, venue, catering, runAndFlush, shownErrorCode } =
+      await renderServerChecklist();
+
+    fireEvent.click(venue);
+    fireEvent.click(catering);
+    server.set("item-catering", false);
+    await runAndFlush(() => {
+      patches[0]?.settle(CONFLICT);
+      patches[1]?.settle(readServer());
+    });
+
+    expect(shownErrorCode()).toBe("checklist_approval_block_conflict");
+    expect(venue.getAttribute("aria-checked")).toBe("false");
+    expect(catering.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("keeps the checklist blocked when another item fails after readonly_forbidden", async () => {
+    const { patches, venue, catering, runAndFlush, shownErrorCode } = await renderServerChecklist();
+
+    fireEvent.click(venue);
+    fireEvent.click(catering);
+    await runAndFlush(() => patches[0]?.settle(READ_ONLY));
+    await runAndFlush(() =>
+      patches[1]?.settle({ ok: false, error: "server error", statusCode: 500 }),
+    );
+
+    expect(shownErrorCode()).toBe("readonly_forbidden");
+    expect((venue as HTMLButtonElement).disabled).toBe(true);
+    expect((catering as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("blocks the checklist when the refetch after a lost toggle response is read-only", async () => {
+    const { onLoad, patches, venue, runAndFlush, shownErrorCode } = await renderServerChecklist();
+    onLoad.mockImplementation(async () => READ_ONLY);
+
+    fireEvent.click(venue);
+    await runAndFlush(() => patches[0]?.settle({ ok: false, error: "unreachable" }));
+
+    expect(shownErrorCode()).toBe("readonly_forbidden");
+    expect((venue as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("keeps a definite 409 notice when the refetched value equals the requested value", async () => {
+    const { server, patches, venue, runAndFlush, shownErrorCode } = await renderServerChecklist();
+
+    fireEvent.click(venue);
+    server.set("item-venue", true);
+    await runAndFlush(() => patches[0]?.settle(CONFLICT));
+
+    expect(venue.getAttribute("aria-checked")).toBe("true");
+    expect(shownErrorCode()).toBe("checklist_approval_block_conflict");
+
+    fireEvent.click(venue);
+    expect(screen.queryByTestId("bot-checklist-error")).toBeNull();
+  });
+
+  it("does not let a slow earlier settlement of one item overwrite its later toggle", async () => {
+    const { server, readServer, onToggle, patches, venue, catering, runAndFlush, queryClient } =
+      await renderServerChecklist();
+    let finishSlowCancel: () => void = () => {};
+    const slowCancel = new Promise<void>((resolve) => {
+      finishSlowCancel = resolve;
+    });
+
+    fireEvent.click(venue);
+    fireEvent.click(catering);
+    onToggle.mockImplementationOnce(async (_botId, _blockId, itemId, body) => {
+      server.set(itemId, body.checked);
+      return readServer();
+    });
+    fireEvent.click(venue);
+    vi.spyOn(queryClient, "cancelQueries").mockImplementationOnce(() => slowCancel);
+
+    server.set("item-venue", true);
+    await runAndFlush(() => patches[0]?.settle(readServer()));
+    const sendsBeforeSettlement = onToggle.mock.calls.length;
+    await runAndFlush(finishSlowCancel);
+
+    expect(venue.getAttribute("aria-checked")).toBe("false");
+    expect(sendsBeforeSettlement).toBe(2);
+    expect(onToggle).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not revert a sibling's saved value when a refetch started by another item is cancelled", async () => {
+    const { server, readServer, onLoad, patches, venue, catering, runAndFlush, shownErrorCode } =
+      await renderServerChecklist();
+    onLoad.mockImplementation(() => new Promise<BotResultChecklistResult>(() => {}));
+
+    fireEvent.click(venue);
+    fireEvent.click(catering);
+    server.set("item-catering", false);
+    await runAndFlush(() => {
+      patches[0]?.settle(CONFLICT);
+      patches[1]?.settle(readServer());
+    });
+    expect(catering.getAttribute("aria-checked")).toBe("false");
+
+    fireEvent.click(venue);
+    await runAndFlush(() => patches[2]?.settle(CONFLICT));
+
+    expect(catering.getAttribute("aria-checked")).toBe("false");
+    expect(venue.getAttribute("aria-checked")).toBe("false");
+    expect(shownErrorCode()).toBe("checklist_approval_block_conflict");
+  });
 
   it("shows the saved server value after a checklist toggle response is lost and the client reconnects", async () => {
     const { server, readServer, onLoad, patches, venue, catering, runAndFlush, refetch } =
@@ -1873,6 +2006,9 @@ describe("Issue #1194 Phase B Web: B2 1:1 bot result-card checklist persistence"
     await waitFor(() => {
       expect(venue.getAttribute("aria-checked")).toBe("true");
     });
+    expect(screen.getByTestId("bot-checklist-error").getAttribute("data-error-code")).toBe(
+      "checklist_approval_block_conflict",
+    );
   });
 
   it("shows a checklist change from another device after a local toggle was saved", async () => {
@@ -1916,6 +2052,16 @@ describe("Issue #1194 Phase B Web: B2 1:1 bot result-card checklist persistence"
         statusCode: 403,
         code: "forbidden",
       }),
+    );
+    expect(venue.getAttribute("aria-checked")).toBe("true");
+    expect(catering.getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByTestId("bot-checklist-error").getAttribute("data-error-code")).toBe(
+      "forbidden",
+    );
+
+    server.set("item-catering", false);
+    await runAndFlush(() =>
+      patches.find((patch) => patch.itemId === "item-catering")?.settle(readServer()),
     );
     expect(venue.getAttribute("aria-checked")).toBe("true");
     expect(catering.getAttribute("aria-checked")).toBe("false");
