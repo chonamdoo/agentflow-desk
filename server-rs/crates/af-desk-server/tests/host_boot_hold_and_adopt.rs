@@ -786,6 +786,13 @@ async fn boot_hold_startup_matches_allowlist_suppresses_background_tasks_and_nor
 
     server.shutdown().await;
 
+    let after_shutdown_calls = env.calls_log();
+    let unexpected_after_shutdown = unexpected_boot_hold_af_calls(&after_shutdown_calls);
+    assert!(
+        unexpected_after_shutdown.is_empty(),
+        "boot-hold must not invoke any other af command before shutdown completes; unexpected={unexpected_after_shutdown:?} all={after_shutdown_calls}"
+    );
+
     let db_check = Connection::open_with_flags(
         env.home.join("agentflow.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
