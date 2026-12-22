@@ -1176,7 +1176,7 @@ export function ProviderAccountsSettings({
                                     </div>
                                     <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
                                   </button>
-                                  <div className="ml-auto flex items-center gap-[var(--s1_5u)]">
+                                  <div className="ml-auto flex flex-wrap items-center justify-end gap-[var(--s1_5u)]">
                                     {group.length > 1 && (
                                       <>
                                         <Button
