@@ -600,4 +600,15 @@ class DeskMappersTest {
         assertEquals("알림", unknown.title)
         assertFalse(unknown.isError)
     }
+
+    @Test
+    fun onlyOpenRequestsForTheOwnerNeedAnAnswer() {
+        fun needsYou(status: String, notify: String) = DeskMappers.mapNotification(
+            com.agentflow.mobile.core.network.dto.InboxItemDto(id = "n", status = status, notify = notify, sessionId = "s"),
+        ).needsYou
+        assertTrue(needsYou("open", "needs_you"))
+        assertFalse(needsYou("resolved", "needs_you"))
+        assertFalse(needsYou("open", "failure"))
+        assertFalse(needsYou("open", "later_kind"))
+    }
 }
