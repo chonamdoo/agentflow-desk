@@ -118,6 +118,7 @@ async fn fake_github_is_in_memory_and_records_all_calls() {
         url: "https://github.com/offline-owner/offline-repo/pull/12".to_string(),
         state: PrState::Open,
         head_sha: "abc1234".to_string(),
+        merge_sha: None,
         mergeable: PrMergeable::Mergeable,
         checks: CiSnapshot {
             checks: vec![CiCheckRun {
@@ -713,6 +714,36 @@ esac
     assert!(lines[2].starts_with("issue view 2 --repo acme/demo"));
     assert!(lines[3].starts_with("pr view 42 --repo acme/demo"));
     assert!(lines[4].starts_with("run list --repo acme/demo --branch main --commit deadbeef"));
+}
+
+#[tokio::test]
+async fn gh_cli_pr_status_reads_merge_commit_and_leaves_missing_or_malformed_unknown() {
+    let tmp = TempTestDir::new("af-gh-merge-commit");
+    let fake_gh = tmp.path().join("merge-gh.sh");
+    let landed = "c".repeat(40);
+    write_executable_script(
+        &fake_gh,
+        &format!(
+            r#"#!/bin/sh
+case "$*" in *mergeCommit*) ;; *) echo "mergeCommit not requested: $*" >&2; exit 1 ;; esac
+case "$3" in
+  1) COMMIT='{{"oid":"{landed}"}}' ;;
+  2) COMMIT='null' ;;
+  3) COMMIT='{{"oid":"not-a-sha"}}' ;;
+  4) COMMIT='{{"oid":""}}' ;;
+esac
+printf '{{"number":%s,"url":"https://github.com/acme/demo/pull/%s","state":"MERGED","headRefOid":"feedface0123","mergeCommit":%s,"mergeable":"UNKNOWN","statusCheckRollup":[]}}\n' "$3" "$3" "$COMMIT"
+"#
+        ),
+    );
+    let gh = GhCli::with_bin(fake_gh);
+    let repo = RepoRef::parse("acme/demo").expect("valid repo");
+    for (number, expected) in [(1, Some(landed)), (2, None), (3, None), (4, None)] {
+        let pr = gh.pr_status(&repo, number).await.expect("pr_status");
+        assert_eq!(pr.state, PrState::Merged);
+        assert_eq!(pr.head_sha, "feedface0123");
+        assert_eq!(pr.merge_sha, expected, "PR {number}");
+    }
 }
 
 #[tokio::test]
