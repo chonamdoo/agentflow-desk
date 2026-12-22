@@ -487,6 +487,9 @@ impl ServerState {
                     let _ =
                         crate::room_runner::reconcile_all_unknown_room_queue_launches(&opened, dir);
                     let _ = opened.reconcile_orphaned_bot_routine_runs_on_boot()?;
+                    let _ = af_desk_db::DirectApiCallLedger::reconcile_direct_api_calls_on_boot(
+                        &opened,
+                    )?;
                     let _ = opened.expire_pending_session_tool_approvals(
                         false,
                         "server_restarted",
