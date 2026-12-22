@@ -123,6 +123,13 @@ impl Runtime {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DirectApiInputs<'a> {
+    pub(crate) probe: Option<capability::DirectApiCapabilityProbe>,
+    pub(crate) account_ready: bool,
+    pub(crate) pricing: Option<&'a dyn crate::direct_api::DirectApiPricingCatalog>,
+}
+
 struct Context<'a> {
     db: &'a DeskDb,
     data_dir: &'a Path,
@@ -130,9 +137,7 @@ struct Context<'a> {
     read_only_support: [bool; SupportedProvider::ALL.len()],
     stop: StopInput,
     grant: ElevationGrant,
-    direct_api_probe: Option<capability::DirectApiCapabilityProbe>,
-    direct_api_account_ready: bool,
-    direct_api_pricing: Option<&'a dyn crate::direct_api::DirectApiPricingCatalog>,
+    direct_api: DirectApiInputs<'a>,
 }
 
 impl Context<'_> {
@@ -259,7 +264,7 @@ impl Context<'_> {
         let model_target = runtime.model_target(&self.read_only_support);
         let account_ready = match runtime {
             Runtime::Installed(_) => true,
-            Runtime::DirectApi(_) => self.direct_api_account_ready,
+            Runtime::DirectApi(_) => self.direct_api.account_ready,
         };
         let input = policy_shadow::provider_policy_input(
             self.settings,
@@ -290,7 +295,7 @@ impl Context<'_> {
             {
                 return Ok(Evaluation::Slot(deny_slot(deny)));
             }
-            let probe = match self.direct_api_probe {
+            let probe = match self.direct_api.probe {
                 Some(data) => capability::ProbeCtx::default().with_direct_api(data),
                 None => capability::ProbeCtx::default(),
             };
@@ -337,7 +342,7 @@ impl Context<'_> {
                 use crate::direct_api::DirectApiErrorDetails as _;
                 let pricing_err = match (
                     crate::direct_api::DirectApiRuntime::from_harness(runtime_id),
-                    self.direct_api_pricing,
+                    self.direct_api.pricing,
                 ) {
                     (Some(rt), Some(catalog)) => {
                         crate::direct_api::pricing::lookup_verified_rates(catalog, rt, model).err()
@@ -375,9 +380,7 @@ fn context<'a>(
     settings: &'a Value,
     mode: HostMode,
     grant: ElevationGrant,
-    direct_api_probe: Option<capability::DirectApiCapabilityProbe>,
-    direct_api_account_ready: bool,
-    direct_api_pricing: Option<&'a dyn crate::direct_api::DirectApiPricingCatalog>,
+    direct_api: DirectApiInputs<'a>,
 ) -> Context<'a> {
     Context {
         db,
@@ -396,9 +399,7 @@ fn context<'a>(
             ..StopInput::default()
         },
         grant,
-        direct_api_probe,
-        direct_api_account_ready,
-        direct_api_pricing,
+        direct_api,
     }
 }
 
@@ -409,7 +410,14 @@ pub(crate) fn execution_matrix(
     mode: HostMode,
     grant: ElevationGrant,
 ) -> Result<Value, DbError> {
-    let ctx = context(db, data_dir, settings, mode, grant, None, false, None);
+    let ctx = context(
+        db,
+        data_dir,
+        settings,
+        mode,
+        grant,
+        DirectApiInputs::default(),
+    );
     let mut matrix = BTreeMap::new();
     for provider in SupportedProvider::ALL {
         let id = provider.descriptor().id;
@@ -445,20 +453,8 @@ pub(crate) fn evaluate_with_direct_api(
     mode: HostMode,
     grant: ElevationGrant,
     target: &Target,
-    direct_api_probe: Option<capability::DirectApiCapabilityProbe>,
-    direct_api_account_ready: bool,
-    direct_api_pricing: Option<&dyn crate::direct_api::DirectApiPricingCatalog>,
+    direct_api: DirectApiInputs<'_>,
 ) -> Result<Evaluation, DbError> {
     let settings = settings::try_read_settings_json(data_dir)?;
-    context(
-        db,
-        data_dir,
-        &settings,
-        mode,
-        grant,
-        direct_api_probe,
-        direct_api_account_ready,
-        direct_api_pricing,
-    )
-    .evaluate(target)
+    context(db, data_dir, &settings, mode, grant, direct_api).evaluate(target)
 }

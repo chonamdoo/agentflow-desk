@@ -1391,9 +1391,11 @@ async fn evaluate_policy(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
             mode,
             grant,
             &target,
-            Some(direct_api_probe),
-            direct_api_account_ready,
-            Some(direct_api_pricing.as_ref()),
+            crate::policy_api::DirectApiInputs {
+                probe: Some(direct_api_probe),
+                account_ready: direct_api_account_ready,
+                pricing: Some(direct_api_pricing.as_ref()),
+            },
         )
     })
     .await;
