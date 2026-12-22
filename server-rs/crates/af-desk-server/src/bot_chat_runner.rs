@@ -950,14 +950,7 @@ const DIRECT_API_MAX_OUTPUT_TOKENS: u32 = 1024;
 const DIRECT_API_TURN_DEADLINE: Duration = Duration::from_secs(120);
 
 fn direct_api_runtime_from_harness(raw: &str) -> Option<crate::direct_api::DirectApiRuntime> {
-    match af_desk_db::direct_api_binding::canonical_direct_api_harness(raw)? {
-        "anthropic-messages" => Some(crate::direct_api::DirectApiRuntime::AnthropicMessages),
-        "openai-responses" => Some(crate::direct_api::DirectApiRuntime::OpenaiResponses),
-        "google-generate-content" => {
-            Some(crate::direct_api::DirectApiRuntime::GoogleGenerateContent)
-        }
-        _ => None,
-    }
+    crate::direct_api::DirectApiRuntime::from_harness(raw)
 }
 
 pub fn binding_selection_conflict_error() -> DbError {
@@ -7707,35 +7700,77 @@ async fn resolve_bot_execution_target(
     .map_err(bot_db_error)
 }
 
+fn direct_api_timeout_error() -> crate::direct_api::DirectApiError {
+    crate::direct_api::DirectApiError::new(
+        "direct_api_turn_timeout",
+        504,
+        "Direct API turn exceeded its deadline",
+    )
+}
+
+fn direct_api_cancelled_before_dispatch_error() -> crate::direct_api::DirectApiError {
+    crate::direct_api::DirectApiError::new(
+        "direct_api_cancelled",
+        409,
+        "Direct API call cancelled before dispatch",
+    )
+}
+
 async fn run_direct_api_executor_call(
     executor: &crate::direct_api::DirectApiCallExecutor,
     call_ctx: &crate::direct_api::DirectApiCallContext,
     request: &crate::direct_api::DirectApiRequest,
-    cancel: Option<&mut oneshot::Receiver<()>>,
+    mut cancel: Option<&mut oneshot::Receiver<()>>,
+    deadline: tokio::time::Instant,
     cancel_watch_tx: &tokio::sync::watch::Sender<bool>,
     cancel_watch_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<crate::direct_api::DirectApiCallOutcome, crate::direct_api::DirectApiError> {
     use crate::direct_api::DirectApiExecutor as _;
-    let mut cancel = cancel;
-    if cancel
-        .as_deref_mut()
-        .is_some_and(|rx| rx.try_recv().is_ok())
-    {
-        cancel_watch_tx.send_replace(true);
+    if tokio::time::Instant::now() >= deadline {
+        return Err(direct_api_timeout_error());
+    }
+    match cancel.as_deref_mut().map(oneshot::Receiver::try_recv) {
+        Some(Ok(()) | Err(oneshot::error::TryRecvError::Closed)) => {
+            cancel_watch_tx.send_replace(true);
+            return Err(direct_api_cancelled_before_dispatch_error());
+        }
+        Some(Err(oneshot::error::TryRecvError::Empty)) | None => {}
     }
     let exec_fut = executor.execute(call_ctx, request, Some(cancel_watch_rx));
     tokio::pin!(exec_fut);
+    let sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(sleep);
     match cancel {
         Some(rx) => {
             tokio::select! {
+                biased;
                 res = &mut exec_fut => res,
                 _ = rx => {
                     cancel_watch_tx.send_replace(true);
                     exec_fut.await
                 }
+                () = &mut sleep => {
+                    cancel_watch_tx.send_replace(true);
+                    match exec_fut.await {
+                        Ok(outcome) => Ok(outcome),
+                        Err(_) => Err(direct_api_timeout_error()),
+                    }
+                }
             }
         }
-        None => exec_fut.await,
+        None => {
+            tokio::select! {
+                biased;
+                res = &mut exec_fut => res,
+                () = &mut sleep => {
+                    cancel_watch_tx.send_replace(true);
+                    match exec_fut.await {
+                        Ok(outcome) => Ok(outcome),
+                        Err(_) => Err(direct_api_timeout_error()),
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -7867,9 +7902,12 @@ async fn run_direct_api_turn(
             ));
         }
         if *cancel_watch_rx.borrow()
-            || cancel
-                .as_deref_mut()
-                .is_some_and(|rx| rx.try_recv().is_ok())
+            || cancel.as_deref_mut().is_some_and(|rx| {
+                matches!(
+                    rx.try_recv(),
+                    Ok(()) | Err(oneshot::error::TryRecvError::Closed)
+                )
+            })
         {
             return Err(CliTurnError::new(
                 "direct_api_cancelled",
@@ -7907,6 +7945,7 @@ async fn run_direct_api_turn(
             &call_ctx,
             &req,
             cancel.as_deref_mut(),
+            deadline,
             &cancel_watch_tx,
             &mut cancel_watch_rx,
         )
@@ -13404,6 +13443,485 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
             MemoryInjectionBoundary::Forbidden
         );
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct TestStaticDirectApiKey(String);
+
+    impl crate::direct_api::DirectApiKeyProvider for TestStaticDirectApiKey {
+        fn load_verified_key<'a>(
+            &'a self,
+            _account_id: &'a str,
+        ) -> crate::direct_api::executor::DirectApiKeyFuture<'a> {
+            let key = self.0.clone();
+            Box::pin(async move { crate::direct_api::DirectApiSecret::new(key) })
+        }
+    }
+
+    fn seed_direct_api_unit_fixture(
+        label: &str,
+        model: &str,
+        account_id: &str,
+        bot_id: &str,
+    ) -> (PathBuf, PathBuf, Arc<DeskDb>, Arc<Batch3State>) {
+        use af_desk_db::DirectApiCallLedger as _;
+        use af_desk_db::direct_api_binding::{DirectApiBindingStore as _, direct_api_vault_ref};
+
+        let root =
+            std::env::temp_dir().join(format!("bot-direct-{label}-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).expect("mkdir data");
+        let settings = json!({
+            "providers": {
+                "disabled": [],
+                "httpEndpointHosts": ["api.openai.com"],
+                "allowlist": [{
+                    "provider": "openai-responses",
+                    "model": model,
+                    "account": account_id
+                }]
+            }
+        });
+        std::fs::write(
+            data_dir.join("settings.json"),
+            serde_json::to_vec(&settings).expect("encode settings"),
+        )
+        .expect("write settings");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(
+            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations)).expect("open db"),
+        );
+        let vault_ref = direct_api_vault_ref(account_id);
+        let now_rfc = chrono::Utc::now().to_rfc3339();
+        db.create_bot(&json!({
+            "botId": bot_id,
+            "slug": bot_id,
+            "displayName": bot_id,
+        }))
+        .expect("create bot");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO provider_accounts (id, provider_kind, label, auth_mode, profile_isolation, vault_secret_ref, enabled, created_at, updated_at) \
+                 VALUES (?1, 'openai-responses', 'Unit Direct', 'api_key', 'host_default', ?2, 1, ?3, ?3)",
+                af_desk_db::rusqlite::params![account_id, vault_ref, now_rfc],
+            )?;
+            conn.execute(
+                "INSERT INTO provider_account_key_generations (account_id, generation, registration_id) \
+                 VALUES (?1, 1, 'reg-unit-1')",
+                af_desk_db::rusqlite::params![account_id],
+            )?;
+            Ok(())
+        })
+        .expect("seed account");
+        let auth = DeskDb::owner_authorization("desktop_owner:local").expect("owner auth");
+        db.upsert_verified_direct_api_binding(
+            "bind-unit-direct",
+            &json!({
+                "harness": "openai-responses",
+                "accountId": account_id,
+                "model": model,
+                "authMode": "vault_ref"
+            }),
+            &auth,
+        )
+        .expect("upsert binding");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots SET binding_id = 'bind-unit-direct', binding_generation = 1 WHERE bot_id = ?1",
+                [bot_id],
+            )?;
+            Ok(())
+        })
+        .expect("attach binding");
+        db.set_direct_api_budget(bot_id, 5_000_000, true, 0)
+            .expect("set budget");
+
+        let state = Arc::new(Batch3State::default());
+        state.direct_api.mark_boot_reconciled(true);
+        state.direct_api.refresh_schema_ready(&db);
+        state.direct_api.set_test_vault_accessible(Some(true));
+        state
+            .direct_api
+            .set_test_runtime_enabled(crate::direct_api::DirectApiRuntime::OpenaiResponses, true);
+        let catalog: crate::direct_api::StaticDirectApiPricingCatalog = [(
+            crate::direct_api::DirectApiRuntime::OpenaiResponses,
+            model.to_string(),
+            af_desk_db::DirectApiTokenRates {
+                rate_revision: 1,
+                input_micro_usd_per_m: 1_000_000,
+                cache_read_micro_usd_per_m: 100_000,
+                cache_write_micro_usd_per_m: 1_000_000,
+                output_micro_usd_per_m: 2_000_000,
+                reasoning_micro_usd_per_m: 2_000_000,
+            },
+        )]
+        .into_iter()
+        .collect();
+        state.direct_api.set_test_pricing(Arc::new(catalog));
+        state
+            .direct_api
+            .set_test_key_provider(Some(Arc::new(TestStaticDirectApiKey(
+                "sk-unit-test-only".to_string(),
+            ))));
+        (root, data_dir, db, state)
+    }
+
+    #[tokio::test]
+    async fn run_direct_api_executor_call_pre_cancelled_oneshot_does_not_panic() {
+        use crate::direct_api::DirectApiErrorDetails as _;
+        use crate::direct_api::LoopbackTransportBuilder as _;
+        use af_desk_db::DirectApiCallLedger as _;
+
+        let (root, data_dir, db, state) =
+            seed_direct_api_unit_fixture("precancel", "gpt-5", "acc-pc", "bot-pc");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((_stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let transport = crate::direct_api::LoopbackDirectApiTransport::for_loopback(
+            addr,
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .expect("transport");
+        state.direct_api.set_test_transport(Arc::new(transport));
+        let executor = state
+            .direct_api
+            .build_executor(
+                Arc::clone(&db),
+                data_dir,
+                af_protocol::host_mode::HostMode::Normal,
+                state.direct_api.keystore(),
+                state.direct_api.account_lock(),
+                Arc::clone(&state.direct_api),
+            )
+            .expect("build executor");
+        let req = crate::direct_api::DirectApiRequest {
+            model: "gpt-5".to_string(),
+            system: None,
+            messages: vec![crate::direct_api::DirectApiMessage::UserText(
+                "hi".to_string(),
+            )],
+            tools: Vec::new(),
+            max_output_tokens: 64,
+            max_input_tokens: None,
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        for idx in 0..32u32 {
+            let call_ctx = crate::direct_api::DirectApiCallContext {
+                bot_id: "bot-pc".to_string(),
+                turn_id: format!("turn-pc-{idx}"),
+                call_index: 0,
+                runtime: crate::direct_api::DirectApiRuntime::OpenaiResponses,
+                model: "gpt-5".to_string(),
+                account_id: "acc-pc".to_string(),
+                actor: "desktop_owner:local".to_string(),
+                thread_id: Some("conv-pc".to_string()),
+                project_id: None,
+                initiator_kind: UsageInitiatorKind::Owner,
+                turn_pin: None,
+            };
+            let (tx, mut rx) = oneshot::channel::<()>();
+            tx.send(()).expect("send cancel");
+            let (wtx, mut wrx) = tokio::sync::watch::channel(false);
+            let err = run_direct_api_executor_call(
+                &executor,
+                &call_ctx,
+                &req,
+                Some(&mut rx),
+                deadline,
+                &wtx,
+                &mut wrx,
+            )
+            .await
+            .expect_err("pre-cancelled call must error");
+            assert_eq!(err.code(), "direct_api_cancelled");
+            assert!(
+                db.direct_api_call(&af_desk_db::DirectApiCallId {
+                    bot_id: "bot-pc".to_string(),
+                    turn_id: format!("turn-pc-{idx}"),
+                    call_index: 0,
+                })
+                .expect("query call")
+                .is_none()
+            );
+        }
+        let call_ctx = crate::direct_api::DirectApiCallContext {
+            bot_id: "bot-pc".to_string(),
+            turn_id: "turn-pc-closed".to_string(),
+            call_index: 0,
+            runtime: crate::direct_api::DirectApiRuntime::OpenaiResponses,
+            model: "gpt-5".to_string(),
+            account_id: "acc-pc".to_string(),
+            actor: "desktop_owner:local".to_string(),
+            thread_id: Some("conv-pc".to_string()),
+            project_id: None,
+            initiator_kind: UsageInitiatorKind::Owner,
+            turn_pin: None,
+        };
+        let (tx, mut rx) = oneshot::channel::<()>();
+        drop(tx);
+        let (wtx, mut wrx) = tokio::sync::watch::channel(false);
+        let err = run_direct_api_executor_call(
+            &executor,
+            &call_ctx,
+            &req,
+            Some(&mut rx),
+            deadline,
+            &wtx,
+            &mut wrx,
+        )
+        .await
+        .expect_err("dropped cancel sender must error");
+        assert_eq!(err.code(), "direct_api_cancelled");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        srv_task.abort();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn run_direct_api_executor_call_in_flight_deadline_marks_unknown_outcome() {
+        use crate::direct_api::DirectApiErrorDetails as _;
+        use crate::direct_api::LoopbackTransportBuilder as _;
+        use af_desk_db::DirectApiCallLedger as _;
+
+        let (root, data_dir, db, state) =
+            seed_direct_api_unit_fixture("deadline", "gpt-5", "acc-dl", "bot-dl");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accepted_srv = Arc::clone(&accepted);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_srv = Arc::clone(&release);
+        let srv_task = tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                accepted_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                release_srv.notified().await;
+            }
+        });
+        let transport = crate::direct_api::LoopbackDirectApiTransport::for_loopback(
+            addr,
+            Duration::from_secs(2),
+            Duration::from_secs(10),
+        )
+        .expect("transport");
+        state.direct_api.set_test_transport(Arc::new(transport));
+        let executor = state
+            .direct_api
+            .build_executor(
+                Arc::clone(&db),
+                data_dir,
+                af_protocol::host_mode::HostMode::Normal,
+                state.direct_api.keystore(),
+                state.direct_api.account_lock(),
+                Arc::clone(&state.direct_api),
+            )
+            .expect("build executor");
+        let call_ctx = crate::direct_api::DirectApiCallContext {
+            bot_id: "bot-dl".to_string(),
+            turn_id: "turn-dl-1".to_string(),
+            call_index: 0,
+            runtime: crate::direct_api::DirectApiRuntime::OpenaiResponses,
+            model: "gpt-5".to_string(),
+            account_id: "acc-dl".to_string(),
+            actor: "desktop_owner:local".to_string(),
+            thread_id: Some("conv-dl".to_string()),
+            project_id: None,
+            initiator_kind: UsageInitiatorKind::Owner,
+            turn_pin: None,
+        };
+        let req = crate::direct_api::DirectApiRequest {
+            model: "gpt-5".to_string(),
+            system: None,
+            messages: vec![crate::direct_api::DirectApiMessage::UserText(
+                "hang".to_string(),
+            )],
+            tools: Vec::new(),
+            max_output_tokens: 64,
+            max_input_tokens: None,
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+        let (wtx, mut wrx) = tokio::sync::watch::channel(false);
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_direct_api_executor_call(
+                &executor, &call_ctx, &req, None, deadline, &wtx, &mut wrx,
+            ),
+        )
+        .await
+        .expect("in-flight deadline must abort before transport timeout");
+        let err = res.expect_err("deadline must fail the call");
+        assert_eq!(err.code(), "direct_api_turn_timeout");
+        assert!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            "request must have reached upstream before deadline fired"
+        );
+        let rec = db
+            .direct_api_call(&af_desk_db::DirectApiCallId {
+                bot_id: "bot-dl".to_string(),
+                turn_id: "turn-dl-1".to_string(),
+                call_index: 0,
+            })
+            .expect("query call")
+            .expect("call row must exist");
+        assert_eq!(rec.status, af_desk_db::DirectApiCallStatus::UnknownOutcome);
+        assert!(rec.reserved_micro_usd > 0);
+        release.notify_one();
+        srv_task.abort();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resolve_bot_execution_target_rejects_subscription_only_and_model_conflicts() {
+        let (root, data_dir, db, state) =
+            seed_direct_api_unit_fixture("sub-conf", "gpt-5", "acc-sc", "bot-sc");
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::new(Batch4State::default()),
+            data_dir,
+        };
+        let (_, turn) = prepare_direct_chat_turn(
+            &db,
+            "bot-sc",
+            &json!({"content": "check conflict"}),
+            Default::default(),
+            af_protocol::policy::ElevationGrant::Owner,
+        )
+        .expect("prepare turn");
+        let mut turn = turn.expect("turn");
+
+        turn.model_selection = Some(ChatTurnModel {
+            provider: "openai-responses".to_string(),
+            model: "gpt-5".to_string(),
+            account_id: Some("acc-sc".to_string()),
+            effort: None,
+            clear_effort: false,
+            subscription_only: true,
+            preserve_account_if_same_provider: false,
+        });
+        let err = resolve_bot_execution_target(&runtime, &turn)
+            .await
+            .err()
+            .expect("subscription_only must conflict with direct API binding");
+        assert_eq!(err.code, "binding_selection_conflict");
+
+        turn.model_selection = Some(ChatTurnModel {
+            provider: "openai-responses".to_string(),
+            model: "other-model".to_string(),
+            account_id: Some("acc-sc".to_string()),
+            effort: None,
+            clear_effort: false,
+            subscription_only: false,
+            preserve_account_if_same_provider: false,
+        });
+        let err = resolve_bot_execution_target(&runtime, &turn)
+            .await
+            .err()
+            .expect("mismatched model must conflict with direct API binding");
+        assert_eq!(err.code, "binding_selection_conflict");
+
+        turn.model_selection = Some(ChatTurnModel {
+            provider: "openai-responses".to_string(),
+            model: "gpt-5".to_string(),
+            account_id: Some("acc-other".to_string()),
+            effort: None,
+            clear_effort: false,
+            subscription_only: false,
+            preserve_account_if_same_provider: false,
+        });
+        let err = resolve_bot_execution_target(&runtime, &turn)
+            .await
+            .err()
+            .expect("mismatched account must conflict with direct API binding");
+        assert_eq!(err.code, "binding_selection_conflict");
+
+        turn.model_selection = Some(ChatTurnModel {
+            provider: "openai-responses".to_string(),
+            model: "gpt-5".to_string(),
+            account_id: Some("acc-sc".to_string()),
+            effort: None,
+            clear_effort: false,
+            subscription_only: false,
+            preserve_account_if_same_provider: false,
+        });
+        let target = resolve_bot_execution_target(&runtime, &turn)
+            .await
+            .expect("matching direct API selection must resolve");
+        assert!(matches!(target, BotExecutionTarget::DirectApi(_)));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installed_cli_bot_turn_runs_through_resolve_bot_execution_target_and_run_bot_passes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("bot-installed-pass-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        let state = Arc::new(Batch3State::default());
+        let realtime = Arc::new(Batch4State::default());
+        let cli = dir.join("fake-codex.sh");
+        std::fs::write(
+            &cli,
+            "#!/bin/sh\nprintf '%s\\n' '{\"thread_id\":\"bot-inst\",\"last_agent_message\":\"installed cli ok\"}'\n",
+        )
+        .expect("write cli");
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod cli");
+        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+
+        db.create_bot(&json!({
+            "botId": "bot-installed-cli",
+            "slug": "bot-installed-cli",
+            "displayName": "Installed CLI Bot",
+            "agentHarness": "codex",
+        }))
+        .expect("create bot");
+        let (_, turn) = prepare_bot_chat_turn(
+            &db,
+            "bot-installed-cli",
+            &json!({"content": "hello installed"}),
+            BotChatOrigin::Direct,
+        )
+        .expect("prepare turn");
+        let turn = turn.expect("turn");
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::clone(&realtime),
+            data_dir: dir.clone(),
+        };
+        let target = resolve_bot_execution_target(&runtime, &turn)
+            .await
+            .expect("resolve installed target");
+        assert!(matches!(target, BotExecutionTarget::Installed(_)));
+        let mut pass1 = None;
+        let mut tool_events = Vec::new();
+        let outcome = run_bot_passes(&runtime, &turn, None, &mut pass1, &mut tool_events, None)
+            .await
+            .expect("installed CLI turn must succeed through run_bot_passes");
+        match outcome {
+            BotPassesOutcome::Completed(res) => assert_eq!(res.text, "installed cli ok"),
+            BotPassesOutcome::Deferred(reason) => panic!("unexpected defer: {reason:?}"),
+        }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

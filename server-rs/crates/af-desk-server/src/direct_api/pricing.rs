@@ -27,24 +27,12 @@ impl StaticDirectApiPricingCatalog {
                 DirectApiRuntime::AnthropicMessages,
                 "claude-sonnet-4-5".to_string(),
                 DirectApiTokenRates {
-                    rate_revision: 1,
+                    rate_revision: 2,
                     input_micro_usd_per_m: 3_000_000,
                     cache_read_micro_usd_per_m: 300_000,
-                    cache_write_micro_usd_per_m: 3_750_000,
+                    cache_write_micro_usd_per_m: 6_000_000,
                     output_micro_usd_per_m: 15_000_000,
                     reasoning_micro_usd_per_m: 15_000_000,
-                },
-            ),
-            (
-                DirectApiRuntime::OpenaiResponses,
-                "gpt-4.1".to_string(),
-                DirectApiTokenRates {
-                    rate_revision: 1,
-                    input_micro_usd_per_m: 2_000_000,
-                    cache_read_micro_usd_per_m: 500_000,
-                    cache_write_micro_usd_per_m: 2_000_000,
-                    output_micro_usd_per_m: 8_000_000,
-                    reasoning_micro_usd_per_m: 8_000_000,
                 },
             ),
             (
@@ -63,9 +51,9 @@ impl StaticDirectApiPricingCatalog {
                 DirectApiRuntime::OpenaiResponses,
                 "gpt-5-mini".to_string(),
                 DirectApiTokenRates {
-                    rate_revision: 1,
+                    rate_revision: 2,
                     input_micro_usd_per_m: 250_000,
-                    cache_read_micro_usd_per_m: 125_000,
+                    cache_read_micro_usd_per_m: 25_000,
                     cache_write_micro_usd_per_m: 250_000,
                     output_micro_usd_per_m: 2_000_000,
                     reasoning_micro_usd_per_m: 2_000_000,
@@ -81,18 +69,6 @@ impl StaticDirectApiPricingCatalog {
                     cache_write_micro_usd_per_m: 300_000,
                     output_micro_usd_per_m: 2_500_000,
                     reasoning_micro_usd_per_m: 2_500_000,
-                },
-            ),
-            (
-                DirectApiRuntime::GoogleGenerateContent,
-                "gemini-2.5-pro".to_string(),
-                DirectApiTokenRates {
-                    rate_revision: 1,
-                    input_micro_usd_per_m: 1_250_000,
-                    cache_read_micro_usd_per_m: 125_000,
-                    cache_write_micro_usd_per_m: 1_250_000,
-                    output_micro_usd_per_m: 10_000_000,
-                    reasoning_micro_usd_per_m: 10_000_000,
                 },
             ),
         ]
@@ -132,6 +108,24 @@ impl DirectApiPricingCatalog for StaticDirectApiPricingCatalog {
 
 pub(crate) fn pricing_unavailable(message: impl Into<String>) -> DirectApiError {
     DirectApiError::new(DIRECT_API_PRICING_UNAVAILABLE, 503, message)
+}
+
+pub(crate) fn lookup_verified_rates(
+    catalog: &dyn DirectApiPricingCatalog,
+    runtime: DirectApiRuntime,
+    model: &str,
+) -> Result<DirectApiTokenRates, DirectApiError> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return Err(pricing_unavailable(
+            "No verified pricing rates for runtime/model",
+        ));
+    }
+    let rates = catalog
+        .lookup_rates(runtime, trimmed)
+        .ok_or_else(|| pricing_unavailable("No verified pricing rates for runtime/model"))?;
+    validate_rates(&rates)?;
+    Ok(rates)
 }
 
 pub(crate) fn validate_rates(rates: &DirectApiTokenRates) -> Result<(), DirectApiError> {

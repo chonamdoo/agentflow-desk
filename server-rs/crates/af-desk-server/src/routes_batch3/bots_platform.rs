@@ -5130,33 +5130,73 @@ pub async fn handle(
                         )
                     })
                 });
+                let auth_mode_ok = body
+                    .get("authMode")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m.trim() == "vault_ref");
+                let binding_id_ok = match body.get("bindingId") {
+                    None => true,
+                    Some(Value::String(raw_bid)) => raw_bid.trim() == bid.trim(),
+                    Some(_) => false,
+                };
+                let explicit_model = body
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
+                let account_id_opt = body
+                    .get("accountId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 if has_only_allowed_keys
+                    && auth_mode_ok
+                    && binding_id_ok
                     && let Some(canonical_runtime) =
                         af_desk_db::direct_api_binding::canonical_direct_api_harness(&raw_runtime)
-                    && let Some(account_id) = body
-                        .get("accountId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                    && let Some(account_id) = account_id_opt
                     && db.get_provider_account(account_id).is_ok()
-                    && !direct_api.is_account_ready(
+                {
+                    if !direct_api.is_account_ready(
                         db,
                         &data_dir,
                         canonical_runtime,
                         Some(account_id),
                         direct_api.keystore(),
-                    )
-                {
-                    return Err(af_desk_db::DbError::Conflict {
-                        code: "account_unavailable",
-                        message: "Direct API account credential is missing or does not match the registered key".to_string(),
-                    });
+                    ) {
+                        return Err(af_desk_db::DbError::Conflict {
+                            code: "account_unavailable",
+                            message: "Direct API account credential is missing or does not match the registered key".to_string(),
+                        });
+                    }
+                    if let Some(model) = explicit_model
+                        && af_desk_db::direct_api_binding::direct_api_host_allowed(
+                            Some(&data_dir),
+                            canonical_runtime,
+                        )
+                        && let Some(runtime) =
+                            crate::direct_api::DirectApiRuntime::from_harness(canonical_runtime)
+                        && let Err(err) = direct_api.verified_rates(runtime, model)
+                    {
+                        return Ok(Err(err));
+                    }
                 }
                 db.upsert_verified_direct_api_binding(&bid, &body, &auth)
+                    .map(Ok)
             })
             .await;
             return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Ok(Ok(v)) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Ok(Err(err)) => {
+                    use crate::direct_api::DirectApiErrorDetails as _;
+                    json_error_opts(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        err.code(),
+                        err.message(),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }

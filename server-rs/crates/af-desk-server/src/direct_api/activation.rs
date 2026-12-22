@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "test-support"))]
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +22,13 @@ use crate::capability::{Capability, DirectApiCapabilityProbe, ProbeCtx, Reason, 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
+#[cfg(not(any(test, feature = "test-support")))]
+const ANTHROPIC_MESSAGES_APPROVED: bool = false;
+#[cfg(not(any(test, feature = "test-support")))]
+const OPENAI_RESPONSES_APPROVED: bool = false;
+#[cfg(not(any(test, feature = "test-support")))]
+const GOOGLE_GENERATE_CONTENT_APPROVED: bool = false;
+
 pub struct DirectApiRuntimeState {
     boot_reconciled: AtomicBool,
     schema_ready: AtomicBool,
@@ -33,7 +41,7 @@ pub struct DirectApiRuntimeState {
     #[cfg(any(test, feature = "test-support"))]
     key_provider_override: Mutex<Option<Arc<dyn DirectApiKeyProvider>>>,
     #[cfg(any(test, feature = "test-support"))]
-    disabled_runtimes: Mutex<HashSet<DirectApiRuntime>>,
+    approved_runtimes: Mutex<HashSet<DirectApiRuntime>>,
     #[cfg(any(test, feature = "test-support"))]
     vault_accessible_override: Mutex<Option<bool>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -60,7 +68,7 @@ impl Default for DirectApiRuntimeState {
             #[cfg(any(test, feature = "test-support"))]
             key_provider_override: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
-            disabled_runtimes: Mutex::new(HashSet::new()),
+            approved_runtimes: Mutex::new(HashSet::new()),
             #[cfg(any(test, feature = "test-support"))]
             vault_accessible_override: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -76,6 +84,19 @@ impl DirectApiRuntimeState {
 
     pub fn account_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(&self.account_lock)
+    }
+
+    pub(crate) fn pricing_catalog(&self) -> Arc<dyn DirectApiPricingCatalog> {
+        Arc::clone(&self.pricing.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(crate) fn verified_rates(
+        &self,
+        runtime: DirectApiRuntime,
+        model: &str,
+    ) -> Result<af_desk_db::DirectApiTokenRates, DirectApiError> {
+        let pricing = self.pricing_catalog();
+        super::pricing::lookup_verified_rates(pricing.as_ref(), runtime, model)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -174,13 +195,23 @@ impl DirectApiRuntimeState {
             }
         });
         #[cfg(any(test, feature = "test-support"))]
-        let disabled = self
-            .disabled_runtimes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let (anthropic_approved, openai_approved, google_approved) = {
+            let approved = self
+                .approved_runtimes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (
+                approved.contains(&DirectApiRuntime::AnthropicMessages),
+                approved.contains(&DirectApiRuntime::OpenaiResponses),
+                approved.contains(&DirectApiRuntime::GoogleGenerateContent),
+            )
+        };
         #[cfg(not(any(test, feature = "test-support")))]
-        let disabled: HashSet<DirectApiRuntime> = HashSet::new();
+        let (anthropic_approved, openai_approved, google_approved) = (
+            ANTHROPIC_MESSAGES_APPROVED,
+            OPENAI_RESPONSES_APPROVED,
+            GOOGLE_GENERATE_CONTENT_APPROVED,
+        );
 
         DirectApiCapabilityProbe {
             anthropic_impl_ready: transport_ready,
@@ -192,9 +223,9 @@ impl DirectApiRuntimeState {
             schema_ready,
             boot_reconciled,
             vault_accessible,
-            anthropic_disabled_override: disabled.contains(&DirectApiRuntime::AnthropicMessages),
-            openai_disabled_override: disabled.contains(&DirectApiRuntime::OpenaiResponses),
-            google_disabled_override: disabled.contains(&DirectApiRuntime::GoogleGenerateContent),
+            anthropic_approved,
+            openai_approved,
+            google_approved,
         }
     }
 
@@ -349,13 +380,13 @@ impl DirectApiRuntimeState {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_runtime_enabled(&self, runtime: DirectApiRuntime, enabled: bool) {
         let mut guard = self
-            .disabled_runtimes
+            .approved_runtimes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if enabled {
-            guard.remove(&runtime);
-        } else {
             guard.insert(runtime);
+        } else {
+            guard.remove(&runtime);
         }
     }
 

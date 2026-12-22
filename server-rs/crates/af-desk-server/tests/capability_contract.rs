@@ -1051,6 +1051,25 @@ async fn t8_direct_api_runtime_capabilities_track_dependencies_and_vault() {
         "providers.openai_responses",
         "providers.google_generate_content",
     ] {
+        assert_eq!(
+            items[id],
+            json!({ "state": "unavailable", "reason": "disabled" }),
+            "{id}"
+        );
+    }
+    for runtime in [
+        af_desk_server::direct_api::DirectApiRuntime::AnthropicMessages,
+        af_desk_server::direct_api::DirectApiRuntime::OpenaiResponses,
+        af_desk_server::direct_api::DirectApiRuntime::GoogleGenerateContent,
+    ] {
+        h.server.set_test_direct_api_runtime_enabled(runtime, true);
+    }
+    let items = h.snapshot_items().await;
+    for id in [
+        "providers.anthropic_messages",
+        "providers.openai_responses",
+        "providers.google_generate_content",
+    ] {
         assert_eq!(items[id], json!({ "state": "available" }), "{id}");
     }
     h.server.set_test_direct_api_vault_accessible(Some(false));

@@ -610,12 +610,39 @@ fn direct_api_production_capabilities_fail_closed_without_probe_and_open_when_re
     ] {
         assert_eq!(
             crate::capability::capability_state(runtime.capability(), &before_ctx),
+            crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+        );
+        state.set_test_runtime_enabled(runtime, true);
+    }
+    let missing_dep = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
+    let missing_dep_ctx = crate::capability::ProbeCtx::default().with_direct_api(missing_dep);
+    for runtime in [
+        DirectApiRuntime::AnthropicMessages,
+        DirectApiRuntime::OpenaiResponses,
+        DirectApiRuntime::GoogleGenerateContent,
+    ] {
+        assert_eq!(
+            crate::capability::capability_state(runtime.capability(), &missing_dep_ctx),
             crate::capability::State::Unavailable(crate::capability::Reason::MissingDependency)
         );
+        state.set_test_runtime_enabled(runtime, false);
     }
     state.mark_boot_reconciled(true);
     state.refresh_schema_ready(&db);
     use super::pricing::DirectApiPricingCatalog as _;
+    let unapproved = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
+    let unapproved_ctx = crate::capability::ProbeCtx::default().with_direct_api(unapproved);
+    for runtime in [
+        DirectApiRuntime::AnthropicMessages,
+        DirectApiRuntime::OpenaiResponses,
+        DirectApiRuntime::GoogleGenerateContent,
+    ] {
+        assert_eq!(
+            crate::capability::capability_state(runtime.capability(), &unapproved_ctx),
+            crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+        );
+        state.set_test_runtime_enabled(runtime, true);
+    }
     let ready = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
     let ready_ctx = crate::capability::ProbeCtx::default().with_direct_api(ready);
     for runtime in [
@@ -629,7 +656,7 @@ fn direct_api_production_capabilities_fail_closed_without_probe_and_open_when_re
                     runtime,
                     match runtime {
                         DirectApiRuntime::AnthropicMessages => "claude-sonnet-4-5",
-                        DirectApiRuntime::OpenaiResponses => "gpt-4.1",
+                        DirectApiRuntime::OpenaiResponses => "gpt-5",
                         DirectApiRuntime::GoogleGenerateContent => "gemini-2.5-flash",
                     }
                 )
@@ -2117,4 +2144,93 @@ fn backup_restore_sanitization_disables_direct_api_budgets() {
     );
     assert_eq!(after.cap_micro_usd, 500_000);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn default_verified_drops_unsourced_and_tiered_models_and_covers_upper_bounds() {
+    use super::pricing::DirectApiPricingCatalog as _;
+
+    let catalog = StaticDirectApiPricingCatalog::default_verified();
+    assert!(
+        catalog
+            .lookup_rates(DirectApiRuntime::GoogleGenerateContent, "gemini-2.5-pro")
+            .is_none(),
+        "gemini-2.5-pro has tiered >200k pricing with no repo source and must be excluded"
+    );
+    assert!(
+        catalog
+            .lookup_rates(DirectApiRuntime::OpenaiResponses, "gpt-4.1")
+            .is_none(),
+        "gpt-4.1 has no pricing source in the repo and must be excluded"
+    );
+
+    let sonnet = catalog
+        .lookup_rates(DirectApiRuntime::AnthropicMessages, "claude-sonnet-4-5")
+        .expect("claude-sonnet-4-5 rates");
+    assert!(sonnet.cache_write_micro_usd_per_m >= sonnet.input_micro_usd_per_m * 2);
+    assert!(sonnet.reasoning_micro_usd_per_m >= sonnet.output_micro_usd_per_m);
+
+    let gpt5 = catalog
+        .lookup_rates(DirectApiRuntime::OpenaiResponses, "gpt-5")
+        .expect("gpt-5 rates");
+    assert!(gpt5.reasoning_micro_usd_per_m >= gpt5.output_micro_usd_per_m);
+    assert!(gpt5.cache_write_micro_usd_per_m >= gpt5.input_micro_usd_per_m);
+
+    let gpt5_mini = catalog
+        .lookup_rates(DirectApiRuntime::OpenaiResponses, "gpt-5-mini")
+        .expect("gpt-5-mini rates");
+    assert_eq!(gpt5_mini.cache_read_micro_usd_per_m, 25_000);
+    assert!(gpt5_mini.reasoning_micro_usd_per_m >= gpt5_mini.output_micro_usd_per_m);
+
+    let flash = catalog
+        .lookup_rates(DirectApiRuntime::GoogleGenerateContent, "gemini-2.5-flash")
+        .expect("gemini-2.5-flash rates");
+    assert!(flash.reasoning_micro_usd_per_m >= flash.output_micro_usd_per_m);
+    assert!(flash.cache_write_micro_usd_per_m >= flash.input_micro_usd_per_m);
+}
+
+#[test]
+fn lookup_verified_rates_rejects_missing_blank_and_invalid_rates() {
+    let catalog = StaticDirectApiPricingCatalog::default_verified();
+    for (runtime, model) in [
+        (DirectApiRuntime::GoogleGenerateContent, "gemini-2.5-pro"),
+        (DirectApiRuntime::OpenaiResponses, "gpt-4.1"),
+        (DirectApiRuntime::AnthropicMessages, "claude-haiku-4-5"),
+        (DirectApiRuntime::AnthropicMessages, "   "),
+    ] {
+        let err = super::pricing::lookup_verified_rates(&catalog, runtime, model)
+            .expect_err("unpriced model must fail");
+        assert_eq!(err.code(), af_desk_db::DIRECT_API_PRICING_UNAVAILABLE);
+        assert_eq!(err.http_status(), 503);
+    }
+    let ok = super::pricing::lookup_verified_rates(
+        &catalog,
+        DirectApiRuntime::AnthropicMessages,
+        " claude-sonnet-4-5 ",
+    )
+    .expect("trimmed cataloged model must succeed");
+    assert_eq!(ok.cache_write_micro_usd_per_m, 6_000_000);
+
+    let invalid_catalog: StaticDirectApiPricingCatalog = [(
+        DirectApiRuntime::OpenaiResponses,
+        "bad-rate-model".to_string(),
+        DirectApiTokenRates {
+            rate_revision: 0,
+            input_micro_usd_per_m: 1_000_000,
+            cache_read_micro_usd_per_m: 0,
+            cache_write_micro_usd_per_m: 0,
+            output_micro_usd_per_m: 1_000_000,
+            reasoning_micro_usd_per_m: 1_000_000,
+        },
+    )]
+    .into_iter()
+    .collect();
+    let err = super::pricing::lookup_verified_rates(
+        &invalid_catalog,
+        DirectApiRuntime::OpenaiResponses,
+        "bad-rate-model",
+    )
+    .expect_err("invalid rates must fail");
+    assert_eq!(err.code(), af_desk_db::DIRECT_API_PRICING_UNAVAILABLE);
+    assert_eq!(err.http_status(), 503);
 }

@@ -135,9 +135,9 @@ pub(crate) struct DirectApiCapabilityProbe {
     pub(crate) schema_ready: bool,
     pub(crate) boot_reconciled: bool,
     pub(crate) vault_accessible: bool,
-    pub(crate) anthropic_disabled_override: bool,
-    pub(crate) openai_disabled_override: bool,
-    pub(crate) google_disabled_override: bool,
+    pub(crate) anthropic_approved: bool,
+    pub(crate) openai_approved: bool,
+    pub(crate) google_approved: bool,
 }
 
 #[derive(Clone, Copy, Default)]

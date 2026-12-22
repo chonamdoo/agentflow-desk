@@ -248,15 +248,6 @@ async fn put_direct_api_binding_checks_owner_before_flag_for_every_malformed_sha
 async fn put_direct_api_binding_by_owner_is_capability_unavailable_without_writes() {
     let srv = TestServer::start("owner-disabled", |_| {}).await;
     let before = srv.bindings().await;
-    for runtime in [
-        af_desk_server::direct_api::DirectApiRuntime::AnthropicMessages,
-        af_desk_server::direct_api::DirectApiRuntime::OpenaiResponses,
-        af_desk_server::direct_api::DirectApiRuntime::GoogleGenerateContent,
-    ] {
-        srv.state
-            .direct_api
-            .set_test_runtime_enabled(runtime, false);
-    }
     for (harness, capability) in DIRECT_API_HARNESSES {
         let (status, resp) = srv
             .send(
@@ -573,6 +564,18 @@ async fn direct_api_bound_bot_routes_reject_automation_and_routine_p14() {
         .expect("close seed db");
     })
     .await;
+    let (status, resp) = srv
+        .send(
+            "POST",
+            "/api/bots/b-empty-direct/workflows/wf-missing/run",
+            Some(&json!({})),
+        )
+        .await;
+    assert_capability_unavailable(status, &resp, "workflow run while unapproved");
+    srv.state.direct_api.set_test_runtime_enabled(
+        af_desk_server::direct_api::DirectApiRuntime::OpenaiResponses,
+        true,
+    );
     let (status, resp) = srv
         .send(
             "POST",
@@ -1085,6 +1088,8 @@ fn configure_loopback_runtime(
                 .direct_api
                 .set_test_runtime_enabled(other, other == runtime);
         }
+    } else {
+        srv.state.direct_api.set_test_runtime_enabled(runtime, true);
     }
 }
 
@@ -1885,6 +1890,11 @@ async fn direct_api_binding_rejects_missing_or_mismatched_vault_key() {
     let kind = runtime_id(runtime);
     let model = runtime_model(runtime);
     let host = runtime_host(runtime);
+    let catalog: StaticDirectApiPricingCatalog = [(runtime, model.to_string(), e2e_rates())]
+        .into_iter()
+        .collect();
+    srv.state.direct_api.set_test_pricing(Arc::new(catalog));
+    srv.state.direct_api.set_test_runtime_enabled(runtime, true);
     let account_id = "acc-vault-mismatch";
     let (status, acc) = srv
         .send(
@@ -2018,10 +2028,8 @@ async fn direct_api_rejects_provider_override_model_and_subscription_conflicts()
             })),
         )
         .await;
-    assert!(
-        matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT),
-        "{status}: {resp}"
-    );
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    assert_eq!(resp["error"]["code"], "unknown_provider", "{resp}");
 
     let rejection = af_desk_server::bot_chat_runner::bot_turn_provider_rejection(
         &srv.db(),
@@ -2054,7 +2062,24 @@ async fn policy_evaluate_denies_non_owner_actor_for_direct_api() {
             Some(&json!({
                 "provider": "openai-responses",
                 "surface": "bot",
-                "model": "gpt-4.1",
+                "model": "gpt-5",
+                "accountId": "acc-x"
+            })),
+        )
+        .await;
+    assert_capability_unavailable(status, &resp, "policy evaluate while unapproved");
+    srv.state
+        .direct_api
+        .set_test_runtime_enabled(DirectApiRuntime::OpenaiResponses, true);
+    let (status, resp) = srv
+        .send_with(
+            &mobile,
+            "POST",
+            "/api/policy/evaluate",
+            Some(&json!({
+                "provider": "openai-responses",
+                "surface": "bot",
+                "model": "gpt-5",
                 "accountId": "acc-x"
             })),
         )
@@ -2062,5 +2087,278 @@ async fn policy_evaluate_denies_non_owner_actor_for_direct_api() {
     assert_eq!(status, StatusCode::OK, "{resp}");
     assert_eq!(resp["allowed"], false, "{resp}");
     assert_eq!(resp["code"], "direct_api_owner_only_required", "{resp}");
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn direct_api_binding_policy_snapshot_and_execution_agree_on_pricing() {
+    let fake = FakeProviderServer::start(vec![FakeStep::Json(final_text_payload(
+        DirectApiRuntime::AnthropicMessages,
+        "never",
+    ))])
+    .await;
+    let srv = TestServer::start_at_root(temp_dir("pricing-agree"), "pricing-agree").await;
+    let transport = LoopbackDirectApiTransport::for_loopback(
+        fake.addr,
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    )
+    .expect("loopback transport");
+    srv.state.direct_api.set_test_transport(Arc::new(transport));
+    srv.state
+        .direct_api
+        .set_test_pricing(Arc::new(StaticDirectApiPricingCatalog::default_verified()));
+    for rt in [
+        DirectApiRuntime::AnthropicMessages,
+        DirectApiRuntime::OpenaiResponses,
+        DirectApiRuntime::GoogleGenerateContent,
+    ] {
+        srv.state.direct_api.set_test_runtime_enabled(rt, true);
+    }
+
+    let mut hosts = Vec::new();
+    let mut allowlist = Vec::new();
+    for (runtime, account_id, unpriced_model, cataloged_model) in [
+        (
+            DirectApiRuntime::AnthropicMessages,
+            "acc-pa-anth",
+            "claude-haiku-4-5",
+            "claude-sonnet-4-5",
+        ),
+        (
+            DirectApiRuntime::OpenaiResponses,
+            "acc-pa-oai",
+            "gpt-4.1",
+            "gpt-5",
+        ),
+        (
+            DirectApiRuntime::GoogleGenerateContent,
+            "acc-pa-goog",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+        ),
+    ] {
+        let kind = runtime_id(runtime);
+        let host = runtime_host(runtime);
+        hosts.push(host);
+        allowlist.push(json!({ "provider": kind, "model": unpriced_model, "account": account_id }));
+        allowlist
+            .push(json!({ "provider": kind, "model": cataloged_model, "account": account_id }));
+        let (st, created) = srv
+            .send(
+                "POST",
+                "/api/provider-accounts",
+                Some(&json!({
+                    "id": account_id,
+                    "providerKind": kind,
+                    "label": format!("Pricing {kind}"),
+                    "authMode": "api_key",
+                    "apiKey": format!("sk-pa-{kind}-secret")
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+        let (st, settings) = srv
+            .send(
+                "PATCH",
+                "/api/settings",
+                Some(&json!({
+                    "providers": {
+                        "disabled": [],
+                        "httpEndpointHosts": hosts,
+                        "allowlist": allowlist
+                    }
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{settings}");
+
+        let bad_binding_id = format!("bind-pa-bad-{account_id}");
+        let (st, bad_bind) = srv
+            .send(
+                "PUT",
+                &format!("/api/bots/provider-bindings/{bad_binding_id}"),
+                Some(&json!({
+                    "harness": kind,
+                    "accountId": account_id,
+                    "model": unpriced_model,
+                    "authMode": "vault_ref"
+                })),
+            )
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{kind}/{unpriced_model}: {bad_bind}"
+        );
+        assert_eq!(
+            bad_bind["error"]["code"], "direct_api_pricing_unavailable",
+            "{kind}/{unpriced_model}: {bad_bind}"
+        );
+        assert!(
+            srv.bindings()
+                .await
+                .iter()
+                .all(|b| b["bindingId"] != bad_binding_id)
+        );
+
+        let (st, bad_eval) = srv
+            .send(
+                "POST",
+                "/api/policy/evaluate",
+                Some(&json!({
+                    "provider": kind,
+                    "surface": "bot",
+                    "model": unpriced_model,
+                    "accountId": account_id
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{kind}/{unpriced_model}: {bad_eval}");
+        assert_eq!(bad_eval["allowed"], false, "{bad_eval}");
+        assert_eq!(
+            bad_eval["code"], "direct_api_pricing_unavailable",
+            "{bad_eval}"
+        );
+
+        let (st, ok_bind) = srv
+            .send(
+                "PUT",
+                &format!("/api/bots/provider-bindings/bind-pa-ok-{account_id}"),
+                Some(&json!({
+                    "harness": kind,
+                    "accountId": account_id,
+                    "model": cataloged_model,
+                    "authMode": "vault_ref"
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{kind}/{cataloged_model}: {ok_bind}");
+
+        let (st, ok_eval) = srv
+            .send(
+                "POST",
+                "/api/policy/evaluate",
+                Some(&json!({
+                    "provider": kind,
+                    "surface": "bot",
+                    "model": cataloged_model,
+                    "accountId": account_id
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{kind}/{cataloged_model}: {ok_eval}");
+        assert_eq!(ok_eval["allowed"], true, "{ok_eval}");
+    }
+
+    let bot_id = "bot-pa-exec";
+    let (st, created_bot) = srv
+        .send(
+            "POST",
+            "/api/bots",
+            Some(&json!({
+                "botId": bot_id,
+                "slug": bot_id,
+                "displayName": "Pricing Exec Bot"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_bot}");
+    let binding_gen = created_bot["bot"]["bindingGeneration"]
+        .as_i64()
+        .unwrap_or(1);
+    let (st, _) = srv
+        .send(
+            "PUT",
+            &format!("/api/bots/{bot_id}/direct-api-budget"),
+            Some(&json!({ "capMicroUsd": 1_000_000, "active": true, "expectedRevision": 0 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = srv
+        .send(
+            "PUT",
+            &format!("/api/bots/{bot_id}/binding"),
+            Some(&json!({ "bindingId": "bind-pa-ok-acc-pa-anth", "expectedBindingGeneration": binding_gen })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let other_only: StaticDirectApiPricingCatalog = [(
+        DirectApiRuntime::AnthropicMessages,
+        "claude-other-only".to_string(),
+        e2e_rates(),
+    )]
+    .into_iter()
+    .collect();
+    srv.state.direct_api.set_test_pricing(Arc::new(other_only));
+
+    let (st, snap) = srv.send("GET", "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK, "{snap}");
+    assert_eq!(
+        snap["capabilities"]["items"]["providers.anthropic_messages"],
+        json!({ "state": "available" })
+    );
+    let (st, eval_after) = srv
+        .send(
+            "POST",
+            "/api/policy/evaluate",
+            Some(&json!({
+                "provider": "anthropic-messages",
+                "surface": "bot",
+                "model": "claude-sonnet-4-5",
+                "accountId": "acc-pa-anth"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{eval_after}");
+    assert_eq!(eval_after["allowed"], false, "{eval_after}");
+    assert_eq!(
+        eval_after["code"], "direct_api_pricing_unavailable",
+        "{eval_after}"
+    );
+
+    let (st, sent) = srv
+        .send(
+            "POST",
+            &format!("/api/bots/{bot_id}/messages"),
+            Some(&json!({ "content": "should fail pricing", "clientMessageId": "cm-pa-exec" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sent}");
+    let msg_id = sent["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("msg id")
+        .to_string();
+    let (phase, _, reason, _) = wait_for_assistant_terminal(&srv.db(), &msg_id).await;
+    assert_eq!(phase, "failed");
+    assert_eq!(reason.as_deref(), Some("direct_api_pricing_unavailable"));
+    assert_eq!(fake.hits(), 0);
+
+    srv.state
+        .direct_api
+        .set_test_pricing(Arc::new(StaticDirectApiPricingCatalog::default()));
+    let (st, snap_empty) = srv.send("GET", "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK, "{snap_empty}");
+    assert_eq!(
+        snap_empty["capabilities"]["items"]["providers.anthropic_messages"],
+        json!({ "state": "unavailable", "reason": "disabled" })
+    );
+    let (st, eval_empty) = srv
+        .send(
+            "POST",
+            "/api/policy/evaluate",
+            Some(&json!({
+                "provider": "anthropic-messages",
+                "surface": "bot",
+                "model": "claude-sonnet-4-5",
+                "accountId": "acc-pa-anth"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{eval_empty}");
+    assert_eq!(eval_empty["error"]["code"], "capability_unavailable");
+    assert_eq!(eval_empty["error"]["reason"], "disabled");
+
     srv.shutdown();
 }

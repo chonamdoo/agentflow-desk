@@ -1384,6 +1384,7 @@ async fn evaluate_policy(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
                 )
             })
         });
+        let direct_api_pricing = direct_api.pricing_catalog();
         crate::policy_api::evaluate_with_direct_api(
             db,
             &data_dir,
@@ -1392,6 +1393,7 @@ async fn evaluate_policy(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
             &target,
             Some(direct_api_probe),
             direct_api_account_ready,
+            Some(direct_api_pricing.as_ref()),
         )
     })
     .await;
