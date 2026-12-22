@@ -327,6 +327,7 @@ public struct SettingsView: View {
                 if page == nil || page == .device {
                     SettingsConnectionSectionHeaderView().equatable().id("settings-connection-header")
                     SettingsConnectionStatusContainer(connection: connection, actions: actionRelay)
+                    RegisteredHostsSection(connection: connection)
                     SettingsDeviceListGate(connection: connection)
                     if page == .device {
                         HostSetupStatusSectionView(connection: connection).id(DirectoryScope(connection.state))

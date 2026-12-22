@@ -224,6 +224,15 @@ public struct GlobalHaltView: View {
             .buttonStyle(SurfaceSecondaryButtonStyle())
             .disabled(state.releaseStep == .step2Biometric || state.isSubmitting)
 
+            if state.releaseStep == .step2Biometric {
+                Button { onIntent(.cancelRelease) } label: {
+                    Text("1단계 취소").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(SurfaceSecondaryButtonStyle())
+                .disabled(state.isSubmitting)
+                .accessibilityIdentifier("halt-release-cancel")
+            }
+
             Button {
                 onIntent(.confirmRelease)
             } label: {

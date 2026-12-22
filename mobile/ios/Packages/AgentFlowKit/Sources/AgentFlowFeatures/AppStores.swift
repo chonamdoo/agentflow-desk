@@ -165,7 +165,7 @@ public final class AppStores {
     public let appUpdates: AppUpdateStore
     public let networkReachability: NetworkReachabilityObserver
 
-    public var onQaPushNavigation: ((QaPushNotificationPayload) -> Void)?
+    public let notificationTaps = NotificationTapInbox()
 
     public let roomRealtimeClient: any RoomRealtimeClient
     private let biometrics: any BiometricAuthenticator
@@ -1540,10 +1540,11 @@ public final class AppStores {
         )
 
         #if canImport(UserNotifications)
-        let delegate = ForegroundAlertDelegate { [weak self] payload in
+        let delegate = ForegroundAlertDelegate { [weak self] identifier, userInfo in
+            guard let tap = NotificationTap.parse(identifier: identifier, userInfo: userInfo) else { return }
             Task { @MainActor in
-                self?.qa.send(.handlePushPayload(payload))
-                self?.onQaPushNavigation?(payload)
+                if case .qa(let payload) = tap { self?.qa.send(.handlePushPayload(payload)) }
+                self?.notificationTaps.receive(tap)
             }
         }
         self.alertDelegate = delegate
@@ -1919,6 +1920,30 @@ public final class AppStores {
                         dispatch(.interruptFailed(sessionId: sessionId, message: Self.errorMessage(error)))
                     }
                 }
+            case .postQuestionResponse(let sessionId, let requestId, let response):
+                Task {
+                    do {
+                        try await projectRepo.respondToSessionQuestion(
+                            sessionId: sessionId,
+                            requestId: requestId,
+                            response: response
+                        )
+                        dispatch(.questionSettled(sessionId: sessionId, requestId: requestId))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let code: String? = if case DomainError.serverRefused(let refusedCode, _) = error {
+                            refusedCode
+                        } else {
+                            nil
+                        }
+                        dispatch(.questionFailed(
+                            sessionId: sessionId,
+                            requestId: requestId,
+                            code: code,
+                            message: Self.errorMessage(error)
+                        ))
+                    }
+                }
             case .postStopSubagent(let sessionId, let itemId, let controlId):
                 Task {
                     do {
@@ -1996,19 +2021,18 @@ public final class AppStores {
                     }
                 case .activateProfile(let id):
                     do {
-                        let profile = try await connectionRepo.selectProfile(id: id)
-                        do {
-                            dispatch(.healthChecked(try await connectionRepo.checkHealth(profile: profile)))
-                        } catch DomainError.unauthorized {
-                            dispatch(.sessionUnauthorized)
-                        } catch {
-                            dispatch(.healthFailed(error.localizedDescription))
-                        }
+                        _ = try await connectionRepo.selectProfile(id: id)
+                        dispatch(.profileSelected(id))
                     } catch {
-                        dispatch(.profileActionFailed("호스트를 선택하지 못했습니다: \(error.localizedDescription)"))
+                        dispatch(.profileActionFailed("컴퓨터를 전환하지 못했습니다: \(error.localizedDescription)"))
                     }
                 case .removeProfile(let id):
-                    do { try await connectionRepo.deleteProfile(id: id) } catch { dispatch(.profileActionFailed("호스트를 지우지 못했습니다: \(error.localizedDescription)")) }
+                    do {
+                        try await connectionRepo.deleteProfile(id: id)
+                        dispatch(.profileDeleted(id, activeId: await connectionRepo.activeProfile()?.id))
+                    } catch {
+                        dispatch(.profileActionFailed("컴퓨터를 삭제하지 못했습니다: \(error.localizedDescription)"))
+                    }
                 case .probeHealth(let profile):
                     do {
                         dispatch(.healthChecked(try await connectionRepo.checkHealth(profile: profile)))

@@ -1111,7 +1111,10 @@ enum SurfaceMapper {
             kind: kind,
             isError: isError,
             createdAt: dto.createdAt?.date,
-            rawKind: rawKind
+            rawKind: rawKind,
+            isApproval: dto.kind == "approval",
+            sessionId: dto.sessionId.flatMap { $0.isEmpty ? nil : $0 },
+            projectId: dto.projectId
         )
     }
 

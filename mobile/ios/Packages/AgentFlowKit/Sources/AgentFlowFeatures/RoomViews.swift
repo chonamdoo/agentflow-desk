@@ -370,10 +370,12 @@ public struct RoomDetailView: View {
     private let estopActive: Bool
     private let onOpenBotHandoff: ((RoomBotHandoff) -> Void)?
     private let onOpenConnection: (() -> Void)?
+    private let materialAccess: ComposerMaterialAccess?
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
     @State private var editSheetPresented = false
+    @State private var choosingMaterial = false
     @FocusState private var composerFocused: Bool
 
     public init(
@@ -385,8 +387,10 @@ public struct RoomDetailView: View {
         sessionScope: MobileScope? = .standard,
         estopActive: Bool = false,
         onOpenBotHandoff: ((RoomBotHandoff) -> Void)? = nil,
-        onOpenConnection: (() -> Void)? = nil
+        onOpenConnection: (() -> Void)? = nil,
+        materialAccess: ComposerMaterialAccess? = nil
     ) {
+        self.materialAccess = materialAccess
         self.roomId = roomId
         self.initialRoomName = initialRoomName
         self.store = store
@@ -691,7 +695,10 @@ public struct RoomDetailView: View {
                                 elapsedSeconds: elapsed,
                                 silenceSeconds: silence
                             ),
-                            isInRoom: true
+                            isInRoom: true,
+                            onStop: canMutate && !state.isStopping
+                                ? { store.send(.stopBot(botId: progress.botId)) }
+                                : nil
                         )
                     }
                 } else if let since = state.awaitingReplySince {
@@ -1370,6 +1377,9 @@ public struct RoomDetailView: View {
         } ?? candidates
         let canCompose = canMutate && store.state.delivery != nil && store.state.pending == nil
             && (room?.canSendMessage == true || room?.canResume == true)
+        let openMaterialPicker: (() -> Void)? = canCompose && materialAccess?.canAttach == true
+            ? { composerFocused = false; choosingMaterial = true }
+            : nil
         let hasPendingAskOwner = room?.pendingAskOwnerCard(at: Date()) != nil
         let isRoomRunning = room?.isActive == true
         let canSendNow = canCompose
@@ -1503,8 +1513,8 @@ public struct RoomDetailView: View {
                 AttachedMaterialBar(
                     material: attachedMaterial,
                     refusal: store.state.materialSendRefusal,
-                    onRefreshMaterial: nil,
-                    onSwitchTarget: nil,
+                    onRefreshMaterial: openMaterialPicker,
+                    onSwitchTarget: openMaterialPicker,
                     onUnlink: { store.send(.clearAttachedMaterial) }
                 )
                 .padding(.horizontal, AgentFlowSpace.u4)
@@ -1543,6 +1553,8 @@ public struct RoomDetailView: View {
                 isStopping: store.state.isStopping,
                 onStop: (canMutate && !store.state.isStopping) ? { store.send(.stopRoom) } : nil,
                 isFocused: $composerFocused,
+                quickActions: ComposerMaterialAccess.quickActions(for: materialAccess, canCompose: canCompose),
+                onQuickAction: { _ in openMaterialPicker?() },
                 attachments: Binding(
                     get: { store.state.attachments },
                     set: { store.send(.updateAttachments($0)) }
@@ -1567,6 +1579,7 @@ public struct RoomDetailView: View {
                     composerFocused = false
                 }
             )
+            .composerMaterialPicker(isPresented: $choosingMaterial, access: materialAccess)
         }
     }
 

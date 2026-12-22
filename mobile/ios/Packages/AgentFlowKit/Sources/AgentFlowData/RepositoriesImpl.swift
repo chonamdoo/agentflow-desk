@@ -1887,7 +1887,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 messages: detail.messages,
                 hasResolvedCardState: detail.session.linkedCardState != nil,
                 reportedTodoLists: detail.reportedTodoLists,
-                observedSubagents: detail.observedSubagents
+                observedSubagents: detail.observedSubagents,
+                userQuestions: detail.userQuestions
             )
         }
         do {
@@ -1902,7 +1903,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 messages: detail.messages,
                 hasResolvedCardState: true,
                 reportedTodoLists: detail.reportedTodoLists,
-                observedSubagents: detail.observedSubagents
+                observedSubagents: detail.observedSubagents,
+                userQuestions: detail.userQuestions
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -1912,7 +1914,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 messages: detail.messages,
                 hasResolvedCardState: detail.session.linkedCardState != nil,
                 reportedTodoLists: detail.reportedTodoLists,
-                observedSubagents: detail.observedSubagents
+                observedSubagents: detail.observedSubagents,
+                userQuestions: detail.userQuestions
             )
         }
     }
@@ -2009,6 +2012,27 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             bearerToken: token
         )
         return response.status ?? "interrupted"
+    }
+
+    public func respondToSessionQuestion(
+        sessionId: String,
+        requestId: String,
+        response: SessionQuestionResponse
+    ) async throws {
+        let (profile, token) = try await activeContext()
+        guard profile.scope == .standard else {
+            throw DomainError.serverRefused(
+                code: "mobile_readonly",
+                message: "보기 전용으로 연결된 기기에서는 질문에 답할 수 없습니다."
+            )
+        }
+        let encodedSession = try encodedSegment(sessionId, field: "sessionId")
+        let _: SendSessionMessageResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/sessions/\(encodedSession)/respond",
+            body: SessionQuestionResponseRequestDTO(requestId: requestId, response: response),
+            bearerToken: token
+        )
     }
 
     public func stopSubagent(

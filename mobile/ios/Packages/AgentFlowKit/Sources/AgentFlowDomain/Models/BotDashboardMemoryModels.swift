@@ -1610,6 +1610,7 @@ public struct BotMemoryUpdateInput: Sendable, Equatable, Hashable {
     public let priority: Int
     public let sourceRef: String?
     public let scopeRef: String?
+    public let expiresAt: Int64?
 
     public init(
         expectedRev: Int,
@@ -1618,8 +1619,10 @@ public struct BotMemoryUpdateInput: Sendable, Equatable, Hashable {
         pinned: Bool = false,
         priority: Int = 0,
         sourceRef: String? = nil,
-        scopeRef: String? = nil
+        scopeRef: String? = nil,
+        expiresAt: Int64? = nil
     ) {
+        self.expiresAt = expiresAt
         self.expectedRev = expectedRev
         self.title = title
         self.body = body
@@ -1627,6 +1630,37 @@ public struct BotMemoryUpdateInput: Sendable, Equatable, Hashable {
         self.priority = priority
         self.sourceRef = sourceRef
         self.scopeRef = scopeRef
+    }
+}
+
+public struct BotMemoryNoteEdit: Sendable, Equatable {
+    public var title: String
+    public var body: String
+    public var pinned: Bool
+    public var expectedRev: Int
+
+    public init(note: BotMemoryNote) {
+        title = note.title
+        body = note.body
+        pinned = note.pinned
+        expectedRev = note.rev
+    }
+
+    public var isComplete: Bool {
+        [title, body].allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    public func input(for note: BotMemoryNote) -> BotMemoryUpdateInput {
+        BotMemoryUpdateInput(
+            expectedRev: expectedRev,
+            title: title,
+            body: body,
+            pinned: pinned,
+            priority: note.priority,
+            sourceRef: note.sourceRef,
+            scopeRef: note.scopeRef,
+            expiresAt: note.expiresAt
+        )
     }
 }
 
@@ -1804,6 +1838,7 @@ public enum BotDashboardMemoryPolicy {
     public static let codingCompletionBoundaryNoticeKo = "봇 대시보드 단계 완료는 코딩 완료(run.done) 판정이 아니며 별도로 추적됩니다."
     public static let previewNotApprovalNoticeKo = "미리보기 표시 상태는 실행 승인이 아닙니다. 소유자가 확정해야 저장됩니다."
     public static let toneNextTurnNoticeKo = "저장한 말투는 다음 새 턴의 실제 입력부터 적용됩니다."
+    public static let toneMobileRestrictionKo = "말투 파일은 데스크톱 소유자 또는 SSH 연결에서만 바꿀 수 있습니다 (owner_approval_required)."
     public static let backupRestoreBoundaryNoticeKo = "전체 백업 복원은 보안상 데스크톱 로컬 소유자 세션에서만 실행할 수 있습니다. 철회된 기억은 복원이나 캐시 재구성 뒤에도 소유자 승인 없이 다시 주입되지 않습니다."
 
     public static func canMutate(
@@ -1867,7 +1902,7 @@ public enum BotDashboardMemoryPolicy {
                     return "대시보드 미리보기 상태가 바뀌었습니다. 최신 상태를 다시 불러온 뒤 확정해 주세요."
                 case "draft_replace_requires_explicit_confirm":
                     return "작성 중인 초안을 덮어쓰려면 명시적 확인이 필요합니다."
-                case "revision_conflict", "stale_revision", "conflict", "http_409":
+                case "memory_revision_conflict", "revision_conflict", "stale_revision", "conflict", "http_409":
                     return "다른 기기나 턴에서 먼저 변경되었습니다. 최신 목록을 다시 불러와 확인해 주세요."
                 default:
                     return message.isEmpty ? "요청이 거절되었습니다(\(code))." : message
@@ -1879,6 +1914,11 @@ public enum BotDashboardMemoryPolicy {
             }
         }
         return error.localizedDescription
+    }
+
+    public static func isMemoryConflict(_ error: Error) -> Bool {
+        guard case DomainError.serverRefused(let code, _) = error else { return false }
+        return ["memory_revision_conflict", "note_forgotten", "invalid_note_status"].contains(code)
     }
 
     public static func isRevokedError(_ error: Error) -> Bool {
@@ -1915,8 +1955,6 @@ public protocol BotDashboardMemoryClientProtocol: Sendable {
     func restoreDashboard(botId: String) async throws -> BotDashboardSnapshot
     func revokeDashboard(botId: String) async throws
     func fetchTone(botId: String) async throws -> BotToneFile?
-    func saveTone(botId: String, fileName: String, content: String) async throws -> BotToneFile
-    func deleteTone(botId: String) async throws -> Bool
     func listPages(botId: String) async throws -> [BotPageSummary]
     func fetchPageBundle(botId: String, pageId: String) async throws -> BotPageBundleResponse
     func revokePage(botId: String, pageId: String) async throws

@@ -723,6 +723,11 @@ public protocol ProjectRepository: Sendable {
         clientMessageId: String?
     ) async throws -> String
     func interruptSession(sessionId: String) async throws -> String
+    func respondToSessionQuestion(
+        sessionId: String,
+        requestId: String,
+        response: SessionQuestionResponse
+    ) async throws
     func stopSubagent(
         sessionId: String,
         itemId: String,
@@ -830,6 +835,17 @@ public extension ProjectRepository {
 
     func interruptSession(sessionId: String) async throws -> String {
         "interrupted"
+    }
+
+    func respondToSessionQuestion(
+        sessionId: String,
+        requestId: String,
+        response: SessionQuestionResponse
+    ) async throws {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: "이 저장소에서는 질문에 답할 수 없습니다."
+        )
     }
 
     func stopSubagent(

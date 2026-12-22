@@ -571,6 +571,7 @@ public struct BotLiveRunView: View {
     private let attachedMaterial: AttachedMaterialDraft?
     private let materialSendRefusal: MaterialSendRefusalKind?
     private let onClearAttachedMaterial: (() -> Void)?
+    private let materialAccess: ComposerMaterialAccess?
     private let onLoadResultChecklist: ((String) -> Void)?
     private let onToggleResultChecklistItem: ((String, String, Bool, String?) -> Void)?
     private let mcpInstalls: [McpInstallSummary]
@@ -653,6 +654,7 @@ public struct BotLiveRunView: View {
     @State private var deepDrill: Bool
     @State private var attachments: [ChatAttachmentDraft] = []
     @State private var attachmentError: String?
+    @State private var choosingMaterial = false
     @State private var diagnosticsExpanded = false
     @State private var runStartedAt: Date?
     @State private var lastEventAt: Date?
@@ -707,6 +709,7 @@ public struct BotLiveRunView: View {
         attachedMaterial: AttachedMaterialDraft? = nil,
         materialSendRefusal: MaterialSendRefusalKind? = nil,
         onClearAttachedMaterial: (() -> Void)? = nil,
+        materialAccess: ComposerMaterialAccess? = nil,
         onLoadResultChecklist: ((String) -> Void)? = nil,
         onToggleResultChecklistItem: ((String, String, Bool, String?) -> Void)? = nil,
         mcpInstalls: [McpInstallSummary] = [],
@@ -804,6 +807,7 @@ public struct BotLiveRunView: View {
         self.attachedMaterial = attachedMaterial
         self.materialSendRefusal = materialSendRefusal
         self.onClearAttachedMaterial = onClearAttachedMaterial
+        self.materialAccess = materialAccess
         self.onLoadResultChecklist = onLoadResultChecklist
         self.onToggleResultChecklistItem = onToggleResultChecklistItem
         self.mcpInstalls = mcpInstalls
@@ -1395,8 +1399,8 @@ public struct BotLiveRunView: View {
                     AttachedMaterialBar(
                         material: attachedMaterial,
                         refusal: materialSendRefusal,
-                        onRefreshMaterial: nil,
-                        onSwitchTarget: nil,
+                        onRefreshMaterial: openMaterialPicker,
+                        onSwitchTarget: openMaterialPicker,
                         onUnlink: { onClearAttachedMaterial?() }
                     )
                     .padding(.horizontal, AgentFlowSpace.u4)
@@ -1434,6 +1438,8 @@ public struct BotLiveRunView: View {
                     onStop: stopActionIfAllowed,
                     isFocused: $composerFocused,
                     directoryTarget: .bot(botId),
+                    quickActions: ComposerMaterialAccess.quickActions(for: materialAccess, canCompose: canCompose),
+                    onQuickAction: { _ in openMaterialPicker?() },
                     attachments: $attachments,
                     onAttachmentError: { attachmentError = $0 },
                     modelConfig: modelRepository.map { repo in
@@ -1460,6 +1466,7 @@ public struct BotLiveRunView: View {
                         composerFocused = false
                     }
                 )
+                .composerMaterialPicker(isPresented: $choosingMaterial, access: materialAccess)
             }
         }
         .screenBackground(palette)
@@ -1470,13 +1477,13 @@ public struct BotLiveRunView: View {
         }
         .onChange(of: draft) { _, updated in
             guard syncedDraftBotId == botId else { return }
-            let nextSnapshot = ComposerDraftSnapshot(text: updated, attachments: attachments)
+            let nextSnapshot = ComposerDraftSnapshot(text: updated, attachments: attachments, attachedMaterial: attachedMaterial)
             guard nextSnapshot != storedDraft else { return }
             onUpdateDraft?(nextSnapshot)
         }
         .onChange(of: attachments) { _, updated in
             guard syncedDraftBotId == botId else { return }
-            let nextSnapshot = ComposerDraftSnapshot(text: draft, attachments: updated)
+            let nextSnapshot = ComposerDraftSnapshot(text: draft, attachments: updated, attachedMaterial: attachedMaterial)
             guard nextSnapshot != storedDraft else { return }
             onUpdateDraft?(nextSnapshot)
         }
@@ -1649,7 +1656,7 @@ public struct BotLiveRunView: View {
                 consume: { onConsumeInitialDraft?() }
             )
             if storedDraft.text.isEmpty && !draft.isEmpty {
-                onUpdateDraft?(ComposerDraftSnapshot(text: draft, attachments: attachments))
+                onUpdateDraft?(ComposerDraftSnapshot(text: draft, attachments: attachments, attachedMaterial: attachedMaterial))
             }
             if state.isRunning, runStartedAt == nil {
                 runStartedAt = Date()
@@ -1960,6 +1967,14 @@ public struct BotLiveRunView: View {
         }
         return {
             onStopConversation(target)
+        }
+    }
+
+    private var openMaterialPicker: (() -> Void)? {
+        guard canCompose, materialAccess?.canAttach == true else { return nil }
+        return {
+            composerFocused = false
+            choosingMaterial = true
         }
     }
 
