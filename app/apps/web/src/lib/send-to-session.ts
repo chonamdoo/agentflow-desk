@@ -9,9 +9,10 @@ export async function sendToSession(
   input: UserInputInit,
   mode: SendMode,
   opts?: { materialRef?: MaterialRef },
-): Promise<void> {
+): Promise<string> {
   if (session.role === "agent" || session.role === "worker") {
-    return client.sendMessage(session.id, input, mode, opts);
+    await client.sendMessage(session.id, input, mode, opts);
+    return session.id;
   }
   if (opts?.materialRef) {
     throw new ApiRequestError(
@@ -20,12 +21,13 @@ export async function sendToSession(
       "Verified material references are not supported on this route",
     );
   }
-  await client.orchestration.send(
+  const { sessionId } = await client.orchestration.send(
     session.role,
     session.projectId,
     input,
     mode === "steer" ? "steer" : "queue",
   );
+  return sessionId;
 }
 
 const ARCHIVED_CODES = new Set(["session_archived", "role_session_archived"]);

@@ -617,6 +617,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.archivedRole": "보관한 대화라 읽기만 할 수 있어요.",
   "thread.archivedSend": "그사이 보관된 대화예요.",
   "thread.archivedDraft": "쓰던 글이 남아 있어요.",
+  "thread.movedToPm": "이전 PM 대화가 보관돼서 지금 PM 대화로 보냈어요.",
+  "thread.movedToCurrent": "이전 대화가 보관돼서 지금 대화로 보냈어요.",
   "thread.copyDraft": "쓰던 글 복사",
   "thread.draftCopied": "쓰던 글을 복사했어요",
   "thread.openCurrent": "지금 대화 열기",

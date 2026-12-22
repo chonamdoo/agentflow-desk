@@ -66,7 +66,7 @@ interface DiffReviewState {
    */
   sendReview: (
     sessionId: string,
-    deliver: (text: string) => Promise<void>,
+    deliver: (text: string) => Promise<unknown>,
   ) => Promise<SendReviewResult>;
 }
 

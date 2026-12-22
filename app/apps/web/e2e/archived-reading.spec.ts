@@ -154,3 +154,52 @@ test("a message sent just after another window archived the chat is kept", async
     await server.stop();
   }
 });
+
+test("a message to a PM chat that was just archived is followed to the current PM chat", async ({
+  page,
+}, info) => {
+  const server = await startWorkTasksServer();
+  try {
+    const headers = { authorization: `Bearer ${server.token}` };
+    const api = async (method: string, path: string, data?: unknown) => {
+      const res = await page.request.fetch(`${server.url}/api${path}`, { method, headers, data });
+      expect(res.ok(), `${method} ${path}: ${await res.text()}`).toBe(true);
+      return res.json();
+    };
+    await api("POST", "/setup/complete", {});
+    await api("PATCH", "/settings", { appearance: { language: "ko" } });
+    const { project } = await api("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const { session: pm } = await api("POST", `/orchestration/projects/${project.id}/pm`, {
+      provider: "claude",
+    });
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/sessions/${pm.id}`);
+    const message = page.getByRole("combobox", { name: "메시지" });
+    await expect(message).toBeEnabled();
+    await page.route("**/pm/messages", async (route) => {
+      await api("POST", `/sessions/${pm.id}/archive`, {});
+      await expect(page.getByTestId("archived-notice")).toBeVisible();
+      await route.continue();
+    });
+    await message.fill("낭독회 날짜를 알려 줘");
+    const answered = page.waitForResponse("**/pm/messages");
+    await page.getByRole("button", { name: "전송", exact: true }).click();
+    const { sessionId } = await (await answered).json();
+    expect(sessionId).not.toBe(pm.id);
+    await expect(page).toHaveURL(new RegExp(`/projects/${project.id}/pm$`));
+    await expect(page.getByText("이전 PM 대화가 보관돼서 지금 PM 대화로 보냈어요.")).toBeVisible();
+    const transcript = page.getByRole("main");
+    await expect(transcript.getByText("낭독회 날짜를 알려 줘")).toBeVisible();
+    await expect(transcript.getByText("네, 했어요.")).toBeVisible();
+    await expect(message).toHaveValue("");
+    await expect(page.getByTestId("archived-notice")).toHaveCount(0);
+    await page.screenshot({ path: info.outputPath("moved.png") });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.screenshot({ path: info.outputPath("moved-narrow.png"), animations: "disabled" });
+    expect((await api("GET", `/sessions/${pm.id}`)).turns).toHaveLength(0);
+  } finally {
+    await server.stop();
+  }
+});

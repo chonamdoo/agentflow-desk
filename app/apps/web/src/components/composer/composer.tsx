@@ -24,6 +24,7 @@ import {
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
 import { useProjectArchived, useSnapshotData } from "@/lib/queries";
+import { useFollowRoleChat } from "@/lib/role-chat-moved";
 import { sendErrorText, sendToSession } from "@/lib/send-to-session";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -413,6 +414,7 @@ export function SessionComposer({
           ? t("composer.sideChatNested")
           : null;
 
+  const followRoleChat = useFollowRoleChat();
   const send = useMutation({
     networkMode: "always",
     retry: false,
@@ -447,10 +449,11 @@ export function SessionComposer({
     },
     onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch, deferClear }) =>
       deferClear ? undefined : clearSubmittedDraft(targetSessionId, submittedDraft, epoch),
-    onSuccess: (
-      _d,
+    onSuccess: async (
+      receivedBy,
       {
         sendMode,
+        targetSession,
         targetProjectId,
         sessionId: targetSessionId,
         submittedDraft,
@@ -463,8 +466,10 @@ export function SessionComposer({
       if (deferClear) {
         clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
       }
-      if (sendMode === "steer") toast(t("composer.sentToRunningTurn"));
+      const moved = receivedBy !== targetSessionId;
+      if (sendMode === "steer" && !moved) toast(t("composer.sentToRunningTurn"));
       delivered?.(targetProjectId);
+      if (moved) await followRoleChat(targetSession);
     },
     onError: (e, { epoch, deferClear }, restore) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
