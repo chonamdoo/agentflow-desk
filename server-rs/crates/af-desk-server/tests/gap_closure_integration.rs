@@ -1767,6 +1767,84 @@ async fn qa_evidence_list_and_detail_conform_to_strict_contract() {
     assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_unknown}");
     assert_eq!(bad_unknown["error"]["code"], "invalid_request");
 
+    let (st, bad_empty_run) =
+        http_req(port, token, Method::GET, "/api/qa-evidence?runId=", None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_empty_run}");
+    assert_eq!(bad_empty_run["error"]["code"], "invalid_request");
+
+    let (st, bad_dup_layer) = http_req(
+        port,
+        token,
+        Method::GET,
+        "/api/qa-evidence?layer=invalid&layer=release_build",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_dup_layer}");
+    assert_eq!(bad_dup_layer["error"]["code"], "invalid_request");
+
+    let (st, bad_post_id) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/qa-evidence",
+        Some(json!({ "evidenceId": "ev@invalid", "projectId": "proj-qa-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_post_id}");
+    assert_eq!(bad_post_id["error"]["code"], "invalid_request");
+
+    let (st, created_legacy_relpath) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/qa-evidence",
+        Some(json!({
+            "projectId": "proj-qa-legacy",
+            "layer": "release_build",
+            "rawDeviceSerial": "RAW-SERIAL-SHOULD-NOT-PERSIST",
+            "device": { "deviceAlias": "pixel-legacy" },
+            "artifacts": [{
+                "artifactId": "shot-legacy",
+                "kind": "screenshot",
+                "relPath": "qa/frames.png",
+                "mimeType": "image/png",
+                "sha256": png_sha
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_legacy_relpath}");
+    assert_eq!(created_legacy_relpath["externalManualHandoff"], true);
+    assert!(created_legacy_relpath.get("rawDeviceSerial").is_none());
+    assert_eq!(
+        created_legacy_relpath["artifacts"][0]["relativePath"],
+        "qa/frames.png"
+    );
+    assert_eq!(
+        created_legacy_relpath["artifacts"][0]["sizeBytes"],
+        png_bytes.len() as u64
+    );
+    let legacy_eid = created_legacy_relpath["evidenceId"]
+        .as_str()
+        .expect("legacy evidenceId")
+        .to_string();
+    let (st, legacy_detail) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/qa-evidence/{legacy_eid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{legacy_detail}");
+    assert_eq!(legacy_detail["externalManualHandoff"], true);
+    assert!(legacy_detail.get("rawDeviceSerial").is_none());
+    assert_eq!(
+        legacy_detail["artifacts"][0]["sizeBytes"],
+        png_bytes.len() as u64
+    );
+
     let (st, created_android) = http_req(
         port,
         token,

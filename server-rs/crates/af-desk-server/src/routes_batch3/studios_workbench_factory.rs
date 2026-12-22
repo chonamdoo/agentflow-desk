@@ -15,7 +15,8 @@ use crate::artifact_security::{safe_inline_content_type, with_sandboxed_artifact
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::qa_evidence_contract::{
-    build_qa_evidence_list_response, normalize_qa_evidence_record, parse_qa_evidence_list_query,
+    build_qa_evidence_list_response, normalize_qa_evidence_record,
+    parse_qa_evidence_list_raw_query, prepare_qa_evidence_submission,
 };
 use crate::routes_wave0::json_response_opts;
 
@@ -2168,6 +2169,7 @@ fn verify_and_normalize_qa_submission_artifacts(
             ));
         }
         aobj.insert("sha256".to_string(), Value::String(actual_sha));
+        aobj.insert("sizeBytes".to_string(), Value::from(bytes.len() as u64));
     }
     Ok(())
 }
@@ -2243,7 +2245,7 @@ async fn handle_harness_qa_evidence(
 
     if path == "/qa-evidence" {
         if *method == Method::GET {
-            let query = match parse_qa_evidence_list_query(&q) {
+            let query = match parse_qa_evidence_list_raw_query(ctx.raw_query) {
                 Ok(parsed) => parsed,
                 Err(msg) => {
                     return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", &msg));
@@ -2276,6 +2278,9 @@ async fn handle_harness_qa_evidence(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            if let Err(msg) = prepare_qa_evidence_submission(&mut body) {
+                return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", &msg));
+            }
             let root = qa_evidence_artifact_root(ctx);
             let verified_body = tokio::task::spawn_blocking(move || {
                 verify_and_normalize_qa_submission_artifacts(

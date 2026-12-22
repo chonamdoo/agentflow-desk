@@ -1,8 +1,7 @@
-use std::collections::BTreeMap;
-
-use chrono::{DateTime, SecondsFormat, Utc};
+use af_desk_db::write::sha256_lower_hex;
+use chrono::{DateTime, Datelike, SecondsFormat, Timelike, Utc};
 use serde_json::{Map, Value, json};
-use url::Url;
+use url::{Url, form_urlencoded};
 
 pub(crate) const QA_EVIDENCE_SCHEMA_VERSION: &str = "mobile-qa-evidence/1";
 const MAX_QA_ARTIFACTS_PER_RECORD: usize = 32;
@@ -12,6 +11,7 @@ const MAX_QA_ARTIFACT_SIZE_BYTES: u64 = 250 * 1024 * 1024;
 const MAX_MORU_FRAME_STRIP_FRAMES: u64 = 16;
 const MAX_MORU_FRAME_STRIP_DURATION_SEC: f64 = 10.0;
 const MAX_MORU_FRAME_STRIP_FPS: f64 = 4.0;
+const JS_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 const QA_EVIDENCE_LAYERS: [&str; 5] = [
     "release_build",
@@ -85,51 +85,128 @@ pub(crate) struct QaEvidenceListQueryParams {
     pub(crate) current_declaration_version: Option<String>,
 }
 
-pub(crate) fn parse_qa_evidence_list_query(
-    raw_query: &BTreeMap<String, String>,
+pub(crate) fn parse_qa_evidence_list_raw_query(
+    raw_query: Option<&str>,
 ) -> Result<QaEvidenceListQueryParams, String> {
     let mut parsed = QaEvidenceListQueryParams::default();
-    for (key, value) in raw_query {
-        if value.is_empty() {
-            continue;
-        }
-        match key.as_str() {
+    let Some(qs) = raw_query else {
+        return Ok(parsed);
+    };
+    if qs.is_empty() {
+        return Ok(parsed);
+    }
+    for (key, value) in form_urlencoded::parse(qs.as_bytes()) {
+        let key_str = key.as_ref();
+        let val_str = value.as_ref();
+        match key_str {
             "projectId" => {
-                if !is_safe_segment_id(value) {
+                if parsed.project_id.is_some() {
+                    return Err("Duplicate projectId query parameter".to_string());
+                }
+                if !is_safe_segment_id(val_str) {
                     return Err("Invalid projectId query parameter".to_string());
                 }
-                parsed.project_id = Some(value.clone());
+                parsed.project_id = Some(val_str.to_string());
             }
             "runId" => {
-                if !is_safe_segment_id(value) {
+                if parsed.run_id.is_some() {
+                    return Err("Duplicate runId query parameter".to_string());
+                }
+                if !is_safe_segment_id(val_str) {
                     return Err("Invalid runId query parameter".to_string());
                 }
-                parsed.run_id = Some(value.clone());
+                parsed.run_id = Some(val_str.to_string());
             }
             "layer" => {
-                if !QA_EVIDENCE_LAYERS.contains(&value.as_str()) {
+                if parsed.layer.is_some() {
+                    return Err("Duplicate layer query parameter".to_string());
+                }
+                if !QA_EVIDENCE_LAYERS.contains(&val_str) {
                     return Err("Invalid layer query parameter".to_string());
                 }
-                parsed.layer = Some(value.clone());
+                parsed.layer = Some(val_str.to_string());
             }
             "currentBuildSha" => {
-                if !is_lower_hex_len(value, 40) {
+                if parsed.current_build_sha.is_some() {
+                    return Err("Duplicate currentBuildSha query parameter".to_string());
+                }
+                if !is_lower_hex_len(val_str, 40) {
                     return Err("Invalid currentBuildSha query parameter".to_string());
                 }
-                parsed.current_build_sha = Some(value.clone());
+                parsed.current_build_sha = Some(val_str.to_string());
             }
             "currentDeclarationVersion" => {
-                if !is_exact_safe_trimmed_text(value, 64) {
+                if parsed.current_declaration_version.is_some() {
+                    return Err("Duplicate currentDeclarationVersion query parameter".to_string());
+                }
+                if !is_exact_safe_trimmed_text(val_str, 64) {
                     return Err("Invalid currentDeclarationVersion query parameter".to_string());
                 }
-                parsed.current_declaration_version = Some(value.clone());
+                parsed.current_declaration_version = Some(val_str.to_string());
             }
             _ => {
-                return Err(format!("Unsupported query parameter: {key}"));
+                return Err(format!("Unsupported query parameter: {key_str}"));
             }
         }
     }
     Ok(parsed)
+}
+
+pub(crate) fn prepare_qa_evidence_submission(body: &mut Value) -> Result<(), String> {
+    let Some(obj) = body.as_object_mut() else {
+        return Err("Expected a JSON object".to_string());
+    };
+    if let Some(evidence_id) = obj.get("evidenceId") {
+        let Some(s) = evidence_id.as_str().filter(|v| is_safe_segment_id(v)) else {
+            return Err("Invalid evidenceId".to_string());
+        };
+        obj.insert("evidenceId".to_string(), Value::String(s.to_string()));
+    }
+    if let Some(project_id) = obj.get("projectId") {
+        let Some(s) = project_id.as_str().filter(|v| is_safe_segment_id(v)) else {
+            return Err("Invalid projectId".to_string());
+        };
+        obj.insert("projectId".to_string(), Value::String(s.to_string()));
+    }
+    if let Some(run_id) = obj.get("runId")
+        && !run_id.is_null()
+    {
+        let Some(s) = run_id.as_str().filter(|v| is_safe_segment_id(v)) else {
+            return Err("Invalid runId".to_string());
+        };
+        obj.insert("runId".to_string(), Value::String(s.to_string()));
+    }
+    if let Some(layer) = obj.get("layer")
+        && !layer
+            .as_str()
+            .is_some_and(|v| QA_EVIDENCE_LAYERS.contains(&v))
+    {
+        return Err("Invalid layer".to_string());
+    }
+    if let Some(artifacts) = obj.get("artifacts").and_then(Value::as_array)
+        && artifacts.len() > MAX_QA_ARTIFACTS_PER_RECORD
+    {
+        return Err(format!(
+            "Too many artifacts (maximum {MAX_QA_ARTIFACTS_PER_RECORD})"
+        ));
+    }
+    if !obj.contains_key("externalManualHandoff") {
+        obj.insert("externalManualHandoff".to_string(), Value::Bool(true));
+    }
+    let serial_hash = obj
+        .remove("rawDeviceSerial")
+        .and_then(|v| v.as_str().map(str::trim).map(ToString::to_string))
+        .filter(|s| !s.is_empty())
+        .map(|s| sha256_lower_hex(s.as_bytes()));
+    if let Some(hash) = serial_hash
+        && let Some(device_obj) = obj.get_mut("device").and_then(Value::as_object_mut)
+        && device_obj
+            .get("deviceSerialHash")
+            .is_none_or(Value::is_null)
+    {
+        device_obj.insert("deviceSerialHash".to_string(), Value::String(hash));
+    }
+    Ok(())
 }
 
 pub(crate) fn build_qa_evidence_list_response(
@@ -166,13 +243,17 @@ pub(crate) fn normalize_qa_evidence_record(
     query: Option<&QaEvidenceListQueryParams>,
 ) -> Value {
     let fallback_ts = now_iso_utc_millis();
-    let evidence_id = raw
+    let raw_evidence_id = raw
         .get("evidenceId")
         .or_else(|| raw.get("id"))
         .and_then(Value::as_str)
-        .filter(|s| is_safe_segment_id(s))
-        .unwrap_or("qa-unknown")
-        .to_string();
+        .unwrap_or("");
+    let evidence_id = if is_safe_segment_id(raw_evidence_id) {
+        raw_evidence_id.to_string()
+    } else {
+        let digest = sha256_lower_hex(raw_evidence_id.as_bytes());
+        format!("qa-legacy-{}", &digest[..16])
+    };
     let project_id = raw
         .get("projectId")
         .and_then(Value::as_str)
@@ -263,10 +344,12 @@ fn normalize_iso_utc(raw: &str) -> Option<String> {
         return None;
     }
     let dt = DateTime::parse_from_rfc3339(trimmed).ok()?;
-    Some(
-        dt.with_timezone(&Utc)
-            .to_rfc3339_opts(SecondsFormat::Millis, true),
-    )
+    let utc = dt.with_timezone(&Utc);
+    let year = utc.year();
+    if !(100..=9999).contains(&year) || utc.second() > 59 || utc.nanosecond() >= 1_000_000_000 {
+        return None;
+    }
+    Some(utc.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
 fn is_control_or_bidi(c: char) -> bool {
@@ -375,24 +458,58 @@ fn is_valid_viewport(value: &str) -> bool {
         && h.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let lower = stem.to_lowercase();
+    if matches!(lower.as_str(), "con" | "prn" | "aux" | "nul") {
+        return true;
+    }
+    let rest = lower
+        .strip_prefix("com")
+        .or_else(|| lower.strip_prefix("lpt"));
+    let Some(suffix) = rest else {
+        return false;
+    };
+    let mut chars = suffix.chars();
+    let Some(ch) = chars.next() else {
+        return false;
+    };
+    chars.next().is_none() && matches!(ch, '1'..='9' | '\u{00b9}' | '\u{00b2}' | '\u{00b3}')
+}
+
+fn is_ntfs_short_name(stem: &str) -> bool {
+    let Some((_, tail)) = stem.rsplit_once('~') else {
+        return false;
+    };
+    !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn is_safe_relative_evidence_path(path: &str) -> bool {
-    if path.is_empty()
-        || path.len() > 240
-        || path.starts_with('/')
-        || path.starts_with('\\')
-        || path.contains('\\')
-        || path.chars().any(is_control_or_bidi)
-    {
+    if path.is_empty() || path.encode_utf16().count() > 256 || path != path.trim() {
         return false;
     }
-    let mut count = 0usize;
+    if path.chars().any(is_control_or_bidi) {
+        return false;
+    }
+    if path.contains('\\') || path.contains(':') || path.starts_with('/') || path.ends_with('/') {
+        return false;
+    }
     for segment in path.split('/') {
         if segment.is_empty() || segment == "." || segment == ".." {
             return false;
         }
-        count += 1;
+        if segment != segment.trim() || segment.ends_with('.') {
+            return false;
+        }
+        let lower_seg = segment.to_ascii_lowercase();
+        if lower_seg == ".agent-flow" || lower_seg == ".git" {
+            return false;
+        }
+        let stem = segment.split('.').next().unwrap_or("").trim();
+        if is_windows_reserved_stem(stem) || is_ntfs_short_name(stem) {
+            return false;
+        }
     }
-    count >= 1
+    true
 }
 
 fn normalize_build(raw: Option<&Value>) -> Value {
@@ -412,7 +529,7 @@ fn normalize_build(raw: Option<&Value>) -> Value {
     let version_code = obj
         .and_then(|m| m.get("versionCode"))
         .and_then(Value::as_u64)
-        .filter(|v| *v >= 1);
+        .filter(|v| (1..=JS_MAX_SAFE_INTEGER).contains(v));
     let version_name = obj
         .and_then(|m| m.get("versionName"))
         .and_then(Value::as_str)
@@ -505,7 +622,7 @@ fn normalize_triage(raw: Option<&Value>) -> Option<Value> {
         .map(|arr| {
             arr.iter()
                 .filter_map(Value::as_u64)
-                .filter(|v| *v >= 1)
+                .filter(|v| (1..=JS_MAX_SAFE_INTEGER).contains(v))
                 .take(32)
                 .collect()
         })
@@ -668,22 +785,26 @@ fn normalize_static_preflight(raw: Option<&Value>, fallback_ts: &str) -> Option<
     let exit_code = obj
         .get("exitCode")
         .and_then(Value::as_u64)
-        .map_or(0, |v| v.min(255));
+        .filter(|v| *v <= 255)?;
     let blocking_count = obj
         .get("blockingCount")
         .and_then(Value::as_u64)
+        .filter(|v| *v <= JS_MAX_SAFE_INTEGER)
         .unwrap_or(0);
     let high_severity_remaining = obj
         .get("highSeverityRemaining")
         .and_then(Value::as_u64)
+        .filter(|v| *v <= JS_MAX_SAFE_INTEGER)
         .unwrap_or(0);
     let unchecked_count = obj
         .get("uncheckedCount")
         .and_then(Value::as_u64)
+        .filter(|v| *v <= JS_MAX_SAFE_INTEGER)
         .unwrap_or(0);
     let exception_count = obj
         .get("exceptionCount")
         .and_then(Value::as_u64)
+        .filter(|v| *v <= JS_MAX_SAFE_INTEGER)
         .unwrap_or(0);
     let coverage_complete = obj
         .get("coverageComplete")
@@ -743,7 +864,13 @@ fn normalize_manual_verification(raw: Option<&Value>, fallback_ts: &str) -> Opti
         .get("webUrl")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 512 && Url::parse(s).is_ok())
+        .filter(|s| {
+            !s.is_empty()
+                && s.encode_utf16().count() <= 512
+                && Url::parse(s)
+                    .ok()
+                    .is_some_and(|u| matches!(u.scheme(), "http" | "https"))
+        })
         .map(ToString::to_string);
     let verified_by_human = obj
         .get("verifiedByHuman")
@@ -861,19 +988,27 @@ fn normalize_artifacts(raw: Option<&Value>, fallback_ts: &str) -> Vec<Value> {
         if !artifact_mime_allowed_for_kind(kind, mime_type) {
             continue;
         }
-        let Some(relative_path) = obj.get("relativePath").and_then(Value::as_str).filter(|p| {
-            is_safe_relative_evidence_path(p) && artifact_extension_matches_mime(p, mime_type)
-        }) else {
+        let Some(relative_path) = obj
+            .get("relativePath")
+            .or_else(|| obj.get("relPath"))
+            .or_else(|| obj.get("path"))
+            .and_then(Value::as_str)
+            .filter(|p| {
+                is_safe_relative_evidence_path(p) && artifact_extension_matches_mime(p, mime_type)
+            })
+        else {
             continue;
         };
         let Some(sha256) = normalize_lower_hex(obj.get("sha256"), 64) else {
             continue;
         };
-        let size_bytes = obj
-            .get("sizeBytes")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .min(MAX_QA_ARTIFACT_SIZE_BYTES);
+        let size_bytes = match obj.get("sizeBytes") {
+            Some(v) => match v.as_u64().filter(|n| *n <= MAX_QA_ARTIFACT_SIZE_BYTES) {
+                Some(n) => n,
+                None => continue,
+            },
+            None => 0,
+        };
         let captured_at = obj
             .get("capturedAt")
             .and_then(Value::as_str)
@@ -968,19 +1103,19 @@ fn normalize_verdict(
         .unwrap_or(false);
 
     if layer == "manual_verification"
-        && let (Some(q), Some(manual)) = (query, manual_verification)
+        && let Some(q) = query
     {
         let build_stale = q.current_build_sha.as_deref().is_some_and(|cur| {
-            manual
-                .get("targetBuildSha")
+            manual_verification
+                .and_then(|m| m.get("targetBuildSha"))
                 .and_then(Value::as_str)
-                .is_some_and(|target| target != cur)
+                != Some(cur)
         });
         let decl_stale = q.current_declaration_version.as_deref().is_some_and(|cur| {
-            manual
-                .get("declarationVersion")
+            manual_verification
+                .and_then(|m| m.get("declarationVersion"))
                 .and_then(Value::as_str)
-                .is_some_and(|target| target != cur)
+                != Some(cur)
         });
         if build_stale || decl_stale {
             status = "superseded_previous_build";
@@ -1003,40 +1138,77 @@ fn normalize_verdict(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use serde_json::json;
 
     use super::{
-        QA_EVIDENCE_SCHEMA_VERSION, QaEvidenceListQueryParams, build_qa_evidence_list_response,
-        normalize_qa_evidence_record, parse_qa_evidence_list_query,
+        JS_MAX_SAFE_INTEGER, QA_EVIDENCE_SCHEMA_VERSION, QaEvidenceListQueryParams,
+        build_qa_evidence_list_response, is_safe_relative_evidence_path, normalize_iso_utc,
+        normalize_qa_evidence_record, parse_qa_evidence_list_raw_query,
+        prepare_qa_evidence_submission,
     };
 
     #[test]
-    fn query_parser_accepts_valid_filters_and_rejects_invalid_or_unknown() {
-        let mut valid = BTreeMap::new();
-        valid.insert("projectId".to_string(), "proj-1".to_string());
-        valid.insert("runId".to_string(), "run_1:a".to_string());
-        valid.insert("layer".to_string(), "static_preflight".to_string());
-        valid.insert("currentBuildSha".to_string(), "a".repeat(40));
-        valid.insert("currentDeclarationVersion".to_string(), "v2.1".to_string());
-
-        let parsed = parse_qa_evidence_list_query(&valid).expect("valid query");
+    fn query_parser_accepts_valid_filters_and_rejects_empty_duplicate_or_unknown() {
+        let sha40 = "a".repeat(40);
+        let qs = format!(
+            "projectId=proj-1&runId=run_1:a&layer=static_preflight&currentBuildSha={sha40}&currentDeclarationVersion=v2.1"
+        );
+        let parsed = parse_qa_evidence_list_raw_query(Some(&qs)).expect("valid query");
         assert_eq!(parsed.project_id.as_deref(), Some("proj-1"));
         assert_eq!(parsed.run_id.as_deref(), Some("run_1:a"));
         assert_eq!(parsed.layer.as_deref(), Some("static_preflight"));
 
-        let mut bad_layer = BTreeMap::new();
-        bad_layer.insert("layer".to_string(), "bogus_layer".to_string());
-        assert!(parse_qa_evidence_list_query(&bad_layer).is_err());
+        assert!(parse_qa_evidence_list_raw_query(Some("runId=")).is_err());
+        assert!(parse_qa_evidence_list_raw_query(Some("layer=")).is_err());
+        assert!(parse_qa_evidence_list_raw_query(Some("unknown=")).is_err());
+        assert!(parse_qa_evidence_list_raw_query(Some("layer=bad&layer=release_build")).is_err());
+        assert!(parse_qa_evidence_list_raw_query(Some("layer=bogus_layer")).is_err());
+        assert!(parse_qa_evidence_list_raw_query(Some("projectId=../escape")).is_err());
+        assert!(parse_qa_evidence_list_raw_query(Some("extra=1")).is_err());
+    }
 
-        let mut bad_proj = BTreeMap::new();
-        bad_proj.insert("projectId".to_string(), "../escape".to_string());
-        assert!(parse_qa_evidence_list_query(&bad_proj).is_err());
+    #[test]
+    fn relative_path_checker_matches_ts_contract_rules() {
+        assert!(is_safe_relative_evidence_path("shots/ok.png"));
+        assert!(is_safe_relative_evidence_path(&format!(
+            "{}/a.png",
+            "a".repeat(250)
+        )));
+        assert!(!is_safe_relative_evidence_path(&format!(
+            "{}/a.png",
+            "a".repeat(251)
+        )));
+        assert!(!is_safe_relative_evidence_path(
+            ".agent-flow/runs/r1/note.txt"
+        ));
+        assert!(!is_safe_relative_evidence_path(".GIT/config.json"));
+        assert!(!is_safe_relative_evidence_path("shots/CON.png"));
+        assert!(!is_safe_relative_evidence_path("shots/lpt\u{00b9}.png"));
+        assert!(!is_safe_relative_evidence_path("shots/PROGRA~1.png"));
+        assert!(!is_safe_relative_evidence_path("C:shots/ok.png"));
+        assert!(!is_safe_relative_evidence_path("shots/a:b.png"));
+        assert!(!is_safe_relative_evidence_path(" shots/ok.png"));
+        assert!(!is_safe_relative_evidence_path("shots./ok.png"));
+    }
 
-        let mut unknown = BTreeMap::new();
-        unknown.insert("extra".to_string(), "1".to_string());
-        assert!(parse_qa_evidence_list_query(&unknown).is_err());
+    #[test]
+    fn submission_prep_validates_ids_defaults_handoff_and_strips_raw_serial() {
+        let mut body = json!({
+            "projectId": "proj-1",
+            "layer": "android_qa_observation",
+            "rawDeviceSerial": "SERIAL-SECRET-123",
+            "device": { "deviceAlias": "pixel-1" }
+        });
+        prepare_qa_evidence_submission(&mut body).expect("valid submission");
+        assert_eq!(body["externalManualHandoff"], true);
+        assert!(body.get("rawDeviceSerial").is_none());
+        assert_eq!(
+            body["device"]["deviceSerialHash"].as_str().map(str::len),
+            Some(64)
+        );
+
+        let mut bad_id = json!({ "evidenceId": "ev@1" });
+        assert!(prepare_qa_evidence_submission(&mut bad_id).is_err());
     }
 
     #[test]
@@ -1055,7 +1227,7 @@ mod tests {
     }
 
     #[test]
-    fn normalizer_strips_extra_keys_and_forces_non_approval_flags_false() {
+    fn normalizer_strips_extra_keys_preserves_rel_path_and_forces_non_approval_flags_false() {
         let sha64 = "b".repeat(64);
         let raw = json!({
             "id": "qa-legacy-1",
@@ -1066,20 +1238,26 @@ mod tests {
             "externalManualHandoff": false,
             "submittedBy": "desktop_owner:local-human",
             "submittedAt": "2026-12-22T02:00:00.123456+00:00",
+            "build": {
+                "platform": "android",
+                "packageName": "com.example.app",
+                "versionCode": JS_MAX_SAFE_INTEGER + 1
+            },
             "artifacts": [
                 {
                     "artifactId": "shot-1",
                     "kind": "screenshot",
-                    "relativePath": "shots/ok.png",
+                    "relPath": "shots/ok.png",
                     "mimeType": "image/png",
                     "sha256": sha64,
+                    "sizeBytes": 128
                 },
                 {
                     "artifactId": "svg-1",
                     "kind": "screenshot",
                     "relativePath": "shots/xss.svg",
                     "mimeType": "image/svg+xml",
-                    "sha256": sha64,
+                    "sha256": sha64
                 }
             ],
             "verdict": {
@@ -1095,47 +1273,51 @@ mod tests {
         assert_eq!(rec["schema"], QA_EVIDENCE_SCHEMA_VERSION);
         assert_eq!(rec["hostCli"], "manual_external");
         assert_eq!(rec["submittedAt"], "2026-12-22T02:00:00.123Z");
+        assert!(rec["build"]["versionCode"].is_null());
         assert_eq!(rec["verdict"]["status"], "build_unverified");
         assert_eq!(rec["verdict"]["isStoreApproval"], false);
         assert_eq!(rec["verdict"]["isAfRunDone"], false);
         assert_eq!(rec["verdict"]["isM6ObserveGate"], false);
         assert_eq!(rec["artifacts"].as_array().map(Vec::len), Some(1));
         assert_eq!(rec["artifacts"][0]["kind"], "moru_screenshot_jpeg");
+        assert_eq!(rec["artifacts"][0]["relativePath"], "shots/ok.png");
+        assert_eq!(rec["artifacts"][0]["sizeBytes"], 128);
     }
 
     #[test]
-    fn manual_verification_becomes_superseded_when_current_build_differs() {
-        let old_sha = "1".repeat(40);
-        let new_sha = "2".repeat(40);
+    fn normalizer_enforces_iso_bounds_url_schemes_preflight_exit_code_and_store_attribution() {
+        assert!(normalize_iso_utc("2016-12-31T23:59:60.000Z").is_none());
+        assert!(normalize_iso_utc("0050-01-01T00:00:00.000Z").is_none());
+        assert_eq!(
+            normalize_iso_utc("2026-12-22T02:00:00Z").as_deref(),
+            Some("2026-12-22T02:00:00.000Z")
+        );
+
         let raw = json!({
-            "evidenceId": "qa-manual-1",
+            "evidenceId": "qa-sec-1",
             "projectId": "proj-1",
-            "runId": "run-1",
             "layer": "manual_verification",
-            "hostCli": "manual_external",
-            "externalManualHandoff": true,
-            "submittedBy": "desktop_owner:local-human",
-            "submittedAt": "2026-12-22T02:00:00.000Z",
-            "build": {
-                "platform": "android",
-                "packageName": "com.example.app",
-                "sourceCommitSha": old_sha,
-                "artifactSha256": null,
-                "versionCode": 12,
-                "versionName": "1.0.12",
-                "buildVariant": "release",
-                "producer": "ci"
+            "staticPreflight": {
+                "toolName": "guard",
+                "toolVersion": "1.0",
+                "appDirId": "android"
             },
             "manualVerification": {
-                "checkKind": "in_app_account_deletion",
+                "checkKind": "play_external_web_deletion",
                 "checkedAt": "2026-12-22T02:00:00.000Z",
-                "targetBuildSha": old_sha,
-                "targetBuildArtifactSha256": null,
-                "declarationVersion": "v1",
-                "deviceAlias": "pixel-1",
-                "webUrl": null,
+                "targetBuildSha": null,
+                "declarationVersion": null,
+                "webUrl": "javascript:alert(1)",
                 "verifiedByHuman": true,
-                "summary": "Verified deletion screen"
+                "summary": "Checked link"
+            },
+            "storeDecision": {
+                "store": "google_play",
+                "track": "production",
+                "decision": "approved",
+                "officialNoticeRef": null,
+                "noticeDate": null,
+                "attribution": "official_notice_verified"
             },
             "verdict": {
                 "status": "observed_valid",
@@ -1144,14 +1326,23 @@ mod tests {
             }
         });
         let query = QaEvidenceListQueryParams {
-            current_build_sha: Some(new_sha),
+            current_build_sha: Some("2".repeat(40)),
             ..QaEvidenceListQueryParams::default()
         };
-        let list = build_qa_evidence_list_response(&[raw], &query);
-        assert_eq!(list["countsByLayer"]["manual_verification"], 1);
+        let rec = normalize_qa_evidence_record(&raw, Some(&query));
+        assert!(rec["staticPreflight"].is_null());
+        assert!(rec["manualVerification"]["webUrl"].is_null());
         assert_eq!(
-            list["records"][0]["verdict"]["status"],
-            "superseded_previous_build"
+            rec["storeDecision"]["attribution"],
+            "user_reported_unverified"
         );
+        assert_eq!(rec["verdict"]["status"], "superseded_previous_build");
+    }
+
+    #[test]
+    fn invalid_legacy_evidence_ids_do_not_collapse_to_same_constant() {
+        let r1 = normalize_qa_evidence_record(&json!({ "evidenceId": "ev@1" }), None);
+        let r2 = normalize_qa_evidence_record(&json!({ "evidenceId": "ev@2" }), None);
+        assert_ne!(r1["evidenceId"], r2["evidenceId"]);
     }
 }
