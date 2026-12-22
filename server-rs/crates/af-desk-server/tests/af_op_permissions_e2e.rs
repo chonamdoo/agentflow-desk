@@ -591,17 +591,13 @@ async fn project_add_works_for_an_unrestricted_phone_only() {
     fs::create_dir_all(new_repo.join(".git")).expect("new repo");
 
     for path in [&new_repo, &h.repo_a, &h.repo_b] {
-        let response = h
+        let (status, response) = h
             .af(&restricted, "project-add", json!({ "path": path }))
             .await;
-        assert_refused(
-            "restricted project-add",
-            &response,
-            StatusCode::FORBIDDEN,
-            "project_add_restricted",
-        );
+        assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
+        assert_eq!(response["error"]["code"], "project_add_restricted");
         assert_eq!(
-            response.1["error"]["message"],
+            response["error"]["message"],
             "이 휴대폰은 정해진 프로젝트만 쓸 수 있어 새 프로젝트를 추가할 수 없어요. Mac에서 추가해 주세요."
         );
     }
