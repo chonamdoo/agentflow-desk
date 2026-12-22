@@ -553,6 +553,7 @@ data class DeskSnapshot(
     val projectMaterialsAvailable: Boolean = false,
     val sideChatAvailable: Boolean = false,
     val providersWithoutReadOnly: Set<String> = emptySet(),
+    val workTasksAvailable: Boolean = false,
 ) {
     val isApprovalFeedAuthoritative: Boolean
         get() = approvalFeedState is ApprovalFeedState.Loaded
@@ -856,6 +857,7 @@ data class ProjectSessionSummary(
     val afRun: String? = null,
     val linkedCardState: CardState? = null,
     val sideChatOf: String? = null,
+    val parentSessionId: String? = null,
 ) {
     val isActiveTurn: Boolean
         get() = isActiveTurnStatus(status)

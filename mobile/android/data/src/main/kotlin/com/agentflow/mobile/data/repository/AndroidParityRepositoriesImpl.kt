@@ -49,6 +49,9 @@ import com.agentflow.mobile.domain.repository.ParityFailureException
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.SessionParityRepository
 import com.agentflow.mobile.domain.repository.SideChatRepository
+import com.agentflow.mobile.domain.repository.WorkTaskRepository
+import com.agentflow.mobile.core.model.WorkTaskBoard
+import com.agentflow.mobile.data.mapper.WorkTaskMapper
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import java.io.IOException
 import javax.inject.Inject
@@ -682,6 +685,37 @@ class SideChatRepositoryImpl @Inject constructor(
             )
             receipt.sessionId.trim().takeIf { it.isNotEmpty() && it != sessionId }
                 ?: throw ParityFailureException("invalid_response", "질문을 보냈는지 확인할 수 없습니다. 다시 불러오세요.")
+        }
+}
+
+@Singleton
+class WorkTaskRepositoryImpl @Inject constructor(
+    profiles: HostConnectionRepository,
+    registry: ActiveHostRegistry,
+    private val api: BotParityApi,
+    sessionExpiry: SessionExpiry,
+    json: Json,
+) : WorkTaskRepository {
+    private val guard = ParityRequestGuard(profiles, registry, sessionExpiry, json)
+
+    override suspend fun load(host: HostProfile, sessionId: String): Result<WorkTaskBoard?> = guard.execute(host) { binding ->
+        val cleanSession = requireCleanId(sessionId, "세션")
+        try {
+            val body = guard.unwrap(api.workTasks(binding, cleanSession), "작업 목록을 불러오지 못했습니다")
+            WorkTaskMapper.map(body, cleanSession)
+        } catch (error: ParityFailureException) {
+            if (!error.isCapabilityUnavailable && error.code != "work_tasks_not_found") throw error
+            null
+        }
+    }
+
+    override suspend fun resume(host: HostProfile, sessionId: String, taskId: String): Result<Unit> =
+        guard.execute(host, write = true) { binding ->
+            guard.unwrap(
+                api.resumeWorkTask(binding, requireCleanId(sessionId, "세션"), requireCleanId(taskId, "작업")),
+                "작업을 이어서 시작하지 못했습니다",
+            )
+            Unit
         }
 }
 

@@ -98,6 +98,7 @@ import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.core.model.WorkflowDelegationProgress
 import com.agentflow.mobile.core.model.WorkflowHandoffSummary
 import com.agentflow.mobile.core.model.WorkflowRunStatus
+import com.agentflow.mobile.core.model.WORK_TASK_PURPOSE
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.core.model.serverErrorMessageKo
 import com.agentflow.mobile.core.network.dto.AfStateDto
@@ -998,6 +999,7 @@ object DeskMappers {
             afRun = resolvedAfRun,
             linkedCardState = resolvedAfRun?.let { afRunCardStates[it] },
             sideChatOf = sideChatSource(dto),
+            parentSessionId = dto.parentSessionId?.takeIf { it.isNotBlank() && dto.purpose == WORK_TASK_PURPOSE },
         )
     }
 
@@ -1028,7 +1030,8 @@ object DeskMappers {
         val afRunCardStates = mapAfRunCardStates(af)
         val activeProjects = projects.filter { it.archivedAt.isNullOrBlank() }
         val activeSessions = sessions.filter {
-            it.archivedAt.isNullOrBlank() && !it.status.equals("archived", ignoreCase = true) && !it.projectId.isNullOrBlank()
+            it.archivedAt.isNullOrBlank() && !it.status.equals("archived", ignoreCase = true) && !it.projectId.isNullOrBlank() &&
+                it.purpose != WORK_TASK_PURPOSE
         }
         val sessionsByProject = activeSessions.groupBy { it.projectId!!.trim() }
         return activeProjects.map { project ->

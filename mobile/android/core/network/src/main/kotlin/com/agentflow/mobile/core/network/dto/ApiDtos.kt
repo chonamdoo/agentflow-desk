@@ -305,6 +305,7 @@ data class SessionDto(
     @SerialName("afRun") val afRunCamel: String? = null,
     val effort: String? = null,
     val forkedFrom: JsonElement? = null,
+    val parentSessionId: String? = null,
 )
 
 @Serializable

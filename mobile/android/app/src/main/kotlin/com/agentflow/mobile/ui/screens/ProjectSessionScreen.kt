@@ -160,6 +160,7 @@ internal fun ProjectSessionScreen(
     onQuoteAnswer: ((messageId: String) -> Unit)? = null,
     onReturnToDraft: ((messageId: String) -> Unit)? = null,
     usageLimit: UsageLimitUi? = null,
+    workTasks: WorkTasksUi? = null,
     modifier: Modifier = Modifier,
 ) {
     val askAside = sideChat?.takeIf {
@@ -180,6 +181,7 @@ internal fun ProjectSessionScreen(
         isArchived = session?.isArchived == true,
     )
     val canSendRole = lockReason == null
+    val assignedTask = workTasks?.taskFor(state.sessionId)
     val isTurnActive = !state.isSending &&
         (session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank())
     val canInterrupt = canSendRole && isTurnActive && !state.isInterrupting &&
@@ -271,6 +273,19 @@ internal fun ProjectSessionScreen(
             scrollToLatestSignal = state.scrollToLatestSignal,
             modifier = Modifier.weight(1f),
         ) {
+            if (workTasks != null && assignedTask != null) {
+                item(key = "assigned-work-task") {
+                    AssignedWorkTask(
+                        ui = workTasks,
+                        task = assignedTask,
+                        canWrite = canSendRole,
+                        disabledReason = lockReason?.let(::projectSessionLockNoticeText)
+                            ?: projectSessionLockNoticeText(ProjectSessionComposerLockReason.SYNCING).takeIf { onAnswerQuestion == null },
+                        parity = parityState,
+                        onAnswer = onAnswerQuestion,
+                    )
+                }
+            }
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
@@ -490,6 +505,7 @@ internal fun ProjectSessionScreen(
                 }
             }
         }
+        if (workTasks != null) WorkTasksStrip(workTasks, state.sessionId, canWrite = canSendRole)
         if (lockReason != null) {
             Column(
                 modifier = Modifier
@@ -565,7 +581,7 @@ internal fun ProjectSessionScreen(
             }
             UnifiedChatComposer(
                 value = state.inputText,
-                placeholder = "메시지 또는 작업을 입력하세요…",
+                placeholder = if (assignedTask != null) "이 작업에 할 말을 입력하세요…" else "메시지 또는 작업을 입력하세요…",
                 canSend = !composerBusy && (state.inputText.trim().isNotEmpty() || state.attachments.isNotEmpty()),
                 isSending = composerBusy,
                 onEdit = onEditInput,

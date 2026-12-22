@@ -18,6 +18,7 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.HostSessionKey
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.TextFidelity
+import com.agentflow.mobile.core.model.WORK_TASKS_CAPABILITY_ID
 import com.agentflow.mobile.core.model.toSessionKey
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.ApiErrorDetailDto
@@ -217,6 +218,8 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     providersWithoutReadOnly = snapBody.runner?.providers.orEmpty()
                         .filter { it.capabilities?.readOnly == false }
                         .mapTo(mutableSetOf()) { it.id.trim().lowercase() },
+                    workTasksAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
+                        ?.items?.get(WORK_TASKS_CAPABILITY_ID)?.state == "available",
                 ),
             )
         } catch (ce: CancellationException) {

@@ -59,8 +59,10 @@ import com.agentflow.mobile.navigation.ensureShellRoot
 import com.agentflow.mobile.navigation.followActiveHost
 import com.agentflow.mobile.navigation.isChatRoot
 import com.agentflow.mobile.navigation.isSameHostPairing
+import com.agentflow.mobile.navigation.openWorkTask
 import com.agentflow.mobile.navigation.rememberSettingsCloseFor
 import com.agentflow.mobile.navigation.resolveChatStart
+import com.agentflow.mobile.navigation.returnToPm
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.navigation.showChat
 import com.agentflow.mobile.ui.components.AskAside
@@ -125,6 +127,7 @@ import com.agentflow.mobile.viewmodel.NotificationsViewModel
 import com.agentflow.mobile.viewmodel.AfParityViewModel
 import com.agentflow.mobile.viewmodel.BotParityViewModel
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
+import com.agentflow.mobile.viewmodel.WorkTasksViewModel
 import com.agentflow.mobile.ui.screens.BotParitySection
 import com.agentflow.mobile.ui.screens.ChatWithoutProjects
 import com.agentflow.mobile.ui.screens.FloatingConnectionStatusPill
@@ -132,6 +135,7 @@ import com.agentflow.mobile.ui.screens.HomeStatusPillAction
 import com.agentflow.mobile.ui.screens.ProjectSwitchSheet
 import com.agentflow.mobile.ui.screens.SessionCompactAction
 import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
+import com.agentflow.mobile.ui.screens.WorkTasksUi
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
@@ -188,6 +192,7 @@ fun AgentFlowAppShell(
     val personalAssistantViewModel: PersonalAssistantViewModel = hiltViewModel()
     val botParityViewModel: BotParityViewModel = hiltViewModel()
     val sessionParityViewModel: SessionParityViewModel = hiltViewModel()
+    val workTasksViewModel: WorkTasksViewModel = hiltViewModel()
     val afParityViewModel: AfParityViewModel = hiltViewModel()
     val sideChatViewModel: SideChatViewModel = hiltViewModel()
 
@@ -216,6 +221,7 @@ fun AgentFlowAppShell(
     val botParityState by botParityViewModel.state.collectAsStateWithLifecycle()
     val sessionParityState by sessionParityViewModel.state.collectAsStateWithLifecycle()
     val sideChatState by sideChatViewModel.state.collectAsStateWithLifecycle()
+    val workTasksState by workTasksViewModel.state.collectAsStateWithLifecycle()
     val personalLifecycleOwner = LocalLifecycleOwner.current
     val currentActivity = LocalActivity.current
     DisposableEffect(personalLifecycleOwner, currentActivity) {
@@ -959,6 +965,16 @@ fun AgentFlowAppShell(
                             resumesAfterLimit = workspace.limitRetry(host).getOrNull()
                         }
                     }
+                    val openedSession = projectSessionState.session?.takeIf { projectSessionState.sessionId == key.sessionId && it.sessionId == key.sessionId }
+                    val pmSessionId = when {
+                        snapshot?.workTasksAvailable != true || homeState.authExpired -> null
+                        openedSession?.parentSessionId != null -> openedSession.parentSessionId
+                        openedSession?.role == "pm" -> key.sessionId
+                        else -> null
+                    }
+                    LaunchedEffect(homeState.activeHost, pmSessionId, key.sessionId) {
+                        workTasksViewModel.bind(homeState.activeHost, pmSessionId, viewingPm = pmSessionId == key.sessionId)
+                    }
                     DisposableEffect(lifecycle, key.sessionId) {
                         val observer = LifecycleEventObserver { _, event ->
                             when (event) {
@@ -1031,6 +1047,25 @@ fun AgentFlowAppShell(
                         } else {
                             null
                         },
+                        workTasks = if (pmSessionId != null && workTasksState.board?.sessionId == pmSessionId) {
+                            WorkTasksUi(
+                                state = workTasksState,
+                                nowMs = nowMs,
+                                onOpenTask = { task ->
+                                    task.sessionId?.takeIf { it != key.sessionId }?.let { target ->
+                                        backStack.openWorkTask(AppDestination.ProjectSession(target, key.projectName), pmSessionId)
+                                    }
+                                },
+                                onOpenPm = {
+                                    if (key.sessionId != pmSessionId) {
+                                        backStack.returnToPm(AppDestination.ProjectSession(pmSessionId, key.projectName))
+                                    }
+                                },
+                                onResume = workTasksViewModel::resume,
+                            )
+                        } else {
+                            null
+                        },
                         state = projectSessionState,
                         scope = if (allowEdit && sessionSynced) actionScope else MobileScope.MOBILE_READONLY.wire,
                         estopActive = snapshot?.estop?.active == true,
@@ -1089,7 +1124,10 @@ fun AgentFlowAppShell(
                         parityState = sessionParityState,
                         onAnswerQuestion = if (sessionParityState.sessionId == key.sessionId) {
                             { requestId, answers ->
-                                sessionParityViewModel.answerQuestion(requestId, answers, projectSessionViewModel::refresh)
+                                sessionParityViewModel.answerQuestion(requestId, answers) {
+                                    projectSessionViewModel.refresh()
+                                    workTasksViewModel.refresh()
+                                }
                             }
                         } else {
                             null
