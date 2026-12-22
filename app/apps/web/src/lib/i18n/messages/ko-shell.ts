@@ -149,6 +149,8 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "ambient.hintDefault": "검증된 상태 표시 · 모든 변경은 명시적 확인을 거칩니다",
   "ambient.connecting": "다시 연결 중…",
   "ambient.offline": "오프라인",
+  "request.offline": "서버에 연결하지 못했어요. 연결을 확인하고 다시 시도하세요.",
+  "request.retry": "다시 시도",
   "ambient.gradeTitle": "활성 범위의 격리 등급",
   "ambient.quotaUsedTitle": "사용량 표시 중 — 클릭하여 잔여 비율(%)로 전환",
   "ambient.quotaRemainingTitle": "잔여량 표시 중 — 클릭하여 사용 비율(%)로 전환",

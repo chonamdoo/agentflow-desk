@@ -143,6 +143,8 @@ export const enShell = {
   "ambient.hintDefault": "Verified state · changes require explicit action",
   "ambient.connecting": "Connecting",
   "ambient.offline": "Offline",
+  "request.offline": "Couldn't reach the server. Check the connection and try again.",
+  "request.retry": "Try again",
   "ambient.gradeTitle": "Containment grade for active scopes",
   "ambient.quotaUsedTitle": "Showing used quota — click to switch to remaining %",
   "ambient.quotaRemainingTitle": "Showing remaining quota — click to switch to used %",

@@ -1101,6 +1101,71 @@ async fn mcp_marketplace_refresh_remote_validates_ssrf_hash_and_caches_catalog()
 }
 
 #[tokio::test]
+async fn remote_catalog_refresh_honors_stored_registry_hosts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let srv = TestServer::start("refresh-registry-hosts").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind registry");
+    let registry_port = listener.local_addr().expect("addr").port();
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&fetches);
+    let registry = tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            seen.fetch_add(1, Ordering::SeqCst);
+            drop(sock);
+        }
+    });
+    let settings_path = srv.data_dir.join("settings.json");
+    let refresh = || {
+        srv.send(
+            Method::POST,
+            "/api/mcp-marketplace/refresh-remote",
+            Some(json!({ "url": format!("http://127.0.0.1:{registry_port}/catalog.json") })),
+        )
+    };
+
+    let (listed, body) = srv
+        .send(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "mcp": { "remoteRegistryHosts": ["registry.example.com"] } })),
+        )
+        .await;
+    assert_eq!(listed, StatusCode::OK, "{body:?}");
+    let (status, body) = refresh().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+    assert_eq!(
+        body["error"]["code"],
+        "remote_registry_host_not_allowlisted"
+    );
+    assert_eq!(fetches.load(Ordering::SeqCst), 0);
+
+    let stored = fs::read(&settings_path).expect("stored settings");
+    fs::write(&settings_path, b"{ broken").expect("break settings");
+    let (status, body) = refresh().await;
+    assert!(status.is_server_error(), "{status} {body:?}");
+    assert_eq!(fetches.load(Ordering::SeqCst), 0);
+    fs::write(&settings_path, stored).expect("restore settings");
+
+    let (cleared, body) = srv
+        .send(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "mcp": { "remoteRegistryHosts": [] } })),
+        )
+        .await;
+    assert_eq!(cleared, StatusCode::OK, "{body:?}");
+    let (status, body) = refresh().await;
+    assert_ne!(status, StatusCode::FORBIDDEN, "{body:?}");
+    assert!(fetches.load(Ordering::SeqCst) > 0);
+
+    registry.abort();
+    srv.shutdown();
+}
+
+#[tokio::test]
 async fn remote_catalog_rejects_malformed_stdio_and_preserves_prior_cache() {
     use af_desk_db::write::sha256_lower_hex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

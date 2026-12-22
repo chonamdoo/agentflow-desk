@@ -1421,9 +1421,16 @@ pub fn is_valid_http_endpoint_host(raw: &str) -> bool {
 
 /// Reads normalized `providers.httpEndpointHosts` from `settings.json`.
 pub fn read_http_endpoint_hosts(settings: &Value) -> Vec<String> {
+    read_host_list(settings, "/providers/httpEndpointHosts")
+}
+
+pub fn read_mcp_remote_registry_hosts(settings: &Value) -> Vec<String> {
+    read_host_list(settings, "/mcp/remoteRegistryHosts")
+}
+
+fn read_host_list(settings: &Value, pointer: &str) -> Vec<String> {
     settings
-        .get("providers")
-        .and_then(|p| p.get("httpEndpointHosts"))
+        .pointer(pointer)
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()

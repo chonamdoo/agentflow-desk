@@ -1840,6 +1840,7 @@ fn validate_remote_catalog_entry(
 /// Fetches, digest-verifies, validates, and caches a remote MCP marketplace catalog (`P1-post`).
 pub async fn refresh_remote_catalog(
     cache: &McpRemoteCatalogCache,
+    allowed_hosts: &[String],
     body: &Value,
 ) -> Result<Value, RouteErr> {
     let Some(obj) = body.as_object() else {
@@ -1891,6 +1892,14 @@ pub async fn refresh_remote_catalog(
     };
 
     let url = validate_mcp_http_url(raw_url).map_err(|msg| (400, "invalid_url", msg))?;
+    let host = url.host_str().unwrap_or_default();
+    if !allowed_hosts.is_empty() && !allowed_hosts.iter().any(|allowed| allowed == host) {
+        return Err((
+            403,
+            "remote_registry_host_not_allowlisted",
+            format!("{host} is not listed in settings.mcp.remoteRegistryHosts"),
+        ));
+    }
     let fetch_res = match url.scheme() {
         "https" => {
             exec_hardened_https_curl(
