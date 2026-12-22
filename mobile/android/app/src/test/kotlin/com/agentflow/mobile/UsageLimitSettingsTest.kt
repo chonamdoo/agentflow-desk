@@ -118,7 +118,8 @@ class UsageLimitSettingsTest {
     @Test
     fun turningItOffIsSavedAndTheSwitchFollows() {
         open()
-        awaitText("이미 멈춘 대화에는 적용되지 않아요.")
+        awaitText("컴퓨터에서 AgentFlow를 켜 두면 한도가 풀린 뒤 같은 계정으로 이어서 해요. 이미 멈춘 대화에는 적용되지 않아요.")
+        awaitText("다른 계정이나 유료 API로 저절로 바꾸지 않아요.")
         switch.assertIsOn().performClick()
         compose.waitUntil(10_000) {
             compose.onAllNodes(hasTestTag("usage-limit-resume-switch") and isOff()).fetchSemanticsNodes().isNotEmpty()

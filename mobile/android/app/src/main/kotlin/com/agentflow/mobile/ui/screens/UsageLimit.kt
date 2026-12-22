@@ -81,7 +81,7 @@ internal fun usageLimitBody(limit: UsageLimitUi, zone: ZoneId = ZoneId.systemDef
         }
         wait != null && wait > LONGEST_WAIT_MS -> "그 뒤에 직접 다시 보내 주세요."
         limit.resumesItself == true && wait != null && wait > 0 ->
-            "서버가 계속 켜져 있으면 한도가 풀린 뒤 이 대화를 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요."
+            "컴퓨터에서 AgentFlow를 켜 두면 한도가 풀린 뒤 이 대화를 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요."
         else -> "한도가 풀린 뒤에도 멈춰 있으면 직접 다시 보내 주세요."
     }
     val account = if (limit.canPickAccount) {
@@ -176,7 +176,7 @@ internal fun UsageLimitSettings(
             resumes?.let { enabled ->
                 SettingsRow(
                     "한도가 풀리면 이어서 하기",
-                    subtitle = "켜 둔 동안 한도가 차고 서버가 계속 켜져 있으면, 한도가 풀린 뒤 같은 계정으로 이어서 해요. 이미 멈춘 대화에는 적용되지 않아요.",
+                    subtitle = "컴퓨터에서 AgentFlow를 켜 두면 한도가 풀린 뒤 같은 계정으로 이어서 해요. 이미 멈춘 대화에는 적용되지 않아요.",
                     trailing = {
                         DsSwitch(
                             checked = enabled,
@@ -207,6 +207,11 @@ internal fun UsageLimitSettings(
                 } else {
                     "Mac의 설정에서 켜요. 켜면 새 대화에 쓸 계정을 여기서 고를 수 있어요."
                 },
+            )
+            Text(
+                "다른 계정이나 유료 API로 저절로 바꾸지 않아요. 바꿀 계정은 직접 골라요.",
+                style = MaterialTheme.typography.bodySmall,
+                color = AgentFlowTokens.colors.fg3,
             )
         }
     }
