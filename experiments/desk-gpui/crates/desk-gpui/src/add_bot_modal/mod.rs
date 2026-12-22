@@ -9698,12 +9698,20 @@ mod tests {
 
         edit_state.remove_subagent_slot(2);
         edit_state.set_subagent_mode(SubagentModeChoice::Off);
-        edit_state.subagent_failover_on_limit = false;
         let patch = edit_state.build_patch_request().expect("patch request");
         let patch_cfg = patch.subagent_config.expect("patch subagent config");
         assert_eq!(patch_cfg.mode, "off");
-        assert!(!patch_cfg.failover_on_limit);
+        assert!(patch_cfg.failover_on_limit);
         assert_eq!(patch_cfg.sub_agents.len(), 2);
+
+        let mut stored_off = AddBotModalState::default();
+        let turned_off = BotSubagentConfig {
+            failover_on_limit: false,
+            ..cfg.clone()
+        };
+        stored_off.hydrate_subagent_config(Some(&turned_off));
+        stored_off.subagent_max_concurrency = 1;
+        assert!(!stored_off.build_subagent_config().failover_on_limit);
 
         edit_state.set_subagent_mode(SubagentModeChoice::Manual);
         edit_state.remove_subagent_slot(1);

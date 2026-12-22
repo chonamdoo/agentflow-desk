@@ -24340,8 +24340,21 @@ mod tests {
         };
         assert_eq!(
             format_bot_subagent_badge(&manual_cfg),
-            Some(("서브 2개 · 한도 자동 전환".to_string(), StatusTone::Done))
+            Some(("서브 2개".to_string(), StatusTone::Done))
         );
+
+        for stored in [true, false] {
+            for (mode, helpers) in [("auto", 0), ("auto", 2), ("manual", 0), ("manual", 2)] {
+                let config = BotSubagentConfig {
+                    mode: mode.to_string(),
+                    failover_on_limit: stored,
+                    sub_agents: manual_cfg.sub_agents[..helpers].to_vec(),
+                    ..Default::default()
+                };
+                let (label, _) = format_bot_subagent_badge(&config).expect("badge");
+                assert!(!label.contains("전환"), "{mode} {helpers}: {label}");
+            }
+        }
 
         let off_no_failover = BotSubagentConfig {
             mode: "off".to_string(),
