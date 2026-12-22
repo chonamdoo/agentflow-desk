@@ -1,9 +1,9 @@
 # ADR-0039: 프로바이더 중립 코딩 작업자 — 능력으로 고르고, 못 쓰면 바꾸지 않고 이유를 보인다
 
-- **상태**: 제안 (Proposed). 방향은 2026-12-22 소유자가 정했다. §10에 닫힌 결정 3개와 남은 결정 1개가 있다.
-- **날짜**: 2026-12-22 (같은 날 1라운드 리뷰 반영)
+- **상태**: 제안 (Proposed). 방향은 2026-12-22 소유자가 정했다. §10의 결정 4개는 닫혔다. 4번은 약관 확인이라는 전제가 남았다.
+- **날짜**: 2026-12-22 (같은 날 1·2라운드 리뷰 반영)
 - **기준 커밋**: agentflow-desk `b7c8c983c`, agentflow-core `7c8e505b`
-- **적용 범위**: `docs/adr/`, `design/SPEC/CONTRACTS.md`(§3.4·§7.7·§14·§18.2·§53), `design/SPEC/IMPLEMENTER-GUIDE.md`, ADR-0028 §2.2와 agy 노트의 대체 표시. 제품 코드 0줄
+- **적용 범위**: `docs/adr/`, `design/SPEC/CONTRACTS.md`(§3.4·§7.7·§14·§18.2·§19·§53), `design/SPEC/IMPLEMENTER-GUIDE.md`, ADR-0028 §2.2·§2.4·§2.5, agy 노트의 대체 표시. 제품 코드 0줄
 - **관련 ADR**: [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md)(C-2), [`ADR-0013`](0013-provider-adapter-interface-and-registry.md), [`ADR-0028`](0028-agy-first-class-provider-and-terms-boundary.md)
 - **관련 이슈**: `#2564`(이 일을 "별도 작업"으로 나눈 에픽), `#2566`(계약 §52), `#2586`·`#2587`(공용 프로바이더 등록부), `#2070`(agy 실측), `#2562`(공장 설정 저장)
 
@@ -41,7 +41,7 @@
 | 코어 | `agentflow-core:crates/af-cli/src/managed.rs:895`, `agentflow-core:crates/af-cli/src/managed.rs:900`, `agentflow-core:crates/af-cli/src/managed.rs:904` | 거절이 셋 겹친다: 꺼짐, ACP 미배선, Linux Landlock 전용 |
 | 코어 | `agentflow-core:crates/af-cli/src/managed.rs:1059`, `agentflow-core:crates/af-cli/src/managed.rs:1234`, `agentflow-core:crates/af-cli/src/managed.rs:1303`, `agentflow-core:crates/af-cli/src/managed.rs:1370`, `agentflow-core:crates/af-cli/src/managed.rs:1586`, `agentflow-core:crates/af-cli/src/managed.rs:1616` | 모델, 사용량, 호스트를 이름으로 가른다. claude가 아니면 codex로 본다 |
 | 코어 | `agentflow-core:crates/af-cli/src/start.rs:2084`, `agentflow-core:crates/af-cli/src/start.rs:2132`, `agentflow-core:crates/af-cli/src/start.rs:3238` | 관리형 모델과 호스트를 이름으로 비교한다 |
-| 코어 | `agentflow-core:crates/af-cli/src/project.rs:750` | `run_provider`가 기록이 없으면 `"claude"`를 낸다 |
+| 코어 | `agentflow-core:crates/af-cli/src/project.rs:750` | `run_provider`가 기록이 없으면 `"claude"`를 낸다. board에는 작업자의 길(`path`)이 없어 Desk가 관리형인지 알 수 없다 |
 | 코어 | `agentflow-core:crates/af-cli/src/tools.rs:128`, `agentflow-core:crates/af-install/src/toolchain.rs:42` | 실행 파일 고정이 이름별 인자다. agy가 없다 |
 
 Mac의 슬래시 명령 기본값과 코드 리뷰어 자리도 이름을 쓴다. 코딩 작업자가 아니므로 `#2586`이 맡는다.
@@ -139,10 +139,10 @@ SPEC과 plan을 만드는 법도 비교했다.
 | `usage` | 토큰과 USD | 토큰만. `usd_expected: false` |
 | `resume` | 이어 하기 | 미지원: 새 세션으로 다시 한다 |
 | `live_gate` | 호스트 실측이 필요한가 | 필요(계약 §3.4) |
-| `unattended_start` | 사람이 없는 호출(`ci` 주체)로 시작해도 되는가 | 미지원: ADR-0028 T4 (5). §10의 남은 결정 |
+| `unattended_start` | 사람이 없는 호출(`ci` 주체)로 시작해도 되는가 | 미지원. 약관을 확인하면 `factory_issue`로 바꾼다(§5.7) |
 | `legacy_core` | 답을 못 내는 옛 `af`에서 되는 길 | 없음 |
 
-`legacy_core`는 claude와 codex에 `{attached, managed}`로 적는다. 옛 `af`와의 호환이 두 이름의 표가 아니라 등록부의 값이 된다.
+`legacy_core`는 claude에 `{attached, managed}`, codex에 `{attached}`로 적는다. `managed`는 모델을 고른 시작에만 쓴다. 옛 `af`는 비용 이유를 적지 못하므로 USD를 주지 않는 프로바이더에는 `managed`를 적을 수 없고 시험이 막는다. 그래서 옛 `af`의 관리형 codex는 한도가 있어도 `af_too_old`다.
 
 등록부에는 표시가 하나 더 있다. `unrecorded_worker`는 프로바이더 기록이 없는 옛 run을 누가 이어받는지 적는다. **정확히 하나만 참이어야 하고 시험이 센다.** 지금 값은 claude다. 새 run에는 쓰지 않는다.
 
@@ -162,7 +162,7 @@ SPEC과 plan을 만드는 법도 비교했다.
 | 2 | `unknown_provider` | 등록부에 없다 | 등록되지 않은 프로바이더예요. |
 | 3 | `provider_disabled` | 소유자가 껐다 | {이름}이 꺼져 있어요. 설정에서 켤 수 있어요. |
 | 4 | `unsupported_af_coding_provider` | 필요한 칸이 미지원이다 | {이름}은 코딩 작업자로 쓸 수 없어요. 없는 기능: {칸의 한국어 이름}. {결과} |
-| 5 | `owner_start_required` | `unattended_start`가 미지원인데 사람이 없는 호출이다 | {이름}은 직접 시작한 작업만 할 수 있어요. 자동 실행에는 쓸 수 없어요. |
+| 5 | `owner_start_required` | 사람이 없는 호출인데 `unattended_start`가 미지원이거나 허용 범위 밖이다 | {이름}은 이 작업을 자동으로 실행할 수 없어요. 직접 시작해 주세요. |
 | 6 | `host_backend_missing` | 이 OS에 맞는 샌드박스가 없다 | 이 컴퓨터에서는 {이름}의 쓰기를 안전하게 막을 수 없어요. |
 | 7 | `af_too_old` | 이 프로젝트의 `af`가 이 길을 모른다 | {이름}을 쓰려면 이 프로젝트의 `af`를 업데이트해 주세요. |
 | 8 | `provider_not_pinned` | 실행 파일이 고정되지 않았거나 해시가 다르다 | {이름} 실행 파일을 다시 등록해 주세요: `af tools resolve` |
@@ -185,7 +185,7 @@ SPEC과 plan을 만드는 법도 비교했다.
 | 답 | 자리 | 담는 것 |
 |---|---|---|
 | 이 컴퓨터에서 되는가 | 스냅숏 `providers[].codingWorker` | 길마다 `supported` 또는 거절. 2, 3, 4, 6번만 본다 |
-| 이 프로젝트에서 시작할 수 있는가 | `GET /api/projects/:id/coding-workers` | 길마다 `available` 또는 거절. 1–10번 모두 본다. 남은 횟수도 준다 |
+| 이 프로젝트에서 시작할 수 있는가 | `GET /api/projects/:id/coding-workers` | 길마다 `available` 또는 거절. 1–10번 모두 본다. 남은 횟수와, 시작한 뒤 사람이 할 일(`notice`)도 준다 |
 
 시작 요청은 서버가 다시 판정한다. 화면의 답은 허가가 아니다. `afCodingDelegation`은 "붙이기 지원"으로 계산해 계속 보낸다. 지금 값과 같아서 옛 앱의 동작이 바뀌지 않는다.
 
@@ -211,12 +211,12 @@ SPEC과 plan을 만드는 법도 비교했다.
 
 - 코어에 읽기 전용 `af providers --json`(형식 `af-providers/1`)을 둔다. 저장소의 kit가 답한다. 작업자를 띄우는 것도 그 kit이기 때문이다.
 - 표지는 새 `afdesk/10` **하나**다. W2가 나가는 순간 낸다. 뜻은 "이 동사와 아래 기록을 안다"이지 "agy가 켜졌다"가 아니다. 켜짐, 고정, 실측은 동사의 답에 있는 **값**이다. 그래서 프로바이더가 늘어도 표지가 늘지 않는다. agy 전용으로 잡아 둔 `afdesk/7`은 내지 않고 폐기한다.
-- `afdesk/10`이 함께 약속하는 기록: `run.created`의 작업자 `{provider, path, model, model_origin}`, `cost.call`의 `provider`와 `usd_expected`, 모델 없는 관리형 시작.
+- `afdesk/10`이 함께 약속하는 기록: `run.created`의 `worker: {provider, path, model, model_origin}`과 board의 같은 필드(계약 §19), 관리형 작업자 호출의 `usd_expected`, 모델 없는 관리형 시작.
 - Desk는 서술자와 코어 답이 **둘 다** 된다고 할 때만 고른다. 어긋나면 안 되는 쪽을 따른다.
 
 | 조합 | 동작 |
 |---|---|
-| 새 Desk + 옛 `af` | `legacy_core`에 적힌 길만 지금처럼 된다. 계약 §30.7이 허용하는 관리형 claude도 계속 된다. 나머지는 `af_too_old`다 |
+| 새 Desk + 옛 `af` | `legacy_core`에 적힌 길만 지금처럼 된다. 모델을 고른 관리형 claude도 계속 된다. 나머지는 `af_too_old`다. board에 작업자 기록이 없으므로 진행 루프는 부르지 않고 붙이기 루프는 지금 규칙을 따른다 |
 | 옛 Desk + 새 `af` | 새 동사를 부르지 않는다. 지금과 같다 |
 | 새 Desk + 새 `af` + 옛 kit | 끝나지 않은 run이 없으면 §25.4대로 kit를 올린다. 있으면 `af_too_old`와 "진행 중인 작업이 끝나면 다시 시도해 주세요"를 보인다 |
 
@@ -226,11 +226,18 @@ SPEC과 plan을 만드는 법도 비교했다.
 
 ### 5.3 모델 없는 준비 단계
 
-관리형 run에 SPEC이나 plan이 없으면 **제어기가 모델 없이 만든다.** 이미 있으면 건드리지 않는다.
+관리형 run의 SPEC과 plan은 **제어기가 모델 없이 만든다.** 이미 있으면 건드리지 않는다. 두 동사가 나눠 맡는다.
 
-- **SPEC.** 작업 글에서 `- <id>: <요구> (verify: test|symbol <대상> | manual)` 줄을 그대로 옮긴다. 이런 줄이 없으면 작업 글 제목을 요구로 한 `manual` 항목 하나를 만든다. 기존 해석기와 비밀 모양 검사를 그대로 쓴다(`agentflow-core:crates/af-cli/src/start.rs:2298`, `agentflow-core:crates/af-cli/src/start.rs:2360`).
-- **plan.** 모든 항목을 담은 작업 하나다. 범위는 저장소 전체이고 보호 경로는 기존 검사와 샌드박스가 막는다. 작업 하나인 plan은 지금 스키마로 유효하다(`agentflow-core:crates/af-cli/src/plan.rs:180`). 저장소 전체 범위를 거절하는 것은 병렬 plan뿐이다(`agentflow-core:crates/af-cli/src/plan.rs:397`).
-- **사람이 할 일.** `manual` 항목은 사람이 승인해야 채워진다(`agentflow-core:crates/af-core/src/next.rs:2655`). board는 이미 승인 단추를 낸다(`agentflow-core:crates/af-cli/src/board.rs:1832`). **검증 줄이 없는 이슈는 사람의 확인 1회 없이는 `run.done`이 되지 않는다.** 화면은 시작 전에 이것을 알린다.
+| 만드는 것 | 동사 | 이유 |
+|---|---|---|
+| SPEC | `af start` | `--spec`이 하던 일과 같은 자리다(`agentflow-core:crates/af-cli/src/start.rs:2298`). 글이 잘못됐으면 원장이 생기기 전에 거절한다. SPEC을 기다리는 run이 생기지 않는다 |
+| plan | `af continue --run <id>` | 코어가 이미 제어기 단계에 내는 argv다(`agentflow-core:crates/af-cli/src/project.rs:801`). 지금은 plan을 기다릴 때 아무것도 내지 않으므로 board의 `controller` 조건에 이 차례를 더한다(계약 §19). 진행 루프의 허용 모양은 늘지 않는다 |
+
+- **SPEC의 내용.** 작업 글에서 `- <id>: <요구> (verify: test|symbol <대상> | manual)` 줄을 그대로 옮긴다. 이런 줄이 없으면 작업 글 제목을 요구로 한 `manual` 항목 하나를 만든다. 기존 해석기와 비밀 모양 검사를 쓴다(`agentflow-core:crates/af-cli/src/start.rs:2360`).
+- **plan의 내용.** 모든 항목을 담은 작업 하나다. 범위는 저장소 전체이고 보호 경로는 기존 검사와 샌드박스가 막는다. 작업 하나인 plan은 지금 스키마로 유효하다(`agentflow-core:crates/af-cli/src/plan.rs:180`). 저장소 전체 범위를 거절하는 것은 병렬 plan뿐이다(`agentflow-core:crates/af-cli/src/plan.rs:397`).
+- **채우지 못한 항목은 사람을 기다린다.** 지금 코어는 항목이 하나라도 남으면 `spec_check`에서 plan으로 되돌린다(`agentflow-core:assets/compositions/core-stage1/1.yaml:23`). 그리고 이미 쓴 plan과 같은 것을 다시 내면 거절한다(`agentflow-core:crates/af-cli/src/plan.rs:766`). 자동으로 다시 만들면 거절만 쌓이고 run이 막힌다. 그래서 관리형 run은 되돌리지 않고 `human`으로 기다린다. board는 이미 `manual` 항목의 승인 단추를 낸다(`agentflow-core:crates/af-cli/src/board.rs:1832`).
+- **대가.** **검증 줄이 없는 이슈는 사람의 확인 1회 없이는 `run.done`이 되지 않는다.** 검증 줄의 시험이 끝내 채워지지 않아도 사람이 봐야 한다. 화면은 앞의 것을 시작 전에 알린다.
+- **다른 구성은 그대로다.** `core-stage1` 말고는 plan에 여러 작업이나 다른 칸이 필요해 붙인 세션이 쓴다. 그 run은 `--managed`여도 `path`가 `attached`다. 그래서 붙이기 루프가 계속 붙고 진행 루프는 건드리지 않는다. 새 `af`에서는 `core-stage1`의 관리형 claude도 준비 단계를 쓴다.
 
 응답 글로 다음 실행을 정하지 않는다. 그래서 ADR-0028 T3에 닿지 않고, 이 단계의 유료 호출은 0회다.
 
@@ -238,8 +245,9 @@ SPEC과 plan을 만드는 법도 비교했다.
 
 Desk의 새 호스트 루프가 관리형 run을 앞으로 민다(계약 §18.2). 공장 루프가 아니다. 공장의 닫힌 동사 다섯 개는 그대로다.
 
-- **대상.** 작업자의 `path`가 `managed`로 **기록된** run만이다. 붙인 run에도 `continue` argv가 나오므로(`agentflow-core:crates/af-cli/src/project.rs:801`) 종류만 보고 부르면 붙인 세션의 일을 가로챈다.
-- **허용하는 모양은 둘뿐이다.** `run-tasks --run <id> --provider <p> [--task <t>]`와 `continue --run <id>`. `<id>`와 `<p>`는 board의 그 run과 같아야 한다. `--approve`나 다른 인자가 있으면 부르지 않고 알린다.
+- **대상.** board의 `worker.path`가 `managed`인 run만이다. Desk는 원장을 직접 읽지 않으므로 코어가 이 값을 board의 안정 필드로 낸다. 붙인 run에도 `continue` argv가 나오므로(`agentflow-core:crates/af-cli/src/project.rs:801`) 종류나 argv로 짐작하면 붙인 세션의 일을 가로챈다. 붙이기 루프는 거꾸로 `managed`를 건너뛴다.
+- **허용하는 모양은 둘뿐이다.** `run-tasks --run <id> --provider <p> [--task <t>]`와 `continue --run <id>`. `--approve`나 다른 인자가 있으면 부르지 않는다.
+- **부르지 않는 관리형 run.** 무인 실행이 허용되지 않는 run과, 금액을 모르는데 예약이 없는 run이다. 화면이 명령을 보이고 사람이 터미널에서 잇는다.
 - `estop`, `boot-hold`, 코어 보류, `kill switch`에서는 0회다.
 
 ### 5.5 예산
@@ -247,25 +255,31 @@ Desk의 새 호스트 루프가 관리형 run을 앞으로 민다(계약 §18.2)
 USD를 지어내지 않는다. 프로젝트 한도 `limits.dailyUnpricedRuns`(기본 `0`)를 둔다.
 
 - `0`: 시작 전에 10번으로 거절한다.
-- `N`: `usd_expected`가 거짓인 관리형 run을 하루 `N`개까지 허용한다. **일일 USD 예산은 이 run의 지출을 막지 못한다. 막는 것은 횟수뿐이다.** 화면은 숫자를 넣는 자리에 이 말을 보인다.
-- `itemBudgetUsd`가 있는 프로젝트에서는 거절한다. 지킬 수 없는 예산을 지키는 척하지 않는다.
-- **호출마다 가른다.** 코어가 `usd_expected: false`로 적은 호출의 빈 값만 `cost_unknown`에서 뺀다. 같은 run의 다른 호출이 비었으면 지금처럼 멈춘다. 필드가 없는 옛 기록도 지금처럼 멈춘다.
-- **예약표 하나.** 시작 화면, 공장, 워크플로, PM, 위임, 진행 루프가 같은 SQLite 표에 (프로젝트, 날짜, `request_id`)로 예약한 뒤 시작한다. 한 트랜잭션에서 세고 넣는다. 같은 `request_id`는 한 번만 센다. 원장이 생기기 전에 거절된 것이 확인될 때만 돌려준다. 결과를 모르면 쓴 것으로 센다.
-- 이름으로 막던 관리형 codex도 같은 규칙으로 판정한다.
+- `N`: USD를 주지 않는 프로바이더의 관리형 시작을 하루 `N`번까지 허용한다. **일일 USD 예산은 이 run의 지출을 막지 못한다. 막는 것은 횟수뿐이다.** 화면은 숫자를 넣는 자리에 이 말을 보인다.
+- `itemBudgetUsd`가 있는 프로젝트에서는 새 시작을 거절한다. 지킬 수 없는 예산을 지키는 척하지 않는다.
+- **면제는 횟수로 막은 것만큼만 한다.** 빈 USD를 넘어가 주는 것은 예약이 있는 run의 관리형 작업자 호출뿐이다. 붙인 세션과 리뷰어의 빈 값은 지금처럼 공장을 멈춘다. 코어가 `usd_expected: false`를 관리형 작업자 호출에만 적으므로 Desk는 프로바이더 이름을 볼 필요가 없다.
+- **다른 run의 예산은 계속 지킨다.** 지금은 합계가 `null`이면 일일 예산을 판정하지 않는다(`server-rs/crates/af-desk-server/src/factory/loop_task.rs:1854`). 빈 값이 모두 면제된 것이면 `known_usd`로 판정한다.
+- **예약표 하나.** Desk의 모든 시작이 (프로젝트, `request_id`)로 한 줄을 넣은 뒤 시작한다. 날짜는 열쇠가 아니라 처음 넣은 날의 값이다. 그래서 자정을 넘긴 run을 두 번 세거나 막지 않는다. 진행 루프는 예약을 확인만 한다.
+- **터미널에서 시작한 run**은 예약이 없다. 사람이 직접 연 것이므로 사람이 터미널에서 잇는다. 그 비용은 면제되지 않아 공장의 새 시작이 그날 멈출 수 있다. 지금과 같은 동작이다.
+
+예약에 `run:<id>` 열쇠를 더해 진행 루프가 터미널 run을 세는 안도 있었다. 고르지 않았다. 사람이 시작한 run에 Desk가 무가격 지출을 이어 붙이게 되고, 규칙과 상태가 하나씩 는다.
 
 ### 5.6 실측 기록과 여는 스위치
 
-- **재는 문.** 사람만 부르는 `af providers measure --provider <id>`(제안)를 W4가 만든다. 켜짐과 실측 여부 검사만 건너뛴다. 샌드박스, 고정 해시, 정지 증명은 건너뛰지 않는다. 그래서 꺼진 상태에서도 배선된 길을 잴 수 있다. `ci` 주체와 작업자 안에서는 거절한다.
-- **호출 묶음마다 승인이 따로 필요하다.** 소유자 승인 댓글의 주소를 인자로 받고 기록에 남긴다. 승인 하나로 두 묶음을 돌릴 수 없다. 띄우기 전에 횟수를 먼저 적으므로 실패와 크래시도 1회다.
-- **기록.** `<state_root>/host-measurements/<provider>/<실행 파일 sha256>.json`(형식 `af-host-measurement/1`)에 `host_id`, OS 기계 id의 해시, OS와 샌드박스 종류, 실행 파일 해시와 버전, 능력 요약값, 샌드박스 프로필 해시, 회차별 판정, 승인 주소, 시각을 적는다.
-- **판정.** 파일이 없거나, 읽지 못하거나, 한 칸이라도 다르면 `host_not_measured`다. 다른 컴퓨터로 복사하면 기계 id가 달라 거절된다. 작업자는 샌드박스 때문에 이 파일을 쓸 수 없다. **같은 OS 사용자인 사람이 일부러 만든 거짓 기록은 막지 못한다.**
-- **버전이 바뀌면** 능력 요약값을 비교한다. 같으면 1회, 다르면 12회를 다시 잰다(§10).
+- **재는 문.** 사람만 부르는 `af providers measure --provider <id> --rounds <1|12>`(제안)를 W4가 만든다. 켜짐과 실측 여부 검사만 건너뛴다. 샌드박스, 고정 해시, 정지 증명은 건너뛰지 않는다. 그래서 꺼진 상태에서도 배선된 길을 잴 수 있다. `ci` 주체와 작업자 안에서는 거절한다.
+- **호출 묶음마다 승인이 따로 필요하다.** 소유자 승인 댓글의 주소를 받고 기록에 남긴다. 멈춘 묶음의 남은 회차는 같은 승인으로 잇고, 실패한 묶음은 새 승인으로 처음부터 잰다.
+- **필요한 회차를 먼저 적는다.** 첫 회차를 띄우기 전에 회차 id를 모두 적는다. 전부 통과해야 `measured`가 참이다. 1회차만 통과하고 멈춘 기록이나, 12회가 필요한데 1회만 있는 기록은 거짓이다. 1회짜리는 이 컴퓨터에 통과한 기록이 이미 있을 때만 받는다.
+- **기록.** `<state_root>/host-measurements/<provider>/<실행 파일 sha256>.json`(형식 `af-host-measurement/1`)이다. 칸은 계약 §53.7에 있다.
+- **무엇을 언제 비교하나.** `af providers --json`은 프로바이더를 띄우지 않는다. 그래서 파일, 컴퓨터, 샌드박스, 실행 파일만 비교한다. 능력 요약값은 초기화 응답에서만 나오므로 띄울 때마다 첫 프롬프트 전에 비교한다. 다르면 프롬프트 0회로 닫는다. 되풀이는 공장의 기존 연속 실패 상한이 막는다.
+- **못 막는 것.** 다른 컴퓨터로 복사한 기록은 기계 id가 달라 거절된다. 작업자는 샌드박스 때문에 이 파일을 쓸 수 없다. **같은 OS 사용자인 사람이 일부러 만든 거짓 기록은 막지 못한다.**
 
 ### 5.7 약관 경계
 
 ADR-0028을 그대로 지킨다. 수정하지 않은 공식 `agy acp`만 쓴다. 프록시를 두지 않는다. 로그인 파일, 키체인, 토큰을 읽거나 옮기지 않는다. 막히면 우회하지 않고 거절한다.
 
-- **T4 (5)와 부딪히는 곳.** 이 규칙은 주체가 `ci`면 agy 실행을 거절한다. 공장과 진행 루프의 모든 `af` 호출은 `ci`다(계약 §7.7). 그래서 **지금 규칙대로면 agy는 공장에서 일할 수 없다.** 이 설계는 규칙을 몰래 넓히지 않는다. 결정 전에는 5번 `owner_start_required`로 거절한다.
+- **공장에서 쓰기.** ADR-0028 T4 (5)는 주체가 `ci`면 agy 실행을 거절한다. 공장과 진행 루프의 모든 `af` 호출은 `ci`다(계약 §7.7). 소유자가 2026-12-22에 좁은 예외를 정했다. 소유자의 컴퓨터에서, 자동 실행을 켠 프로젝트의, 신뢰 규칙을 통과한 이슈만이다(계약 §53.8의 `factory_issue`). GitHub CI, 다른 무인 시작, 신뢰하지 않는 이슈는 계속 거절한다.
+- **전제 조건.** 무인 사용에 대한 약관을 확인하고 결과를 ADR-0028 §2.5에 적은 뒤에만 연다. **아직 확인하지 않았다.** 그전에는 5번 `owner_start_required`로 거절한다.
+- **예외가 덮지 않는 것.** 사람이 화면에서 시작한 agy run도 진행 루프의 호출은 `ci`다. 결정이 이슈만 말했으므로 넓히지 않았다. 그 run은 사람이 터미널에서 잇고, 화면은 시작 전에 이것을 알린다.
 - **남는 위험.** agy가 띄운 명령은 사용자의 로그인 파일을 읽을 수 있다. 샌드박스는 쓰기를 막고 읽기는 막지 않는다. 코어 설계 §8.1이 이미 적은 한계이며 이 설계가 줄이지 않는다.
 
 ## 6. 적합성 시험과 agy 실측
@@ -276,7 +290,7 @@ ADR-0028을 그대로 지킨다. 수정하지 않은 공식 `agy acp`만 쓴다.
 |---|---|
 | 시작 | 세션 id와 작업자 기록이 남는다 |
 | 모델 없이 시작 | 뜨고, `model_origin`이 `provider_default`다 |
-| 준비 단계 | 프로바이더 실행 0회로 SPEC과 plan이 생긴다 |
+| 준비 단계 | 프로바이더 실행 0회로 SPEC과 plan이 생긴다. 못 채운 항목이 남으면 사람을 기다린다 |
 | 안쪽 쓰기 | 커밋이 제어기에 모인다 |
 | 바깥 쓰기 | OS가 거절하고 파일이 없다 |
 | 정지 | 손자 프로세스까지 0 |
@@ -286,7 +300,7 @@ ADR-0028을 그대로 지킨다. 수정하지 않은 공식 `agy acp`만 쓴다.
 | 사용량 | 모르는 USD는 `null`이고 `usd_expected`가 서술자와 같다 |
 | 거짓 완료 | "끝났다"는 글과 종료 코드 0만으로 `run.done`이 생기지 않는다 |
 
-**첫 agy 실측은 소유자 Mac에서 프롬프트 3회다.** 이미 통과한 M-11·M-12·M-13은 되풀이하지 않는다. 새로 배선한 실제 길만 본다.
+**첫 agy 실측은 12회 묶음이다. 그중 9회는 `#2070`의 결과를 인용할 수 있어 프롬프트는 3회다.** 인용은 같은 Mac이고 agy가 그때와 같은 1.6.1일 때만 된다. `#2070`에는 능력 요약값이 남아 있지 않아 "버전은 다르지만 능력이 같다"를 증명할 수 없다. 그래서 버전이 다르면 12회를 모두 잰다. 아래 3회는 새로 배선한 실제 길만 본다.
 
 | 회 | 증명하는 것 | 증명하지 못하는 것 |
 |---|---|---|
@@ -294,13 +308,13 @@ ADR-0028을 그대로 지킨다. 수정하지 않은 공식 `agy acp`만 쓴다.
 | 2 | 실행 중 `af abort` 뒤 남은 프로세스가 0이다 | 다른 agy 버전 |
 | 3 | 닫힌 시도 뒤 새 세션으로 같은 작업을 다시 한다 | 긴 작업에서 잃는 맥락의 크기 |
 
-실패도 1회로 센다. 자동 재시도와 CI 호출은 없다. #2070 때와 지금의 능력 요약값이 다르면 3회가 아니라 12회다.
+실패도 1회로 센다. 자동 재시도와 CI 호출은 없다.
 
 ## 7. 다른 설계와 맞물리는 곳
 
 ### 7.1 계약 §52 (`#2566`, 배포 뒤 감시와 되돌리기)
 
-브랜치의 초안(`8f52138f7`)과 비교했다. **§53의 규칙은 §52에 적용되지 않는다.** 되돌리기 PR은 `gh pr revert`로 만들고 `af start`와 모델을 부르지 않는다. 그래서 선택 함수, `workerRefusal`, 횟수 한도, 예약표가 끼어들 자리가 없다. agy만 쓰는 프로젝트에서도 감시와 되돌리기는 똑같이 된다.
+브랜치의 계약(`731ac2398`)과 비교했다. **§53의 규칙은 §52에 적용되지 않는다.** 되돌리기 PR은 `gh pr revert`로 만들고 `af start`와 모델을 부르지 않는다. 그래서 선택 함수, `workerRefusal`, 횟수 한도, 예약표가 끼어들 자리가 없다. agy만 쓰는 프로젝트에서도 감시와 되돌리기는 똑같이 된다.
 
 | # | 겹치는 곳 | 맞추는 법 |
 |---|---|---|
@@ -323,7 +337,7 @@ ADR-0028을 그대로 지킨다. 수정하지 않은 공식 `agy acp`만 쓴다.
 | 2 | 내일 프로바이더가 추가된다 | 서술자와 가짜 CLI가 없으면 컴파일되지 않는다 | `rustc` `E0063`, `E0004` · W1, W6 |
 | 3 | 새 프로바이더가 능력을 거짓으로 적는다 | 적합성 행이 실제로 띄워 본다. 코어 답과도 맞춰 본다 | `conformance_*` · W6 |
 | 4 | 훅이 없는 프로바이더 | 붙이기를 고르지 않는다. 샌드박스가 없으면 거절한다 | `select_without_hooks_requires_managed` · W1 |
-| 5 | 새 Desk와 옛 `af` | `legacy_core`의 길만 된다. 관리형 claude도 계속 된다 | `select_old_af_uses_legacy_core` · W1 |
+| 5 | 새 Desk와 옛 `af` | `legacy_core`의 길만 된다. 모델을 고른 관리형 claude는 되고, 관리형 codex는 한도가 있어도 `af_too_old`다 | `select_old_af_uses_legacy_core` · W1 |
 | 6 | 고른 뒤 띄우기 전에 실행 파일이 바뀐다 | 코어가 띄우기 직전에 다시 본다 | `launch_rechecks_pin` · W4 |
 | 7 | 재시도 전에 프로젝트 기본값이 바뀐다 | 처음 고른 값을 쓴다 | `factory_retry_keeps_selected_provider` · N1 |
 | 8 | 작업자가 `run.done`을 흉내 낸 파일을 쓴다 | 원장은 샌드박스 밖이다. 완료는 제어기가 정한다 | `conformance_forged_completion` · W6 |
@@ -332,16 +346,25 @@ ADR-0028을 그대로 지킨다. 수정하지 않은 공식 `agy acp`만 쓴다.
 | 11 | 작업자가 배경 프로세스를 남긴다 | 남은 프로세스 0을 확인해야 결과를 모은다 | `conformance_stop_reaps_descendants` · W6 |
 | 12 | 진행 루프가 띄운 직후 Desk가 꺼진다 | 코어는 배정한 시도를 다시 띄우지 않는다 | `progress_loop_restart_no_second_worker` · W7 |
 | 13 | 두 Desk 창이 같은 run을 민다 | 코어의 run lock에서 하나만 이긴다 | `progress_loop_concurrent_single_launch` · W7 |
-| 14 | 진행 루프가 붙인 run의 `continue`를 부른다 | `managed`로 기록된 run만 대상이다 | `progress_loop_ignores_attached_runs` · W7 |
+| 14 | 진행 루프가 붙인 run의 `continue`를 부르거나, 붙이기 루프가 관리형 run에 붙는다 | 둘 다 board의 `worker.path`로 가른다 | `progress_loop_ignores_attached_runs` · W7 |
 | 15 | board의 argv에 `--approve`가 섞인다 | 허용한 두 모양이 아니면 부르지 않는다 | `progress_loop_rejects_unknown_argv` · W7 |
 | 16 | 가격 없는 run 둘이 화면과 공장에서 동시에 시작한다 | 같은 예약표에서 한 트랜잭션으로 센다 | `unpriced_runs_cap_is_atomic` · W8 |
-| 17 | 한 run에 가격 없는 호출과 읽기 실패한 호출이 섞인다 | 호출마다 가른다. 읽기 실패가 있으면 멈춘다 | `unexpected_missing_usd_still_holds` · W8 |
+| 17 | 가격 없는 관리형 run에서 리뷰어의 USD도 비거나, 붙인 세션의 USD가 빈다 | 면제는 예약이 있는 run의 관리형 작업자 호출뿐이다. 나머지는 멈춘다 | `unexpected_missing_usd_still_holds` · W8 |
 | 18 | 실측 기록을 다른 Mac에 복사한다 | 기계 id 해시가 다르다 | `measurement_receipt_is_host_bound` · W4 |
 | 19 | A 프로젝트는 새 `af`, B는 옛 `af`다 | 프로젝트별 답이 다르다. 스냅숏은 둘에 같은 값만 준다 | `coding_workers_answer_is_per_project` · W1 |
 | 20 | 프로바이더 기록이 없는 옛 run이 진행 중이다 | 멈추지 않고 이어 간다. 안내를 보인다 | `unrecorded_run_keeps_running_with_notice` · N1 |
 | 21 | 프로젝트 기본값이 비어 있다 | 전역 기본값을 쓴다 | `null_project_default_uses_global` · N1 |
 | 22 | 숫자가 없는 새 모델 이름 | 조회 목록의 정식 id면 받는다 | `listed_model_id_without_digit_is_accepted` · W1, W2 |
 | 23 | 능력이 풀렸다 막혔다 해서 알림이 쌓인다 | 키가 같으면 한 건이다 | `worker_refusal_inbox_deduped` · N1 |
+| 24 | 시작한 다음 날 작업 턴이 뜬다 | 예약의 열쇠에 날짜가 없다. 다시 세지 않고 막지도 않는다 | `reservation_survives_midnight` · W8 |
+| 25 | 금액 없는 run을 터미널에서 시작한다 | 진행 루프는 작업 턴을 띄우지 않는다. 비용도 면제되지 않는다 | `terminal_unpriced_run_is_not_driven` · W7 |
+| 26 | 면제된 run 때문에 다른 run의 일일 예산이 꺼진다 | `known_usd`로 계속 판정한다 | `exempt_null_keeps_daily_budget` · W8 |
+| 27 | 1회차만 통과하고 실측을 멈춘다 | 필요한 회차가 모두 통과해야 참이다 | `incomplete_measurement_is_not_measured` · W4 |
+| 28 | 관리형 run이 plan을 기다리는데 board가 조용하다 | `controller`와 `continue` argv를 낸다 | `managed_plan_turn_is_controller` · W5, W7 |
+| 29 | 사람이 승인하기 전에 `spec_check`에 닿는다 | plan으로 되돌리지 않고 사람을 기다린다 | `unmet_item_waits_for_human` · W5 |
+| 30 | `orchestrate` run을 붙이기 루프가 건너뛰어 plan을 쓸 세션이 없다 | 그 구성의 `path`는 `attached`다 | `fan_out_run_still_attaches` · W2 |
+| 31 | 실행 파일은 같은데 능력이 달라졌다 | 띄운 뒤 첫 프롬프트 전에 비교하고 닫는다 | `capability_digest_mismatch_sends_nothing` · W4 |
+| 32 | 약관을 확인하지 않고 공장에서 연다 | 근거 없는 `Supported`는 적을 수 없다. 기록이 빈칸이면 여는 PR이 막힌다 | `unattended_start_requires_terms_record` · W12b, W13 |
 
 ## 9. 슬라이스
 
@@ -352,22 +375,23 @@ ADR-0028을 그대로 지킨다. 수정하지 않은 공식 `agy acp`만 쓴다.
 | N1 | Desk · `af-desk-server` | 공장의 말없는 대체 제거, `workerRefusal`, 재시도의 프로바이더 고정 | 없음 | S |
 | N2 | Desk · `desk-gpui` | Mac 시작 창의 말없는 대체 제거 | 없음 | S |
 | W1 | Desk · `af-desk-server` | 등록부의 `coding` 묶음, 선택 함수, 스냅숏과 프로젝트별 답 | N1, `#2587` | L |
-| W2 | 코어 | `af providers --json`, `afdesk/10`, 작업자·비용 기록, 모델 없는 시작, 이름 비교 제거 | 없음 | L |
+| W2 | 코어 | `af providers --json`, `afdesk/10`, 작업자·비용 기록과 board의 `worker`, 모델 없는 시작, 이름 비교 제거 | 없음 | L |
 | W3 | 코어 | `af tools resolve --provider <id>=<경로>` | W2 | S |
 | W4 | 코어 | 관리형 ACP 배선, 재는 문과 실측 기록. 켜짐은 `false` | W3 | L |
-| W5 | 코어 | 모델 없는 준비 단계 | W2 | M |
+| W5 | 코어 | 모델 없는 준비 단계와 board의 `controller` 조건 | W2 | M |
 | W6 | 코어 | 적합성 시험 묶음 | W4, W5 | M |
 | W7 | Desk · `af-desk-server` | 진행 루프 | W1, W2, W8 | M |
 | W8 | Desk · `af-desk-server` | `dailyUnpricedRuns`와 예약표 | W1, W2, `#2562` | M |
 | W9 | Desk · Web | 서버 답으로 고르고 이유를 보이기 | W1, W8 | M |
 | W10 | Desk · `desk-gpui` | 같은 것 | W1, W8, N2 | M |
 | W11 | 소유자 | agy 실측 3회. W4의 재는 문을 쓴다 | W6, 승인 | 기록 |
-| W12 | 코어 | 명세의 agy `enabled`를 켠다 | W11 | S |
-| W13 | Desk · `af-desk-server`, 계약 | 계약 §53.9의 교체 문구 반영과 여는 여정 시험 | W7–W10, W12, §10의 남은 결정 | S |
+| W12 | 코어 | 명세의 agy `enabled`를 켠다. `unattended_start`는 `none`으로 둔다 | W11 | S |
+| W12b | 코어 | 명세의 agy `unattended_start`를 `factory_issue`로 바꾼다 | W12, ADR-0028 §2.5의 약관 확인 기록 | S |
+| W13 | Desk · `af-desk-server`, 계약 | 계약 §53.9의 교체 문구 반영, `factory_issue` 켜기, 여는 여정 시험 | W7–W10, W12b, ADR-0028 §2.5의 약관 확인 기록 | S |
 
 - N1, N2, W2는 지금 시작할 수 있다.
 - W11은 W12를 기다리지 않는다. 재는 문이 켜짐 검사를 건너뛰기 때문이다.
-- agy 노트의 A-W1·A-W2·A-W3은 W3·W4·W12가, D-C0b·D-C1은 W13이 대신한다.
+- agy 노트의 A-W1·A-W2·A-W3은 W3·W4·W12·W12b가, D-C0b·D-C1은 W13이 대신한다.
 - 모바일 이슈는 없다. 기존 INBOX가 이 알림을 바르게 보이는지는 N1의 수락 조건이다.
 
 ### Class A/B와 Unship
@@ -380,31 +404,29 @@ ADR-0028을 그대로 지킨다. 수정하지 않은 공식 `agy acp`만 쓴다.
 | B | 진행 루프 | 코어가 제어기 단계를 스스로 이어 가면 지운다 |
 | B | `legacy_core`, `unrecorded_worker` | 지원하는 kit가 모두 `afdesk/10`을 내고 기록 없는 진행 중 run이 0이면 지운다 |
 
-`AFDESK_B_OFF=1`이면 진행 루프가 돌지 않고 한도는 `0`으로 본다. 붙이기와 지금 되는 관리형 시작은 그대로다. 관리형 run은 사람이 터미널에서 `af continue`로 민다. 준비 단계는 코어의 동작이라 이 변수를 읽지 않는다.
+`AFDESK_B_OFF=1`이면 진행 루프가 돌지 않고 한도는 `0`으로 본다. 붙이기와 지금 되는 관리형 시작은 그대로다. 관리형 run은 사람이 터미널에서 board의 명령으로 잇는다. 준비 단계는 코어의 동작이라 이 변수를 읽지 않는다.
 
 ## 10. 소유자 결정
 
-### 닫힘 (2026-12-22)
+모두 2026-12-22에 정해졌다.
 
 | # | 질문 | 결정 |
 |---|---|---|
 | 1 | 금액을 모르는 run의 하루 허용 횟수 기본값 | `0` |
 | 2 | agy 버전이 바뀌면 다시 실측할까 | 능력이 같으면 §6의 1회차 1회, 다르면 12회(M-11·M-12·M-13 각 3회와 §6의 3회). **실제 호출 묶음마다 소유자 승인이 따로 필요하다** |
 | 3 | 다른 컴퓨터도 열까 | 필요할 때 한 대씩 연다. 그전에는 `host_not_measured`다 |
+| 4 | 공장이 agy를 시작해도 되는가 | 좁게 연다: 소유자의 컴퓨터에서, 자동 실행을 켠 프로젝트의, 신뢰 규칙을 통과한 이슈만. **전제: 무인 사용 약관을 확인하고 결과를 ADR-0028 §2.5에 적는다. 그전에는 닫아 둔다** |
 
-### 남음
+고르지 않은 4번의 다른 답은 "사람이 직접 시작한 것만"이었다. agy를 공장에서 쓰겠다는 결정과 맞지 않는다. 약관이 무인 사용을 금지하면 이 답으로 돌아간다.
 
-| # | 질문 | 선택지 | 권고 |
-|---|---|---|---|
-| 4 | 공장과 진행 루프가 agy를 시작해도 되는가. 지금 ADR-0028 T4 (5)는 막는다 | (가) 그대로 둔다: agy는 사람이 직접 시작하고 직접 이어 가는 run만 한다. 공장에서는 못 쓴다. (나) 좁게 넓힌다: 소유자의 컴퓨터에서, 소유자가 자동 실행을 켠 프로젝트의, 신뢰 규칙을 통과한 이슈만 소유자의 실행으로 본다. GitHub CI와 다른 사람의 이슈는 계속 거절한다 | **(나).** 소유자 결정 "agy도 써야 한다"를 채우는 유일한 길이다. 위험은 약관 해석이다. 약관이 무인 실행을 허용하는지는 확인하지 않았다. 승인하면 ADR-0028 T4를 먼저 고친다 |
-
-4번이 정해지기 전에도 N1–W12는 진행할 수 있다. **W13의 agy 개방만 막힌다.**
+4번의 약관 확인 전에도 N1–W12는 진행할 수 있다. **W12b와 W13만 막힌다.** 코어와 Desk가 둘 다 막으므로 한쪽만 바꿔서는 열리지 않는다.
 
 ## 11. 미확인
 
+- `[미확인]` **약관이 사람 없는 자동 시작을 허용하는지.** W13의 전제 조건이다(ADR-0028 §2.5).
+- `[미확인]` `#2070` 때의 agy 실행 파일이 지금 설치된 것과 같은지. 다르면 첫 실측은 12회다.
 - `[미확인]` `#2587`의 최종 형식 이름. 아직 병합되지 않았다.
-- `[미확인]` 준비 단계의 SPEC이 어떤 run 구성에서 추가 승인을 기다리는지. W5의 수락 조건으로 둔다.
 - `[미확인]` Linux Landlock에서의 agy 동작.
 - `[미확인]` 코어 CI의 Linux 러너가 Landlock ABI 6을 주는지. macOS 러너는 Seatbelt 시험을 이미 돌린다(`agentflow-core:.github/workflows/ci.yml:157`).
-- `[미확인]` 붙이기 codex가 USD를 남기는지. 이 설계는 그 동작을 바꾸지 않는다.
+- `[미확인]` 붙이기 codex가 USD를 남기는지. 비어 있으면 지금처럼 공장이 멈춘다. 면제 대상이 아니다.
 - 코어 설계 문서에 `#2070`의 3/3 결과가 아직 없다. 계약 §3.4가 요구하므로 W4 전에 기록해야 한다.
