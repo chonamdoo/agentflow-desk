@@ -87,7 +87,7 @@ export function useSessionBrowser(sessionId: string): SessionBrowser {
   }, []);
 
   useEffect(() => {
-    if (generation < 0) return;
+    void generation;
     const ch = client.browser.openChannel(sessionId);
     setChannel(ch);
     setOpen(null);

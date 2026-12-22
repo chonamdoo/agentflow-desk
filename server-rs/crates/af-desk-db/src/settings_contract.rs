@@ -707,7 +707,7 @@ fn validate_notifications_contract(val: &Value) -> Result<(), DbError> {
 
 fn validate_factory_contract(val: &Value) -> Result<(), DbError> {
     let obj = require_object(val, "factory")?;
-    for key in ["enabled", "killSwitch"] {
+    for key in ["enabled", "lessonsAutoInject", "killSwitch"] {
         if obj.get(key).is_some_and(|v| !v.is_boolean()) {
             return Err(invalid_patch(format!("factory.{key} must be a boolean")));
         }
@@ -1705,8 +1705,10 @@ pub(crate) fn sanitize_settings_contract_for_read(settings: &mut Value) {
     if let Some(factory) = root.get_mut("factory")
         && let Some(obj) = factory.as_object_mut()
     {
-        if obj.get("enabled").is_some_and(|v| !v.is_boolean()) {
-            obj.remove("enabled");
+        for key in ["enabled", "lessonsAutoInject"] {
+            if obj.get(key).is_some_and(|v| !v.is_boolean()) {
+                obj.remove(key);
+            }
         }
     }
     if let Some(wt) = root.get_mut("worktrees") {
