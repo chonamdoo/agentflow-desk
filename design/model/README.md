@@ -498,7 +498,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin completion_che
 
 ## Desk 서버의 판 전환과 자동 복귀 모델 (`server_release_model`, #2575)
 
-`CONTRACTS.md` §23.1의 배포 하나와 그 뒤 사람의 조작 하나를 검사한다. 새 판의 DB 변경은 셋이다: 없음, 마이그레이션 있음, 마이그레이션 없이 구조만 바뀜. 단계마다 `hostctl` 종료(1회)와 재부팅(2회), 서버 재시작(1회), 확인과 멈춤 사이에 시작된 run, 포트를 잡은 다른 프로세스, 백업 뒤 이전 판의 쓰기를 탐색한다.
+`CONTRACTS.md` §23.1의 배포, `rollback`, 복원을 이어서 검사한다. 판은 넷이고 v1에서 시작한다. 사람은 더 새 판을 올리거나, 되돌리거나, 멈춤에서 복원한다. 판마다 DB 변경은 셋 중 하나다: 없음, 마이그레이션 있음, 마이그레이션 없이 구조만 바뀜. 단계마다 `hostctl` 종료(1회), 서버 재시작(1회), 멈추지 않는 서버(1회), 확인과 멈춤 사이에 시작된 run, 포트를 잡은 다른 프로세스, 백업 뒤 앞 판의 쓰기를 탐색한다. 범위는 둘이다: 사람의 조작 3번과 재부팅 1번, 조작 2번과 재부팅 2번.
 
 ```sh
 cargo run --release --manifest-path design/model/Cargo.toml --bin server_release_model
@@ -507,24 +507,27 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin server_release
 
 | 성질 | 뜻 | 변이 |
 |---|---|---|
-| `D1` | 이전 판은 구조가 바뀐 DB를 열지 않는다 | `MutStartBeforeIntent`, `MutRecoverTreatsStartingAsCancel`, `MutRollbackSkipsDbCheck`, `MutRollbackChecksDbBeforeStop`, `MutFixCancelStartsBase` |
+| `D1` | 옛 판은 더 새 판이 바꾼 DB를 열지 않는다 | `MutRollbackSkipsDbCheck`, `MutRollbackChecksDbBeforeStop`, `MutFallbackKeepsOldRelease`, `MutFixRefreshesChangedDb`, `MutDeployOlderRelease`, `MutReturningBeforeRestore` |
 | `M1` | 마이그레이션이 있거나 구조가 바뀌면 자동 복귀하지 않는다 | `MutIgnoreSchemaDiff`, `MutIgnoreMigrationList` |
-| `P1` | 서버 프로세스는 하나다 | `MutSkipStopWait` |
-| `S1` | 끝난 배포는 판 하나를 고르거나, 멈춤이면 서버가 없다 | `MutNoHold`, `MutHaltWithoutHold` |
-| `R1` | 자동 복귀는 배포당 한 번이고 `rollback` 뒤에는 없다 | `MutReturnTwice`, `MutReturnAfterRollback` |
+| `P1` | 서버 프로세스는 하나다 | `MutSkipStopWait`, `MutTrustUnprovedStop` |
+| `S1` | 끝난 배포는 판 하나를 고르거나, 멈춤이면 새로 뜨는 서버가 없다 | `MutStartBeforeIntent`, `MutRecoverTreatsStartingAsCancel`, `MutCancelFromHaltedStarts`, `MutNoHold`, `MutHaltWithoutHold` |
+| `R1` | 자동 복귀는 배포당 한 번이다 | `MutReturnTwice` |
+| `R2` | 자동 복귀는 배포 직전에 고른 판으로 간다 | `MutFallbackNotUpdated` |
 | `K1` | DB 복원은 사람만 한다 | `MutAutoRestoreDb` |
-| `C1` | 고른 판의 같은 프로세스가 답한 것만 센다 | `MutCountAcrossRestarts`, `MutAcceptForeignAnswer` |
+| `C1` | `verified`는 고른 판의 같은 프로세스가 답했다는 뜻이다 | `MutCountAcrossRestarts`, `MutAcceptForeignAnswer`, `MutCancelAlwaysVerified` |
 | `H1` | `boot-hold`에서는 확정하지 않는다 | `MutConfirmInBootHold` |
+| `H2` | 복원한 DB는 `boot-hold`에서 처음 열린다 | `MutBootHoldAfterRestore`, `MutResumeIgnoresLock` |
 | `W1` | 멈춘 뒤 다시 센 run이 있으면 판을 바꾸지 않는다 | `MutSkipRunRecheck` |
 | `B1` | 백업 뒤에만 새 판을 띄운다 | `MutSkipBackup` |
-| `B2` | 복원해도 이전 판이 쓴 데이터를 잃지 않는다 | `MutBackupBeforeStop`, `MutRestoreUnchangedDb` |
+| `B2` | 복원해도 앞 판이 쓴 데이터를 잃지 않는다 | `MutBackupBeforeStop`, `MutReturnKeepsBackup` |
+| `B3` | 확정한 뒤에는 복원하지 않는다 | `MutRestoreAfterConfirm` |
 | `L1` | 배포는 언젠가 끝난다 | `MutNoRecover` |
-| `L2` | 끝나면 고른 판이 돈다 | 정상 설계에서만 검사한다. 전용 변이는 없다 |
+| `L2` | 끝나면 고른 판이 돈다 | `MutForgetStart` |
 
 모두 막는 장치도 걸러 낸다. `MutNeverReturn`, `MutNeverConfirm`, `MutRefuseEveryRollback`은 각각 자동 복귀, 확정, 사람의 `rollback`에 도달하지 못해 검출된다.
 
-- **검증 결과 (`server_release_output.txt`)**: 12,171상태·29,492전이, 반례 0, 순환 0, 도달 가능성 17/17, 변이 검출 24/24.
-- **모델이 말하지 않는 것**: `fsync`와 `rename`의 내구성, systemd의 조건 검사, 구조 지문 계산, 값 형식만 바뀐 데이터, 묶음 검사, 120초라는 값. 백업 뒤 새 판이 쓴 데이터는 복원하면 사라지며 모델은 이를 허용한다. `#2576`의 시험이 나머지를 검증한다.
+- **검증 결과 (`server_release_output.txt`)**: 조작 3번 3,101,059상태·7,956,204전이, 재부팅 2번 648,595상태·1,662,477전이. 반례 0, 순환 0, 도달 가능성 22/22, 변이 검출 34/34.
+- **모델이 말하지 않는 것**: `fsync`와 `rename`의 내구성, systemd의 조건 검사, 구조 지문 계산, 처음 쓸 때 생기는 표, 값 형식만 바뀐 데이터, 묶음 검사와 `buildNumber`의 정확성, `unknown_migration`, 복원 뒤의 지문 재비교, 120초라는 값. 백업 뒤 새 판이 쓴 데이터는 복원하면 사라지며 모델은 이를 허용한다. `#2576`의 시험이 나머지를 검증한다.
 - **구현 동기화 상태**: `sync_commit`은 구현 전 기준점이다. `#2576` 병합 뒤 일치를 확인한 SHA와 새 심볼로 갱신한다.
 
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
@@ -562,7 +565,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `workflow_predicate_model` | `bf56d0b5d` | #2332 (#2323, M15) B안 구현 전 기준점(#2333–#2335 병합 후 일치 검증 SHA로 `sync_commit`을 갱신). `workflow_predicate_output.txt`: 작성·조회 1,280개(유효 180·거절 1,100·불일치 0), 실행 728개(입력 오류 128·불일치 0), 구조 거절 10/10·허용 3/3, 정상 설계 반례 0, 역변이 10/10 검출(`P1`–`P10`). |
 | `direct_api_call_model` | `7476c46bd` | #2418 직접 API 호출별 재판정·정수 `micro_usd` 단일 올림·`(bot_id, turn_id, call_index)` 예약·정산·`budget_locked`·`UNKNOWN_OUTCOME` 보존(v1 런타임 `RELEASED`=`NeverAttempted`만 허용)·재시작 복구·턴 고정값(`key_gen`, `binding_gen`, `estop_epoch`)·표지 분리·루프백 시험 경계 구현 전 기준점(#2419–#2421 병합 후 일치 검증 SHA로 `sync_commit`을 갱신). `direct_api_call_output.txt`: 정수 산술 반례 0·변이 5/5, 상태 기계 6,282상태·22,862전이·반례 0·변이 25/25 검출. |
 | `completion_check_model` | `3f39b2320` | #2525 (`ADR-0038`). 완료 검사 연쇄의 구현 전 기준점(#2526 병합 후 일치 검증 SHA로 `sync_commit`을 갱신). `completion_check_output.txt`: 757,521상태·1,730,880전이·반례 0·순환 0·도달 가능성 29/29·변이 38/38. |
-| `server_release_model` | `0fd53b98f` | #2575. 구현 전 기준점(`#2576` 병합 뒤 갱신). `server_release_output.txt`: 12,171상태·29,492전이·반례 0·순환 0·도달 가능성 17/17·변이 24/24. |
+| `server_release_model` | `10cd4e14d` | #2575. 구현 전 기준점(`#2576` 병합 뒤 갱신). `server_release_output.txt`: 3,101,059상태·7,956,204전이와 648,595상태·1,662,477전이·반례 0·순환 0·도달 가능성 22/22·변이 34/34. |
 
 ## Rust 모델(pstack) 작성·유지 절차
 
