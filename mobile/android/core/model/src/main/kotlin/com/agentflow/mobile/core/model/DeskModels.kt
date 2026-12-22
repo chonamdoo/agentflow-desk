@@ -907,6 +907,8 @@ data class RegisteredProject(
     val sideChats: ImmutableList<ProjectSessionSummary> = persistentListOf(),
 )
 
+enum class MessageDelivery { SENT, QUEUED, HELD, DROPPED }
+
 @Immutable
 data class ProjectSessionMessage(
     val messageId: String,
@@ -918,10 +920,16 @@ data class ProjectSessionMessage(
     val genuiBlocks: ImmutableList<GenUiGateResult> = persistentListOf(),
     val renderedFenceIndices: ImmutableList<Int> = persistentListOf(),
     val userQuestion: SessionUserQuestion? = null,
+    val delivery: MessageDelivery = MessageDelivery.SENT,
+    val typedText: String = "",
+    val hasAttachments: Boolean = false,
 ) {
     val displayContent: String
         get() = InlineA2UiFences.strip(content, renderedFenceIndices)
 }
+
+val List<ProjectSessionMessage>.lastSent: ProjectSessionMessage?
+    get() = lastOrNull { it.delivery == MessageDelivery.SENT }
 
 data class InlineA2UiFence(val index: Int, val json: String, val firstLine: Int, val lastLine: Int)
 

@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.lastSent
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.SideChatRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -136,7 +137,7 @@ class SideChatViewModel @Inject constructor(
                     return@launch
                 }
                 val active = detail.session.isActiveTurn
-                val waiting = detail.messages.lastOrNull()?.role == BotChatRole.USER
+                val waiting = detail.messages.lastSent?.role == BotChatRole.USER
                 unanswered = if (!active && waiting) unanswered + 1 else 0
                 val gaveUp = unanswered > UNANSWERED_LIMIT
                 val answering = active || (waiting && !gaveUp)

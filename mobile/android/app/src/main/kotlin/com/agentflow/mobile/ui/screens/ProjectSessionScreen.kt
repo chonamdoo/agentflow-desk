@@ -63,9 +63,11 @@ import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.GenUiAllowedKind
+import com.agentflow.mobile.core.model.MessageDelivery
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.core.model.lastSent
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.ui.components.AskAside
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
@@ -80,6 +82,7 @@ import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.SessionParityUiState
 import com.agentflow.mobile.viewmodel.SessionWorkItemsActions
 import com.agentflow.mobile.viewmodel.canBeQuoted
+import com.agentflow.mobile.viewmodel.canReturnToDraft
 
 internal enum class ProjectSessionComposerLockReason {
     ESTOP,
@@ -155,6 +158,7 @@ internal fun ProjectSessionScreen(
     headerStatus: (@Composable () -> Unit)? = null,
     sideChat: SideChatUi? = null,
     onQuoteAnswer: ((messageId: String) -> Unit)? = null,
+    onReturnToDraft: ((messageId: String) -> Unit)? = null,
     usageLimit: UsageLimitUi? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -372,6 +376,7 @@ internal fun ProjectSessionScreen(
                     }
                 }
             }
+            val lastSentId = state.messages.lastSent?.messageId
             items(state.messages.size, key = { state.messages[it].messageId }) { index ->
                 val userQuestion = state.messages[index].userQuestion
                 if (userQuestion != null) {
@@ -394,13 +399,14 @@ internal fun ProjectSessionScreen(
                 }
                 SessionMessageRow(
                     state.messages[index],
-                    onChoiceSubmit = if (canSendRole && index == state.messages.lastIndex && state.canSubmitChoice) onChoiceSelected else null,
+                    onChoiceSubmit = if (canSendRole && state.messages[index].messageId == lastSentId && state.canSubmitChoice) onChoiceSelected else null,
                     onQuote = onQuoteAnswer?.takeIf {
                         canSendRole && session?.isArchived != true && !state.isSending && state.messages[index].canBeQuoted
                     },
                     askAside = askAside,
                     provider = session?.provider,
-                    usageLimit = usageLimit.takeIf { index == state.messages.lastIndex && !isTurnActive && !state.isSending },
+                    usageLimit = usageLimit.takeIf { state.messages[index].messageId == lastSentId && !isTurnActive && !state.isSending },
+                    onReturnToDraft = onReturnToDraft?.takeIf { canSendRole && !state.isSending && state.messages[index].canReturnToDraft },
                 )
             }
             if (state.isSending) {
@@ -440,7 +446,7 @@ internal fun ProjectSessionScreen(
                 }
             } else if (isTurnActive) {
                 item(key = "active-turn-indicator") {
-                    val fallbackStartMs = remember(state.sessionId, state.messages.size) {
+                    val fallbackStartMs = remember(state.sessionId, lastSentId) {
                         System.currentTimeMillis()
                     }
                     val turnStartMs = state.turnStartedAtEpochMs ?: fallbackStartMs
@@ -633,6 +639,17 @@ internal fun ProjectSessionScreen(
     }
 }
 
+private fun unsentNotice(message: ProjectSessionMessage): String? = when (message.delivery) {
+    MessageDelivery.SENT -> null
+    MessageDelivery.QUEUED -> "답변이 끝나면 이어서 볼게요"
+    MessageDelivery.HELD -> "아직 보내지 않았어요"
+    MessageDelivery.DROPPED -> if (message.hasAttachments) {
+        "보내지 않은 말이에요. 첨부는 다시 골라 주세요."
+    } else {
+        "보내지 않은 말이에요."
+    }
+}
+
 @Composable
 internal fun SessionMessageRow(
     message: ProjectSessionMessage,
@@ -641,14 +658,16 @@ internal fun SessionMessageRow(
     askAside: AskAside? = null,
     provider: String? = null,
     usageLimit: UsageLimitUi? = null,
+    onReturnToDraft: ((messageId: String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     when {
         message.role == BotChatRole.USER -> {
             val bubbleShape = RoundedCornerShape(AgentFlowRadius.xl)
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
                 Box(
                     modifier = Modifier
@@ -669,6 +688,21 @@ internal fun SessionMessageRow(
                             color = tokens.fg,
                         )
                     }
+                }
+                unsentNotice(message)?.let { notice ->
+                    Text(
+                        text = notice,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.fg3,
+                        modifier = Modifier.testTag("message-unsent-${message.messageId}"),
+                    )
+                }
+                if (onReturnToDraft != null) {
+                    SecondaryActionButton(
+                        label = "입력창에 넣기",
+                        onClick = { onReturnToDraft(message.messageId) },
+                        modifier = Modifier.testTag("message-return-${message.messageId}"),
+                    )
                 }
             }
         }

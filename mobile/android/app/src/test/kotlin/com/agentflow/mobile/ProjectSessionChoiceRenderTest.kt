@@ -16,6 +16,7 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasSetTextAction
@@ -31,6 +32,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.GenUiGateResult
+import com.agentflow.mobile.core.model.MessageDelivery
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
@@ -285,6 +287,7 @@ class ProjectSessionChoiceRenderTest {
         submitted: MutableList<String>,
         scope: String = MobileScope.MOBILE_STANDARD.wire,
         onQuoteAnswer: ((String) -> Unit)? = null,
+        onReturnToDraft: ((String) -> Unit)? = null,
     ) {
         composeRule.setContent {
             AgentFlowTheme(darkTheme = false) {
@@ -293,6 +296,7 @@ class ProjectSessionChoiceRenderTest {
                         state = state(),
                         scope = scope,
                         onQuoteAnswer = onQuoteAnswer,
+                        onReturnToDraft = onReturnToDraft,
                         estopActive = false,
                         hostMode = HostMode.NORMAL,
                         onEditInput = {},
@@ -337,6 +341,46 @@ class ProjectSessionChoiceRenderTest {
         state = screenState("archived", messages)
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("answer-more-a1").assertDoesNotExist()
+    }
+
+    private val unsentMessages = listOf(
+        ProjectSessionMessage("u1", BotChatRole.USER, "보낸 말", typedText = "보낸 말"),
+        ProjectSessionMessage("u2", BotChatRole.USER, "못 보낸 말", delivery = MessageDelivery.DROPPED, typedText = "못 보낸 말"),
+        ProjectSessionMessage("u3", BotChatRole.USER, "첨부 파일: a.png", delivery = MessageDelivery.DROPPED, hasAttachments = true),
+        ProjectSessionMessage("u4", BotChatRole.USER, "보관할 때 남은 말", delivery = MessageDelivery.HELD, typedText = "보관할 때 남은 말"),
+        ProjectSessionMessage("u5", BotChatRole.USER, "줄 선 말", delivery = MessageDelivery.QUEUED, typedText = "줄 선 말"),
+    )
+
+    @Test
+    fun onlyAnUnsentMessageOffersToReturnToTheComposer() {
+        val returned = mutableListOf<String>()
+        setScreen({ screenState("running", unsentMessages) }, mutableListOf(), onReturnToDraft = { returned += it })
+
+        composeRule.onNodeWithTag("message-unsent-u1").assertDoesNotExist()
+        composeRule.onNodeWithTag("message-unsent-u2").assertTextEquals("보내지 않은 말이에요.")
+        composeRule.onNodeWithTag("message-unsent-u3").assertTextEquals("보내지 않은 말이에요. 첨부는 다시 골라 주세요.")
+        composeRule.onNodeWithTag("message-unsent-u4").assertTextEquals("아직 보내지 않았어요")
+        composeRule.onNodeWithTag("message-unsent-u5").assertTextEquals("답변이 끝나면 이어서 볼게요")
+        composeRule.onAllNodesWithText("입력창에 넣기").assertCountEquals(1)
+        composeRule.onNodeWithTag("message-return-u2").performScrollTo().assertHeightIsAtLeast(44.dp).performClick()
+        assertEquals(listOf("u2"), returned)
+    }
+
+    @Test
+    fun aReadOnlyPhoneSeesTheUnsentNoticeWithoutTheButton() {
+        setScreen({ screenState("idle", unsentMessages) }, mutableListOf(), MobileScope.MOBILE_READONLY.wire, onReturnToDraft = {})
+        composeRule.onNodeWithTag("message-unsent-u2").assertExists()
+        composeRule.onAllNodesWithText("입력창에 넣기").assertCountEquals(0)
+    }
+
+    @Test
+    fun anUnsentMessageDoesNotCloseTheLastAnswersChoice() {
+        val submitted = mutableListOf<String>()
+        val messages = listOf(assistantMessage(), ProjectSessionMessage("u2", BotChatRole.USER, "못 보낸 말", delivery = MessageDelivery.DROPPED))
+        setScreen({ screenState("idle", messages) }, submitted)
+        optionNode("안 A").performScrollTo().performClick()
+        composeRule.onNodeWithText("선택").performScrollTo().assertIsEnabled().performClick()
+        assertEquals(listOf("안 A"), submitted)
     }
 
     @Test

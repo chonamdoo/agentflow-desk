@@ -13,6 +13,7 @@ import com.agentflow.mobile.core.model.ConversationRecallContract
 import com.agentflow.mobile.core.model.ConversationRecallPolicy
 import com.agentflow.mobile.core.model.CreateSessionWorkItemRequest
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.model.MessageDelivery
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.OwnerItemSource
 import com.agentflow.mobile.core.model.OwnerTranscriptSearchHit
@@ -35,6 +36,7 @@ import com.agentflow.mobile.core.model.StarterIssueRevalidationStatus
 import com.agentflow.mobile.core.model.StarterIssuesListResult
 import com.agentflow.mobile.core.model.StarterIssuesStatus
 import com.agentflow.mobile.core.model.TransitionSessionWorkItemRequest
+import com.agentflow.mobile.core.model.lastSent
 import com.agentflow.mobile.domain.mvi.ComposerDraftSnapshot
 import com.agentflow.mobile.domain.recall.ConversationRecallRepository
 import com.agentflow.mobile.domain.repository.ConversationUnavailableException
@@ -176,11 +178,11 @@ data class ProjectSessionUiState(
 ) {
     val canSubmitChoice: Boolean
         get() = !isSending &&
-            messages.lastOrNull()?.messageId != submittedChoiceMessageId &&
+            messages.lastSent?.messageId != submittedChoiceMessageId &&
             session?.isActiveTurn != true &&
             session?.isArchived != true &&
             liveProgressLabel.isNullOrBlank() &&
-            messages.lastOrNull()?.role == BotChatRole.ASSISTANT
+            messages.lastSent?.role == BotChatRole.ASSISTANT
 }
 
 internal val ProjectSessionMessage.canBeQuoted: Boolean
@@ -192,6 +194,15 @@ internal fun quotedDraft(draft: String, answer: String): String {
     val excerpt = if (length <= MAX_QUOTE_CHARS) text else text.substring(0, text.offsetByCodePoints(0, MAX_QUOTE_CHARS)).trimEnd() + "…"
     val quote = excerpt.lines().filter { it.isNotBlank() }.joinToString("\n") { "> ${it.trimEnd()}" }
     return listOf(draft.trimEnd(), quote).filter { it.isNotEmpty() }.joinToString("\n\n") + "\n\n"
+}
+
+internal val ProjectSessionMessage.canReturnToDraft: Boolean
+    get() = delivery == MessageDelivery.DROPPED && typedText.isNotBlank()
+
+internal fun returnedDraft(draft: String, unsent: String): String = when {
+    draft.isBlank() -> unsent
+    draft.trimEnd() == unsent || draft.trimEnd().endsWith("\n$unsent") -> draft
+    else -> "${draft.trimEnd()}\n$unsent"
 }
 
 private const val MAX_QUOTE_CHARS = 280
@@ -831,7 +842,17 @@ class ProjectSessionViewModel internal constructor(
     fun quoteAnswer(messageId: String) {
         val current = mutableState.value
         val answer = current.messages.firstOrNull { it.messageId == messageId && it.canBeQuoted } ?: return
-        editInput(quotedDraft(current.inputText, answer.displayContent))
+        editDraftAtEnd(quotedDraft(current.inputText, answer.displayContent))
+    }
+
+    fun returnToDraft(messageId: String) {
+        val current = mutableState.value
+        val unsent = current.messages.firstOrNull { it.messageId == messageId && it.canReturnToDraft } ?: return
+        editDraftAtEnd(returnedDraft(current.inputText, unsent.typedText))
+    }
+
+    private fun editDraftAtEnd(text: String) {
+        editInput(text)
         mutableState.value = mutableState.value.let {
             it.copy(starter = it.starter.copy(cursorToEndRevision = it.starter.cursorToEndRevision + 1))
         }
@@ -2763,7 +2784,7 @@ class ProjectSessionViewModel internal constructor(
 
     fun submitChoice(optionText: String) {
         if (!mutableState.value.canSubmitChoice) return
-        send(optionText.trim(), persistentListOf(), preservesDraft = true, choiceMessageId = mutableState.value.messages.lastOrNull()?.messageId)
+        send(optionText.trim(), persistentListOf(), preservesDraft = true, choiceMessageId = mutableState.value.messages.lastSent?.messageId)
     }
 
     private fun send(

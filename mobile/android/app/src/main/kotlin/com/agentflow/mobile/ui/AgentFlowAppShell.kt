@@ -36,11 +36,13 @@ import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.HomeProjectRequestUiState
+import com.agentflow.mobile.core.model.MessageDelivery
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.NotificationProjection
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaResumeAnchor
+import com.agentflow.mobile.core.model.lastSent
 import com.agentflow.mobile.domain.mvi.ConnectionUiEffect
 import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
 import com.agentflow.mobile.domain.mvi.HomeUiState
@@ -948,7 +950,7 @@ fun AgentFlowAppShell(
                         snapshot?.projects.orEmpty().flatMap { it.sideChats }.filter { it.sideChatOf == key.sessionId }.toImmutableList()
                     }
                     val stoppedByLimit = projectSessionState.sessionId == key.sessionId &&
-                        projectSessionState.messages.lastOrNull()?.isUsageLimit == true
+                        projectSessionState.messages.lastSent?.isUsageLimit == true
                     var resumesAfterLimit by remember(homeState.activeHost, key.sessionId) { mutableStateOf<Boolean?>(null) }
                     LaunchedEffect(homeState.activeHost, key.sessionId, stoppedByLimit) {
                         val host = homeState.activeHost
@@ -979,7 +981,7 @@ fun AgentFlowAppShell(
                         conversation = key.sessionId,
                         loaded = sessionSynced && !projectSessionState.isLoading && projectSessionState.errorMessage == null,
                         active = projectSessionState.session?.isActiveTurn == true || projectSessionState.turnStartedAtEpochMs != null,
-                        answer = latestAnswer(projectSessionState.messages, { it.role }) { message ->
+                        answer = latestAnswer(projectSessionState.messages.filter { it.delivery == MessageDelivery.SENT }, { it.role }) { message ->
                             SpokenAnswer(message.messageId, message.displayContent).takeIf { !message.isError }
                         },
                         prefs = prefs,
@@ -998,6 +1000,7 @@ fun AgentFlowAppShell(
                         onSwitchProject = if (chatProjects.isNotEmpty()) ({ switchingProject = true }) else null,
                         headerStatus = chatStatus,
                         onQuoteAnswer = projectSessionViewModel::quoteAnswer,
+                        onReturnToDraft = projectSessionViewModel::returnToDraft,
                         usageLimit = UsageLimitUi(
                             nowMs = nowMs,
                             resetsAtEpochMs = limitResets[key.sessionId],
