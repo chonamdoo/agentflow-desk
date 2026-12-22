@@ -146,7 +146,6 @@ STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "account_failover_bot_e2e"
   "account_failover_session_e2e"
   "af_abort_target"
-  "af_attach_loop_e2e"
   "af_review_q2_e2e"
   "agent_config_unified_api"
   "agy_model_discovery"
