@@ -1,10 +1,26 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { QaEvidenceListResponse, QaEvidenceRecord } from "@codeden/contracts";
+import {
+  QaEvidenceListResponse,
+  QaEvidenceRecord,
+  QaEvidenceSubmitRequest,
+} from "@codeden/contracts";
 import { expect, test } from "@playwright/test";
-import samples from "../../../packages/contracts/test/fixtures/qa-evidence-strict-samples.json";
 import { startE2eServer } from "./support/server";
+
+const samples = JSON.parse(
+  readFileSync(
+    join(
+      import.meta.dirname,
+      "../../../packages/contracts/test/fixtures/qa-evidence-strict-samples.json",
+    ),
+    "utf8",
+  ),
+) as {
+  validSubmitSamples: Record<string, unknown>;
+  invalidSubmitCases: { name: string; payload: unknown }[];
+};
 
 test("real server stores each valid QA evidence layer once and refuses malformed submissions", async ({
   request,
@@ -26,7 +42,8 @@ test("real server stores each valid QA evidence layer once and refuses malformed
     expect((await list()).records).toEqual([]);
 
     const created: QaEvidenceRecord[] = [];
-    for (const [layer, sample] of Object.entries(samples.validSubmitSamples)) {
+    for (const [layer, raw] of Object.entries(samples.validSubmitSamples)) {
+      const sample = QaEvidenceSubmitRequest.parse(raw);
       const artifacts = sample.artifacts.map((artifact) => {
         const bytes = Buffer.from(`evidence for ${artifact.artifactId}`);
         const file = join(server.home, "qa-evidence", artifact.relativePath);
