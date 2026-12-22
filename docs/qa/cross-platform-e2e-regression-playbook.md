@@ -10,10 +10,10 @@
 ## 1. 플랫폼별 E2E 회귀 스위트 (공통 CI 게이트 외)
 
 ```bash
-cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --lib schedule::tests
-cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --lib auth::cds_denied_path_tests
-cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --lib features::af_cli::compositions::tests
-cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server \
+cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --lib schedule::tests
+cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --lib auth::cds_denied_path_tests
+cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --lib features::af_cli::compositions::tests
+cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support \
   --test schedule_calendar --test deep_drill_bot_e2e --test room_runner_e2e \
   --test mobile_pair_e2e --test mobile_bot_chat_tailscale_e2e --test mobile_qa_contract \
   --test host_boot_hold_and_adopt --test security_fs_cors_repairing --test tailscale_serve_pairing \
@@ -22,7 +22,7 @@ cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server \
   --test bot_runtime_4axis_routes --test bot_skill_health_api --test batch4_realtime_cutover \
   --test desk_ux_reliability_wave_b --test oncall_repro_e2e --test qa_browser_cdp \
   --test qa_mobile_local_e2e --test qa_summary_e2e --test runtime_reliability_hardening
-cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features skills-sync --test skills_sync_e2e
+cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features skills-sync,test-support --test skills_sync_e2e
 cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml --tests
 cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml --test pane_layout_audit
 ANDROID_HOME="$HOME/Library/Android/sdk" ./mobile/android/gradlew -p mobile/android \
