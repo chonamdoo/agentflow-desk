@@ -36,7 +36,7 @@ STAGE|6|gate_g1|run_stage_6|Gate G1: Rust release sizes, Rust < Bun/Node bench, 
 STAGE|7|repo_guards|run_stage_7|Rust repo guards|tools/lint-diff.sh
 STAGE|8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|server-rs/Cargo.toml:af-desk-server::provider_conformance+agy_ro_failclosed_e2e+agy_review_home_e2e+agy_multi_login_e2e+bot_resume_reseed_e2e+bot_compaction_source_e2e+bot_write_scope_e2e+af_delegation_and_room_reply_target_e2e+af_delegation_completion_seal+fix_rust_sessions_audit+mcp_codemode_contract_e2e+pm_swarm_home_routing_e2e+pm_swarm_mcp_e2e+room_skill_mcp_e2e+agy_pm_sandbox_e2e+dc3_grounding_wiring_e2e+dc4_session_turn_origin+dc4_decision_metrics_e2e+conversation_recall_cr1_e2e+policy_shadow_e2e+policy_stop_enforce_e2e+policy_provider_model_enforce_e2e+policy_api_e2e+policy_autonomy_enforce_e2e+policy_reject_and_protected_path_e2e+qa_lease_evidence_session_approver_e2e+oncall_repro_class_b_off_claim_e2e+qa_node_report_evidence_real_node_e2e+af_projection_recovery_e2e+response_style_redelivery_e2e+turn_error_retryable_e2e+setup_status_auth_invalidation_e2e+mcp_filesystem_risk_tier_e2e+git_dir_isolation+af_start_model_selection+af_cli_dynamic_capabilities_e2e+usage_af_run_breakdown_e2e+provider_cli_update_e2e+claude_multi_login_e2e+cli_auto_update_e2e+multi_account_session_retention_e2e+c51_todo_subagent_lifecycle+fork_started_by_contract_e2e+bot_upload_redesign_e2e+starter_issues_e2e+c37_usage_unknown_vs_zero_e2e+aborted_run_token_usage_e2e+session_role_policy_e2e+provider_contract_n02_e2e+provider_contract_execution_e2e+room_n02_policy_order_e2e+direct_api_binding_gate_e2e+c48_project_agents_hooks_compaction_e2e+lsp_manager_ls1_e2e+lsp_manager_ls2_e2e+lsp_manager_ls3_e2e+lsp_manager_ls4_e2e+lsp_swarm_advisory_ls8_e2e+incidents_c36_e2e+bot_dashboard_n01_e2e+routine_boundaries_n03_e2e+c53_swarm_parallel_retry_e2e+review_quota_db_adapter+project_materials_e2e+review_entitlement_race+review_round_parallel_merge_gate+lsp_manager_ls7_e2e+personal_connector_read+personal_oauth_lifecycle+personal_gmail_read+personal_workflow_read+personal_chat_read+personal_calendar_availability+personal_management+personal_slack_read+personal_imap_read+personal_browser_read+personal_browser_handoff+personal_device_query+personal_action_approval+personal_calendar_create+personal_reply_send+personal_host_recovery+personal_assistant_e2e+personal_assist_e2e+personal_assist_release_e2e+bot_delete_resend_e2e+codex_multi_login_e2e+provider_headroom_e2e+cache_prefix_hygiene+decision_card_hostile_fixtures+factory_ports_fakes+ui_design_skill_e2e::creating_a_plan_closes_repro_requests+resolve_bot_turn_permission+resolved_permission_for_bot_turn+classify_bot_cwd+classify_executed_cwd+repo_cwd+turn_failover_history+ensure_provider_supports_permission+bot_workspace_write+decision_grounding+session_genui+file_line_check+owner_input+decision_metrics+conversation_grounding+prompt_compaction+routes_batch3::room_summary::tests::+room_runner::tests::summary_+room_runner::tests::shared_transcript_drops_pre_summary+room_runner::tests::repeated_compaction+policy_shadow+classify_cli_turn_error_auth_fixtures+parses_logged_out_claude_2_1_345+routes_personal_assist::tests::+worktree_identity+worktree_retirement+worktree_removal+retire_by_identity
 STAGE|9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|server-rs/Cargo.toml:af-arch-lint,.agent-flow/arch-rules.toml
-STAGE|10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,server-rs/Cargo.toml:af-desk-tools+af-journey-runner+af-policy+af-protocol+af-desk-db+af-vault+af-tamper-verdict+af-arch-lint+af-desk-server+af-review-gate,experiments/desk-gpui/Cargo.toml:desk-protocol::property_client,app/apps/web/test/property-client.test.ts,app/apps/web/e2e/property-marketplace.journey.ts,app/apps/web/src/generated/contracts,design/tokens/spacing.json,design/tokens/colors.json,design/tokens/primitives.json,design/model/Cargo.toml:check_model_drift
+STAGE|10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,server-rs/Cargo.toml:af-desk-tools+af-journey-runner+af-policy+af-protocol+af-desk-db+af-vault+af-tamper-verdict+af-arch-lint+af-desk-server+af-review-gate+af-factory-core+af-redact+af-skills-sync+af-factory-eval+af-shadow-verifier+af-skill-bundle+af-skills-mcp,experiments/desk-gpui/Cargo.toml:desk-protocol::property_client+bots_protocol+cloud_remote_qa+decision_card_hostile_fixtures+genui_protocol+health_studio_protocol+protocol_integration+realtime_sync_regressions,app/apps/web/test/property-client.test.ts,app/apps/web/e2e/property-marketplace.journey.ts,app/apps/web/src/generated/contracts,design/tokens/spacing.json,design/tokens/colors.json,design/tokens/primitives.json,design/model/Cargo.toml:check_model_drift
 STAGE|11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release) + desk-protocol real-server e2e|server-rs/Cargo.toml:af-desk-server::g1_wiring_gate+af-desk-tools,experiments/desk-gpui/Cargo.toml:desk-protocol::bots_write_scope_real_server_e2e+setup_broken_real_server_e2e+provider_cli_update_real_server_e2e+c22_subagent_projection+personal_management_real_server
 STAGE|12|journeys_and_redlist|run_stage_12|Journeys (report-only) & red-list --expect-fail gate|server-rs/Cargo.toml:af-journey-runner+af-desk-server,tests/journeys,tests/journeys-redlist
 EXPLICIT_STAGE|pinned-af|server-rs/Cargo.toml:af-desk-server::pinned_af_capability_contract
@@ -48,14 +48,22 @@ TEST|server-rs/Cargo.toml|af-desk-tools|flags:
 TEST|server-rs/Cargo.toml|af-journey-runner|flags:--lib+--bins
 TEST|server-rs/Cargo.toml|af-policy|flags:
 TEST|server-rs/Cargo.toml|af-protocol|flags:
-TEST|server-rs/Cargo.toml|af-desk-db|flags:--test+pm_swarm_db+--test+af_delegate_tool_gate+--test+project_brief_read+--test+dc4_conversation_refs+--test+provider_allowlist_seed+--test+property_storage+--test+direct_api_harness_binding+--test+qa_oncall_repro_db+--test+qa_cancel_ack_db+--test+provider_account_key_generation+--test+qa_report_evidence_db+--test+qa_oncall_repro_followups_db+--test+direct_api_owner_only_chat+--test+session_work_key_conflicts
+TEST|server-rs/Cargo.toml|af-desk-db|flags:--lib+--test+pm_swarm_db+--test+af_delegate_tool_gate+--test+project_brief_read+--test+dc4_conversation_refs+--test+provider_allowlist_seed+--test+property_storage+--test+direct_api_harness_binding+--test+qa_oncall_repro_db+--test+qa_cancel_ack_db+--test+provider_account_key_generation+--test+qa_report_evidence_db+--test+qa_oncall_repro_followups_db+--test+direct_api_owner_only_chat+--test+session_work_key_conflicts+--test+bot_genui_db+--test+bot_home_skills+--test+bot_message_phase+--test+bot_policy_decide+--test+bot_resume_reseed+--test+bot_runtime_4axis+--test+bot_skill_health+--test+bot_templates_db+--test+bot_turn_context+--test+channel_pairings_db+--test+codeden_678_685+--test+db_batch2_writes+--test+db_batch3_sessions_bots+--test+db_migrations_and_reads+--test+desk_retention+--test+doctor_probe+--test+factory_schema+--test+global_search_pagination+--test+migrations_location+--test+no_comment_policy_db+--test+project_agent_ci_env_db+--test+project_config_684+--test+qa_lease_and_room_db+--test+qa_summary_skills_p0+--test+self_improvement_redaction+--test+tool_guardrails_and_computer_scope+--test+usage_cache_metrics+--test+usage_initiator_kind
 TEST|server-rs/Cargo.toml|af-vault|flags:--test+keychain_file
 TEST|server-rs/Cargo.toml|af-tamper-verdict|flags:
-TEST|server-rs/Cargo.toml|af-arch-lint|flags:--test+execution_sites_policy_matrix
+TEST|server-rs/Cargo.toml|af-arch-lint|flags:--test+execution_sites_policy_matrix+--test+agy_terms_rules_matrix+--test+arch_lint+--test+routing_boundary
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+room_runner_e2e+--test+room_summary_e2e+--test+triangulation_e2e+--test+qa_codemode_mcp_e2e+--test+property_suite+--test+provider_account_api_key+--bin+desk-doctor
-TEST|server-rs/Cargo.toml|af-review-gate|flags:--lib+--test+attribute+--test+calibrate+--test+shadow_and_breaker+--test+eval_b8
+TEST|server-rs/Cargo.toml|af-review-gate|flags:--lib+--bin+af-review-gate+--test+attribute+--test+calibrate+--test+shadow_and_breaker+--test+eval_b8+--test+golden_set+--test+metrics_breaker+--test+review_gate+--test+tier_eligibility
+TEST|server-rs/Cargo.toml|af-factory-core|flags:--test+checks_limits_and_metrics+--test+state_machine_and_plan
+TEST|server-rs/Cargo.toml|af-redact|flags:--lib+--test+corpus+--test+png_corpus
+TEST|server-rs/Cargo.toml|af-skills-sync|flags:--lib+--test+list_pages+--test+sync_identity+--test+sync_matrix
+TEST|server-rs/Cargo.toml|af-factory-eval|flags:--lib
+TEST|server-rs/Cargo.toml|af-shadow-verifier|flags:--lib+--bin+af-shadow-verifier
+TEST|server-rs/Cargo.toml|af-skill-bundle|flags:--lib+--test+auto_resolve_and_verify+--test+publish_gate+--test+signing+--test+skill_bundle+--test+store
+TEST|server-rs/Cargo.toml|af-skills-mcp|flags:--test+auto_search_and_verify+--test+catalog_overlap+--test+local_http+--test+native_sep2640+--test+skills_mcp+--test+store
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+provider_conformance+--+property_routes::
 TEST|experiments/desk-gpui/Cargo.toml|desk-protocol|flags:--test+property_client
+TEST|experiments/desk-gpui/Cargo.toml|desk-protocol|flags:--test+bots_protocol+--test+cloud_remote_qa+--test+decision_card_hostile_fixtures+--test+genui_protocol+--test+health_studio_protocol+--test+protocol_integration+--test+realtime_sync_regressions
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+g1_wiring_gate
 TEST|experiments/desk-gpui/Cargo.toml|desk-protocol|flags:--test+bots_write_scope_real_server_e2e+--test+setup_broken_real_server_e2e+--test+provider_cli_update_real_server_e2e+--test+c22_subagent_projection+--test+personal_management_real_server
 EOF
@@ -251,6 +259,74 @@ node -e '
     [hasTarget(gpuiMeta, "desk-protocol", "c22_subagent_projection", "test"), "desk-protocol::c22_subagent_projection test"],
     [hasTarget(gpuiMeta, "desk-protocol", "personal_management_real_server", "test"), "desk-protocol::personal_management_real_server test"],
     [hasPkg(serverMeta, "af-review-gate"), "server-rs package af-review-gate"],
+    [hasTarget(serverMeta, "af-review-gate", "af-review-gate", "bin"), "af-review-gate bin"],
+    [hasTarget(serverMeta, "af-review-gate", "golden_set", "test"), "af-review-gate::golden_set test"],
+    [hasTarget(serverMeta, "af-review-gate", "metrics_breaker", "test"), "af-review-gate::metrics_breaker test"],
+    [hasTarget(serverMeta, "af-review-gate", "review_gate", "test"), "af-review-gate::review_gate test"],
+    [hasTarget(serverMeta, "af-review-gate", "tier_eligibility", "test"), "af-review-gate::tier_eligibility test"],
+    [hasTarget(serverMeta, "af-arch-lint", "agy_terms_rules_matrix", "test"), "af-arch-lint::agy_terms_rules_matrix test"],
+    [hasTarget(serverMeta, "af-arch-lint", "arch_lint", "test"), "af-arch-lint::arch_lint test"],
+    [hasTarget(serverMeta, "af-arch-lint", "routing_boundary", "test"), "af-arch-lint::routing_boundary test"],
+    [hasTarget(serverMeta, "af-desk-db", "bot_genui_db", "test"), "af-desk-db::bot_genui_db test"],
+    [hasTarget(serverMeta, "af-desk-db", "bot_home_skills", "test"), "af-desk-db::bot_home_skills test"],
+    [hasTarget(serverMeta, "af-desk-db", "bot_message_phase", "test"), "af-desk-db::bot_message_phase test"],
+    [hasTarget(serverMeta, "af-desk-db", "bot_policy_decide", "test"), "af-desk-db::bot_policy_decide test"],
+    [hasTarget(serverMeta, "af-desk-db", "bot_resume_reseed", "test"), "af-desk-db::bot_resume_reseed test"],
+    [hasTarget(serverMeta, "af-desk-db", "bot_runtime_4axis", "test"), "af-desk-db::bot_runtime_4axis test"],
+    [hasTarget(serverMeta, "af-desk-db", "bot_skill_health", "test"), "af-desk-db::bot_skill_health test"],
+    [hasTarget(serverMeta, "af-desk-db", "bot_templates_db", "test"), "af-desk-db::bot_templates_db test"],
+    [hasTarget(serverMeta, "af-desk-db", "bot_turn_context", "test"), "af-desk-db::bot_turn_context test"],
+    [hasTarget(serverMeta, "af-desk-db", "channel_pairings_db", "test"), "af-desk-db::channel_pairings_db test"],
+    [hasTarget(serverMeta, "af-desk-db", "codeden_678_685", "test"), "af-desk-db::codeden_678_685 test"],
+    [hasTarget(serverMeta, "af-desk-db", "db_batch2_writes", "test"), "af-desk-db::db_batch2_writes test"],
+    [hasTarget(serverMeta, "af-desk-db", "db_batch3_sessions_bots", "test"), "af-desk-db::db_batch3_sessions_bots test"],
+    [hasTarget(serverMeta, "af-desk-db", "db_migrations_and_reads", "test"), "af-desk-db::db_migrations_and_reads test"],
+    [hasTarget(serverMeta, "af-desk-db", "desk_retention", "test"), "af-desk-db::desk_retention test"],
+    [hasTarget(serverMeta, "af-desk-db", "doctor_probe", "test"), "af-desk-db::doctor_probe test"],
+    [hasTarget(serverMeta, "af-desk-db", "factory_schema", "test"), "af-desk-db::factory_schema test"],
+    [hasTarget(serverMeta, "af-desk-db", "global_search_pagination", "test"), "af-desk-db::global_search_pagination test"],
+    [hasTarget(serverMeta, "af-desk-db", "migrations_location", "test"), "af-desk-db::migrations_location test"],
+    [hasTarget(serverMeta, "af-desk-db", "no_comment_policy_db", "test"), "af-desk-db::no_comment_policy_db test"],
+    [hasTarget(serverMeta, "af-desk-db", "project_agent_ci_env_db", "test"), "af-desk-db::project_agent_ci_env_db test"],
+    [hasTarget(serverMeta, "af-desk-db", "project_config_684", "test"), "af-desk-db::project_config_684 test"],
+    [hasTarget(serverMeta, "af-desk-db", "qa_lease_and_room_db", "test"), "af-desk-db::qa_lease_and_room_db test"],
+    [hasTarget(serverMeta, "af-desk-db", "qa_summary_skills_p0", "test"), "af-desk-db::qa_summary_skills_p0 test"],
+    [hasTarget(serverMeta, "af-desk-db", "self_improvement_redaction", "test"), "af-desk-db::self_improvement_redaction test"],
+    [hasTarget(serverMeta, "af-desk-db", "tool_guardrails_and_computer_scope", "test"), "af-desk-db::tool_guardrails_and_computer_scope test"],
+    [hasTarget(serverMeta, "af-desk-db", "usage_cache_metrics", "test"), "af-desk-db::usage_cache_metrics test"],
+    [hasTarget(serverMeta, "af-desk-db", "usage_initiator_kind", "test"), "af-desk-db::usage_initiator_kind test"],
+    [hasTarget(serverMeta, "af-factory-core", "checks_limits_and_metrics", "test"), "af-factory-core::checks_limits_and_metrics test"],
+    [hasTarget(serverMeta, "af-factory-core", "state_machine_and_plan", "test"), "af-factory-core::state_machine_and_plan test"],
+    [hasPkg(serverMeta, "af-redact"), "server-rs package af-redact"],
+    [hasTarget(serverMeta, "af-redact", "corpus", "test"), "af-redact::corpus test"],
+    [hasTarget(serverMeta, "af-redact", "png_corpus", "test"), "af-redact::png_corpus test"],
+    [hasPkg(serverMeta, "af-skills-sync"), "server-rs package af-skills-sync"],
+    [hasTarget(serverMeta, "af-skills-sync", "list_pages", "test"), "af-skills-sync::list_pages test"],
+    [hasTarget(serverMeta, "af-skills-sync", "sync_identity", "test"), "af-skills-sync::sync_identity test"],
+    [hasTarget(serverMeta, "af-skills-sync", "sync_matrix", "test"), "af-skills-sync::sync_matrix test"],
+    [hasPkg(serverMeta, "af-factory-eval"), "server-rs package af-factory-eval"],
+    [hasPkg(serverMeta, "af-shadow-verifier"), "server-rs package af-shadow-verifier"],
+    [hasTarget(serverMeta, "af-shadow-verifier", "af-shadow-verifier", "bin"), "af-shadow-verifier bin"],
+    [hasPkg(serverMeta, "af-skill-bundle"), "server-rs package af-skill-bundle"],
+    [hasTarget(serverMeta, "af-skill-bundle", "auto_resolve_and_verify", "test"), "af-skill-bundle::auto_resolve_and_verify test"],
+    [hasTarget(serverMeta, "af-skill-bundle", "publish_gate", "test"), "af-skill-bundle::publish_gate test"],
+    [hasTarget(serverMeta, "af-skill-bundle", "signing", "test"), "af-skill-bundle::signing test"],
+    [hasTarget(serverMeta, "af-skill-bundle", "skill_bundle", "test"), "af-skill-bundle::skill_bundle test"],
+    [hasTarget(serverMeta, "af-skill-bundle", "store", "test"), "af-skill-bundle::store test"],
+    [hasPkg(serverMeta, "af-skills-mcp"), "server-rs package af-skills-mcp"],
+    [hasTarget(serverMeta, "af-skills-mcp", "auto_search_and_verify", "test"), "af-skills-mcp::auto_search_and_verify test"],
+    [hasTarget(serverMeta, "af-skills-mcp", "catalog_overlap", "test"), "af-skills-mcp::catalog_overlap test"],
+    [hasTarget(serverMeta, "af-skills-mcp", "local_http", "test"), "af-skills-mcp::local_http test"],
+    [hasTarget(serverMeta, "af-skills-mcp", "native_sep2640", "test"), "af-skills-mcp::native_sep2640 test"],
+    [hasTarget(serverMeta, "af-skills-mcp", "skills_mcp", "test"), "af-skills-mcp::skills_mcp test"],
+    [hasTarget(serverMeta, "af-skills-mcp", "store", "test"), "af-skills-mcp::store test"],
+    [hasTarget(gpuiMeta, "desk-protocol", "bots_protocol", "test"), "desk-protocol::bots_protocol test"],
+    [hasTarget(gpuiMeta, "desk-protocol", "cloud_remote_qa", "test"), "desk-protocol::cloud_remote_qa test"],
+    [hasTarget(gpuiMeta, "desk-protocol", "decision_card_hostile_fixtures", "test"), "desk-protocol::decision_card_hostile_fixtures test"],
+    [hasTarget(gpuiMeta, "desk-protocol", "genui_protocol", "test"), "desk-protocol::genui_protocol test"],
+    [hasTarget(gpuiMeta, "desk-protocol", "health_studio_protocol", "test"), "desk-protocol::health_studio_protocol test"],
+    [hasTarget(gpuiMeta, "desk-protocol", "protocol_integration", "test"), "desk-protocol::protocol_integration test"],
+    [hasTarget(gpuiMeta, "desk-protocol", "realtime_sync_regressions", "test"), "desk-protocol::realtime_sync_regressions test"],
   ];
 
   for (const [ok, label] of checks) {
@@ -432,6 +508,36 @@ case "$cmd" in
         ;;
       *" -p af-journey-runner "*)
         [ "${MOCK_FAIL_STAGE:-}" = "10_journey" ] && exit 42
+        ;;
+      *" -p af-arch-lint "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10_arch_lint" ] && exit 42
+        ;;
+      *" -p af-review-gate "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10_review_gate" ] && exit 42
+        ;;
+      *" -p af-factory-core "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10_factory_core" ] && exit 42
+        ;;
+      *" -p af-redact "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10_redact" ] && exit 42
+        ;;
+      *" -p af-skills-sync "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10_skills_sync" ] && exit 42
+        ;;
+      *" -p af-factory-eval "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10_factory_eval" ] && exit 42
+        ;;
+      *" -p af-shadow-verifier "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10_shadow_verifier" ] && exit 42
+        ;;
+      *" -p af-skill-bundle "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10_skill_bundle" ] && exit 42
+        ;;
+      *" -p af-skills-mcp "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10_skills_mcp" ] && exit 42
+        ;;
+      *" -p desk-protocol --test bots_protocol "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10_desk_protocol_unit" ] && exit 42
         ;;
     esac
     exit 0
@@ -657,16 +763,25 @@ for shell_bin in "${shells[@]}"; do
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-journey-runner --lib --bins" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-policy" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-protocol" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-db --test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs --test provider_allowlist_seed --test property_storage --test direct_api_harness_binding --test qa_oncall_repro_db --test qa_cancel_ack_db --test provider_account_key_generation --test qa_report_evidence_db --test qa_oncall_repro_followups_db --test direct_api_owner_only_chat --test session_work_key_conflicts" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-db --lib --test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs --test provider_allowlist_seed --test property_storage --test direct_api_harness_binding --test qa_oncall_repro_db --test qa_cancel_ack_db --test provider_account_key_generation --test qa_report_evidence_db --test qa_oncall_repro_followups_db --test direct_api_owner_only_chat --test session_work_key_conflicts --test bot_genui_db --test bot_home_skills --test bot_message_phase --test bot_policy_decide --test bot_resume_reseed --test bot_runtime_4axis --test bot_skill_health --test bot_templates_db --test bot_turn_context --test channel_pairings_db --test codeden_678_685 --test db_batch2_writes --test db_batch3_sessions_bots --test db_migrations_and_reads --test desk_retention --test doctor_probe --test factory_schema --test global_search_pagination --test migrations_location --test no_comment_policy_db --test project_agent_ci_env_db --test project_config_684 --test qa_lease_and_room_db --test qa_summary_skills_p0 --test self_improvement_redaction --test tool_guardrails_and_computer_scope --test usage_cache_metrics --test usage_initiator_kind" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-vault --test keychain_file" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test provider_conformance -- property_routes::" \
     "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --bin af-desk-server" \
     "cargo:test --locked --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --test property_client" \
+    "cargo:test --locked --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --test bots_protocol --test cloud_remote_qa --test decision_card_hostile_fixtures --test genui_protocol --test health_studio_protocol --test protocol_integration --test realtime_sync_regressions" \
     "pnpm:--dir $POS_BOX/app/apps/web exec vitest run test/property-client.test.ts" \
     "pnpm:--dir $POS_BOX/app/apps/web exec tsx e2e/property-marketplace.journey.ts" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-tamper-verdict" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-arch-lint --test execution_sites_policy_matrix --test agy_terms_rules_matrix --test arch_lint --test routing_boundary" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test room_runner_e2e --test room_summary_e2e --test triangulation_e2e --test qa_codemode_mcp_e2e --test property_suite --test provider_account_api_key --bin desk-doctor" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-review-gate --lib --test attribute --test calibrate --test shadow_and_breaker --test eval_b8" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-review-gate --lib --bin af-review-gate --test attribute --test calibrate --test shadow_and_breaker --test eval_b8 --test golden_set --test metrics_breaker --test review_gate --test tier_eligibility" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-factory-core --test checks_limits_and_metrics --test state_machine_and_plan" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-redact --lib --test corpus --test png_corpus" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-skills-sync --lib --test list_pages --test sync_identity --test sync_matrix" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-factory-eval --lib" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-shadow-verifier --lib --bin af-shadow-verifier" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-skill-bundle --lib --test auto_resolve_and_verify --test publish_gate --test signing --test skill_bundle --test store" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-skills-mcp --test auto_search_and_verify --test catalog_overlap --test local_http --test native_sep2640 --test skills_mcp --test store" \
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- contract-parity-gate --repo-root $POS_BOX --base main" \
     "cargo:run --locked --manifest-path $POS_BOX/design/model/Cargo.toml --bin check_model_drift -- --repo-root $POS_BOX --strict" \
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- gen-ts-contracts --out $POS_BOX/app/apps/web/src/generated/contracts --check" \
@@ -995,7 +1110,7 @@ build_sandbox "$MUT_BOX"
 rm -f "$MUT_BOX/server-rs/target/release/af-desk-server"
 assert_fails "neg_missing_server_bin" "$MUT_BOX" "" "11" "" "Stage 11 failed (missing executable" --base main
 
-for arr in SERVER_TEST_TARGETS SERVER_LIB_TEST_FILTERS; do
+for arr in SERVER_TEST_TARGETS SERVER_LIB_TEST_FILTERS STAGE10_DESK_PROTOCOL_UNIT_TARGETS; do
   build_sandbox "$MUT_BOX"
   awk -v arr="$arr" '
     $0 ~ "^" arr "=\\(" { in_arr=1; print arr "=()"; next }
@@ -1047,6 +1162,16 @@ assert_fails "neg_stage_10_web_property" "$MUT_BOX" "10_web_property" "10" "11" 
 assert_fails "neg_stage_10_desk_db" "$MUT_BOX" "10_desk_db" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_vault" "$MUT_BOX" "10_vault" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_tamper" "$MUT_BOX" "10_tamper" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_arch_lint" "$MUT_BOX" "10_arch_lint" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_review_gate" "$MUT_BOX" "10_review_gate" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_factory_core" "$MUT_BOX" "10_factory_core" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_redact" "$MUT_BOX" "10_redact" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_skills_sync" "$MUT_BOX" "10_skills_sync" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_factory_eval" "$MUT_BOX" "10_factory_eval" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_shadow_verifier" "$MUT_BOX" "10_shadow_verifier" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_skill_bundle" "$MUT_BOX" "10_skill_bundle" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_skills_mcp" "$MUT_BOX" "10_skills_mcp" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_desk_protocol_unit" "$MUT_BOX" "10_desk_protocol_unit" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_parity" "$MUT_BOX" "10_parity" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_completion_report" "$MUT_BOX" "10_completion_report" "10" "11" "completion-report generation failed" --base main
 assert_fails "neg_stage_10_feature_map" "$MUT_BOX" "10_feature_map" "10" "11" "[stage 10/12]" --base main
