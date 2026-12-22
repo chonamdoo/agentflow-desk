@@ -20,7 +20,8 @@ const UTILITY_MODEL_JOB_KEYS: &[&str] = &[
     "noticeSummaries",
     "handoffSummaries",
 ];
-const FAILOVER_SCOPE_KEYS: &[&str] = &["roles", "bots", "sessions", "afPreStart"];
+const FAILOVER_SCOPE_KEYS: &[&str] = &["bots", "sessions"];
+const OBSOLETE_FAILOVER_SCOPE_KEYS: &[&str] = &["roles", "afPreStart"];
 const NOTIFICATION_CATEGORY_KEYS: &[&str] = &["needs_you", "failure", "factory", "automation"];
 const AF_PROGRESS_KEYS: &[&str] = &[
     "providerBackoffDeadlineMs",
@@ -375,11 +376,22 @@ fn validate_providers_contract(
             "providers.autoSwitchOnLimit must be a boolean",
         ));
     }
-    if let Some(chain) = obj.get("failoverChain") {
-        validate_model_ref_list(chain, "providers.failoverChain", 8)?;
+    if allow_map_null_deletes && obj.contains_key("failoverChain") {
+        return Err(invalid_patch(
+            "providers.failoverChain is obsolete and cannot be written",
+        ));
     }
     if let Some(scopes) = obj.get("autoFailoverScopes") {
         let scopes_obj = require_object(scopes, "providers.autoFailoverScopes")?;
+        if allow_map_null_deletes {
+            for key in OBSOLETE_FAILOVER_SCOPE_KEYS {
+                if scopes_obj.contains_key(*key) {
+                    return Err(invalid_patch(format!(
+                        "providers.autoFailoverScopes.{key} is obsolete and cannot be written"
+                    )));
+                }
+            }
+        }
         for key in FAILOVER_SCOPE_KEYS {
             if scopes_obj.get(*key).is_some_and(|v| !v.is_boolean()) {
                 return Err(invalid_patch(format!(
@@ -397,8 +409,10 @@ fn validate_providers_contract(
             "providers.failoverCooldownMs must be an integer between 60000 and 86400000",
         ));
     }
-    if obj.get("returnOnReset").is_some_and(|v| !v.is_boolean()) {
-        return Err(invalid_patch("providers.returnOnReset must be a boolean"));
+    if allow_map_null_deletes && obj.contains_key("returnOnReset") {
+        return Err(invalid_patch(
+            "providers.returnOnReset is obsolete and cannot be written",
+        ));
     }
     if let Some(disabled) = obj.get("disabled") {
         let Some(arr) = disabled.as_array() else {
@@ -1073,6 +1087,18 @@ pub(crate) fn normalize_validated_settings_fields_in_place(settings: &mut Value)
     let Some(root) = settings.as_object_mut() else {
         return;
     };
+    if let Some(providers) = root.get_mut("providers").and_then(Value::as_object_mut) {
+        providers.remove("failoverChain");
+        providers.remove("returnOnReset");
+        if let Some(scopes) = providers
+            .get_mut("autoFailoverScopes")
+            .and_then(Value::as_object_mut)
+        {
+            for key in OBSOLETE_FAILOVER_SCOPE_KEYS {
+                scopes.remove(*key);
+            }
+        }
+    }
     if let Some(autonomy) = root.get_mut("autonomy").and_then(Value::as_object_mut) {
         for field in ["default", "ownerCap", "unattendedCap"] {
             if let Some(norm) = autonomy
@@ -1250,16 +1276,12 @@ fn sanitize_providers(root: &mut Map<String, Value>) {
     {
         obj.remove("autoSwitchOnLimit");
     }
-    if let Some(chain) = obj.get_mut("failoverChain") {
-        if let Some(arr) = chain.as_array_mut() {
-            arr.retain(is_valid_model_ref);
-            arr.truncate(8);
-        } else {
-            obj.remove("failoverChain");
-        }
-    }
+    obj.remove("failoverChain");
     if let Some(scopes) = obj.get_mut("autoFailoverScopes") {
         if let Some(scopes_obj) = scopes.as_object_mut() {
+            for key in OBSOLETE_FAILOVER_SCOPE_KEYS {
+                scopes_obj.remove(*key);
+            }
             for key in FAILOVER_SCOPE_KEYS {
                 if scopes_obj.get(*key).is_some_and(|v| !v.is_boolean()) {
                     scopes_obj.remove(*key);
@@ -1276,9 +1298,7 @@ fn sanitize_providers(root: &mut Map<String, Value>) {
     {
         obj.remove("failoverCooldownMs");
     }
-    if obj.get("returnOnReset").is_some_and(|v| !v.is_boolean()) {
-        obj.remove("returnOnReset");
-    }
+    obj.remove("returnOnReset");
     if let Some(disabled) = obj.get_mut("disabled") {
         if let Some(arr) = disabled.as_array_mut() {
             let mut seen = HashSet::with_capacity(arr.len());

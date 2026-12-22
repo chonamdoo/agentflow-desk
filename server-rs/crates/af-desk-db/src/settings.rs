@@ -5785,4 +5785,186 @@ mod tests {
         assert!(!read_sessions_settings(&saved).auto_retry);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn obsolete_auto_failover_keys_rejected_on_write_while_fallbacks_and_mobile_preserved() {
+        let dir = temp_dir("obsolete-failover-write-reject");
+        let file = dir.join("settings.json");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        let baseline = db
+            .patch_settings_json(
+                &dir,
+                &json!({
+                    "providers": {
+                        "fallbacks": {
+                            "orchestrator": [{ "provider": "claude", "model": "claude-sonnet-4-6" }]
+                        },
+                        "projects": {
+                            "proj-1": {
+                                "code_implement": {
+                                    "provider": "codex",
+                                    "model": "gpt-5.4",
+                                    "fallback": [{ "provider": "claude", "model": "claude-sonnet-4-6" }]
+                                }
+                            }
+                        },
+                        "autoFailoverScopes": {
+                            "bots": false,
+                            "sessions": true
+                        }
+                    },
+                    "mobile": {
+                        "allowConversationAccountSwitch": true
+                    }
+                }),
+            )
+            .expect("valid baseline patch");
+        assert_eq!(
+            baseline["providers"]["fallbacks"]["orchestrator"][0]["model"],
+            json!("claude-sonnet-4-6")
+        );
+        assert_eq!(
+            baseline["providers"]["projects"]["proj-1"]["code_implement"]["fallback"][0]["provider"],
+            json!("claude")
+        );
+        assert_eq!(
+            baseline["providers"]["autoFailoverScopes"],
+            json!({ "bots": false, "sessions": true })
+        );
+        assert!(read_mobile_allow_conversation_account_switch(&baseline));
+
+        let saved_before = fs::read_to_string(&file).expect("read baseline file");
+        let seq_before = db.head_seq().expect("seq before");
+
+        for obsolete in [
+            json!({ "providers": { "failoverChain": [{ "provider": "claude", "model": "claude-sonnet-4-6" }] } }),
+            json!({ "providers": { "failoverChain": [] } }),
+            json!({ "providers": { "failoverChain": null } }),
+            json!({ "providers": { "returnOnReset": true } }),
+            json!({ "providers": { "returnOnReset": false } }),
+            json!({ "providers": { "returnOnReset": null } }),
+            json!({ "providers": { "autoFailoverScopes": { "roles": true } } }),
+            json!({ "providers": { "autoFailoverScopes": { "roles": false } } }),
+            json!({ "providers": { "autoFailoverScopes": { "afPreStart": true } } }),
+            json!({ "providers": { "autoFailoverScopes": { "bots": true, "afPreStart": false } } }),
+        ] {
+            let err = db
+                .patch_settings_json(&dir, &obsolete)
+                .expect_err(&format!("obsolete patch must fail: {obsolete}"));
+            assert!(
+                matches!(
+                    err,
+                    DbError::InvalidInput {
+                        code: "invalid_settings_patch",
+                        ..
+                    }
+                ),
+                "{obsolete}: {err:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(&file).expect("disk unchanged"),
+                saved_before
+            );
+            assert_eq!(db.head_seq().expect("seq unchanged"), seq_before);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_on_disk_auto_failover_keys_preserved_on_read_without_runtime_restoration() {
+        let dir = temp_dir("legacy-failover-read-compat");
+        let file = dir.join("settings.json");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        let legacy = json!({
+            "version": 1,
+            "theme": "dark",
+            "providers": {
+                "failoverChain": [{ "provider": "claude", "model": "claude-sonnet-4-6" }],
+                "returnOnReset": true,
+                "autoFailoverScopes": {
+                    "roles": true,
+                    "afPreStart": true,
+                    "bots": false,
+                    "sessions": true
+                },
+                "fallbacks": {
+                    "orchestrator": [{ "provider": "codex", "model": "gpt-5.4" }]
+                },
+                "projects": {
+                    "proj-legacy": {
+                        "code_review": {
+                            "provider": "claude",
+                            "model": "claude-sonnet-4-6",
+                            "fallback": [{ "provider": "codex", "model": "gpt-5.4" }]
+                        }
+                    }
+                }
+            },
+            "mobile": {
+                "allowConversationAccountSwitch": true
+            }
+        });
+        let raw_text = legacy.to_string();
+        fs::write(&file, &raw_text).expect("write legacy settings");
+
+        let view = try_read_settings_json(&dir).expect("read legacy settings without crashing");
+        assert_eq!(
+            fs::read_to_string(&file).expect("disk original preserved on read"),
+            raw_text
+        );
+        let providers = view["providers"].as_object().expect("providers object");
+        assert!(providers.get("failoverChain").is_none());
+        assert!(providers.get("returnOnReset").is_none());
+        let scopes = providers["autoFailoverScopes"]
+            .as_object()
+            .expect("autoFailoverScopes object");
+        assert!(scopes.get("roles").is_none());
+        assert!(scopes.get("afPreStart").is_none());
+        assert_eq!(scopes.get("bots"), Some(&json!(false)));
+        assert_eq!(scopes.get("sessions"), Some(&json!(true)));
+        assert_eq!(
+            view["providers"]["fallbacks"]["orchestrator"][0]["model"],
+            json!("gpt-5.4")
+        );
+        assert_eq!(
+            view["providers"]["projects"]["proj-legacy"]["code_review"]["fallback"][0]["provider"],
+            json!("codex")
+        );
+        assert!(read_mobile_allow_conversation_account_switch(&view));
+
+        let updated = db
+            .patch_settings_json(&dir, &json!({ "theme": "light" }))
+            .expect("unrelated patch succeeds against legacy disk settings");
+        assert_eq!(updated["theme"], json!("light"));
+        assert!(updated["providers"].get("failoverChain").is_none());
+        assert!(updated["providers"].get("returnOnReset").is_none());
+        assert!(
+            updated["providers"]["autoFailoverScopes"]
+                .get("roles")
+                .is_none()
+        );
+        assert!(
+            updated["providers"]["autoFailoverScopes"]
+                .get("afPreStart")
+                .is_none()
+        );
+        assert_eq!(
+            updated["providers"]["autoFailoverScopes"]["bots"],
+            json!(false)
+        );
+        assert_eq!(
+            updated["providers"]["autoFailoverScopes"]["sessions"],
+            json!(true)
+        );
+        assert_eq!(
+            updated["providers"]["fallbacks"]["orchestrator"][0]["model"],
+            json!("gpt-5.4")
+        );
+        assert!(read_mobile_allow_conversation_account_switch(&updated));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
