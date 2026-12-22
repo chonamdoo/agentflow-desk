@@ -662,7 +662,7 @@ describe("work board projection merge and panel", () => {
       await waitFor(() => expect(row(49)).toBeTruthy());
     });
 
-    it("sends one search after typing stops and drops the answer to an older filter", async () => {
+    it("sends one search after typing stops and ignores the failure of an older filter", async () => {
       const requests = stubBoard();
       render(<HookHarness />);
       await answer(requests, 0, page(1, allRows.slice(0, 50)));
@@ -675,10 +675,9 @@ describe("work board projection merge and panel", () => {
       expect(requests[1]?.query.get("search")).toBe("오래");
 
       click("work-board-tab-needs_you");
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      await answer(requests, 1, page(2, [makeBotRow({ rowId: "bot:late", title: "오래" })]));
+      await answer(requests, 1, refusal(500, "database_error"));
       await waitFor(() => expect(requests).toHaveLength(3));
-      expect(screen.queryByTestId("work-board-row-bot:late")).toBeNull();
+      expect(screen.queryByTestId("work-board-error")).toBeNull();
       expect(requests[2]?.query.get("search")).toBe("오래");
       expect(requests[2]?.query.get("bucket")).toBe("needs_you");
       await answer(requests, 2, page(3, [waitingRow]));

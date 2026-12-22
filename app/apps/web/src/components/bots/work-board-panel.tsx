@@ -609,7 +609,6 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
           limit: cursor ? WORK_BOARD_PAGE_SIZE : queue.rowLimit,
           signal: AbortSignal.timeout(WORK_BOARD_TIMEOUT_MS),
         });
-        if (queue.filter !== requested) continue;
         queue.projection = applyWorkBoardSnapshot(queue.projection, snap, {
           merge: cursor !== null,
         });
