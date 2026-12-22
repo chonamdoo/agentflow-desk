@@ -736,3 +736,98 @@ async fn a_phone_limited_to_one_project_cannot_tell_other_evidence_exists() {
     srv_task.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn a_phone_limited_to_one_project_cannot_reach_other_qa_requests() {
+    let (port, root, _data_dir, _state, srv_task) = start_test_server("request-scope").await;
+    let new_request = |project: &str, run: &str| {
+        json!({
+            "projectId": project,
+            "afRun": run,
+            "commitSha": "deadbeef1234",
+            "requiredPlatforms": ["android"]
+        })
+    };
+    let mut request_ids = Vec::new();
+    for project in ["proj-a", "proj-b"] {
+        let body = new_request(project, "run-1");
+        let (status, created) = send_json(port, "POST", "/api/qa/requests", Some(&body)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created["requestId"].as_str().expect("id").to_string();
+        let approve = format!("/api/qa/requests/{id}/approve");
+        let (status, _) = send_json(port, "POST", &approve, Some(&json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let upload = format!("/api/qa-node/jobs/{id}/android/1/artifacts/log.json");
+        let (status, _) = send_json(port, "PUT", &upload, Some(&json!({ "of": project }))).await;
+        assert_eq!(status, StatusCode::OK);
+        request_ids.push(id);
+    }
+    let (id_a, id_b) = (request_ids[0].as_str(), request_ids[1].as_str());
+    let call = async |token: &str, method: &str, path: &str, body: Option<&Value>| {
+        let (status, bytes) = send_request_as(port, Some(token), method, path, body).await;
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    };
+
+    for (token, scope, projects) in PHONES {
+        let limited = !projects.is_empty();
+        let (status, body) = call(token, "GET", "/api/qa/requests", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(id_a), "{scope} {projects:?}");
+        assert_eq!(body.contains(id_b), !limited, "{scope} {projects:?}");
+        for suffix in ["", "/jobs/android/1/artifacts/log.json"] {
+            let get = async |id: &str| {
+                let path = format!("/api/qa/requests/{id}{suffix}");
+                call(token, "GET", &path, None).await
+            };
+            assert_eq!(get(id_a).await.0, StatusCode::OK, "{scope} {suffix}");
+            let (status, body) = get(id_b).await;
+            if limited {
+                let (missing_status, missing_body) = get("unknown").await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{scope} {suffix}");
+                assert_eq!(missing_status, status);
+                assert_eq!(body, missing_body.replace("unknown", id_b));
+            } else {
+                assert_eq!(status, StatusCode::OK, "{scope} {suffix}");
+            }
+        }
+    }
+
+    let phone = PHONES[0].0;
+    let path_b = format!("/api/qa/requests/{id_b}");
+    let before = send_json(port, "GET", &path_b, None).await;
+    for action in [
+        "approve",
+        "discard",
+        "jobs/android/rerun",
+        "jobs/android/1/cancel",
+    ] {
+        let post = async |id: &str| {
+            let path = format!("/api/qa/requests/{id}/{action}");
+            call(phone, "POST", &path, Some(&json!({}))).await
+        };
+        let (status, body) = post(id_b).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{action}");
+        assert_eq!(body, post("unknown").await.1.replace("unknown", id_b));
+    }
+    assert_eq!(send_json(port, "GET", &path_b, None).await, before);
+
+    let create = async |project: &str, run: &str| {
+        let body = new_request(project, run);
+        call(phone, "POST", "/api/qa/requests", Some(&body)).await
+    };
+    let refused = create("proj-b", "run-1").await;
+    assert_eq!(refused.0, StatusCode::FORBIDDEN);
+    assert_eq!(refused, create("proj-unknown", "run-1").await);
+    let (status, created) = create("proj-a", "run-2").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: Value = serde_json::from_str(&created).expect("created json");
+    let approve = format!(
+        "/api/qa/requests/{}/approve",
+        created["requestId"].as_str().expect("id")
+    );
+    let (status, _) = call(phone, "POST", &approve, Some(&json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}

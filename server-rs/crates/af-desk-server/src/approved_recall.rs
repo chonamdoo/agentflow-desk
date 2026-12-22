@@ -66,6 +66,17 @@ impl RecallProjectScope {
             }),
         }
     }
+
+    pub(crate) fn project_filter(
+        self,
+        db: &DeskDb,
+    ) -> Result<impl Fn(&str) -> bool + use<>, DbError> {
+        let aliases = match self {
+            Self::Unrestricted => Registry::default(),
+            Self::Projects(_) => Registry::aliases(db)?,
+        };
+        Ok(move |project_id: &str| self.allows(Some(project_id), &aliases))
+    }
 }
 
 pub struct ApproveMemoryRequest {
@@ -2274,6 +2285,36 @@ mod tests {
             allowed_project_ids: allowed.iter().map(ToString::to_string).collect(),
             allowed_platforms: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_phone_limited_by_the_public_project_id_sees_rows_saved_under_the_stored_id() {
+        let dir = std::env::temp_dir().join(format!("af-scope-{}", af_desk_db::write::new_uuid()));
+        let path = dir.join("work");
+        std::fs::create_dir_all(&path).expect("mkdir");
+        let db = DeskDb::open(
+            &dir.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("db");
+        db.create_project(&json!({"id": "stored-a", "path": path}))
+            .expect("project");
+        let applied = af_desk_db::ProjectionWriter::for_data_dir(&dir)
+            .apply_snapshot_value(&json!({
+                "schema": "af-board/1",
+                "projects": [{"id": "public-a", "path": path, "board": {"runs": []}}]
+            }))
+            .expect("projection");
+        assert!(applied.is_complete());
+        for allowed in ["public-a", "stored-a"] {
+            let visible = RecallProjectScope::Projects(vec![allowed.to_string()])
+                .project_filter(&db)
+                .expect("filter");
+            assert!(visible("stored-a"), "{allowed}");
+            assert!(!visible("other"), "{allowed}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

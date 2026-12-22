@@ -3,8 +3,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 
+use af_desk_db::DbError;
 use af_desk_db::write::{new_uuid, now_iso, sha256_lower_hex, write_json_atomic};
-use af_desk_db::{DbError, DeskDb};
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderMap, HeaderName, Method, StatusCode};
@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 
 use crate::approved_recall::{RecallProjectScope, recall_scope_for_request};
 use crate::artifact_security::{safe_inline_content_type, with_sandboxed_artifact_headers};
-use crate::features::read_api::registry::Registry;
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::qa_evidence_contract::{
@@ -2127,17 +2126,6 @@ fn verify_qa_artifacts_on_disk(
     Ok(())
 }
 
-fn qa_evidence_project_filter(
-    db: &DeskDb,
-    scope: RecallProjectScope,
-) -> Result<impl Fn(&str) -> bool, DbError> {
-    let aliases = match scope {
-        RecallProjectScope::Unrestricted => Registry::default(),
-        RecallProjectScope::Projects(_) => Registry::aliases(db)?,
-    };
-    Ok(move |project_id: &str| scope.allows(Some(project_id), &aliases))
-}
-
 async fn fetch_qa_evidence(
     ctx: &Batch3Context<'_>,
     scope: RecallProjectScope,
@@ -2150,7 +2138,7 @@ async fn fetch_qa_evidence(
         } else {
             None
         };
-        let project_visible = qa_evidence_project_filter(db, scope)?;
+        let project_visible = scope.project_filter(db)?;
         db.get_qa_evidence(stored_id.as_deref().unwrap_or(&requested))?
             .filter(|record| record["projectId"].as_str().is_some_and(project_visible))
             .ok_or_else(|| DbError::NotFound {
@@ -2251,7 +2239,7 @@ async fn handle_harness_qa_evidence(
                     pid.as_deref(),
                     rid.as_deref(),
                     lyr.as_deref(),
-                    qa_evidence_project_filter(db, scope)?,
+                    scope.project_filter(db)?,
                 )
             })
             .await;
