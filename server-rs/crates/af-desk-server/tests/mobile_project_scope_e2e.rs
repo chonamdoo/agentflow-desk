@@ -3817,6 +3817,7 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
         Ok(())
     })
     .expect("seed runs");
+    let mut problems = Vec::new();
     for (token, scope, projects) in restricted_phones() {
         let (_, _, list) = fx.get(token, "/api/automations/runs").await;
         for (run, visible) in [
@@ -3826,18 +3827,18 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
             ("autorun-none", false),
         ] {
             let context = format!("{scope} {projects:?} {run}");
-            assert_eq!(
-                list.contains(&format!("\"{run}\"")),
-                visible,
-                "{context}: {list}"
-            );
+            if list.contains(&format!("\"{run}\"")) != visible {
+                problems.push(format!("{context}: list {list:.300}"));
+            }
             let (status, _, raw) = fx.get(token, &format!("/api/automations/runs/{run}")).await;
             let expected = if visible {
                 StatusCode::OK
             } else {
                 StatusCode::NOT_FOUND
             };
-            assert_eq!(status, expected, "{context}: {raw}");
+            if status != expected {
+                problems.push(format!("{context}: detail {status} {raw:.300}"));
+            }
         }
     }
 
@@ -4036,7 +4037,6 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
         Some(alpha.to_string()),
         json!({"sessionId": alpha, "turnId": "end", "note": "LIVE<end>"}),
     );
-    let mut problems = Vec::new();
     for (token, ws) in &mut sockets {
         let mut seen = read_ws_until(ws, "STORED<end>").await.join("\n");
         if !seen.contains("LIVE<end>") {
