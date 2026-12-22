@@ -158,9 +158,13 @@ describe("Bot UX simplification & Korean slug / plain-Korean permissions", () =>
 
     const inspector = screen.getByTestId("bot-inspector");
     const overviewPanel = within(inspector).getByTestId("inspector-panel-overview");
-    const overviewDetails = overviewPanel.querySelector("details");
-    expect(overviewDetails).not.toBeNull();
-    expect(overviewDetails?.open).toBe(false);
+    const overviewDiagnostics = [
+      ...overviewPanel.querySelectorAll<HTMLDetailsElement>(
+        'details:not([data-testid="inspector-disclosure-dashboard"])',
+      ),
+    ];
+    expect(overviewDiagnostics.length).toBeGreaterThan(0);
+    expect(overviewDiagnostics.filter((details) => details.open)).toEqual([]);
 
     fireEvent.click(within(inspector).getByRole("tab", { name: "확인 기준" }));
     const permissionsPanel = within(inspector).getByTestId("inspector-panel-permissions");
