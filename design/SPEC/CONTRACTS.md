@@ -3380,9 +3380,9 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - `GET /api/usage/sessions/bot:{botId}?conversationId={convId}`는 사용량 원장과 압축 횟수를 모두 해당 `(botId, convId)`로 한정하고 `scope: "conversation"`, `conversationId: convId`를 반환한다. 다른 봇이 소유한 `conversationId`는 `404 conversation_not_found`로 거절한다.
 - `conversationId`를 생략한 `GET /api/usage/sessions/bot:{botId}`는 기존 봇 총 사용량 집계를 유지하되, `contextUsage.compaction`은 해당 봇의 최근 비보관 대화(없으면 기본 `conv-{botId}`)에 범위 지정해 `scope: "conversation"`과 `conversationId`를 함께 반환한다.
 
-### 48.4 쉬는 대화 미리 압축 (초안, 소유자 문구 승인 전)
+### 48.4 쉬는 대화 미리 압축
 
-> **초안이다.** 소유자는 2026-12-22에 기능 도입을 결정했다. 이 절의 문구는 승인 전이다. 근거와 남은 위험은 [`ADR-0022` §6](../../docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md)에 있다.
+> **승인됨(2026-12-23).** 소유자가 2026-12-22에 기능 도입을 결정했고 2026-12-23에 이 절의 문구를 승인했다. 조건은 다음과 같다. 기본은 꺼짐이다. 1시간 캐시를 기록한 Claude 세션에서만 실행한다. 절약 효과는 아직 재지 않았다. `ADR-0022` `R1-C`의 재개 조건 ②와 ④가 채워지지 않은 채로 예외 승인했다. 근거와 남은 위험은 [`ADR-0022` §6](../../docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md)에 있다.
 
 **설정.** `GET`·`PATCH /api/settings`의 `compaction`에 두 필드를 둔다. 기존 `compaction.autoCompactThresholdPercent`는 바뀌지 않는다.
 
@@ -3411,8 +3411,10 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 | `minUsedPercent` / `minUsedTokens` | 적용 비율 / 창 기준 계산 토큰(창을 모르면 `null`) |
 | `cacheLifetimeMs` | 직전 턴이 기록한 캐시 수명(모르면 `null`) |
 | `wouldTrigger` | 지금 메시지를 보내면 실행하는지. 사용량이나 수명을 모르면 `null` |
-| `blockedReason` | 실행하지 않는 이유: `threshold_applies`, `no_resume_session`, `af_bound`, `provider_delegated`, `turn_active`, `child_session_active`, `approval_pending`, `prior_turn_unsettled`, `usage_unknown`, `below_min_usage`, `cache_lifetime_unknown`, `cache_alive`. 실행하면 `null` |
+| `blockedReason` | 실행하지 않는 이유: `threshold_applies`, `no_resume_session`, `account_changed`, `af_bound`, `provider_delegated`, `turn_active`, `child_session_active`, `approval_pending`, `prior_turn_unsettled`, `usage_unknown`, `below_min_usage`, `cache_lifetime_unknown`, `cache_alive`. 실행하면 `null` |
 | `idleCompactCount` | 이 이유로 실행한 횟수. `deskCompactCount`에 포함된 수이며 따로 더하지 않는다 |
+
+`account_changed`: 대화에 쓸 계정이 바뀌어 다음 메시지에서 계정 변경 재시드를 먼저 한다. 유휴 압축으로 실행하거나 세지 않는다. 실제 턴과 같은 판정을 쓰고, 실제 턴이 계정 변경으로 재시드할 때만 이 값을 낸다. 이때 `no_resume_session`을 뺀 다른 이유보다 먼저다.
 
 한 번 실행하면 `deskCompactCount`와 `idleCompactCount`를 각각 1 늘린다. 재시드로 줄어든 토큰을 제공자 압축으로 다시 세지 않는다. 사용량 임계값도 넘었으면 임계값 압축으로만 센다.
 
@@ -4265,9 +4267,9 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ## 변경 기록
 
-### 2026-12-22 · 쉬는 대화 미리 압축 계약 초안 (`ADR-0022` §6)
+### 2026-12-23 · 쉬는 대화 미리 압축 계약 (`ADR-0022` §6)
 
-`§48.4`를 초안으로 더했다. 오래 쉰 긴 세션에 다음 메시지가 오면 식은 캐시를 다시 쓰지 않고 Desk가 재시드한다. 설정 두 개와 `contextUsage.compaction.idle` 응답을 정했다. 기본은 꺼짐이다. 소유자는 2026-12-22에 도입을 결정했고 이 문구는 승인 전이다. `ADR-0022` `R1-C`의 재개 조건 ②와 ④는 채우지 못해 소유자 결정으로 예외로 적었다. 서버만 구현했고 Mac·웹·모바일 화면은 없다. 영향 범위는 `af-protocol`, `af-desk-db`, `af-desk-server`, `app/packages/contracts`다.
+`§48.4`를 더했다. 오래 쉰 긴 세션에 다음 메시지가 오면 식은 캐시를 다시 쓰지 않고 Desk가 재시드한다. 설정 두 개와 `contextUsage.compaction.idle` 응답을 정했다. 기본은 꺼짐이고, 1시간 캐시를 기록한 Claude 세션에서만 실행한다. 절약 효과는 아직 재지 않았다. 소유자는 2026-12-22에 도입을 결정했고 2026-12-23에 문구를 승인했다. `ADR-0022` `R1-C`의 재개 조건 ②와 ④가 채워지지 않은 채로 예외 승인했다. 서버만 구현했고 Mac·웹·모바일 화면은 없다. 영향 범위는 `af-protocol`, `af-desk-db`, `af-desk-server`, `app/packages/contracts`다.
 
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
 
