@@ -573,18 +573,9 @@ class AndroidWiringServerTest {
 
     @Test
     fun aRealArchivedConversationIsReadThenRestoredFromTheScreenAndRefusedForReadonly() {
-        Security.addProvider(SoftwareAndroidKeyStore)
-        val context = RuntimeEnvironment.getApplication()
-        val path = File(root, "work/reading-club").apply { mkdirs() }
-        val project = call("POST", "/api/projects", """{"name":"reading-club","path":"${path.absolutePath}"}""")
-            .let { it["project"]?.jsonObject ?: it }.text("id")
-        fun conversation(title: String) = call(
-            "POST",
-            "/api/sessions",
-            """{"provider":"claude","role":"pm","projectId":"$project","title":"$title"}""",
-        ).text("sessionId")
-        val kept = conversation("모임 준비")
-        val stored = conversation("지난 모집")
+        val project = newProject("reading-club")
+        val kept = newConversation(project, "모임 준비", role = "pm")
+        val stored = newConversation(project, "지난 모집", role = "pm")
         fun status() = call("GET", "/api/sessions/$stored").getValue("session").jsonObject.text("status")
         call("POST", "/api/sessions/$stored/archive", "{}")
         assertEquals("archived", status())
@@ -594,17 +585,9 @@ class AndroidWiringServerTest {
         assertEquals("이 기기에는 권한이 없습니다.", refusal.exceptionOrNull()?.message)
         assertEquals("archived", status())
 
-        val token = pairedToken(MobileScope.MOBILE_STANDARD)
-        val owner = Device(token, MobileScope.MOBILE_STANDARD.wire)
-        val store = EncryptedHostProfileStore(context, KeystoreTokenCipher(), json)
-        runBlocking {
-            store.saveProfiles(listOf(owner.host))
-            store.saveToken(owner.host.id, token)
-        }
-        DevicePrefs(context).setLastChat(owner.host.id, LastChat(project, kept))
         fun shown(tag: String) = compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
-        ActivityScenario.launch(MainActivity::class.java).use { app ->
-            await { compose.onAllNodesWithText("모임 준비").fetchSemanticsNodes().isNotEmpty() }
+        onPhone(LastChat(project, kept)) { app, _ ->
+            awaitText("모임 준비")
             compose.onNode(isSelectable() and hasText("프로젝트")).performClick()
             await { shown("project-$project") }
             compose.onNodeWithTag("project-$project").performClick()
@@ -612,21 +595,15 @@ class AndroidWiringServerTest {
             compose.onNodeWithText("보관함").performScrollTo().performClick()
             await { shown("archived-open-$stored") }
             compose.onNodeWithTag("archived-open-$stored").performScrollTo().performClick()
-            await {
-                compose.onAllNodesWithText("보관한 대화라 읽기만 할 수 있어요. 이어서 쓰려면 보관을 해제하세요.").fetchSemanticsNodes().isNotEmpty()
-            }
+            awaitText("보관한 대화라 읽기만 할 수 있어요. 이어서 쓰려면 보관을 해제하세요.")
             compose.onAllNodesWithTag("composer-input").assertCountEquals(0)
             app.onActivity { it.onBackPressedDispatcher.onBackPressed() }
             await { shown("archived-restore-$stored") }
             compose.onNodeWithTag("archived-restore-$stored").performScrollTo().performClick()
-            await { compose.onAllNodesWithText("지난 모집 대화를 되돌렸어요. 대화 목록에서 열 수 있어요.").fetchSemanticsNodes().isNotEmpty() }
+            awaitText("지난 모집 대화를 되돌렸어요. 대화 목록에서 열 수 있어요.")
             await { !shown("archived-open-$stored") }
         }
         assertEquals("idle", status())
-        runBlocking {
-            store.saveProfiles(emptyList())
-            store.saveToken(owner.host.id, null)
-        }
     }
 
     @Test
