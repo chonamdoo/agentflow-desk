@@ -59,7 +59,16 @@ EXTRA_FILES = {"android": ["mobile/android/local.properties"]}
 
 TTL = 86400
 
-LANE_SLOTS = {"rust": 2}
+RUST_SLOT_CPUS = 4
+RUST_SLOT_BYTES = 10 * 2**30
+SYSTEM_BYTES = 8 * 2**30
+
+
+def rust_slots(cpus, memory):
+    return max(2, min(cpus // RUST_SLOT_CPUS, (memory - SYSTEM_BYTES) // RUST_SLOT_BYTES))
+
+
+LANE_SLOTS = {"rust": rust_slots(os.cpu_count() or 1, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))}
 
 
 def pressure():

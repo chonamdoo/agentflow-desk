@@ -35,8 +35,15 @@ class BuildChecks(unittest.TestCase):
     def enter(self, stack, lane, parallel=True):
         return API["admit"](stack, self.folder, lane, parallel, 0)
 
+    def test_rust_slots_follow_cpus_and_memory(self):
+        gib = 2**30
+        for cpus, memory, expected in [(18, 48, 4), (18, 128, 4), (32, 48, 4), (32, 128, 8), (8, 38, 2), (12, 38, 3),
+                                       (12, 37, 2), (4, 8, 2)]:
+            with self.subTest(cpus=cpus, memory=memory):
+                self.assertEqual(API["rust_slots"](cpus, memory * gib), expected)
+
     def test_two_lanes_exclude_duplicates_and_serial_runs(self):
-        with patch.dict(API, pressure=lambda: 1):
+        with patch.dict(API, pressure=lambda: 1), patch.dict(API["LANE_SLOTS"], rust=2):
             with contextlib.ExitStack() as first:
                 self.assertEqual(self.enter(first, "rust"), (1, True))
                 with contextlib.ExitStack() as other:
