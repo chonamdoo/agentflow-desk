@@ -140,6 +140,8 @@ pub struct HostModeState {
     pub resume_in_flight: bool,
     pub resume_error: Option<String>,
     pub reason: Option<String>,
+    pub folded: bool,
+    pub restarting: bool,
 }
 
 impl Default for HostModeState {
@@ -151,6 +153,8 @@ impl Default for HostModeState {
             resume_in_flight: false,
             resume_error: None,
             reason: None,
+            folded: false,
+            restarting: false,
         }
     }
 }
@@ -568,14 +572,29 @@ impl SurfaceState {
         }
     }
 
+    pub fn host_restart_accepted(&mut self, mode: HostMode) {
+        self.set_host_mode(mode, self.host_mode.headless_host, None);
+        self.host_mode.restarting = true;
+    }
+
+    pub fn set_snapshot_host_mode(&mut self, mode: HostMode, headless_host: bool) {
+        if self.host_mode.restarting && mode == HostMode::BootHold {
+            return;
+        }
+        self.host_mode.restarting = false;
+        self.set_host_mode(mode, headless_host, None);
+    }
+
     pub fn set_host_mode(&mut self, mode: HostMode, headless_host: bool, reason: Option<String>) {
+        self.host_mode.restarting &= mode == HostMode::Normal;
         self.host_mode.mode = mode;
         self.host_mode.headless_host = headless_host;
         self.host_mode.can_resume = mode == HostMode::BootHold;
         self.host_mode.reason = reason;
-        if mode == HostMode::Normal {
+        if mode != HostMode::BootHold {
             self.host_mode.resume_in_flight = false;
             self.host_mode.resume_error = None;
+            self.host_mode.folded = false;
         }
     }
 
@@ -1015,6 +1034,27 @@ mod tests {
     }
 
     #[test]
+    fn an_old_snapshot_does_not_bring_the_hold_back_after_an_accepted_restart() {
+        let mut s = SurfaceState::default();
+        s.set_host_mode(HostMode::BootHold, true, None);
+        s.host_restart_accepted(HostMode::Normal);
+
+        s.set_snapshot_host_mode(HostMode::BootHold, true);
+        s.set_host_mode(HostMode::Normal, true, None);
+        s.set_snapshot_host_mode(HostMode::BootHold, true);
+        assert_eq!(s.host_mode.mode, HostMode::Normal);
+
+        s.set_host_mode(HostMode::BootHold, true, None);
+        assert_eq!(s.host_mode.mode, HostMode::BootHold);
+        assert!(s.host_mode.can_resume && !s.host_mode.restarting);
+
+        s.host_restart_accepted(HostMode::Normal);
+        s.set_snapshot_host_mode(HostMode::Normal, true);
+        s.set_snapshot_host_mode(HostMode::BootHold, true);
+        assert_eq!(s.host_mode.mode, HostMode::BootHold);
+    }
+
+    #[test]
     fn surface_state_heartbeat_two_misses_disconnects_and_boot_hold_gates_start_only() {
         let mut s = SurfaceState::default();
         s.on_heartbeat_ok("09:41:12");
@@ -1026,6 +1066,9 @@ mod tests {
         assert!(s.show_boot_hold_banner());
         assert!(!s.can_start_work());
         assert!(s.can_abort());
+        s.host_mode.folded = true;
+        s.set_host_mode(HostMode::BootHold, true, None);
+        assert!(s.host_mode.folded);
 
         s.set_host_mode(
             HostMode::Quarantine,
@@ -1033,6 +1076,7 @@ mod tests {
             Some("volume mismatch".to_string()),
         );
         assert!(s.show_quarantine_banner());
+        assert!(!s.host_mode.folded);
         assert!(!s.can_mutate());
         assert!(!s.can_abort());
 

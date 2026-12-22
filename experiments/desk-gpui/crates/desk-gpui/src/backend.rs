@@ -9380,13 +9380,16 @@ impl BackendController {
     pub fn resume_host(&self) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::HostResumeResult(Err(
-                "Desk 서버에 연결되지 않았습니다".to_string(),
+                HOST_RESUME_NO_ANSWER.to_string()
             )));
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let res = client.resume_host().await.map_err(|e| e.to_string());
+            let res = client
+                .resume_host()
+                .await
+                .map_err(|err| format_host_resume_error(&err));
             let _ = tx.send(BackendMsg::HostResumeResult(res)).await;
         });
     }
@@ -11905,6 +11908,34 @@ fn jittered_snapshot_backoff(attempt: usize, policy: SnapshotRetryPolicy, seed: 
     let span = exp_ms.saturating_sub(half);
     let jittered = half.saturating_add(if span > 0 { x % (span + 1) } else { 0 });
     Duration::from_millis(jittered.min(max_ms))
+}
+
+const HOST_RESUME_NO_ANSWER: &str =
+    "서버의 답을 받지 못했어요. 연결을 확인하고, 아직 멈춰 있으면 다시 눌러 주세요.";
+
+fn format_host_resume_error(err: &DeskError) -> String {
+    if matches!(err, DeskError::Transport(_) | DeskError::SessionRevoked) {
+        return HOST_RESUME_NO_ANSWER.into();
+    }
+    match err.api_error_code().as_deref() {
+        Some("host_resume_forbidden") => {
+            "이미 다시 시작하는 중이거나 멈춰 있지 않아요. 잠시 뒤 상태를 확인해 주세요.".into()
+        }
+        Some("host_resume_unavailable") => {
+            "이 서버는 앱에서 다시 시작할 수 없어요. 서버가 있는 컴퓨터에서 다시 시작해 주세요."
+                .into()
+        }
+        Some("host_resume_failed") => {
+            "다시 시작하는 명령이 실패했어요. 서버가 있는 컴퓨터를 확인하고 다시 눌러 주세요."
+                .into()
+        }
+        _ => match err {
+            DeskError::HttpStatus { status, .. } => {
+                format!("다시 시작하지 못했어요. 서버가 {status}번 오류로 답했어요.")
+            }
+            _ => HOST_RESUME_NO_ANSWER.into(),
+        },
+    }
 }
 
 fn format_archive_session_error(err: &DeskError) -> String {
@@ -16086,6 +16117,30 @@ Idle: 2
         assert_eq!(
             classify_approval_request_badge(&cancelled_val, true),
             "취소됨"
+        );
+    }
+
+    #[test]
+    fn a_refused_host_start_is_told_without_the_raw_server_answer() {
+        let refused = |status, code: &str| {
+            format_host_resume_error(&DeskError::HttpStatus {
+                status,
+                message: serde_json::json!({
+                    "error": {"code": code, "message": "Command failed: /bin/sh -c secret"}
+                })
+                .to_string(),
+            })
+        };
+        assert!(refused(502, "host_resume_failed").starts_with("다시 시작하는 명령이 실패했어요"));
+        assert!(refused(500, "host_resume_unavailable").starts_with("이 서버는 앱에서"));
+        assert!(refused(409, "host_resume_forbidden").starts_with("이미 다시 시작하는 중"));
+        assert_eq!(
+            refused(503, "something_new"),
+            "다시 시작하지 못했어요. 서버가 503번 오류로 답했어요."
+        );
+        assert_eq!(
+            format_host_resume_error(&DeskError::Transport("reset".into())),
+            HOST_RESUME_NO_ANSWER
         );
     }
 
