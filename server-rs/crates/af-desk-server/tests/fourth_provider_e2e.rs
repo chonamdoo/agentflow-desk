@@ -290,6 +290,39 @@ async fn non_storable_binding_harnesses_return_400_and_fourth_provider_subscript
     let install = Install::existing_before_the_provider_was_registered("binding-and-sub");
     let srv = install.boot().await;
 
+    let storable: Vec<&str> = SupportedProvider::ALL
+        .into_iter()
+        .filter_map(|provider| provider.provider_id().registration().bot_binding_harness)
+        .collect();
+    assert_eq!(storable, ["claude-code", "codex", "agy"]);
+    for accepted in &storable {
+        let (status, body) = call(
+            srv.port(),
+            Method::PUT,
+            &format!("/api/bots/provider-bindings/bind-{accepted}"),
+            json!({"harness": accepted, "model": "model-1", "authMode": "none"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{accepted}: {body}");
+    }
+    let (_, listed) = call(
+        srv.port(),
+        Method::GET,
+        "/api/bots/provider-bindings",
+        Value::Null,
+    )
+    .await;
+    for accepted in &storable {
+        assert!(
+            listed["bindings"].as_array().is_some_and(|bindings| {
+                bindings.iter().any(|b| {
+                    b["bindingId"] == format!("bind-{accepted}") && b["harness"] == *accepted
+                })
+            }),
+            "{accepted}: {listed}"
+        );
+    }
+
     for rejected in ["claude", "antigravity", NEW.id()] {
         let (status, body) = call(
             srv.port(),
