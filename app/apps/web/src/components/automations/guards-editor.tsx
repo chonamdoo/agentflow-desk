@@ -3,6 +3,7 @@ import { useId } from "react";
 import { NumberField } from "@/components/common/number-field";
 import { Input } from "@/components/ui/input";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { Field, Segmented, ToggleSwitch } from "./form-bits";
 import { OVERLAP_HELP, OVERLAP_LABEL } from "./meta";
@@ -25,6 +26,7 @@ export function GuardsEditor({
   projectTimezone: string;
 }) {
   const id = useId();
+  const { t } = useI18n();
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const extendedGuardsAvailable = isCapabilityAvailable(
     capabilities,
@@ -62,7 +64,7 @@ export function GuardsEditor({
             <Field
               label="Most runs per day"
               htmlFor={`${id}-day`}
-              help="Leave empty for no limit. Skipped runs don't count."
+              help={t("automations.guards.maxPerDayHelp")}
             >
               <NumberField
                 id={`${id}-day`}

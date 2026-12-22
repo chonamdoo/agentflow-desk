@@ -79,6 +79,7 @@ import {
   postControlHandoff,
   postCreateBot,
   postCreateBotRoom,
+  postStopBotConversation,
   postStopBotRoom,
   postToggleEstop,
   previewPackInstall,
@@ -96,6 +97,7 @@ import { useI18n } from "@/lib/i18n";
 import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { isViewOnlyReason } from "@/lib/view-only";
 import { useViewport } from "@/lib/viewport";
+import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import {
   getComposerDraftAuthEpoch,
   sameDraftScope,
@@ -1362,6 +1364,48 @@ function ScopedBotsPage({
     [triggerRefresh],
   );
 
+  const pageAuthEpochRef = useRef(getComposerDraftAuthEpoch());
+  const handleStopBotConversation = useCallback(
+    async (botId: string, conversationId: string): Promise<boolean> => {
+      const authEpoch = pageAuthEpochRef.current;
+      if (authEpoch !== getComposerDraftAuthEpoch()) return false;
+      const trimmedBotId = botId.trim();
+      const trimmedConversationId = conversationId.trim();
+      if (!trimmedBotId || !trimmedConversationId) return false;
+      const isSameScope = () => {
+        if (
+          selectedRoomIdRef.current !== null ||
+          effectiveSelectedBotIdRef.current !== trimmedBotId
+        ) {
+          return false;
+        }
+        const currentConversationId =
+          botTranscriptsRef.current[trimmedBotId]?.conversationId?.trim() ?? null;
+        return !currentConversationId || currentConversationId === trimmedConversationId;
+      };
+      if (mountedRef.current && isSameScope()) {
+        setDispatchError(null);
+      }
+      const result = await postStopBotConversation(trimmedBotId, trimmedConversationId);
+      if (authEpoch !== getComposerDraftAuthEpoch()) return false;
+      if (!result.ok) {
+        if (result.statusCode === 401) {
+          useConnectionStore.getState().setAuth("unauthorized");
+          return false;
+        }
+        if (mountedRef.current && isSameScope()) {
+          setDispatchError(result.error);
+        }
+        return false;
+      }
+      if (mountedRef.current && isSameScope()) {
+        triggerRefresh();
+      }
+      return true;
+    },
+    [triggerRefresh],
+  );
+
   const handleStopRoom = useCallback(
     (roomId: string, turnSeq?: number) => {
       setDispatchError(null);
@@ -1472,6 +1516,8 @@ function ScopedBotsPage({
         (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
           ? `web-${crypto.randomUUID()}`
           : `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+      const stopSendToken = useBotConversationStopStore.getState().beginSend(botId);
+      let ownAnswer: BotChatMessageRow | null = null;
       try {
         const currentConversationId = botTranscriptsRef.current[botId]?.conversationId ?? undefined;
         const outcome = await dispatchBotMessageOrFallback(botId, trimmed, {
@@ -1484,6 +1530,7 @@ function ScopedBotsPage({
         });
         if (outcome.kind === "chat") {
           const chatResult = outcome.result;
+          ownAnswer = chatResult.assistantMessage;
           if (mountedRef.current) {
             const currentTranscript =
               botTranscriptsRef.current[botId] ?? createEmptyBotTranscript(botId);
@@ -1532,6 +1579,9 @@ function ScopedBotsPage({
         }
         return true;
       } finally {
+        useBotConversationStopStore
+          .getState()
+          .endSend(stopSendToken, authEpoch === getComposerDraftAuthEpoch() ? ownAnswer : null);
         if (mountedRef.current) {
           setBotRunBusy(botId, false);
         } else {
@@ -2121,6 +2171,7 @@ function ScopedBotsPage({
             liveComputerFrame={liveComputerFrame}
             liveComputerConnected={liveComputerConnected}
             onToggleBotState={handleToggleBotState}
+            onStopBotConversation={handleStopBotConversation}
             onDeleteBot={handleDeleteBot}
             focusBotTrigger={botFocusNonce}
             botRuns={effectiveSelectedBotId ? (botRunsByBotId[effectiveSelectedBotId] ?? []) : []}
