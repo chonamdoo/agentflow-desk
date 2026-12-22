@@ -1,0 +1,11 @@
+[package]
+name = "af-test-support-guard"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[features]
+enabled-by-af-desk-server = []
