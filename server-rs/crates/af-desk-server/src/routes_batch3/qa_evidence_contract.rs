@@ -1,4 +1,5 @@
 use af_desk_db::write::{new_uuid, sha256_lower_hex};
+use af_redact::inspect_text_clean;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::de::{DeserializeOwned, Deserializer, Error as _};
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ const MAX_PLAY_VERSION_CODES: usize = 32;
 const MAX_QA_ARTIFACT_SIZE_BYTES: u64 = 250 * 1024 * 1024;
 const JS_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const LEGACY_EVIDENCE_ID_PREFIX: &str = "qa-legacy-";
+const KOREAN_PASSWORD_LABELS: [&str; 3] = ["비밀번호", "비번", "암호"];
 const SPECIFIC_REJECTION_CODES: [&str; 2] = ["invalid_path", "artifact_unverified"];
 
 macro_rules! checked_text {
@@ -38,7 +40,7 @@ checked_text! {
     Sha256Hex: |raw: &str| is_lower_hex(raw, 64), "expected 64-char lowercase hex SHA-256";
     Viewport: is_viewport, "invalid viewport";
     IsoUtcTimestamp: is_iso_utc_timestamp, "expected ISO-8601 UTC timestamp ending in Z";
-    HttpUrl: is_http_url, "expected http or https URL";
+    HttpUrl: is_http_url, "expected http or https URL without account details, password, key or token";
     EvidencePath: is_safe_relative_evidence_path, "invalid_path: unsafe relative QA evidence path";
 }
 
@@ -67,6 +69,21 @@ impl<const MAX: usize> TryFrom<String> for SafeText<MAX> {
         } else {
             Err("expected trimmed text within the length limit, without control characters")
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+struct NoteText<const MAX: usize>(SafeText<MAX>);
+
+impl<const MAX: usize> TryFrom<String> for NoteText<MAX> {
+    type Error = &'static str;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        if holds_credential(&raw) {
+            return Err("text must not contain a password, key or token");
+        }
+        SafeText::try_from(raw).map(Self)
     }
 }
 
@@ -354,7 +371,7 @@ struct QaActionTransition {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present_not_null"
     )]
-    note: Option<SafeText<280>>,
+    note: Option<NoteText<280>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,7 +380,7 @@ struct QaTriageCorrelation {
     play_track: RequiredNullable<SafeText<64>>,
     play_release_status: RequiredNullable<SafeText<64>>,
     play_version_codes: BoundedVec<PositiveInt, MAX_PLAY_VERSION_CODES>,
-    sentry_release: RequiredNullable<SafeText<160>>,
+    sentry_release: RequiredNullable<NoteText<160>>,
     sentry_overridden_name: bool,
     access_status: QaTriageAccessStatus,
 }
@@ -398,7 +415,7 @@ struct QaManualVerificationItem {
     device_alias: RequiredNullable<SafeText<96>>,
     web_url: RequiredNullable<HttpUrl>,
     verified_by_human: bool,
-    summary: SafeText<400>,
+    summary: NoteText<400>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,7 +424,7 @@ struct QaStoreDecisionRecord {
     store: QaStoreKind,
     track: SafeText<64>,
     decision: QaStoreDecisionKind,
-    official_notice_ref: RequiredNullable<SafeText<160>>,
+    official_notice_ref: RequiredNullable<NoteText<160>>,
     notice_date: RequiredNullable<IsoUtcTimestamp>,
     attribution: QaStoreAttribution,
 }
@@ -448,7 +465,7 @@ pub(crate) struct QaEvidenceSubmitRequest {
     store_decision: Option<QaStoreDecisionRecord>,
     #[serde(default = "BoundedVec::empty")]
     pub(crate) artifacts: BoundedVec<QaArtifactRef, MAX_QA_ARTIFACTS_PER_RECORD>,
-    unverified_scope_note: Option<SafeText<400>>,
+    unverified_scope_note: Option<NoteText<400>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -471,7 +488,7 @@ pub(crate) struct QaEvidenceRecord {
     manual_verification: RequiredNullable<QaManualVerificationItem>,
     store_decision: RequiredNullable<QaStoreDecisionRecord>,
     artifacts: BoundedVec<QaArtifactRef, MAX_QA_ARTIFACTS_PER_RECORD>,
-    unverified_scope_note: RequiredNullable<SafeText<400>>,
+    unverified_scope_note: RequiredNullable<NoteText<400>>,
     verdict: QaComputedVerdict,
 }
 
@@ -626,7 +643,7 @@ mod verdict {
                 static_preflight_scan(build, static_preflight.0.as_ref())
             }
             QaEvidenceLayer::ManualVerification => {
-                manual_check(manual_verification.0.as_ref(), query)
+                manual_check(build, manual_verification.0.as_ref(), query)
             }
             QaEvidenceLayer::StoreDecision => store_notice(store_decision.0.as_ref()),
         };
@@ -941,7 +958,12 @@ mod verdict {
         Ok("Standalone static preflight clear (not runtime or store approval)".to_string())
     }
 
+    fn differ<T: PartialEq>(shown: &Option<T>, checked: &Option<T>) -> bool {
+        matches!((shown, checked), (Some(shown), Some(checked)) if shown != checked)
+    }
+
     fn manual_check(
+        build: &QaBuildIdentity,
         manual: Option<&QaManualVerificationItem>,
         query: &QaEvidenceListQuery,
     ) -> Outcome {
@@ -982,6 +1004,14 @@ mod verdict {
             return refuse(
                 QaVerdictStatus::BuildUnverified,
                 "Manual pass without target build SHA or artifact digest is rejected",
+            );
+        }
+        if differ(&build.source_commit_sha.0, &target_build_sha.0)
+            || differ(&build.artifact_sha256.0, &target_build_artifact_sha256.0)
+        {
+            return refuse(
+                QaVerdictStatus::BuildUnverified,
+                "Manual verification checked a different build than the recorded one",
             );
         }
         if *check_kind == QaManualCheckKind::PlayExternalWebDeletion && web_url.0.is_none() {
@@ -1116,6 +1146,9 @@ pub(crate) fn parse_qa_evidence_list_query(
 ) -> Result<QaEvidenceListQuery, String> {
     let mut fields = Map::new();
     for (key, value) in form_urlencoded::parse(raw_query.unwrap_or_default().as_bytes()) {
+        if value.is_empty() || key == "token" {
+            continue;
+        }
         if fields
             .insert(key.to_string(), Value::String(value.into_owned()))
             .is_some()
@@ -1309,9 +1342,26 @@ fn is_viewport(value: &str) -> bool {
     })
 }
 
+fn holds_credential(value: &str) -> bool {
+    let names_a_password = |label: &str| {
+        value.match_indices(label).any(|(at, _)| {
+            value[at + label.len()..]
+                .trim_start()
+                .strip_prefix([':', '=', '：'])
+                .is_some_and(|secret| !secret.trim().is_empty())
+        })
+    };
+    inspect_text_clean(value).is_err() || KOREAN_PASSWORD_LABELS.into_iter().any(names_a_password)
+}
+
 fn is_http_url(value: &str) -> bool {
     is_safe_trimmed_text(value, 512)
-        && Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+        && !holds_credential(value)
+        && Url::parse(value).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
 }
 
 fn is_windows_reserved_stem(stem: &str) -> bool {

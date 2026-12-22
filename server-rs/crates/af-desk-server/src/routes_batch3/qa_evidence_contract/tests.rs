@@ -841,21 +841,121 @@ fn seeded_random_corruption_never_passes() {
 }
 
 #[test]
-fn list_query_rejects_unknown_empty_duplicate_and_malformed_parameters() {
+fn list_query_ignores_empty_filters_and_the_login_token_but_rejects_other_mistakes() {
     for bad in [
         "unknown=1",
-        "layer=",
+        "token=abc&unknown=1",
         "layer=release",
         "layer=release_build&layer=static_preflight",
         "currentBuildSha=NOTHEX",
         "projectId=a/b",
-        "runId=",
         "currentDeclarationVersion=%20x",
     ] {
         assert!(parse_qa_evidence_list_query(Some(bad)).is_err(), "{bad}");
     }
     for good in [None, Some(""), Some("projectId=p-1&layer=store_decision")] {
         assert!(parse_qa_evidence_list_query(good).is_ok(), "{good:?}");
+    }
+    assert_eq!(
+        parse_qa_evidence_list_query(Some(
+            "token=abc&layer=&runId=&projectId=p-1&currentBuildSha=&currentDeclarationVersion="
+        )),
+        parse_qa_evidence_list_query(Some("projectId=p-1"))
+    );
+}
+
+#[test]
+fn a_manual_check_of_another_build_never_passes() {
+    let request = sample("validSubmitSamples", "manual_verification");
+    let record = sample("validRecordSamples", "manual_verification");
+    for (path, other) in [
+        ("/build/sourceCommitSha", "f".repeat(40)),
+        ("/build/artifactSha256", "e".repeat(64)),
+        ("/manualVerification/targetBuildSha", "f".repeat(40)),
+        (
+            "/manualVerification/targetBuildArtifactSha256",
+            "e".repeat(64),
+        ),
+    ] {
+        assert_eq!(
+            submitted_status(with(&request, path, json!(other))).as_deref(),
+            Some("build_unverified"),
+            "{path}"
+        );
+        assert_eq!(
+            status_of(&read(&with(&record, path, json!(other)))),
+            "build_unverified",
+            "stored {path}"
+        );
+    }
+}
+
+#[test]
+fn passwords_and_keys_in_notes_and_urls_are_refused_and_stored_ones_stay_hidden() {
+    let fields = [
+        ("android_qa_observation", "/transitions/0/note"),
+        ("android_qa_observation", "/triage/sentryRelease"),
+        ("manual_verification", "/manualVerification/summary"),
+        ("manual_verification", "/unverifiedScopeNote"),
+        ("store_decision", "/storeDecision/officialNoticeRef"),
+    ];
+    let github_key = format!("used gh{}_{}", "p", "A1b2C3d4E5f6".repeat(3));
+    let secrets = [
+        "reviewer password: hunter2-review",
+        "demo pwd = hunter2-review",
+        "api_key=hunter2-review",
+        "비밀번호: hunter2-review",
+        "심사 계정 비번 = hunter2-review",
+        "암호：hunter2-review",
+        github_key.as_str(),
+    ];
+    for (layer, path) in fields {
+        let request = sample("validSubmitSamples", layer);
+        let record = sample("validRecordSamples", layer);
+        for secret in secrets {
+            let error = submit(with(&request, path, json!(secret))).expect_err(secret);
+            assert!(!error.contains(secret), "{path}: {error}");
+            let shown = read(&with(&record, path, json!(secret)));
+            assert_eq!(status_of(&shown), "unverified_source", "{path} {secret}");
+            assert!(!shown.to_string().contains(secret), "{path} {secret}");
+        }
+        for safe in [
+            "Reviewer password screen opens",
+            "비밀번호 재설정 화면 확인",
+            "Key flow: login, then delete account",
+        ] {
+            assert!(
+                submit(with(&request, path, json!(safe))).is_ok(),
+                "{path} {safe}"
+            );
+        }
+    }
+
+    let request = sample("validSubmitSamples", "manual_verification");
+    let record = sample("validRecordSamples", "manual_verification");
+    let path = "/manualVerification/webUrl";
+    for url in [
+        "https://reviewer:hunter2-review@example.com/delete",
+        "https://reviewer@example.com/delete",
+        "https://:hunter2-review@example.com/delete",
+        "https://example.com/delete?access_token=hunter2-review",
+    ] {
+        assert!(submit(with(&request, path, json!(url))).is_err(), "{url}");
+        assert!(
+            !read(&with(&record, path, json!(url)))
+                .to_string()
+                .contains(url)
+        );
+    }
+    for url in [
+        "https://example.com/delete?lang=ko",
+        "http://example.com/@account/delete",
+    ] {
+        assert_eq!(
+            submitted_status(with(&request, path, json!(url))).as_deref(),
+            Some(PASS),
+            "{url}"
+        );
     }
 }
 

@@ -3,8 +3,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 
-use af_desk_db::DbError;
 use af_desk_db::write::{new_uuid, now_iso, sha256_lower_hex, write_json_atomic};
+use af_desk_db::{DbError, DeskDb};
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderMap, HeaderName, Method, StatusCode};
@@ -12,7 +12,9 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use crate::approved_recall::{RecallProjectScope, recall_scope_for_request};
 use crate::artifact_security::{safe_inline_content_type, with_sandboxed_artifact_headers};
+use crate::features::read_api::registry::Registry;
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::qa_evidence_contract::{
@@ -2125,7 +2127,22 @@ fn verify_qa_artifacts_on_disk(
     Ok(())
 }
 
-async fn fetch_qa_evidence(ctx: &Batch3Context<'_>, route_id: &str) -> Result<Value, DbError> {
+fn qa_evidence_project_filter(
+    db: &DeskDb,
+    scope: RecallProjectScope,
+) -> Result<impl Fn(&str) -> bool, DbError> {
+    let aliases = match scope {
+        RecallProjectScope::Unrestricted => Registry::default(),
+        RecallProjectScope::Projects(_) => Registry::aliases(db)?,
+    };
+    Ok(move |project_id: &str| scope.allows(Some(project_id), &aliases))
+}
+
+async fn fetch_qa_evidence(
+    ctx: &Batch3Context<'_>,
+    scope: RecallProjectScope,
+    route_id: &str,
+) -> Result<Value, DbError> {
     let requested = route_id.to_string();
     run_db(ctx.db, move |db| {
         let stored_id = if is_legacy_evidence_alias(&requested) {
@@ -2133,7 +2150,13 @@ async fn fetch_qa_evidence(ctx: &Batch3Context<'_>, route_id: &str) -> Result<Va
         } else {
             None
         };
-        db.get_qa_evidence(stored_id.as_deref().unwrap_or(&requested))
+        let project_visible = qa_evidence_project_filter(db, scope)?;
+        db.get_qa_evidence(stored_id.as_deref().unwrap_or(&requested))?
+            .filter(|record| record["projectId"].as_str().is_some_and(project_visible))
+            .ok_or_else(|| DbError::NotFound {
+                code: "evidence_not_found",
+                message: format!("QA evidence not found: {requested}"),
+            })
     })
     .await
 }
@@ -2207,6 +2230,11 @@ async fn handle_harness_qa_evidence(
         });
     }
 
+    let scope = match recall_scope_for_request(ctx) {
+        Ok(scope) => scope,
+        Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+    };
+
     if path == "/qa-evidence" {
         if *method == Method::GET {
             let query = match parse_qa_evidence_list_query(ctx.raw_query) {
@@ -2219,7 +2247,12 @@ async fn handle_harness_qa_evidence(
             let rid = query.run_id.clone().map(SegmentId::into_string);
             let lyr = query.layer.as_ref().map(wire_name);
             let res = run_db(ctx.db, move |db| {
-                db.list_qa_evidence(pid.as_deref(), rid.as_deref(), lyr.as_deref())
+                db.list_qa_evidence(
+                    pid.as_deref(),
+                    rid.as_deref(),
+                    lyr.as_deref(),
+                    qa_evidence_project_filter(db, scope)?,
+                )
             })
             .await;
             return Some(match res {
@@ -2307,7 +2340,7 @@ async fn handle_harness_qa_evidence(
                     "Invalid artifactId",
                 ));
             }
-            let record = match fetch_qa_evidence(ctx, evidence_id).await {
+            let record = match fetch_qa_evidence(ctx, scope, evidence_id).await {
                 Ok(r) => r,
                 Err(err) => return Some(db_error_response(err, &b1)),
             };
@@ -2413,7 +2446,7 @@ async fn handle_harness_qa_evidence(
                     "Invalid evidenceId",
                 ));
             }
-            return Some(match fetch_qa_evidence(ctx, rest).await {
+            return Some(match fetch_qa_evidence(ctx, scope, rest).await {
                 Ok(record) => {
                     let typed = read_stored_qa_evidence(&record, &QaEvidenceListQuery::default());
                     json_response_opts(StatusCode::OK, &typed, ctx.csp_host, ctx.skip_csp)
