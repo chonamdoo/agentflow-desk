@@ -1357,11 +1357,7 @@ fn holds_credential(value: &str) -> bool {
 fn is_http_url(value: &str) -> bool {
     is_safe_trimmed_text(value, 512)
         && !holds_credential(value)
-        && Url::parse(value).is_ok_and(|url| {
-            matches!(url.scheme(), "http" | "https")
-                && url.username().is_empty()
-                && url.password().is_none()
-        })
+        && Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
 fn is_windows_reserved_stem(stem: &str) -> bool {
