@@ -5297,6 +5297,16 @@ impl DeskDb {
         status: &str,
         resolution: Option<&Value>,
     ) -> Result<usize, DbError> {
+        self.mutate_inbox_items_in_projects(ids, status, resolution, None)
+    }
+
+    pub fn mutate_inbox_items_in_projects(
+        &self,
+        ids: &[String],
+        status: &str,
+        resolution: Option<&Value>,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<usize, DbError> {
         let owned_ids = ids.to_vec();
         let target_status = status.to_string();
         let res_str = json_text(resolution);
@@ -5306,14 +5316,19 @@ impl DeskDb {
         } else {
             None
         };
+        let allowed = crate::read::allowed_projects_param(allowed_project_ids);
+        let update_sql = format!(
+            "UPDATE inbox_items SET status = ?2, resolution = COALESCE(?3, resolution), \
+             resolved_at = ?4, updated_at = ?5 WHERE id = ?1 AND {}",
+            crate::read::projectless_or_in_allowed_projects("project_id", 6)
+        );
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let mut count = 0usize;
                 for item_id in &owned_ids {
                     let changed = tx.execute(
-                        "UPDATE inbox_items SET status = ?2, resolution = COALESCE(?3, resolution), \
-                         resolved_at = ?4, updated_at = ?5 WHERE id = ?1",
-                        params![item_id, target_status, res_str, resolved_at, now],
+                        &update_sql,
+                        params![item_id, target_status, res_str, resolved_at, now, allowed],
                     )?;
                     if changed > 0 {
                         count += changed;
@@ -5331,15 +5346,23 @@ impl DeskDb {
         })
     }
 
-    pub fn retry_inbox_item(&self, id: &str) -> Result<InboxItemRecord, DbError> {
+    pub fn retry_inbox_item(
+        &self,
+        id: &str,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<InboxItemRecord, DbError> {
         let iid = id.to_string();
         let now = now_iso();
+        let allowed = crate::read::allowed_projects_param(allowed_project_ids);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let changed = tx.execute(
-                    "UPDATE inbox_items SET status = 'open', attempts = attempts + 1, \
-                     resolved_at = NULL, updated_at = ?2 WHERE id = ?1",
-                    params![iid, now],
+                    &format!(
+                        "UPDATE inbox_items SET status = 'open', attempts = attempts + 1, \
+                         resolved_at = NULL, updated_at = ?2 WHERE id = ?1 AND {}",
+                        crate::read::projectless_or_in_allowed_projects("project_id", 3)
+                    ),
+                    params![iid, now, allowed],
                 )?;
                 if changed == 0 {
                     return Err(DbError::NotFound {

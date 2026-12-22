@@ -3783,6 +3783,7 @@ pub async fn handle(
     }
 
     if let Some(rest) = path.strip_prefix("/inbox/") {
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
         if (rest == "dismiss" || rest == "restore") && *method == Method::POST {
             let body = match ctx.parse_json() {
                 Ok(v) => v,
@@ -3805,7 +3806,15 @@ pub async fn handle(
                 "open"
             };
             let (ids, skipped_af_ids) = split_af_inbox_ids(ids);
-            let res = run_db(ctx.db, move |db| db.mutate_inbox_items(&ids, target, None)).await;
+            let res = run_db(ctx.db, move |db| {
+                db.mutate_inbox_items_in_projects(
+                    &ids,
+                    target,
+                    None,
+                    scope.allowed_in(db)?.as_deref(),
+                )
+            })
+            .await;
             return Some(match res {
                 Ok(updated) => json_response_opts(
                     StatusCode::OK,
@@ -3855,7 +3864,12 @@ pub async fn handle(
             let id = iid;
             let res = run_db(ctx.db, move |db| {
                 let ids = vec![id.clone()];
-                let count = db.mutate_inbox_items(&ids, status, Some(&body))?;
+                let count = db.mutate_inbox_items_in_projects(
+                    &ids,
+                    status,
+                    Some(&body),
+                    scope.allowed_in(db)?.as_deref(),
+                )?;
                 if count == 0 {
                     return Err(af_desk_db::DbError::NotFound {
                         code: "inbox_item_not_found",
@@ -3874,7 +3888,10 @@ pub async fn handle(
             && *method == Method::POST
         {
             let id = try_decode_uri_component(raw_iid);
-            let res = run_db(ctx.db, move |db| db.retry_inbox_item(&id)).await;
+            let res = run_db(ctx.db, move |db| {
+                db.retry_inbox_item(&id, scope.allowed_in(db)?.as_deref())
+            })
+            .await;
             return Some(match res {
                 Ok(item) => json_response_opts(StatusCode::OK, &item, ctx.csp_host, ctx.skip_csp),
                 Err(err) => db_error_response(err, &b1),
