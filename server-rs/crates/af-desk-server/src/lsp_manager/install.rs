@@ -114,24 +114,27 @@ pub(crate) fn resolve_server_availability(
     let compatible = input.compatibility == CompatibilityState::Compatible;
     let query_available = input.installed && compatible;
     if input.direct_install_supported && input.direct_download_enabled {
+        let unavailable_code = if query_available {
+            None
+        } else if input.compatibility == CompatibilityState::Incompatible {
+            Some(LspUnavailableCode::Incompatible)
+        } else {
+            Some(LspUnavailableCode::NotInstalled)
+        };
         return LspServerAvailability {
             platform_supported: true,
             query_available,
             direct_download_enabled: true,
             install_mode: LspInstallMode::Direct,
-            unavailable_code: if query_available {
-                None
-            } else {
-                Some(LspUnavailableCode::NotInstalled)
-            },
+            unavailable_code,
         };
     }
     let unavailable_code = if query_available {
         None
-    } else if input.direct_install_supported && !input.direct_download_enabled {
-        Some(LspUnavailableCode::NetworkDownloadNotConfigured)
     } else if input.compatibility == CompatibilityState::Incompatible {
         Some(LspUnavailableCode::Incompatible)
+    } else if input.direct_install_supported && !input.direct_download_enabled {
+        Some(LspUnavailableCode::NetworkDownloadNotConfigured)
     } else {
         Some(LspUnavailableCode::NotInstalled)
     };
@@ -3529,5 +3532,43 @@ mod tests {
         assert!(installed_ok.query_available);
         assert_eq!(installed_ok.install_mode, LspInstallMode::Manual);
         assert_eq!(installed_ok.unavailable_code, None);
+
+        let incompatible_direct = resolve_server_availability(ServerAvailabilityInput {
+            platform_supported: true,
+            manager_enabled: true,
+            class_b_off: false,
+            lsp_off: false,
+            required_runtime_present: false,
+            runtime_available: true,
+            direct_install_supported: true,
+            direct_download_enabled: true,
+            installed: true,
+            compatibility: CompatibilityState::Incompatible,
+        });
+        assert!(!incompatible_direct.query_available);
+        assert_eq!(incompatible_direct.install_mode, LspInstallMode::Direct);
+        assert_eq!(
+            incompatible_direct.unavailable_code,
+            Some(LspUnavailableCode::Incompatible)
+        );
+
+        let incompatible_manual = resolve_server_availability(ServerAvailabilityInput {
+            platform_supported: true,
+            manager_enabled: true,
+            class_b_off: false,
+            lsp_off: false,
+            required_runtime_present: false,
+            runtime_available: true,
+            direct_install_supported: true,
+            direct_download_enabled: false,
+            installed: true,
+            compatibility: CompatibilityState::Incompatible,
+        });
+        assert!(!incompatible_manual.query_available);
+        assert_eq!(incompatible_manual.install_mode, LspInstallMode::Manual);
+        assert_eq!(
+            incompatible_manual.unavailable_code,
+            Some(LspUnavailableCode::Incompatible)
+        );
     }
 }
