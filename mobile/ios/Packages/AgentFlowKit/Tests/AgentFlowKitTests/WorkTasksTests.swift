@@ -563,6 +563,19 @@ final class WorkTasksTests: XCTestCase {
         }
     }
 
+    func testTheTaskStripLeavesWithAConversationThePhoneMayNoLongerSee() async throws {
+        let desk = try await ScreenActionDesk()
+        replyWithSessions(desk)
+        let store = AppStores.makeProjectSessionStore(projectRepo: desk.repository)
+        let screen = screen("s-pm", desk, store, ui(desk, WorkTasksModel()))
+        defer { screen.close() }
+        await appeared("work-tasks-strip", on: screen)
+        desk.server.reply("GET /api/sessions/s-pm", status: 403, #"{"error":{"code":"project_forbidden","message":"denied"}}"#)
+        store.send(.forceRefresh)
+        await appeared("conversation-unavailable", on: screen)
+        XCTAssertNil(screen.element("work-tasks-strip"))
+    }
+
     func testReturningToThePmKeepsOneCopyOfEachConversation() {
         func task(_ id: String) -> AppRoute { .workTask(projectId: "p", sessionId: id, projectName: "독서 모임", title: id) }
         let pm = ChatRoot.session(projectId: "p", sessionId: "s-pm", projectName: "독서 모임", title: "봄 모집 준비")
