@@ -2,7 +2,8 @@ pub(crate) mod code_analysis;
 
 use crate::theme::{code_view, component_size, dim};
 use crate::ui_components::{
-    render_fill_column_clip, render_mono_caption, render_sunk_toggle_group,
+    render_fill_column_clip, render_mono_caption, render_primary_button, render_secondary_button,
+    render_sunk_toggle_group,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -183,6 +184,8 @@ pub struct DiffPaneCallbacks {
     pub on_browser_request: BrowserRequestHandler,
 }
 
+type ShownDiff = (String, DiffScopeChoice, Option<String>);
+
 pub struct DiffPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
@@ -201,6 +204,12 @@ pub struct DiffPane {
     pub rows: Vec<VirtualDiffRow>,
     split_rows: Vec<SplitDiffRow>,
     split_first_row_by_file: Vec<usize>,
+    open_files: HashSet<String>,
+    unified_visible: Vec<usize>,
+    split_visible: Vec<usize>,
+    shown_diff: Option<ShownDiff>,
+    wide: bool,
+    can_widen: bool,
     pub line_count: usize,
     pub loading: bool,
     pub error_message: Option<String>,
@@ -290,6 +299,12 @@ impl DiffPane {
             rows: Vec::new(),
             split_rows: Vec::new(),
             split_first_row_by_file: Vec::new(),
+            open_files: HashSet::new(),
+            unified_visible: Vec::new(),
+            split_visible: Vec::new(),
+            shown_diff: None,
+            wide: false,
+            can_widen: false,
             line_count: 0,
             loading: false,
             error_message: None,
@@ -360,6 +375,7 @@ impl DiffPane {
             self.rows.clear();
             self.split_rows.clear();
             self.split_first_row_by_file.clear();
+            self.forget_open_files();
             self.turns.clear();
             self.line_count = 0;
             self.selected_file_index = 0;
@@ -434,6 +450,7 @@ impl DiffPane {
         self.rows.clear();
         self.split_rows.clear();
         self.split_first_row_by_file.clear();
+        self.forget_open_files();
         self.turns.clear();
         self.line_count = 0;
         self.selected_file_index = 0;
@@ -575,11 +592,95 @@ impl DiffPane {
         self.split_rows = split_rows;
         self.split_first_row_by_file = split_first_row_by_file;
         self.line_count = diff_lines;
+        self.open_first_file_of_a_new_diff(&sid);
         self.displayed_session_id = Some(sid);
         self.selected_file_index = 0;
         self.loading = false;
         self.error_message = None;
         self.reconcile_follow_changes();
+    }
+
+    fn forget_open_files(&mut self) {
+        self.open_files.clear();
+        self.unified_visible.clear();
+        self.split_visible.clear();
+        self.shown_diff = None;
+    }
+
+    fn open_first_file_of_a_new_diff(&mut self, sid: &str) {
+        let shown = (sid.to_owned(), self.scope, self.selected_turn_id.clone());
+        if self.shown_diff.as_ref() != Some(&shown) {
+            self.open_files = self
+                .files
+                .first()
+                .map(|file| file.path.clone())
+                .into_iter()
+                .collect();
+        }
+        self.shown_diff = (!self.files.is_empty()).then_some(shown);
+        self.refresh_visible_rows();
+    }
+
+    fn refresh_visible_rows(&mut self) {
+        self.unified_visible = visible_rows(
+            self.rows.iter().map(unified_header_file),
+            &self.files,
+            &self.open_files,
+        );
+        self.split_visible = visible_rows(
+            self.split_rows.iter().map(split_header_file),
+            &self.files,
+            &self.open_files,
+        );
+    }
+
+    pub(crate) fn visible_row_count(&self) -> usize {
+        match self.diff_view_mode {
+            DiffViewMode::Unified => self.unified_visible.len(),
+            DiffViewMode::Split => self.split_visible.len(),
+        }
+    }
+
+    pub(crate) fn is_file_open(&self, file_ix: usize) -> bool {
+        self.files
+            .get(file_ix)
+            .is_some_and(|file| self.open_files.contains(&file.path))
+    }
+
+    pub fn toggle_diff_file(&mut self, file_ix: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.files.get(file_ix).map(|file| file.path.clone()) else {
+            return;
+        };
+        if !self.open_files.remove(&path) {
+            self.open_files.insert(path);
+        }
+        self.refresh_visible_rows();
+        cx.notify();
+    }
+
+    fn open_diff_file(&mut self, file_ix: usize) {
+        if let Some(path) = self.files.get(file_ix).map(|file| file.path.clone())
+            && self.open_files.insert(path)
+        {
+            self.refresh_visible_rows();
+        }
+    }
+
+    pub fn set_can_widen(&mut self, can_widen: bool) {
+        self.can_widen = can_widen;
+    }
+
+    pub(crate) fn can_widen(&self) -> bool {
+        self.can_widen
+    }
+
+    pub fn toggle_wide(&mut self, cx: &mut Context<Self>) {
+        self.wide = !self.wide;
+        cx.notify();
+    }
+
+    pub fn wants_wide(&self) -> bool {
+        self.wide && self.active_tab == InspectorTab::Changes
     }
 
     pub fn changed_files(&self) -> Vec<ChangedFileSummary> {
@@ -608,11 +709,17 @@ impl DiffPane {
     }
 
     fn scroll_to_selected_file(&self, file_ix: usize) {
-        let target_row = match self.diff_view_mode {
-            DiffViewMode::Unified => self.files.get(file_ix).map(|f| f.first_row_index),
-            DiffViewMode::Split => self.split_first_row_by_file.get(file_ix).copied(),
+        let (header, visible) = match self.diff_view_mode {
+            DiffViewMode::Unified => (
+                self.files.get(file_ix).map(|f| f.first_row_index),
+                &self.unified_visible,
+            ),
+            DiffViewMode::Split => (
+                self.split_first_row_by_file.get(file_ix).copied(),
+                &self.split_visible,
+            ),
         };
-        if let Some(row_ix) = target_row {
+        if let Some(row_ix) = header.and_then(|header| visible.binary_search(&header).ok()) {
             self.lines_scroll
                 .scroll_to_item_strict(row_ix, ScrollStrategy::Top);
         }
@@ -620,6 +727,7 @@ impl DiffPane {
 
     pub fn select_file(&mut self, file_ix: usize, cx: &mut Context<Self>) {
         self.selected_file_index = file_ix;
+        self.open_diff_file(file_ix);
         self.scroll_to_selected_file(file_ix);
         cx.notify();
     }
@@ -944,10 +1052,8 @@ impl DiffPane {
                     self.selected_file_index = file_ix;
                     self.files_scroll
                         .scroll_to_item_strict(file_ix, ScrollStrategy::Center);
-                    if let Some(file) = self.files.get(file_ix) {
-                        self.lines_scroll
-                            .scroll_to_item_strict(file.first_row_index, ScrollStrategy::Top);
-                    }
+                    self.open_diff_file(file_ix);
+                    self.scroll_to_selected_file(file_ix);
                 }
                 let rows = self.tree_rows();
                 if let Some(tree_ix) = rows.iter().position(|r| !r.is_dir && r.path == *first_new) {
@@ -2023,13 +2129,63 @@ pub fn build_tree_rows(
     out
 }
 
-fn change_badge(change: DiffChange) -> &'static str {
+fn change_label(change: DiffChange) -> &'static str {
     match change {
-        DiffChange::Add => "A",
-        DiffChange::Modify => "M",
-        DiffChange::Delete => "D",
-        DiffChange::Rename => "R",
+        DiffChange::Add => "새 파일",
+        DiffChange::Modify => "바뀜",
+        DiffChange::Delete => "지움",
+        DiffChange::Rename => "이름 바꿈",
     }
+}
+
+fn render_change_badge(change: DiffChange, palette: &'static ThemePalette) -> gpui::Div {
+    let tone_hex = change_tone_hex(change, palette);
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(space::S1U))
+        .rounded(px(radius::XS))
+        .bg(palette.tint_bg(tone_hex))
+        .border_1()
+        .border_color(palette.tint_border(tone_hex))
+        .text_size(px(type_scale::XS3))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(tone_hex))
+        .child(change_label(change))
+}
+
+fn unified_header_file(row: &VirtualDiffRow) -> Option<usize> {
+    match row {
+        VirtualDiffRow::FileHeader { file_index, .. } => Some(*file_index),
+        _ => None,
+    }
+}
+
+fn split_header_file(row: &SplitDiffRow) -> Option<usize> {
+    match row {
+        SplitDiffRow::FileHeader { file_index, .. } => Some(*file_index),
+        _ => None,
+    }
+}
+
+fn visible_rows(
+    headers: impl Iterator<Item = Option<usize>>,
+    files: &[DiffFileEntry],
+    open: &HashSet<String>,
+) -> Vec<usize> {
+    let mut shown = false;
+    headers
+        .enumerate()
+        .filter_map(|(ix, header)| {
+            if let Some(file_ix) = header {
+                shown = files
+                    .get(file_ix)
+                    .is_some_and(|file| open.contains(&file.path));
+                return Some(ix);
+            }
+            shown.then_some(ix)
+        })
+        .collect()
 }
 
 fn change_tone_hex(change: DiffChange, palette: &'static ThemePalette) -> u32 {
@@ -2141,8 +2297,7 @@ impl Render for DiffPane {
         let changed_count = changed_files.len();
         let (total_add, total_del) = self.total_stats();
         let file_count = self.files.len();
-        let row_count = self.rows.len();
-        let split_row_count = self.split_rows.len();
+        let row_count = self.visible_row_count();
         let (active_bg, active_fg) = primary_action_style(palette, true);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let visible_error = self
@@ -2249,14 +2404,7 @@ impl Render for DiffPane {
             ),
             InspectorTab::Workbench => workspace_body.child(self.workbench_git.clone()),
             InspectorTab::Changes => workspace_body.child(self.render_changes_tab(
-                window,
-                palette,
-                active_bg,
-                active_fg,
-                file_count,
-                row_count,
-                split_row_count,
-                cx,
+                window, palette, active_bg, active_fg, file_count, row_count, cx,
             )),
         };
 
@@ -2883,7 +3031,9 @@ impl DiffPane {
                     .child("따라가기"),
             );
 
-        let mut container = render_fill_column_clip().child(toolbar);
+        let mut container = render_fill_column_clip()
+            .child(self.render_folder_heading(palette))
+            .child(toolbar);
 
         if let Some(err) = &self.files_error {
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
@@ -2976,7 +3126,6 @@ impl DiffPane {
         let mut list = div().flex().flex_col().gap(px(space::S0_5U));
 
         for (ix, file) in changed_files.iter().take(4).enumerate() {
-            let tone_hex = change_tone_hex(file.change, palette);
             let (dir, name) = split_file_path(&file.path);
             let path_for_click = file.path.clone();
             let is_highlighted = self.highlighted_changed_paths.contains(&file.path);
@@ -3001,23 +3150,7 @@ impl DiffPane {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_file(path_for_click.clone(), cx);
                     }))
-                    .child(
-                        div()
-                            .size(px(space::legacy::PX15))
-                            .flex_shrink_0()
-                            .rounded(px(radius::XS))
-                            .bg(palette.tint_bg(tone_hex))
-                            .border_1()
-                            .border_color(palette.tint_border(tone_hex))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::XS3))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(tone_hex))
-                            .child(change_badge(file.change)),
-                    )
+                    .child(render_change_badge(file.change, palette))
                     .child(
                         div()
                             .flex_1()
@@ -3337,9 +3470,9 @@ impl DiffPane {
             ));
         }
 
-        let analysis_enabled =
-            self.is_capability_available(desk_protocol::CapabilityId::LspManager)
-                && self.analysis_enabled();
+        let analysis_enabled = self
+            .is_capability_available(desk_protocol::CapabilityId::LspManager)
+            && self.analysis_enabled();
         if analysis_enabled {
             root = root.child(
                 div()
@@ -3400,7 +3533,6 @@ impl DiffPane {
         active_fg: Rgba,
         file_count: usize,
         row_count: usize,
-        split_row_count: usize,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let selected_file = self.selected_file_index;
@@ -3479,7 +3611,6 @@ impl DiffPane {
                 }));
 
             if let Some(file) = selected_entry {
-                let tone_hex = change_tone_hex(file.change, palette);
                 let (_, name) = split_file_path(&file.path);
                 let display_idx = selected_file.min(file_count.saturating_sub(1)) + 1;
                 btn = btn
@@ -3491,21 +3622,7 @@ impl DiffPane {
                             .items_center()
                             .gap(px(space::S1U))
                             .overflow_hidden()
-                            .child(
-                                div()
-                                    .size(px(space::S3_5U))
-                                    .flex_shrink_0()
-                                    .rounded(px(radius::XS))
-                                    .bg(palette.tint_bg(tone_hex))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(type_scale::XS3))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(tone_hex))
-                                    .child(change_badge(file.change)),
-                            )
+                            .child(render_change_badge(file.change, palette))
                             .child(
                                 div()
                                     .min_w(px(space::legacy::PX36))
@@ -3625,7 +3742,11 @@ impl DiffPane {
             .child(scope_switch)
             .child(mode_switch);
 
-        let mut root = render_fill_column_clip().child(files_toolbar);
+        let mut root = render_fill_column_clip()
+            .when(file_count > 0, |root| {
+                root.child(self.render_changes_heading(palette))
+            })
+            .child(files_toolbar);
 
         if !self.turns.is_empty() {
             let mut turn_bar = div()
@@ -3855,13 +3976,23 @@ impl DiffPane {
             DiffViewMode::Unified => uniform_list(
                 "diff-lines-list",
                 row_count,
-                cx.processor(move |this: &mut Self, range: Range<usize>, _window, _cx| {
+                cx.processor(move |this: &mut Self, range: Range<usize>, _window, cx| {
                     let mut items = Vec::with_capacity(range.len());
                     for ix in range {
-                        let Some(row) = this.rows.get(ix) else {
+                        let Some((row_ix, row)) = this
+                            .unified_visible
+                            .get(ix)
+                            .and_then(|&row_ix| Some((row_ix, this.rows.get(row_ix)?)))
+                        else {
                             continue;
                         };
-                        items.push(render_virtual_row(ix, row, palette));
+                        let file = unified_header_file(row);
+                        let open = file.is_some_and(|file| this.is_file_open(file));
+                        let item = render_virtual_row(row_ix, row, open, palette);
+                        items.push(match file {
+                            Some(file) => foldable_file_header(item, file, cx),
+                            None => item,
+                        });
                     }
                     items
                 }),
@@ -3871,14 +4002,24 @@ impl DiffPane {
             .size_full(),
             DiffViewMode::Split => uniform_list(
                 "diff-split-lines-list",
-                split_row_count,
-                cx.processor(move |this: &mut Self, range: Range<usize>, _window, _cx| {
+                row_count,
+                cx.processor(move |this: &mut Self, range: Range<usize>, _window, cx| {
                     let mut items = Vec::with_capacity(range.len());
                     for ix in range {
-                        let Some(row) = this.split_rows.get(ix) else {
+                        let Some((row_ix, row)) = this
+                            .split_visible
+                            .get(ix)
+                            .and_then(|&row_ix| Some((row_ix, this.split_rows.get(row_ix)?)))
+                        else {
                             continue;
                         };
-                        items.push(render_split_row(ix, row, palette));
+                        let file = split_header_file(row);
+                        let open = file.is_some_and(|file| this.is_file_open(file));
+                        let item = render_split_row(row_ix, row, open, palette);
+                        items.push(match file {
+                            Some(file) => foldable_file_header(item, file, cx),
+                            None => item,
+                        });
                     }
                     items
                 }),
@@ -3896,6 +4037,119 @@ impl DiffPane {
                 .overflow_hidden()
                 .child(viewport),
         )
+        .child(self.render_changes_actions(palette, cx))
+    }
+
+    fn render_changes_heading(&self, palette: &'static ThemePalette) -> gpui::Div {
+        let (additions, deletions) = self.total_stats();
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .px(px(space::S2_5U))
+            .py(px(space::S1_5U))
+            .bg(rgb(palette.s1))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .text_size(px(type_scale::UI))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(format!("바뀐 파일 {}개", self.files.len())),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .gap(px(space::S1_5U))
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_size(px(type_scale::XS2))
+                    .child(
+                        div()
+                            .text_color(rgb(palette.diff_add))
+                            .child(format!("+{additions}")),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(palette.diff_del))
+                            .child(format!("−{deletions}")),
+                    ),
+            )
+    }
+
+    fn render_changes_actions(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .px(px(space::S2_5U))
+            .py(px(space::S1_5U))
+            .bg(rgb(palette.s1))
+            .border_t_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .items_center()
+            .gap(px(space::S2U))
+            .when(self.can_widen(), |bar| {
+                bar.child(
+                    render_secondary_button(
+                        "diff-widen",
+                        if self.wide {
+                            "원래 크기로"
+                        } else {
+                            "크게 보기"
+                        },
+                        palette,
+                    )
+                    .on_click(cx.listener(|pane, _, _, cx| pane.toggle_wide(cx))),
+                )
+            })
+            .child(
+                render_primary_button("diff-go-commit", "커밋하러 가기", palette, true).on_click(
+                    cx.listener(|pane, _, _, cx| pane.set_tab(InspectorTab::Workbench, cx)),
+                ),
+            )
+    }
+
+    fn render_folder_heading(&self, palette: &'static ThemePalette) -> gpui::Div {
+        let folder = self
+            .worktree_path
+            .as_deref()
+            .or(self.file_list.as_ref().map(|list| list.root.as_str()))
+            .and_then(path_basename);
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .px(px(space::S2_5U))
+            .py(px(space::S1_5U))
+            .bg(rgb(palette.s1))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(type_scale::UI))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(self.resolved_repo_label()),
+            )
+            .when_some(folder, |heading, folder| {
+                heading.child(
+                    div()
+                        .truncate()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(format!("작업 폴더 · {folder}")),
+                )
+            })
     }
 }
 
@@ -3977,6 +4231,7 @@ fn render_tree_row(
     } else {
         inner = inner
             .child(div().w(px(space::legacy::PX11)).flex_shrink_0())
+            .child(icon_svg(IconName::File, 13.0, Hsla::from(rgb(palette.fg3))))
             .child(
                 div()
                     .flex_1()
@@ -3991,21 +4246,7 @@ fn render_tree_row(
                     .child(row.name.clone()),
             )
             .when_some(row.change, |d, ch| {
-                let tone_hex = change_tone_hex(ch, palette);
-                d.child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(space::S1U))
-                        .rounded(px(radius::XS))
-                        .bg(palette.tint_bg(tone_hex))
-                        .border_1()
-                        .border_color(palette.tint_border(tone_hex))
-                        .font_family(MONO_FONT_FAMILY)
-                        .text_size(px(type_scale::XS3))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(tone_hex))
-                        .child(change_badge(ch)),
-                )
+                d.child(render_change_badge(ch, palette))
             });
     }
 
@@ -4375,7 +4616,6 @@ fn render_file_row(
     palette: &'static ThemePalette,
     cx: &mut Context<DiffPane>,
 ) -> gpui::Div {
-    let tone_hex = change_tone_hex(file.change, palette);
     let (dir, name) = split_file_path(&file.path);
 
     div()
@@ -4416,23 +4656,7 @@ fn render_file_row(
                         .items_center()
                         .gap(px(space::S1_5U))
                         .overflow_hidden()
-                        .child(
-                            div()
-                                .size(px(component_size::ICON_MD))
-                                .flex_shrink_0()
-                                .rounded(px(radius::legacy::R4))
-                                .bg(palette.tint_bg(tone_hex))
-                                .border_1()
-                                .border_color(palette.tint_border(tone_hex))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .font_family(MONO_FONT_FAMILY)
-                                .text_size(px(type_scale::XS3))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(tone_hex))
-                                .child(change_badge(file.change)),
-                        )
+                        .child(render_change_badge(file.change, palette))
                         .child(
                             div()
                                 .flex_1()
@@ -4498,13 +4722,13 @@ struct DiffHeaderRowMeta<'a> {
     change: DiffChange,
     additions: u64,
     deletions: u64,
+    open: bool,
 }
 
 fn render_diff_file_header_row(
     meta: DiffHeaderRowMeta<'_>,
     palette: &'static ThemePalette,
 ) -> gpui::Stateful<gpui::Div> {
-    let tone_hex = change_tone_hex(meta.change, palette);
     let display_path = match meta.previous_path {
         Some(prev) => format!("{prev} → {}", meta.path),
         None => meta.path.to_string(),
@@ -4532,14 +4756,16 @@ fn render_diff_file_header_row(
                 .items_center()
                 .gap(px(space::S1_5U))
                 .overflow_hidden()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font_family(MONO_FONT_FAMILY)
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(tone_hex))
-                        .child(change_badge(meta.change)),
-                )
+                .child(icon_svg(
+                    if meta.open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    },
+                    11.0,
+                    Hsla::from(rgb(palette.fg3)),
+                ))
+                .child(render_change_badge(meta.change, palette))
                 .child(
                     div()
                         .flex_1()
@@ -4612,9 +4838,19 @@ fn render_diff_hunk_header_row(
         .child(header.to_string())
 }
 
+fn foldable_file_header(
+    row: gpui::Stateful<gpui::Div>,
+    file_ix: usize,
+    cx: &mut Context<DiffPane>,
+) -> gpui::Stateful<gpui::Div> {
+    row.cursor_pointer()
+        .on_click(cx.listener(move |pane, _, _, cx| pane.toggle_diff_file(file_ix, cx)))
+}
+
 fn render_virtual_row(
     ix: usize,
     row: &VirtualDiffRow,
+    open: bool,
     palette: &'static ThemePalette,
 ) -> gpui::Stateful<gpui::Div> {
     match row {
@@ -4634,6 +4870,7 @@ fn render_virtual_row(
                 change: *change,
                 additions: *additions,
                 deletions: *deletions,
+                open,
             },
             palette,
         ),
@@ -4791,6 +5028,7 @@ fn render_split_cell(cell: &SplitSideCell, palette: &'static ThemePalette) -> gp
 fn render_split_row(
     ix: usize,
     row: &SplitDiffRow,
+    open: bool,
     palette: &'static ThemePalette,
 ) -> gpui::Stateful<gpui::Div> {
     match row {
@@ -4810,6 +5048,7 @@ fn render_split_row(
                 change: *change,
                 additions: *additions,
                 deletions: *deletions,
+                open,
             },
             palette,
         ),

@@ -197,7 +197,7 @@ use crate::mcp_marketplace_pane::{
 use crate::media_preview::{
     ActiveRightPanel, IMAGE_PREVIEW_PANE_WIDTH_PX, ImagePreviewPanelCallbacks, RightDrawerLayout,
     RightPanelSlotState, available_workspace_width, render_image_preview_panel,
-    resolve_right_drawer_layout, right_drawer_container,
+    can_widen_right_drawer, resolve_right_drawer_layout, right_drawer_container,
 };
 use crate::mobile_pairing_view::{MobilePairingCallbacks, MobilePairingView, RevokeDeviceUpdate};
 use crate::model_picker::{
@@ -22545,7 +22545,19 @@ impl DeskApp {
             available_workspace_width(viewport_width, self.workspace_rail_width(viewport_width));
 
         if show_diff_drawer {
-            let layout = resolve_right_drawer_layout(workspace_width, DIFF_PANE_WIDTH_PX);
+            let can_widen = can_widen_right_drawer(workspace_width, DIFF_PANE_WIDTH_PX);
+            let wide = self.diff_pane.update(cx, |pane, _| {
+                pane.set_can_widen(can_widen);
+                pane.wants_wide()
+            });
+            let layout = resolve_right_drawer_layout(
+                workspace_width,
+                if wide {
+                    workspace_width
+                } else {
+                    DIFF_PANE_WIDTH_PX
+                },
+            );
             return wrap_animated_right_drawer(
                 center,
                 self.diff_pane.clone().into_any_element(),

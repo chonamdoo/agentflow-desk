@@ -814,6 +814,10 @@ pub fn resolve_right_drawer_layout(
     }
 }
 
+pub fn can_widen_right_drawer(available_width: f32, preferred_width: f32) -> bool {
+    available_width - MIN_CHAT_COLUMN_WIDTH_PX > preferred_width
+}
+
 pub fn right_drawer_container(
     center: Div,
     drawer_slot: AnyElement,
