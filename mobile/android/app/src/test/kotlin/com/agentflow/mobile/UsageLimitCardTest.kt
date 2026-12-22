@@ -96,7 +96,7 @@ class UsageLimitCardTest {
         val today = at("2026-12-23T05:30:00Z")
         val mac = "다른 계정으로 새 대화를 시작하려면 Mac에서 하세요."
         assertEquals(
-            "오늘 14:30에 다시 쓸 수 있어요. 한도가 풀리면 이 대화를 저절로 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요. $mac",
+            "오늘 14:30에 다시 쓸 수 있어요. 서버가 계속 켜져 있으면 한도가 풀린 뒤 이 대화를 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요. $mac",
             usageLimitBody(limit(today, resumes = true), seoul),
         )
         assertEquals(

@@ -81,7 +81,7 @@ internal fun usageLimitBody(limit: UsageLimitUi, zone: ZoneId = ZoneId.systemDef
         }
         wait != null && wait > LONGEST_WAIT_MS -> "그 뒤에 직접 다시 보내 주세요."
         limit.resumesItself == true && wait != null && wait > 0 ->
-            "한도가 풀리면 이 대화를 저절로 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요."
+            "서버가 계속 켜져 있으면 한도가 풀린 뒤 이 대화를 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요."
         else -> "한도가 풀린 뒤에도 멈춰 있으면 직접 다시 보내 주세요."
     }
     val account = if (limit.canPickAccount) {
@@ -176,7 +176,7 @@ internal fun UsageLimitSettings(
             resumes?.let { enabled ->
                 SettingsRow(
                     "한도가 풀리면 이어서 하기",
-                    subtitle = "켜 둔 동안 한도가 차면 같은 계정으로 저절로 이어서 해요. 이미 멈춘 대화에는 적용되지 않아요.",
+                    subtitle = "켜 둔 동안 한도가 차고 서버가 계속 켜져 있으면, 한도가 풀린 뒤 같은 계정으로 이어서 해요. 이미 멈춘 대화에는 적용되지 않아요.",
                     trailing = {
                         DsSwitch(
                             checked = enabled,
@@ -205,7 +205,7 @@ internal fun UsageLimitSettings(
                 subtitle = if (canPickAccount) {
                     "켜져 있어요. 아래 연결 계정에서 고른 계정은 프로젝트의 새 작업으로 시작하는 새 대화에 써요."
                 } else {
-                    "Mac의 설정에서 켜요. 쓸 수 있는 프로젝트를 정해서 연결한 휴대폰에서만 돼요."
+                    "Mac의 설정에서 켜요. 켜면 새 대화에 쓸 계정을 여기서 고를 수 있어요."
                 },
             )
         }

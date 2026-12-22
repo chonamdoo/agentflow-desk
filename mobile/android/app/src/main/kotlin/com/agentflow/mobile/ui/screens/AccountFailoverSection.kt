@@ -112,6 +112,13 @@ fun AccountFailoverSectionPanel(
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.fg3,
                     )
+                    if (allowPick) {
+                        Text(
+                            "프로젝트의 새 작업에만 쓰여요. 기본 AI가 다른 프로젝트에는 쓰이지 않아요.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg,
+                        )
+                    }
                 }
             },
             confirmButton = {

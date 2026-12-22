@@ -134,6 +134,7 @@ class AccountFailoverSettingsTest {
 
         composeRule.onNodeWithText("Studio Mac · 새 대화 계정 선택 허용됨").assertIsDisplayed()
         composeRule.onNodeWithTag("connected-account-detail-codex-cx1").performClick()
+        composeRule.onNodeWithText("프로젝트의 새 작업에만 쓰여요. 기본 AI가 다른 프로젝트에는 쓰이지 않아요.").assertIsDisplayed()
         composeRule.onNodeWithText("이번 새 대화에 선택").assertIsDisplayed().performClick()
         assertEquals(listOf("cx1"), selectedIds)
     }
@@ -167,5 +168,6 @@ class AccountFailoverSettingsTest {
         composeRule.onNodeWithText("Studio Mac · 조회 전용").assertIsDisplayed()
         composeRule.onNodeWithTag("connected-account-detail-codex-cx1").performClick()
         composeRule.onAllNodesWithText("이번 새 대화에 선택").assertCountEquals(0)
+        composeRule.onAllNodesWithText("프로젝트의 새 작업에만 쓰여요. 기본 AI가 다른 프로젝트에는 쓰이지 않아요.").assertCountEquals(0)
     }
 }
