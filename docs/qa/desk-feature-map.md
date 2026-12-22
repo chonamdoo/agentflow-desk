@@ -33,9 +33,9 @@
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
 | Web | `testid:starter-card-guide`, `testid:starter-collapsed-guide`, `testid:starter-expand-mobile`, `testid:starter-guide-close`, `testid:starter-hide`, `testid:starter-overwrite-append`, `testid:starter-overwrite-keep`, `testid:starter-overwrite-replace`, `testid:starter-reopen`, `testid:starter-undo-replace` | 새 세션(`testid:new-session`) 진입 | `testid:starter-card-guide`로 빠른 가이드 열고 `testid:starter-guide-close`로 닫기 → 좁은 모바일 폭에서 `testid:starter-expand-mobile`로 추가 시작 카드 펼치기·접기 → `testid:starter-hide`로 패널 숨긴 뒤 접힌 바에서 `testid:starter-collapsed-guide` 또는 `testid:starter-reopen` 동작 → 기존 초안이 있을 때 시작 카드 클릭 시 덮어쓰기 대화창에서 `testid:starter-overwrite-append`·`testid:starter-overwrite-replace`·`testid:starter-overwrite-keep` 선택, 교체 후 `testid:starter-undo-replace`로 직전 초안 복구 |
+| Web (프로바이더 남은 사용량 비교) | `testid:compare-headroom-btn`, `testid:headroom-apply-btn`, `testid:headroom-clear-btn`, `testid:headroom-keep-btn`, `testid:headroom-recheck-from-notice-btn` | 새 세션(`testid:new-session`) 진입. 추천이 나오면 적용·유지가 보이고, 적용하면 유지가 해제로 바뀐다. 다시 비교는 추천이 바뀌었거나 유효하지 않다는 안내에 보인다. | 비교 버튼을 눌러야 후보와 제외 사유를 조회한다. 추천이 없으면 프로바이더를 바꾸지 않는다. 적용 버튼은 초안에 추천 프로바이더를 넣고 다음 전송에 추천 선택을 함께 보낸다. 프로바이더가 바뀌면 계정·모델·추론 강도를 비운다. 작업 키가 있으면 비활성이다. 해제 버튼은 추천 선택만 지우며 바뀐 프로바이더·계정·모델은 되돌리지 않는다. 유지 버튼은 초안 선택을 그대로 두고 패널을 닫는다. 안내의 다시 비교 버튼은 입력한 글을 유지한 채 다시 비교하며 재전송하지 않는다. 추천 선택은 저장되지 않아 새로고침하면 사라진다. 어느 버튼도 누르는 것만으로 세션을 만들지 않는다. |
 
 ---
-
 ### 1.2 프로젝트 확인과 이슈 질문 초안
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
@@ -290,7 +290,7 @@
 
 ### 10.1 미배선·보류 웹 표면 숨김 (ADR-0035 §5, PR9)
 
-소유자 결정 3과 ADR-0035 §5·`CONTRACTS.md` §28에 따라 웹에서 미배선·보류 상태인 10개 표면을 서버 능력 표지(`unavailable(disabled)`)로 가립니다. 코드·DB 열·설정 키는 지우지 않으며, 효과 여정이 통과하는 후속 PR(PR17 이후)에서 표지를 켭니다.
+소유자 결정 3과 ADR-0035 §5·`CONTRACTS.md` §28에 따라 웹에서 미배선·보류 상태인 아래 표의 표면을 서버 능력 표지(`unavailable(disabled)`)로 가립니다. 코드·DB 열·설정 키는 지우지 않으며, 효과 여정이 통과하는 후속 PR(PR17 이후)에서 표지를 켭니다.
 
 워크플로의 AI·검토·위임 단계(`bots.workflow_handoff_steps`, ADR-0035 §5.1 (L186))는 조건부 표시이므로 아래 표에 넣지 않습니다. 현재 서버 표지 행(`server-rs/crates/af-desk-server/src/capability/bots.rs`)의 상태는 `available`입니다.
 
@@ -299,14 +299,18 @@
 - 서버는 `server-rs/crates/af-desk-server/src/features/af_cli/delegation.rs:1261–1262`에서 `delegate_af`를 표지가 `available`일 때만 실행 가능으로, `ai`·`review`를 항상 실행 불가로 판정합니다.
 - 승인은 완료가 아닙니다. 검증이 없는 `delegate_af` 성공 단계는 "승인 기록 · 코딩 검증 미확인"으로 표시합니다.
 
+단계별 모델 설정·배지(`af.stage_models`, ADR-0035 §5.1 (L197))와 노력 수준 `max` 선택지(`af.effort_max`, ADR-0035 §5.1 (L199))는 조건부 표시이므로 아래 표에 넣지 않습니다. 서버는 `server-rs/crates/af-desk-server/src/capability/misc.rs:387–401`에서 `af` CLI 능력 조회 결과로 두 표지의 상태를 각각 정합니다. 조회 결과가 없으면 둘 다 `unavailable(disabled)`입니다.
+
+- `testid:af-workflow-model-summary`는 `af.stage_models`가 `available`일 때만 보입니다. `testid:af-start-model-source-badge`는 여기에 더해 흐름 기본값을 적용했거나 직접 바꿨을 때만 보입니다.
+- `testid:af-task-effort-select`의 `max` 선택지는 `af.effort_max`가 `available`이고 고른 모델이 `max`를 지원할 때만 보입니다. codex의 모델·노력 수준 선택은 아래 `af.unverified_start_models` 행대로 숨깁니다.
+- `testid:af-wf-default-effort-select`는 `testid:af-workflow-model-summary` 안에 있어 `af.stage_models`도 `available`이어야 보입니다. `max` 선택지는 `af.effort_max`가 `available`이 아니면 뺍니다.
+
 | 기능 | 능력 표지 ID | 숨긴 선택자 | ADR §5 근거 | 상태 |
 |---|---|---|---|---|
 | 워크플로의 트리거·스킬 지정 | `bots.workflow_triggers_skills` | `testid:workflow-trigger-section`, `testid:workflow-skills-section` 및 카드 트리거 표시 (hidden: `bots.workflow_triggers_skills`) | ADR-0035 §5.1 (L187) | `hidden` |
 | 루틴의 "깨어나면 한 번 실행" | `bots.routine_run_once_on_wake` | `testid:routine-missed-policy-select` 내 `run_once_on_wake` 선택지 (신규 기본값 `skip`, 기존 저장값 편집 시 보존; hidden: `bots.routine_run_once_on_wake`) | ADR-0035 §5.1 (L208) | `hidden` |
 | 자동화 확장 가드 (`maxConcurrent`·`maxPerDay`·`quietHours`·`catchUpMissed`) | `automations.extended_guards` | `testid:automation-extended-guards` (`overlapPolicy`만 표시; hidden: `automations.extended_guards`) | ADR-0035 §5.1 (L191–L192) | `hidden` |
-| 단계별 모델 설정·배지 | `af.stage_models` | `testid:af-workflow-model-summary`, `testid:af-start-model-source-badge` (hidden: `af.stage_models`) | ADR-0035 §5.1 (L197) | `hidden` |
 | 리뷰 패널·구독 슬롯·실행 리뷰어 배지·코드 리뷰 설정 | `af.parallel_review` | `testid:af-review-panel`, `testid:af-review-preflight-banner`, `testid:af-review-stage-summary`, `testid:af-run-reviewers`, `testid:af-run-review-independence`, `testid:code-review-settings`, `testid:code-review-project-select`, `testid:code-review-refresh-btn`, `testid:code-review-parallel-switch`, `testid:code-review-max-rounds-select`, `testid:code-review-floor-toggle-btn`, `testid:code-review-floor-confirm-btn`, `testid:code-review-floor-cancel-btn`, `testid:code-review-slot-add-btn`, `testid:code-review-slot-remove-btn`, `testid:code-review-backup-add-btn`, `testid:code-review-backup-up-btn`, `testid:code-review-backup-down-btn`, `testid:code-review-backup-remove-btn`, `testid:code-review-save-btn`, `testid:code-review-reset-btn`, `testid:code-review-reload-conflict-btn` (hidden: `af.parallel_review`) | ADR-0035 §5.1 (L198) | `hidden` |
-| 노력 수준 `max` 선택지 | `af.effort_max` | `testid:af-task-effort-select`, `testid:af-wf-default-effort-select` 내 `max` 선택지 (hidden: `af.effort_max`) | ADR-0035 §5.1 (L199) | `hidden` |
 | `af start` codex 관리 모드 모델 선택 | `af.unverified_start_models` | codex일 때 `testid:af-task-model-select`·`testid:af-task-effort-select` 대신 `testid:af-start-codex-model-hidden`(사유 "codex 관리 모드 비용 미관측" 하나). claude 모델은 표지와 무관하게 서버 조회 목록(`runner.providers[].models`)을 그대로 보이고, 모델을 고르면 `testid:af-start-managed-notice`로 관리 모드를 알림(`CONTRACTS.md` §30.7; hidden: `af.unverified_start_models`) | ADR-0035 §5.2 (L225)·§5.3 (L231) | `hidden` |
 | `prFeedback` 설정 | `sessions.pr_feedback` | `testid:settings-pr-feedback-row` (hidden: `sessions.pr_feedback`) | ADR-0035 §5.1 (L201) | `hidden` |
 | 보조 모델 설정 (`utilityModel`) | `settings.utility_model` | `testid:settings-utility-model-section`, `testid:settings-rail`·`testid:settings-section-picker` 및 명령 팔레트 `utility` 항목 (hidden: `settings.utility_model`) | ADR-0035 §5.1 (L202) | `hidden` |
@@ -314,7 +318,7 @@
 
 ### 10.2 미배선·보류 Mac 앱(GPUI) 표면 숨김 (ADR-0035 §5, PR10)
 
-소유자 결정 3과 ADR-0035 §5·`CONTRACTS.md` §28에 따라 Mac 앱(`experiments/desk-gpui/`)에서 화면이 존재하는 7개 미배선·보류 표면을 서버 정본 능력 표지(`unavailable(disabled)`)로 가립니다(`bots.routine_run_once_on_wake`·`automations.extended_guards`·`channels.webhook_bot_wake`는 Mac 앱에 해당 화면이 없어 해당 없음). 코드·DB 열·설정 키는 지우지 않으며, 효과 여정이 통과하는 후속 PR(PR17 이후)에서 표지를 켭니다.
+소유자 결정 3과 ADR-0035 §5·`CONTRACTS.md` §28에 따라 Mac 앱(`experiments/desk-gpui/`)에서 화면이 존재하는 아래 표의 미배선·보류 표면을 서버 정본 능력 표지(`unavailable(disabled)`)로 가립니다(`bots.routine_run_once_on_wake`·`automations.extended_guards`·`channels.webhook_bot_wake`는 Mac 앱에 해당 화면이 없어 해당 없음). 코드·DB 열·설정 키는 지우지 않으며, 효과 여정이 통과하는 후속 PR(PR17 이후)에서 표지를 켭니다.
 
 워크플로의 AI·검토·위임 단계(`bots.workflow_handoff_steps`, ADR-0035 §5.1 (L186))는 단계마다 표시 규칙이 달라 아래 표에 넣지 않습니다. 현재 서버 표지 행(`server-rs/crates/af-desk-server/src/capability/bots.rs`)의 상태는 `available`입니다.
 
@@ -323,12 +327,15 @@
 - 칩 표시나 저장된 단계의 유지가 실행 가능을 뜻하지는 않습니다. 서버는 `server-rs/crates/af-desk-server/src/features/af_cli/delegation.rs:1261–1262`에서 `ai`·`review`를 항상 실행 불가로, `delegate_af`를 표지가 `available`일 때만 실행 가능으로 판정합니다.
 - 승인은 완료가 아닙니다.
 
+단계별 모델 설정·배지(`af.stage_models`, ADR-0035 §5.1 (L197))와 노력 수준 `max` 선택지(`af.effort_max`, ADR-0035 §5.1 (L199))는 조건부 표시이므로 아래 표에 넣지 않습니다. 서버는 `server-rs/crates/af-desk-server/src/capability/misc.rs:387–401`에서 `af` CLI 능력 조회 결과로 두 표지의 상태를 각각 정합니다. 조회 결과가 없으면 둘 다 `unavailable(disabled)`입니다.
+
+- `gpui-id:af-wf-model-default-card`, `gpui-id:af-step-model-section`, `gpui-id:af-start-model-source-badge` 및 흐름·단계 모델 배지는 `af.stage_models`가 `available`일 때만 보일 수 있습니다. 표지가 `available`이 아니면 자동 미리 채움을 멈추고 저장 값은 보존합니다.
+- `gpui-id:af-start-effort-row`, `gpui-id:af-wf-default-effort-row`, `gpui-id:af-step-effort-row`의 `max` 선택지는 `af.effort_max`가 `available`이고 노력 수준 목록에 `max`가 있을 때만 보입니다. 뒤의 두 행은 `af.stage_models`도 `available`이어야 보입니다.
+
 | 기능 | 능력 표지 ID | 숨긴 선택자 | ADR §5 근거 | 상태 |
 |---|---|---|---|---|
 | 워크플로의 트리거·스킬 지정 | `bots.workflow_triggers_skills` | `gpui-id:wf-trigger-section`, `gpui-id:wf-cron-field`, `gpui-id:wf-skills-section` (hidden: `bots.workflow_triggers_skills`) | ADR-0035 §5.1 (L187) | `hidden` |
-| 단계별 모델 설정·배지 | `af.stage_models` | `gpui-id:af-wf-model-default-card`, `gpui-id:af-step-model-section`, `gpui-id:af-start-model-source-badge` 및 흐름·단계 모델 배지(자동 미리 채움 중단, 저장 값 보존; hidden: `af.stage_models`) | ADR-0035 §5.1 (L197) | `hidden` |
 | 리뷰 패널·구독 슬롯·실행 리뷰어 배지 | `af.parallel_review` | `gpui-id:af-review-panel`, `gpui-id:af-review-subscription-summary`, `gpui-id:af-review-refresh-status`, `gpui-id:af-review-parallel-1`, `gpui-id:af-review-parallel-2`, `gpui-id:af-review-degraded-notice`, `gpui-id:af-review-floor-toggle`, `gpui-id:af-review-stage-summary`, `gpui-id:af-review-preflight-banner`, `gpui-id:af-run-reviewers`, `gpui-id:af-run-review-independence` (hidden: `af.parallel_review`) | ADR-0035 §5.1 (L198) | `hidden` |
-| 노력 수준 `max` 선택지 | `af.effort_max` | `gpui-id:af-start-effort-row`, `gpui-id:af-wf-default-effort-row`, `gpui-id:af-step-effort-row` 내 `max` 선택지 (hidden: `af.effort_max`) | ADR-0035 §5.1 (L199) | `hidden` |
 | `af start` codex 관리 모드 모델 선택 | `af.unverified_start_models` | codex 관리 모드 비용 미관측. codex는 `gpui-id:af-start-codex-model-hidden`에 사유를 보인다. claude 모델은 서버 조회 목록에서 고르며 `gpui-id:af-start-managed-notice`에 실행 방식을 보인다 (hidden: `af.unverified_start_models`) | ADR-0035 §5.3 · CONTRACTS §30.7 | `hidden` |
 | `prFeedback` 설정 | `sessions.pr_feedback` | `gpui-id:settings-pr-feedback-row` (hidden: `sessions.pr_feedback`) | ADR-0035 §5.1 (L201) | `hidden` |
 | 보조 모델 설정 (`utilityModel`) | `settings.utility_model` | `gpui-id:settings-utility-model-section` (hidden: `settings.utility_model`) | ADR-0035 §5.1 (L202) | `hidden` |
