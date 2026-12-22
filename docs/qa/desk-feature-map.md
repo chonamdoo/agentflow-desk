@@ -429,7 +429,7 @@
 | 이슈 시작 창 시작 | `testid:issue-start-confirm` | 충돌 카드 표시, 프로바이더 없음, 요청 중이면 비활성 | "Start session"을 누른다. 요청 중 "Starting…"으로 바뀐다. 세션 번호를 받으면 창이 닫히고 세션 화면으로 이동, 건너뜀이면 창만 닫힘, 충돌이면 충돌 카드, 실패면 "Couldn't start the session" 토스트가 보인다. |
 | 사이드바 대화 삭제 | `testid:confirm-task-delete-btn` | 테스트 대화 줄 휴지통으로 "대화 삭제" 창 열림. 삭제 처리 중 "삭제"와 "취소" 비활성, 창 닫기 불가 | 창 문구를 확인하고 "삭제"를 누른다. 매니저 대화는 기록 비움 문구와 "새 대화가 시작되었습니다", 그 밖은 대화만 삭제 문구와 "대화가 삭제되었습니다" 토스트가 뜨고 창이 닫힌다. 진행 중 대화나 대기 요청이면 "대화를 새로 시작할 수 없습니다", 그 밖 실패는 "대화를 삭제하지 못했습니다" 토스트가 뜬다. |
 | 봇 검사 패널 내장 브라우저 | `testid:settings-browser-read-toggle`, `testid:settings-browser-interact-toggle` | 테스트 봇 선택. 전체 봇 멈춤, 보기 전용, 시작 확인 중, 그 봇 권한 저장 중이면 비활성. "페이지 조작 (매번 확인)"은 "내장 브라우저"가 꺼져 있으면 비활성 | 토글을 누른다. 켜짐과 꺼짐이 바로 바뀌고, "내장 브라우저"를 끄면 페이지 조작도 꺼진다. 저장이 거부되면 원래 표시로 돌아가고 오류 문구가 보인다. |
-| 작업 보드 패널 바닥 (컴포넌트 단독) | `testid:work-board-load-more` | 컴포넌트 단독 렌더링에서만 확인 가능. 제품 화면에는 `onLoadMore`를 넘기는 호출처가 없어 실제 앱 조작으로 도달할 수 없음. `nextCursor`와 `onLoadMore`가 모두 주어질 때만 표시. 비활성 조건 없음 | "Show more"를 누른다. `onLoadMore` 처리기가 `nextCursor` 값으로 호출된다. |
+| 작업 보드 패널 접이식 헤더·재시도·더 보기 | `testid:work-board-toggle`, `testid:work-board-retry`, `testid:work-board-load-more` | 봇 화면 상단 접이식 영역(기본 접힘). `GET /api/bots/board?view=snapshot` 결과를 표시하며 읽음/안 읽음 상태는 표시하지 않음. `work-board-retry`는 오류 시 표시, `work-board-load-more`는 `nextCursor`와 `onLoadMore`가 모두 있을 때만 표시(불러오는 중 비활성) | "작업 보드" 헤더를 눌러 펼치고 접는다. 실행 항목이 버킷별로 보이며 오류 시 "다시 시도"로 실패한 요청을 다시 보낸다. "Show more"를 누르면 다음 페이지를 `rowId` 기준으로 병합하고 기존 1쪽 행을 유지한다. 새로고침하면 삭제된 행이 사라진다. |
 | 설정 AgentFlow 상태 뿌리 | `testid:af-state-root` | 읽기 전용 표시 칸 | 입력하지 않고 값만 확인한다. 상태 뿌리나 호스트 상태 뿌리 경로가 보이고, 둘 다 없으면 "설정되지 않음"이 보인다. |
 | 설정 내비게이션 작업 공간 | `testid:settings-nav-dev-config` | 설정 왼쪽 내비게이션 표시 | "프로바이더별 개발 설정"을 누른다. `/agents` 화면으로 이동한다. |
 

@@ -1,0 +1,50 @@
+{
+  "kind": "snapshot",
+  "epoch": 1,
+  "seq": 1,
+  "asOf": 1766361600000,
+  "workingCount": 1,
+  "needsYouCount": 1,
+  "bots": [
+    {
+      "botId": "bot-alpha",
+      "displayName": "Alpha Bot",
+      "workingCount": 1,
+      "needsYouCount": 1,
+      "activeRing": true,
+      "estopped": false
+    }
+  ],
+  "rows": [
+    {
+      "truth": "bot",
+      "rowId": "bot:run-2",
+      "bucket": "needs_you",
+      "botId": "bot-alpha",
+      "runId": "run-2",
+      "botRunState": "WAITING_APPROVAL",
+      "deliverableSealed": false,
+      "title": "Daily Digest",
+      "unread": false,
+      "updatedAt": 1766361590000,
+      "stopReason": null
+    },
+    {
+      "truth": "bot",
+      "rowId": "bot:run-1",
+      "bucket": "in_progress",
+      "botId": "bot-alpha",
+      "runId": "run-1",
+      "botRunState": "RUNNING",
+      "deliverableSealed": false,
+      "title": "Alpha Bot",
+      "unread": false,
+      "updatedAt": 1766361580000,
+      "stopReason": {
+        "kind": "human_hold",
+        "mode": "paused"
+      }
+    }
+  ],
+  "nextCursor": "1766361580000:bot:run-1"
+}

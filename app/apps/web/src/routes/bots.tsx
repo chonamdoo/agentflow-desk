@@ -4,7 +4,6 @@ import {
   isBotEnvelope,
   isFinalBotMessagePhase,
   parseBotMessagePhase,
-  type WorkBoardSnapshot,
 } from "@codeden/contracts";
 import type {
   BotLibraryEntry,
@@ -41,7 +40,6 @@ import {
   acceptFirstChatOnboarding,
   type BotTemplatesResponse,
   fetchBotTemplates,
-  fetchWorkBoardSnapshot,
 } from "@/components/bots/bot-templates-api";
 import {
   type BotRoomSummary,
@@ -90,6 +88,7 @@ import { BotPackInstallerModal } from "@/components/bots/p45-pages/BotPackInstal
 import { BotPagesViewer, PreviewBlobLru } from "@/components/bots/p45-pages/BotPagesViewer";
 import { StoredPageNotice } from "@/components/bots/p45-pages/StoredPageNotice";
 import { usePagePreview } from "@/components/bots/p45-pages/use-page-preview";
+import { CollapsibleWorkBoard, useWorkBoardSnapshot } from "@/components/bots/work-board-panel";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { ActionSheetDialog, Button, Textarea } from "@/components/ui/design-system";
 import { useI18n } from "@/lib/i18n";
@@ -330,7 +329,8 @@ function ScopedBotsPage({
     return out;
   }, [botTranscriptsByBotId]);
   const [pendingPackPolicyEpoch, setPendingPackPolicyEpoch] = useState<number | null>(null);
-  const [boardSnapshot, setBoardSnapshot] = useState<WorkBoardSnapshot | null>(null);
+  const workBoard = useWorkBoardSnapshot();
+  const { refresh: refreshWorkBoard } = workBoard;
   const [roomCreateOpen, setRoomCreateOpen] = useState(false);
   const [roomCreateName, setRoomCreateName] = useState("");
   const [roomCreateMembers, setRoomCreateMembers] = useState<string[]>([]);
@@ -863,22 +863,7 @@ function ScopedBotsPage({
 
   const triggerRefresh = useCallback(() => {
     void loadHydration();
-    void fetchWorkBoardSnapshot()
-      .then((snap) => {
-        if (
-          mountedRef.current &&
-          snap &&
-          typeof snap.epoch === "number" &&
-          Array.isArray(snap.rows)
-        ) {
-          setBoardSnapshot(snap);
-        }
-      })
-      .catch(() => {
-        if (mountedRef.current) {
-          setBoardSnapshot(null);
-        }
-      });
+    void refreshWorkBoard();
     const currentBotId = effectiveSelectedBotIdRef.current;
     if (currentBotId) {
       void loadBotScope(currentBotId);
@@ -887,7 +872,7 @@ function ScopedBotsPage({
     if (currentRoomId) {
       void loadRoomDetail(currentRoomId);
     }
-  }, [loadHydration, loadBotScope, loadRoomDetail]);
+  }, [loadHydration, loadBotScope, loadRoomDetail, refreshWorkBoard]);
 
   const scheduleLiveRefresh = useCallback(() => {
     if (liveRefreshQueuedRef.current) return;
@@ -1199,25 +1184,9 @@ function ScopedBotsPage({
   useEffect(() => {
     const controller = new AbortController();
     void loadHydration(controller.signal);
-    void fetchWorkBoardSnapshot()
-      .then((snap) => {
-        if (
-          mountedRef.current &&
-          !controller.signal.aborted &&
-          snap &&
-          typeof snap.epoch === "number" &&
-          Array.isArray(snap.rows)
-        ) {
-          setBoardSnapshot(snap);
-        }
-      })
-      .catch(() => {
-        if (mountedRef.current && !controller.signal.aborted) {
-          setBoardSnapshot(null);
-        }
-      });
+    void refreshWorkBoard(controller.signal);
     return () => controller.abort();
-  }, [loadHydration]);
+  }, [loadHydration, refreshWorkBoard]);
 
   useEffect(() => {
     const prevBotId = prevSelectedBotIdRef.current;
@@ -2000,6 +1969,23 @@ function ScopedBotsPage({
         className={`flex min-h-0 flex-1 flex-col gap-[var(--s4u)] overflow-y-auto scroll-pb-[calc(var(--s8u)+var(--s2u))] scroll-thin *:shrink-0 ${selectedRoomId ? "px-[var(--s3_5u)] pt-[var(--s3_5u)] pb-[var(--s3u)] md:pb-0" : "p-[var(--s4u)] pb-[calc(var(--s8u)+var(--s2u))]"}`}
         data-testid="bots-content-scroll"
       >
+        <CollapsibleWorkBoard
+          projection={workBoard.projection}
+          loading={workBoard.loading}
+          error={workBoard.error}
+          onRetry={() => void workBoard.retry()}
+          onLoadMore={(cursor) => void workBoard.loadMore(cursor)}
+          onSelectBot={(id) => {
+            if (id !== effectiveSelectedBotIdRef.current) {
+              botScopeSeqRef.current += 1;
+              setScopedLibrary(null);
+              closePage();
+            }
+            effectiveSelectedBotIdRef.current = id;
+            setSelectedBotId(id);
+            setSelectedRoomId(null);
+          }}
+        />
         {viewport.phone && !routeBotId && !routeRoomId && !selectedRoomId ? (
           <section
             data-testid="mobile-bots-list"
@@ -2165,7 +2151,7 @@ function ScopedBotsPage({
             estopActive={status?.estop === true}
             onRunBot={handleRunBot}
             onToggleRoutine={handleToggleRoutine}
-            boardSnapshot={boardSnapshot}
+            boardSnapshot={workBoard.snapshot}
             guaranteeGrade={status?.guaranteeGrade ?? null}
             estopEpoch={status?.estopEpoch ?? 0}
             onAcceptFirstChatProposal={(botId, templateId) => {

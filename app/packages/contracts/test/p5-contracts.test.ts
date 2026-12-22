@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   BOT_TEMPLATE_CATEGORIES,
@@ -291,5 +293,18 @@ describe("Phase-5 shared contracts (Wave 0)", () => {
     });
     expect(receipt.verifiedScope).toHaveLength(1);
     expect(SHA).toHaveLength(64);
+  });
+
+  it("validates shared work-board snapshot fixture strictly against WorkBoardSnapshotSchema", () => {
+    const fixturePath = resolve(
+      import.meta.dirname,
+      "../../../../design/fixtures/work-board/snapshot-v1.json",
+    );
+    const fixture = JSON.parse(readFileSync(fixturePath, "utf8")) as unknown;
+    const parsed = WorkBoardSnapshotSchema.parse(fixture);
+    expect(parsed.kind).toBe("snapshot");
+    expect(parsed.rows).toHaveLength(2);
+    expect(parsed.rows.every((row) => row.truth === "bot" && row.unread === false)).toBe(true);
+    expect(parsed.nextCursor).toBe("1766361580000:bot:run-1");
   });
 });

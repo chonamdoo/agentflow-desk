@@ -11,6 +11,7 @@ import {
   RoutineSafeDryRunResultSchema,
   type WorkBoardBucket,
   type WorkBoardSnapshot,
+  WorkBoardSnapshotSchema,
 } from "@codeden/contracts";
 
 export type BotTemplateCategory = (typeof BOT_TEMPLATE_CATEGORIES)[number]["id"];
@@ -397,18 +398,26 @@ export async function fetchWorkBoardSnapshot(params?: {
   readonly search?: string;
   readonly cursor?: string;
   readonly limit?: number;
+  readonly signal?: AbortSignal;
 }): Promise<WorkBoardSnapshot> {
   const qs = new URLSearchParams();
+  qs.set("view", "snapshot");
   if (params?.botId) qs.set("botId", params.botId);
   if (params?.bucket) qs.set("bucket", params.bucket);
   if (params?.search) qs.set("search", params.search);
   if (params?.cursor) qs.set("cursor", params.cursor);
   if (params?.limit !== undefined) qs.set("limit", String(params.limit));
-  const suffix = qs.toString();
-  const res = await fetch(`${serverOrigin}/api/bots/board${suffix ? `?${suffix}` : ""}`, {
+  const res = await fetch(`${serverOrigin}/api/bots/board?${qs.toString()}`, {
     credentials: "include",
+    ...(params?.signal ? { signal: params.signal } : {}),
   });
-  return readJsonPayload<WorkBoardSnapshot>(res);
+  const payload = await readJsonPayload<unknown>(res);
+  try {
+    return WorkBoardSnapshotSchema.parse(payload);
+  } catch (err) {
+    console.error("[bot-templates-api] work board snapshot schema mismatch", err);
+    throw new Error("작업 보드 응답 형식이 올바르지 않습니다.");
+  }
 }
 
 export async function runBotRoutineSafeDryRun(

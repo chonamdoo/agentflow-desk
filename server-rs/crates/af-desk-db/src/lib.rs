@@ -70,6 +70,7 @@ pub mod test_support;
 pub mod tool_schema;
 pub mod types;
 pub mod validation;
+pub mod work_board;
 pub mod work_items;
 pub mod workflow_routine_webhook;
 pub mod worktree_claims;

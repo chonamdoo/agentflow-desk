@@ -136,9 +136,14 @@ function sortRowsDesc(rows: readonly WorkBoardRow[]): WorkBoardRow[] {
   return sorted;
 }
 
+export interface ApplyWorkBoardSnapshotOptions {
+  readonly merge?: boolean;
+}
+
 export function applyWorkBoardSnapshot(
   current: WorkBoardProjectionState,
   snapshot: WorkBoardSnapshot,
+  options?: ApplyWorkBoardSnapshotOptions,
 ): WorkBoardProjectionState {
   if (!snapshot || !Array.isArray(snapshot.rows)) {
     return current;
@@ -149,7 +154,19 @@ export function applyWorkBoardSnapshot(
   if (snapshot.epoch === current.epoch && snapshot.seq < current.seq) {
     return current;
   }
-  const sortedRows = sortRowsDesc(snapshot.rows);
+  const mergeRows = options?.merge === true && snapshot.epoch === current.epoch;
+  const deduped = new Map<string, WorkBoardRow>();
+  if (mergeRows) {
+    for (let i = 0; i < current.rows.length; i += 1) {
+      const row = current.rows[i];
+      if (row) deduped.set(row.rowId, row);
+    }
+  }
+  for (let i = 0; i < snapshot.rows.length; i += 1) {
+    const row = snapshot.rows[i];
+    if (row) deduped.set(row.rowId, row);
+  }
+  const sortedRows = sortRowsDesc(Array.from(deduped.values()));
   const bots = Array.isArray(snapshot.bots) ? snapshot.bots.slice() : current.bots.slice();
   getRowIndexMap(sortedRows);
   getBotIndexMap(bots);

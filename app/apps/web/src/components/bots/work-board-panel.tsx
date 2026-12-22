@@ -1,7 +1,10 @@
-import type { WorkBoardBucket, WorkBoardRow } from "@codeden/contracts";
-import { useState } from "react";
+import type { WorkBoardBucket, WorkBoardRow, WorkBoardSnapshot } from "@codeden/contracts";
+import { ChevronDown, ChevronRight } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BOT_RUN_STATES, type BotRunState } from "@/components/ui/fsm";
 import {
+  applyWorkBoardSnapshot,
+  createEmptyWorkBoardProjection,
   formatRelativeAgeFromAsOf,
   projectWorkBoardBuckets,
   type WorkBoardProjectionState,
@@ -14,11 +17,15 @@ import {
   TONE_VARS,
   ToneBadge,
 } from "./bot-design-tokens";
+import { fetchWorkBoardSnapshot } from "./bot-templates-api";
 import { StopReasonBanner } from "./stop-reason-banner";
 
 export interface WorkBoardPanelProps {
   readonly projection: WorkBoardProjectionState;
   readonly selectedBotId?: string | null;
+  readonly loading?: boolean;
+  readonly error?: string | null;
+  readonly onRetry?: () => void;
   readonly onLoadMore?: (cursor: string) => void;
   readonly onSelectBot?: (botId: string) => void;
 }
@@ -90,9 +97,6 @@ function renderTruthRow(row: WorkBoardRow, asOf: number, onSelectBot?: (botId: s
                 봇 작업 · {row.botRunState}
               </ToneBadge>
             )}
-            {row.unread ? (
-              <span className="inline-block size-2 rounded-full bg-[var(--needs,var(--status-needs))]" />
-            ) : null}
           </div>
           <p className="mt-1 truncate font-medium text-foreground">{row.title}</p>
         </div>
@@ -126,6 +130,9 @@ function renderTruthRow(row: WorkBoardRow, asOf: number, onSelectBot?: (botId: s
 export function WorkBoardPanel({
   projection,
   selectedBotId,
+  loading = false,
+  error = null,
+  onRetry,
   onLoadMore,
   onSelectBot,
 }: WorkBoardPanelProps) {
@@ -176,6 +183,45 @@ export function WorkBoardPanel({
           className={`${AF_INPUT_CLASS} max-w-[200px]`}
         />
       </header>
+
+      {error ? (
+        <div
+          role="alert"
+          data-testid="work-board-error"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
+          <span className="min-w-0 flex-1 wrap-anywhere">{error}</span>
+          {onRetry ? (
+            <button
+              type="button"
+              data-testid="work-board-retry"
+              onClick={onRetry}
+              className={`${AF_BTN_SECONDARY} shrink-0 px-2.5 py-1 text-[11px]`}
+            >
+              다시 시도
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {loading && projection.rows.length === 0 && !error ? (
+        <p
+          role="status"
+          data-testid="work-board-loading"
+          className="py-4 text-center text-xs text-muted-foreground"
+        >
+          작업 보드를 불러오는 중...
+        </p>
+      ) : null}
+
+      {!loading && !error && visibleRows.length === 0 ? (
+        <p
+          data-testid="work-board-empty"
+          className="py-4 text-center text-xs text-muted-foreground"
+        >
+          표시할 작업이 없습니다.
+        </p>
+      ) : null}
 
       <div className="flex flex-wrap gap-1.5 text-[11px]">
         <BotFilterButton active={activeBucket === "all"} onClick={() => setActiveBucket("all")}>
@@ -267,13 +313,153 @@ export function WorkBoardPanel({
           <button
             type="button"
             data-testid="work-board-load-more"
+            disabled={loading}
             onClick={() => onLoadMore(projection.nextCursor as string)}
-            className={`${AF_BTN_SECONDARY} px-3 py-1 text-[11px]`}
+            className={`${AF_BTN_SECONDARY} px-3 py-1 text-[11px] disabled:opacity-60`}
           >
-            Show more
+            {loading ? "불러오는 중..." : "Show more"}
           </button>
         </div>
       ) : null}
     </section>
   );
+}
+
+export interface CollapsibleWorkBoardProps extends WorkBoardPanelProps {
+  readonly defaultOpen?: boolean;
+}
+
+export function CollapsibleWorkBoard({
+  defaultOpen = false,
+  ...panelProps
+}: CollapsibleWorkBoardProps) {
+  const [open, setOpen] = useState(defaultOpen);
+  const { projection, error } = panelProps;
+
+  return (
+    <div data-testid="work-board-collapsible" className="flex flex-col gap-2">
+      <button
+        type="button"
+        data-testid="work-board-toggle"
+        aria-expanded={open}
+        aria-controls="work-board-collapsible-body"
+        onClick={() => setOpen((prev) => !prev)}
+        className={`flex w-full flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-left text-xs ${AF_SURFACE_CARD}`}
+      >
+        <span className="flex flex-wrap items-center gap-2">
+          {open ? (
+            <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+          ) : (
+            <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+          )}
+          <span className="font-semibold text-foreground">작업 보드</span>
+          <ToneBadge tone="running" glyph="working">
+            진행 중 {projection.workingCount}
+          </ToneBadge>
+          <ToneBadge tone="needs" glyph="alert">
+            확인 필요 {projection.needsYouCount}
+          </ToneBadge>
+          {error && !open ? (
+            <span className="text-[11px] font-medium text-destructive">불러오기 실패</span>
+          ) : null}
+        </span>
+        <span className="text-[11px] text-muted-foreground">{open ? "접기" : "펼치기"}</span>
+      </button>
+      {open ? (
+        <div id="work-board-collapsible-body" data-testid="work-board-collapsible-body">
+          <WorkBoardPanel {...panelProps} />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export interface UseWorkBoardSnapshotResult {
+  readonly projection: WorkBoardProjectionState;
+  readonly snapshot: WorkBoardSnapshot | null;
+  readonly loading: boolean;
+  readonly error: string | null;
+  readonly refresh: (signal?: AbortSignal) => Promise<void>;
+  readonly loadMore: (cursor: string) => Promise<void>;
+  readonly retry: () => Promise<void>;
+}
+
+export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
+  const [projection, setProjection] = useState<WorkBoardProjectionState>(() =>
+    createEmptyWorkBoardProjection(),
+  );
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const requestIdRef = useRef(0);
+  const lastFailedCursorRef = useRef<string | null | undefined>(undefined);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const refresh = useCallback(async (signal?: AbortSignal) => {
+    const reqId = ++requestIdRef.current;
+    lastFailedCursorRef.current = undefined;
+    setLoading(true);
+    setError(null);
+    try {
+      const snap = await fetchWorkBoardSnapshot({ signal });
+      if (!mountedRef.current || signal?.aborted || reqId !== requestIdRef.current) return;
+      setProjection((prev) => applyWorkBoardSnapshot(prev, snap));
+      setLoading(false);
+    } catch (err) {
+      if (!mountedRef.current || signal?.aborted || reqId !== requestIdRef.current) return;
+      lastFailedCursorRef.current = null;
+      setError(err instanceof Error ? err.message : "작업 보드를 불러오지 못했습니다.");
+      setLoading(false);
+    }
+  }, []);
+
+  const loadMore = useCallback(async (cursor: string) => {
+    const reqId = ++requestIdRef.current;
+    lastFailedCursorRef.current = undefined;
+    setLoading(true);
+    setError(null);
+    try {
+      const snap = await fetchWorkBoardSnapshot({ cursor });
+      if (!mountedRef.current || reqId !== requestIdRef.current) return;
+      setProjection((prev) => applyWorkBoardSnapshot(prev, snap, { merge: true }));
+      setLoading(false);
+    } catch (err) {
+      if (!mountedRef.current || reqId !== requestIdRef.current) return;
+      lastFailedCursorRef.current = cursor;
+      setError(err instanceof Error ? err.message : "다음 페이지를 불러오지 못했습니다.");
+      setLoading(false);
+    }
+  }, []);
+
+  const retry = useCallback(async () => {
+    const failedCursor = lastFailedCursorRef.current;
+    if (failedCursor) {
+      await loadMore(failedCursor);
+      return;
+    }
+    await refresh();
+  }, [loadMore, refresh]);
+
+  const snapshot = useMemo<WorkBoardSnapshot | null>(() => {
+    if (projection.seq < 0) return null;
+    return {
+      kind: "snapshot",
+      epoch: projection.epoch,
+      seq: projection.seq,
+      asOf: projection.asOf,
+      workingCount: projection.workingCount,
+      needsYouCount: projection.needsYouCount,
+      bots: projection.bots.slice(),
+      rows: projection.rows.slice(),
+      nextCursor: projection.nextCursor,
+    };
+  }, [projection]);
+
+  return { projection, snapshot, loading, error, refresh, loadMore, retry };
 }
