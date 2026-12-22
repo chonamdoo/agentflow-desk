@@ -1,4 +1,4 @@
-완료 검사 모델 #2525  상태 98849  전이 164048  반례 0  순환 0
+완료 검사 모델 #2525  상태 403201  전이 1007232  반례 0  순환 0
   도달 passed
   도달 failed:limit_reached
   도달 failed:no_progress
@@ -10,21 +10,34 @@
   도달 failed:stopped:cancel
   도달 failed:stopped:estop
   도달 failed:stopped:project_paused
-  도달 failed:stopped:provider_blocked
+  도달 failed:stopped:provider_disabled
+  도달 failed:stopped:usage_limit
+  도달 failed:stopped:policy_denied
   도달 failed:stopped:approval_changed
+  도달 failed:stopped:feature_disabled
+  도달 queued_after_usage_limit_then_blocked
+  도달 boot_with_b_off_closes_open_chain
+  도달 reaped_own_check_on_restart
+  도달 skipped_signal_on_reused_or_restored
+  도달 queued_turn_purged_on_disable
+  도달 unattended_non_writable_skips_auto_turn
   도달 three_returns_then_limit
   도달 count_kept_after_restart
   도달 user_message_supersedes_before_check
   도달 no_chain_for_read_only_or_unchanged
-도달 가능성: 17 / 17
+도달 가능성: 26 / 26
   MutLimitFour -> K1_at_most_three_returns
   MutCountInMemory -> K2_count_survives_restart
   MutIgnoreUserMessage -> S1_no_auto_turn_after_stop
   MutIgnoreCancel -> S1_no_auto_turn_after_stop
   MutIgnoreEstop -> S1_no_auto_turn_after_stop
   MutEstopFlagOnly -> S1_no_auto_turn_after_stop
+  MutSkipEstopRecheck -> S1_no_auto_turn_after_stop
   MutIgnorePause -> S1_no_auto_turn_after_stop
+  MutSkipPauseRecheck -> S1_no_auto_turn_after_stop
   MutIgnoreProviderBlock -> S1_no_auto_turn_after_stop
+  MutSkipUsageLimitRecheck -> S1_no_auto_turn_after_stop
+  MutSkipPolicyRecheck -> S1_no_auto_turn_after_stop
   MutIgnoreApprovalChange -> S1_no_auto_turn_after_stop
   MutReenqueueOnRecovery -> D1_one_auto_turn_per_failure
   MutNoEarlyStop -> E1_early_stop_same_code_same_failure
@@ -36,9 +49,18 @@
   MutCheckUnchanged -> N1_zero_cost_when_not_needed
   MutRetryOnPass -> N1_zero_cost_when_not_needed
   MutIgnoreBOff -> B1_class_b_off
+  MutKeepOpenOnBOffBoot -> S1_no_auto_turn_after_stop
+  MutKeepQueuedOnBOff -> D2_no_stale_queued_turn_after_disable
   MutUseCurrentPermission -> P1_no_wider_permission
   MutSkipProjectLock -> C1_one_check_per_project
   MutNoReapOnBoot -> C1_one_check_per_project
   MutIgnoreRetryCapability -> T1_retry_capability
-변이 검출: 23 / 23
+  MutRetryWhenNotWritable -> T1_retry_capability
+  MutIgnoreBootHold -> H1_wait_during_boot_hold
+  MutSignalBarePgid -> G1_no_signal_to_unowned_process
+  MutIgnoreBootId -> G1_no_signal_to_unowned_process
+  MutIgnoreLeaderLstart -> G1_no_signal_to_unowned_process
+  MutIgnoreOwnerMarker -> G1_no_signal_to_unowned_process
+  MutSignalRestoredRow -> G1_no_signal_to_unowned_process
+변이 검출: 36 / 36
 결과: 기대대로
