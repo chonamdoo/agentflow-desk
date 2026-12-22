@@ -8,7 +8,6 @@ const PR9_CAPABILITY_IDS = [
   "bots.workflow_handoff_steps",
   "bots.workflow_triggers_skills",
   "bots.routine_run_once_on_wake",
-  "automations.extended_guards",
   "af.stage_models",
   "af.parallel_review",
   "af.effort_max",
@@ -49,6 +48,9 @@ test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hid
         reason: "disabled",
       });
     }
+    expect(snap.capabilities?.items?.["automations.extended_guards"]).toEqual({
+      state: "available",
+    });
 
     const createdProject = await api<{ project?: { id: string }; id?: string }>(
       server,
@@ -281,14 +283,14 @@ test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hid
       }
     });
 
-    await test.step("Automations editor hides extended guards while preserving overlapPolicy", async () => {
+    await test.step("Automations editor shows extended guards when capability is available", async () => {
       await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}/automations`);
       await page
         .getByRole("link", { name: /New automation|새 자동화/ })
         .first()
         .click();
       await expect(page.getByTestId("automation-editor")).toBeVisible();
-      await expect(page.getByTestId("automation-extended-guards")).toHaveCount(0);
+      await expect(page.getByTestId("automation-extended-guards")).toBeVisible();
       if (screenshotDir) {
         await page.screenshot({
           path: join(screenshotDir, "af-adr35-pr9-automations.png"),

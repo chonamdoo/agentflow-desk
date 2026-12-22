@@ -1655,3 +1655,128 @@ async fn g05_manual_run_bypasses_quiet_hours_while_cron_skips() {
     srv_task.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn g05_web_guards_queue_and_run_anyway_default_one_e2e() {
+    let (root, port, state, srv_task, pid) = start_test_server("web-guards-e2e").await;
+    let db = state.db.as_ref().expect("db");
+
+    let (st, created_q) = send_req(
+        port,
+        "POST",
+        "/api/automations",
+        Some(&json!({
+            "projectId": pid,
+            "name": "Queue Policy Auto",
+            "enabled": true,
+            "trigger": { "type": "cron", "expression": "* * * * *", "timezone": "UTC" },
+            "action": { "type": "start_session", "prompt": "run q" },
+            "guards": {
+                "overlapPolicy": "queue",
+                "maxConcurrent": 1,
+                "maxPerDay": null,
+                "quietHours": null,
+                "catchUpMissed": false
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_q}");
+    let q_id = created_q["id"].as_str().expect("q id").to_string();
+
+    let (st, first_q) = send_req(
+        port,
+        "POST",
+        &format!("/api/automations/{q_id}/run"),
+        Some(&json!({ "projectId": pid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{first_q}");
+
+    let (st, forced_q) = send_req(
+        port,
+        "POST",
+        &format!("/api/automations/{q_id}/run"),
+        Some(&json!({
+            "projectId": pid,
+            "conflict": { "resolution": "force", "reason": "owner override" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{forced_q}");
+    assert_eq!(forced_q["status"], "started");
+
+    let runtime = AutomationRuntime {
+        db: Arc::clone(db),
+        state: Arc::clone(&state.batch3_state),
+        realtime: Arc::clone(&state.batch4_state),
+        data_dir: state.data_dir.clone().expect("data_dir"),
+    };
+    let gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
+    let base_ms = 1_765_300_020_000_i64;
+    let mut sched = AutomationSchedulerState::new(base_ms - 60_000);
+    let q_tick = run_automation_scheduler_tick(&runtime, &gate, &mut sched, base_ms).await;
+    let q_auto_runs: Vec<_> = q_tick.iter().filter(|r| r.automation_id == q_id).collect();
+    assert_eq!(q_auto_runs.len(), 1);
+    assert_eq!(q_auto_runs[0].status, "skipped");
+    assert_eq!(q_auto_runs[0].skip_reason.as_deref(), Some("overlap"));
+
+    let (st, created_r) = send_req(
+        port,
+        "POST",
+        "/api/automations",
+        Some(&json!({
+            "projectId": pid,
+            "name": "Run Anyway Web Default",
+            "enabled": true,
+            "trigger": { "type": "cron", "expression": "* * * * *", "timezone": "UTC" },
+            "action": { "type": "start_session", "prompt": "run anyway" },
+            "guards": {
+                "overlapPolicy": "run-anyway",
+                "maxConcurrent": 1,
+                "maxPerDay": null,
+                "quietHours": null,
+                "catchUpMissed": false
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_r}");
+    let r_id = created_r["id"].as_str().expect("r id").to_string();
+
+    let r1 = run_automation_scheduler_tick(&runtime, &gate, &mut sched, base_ms + 60_000).await;
+    let r1_auto: Vec<_> = r1.iter().filter(|r| r.automation_id == r_id).collect();
+    assert_eq!(r1_auto.len(), 1);
+    assert_eq!(r1_auto[0].status, "running");
+
+    let r2 = run_automation_scheduler_tick(&runtime, &gate, &mut sched, base_ms + 120_000).await;
+    let r2_auto: Vec<_> = r2.iter().filter(|r| r.automation_id == r_id).collect();
+    assert_eq!(r2_auto.len(), 1);
+    assert_eq!(r2_auto[0].status, "running");
+
+    let (st, patched) = send_req(
+        port,
+        "PATCH",
+        &format!("/api/automations/{r_id}"),
+        Some(&json!({
+            "guards": {
+                "overlapPolicy": "run-anyway",
+                "maxConcurrent": 2,
+                "maxPerDay": null,
+                "quietHours": null,
+                "catchUpMissed": false
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    let r3 = run_automation_scheduler_tick(&runtime, &gate, &mut sched, base_ms + 180_000).await;
+    let r3_auto: Vec<_> = r3.iter().filter(|r| r.automation_id == r_id).collect();
+    assert_eq!(r3_auto.len(), 1);
+    assert_eq!(r3_auto[0].status, "skipped");
+    assert_eq!(r3_auto[0].skip_reason.as_deref(), Some("concurrency"));
+
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}

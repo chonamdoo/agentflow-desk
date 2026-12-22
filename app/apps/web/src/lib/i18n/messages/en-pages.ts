@@ -1230,6 +1230,8 @@ export const enPages = {
   "automations.triage.openSession": "Open session",
   "automations.triage.openInbox": "Open inbox",
   "automations.triage.failed": "Couldn't submit triage report",
+  "automations.guards.maxPerDayHelp":
+    "Leave empty for no limit. Counted per UTC day; skipped runs don't count.",
   "decision.metrics.title": "Decision metrics",
   "decision.metrics.open": "Metrics",
   "decision.metrics.noData": "No data",

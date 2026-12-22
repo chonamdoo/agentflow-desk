@@ -22,11 +22,16 @@ fn jstr<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn default_guards() -> Value {
+fn default_guards_for_trigger(trigger: &Value) -> Value {
+    let is_event = trigger
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("event"));
+    let max_per_day = if is_event { Value::Null } else { json!(1) };
     json!({
         "overlapPolicy": "skip-if-running",
         "maxConcurrent": 1,
-        "maxPerDay": 1,
+        "maxPerDay": max_per_day,
         "quietHours": Value::Null,
         "catchUpMissed": false,
     })
@@ -111,7 +116,7 @@ fn builtin_templates() -> Vec<Value> {
                 "path": Value::Null,
                 "trigger": trigger,
                 "action": action,
-                "guards": default_guards(),
+                "guards": default_guards_for_trigger(trigger),
                 "workKey": format!("automation:{id}"),
                 "starter": starter,
                 "requiresGithub": requires_github,
@@ -183,7 +188,10 @@ fn global_file_templates(data_dir: &Path) -> Vec<Value> {
             .get("action")
             .cloned()
             .unwrap_or_else(|| json!({ "type": "start_session", "prompt": name }));
-        let guards = auto.get("guards").cloned().unwrap_or_else(default_guards);
+        let guards = auto
+            .get("guards")
+            .cloned()
+            .unwrap_or_else(|| default_guards_for_trigger(&trigger));
         let work_key = auto
             .get("workKey")
             .and_then(Value::as_str)
@@ -510,4 +518,25 @@ pub(crate) fn upcoming_for_automations(
         .map(|(_, _, _, item)| item)
         .collect();
     Ok(Value::Array(items))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_event_templates_have_no_daily_cap() {
+        for tmpl in builtin_templates() {
+            let trig_type = tmpl["trigger"]["type"].as_str().unwrap_or("");
+            if trig_type == "event" {
+                assert!(
+                    tmpl["guards"]["maxPerDay"].is_null(),
+                    "{} should not cap event runs per day",
+                    tmpl["id"]
+                );
+            } else {
+                assert_eq!(tmpl["guards"]["maxPerDay"], json!(1), "{}", tmpl["id"]);
+            }
+        }
+    }
 }

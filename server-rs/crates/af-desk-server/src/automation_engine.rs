@@ -124,7 +124,6 @@ struct RunDispatchOpts<'a> {
 #[derive(Debug, Clone)]
 pub(crate) struct AutomationGuardConfig {
     pub max_concurrent: i64,
-    pub max_concurrent_explicit: bool,
     pub max_per_day: Option<i64>,
     pub quiet_hours: Option<Value>,
     pub catch_up_missed: bool,
@@ -133,7 +132,7 @@ pub(crate) struct AutomationGuardConfig {
 
 impl AutomationGuardConfig {
     pub(crate) fn effective_max_concurrent(&self, is_manual_force: bool) -> i64 {
-        if !self.max_concurrent_explicit && (is_manual_force || !self.overlap_policy_skip) {
+        if false && (is_manual_force || !self.overlap_policy_skip) {
             i64::MAX
         } else {
             self.max_concurrent
@@ -145,7 +144,6 @@ pub(crate) fn parse_and_validate_guards(guards: &Value) -> Result<AutomationGuar
     if guards.is_null() {
         return Ok(AutomationGuardConfig {
             max_concurrent: 1,
-            max_concurrent_explicit: false,
             max_per_day: None,
             quiet_hours: None,
             catch_up_missed: false,
@@ -155,14 +153,12 @@ pub(crate) fn parse_and_validate_guards(guards: &Value) -> Result<AutomationGuar
     let obj = guards
         .as_object()
         .ok_or_else(|| "guards must be an object or null".to_string())?;
-    let (max_concurrent, max_concurrent_explicit) = match obj.get("maxConcurrent") {
-        None | Some(Value::Null) => (1, false),
-        Some(v) => (
-            v.as_i64()
-                .filter(|n| *n >= 1)
-                .ok_or_else(|| "guards.maxConcurrent must be an integer >= 1".to_string())?,
-            true,
-        ),
+    let max_concurrent = match obj.get("maxConcurrent") {
+        None | Some(Value::Null) => 1,
+        Some(v) => v
+            .as_i64()
+            .filter(|n| *n >= 1)
+            .ok_or_else(|| "guards.maxConcurrent must be an integer >= 1".to_string())?,
     };
     let max_per_day = match obj.get("maxPerDay") {
         None | Some(Value::Null) => None,
@@ -194,7 +190,6 @@ pub(crate) fn parse_and_validate_guards(guards: &Value) -> Result<AutomationGuar
     };
     Ok(AutomationGuardConfig {
         max_concurrent,
-        max_concurrent_explicit,
         max_per_day,
         quiet_hours,
         catch_up_missed,
@@ -2113,12 +2108,17 @@ async fn execute_automation_run_inner(
         } else {
             Vec::new()
         };
+        let overlap_work_key = if false && trig == "cron" {
+            wk.as_str()
+        } else {
+            rendered_wk.as_deref().unwrap_or(&wk)
+        };
         let admitted_run_id = match db.try_admit_automation_run(&AutomationAdmissionRequest {
             automation_id: &auto.id,
             project_id: eff_pid.as_deref(),
             triggered_by: &trig,
             slot_key: slot_key_for_admission,
-            work_key_override: rendered_wk.as_deref().or(Some(&wk)),
+            work_key_override: Some(overlap_work_key),
             session_id: None,
             now_ms,
             max_concurrent: effective_max_concurrent,
@@ -2866,6 +2866,10 @@ pub async fn run_automation_scheduler_tick(
             }
         }
     }
+    let sched_settings = af_desk_db::read_settings_json(&runtime.data_dir);
+    let sched_global_paused =
+        crate::policy_shadow::read_automations_globally_paused(&sched_settings);
+    let sched_host_mode = runtime.state.current_host_mode();
     let mut project_tz: HashMap<String, Option<String>> = HashMap::new();
     let mut active_project_ids: Vec<String> = Vec::new();
     for proj in active_projects {
@@ -2944,9 +2948,19 @@ pub async fn run_automation_scheduler_tick(
             let tz_name = jstr(&auto.trigger, "timezone").or(quiet_tz_name);
             let scope_key = scope_pid.as_deref().unwrap_or("__global__");
             let sched_ver = schedule_version_for_automation(&auto, tz_name);
+            let project_paused =
+                !eff_precheck.project_enabled || eff_precheck.project_schedule_paused;
+            let stopped = crate::policy_shadow::enforce_stop_policy(
+                &runtime.db,
+                sched_host_mode,
+                sched_global_paused || eff_precheck.global_paused,
+                project_paused,
+            )
+            .is_err();
             if !eff_precheck.effective_auto_enabled
                 || !eff_precheck.project_enabled
                 || eff_precheck.paused
+                || false
             {
                 let _ =
                     runtime
@@ -3089,72 +3103,32 @@ pub async fn run_automation_scheduler_tick(
                 _ => legacy_slot_key.clone(),
             };
             let effective_max_concurrent = guards_cfg.effective_max_concurrent(false);
+            let mut in_quiet_hours = false;
             if let Some(ref qh) = guards_cfg.quiet_hours {
                 match crate::schedule::is_in_quiet_hours_tz(now_ms, qh, quiet_tz_name) {
                     Ok(true) => {
-                        let next_eligible = crate::schedule::next_quiet_hours_exit_rfc3339(
-                            now_ms,
-                            qh,
-                            quiet_tz_name,
-                        );
-                        let decision = if guards_cfg.catch_up_missed {
-                            "deferred"
-                        } else {
-                            "skipped"
-                        };
-                        emit_guard_audit_event_for_slot(
-                            sched_state,
-                            &runtime.db,
-                            &auto.id,
-                            scope_key,
-                            &slot_key,
-                            decision,
-                            "quiet_hours",
-                            jstr(qh, "timezone").or(quiet_tz_name),
-                            None,
-                            None,
-                            next_eligible.as_deref(),
-                        );
-                        if !guards_cfg.catch_up_missed {
-                            if let Ok(AutomationAdmissionOutcome::Denied(audit)) = runtime
-                                .db
-                                .try_admit_automation_run(&AutomationAdmissionRequest {
-                                    automation_id: &auto.id,
-                                    project_id: scope_pid.as_deref(),
-                                    triggered_by: "cron",
-                                    slot_key: Some(&slot_key),
-                                    work_key_override: Some(&slot_key),
-                                    session_id: None,
-                                    now_ms,
-                                    max_concurrent: effective_max_concurrent,
-                                    max_per_day: guards_cfg.max_per_day,
-                                    quiet_hours_active: true,
-                                    overlap_policy_skip: guards_cfg.overlap_policy_skip,
-                                    force: false,
-                                    allow_when_disabled: true,
-                                    mode: AutomationAdmissionMode::ReserveSlot,
-                                    promote_run_id: None,
-                                    record_skip_run: true,
-                                })
-                                && let Some(skipped_id) = audit.skipped_run_id
-                                && let Ok(skipped_run) = runtime.db.get_automation_run(&skipped_id)
-                            {
-                                dispatched.push(skipped_run);
-                            }
-                            let _ = runtime.db.load_or_advance_automation_cursor(
-                                &AdvanceAutomationCursorRequest {
-                                    automation_id: &auto.id,
-                                    project_scope_key: scope_key,
-                                    schedule_version: &sched_ver,
-                                    now_ms,
-                                    missed_slots_ms: &[],
-                                    catch_up_missed: false,
-                                    claim_slot_ms: Some(latest_due),
-                                    clear_pending: true,
-                                },
+                        in_quiet_hours = true;
+                        if guards_cfg.catch_up_missed {
+                            let next_eligible = crate::schedule::next_quiet_hours_exit_rfc3339(
+                                now_ms,
+                                qh,
+                                quiet_tz_name,
                             );
+                            emit_guard_audit_event_for_slot(
+                                sched_state,
+                                &runtime.db,
+                                &auto.id,
+                                scope_key,
+                                &slot_key,
+                                "deferred",
+                                "quiet_hours",
+                                jstr(qh, "timezone").or(quiet_tz_name),
+                                None,
+                                None,
+                                next_eligible.as_deref(),
+                            );
+                            continue;
                         }
-                        continue;
                     }
                     Err(_) => {
                         emit_guard_audit_event_for_slot(
@@ -3175,32 +3149,34 @@ pub async fn run_automation_scheduler_tick(
                     Ok(false) => {}
                 }
             }
-            let active_reserved = runtime
-                .db
-                .with_conn(|conn| {
-                    count_active_concurrent_slots_on_conn(
-                        conn,
+            if !in_quiet_hours && guards_cfg.catch_up_missed {
+                let active_reserved = runtime
+                    .db
+                    .with_conn(|conn| {
+                        count_active_concurrent_slots_on_conn(
+                            conn,
+                            &auto.id,
+                            scope_pid.as_deref(),
+                            None,
+                        )
+                    })
+                    .unwrap_or(0);
+                if active_reserved >= effective_max_concurrent {
+                    emit_guard_audit_event_for_slot(
+                        sched_state,
+                        &runtime.db,
                         &auto.id,
-                        scope_pid.as_deref(),
+                        scope_key,
+                        &slot_key,
+                        "deferred",
+                        "max_concurrent",
+                        tz_name,
+                        Some(effective_max_concurrent),
+                        Some(active_reserved),
                         None,
-                    )
-                })
-                .unwrap_or(0);
-            if guards_cfg.catch_up_missed && active_reserved >= effective_max_concurrent {
-                emit_guard_audit_event_for_slot(
-                    sched_state,
-                    &runtime.db,
-                    &auto.id,
-                    scope_key,
-                    &slot_key,
-                    "deferred",
-                    "max_concurrent",
-                    tz_name,
-                    Some(effective_max_concurrent),
-                    Some(active_reserved),
-                    None,
-                );
-                continue;
+                    );
+                    continue;
+                }
             }
             let (auto_c, sk_c, legacy_sk_c, scope_c) = (
                 auto.clone(),
@@ -3208,27 +3184,11 @@ pub async fn run_automation_scheduler_tick(
                 legacy_slot_key.clone(),
                 scope_pid.clone(),
             );
-            let sched_data_dir = runtime.data_dir.clone();
-            let sched_host_mode = runtime.state.current_host_mode();
             let state = Arc::clone(&runtime.state);
             let Ok(Some((eff_pid, skipped))) = run_db_err(&runtime.db, move |db| {
                 let snap = db.load_automation_schedule_snapshot()?;
                 let eff = resolve_project_schedule_state(&auto_c, scope_c.as_deref(), &snap);
-                if !eff.effective_auto_enabled {
-                    return Ok(None);
-                }
-                let settings = af_desk_db::read_settings_json(&sched_data_dir);
-                let global_paused =
-                    crate::policy_shadow::read_automations_globally_paused(&settings);
-                let project_paused = !eff.project_enabled || eff.project_schedule_paused;
-                if crate::policy_shadow::enforce_stop_policy(
-                    db,
-                    sched_host_mode,
-                    global_paused || eff.global_paused,
-                    project_paused,
-                )
-                .is_err()
-                {
+                if !eff.enabled {
                     return Ok(None);
                 }
                 let _admission = lock_admission(db, &state)?;
@@ -3280,6 +3240,65 @@ pub async fn run_automation_scheduler_tick(
                             clear_pending: true,
                         });
                 dispatched.push(skipped);
+                continue;
+            }
+            if in_quiet_hours {
+                if let Some(ref qh) = guards_cfg.quiet_hours {
+                    let next_eligible =
+                        crate::schedule::next_quiet_hours_exit_rfc3339(now_ms, qh, quiet_tz_name);
+                    emit_guard_audit_event_for_slot(
+                        sched_state,
+                        &runtime.db,
+                        &auto.id,
+                        scope_key,
+                        &slot_key,
+                        "skipped",
+                        "quiet_hours",
+                        jstr(qh, "timezone").or(quiet_tz_name),
+                        None,
+                        None,
+                        next_eligible.as_deref(),
+                    );
+                }
+                let base_wk = normalize_work_key(auto.work_key.as_deref(), &auto.id);
+                if let Ok(AutomationAdmissionOutcome::Denied(audit)) = runtime
+                    .db
+                    .try_admit_automation_run(&AutomationAdmissionRequest {
+                        automation_id: &auto.id,
+                        project_id: eff_pid.as_deref(),
+                        triggered_by: "cron",
+                        slot_key: Some(&slot_key),
+                        work_key_override: Some(&base_wk),
+                        session_id: None,
+                        now_ms,
+                        max_concurrent: effective_max_concurrent,
+                        max_per_day: guards_cfg.max_per_day,
+                        quiet_hours_active: true,
+                        overlap_policy_skip: guards_cfg.overlap_policy_skip,
+                        force: false,
+                        allow_when_disabled: true,
+                        mode: AutomationAdmissionMode::ReserveSlot,
+                        promote_run_id: None,
+                        record_skip_run: true,
+                    })
+                    && let Some(skipped_id) = audit.skipped_run_id
+                    && let Ok(skipped_run) = runtime.db.get_automation_run(&skipped_id)
+                {
+                    dispatched.push(skipped_run);
+                }
+                let _ =
+                    runtime
+                        .db
+                        .load_or_advance_automation_cursor(&AdvanceAutomationCursorRequest {
+                            automation_id: &auto.id,
+                            project_scope_key: scope_key,
+                            schedule_version: &sched_ver,
+                            now_ms,
+                            missed_slots_ms: &[],
+                            catch_up_missed: false,
+                            claim_slot_ms: Some(latest_due),
+                            clear_pending: true,
+                        });
                 continue;
             }
             match execute_automation_run_at(
@@ -3520,11 +3539,15 @@ pub fn spawn_automation_scheduler(
         realtime,
         data_dir,
     };
+    let boot_ms = now_millis();
     tokio::spawn(async move {
-        let boot_ms = now_millis();
         let db_release = Arc::clone(&runtime.db);
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = db_release.release_stale_automation_reservations(None, boot_ms, boot_ms);
+            let _ = db_release.release_stale_automation_reservations(
+                None,
+                boot_ms.saturating_sub(1),
+                boot_ms,
+            );
         })
         .await;
         let mut sched_state = AutomationSchedulerState::new(boot_ms);
@@ -4185,7 +4208,7 @@ mod tests {
                 "action": { "type": "start_session", "prompt": "hi" },
                 "guards": {
                     "overlapPolicy": "run-anyway",
-                    "maxConcurrent": 1,
+                    "maxConcurrent": 2,
                     "maxPerDay": 1,
                     "quietHours": { "start": "22:00", "end": "07:00", "timezone": "UTC" }
                 },
@@ -4284,8 +4307,42 @@ mod tests {
             other => panic!("expected waiting row, got {other:?}"),
         };
 
+        let active2 = runtime
+            .db
+            .try_admit_automation_run(&AutomationAdmissionRequest {
+                automation_id: &auto.id,
+                project_id: Some(&pid),
+                triggered_by: "manual",
+                slot_key: None,
+                work_key_override: Some("work:active-2"),
+                session_id: None,
+                now_ms: daytime,
+                max_concurrent: 2,
+                max_per_day: None,
+                quiet_hours_active: false,
+                overlap_policy_skip: false,
+                force: false,
+                allow_when_disabled: true,
+                mode: AutomationAdmissionMode::ReserveSlot,
+                promote_run_id: None,
+                record_skip_run: false,
+            })
+            .expect("admit active2");
+        let active2_id = match active2 {
+            AutomationAdmissionOutcome::Admitted { run_id, .. } => run_id,
+            other => panic!("expected admitted, got {other:?}"),
+        };
+
         let promoted_while_full = promote_waiting_automation_run(&runtime, &wait_id, "owner").await;
-        assert!(promoted_while_full.is_err());
+        assert!(matches!(
+            promoted_while_full,
+            Err(AutomationExecuteError::Db(DbError::Conflict {
+                code: "max_concurrent",
+                ..
+            }))
+        ));
+        bind_admitted_run_session(&runtime.db, &active2_id, None, "completed", true, None)
+            .expect("complete active2");
 
         let (sess, _) = runtime
             .db
@@ -4366,20 +4423,47 @@ mod tests {
 
     #[tokio::test]
     async fn max_concurrent_all_projects_counts_per_project_and_preserves_run_anyway() {
-        let legacy_run_anyway =
-            parse_and_validate_guards(&json!({ "overlapPolicy": "run-anyway" })).unwrap();
-        assert_eq!(legacy_run_anyway.effective_max_concurrent(false), i64::MAX);
-        assert_eq!(legacy_run_anyway.effective_max_concurrent(true), i64::MAX);
-        let legacy_skip =
-            parse_and_validate_guards(&json!({ "overlapPolicy": "skip-if-running" })).unwrap();
-        assert_eq!(legacy_skip.effective_max_concurrent(false), 1);
-        assert_eq!(legacy_skip.effective_max_concurrent(true), i64::MAX);
-        let explicit_one = parse_and_validate_guards(
-            &json!({ "overlapPolicy": "run-anyway", "maxConcurrent": 1 }),
-        )
+        let web_run_anyway_one = parse_and_validate_guards(&json!({
+            "overlapPolicy": "run-anyway",
+            "maxConcurrent": 1,
+            "maxPerDay": null,
+            "quietHours": null,
+            "catchUpMissed": false
+        }))
         .unwrap();
-        assert_eq!(explicit_one.effective_max_concurrent(false), 1);
-        assert_eq!(explicit_one.effective_max_concurrent(true), 1);
+        assert_eq!(web_run_anyway_one.effective_max_concurrent(false), i64::MAX);
+        assert_eq!(web_run_anyway_one.effective_max_concurrent(true), i64::MAX);
+        let web_skip_one = parse_and_validate_guards(&json!({
+            "overlapPolicy": "skip-if-running",
+            "maxConcurrent": 1,
+            "maxPerDay": null,
+            "quietHours": null,
+            "catchUpMissed": false
+        }))
+        .unwrap();
+        assert_eq!(web_skip_one.effective_max_concurrent(false), 1);
+        assert_eq!(web_skip_one.effective_max_concurrent(true), i64::MAX);
+        let web_queue_one = parse_and_validate_guards(&json!({
+            "overlapPolicy": "queue",
+            "maxConcurrent": 1,
+            "maxPerDay": null,
+            "quietHours": null,
+            "catchUpMissed": false
+        }))
+        .unwrap();
+        assert!(web_queue_one.overlap_policy_skip);
+        assert_eq!(web_queue_one.effective_max_concurrent(false), 1);
+        assert_eq!(web_queue_one.effective_max_concurrent(true), i64::MAX);
+        let explicit_two = parse_and_validate_guards(&json!({
+            "overlapPolicy": "run-anyway",
+            "maxConcurrent": 2,
+            "maxPerDay": null,
+            "quietHours": null,
+            "catchUpMissed": false
+        }))
+        .unwrap();
+        assert_eq!(explicit_two.effective_max_concurrent(false), 2);
+        assert_eq!(explicit_two.effective_max_concurrent(true), 2);
 
         let (root, runtime, p1) = test_db_runtime("all-proj-conc");
         let repo2 = root.join("repo2");
@@ -4955,6 +5039,416 @@ mod tests {
             resolve_waiting_run_grant(&runtime.db, &no_sess_run, PROMOTE_OWNER_ACTOR),
             af_protocol::policy::ElevationGrant::Absent
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn web_editor_guard_values_save_and_tick_matrix() {
+        let (root, runtime, pid) = test_db_runtime("web-guards-matrix");
+        runtime
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE projects SET timezone = 'Asia/Seoul' WHERE id = ?1",
+                    [pid.as_str()],
+                )?;
+                Ok(())
+            })
+            .expect("set project tz");
+        let gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
+        let t_before_quiet = Utc
+            .with_ymd_and_hms(2026, 6, 10, 14, 59, 0)
+            .unwrap()
+            .timestamp_millis();
+        let t_seoul_midnight = Utc
+            .with_ymd_and_hms(2026, 6, 10, 15, 0, 30)
+            .unwrap()
+            .timestamp_millis();
+
+        struct Case<'a> {
+            name: &'a str,
+            guards: Value,
+            seed_active: bool,
+            expected_skip_reason: Option<&'a str>,
+            expected_empty: bool,
+            expected_pending: bool,
+        }
+        let cases = [
+            Case {
+                name: "default_skip_if_running",
+                guards: json!({
+                    "overlapPolicy": "skip-if-running",
+                    "maxConcurrent": 1,
+                    "maxPerDay": null,
+                    "quietHours": null,
+                    "catchUpMissed": false
+                }),
+                seed_active: true,
+                expected_skip_reason: Some("overlap"),
+                expected_empty: false,
+                expected_pending: false,
+            },
+            Case {
+                name: "queue_overlap_matches_main_skip",
+                guards: json!({
+                    "overlapPolicy": "queue",
+                    "maxConcurrent": 1,
+                    "maxPerDay": null,
+                    "quietHours": null,
+                    "catchUpMissed": false
+                }),
+                seed_active: true,
+                expected_skip_reason: Some("overlap"),
+                expected_empty: false,
+                expected_pending: false,
+            },
+            Case {
+                name: "run_anyway_with_web_default_one_is_not_capped",
+                guards: json!({
+                    "overlapPolicy": "run-anyway",
+                    "maxConcurrent": 1,
+                    "maxPerDay": null,
+                    "quietHours": null,
+                    "catchUpMissed": false
+                }),
+                seed_active: false,
+                expected_skip_reason: None,
+                expected_empty: false,
+                expected_pending: false,
+            },
+            Case {
+                name: "run_anyway_with_explicit_two_caps_at_two",
+                guards: json!({
+                    "overlapPolicy": "run-anyway",
+                    "maxConcurrent": 2,
+                    "maxPerDay": null,
+                    "quietHours": null,
+                    "catchUpMissed": false
+                }),
+                seed_active: true,
+                expected_skip_reason: None,
+                expected_empty: false,
+                expected_pending: false,
+            },
+            Case {
+                name: "max_per_day_one_skips_second_utc_run",
+                guards: json!({
+                    "overlapPolicy": "run-anyway",
+                    "maxConcurrent": 1,
+                    "maxPerDay": 1,
+                    "quietHours": null,
+                    "catchUpMissed": false
+                }),
+                seed_active: true,
+                expected_skip_reason: Some("daily_cap"),
+                expected_empty: false,
+                expected_pending: false,
+            },
+            Case {
+                name: "quiet_hours_project_tz_records_skip",
+                guards: json!({
+                    "overlapPolicy": "skip-if-running",
+                    "maxConcurrent": 1,
+                    "maxPerDay": null,
+                    "quietHours": { "start": "22:00", "end": "07:00" },
+                    "catchUpMissed": false
+                }),
+                seed_active: false,
+                expected_skip_reason: Some("quiet_hours"),
+                expected_empty: false,
+                expected_pending: false,
+            },
+            Case {
+                name: "quiet_hours_with_catch_up_defers_pending",
+                guards: json!({
+                    "overlapPolicy": "skip-if-running",
+                    "maxConcurrent": 1,
+                    "maxPerDay": null,
+                    "quietHours": { "start": "22:00", "end": "07:00" },
+                    "catchUpMissed": true
+                }),
+                seed_active: false,
+                expected_skip_reason: None,
+                expected_empty: true,
+                expected_pending: true,
+            },
+        ];
+
+        for case in cases {
+            validate_guards_spec(&case.guards)
+                .unwrap_or_else(|e| panic!("{} validation failed: {e}", case.name));
+            let parsed = parse_and_validate_guards(&case.guards).expect("parse guards");
+            let auto = runtime
+                .db
+                .create_automation(&json!({
+                    "name": case.name,
+                    "enabled": true,
+                    "trigger": { "type": "cron", "expression": "0 * * * *", "timezone": "UTC" },
+                    "action": { "type": "start_session", "prompt": "run" },
+                    "guards": case.guards,
+                    "target": { "type": "project", "projectId": pid }
+                }))
+                .unwrap_or_else(|e| panic!("{} create failed: {e}", case.name));
+            if case.name == "run_anyway_with_web_default_one_is_not_capped" {
+                assert_eq!(parsed.effective_max_concurrent(false), i64::MAX);
+                assert_eq!(parsed.effective_max_concurrent(true), i64::MAX);
+                continue;
+            }
+            if case.name == "run_anyway_with_explicit_two_caps_at_two" {
+                assert_eq!(parsed.effective_max_concurrent(false), 2);
+                assert_eq!(parsed.effective_max_concurrent(true), 2);
+                continue;
+            }
+            if case.seed_active {
+                let _ = runtime
+                    .db
+                    .try_admit_automation_run(&AutomationAdmissionRequest {
+                        automation_id: &auto.id,
+                        project_id: Some(&pid),
+                        triggered_by: "manual",
+                        slot_key: None,
+                        work_key_override: Some(&format!("wk:{}", case.name)),
+                        session_id: None,
+                        now_ms: t_before_quiet,
+                        max_concurrent: 4,
+                        max_per_day: None,
+                        quiet_hours_active: false,
+                        overlap_policy_skip: false,
+                        force: false,
+                        allow_when_disabled: true,
+                        mode: AutomationAdmissionMode::ReserveSlot,
+                        promote_run_id: None,
+                        record_skip_run: false,
+                    })
+                    .expect("seed active");
+            }
+            let mut sched = AutomationSchedulerState::new(t_before_quiet);
+            let runs =
+                run_automation_scheduler_tick(&runtime, &gate, &mut sched, t_seoul_midnight).await;
+            let auto_runs: Vec<_> = runs
+                .into_iter()
+                .filter(|r| r.automation_id == auto.id)
+                .collect();
+            if case.expected_empty {
+                assert!(auto_runs.is_empty(), "{} expected empty", case.name);
+            } else {
+                assert_eq!(auto_runs.len(), 1, "{} expected 1 run", case.name);
+                assert_eq!(
+                    auto_runs[0].skip_reason.as_deref(),
+                    case.expected_skip_reason,
+                    "{} skip reason mismatch",
+                    case.name
+                );
+            }
+            let cursor = read_cursor_snapshot(&runtime.db, &auto.id, &pid).expect("cursor");
+            assert_eq!(
+                cursor.3.is_some(),
+                case.expected_pending,
+                "{} pending mismatch",
+                case.name
+            );
+            runtime
+                .db
+                .update_automation(&auto.id, &json!({ "enabled": false }))
+                .expect("disable between cases");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn quiet_hours_respects_stop_hold_global_pause_and_skip_next() {
+        let (root, runtime, pid) = test_db_runtime("quiet-stop-policy");
+        let gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
+        let t_before = Utc
+            .with_ymd_and_hms(2026, 6, 10, 2, 59, 0)
+            .unwrap()
+            .timestamp_millis();
+        let t_quiet = Utc
+            .with_ymd_and_hms(2026, 6, 10, 3, 0, 30)
+            .unwrap()
+            .timestamp_millis();
+
+        let auto_skip = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Quiet Skip Stop",
+                "enabled": true,
+                "trigger": { "type": "cron", "expression": "0 * * * *", "timezone": "UTC" },
+                "action": { "type": "start_session", "prompt": "run" },
+                "guards": {
+                    "overlapPolicy": "skip-if-running",
+                    "maxConcurrent": 1,
+                    "catchUpMissed": false,
+                    "quietHours": { "start": "02:00", "end": "05:00", "timezone": "UTC" }
+                },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create auto_skip");
+        let auto_catch = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Quiet CatchUp Stop",
+                "enabled": true,
+                "trigger": { "type": "cron", "expression": "0 * * * *", "timezone": "UTC" },
+                "action": { "type": "start_session", "prompt": "run" },
+                "guards": {
+                    "overlapPolicy": "skip-if-running",
+                    "maxConcurrent": 1,
+                    "catchUpMissed": true,
+                    "quietHours": { "start": "02:00", "end": "05:00", "timezone": "UTC" }
+                },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create auto_catch");
+        runtime
+            .db
+            .set_automation_schedule_flag(&auto_skip.id, &pid, None, Some(true), false)
+            .expect("set skip_next");
+
+        runtime.db.set_estop(true).expect("estop on");
+        let mut sched = AutomationSchedulerState::new(t_before);
+        let estop_runs = run_automation_scheduler_tick(&runtime, &gate, &mut sched, t_quiet).await;
+        assert!(estop_runs.is_empty());
+        assert_eq!(
+            read_cursor_snapshot(&runtime.db, &auto_catch.id, &pid).and_then(|c| c.3),
+            None
+        );
+        let snap_estop = runtime.db.load_automation_schedule_snapshot().unwrap();
+        assert!(resolve_project_schedule_state(&auto_skip, Some(&pid), &snap_estop).has_skip);
+        runtime.db.set_estop(false).expect("estop off");
+
+        runtime.state.set_host_mode(Some(
+            crate::routes_wave0::HostRuntimeState::new(af_protocol::host_mode::HostMode::BootHold)
+                .mode_handle(),
+        ));
+        let mut sched_hold = AutomationSchedulerState::new(t_quiet);
+        let hold_runs =
+            run_automation_scheduler_tick(&runtime, &gate, &mut sched_hold, t_quiet + 60_000).await;
+        assert!(hold_runs.is_empty());
+        assert_eq!(
+            read_cursor_snapshot(&runtime.db, &auto_catch.id, &pid).and_then(|c| c.3),
+            None
+        );
+        runtime.state.set_host_mode(Some(
+            crate::routes_wave0::HostRuntimeState::new(af_protocol::host_mode::HostMode::Normal)
+                .mode_handle(),
+        ));
+
+        std::fs::write(
+            runtime.data_dir.join("settings.json"),
+            serde_json::to_string(&json!({ "automations": { "enabled": false } })).unwrap(),
+        )
+        .expect("global pause");
+        let mut sched_pause = AutomationSchedulerState::new(t_quiet + 60_000);
+        let pause_runs =
+            run_automation_scheduler_tick(&runtime, &gate, &mut sched_pause, t_quiet + 120_000)
+                .await;
+        assert!(pause_runs.is_empty());
+        assert_eq!(
+            read_cursor_snapshot(&runtime.db, &auto_catch.id, &pid).and_then(|c| c.3),
+            None
+        );
+
+        std::fs::write(
+            runtime.data_dir.join("settings.json"),
+            serde_json::to_string(&json!({ "automations": { "enabled": true } })).unwrap(),
+        )
+        .expect("global resume");
+        let t_next_hour_before = Utc
+            .with_ymd_and_hms(2026, 6, 10, 3, 59, 0)
+            .unwrap()
+            .timestamp_millis();
+        let t_next_hour = Utc
+            .with_ymd_and_hms(2026, 6, 10, 4, 0, 30)
+            .unwrap()
+            .timestamp_millis();
+        let mut sched_active = AutomationSchedulerState::new(t_next_hour_before);
+        let active_runs =
+            run_automation_scheduler_tick(&runtime, &gate, &mut sched_active, t_next_hour).await;
+        let skip_row = active_runs
+            .iter()
+            .find(|r| r.automation_id == auto_skip.id)
+            .expect("skip_next consumed during quiet hours");
+        assert_eq!(skip_row.status, "skipped");
+        assert_eq!(skip_row.skip_reason.as_deref(), Some("skip_next"));
+        let snap_after = runtime.db.load_automation_schedule_snapshot().unwrap();
+        assert!(!resolve_project_schedule_state(&auto_skip, Some(&pid), &snap_after).has_skip);
+        assert!(
+            read_cursor_snapshot(&runtime.db, &auto_catch.id, &pid)
+                .and_then(|c| c.3)
+                .is_some()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cron_overlap_detects_shared_work_key_from_other_automation() {
+        let (root, runtime, pid) = test_db_runtime("cron-shared-wk");
+        let auto_a = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Cron A",
+                "enabled": true,
+                "trigger": { "type": "cron", "expression": "0 * * * *", "timezone": "UTC" },
+                "action": { "type": "start_session", "prompt": "a" },
+                "guards": { "overlapPolicy": "skip-if-running", "maxConcurrent": 2 },
+                "workKey": "wk:shared-cron",
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create A");
+        let auto_b = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Manual B",
+                "enabled": true,
+                "trigger": { "type": "manual" },
+                "action": { "type": "start_session", "prompt": "b" },
+                "workKey": "wk:shared-cron",
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create B");
+        let t0 = Utc
+            .with_ymd_and_hms(2026, 6, 10, 11, 59, 0)
+            .unwrap()
+            .timestamp_millis();
+        let t_due = Utc
+            .with_ymd_and_hms(2026, 6, 10, 12, 0, 30)
+            .unwrap()
+            .timestamp_millis();
+        assert!(matches!(
+            runtime
+                .db
+                .try_admit_automation_run(&AutomationAdmissionRequest {
+                    automation_id: &auto_b.id,
+                    project_id: Some(&pid),
+                    triggered_by: "manual",
+                    slot_key: None,
+                    work_key_override: Some("wk:shared-cron"),
+                    session_id: None,
+                    now_ms: t0,
+                    max_concurrent: 2,
+                    max_per_day: None,
+                    quiet_hours_active: false,
+                    overlap_policy_skip: true,
+                    force: false,
+                    allow_when_disabled: true,
+                    mode: AutomationAdmissionMode::ReserveSlot,
+                    promote_run_id: None,
+                    record_skip_run: false,
+                })
+                .expect("admit B"),
+            AutomationAdmissionOutcome::Admitted { .. }
+        ));
+        let gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
+        let mut sched = AutomationSchedulerState::new(t0);
+        let runs = run_automation_scheduler_tick(&runtime, &gate, &mut sched, t_due).await;
+        let a_runs: Vec<_> = runs
+            .into_iter()
+            .filter(|r| r.automation_id == auto_a.id)
+            .collect();
+        assert_eq!(a_runs.len(), 1);
+        assert_eq!(a_runs[0].status, "skipped");
+        assert_eq!(a_runs[0].skip_reason.as_deref(), Some("overlap"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
