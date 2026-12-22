@@ -105,7 +105,7 @@ export const enSettings = {
   "settings.general.sessionsDesc": "What AgentFlow does by itself to keep agent sessions going.",
   "settings.general.prFeedback": "Pass on pull request feedback",
   "settings.general.prFeedbackHelp":
-    "In sessions you start, tells the agent when its pull request's checks fail, a reviewer requests changes or it has merge conflicts. Once per commit, up to three times per pull request. Project conversations follow up on work they started.",
+    "For pull requests owned by sessions you start, creates an inbox item and emits a session.pr_feedback automation event (metadata only, trusted GitHub authors only) on check failures, requested changes, or merge conflicts. Once per commit, up to three times per pull request. Does not send a message directly to the session without an automation.",
   "settings.general.autoRetry": "Retry after passing failures",
   "settings.general.autoRetryHelp":
     "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets. Applies to every agent session.",

@@ -1676,7 +1676,7 @@ async fn execute_automation_run_inner(
         let resolved_account = crate::policy_shadow::resolved_account_for_cli(&policy_resolved);
         let resolved_provider = policy_resolved.provider;
         let update_in_progress = provider_update_exec.is_provider_id_updating(&resolved_provider);
-        if update_in_progress && trig == "manual" {
+        if update_in_progress && matches!(trig.as_str(), "manual" | "event") {
             return Err(AutomationExecuteError::ProviderUpdateInProgress);
         }
         let rendered_wk = wk_clone.clone().or_else(|| {
@@ -2253,11 +2253,10 @@ pub(crate) fn sanitize_automation_event_payload(event_type: &str, payload: &Valu
             "untrustedExternal": true,
         });
     }
-    if matches!(event_type, "inbox.created" | "inbox.updated")
-        && payload
-            .pointer("/item/kind")
-            .and_then(Value::as_str)
-            .is_some_and(|k| k == "pr_review")
+    if payload
+        .pointer("/item/kind")
+        .and_then(Value::as_str)
+        .is_some_and(|k| k == "pr_review")
     {
         let item = &payload["item"];
         let pr = item.get("pr");
@@ -2401,7 +2400,7 @@ pub(crate) async fn dispatch_automation_event_with_outcome(
                 continue;
             }
         };
-        if let Ok(run) = execute_automation_run(
+        match execute_automation_run(
             runtime,
             &auto.id,
             resolved_pid.as_deref(),
@@ -2411,7 +2410,25 @@ pub(crate) async fn dispatch_automation_event_with_outcome(
         )
         .await
         {
-            dispatched.push(run);
+            Ok(run) => dispatched.push(run),
+            Err(AutomationExecuteError::PolicyDenied(
+                af_protocol::policy::PolicyDenyReason::HostBootHold
+                | af_protocol::policy::PolicyDenyReason::EstopActive
+                | af_protocol::policy::PolicyDenyReason::ScopePaused
+                | af_protocol::policy::PolicyDenyReason::ProjectPaused,
+            ))
+            | Err(AutomationExecuteError::ProviderUpdateInProgress)
+            | Err(AutomationExecuteError::Conflict(_)) => {
+                deferred = true;
+            }
+            Err(AutomationExecuteError::Db(DbError::InvalidInput {
+                code: "automation_slot_taken",
+                ..
+            })) => {}
+            Err(AutomationExecuteError::Db(_)) => {
+                deferred = true;
+            }
+            Err(AutomationExecuteError::PolicyDenied(_)) => {}
         }
     }
     (dispatched, deferred)

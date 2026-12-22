@@ -126,26 +126,50 @@ fn normalize_author_association(raw: &Value) -> Option<String> {
     }
 }
 
-fn normalize_pr_reviews(raw: Option<&Value>) -> Vec<Value> {
+fn normalize_pr_reviews_with_mode(raw: Option<&Value>, trust_before_cap: bool) -> Vec<Value> {
     let Some(arr) = raw.and_then(Value::as_array) else {
         return Vec::new();
     };
-    arr[arr.len().saturating_sub(20)..].iter().enumerate().filter_map(|(ix, r)| {
-        let state = match str_field(r, "state", None)?.to_ascii_lowercase().as_str() {
-            s @ ("approved" | "changes_requested" | "commented" | "dismissed" | "pending") => s.to_string(),
-            _ => return None,
-        };
-        let id = r.get("id").and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
-            .unwrap_or_else(|| format!("review-{}", ix + 1));
-        let mut obj = serde_json::json!({
-            "id": id, "author": author_login(r), "state": state,
-            "body": r["body"].as_str().unwrap_or(""), "submittedAt": r["submittedAt"].as_str(), "url": r["url"].as_str(),
-        });
-        if let Some(assoc) = normalize_author_association(r) {
-            obj["authorAssociation"] = Value::String(assoc);
-        }
-        Some(obj)
-    }).collect()
+    let parsed: Vec<Value> = arr
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, r)| {
+            let state = match str_field(r, "state", None)?.to_ascii_lowercase().as_str() {
+                s @ ("approved" | "changes_requested" | "commented" | "dismissed" | "pending") => {
+                    s.to_string()
+                }
+                _ => return None,
+            };
+            let assoc = normalize_author_association(r);
+            if trust_before_cap
+                && !matches!(assoc.as_deref(), Some("owner" | "member" | "collaborator"))
+            {
+                return None;
+            }
+            let id = r
+                .get("id")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(ToString::to_string)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .unwrap_or_else(|| format!("review-{}", ix + 1));
+            let mut obj = serde_json::json!({
+                "id": id, "author": author_login(r), "state": state,
+                "body": r["body"].as_str().unwrap_or(""), "submittedAt": r["submittedAt"].as_str(), "url": r["url"].as_str(),
+            });
+            if let Some(a) = assoc {
+                obj["authorAssociation"] = Value::String(a);
+            }
+            Some(obj)
+        })
+        .collect();
+    let cap = if trust_before_cap { 100 } else { 20 };
+    parsed[parsed.len().saturating_sub(cap)..].to_vec()
+}
+
+fn normalize_pr_reviews(raw: Option<&Value>) -> Vec<Value> {
+    normalize_pr_reviews_with_mode(raw, false)
 }
 
 fn normalize_pr_json(item: &Value) -> Option<Value> {
@@ -220,22 +244,64 @@ fn normalize_pr_json(item: &Value) -> Option<Value> {
     Some(pr)
 }
 
-fn parse_issue_comments(raw: Option<&Value>, fallback_url: &str) -> Vec<Value> {
+fn parse_issue_comments_with_mode(
+    raw: Option<&Value>,
+    fallback_url: &str,
+    trust_before_cap: bool,
+) -> Vec<Value> {
     let Some(arr) = raw.and_then(Value::as_array) else {
         return Vec::new();
     };
-    arr[arr.len().saturating_sub(20)..].iter().enumerate().filter_map(|(ix, c)| {
-        let (body, created_at) = (c.get("body").and_then(Value::as_str)?, str_field(c, "createdAt", Some("created_at"))?);
-        let url = str_field(c, "url", Some("html_url")).filter(|s| s.starts_with("https://") || s.starts_with("http://")).unwrap_or(fallback_url);
-        let id = c.get("databaseId").or_else(|| c.get("id")).and_then(Value::as_i64)
-            .or_else(|| url.rsplit("issuecomment-").next().and_then(|s| s.parse::<i64>().ok()))
-            .unwrap_or((ix + 1) as i64);
-        let mut obj = serde_json::json!({ "id": id, "author": author_login(c), "body": body, "createdAt": created_at, "url": url });
-        if let Some(assoc) = normalize_author_association(c) {
-            obj["authorAssociation"] = Value::String(assoc);
-        }
-        Some(obj)
-    }).collect()
+    let parsed: Vec<Value> = arr
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, c)| {
+            let assoc = normalize_author_association(c);
+            if trust_before_cap
+                && !matches!(assoc.as_deref(), Some("owner" | "member" | "collaborator"))
+            {
+                return None;
+            }
+            let (body, created_at) = (
+                c.get("body").and_then(Value::as_str)?,
+                str_field(c, "createdAt", Some("created_at"))?,
+            );
+            let url = str_field(c, "url", Some("html_url"))
+                .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                .unwrap_or(fallback_url);
+            let id = c
+                .get("databaseId")
+                .or_else(|| c.get("id"))
+                .and_then(|v| {
+                    v.as_i64()
+                        .map(|n| n.to_string())
+                        .or_else(|| v.as_str().map(ToString::to_string))
+                })
+                .or_else(|| {
+                    url.rsplit("issuecomment-")
+                        .next()
+                        .and_then(|s| s.parse::<i64>().ok().map(|n| n.to_string()))
+                })
+                .unwrap_or_else(|| (ix + 1).to_string());
+            let mut obj = serde_json::json!({
+                "id": id,
+                "author": author_login(c),
+                "body": body,
+                "createdAt": created_at,
+                "url": url,
+            });
+            if let Some(a) = assoc {
+                obj["authorAssociation"] = Value::String(a);
+            }
+            Some(obj)
+        })
+        .collect();
+    let cap = if trust_before_cap { 100 } else { 20 };
+    parsed[parsed.len().saturating_sub(cap)..].to_vec()
+}
+
+fn parse_issue_comments(raw: Option<&Value>, fallback_url: &str) -> Vec<Value> {
+    parse_issue_comments_with_mode(raw, fallback_url, false)
 }
 
 fn extract_merge_commit_sha(stdout: &str) -> Option<String> {
@@ -559,24 +625,95 @@ impl GhCli {
         Ok(pr)
     }
 
-    pub(crate) async fn view_pr_review_comments(
+    pub(crate) async fn view_pr_author_association(
         &self,
         repo: &RepoRef,
         number: u64,
+    ) -> Result<Option<String>, PortError> {
+        if number == 0 {
+            return Err(PortError::ParseError("PR number must be positive".into()));
+        }
+        let path = format!("repos/{}/pulls/{number}", repo.slug());
+        let raw = self.run_gh_json(&["api", &path], "gh pr rest").await?;
+        Ok(normalize_author_association(&raw))
+    }
+
+    pub(crate) async fn view_pr_details_for_feedback(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+    ) -> Result<Value, PortError> {
+        let (num_s, slug) = (number.to_string(), repo.slug());
+        let f = "number,title,state,isDraft,url,author,headRefName,baseRefName,headRefOid,headRepository,headRepositoryOwner,statusCheckRollup,reviewDecision,reviews,comments,mergeable,mergeStateStatus,createdAt,updatedAt,mergedAt,closedAt";
+        let raw = self
+            .run_gh_json(
+                &["pr", "view", &num_s, "--repo", &slug, "--json", f],
+                "gh pr view",
+            )
+            .await?;
+        let mut pr = normalize_pr_json(&raw)
+            .ok_or_else(|| PortError::ParseError("gh pr view missing fields".into()))?;
+        let pr_url = pr["url"].as_str().unwrap_or("").to_string();
+        let rest_assoc = self.view_pr_author_association(repo, number).await?;
+        if let Some(obj) = pr.as_object_mut() {
+            obj.insert(
+                "reviews".into(),
+                Value::Array(normalize_pr_reviews_with_mode(raw.get("reviews"), true)),
+            );
+            obj.insert(
+                "comments".into(),
+                Value::Array(parse_issue_comments_with_mode(
+                    raw.get("comments"),
+                    &pr_url,
+                    true,
+                )),
+            );
+            if let Some(ms) = str_field(&raw, "mergeStateStatus", None).map(str::to_ascii_lowercase)
+            {
+                obj.insert("mergeState".into(), Value::String(ms));
+            }
+            if let Some(assoc) = rest_assoc {
+                obj.insert("authorAssociation".into(), Value::String(assoc));
+            }
+        }
+        Ok(pr)
+    }
+
+    pub(crate) async fn view_trusted_pr_review_comments(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+        limit: usize,
     ) -> Result<Vec<Value>, PortError> {
         if number == 0 {
             return Err(PortError::ParseError("PR number must be positive".into()));
         }
-        let path = format!(
-            "repos/{}/pulls/{number}/comments?sort=created&direction=desc&per_page=30",
-            repo.slug()
-        );
-        let raw = self
-            .run_gh_json(&["api", &path], "gh pr review comments")
-            .await?;
-        Ok(filter_and_sort_inline_review_comments(
-            raw.as_array().cloned().unwrap_or_default(),
-        ))
+        let target = limit.max(1);
+        let mut trusted: Vec<Value> = Vec::new();
+        for page in 1..=5usize {
+            let path = format!(
+                "repos/{}/pulls/{number}/comments?sort=created&direction=desc&per_page=100&page={page}",
+                repo.slug()
+            );
+            let raw = self
+                .run_gh_json(&["api", &path], "gh pr review comments")
+                .await?;
+            let page_items = raw.as_array().cloned().unwrap_or_default();
+            let page_len = page_items.len();
+            let active = filter_and_sort_inline_review_comments(page_items);
+            for comment in active {
+                let assoc = normalize_author_association(&comment);
+                if matches!(assoc.as_deref(), Some("owner" | "member" | "collaborator")) {
+                    trusted.push(comment);
+                }
+            }
+            if trusted.len() >= target || page_len < 100 {
+                break;
+            }
+        }
+        let mut sorted = filter_and_sort_inline_review_comments(trusted);
+        sorted.truncate(target);
+        Ok(sorted)
     }
 
     pub(super) async fn check_spot_check_label(

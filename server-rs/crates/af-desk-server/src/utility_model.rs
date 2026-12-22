@@ -209,6 +209,7 @@ pub(crate) enum UtilityOrigin {
     TurnCompletion,
     InboxNotice,
     HandoffBrief,
+    #[cfg(test)]
     VoiceReadAloud,
 }
 

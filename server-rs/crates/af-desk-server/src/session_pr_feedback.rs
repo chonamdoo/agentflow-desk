@@ -267,12 +267,12 @@ impl PrFeedbackSource for GhPrFeedbackSource {
         Box::pin(async move {
             let pr = self
                 .gh
-                .view_pr_details(repo, pr_number)
+                .view_pr_details_for_feedback(repo, pr_number)
                 .await
                 .map_err(map_gh_error)?;
             let inline_raw = self
                 .gh
-                .view_pr_review_comments(repo, pr_number)
+                .view_trusted_pr_review_comments(repo, pr_number, MAX_ITEMS_PER_SECTION)
                 .await
                 .map_err(map_gh_error)?;
             let head_sha = pr
@@ -614,13 +614,20 @@ pub(crate) fn latest_trusted_changes_requested(
     review_decision: Option<&str>,
     reviews: &[PrReviewFeedback],
 ) -> Vec<PrReviewFeedback> {
-    if !review_decision.is_some_and(|d| d.eq_ignore_ascii_case("changes_requested")) {
+    if review_decision.is_some_and(|d| d.eq_ignore_ascii_case("approved")) {
         return Vec::new();
     }
     let mut latest_by_author: HashMap<String, (Option<i64>, usize, PrReviewFeedback)> =
         HashMap::new();
     for (idx, rev) in reviews.iter().enumerate() {
         if !is_trusted_author_association(rev.author_association.as_deref()) {
+            continue;
+        }
+        let state = rev.state.trim();
+        if !state.eq_ignore_ascii_case("approved")
+            && !state.eq_ignore_ascii_case("changes_requested")
+            && !state.eq_ignore_ascii_case("dismissed")
+        {
             continue;
         }
         let author_key = rev
@@ -1355,28 +1362,29 @@ fn enrich_created_open_delivery_summary(
     pr_number: i64,
     head_sha: &str,
     inbox_item_id: &str,
-    summary_json: &Value,
+    summary_text: &str,
+    origin_url: &str,
 ) -> Result<bool, DbError> {
     let repo_lower = repository.to_ascii_lowercase();
-    let summary_str = serde_json::to_string(summary_json)?;
+    let wrapped_summary = wrap_untrusted_block(summary_text, origin_url, 200);
     db.with_write_tx(|tx| {
-        let is_still_open: Option<i64> = {
+        let existing_body: Option<Option<String>> = {
             let mut stmt = tx.prepare(
-                "SELECT 1 FROM inbox_items WHERE id = ?1 AND status = 'open' AND resolved_at IS NULL LIMIT 1",
+                "SELECT body FROM inbox_items WHERE id = ?1 AND status = 'open' AND resolved_at IS NULL LIMIT 1",
             )?;
             let mut rows = stmt.query([inbox_item_id])?;
             rows.next()?.map(|r| r.get(0)).transpose()?
         };
-        if is_still_open.is_none() {
+        let Some(current_body) = existing_body else {
             return Ok(false);
-        }
+        };
         let now = af_desk_db::write::now_iso();
         let updated = tx.execute(
             "UPDATE session_pr_feedback_deliveries
-             SET summary_json = ?1, updated_at = ?2
+             SET summary_json = json_set(summary_json, '$.summary', ?1), updated_at = ?2
              WHERE session_id = ?3 AND repository = ?4 AND pr_number = ?5 AND head_sha = ?6 AND inbox_item_id = ?7",
             af_desk_db::rusqlite::params![
-                summary_str,
+                wrapped_summary,
                 now,
                 session_id,
                 repo_lower,
@@ -1385,7 +1393,64 @@ fn enrich_created_open_delivery_summary(
                 inbox_item_id,
             ],
         )?;
+        if updated > 0 {
+            let next_body = match current_body {
+                Some(b) if !b.trim().is_empty() => format!("Summary:\n{wrapped_summary}\n\n{b}"),
+                _ => format!("Summary:\n{wrapped_summary}"),
+            };
+            tx.execute(
+                "UPDATE inbox_items SET body = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'open' AND resolved_at IS NULL",
+                af_desk_db::rusqlite::params![next_body, now, inbox_item_id],
+            )?;
+        }
         Ok(updated > 0)
+    })
+}
+
+fn supersede_stale_pending_pr_feedback_dispatches(db: &DeskDb) -> Result<usize, DbError> {
+    let now = af_desk_db::write::now_iso();
+    db.with_write_tx(|tx| {
+        let updated = tx.execute(
+            "UPDATE session_pr_feedback_deliveries
+             SET summary_json = json_set(summary_json, '$.dispatchState', 'superseded'),
+                 updated_at = ?1
+             WHERE json_extract(summary_json, '$.dispatchState') = 'pending'
+               AND (
+                 NOT EXISTS (
+                   SELECT 1 FROM session_pr_links l
+                   WHERE l.session_id = session_pr_feedback_deliveries.session_id
+                     AND l.repository = session_pr_feedback_deliveries.repository
+                     AND l.pr_number = session_pr_feedback_deliveries.pr_number
+                     AND l.closed_at IS NULL
+                 )
+                 OR NOT EXISTS (
+                   SELECT 1 FROM sessions s
+                   WHERE s.id = session_pr_feedback_deliveries.session_id
+                     AND s.archived_at IS NULL
+                     AND s.ended_at IS NULL
+                     AND s.status NOT IN ('archived', 'stopped', 'completed', 'failed', 'cancelled')
+                 )
+                 OR NOT EXISTS (
+                   SELECT 1 FROM inbox_items i
+                   WHERE i.id = session_pr_feedback_deliveries.inbox_item_id
+                     AND i.status = 'open'
+                     AND i.resolved_at IS NULL
+                 )
+                 OR EXISTS (
+                   SELECT 1 FROM session_pr_feedback_deliveries d2
+                   WHERE d2.session_id = session_pr_feedback_deliveries.session_id
+                     AND d2.repository = session_pr_feedback_deliveries.repository
+                     AND d2.pr_number = session_pr_feedback_deliveries.pr_number
+                     AND (
+                       d2.created_at > session_pr_feedback_deliveries.created_at
+                       OR (d2.created_at = session_pr_feedback_deliveries.created_at
+                           AND d2.rowid > session_pr_feedback_deliveries.rowid)
+                     )
+                 )
+               )",
+            [now],
+        )?;
+        Ok(updated)
     })
 }
 
@@ -1407,8 +1472,20 @@ fn load_pending_pr_feedback_dispatches(db: &DeskDb) -> Result<Vec<PendingPrDispa
             "SELECT d.session_id, s.project_id, d.repository, d.pr_number, d.head_sha,
                     d.inbox_item_id, d.category, d.summary_json, i.pr
              FROM session_pr_feedback_deliveries d
-             LEFT JOIN sessions s ON s.id = d.session_id
-             LEFT JOIN inbox_items i ON i.id = d.inbox_item_id
+             INNER JOIN session_pr_links l
+               ON l.session_id = d.session_id
+              AND l.repository = d.repository
+              AND l.pr_number = d.pr_number
+              AND l.closed_at IS NULL
+             INNER JOIN sessions s
+               ON s.id = d.session_id
+              AND s.archived_at IS NULL
+              AND s.ended_at IS NULL
+              AND s.status NOT IN ('archived', 'stopped', 'completed', 'failed', 'cancelled')
+             INNER JOIN inbox_items i
+               ON i.id = d.inbox_item_id
+              AND i.status = 'open'
+              AND i.resolved_at IS NULL
              WHERE json_extract(d.summary_json, '$.dispatchState') = 'pending'
              ORDER BY d.created_at ASC",
         )?;
@@ -1453,7 +1530,8 @@ fn mark_pr_feedback_dispatched(
             "UPDATE session_pr_feedback_deliveries
              SET summary_json = json_set(summary_json, '$.dispatchState', 'dispatched'),
                  updated_at = ?1
-             WHERE session_id = ?2 AND repository = ?3 AND pr_number = ?4 AND head_sha = ?5",
+             WHERE session_id = ?2 AND repository = ?3 AND pr_number = ?4 AND head_sha = ?5
+               AND json_extract(summary_json, '$.dispatchState') = 'pending'",
             af_desk_db::rusqlite::params![now, session_id, repository, pr_number, head_sha],
         )?;
         Ok(updated > 0)
@@ -1482,6 +1560,11 @@ pub(crate) async fn flush_pending_pr_feedback_dispatches(runtime: &AutomationRun
     if estop_blocked {
         return 0;
     }
+    let db_sup = Arc::clone(&runtime.db);
+    let _ = tokio::task::spawn_blocking(move || {
+        supersede_stale_pending_pr_feedback_dispatches(&db_sup)
+    })
+    .await;
     let db_load = Arc::clone(&runtime.db);
     let Ok(Ok(pending)) =
         tokio::task::spawn_blocking(move || load_pending_pr_feedback_dispatches(&db_load)).await
@@ -1574,8 +1657,12 @@ pub(crate) async fn poll_session_pr_feedback_once_with_executor(
     if estop_blocked {
         return report;
     }
-    let _ = flush_pending_pr_feedback_dispatches(runtime).await;
     if poller_state.is_globally_rate_limited(now_ms) {
+        let db_sup = Arc::clone(&runtime.db);
+        let _ = tokio::task::spawn_blocking(move || {
+            supersede_stale_pending_pr_feedback_dispatches(&db_sup)
+        })
+        .await;
         report.skipped_backoff += 1;
         return report;
     }
@@ -1592,6 +1679,7 @@ pub(crate) async fn poll_session_pr_feedback_once_with_executor(
     };
 
     if links.is_empty() {
+        let _ = flush_pending_pr_feedback_dispatches(runtime).await;
         return report;
     }
 
@@ -1802,19 +1890,19 @@ pub(crate) async fn poll_session_pr_feedback_once_with_executor(
             util_executor,
         )
         .await;
-        let mut final_summary_json = classified.summary_json.clone();
-        if let (Some(obj), Some(summary)) = (final_summary_json.as_object_mut(), notice_summary) {
-            obj.insert("summary".to_string(), Value::String(summary));
+        if let Some(summary) = notice_summary {
             for (sid, _, inbox_item_id) in &created {
                 let db_enrich = Arc::clone(&runtime.db);
                 let sid_en = sid.clone();
                 let repo_en = repo_slug.clone();
                 let head_en = snapshot.head_sha.clone();
                 let inbox_en = inbox_item_id.clone();
-                let sum_en = final_summary_json.clone();
+                let sum_en = summary.clone();
+                let url_en = snapshot.url.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     enrich_created_open_delivery_summary(
                         &db_enrich, &sid_en, &repo_en, pr_number, &head_en, &inbox_en, &sum_en,
+                        &url_en,
                     )
                 })
                 .await;
@@ -1822,9 +1910,9 @@ pub(crate) async fn poll_session_pr_feedback_once_with_executor(
         }
 
         sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
-        let _ = flush_pending_pr_feedback_dispatches(runtime).await;
     }
 
+    let _ = flush_pending_pr_feedback_dispatches(runtime).await;
     report
 }
 
@@ -2860,6 +2948,30 @@ mod tests {
         assert_eq!(sanitized_inbox["inboxItemId"], items[0].id);
         assert_eq!(sanitized_inbox["untrustedExternal"], true);
 
+        let sanitized_retried = crate::automation_engine::sanitize_automation_event_payload(
+            "inbox.retried",
+            &json!({
+                "item": {
+                    "id": items[0].id,
+                    "kind": "pr_review",
+                    "status": "open",
+                    "projectId": "p-1",
+                    "sessionId": sid,
+                    "title": evil_body,
+                    "body": evil_body,
+                    "pr": {
+                        "repository": "acme/demo",
+                        "number": 99,
+                        "url": "https://github.com/acme/demo/pull/99",
+                        "title": evil_body,
+                        "headSha": "sha-member-1"
+                    }
+                }
+            }),
+        );
+        assert!(!sanitized_retried.to_string().contains(evil_body));
+        assert_eq!(sanitized_retried["inboxItemId"], items[0].id);
+
         let sanitized_fb = crate::automation_engine::sanitize_automation_event_payload(
             "session.pr_feedback",
             &json!({
@@ -2928,14 +3040,40 @@ mod tests {
             submitted_at: Some("2026-12-22T02:00:00Z".to_string()),
         };
 
+        let rev_dismissed = PrReviewFeedback {
+            id: Some("rev-4".to_string()),
+            author: Some("alice".to_string()),
+            author_association: Some("member".to_string()),
+            state: "dismissed".to_string(),
+            body: "Dismissed".to_string(),
+            url: None,
+            submitted_at: Some("2026-12-22T03:00:00Z".to_string()),
+        };
+
         assert!(
             latest_trusted_changes_requested(Some("approved"), &[rev_cr.clone(), rev_approved])
                 .is_empty()
         );
-        assert!(
+        assert_eq!(
             latest_trusted_changes_requested(
                 Some("changes_requested"),
                 &[rev_cr.clone(), rev_commented]
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            latest_trusted_changes_requested(None, &[rev_cr.clone()]).len(),
+            1
+        );
+        assert_eq!(
+            latest_trusted_changes_requested(Some("none"), &[rev_cr.clone()]).len(),
+            1
+        );
+        assert!(
+            latest_trusted_changes_requested(
+                Some("changes_requested"),
+                &[rev_cr.clone(), rev_dismissed]
             )
             .is_empty()
         );
@@ -3010,14 +3148,38 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn install_fake_claude_cli(root: &Path, state: &Batch3State) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_dir = root.join("bin");
+        let home_dir = root.join("home");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        fs::create_dir_all(&home_dir).expect("home dir");
+        let cli_path = bin_dir.join("claude");
+        let script = "#!/bin/sh\nprintf '{\"type\":\"result\",\"result\":\"ok\",\"session_id\":\"fake-s-1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}\\n'\n";
+        fs::write(&cli_path, script).expect("write fake claude");
+        fs::set_permissions(&cli_path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut child_env = BTreeMap::new();
+        child_env.insert("PATH".to_string(), bin_dir.display().to_string());
+        child_env.insert("HOME".to_string(), home_dir.display().to_string());
+        *state.test_provider_exec_env.lock().expect("lock") =
+            Some(crate::providers::drivers::TestProviderExecEnv {
+                bin_dir,
+                home_dir,
+                child_env,
+                stripped_env_prefixes: vec!["ANTHROPIC_".to_string(), "CLAUDE_".to_string()],
+            });
+        cli_path
+    }
+
     #[tokio::test]
     async fn pr_feedback_estop_and_durable_dispatch_recovery() {
         let settings = json!({
             "sessions": { "prFeedback": true },
-            "providers": { "disabled": ["claude"] },
+            "providers": { "allowlist": [{ "provider": "claude", "model": "haiku-4.5" }] },
             "utilityModel": { "provider": "auto" }
         });
         let (root, runtime, pid, sid) = test_runtime("estop-durable", settings);
+        let _cli = install_fake_claude_cli(&root, &runtime.state);
         runtime
             .db
             .bind_session_verified_pr(&BindSessionPrLinkInput {
@@ -3038,7 +3200,7 @@ mod tests {
                     af_desk_db::rusqlite::params![
                         auto_id,
                         json!({ "type": "event", "event": "session.pr_feedback" }).to_string(),
-                        json!({ "provider": "claude", "prompt": "Handle PR" }).to_string(),
+                        json!({ "provider": "claude", "model": "haiku-4.5", "prompt": "Handle PR" }).to_string(),
                         json!({ "projectId": pid }).to_string(),
                     ],
                 )?;
@@ -3080,19 +3242,6 @@ mod tests {
             })
             .expect("seed pending delivery");
 
-        let slot = format!("pr_feedback:acme/demo:77:sha-crash-1:{sid}");
-        runtime
-            .db
-            .with_write_tx(|tx| {
-                tx.execute(
-                    "INSERT INTO automation_runs (id, automation_id, project_id, status, triggered_by, started_by, purpose, work_key, scope, started_at, finished_at, admission_state)
-                     VALUES ('run-existing-1', ?1, ?2, 'completed', 'event', '{\"kind\":\"automation\"}', 'PR feedback handler', ?3, '{}', '2026-12-22T00:00:00Z', '2026-12-22T00:00:01Z', 'released')",
-                    af_desk_db::rusqlite::params![auto_id, pid, slot],
-                )?;
-                Ok(())
-            })
-            .expect("seed existing run");
-
         assert_eq!(flush_pending_pr_feedback_dispatches(&runtime).await, 0);
         let state_during_estop: String = runtime
             .db
@@ -3106,11 +3255,23 @@ mod tests {
             })
             .unwrap();
         assert_eq!(state_during_estop, "pending");
+        let runs_during_estop: i64 = runtime
+            .db
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM automation_runs WHERE automation_id = ?1",
+                    [auto_id],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(runs_during_estop, 0);
 
         runtime.db.set_estop(false).expect("disable estop");
-        let flushed = flush_pending_pr_feedback_dispatches(&runtime).await;
-        assert_eq!(flushed, 1);
-        let state_after: String = runtime
+        let flushed_first = flush_pending_pr_feedback_dispatches(&runtime).await;
+        assert_eq!(flushed_first, 1);
+        let state_after_first: String = runtime
             .db
             .with_conn(|c| {
                 c.query_row(
@@ -3121,7 +3282,156 @@ mod tests {
                 .map_err(Into::into)
             })
             .unwrap();
-        assert_eq!(state_after, "dispatched");
+        assert_eq!(state_after_first, "dispatched");
+        let run_row: (i64, Option<String>) = runtime
+            .db
+            .with_conn(|c| {
+                let count: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM automation_runs WHERE automation_id = ?1",
+                    [auto_id],
+                    |r| r.get(0),
+                )?;
+                let run_sid: Option<String> = c.query_row(
+                    "SELECT session_id FROM automation_runs WHERE automation_id = ?1 LIMIT 1",
+                    [auto_id],
+                    |r| r.get(0),
+                )?;
+                Ok((count, run_sid))
+            })
+            .unwrap();
+        assert_eq!(run_row.0, 1);
+        let run_sid = run_row.1.expect("automation session id");
+        let run_items = runtime.db.list_items(&run_sid).expect("list run items");
+        let turn_text =
+            serde_json::to_string(&run_items.iter().map(|r| &r.item).collect::<Vec<_>>())
+                .expect("serialize run items");
+        assert!(!turn_text.contains("Please fix this"));
+        assert!(!turn_text.contains("Avoid unsafe"));
+        assert!(turn_text.contains("untrustedExternal"));
+
+        runtime
+            .db
+            .with_write_tx(|tx| {
+                tx.execute(
+                    "UPDATE session_pr_feedback_deliveries
+                     SET summary_json = json_set(summary_json, '$.dispatchState', 'pending')
+                     WHERE head_sha = 'sha-crash-1'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("simulate crash before marking dispatched");
+
+        let flushed_second = flush_pending_pr_feedback_dispatches(&runtime).await;
+        assert_eq!(flushed_second, 1);
+        let run_count_after_replay: i64 = runtime
+            .db
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM automation_runs WHERE automation_id = ?1",
+                    [auto_id],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(run_count_after_replay, 1);
+        let state_after_replay: String = runtime
+            .db
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT json_extract(summary_json, '$.dispatchState') FROM session_pr_feedback_deliveries WHERE head_sha = 'sha-crash-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(state_after_replay, "dispatched");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pr_feedback_deferred_superseded_on_close_resolve_and_newer_head() {
+        let settings = json!({
+            "sessions": { "prFeedback": true },
+            "providers": { "allowlist": [{ "provider": "claude", "model": "haiku-4.5" }] },
+            "utilityModel": { "provider": "auto" }
+        });
+        let (root, runtime, pid, sid) = test_runtime("supersede", settings);
+        let _cli = install_fake_claude_cli(&root, &runtime.state);
+        runtime
+            .db
+            .bind_session_verified_pr(&BindSessionPrLinkInput {
+                session_id: &sid,
+                repository: "acme/demo",
+                pr_number: 88,
+                server_verified: true,
+            })
+            .expect("bind");
+
+        let auto_id = "auto-pr-sup-1";
+        runtime
+            .db
+            .with_write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO automations (id, name, enabled, source, trigger, action, target, guards, work_key, created_at, updated_at)
+                     VALUES (?1, 'PR supersede handler', 1, 'user', ?2, ?3, ?4, '{}', NULL, '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z')",
+                    af_desk_db::rusqlite::params![
+                        auto_id,
+                        json!({ "type": "event", "event": "session.pr_feedback" }).to_string(),
+                        json!({ "provider": "claude", "model": "haiku-4.5", "prompt": "Handle PR" }).to_string(),
+                        json!({ "projectId": pid }).to_string(),
+                    ],
+                )?;
+                Ok(())
+            })
+            .expect("insert automation");
+
+        runtime.db.set_estop(true).expect("pause");
+        for sha in ["sha-sup-a", "sha-sup-b"] {
+            let snap = sample_failing_snapshot(sha, None);
+            let classified = classify_pr_feedback("acme/demo", 88, &snap).expect("classify");
+            runtime
+                .db
+                .record_session_pr_feedback_once(&SessionPrFeedbackInput {
+                    session_id: &sid,
+                    repository: "acme/demo",
+                    pr_number: 88,
+                    head_sha: sha,
+                    category: classified.category,
+                    project_id: Some(&pid),
+                    title: &classified.title,
+                    body: Some(&classified.body),
+                    pr_json: &classified.pr_json,
+                    summary_json: &classified.summary_json,
+                    max_notifications_per_pr: None,
+                })
+                .expect("seed");
+        }
+
+        runtime.db.set_estop(false).expect("resume");
+        let flushed = flush_pending_pr_feedback_dispatches(&runtime).await;
+        assert_eq!(flushed, 1);
+        let states: Vec<(String, String)> = runtime
+            .db
+            .with_conn(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT head_sha, json_extract(summary_json, '$.dispatchState')
+                     FROM session_pr_feedback_deliveries WHERE pr_number = 88 ORDER BY head_sha ASC",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(
+            states,
+            vec![
+                ("sha-sup-a".to_string(), "superseded".to_string()),
+                ("sha-sup-b".to_string(), "dispatched".to_string()),
+            ]
+        );
         let run_count: i64 = runtime
             .db
             .with_conn(|c| {
@@ -3134,6 +3444,320 @@ mod tests {
             })
             .unwrap();
         assert_eq!(run_count, 1);
+
+        let snap_c = sample_failing_snapshot("sha-sup-c", None);
+        let classified_c = classify_pr_feedback("acme/demo", 88, &snap_c).expect("classify c");
+        runtime
+            .db
+            .record_session_pr_feedback_once(&SessionPrFeedbackInput {
+                session_id: &sid,
+                repository: "acme/demo",
+                pr_number: 88,
+                head_sha: "sha-sup-c",
+                category: classified_c.category,
+                project_id: Some(&pid),
+                title: &classified_c.title,
+                body: Some(&classified_c.body),
+                pr_json: &classified_c.pr_json,
+                summary_json: &classified_c.summary_json,
+                max_notifications_per_pr: None,
+            })
+            .expect("seed c");
+        let merged_snap = PrFeedbackSnapshot {
+            state: "merged".to_string(),
+            ..snap_c
+        };
+        let source = FakePrFeedbackSource::new(Ok(merged_snap));
+        let mut poller_state = PrFeedbackPollerState::default();
+        let r_merged = poll_session_pr_feedback_once_with_executor(
+            &runtime,
+            &source,
+            &mut poller_state,
+            5_000,
+            None,
+        )
+        .await;
+        assert_eq!(r_merged.closed, 1);
+        let state_c: String = runtime
+            .db
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT json_extract(summary_json, '$.dispatchState')
+                     FROM session_pr_feedback_deliveries WHERE head_sha = 'sha-sup-c'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(state_c, "superseded");
+        let run_count_after_merge: i64 = runtime
+            .db
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM automation_runs WHERE automation_id = ?1",
+                    [auto_id],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(run_count_after_merge, 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pr_feedback_enrich_preserves_concurrent_dispatch_state() {
+        let (root, runtime, pid, sid) = test_runtime("enrich-race", json!({}));
+        runtime
+            .db
+            .bind_session_verified_pr(&BindSessionPrLinkInput {
+                session_id: &sid,
+                repository: "acme/demo",
+                pr_number: 66,
+                server_verified: true,
+            })
+            .expect("bind");
+        let snap = sample_failing_snapshot("sha-enrich-1", None);
+        let classified = classify_pr_feedback("acme/demo", 66, &snap).expect("classify");
+        let SessionPrFeedbackOutcome::Created { inbox_item_id, .. } = runtime
+            .db
+            .record_session_pr_feedback_once(&SessionPrFeedbackInput {
+                session_id: &sid,
+                repository: "acme/demo",
+                pr_number: 66,
+                head_sha: "sha-enrich-1",
+                category: classified.category,
+                project_id: Some(&pid),
+                title: &classified.title,
+                body: Some(&classified.body),
+                pr_json: &classified.pr_json,
+                summary_json: &classified.summary_json,
+                max_notifications_per_pr: None,
+            })
+            .expect("record")
+        else {
+            panic!("expected created");
+        };
+        mark_pr_feedback_dispatched(&runtime.db, &sid, "acme/demo", 66, "sha-enrich-1")
+            .expect("mark dispatched");
+        assert!(
+            enrich_created_open_delivery_summary(
+                &runtime.db,
+                &sid,
+                "acme/demo",
+                66,
+                "sha-enrich-1",
+                &inbox_item_id,
+                "Concise summary line",
+                "https://github.com/acme/demo/pull/66",
+            )
+            .expect("enrich")
+        );
+        let (dispatch_state, summary_field): (String, Option<String>) = runtime
+            .db
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT json_extract(summary_json, '$.dispatchState'), json_extract(summary_json, '$.summary')
+                     FROM session_pr_feedback_deliveries WHERE head_sha = 'sha-enrich-1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(dispatch_state, "dispatched");
+        assert!(
+            summary_field
+                .as_deref()
+                .is_some_and(|s| s.contains("Concise summary line"))
+        );
+        let item = runtime
+            .db
+            .get_inbox_item(&inbox_item_id)
+            .expect("inbox item");
+        assert!(
+            item.body
+                .as_deref()
+                .is_some_and(|b| b.contains("Concise summary line"))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pr_feedback_raw_gh_shapes_end_to_end() {
+        use std::os::unix::fs::PermissionsExt;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("af-pr-fb-raw-gh-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&root).expect("mkdir");
+
+        let mut reviews = Vec::new();
+        reviews.push(json!({
+            "id": "rev-member-1",
+            "author": { "login": "maintainer" },
+            "authorAssociation": "MEMBER",
+            "state": "CHANGES_REQUESTED",
+            "body": "Member blocker review",
+            "submittedAt": "2026-12-22T01:00:00Z",
+            "url": "https://github.com/acme/demo/pull/2539#pullrequestreview-1"
+        }));
+        for i in 0..25 {
+            reviews.push(json!({
+                "id": format!("rev-out-{i}"),
+                "author": { "login": format!("outsider-{i}") },
+                "authorAssociation": "NONE",
+                "state": "COMMENTED",
+                "body": "noise",
+                "submittedAt": format!("2026-12-22T02:{i:02}:00Z"),
+                "url": format!("https://github.com/acme/demo/pull/2539#pullrequestreview-out-{i}")
+            }));
+        }
+        let pr_view_json = json!({
+            "number": 2539,
+            "title": "Real Owner PR",
+            "state": "OPEN",
+            "isDraft": false,
+            "url": "https://github.com/acme/demo/pull/2539",
+            "author": { "id": "MDQ6VXNlcjY3NjE4MTQ=", "is_bot": false, "login": "chonamdoo", "name": "chonamdoo" },
+            "headRefName": "feat/2363",
+            "baseRefName": "main",
+            "headRefOid": "2ce9e1f3af763e945ae6b24f44d98b1742509aaa",
+            "headRepository": { "name": "demo" },
+            "headRepositoryOwner": { "login": "acme" },
+            "statusCheckRollup": [
+                { "name": "unit-tests", "status": "COMPLETED", "conclusion": "FAILURE" }
+            ],
+            "reviewDecision": "",
+            "reviews": reviews,
+            "comments": [
+                {
+                    "id": "IC_outsider",
+                    "author": { "login": "coderabbitai" },
+                    "authorAssociation": "NONE",
+                    "body": "outsider bot noise",
+                    "createdAt": "2026-12-22T03:40:52Z",
+                    "url": "https://github.com/acme/demo/pull/2539#issuecomment-1"
+                },
+                {
+                    "id": "IC_owner",
+                    "author": { "login": "chonamdoo" },
+                    "authorAssociation": "OWNER",
+                    "body": "owner follow-up",
+                    "createdAt": "2026-12-22T03:41:52Z",
+                    "url": "https://github.com/acme/demo/pull/2539#issuecomment-2"
+                }
+            ],
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "createdAt": "2026-12-22T00:00:00Z",
+            "updatedAt": "2026-12-22T03:42:00Z",
+            "mergedAt": null,
+            "closedAt": null
+        });
+        let rest_pr_json = json!({
+            "author_association": "OWNER",
+            "user": { "login": "chonamdoo" },
+            "state": "open",
+            "head": { "sha": "2ce9e1f3af763e945ae6b24f44d98b1742509aaa", "ref": "feat/2363" }
+        });
+        let inline_json = json!([
+            {
+                "id": 200,
+                "user": { "login": "outsider" },
+                "author_association": "NONE",
+                "path": "src/lib.rs",
+                "line": 10,
+                "position": 4,
+                "body": "outsider inline",
+                "created_at": "2026-12-22T03:50:00Z",
+                "html_url": "https://github.com/acme/demo/pull/2539#discussion_r200"
+            },
+            {
+                "id": 199,
+                "user": { "login": "maintainer" },
+                "author_association": "COLLABORATOR",
+                "path": "src/lib.rs",
+                "line": 12,
+                "position": 5,
+                "body": "collaborator inline",
+                "created_at": "2026-12-22T03:49:00Z",
+                "html_url": "https://github.com/acme/demo/pull/2539#discussion_r199"
+            }
+        ]);
+
+        fs::write(root.join("pr-view.json"), pr_view_json.to_string()).expect("write pr view");
+        fs::write(root.join("pr-rest.json"), rest_pr_json.to_string()).expect("write pr rest");
+        fs::write(root.join("pr-comments.json"), inline_json.to_string()).expect("write comments");
+        let fake_gh = root.join("fake-gh.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then cat '{}/pr-view.json'; exit 0; fi\n\
+             if [ \"$1\" = \"api\" ]; then\n\
+               case \"$2\" in\n\
+                 *'/pulls/2539/comments'*) cat '{}/pr-comments.json'; exit 0 ;;\n\
+                 *'/pulls/2539') cat '{}/pr-rest.json'; exit 0 ;;\n\
+               esac\n\
+             fi\n\
+             echo \"unexpected args: $*\" >&2; exit 1\n",
+            root.display(),
+            root.display(),
+            root.display()
+        );
+        fs::write(&fake_gh, script).expect("write fake gh");
+        fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let source = GhPrFeedbackSource::new(GhCli::with_bin(fake_gh));
+        let repo = RepoRef::parse("acme/demo").expect("repo");
+        let snap = source.fetch_pr_feedback(&repo, 2539).await.expect("fetch");
+        assert_eq!(snap.pr_author_association.as_deref(), Some("owner"));
+        assert_eq!(snap.review_decision.as_deref(), Some("none"));
+        assert_eq!(snap.changes_requested_reviews.len(), 1);
+        assert_eq!(
+            snap.changes_requested_reviews[0].id.as_deref(),
+            Some("rev-member-1")
+        );
+        assert_eq!(snap.inline_comments.len(), 1);
+        assert_eq!(snap.inline_comments[0].id.as_deref(), Some("199"));
+        assert_eq!(snap.issue_comments.len(), 1);
+        assert_eq!(snap.issue_comments[0].id.as_deref(), Some("IC_owner"));
+
+        let classified = classify_pr_feedback("acme/demo", 2539, &snap).expect("classify");
+        assert_eq!(classified.category, SessionPrFeedbackCategory::CiFailure);
+        assert!(classified.title.contains("Real Owner PR"));
+        assert_eq!(
+            classified.summary_json["failingChecks"],
+            json!(["unit-tests"])
+        );
+        assert_eq!(
+            classified.summary_json["reviewIds"],
+            json!(["rev-member-1"])
+        );
+        assert_eq!(
+            classified.summary_json["commentIds"],
+            json!(["199", "IC_owner"])
+        );
+        assert!(!classified.body.contains("outsider bot noise"));
+        assert!(!classified.body.contains("outsider inline"));
+
+        let cr_only = PrFeedbackSnapshot {
+            checks_state: "success".to_string(),
+            failing_checks: Vec::new(),
+            ..snap
+        };
+        let cr_classified = classify_pr_feedback("acme/demo", 2539, &cr_only).expect("cr only");
+        assert_eq!(
+            cr_classified.category,
+            SessionPrFeedbackCategory::ChangesRequested
+        );
+        assert_eq!(
+            cr_classified.summary_json["reviewIds"],
+            json!(["rev-member-1"])
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

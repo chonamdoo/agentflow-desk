@@ -3075,7 +3075,7 @@ impl SettingsPane {
                         palette,
                         "PR 검사 실패 · 리뷰 자동 전달",
                         Some(
-                            "세션이 연 PR의 CI 실패나 리뷰 요청을 자동으로 전달합니다.".to_string(),
+                            "세션 PR의 CI 실패·신뢰된 수정 요청·충돌 시 받은편지함 항목과 session.pr_feedback 자동화 이벤트를 만듭니다(커밋당 1회, PR당 최대 3회; 자동화 없이 세션에 직접 전송하지 않음).".to_string(),
                         ),
                         Self::render_toggle_button(
                             "settings-sessions-pr-feedback",
