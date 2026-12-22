@@ -95,7 +95,10 @@ test('no launch on missing installation, no fallback on error, no completion on 
     assert.equal(code,1)
     assert.equal(result.complete,false)
   }
-  assert.equal(calls().length,4)
+  const timedOutAgy = run('agy', { STALE: '1' })
+  assert.equal(timedOutAgy.code, 1)
+  assert.equal(timedOutAgy.result.complete, false)
+  assert.equal(calls().length,5)
 })
 
 test('assignment rejects foreign worktrees, CI, conflicting targets, unsupported providers and embedded evidence',t=>{

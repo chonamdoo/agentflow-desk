@@ -10,7 +10,7 @@ export const table = {
   checks:{doc:[],copy:['focused'],code:['focused','pair'],guard:['focused','pair','mutation'],
     access:['focused','pair','property','mutation'],data:['focused','pair','property','mutation'],ordering:order,policy:order},
   structural:[
-    ['policy',String.raw`^\.claude/settings\.json$`,null,''],
+    ['policy',String.raw`^\.(?:claude/settings|codex/hooks|agents/hooks)\.json$`,null,''],
     ['policy',String.raw`^(?:tools|skills|\.github|\.agent-flow|app/scripts|design/SPEC|docs/adr|docs/qa)/|^server-rs/crates/af-(?:adr-lint|arch-lint|desk-tools|factory-eval|journey-runner|qa-node|review-gate|shadow-verifier|skill[\w-]*|tamper-verdict)/|(?:^|/)(?:AGENTS|REVIEW|CLAUDE|GEMINI|SECURITY|CODEOWNERS)(?:\.md)?$|-policy\.md$|(?:^|/)(?:package\.json|pnpm-[\w.-]+|biome\.jsonc?|Cargo\.(?:toml|lock)|rust-toolchain(?:\.toml)?|gradlew(?:\.bat)?|[\w.-]+\.gradle\.kts|gradle\.properties|Package\.(?:swift|resolved)|[\w.-]+\.config\.\w+|tsconfig[\w.-]*\.json|\.[\w.-]+)$|\.(?:lock|pbxproj|xcconfig|xcscheme|entitlements|plist)$`],
     ['policy',String.raw`^(?!(?:docs/)?evidence/).*\.(?:md|mdx|txt)$`,String.raw`\b(?:adrs?|polic(?:y|ies)|governance|compliance|security|rules?|guardrails?|runbooks?|playbooks?|instructions?|prompts?|contributing|codeowners|checklists?|verification|skills?|contracts?|specs?)\b`],
     ['guard',String.raw`^(?!(?:docs/)?evidence/)(?:.*/)?(?:tests?|\w*Tests?|e2e|__\w+__)/.*\.(?:md|mdx|txt)$`,null,''],
