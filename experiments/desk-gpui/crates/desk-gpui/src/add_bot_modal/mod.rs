@@ -6721,11 +6721,10 @@ impl AddBotModal {
                 div()
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg4))
-                    .child("서브 에이전트 위임 및 한도 도달 시 자동 전환을 사용하지 않습니다."),
+                    .child("서브 에이전트에게 일을 맡기지 않습니다."),
             );
         }
 
-        let failover = self.state.subagent_failover_on_limit;
         let mut concurrency_pills = div().flex().items_center().gap(px(space::S1U));
         for count in 1u8..=3 {
             let active = self.state.subagent_max_concurrency == count;
@@ -6769,64 +6768,21 @@ impl AddBotModal {
         }
 
         card = card.child(
-            render_wrap_row_between_clamped()
-                .child(
-                    div()
-                        .id("add-bot-subagent-failover")
-                        .flex_shrink_0()
-                        .px(px(space::S2_5U))
-                        .py(px(space::S1U))
-                        .rounded(px(radius::SM))
-                        .bg(if failover {
-                            rgb(palette.s2)
-                        } else {
-                            crate::theme::transparent()
-                        })
-                        .border_1()
-                        .border_color(if failover {
-                            palette.active_border()
-                        } else {
-                            rgba(palette.line)
-                        })
-                        .text_size(px(type_scale::legacy::T12))
-                        .font_weight(if failover {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if failover {
-                            rgb(palette.fg)
-                        } else {
-                            rgb(palette.fg3)
-                        })
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.subagent_failover_on_limit =
-                                !this.state.subagent_failover_on_limit;
-                            cx.notify();
-                        }))
-                        .child(if failover {
-                            "✓ 한도 도달 시 자동 전환"
-                        } else {
-                            "한도 도달 시 자동 전환"
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S1_5U))
-                        .child(
-                            div()
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.fg3))
-                                .whitespace_nowrap()
-                                .child("동시 실행"),
-                        )
-                        .child(concurrency_pills),
-                ),
+            render_wrap_row_between_clamped().child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .whitespace_nowrap()
+                            .child("동시 실행"),
+                    )
+                    .child(concurrency_pills),
+            ),
         );
 
         if mode == SubagentModeChoice::Auto && self.state.subagent_slots.is_empty() {
