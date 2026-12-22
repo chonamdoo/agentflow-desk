@@ -97,6 +97,20 @@ pub fn admit_pm_slice(
     rt.fair.admit_requested(&gate, &snapshots)
 }
 
+pub fn check_pm_slice(
+    rt: &OrchestrationRuntime,
+    mut snapshots: Vec<ProjectCapacitySnapshot>,
+    project_id: &str,
+    request: QueuedAdmission,
+) -> Result<(), GateDenyReason> {
+    let gate = rt.fleet.with_projector(|p| p.hold_gate().clone());
+    let Some(project) = snapshots.iter_mut().find(|p| p.project_id == project_id) else {
+        return Err(GateDenyReason::UnknownProject);
+    };
+    project.queued.push(request);
+    rt.fair.check_requested(&gate, &snapshots)
+}
+
 /// Returns one exception-first fleet triage page bounded to the projector byte and row budgets.
 pub fn home_triage_page(
     rt: &OrchestrationRuntime,

@@ -1897,6 +1897,59 @@ async fn pm_start_in_progress_holds_the_last_slot_against_another_project() {
 }
 
 #[tokio::test]
+async fn pm_start_failure_returns_the_last_slot_and_plan_check_does_not_hold_it() {
+    let fx = Fx::start("cap-fail-return", &[]).await;
+    let alpha = fx.seed().await;
+    let beta = Seeded {
+        project_id: alpha.other_id.clone(),
+        other_id: alpha.project_id.clone(),
+        pm_session: fx.boot_pm(&alpha.other_id, "claude").await,
+        same_session: alpha.same_session.clone(),
+        provider: "claude".to_string(),
+    };
+    let mut projects: Vec<Value> = ["busy-1", "busy-2", "busy-3"]
+        .iter()
+        .map(|id| board_with_runs(id, "codex", "WORKING", "none"))
+        .collect();
+    let mut single = board_with_runs("busy-4", "claude", "WORKING", "none");
+    single["runs"].as_array_mut().expect("runs").truncate(1);
+    projects.push(single);
+    fx.write_board(projects);
+
+    let (alpha_path, alpha_body) = proposed_batch(&fx, &alpha).await;
+    let ctx_path = fx.sub("logs").join("ctx.json");
+    let mut ctx: Value =
+        serde_json::from_str(&fs::read_to_string(&ctx_path).expect("ctx")).expect("ctx json");
+    ctx["projectId"] = json!(beta.project_id);
+    ctx["head"] = json!(git(&fx.sub("beta"), &["rev-parse", "HEAD"]));
+    fs::write(&ctx_path, ctx.to_string()).expect("ctx");
+    let (beta_path, beta_body) = proposed_batch(&fx, &beta).await;
+
+    fs::write(fx.sub("fail-start-1"), "").expect("fail first start");
+    let (alpha_status, alpha_result) = fx
+        .api(
+            Method::POST,
+            &format!("{alpha_path}/approve"),
+            Some(alpha_body),
+        )
+        .await;
+    assert_eq!(alpha_status, StatusCode::OK, "{alpha_result}");
+    assert!(alpha_result["dispatchError"].is_object(), "{alpha_result}");
+    assert_eq!(fx.af_start_lines().len(), 1);
+
+    let (beta_status, beta_result) = fx
+        .api(
+            Method::POST,
+            &format!("{beta_path}/approve"),
+            Some(beta_body),
+        )
+        .await;
+    assert_eq!(beta_status, StatusCode::OK, "{beta_result}");
+    assert!(beta_result["dispatchError"].is_null(), "{beta_result}");
+    assert_eq!(fx.af_start_lines().len(), 3);
+}
+
+#[tokio::test]
 async fn stage4_epoch_change_withdraws_the_batch() {
     check_stale_batch("claude").await;
 }

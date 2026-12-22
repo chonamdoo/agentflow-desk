@@ -16,7 +16,7 @@ use super::fair_limits::{
     AdmissionPermit, GateDenyReason, ProjectCapacitySnapshot, QueuedAdmission,
 };
 use super::fleet_projector::ProjectSyncHealth;
-use super::fleet_runtime::{admit_pm_slice, hold_gate_denial};
+use super::fleet_runtime::{admit_pm_slice, check_pm_slice, hold_gate_denial};
 use super::pm_mcp::{
     PmAdmission, PmAdmissionVerdict, PmDigestQuery, PmMcpBackend, PmMcpHandle, PmMcpTurn,
     PmMessage, PmMessageReceipt, PmMessageTarget, PmPlanCheck, PmPlanSlice, PmSliceVerdict,
@@ -1889,12 +1889,13 @@ impl DeskPmBackend {
         slice: &PmSwarmSlice,
         task: &str,
     ) -> Result<PmSwarmSlice, PmToolError> {
-        let _permit = match self
+        let permit = match self
             .admit(PmAdmission {
                 project_id: slice.project_id.clone(),
                 request_id: af_request_id_for_slice(slice).to_string(),
                 provider: slice.pinned_provider.clone(),
                 model: slice.pinned_model.clone(),
+                reserve: true,
             })
             .await
         {
@@ -1907,9 +1908,13 @@ impl DeskPmBackend {
             }
         };
         let id = slice.slice_id.clone();
-        run_db(&self.db, move |db| db.claim_pm_swarm_slice_slot(&id))
-            .await
-            .map_err(db_error)?;
+        if let Err(err) = run_db(&self.db, move |db| db.claim_pm_swarm_slice_slot(&id)).await {
+            if let Some(permit) = permit {
+                permit.release();
+            }
+            return Err(db_error(err));
+        }
+        let _permit = permit;
         let id = slice.slice_id.clone();
         match self.start_pinned_slice(slice, task).await {
             Ok(run) => run_db(&self.db, move |db| {
@@ -2272,15 +2277,18 @@ impl PmMcpBackend for DeskPmBackend {
                 }
                 snapshots
             };
-            admission_to_pm(admit_pm_slice(
-                rt,
-                snapshots,
-                &request.project_id,
-                QueuedAdmission {
-                    request_id: request.request_id,
-                    provider: request.provider,
-                },
-            ))
+            let queued = QueuedAdmission {
+                request_id: request.request_id,
+                provider: request.provider,
+            };
+            if request.reserve {
+                admission_to_pm(admit_pm_slice(rt, snapshots, &request.project_id, queued))
+            } else {
+                match check_pm_slice(rt, snapshots, &request.project_id, queued) {
+                    Ok(()) => PmAdmissionVerdict::Admitted(None),
+                    Err(reason) => admission_to_pm(Err(reason)),
+                }
+            }
         })
     }
 

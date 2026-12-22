@@ -199,6 +199,8 @@ pub struct HostLiveChild {
     pub provider: String,
 }
 
+const UNATTRIBUTED_PROVIDER: &str = "unattributed";
+
 fn board_live_runs(project: &BoardProject, children: &[HostLiveChild]) -> Vec<LiveRunSlot> {
     let mut slots: Vec<LiveRunSlot> = project
         .runs
@@ -214,6 +216,10 @@ fn board_live_runs(project: &BoardProject, children: &[HostLiveChild]) -> Vec<Li
                 .map(|card| card.card_state.as_str())
                 .or(run.card_state.as_deref())
                 .unwrap_or_default();
+            let child_provider = children
+                .iter()
+                .find(|child| child.run_id == run.run)
+                .map(|child| child.provider.clone());
             LiveRunSlot {
                 run_id: run.run.clone(),
                 request_id: card.and_then(|card| card.request_id.clone()),
@@ -221,7 +227,8 @@ fn board_live_runs(project: &BoardProject, children: &[HostLiveChild]) -> Vec<Li
                     .provider
                     .clone()
                     .or_else(|| card.and_then(|card| card.provider.clone()))
-                    .unwrap_or_else(|| "claude".to_string()),
+                    .or(child_provider)
+                    .unwrap_or_else(|| UNATTRIBUTED_PROVIDER.to_string()),
                 attached: card_state == "WORKING"
                     || children.iter().any(|child| child.run_id == run.run),
                 waiting: match run.waiting_kind.as_deref() {
@@ -567,9 +574,40 @@ impl FairScheduler {
         decision
     }
 
+    pub fn can_admit(
+        &self,
+        hold_gate: &GlobalHoldGate,
+        snapshots: &[ProjectCapacitySnapshot],
+    ) -> AdmissionDecision {
+        self.evaluate_admission(hold_gate, snapshots)
+    }
+
     /// Applies the same decision and reservation as `select_next_admission` without using up the project's turn.
     pub fn admit_without_turn(
         &mut self,
+        hold_gate: &GlobalHoldGate,
+        snapshots: &[ProjectCapacitySnapshot],
+    ) -> AdmissionDecision {
+        let decision = self.evaluate_admission(hold_gate, snapshots);
+        if let AdmissionDecision::Admitted(slice) = &decision
+            && !self.guard_no_inflight_reservation()
+            && !self.config.class_b_off
+        {
+            self.in_flight_reservations.insert(
+                slice.request_id.clone(),
+                InFlightReservation {
+                    request_id: slice.request_id.clone(),
+                    project_id: slice.project_id.clone(),
+                    provider: slice.provider.clone(),
+                    settled: false,
+                },
+            );
+        }
+        decision
+    }
+
+    fn evaluate_admission(
+        &self,
         hold_gate: &GlobalHoldGate,
         snapshots: &[ProjectCapacitySnapshot],
     ) -> AdmissionDecision {
@@ -733,17 +771,6 @@ impl FairScheduler {
         let project_id = project.project_id.clone();
         let request_id = req.request_id.clone();
         let provider = req.provider.clone();
-        if !self.guard_no_inflight_reservation() && !self.config.class_b_off {
-            self.in_flight_reservations.insert(
-                request_id.clone(),
-                InFlightReservation {
-                    request_id: request_id.clone(),
-                    project_id: project_id.clone(),
-                    provider: provider.clone(),
-                    settled: false,
-                },
-            );
-        }
 
         AdmissionDecision::Admitted(AdmittedSlice {
             project_id,
@@ -950,6 +977,17 @@ impl SharedFairScheduler {
         f(&mut guard)
     }
 
+    pub fn check_requested(
+        &self,
+        hold_gate: &GlobalHoldGate,
+        snapshots: &[ProjectCapacitySnapshot],
+    ) -> Result<(), GateDenyReason> {
+        match self.with_scheduler(|s| s.can_admit(hold_gate, snapshots)) {
+            AdmissionDecision::Admitted(_) => Ok(()),
+            AdmissionDecision::Denied(reason) => Err(reason),
+        }
+    }
+
     /// Admits one requested start and holds its slot until the returned permit is dropped.
     pub fn admit_requested(
         &self,
@@ -960,6 +998,7 @@ impl SharedFairScheduler {
             AdmissionDecision::Admitted(slice) => Ok(AdmissionPermit {
                 scheduler: self.clone(),
                 request_id: slice.request_id,
+                released: false,
             }),
             AdmissionDecision::Denied(reason) => Err(reason),
         }
@@ -971,10 +1010,22 @@ impl SharedFairScheduler {
 pub struct AdmissionPermit {
     scheduler: SharedFairScheduler,
     request_id: String,
+    released: bool,
+}
+
+impl AdmissionPermit {
+    pub fn release(mut self) {
+        self.released = true;
+        self.scheduler
+            .with_scheduler(|scheduler| scheduler.release_reservation(&self.request_id));
+    }
 }
 
 impl Drop for AdmissionPermit {
     fn drop(&mut self) {
+        if self.released {
+            return;
+        }
         self.scheduler.with_scheduler(|scheduler| {
             if let Some(res) = scheduler.in_flight_reservations.get_mut(&self.request_id) {
                 res.settled = true;
@@ -1028,7 +1079,7 @@ mod tests {
         p0.live_runs
             .push(make_run("r0", "claude", true, WaitingKind::None));
         p0.live_runs
-            .push(make_run("r1", "claude", true, WaitingKind::None));
+            .push(make_run("r1", "codex", true, WaitingKind::None));
         let mut p1 = ProjectCapacitySnapshot::healthy("p1");
         p1.queued.push(make_req("q1", "claude"));
 
@@ -1838,5 +1889,58 @@ mod tests {
             sched.select_next_admission(&hold, &[p]),
             AdmissionDecision::Denied(GateDenyReason::ProjectDegraded)
         );
+    }
+
+    #[test]
+    fn missing_provider_stays_unattributed_and_does_not_charge_named_provider_cap() {
+        let mut sched = FairScheduler::new(FairLimitsConfig::default());
+        let raw = board(serde_json::json!({"projects": [{
+            "id": "p1",
+            "path": "/p1",
+            "board": {
+                "runs": [
+                    {"run": "r-bare", "desired": "live", "waiting": {"kind": "none"}},
+                    {"run": "r-child", "desired": "live", "waiting": {"kind": "none"}}
+                ],
+                "cards": [
+                    {"key": "card:r-bare", "run": "r-bare", "card_state": "WORKING"},
+                    {"key": "card:r-child", "run": "r-child", "card_state": "WORKING"}
+                ]
+            }
+        }]}));
+        let children = [make_child("p1", "r-child", "codex")];
+        let snaps = sched.snapshots_from_board(&[], &raw, &children);
+        let summary = sched.summarize(&snaps);
+        assert_eq!(summary.global_usage, 2);
+        assert_eq!(
+            summary.provider_usage,
+            BTreeMap::from([
+                ("codex".to_string(), 1),
+                (UNATTRIBUTED_PROVIDER.to_string(), 1),
+            ])
+        );
+    }
+
+    #[test]
+    fn preview_check_and_explicit_permit_release_leave_no_reservation() {
+        let hold = GlobalHoldGate::default();
+        let shared = SharedFairScheduler::new(FairLimitsConfig {
+            max_global_live_runs: 1,
+            ..FairLimitsConfig::default()
+        });
+        let mut p1 = ProjectCapacitySnapshot::healthy("p1");
+        p1.queued.push(make_req("plan-preview", "claude"));
+        let snaps = vec![p1];
+        assert!(shared.check_requested(&hold, &snaps).is_ok());
+        assert!(shared.with_scheduler(|s| s.in_flight_reservations().is_empty()));
+
+        let permit = shared.admit_requested(&hold, &snaps).expect("admitted");
+        assert_eq!(
+            shared.with_scheduler(|s| s.in_flight_reservations().len()),
+            1
+        );
+        permit.release();
+        assert!(shared.with_scheduler(|s| s.in_flight_reservations().is_empty()));
+        assert!(shared.admit_requested(&hold, &snaps).is_ok());
     }
 }
