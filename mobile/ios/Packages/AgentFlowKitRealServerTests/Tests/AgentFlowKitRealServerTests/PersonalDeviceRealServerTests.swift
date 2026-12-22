@@ -462,5 +462,132 @@ final class PersonalDeviceRealServerTests: XCTestCase {
             throw error
         }
     }
+
+    @MainActor
+    func testAQuestionArrivesWithoutRefreshingAndIsAnsweredOnceAgainstRealServer() async throws {
+        let serverBin = try XCTUnwrap(ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"])
+        let server = try RealAfDeskServerHandle.start(
+            serverBinPath: serverBin.trimmingCharacters(in: .whitespacesAndNewlines),
+            migrationsDir: repoRootFromTestFile().appendingPathComponent("server-rs/crates/af-desk-db/migrations", isDirectory: true)
+        )
+        do {
+            try await followQuestions(on: server)
+            await server.stop()
+        } catch {
+            await server.stop()
+            throw error
+        }
+    }
+
+    @MainActor
+    private func followQuestions(on server: RealAfDeskServerHandle) async throws {
+        let connections = server.baseURL.appendingPathComponent("/api/personal-connections")
+        let ownerToken = server.token
+        let (setupStatus, _) = try await Self.requestJSON(
+            method: "POST", url: server.baseURL.appendingPathComponent("/api/setup/complete"), token: ownerToken, body: [:]
+        )
+        XCTAssertLessThan(setupStatus, 300)
+        let (phoneToken, deviceId) = try await Self.pairDevice(server: server, scope: "mobile:standard", name: "Following Phone")
+        let (botStatus, botBody) = try await Self.requestJSON(
+            method: "POST",
+            url: server.baseURL.appendingPathComponent("/api/bots"),
+            token: ownerToken,
+            body: ["displayName": "일정 봇", "role": "Personal Assistant", "kind": "assistant", "autonomyLevel": 1]
+        )
+        XCTAssertLessThan(botStatus, 300, "\(botBody)")
+        let botId = try XCTUnwrap(((botBody["bot"] as? [String: Any])?["botId"] as? String) ?? (botBody["botId"] as? String))
+        let (permissionStatus, _) = try await Self.requestJSON(
+            method: "PUT",
+            url: connections.appendingPathComponent("device-permission"),
+            token: ownerToken,
+            body: [
+                "deviceId": deviceId, "botId": botId, "conversationId": "conv-\(botId)", "queryKind": "calendar_busy", "allow": true
+            ]
+        )
+        XCTAssertEqual(permissionStatus, 200)
+
+        let profiles = RemoteProfileStore(tokenStore: RealServerTokenStore())
+        let profile = RemoteHostProfile(
+            id: server.baseURL.absoluteString, label: "FollowingPhone", baseURL: server.baseURL, scope: .standard
+        )
+        try await profiles.saveProfile(profile, bearerToken: phoneToken)
+        _ = try await profiles.selectProfile(id: profile.id)
+        let store = PersonalDeviceStore(
+            boundary: PersonalDeviceBoundaryKey(
+                profileId: profile.id,
+                environmentId: nil,
+                baseURL: profile.baseURL.absoluteString,
+                scope: .standard,
+                pairedGeneration: 1,
+                requiresRepair: false
+            ),
+            client: LivePersonalDeviceClient(api: AgentFlowAPIClient(), profileStore: profiles, boundHost: profile),
+            calendarProvider: RealServerStubCalendarProvider(),
+            biometrics: RealServerStubBiometrics()
+        )
+        await store.setPresenceOnline(true)
+        XCTAssertTrue(store.isPresenceOnline)
+        let following = Task { await store.followPendingQueries() }
+        defer { following.cancel() }
+
+        let answered = try askCalendar("follow-1", waiting: 20_000, deviceId: deviceId, botId: botId, url: connections, token: ownerToken)
+        let question = try await waitForQuestion("follow-1", in: store)
+        store.prepareCalendarConsent(for: question)
+        await store.confirmConsentAndSend()
+        let (answerStatus, answerBody) = try await answered.value
+        XCTAssertEqual(answerStatus, 200, String(decoding: answerBody, as: UTF8.self))
+        XCTAssertTrue(store.pendingQueries.isEmpty)
+
+        let (againStatus, againBody) = try await Self.requestJSON(
+            method: "POST",
+            url: connections.appendingPathComponent("device/respond"),
+            token: phoneToken,
+            body: [
+                "requestId": question.requestId,
+                "deviceId": deviceId,
+                "permissionVersion": question.permissionVersion,
+                "decision": "denied"
+            ]
+        )
+        XCTAssertTrue([404, 409, 410].contains(againStatus), "\(againStatus) \(againBody)")
+
+        let unanswered = try askCalendar("follow-2", waiting: 5_000, deviceId: deviceId, botId: botId, url: connections, token: ownerToken)
+        _ = try await waitForQuestion("follow-2", in: store)
+        let (lateStatus, _) = try await unanswered.value
+        XCTAssertNotEqual(lateStatus, 200)
+        for _ in 0..<100 where store.endedQueries.isEmpty { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertEqual(store.endedQueries.map(\.requestId), ["follow-2"])
+        XCTAssertTrue(store.pendingQueries.isEmpty)
+
+        await store.setPresenceOnline(false)
+        await following.value
+        XCTAssertFalse(store.isReceivingQueries)
+    }
+
+    private func askCalendar(
+        _ requestId: String, waiting milliseconds: Int, deviceId: String, botId: String, url: URL, token: String
+    ) throws -> Task<(Int, Data), Error> {
+        let body = try JSONSerialization.data(withJSONObject: [
+            "requestId": requestId,
+            "deviceId": deviceId,
+            "botId": botId,
+            "conversationId": "conv-\(botId)",
+            "queryKind": "calendar_busy",
+            "scope": ["timeZone": "Asia/Seoul", "start": "2026-12-20T09:00:00+09:00", "end": "2026-12-20T18:00:00+09:00"],
+            "timeoutMs": milliseconds
+        ])
+        return Task {
+            try await Self.requestRaw(method: "POST", url: url.appendingPathComponent("device/query"), token: token, bodyData: body)
+        }
+    }
+
+    @MainActor
+    private func waitForQuestion(_ requestId: String, in store: PersonalDeviceStore) async throws -> PersonalDevicePendingRequest {
+        for _ in 0..<80 {
+            if let found = store.pendingQueries.first(where: { $0.requestId == requestId }) { return found }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        return try XCTUnwrap(store.pendingQueries.first { $0.requestId == requestId }, "새로고침 없이 질문이 나타나지 않음")
+    }
 }
 #endif
