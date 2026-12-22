@@ -207,7 +207,7 @@ class QaRepositoryImpl @Inject constructor(
     private fun qaError(fallback: String, httpCode: Int, rawErrorBody: String?): String {
         val error = parseApiError(rawErrorBody)
         val code = error?.code
-        mapInvalidDateTimeError(code, error?.message)?.let { return it }
+        mapInvalidDateTimeError(code)?.let { return it }
         return when (code) {
             "mobile_scope_denied", "mobile_readonly" ->
                 "거부 — 읽기 전용 모바일 세션에서는 실행할 수 없습니다 ($code)"

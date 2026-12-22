@@ -576,7 +576,7 @@ class RoomThreadViewModel @Inject constructor(
                 .onSuccess { updated ->
                     mutableState.value = RoomThreadReducer.stopSucceeded(mutableState.value, updated, roomId = roomId)
                     mutatedChannel.trySend(roomId)
-                    val feedback = if (botId.isNullOrBlank()) "그룹 대화를 멈췄습니다" else "선택한 봇을 멈췄습니다"
+                    val feedback = if (botId.isNullOrBlank()) "그룹 대화를 멈췄습니다" else "선택한 봇과 그룹 대화를 멈췄습니다"
                     messageChannel.trySend(feedback)
                 }
                 .onFailure { error ->

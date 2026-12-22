@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.serverErrorMessageKo
 import com.agentflow.mobile.domain.repository.PairingFailedException
 import com.agentflow.mobile.domain.repository.PairingFailureReason
 import java.io.IOException
@@ -38,7 +39,7 @@ internal object PairingTransportFailures {
             runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()?.get("error") as? JsonObject
         }
         val code = (error?.get("code") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-        val message = (error?.get("message") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val message = serverErrorMessageKo(code, (error?.get("message") as? JsonPrimitive)?.contentOrNull)
         val reason = when {
             code == "invalid_pair_code" -> PairingFailureReason.CODE_REJECTED
             code == null && status == 401 -> PairingFailureReason.CODE_REJECTED
