@@ -226,50 +226,6 @@ public struct SessionCompactionPolicy: Codable, Equatable, Hashable, Sendable {
         self.providerCompactCount = try container.decodeIfPresent(Int.self, forKey: .providerCompactCount) ?? 0
         self.countStatus = try container.decodeIfPresent(String.self, forKey: .countStatus)
     }
-
-    public var hasSessionOverride: Bool {
-        source == "session_override" || source == "session_provider_delegation"
-    }
-
-    public var sourceLabelKo: String {
-        switch source {
-        case "session_override":
-            return "세션 설정"
-        case "session_provider_delegation":
-            return "세션 설정 · 제공자 위임"
-        case "user_setting":
-            return "전역 설정 상속"
-        case "provider_default":
-            return "제공자 기본 위임"
-        case "desk_bot_window":
-            return "Desk 직접 요약 (최근 \(recentMessagesWindow ?? 20)개)"
-        case "desk_bot_threshold":
-            return "Desk 봇 문맥 임계값"
-        default:
-            return source
-        }
-    }
-
-    public var ownerLabelKo: String {
-        switch owner.lowercased() {
-        case "session":
-            return "이 세션"
-        case "user", "global":
-            return "전역 사용자 설정"
-        case "desk":
-            return "Desk 직접 관리"
-        case "provider":
-            return "제공자 기본 정책"
-        default:
-            return owner
-        }
-    }
-}
-
-public enum SessionCompactionUpdateMode: String, Codable, Sendable, Equatable, Hashable {
-    case custom
-    case provider
-    case inherit
 }
 
 public struct ComposerUsage: Decodable, Equatable, Sendable {
@@ -317,11 +273,6 @@ public protocol ComposerUsageRepository: Sendable {
     func fetchContextUsage(for scope: ComposerUsageScope) async throws -> ComposerUsage?
 }
 
-public protocol SessionCompactionPolicyRepository: Sendable {
-    func updateCompactionPolicy(
-        for scope: ComposerUsageScope,
-        mode: SessionCompactionUpdateMode,
-        thresholdPercent: Int?
-    ) async throws
+public protocol SessionCompactionRepository: Sendable {
     func compactSessionNow(for scope: ComposerUsageScope) async throws
 }
