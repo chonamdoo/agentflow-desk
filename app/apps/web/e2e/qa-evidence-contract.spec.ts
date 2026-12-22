@@ -75,3 +75,54 @@ test("real server stores each valid QA evidence layer once and refuses malformed
     await server.stop();
   }
 });
+
+test("a phone limited to one project reads only that project's QA evidence", async ({
+  request,
+}) => {
+  const server = await startE2eServer();
+  try {
+    const url = `${server.url}/api/qa-evidence`;
+    const owner = { authorization: `Bearer ${server.token}` };
+    const sample = QaEvidenceSubmitRequest.parse(samples.validSubmitSamples.manual_verification);
+    const ids: Record<string, string> = {};
+    for (const projectId of ["proj-a", "proj-b"]) {
+      const response = await request.post(url, { headers: owner, data: { ...sample, projectId } });
+      expect(response.status(), projectId).toBe(201);
+      ids[projectId] = QaEvidenceRecord.parse(await response.json()).evidenceId;
+    }
+
+    const scope = "mobile:readonly";
+    const issued = await request.post(`${server.url}/api/network/mobile-pair`, {
+      headers: owner,
+      data: { scope, allowLoopback: true, projectIds: ["proj-a"] },
+    });
+    expect(issued.status()).toBe(200);
+    const paired = await request.post(`${server.url}/api/auth/pair/exchange`, {
+      data: { scope, code: (await issued.json()).code, deviceName: "Phone A" },
+    });
+    expect(paired.status()).toBe(200);
+    const { sessionToken } = await paired.json();
+
+    const phone = { authorization: `Bearer ${sessionToken}` };
+    const listed = async (headers: Record<string, string>, query = "") => {
+      const response = await request.get(`${url}${query}`, { headers });
+      expect(response.status(), query).toBe(200);
+      const { records } = QaEvidenceListResponse.parse(await response.json());
+      return records.map((record) => record.evidenceId).sort();
+    };
+    expect(await listed(owner)).toEqual(Object.values(ids).sort());
+    expect(await listed(phone)).toEqual([ids["proj-a"]]);
+    expect(await listed(phone, "?projectId=proj-b")).toEqual([]);
+
+    const allowed = await request.get(`${url}/${ids["proj-a"]}`, { headers: phone });
+    expect(QaEvidenceRecord.parse(await allowed.json()).projectId).toBe("proj-a");
+    const hidden = await request.get(`${url}/${ids["proj-b"]}`, { headers: phone });
+    const missing = await request.get(`${url}/qa-missing`, { headers: phone });
+    expect([hidden.status(), missing.status()]).toEqual([404, 404]);
+    expect((await hidden.text()).replace(ids["proj-b"] ?? "", "qa-missing")).toBe(
+      await missing.text(),
+    );
+  } finally {
+    await server.stop();
+  }
+});
