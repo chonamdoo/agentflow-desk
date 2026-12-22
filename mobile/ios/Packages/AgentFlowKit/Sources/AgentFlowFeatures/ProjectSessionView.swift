@@ -74,6 +74,10 @@ public struct ProjectSessionView: View {
         projectId ?? (store.state.session ?? cachedSession)?.projectId
     }
 
+    private var openedSession: ProjectSessionSummary? {
+        (store.state.sessionId == sessionId ? store.state.session : nil) ?? cachedSession
+    }
+
     private var materialAccess: ComposerMaterialAccess? {
         guard let projectsStore, let connectionStore, sessionProjectId?.isEmpty == false else { return nil }
         return ComposerMaterialAccess(
@@ -85,11 +89,15 @@ public struct ProjectSessionView: View {
     }
 
     private var openMaterialPicker: (() -> Void)? {
-        guard canCompose, materialAccess?.canAttach == true else { return nil }
+        guard canCompose, !isArchived, materialAccess?.canAttach == true else { return nil }
         return {
             composerFocused = false
             choosingMaterial = true
         }
+    }
+
+    private var isArchived: Bool {
+        openedSession?.isArchived == true
     }
 
     private var canCompose: Bool {
@@ -536,12 +544,14 @@ public struct ProjectSessionView: View {
         let trimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         let canSend = canCompose && !state.isSending && (!trimmed.isEmpty || !state.attachments.isEmpty)
 
-        if !canCompose {
+        if !canCompose || isArchived {
             let notice = estopActive
                 ? "전체 정지 중에는 메시지를 보낼 수 없습니다."
                 : (hostMode == .quarantine || hostMode == .adopting
                     ? "호스트 점검 중에는 메시지를 보낼 수 없습니다."
-                    : "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다.")
+                    : (canCompose
+                        ? "보관한 대화라 읽기만 할 수 있어요. 이어서 쓰려면 보관을 해제하세요."
+                        : "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다."))
             VStack(spacing: 0) {
                 Rectangle().fill(palette.line2).frame(height: 0.5)
                 Text(notice)
@@ -550,6 +560,7 @@ public struct ProjectSessionView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, AgentFlowSpace.u4)
                     .padding(.vertical, AgentFlowSpace.u3)
+                    .accessibilityIdentifier("project-composer-notice")
             }
             .background(palette.s2, ignoresSafeAreaEdges: .bottom)
         } else {
