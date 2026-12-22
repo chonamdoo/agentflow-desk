@@ -14,6 +14,7 @@ import { BrandLogo } from "@/components/ui/brand-logo";
 import { Button } from "@/components/ui/button";
 import { DecisionMetricsProvider } from "@/components/ui/decision-metrics-summary";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
+import { ArchiveWorkDialog } from "@/components/work/archive-work-dialog";
 import { RightPanel, useRightPanelAutoOpen } from "@/components/workbench/right-panel";
 import { useI18n } from "@/lib/i18n";
 import { useClientDisconnected } from "@/lib/offline-guard";
@@ -349,6 +350,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
       {!isDisconnected && <HandoffDialog />}
       {!isDisconnected && <ReviewDialog />}
       {!isDisconnected && <WorktreeRemovalDialog />}
+      {!isDisconnected && <ArchiveWorkDialog />}
       <ShortcutsDialog />
       <SetupFixDialogHost />
     </div>

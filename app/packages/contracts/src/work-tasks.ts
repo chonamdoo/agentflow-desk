@@ -62,6 +62,8 @@ const WorkTaskFields = z.object({
   effort: z.string().nullish(),
   attempt: z.number().nullish(),
   sessionId: z.string().nullish(),
+  parentSessionId: z.string().nullish(),
+  parentArchived: z.boolean().nullish(),
   runId: z.string().nullish(),
   changedFiles: z.number().nullish(),
   startedAt: z.string().nullish(),

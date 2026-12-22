@@ -201,6 +201,31 @@ export function elapsedLabel(task: WorkTask, now: number, t: Translate): string 
   return t("work.elapsedHoursMinutes", { hours, minutes });
 }
 
+export interface OpenWork {
+  tasks: WorkTask[];
+  stopped: boolean;
+  retried?: boolean;
+  total: number;
+  at: number;
+}
+
+export function nextOpenWork(
+  tasks: WorkTask[],
+  stopped: boolean,
+  previous: OpenWork | null,
+): OpenWork {
+  return {
+    tasks,
+    stopped,
+    retried: stopped && previous?.stopped === true,
+    total: stopped && previous ? previous.total : tasks.length,
+    at: Date.now(),
+  };
+}
+
+export const unconfirmedStart = (tasks: readonly WorkTask[]): boolean =>
+  tasks.every((task) => task.reason === "start_unknown");
+
 export function liveSummary(tasks: readonly WorkTask[], t: Translate): string {
   const parts = (["running", "needs_review", "paused", "failed"] as const).flatMap((status) => {
     const count = countStatus(tasks, status);

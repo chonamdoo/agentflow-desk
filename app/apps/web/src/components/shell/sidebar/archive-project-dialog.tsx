@@ -1,4 +1,4 @@
-import { isActiveSession, type Project, type Session } from "@codeden/contracts";
+import { isActiveSession, isWorkTaskSession, type Project, type Session } from "@codeden/contracts";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { useState } from "react";
 import {
@@ -11,9 +11,12 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { OpenWorkDialog } from "@/components/work/open-work-dialog";
+import { useI18n } from "@/lib/i18n";
 import { useProjectActions } from "@/lib/project-actions";
 import { showsProject } from "@/lib/project-pages";
 import { canStop } from "@/lib/session-availability";
+import { type OpenWork, unconfirmedStart } from "@/lib/work-tasks";
 
 /**
  * Confirms removing a project from AgentFlow, opened from its row menu or hover delete button.
@@ -39,24 +42,65 @@ export function ArchiveProjectDialog({
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const [busy, setBusy] = useState(false);
-  const active = sessions.filter(isActiveSession);
+  const { t } = useI18n();
+  const [openWork, setOpenWork] = useState<OpenWork | null>(null);
+  const active = sessions.filter((s) => isActiveSession(s) && !isWorkTaskSession(s));
   const working = active.length;
   // Stop is offered for a running or waiting session only; one that hasn't started is archived.
   const notStarted = active.some((s) => !canStop(s));
   const blockedByActiveSessions = !isAfProject && working > 0;
 
-  async function archive() {
+  function changeOpen(next: boolean) {
+    if (!next) setOpenWork(null);
+    onOpenChange(next);
+  }
+
+  async function archive(stopping?: OpenWork) {
     setBusy(true);
     const onProject = showsProject(pathname, project.id, sessions);
-    const done = await actions.archive(project, { isAfProject });
+    const result = await actions.archive(project, { isAfProject, stopping });
     setBusy(false);
-    if (!done) return;
-    onOpenChange(false);
+    if (result.openWork) setOpenWork(result.openWork);
+    if (!result.removed) return;
+    changeOpen(false);
     if (onProject) void navigate({ to: "/" });
   }
 
+  if (openWork) {
+    const { tasks, stopped, total } = openWork;
+    const count = tasks.length;
+    const halted = total - count;
+    return (
+      <OpenWorkDialog
+        open={open}
+        onOpenChange={changeOpen}
+        pending={busy}
+        work={openWork}
+        title={t(stopped ? "work.projectLeftTitle" : "work.projectTitle", { count })}
+        body={
+          !stopped
+            ? t("work.projectBody")
+            : [
+                t(unconfirmedStart(tasks) ? "work.projectLeftStart" : "work.projectLeftStop"),
+                halted > 0 && t("work.projectHalted", { count: halted }),
+                t("work.projectLeftNext"),
+              ]
+                .filter(Boolean)
+                .join(" ")
+        }
+        actions={[
+          {
+            label: t(stopped ? "work.retryStop" : "work.projectStop"),
+            destructive: !stopped,
+            onSelect: () => void archive(openWork),
+          },
+        ]}
+      />
+    );
+  }
+
   return (
-    <AlertDialog open={open} onOpenChange={onOpenChange}>
+    <AlertDialog open={open} onOpenChange={changeOpen}>
       <AlertDialogContent data-testid={`archive-project-dialog-${project.id}`}>
         <AlertDialogHeader>
           <AlertDialogTitle>프로젝트 제거</AlertDialogTitle>

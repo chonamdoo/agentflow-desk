@@ -26,14 +26,17 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { ApiRequestError, useClient } from "@/lib/api";
+import { openWorkTasks } from "@/lib/api/work-tasks-api";
 import { statusTone } from "@/lib/format";
 import { t, useI18n } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { useSessionActions } from "@/lib/session-actions";
 import { withArchivedSession } from "@/lib/snapshot-reducer";
 import { cn } from "@/lib/utils";
+import { nextOpenWork } from "@/lib/work-tasks";
 import { describeWorktreePreservationReason } from "@/lib/worktree-preservation";
 import { useLayoutStore } from "@/stores/layout";
+import { useUiStore } from "@/stores/ui";
 import { ArchiveProjectDialog } from "./archive-project-dialog";
 import { rowActive, rowBase, useIsActive } from "./nav-row";
 import { ProjectAutomations } from "./project-automations";
@@ -316,6 +319,7 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
   const active = useIsActive(task.href, true);
   const [confirming, setConfirming] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const setArchiveWork = useUiStore((s) => s.setArchiveWork);
   const snapshotSessions = useSnapshotData((s) => s.sessions, []);
   const settled = task.tone === "done" || task.tone === "idle";
   const rowClassName = cn(
@@ -389,6 +393,12 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
           void navigate({ to: "/projects/$projectId", params: { projectId } });
         }
       } catch (error) {
+        const tasks = openWorkTasks(error);
+        if (tasks && role !== "pm" && resolvedSession) {
+          setConfirming(false);
+          setArchiveWork({ session: resolvedSession, work: nextOpenWork(tasks, false, null) });
+          return;
+        }
         const code = errorCodeOf(error);
         if (code === "turn_running") {
           toast.error("대화를 새로 시작할 수 없습니다", {

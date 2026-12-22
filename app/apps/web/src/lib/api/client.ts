@@ -430,7 +430,7 @@ export interface CodeDenClient extends AfCompositionsApi {
    * also arrives as a `project.archived` event. Refused (409 `project_has_active_sessions`)
    * while a session of the project is working or about to (`ACTIVE_SESSION_STATUSES`).
    */
-  archiveProject(projectId: string): Promise<void>;
+  archiveProject(projectId: string, opts?: { workTasks?: "stop" }): Promise<void>;
   readonly automations: AutomationsApi;
   /** Autonomy modes, the vision, the factory panel and kill switches (§10.1, experimental). */
   readonly factory: FactoryApi;

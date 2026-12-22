@@ -12,6 +12,7 @@ import { useRef } from "react";
 import { toast } from "sonner";
 import { useUiStore } from "@/stores/ui";
 import { useClient } from "./api";
+import { openWorkTasks } from "./api/work-tasks-api";
 import { copyWithFeedback, notifyCopyFailed } from "./copy";
 import { saveJson, saveMarkdown } from "./download";
 import { t } from "./i18n";
@@ -32,6 +33,7 @@ import {
   useReviewBlocked,
 } from "./session-availability";
 import { withArchivedSession } from "./snapshot-reducer";
+import { nextOpenWork, type OpenWork } from "./work-tasks";
 import {
   canReviewPreservedWorktree,
   describeWorktreePreservationReason,
@@ -263,7 +265,7 @@ export function useSessionActions(session: Session) {
     },
     onError,
   });
-  const announce = (result: ArchiveSessionResponse) => {
+  const announce = (result: ArchiveSessionResponse, stoppedWork = false) => {
     if (result?.session) {
       const archivedAt = result.session.archivedAt ?? new Date().toISOString();
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
@@ -279,18 +281,42 @@ export function useSessionActions(session: Session) {
         void navigate({ to: "/" });
       }
     }
+    const { projectId } = session;
+    const { status } = result.worktree;
+    if (stoppedWork && projectId && (status === "removed" || status === "none")) {
+      toast.success(t("work.sessionArchived"), {
+        action: {
+          label: t("work.openArchive"),
+          onClick: () =>
+            void navigate({
+              to: "/projects/$projectId",
+              params: { projectId },
+              search: { tab: "work", archived: true },
+            }),
+        },
+      });
+      return;
+    }
     announceArchive(result, {
       undo: () => unarchive.mutate(),
-      retry: () => archive.mutate(false),
+      retry: () => archive.mutate({ force: false }),
       requestRemoval: () => setWorktreeRemovalSessionId(session.id),
-      forceContainer: () => archive.mutate(true),
+      forceContainer: () => archive.mutate({ force: true }),
       push: () => pushThenArchive.mutate(),
     });
   };
   const archive = useMutation({
-    mutationFn: (force: boolean) => client.archiveSession(session.id, { force }),
-    onSuccess: announce,
-    onError,
+    mutationFn: ({ force, stopping }: { force: boolean; stopping?: OpenWork }) =>
+      client.archiveSession(session.id, stopping ? { force, workTasks: "stop" } : { force }),
+    onSuccess: (result, { stopping }) => {
+      if (stopping) setArchiveWork(null);
+      announce(result, Boolean(stopping));
+    },
+    onError: (error, { stopping }) => {
+      const tasks = openWorkTasks(error);
+      if (!tasks) return onError(error);
+      setArchiveWork({ session, work: nextOpenWork(tasks, Boolean(stopping), stopping ?? null) });
+    },
   });
   // A container kept for unpushed commits (#337): push its branch (with the brokered GitHub
   // credential), then archive again, which removes the container when nothing else is left.
@@ -358,6 +384,7 @@ export function useSessionActions(session: Session) {
   const blocked = useHandoffBlocked(session);
   const setReview = useUiStore((s) => s.setReview);
   const setWorktreeRemovalSessionId = useUiStore((s) => s.setWorktreeRemovalSessionId);
+  const setArchiveWork = useUiStore((s) => s.setArchiveWork);
   const reviewable = canReview(session);
   const notReviewable = useReviewBlocked(session);
 
@@ -398,7 +425,9 @@ export function useSessionActions(session: Session) {
       stop.mutate();
     },
     archived: Boolean(session.archivedAt),
-    archive: () => archive.mutate(false),
+    archive: () => archive.mutate({ force: false }),
+    archiving: archive.isPending,
+    stopAndArchive: (work: OpenWork) => archive.mutate({ force: false, stopping: work }),
     unarchive: () => unarchive.mutate(),
     reviewWorktreeRemoval: () => setWorktreeRemovalSessionId(session.id),
     /** The provider can fork this session's conversation: show the Fork action. */

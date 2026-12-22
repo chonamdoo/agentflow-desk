@@ -3,8 +3,11 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { toast } from "sonner";
 import { useClient } from "./api";
+import { openWorkTasks } from "./api/work-tasks-api";
+import { t } from "./i18n";
 import { moveWithinGroup, restoreOrder, withOrder, withPinned } from "./project-order";
 import { snapshotKey } from "./queries";
+import { nextOpenWork, type OpenWork } from "./work-tasks";
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -123,7 +126,10 @@ export function useProjectActions() {
        * projects go through `POST /api/af/project-remove`, legacy projects through
        * `DELETE /api/projects/:id`. Adding its folder again restores it.
        */
-      archive: async (project: Project, opts?: { isAfProject?: boolean }) => {
+      archive: async (
+        project: Project,
+        opts?: { isAfProject?: boolean; stopping?: OpenWork },
+      ): Promise<{ removed: boolean; openWork?: OpenWork }> => {
         const snapshot = queryClient.getQueryData<Snapshot>(snapshotKey);
         const isAfProject =
           opts?.isAfProject ?? Boolean(snapshot?.af?.projects.some((p) => p.id === project.id));
@@ -131,13 +137,23 @@ export function useProjectActions() {
           if (isAfProject) {
             await client.afOp("project-remove", { id: project.id });
           } else {
-            await client.archiveProject(project.id);
+            await (opts?.stopping
+              ? client.archiveProject(project.id, { workTasks: "stop" })
+              : client.archiveProject(project.id));
           }
         } catch (error) {
+          const tasks = isAfProject ? null : openWorkTasks(error);
+          if (tasks) {
+            const { stopping } = opts ?? {};
+            return {
+              removed: false,
+              openWork: nextOpenWork(tasks, Boolean(stopping), stopping ?? null),
+            };
+          }
           toast.error(`${project.name} 프로젝트를 삭제하지 못했습니다`, {
             description: message(error),
           });
-          return false;
+          return { removed: false };
         }
         queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
           if (!s) return s;
@@ -155,10 +171,16 @@ export function useProjectActions() {
           };
         });
         await queryClient.invalidateQueries({ queryKey: snapshotKey });
+        if (opts?.stopping) {
+          toast.success(t("work.projectRemoved"), {
+            description: t("work.projectStopped", { count: opts.stopping.total }),
+          });
+          return { removed: true };
+        }
         toast.success(`${project.name} 프로젝트가 목록에서 제거되었습니다`, {
           description: "로컬 폴더 파일은 삭제되지 않았으며, 같은 폴더를 다시 추가할 수 있습니다.",
         });
-        return true;
+        return { removed: true };
       },
       reorder,
       /** Move a project to position `to` within its group (pinned or not). */

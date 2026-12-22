@@ -1,4 +1,4 @@
-import type { Session, Snapshot, WorkTask } from "@codeden/contracts";
+import type { Session, Snapshot } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Archive } from "lucide-react";
@@ -14,20 +14,14 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { WorkStatusBadge } from "@/components/work/work-status";
+import { OpenWorkDialog } from "@/components/work/open-work-dialog";
 import { useClient } from "@/lib/api";
 import { openWorkTasks, type WorkTasksArchiveChoice } from "@/lib/api/work-tasks-api";
 import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { withArchivedSession } from "@/lib/snapshot-reducer";
 import { workTasksKey } from "@/lib/work-task-events";
-import { elapsedLabel, taskLine } from "@/lib/work-tasks";
-
-interface OpenWork {
-  tasks: WorkTask[];
-  stopped: boolean;
-  at: number;
-}
+import { nextOpenWork, type OpenWork, unconfirmedStart } from "@/lib/work-tasks";
 
 const isRole = ({ role }: Pick<Session, "role">) => role === "orchestrator" || role === "pm";
 
@@ -155,7 +149,7 @@ export function useStartFresh(session: Session, running: boolean) {
       if (tasks) {
         const stopped = workTasks === "stop";
         if (stopped) void queryClient.invalidateQueries({ queryKey: workTasksKey(session.id) });
-        setOpenWork({ tasks, stopped, at: Date.now() });
+        setOpenWork(nextOpenWork(tasks, stopped, openWork));
         return;
       }
       toast.error("Couldn't start fresh", {
@@ -211,12 +205,11 @@ function StartFreshDialog({
   const { t } = useI18n();
   const name = roleName(session);
   if (openWork) {
-    const { tasks, stopped, at } = openWork;
+    const { tasks, stopped } = openWork;
     const count = tasks.length;
-    const unstarted = tasks.every((task) => task.reason === "start_unknown");
     const body = !stopped
       ? "work.archiveBody"
-      : unstarted
+      : unconfirmedStart(tasks)
         ? "work.archiveLeftStart"
         : "work.archiveLeftStop";
     const keep = !stopped
@@ -224,52 +217,22 @@ function StartFreshDialog({
       : count > 1
         ? "work.archiveLeftKeepMany"
         : "work.archiveLeftKeep";
+    const stopAction = {
+      label: t("work.archiveStop"),
+      destructive: true,
+      onSelect: () => onConfirm("stop"),
+    };
+    const keepAction = { label: t(keep), onSelect: () => onConfirm("keep") };
     return (
-      <AlertDialog open={open} onOpenChange={onOpenChange}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {t(stopped ? "work.archiveLeftTitle" : "work.archiveTitle", { count })}
-            </AlertDialogTitle>
-            <AlertDialogDescription>{t(body)}</AlertDialogDescription>
-          </AlertDialogHeader>
-          <ul
-            data-testid="open-work-tasks"
-            className="grid max-h-[40vh] gap-[var(--s1u)] overflow-y-auto text-[length:var(--t-ui)] text-fg"
-          >
-            {tasks.map((task) => (
-              <li
-                key={task.id}
-                className="flex min-w-0 items-center gap-2.5 rounded-[var(--r-md)] bg-s2 px-3 py-2"
-              >
-                <span className="flex min-w-0 flex-1 flex-col">
-                  <span className="truncate font-medium">{task.title}</span>
-                  <span className="truncate text-2xs text-fg3">
-                    {[taskLine(task, t), elapsedLabel(task, at, t)].filter(Boolean).join(" · ")}
-                  </span>
-                </span>
-                <WorkStatusBadge status={task.status} />
-              </li>
-            ))}
-          </ul>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={pending}>{t("work.cancel")}</AlertDialogCancel>
-            {(stopped ? (["keep"] as const) : (["stop", "keep"] as const)).map((action) => (
-              <AlertDialogAction
-                key={action}
-                variant={action === "stop" ? "destructive" : "default"}
-                disabled={pending}
-                onClick={(event) => {
-                  event.preventDefault();
-                  onConfirm(action);
-                }}
-              >
-                {t(action === "stop" ? "work.archiveStop" : keep)}
-              </AlertDialogAction>
-            ))}
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <OpenWorkDialog
+        open={open}
+        onOpenChange={onOpenChange}
+        pending={pending}
+        work={openWork}
+        title={t(stopped ? "work.archiveLeftTitle" : "work.archiveTitle", { count })}
+        body={t(body)}
+        actions={stopped ? [keepAction] : [stopAction, keepAction]}
+      />
     );
   }
   return (

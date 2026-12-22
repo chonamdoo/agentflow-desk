@@ -1,5 +1,7 @@
+import type { Session } from "@codeden/contracts";
 import { create } from "zustand";
 import type { ComposerBounds } from "@/lib/toast-placement";
+import type { OpenWork } from "@/lib/work-tasks";
 
 /** The handoff dialog (§9): the session to hand off and, when chosen already, the provider. */
 export interface HandoffTarget {
@@ -16,6 +18,11 @@ export interface ReviewTarget {
   provider: string | null;
 }
 
+interface ArchiveWorkTarget {
+  session: Session;
+  work: OpenWork;
+}
+
 interface UiState {
   paletteOpen: boolean;
   paletteReturnFocus: HTMLElement | null;
@@ -23,6 +30,7 @@ interface UiState {
   handoff: HandoffTarget | null;
   review: ReviewTarget | null;
   worktreeRemovalSessionId: string | null;
+  archiveWork: ArchiveWorkTarget | null;
   addProjectOpen: boolean;
   shortcutsOpen: boolean;
   /** The sidebar drawer on phones and tablets. */
@@ -37,6 +45,7 @@ interface UiState {
   setHandoff: (target: HandoffTarget | null) => void;
   setReview: (target: ReviewTarget | null) => void;
   setWorktreeRemovalSessionId: (sessionId: string | null) => void;
+  setArchiveWork: (target: ArchiveWorkTarget | null) => void;
   setAddProjectOpen: (open: boolean) => void;
   setShortcutsOpen: (open: boolean) => void;
   setNavOpen: (open: boolean) => void;
@@ -77,6 +86,7 @@ export const useUiStore = create<UiState>()((set, get) => ({
   handoff: null,
   review: null,
   worktreeRemovalSessionId: null,
+  archiveWork: null,
   addProjectOpen: false,
   shortcutsOpen: false,
   navOpen: false,
@@ -100,6 +110,7 @@ export const useUiStore = create<UiState>()((set, get) => ({
   setHandoff: (handoff) => set({ handoff }),
   setReview: (review) => set({ review }),
   setWorktreeRemovalSessionId: (worktreeRemovalSessionId) => set({ worktreeRemovalSessionId }),
+  setArchiveWork: (archiveWork) => set({ archiveWork }),
   setAddProjectOpen: (addProjectOpen) => set({ addProjectOpen }),
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
   setNavOpen: (navOpen) => set({ navOpen }),
