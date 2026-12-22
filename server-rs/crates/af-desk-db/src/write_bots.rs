@@ -241,7 +241,7 @@ pub(crate) fn estop_epoch_on_conn(conn: &Connection) -> Result<i64, DbError> {
         .unwrap_or(0))
 }
 
-pub(crate) fn is_estop_on_conn(conn: &Connection) -> Result<bool, DbError> {
+pub fn is_estop_on_conn(conn: &Connection) -> Result<bool, DbError> {
     let val: Option<String> = conn
         .query_row(
             "SELECT value FROM desk_flags WHERE key = 'estop' LIMIT 1",
