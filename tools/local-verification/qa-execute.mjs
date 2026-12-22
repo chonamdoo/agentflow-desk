@@ -81,8 +81,8 @@ function runTests(root, scratch, files, signal) {
   })
 }
 
-const hook = 'tools/claude-dev-hook.sh'
-const smoke = 'tools/test-claude-dev-hook-smoke.sh'
+const hook = 'tools/dev-stop-hook.sh'
+const smoke = 'tools/test-dev-stop-hook-smoke.sh'
 const completion = 'tools/local-verification/complete.sh'
 const adapterTest = 'tools/local-verification/complete.test.mjs'
 const sidebar = 'app/apps/web/src/components/shell/sidebar/project-group.tsx'
@@ -119,12 +119,12 @@ const conflictFiles = [
 const managedFiles = ['managed-task','managed-qa','managed-run'].flatMap(name =>
   ['.mjs','.test.mjs'].map(suffix => 'tools/local-verification/'+name+suffix))
 
-function completionProbes({root,scratch,changes}) {
+function completionProbes({root,scratch}) {
   const source = join(root,hook)
   const env = {PATH:process.env.PATH,HOME:scratch,TMPDIR:scratch,LC_ALL:'C'}
-  const stop = (path,required,repeat=false) => {
-    const {status,stdout,stderr} = spawnSync('/bin/sh',[path],{cwd:root,env:{...env,AF_VERIFY_REQUIRED:required},
-      input:JSON.stringify({stop_hook_active:repeat}),encoding:'utf8',timeout:10000})
+  const stop = (path,required,repeat=false,session='qa-probe') => {
+    const {status,stdout,stderr} = spawnSync('/bin/sh',[path,'claude'],{cwd:root,env:{...env,AF_VERIFY_REQUIRED:required},
+      input:JSON.stringify({session_id:session,stop_hook_active:repeat}),encoding:'utf8',timeout:10000})
     check(Number.isInteger(status),'hook_interrupted')
     return {status,output:Boolean(stdout.trim()),diagnostic:Boolean(stderr.trim())}
   }
@@ -132,9 +132,44 @@ function completionProbes({root,scratch,changes}) {
     const failures = []
     for (const flag of ['1','true','']) {
       const out = stop(path,flag)
-      if (out.status!==2 || !out.output || !out.diagnostic) failures.push({rule:'block',kind:'missing_block'})
+      if (out.status!==1 || !out.diagnostic) failures.push({rule:'block',kind:'missing_block'})
     }
     return {checks:{block:3},failures}
+  }
+  const retrySequence = path => {
+    const box = mkdtempSync(join(scratch,'stop-model-'))
+    const repo = join(box,'repo')
+    const home = join(box,'home')
+    const store = join(home,'.local/state/agent-flow/afdesk',digest('desk'))
+    const verifier = join(store,'verify.mjs')
+    mkdirSync(join(repo,'tools/local-verification'),{recursive:true})
+    mkdirSync(store,{recursive:true})
+    copyFileSync(path,join(repo,'tools/dev-stop-hook.sh'))
+    copyFileSync(join(root,completion),join(repo,'tools/local-verification/complete.sh'))
+    writeFileSync(verifier,`console.log(JSON.stringify({number:7,head:'0'.repeat(40),provider:'claude',task:'t',project:'desk',action:'complete',ready:false}))\n`)
+    git(repo,'init','-q')
+    git(repo,'-c','user.name=Test','-c','user.email=test@example.invalid','commit','--allow-empty','-qm','init')
+    git(repo,'config','--local','alias.af-verify',`!'${process.execPath}' '${verifier}'`)
+    const trace = []
+    const diagnostics = []
+    try {
+      for (let i=0;i<4;i+=1) {
+        writeFileSync(join(repo,`attempt-${i}.txt`),String(i))
+        const {status,stderr} = spawnSync('/bin/sh',[join(repo,'tools/dev-stop-hook.sh'),'claude'],{
+          cwd:repo,
+          env:{...env,HOME:home,AF_VERIFY_PROJECT:'desk',AF_VERIFY_PR:'7',AF_VERIFY_TASK:'t'},
+          input:JSON.stringify({session_id:'model-session',stop_hook_active:i>0}),
+          encoding:'utf8',
+          timeout:10000
+        })
+        check(Number.isInteger(status),'hook_interrupted')
+        trace.push(status)
+        diagnostics.push(Boolean(stderr.trim()))
+      }
+      return {trace,diagnostics}
+    } finally {
+      rmSync(box,{recursive:true,force:true})
+    }
   }
   return {
     focused:{rules:['smoke'],timeoutMs:120000,run:async signal => {
@@ -144,7 +179,7 @@ function completionProbes({root,scratch,changes}) {
     }},
     pair:{rule:'managed',subjects:{stop:flag => stop(source,flag)},
       positive:{input:'0',expected:{status:0,output:false,diagnostic:false}},
-      negative:{input:'1',expected:{status:2,output:true,diagnostic:true}}},
+      negative:{input:'1',expected:{status:1,output:false,diagnostic:true}}},
     property:{rules:['block'],run:() => required(source)},
     mutation:{intended:[{rule:'block',kind:'missing_block'}],source,
       create:from => {
@@ -155,19 +190,19 @@ function completionProbes({root,scratch,changes}) {
         return join(path,'stop.sh')
       },
       digest:file => digest(readFileSync(file)),
-      mutate:file => writeFileSync(file,readFileSync(file,'utf8').replace('  exit 2','  exit 0')),
+      mutate:file => writeFileSync(file,readFileSync(file,'utf8').replace('  exit 1','  exit 0')),
       restore:file => copyFileSync(source,file),run:required,
       dispose:file => rmSync(join(file,'../..'),{recursive:true,force:true})},
     model:{normal:{acceptRelease:false},defect:{acceptRelease:true},
       intended:[{rule:'safe',kind:'false_completion'}],rules:{safety:['safe'],recovery:['release']},
       run:({acceptRelease}) => {
-        const first = stop(source,'1'), next = stop(source,'1',true)
-        const trace = [first.status,next.status]
+        const {trace,diagnostics} = retrySequence(source)
         const failures = []
-        if (first.status!==2 || next.status===0 || (acceptRelease && next.status===1))
+        if (trace.slice(0,3).some(code => code!==2) || trace[3]===0 || (acceptRelease && trace[3]===1))
           failures.push({rule:'safe',kind:'false_completion',trace})
-        if (next.status!==1 || !next.diagnostic) failures.push({rule:'release',kind:'stuck',trace})
-        return {checks:{safe:1,release:1},states:3,bounds:{retries:1},complete:true,failures}
+        if (trace[3]!==1 || !diagnostics[3])
+          failures.push({rule:'release',kind:'stuck',trace})
+        return {checks:{safe:1,release:1},states:4,bounds:{retries:3},complete:true,failures}
       }}
   }
 }
@@ -269,7 +304,7 @@ function adapterProbes(context) {
     observe:(path,value)=>{
       const result=spawnSync('/bin/sh',[path,'--preflight','claude'],{cwd,encoding:'utf8',timeout:10000,
         env:{...env,AF_VERIFY_PR:value}})
-      check(result.status===1 && !result.stdout,'unexpected_preflight')
+      check(result.status===3 && !result.stdout,'unexpected_preflight')
       if (result.stderr.includes('AF_VERIFY_PR must be a positive decimal')) return false
       check(result.stderr.includes('alias.af-verify is not the verifier installed'),'unexpected_rejection')
       return true
@@ -369,7 +404,7 @@ function sidebarProbes({root,scratch}) {
 }
 
 const catalog = [{
-  id:'stop',files:[hook,smoke,'.claude/settings.json'],checks:every,probes:completionProbes
+  id:'stop',files:[hook,smoke,'.claude/settings.json','.codex/hooks.json','.agents/hooks.json'],checks:every,probes:completionProbes
 },{
   id:'managed',files:managedFiles,checks:every,probes:managedProbes
 },{

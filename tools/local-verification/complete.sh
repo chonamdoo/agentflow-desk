@@ -9,7 +9,7 @@ unset GIT_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
 
 fail() {
   echo "local-verification: $1" >&2
-  exit 1
+  exit "${2:-3}"
 }
 
 MODE=complete
@@ -56,22 +56,26 @@ const { join } = require('node:path')
 const [provider, pr, task, project, head, mode] = process.argv.slice(2)
 const target = `PR #${pr} task ${task} provider ${provider} project ${project} at ${head}`
 const expected = { number: Number(pr), head, provider, task, project, action: 'complete', ready: true }
-const run = (bin, args) => spawnSync(bin, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
+const { existsSync, lstatSync, readFileSync, realpathSync } = require('node:fs')
+const { verify } = require('node:crypto')
+const { dirname } = require('node:path')
+const unfixablePattern = /\b(missing_integrity_pin|invalid_integrity_signature|integrity_mismatch|shadow_integrity_mismatch|project_mismatch|missing_managed_context|managed_target_mismatch)\b/
+const run = (bin, args) => spawnSync(bin, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
 const parse = text => { try { return JSON.parse(text) } catch { return null } }
-const reject = reason => {
+const reject = (reason, code = 1) => {
   console.error(`local-verification: ${reason}`)
-  process.exit(1)
+  process.exit(code)
 }
 
 const store = createHash('sha256').update(project).digest('hex')
 const verifier = join(homedir(), '.local', 'state', 'agent-flow', 'afdesk', store, 'verify.mjs')
 const alias = run('git', ['config', '--get-all', 'alias.af-verify'])
+if (alias.stderr) process.stderr.write(alias.stderr)
 if (alias.status !== 0 || alias.stdout !== `!'${process.execPath}' '${verifier}'\n`)
-  reject(`no accepted evidence for ${target}: alias.af-verify is not the verifier installed for this project and Node. Check project and Node path mismatch (current: ${process.execPath}).`)
+  reject(`no accepted evidence for ${target}: alias.af-verify is not the verifier installed for this project and Node. Check project and Node path mismatch (current: ${process.execPath}).`, 3)
+if (!existsSync(verifier))
+  reject(`missing or invalid installation for ${target}. Reinstall from a reviewed main checkout.`, 3)
 if (mode === 'preflight') {
-  const { lstatSync, readFileSync, realpathSync } = require('node:fs')
-  const { verify } = require('node:crypto')
-  const { dirname } = require('node:path')
   const root = dirname(verifier)
   const trust = join(homedir(), '.agentflow-desk', 'verified-projects', store)
   const read = path => JSON.parse(readFileSync(path, 'utf8'))
@@ -79,14 +83,16 @@ if (mode === 'preflight') {
     const config = read(join(root, 'config.json'))
     const policy = read(join(trust, 'policy.json'))
     const common = run('git', ['rev-parse', '--git-common-dir'])
+    if (common.stderr) process.stderr.write(common.stderr)
     const origin = run('git', ['remote', 'get-url', 'origin'])
+    if (origin.stderr) process.stderr.write(origin.stderr)
     if (config.project !== project || common.status !== 0 || realpathSync(common.stdout.trim()) !== config.common ||
         origin.status !== 0 || config.repo !== policy.repo || config.branch !== policy.branch ||
         !['https://github.com/', 'git@github.com:', 'ssh://git@github.com/'].some(prefix =>
-          origin.stdout.trim().replace(/\.git$/, '') === prefix + policy.repo)) reject('project_mismatch')
+          origin.stdout.trim().replace(/\.git$/, '') === prefix + policy.repo)) reject('project_mismatch', 3)
     const { payload, signature } = read(join(trust, 'integrity.json'))
     const key = { key: Buffer.from(policy.key, 'base64'), format: 'der', type: 'spki' }
-    if (!verify('sha256', Buffer.from(payload), key, Buffer.from(signature, 'base64'))) reject('invalid_integrity_signature')
+    if (!verify('sha256', Buffer.from(payload), key, Buffer.from(signature, 'base64'))) reject('invalid_integrity_signature', 3)
     const pins = JSON.parse(payload)
     const matches = (files, name) => {
       const path = join(root, name)
@@ -94,15 +100,16 @@ if (mode === 'preflight') {
     }
     if (pins.project !== project ||
         !['verify.mjs', 'metrics.mjs', 'isolation.mjs', 'af-desk-tools'].every(name => matches(pins.files, name)) ||
-        !['qa-scope.mjs', 'qa-shadow.mjs'].every(name => matches(pins.shadow, name))) reject('integrity_mismatch')
+        !['qa-scope.mjs', 'qa-shadow.mjs'].every(name => matches(pins.shadow, name))) reject('integrity_mismatch', 3)
   } catch {
-    reject('missing or invalid installation. Reinstall from a reviewed main checkout.')
+    reject('missing or invalid installation. Reinstall from a reviewed main checkout.', 3)
   }
   console.log(JSON.stringify({ action: mode, installed: true, provider }))
   process.exit(0)
 }
 const proof = run(process.execPath, [verifier, 'complete', provider, pr, task])
-if (proof.status !== 0) reject(`no accepted evidence for ${target}`)
+if (proof.stderr) process.stderr.write(proof.stderr)
+if (proof.status !== 0) reject(`no accepted evidence for ${target}`, unfixablePattern.test(proof.stderr || '') ? 3 : 1)
 const result = parse(proof.stdout)
 if (Object.entries(expected).some(([key, value]) => result?.[key] !== value))
   reject(`verifier result does not match ${target}`)
