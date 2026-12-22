@@ -19,18 +19,18 @@ CREATE TABLE completion_check_chains (
   check_pgid INTEGER,
   check_boot_id TEXT,
   check_leader_lstart TEXT,
-  check_leader_exe TEXT,
-  check_owner_marker TEXT,
   check_restore_generation TEXT,
+  check_unverified_since TEXT,
   last_result_json TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   reported_at TEXT,
   CHECK ((state = 'reported') = (status IS NOT NULL)),
   CHECK (
-    (check_pgid IS NULL AND check_boot_id IS NULL AND check_leader_lstart IS NULL AND check_leader_exe IS NULL AND check_owner_marker IS NULL AND check_restore_generation IS NULL)
-    OR (check_pgid IS NOT NULL AND check_boot_id IS NOT NULL AND check_leader_lstart IS NOT NULL AND check_leader_exe IS NOT NULL AND check_owner_marker IS NOT NULL AND check_restore_generation IS NOT NULL)
+    (check_pgid IS NULL AND check_boot_id IS NULL AND check_leader_lstart IS NULL AND check_restore_generation IS NULL)
+    OR (check_pgid IS NOT NULL AND check_boot_id IS NOT NULL AND check_leader_lstart IS NOT NULL AND check_restore_generation IS NOT NULL)
   )
 );--> statement-breakpoint
 CREATE UNIQUE INDEX completion_check_chains_origin_turn ON completion_check_chains(session_id, origin_turn_id);--> statement-breakpoint
-CREATE INDEX completion_check_chains_open ON completion_check_chains(project_id, state) WHERE state <> 'reported';
+CREATE INDEX completion_check_chains_open ON completion_check_chains(project_id, state) WHERE state <> 'reported';--> statement-breakpoint
+CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(project_id) WHERE check_pgid IS NOT NULL;

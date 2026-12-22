@@ -821,13 +821,19 @@ impl ServerState {
                     dir.clone(),
                     Some(shutdown_tx.subscribe()),
                 );
-                crate::completion_checks::reconcile_on_boot(
-                    notify_db,
-                    &batch3_state,
-                    &batch4_state,
-                    dir,
-                )
-                .await;
+            }
+            if let Some(dir) = &data_dir {
+                let env = crate::completion_checks::CheckEnv {
+                    db: Arc::clone(notify_db),
+                    state: Arc::clone(&batch3_state),
+                    realtime: Arc::clone(&batch4_state),
+                    data_dir: dir.clone(),
+                };
+                if config.host_mode == HostMode::Normal {
+                    crate::completion_checks::reconcile_on_boot(&env).await;
+                } else {
+                    crate::completion_checks::spawn_boot_reconcile_when_normal(env);
+                }
             }
         }
         if config.legacy_upstream.is_none()

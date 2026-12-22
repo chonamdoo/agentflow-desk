@@ -11,13 +11,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
 use crate::client::{ReportedTestResult, validate_content_type};
-pub use crate::process_identity::{
-    OwnedProcessIdentity, OwnedReapOutcome, ReapOutcome, capture_owned_process_identity,
-    capture_process_identity, current_boot_id, is_process_group_alive, is_safe_child_pgid,
-    read_process_env_var, reap_owned_process_group_async, reap_verified_process_group_async,
-    verify_owned_process_identity, verify_process_identity,
-};
 use crate::process_identity::{PGID_POLL_INTERVAL, ProcessIdentity, signal_process_group};
+pub use crate::process_identity::{
+    ReapOutcome, RestartCheckIdentity, RestartReapOutcome, capture_leader_lstart,
+    capture_process_identity, capture_restart_check_identity, current_boot_id,
+    is_process_group_alive, is_safe_child_pgid, reap_restart_process_group_async,
+    reap_verified_process_group_async, verify_process_identity,
+};
 
 const CANCEL_REAP_GRACE: Duration = Duration::from_millis(400);
 const CANCEL_EXIT_WAIT: Duration = Duration::from_millis(1000);

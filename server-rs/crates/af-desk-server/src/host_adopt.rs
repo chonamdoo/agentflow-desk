@@ -2575,9 +2575,8 @@ fn sanitize_p45_tables(
              SET check_pgid = NULL,
                  check_boot_id = NULL,
                  check_leader_lstart = NULL,
-                 check_leader_exe = NULL,
-                 check_owner_marker = NULL,
-                 check_restore_generation = NULL",
+                 check_restore_generation = NULL,
+                 check_unverified_since = NULL",
             [],
         )
         .map_err(sqlite_stage_err)?;
@@ -4106,12 +4105,12 @@ mod tests {
                 pgid: 99999,
                 boot_id: "boot-old".to_string(),
                 leader_lstart: "Mon Jan 1 00:00:00 2026".to_string(),
-                leader_exe: "sh".to_string(),
-                owner_marker: "tok-1".to_string(),
                 restore_generation: String::new(),
             },
         )
         .expect("set identity");
+        db.mark_completion_check_unverified(&chain.id, Some("2026-01-01T00:00:00Z"))
+            .expect("mark unverified");
         drop(db);
 
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -4131,26 +4130,16 @@ mod tests {
             Option<String>,
             Option<String>,
             Option<String>,
-            Option<String>,
         ) = conn
             .query_row(
-                "SELECT check_pgid, check_boot_id, check_leader_lstart, check_leader_exe, \
-                        check_owner_marker, check_restore_generation \
+                "SELECT check_pgid, check_boot_id, check_leader_lstart, \
+                        check_restore_generation, check_unverified_since \
                  FROM completion_check_chains WHERE id = ?1",
                 [&chain.id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                },
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .expect("query identity");
-        assert_eq!(row, (None, None, None, None, None, None));
+        assert_eq!(row, (None, None, None, None, None));
         let _ = fs::remove_dir_all(&home);
     }
 }

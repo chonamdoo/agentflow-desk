@@ -343,6 +343,8 @@ pub async fn handle(
                     } else {
                         "non_owner"
                     };
+                    let set_kill_switch_true =
+                        body.get("killSwitch").and_then(Value::as_bool) == Some(true);
                     let res = run_db(ctx.db, move |db| {
                         let proj = db.update_project(&id, &body)?;
                         if let Some(Value::Object(ref map)) = audit_default_accounts {
@@ -364,6 +366,18 @@ pub async fn handle(
                         Ok(proj)
                     })
                     .await;
+                    if set_kill_switch_true
+                        && res.is_ok()
+                        && let Some(ref srv) = ctx.server_state
+                    {
+                        crate::completion_checks::abort_running_checks_if_stopped(
+                            ctx.db,
+                            &srv.batch3_state,
+                        )
+                        .await;
+                        crate::event_hub::sync_db_events_and_notify(ctx.db, &srv.batch4_state)
+                            .await;
+                    }
                     return Some(match res {
                         Ok(mut proj) => {
                             registry.public_id(&mut proj.id);

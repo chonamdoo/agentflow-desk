@@ -3478,6 +3478,14 @@ impl DeskDb {
                         params![sid, now],
                     )?;
                     finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
+                    crate::completion_checks::record_stop_for_session_on_conn(
+                        tx,
+                        &sid,
+                        crate::completion_checks::STOP_CANCEL,
+                        Some(crate::completion_checks::STOP_CANCEL),
+                        true,
+                        &now,
+                    )?;
                     tx.execute(
                         "UPDATE sessions SET status = 'idle', resume_token = NULL, updated_at = ?2 WHERE id = ?1",
                         params![sid, now],
@@ -3594,6 +3602,15 @@ impl DeskDb {
                         conflicts::check_initial_turn(tx, &sid, None, None)?;
                     }
                 }
+
+                crate::completion_checks::record_stop_for_session_on_conn(
+                    tx,
+                    &sid,
+                    crate::completion_checks::STOP_USER_MESSAGE,
+                    Some(crate::completion_checks::STOP_USER_MESSAGE),
+                    false,
+                    &now,
+                )?;
 
                 let (should_queue, interrupt_queued) = match act.as_str() {
                     "messages" => {
@@ -3826,14 +3843,6 @@ impl DeskDb {
                 if !should_queue || origin != TurnOrigin::Owner {
                     record_delivered_input(tx, &sid, &thread_id, &turn_id, &item_json)?;
                 }
-                crate::completion_checks::record_stop_for_session_on_conn(
-                    tx,
-                    &sid,
-                    crate::completion_checks::STOP_USER_MESSAGE,
-                    Some(crate::completion_checks::STOP_USER_MESSAGE),
-                    false,
-                    &now,
-                )?;
                 let updated_val = serialize_session_record_value(&updated)?;
                 let mut seq = append_event_on_conn(
                     tx,
@@ -3958,9 +3967,10 @@ impl DeskDb {
                       ORDER BY i.position ASC, i.rowid ASC LIMIT 1) \
                      FROM turns t \
                      WHERE t.session_id = ?1 AND t.status = 'queued' \
+                       AND COALESCE(t.kind, '') <> ?2 \
                      ORDER BY t.started_at ASC, t.rowid ASC \
                      LIMIT 1",
-                    [session_id],
+                    params![session_id, crate::completion_checks::COMPLETION_CHECK_TURN_KIND],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
@@ -4019,8 +4029,13 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let changed = tx.execute(
                     "UPDATE turns SET status = 'running' \
-                     WHERE session_id = ?1 AND id = ?2 AND status = 'queued'",
-                    params![sid, trid],
+                     WHERE session_id = ?1 AND id = ?2 AND status = 'queued' \
+                       AND COALESCE(kind, '') <> ?3",
+                    params![
+                        sid,
+                        trid,
+                        crate::completion_checks::COMPLETION_CHECK_TURN_KIND
+                    ],
                 )?;
                 if changed == 0 {
                     return Ok(false);

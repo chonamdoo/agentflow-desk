@@ -470,6 +470,15 @@ impl DeskDb {
                         "UPDATE projects SET kill_switch = ?1, updated_at = ?2 WHERE id = ?3",
                         params![i64::from(ks), now, pid],
                     )?;
+                    if ks {
+                        let _ = crate::completion_checks::record_stop_for_project_on_conn(
+                            tx,
+                            &pid,
+                            crate::completion_checks::STOP_PROJECT_PAUSED,
+                            Some(crate::completion_checks::STOP_PROJECT_PAUSED),
+                            &now,
+                        )?;
+                    }
                 }
                 if let Some(ncp) = no_comment_policy {
                     tx.execute(
@@ -2620,15 +2629,6 @@ impl DeskDb {
                      ON CONFLICT(project_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at",
                     params![pid, i64::from(enabled), now],
                 )?;
-                if !enabled {
-                    crate::completion_checks::record_stop_for_project_on_conn(
-                        tx,
-                        &pid,
-                        crate::completion_checks::STOP_PROJECT_PAUSED,
-                        Some(crate::completion_checks::STOP_PROJECT_PAUSED),
-                        &now,
-                    )?;
-                }
                 Ok(())
             })
         })?;

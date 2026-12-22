@@ -132,10 +132,11 @@ pub use channel_tickets::{
     IssueBotActionTicketInput,
 };
 pub use completion_checks::{
-    AutoTurnGate, BootReconcileReport, COMPLETION_CHECK_ITEM_KIND, COMPLETION_CHECK_MAX_RETURNS,
-    COMPLETION_CHECK_TURN_KIND, COMPLETION_CHECK_USAGE_ORIGIN, CompletionCheckChainRecord,
-    CompletionCheckFailureSummary, CompletionCheckLastResult, CompletionCheckPendingMeta,
-    CompletionCheckSetting, CompletionCheckUsageSummary, CreateCompletionCheckChainInput,
+    AutoTurnEnd, AutoTurnGate, BootReconcileReport, COMPLETION_CHECK_ITEM_KIND,
+    COMPLETION_CHECK_MAX_RETURNS, COMPLETION_CHECK_TURN_KIND, COMPLETION_CHECK_USAGE_ORIGIN,
+    CompletionCheckChainRecord, CompletionCheckClose, CompletionCheckFailureSummary,
+    CompletionCheckLastResult, CompletionCheckPendingMeta, CompletionCheckSetting,
+    CompletionCheckUsageSummary, CreateCompletionCheckChainInput, DETAIL_CHECK_GROUP_UNVERIFIED,
     DETAIL_ESTOP_ACTIVE, DETAIL_QUEUED_TURN_MISSING, DETAIL_UNATTENDED_WRITE_UNAVAILABLE,
     EnqueueRetryTurnInput, EnqueueRetryTurnOutcome, InterruptedCompletionCheck,
     QueuedAutoTurnRecovery, StoredCheckProcessIdentity, TryStartAutoTurnOutcome,

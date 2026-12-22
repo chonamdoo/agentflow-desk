@@ -8,13 +8,14 @@ use std::time::Duration;
 
 use af_desk_db::DeskDb;
 use af_desk_db::completion_checks::{
-    AutoTurnGate, COMPLETION_CHECK_MAX_RETURNS, CompletionCheckFailureSummary,
-    CreateCompletionCheckChainInput, DETAIL_ESTOP_ACTIVE, DETAIL_UNATTENDED_WRITE_UNAVAILABLE,
-    EnqueueRetryTurnInput, EnqueueRetryTurnOutcome, REASON_APPROVAL_REQUIRED, REASON_CHECK_ERROR,
-    REASON_LIMIT_REACHED, REASON_NO_PROGRESS, REASON_REMOTE_HOST, REASON_RETRY_UNAVAILABLE,
-    REASON_STOPPED, STATE_CHECK_PENDING, STATE_CHECK_RUNNING, STATUS_FAILED, STATUS_NOT_RUN,
-    STATUS_PASSED, STOP_APPROVAL_CHANGED, STOP_ESTOP, STOP_FEATURE_DISABLED, STOP_POLICY_DENIED,
-    STOP_PROJECT_PAUSED, STOP_PROVIDER_DISABLED, STOP_USAGE_LIMIT, STOP_USER_MESSAGE,
+    AutoTurnEnd, AutoTurnGate, COMPLETION_CHECK_MAX_RETURNS, CompletionCheckChainRecord,
+    CompletionCheckClose, CompletionCheckFailureSummary, CreateCompletionCheckChainInput,
+    DETAIL_ESTOP_ACTIVE, DETAIL_UNATTENDED_WRITE_UNAVAILABLE, EnqueueRetryTurnInput,
+    EnqueueRetryTurnOutcome, REASON_APPROVAL_REQUIRED, REASON_CHECK_ERROR, REASON_LIMIT_REACHED,
+    REASON_NO_PROGRESS, REASON_REMOTE_HOST, REASON_RETRY_UNAVAILABLE, REASON_STOPPED,
+    STATE_CHECK_PENDING, STATE_CHECK_RUNNING, STATE_RETRY_QUEUED, STATE_RETRY_RUNNING,
+    STATUS_NOT_RUN, STOP_APPROVAL_CHANGED, STOP_CANCEL, STOP_ESTOP, STOP_FEATURE_DISABLED,
+    STOP_POLICY_DENIED, STOP_PROJECT_PAUSED, STOP_PROVIDER_DISABLED, STOP_USAGE_LIMIT,
     StoredCheckProcessIdentity, TryStartAutoTurnOutcome, TryStartCheckOutcome, check_command_str,
     check_effective_timeout_sec, compute_commands_hash, read_project_completion_checks_setting,
 };
@@ -23,11 +24,11 @@ use af_desk_db::project_config::{CHECK_MAX_TIMEOUT_SEC, diagnose_project_config}
 use af_desk_db::settings::{
     is_direct_api_runtime_id, is_provider_disabled, read_disabled_providers, read_settings_json,
 };
-use af_desk_db::write::{new_uuid, sha256_lower_hex};
+use af_desk_db::write::sha256_lower_hex;
 use af_protocol::policy::{AutonomyLevel, ElevationGrant, PolicyDenyReason, StopInput};
 use af_qa_node::process_identity::{
-    OwnedProcessIdentity, OwnedReapOutcome, ProcessIdentity, capture_owned_process_identity,
-    reap_owned_process_group_async,
+    RestartCheckIdentity, RestartReapOutcome, capture_restart_check_identity,
+    reap_restart_process_group_async,
 };
 use af_redact::redact_sensitive_text_untruncated;
 use bytes::Bytes;
@@ -37,7 +38,6 @@ use hyper::Response;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
@@ -50,6 +50,7 @@ use crate::policy_shadow::{
     resolve_session_write_targets_on_db, seed_provider_policy_logged,
 };
 use crate::providers::SupportedProvider;
+use crate::providers::drivers::reap_child_process_group;
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::Batch2Context;
 use crate::routes_batch3::Batch3State;
@@ -57,10 +58,40 @@ use crate::routes_batch3::connectors_runtime::with_no_store;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
-pub const CHECK_OWNER_ENV_KEY: &str = "AFDESK_CHECK_OWNER";
 pub const MAX_FAILURE_LOG_TAIL_BYTES: usize = 8192;
 const REAP_GRACE_DURATION: Duration = Duration::from_secs(2);
+const START_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_LOG_READ_BYTES: u64 = 1024 * 1024;
 const ALLOWED_CHECK_ENV_VARS: [&str; 4] = ["PATH", "HOME", "LANG", "TMPDIR"];
+const DIFF_ARGS: [&str; 4] = ["diff", "--binary", "--no-ext-diff", "--no-textconv"];
+
+#[derive(Clone)]
+pub struct CheckEnv {
+    pub db: Arc<DeskDb>,
+    pub state: Arc<Batch3State>,
+    pub realtime: Arc<Batch4State>,
+    pub data_dir: PathBuf,
+}
+
+impl CheckEnv {
+    async fn publish(&self) {
+        sync_db_events_and_notify(&self.db, &self.realtime).await;
+    }
+
+    async fn wait_before_retry(&self) -> bool {
+        let Some(mut shutdown) = self.state.subscribe_shutdown() else {
+            tokio::time::sleep(START_RETRY_INTERVAL).await;
+            return true;
+        };
+        if *shutdown.borrow() {
+            return false;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(START_RETRY_INTERVAL) => true,
+            _ = shutdown.changed() => false,
+        }
+    }
+}
 
 pub fn is_class_b_off_value(val: Option<&str>) -> bool {
     val.is_some_and(|v| v.trim() == "1")
@@ -70,33 +101,27 @@ pub fn is_class_b_off() -> bool {
     is_class_b_off_value(std::env::var(CLASS_B_OFF_ENV).ok().as_deref())
 }
 
-fn stored_to_owned_identity(stored: &StoredCheckProcessIdentity) -> OwnedProcessIdentity {
-    OwnedProcessIdentity {
-        process: ProcessIdentity {
-            pgid: stored.pgid,
-            lstart: stored.leader_lstart.clone(),
-            exe: stored.leader_exe.clone(),
-            boot_id: stored.boot_id.clone(),
-        },
-        owner_marker: stored.owner_marker.clone(),
+fn stored_to_restart_identity(stored: &StoredCheckProcessIdentity) -> RestartCheckIdentity {
+    RestartCheckIdentity {
+        pgid: stored.pgid,
+        boot_id: stored.boot_id.clone(),
+        leader_lstart: stored.leader_lstart.clone(),
         restore_generation: stored.restore_generation.clone(),
     }
 }
 
-fn owned_to_stored_identity(owned: &OwnedProcessIdentity) -> StoredCheckProcessIdentity {
+fn restart_to_stored_identity(ident: &RestartCheckIdentity) -> StoredCheckProcessIdentity {
     StoredCheckProcessIdentity {
-        pgid: owned.process.pgid,
-        boot_id: owned.process.boot_id.clone(),
-        leader_lstart: owned.process.lstart.clone(),
-        leader_exe: owned.process.exe.clone(),
-        owner_marker: owned.owner_marker.clone(),
-        restore_generation: owned.restore_generation.clone(),
+        pgid: ident.pgid,
+        boot_id: ident.boot_id.clone(),
+        leader_lstart: ident.leader_lstart.clone(),
+        restore_generation: ident.restore_generation.clone(),
     }
 }
 
 struct ActiveCheckHandle {
-    identity: Option<OwnedProcessIdentity>,
     cancel_tx: Option<oneshot::Sender<()>>,
+    done_rx: Option<oneshot::Receiver<()>>,
 }
 
 #[derive(Default)]
@@ -136,28 +161,22 @@ impl CompletionCheckRuntime {
         self.capability_enabled.store(enabled, Ordering::Release);
     }
 
-    fn register_active_check(&self, chain_id: &str, cancel_tx: oneshot::Sender<()>) {
+    fn register_active_check(
+        &self,
+        chain_id: &str,
+        cancel_tx: oneshot::Sender<()>,
+        done_rx: oneshot::Receiver<()>,
+    ) {
         self.active_checks
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(
                 chain_id.to_string(),
                 ActiveCheckHandle {
-                    identity: None,
                     cancel_tx: Some(cancel_tx),
+                    done_rx: Some(done_rx),
                 },
             );
-    }
-
-    fn set_active_check_identity(&self, chain_id: &str, identity: OwnedProcessIdentity) {
-        if let Some(handle) = self
-            .active_checks
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get_mut(chain_id)
-        {
-            handle.identity = Some(identity);
-        }
     }
 
     fn unregister_active_check(&self, chain_id: &str) {
@@ -167,20 +186,20 @@ impl CompletionCheckRuntime {
             .remove(chain_id);
     }
 
-    fn take_stopped_handles(&self, chain_ids: &[String]) -> Vec<OwnedProcessIdentity> {
+    fn take_stopped_handles(&self, chain_ids: &[String]) -> Vec<oneshot::Receiver<()>> {
         let mut guard = self.active_checks.lock().unwrap_or_else(|p| p.into_inner());
-        let mut identities = Vec::new();
+        let mut waiters = Vec::new();
         for cid in chain_ids {
             if let Some(handle) = guard.get_mut(cid) {
                 if let Some(tx) = handle.cancel_tx.take() {
                     let _ = tx.send(());
                 }
-                if let Some(ident) = handle.identity.take() {
-                    identities.push(ident);
+                if let Some(rx) = handle.done_rx.take() {
+                    waiters.push(rx);
                 }
             }
         }
-        identities
+        waiters
     }
 
     fn active_chain_ids(&self) -> Vec<String> {
@@ -441,39 +460,58 @@ fn build_completion_checks_response(
     })
 }
 
-async fn reap_owned_identities(identities: Vec<OwnedProcessIdentity>, current_restore_gen: &str) {
-    for ident in identities {
-        let _ = reap_owned_process_group_async(
-            &ident,
-            CHECK_OWNER_ENV_KEY,
-            current_restore_gen,
-            REAP_GRACE_DURATION,
-        )
-        .await;
+async fn wait_for_reaped_checks(waiters: Vec<oneshot::Receiver<()>>) {
+    for rx in waiters {
+        let _ = tokio::time::timeout(REAP_GRACE_DURATION + Duration::from_secs(2), rx).await;
     }
 }
 
-pub async fn reap_stored_identities(
+fn unverified_deadline_expired(unverified_since: Option<&str>) -> bool {
+    let Some(raw) = unverified_since else {
+        return false;
+    };
+    let Ok(started) = chrono::DateTime::parse_from_rfc3339(raw) else {
+        return false;
+    };
+    let elapsed_secs = chrono::Utc::now()
+        .signed_duration_since(started.with_timezone(&chrono::Utc))
+        .num_seconds();
+    elapsed_secs >= CHECK_MAX_TIMEOUT_SEC as i64
+}
+
+pub async fn reconcile_orphan_check_chain(
     db: &Arc<DeskDb>,
-    identities: Vec<StoredCheckProcessIdentity>,
-) -> Vec<OwnedReapOutcome> {
-    if identities.is_empty() {
-        return Vec::new();
+    chain: &CompletionCheckChainRecord,
+    current_restore_gen: &str,
+) -> RestartReapOutcome {
+    let Some(stored) = chain.stored_process_identity() else {
+        let _ = db.reset_orphan_check_to_pending(&chain.id);
+        return RestartReapOutcome::AlreadyGone;
+    };
+    let ident = stored_to_restart_identity(&stored);
+    let outcome =
+        reap_restart_process_group_async(&ident, current_restore_gen, REAP_GRACE_DURATION).await;
+    match outcome {
+        RestartReapOutcome::Reaped
+        | RestartReapOutcome::AlreadyGone
+        | RestartReapOutcome::ClearMismatch => {
+            let _ = db.reset_orphan_check_to_pending(&chain.id);
+        }
+        RestartReapOutcome::UnprovableAlive => {
+            let updated = db
+                .mark_completion_check_unverified(&chain.id, None)
+                .ok()
+                .flatten();
+            let since = updated
+                .as_ref()
+                .and_then(|c| c.check_unverified_since.as_deref())
+                .or(chain.check_unverified_since.as_deref());
+            if unverified_deadline_expired(since) {
+                let _ = db.expire_unverified_project_chains(&chain.project_id);
+            }
+        }
     }
-    let current_gen = db.read_post_restore_generation().unwrap_or_default();
-    let mut outcomes = Vec::with_capacity(identities.len());
-    for stored in identities {
-        let owned = stored_to_owned_identity(&stored);
-        let outcome = reap_owned_process_group_async(
-            &owned,
-            CHECK_OWNER_ENV_KEY,
-            &current_gen,
-            REAP_GRACE_DURATION,
-        )
-        .await;
-        outcomes.push(outcome);
-    }
-    outcomes
+    outcome
 }
 
 async fn handle_interrupted_checks(
@@ -484,20 +522,14 @@ async fn handle_interrupted_checks(
         return;
     }
     let ids: Vec<String> = interrupted.iter().map(|i| i.chain_id.clone()).collect();
-    let mut owned_identities: Vec<OwnedProcessIdentity> = interrupted
-        .into_iter()
-        .filter_map(|i| i.identity.as_ref().map(stored_to_owned_identity))
-        .collect();
-    let current_gen = ctx.db.read_post_restore_generation().unwrap_or_default();
     if let Some(ref srv) = ctx.server_state {
-        owned_identities.extend(
-            srv.batch3_state
-                .completion_checks
-                .take_stopped_handles(&ids),
-        );
+        let waiters = srv
+            .batch3_state
+            .completion_checks
+            .take_stopped_handles(&ids);
+        wait_for_reaped_checks(waiters).await;
         sync_db_events_and_notify(ctx.db, &srv.batch4_state).await;
     }
-    reap_owned_identities(owned_identities, &current_gen).await;
 }
 
 pub async fn handle(
@@ -752,9 +784,8 @@ pub async fn abort_running_checks_if_stopped(db: &Arc<DeskDb>, state: &Batch3Sta
     .await
     .unwrap_or_default();
     if !stopped_ids.is_empty() {
-        let current_gen = db.read_post_restore_generation().unwrap_or_default();
-        let identities = state.completion_checks.take_stopped_handles(&stopped_ids);
-        reap_owned_identities(identities, &current_gen).await;
+        let waiters = state.completion_checks.take_stopped_handles(&stopped_ids);
+        wait_for_reaped_checks(waiters).await;
     }
 }
 
@@ -781,7 +812,7 @@ pub async fn compute_code_fingerprint(cwd: &Path) -> Result<String, String> {
         hasher.update(b"HEAD:");
         hasher.update(head.stdout.trim_ascii());
         hasher.update(b"\0");
-        let diff = git_output(cwd, &["diff", "--binary", "HEAD"]).await?;
+        let diff = git_output(cwd, &[&DIFF_ARGS[..], &["HEAD"]].concat()).await?;
         if !diff.status.success() {
             return Err("git diff --binary HEAD failed".to_string());
         }
@@ -792,12 +823,12 @@ pub async fn compute_code_fingerprint(cwd: &Path) -> Result<String, String> {
         hasher.update(b"HEAD:UNBORN\0");
         hasher.update(b"DIFF_CACHED:");
         hasher.update(
-            &git_output(cwd, &["diff", "--binary", "--cached"])
+            &git_output(cwd, &[&DIFF_ARGS[..], &["--cached"]].concat())
                 .await?
                 .stdout,
         );
         hasher.update(b"\0DIFF_WORK:");
-        hasher.update(&git_output(cwd, &["diff", "--binary"]).await?.stdout);
+        hasher.update(&git_output(cwd, &DIFF_ARGS).await?.stdout);
         hasher.update(b"\0");
     }
     let untracked = git_output(cwd, &["ls-files", "--others", "--exclude-standard", "-z"]).await?;
@@ -841,7 +872,7 @@ pub async fn on_turn_start(
     data_dir: &Path,
     session: &SessionRecord,
     cwd: &Path,
-) -> Option<String> {
+) -> Option<Result<String, String>> {
     if !is_feature_enabled(state) || !is_eligible_coding_session(session) {
         return None;
     }
@@ -856,7 +887,11 @@ pub async fn on_turn_start(
     {
         return None;
     }
-    compute_code_fingerprint(cwd).await.ok()
+    let project = db.get_project(pid).ok()?;
+    if is_remote_project(&project) {
+        return Some(Err("remote project has no local work tree".to_string()));
+    }
+    Some(compute_code_fingerprint(cwd).await)
 }
 
 enum StartDecision {
@@ -885,11 +920,7 @@ fn check_start_decision(
         Ok((estop_now, _, epoch_now)) if !estop_now && epoch_now == expected_estop_epoch => {}
         _ => return StartDecision::Stop(STOP_ESTOP, DETAIL_ESTOP_ACTIVE),
     }
-    if project.kill_switch
-        || db
-            .automation_project_pause_for_target(None, &project.id)
-            .unwrap_or(true)
-    {
+    if project.kill_switch {
         return StartDecision::Stop(STOP_PROJECT_PAUSED, STOP_PROJECT_PAUSED);
     }
     let settings = read_settings_json(data_dir);
@@ -989,11 +1020,6 @@ fn evaluate_auto_turn_decision(ctx: PolicyCheckCtx<'_>) -> StartDecision {
     let write_targets = resolve_session_write_targets_on_db(ctx.db, ctx.session, &autonomy);
     let (estop_now, _, epoch_now) = ctx.db.get_estop_state().unwrap_or((true, 0, -1));
     let estop_fenced = estop_now || epoch_now != ctx.expected_estop_epoch;
-    let project_paused = ctx.project.kill_switch
-        || ctx
-            .db
-            .automation_project_pause_for_target(None, &ctx.project.id)
-            .unwrap_or(true);
     let contract = provider_contract_input_on_db(
         ctx.db,
         &ctx.session.provider,
@@ -1004,7 +1030,7 @@ fn evaluate_auto_turn_decision(ctx: PolicyCheckCtx<'_>) -> StartDecision {
             host_mode: ctx.state.current_host_mode(),
             estop: estop_fenced,
             scope_paused: false,
-            project_paused,
+            project_paused: ctx.project.kill_switch,
         },
         provider_contract: contract,
         data_dir: ctx.data_dir,
@@ -1035,11 +1061,11 @@ fn evaluate_auto_turn_decision(ctx: PolicyCheckCtx<'_>) -> StartDecision {
     }
 }
 
-fn current_effective_autonomy_for_chain(
+fn effective_session_autonomy(
     db: &DeskDb,
     data_dir: &Path,
     session: &SessionRecord,
-    origin_grant: ElevationGrant,
+    provenance: TurnProvenance,
 ) -> AutonomyLevel {
     let settings = read_settings_json(data_dir);
     let raw = crate::session_runner::resolve_raw_session_autonomy_on_db(db, &settings, session);
@@ -1049,7 +1075,7 @@ fn current_effective_autonomy_for_chain(
         session,
         &raw,
         session.model.as_deref(),
-        Some(TurnProvenance::unattended(origin_grant)),
+        Some(provenance),
     );
     af_protocol::policy::effective_autonomy(&input).0
 }
@@ -1064,21 +1090,22 @@ pub struct TurnCompletedContext<'a> {
     pub turn_id: &'a str,
     pub provenance: TurnProvenance,
     pub cwd: &'a Path,
-    pub start_fingerprint: Option<String>,
+    pub start_fingerprint: Option<Result<String, String>>,
 }
 
 pub async fn on_turn_completed(ctx: TurnCompletedContext<'_>) {
     if ctx
         .db
         .is_completion_check_turn(&ctx.session.id, ctx.turn_id)
-        .unwrap_or(false)
+        .unwrap_or(true)
+        || !is_feature_enabled(ctx.state)
+        || !is_eligible_coding_session(ctx.session)
     {
-        handle_auto_turn_completed(ctx).await;
         return;
     }
-    if !is_feature_enabled(ctx.state) || !is_eligible_coding_session(ctx.session) {
+    let Some(start_fingerprint) = ctx.start_fingerprint else {
         return;
-    }
+    };
     let Some(project_id) = ctx.session.project_id.clone() else {
         return;
     };
@@ -1095,62 +1122,36 @@ pub async fn on_turn_completed(ctx: TurnCompletedContext<'_>) {
     let Ok(project) = ctx.db.get_project(&project_id) else {
         return;
     };
-    let origin_autonomy = current_effective_autonomy_for_chain(
-        ctx.db,
-        ctx.data_dir,
-        ctx.session,
-        ctx.provenance.grant,
-    );
+    let origin_autonomy =
+        effective_session_autonomy(ctx.db, ctx.data_dir, ctx.session, ctx.provenance);
+    if origin_autonomy == AutonomyLevel::ReadOnly {
+        return;
+    }
     let origin_grant_str = elevation_grant_as_str(ctx.provenance.grant);
     let origin_autonomy_str = origin_autonomy.as_str();
 
-    let end_fp_res = compute_code_fingerprint(ctx.cwd).await;
-    let (changed, end_fp) = match (ctx.start_fingerprint.as_deref(), end_fp_res) {
-        (Some(start_fp), Ok(end_fp)) => (start_fp != end_fp, Some(end_fp)),
-        (_, Err(_)) => {
-            let hash = setting.approved_hash.clone().unwrap_or_default();
-            let _ = ctx
-                .db
-                .create_completion_check_chain(CreateCompletionCheckChainInput {
-                    project_id: &project_id,
-                    session_id: &ctx.session.id,
-                    origin_turn_id: ctx.turn_id,
-                    origin_thread_id: ctx.thread_id,
-                    commands_hash: &hash,
-                    code_fingerprint: None,
-                    origin_elevation_grant: origin_grant_str,
-                    origin_autonomy: origin_autonomy_str,
-                    initial_close: Some((STATUS_NOT_RUN, REASON_CHECK_ERROR, None, None)),
-                });
-            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-            return;
-        }
-        (None, Ok(_)) => return,
+    let end_fp = match start_fingerprint {
+        Err(_) => None,
+        Ok(start_fp) => match compute_code_fingerprint(ctx.cwd).await {
+            Ok(end_fp) if end_fp == start_fp => return,
+            Ok(end_fp) => Some(end_fp),
+            Err(_) => None,
+        },
     };
-    if !changed {
-        return;
-    }
     let eval = evaluate_project_checks_config(&project);
     let current_hash = eval
         .current_hash
         .clone()
         .or_else(|| setting.approved_hash.clone())
         .unwrap_or_default();
-    let initial_close = if is_remote_project(&project) {
-        Some((STATUS_NOT_RUN, REASON_REMOTE_HOST, None, None))
-    } else if ctx.db.get_estop_state().map_or(true, |(e, _, _)| e) {
+    let initial_close = if ctx.db.get_estop_state().map_or(true, |(e, _, _)| e) {
         Some((
             STATUS_NOT_RUN,
             REASON_STOPPED,
             Some(STOP_ESTOP),
             Some(DETAIL_ESTOP_ACTIVE),
         ))
-    } else if project.kill_switch
-        || ctx
-            .db
-            .automation_project_pause_for_target(None, &project.id)
-            .unwrap_or(true)
-    {
+    } else if project.kill_switch {
         Some((
             STATUS_NOT_RUN,
             REASON_STOPPED,
@@ -1167,10 +1168,14 @@ pub async fn on_turn_completed(ctx: TurnCompletedContext<'_>) {
             Some(STOP_PROVIDER_DISABLED),
             Some(STOP_PROVIDER_DISABLED),
         ))
+    } else if is_remote_project(&project) {
+        Some((STATUS_NOT_RUN, REASON_REMOTE_HOST, None, None))
     } else if eval.current_hash.is_none()
         || setting.approved_hash.as_deref() != eval.current_hash.as_deref()
     {
         Some((STATUS_NOT_RUN, REASON_APPROVAL_REQUIRED, None, None))
+    } else if end_fp.is_none() {
+        Some((STATUS_NOT_RUN, REASON_CHECK_ERROR, None, None))
     } else {
         None
     };
@@ -1193,68 +1198,129 @@ pub async fn on_turn_completed(ctx: TurnCompletedContext<'_>) {
     };
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
     if chain.state == STATE_CHECK_PENDING {
-        spawn_check_runner(
-            Arc::clone(ctx.db),
-            Arc::clone(ctx.state),
-            Arc::clone(ctx.realtime),
-            ctx.data_dir.to_path_buf(),
-            chain.id,
-            ctx.cwd.to_path_buf(),
-        );
+        let env = CheckEnv {
+            db: Arc::clone(ctx.db),
+            state: Arc::clone(ctx.state),
+            realtime: Arc::clone(ctx.realtime),
+            data_dir: ctx.data_dir.to_path_buf(),
+        };
+        tokio::spawn(run_check_chain(env, chain.id, ctx.cwd.to_path_buf()));
     }
 }
 
-async fn handle_auto_turn_completed(ctx: TurnCompletedContext<'_>) {
-    let Ok(Some(chain)) = ctx
+struct AutoTurnRun {
+    env: CheckEnv,
+    session_id: String,
+    thread_id: String,
+    turn_id: String,
+    cwd: Option<PathBuf>,
+    start_fingerprint: Option<String>,
+}
+
+pub struct AutoTurnEndGuard(Option<AutoTurnRun>);
+
+impl AutoTurnEndGuard {
+    pub fn for_turn(env: CheckEnv, session_id: &str, thread_id: &str, turn_id: &str) -> Self {
+        let is_auto_turn = env
+            .db
+            .is_completion_check_turn(session_id, turn_id)
+            .unwrap_or(false);
+        Self(is_auto_turn.then(|| AutoTurnRun {
+            env,
+            session_id: session_id.to_string(),
+            thread_id: thread_id.to_string(),
+            turn_id: turn_id.to_string(),
+            cwd: None,
+            start_fingerprint: None,
+        }))
+    }
+
+    pub fn is_auto_turn(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn record_start(&mut self, cwd: &Path, fingerprint: Option<&Result<String, String>>) {
+        if let Some(run) = self.0.as_mut() {
+            run.cwd = Some(cwd.to_path_buf());
+            run.start_fingerprint = fingerprint.and_then(|fp| fp.as_ref().ok()).cloned();
+        }
+    }
+}
+
+impl Drop for AutoTurnEndGuard {
+    fn drop(&mut self) {
+        if let Some(run) = self.0.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(settle_auto_turn(run));
+        }
+    }
+}
+
+async fn settle_auto_turn(run: AutoTurnRun) {
+    let env = run.env;
+    let session_lock = env.state.session_lock(&run.session_id);
+    let session_guard = session_lock.lock().await;
+    let Ok(Some(chain)) = env
         .db
-        .get_open_completion_check_chain_for_auto_turn(&ctx.session.id, ctx.turn_id)
+        .get_open_completion_check_chain_for_auto_turn(&run.session_id, &run.turn_id)
     else {
         return;
     };
-    let external_stop = if ctx
-        .db
-        .has_queued_user_turn(&ctx.session.id)
-        .unwrap_or(false)
-    {
-        Some((STOP_USER_MESSAGE, Some(STOP_USER_MESSAGE)))
-    } else if ctx
-        .db
-        .get_project(&chain.project_id)
-        .map_or(true, |p| p.kill_switch)
-        || ctx
-            .db
-            .automation_project_pause_for_target(None, &chain.project_id)
-            .unwrap_or(true)
-    {
-        Some((STOP_PROJECT_PAUSED, Some(STOP_PROJECT_PAUSED)))
-    } else {
-        None
+    if chain.state != STATE_RETRY_RUNNING {
+        drop(session_guard);
+        if env.wait_before_retry().await {
+            wake_auto_turn(env, chain.id).await;
+        }
+        return;
+    }
+    let (Ok(session), Ok(project)) = (
+        env.db.get_session(&chain.session_id),
+        env.db.get_project(&chain.project_id),
+    ) else {
+        let _ = env.db.close_completion_check_missing_reference(&chain.id);
+        env.publish().await;
+        return;
     };
-    let end_fp = compute_code_fingerprint(ctx.cwd).await.ok();
-    let changed = match (ctx.start_fingerprint.as_deref(), end_fp.as_deref()) {
-        (Some(s), Some(e)) => s != e,
-        _ => false,
+    let cwd = match run.cwd {
+        Some(cwd) => Ok(cwd),
+        None => session_work_dir(&env, &session).await,
     };
-    let updated = ctx.db.finish_completion_check_auto_turn(
-        &chain.id,
-        changed,
-        end_fp.as_deref(),
-        external_stop,
-        ctx.thread_id,
-    );
-    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+    let end_fingerprint = match &cwd {
+        Ok(cwd) => compute_code_fingerprint(cwd).await,
+        Err(err) => Err(err.clone()),
+    };
+    let baseline = run
+        .start_fingerprint
+        .or_else(|| chain.last_return_code_fingerprint.clone());
+    let end = match (&baseline, &end_fingerprint) {
+        (Some(before), Ok(after)) if before == after => AutoTurnEnd::Unchanged,
+        (Some(_), Ok(after)) => AutoTurnEnd::Changed {
+            code_fingerprint: after,
+        },
+        _ => AutoTurnEnd::FingerprintUnavailable,
+    };
+    let external_stop = project
+        .kill_switch
+        .then_some((STOP_PROJECT_PAUSED, Some(STOP_PROJECT_PAUSED)));
+    let updated =
+        env.db
+            .finish_completion_check_auto_turn(&chain.id, end, external_stop, &run.thread_id);
+    env.publish().await;
+    drop(session_guard);
     if let Ok(Some(fresh)) = updated
         && fresh.state == STATE_CHECK_PENDING
+        && let Ok(cwd) = cwd
     {
-        spawn_check_runner(
-            Arc::clone(ctx.db),
-            Arc::clone(ctx.state),
-            Arc::clone(ctx.realtime),
-            ctx.data_dir.to_path_buf(),
-            fresh.id,
-            ctx.cwd.to_path_buf(),
-        );
+        run_check_chain(env, fresh.id, cwd).await;
     }
+}
+
+async fn session_work_dir(env: &CheckEnv, session: &SessionRecord) -> Result<PathBuf, String> {
+    crate::session_runner::resolve_effective_session_cwd(&env.db, &env.data_dir, session)
+        .await
+        .map(PathBuf::from)
+        .map_err(|(_, message)| message)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1284,20 +1350,13 @@ pub async fn before_auto_turn_start(
         return AutoTurnStartDecision::Denied;
     };
     let Ok(project) = db.get_project(&chain.project_id) else {
-        let _ = db.try_start_completion_check_auto_turn(
-            &chain.id,
-            turn_id,
-            AutoTurnGate::Stop {
-                stopped_by: STOP_POLICY_DENIED,
-                stop_detail: Some("project_not_found"),
-            },
-        );
+        let _ = db.close_completion_check_missing_reference(&chain.id);
         sync_db_events_and_notify(db, realtime).await;
         return AutoTurnStartDecision::Denied;
     };
     let origin_grant = parse_elevation_grant_fail_closed(&chain.origin_elevation_grant);
     let origin_autonomy = parse_autonomy_level_fail_closed(&chain.origin_autonomy);
-    let gate = match evaluate_auto_turn_decision(PolicyCheckCtx {
+    let decision = evaluate_auto_turn_decision(PolicyCheckCtx {
         db,
         state,
         data_dir,
@@ -1308,14 +1367,9 @@ pub async fn before_auto_turn_start(
         origin_grant,
         origin_autonomy,
         current_grant: provenance.grant,
-    }) {
-        StartDecision::Allow => AutoTurnGate::Allow,
-        StartDecision::WaitBootHold => return AutoTurnStartDecision::Denied,
-        StartDecision::Stop(sb, sd) => AutoTurnGate::Stop {
-            stopped_by: sb,
-            stop_detail: Some(sd),
-        },
-        StartDecision::RetryUnavailable(sd) => AutoTurnGate::RetryUnavailable { stop_detail: sd },
+    });
+    let Some(gate) = auto_turn_gate(decision) else {
+        return AutoTurnStartDecision::Denied;
     };
     match db.try_start_completion_check_auto_turn(&chain.id, turn_id, gate) {
         Ok(TryStartAutoTurnOutcome::Started { .. }) => {
@@ -1327,19 +1381,6 @@ pub async fn before_auto_turn_start(
             AutoTurnStartDecision::Denied
         }
     }
-}
-
-fn spawn_check_runner(
-    db: Arc<DeskDb>,
-    state: Arc<Batch3State>,
-    realtime: Arc<Batch4State>,
-    data_dir: PathBuf,
-    chain_id: String,
-    cwd: PathBuf,
-) {
-    tokio::spawn(async move {
-        run_check_chain(db, state, realtime, data_dir, chain_id, cwd).await;
-    });
 }
 
 fn safe_log_segment(raw: &str) -> String {
@@ -1354,55 +1395,83 @@ fn safe_log_segment(raw: &str) -> String {
         .collect()
 }
 
-struct CommandExecResult {
-    exit_code: Option<i32>,
-    timed_out: bool,
-    cancelled: bool,
-    spawn_error: bool,
-    raw_output: String,
+enum CommandOutcome {
+    Exited {
+        exit_code: Option<i32>,
+        timed_out: bool,
+        log: String,
+    },
+    Stopped,
+    LaunchFailed,
 }
 
 struct CheckCommandSpec<'a> {
-    chain_id: &'a str,
-    session_id: &'a str,
+    chain: &'a CompletionCheckChainRecord,
     index: usize,
     command: &'a str,
     timeout_sec: u64,
     cwd: &'a Path,
-    data_dir: &'a Path,
 }
 
-fn select_check_shell(command: &str) -> (&'static str, String) {
-    #[cfg(target_os = "macos")]
+struct CheckSignals {
+    cancel_rx: oneshot::Receiver<()>,
+    estop_rx: tokio::sync::watch::Receiver<u64>,
+}
+
+fn create_check_log(
+    data_dir: &Path,
+    chain: &CompletionCheckChainRecord,
+    index: usize,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let dir = data_dir
+        .join("completion_check_logs")
+        .join(safe_log_segment(&chain.session_id));
+    let mut dir_builder = std::fs::DirBuilder::new();
+    dir_builder.recursive(true);
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
     {
-        for candidate in ["/opt/homebrew/bin/bash", "/usr/local/bin/bash"] {
-            if Path::new(candidate).is_file() {
-                return (
-                    candidate,
-                    format!("{command}\n__af_cc_rc=$?\nexit $__af_cc_rc"),
-                );
-            }
-        }
+        std::os::unix::fs::DirBuilderExt::mode(&mut dir_builder, 0o700);
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     }
-    ("/bin/sh", command.to_string())
+    dir_builder.create(&dir)?;
+    let path = dir.join(format!(
+        "{}-r{}-check-{index}.log",
+        safe_log_segment(&chain.id),
+        chain.returned_count
+    ));
+    let file = options.open(&path)?;
+    Ok((path, file))
 }
 
-pub fn build_check_command(
-    command: &str,
-    cwd: &Path,
-    owner_marker: &str,
-) -> tokio::process::Command {
-    let (shell, script) = select_check_shell(command);
-    let mut cmd = tokio::process::Command::new(shell);
+fn read_check_log_tail(path: &Path) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(MAX_LOG_READ_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_LOG_READ_BYTES).read_to_end(&mut bytes)?;
+    if start > 0 {
+        let first_full_line = bytes
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |pos| pos + 1);
+        bytes.drain(..first_full_line);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub fn build_check_command(command: &str, cwd: &Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("/bin/sh");
     cmd.arg("-c")
-        .arg(script)
+        .arg(command)
         .current_dir(cwd)
         .env_clear()
         .env("CI", "1")
-        .env(CHECK_OWNER_ENV_KEY, owner_marker)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     for key in ALLOWED_CHECK_ENV_VARS {
         if let Some(val) = std::env::var_os(key) {
             cmd.env(key, val);
@@ -1414,557 +1483,563 @@ pub fn build_check_command(
 }
 
 async fn run_single_check_command(
-    db: &Arc<DeskDb>,
-    state: &Arc<Batch3State>,
+    env: &CheckEnv,
     spec: CheckCommandSpec<'_>,
-    cancel_rx: &mut oneshot::Receiver<()>,
-    estop_rx: &mut tokio::sync::watch::Receiver<u64>,
-) -> CommandExecResult {
+    signals: &mut CheckSignals,
+) -> CommandOutcome {
     if !spec.cwd.is_dir() {
-        return CommandExecResult {
-            exit_code: None,
-            timed_out: false,
-            cancelled: false,
-            spawn_error: true,
-            raw_output: String::new(),
-        };
+        return CommandOutcome::LaunchFailed;
     }
-    let owner_marker = new_uuid();
-    let restore_gen = db.read_post_restore_generation().unwrap_or_default();
-    let mut cmd = build_check_command(spec.command, spec.cwd, &owner_marker);
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(_) => {
-            return CommandExecResult {
-                exit_code: None,
-                timed_out: false,
-                cancelled: false,
-                spawn_error: true,
-                raw_output: String::new(),
-            };
-        }
+    let Ok(restore_generation) = env.db.read_post_restore_generation() else {
+        return CommandOutcome::LaunchFailed;
     };
-    let pgid = child.id().unwrap_or(0);
-    let owned_opt =
-        capture_owned_process_identity(pgid, CHECK_OWNER_ENV_KEY, &owner_marker, &restore_gen);
-    let (owned, stored_ok, early_exit) = match owned_opt {
-        Some(owned) => {
-            let stored = owned_to_stored_identity(&owned);
-            let ok = db
-                .set_completion_check_identity(spec.chain_id, &stored)
+    let Ok((log_path, log_file)) = create_check_log(&env.data_dir, spec.chain, spec.index) else {
+        return CommandOutcome::LaunchFailed;
+    };
+    let Ok(log_file_for_stderr) = log_file.try_clone() else {
+        return CommandOutcome::LaunchFailed;
+    };
+    let mut cmd = build_check_command(spec.command, spec.cwd);
+    cmd.stdout(log_file).stderr(log_file_for_stderr);
+    let Ok(mut child) = cmd.spawn() else {
+        return CommandOutcome::LaunchFailed;
+    };
+    drop(cmd);
+    let Some(pgid) = child.id() else {
+        return CommandOutcome::LaunchFailed;
+    };
+    let identity = tokio::task::spawn_blocking(move || {
+        capture_restart_check_identity(pgid, &restore_generation)
+    })
+    .await
+    .ok()
+    .flatten();
+    let early_exit = match identity {
+        Some(identity) => {
+            let stored = env
+                .db
+                .set_completion_check_identity(
+                    &spec.chain.id,
+                    &restart_to_stored_identity(&identity),
+                )
                 .unwrap_or(false);
-            (Some(owned), ok, None)
+            if !stored {
+                reap_live_check(&mut child, pgid).await;
+                return CommandOutcome::Stopped;
+            }
+            None
         }
         None => match child.try_wait() {
-            Ok(Some(status)) => (None, true, Some(status)),
+            Ok(Some(status)) => Some(status),
             _ => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return CommandExecResult {
-                    exit_code: None,
-                    timed_out: false,
-                    cancelled: false,
-                    spawn_error: true,
-                    raw_output: String::new(),
-                };
+                reap_live_check(&mut child, pgid).await;
+                return CommandOutcome::LaunchFailed;
             }
         },
     };
-    if let Some(ref owned) = owned {
-        if !stored_ok {
-            let _ = reap_owned_process_group_async(
-                owned,
-                CHECK_OWNER_ENV_KEY,
-                &restore_gen,
-                REAP_GRACE_DURATION,
-            )
-            .await;
-            let _ = child.wait().await;
-            return CommandExecResult {
-                exit_code: None,
-                timed_out: false,
-                cancelled: true,
-                spawn_error: false,
-                raw_output: String::new(),
-            };
-        }
-        state
-            .completion_checks
-            .set_active_check_identity(spec.chain_id, owned.clone());
-    }
 
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let out_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stdout.take() {
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await;
-        }
-        buf
-    });
-    let err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stderr.take() {
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await;
-        }
-        buf
-    });
-
-    let effective_timeout = Duration::from_secs(spec.timeout_sec.clamp(1, CHECK_MAX_TIMEOUT_SEC));
+    let timeout = Duration::from_secs(spec.timeout_sec.clamp(1, CHECK_MAX_TIMEOUT_SEC));
     let mut timed_out = false;
-    let mut cancelled = false;
-    let exit_status = if let Some(status) = early_exit {
-        Some(status)
-    } else if let Some(ref owned) = owned {
-        tokio::select! {
-            res = child.wait() => res.ok(),
-            _ = tokio::time::sleep(effective_timeout) => {
-                timed_out = true;
-                let _ = reap_owned_process_group_async(
-                    owned,
-                    CHECK_OWNER_ENV_KEY,
-                    &restore_gen,
-                    REAP_GRACE_DURATION,
-                ).await;
-                let _ = child.wait().await;
-                None
-            }
-            _ = &mut *cancel_rx => {
-                cancelled = true;
-                let _ = reap_owned_process_group_async(
-                    owned,
-                    CHECK_OWNER_ENV_KEY,
-                    &restore_gen,
-                    REAP_GRACE_DURATION,
-                ).await;
-                let _ = child.wait().await;
-                None
-            }
-            _ = estop_rx.changed() => {
-                cancelled = true;
-                let _ = reap_owned_process_group_async(
-                    owned,
-                    CHECK_OWNER_ENV_KEY,
-                    &restore_gen,
-                    REAP_GRACE_DURATION,
-                ).await;
-                let _ = child.wait().await;
-                None
-            }
-        }
+    let exit_status = if early_exit.is_some() {
+        reap_child_process_group(Some(pgid), REAP_GRACE_DURATION).await;
+        early_exit
     } else {
-        None
-    };
-    if owned.is_some() {
-        let _ = db.clear_completion_check_identity(spec.chain_id);
-    }
-
-    if cancelled {
-        out_task.abort();
-        err_task.abort();
-        return CommandExecResult {
-            exit_code: None,
-            timed_out: false,
-            cancelled: true,
-            spawn_error: false,
-            raw_output: String::new(),
+        let mut stopped = false;
+        let exited = tokio::select! {
+            res = child.wait() => res.ok(),
+            _ = tokio::time::sleep(timeout) => {
+                timed_out = true;
+                None
+            }
+            _ = &mut signals.cancel_rx => {
+                stopped = true;
+                None
+            }
+            _ = signals.estop_rx.changed() => {
+                stopped = true;
+                None
+            }
         };
-    }
-
-    let out_bytes = out_task.await.unwrap_or_default();
-    let err_bytes = err_task.await.unwrap_or_default();
-    let mut combined = Vec::with_capacity(out_bytes.len() + err_bytes.len());
-    combined.extend_from_slice(&out_bytes);
-    combined.extend_from_slice(&err_bytes);
-
-    let log_dir = spec
-        .data_dir
-        .join("completion_check_logs")
-        .join(safe_log_segment(spec.session_id));
-    if tokio::fs::create_dir_all(&log_dir).await.is_ok() {
-        let log_path = log_dir.join(format!(
-            "{}-check-{}.log",
-            safe_log_segment(spec.chain_id),
-            spec.index
-        ));
-        if let Ok(mut file) = tokio::fs::File::create(&log_path).await {
-            let _ = file.write_all(&combined).await;
+        reap_live_check(&mut child, pgid).await;
+        if stopped {
+            return CommandOutcome::Stopped;
         }
-    }
-
-    CommandExecResult {
-        exit_code: exit_status.and_then(|s| s.code()),
+        let _ = env.db.clear_completion_check_identity(&spec.chain.id);
+        exited
+    };
+    let log = tokio::task::spawn_blocking(move || read_check_log_tail(&log_path))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    CommandOutcome::Exited {
+        exit_code: exit_status.and_then(|status| status.code()),
         timed_out,
-        cancelled: false,
-        spawn_error: false,
-        raw_output: String::from_utf8_lossy(&combined).into_owned(),
+        log,
     }
 }
 
-async fn run_check_chain(
-    db: Arc<DeskDb>,
-    state: Arc<Batch3State>,
-    realtime: Arc<Batch4State>,
-    data_dir: PathBuf,
-    chain_id: String,
-    cwd: PathBuf,
-) {
-    let Ok(Some(initial_chain)) = db.get_completion_check_chain(&chain_id) else {
-        return;
-    };
-    if initial_chain.state != STATE_CHECK_PENDING {
-        return;
-    }
-    let project_lock = state
-        .completion_checks
-        .project_lock(&initial_chain.project_id);
-    let _project_guard = project_lock.lock().await;
+async fn reap_live_check(child: &mut tokio::process::Child, pgid: u32) {
+    reap_child_process_group(Some(pgid), REAP_GRACE_DURATION).await;
+    let _ = child.wait().await;
+}
 
-    let Ok(Some(chain)) = db.get_completion_check_chain(&chain_id) else {
-        return;
+enum StartAttempt {
+    Started(Box<(CompletionCheckChainRecord, ProjectRecord)>),
+    Wait,
+    Finished,
+}
+
+async fn attempt_check_start(env: &CheckEnv, chain_id: &str) -> StartAttempt {
+    let Ok(Some(chain)) = env.db.get_completion_check_chain(chain_id) else {
+        return StartAttempt::Finished;
     };
     if chain.state != STATE_CHECK_PENDING {
-        return;
+        return StartAttempt::Finished;
     }
-    let Ok(project) = db.get_project(&chain.project_id) else {
-        return;
-    };
-    let Ok(session) = db.get_session(&chain.session_id) else {
-        return;
+    let (Ok(project), Ok(session)) = (
+        env.db.get_project(&chain.project_id),
+        env.db.get_session(&chain.session_id),
+    ) else {
+        let _ = env.db.close_completion_check_missing_reference(chain_id);
+        env.publish().await;
+        return StartAttempt::Finished;
     };
     let blocker = match check_start_decision(
-        &db,
-        &state,
-        &data_dir,
+        &env.db,
+        &env.state,
+        &env.data_dir,
         &project,
         &session,
         &chain.commands_hash,
         chain.estop_epoch,
     ) {
         StartDecision::Allow => None,
-        StartDecision::WaitBootHold => return,
+        StartDecision::WaitBootHold => return StartAttempt::Wait,
         StartDecision::Stop(sb, sd) => Some((sb, Some(sd))),
         StartDecision::RetryUnavailable(sd) => Some((STOP_POLICY_DENIED, Some(sd))),
     };
-    let running_chain = match db.try_start_completion_check(&chain_id, blocker) {
-        Ok(TryStartCheckOutcome::Started(c)) => c,
-        Ok(TryStartCheckOutcome::Closed(_)) => {
-            sync_db_events_and_notify(&db, &realtime).await;
+    let attempt = match env.db.try_start_completion_check(chain_id, blocker) {
+        Ok(TryStartCheckOutcome::Started(chain)) => {
+            StartAttempt::Started(Box::new((chain, project)))
+        }
+        Ok(TryStartCheckOutcome::Busy) | Err(_) => StartAttempt::Wait,
+        Ok(TryStartCheckOutcome::UnverifiedBlocked {
+            blocker_chain_id, ..
+        }) => {
+            if let Ok(Some(blocker_chain)) = env.db.get_completion_check_chain(&blocker_chain_id)
+                && let Ok(generation) = env.db.read_post_restore_generation()
+            {
+                reconcile_orphan_check_chain(&env.db, &blocker_chain, &generation).await;
+            }
+            StartAttempt::Wait
+        }
+        Ok(TryStartCheckOutcome::Closed(_) | TryStartCheckOutcome::Stale) => StartAttempt::Finished,
+    };
+    env.publish().await;
+    attempt
+}
+
+async fn run_check_chain(env: CheckEnv, chain_id: String, cwd: PathBuf) {
+    loop {
+        let Ok(Some(chain)) = env.db.get_completion_check_chain(&chain_id) else {
             return;
+        };
+        let project_lock = env.state.completion_checks.project_lock(&chain.project_id);
+        let project_guard = project_lock.lock().await;
+        match attempt_check_start(&env, &chain_id).await {
+            StartAttempt::Finished => return,
+            StartAttempt::Wait => {
+                drop(project_guard);
+                if !env.wait_before_retry().await {
+                    return;
+                }
+            }
+            StartAttempt::Started(started) => {
+                let (chain, project) = *started;
+                run_started_check(&env, &chain, &project, &cwd).await;
+                drop(project_guard);
+                wake_auto_turn(env, chain_id).await;
+                return;
+            }
         }
-        _ => return,
-    };
-    sync_db_events_and_notify(&db, &realtime).await;
-
-    let eval = evaluate_project_checks_config(&project);
-    let fail_status = if running_chain.returned_count > 0 {
-        STATUS_FAILED
-    } else {
-        STATUS_NOT_RUN
-    };
-    if eval.checks.is_empty() || eval.current_hash.as_deref() != Some(&running_chain.commands_hash)
-    {
-        let _ = db.finish_completion_check_close(
-            &chain_id,
-            running_chain.returned_count,
-            fail_status,
-            Some(REASON_STOPPED),
-            Some(STOP_APPROVAL_CHANGED),
-            Some(STOP_APPROVAL_CHANGED),
-            None,
-        );
-        sync_db_events_and_notify(&db, &realtime).await;
-        return;
-    }
-
-    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-    let mut estop_rx = state.subscribe_estop_sweep();
-    state
-        .completion_checks
-        .register_active_check(&chain_id, cancel_tx);
-
-    let mut failures: Vec<(CompletionCheckFailureSummary, String)> = Vec::new();
-    let mut spawn_error = false;
-    let mut was_cancelled = false;
-    for (index, check) in eval.checks.iter().enumerate() {
-        let res = run_single_check_command(
-            &db,
-            &state,
-            CheckCommandSpec {
-                chain_id: &chain_id,
-                session_id: &running_chain.session_id,
-                index,
-                command: check_command_str(check),
-                timeout_sec: check_effective_timeout_sec(check),
-                cwd: &cwd,
-                data_dir: &data_dir,
-            },
-            &mut cancel_rx,
-            &mut estop_rx,
-        )
-        .await;
-        if res.cancelled {
-            was_cancelled = true;
-            break;
-        }
-        if res.spawn_error {
-            spawn_error = true;
-            break;
-        }
-        if res.timed_out || res.exit_code != Some(0) {
-            let tail = redact_and_tail_8kb(&res.raw_output);
-            let tail_bytes = tail.len();
-            failures.push((
-                CompletionCheckFailureSummary {
-                    index,
-                    command: check_command_str(check).to_string(),
-                    exit_code: res.exit_code,
-                    timed_out: res.timed_out,
-                    log_tail_bytes: tail_bytes,
-                },
-                tail,
-            ));
-        }
-    }
-    state.completion_checks.unregister_active_check(&chain_id);
-
-    if was_cancelled {
-        return;
-    }
-    if spawn_error {
-        let _ = db.finish_completion_check_close(
-            &chain_id,
-            running_chain.returned_count,
-            fail_status,
-            Some(REASON_CHECK_ERROR),
-            None,
-            None,
-            None,
-        );
-        sync_db_events_and_notify(&db, &realtime).await;
-        return;
-    }
-    if failures.is_empty() {
-        let _ = db.finish_completion_check_close(
-            &chain_id,
-            running_chain.returned_count,
-            STATUS_PASSED,
-            None,
-            None,
-            None,
-            Some(&[]),
-        );
-        sync_db_events_and_notify(&db, &realtime).await;
-        return;
-    }
-
-    let summaries: Vec<CompletionCheckFailureSummary> =
-        failures.iter().map(|(s, _)| s.clone()).collect();
-    let failure_sig = compute_failure_signature(&summaries);
-    let meta = db
-        .get_completion_check_pending_meta(&chain_id)
-        .ok()
-        .flatten();
-    let code_fp = meta
-        .as_ref()
-        .and_then(|m| m.code_fingerprint.clone())
-        .unwrap_or_default();
-    let origin_grant = parse_elevation_grant_fail_closed(&running_chain.origin_elevation_grant);
-    let origin_autonomy = parse_autonomy_level_fail_closed(&running_chain.origin_autonomy);
-    let origin_thread_id = meta
-        .as_ref()
-        .map(|m| m.origin_thread_id.clone())
-        .unwrap_or_else(|| running_chain.session_id.clone());
-
-    let same_as_last = running_chain.last_return_code_fingerprint.as_deref() == Some(&code_fp)
-        && !code_fp.is_empty()
-        && running_chain.last_return_failure_signature.as_deref() == Some(&failure_sig);
-    if same_as_last {
-        let _ = db.finish_completion_check_close(
-            &chain_id,
-            running_chain.returned_count,
-            STATUS_FAILED,
-            Some(REASON_NO_PROGRESS),
-            None,
-            None,
-            Some(&summaries),
-        );
-        sync_db_events_and_notify(&db, &realtime).await;
-        return;
-    }
-    let current_eff_autonomy =
-        current_effective_autonomy_for_chain(&db, &data_dir, &session, origin_grant);
-    let eff_autonomy = if origin_autonomy.rank() < current_eff_autonomy.rank() {
-        origin_autonomy
-    } else {
-        current_eff_autonomy
-    };
-    if !can_auto_retry_provider(&session.provider) {
-        let _ = db.finish_completion_check_close(
-            &chain_id,
-            running_chain.returned_count,
-            STATUS_FAILED,
-            Some(REASON_RETRY_UNAVAILABLE),
-            None,
-            None,
-            Some(&summaries),
-        );
-        sync_db_events_and_notify(&db, &realtime).await;
-        return;
-    }
-    if !is_unattended_writable(eff_autonomy) {
-        let _ = db.finish_completion_check_close(
-            &chain_id,
-            running_chain.returned_count,
-            STATUS_FAILED,
-            Some(REASON_RETRY_UNAVAILABLE),
-            None,
-            Some(DETAIL_UNATTENDED_WRITE_UNAVAILABLE),
-            Some(&summaries),
-        );
-        sync_db_events_and_notify(&db, &realtime).await;
-        return;
-    }
-    if running_chain.returned_count >= COMPLETION_CHECK_MAX_RETURNS {
-        let _ = db.finish_completion_check_close(
-            &chain_id,
-            running_chain.returned_count,
-            STATUS_FAILED,
-            Some(REASON_LIMIT_REACHED),
-            None,
-            None,
-            Some(&summaries),
-        );
-        sync_db_events_and_notify(&db, &realtime).await;
-        return;
-    }
-    if let StartDecision::Stop(sb, sd) = check_start_decision(
-        &db,
-        &state,
-        &data_dir,
-        &project,
-        &session,
-        &running_chain.commands_hash,
-        running_chain.estop_epoch,
-    ) {
-        let _ = db.finish_completion_check_close(
-            &chain_id,
-            running_chain.returned_count,
-            fail_status,
-            Some(REASON_STOPPED),
-            Some(sb),
-            Some(sd),
-            Some(&summaries),
-        );
-        sync_db_events_and_notify(&db, &realtime).await;
-        return;
-    }
-
-    let prompt = build_retry_prompt(&failures, running_chain.returned_count + 1);
-    let enqueue = db.finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
-        chain_id: &chain_id,
-        expected_returned_count: running_chain.returned_count,
-        code_fingerprint: &code_fp,
-        failure_signature: &failure_sig,
-        failures: &summaries,
-        prompt: &prompt,
-        origin_thread_id: &origin_thread_id,
-        origin_elevation_grant: elevation_grant_as_str(origin_grant),
-    });
-    match enqueue {
-        Ok(EnqueueRetryTurnOutcome::Enqueued { auto_turn_id, .. }) => {
-            sync_db_events_and_notify(&db, &realtime).await;
-            crate::session_runner::spawn_session_turn_with_provenance(
-                crate::session_runner::SpawnTurnParams {
-                    db,
-                    state,
-                    realtime,
-                    data_dir,
-                    session,
-                    thread_id: origin_thread_id,
-                    turn_id: auto_turn_id,
-                    prompt,
-                    attachments: Vec::new(),
-                    is_queued_recovery: true,
-                    turn_wake: None,
-                },
-                TurnProvenance::unattended(origin_grant),
-            );
-        }
-        _ => sync_db_events_and_notify(&db, &realtime).await,
     }
 }
 
-pub async fn reconcile_on_boot(
-    db: &Arc<DeskDb>,
-    state: &Arc<Batch3State>,
-    realtime: &Arc<Batch4State>,
-    data_dir: &Path,
+async fn run_started_check(
+    env: &CheckEnv,
+    chain: &CompletionCheckChainRecord,
+    project: &ProjectRecord,
+    cwd: &Path,
 ) {
-    let feature_enabled = is_feature_enabled(state);
-    let report = match db.reconcile_completion_checks_on_boot(feature_enabled) {
-        Ok(r) => r,
-        Err(err) => {
-            eprintln!("completion_checks boot reconcile warning: {err}");
-            return;
-        }
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let mut signals = CheckSignals {
+        cancel_rx,
+        estop_rx: env.state.subscribe_estop_sweep(),
     };
-    let owned: Vec<OwnedProcessIdentity> = report
-        .orphan_identities
-        .iter()
-        .map(stored_to_owned_identity)
-        .collect();
-    reap_owned_identities(owned, &report.current_restore_generation).await;
-    if !report.interrupted_chains.is_empty()
-        || !report.pending_chains.is_empty()
-        || !report.queued_recoveries.is_empty()
-    {
-        sync_db_events_and_notify(db, realtime).await;
+    let checks = &env.state.completion_checks;
+    checks.register_active_check(&chain.id, cancel_tx, done_rx);
+    match execute_checks(env, chain, project, cwd, &mut signals).await {
+        ChecksEnd::Close(close) => close_check(env, chain, close),
+        ChecksEnd::Failed(failures) => return_failures(env, chain, &failures),
     }
-    if !feature_enabled {
+    env.publish().await;
+    checks.unregister_active_check(&chain.id);
+    let _ = done_tx.send(());
+}
+
+fn close_check(
+    env: &CheckEnv,
+    chain: &CompletionCheckChainRecord,
+    close: CompletionCheckClose<'_>,
+) {
+    if let Err(err) = env
+        .db
+        .finish_completion_check_close(&chain.id, chain.returned_count, close)
+    {
+        eprintln!("completion check {} close failed: {err}", chain.id);
+    }
+}
+
+type CheckFailure = (CompletionCheckFailureSummary, String);
+
+enum ChecksEnd<'a> {
+    Close(CompletionCheckClose<'a>),
+    Failed(Vec<CheckFailure>),
+}
+
+async fn execute_checks(
+    env: &CheckEnv,
+    chain: &CompletionCheckChainRecord,
+    project: &ProjectRecord,
+    cwd: &Path,
+    signals: &mut CheckSignals,
+) -> ChecksEnd<'static> {
+    let eval = evaluate_project_checks_config(project);
+    if eval.checks.is_empty() || eval.current_hash.as_deref() != Some(&chain.commands_hash) {
+        return ChecksEnd::Close(CompletionCheckClose::stopped(
+            chain,
+            STOP_APPROVAL_CHANGED,
+            STOP_APPROVAL_CHANGED,
+        ));
+    }
+    let mut failures = Vec::new();
+    for (index, check) in eval.checks.iter().enumerate() {
+        let still_running = env
+            .db
+            .get_completion_check_chain(&chain.id)
+            .ok()
+            .flatten()
+            .is_some_and(|c| c.state == STATE_CHECK_RUNNING && c.stopped_by.is_none());
+        if !still_running {
+            return ChecksEnd::Close(CompletionCheckClose::stopped(
+                chain,
+                STOP_CANCEL,
+                STOP_CANCEL,
+            ));
+        }
+        let spec = CheckCommandSpec {
+            chain,
+            index,
+            command: check_command_str(check),
+            timeout_sec: check_effective_timeout_sec(check),
+            cwd,
+        };
+        match run_single_check_command(env, spec, signals).await {
+            CommandOutcome::Stopped => {
+                return ChecksEnd::Close(CompletionCheckClose::stopped(
+                    chain,
+                    STOP_CANCEL,
+                    STOP_CANCEL,
+                ));
+            }
+            CommandOutcome::LaunchFailed => {
+                return ChecksEnd::Close(CompletionCheckClose::unfinished(
+                    chain,
+                    REASON_CHECK_ERROR,
+                ));
+            }
+            CommandOutcome::Exited {
+                exit_code: Some(0),
+                timed_out: false,
+                ..
+            } => {}
+            CommandOutcome::Exited {
+                exit_code,
+                timed_out,
+                log,
+            } => {
+                let tail = redact_and_tail_8kb(&log);
+                failures.push((
+                    CompletionCheckFailureSummary {
+                        index,
+                        command: check_command_str(check).to_string(),
+                        exit_code,
+                        timed_out,
+                        log_tail_bytes: tail.len(),
+                    },
+                    tail,
+                ));
+            }
+        }
+    }
+    if failures.is_empty() {
+        return ChecksEnd::Close(CompletionCheckClose::passed());
+    }
+    ChecksEnd::Failed(failures)
+}
+
+fn return_failures(env: &CheckEnv, chain: &CompletionCheckChainRecord, failures: &[CheckFailure]) {
+    let summaries: Vec<CompletionCheckFailureSummary> = failures
+        .iter()
+        .map(|(summary, _)| summary.clone())
+        .collect();
+    let fail = |reason| close_check(env, chain, CompletionCheckClose::failed(reason, &summaries));
+    let failure_signature = compute_failure_signature(&summaries);
+    let pending = env
+        .db
+        .get_completion_check_pending_meta(&chain.id)
+        .ok()
+        .flatten();
+    let (Some(pending), Ok(project), Ok(session)) = (
+        pending,
+        env.db.get_project(&chain.project_id),
+        env.db.get_session(&chain.session_id),
+    ) else {
+        return fail(REASON_CHECK_ERROR);
+    };
+    let Some(code_fingerprint) = pending.code_fingerprint.as_deref() else {
+        return fail(REASON_CHECK_ERROR);
+    };
+    if chain.last_return_code_fingerprint.as_deref() == Some(code_fingerprint)
+        && chain.last_return_failure_signature.as_deref() == Some(&failure_signature)
+    {
+        return fail(REASON_NO_PROGRESS);
+    }
+    if !can_auto_retry_provider(&session.provider) {
+        return fail(REASON_RETRY_UNAVAILABLE);
+    }
+    let origin_grant = parse_elevation_grant_fail_closed(&chain.origin_elevation_grant);
+    let origin_autonomy = parse_autonomy_level_fail_closed(&chain.origin_autonomy);
+    let current_autonomy = effective_session_autonomy(
+        &env.db,
+        &env.data_dir,
+        &session,
+        TurnProvenance::unattended(origin_grant),
+    );
+    if !is_unattended_writable(origin_autonomy) || !is_unattended_writable(current_autonomy) {
+        close_check(
+            env,
+            chain,
+            CompletionCheckClose {
+                stop_detail: Some(DETAIL_UNATTENDED_WRITE_UNAVAILABLE),
+                ..CompletionCheckClose::failed(REASON_RETRY_UNAVAILABLE, &summaries)
+            },
+        );
         return;
     }
-    for chain in report.pending_chains {
-        let Ok(session) = db.get_session(&chain.session_id) else {
-            continue;
-        };
-        let cwd = session
-            .worktree_path
-            .as_deref()
-            .filter(|p| !p.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(&session.cwd));
-        spawn_check_runner(
-            Arc::clone(db),
-            Arc::clone(state),
-            Arc::clone(realtime),
-            data_dir.to_path_buf(),
-            chain.id,
-            cwd,
-        );
+    if chain.returned_count >= COMPLETION_CHECK_MAX_RETURNS {
+        return fail(REASON_LIMIT_REACHED);
     }
-    for recovery in report.queued_recoveries {
-        let Ok(session) = db.get_session(&recovery.chain.session_id) else {
-            continue;
+    if let StartDecision::Stop(stopped_by, detail) = check_start_decision(
+        &env.db,
+        &env.state,
+        &env.data_dir,
+        &project,
+        &session,
+        &chain.commands_hash,
+        chain.estop_epoch,
+    ) {
+        close_check(
+            env,
+            chain,
+            CompletionCheckClose {
+                stopped_by: Some(stopped_by),
+                stop_detail: Some(detail),
+                ..CompletionCheckClose::failed(REASON_STOPPED, &summaries)
+            },
+        );
+        return;
+    }
+    let prompt = build_retry_prompt(failures, chain.returned_count + 1);
+    let enqueued = env
+        .db
+        .finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
+            chain_id: &chain.id,
+            expected_returned_count: chain.returned_count,
+            code_fingerprint,
+            failure_signature: &failure_signature,
+            failures: &summaries,
+            prompt: &prompt,
+            origin_thread_id: &pending.origin_thread_id,
+            origin_elevation_grant: elevation_grant_as_str(origin_grant),
+        });
+    if !matches!(enqueued, Ok(EnqueueRetryTurnOutcome::Enqueued { .. })) {
+        fail(REASON_CHECK_ERROR);
+    }
+}
+
+async fn wake_auto_turn(env: CheckEnv, chain_id: String) {
+    loop {
+        let Ok(Some(chain)) = env.db.get_completion_check_chain(&chain_id) else {
+            return;
         };
-        let origin_grant =
-            parse_elevation_grant_fail_closed(&recovery.chain.origin_elevation_grant);
+        let session_lock = env.state.session_lock(&chain.session_id);
+        let session_guard = session_lock.lock().await;
+        let Ok(Some(chain)) = env.db.get_completion_check_chain(&chain_id) else {
+            return;
+        };
+        if chain.state != STATE_RETRY_QUEUED {
+            return;
+        }
+        let session_busy = env
+            .state
+            .active_turns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&chain.session_id);
+        if !session_busy && start_auto_turn(&env, &chain).await {
+            return;
+        }
+        drop(session_guard);
+        if !env.wait_before_retry().await {
+            return;
+        }
+    }
+}
+
+async fn start_auto_turn(env: &CheckEnv, chain: &CompletionCheckChainRecord) -> bool {
+    let turn_id = chain.auto_turn_ids().pop().unwrap_or_default();
+    let (Ok(session), Ok(project)) = (
+        env.db.get_session(&chain.session_id),
+        env.db.get_project(&chain.project_id),
+    ) else {
+        let _ = env.db.close_completion_check_missing_reference(&chain.id);
+        env.publish().await;
+        return true;
+    };
+    let origin_grant = parse_elevation_grant_fail_closed(&chain.origin_elevation_grant);
+    let decision = evaluate_auto_turn_decision(PolicyCheckCtx {
+        db: &env.db,
+        state: &env.state,
+        data_dir: &env.data_dir,
+        project: &project,
+        session: &session,
+        expected_commands_hash: &chain.commands_hash,
+        expected_estop_epoch: chain.estop_epoch,
+        origin_grant,
+        origin_autonomy: parse_autonomy_level_fail_closed(&chain.origin_autonomy),
+        current_grant: origin_grant,
+    });
+    if matches!(decision, StartDecision::WaitBootHold) {
+        return false;
+    }
+    let payload = env
+        .db
+        .queued_completion_check_turn(&chain.session_id, &turn_id);
+    if let (StartDecision::Allow, Ok(Some((thread_id, prompt)))) = (&decision, &payload) {
         crate::session_runner::spawn_session_turn_with_provenance(
             crate::session_runner::SpawnTurnParams {
-                db: Arc::clone(db),
-                state: Arc::clone(state),
-                realtime: Arc::clone(realtime),
-                data_dir: data_dir.to_path_buf(),
+                db: Arc::clone(&env.db),
+                state: Arc::clone(&env.state),
+                realtime: Arc::clone(&env.realtime),
+                data_dir: env.data_dir.clone(),
                 session,
-                thread_id: recovery.thread_id,
-                turn_id: recovery.turn_id,
-                prompt: recovery.prompt,
+                thread_id: thread_id.clone(),
+                turn_id,
+                prompt: prompt.clone(),
                 attachments: Vec::new(),
                 is_queued_recovery: true,
                 turn_wake: None,
             },
             TurnProvenance::unattended(origin_grant),
         );
+        return true;
+    }
+    if payload.is_err() {
+        return false;
+    }
+    let Some(gate) = auto_turn_gate(decision) else {
+        return false;
+    };
+    let _ = env
+        .db
+        .try_start_completion_check_auto_turn(&chain.id, &turn_id, gate);
+    env.publish().await;
+    true
+}
+
+fn auto_turn_gate(decision: StartDecision) -> Option<AutoTurnGate<'static>> {
+    match decision {
+        StartDecision::Allow => Some(AutoTurnGate::Allow),
+        StartDecision::WaitBootHold => None,
+        StartDecision::Stop(stopped_by, detail) => Some(AutoTurnGate::Stop {
+            stopped_by,
+            stop_detail: Some(detail),
+        }),
+        StartDecision::RetryUnavailable(stop_detail) => {
+            Some(AutoTurnGate::RetryUnavailable { stop_detail })
+        }
+    }
+}
+
+pub fn spawn_boot_reconcile_when_normal(env: CheckEnv) {
+    tokio::spawn(async move {
+        while env.state.current_host_mode() != af_protocol::host_mode::HostMode::Normal {
+            if !env.wait_before_retry().await {
+                return;
+            }
+        }
+        reconcile_on_boot(&env).await;
+    });
+}
+
+pub async fn reconcile_on_boot(env: &CheckEnv) {
+    let feature_enabled = is_feature_enabled(&env.state);
+    let report = match env.db.reconcile_completion_checks_on_boot(feature_enabled) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("completion_checks boot reconcile warning: {err}");
+            return;
+        }
+    };
+    let mut pending_chains = report.pending_chains;
+    for orphan in &report.orphan_chains {
+        reconcile_orphan_check_chain(&env.db, orphan, &report.current_restore_generation).await;
+        if let Ok(Some(fresh)) = env.db.get_completion_check_chain(&orphan.id)
+            && fresh.state == STATE_CHECK_PENDING
+        {
+            pending_chains.push(fresh);
+        }
+    }
+    if !report.interrupted_chains.is_empty()
+        || !pending_chains.is_empty()
+        || !report.queued_recoveries.is_empty()
+        || !report.orphan_chains.is_empty()
+    {
+        env.publish().await;
+    }
+    if !feature_enabled {
+        return;
+    }
+    for chain in pending_chains {
+        let cwd = match env.db.get_session(&chain.session_id) {
+            Ok(session) => session_work_dir(env, &session).await,
+            Err(err) => Err(err.to_string()),
+        };
+        match cwd {
+            Ok(cwd) => {
+                tokio::spawn(run_check_chain(env.clone(), chain.id, cwd));
+            }
+            Err(_) => {
+                let _ = env.db.close_completion_check_missing_reference(&chain.id);
+                env.publish().await;
+            }
+        }
+    }
+    for recovery in report.queued_recoveries {
+        tokio::spawn(wake_auto_turn(env.clone(), recovery.chain.id));
     }
 }
 

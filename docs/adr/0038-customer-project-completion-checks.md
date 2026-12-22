@@ -56,7 +56,7 @@
 2. **명령 신뢰**: 소유자(`is_owner_approval_actor`)가 내용을 보고 승인한 SHA-256 해시와 일치할 때만 실행한다. 바뀌면 다시 승인받는다. `PATCH /api/settings`로 `projects.<pid>.completionChecks`를 보내면(부모 객체 우회 포함) `400 invalid_settings_patch`로 거절한다. 기능 표지 `sessions.completion_checks`가 `disabled`인 동안에도 소유자 승인 철회는 `DELETE /api/projects/:projectId/completion-checks`(게이트 예외)로 허용한다.
 3. **실행 조건**: 정상 종료한 쓰기 가능 코딩 턴에서 코드 지문이 바뀌었을 때만 연쇄를 시작한다. 그 밖의 턴은 검사 0, 자동 턴 0이다.
 4. **작은 작업**: 문서·문구 변경도 검사를 건너뛰지 않는다. 통과하면 모델 호출은 0회다.
-5. **상한과 영속성**: 반환은 최대 3회다. 같은 (코드 지문, 실패 서명)이면 조기 중단한다. 횟수·해시·마지막 결과·`auto_turn_ids_json`·원래 권한(`origin_elevation_grant`, `origin_autonomy`)·`estop_epoch`·`stop_detail`·프로세스 신원 4열(`check_pgid`, `check_boot_id`, `check_leader_lstart`, `check_restore_generation`, 전수 `NULL` 또는 전수 `NOT NULL`)은 `completion_check_chains` 표에 저장한다.
+5. **상한과 영속성**: 반환은 최대 3회다. 같은 (코드 지문, 실패 서명)이면 조기 중단한다. 횟수·해시·마지막 결과·`auto_turn_ids_json`·원래 권한(`origin_elevation_grant`, `origin_autonomy`)·`estop_epoch`·`stop_detail`·프로세스 신원 4열(`check_pgid`, `check_boot_id`, `check_leader_lstart`, `check_restore_generation`, 이 4열만 전수 `NULL` 또는 전수 `NOT NULL`)·미확인 관측 시각(`check_unverified_since`)은 `completion_check_chains` 표에 저장한다.
 6. **사용자 우선**: 검사 중·대기 중 사용자 메시지나 취소가 오면 자동 재시도를 멈추고, `retry_queued` 상태면 대기 턴도 같은 트랜잭션에서 지운다. `retry_running` 상태는 `cancel`과 `estop` 외에는 즉시 닫지 않고 자동 턴 종료 시 닫는다.
 7. **정지와 권한**: `estop`(`estop_epoch` 고정 포함), `project_paused`(`projects.kill_switch` 직접 조회 및 `set_project_kill_switch`·`update_project` 두 경로의 동일 트랜잭션 기록), `provider_disabled`, `usage_limit`(사건 시점 미기록, 자동 턴 시작 직전 판정 전용), `policy_denied`(§30.2 순서 1–7 거부 코드와 `stop_detail` 기록; `host_boot_hold`는 대기), `AFDESK_B_OFF=1`·표지 비활성(`feature_disabled`, 부팅 정리·대기 턴 삭제·재활성 후 비재개)을 시작 지점마다 다시 확인한다. 자동 턴은 DB에 고정한 `origin_elevation_grant`와 `origin_autonomy`를 각각 `narrow_elevation_grant`와 `min`으로 좁힌 값만 쓰며(`attended: false`), 무인 쓰기 불가(`read_only`·`supervised`)면 자동 턴 없이 `failed`/`retry_unavailable`(`stop_detail = 'unattended_write_unavailable'`)로 닫는다.
 8. **비용과 직접 API**: 자동 턴 사용량은 기존 표·열을 바꾸지 않고 기존 `usage_ledger.turn_kind` 열에 `"completion_check"`를 기록해 따로 합산하며 `usage_ledger.initiator_kind`(§26.7)는 바꾸지 않는다. 자동 턴 ID 목록은 `completion_check_chains.auto_turn_ids_json`에 저장한다. 직접 API 런타임은 `§26.7 P14`에 따라 자동 재시도를 빼고 결과만 남긴다.
@@ -77,7 +77,7 @@
 | 완료 검사 연쇄 실행기, 검사 프로세스 기동·수확, 자동 반환 생성, 로그 끝 8KB 조립 | **Class B (삭제 가능)** | `completion_check` 전용 모듈 및 `sessions.completion_checks` 표지 |
 | `completion_check_chains` DB 표와 전용 마이그레이션 | **Class B (삭제 가능)** | 단일 표(`af-desk-db/migrations/`), 기존 표·열 변경 0 |
 | `GET/PUT/DELETE /api/projects/:projectId/completion-checks` 및 `settings.json` 전용 키 | **Class B (삭제 가능)** | `GET`/`PUT`은 `/api/projects/*/completion-checks` 정적 라우트 게이트(`DELETE`는 승인 철회를 위해 게이트 예외) |
-| `af` 원장, `run.done`, `effective_policy`, `desk_flags.estop`, `is_owner_approval_actor`, `redact_sensitive_text_untruncated`, `diagnose_project_config`, `reap_process_group_async`(살아 있는 핸들 전용), `current_boot_id`·`lstart` 조회(`af-qa-node`에서 공용화), `usage_ledger.turn_kind`, `projects.kill_switch` | **Class A (영구)** | 기존 코어 재사용만 하며, 복원 정화(`sanitize_and_verify_restored_desk_db`)의 `check_*` 4열 비움과 `set_project_kill_switch`·`update_project`의 연쇄 중단 기록은 단일 경계로 훅 연결한다 |
+| `af` 원장, `run.done`, `effective_policy`, `desk_flags.estop`, `is_owner_approval_actor`, `redact_sensitive_text_untruncated`, `diagnose_project_config`, `reap_process_group_async`(살아 있는 핸들 전용), `boot_id`·`lstart` 조회(`af-qa-node`에서 공용화, macOS `kern.bootsessionuuid`·`TZ=UTC LC_ALL=C`), `usage_ledger.turn_kind`, `projects.kill_switch` | **Class A (영구)** | 기존 코어 재사용만 하며, 복원 정화(`sanitize_and_verify_restored_desk_db`)의 `check_*` 4열·`check_unverified_since` 비움과 `set_project_kill_switch`·`update_project`의 연쇄 중단 기록은 단일 경계로 훅 연결한다 |
 
 ### 4.2 삭제(Unship) 조건
 
@@ -162,7 +162,7 @@
   - `sessions.completion_checks`는 `#2526` 서버 검증과 `#2547`–`#2550` 네 앱 결과 표시 검증이 모두 끝난 뒤에만 `available`로 연다.
 - **남은 위험**:
   - `policy_denied`의 개별 §30.2 거부 코드(순서 2a–7)와 `stop_detail` 보존은 `#2526` 서버 시험에서 각 거부 코드별로 검증한다.
-  - `af-desk-server`는 현재 `af-qa-node`에 의존하지 않으므로 `#2526`이 `current_boot_id`·`lstart` 조회 공용화(규칙 B·C), 보유 핸들 기반 즉시 정리(규칙 A), `sanitize_and_verify_restored_desk_db`의 `check_*` 4열 비움, 범용 대기 턴 소비자 차단(fence)을 구현·시험한다.
+  - `af-desk-server`는 현재 `af-qa-node`에 의존하지 않으므로 `#2526`이 부팅 ID(macOS `kern.bootsessionuuid`)·`TZ=UTC LC_ALL=C` `lstart` 조회 공용화(규칙 B·C), 보유 핸들 기반 즉시 정리(규칙 A), `sanitize_and_verify_restored_desk_db`의 `check_*` 4열·`check_unverified_since` 비움, 범용 대기 턴 소비자 차단(fence)을 구현·시험한다.
   - `drain_next_queued_turn`(`server-rs/crates/af-desk-server/src/session_runner.rs:2999`)에는 부팅 호출자가 없으므로 `#2526`이 부팅 복구 패스(`retry_queued → retry_running`과 대기 턴 소비의 단일 트랜잭션)를 직접 구현·시험한다.
   - `resolve_unattended_automation_stop_flags`는 비자동화 세션에서 `projects.kill_switch`를 읽지 않으므로 `#2526`이 직접 조회와 `set_project_kill_switch`·`update_project` 두 경로의 트랜잭션 기록을 시험한다.
   - `validate_project_override_entry`는 현재 `completionChecks` 키를 거절하지 않는다. `#2526`에서 부모 객체 우회를 포함해 거절 시험을 추가한다.

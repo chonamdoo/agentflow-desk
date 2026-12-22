@@ -8553,6 +8553,17 @@ pub fn spawn_session_turn_with_provenance(
             is_queued_recovery,
             turn_wake,
         } = params;
+        let mut auto_turn_end = crate::completion_checks::AutoTurnEndGuard::for_turn(
+            crate::completion_checks::CheckEnv {
+                db: Arc::clone(&db),
+                state: Arc::clone(&state),
+                realtime: Arc::clone(&realtime),
+                data_dir: data_dir.clone(),
+            },
+            &session.id,
+            &thread_id,
+            &turn_id,
+        );
         let slot_guard = ActiveTurnSlotGuard {
             state: Arc::clone(&state),
             session_id: session.id.clone(),
@@ -8629,13 +8640,14 @@ pub fn spawn_session_turn_with_provenance(
             realtime: realtime.clone(),
             data_dir: data_dir.clone(),
         };
-        if Box::pin(route_session_bot_mention(
-            &bot_runtime,
-            &turn,
-            provenance,
-            &mut cancel_rx,
-        ))
-        .await
+        if !auto_turn_end.is_auto_turn()
+            && Box::pin(route_session_bot_mention(
+                &bot_runtime,
+                &turn,
+                provenance,
+                &mut cancel_rx,
+            ))
+            .await
         {
             return;
         }
@@ -8887,6 +8899,10 @@ pub fn spawn_session_turn_with_provenance(
             Path::new(&preferred_cwd),
         )
         .await;
+        auto_turn_end.record_start(
+            Path::new(&preferred_cwd),
+            completion_check_start_fp.as_ref(),
+        );
         let cli = match ProviderCli::resolve(&state, provider, &data_dir, Path::new(&preferred_cwd))
         {
             Ok(cli) => cli,
@@ -9644,10 +9660,11 @@ pub fn spawn_session_turn_with_provenance(
                 }
             }
         };
-        let headroom_confirmed = crate::provider_headroom::session_has_headroom_selection_confirmed(
-            session.start_meta.as_ref(),
-        );
-        if !headroom_confirmed && let Some(ref fallback_session) = active_claude_auto_fallback {
+        let selection_pinned = auto_turn_end.is_auto_turn()
+            || crate::provider_headroom::session_has_headroom_selection_confirmed(
+                session.start_meta.as_ref(),
+            );
+        if !selection_pinned && let Some(ref fallback_session) = active_claude_auto_fallback {
             let fallback_base = crate::approved_recall::memory_free_fallback_base(
                 &active_transport,
                 first_launch_prompt.is_some(),
@@ -9760,7 +9777,7 @@ pub fn spawn_session_turn_with_provenance(
                 .ok()
                 .map(|g| g.clone())
                 .unwrap_or_default();
-            if !headroom_confirmed
+            if !selection_pinned
                 && should_retry_session_not_found(
                     &ev_snapshot,
                     err.code,
@@ -9947,8 +9964,7 @@ pub fn spawn_session_turn_with_provenance(
             }
         }
         let auto_retry_delays = resolve_session_auto_retry_delays(&state);
-        if !headroom_confirmed && read_sessions_settings(&read_settings_json(&data_dir)).auto_retry
-        {
+        if !selection_pinned && read_sessions_settings(&read_settings_json(&data_dir)).auto_retry {
             for delay in auto_retry_delays {
                 let Some(Err(ref err)) = maybe_outcome else {
                     break;
@@ -10262,7 +10278,7 @@ pub fn spawn_session_turn_with_provenance(
                     (switched.origin, switched.origin_reset),
                 )
             };
-            if headroom_confirmed {
+            if selection_pinned {
                 let (sid, prov, acct, rst, sc) = (
                     session.id.clone(),
                     provider.id().to_string(),
@@ -10965,7 +10981,7 @@ pub fn spawn_session_turn_with_provenance(
                 })
                 .await;
                 sync_db_events_and_notify(&db, &realtime).await;
-                if !headroom_confirmed
+                if !selection_pinned
                     && error.code == "usage_limit_reached"
                     && !is_compacted_turn(&session, &prompt)
                 {
