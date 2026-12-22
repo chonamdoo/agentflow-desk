@@ -409,7 +409,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "af-arch-lint|--test execution_sites_policy_matrix --test agy_terms_rules_matrix --test arch_lint --test routing_boundary --test rust_module_graph_adapter --test secret_prefix_ssot_matrix"
   "$DESK_SERVER_PKG|--test room_runner_e2e --test room_summary_e2e --test triangulation_e2e --test qa_codemode_mcp_e2e --test property_suite --test provider_account_api_key --bin desk-doctor"
   "af-review-gate|--lib --bin af-review-gate --test attribute --test calibrate --test shadow_and_breaker --test eval_b8 --test golden_set --test metrics_breaker --test review_gate --test tier_eligibility"
-  "af-factory-core|--test checks_limits_and_metrics --test state_machine_and_plan"
+  "af-factory-core|--test checks_limits_and_metrics --test regression --test state_machine_and_plan"
   "af-redact|--lib --test corpus --test png_corpus"
   "af-skills-sync|--lib --test list_pages --test sync_identity --test sync_matrix"
   "af-factory-eval|--lib"

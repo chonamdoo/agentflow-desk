@@ -337,6 +337,7 @@ struct PassWorkCtx<'a> {
     gh_repo: GhRepoState<'a>,
     observed_issues: &'a BTreeMap<u64, IssueSnapshot>,
     observed_prs: &'a BTreeMap<u64, PrSnapshot>,
+    awaiting_merge_commit: &'a HashSet<String>,
     loop_state: &'a mut LoopState,
     progress: &'a mut PassProgress,
     last_error: &'a mut Option<String>,
@@ -1144,6 +1145,7 @@ impl FactorySupervisor {
             ) {
                 let empty_issues = BTreeMap::new();
                 let empty_prs = BTreeMap::new();
+                let no_merge_wait = HashSet::new();
                 let mut err_slot = None;
                 let mut dirty = false;
                 let mut abort_ctx = PassWorkCtx {
@@ -1158,6 +1160,7 @@ impl FactorySupervisor {
                     gh_repo: GhRepoState::Unconfigured,
                     observed_issues: &empty_issues,
                     observed_prs: &empty_prs,
+                    awaiting_merge_commit: &no_merge_wait,
                     loop_state: &mut loop_state,
                     progress: &mut progress,
                     last_error: &mut err_slot,
@@ -1167,7 +1170,7 @@ impl FactorySupervisor {
                 self.abort_unpublished_builds_under_kill_switch(&mut abort_ctx, &mut items)
                     .await?;
             }
-            recompute_loop_counts(&mut loop_state, &items);
+            recompute_loop_counts(&mut loop_state, &items, &HashSet::new());
             let core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
             normalize_sticky_pause(&mut loop_state, &limits);
             let phase = loop_state.compute_phase(&core_items, &limits);
@@ -1562,6 +1565,7 @@ impl FactorySupervisor {
             loop_state.current_day = today;
         }
 
+        let mut awaiting_merge_commit = HashSet::new();
         for row in &mut items {
             if row.state.is_terminal() {
                 continue;
@@ -1574,31 +1578,23 @@ impl FactorySupervisor {
                 ItemStage::Ready | ItemStage::Held | ItemStage::Verifying
             ) && let Some(pr) = current_state.attached_pr()
             {
-                let merged_sha = if let Some(pr_snap) = observed_prs.get(&pr.number)
-                    && pr_snap.state == PrState::Merged
-                {
-                    let sha = pr_snap.head_sha.trim();
-                    if sha.is_empty() {
-                        Some(pr.head_sha.clone())
-                    } else {
-                        Some(sha.to_string())
-                    }
-                } else if let Some(board) = board_snapshot.as_ref()
-                    && let Some(bp) = board
-                        .prs
-                        .iter()
-                        .find(|entry| entry.number == pr.number && entry.merged)
-                {
-                    let sha = bp.sha.trim();
-                    if sha.is_empty() {
-                        Some(pr.head_sha.clone())
-                    } else {
-                        Some(sha.to_string())
-                    }
-                } else {
-                    None
-                };
-                if let Some(sha) = merged_sha {
+                let pr_snap = observed_prs.get(&pr.number);
+                let merged = pr_snap.is_some_and(|snap| snap.state == PrState::Merged)
+                    || board_snapshot.as_ref().is_some_and(|board| {
+                        board
+                            .prs
+                            .iter()
+                            .any(|entry| entry.number == pr.number && entry.merged)
+                    });
+                if merged {
+                    let Some(sha) = pr_snap.and_then(|snap| snap.merge_sha.clone()) else {
+                        record_error(
+                            &mut last_gh_error,
+                            format!("merge commit for PR #{} is not available yet", pr.number),
+                        );
+                        awaiting_merge_commit.insert(row.id.clone());
+                        continue;
+                    };
                     let prev_stage = current_state.stage();
                     if let Some(report) = self
                         .check_mid_pass_or_stop(MidPassStopArgs {
@@ -1872,7 +1868,10 @@ impl FactorySupervisor {
                 }
             };
             if limits.item_budget_usd.is_some() {
-                for row in &mut items {
+                for row in items
+                    .iter_mut()
+                    .filter(|row| !awaiting_merge_commit.contains(&row.id))
+                {
                     let active_run_id = match &row.state.data {
                         StageData::Building { run: Some(run), .. }
                         | StageData::Verifying { run, .. } => Some(run.clone()),
@@ -1961,7 +1960,7 @@ impl FactorySupervisor {
             }
         }
 
-        recompute_loop_counts(&mut loop_state, &items);
+        recompute_loop_counts(&mut loop_state, &items, &awaiting_merge_commit);
         let mut board_dirty = false;
         let mut start_throttled = cost_unverified_throttle.is_some();
 
@@ -1984,6 +1983,7 @@ impl FactorySupervisor {
                 gh_repo,
                 observed_issues: &observed_issues,
                 observed_prs: &observed_prs,
+                awaiting_merge_commit: &awaiting_merge_commit,
                 loop_state: &mut loop_state,
                 progress: &mut progress,
                 last_error: &mut last_gh_error,
@@ -2091,7 +2091,7 @@ impl FactorySupervisor {
                 .await
                 .map_err(|err| err.to_string())?;
         }
-        recompute_loop_counts(&mut loop_state, &items);
+        recompute_loop_counts(&mut loop_state, &items, &awaiting_merge_commit);
 
         {
             let mut work_ctx = PassWorkCtx {
@@ -2106,6 +2106,7 @@ impl FactorySupervisor {
                 gh_repo,
                 observed_issues: &observed_issues,
                 observed_prs: &observed_prs,
+                awaiting_merge_commit: &awaiting_merge_commit,
                 loop_state: &mut loop_state,
                 progress: &mut progress,
                 last_error: &mut last_gh_error,
@@ -2159,8 +2160,7 @@ impl FactorySupervisor {
             should_check_cost && cost_unverified_throttle.is_none(),
         );
         let core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
-        loop_state.active_builds = count_active_builds(&core_items);
-        loop_state.open_prs = count_open_prs(&core_items);
+        recompute_loop_counts(&mut loop_state, &items, &awaiting_merge_commit);
         let (inbox_raised, inbox_resolved, inbox_err) = self
             .reconcile_inboxes(project_id, &items, &loop_state, &limits, now)
             .await;
@@ -2383,20 +2383,22 @@ impl FactorySupervisor {
         board: Option<&BoardSnapshot>,
         initial_start_throttled: bool,
     ) -> Result<StartCallResult, String> {
-        let mut stepped: HashSet<String> = HashSet::new();
+        let mut stepped = ctx.awaiting_merge_commit.clone();
         for idx in 0..items.len() {
-            if matches!(
-                items[idx].state.data,
-                StageData::Verifying {
-                    substage: VerifySubstage::Gates,
-                    ..
-                }
-            ) {
+            if !stepped.contains(&items[idx].id)
+                && matches!(
+                    items[idx].state.data,
+                    StageData::Verifying {
+                        substage: VerifySubstage::Gates,
+                        ..
+                    }
+                )
+            {
                 if let Some(report) = self.process_verifying_gates(ctx, &mut items[idx]).await? {
                     return Ok(StartCallResult::Stopped(report));
                 }
                 stepped.insert(items[idx].id.clone());
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         for idx in 0..items.len() {
@@ -2413,7 +2415,7 @@ impl FactorySupervisor {
                     return Ok(StartCallResult::Stopped(report));
                 }
                 stepped.insert(items[idx].id.clone());
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         for idx in 0..items.len() {
@@ -2424,7 +2426,7 @@ impl FactorySupervisor {
                     return Ok(StartCallResult::Stopped(report));
                 }
                 stepped.insert(items[idx].id.clone());
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         for idx in 0..items.len() {
@@ -2449,7 +2451,7 @@ impl FactorySupervisor {
                     return Ok(StartCallResult::Stopped(report));
                 }
                 stepped.insert(items[idx].id.clone());
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         for item in items.iter_mut() {
@@ -2490,7 +2492,7 @@ impl FactorySupervisor {
                 {
                     return Ok(StartCallResult::Stopped(report));
                 }
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         for idx in 0..items.len() {
@@ -2508,7 +2510,7 @@ impl FactorySupervisor {
                 {
                     return Ok(StartCallResult::Stopped(report));
                 }
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         let mut throttled = initial_start_throttled;
@@ -2526,7 +2528,7 @@ impl FactorySupervisor {
                     StartCallResult::Continued => {}
                     StartCallResult::StopStartingMore => throttled = true,
                 }
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         Ok(if throttled {
@@ -3719,7 +3721,7 @@ impl FactorySupervisor {
                         .await?
                     {
                         ctx.progress.spec_requests = ctx.progress.spec_requests.saturating_add(1);
-                        recompute_loop_counts(ctx.loop_state, items);
+                        recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
                     }
                     continue;
                 }
@@ -3733,7 +3735,7 @@ impl FactorySupervisor {
                 StartCallResult::Continued => {}
                 StartCallResult::StopStartingMore => start_throttled = true,
             }
-            recompute_loop_counts(ctx.loop_state, items);
+            recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
         }
         Ok(None)
     }
@@ -3771,10 +3773,11 @@ impl FactorySupervisor {
                             stop_reason == StopReason::GlobalKillSwitch;
                         abort_loop_state.project_kill_switch =
                             stop_reason == StopReason::ProjectKillSwitch;
-                        recompute_loop_counts(&mut abort_loop_state, &items);
+                        recompute_loop_counts(&mut abort_loop_state, &items, &HashSet::new());
                         let project_ref = ProjectRef::new(&project.id, &project.path);
                         let empty_issues = BTreeMap::new();
                         let empty_prs = BTreeMap::new();
+                        let no_merge_wait = HashSet::new();
                         let mut err_slot = None;
                         let mut dirty = false;
                         let mut abort_resume = *args.resume;
@@ -3790,6 +3793,7 @@ impl FactorySupervisor {
                             gh_repo: GhRepoState::Unconfigured,
                             observed_issues: &empty_issues,
                             observed_prs: &empty_prs,
+                            awaiting_merge_commit: &no_merge_wait,
                             loop_state: &mut abort_loop_state,
                             progress: &mut args.progress,
                             last_error: &mut err_slot,
@@ -4517,9 +4521,14 @@ fn af_coding_provider(raw: Option<&str>) -> Option<String> {
         .then(|| provider.id().to_string())
 }
 
-fn recompute_loop_counts(loop_state: &mut LoopState, items: &[FactoryItemStateRow]) {
-    let core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
+fn recompute_loop_counts(
+    loop_state: &mut LoopState,
+    items: &[FactoryItemStateRow],
+    awaiting_merge_commit: &HashSet<String>,
+) {
+    let mut core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
     loop_state.active_builds = count_active_builds(&core_items);
+    core_items.retain(|item| !awaiting_merge_commit.contains(&item.id));
     loop_state.open_prs = count_open_prs(&core_items);
 }
 
@@ -4715,6 +4724,8 @@ mod tests {
         FakeGithub, FakeInbox, GithubCall, PrMergeable,
     };
     use crate::routes_wave0::HostRuntimeState;
+
+    const MERGE_SHA: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
     struct UnitHarness {
         root: PathBuf,
@@ -5086,6 +5097,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Ready {
                 run: "run-12".to_string(),
                 done_sha: "abc123def456".to_string(),
@@ -5125,6 +5137,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Building {
                 request_id: "req-13".to_string(),
                 run: Some("run-13".to_string()),
@@ -5161,6 +5174,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/99".to_string(),
                 state: PrState::Closed,
                 head_sha: "abc123def456".to_string(),
+                merge_sha: None,
                 mergeable: PrMergeable::Unknown,
                 checks: CiSnapshot::default(),
             },
@@ -5490,6 +5504,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Held {
                 reason: HeldReason::IssueClosed,
                 previous: Box::new(af_factory_core::HeldPreviousStage::Ready {
@@ -5527,6 +5542,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/77".to_string(),
                 state: PrState::Open,
                 head_sha: "abc123def".to_string(),
+                merge_sha: None,
                 mergeable: PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
             },
@@ -5551,6 +5567,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/77".to_string(),
                 state: PrState::Closed,
                 head_sha: "abc123def".to_string(),
+                merge_sha: None,
                 mergeable: PrMergeable::Unknown,
                 checks: CiSnapshot::default(),
             },
@@ -6500,6 +6517,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data,
         };
         let pr = PrRef {
@@ -7018,6 +7036,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Verifying {
                 substage: VerifySubstage::Ci,
                 run: "run-701".to_string(),
@@ -7046,6 +7065,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/701".to_string(),
                 state: PrState::Open,
                 head_sha: sha_head.clone(),
+                merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: if green {
                     CiSnapshot {
@@ -7456,6 +7476,7 @@ mod tests {
                 protected_touched: false,
                 retry_count: 0,
                 spec_approval: None,
+                post_merge: None,
                 data: StageData::Verifying {
                     substage: VerifySubstage::Ci,
                     run: format!("run-{num}"),
@@ -7484,6 +7505,7 @@ mod tests {
                     url: format!("https://github.com/acme/demo/pull/{num}"),
                     state: PrState::Open,
                     head_sha: sha.to_string(),
+                    merge_sha: None,
                     mergeable: crate::factory::ports::PrMergeable::Mergeable,
                     checks: ci,
                 },
@@ -7637,6 +7659,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/601".to_string(),
                 state: PrState::Merged,
                 head_sha: sha_grace.clone(),
+                merge_sha: Some(MERGE_SHA.to_string()),
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
             },
@@ -7778,6 +7801,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Verifying {
                 substage: VerifySubstage::Gates,
                 run: "run-701".to_string(),
@@ -7810,6 +7834,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/701".to_string(),
                 state: PrState::Open,
                 head_sha: sha,
+                merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
             },
@@ -7947,6 +7972,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Ready {
                 run: "run-702".to_string(),
                 done_sha: sha_head.clone(),
@@ -7975,6 +8001,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/702".to_string(),
                 state: PrState::Open,
                 head_sha: sha_head,
+                merge_sha: None,
                 mergeable: PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
             },
@@ -8115,6 +8142,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Verifying {
                 substage: VerifySubstage::Gates,
                 run: "run-703".to_string(),
@@ -8149,6 +8177,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/703".to_string(),
                 state: PrState::Open,
                 head_sha: sha_head,
+                merge_sha: None,
                 mergeable: PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
             },
@@ -8237,6 +8266,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Building {
                 request_id: "req-901".to_string(),
                 run: Some("run-901".to_string()),
@@ -8424,6 +8454,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Building {
                 request_id: "req-910".to_string(),
                 run: None,
@@ -8629,6 +8660,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Building {
                 request_id: "req-920".to_string(),
                 run: Some("run-920".to_string()),
@@ -8649,6 +8681,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Verifying {
                 substage: VerifySubstage::Gates,
                 run: "run-921".to_string(),
@@ -8692,6 +8725,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/921".to_string(),
                 state: PrState::Open,
                 head_sha: sha,
+                merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
             },
@@ -9033,6 +9067,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Building {
                 request_id: "req-930".to_string(),
                 run: Some("run-930".to_string()),
@@ -9048,6 +9083,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Verifying {
                 substage: VerifySubstage::Ci,
                 run: "run-931".to_string(),
@@ -9091,6 +9127,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/931".to_string(),
                 state: PrState::Open,
                 head_sha: sha,
+                merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
             },
@@ -9305,6 +9342,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Building {
                 request_id: "req-940".to_string(),
                 run: Some("run-940".to_string()),
@@ -9437,6 +9475,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            post_merge: None,
             data: StageData::Building {
                 request_id: "req-950".to_string(),
                 run: Some("run-950".to_string()),

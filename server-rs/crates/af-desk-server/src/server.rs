@@ -448,6 +448,12 @@ impl ServerState {
         let (db, data_dir) = match config.data_dir.as_ref() {
             Some(dir) => {
                 let db_path = dir.join("agentflow.db");
+                if db_path.is_file() {
+                    af_desk_db::migrate::refuse_unknown_migrations(
+                        &db_path,
+                        config.migrations_dir.as_deref(),
+                    )?;
+                }
                 if config.host_mode == HostMode::Normal
                     && config.legacy_upstream.is_none()
                     && db_path.is_file()
