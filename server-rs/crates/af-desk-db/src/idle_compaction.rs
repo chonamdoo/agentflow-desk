@@ -126,6 +126,7 @@ pub enum IdleCompactionVerdict {
     Ready,
     ThresholdApplies,
     NoResumeSession,
+    AccountChanged,
     AfBound,
     ProviderDelegated,
     TurnActive,
@@ -152,6 +153,7 @@ impl IdleCompactionVerdict {
             Self::Ready => None,
             Self::ThresholdApplies => Some("threshold_applies"),
             Self::NoResumeSession => Some("no_resume_session"),
+            Self::AccountChanged => Some("account_changed"),
             Self::AfBound => Some("af_bound"),
             Self::ProviderDelegated => Some("provider_delegated"),
             Self::TurnActive => Some("turn_active"),
@@ -208,6 +210,20 @@ impl IdleCompactionStatus {
             idle_compact_count,
         }
     }
+}
+
+pub fn defer_idle_summary_to_account_change(
+    idle: &mut SessionIdleCompactionSummary,
+    account_changes: impl FnOnce() -> Result<bool, DbError>,
+) -> Result<(), DbError> {
+    let no_session = IdleCompactionVerdict::NoResumeSession.blocked_reason();
+    if idle.blocked_reason.as_deref() == no_session || !account_changes()? {
+        return Ok(());
+    }
+    let verdict = IdleCompactionVerdict::AccountChanged;
+    idle.would_trigger = verdict.would_trigger();
+    idle.blocked_reason = verdict.blocked_reason().map(ToString::to_string);
+    Ok(())
 }
 
 struct SessionGate {

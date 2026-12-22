@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use af_desk_db::idle_compaction::{
     IDLE_COMPACTION_REASON, IdleCompactionPolicy, IdleCompactionQuery, IdleCompactionStatus,
-    IdleCompactionVerdict as Verdict, ONE_HOUR_CACHE_LIFETIME_MS, read_idle_compaction_policy,
+    IdleCompactionVerdict as Verdict, ONE_HOUR_CACHE_LIFETIME_MS,
+    defer_idle_summary_to_account_change, read_idle_compaction_policy,
     read_idle_compaction_policy_from_settings,
 };
 use af_desk_db::migrate::{DbError, DeskDb};
@@ -408,6 +409,31 @@ fn summary_defers_to_the_usage_threshold_and_reports_the_blocker() {
     let alive = status_at(&db, 1, Some(WINDOW)).into_summary(None, 0);
     assert_eq!(alive.would_trigger, Some(false));
     assert_eq!(alive.blocked_reason.as_deref(), Some("cache_alive"));
+}
+
+#[test]
+fn account_change_replaces_every_reason_except_a_missing_session() {
+    let db = seed(Seed::default());
+    let summary = |idle_ms, window| status_at(&db, idle_ms, window).into_summary(None, 0);
+    let expired = ONE_HOUR_CACHE_LIFETIME_MS;
+    for (idle_ms, window) in [(expired, Some(WINDOW)), (1, Some(WINDOW)), (expired, None)] {
+        let mut same_account = summary(idle_ms, window);
+        defer_idle_summary_to_account_change(&mut same_account, || Ok(false)).expect("same");
+        assert_eq!(same_account, summary(idle_ms, window));
+        let mut changed = summary(idle_ms, window);
+        defer_idle_summary_to_account_change(&mut changed, || Ok(true)).expect("changed");
+        assert_eq!(changed.would_trigger, Some(false));
+        assert_eq!(changed.blocked_reason.as_deref(), Some("account_changed"));
+    }
+    exec(
+        &db,
+        "UPDATE sessions SET resume_token = NULL WHERE id = ?1",
+        &[SID],
+    );
+    let mut missing = summary(expired, Some(WINDOW));
+    defer_idle_summary_to_account_change(&mut missing, || panic!("must not look up accounts"))
+        .expect("missing");
+    assert_eq!(missing.blocked_reason.as_deref(), Some("no_resume_session"));
 }
 
 #[test]

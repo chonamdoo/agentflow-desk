@@ -216,6 +216,20 @@ impl Desk {
         .await;
     }
 
+    async fn add_account(&self, id: &str) {
+        self.ok(
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": id,
+                "providerKind": "claude",
+                "label": id,
+                "authMode": "subscription_cli"
+            })),
+        )
+        .await;
+    }
+
     async fn new_session(&self) -> String {
         self.new_session_in("ws").await
     }
@@ -302,6 +316,21 @@ impl Desk {
         self.post(sid, text).await;
         self.wait_settled(sid, turns).await;
         self.calls().last().expect("provider call").clone()
+    }
+
+    async fn reported_and_done(&self, sid: &str) -> Value {
+        let reported = self.compaction(sid).await["idle"].clone();
+        let calls = self.calls().len();
+        let next = self.say(sid, "tokens-20000 next", 2).await;
+        assert_eq!(self.calls().len(), calls + 1, "the next turn must run");
+        assert!(!next.contains("--resume"), "{next}");
+        let done = self.compaction(sid).await;
+        json!([
+            reported["wouldTrigger"],
+            reported["blockedReason"],
+            done["idle"]["idleCompactCount"],
+            done["deskCompactCount"]
+        ])
     }
 
     async fn compaction(&self, sid: &str) -> Value {
@@ -705,6 +734,47 @@ async fn compacted_turn_resends_summary_open_work_and_skills_that_a_kept_turn_om
     assert_eq!(
         desk.compaction(&sid).await["idle"]["blockedReason"],
         "prior_turn_unsettled"
+    );
+    desk.finish();
+}
+
+#[tokio::test]
+async fn account_change_is_not_reported_as_idle_compaction() {
+    let desk = Desk::start("account", false);
+    desk.set_compaction(json!({ "idleCompactEnabled": true }))
+        .await;
+    let marked = desk.new_session().await;
+    let switched = desk.new_session().await;
+    let over_threshold = desk.new_session().await;
+    desk.add_account("acc-first").await;
+    for sid in [&marked, &switched, &over_threshold] {
+        desk.say(sid, "tokens-120000 long", 1).await;
+        desk.age(sid, 61 * MINUTE_MS);
+        let idle = desk.compaction(sid).await["idle"].clone();
+        assert_eq!(idle["wouldTrigger"], true, "same account: {idle}");
+    }
+    desk.conn()
+        .execute(
+            "INSERT INTO desk_flags (key, value, updated_at)
+             VALUES (?1, '1', '2026-12-22T00:00:00Z')",
+            [format!("session_account_reseed:{marked}")],
+        )
+        .expect("account reseed mark");
+    let marked_row = desk.reported_and_done(&marked).await;
+    desk.add_account("acc-second").await;
+    desk.ok(Method::DELETE, "/api/provider-accounts/acc-first", None)
+        .await;
+    let switched_row = desk.reported_and_done(&switched).await;
+    desk.set_compaction(json!({ "autoCompactThresholdPercent": 55 }))
+        .await;
+    let over_threshold_row = desk.reported_and_done(&over_threshold).await;
+    assert_eq!(
+        [marked_row, switched_row, over_threshold_row],
+        [
+            json!([false, "account_changed", 0, 0]),
+            json!([false, "account_changed", 0, 0]),
+            json!([false, "threshold_applies", 0, 1]),
+        ]
     );
     desk.finish();
 }
