@@ -172,9 +172,10 @@ describe("removing a project with open tasks", () => {
       af: undefined,
       sessions: [running],
     } as Snapshot);
-    const render = () =>
+    const render = (isAfProject = false) =>
       renderWithClient(
         <ArchiveProjectDialog
+          isAfProject={isAfProject}
           project={project}
           sessions={[running]}
           open
@@ -219,6 +220,27 @@ describe("removing a project with open tasks", () => {
         description: t("work.projectStopped", { count: 2 }),
       }),
     );
+  });
+
+  it("asks the same way for a project registered with AgentFlow", async () => {
+    const { client, project, render } = await setup();
+    const remove = vi
+      .spyOn(client, "afOp")
+      .mockRejectedValueOnce(active([task()]))
+      .mockRejectedValueOnce(active([unstarted("a")]))
+      .mockResolvedValue({ code: 0, stdout: "", stderr: "", timedOut: false });
+    const legacy = vi.spyOn(client, "archiveProject");
+    render(true);
+    fireEvent.click(await screen.findByTestId(`archive-project-confirm-${project.id}`));
+    fireEvent.click(await screen.findByRole("button", { name: t("work.projectStop") }));
+    fireEvent.click(await screen.findByRole("button", { name: t("work.retryStop") }));
+    await waitFor(() => expect(remove).toHaveBeenCalledTimes(3));
+    expect(remove.mock.calls).toEqual([
+      ["project-remove", { id: project.id }],
+      ["project-remove", { id: project.id, workTasks: "stop" }],
+      ["project-remove", { id: project.id, workTasks: "stop" }],
+    ]);
+    expect(legacy).not.toHaveBeenCalled();
   });
 
   it("keeps the project and says what is left when a task could not be stopped", async () => {

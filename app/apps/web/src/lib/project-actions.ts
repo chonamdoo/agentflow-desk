@@ -133,16 +133,17 @@ export function useProjectActions() {
         const snapshot = queryClient.getQueryData<Snapshot>(snapshotKey);
         const isAfProject =
           opts?.isAfProject ?? Boolean(snapshot?.af?.projects.some((p) => p.id === project.id));
+        const choice = opts?.stopping ? { workTasks: "stop" as const } : undefined;
         try {
           if (isAfProject) {
-            await client.afOp("project-remove", { id: project.id });
+            await client.afOp("project-remove", { id: project.id, ...choice });
           } else {
-            await (opts?.stopping
-              ? client.archiveProject(project.id, { workTasks: "stop" })
+            await (choice
+              ? client.archiveProject(project.id, choice)
               : client.archiveProject(project.id));
           }
         } catch (error) {
-          const tasks = isAfProject ? null : openWorkTasks(error);
+          const tasks = openWorkTasks(error);
           if (tasks) {
             const { stopping } = opts ?? {};
             return {

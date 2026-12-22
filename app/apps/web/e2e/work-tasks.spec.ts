@@ -1,29 +1,12 @@
-import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, type Locator, test } from "@playwright/test";
-import { startE2eServer } from "./support/server";
+import { startWorkTasksServer } from "./support/work-tasks-server";
 
 test("a plan is approved, answered and sent from the PM conversation", async ({ page }) => {
   test.setTimeout(180_000);
   page.setDefaultTimeout(15_000);
-  const server = await startE2eServer({
-    pinPath: true,
-    env: (base, env) => {
-      const bin = join(base, "scripted-cli");
-      mkdirSync(bin);
-      writeFileSync(
-        join(bin, "claude"),
-        `#!/bin/sh\nexec '${process.execPath}' '${join(import.meta.dirname, "support/work-tasks-provider.mjs")}' "$@"\n`,
-        { mode: 0o755 },
-      );
-      return {
-        ...env,
-        AFDESK_ISOLATED_BIN_DIR: bin,
-        AF_STUB_HOST_ID: "0190a1b2-c3d4-7e5f-8a9b-0000000000aa",
-      };
-    },
-  });
+  const server = await startWorkTasksServer();
   try {
     const headers = { authorization: `Bearer ${server.token}` };
     const api = async (method: string, path: string, data?: unknown) => {
