@@ -2619,7 +2619,7 @@ pub async fn handle(
             } else {
                 None
             };
-            if let Some(raw_headroom_sel) =
+            let applied_headroom = if let Some(raw_headroom_sel) =
                 crate::provider_headroom::extract_headroom_selection_value(&body_create)
             {
                 let selection =
@@ -2637,15 +2637,13 @@ pub async fn handle(
                             .to_string(),
                     });
                 }
-                crate::provider_headroom::verify_headroom_selection_on_db(
-                    db,
-                    &data_dir,
-                    project_id,
-                    req_provider_check,
-                    explicit_req_account_for_headroom.as_deref(),
-                    &selection,
-                    chrono::Utc::now(),
-                )?;
+                let applied = crate::provider_headroom::AppliedHeadroomSelection {
+                    project_id: project_id.map(ToString::to_string),
+                    provider: req_provider_check.to_string(),
+                    explicit_account_id: explicit_req_account_for_headroom,
+                    selection,
+                };
+                applied.verify_on_db(db, &data_dir, chrono::Utc::now())?;
                 if let Some(obj) = resolved.as_object_mut() {
                     let meta = obj
                         .entry("startMeta".to_string())
@@ -2659,27 +2657,37 @@ pub async fn handle(
                     obj.remove("headroomSelection");
                     obj.remove("headroom_selection");
                 }
-            }
+                Some(applied)
+            } else {
+                None
+            };
             let create_provenance = crate::policy_shadow::TurnProvenance {
                 grant: effective_grant,
                 attended: autonomy_input.attended,
             };
-            Ok((resolved, initial_guard, create_provenance, registry))
+            Ok((
+                resolved,
+                initial_guard,
+                create_provenance,
+                registry,
+                applied_headroom,
+            ))
         })
         .await;
-        let (mut resolved, initial_guard, create_provenance, registry) = match resolved_res {
-            Ok(pair) => pair,
-            Err(DbError::Conflict { code, .. })
-                if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
-            {
-                return Some(crate::providers::agy_read_only_unavailable_response(
-                    Some(ctx.data_dir),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            }
-            Err(err) => return Some(db_error_response(err, &b1)),
-        };
+        let (mut resolved, initial_guard, create_provenance, registry, applied_headroom) =
+            match resolved_res {
+                Ok(pair) => pair,
+                Err(DbError::Conflict { code, .. })
+                    if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+                {
+                    return Some(crate::providers::agy_read_only_unavailable_response(
+                        Some(ctx.data_dir),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
         let normalized_effort = match ctx.validate_session_create_effort(&resolved) {
             Ok(af_desk_db::write_sessions::TurnEffortPatch::Set(norm)) => Some(norm),
             Ok(_) => None,
@@ -2761,7 +2769,11 @@ pub async fn handle(
         let owner = conflicts::owner(ctx.actor)
             .ok()
             .map(|()| ctx.actor.to_owned());
+        let headroom_data_dir = ctx.data_dir.to_path_buf();
         let created_res = run_db(ctx.db, move |db| {
+            if let Some(applied) = &applied_headroom {
+                applied.verify_on_db(db, &headroom_data_dir, chrono::Utc::now())?;
+            }
             db.create_checked_session(
                 &resolved,
                 create_initiator,
