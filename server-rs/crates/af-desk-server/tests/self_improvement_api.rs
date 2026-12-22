@@ -4073,8 +4073,21 @@ async fn proposal_mode_draft_only_enforced_without_auto_execute() {
         Some(json!({ "retro": sample_retro_report() })),
     )
     .await;
-    assert_eq!(st_tampered, StatusCode::CONFLICT);
-    assert_eq!(tampered_err["error"]["code"], "self_improvement_disabled");
+    assert_eq!(st_tampered, StatusCode::FORBIDDEN);
+    assert_eq!(tampered_err["error"]["code"], "promotion_gated_by_m7_g7");
+
+    let (st_tampered_lesson, tampered_lesson_err) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/lessons"),
+        Some(json!({ "text": "Must fail closed under non-draft proposalMode" })),
+    )
+    .await;
+    assert_eq!(st_tampered_lesson, StatusCode::FORBIDDEN);
+    assert_eq!(
+        tampered_lesson_err["error"]["code"],
+        "promotion_gated_by_m7_g7"
+    );
 
     let (st_patch_tampered, _) = http_req(
         port,

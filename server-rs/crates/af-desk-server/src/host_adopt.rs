@@ -2347,7 +2347,8 @@ fn sanitize_p45_tables(
         let mut stmt = conn
             .prepare(
                 "SELECT effect_id FROM bot_external_effects
-                 WHERE state IN ('reserved', 'submitted')",
+                 WHERE state IN ('reserved', 'submitted')
+                    OR (state = 'released' AND (pending_cost_micros != 0 OR confirmed_cost_micros != 0))",
             )
             .map_err(sqlite_stage_err)?;
         let rows = stmt
@@ -2359,7 +2360,8 @@ fn sanitize_p45_tables(
         conn.execute(
             "UPDATE bot_external_effects
              SET state = 'released', pending_cost_micros = 0, confirmed_cost_micros = 0, updated_at = ?1
-             WHERE state = 'reserved'",
+             WHERE state = 'reserved'
+                OR (state = 'released' AND (pending_cost_micros != 0 OR confirmed_cost_micros != 0))",
             params![ctx.now_ms],
         )
         .map_err(sqlite_stage_err)?;

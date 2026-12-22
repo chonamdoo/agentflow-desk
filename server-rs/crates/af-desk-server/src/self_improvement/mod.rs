@@ -439,9 +439,31 @@ fn mask_install_token(text: &str, token: &str) -> String {
     }
 }
 
+fn raw_proposal_mode_is_non_draft(data_dir: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(data_dir.join("settings.json")) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(mode_val) = parsed
+        .get("selfImprovement")
+        .and_then(|section| section.get("proposalMode"))
+    else {
+        return false;
+    };
+    mode_val.as_str() != Some(SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY)
+}
+
 fn loop_settings(
     data_dir: &Path,
 ) -> Result<SelfImprovementSettingsData, (&'static str, &'static str)> {
+    if raw_proposal_mode_is_non_draft(data_dir) {
+        return Err((
+            "promotion_gated_by_m7_g7",
+            "Proposal mode must remain draft_only before M7/G7",
+        ));
+    }
     let settings = read_self_improvement_settings(&read_settings_json(data_dir));
     if !settings.enabled {
         return Err((
