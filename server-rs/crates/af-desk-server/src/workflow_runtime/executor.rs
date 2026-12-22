@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use af_desk_db::migrate::DbError;
@@ -11,7 +12,7 @@ use af_desk_db::{
     FinishWorkflowModelHandoffOutcome, ModelHandoffKind, WorkflowModelHandoffClaimRecord,
 };
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use crate::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, BotTurnOutcome, apply_workflow_turn_options,
@@ -31,6 +32,7 @@ use crate::workflow_runtime::types::{
 };
 
 const WORKFLOW_RUNTIME_POLL_SECS: u64 = 5;
+const MAX_CONCURRENT_WORKFLOW_STEPS: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct PendingModelHandoff {
@@ -105,6 +107,12 @@ impl WorkflowStepRunner for RealBotWorkflowStepRunner {
             };
             let body = json!({
                 "content": request.prompt,
+                "conversationId": format!("wf-run-{}", request.workflow_run_id),
+                "clientMessageId": format!(
+                    "routine:wf:{}:{}:{}",
+                    request.workflow_run_id, request.handoff_id, request.generation
+                ),
+                "deepDrill": false,
                 "workflowRunId": request.workflow_run_id,
                 "handoffId": request.handoff_id,
                 "taint": request.taint,
@@ -138,7 +146,11 @@ impl WorkflowStepRunner for RealBotWorkflowStepRunner {
                     .map_err(|err| {
                         let uncertain = matches!(
                             err.code,
-                            "provider_timeout" | "turn_cancelled" | "process_exited_abnormally"
+                            "turn_timeout"
+                                | "cli_timeout"
+                                | "cli_wait_failed"
+                                | "cli_exit_nonzero"
+                                | "turn_cancelled"
                         );
                         if uncertain {
                             WorkflowStepRunError::uncertain(err.code, err.message)
@@ -261,6 +273,23 @@ fn load_workflow_skill_ids(
     })
 }
 
+fn with_immediate_tx<T>(
+    conn: &af_desk_db::rusqlite::Connection,
+    f: impl FnOnce(&af_desk_db::rusqlite::Connection) -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    match f(conn) {
+        Ok(val) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
+}
+
 pub fn approve_review_handoff_for_execution(
     db: &DeskDb,
     bot_id: &str,
@@ -275,99 +304,168 @@ pub fn approve_review_handoff_for_execution(
     let approval_id = format!("appr_rev_{}", new_uuid());
     let expires_at = now_ms.saturating_add(600_000);
     db.with_conn(|conn| {
-        let tx = conn.unchecked_transaction()?;
-        let run_row: Option<(String, String, i64)> = tx
-            .query_row(
-                "SELECT status, bot_id, policy_epoch FROM workflow_runs \
-                 WHERE workflow_run_id = ?1 LIMIT 1",
-                [workflow_run_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let Some((run_status, run_bot_id, policy_epoch)) = run_row else {
-            return Err(DbError::NotFound {
-                code: "workflow_run_not_found",
-                message: format!("Workflow run {workflow_run_id} not found"),
-            });
-        };
-        if run_bot_id != bot_id {
-            return Err(DbError::Forbidden {
-                code: "workflow_bot_mismatch",
-                message: "Workflow run bot mismatch".to_string(),
-            });
-        }
-        if run_status != "WAITING_HANDOFF" {
-            return Err(DbError::Conflict {
-                code: "workflow_run_not_waiting_handoff",
-                message: format!("Workflow run {workflow_run_id} is {run_status}"),
-            });
-        }
-        let h_row: Option<(String, String, i64, i64)> = tx
-            .query_row(
-                "SELECT kind, state, generation, deadline_at FROM workflow_handoffs \
-                 WHERE workflow_run_id = ?1 AND handoff_id = ?2 LIMIT 1",
-                params![workflow_run_id, handoff_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
-        let Some((kind_raw, h_state, h_gen, deadline_at)) = h_row else {
-            return Err(DbError::NotFound {
-                code: "handoff_not_found",
-                message: format!("Handoff {handoff_id} not found"),
-            });
-        };
-        if kind_raw != "review" {
-            return Err(DbError::Forbidden {
-                code: "workflow_model_completion_forbidden",
-                message: "Only review handoffs accept owner execution approval".to_string(),
-            });
-        }
-        if !matches!(h_state.as_str(), "queued" | "dispatched") {
-            return Err(DbError::Conflict {
-                code: "handoff_already_completed",
-                message: format!("Handoff {handoff_id} is {h_state}"),
-            });
-        }
-        if h_gen != generation {
-            return Err(DbError::Conflict {
-                code: "handoff_stale_generation",
-                message: format!("Handoff {handoff_id} generation mismatch"),
-            });
-        }
-        if deadline_at <= now_ms {
-            return Err(DbError::Conflict {
-                code: "handoff_expired",
-                message: format!("Handoff {handoff_id} expired"),
-            });
-        }
-        tx.execute(
-            "INSERT INTO bot_approvals \
-             (approval_id, bot_id, run_id, action_id, action_class, reversible, tainted, \
-              payload_sha256, policy_epoch, status, created_at, expires_at, approved_at, approved_by) \
-             VALUES (?1, ?2, ?3, ?4, 'deliverable_signoff', 0, 0, ?5, ?6, 'approved', ?7, ?8, ?7, ?9)",
-            params![
-                approval_id,
-                bot_id,
-                workflow_run_id,
-                handoff_id,
-                payload_sha256,
-                policy_epoch,
-                now_ms,
-                expires_at,
-                actor,
-            ],
-        )?;
-        tx.commit()?;
-        Ok(json!({
-            "ok": true,
-            "approved": true,
-            "approvalId": approval_id,
-            "payloadSha256": payload_sha256,
-            "workflowRunId": workflow_run_id,
-            "handoffId": handoff_id,
-            "generation": generation,
-            "status": "queued_for_review_execution",
-        }))
+        with_immediate_tx(conn, |tx| {
+            let estop_active: i64 = tx
+                .query_row(
+                    "SELECT CASE WHEN LOWER(COALESCE(value,'0')) IN ('1','true') THEN 1 ELSE 0 END \
+                     FROM desk_flags WHERE key='estop_active' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            if estop_active != 0 {
+                return Err(DbError::Forbidden {
+                    code: "estop_active",
+                    message: "Emergency stop is active".to_string(),
+                });
+            }
+            let estop_epoch: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(CAST(value AS INTEGER),0) FROM desk_flags \
+                     WHERE key='estop_epoch' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0)
+                .max(0);
+            let bot_row: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT state, policy_epoch FROM bots WHERE bot_id = ?1 LIMIT 1",
+                    [bot_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((bot_state, raw_bot_epoch)) = bot_row else {
+                return Err(DbError::NotFound {
+                    code: "bot_not_found",
+                    message: format!("Bot {bot_id} not found"),
+                });
+            };
+            match bot_state.as_str() {
+                "estopped" => {
+                    return Err(DbError::Forbidden {
+                        code: "estop_active",
+                        message: format!("Bot {bot_id} is estopped"),
+                    });
+                }
+                "paused" => {
+                    return Err(DbError::Conflict {
+                        code: "scope_paused",
+                        message: format!("Bot {bot_id} is paused"),
+                    });
+                }
+                "archived" => {
+                    return Err(DbError::Conflict {
+                        code: "bot_archived",
+                        message: format!("Bot {bot_id} is archived"),
+                    });
+                }
+                _ => {}
+            }
+            let bot_epoch = raw_bot_epoch.max(1);
+            let current_combined_epoch = bot_epoch.saturating_add(estop_epoch);
+            let run_row: Option<(String, String, i64)> = tx
+                .query_row(
+                    "SELECT status, bot_id, policy_epoch FROM workflow_runs \
+                     WHERE workflow_run_id = ?1 LIMIT 1",
+                    [workflow_run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((run_status, run_bot_id, run_policy_epoch)) = run_row else {
+                return Err(DbError::NotFound {
+                    code: "workflow_run_not_found",
+                    message: format!("Workflow run {workflow_run_id} not found"),
+                });
+            };
+            if run_bot_id != bot_id {
+                return Err(DbError::Forbidden {
+                    code: "workflow_bot_mismatch",
+                    message: "Workflow run bot mismatch".to_string(),
+                });
+            }
+            if run_policy_epoch != current_combined_epoch {
+                return Err(DbError::Conflict {
+                    code: "stale_policy_epoch",
+                    message: format!(
+                        "Workflow run {workflow_run_id} policy epoch mismatch"
+                    ),
+                });
+            }
+            if run_status != "WAITING_HANDOFF" {
+                return Err(DbError::Conflict {
+                    code: "workflow_run_not_waiting_handoff",
+                    message: format!("Workflow run {workflow_run_id} is {run_status}"),
+                });
+            }
+            let h_row: Option<(String, String, i64, i64)> = tx
+                .query_row(
+                    "SELECT kind, state, generation, deadline_at FROM workflow_handoffs \
+                     WHERE workflow_run_id = ?1 AND handoff_id = ?2 LIMIT 1",
+                    params![workflow_run_id, handoff_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((kind_raw, h_state, h_gen, deadline_at)) = h_row else {
+                return Err(DbError::NotFound {
+                    code: "handoff_not_found",
+                    message: format!("Handoff {handoff_id} not found"),
+                });
+            };
+            if kind_raw != "review" {
+                return Err(DbError::Forbidden {
+                    code: "workflow_model_completion_forbidden",
+                    message: "Only review handoffs accept owner execution approval".to_string(),
+                });
+            }
+            if !matches!(h_state.as_str(), "queued" | "dispatched") {
+                return Err(DbError::Conflict {
+                    code: "handoff_already_completed",
+                    message: format!("Handoff {handoff_id} is {h_state}"),
+                });
+            }
+            if h_gen != generation {
+                return Err(DbError::Conflict {
+                    code: "handoff_stale_generation",
+                    message: format!("Handoff {handoff_id} generation mismatch"),
+                });
+            }
+            if deadline_at <= now_ms {
+                return Err(DbError::Conflict {
+                    code: "handoff_expired",
+                    message: format!("Handoff {handoff_id} expired"),
+                });
+            }
+            tx.execute(
+                "INSERT INTO bot_approvals \
+                 (approval_id, bot_id, run_id, action_id, action_class, reversible, tainted, \
+                  payload_sha256, policy_epoch, status, created_at, expires_at, approved_at, approved_by) \
+                 VALUES (?1, ?2, ?3, ?4, 'deliverable_signoff', 0, 0, ?5, ?6, 'approved', ?7, ?8, ?7, ?9)",
+                params![
+                    approval_id,
+                    bot_id,
+                    workflow_run_id,
+                    handoff_id,
+                    payload_sha256,
+                    bot_epoch,
+                    now_ms,
+                    expires_at,
+                    actor,
+                ],
+            )?;
+            Ok(json!({
+                "ok": true,
+                "approved": true,
+                "approvalId": approval_id,
+                "payloadSha256": payload_sha256,
+                "workflowRunId": workflow_run_id,
+                "handoffId": handoff_id,
+                "generation": generation,
+                "status": "queued_for_review_execution",
+            }))
+        })
     })
 }
 
@@ -409,23 +507,6 @@ impl WorkflowExecutor {
         })
         .await?;
 
-        let db_meta = Arc::clone(&self.db);
-        let rid_meta = req.workflow_run_id.clone();
-        let bots_root = self.bots_root.clone();
-        let pinned_skills = run_db(&db_meta, move |db| {
-            let (bot_id, workflow_id): (String, String) = db.with_conn(|conn| {
-                conn.query_row(
-                    "SELECT bot_id, workflow_id FROM workflow_runs WHERE workflow_run_id = ?1 LIMIT 1",
-                    [&rid_meta],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(DbError::from)
-            })?;
-            let skill_ids = load_workflow_skill_ids(db, &bot_id, &workflow_id)?;
-            resolve_and_verify_workflow_skills(db, &bots_root, &bot_id, &skill_ids)
-        })
-        .await?;
-
         let claim_input = ClaimWorkflowModelHandoffInput {
             workflow_run_id: req.workflow_run_id.clone(),
             handoff_id: req.handoff_id.clone(),
@@ -441,6 +522,43 @@ impl WorkflowExecutor {
             db.claim_workflow_model_handoff(&claim_input)
         })
         .await?;
+
+        let db_meta = Arc::clone(&self.db);
+        let bot_id_skills = claimed.bot_id.clone();
+        let workflow_id_skills = claimed.workflow_id.clone();
+        let bots_root = self.bots_root.clone();
+        let pinned_skills = match run_db(&db_meta, move |db| {
+            let skill_ids = load_workflow_skill_ids(db, &bot_id_skills, &workflow_id_skills)?;
+            resolve_and_verify_workflow_skills(db, &bots_root, &bot_id_skills, &skill_ids)
+        })
+        .await
+        {
+            Ok(skills) => skills,
+            Err(err) => {
+                let err_code = match &err {
+                    DbError::Conflict { code, .. }
+                    | DbError::Forbidden { code, .. }
+                    | DbError::InvalidInput { code, .. }
+                    | DbError::NotFound { code, .. } => (*code).to_string(),
+                    _ => "workflow_skill_verification_failed".to_string(),
+                };
+                let fail_input = FailWorkflowModelHandoffInput {
+                    claim_id: claimed.claim.claim_id.clone(),
+                    lease_owner: self.lease_owner.clone(),
+                    error_code: err_code,
+                    uncertain_dispatch: false,
+                    is_recovery: false,
+                    now_ms: now_millis().max(req.now_ms),
+                };
+                let db_fail = Arc::clone(&self.db);
+                let _ = run_db(&db_fail, move |db| {
+                    db.fail_workflow_model_handoff(&fail_input)
+                })
+                .await;
+                sync_db_events_and_notify(&self.db, &self.realtime).await;
+                return Err(WorkflowExecutorError::Db(err));
+            }
+        };
 
         let skill_audit = build_workflow_skill_audit_records(&pinned_skills);
         let skill_pairs: Vec<(String, String)> = pinned_skills
@@ -501,12 +619,33 @@ impl WorkflowExecutor {
                     now_ms: finish_now,
                 };
                 let db_finish = Arc::clone(&self.db);
-                let outcome = run_db(&db_finish, move |db| {
+                match run_db(&db_finish, move |db| {
                     db.finish_workflow_model_handoff(&finish_input)
                 })
-                .await?;
-                sync_db_events_and_notify(&self.db, &self.realtime).await;
-                Ok(outcome)
+                .await
+                {
+                    Ok(outcome) => {
+                        sync_db_events_and_notify(&self.db, &self.realtime).await;
+                        Ok(outcome)
+                    }
+                    Err(err) => {
+                        let fail_input = FailWorkflowModelHandoffInput {
+                            claim_id: claimed.claim.claim_id.clone(),
+                            lease_owner: self.lease_owner.clone(),
+                            error_code: "workflow_finish_failed".to_string(),
+                            uncertain_dispatch: true,
+                            is_recovery: false,
+                            now_ms: now_millis().max(finish_now),
+                        };
+                        let db_fail = Arc::clone(&self.db);
+                        let _ = run_db(&db_fail, move |db| {
+                            db.fail_workflow_model_handoff(&fail_input)
+                        })
+                        .await;
+                        sync_db_events_and_notify(&self.db, &self.realtime).await;
+                        Err(WorkflowExecutorError::Db(err))
+                    }
+                }
             }
             Err(step_err) => {
                 let fail_input = FailWorkflowModelHandoffInput {
@@ -529,14 +668,30 @@ impl WorkflowExecutor {
     }
 
     pub async fn drain_pending_handoffs(&self, limit: usize, now_ms: i64) -> usize {
+        let ready = self.list_ready_handoff_requests(limit, now_ms).await;
+        let mut processed = 0usize;
+        for req in ready {
+            if self.execute_handoff(req).await.is_ok() {
+                processed += 1;
+            }
+        }
+        processed
+    }
+
+    async fn list_ready_handoff_requests(
+        &self,
+        limit: usize,
+        now_ms: i64,
+    ) -> Vec<ExecuteHandoffRequest> {
         let db_list = Arc::clone(&self.db);
         let pending = run_db(&db_list, move |db| {
             list_pending_model_handoffs(db, limit, now_ms)
         })
         .await
         .unwrap_or_default();
-        let mut processed = 0usize;
+        let mut ready = Vec::new();
         for item in pending {
+            let item_now = now_millis().max(now_ms);
             let (owner_approval_id, review_payload_sha256) =
                 if item.kind == ModelHandoffKind::Review {
                     let db_ap = Arc::clone(&self.db);
@@ -544,7 +699,7 @@ impl WorkflowExecutor {
                     let rid = item.workflow_run_id.clone();
                     let hid = item.handoff_id.clone();
                     let found = run_db(&db_ap, move |db| {
-                        find_approved_review_approval_id(db, &bid, &rid, &hid, now_ms)
+                        find_approved_review_approval_id(db, &bid, &rid, &hid, item_now)
                     })
                     .await
                     .ok()
@@ -556,20 +711,17 @@ impl WorkflowExecutor {
                 } else {
                     (None, None)
                 };
-            let req = ExecuteHandoffRequest {
+            ready.push(ExecuteHandoffRequest {
                 workflow_run_id: item.workflow_run_id,
                 handoff_id: item.handoff_id,
                 generation: item.generation,
                 owner_approval_id,
                 review_payload_sha256,
                 lease_ttl_ms: DEFAULT_MODEL_HANDOFF_LEASE_TTL_MS,
-                now_ms,
-            };
-            if self.execute_handoff(req).await.is_ok() {
-                processed += 1;
-            }
+                now_ms: item_now,
+            });
         }
-        processed
+        ready
     }
 
     pub async fn recover_stale_handoffs(
@@ -668,6 +820,34 @@ pub fn spawn_workflow_runtime(
     ));
     let notify = Arc::clone(&state.workflow_notify);
     let mut event_rx = realtime.subscribe();
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_WORKFLOW_STEPS));
+    let in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+
+    let spawn_ready = |exec: &Arc<WorkflowExecutor>,
+                       sem: &Arc<Semaphore>,
+                       in_flight: &Arc<Mutex<HashSet<String>>>,
+                       requests: Vec<ExecuteHandoffRequest>| {
+        for req in requests {
+            let key = format!("{}:{}", req.workflow_run_id, req.handoff_id);
+            {
+                let mut set = in_flight.lock().unwrap_or_else(|p| p.into_inner());
+                if !set.insert(key.clone()) {
+                    continue;
+                }
+            }
+            let exec_c = Arc::clone(exec);
+            let sem_c = Arc::clone(sem);
+            let inflight_c = Arc::clone(in_flight);
+            tokio::spawn(async move {
+                let _permit = sem_c.acquire().await;
+                let _ = exec_c.execute_handoff(req).await;
+                inflight_c
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&key);
+            });
+        }
+    };
 
     tokio::spawn(async move {
         let mut cursors = crate::workflow_runtime::triggers::WorkflowTriggerCursors::new();
@@ -684,10 +864,9 @@ pub fn spawn_workflow_runtime(
             cursors.last_event_seq = max_seq;
         }
         let boot_now = now_millis();
-        let _ = executor
-            .recover_stale_handoffs(Some(boot_now), 100, boot_now)
-            .await;
-        let _ = executor.drain_pending_handoffs(50, boot_now).await;
+        let _ = executor.recover_stale_handoffs(None, 100, boot_now).await;
+        let ready = executor.list_ready_handoff_requests(50, boot_now).await;
+        spawn_ready(&executor, &sem, &in_flight, ready);
 
         let mut ticker = tokio::time::interval(Duration::from_secs(WORKFLOW_RUNTIME_POLL_SECS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -701,13 +880,15 @@ pub fn spawn_workflow_runtime(
                         break;
                     }
                     let now = now_millis();
-                    let _ = executor.drain_pending_handoffs(50, now).await;
+                    let ready = executor.list_ready_handoff_requests(50, now).await;
+                    spawn_ready(&executor, &sem, &in_flight, ready);
                 }
                 _ = ticker.tick() => {
                     if *shutdown_rx.borrow() {
                         break;
                     }
                     let now = now_millis();
+                    let _ = executor.recover_stale_handoffs(Some(now), 100, now).await;
                     let _ = crate::workflow_runtime::triggers::evaluate_workflow_triggers_tick(
                         &db,
                         &realtime,
@@ -715,7 +896,8 @@ pub fn spawn_workflow_runtime(
                         now,
                     )
                     .await;
-                    let _ = executor.drain_pending_handoffs(50, now).await;
+                    let ready = executor.list_ready_handoff_requests(50, now).await;
+                    spawn_ready(&executor, &sem, &in_flight, ready);
                 }
                 ev_res = event_rx.recv(), if events_open => {
                     if *shutdown_rx.borrow() {
@@ -723,6 +905,15 @@ pub fn spawn_workflow_runtime(
                     }
                     match ev_res {
                         Ok(ev) => {
+                            if ev.seq > cursors.last_event_seq {
+                                cursors.last_event_seq = ev.seq;
+                            }
+                            if crate::workflow_runtime::triggers::is_workflow_or_webhook_origin_event(
+                                &ev.event_type,
+                                &ev.payload,
+                            ) {
+                                continue;
+                            }
                             let origin_run = ev.payload.get("workflowRunId").and_then(Value::as_str);
                             let scope = ev.payload.get("projectId").and_then(Value::as_str);
                             let ev_now = now_millis();
@@ -730,7 +921,7 @@ pub fn spawn_workflow_runtime(
                                 &db,
                                 &realtime,
                                 crate::workflow_runtime::triggers::WorkflowTriggerEvent {
-                                    event_id: format!("rt:{}", ev.seq),
+                                    event_id: format!("db:{}", ev.seq),
                                     event_type: ev.event_type.clone(),
                                     scope_project_id: scope.map(ToString::to_string),
                                     origin_workflow_run_id: origin_run.map(ToString::to_string),
@@ -739,7 +930,8 @@ pub fn spawn_workflow_runtime(
                                 },
                             )
                             .await;
-                            let _ = executor.drain_pending_handoffs(50, ev_now).await;
+                            let ready = executor.list_ready_handoff_requests(50, ev_now).await;
+                            spawn_ready(&executor, &sem, &in_flight, ready);
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             let now = now_millis();
@@ -750,7 +942,8 @@ pub fn spawn_workflow_runtime(
                                 now,
                             )
                             .await;
-                            let _ = executor.drain_pending_handoffs(50, now).await;
+                            let ready = executor.list_ready_handoff_requests(50, now).await;
+                            spawn_ready(&executor, &sem, &in_flight, ready);
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             events_open = false;

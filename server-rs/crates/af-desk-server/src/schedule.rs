@@ -1907,6 +1907,36 @@ pub(crate) fn resolve_routine_prompt(routine_id: &str, meta: &Value) -> String {
 }
 
 /// Collects due routine slots while honoring `settings.automations.enabled`.
+fn reset_all_run_once_on_wake_cursors_disabled(db: &DeskDb, now_ms: i64) {
+    use af_desk_db::RoutineWakeCursorStore;
+    if let Ok(routines) = db.list_all_bot_routines() {
+        for routine in routines {
+            if let (Some(bot_id), Some(routine_id)) = (
+                routine.get("botId").and_then(Value::as_str),
+                routine.get("routineId").and_then(Value::as_str),
+            ) {
+                let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
+                let missed_policy = meta
+                    .get("missedPolicy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("skip");
+                if missed_policy
+                    .trim()
+                    .eq_ignore_ascii_case("run_once_on_wake")
+                {
+                    let _ = db.load_or_init_routine_wake_cursor(
+                        bot_id,
+                        routine_id,
+                        routine_schedule_version(&meta),
+                        false,
+                        now_ms,
+                    );
+                }
+            }
+        }
+    }
+}
+
 pub fn collect_due_routine_slots_in_dir(
     db: &DeskDb,
     data_dir: &Path,
@@ -1914,6 +1944,7 @@ pub fn collect_due_routine_slots_in_dir(
     now_ms: i64,
 ) -> Result<Vec<DueRoutineSlot>, DbError> {
     if !read_automations_enabled(&read_settings_json(data_dir)) {
+        reset_all_run_once_on_wake_cursors_disabled(db, now_ms);
         state.last_tick_ms = now_ms;
         return Ok(Vec::new());
     }
@@ -1928,6 +1959,7 @@ pub fn collect_due_routine_slots(
 ) -> Result<Vec<DueRoutineSlot>, DbError> {
     let (estop, _) = db.get_estop()?;
     if estop {
+        reset_all_run_once_on_wake_cursors_disabled(db, now_ms);
         state.last_tick_ms = now_ms;
         return Ok(Vec::new());
     }
@@ -2003,6 +2035,25 @@ pub fn collect_due_routine_slots(
             }
         };
         if !bot_is_active {
+            if let Some(routine_id) = routine.get("routineId").and_then(Value::as_str) {
+                let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
+                if meta
+                    .get("missedPolicy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("skip")
+                    .trim()
+                    .eq_ignore_ascii_case("run_once_on_wake")
+                {
+                    use af_desk_db::RoutineWakeCursorStore;
+                    let _ = db.load_or_init_routine_wake_cursor(
+                        bot_id,
+                        routine_id,
+                        routine_schedule_version(&meta),
+                        false,
+                        now_ms,
+                    );
+                }
+            }
             continue;
         }
         let Some(routine_id) = routine.get("routineId").and_then(Value::as_str) else {
@@ -2068,6 +2119,9 @@ pub fn collect_due_routine_slots(
                 && quiet_hours
                     .as_ref()
                     .is_some_and(|qh| slot_in_quiet_hours(now_ms, qh, default_offset));
+            if overlap_policy == "skip" && db.has_active_bot_routine_run(bot_id, routine_id)? {
+                continue;
+            }
             let claim = db.claim_routine_wake_slot(&ClaimRoutineWakeSlotInput {
                 bot_id: bot_id.to_string(),
                 routine_id: routine_id.to_string(),
@@ -2080,10 +2134,6 @@ pub fn collect_due_routine_slots(
                 proposed_run_id: None,
             })?;
             if let RoutineWakeClaimOutcome::Claimed { slot_ms, .. } = claim {
-                if overlap_policy == "skip" && db.has_active_bot_routine_run(bot_id, routine_id)? {
-                    state.last_dispatched_slot_ms.insert(cursor_key, slot_ms);
-                    continue;
-                }
                 let prompt = resolve_routine_prompt(routine_id, &meta);
                 due.push(DueRoutineSlot {
                     bot_id: bot_id.to_string(),

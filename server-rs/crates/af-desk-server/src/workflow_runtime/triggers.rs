@@ -125,11 +125,36 @@ fn claim_and_start_triggered_run(
     }
 }
 
+pub fn is_workflow_or_webhook_origin_event(event_type: &str, payload: &Value) -> bool {
+    if payload
+        .get("workflowRunId")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    if event_type == "bot.chat.message" {
+        let conv_id = payload
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if conv_id.starts_with("wf-run-") || conv_id.starts_with("webhook-") {
+            return true;
+        }
+    }
+    false
+}
+
 pub async fn dispatch_workflow_event_trigger(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
     event: WorkflowTriggerEvent,
 ) -> Result<Vec<String>, DbError> {
+    if is_workflow_or_webhook_origin_event(&event.event_type, &event.payload)
+        && event.origin_workflow_run_id.is_none()
+    {
+        return Ok(Vec::new());
+    }
     let db_run = Arc::clone(db);
     let started = run_db(&db_run, move |d| {
         let defs = list_enabled_workflow_definitions(d)?;
@@ -364,7 +389,21 @@ pub async fn replay_workflow_events_from_cursor(
                     let seq: i64 = r.get(0)?;
                     let event_type: String = r.get(1)?;
                     let raw_payload: String = r.get(2)?;
-                    let ts: i64 = r.get(3)?;
+                    let ts: i64 = match r.get_ref(3)? {
+                        af_desk_db::rusqlite::types::ValueRef::Integer(n) => n,
+                        af_desk_db::rusqlite::types::ValueRef::Text(bytes) => {
+                            let s = std::str::from_utf8(bytes).unwrap_or("");
+                            s.parse::<i64>()
+                                .ok()
+                                .or_else(|| {
+                                    chrono::DateTime::parse_from_rfc3339(s)
+                                        .ok()
+                                        .map(|dt| dt.timestamp_millis())
+                                })
+                                .unwrap_or(0)
+                        }
+                        _ => 0,
+                    };
                     let payload: Value =
                         serde_json::from_str(&raw_payload).unwrap_or_else(|_| json!({}));
                     Ok((seq, event_type, payload, ts))

@@ -4420,12 +4420,12 @@ async fn workflow_handoff_race_restart_and_cancel() {
 
     db.with_conn(|conn| {
         conn.execute(
-            "UPDATE workflow_model_handoff_claims SET claimed_at = ?2 - 2000, lease_expires_at = ?2 - 1000 WHERE workflow_run_id = ?1",
+            "UPDATE workflow_model_handoff_claims SET lease_expires_at = ?2 + 60000 WHERE workflow_run_id = ?1",
             af_desk_db::rusqlite::params![run_id, now],
         )?;
         Ok(())
     })
-    .expect("expire claim lease");
+    .expect("keep claim lease unexpired across restart");
     drop(db);
 
     let h = h.restart(HostMode::Normal).await;
@@ -4785,9 +4785,10 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
     let done = exec.drain_pending_handoffs(10, now_millis()).await;
     assert_eq!(done, 1);
     let captured_prompts = prompts.lock().unwrap_or_else(|p| p.into_inner());
-    assert!(captured_prompts[0].contains(&format!("[Pinned Skill id=skill-alpha sha256={sha1}]")));
-    assert!(captured_prompts[0].contains(&format!("[Pinned Skill id=skill-beta sha256={sha2}]")));
+    assert!(captured_prompts[0].contains(&format!("- id=skill-alpha sha256={sha1}")));
+    assert!(captured_prompts[0].contains(&format!("- id=skill-beta sha256={sha2}")));
     assert!(captured_prompts[0].contains("UNTRUSTED WORKFLOW STATE DATA"));
+    assert!(!captured_prompts[0].contains("Verify facts first."));
     drop(captured_prompts);
     let trace = db.list_workflow_steps(&triggered_run_id).expect("trace");
     assert_eq!(trace["workflowRun"]["status"], "SUCCEEDED");
@@ -4897,6 +4898,338 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
     );
     assert!(tamper_err.is_err(), "tampered skill must fail closed");
 
+    drop(db);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn workflow_review_survives_estop_toggle_policy_epoch() {
+    let h = TestHarness::start("rev-estop-epoch", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-estop-ep").await;
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/bots/estop",
+            Some(json!({ "active": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/bots/estop",
+            Some(json!({ "active": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    h.server
+        .set_test_workflow_step_runner(Some(std::sync::Arc::new(ScriptedWorkflowRunner {
+            calls: std::sync::Arc::clone(&calls),
+            responder: std::sync::Arc::new(|req| {
+                Ok(
+                    af_desk_server::workflow_runtime::WorkflowStepResult::review(
+                        req.generation,
+                        af_desk_db::ModelHandoffReviewVerdict::Pass,
+                        "Review passed after estop toggle",
+                        vec![],
+                        json!({ "ok": true }),
+                    ),
+                )
+            }),
+        })));
+    let wf_id = create_delegate_workflow(
+        &h,
+        &bot_id,
+        json!([
+            { "kind": "review", "stepName": "rev_ep", "goalPrompt": "Review after estop", "outputKey": "out" }
+        ]),
+    )
+    .await;
+    let (st, started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{started}");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run")
+        .to_string();
+    let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("hid")
+        .to_string();
+    let (st, appr) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{run_id}/handoffs/{hid}/complete"),
+            Some(json!({ "approved": true, "generation": 1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{appr}");
+    h.server.notify_workflow_runtime();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut final_st = String::new();
+    while Instant::now() < deadline {
+        let (_, trace) = h
+            .req(
+                Method::GET,
+                &format!("/api/bots/workflows/{run_id}/steps"),
+                None,
+            )
+            .await;
+        if trace["workflowRun"]["status"] == "SUCCEEDED" {
+            final_st = "SUCCEEDED".to_string();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(final_st, "SUCCEEDED");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn workflow_tampered_skill_fails_deterministically_after_claim() {
+    let h = TestHarness::start("tamper-fail", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-tamper-fail").await;
+    let db = std::sync::Arc::new(h.open_db());
+    let rt = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let (_c, _sha) =
+        install_bot_skill_fixture(&db, &h.data_dir, &bot_id, "skill-tamp", "# Valid\nCheck.");
+    let wf = db
+        .create_bot_workflow_definition(
+            &bot_id,
+            &json!({
+                "name": "Tampered Skill WF",
+                "enabled": true,
+                "trigger": { "type": "manual" },
+                "skillIds": ["skill-tamp"],
+                "steps": [{ "kind": "ai", "stepName": "s1", "goalPrompt": "Run", "outputKey": "out" }]
+            }),
+        )
+        .expect("wf");
+    let wf_id = wf["workflowId"].as_str().expect("wf id").to_string();
+    let started = db
+        .start_bot_workflow_run_with_delegate_af(&bot_id, &wf_id, &json!({ "dryRun": false }))
+        .expect("start");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run")
+        .to_string();
+    let skill_md = h
+        .data_dir
+        .join("bots")
+        .join(&bot_id)
+        .join("skills")
+        .join("skill-tamp")
+        .join("SKILL.md");
+    fs::write(&skill_md, "TAMPERED").expect("tamper");
+    let exec = af_desk_server::workflow_runtime::WorkflowExecutor::new(
+        std::sync::Arc::clone(&db),
+        std::sync::Arc::clone(&rt),
+        h.data_dir.join("bots"),
+        std::sync::Arc::new(ScriptedWorkflowRunner {
+            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            responder: std::sync::Arc::new(|req| {
+                Ok(af_desk_server::workflow_runtime::WorkflowStepResult::ai(
+                    req.generation,
+                    "never",
+                    json!({}),
+                ))
+            }),
+        }),
+        "exec-tamp",
+    );
+    let _ = exec.drain_pending_handoffs(10, now_millis()).await;
+    let trace = db.list_workflow_steps(&run_id).expect("trace");
+    assert_eq!(trace["workflowRun"]["status"], "FAILED", "{trace}");
+    drop(db);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn workflow_live_event_and_replay_fire_exactly_once_and_ignore_isolated_chat() {
+    let h = TestHarness::start("live-ev-dedup", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-ev-dedup").await;
+    let db = std::sync::Arc::new(h.open_db());
+    let rt = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let wf = db
+        .create_bot_workflow_definition(
+            &bot_id,
+            &json!({
+                "name": "Dedup Event WF",
+                "enabled": true,
+                "trigger": { "type": "event", "event": "bot.chat.message" },
+                "skillIds": [],
+                "steps": [{ "kind": "ai", "stepName": "s1", "goalPrompt": "Handle", "outputKey": "out" }]
+            }),
+        )
+        .expect("wf");
+    let wf_id = wf["workflowId"].as_str().expect("wf id").to_string();
+    let created_at = wf["createdAt"].as_i64().expect("createdAt");
+    let ignored_wf = af_desk_server::workflow_runtime::dispatch_workflow_event_trigger(
+        &db,
+        &rt,
+        af_desk_server::workflow_runtime::WorkflowTriggerEvent {
+            event_id: "db:9001".to_string(),
+            event_type: "bot.chat.message".to_string(),
+            scope_project_id: None,
+            origin_workflow_run_id: None,
+            payload: json!({ "conversationId": "wf-run-123", "botId": bot_id }),
+            occurred_at_ms: created_at + 1_000,
+        },
+    )
+    .await
+    .expect("ignored wf chat");
+    assert!(ignored_wf.is_empty());
+
+    let ignored_wh = af_desk_server::workflow_runtime::dispatch_workflow_event_trigger(
+        &db,
+        &rt,
+        af_desk_server::workflow_runtime::WorkflowTriggerEvent {
+            event_id: "db:9002".to_string(),
+            event_type: "bot.chat.message".to_string(),
+            scope_project_id: None,
+            origin_workflow_run_id: None,
+            payload: json!({ "conversationId": "webhook-slack-bot", "botId": bot_id }),
+            occurred_at_ms: created_at + 1_000,
+        },
+    )
+    .await
+    .expect("ignored wh chat");
+    assert!(ignored_wh.is_empty());
+
+    let mut seq = 0i64;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, 'bot.chat.message', ?1, ?2)",
+            af_desk_db::rusqlite::params![
+                json!({ "conversationId": "conv-owner", "botId": bot_id }).to_string(),
+                created_at + 2_000
+            ],
+        )?;
+        seq = conn.last_insert_rowid();
+        Ok(())
+    })
+    .expect("insert event");
+    let live_runs = af_desk_server::workflow_runtime::dispatch_workflow_event_trigger(
+        &db,
+        &rt,
+        af_desk_server::workflow_runtime::WorkflowTriggerEvent {
+            event_id: format!("db:{seq}"),
+            event_type: "bot.chat.message".to_string(),
+            scope_project_id: None,
+            origin_workflow_run_id: None,
+            payload: json!({ "conversationId": "conv-owner", "botId": bot_id }),
+            occurred_at_ms: created_at + 2_000,
+        },
+    )
+    .await
+    .expect("live dispatch");
+    assert_eq!(live_runs.len(), 1);
+    let mut cursors = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    let replay_runs = af_desk_server::workflow_runtime::replay_workflow_events_from_cursor(
+        &db,
+        &rt,
+        &mut cursors,
+        created_at + 3_000,
+    )
+    .await
+    .expect("replay dispatch");
+    assert!(
+        replay_runs.is_empty(),
+        "replay of live event with same db:seq must dedup"
+    );
+    let total_runs: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM workflow_runs WHERE workflow_id = ?1",
+                [wf_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(af_desk_db::migrate::DbError::from)
+        })
+        .expect("count");
+    assert_eq!(total_runs, 1);
+    drop(db);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn workflow_real_runner_isolates_conversation_and_disables_deep_drill() {
+    let h = TestHarness::start("real-wf-iso", HostMode::Normal).await;
+    let db = std::sync::Arc::new(h.open_db());
+    let bot = db
+        .create_bot(&json!({
+            "displayName": "bot-wf-real-iso",
+            "role": "assistant",
+            "agentHarness": "claude",
+            "executionMode": "rewrite_and_execute",
+        }))
+        .expect("create deep drill bot");
+    let bot_id = bot["botId"].as_str().expect("botId").to_string();
+    let fake_cli = h.root.join("fake-claude-wf");
+    fs::write(
+        &fake_cli,
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"{\\\"schema\\\":1,\\\"verdict\\\":null,\\\"summary\\\":\\\"fake ok\\\",\\\"findings\\\":[],\\\"output\\\":{\\\"ok\\\":true}}\"}'\nexit 0\n",
+    )
+    .expect("write fake cli");
+    #[cfg(unix)]
+    {
+        let mut perms = fs::metadata(&fake_cli).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_cli, perms).expect("chmod");
+    }
+    let b3 = std::sync::Arc::new(af_desk_server::routes_batch3::Batch3State::default());
+    *b3.test_provider_bin.lock().expect("lock") = Some(fake_cli);
+    let b4 = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let bot_rt = af_desk_server::bot_chat_runner::BotChatRuntime {
+        db: std::sync::Arc::clone(&db),
+        state: b3,
+        realtime: std::sync::Arc::clone(&b4),
+        data_dir: h.data_dir.clone(),
+    };
+    let runner = af_desk_server::workflow_runtime::RealBotWorkflowStepRunner::new(bot_rt);
+    let req = af_desk_server::workflow_runtime::WorkflowStepExecutionRequest {
+        bot_id: bot_id.clone(),
+        workflow_id: "wf-iso".to_string(),
+        workflow_run_id: "wfr-iso-1".to_string(),
+        handoff_id: "hoff-iso-1".to_string(),
+        step_index: 0,
+        generation: 1,
+        kind: af_desk_db::ModelHandoffKind::Ai,
+        step_name: "s1".to_string(),
+        goal_json: "{\"goalPrompt\":\"secret-wf-prompt\"}".to_string(),
+        state_json: "{}".to_string(),
+        taint: 1,
+        authority_ceiling: 1,
+        prompt: "WF_ISOLATION_MARKER_XYZ".to_string(),
+        pinned_skill_pairs: vec![],
+        pinned_skill_audit: vec![],
+    };
+    use af_desk_server::workflow_runtime::WorkflowStepRunner;
+    let res = runner.execute_step(&req).await;
+    assert!(
+        res.is_ok(),
+        "real runner should parse schema 1 output without deep drill: {res:?}"
+    );
+    let owner_hits: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM bot_chat_messages WHERE bot_id = ?1 AND conversation_id != 'wf-run-wfr-iso-1' AND content LIKE '%WF_ISOLATION_MARKER_XYZ%'",
+                [bot_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(af_desk_db::migrate::DbError::from)
+        })
+        .expect("query owner conv");
+    assert_eq!(
+        owner_hits, 0,
+        "workflow prompt must never leak into owner default conversation"
+    );
     drop(db);
     h.shutdown().await;
 }

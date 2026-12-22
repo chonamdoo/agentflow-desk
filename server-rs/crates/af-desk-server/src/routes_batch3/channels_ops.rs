@@ -1679,12 +1679,32 @@ async fn handle_signed_webhook(
     };
     let now_ms = now_millis();
 
+    let estop_active = run_db(ctx.db, |db| Ok(db.is_estop_active().unwrap_or(false)))
+        .await
+        .unwrap_or(false);
+    if estop_active {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "estop_active",
+            "Emergency stop is active; webhook bot wake rejected",
+        );
+    }
+
     let mut allowed_bots: Vec<String> = Vec::new();
     let mut first_sender_err: Option<(&'static str, &'static str)> = None;
+    let mut saw_inactive_bot = false;
     for binding in &bound_bots {
         let Some(bot_id) = binding.get("botId").and_then(Value::as_str) else {
             continue;
         };
+        let bot_state = binding
+            .get("botState")
+            .and_then(Value::as_str)
+            .unwrap_or("active");
+        if !bot_state.eq_ignore_ascii_case("active") {
+            saw_inactive_bot = true;
+            continue;
+        }
         match crate::workflow_runtime::check_webhook_sender_policy(binding, &parsed_payload) {
             Ok(()) => {
                 if !allowed_bots.iter().any(|b| b == bot_id) {
@@ -1699,6 +1719,13 @@ async fn handle_signed_webhook(
         }
     }
     if allowed_bots.is_empty() {
+        if saw_inactive_bot && first_sender_err.is_none() {
+            return ctx.err(
+                StatusCode::CONFLICT,
+                "scope_paused",
+                "Bound bot is paused or inactive and cannot accept webhook wakes",
+            );
+        }
         let (code, msg) = first_sender_err.unwrap_or((
             "webhook_sender_forbidden",
             "Webhook sender is not allowed for bound bots",
@@ -1745,18 +1772,50 @@ async fn handle_signed_webhook(
     let prov_dup = prov_owned.clone();
     let cid_dup = cid_owned.clone();
     let rep_dup = reported_delivery_id.clone();
+    let env_dup = env_owned.clone();
+    let body_dup = body_owned.clone();
+    let exp_dup = exp_owned.clone();
+    let body_id_dup = body_id_owned.clone();
     let bots_dup = allowed_bots.clone();
     let all_existing = match run_db(ctx.db, move |db| {
         db.with_conn(|conn| {
             let mut all_present = true;
             for bid in &bots_dup {
-                let key = format!("{prov_dup}:{cid_dup}:{bid}:{rep_dup}");
-                let exists: i64 = conn.query_row(
+                let job_key = format!("{prov_dup}:{cid_dup}:{bid}:{rep_dup}");
+                let job_exists: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM webhook_bot_wake_jobs WHERE delivery_key = ?1",
-                    [&key],
+                    [&job_key],
                     |r| r.get(0),
                 )?;
-                if exists == 0 {
+                if job_exists > 0 {
+                    continue;
+                }
+                let scope = format!("{cid_dup}:{bid}");
+                let mut dedup_keys = vec![format!("webhook_dedup:{prov_dup}:{scope}:env:{env_dup}")];
+                if let Some(ref deliv) = exp_dup {
+                    let d = sha256_lower_hex(deliv.as_bytes());
+                    dedup_keys.push(format!("webhook_dedup:{prov_dup}:{scope}:id:{d}"));
+                    dedup_keys.push(format!("webhook_dedup:{prov_dup}:{scope}:nohdr:{body_dup}"));
+                } else {
+                    dedup_keys.push(format!("webhook_dedup:{prov_dup}:{scope}:body:{body_dup}"));
+                    if let Some(ref body_id) = body_id_dup {
+                        let d = sha256_lower_hex(body_id.as_bytes());
+                        dedup_keys.push(format!("webhook_dedup:{prov_dup}:{scope}:bodyid:{d}"));
+                    }
+                }
+                let mut found = false;
+                for key in dedup_keys {
+                    let active: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM desk_flags WHERE key = ?1 AND CAST(value AS INTEGER) > ?2",
+                        af_desk_db::rusqlite::params![key, now_ms],
+                        |r| r.get(0),
+                    )?;
+                    if active > 0 {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
                     all_present = false;
                     break;
                 }
@@ -1809,6 +1868,7 @@ async fn handle_signed_webhook(
     }
 
     let mut woken_bots = Vec::new();
+    let mut failed_bots = Vec::new();
     let mut any_fresh = false;
     let mut any_dup = false;
     let mut last_err: Option<af_desk_db::migrate::DbError> = None;
@@ -1852,6 +1912,7 @@ async fn handle_signed_webhook(
                 any_dup = true;
             }
             Err(err) => {
+                failed_bots.push(bot_id);
                 last_err = Some(err);
             }
         }
@@ -1864,18 +1925,30 @@ async fn handle_signed_webhook(
     if any_fresh {
         ctx.state.webhook_wake_notify.notify_one();
     }
+    let status = if failed_bots.is_empty() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
     json_response_opts(
-        StatusCode::OK,
+        status,
         &json!({
-            "ok": true,
+            "ok": failed_bots.is_empty(),
             "provider": provider,
             "connectorId": connector_id,
             "verified": true,
             "accepted": any_fresh,
             "duplicate": !any_fresh && any_dup,
-            "outcome": if any_fresh { "accepted" } else { "duplicate" },
+            "outcome": if !failed_bots.is_empty() {
+                "partial_failure"
+            } else if any_fresh {
+                "accepted"
+            } else {
+                "duplicate"
+            },
             "deliveryId": reported_delivery_id,
             "wokenBots": woken_bots,
+            "failedBots": failed_bots,
             "receivedAt": millis_to_iso_utc(now_millis()),
         }),
         ctx.csp_host,

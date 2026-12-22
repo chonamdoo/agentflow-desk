@@ -7,7 +7,7 @@ use af_desk_db::{ModelHandoffKind, ModelHandoffReviewVerdict};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-pub const DEFAULT_MODEL_HANDOFF_LEASE_TTL_MS: i64 = 120_000;
+pub const DEFAULT_MODEL_HANDOFF_LEASE_TTL_MS: i64 = 3_600_000;
 pub const MAX_WORKFLOW_SUMMARY_BYTES: usize = 2_048;
 pub const MAX_WORKFLOW_FINDINGS_BYTES: usize = 4_096;
 pub const MAX_WORKFLOW_OUTPUT_BYTES: usize = 32_768;
