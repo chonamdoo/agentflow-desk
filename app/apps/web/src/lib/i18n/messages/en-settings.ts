@@ -109,6 +109,26 @@ export const enSettings = {
   "settings.general.autoRetry": "Retry after passing failures",
   "settings.general.autoRetryHelp":
     "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets. Applies to every agent session.",
+  "settings.compaction.title": "Conversation compaction",
+  "settings.compaction.desc":
+    "Summarizes earlier messages when a conversation gets long. Applies to every conversation; each one can use its own setting.",
+  "settings.compaction.threshold": "Auto-compact threshold",
+  "settings.compaction.thresholdHelp":
+    "Compacts automatically when the context reaches {percent}%.",
+  "settings.compaction.thresholdDelegated":
+    "Currently follows each provider's default compaction threshold.",
+  "settings.compaction.thresholdInput": "Global auto-compact threshold (%)",
+  "settings.compaction.apply": "Apply",
+  "settings.compaction.reset": "Reset",
+  "settings.compaction.idle": "Compact long-idle conversations first",
+  "settings.compaction.idleHelp":
+    "When you message a long conversation that has been idle for over an hour, it is compacted before it continues.",
+  "settings.compaction.idleCondition":
+    "Works only for Claude conversations that recorded a 1-hour cache.",
+  "settings.compaction.idleMin": "Minimum usage to compact first",
+  "settings.compaction.idleMinHelp":
+    "Only conversations that used at least this much context are compacted first. Choose 40% to 90%.",
+  "settings.compaction.idleMinInput": "Minimum usage to compact first (%)",
   "settings.general.backgroundTitle": "Background work",
   "settings.general.automations": "Automations",
   "settings.general.automationsHelp":

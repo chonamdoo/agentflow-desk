@@ -301,6 +301,7 @@ test("starting dictation via keyboard shortcut closes open input tools menu and 
         ).toBeVisible();
         await expect(contextDialog.getByTestId("context-window-reading")).toBeVisible();
         if (target.expectSessionCompactionControls) {
+          await contextDialog.getByTestId("session-compaction-override").click();
           await expect(contextDialog.getByTestId("session-compaction-controls")).toBeVisible();
         }
 

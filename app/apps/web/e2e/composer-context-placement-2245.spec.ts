@@ -143,12 +143,23 @@ process.stdout.write(JSON.stringify({
       });
       expect(sessionContext.source).toBe("plus_extras");
       await expect(sessionContext.surface.getByTestId("context-window-reading")).toBeVisible();
+      await expect(sessionContext.surface.getByTestId("session-compaction-controls")).toBeHidden();
+      await sessionContext.surface.getByTestId("session-compaction-override").click();
       await expect(sessionContext.surface.getByTestId("context-compaction-source")).toBeVisible();
       await expect(sessionContext.surface.getByTestId("session-compaction-controls")).toBeVisible();
       await sessionContext.close();
       await assertModelMenuHasNoContext(page, sessionComposer, {
         label: `session-${vp.label}`,
       });
+
+      const linkContext = await openPlusContextDialog(page, sessionComposer, {
+        label: `session-settings-link-${vp.label}`,
+      });
+      await linkContext.surface.getByTestId("open-compaction-settings").click();
+      await expect(page).toHaveURL(/\/settings\/general#compaction$/);
+      await expect(page.getByTestId("global-compaction-setting")).toBeInViewport();
+      await page.goBack();
+      await expect(sessionComposer).toBeVisible();
     }
 
     await page.setViewportSize({ width: 1440, height: 900 });

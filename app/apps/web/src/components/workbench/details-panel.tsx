@@ -287,7 +287,7 @@ export function DetailsPanel({ session }: { session: Session }) {
       </section>
 
       <div className="rounded-[var(--r-xl,14px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3.5 shadow-[var(--lift-1)]">
-        <ContextWindow session={session} />
+        <ContextWindow session={session} showPolicy />
       </div>
 
       {sideChats.length > 0 && (
