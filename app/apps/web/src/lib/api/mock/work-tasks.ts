@@ -202,7 +202,9 @@ export class MockWorkTasks {
       ?.tasks.filter((task) => task.status !== "done" && task.status !== "not_started");
     if (!open?.length || choice === "keep") return;
     if (!choice) {
-      throw new ApiRequestError(409, WORK_TASKS_ACTIVE_CODE, "Some work tasks are not finished");
+      throw new ApiRequestError(409, WORK_TASKS_ACTIVE_CODE, "Some work tasks are not finished", {
+        conflictBody: { tasks: open },
+      });
     }
     for (const task of open) {
       this.change(sessionId, task.id, { status: "paused", reason: "user", canResume: true });

@@ -111,6 +111,11 @@ export const enWork = {
     "Tasks split from this chat are still open. What should happen to them when you start a new chat?",
   "work.archiveKeep": "Keep them going",
   "work.archiveStop": "Stop them all",
+  "work.archiveLeftTitle": "Some tasks couldn't be stopped",
+  "work.archiveLeftBody":
+    "Tasks that could be stopped were stopped. The ones below couldn't be. You can leave them as they are and start a new chat.",
+  "work.archiveLeftKeep": "Leave them and start",
+  "work.alreadyDone": "This task is already done",
   "work.splitDesc": "Ask the PM for a split plan. It starts when you approve",
   "work.splitArgument": "<task>",
   "work.splitNeedsTask":

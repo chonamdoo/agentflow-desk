@@ -4,6 +4,7 @@ export const WORK_TASKS_SCHEMA = "desk-work-tasks/1";
 export const WORK_TASKS_CAPABILITY = "sessions.pm_work_tasks";
 export const WORK_TASK_PURPOSE = "work_task";
 export const WORK_TASKS_ACTIVE_CODE = "work_tasks_active";
+export const WORK_TASK_DONE_CODE = "task_already_done";
 
 export const WorkTaskStatus = z.enum([
   "not_started",
@@ -125,6 +126,9 @@ export const WorkTaskDetail = z.object({
   result: z.unknown(),
 });
 export type WorkTaskDetail = z.infer<typeof WorkTaskDetail>;
+
+export const WorkTasksActiveBody = z.looseObject({ tasks: z.array(WorkTask) });
+export type WorkTasksActiveBody = z.infer<typeof WorkTasksActiveBody>;
 
 export const WorkTaskResponse = z.object({ task: WorkTask });
 export type WorkTaskResponse = z.infer<typeof WorkTaskResponse>;

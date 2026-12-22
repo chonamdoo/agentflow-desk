@@ -109,6 +109,22 @@ test("a plan is approved, answered and sent from the PM conversation", async ({ 
     const send = card("send", "홍보 채널");
     await expect(send).toContainText("C_PROMO", { timeout: 30_000 });
     await expect(send).toContainText("내일 10시에 신청을 엽니다.");
+    const all = await tasks();
+    const again = await page.request.post(
+      `${server.url}/api/sessions/${pm.id}/work-tasks/${all.find((t) => t.ref === "copy")?.id}/resume`,
+      { headers, data: {} },
+    );
+    expect([again.status(), (await again.json()).error.code]).toEqual([409, "task_already_done"]);
+    await page.getByRole("button", { name: "더보기", exact: true }).click();
+    await page.getByRole("menuitem", { name: /새로 시작/ }).click();
+    await page.getByRole("button", { name: "Start fresh", exact: true }).click();
+    const leftover = page.getByRole("alertdialog", { name: "끝나지 않은 작업이 있어요" });
+    await expect(leftover.getByRole("listitem")).toHaveText([
+      all.find((task) => task.ref === "notice")?.title ?? "",
+    ]);
+    await leftover.getByRole("button", { name: "취소", exact: true }).click();
+    await expect.poll(() => state("notice")).toEqual(["needs_review", "send"]);
+
     const requestId = async () =>
       (await api("GET", `/sessions/${pm.id}/work-tasks`)).tasks.find(
         (task: { ref: string }) => task.ref === "notice",

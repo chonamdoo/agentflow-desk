@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { ProviderMark } from "@/components/common/bits";
 import { Button } from "@/components/ui/design-system";
 import { useClient } from "@/lib/api";
+import { isWorkTaskDoneError } from "@/lib/api/work-tasks-api";
 import { useI18n } from "@/lib/i18n";
 import { createOfflineApiError, isClientDisconnected } from "@/lib/offline-guard";
 import { useRightPanelView } from "@/lib/right-panel";
@@ -40,7 +41,10 @@ export function WorkSessionHeader({ session }: { session: Session }) {
       }
       return client.workTasks.resume(ownerId, taskId);
     },
-    onError: (error) => toast.error(t("work.resumeError"), { description: error.message }),
+    onError: (error) => {
+      if (isWorkTaskDoneError(error)) toast(t("work.alreadyDone"));
+      else toast.error(t("work.resumeError"), { description: error.message });
+    },
     onSettled: () => queryClient.invalidateQueries({ queryKey: workTasksKey(ownerId ?? "") }),
   });
   if (!board || !task || session.id === ownerId) return null;

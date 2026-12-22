@@ -1,4 +1,4 @@
-import type { Session, Snapshot } from "@codeden/contracts";
+import type { Session, Snapshot, WorkTask } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Archive } from "lucide-react";
@@ -15,10 +15,16 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { useClient } from "@/lib/api";
-import { isWorkTasksActiveError, type WorkTasksArchiveChoice } from "@/lib/api/work-tasks-api";
+import { openWorkTasks, type WorkTasksArchiveChoice } from "@/lib/api/work-tasks-api";
 import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { withArchivedSession } from "@/lib/snapshot-reducer";
+import { workTasksKey } from "@/lib/work-task-events";
+
+interface OpenWork {
+  tasks: WorkTask[];
+  stopped: boolean;
+}
 
 const isRole = ({ role }: Pick<Session, "role">) => role === "orchestrator" || role === "pm";
 
@@ -62,7 +68,7 @@ export function useStartFresh(session: Session, running: boolean) {
   const navigate = useNavigate();
   const openRoleChat = useOpenRoleChat();
   const [confirming, setConfirming] = useState(false);
-  const [tasksOpen, setTasksOpen] = useState(false);
+  const [openWork, setOpenWork] = useState<OpenWork | null>(null);
   const openRequests = useSnapshotData(
     (s) =>
       s.inbox.filter(
@@ -119,9 +125,12 @@ export function useStartFresh(session: Session, running: boolean) {
         },
       });
     },
-    onError: (error) => {
-      if (isWorkTasksActiveError(error)) {
-        setTasksOpen(true);
+    onError: (error, workTasks) => {
+      const tasks = openWorkTasks(error);
+      if (tasks) {
+        const stopped = workTasks === "stop";
+        if (stopped) void queryClient.invalidateQueries({ queryKey: workTasksKey(session.id) });
+        setOpenWork({ tasks, stopped });
         return;
       }
       toast.error("Couldn't start fresh", {
@@ -143,7 +152,7 @@ export function useStartFresh(session: Session, running: boolean) {
           : startFreshBlocked(session, running, openRequests)
       : null,
     open: () => {
-      setTasksOpen(false);
+      setOpenWork(null);
       setConfirming(true);
     },
     dialog: (
@@ -152,7 +161,7 @@ export function useStartFresh(session: Session, running: boolean) {
         open={confirming}
         onOpenChange={setConfirming}
         pending={mutation.isPending}
-        tasksOpen={tasksOpen}
+        openWork={openWork}
         onConfirm={(workTasks) => mutation.mutate(workTasks)}
       />
     ),
@@ -164,29 +173,46 @@ function StartFreshDialog({
   open,
   onOpenChange,
   pending,
-  tasksOpen,
+  openWork,
   onConfirm,
 }: {
   session: Session;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   pending: boolean;
-  tasksOpen: boolean;
+  openWork: OpenWork | null;
   onConfirm: (workTasks?: WorkTasksArchiveChoice) => void;
 }) {
   const { t } = useI18n();
   const name = roleName(session);
-  if (tasksOpen) {
+  if (openWork) {
+    const { tasks, stopped } = openWork;
     return (
       <AlertDialog open={open} onOpenChange={onOpenChange}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>{t("work.archiveTitle")}</AlertDialogTitle>
-            <AlertDialogDescription>{t("work.archiveBody")}</AlertDialogDescription>
+            <AlertDialogTitle>
+              {t(stopped ? "work.archiveLeftTitle" : "work.archiveTitle")}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {t(stopped ? "work.archiveLeftBody" : "work.archiveBody")}
+            </AlertDialogDescription>
           </AlertDialogHeader>
+          {tasks.length > 0 ? (
+            <ul
+              data-testid="open-work-tasks"
+              className="grid max-h-[40vh] gap-[var(--s1u)] overflow-y-auto text-[length:var(--t-ui)] text-fg"
+            >
+              {tasks.map((task) => (
+                <li key={task.id} className="truncate rounded-[var(--r-md)] bg-s2 px-3 py-2">
+                  {task.title}
+                </li>
+              ))}
+            </ul>
+          ) : null}
           <AlertDialogFooter>
             <AlertDialogCancel disabled={pending}>{t("work.cancel")}</AlertDialogCancel>
-            {(["stop", "keep"] as const).map((action) => (
+            {(stopped ? (["keep"] as const) : (["stop", "keep"] as const)).map((action) => (
               <AlertDialogAction
                 key={action}
                 variant={action === "stop" ? "outline" : "default"}
@@ -196,7 +222,13 @@ function StartFreshDialog({
                   onConfirm(action);
                 }}
               >
-                {t(action === "stop" ? "work.archiveStop" : "work.archiveKeep")}
+                {t(
+                  action === "stop"
+                    ? "work.archiveStop"
+                    : stopped
+                      ? "work.archiveLeftKeep"
+                      : "work.archiveKeep",
+                )}
               </AlertDialogAction>
             ))}
           </AlertDialogFooter>

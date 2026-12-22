@@ -3,16 +3,19 @@ import {
   type InboxItem,
   isWorkTaskSession,
   type Session,
+  WORK_TASK_DONE_CODE,
   WORK_TASKS_ACTIVE_CODE,
   WORK_TASKS_CAPABILITY,
 } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { toast } from "sonner";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InboxEntry } from "@/components/inbox/inbox-entry";
 import { useStartFresh } from "@/components/orchestration/start-fresh";
 import { GeneralFeatureControls } from "@/components/settings/feature-controls";
 import { WorkPreview } from "@/components/work/work-preview";
 import { WorkRequests } from "@/components/work/work-request";
+import { WorkSessionHeader } from "@/components/work/work-session";
 import type { CodeDenClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
@@ -108,6 +111,71 @@ describe("work tasks outside the panel", () => {
       expect(startFresh.mock.calls.map((call) => call[3])).toEqual([undefined, sent]);
     },
   );
+
+  it("names only the tasks it could not stop, and then starts beside them", async () => {
+    const client = createMockClient();
+    const pm = (await client.getSnapshot()).sessions.find((s) => s.role === "pm") as Session;
+    const refused = (tasks: unknown[]) =>
+      new ApiRequestError(409, WORK_TASKS_ACTIVE_CODE, "open tasks", { conflictBody: { tasks } });
+    const [first, second] = serverSample.list.tasks as { id: string; title: string }[];
+    if (!first || !second) throw new Error("expected two tasks");
+    const startFresh = vi
+      .spyOn(client.orchestration, "startFresh")
+      .mockRejectedValueOnce(refused([first, second]))
+      .mockRejectedValueOnce(refused([second]))
+      .mockResolvedValue({ session: { ...pm, id: "s-pm-next" }, archivedSessionId: pm.id });
+    renderWithClient(<StartFreshProbe session={{ ...pm, status: "idle" }} />, client, {
+      withRouter: true,
+    });
+    const listed = () =>
+      within(screen.getByTestId("open-work-tasks"))
+        .getAllByRole("listitem")
+        .map((row) => row.textContent);
+    fireEvent.click(await screen.findByRole("button", { name: "open" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Start fresh" }));
+    await screen.findByText(t("work.archiveTitle"));
+    expect(listed()).toEqual([first.title, second.title]);
+    fireEvent.click(screen.getByRole("button", { name: t("work.archiveStop") }));
+    await screen.findByText(t("work.archiveLeftTitle"));
+    expect(listed()).toEqual([second.title]);
+    expect(screen.queryByRole("button", { name: t("work.archiveStop") })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: t("work.archiveLeftKeep") }));
+    await waitFor(() => expect(startFresh).toHaveBeenCalledTimes(3));
+    expect(startFresh.mock.calls.map((call) => call[3])).toEqual([undefined, "stop", "keep"]);
+  });
+
+  it("reloads the list instead of raising an error when the task is already done", async () => {
+    const { client, pm } = await splitClient();
+    const api = client.workTasks;
+    const board = await api?.board(pm.id);
+    const session = (await client.getSnapshot()).sessions.find(isWorkTaskSession);
+    if (!api || !board || !session) throw new Error("expected a task session");
+    let finished = false;
+    const load = vi.spyOn(api, "board").mockImplementation(async () => ({
+      ...board,
+      tasks: board.tasks.map((task) =>
+        task.sessionId === session.id
+          ? {
+              ...task,
+              status: finished ? ("done" as const) : ("paused" as const),
+              reason: null,
+              canResume: !finished,
+            }
+          : task,
+      ),
+    }));
+    vi.spyOn(api, "resume").mockImplementation(async () => {
+      finished = true;
+      throw new ApiRequestError(409, WORK_TASK_DONE_CODE, "The work task is already complete");
+    });
+    const failed = vi.spyOn(toast, "error");
+    renderWithClient(<WorkSessionHeader session={session} />, client, { withRouter: true });
+    fireEvent.click(await screen.findByRole("button", { name: t("work.resume") }));
+    await screen.findByText(t("work.status.done"));
+    expect(screen.queryByRole("button", { name: t("work.resume") })).toBeNull();
+    expect(load.mock.calls.length).toBeGreaterThan(1);
+    expect(failed).not.toHaveBeenCalled();
+  });
 
   it("shows a task's page or picture without letting it run or load anything", () => {
     renderWithClient(

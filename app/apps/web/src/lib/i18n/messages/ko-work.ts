@@ -111,6 +111,11 @@ export const koWork = {
     "이 대화에서 나눈 작업이 아직 끝나지 않았어요. 새 대화를 시작하면 어떻게 할까요?",
   "work.archiveKeep": "작업은 계속하기",
   "work.archiveStop": "모두 멈추기",
+  "work.archiveLeftTitle": "멈추지 못한 작업이 있어요",
+  "work.archiveLeftBody":
+    "멈출 수 있는 작업은 멈췄어요. 아래 작업은 멈추지 못했어요. 그대로 두고 새 대화를 시작할 수 있어요.",
+  "work.archiveLeftKeep": "그대로 두고 시작하기",
+  "work.alreadyDone": "이미 끝난 작업이에요",
   "work.splitDesc": "PM에게 일을 나눈 계획을 부탁해요. 승인하면 시작해요",
   "work.splitArgument": "<할 일>",
   "work.splitNeedsTask": "나눠서 할 일을 뒤에 적어 주세요. 예: /swarm 모집 페이지와 포스터 만들기",

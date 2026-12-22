@@ -1,9 +1,11 @@
 import {
+  WORK_TASK_DONE_CODE,
   WORK_TASKS_ACTIVE_CODE,
   type WorkTask,
   WorkTaskBoard,
   WorkTaskDetail,
   WorkTaskResponse,
+  WorkTasksActiveBody,
 } from "@codeden/contracts";
 import { ApiRequestError, type Fetcher } from "./http";
 
@@ -15,8 +17,14 @@ export interface WorkTasksApi {
   resume(sessionId: string, taskId: string): Promise<WorkTask>;
 }
 
-export function isWorkTasksActiveError(error: unknown): boolean {
-  return error instanceof ApiRequestError && error.code === WORK_TASKS_ACTIVE_CODE;
+export function openWorkTasks(error: unknown): WorkTask[] | null {
+  if (!(error instanceof ApiRequestError) || error.code !== WORK_TASKS_ACTIVE_CODE) return null;
+  const body = WorkTasksActiveBody.safeParse(error.conflictBody);
+  return body.success ? body.data.tasks : [];
+}
+
+export function isWorkTaskDoneError(error: unknown): boolean {
+  return error instanceof ApiRequestError && error.code === WORK_TASK_DONE_CODE;
 }
 
 export function httpWorkTasksApi(http: Fetcher): WorkTasksApi {
