@@ -199,6 +199,8 @@ pub struct PrSnapshot {
     pub url: String,
     pub state: PrState,
     pub head_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_sha: Option<String>,
     pub mergeable: PrMergeable,
     pub checks: CiSnapshot,
 }

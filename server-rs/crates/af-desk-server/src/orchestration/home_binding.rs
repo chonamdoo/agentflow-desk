@@ -546,8 +546,11 @@ mod tests {
                 target_epoch: "2026-12-01T00:00:00Z".to_string(),
             },
         ];
-        let dup_card =
-            ambiguous_target_card(&binding, AmbiguityReason::MultipleMatches, &duplicate_target);
+        let dup_card = ambiguous_target_card(
+            &binding,
+            AmbiguityReason::MultipleMatches,
+            &duplicate_target,
+        );
         assert!(dup_card.get("a2ui").is_none());
     }
 }

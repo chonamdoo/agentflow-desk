@@ -1562,6 +1562,7 @@ impl FactorySupervisor {
             loop_state.current_day = today;
         }
 
+        let mut awaiting_merge_commit = HashSet::new();
         for row in &mut items {
             if row.state.is_terminal() {
                 continue;
@@ -1574,31 +1575,23 @@ impl FactorySupervisor {
                 ItemStage::Ready | ItemStage::Held | ItemStage::Verifying
             ) && let Some(pr) = current_state.attached_pr()
             {
-                let merged_sha = if let Some(pr_snap) = observed_prs.get(&pr.number)
-                    && pr_snap.state == PrState::Merged
-                {
-                    let sha = pr_snap.head_sha.trim();
-                    if sha.is_empty() {
-                        Some(pr.head_sha.clone())
-                    } else {
-                        Some(sha.to_string())
-                    }
-                } else if let Some(board) = board_snapshot.as_ref()
-                    && let Some(bp) = board
-                        .prs
-                        .iter()
-                        .find(|entry| entry.number == pr.number && entry.merged)
-                {
-                    let sha = bp.sha.trim();
-                    if sha.is_empty() {
-                        Some(pr.head_sha.clone())
-                    } else {
-                        Some(sha.to_string())
-                    }
-                } else {
-                    None
-                };
-                if let Some(sha) = merged_sha {
+                let pr_snap = observed_prs.get(&pr.number);
+                let merged = pr_snap.is_some_and(|snap| snap.state == PrState::Merged)
+                    || board_snapshot.as_ref().is_some_and(|board| {
+                        board
+                            .prs
+                            .iter()
+                            .any(|entry| entry.number == pr.number && entry.merged)
+                    });
+                if merged {
+                    let Some(sha) = pr_snap.and_then(|snap| snap.merge_sha.clone()) else {
+                        record_error(
+                            &mut last_gh_error,
+                            format!("merge commit for PR #{} is not available yet", pr.number),
+                        );
+                        awaiting_merge_commit.insert(row.id.clone());
+                        continue;
+                    };
                     let prev_stage = current_state.stage();
                     if let Some(report) = self
                         .check_mid_pass_or_stop(MidPassStopArgs {
@@ -1996,6 +1989,7 @@ impl FactorySupervisor {
                     &mut items,
                     board_snapshot.as_ref(),
                     start_throttled,
+                    awaiting_merge_commit,
                 )
                 .await?
             {
@@ -2382,16 +2376,19 @@ impl FactorySupervisor {
         items: &mut [FactoryItemStateRow],
         board: Option<&BoardSnapshot>,
         initial_start_throttled: bool,
+        awaiting_merge_commit: HashSet<String>,
     ) -> Result<StartCallResult, String> {
-        let mut stepped: HashSet<String> = HashSet::new();
+        let mut stepped = awaiting_merge_commit;
         for idx in 0..items.len() {
-            if matches!(
-                items[idx].state.data,
-                StageData::Verifying {
-                    substage: VerifySubstage::Gates,
-                    ..
-                }
-            ) {
+            if !stepped.contains(&items[idx].id)
+                && matches!(
+                    items[idx].state.data,
+                    StageData::Verifying {
+                        substage: VerifySubstage::Gates,
+                        ..
+                    }
+                )
+            {
                 if let Some(report) = self.process_verifying_gates(ctx, &mut items[idx]).await? {
                     return Ok(StartCallResult::Stopped(report));
                 }
@@ -4716,6 +4713,8 @@ mod tests {
     };
     use crate::routes_wave0::HostRuntimeState;
 
+    const MERGE_SHA: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
     struct UnitHarness {
         root: PathBuf,
         data_dir: PathBuf,
@@ -5161,6 +5160,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/99".to_string(),
                 state: PrState::Closed,
                 head_sha: "abc123def456".to_string(),
+                merge_sha: None,
                 mergeable: PrMergeable::Unknown,
                 checks: CiSnapshot::default(),
             },
@@ -5527,6 +5527,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/77".to_string(),
                 state: PrState::Open,
                 head_sha: "abc123def".to_string(),
+                merge_sha: None,
                 mergeable: PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
             },
@@ -5551,6 +5552,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/77".to_string(),
                 state: PrState::Closed,
                 head_sha: "abc123def".to_string(),
+                merge_sha: None,
                 mergeable: PrMergeable::Unknown,
                 checks: CiSnapshot::default(),
             },
@@ -7046,6 +7048,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/701".to_string(),
                 state: PrState::Open,
                 head_sha: sha_head.clone(),
+                merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: if green {
                     CiSnapshot {
@@ -7484,6 +7487,7 @@ mod tests {
                     url: format!("https://github.com/acme/demo/pull/{num}"),
                     state: PrState::Open,
                     head_sha: sha.to_string(),
+                    merge_sha: None,
                     mergeable: crate::factory::ports::PrMergeable::Mergeable,
                     checks: ci,
                 },
@@ -7637,6 +7641,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/601".to_string(),
                 state: PrState::Merged,
                 head_sha: sha_grace.clone(),
+                merge_sha: Some(MERGE_SHA.to_string()),
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
             },
@@ -7810,6 +7815,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/701".to_string(),
                 state: PrState::Open,
                 head_sha: sha,
+                merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
             },
@@ -7975,6 +7981,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/702".to_string(),
                 state: PrState::Open,
                 head_sha: sha_head,
+                merge_sha: None,
                 mergeable: PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
             },
@@ -8149,6 +8156,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/703".to_string(),
                 state: PrState::Open,
                 head_sha: sha_head,
+                merge_sha: None,
                 mergeable: PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
             },
@@ -8692,6 +8700,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/921".to_string(),
                 state: PrState::Open,
                 head_sha: sha,
+                merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
             },
@@ -9091,6 +9100,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/931".to_string(),
                 state: PrState::Open,
                 head_sha: sha,
+                merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
             },
