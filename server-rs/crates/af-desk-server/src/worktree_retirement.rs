@@ -503,7 +503,17 @@ impl SessionWorktreeCleanup {
             };
         };
         let _fence = self.retirement.fence();
-        let outcome = self.retirement.run_to_end().await;
+        let claim = Arc::new(claim);
+        let outcome = match self.retirement.verify().await {
+            Ok(verified) => {
+                let held = Arc::clone(&claim);
+                match run_db(&self.db, move |db| db.recheck_worktree_retirement(&held)).await {
+                    Ok(()) => verified.remove().await,
+                    Err(err) => outcome_from_claim_error(err),
+                }
+            }
+            Err(kept) => kept,
+        };
         match record_cleanup(
             &self.db,
             self.session_id,
@@ -548,7 +558,7 @@ async fn record_cleanup(
     db: &Arc<DeskDb>,
     session_id: String,
     worktree_path: String,
-    claim: Option<WorktreeRetirementClaim>,
+    claim: Option<Arc<WorktreeRetirementClaim>>,
     original: Arc<WorktreeIdentity>,
     outcome: &WorktreeRemovalOutcome,
 ) -> Result<Option<SessionRecord>, DbError> {
@@ -564,7 +574,7 @@ async fn record_cleanup(
     }
     if !outcome.is_removed() && original.binding() == PathBinding::Replaced {
         return run_db(db, move |db| {
-            db.record_replaced_worktree(&session_id, &worktree_path, claim.as_ref())
+            db.record_replaced_worktree(&session_id, &worktree_path, claim.as_deref())
         })
         .await
         .map(Some);
@@ -587,19 +597,27 @@ impl WorktreeRetirement {
     }
 
     async fn run_to_end(self) -> WorktreeRemovalOutcome {
+        let _fence = self.fence();
+        match self.verify().await {
+            Ok(verified) => verified.remove().await,
+            Err(kept) => kept,
+        }
+    }
+
+    async fn verify(self) -> Result<VerifiedWorktreeRemoval, WorktreeRemovalOutcome> {
         let fence = self.fence();
         let identity = match self.probe {
             WorktreeProbe::Missing => {
                 if let Some(manager) = &self.lsp_manager {
                     let _ = manager.begin_retire_displaced().await;
                 }
-                return WorktreeRemovalOutcome::none();
+                return Err(WorktreeRemovalOutcome::none());
             }
             WorktreeProbe::Inaccessible(reason) => {
-                return WorktreeRemovalOutcome::kept_with_reason(
+                return Err(WorktreeRemovalOutcome::kept_with_reason(
                     "inspection_failed",
                     format!("Could not access the worktree, so it was kept: {reason}"),
-                );
+                ));
             }
             WorktreeProbe::Present(identity) => identity,
         };
@@ -607,15 +625,12 @@ impl WorktreeRetirement {
             && let Some(manager) = &self.lsp_manager
             && let Err(err) = manager.begin_retire_worktree(Arc::clone(&identity)).await
         {
-            return WorktreeRemovalOutcome::kept_with_reason(
+            return Err(WorktreeRemovalOutcome::kept_with_reason(
                 "cleanup_busy",
                 format!("Could not stop the worktree's language servers, so it was kept: {err}"),
-            );
+            ));
         }
-        match verify_worktree_removal(self.approved_repo_root.as_deref(), &identity).await {
-            Ok(verified) => verified.remove().await,
-            Err(kept) => kept,
-        }
+        verify_worktree_removal(self.approved_repo_root.as_deref(), &identity).await
     }
 }
 
@@ -3458,6 +3473,64 @@ mod tests {
         state.lock().expect("terminal state").exited = true;
         let finished = clean().await.expect("cleanup after terminal");
         assert!(finished.outcome.is_removed(), "{:?}", finished.outcome);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worktree_retirement_ttl_rechecks_the_session_changed_after_the_claim() {
+        for (column, value, is_kept) in [
+            ("updated_at", "2026-02-01T00:00:01Z", true),
+            ("pr", r#"{"state":"open"}"#, true),
+            ("pr", r#"{"state":"merged"}"#, false),
+        ] {
+            let fixture = Fixture::new();
+            let (mut cleanup, db, session_id) = fixture.session_cleanup();
+            let path = cleanup.worktree_path.clone();
+            let update = |column: &str, value: &str| {
+                db.with_conn(|conn| {
+                    conn.execute(
+                        &format!("UPDATE sessions SET {column} = ?2 WHERE id = ?1"),
+                        [session_id.as_str(), value],
+                    )?;
+                    Ok(())
+                })
+                .expect("update session");
+            };
+            update("updated_at", "2026-01-01T00:00:00Z");
+            let realtime = Arc::new(Batch4State::default());
+            let (entry, state) = terminal(Some(session_id.clone()));
+            assert!(
+                realtime
+                    .pty_sessions
+                    .insert_entry("pty-ttl".to_string(), entry)
+                    .is_ok()
+            );
+            cleanup.realtime = Some(realtime);
+            cleanup.intent = SessionCleanupIntent::Ttl {
+                cutoff: "2026-02-01T00:00:00Z".to_string(),
+            };
+
+            let task = {
+                let mut terminal_state = state.lock().expect("terminal state");
+                let task = cleanup.begin(None);
+                while af_desk_db::worktree_claims::ensure_paths_not_retiring(&[&path]).is_ok() {
+                    assert!(!task.is_finished(), "cleanup must claim the worktree");
+                    std::thread::yield_now();
+                }
+                update(column, value);
+                terminal_state.exited = true;
+                task
+            };
+            let result = task.await.expect("cleanup task");
+
+            let reason = is_kept.then_some("active_session");
+            assert_eq!(result.outcome.reason, reason, "{:?}", result.outcome);
+            assert_eq!(result.outcome.is_removed(), !is_kept);
+            assert_eq!(result.session.is_none(), is_kept);
+            assert_eq!(fixture.worktree.join("README.md").exists(), is_kept);
+            let session = db.get_session(&session_id).expect("session");
+            assert_eq!(session.worktree_removed_at.is_none(), is_kept);
+            assert_eq!(fixture.private_folders(), 0);
+        }
     }
 
     #[tokio::test]
