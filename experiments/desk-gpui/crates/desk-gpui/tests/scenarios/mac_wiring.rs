@@ -5,9 +5,7 @@ use crate::bots_pane::{LateActions, LateBlock};
 use crate::mac_helper::{Cue, NotifyAccess, RecordedCues};
 use crate::settings_pane::SettingsTab;
 use crate::theme::ThemeMode;
-use desk_protocol::{
-    CreateBotRequest, StartSessionOutcome, StartSessionRequest, WhenBusy, state::DeskState,
-};
+use desk_protocol::{CreateBotRequest, StartSessionOutcome, StartSessionRequest, WhenBusy};
 use gpui::observe::ObservedNode;
 use gpui::{
     Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
@@ -415,9 +413,11 @@ async fn stored_choice(
     screen.click(cx, Target::Text("안 B")).await?;
     screen.click(cx, Target::Text("선택")).await?;
     screen.requested(cx, &submit, 1).await?;
-    let answered = Target::Text(crate::bots_pane::STORED_CHOICE_ANSWERED_NOTICE);
     screen
-        .wait(cx, "answered card", |cx| screen.shows(cx, answered))
+        .place(
+            cx,
+            Target::Text(crate::bots_pane::STORED_CHOICE_ANSWERED_NOTICE),
+        )
         .await?;
     screen.click(cx, Target::Text("안 A")).await?;
     expect(!screen.shows(cx, Target::Text("선택"))?, || {
@@ -716,38 +716,33 @@ async fn fresh_pm(
     expect(archived.is_some(), || "the old PM is not archived".into())
 }
 
-fn inbox_state(
+async fn store_approval(
     cx: &mut AsyncApp,
     screen: &Screen<'_>,
     server: &Server<'_>,
-    rows: &[(&str, &str, &str, Option<&str>)],
-) -> Result<BackendMsg, String> {
-    let snapshot = server
-        .runtime
-        .block_on(server.client.get_snapshot())
-        .map_err(text)?;
-    let inbox = rows
-        .iter()
-        .map(|(id, kind, title, session)| {
-            serde_json::from_value(json!({
-                "id": id, "kind": kind, "status": "open", "notify": "needs_you",
-                "title": title, "sessionId": session
-            }))
-            .map_err(text)
+    id: &str,
+    session: &str,
+) -> Result<(), String> {
+    server.sql(&format!(
+        "INSERT INTO inbox_items (id,kind,status,notify,title,session_id,created_at,updated_at) \
+         SELECT '{id}','approval','open','needs_you','배포를 승인해 주세요',id,created_at,updated_at \
+         FROM sessions WHERE id='{session}'"
+    ))?;
+    screen.relay.set_cut(true);
+    connected(cx, screen.win, false).await?;
+    screen.relay.set_cut(false);
+    connected(cx, screen.win, true).await?;
+    screen
+        .wait(cx, &format!("{id} in the inbox"), |cx| {
+            screen.app(cx, |app, cx| {
+                app.inbox_pane
+                    .read(cx)
+                    .open_items
+                    .iter()
+                    .any(|item| item.id == id)
+            })
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    let (last_seq, resync_count) = screen.app(cx, |app, cx| {
-        let pane = app.task_pane.read(cx);
-        (pane.seq, pane.resync_count)
-    })?;
-    Ok(BackendMsg::StateUpdated(Box::new(DeskState {
-        snapshot: Some(snapshot),
-        inbox,
-        last_seq,
-        resync_count,
-        connection: desk_protocol::state::ConnectionState::Open,
-        ..Default::default()
-    })))
+        .await
 }
 
 async fn settings_tab(
@@ -804,16 +799,7 @@ async fn notifications(
         "the system permission was not asked".into()
     })?;
 
-    let session = Some(session);
-    screen.tell(inbox_state(cx, screen, server, &[])?)?;
-    screen.settle(cx).await?;
-    cues.take();
-    screen.tell(inbox_state(
-        cx,
-        screen,
-        server,
-        &[("ask-1", "approval", "배포를 승인해 주세요", session)],
-    )?)?;
+    store_approval(cx, screen, server, "ask-1", session).await?;
     screen
         .wait(cx, "attention toast", |cx| {
             screen.shows(cx, Target::Id("attention-open-attention:ask-1"))
@@ -831,7 +817,9 @@ async fn notifications(
         .await?;
     screen
         .wait(cx, "toast opened the session", |cx| {
-            screen.app(cx, |app, _| app.active_session_id.as_deref() == session)
+            screen.app(cx, |app, _| {
+                app.active_session_id.as_deref() == Some(session)
+            })
         })
         .await?;
 
@@ -852,12 +840,7 @@ async fn notifications(
         .timer(Duration::from_millis(3_100))
         .await;
     cues.take();
-    screen.tell(inbox_state(
-        cx,
-        screen,
-        server,
-        &[("ask-2", "approval", "두 번째 승인", session)],
-    )?)?;
+    store_approval(cx, screen, server, "ask-2", session).await?;
     screen.settle(cx).await?;
     let heard = cues.take();
     expect(heard.is_empty(), || {
@@ -1005,32 +988,84 @@ async fn followups(
     screen
         .wait(cx, "follow-up chips again", |cx| screen.shows(cx, chip))
         .await?;
-    let place = Screen::find(&screen.nodes(cx)?, chip).ok_or("no chip")?;
-    screen.relay.set_cut(true);
-    connected(cx, screen.win, false).await?;
-    screen.click_at(cx, place)?;
     screen
-        .wait(cx, "offline reason", |cx| {
+        .win
+        .app
+        .update(cx, |app, cx| {
+            app.thread_pane.update(cx, |pane, cx| {
+                pane.set_model_picker_state(
+                    crate::thread_pane::PickerScope::Session(session.to_owned()),
+                    None,
+                    Some(crate::model_picker::ModelSelection {
+                        provider: "claude".into(),
+                        model: Some(MODEL.into()),
+                        effort: None,
+                    }),
+                    false,
+                    cx,
+                )
+            })
+        })
+        .map_err(text)?;
+    screen.click(cx, chip).await?;
+    screen
+        .wait(cx, "reason without a model", |cx| {
             screen.shows_part(cx, "지금은 보낼 수 없습니다")
         })
         .await?;
+    expect(screen.relay.requests(&send) == 0, || {
+        "a chip without a model sent a message".into()
+    })?;
+    screen.tell(BackendMsg::SelectSession(session.to_owned()))?;
+    screen
+        .wait(cx, "model available again", |cx| {
+            screen.app(cx, |app, cx| app.thread_pane.read(cx).can_send())
+        })
+        .await?;
+
+    screen.relay.set_cut(true);
+    connected(cx, screen.win, false).await?;
+    screen.click(cx, chip).await?;
+    let offline = crate::project_home_confirm::PreSendReadiness::BlockedOffline.notice_message();
+    let refused = screen
+        .wait(cx, "offline refusal", |cx| {
+            screen.app(cx, |app, cx| {
+                app.action_notice.as_ref().map(|(words, _)| words.as_str()) == offline
+                    && app.thread_pane.read(cx).composer.text() == short
+            })
+        })
+        .await;
+    if let Err(err) = refused {
+        let state = screen.app(cx, |app, cx| {
+            let pane = app.thread_pane.read(cx);
+            format!(
+                "notice {:?}, error {:?}, composer {:?}, sending {}, can send {}",
+                app.action_notice,
+                pane.error_message,
+                pane.composer.text(),
+                pane.sending(),
+                pane.can_send()
+            )
+        })?;
+        return Err(format!("{state}; {err}"));
+    }
     screen.relay.set_cut(false);
     connected(cx, screen.win, true).await?;
     screen.settle(cx).await?;
-    let offline = screen.relay.requests(&send);
     let stored = || {
         server.sql(&format!(
             "SELECT count(*) FROM items WHERE session_id='{session}' AND kind='user_message' AND data LIKE '%{short}%'"
         ))
     };
-    expect(stored()? == "0", || {
-        format!("an offline chip was delivered ({offline} requests)")
-    })?;
+    expect(
+        screen.relay.requests(&send) == 0 && stored()? == "0",
+        || "an offline chip was delivered".into(),
+    )?;
     screen
         .wait(cx, "chips after reconnect", |cx| screen.shows(cx, chip))
         .await?;
     screen.click(cx, chip).await?;
-    screen.requested(cx, &send, offline + 1).await?;
+    screen.requested(cx, &send, 1).await?;
     screen
         .wait(cx, "follow-up stored", |_| Ok(stored()? == "1"))
         .await
