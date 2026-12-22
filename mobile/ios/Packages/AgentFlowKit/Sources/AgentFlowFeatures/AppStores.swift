@@ -170,7 +170,7 @@ public final class AppStores {
     public let roomRealtimeClient: any RoomRealtimeClient
     private let biometrics: any BiometricAuthenticator
     private let signer: any BiometricSigner
-    let composerModelRepository: any ComposerModelRepository & ComposerUsageRepository & SessionCompactionPolicyRepository
+    let composerModelRepository: any ComposerModelRepository & ComposerUsageRepository & SessionCompactionRepository
     let botRepo: any BotRepository
     private let evidenceRepo: any EvidenceRepository
     private let pushRepo: any PushRegistrationRepository

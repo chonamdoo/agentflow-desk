@@ -286,21 +286,11 @@ private actor FakeBotDashboardMemoryClient: BotDashboardMemoryClientProtocol {
     }
 }
 
-private actor FakeCompactionRepository: SessionCompactionPolicyRepository {
-    private(set) var policyCalls: [(String, SessionCompactionUpdateMode, Int?)] = []
+private actor FakeCompactionRepository: SessionCompactionRepository {
     private(set) var compactCalls: [String] = []
     var forcedError: Error?
 
     func setForcedError(_ error: Error?) { forcedError = error }
-
-    func updateCompactionPolicy(
-        for scope: ComposerUsageScope,
-        mode: SessionCompactionUpdateMode,
-        thresholdPercent: Int?
-    ) async throws {
-        policyCalls.append((scope.sessionID, mode, thresholdPercent))
-        if let forcedError { throw forcedError }
-    }
 
     func compactSessionNow(for scope: ComposerUsageScope) async throws {
         compactCalls.append(scope.sessionID)
@@ -426,8 +416,6 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
         XCTAssertTrue(observedZeroUsage.isObserved)
         XCTAssertTrue(observedZeroUsage.isObservedZero)
         XCTAssertEqual(observedZeroUsage.percent, 0)
-        XCTAssertEqual(observedZeroUsage.compaction?.ownerLabelKo, "이 세션")
-        XCTAssertEqual(observedZeroUsage.compaction?.sourceLabelKo, "세션 설정")
         XCTAssertEqual(observedZeroUsage.compaction?.totalCompactCount, 3)
 
         let botDeskJson = """
@@ -458,8 +446,6 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
         }
         """
         let botDeskUsage = try JSONDecoder().decode(ComposerUsage.self, from: Data(botDeskJson.utf8))
-        XCTAssertEqual(botDeskUsage.compaction?.ownerLabelKo, "Desk 직접 관리")
-        XCTAssertEqual(botDeskUsage.compaction?.sourceLabelKo, "Desk 직접 요약 (최근 20개)")
         XCTAssertEqual(botDeskUsage.compaction?.deskCompactCount, 2)
         XCTAssertEqual(botDeskUsage.compaction?.providerCompactCount, 1)
         XCTAssertEqual(botDeskUsage.compaction?.countStatus, "exact")
@@ -650,9 +636,6 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
 
         let liveRepo = LiveAgentFlowRepository(apiClient: api, profileStore: store, signer: BotTestNoopSigner())
         let scope = ComposerUsageScope(profile: host, sessionID: "sess-9")
-        try await liveRepo.updateCompactionPolicy(for: scope, mode: .custom, thresholdPercent: 60)
-        try await liveRepo.updateCompactionPolicy(for: scope, mode: .provider, thresholdPercent: nil)
-        try await liveRepo.updateCompactionPolicy(for: scope, mode: .inherit, thresholdPercent: nil)
         try await liveRepo.compactSessionNow(for: scope)
 
         let requests = recorder.recordedRequests()
@@ -670,8 +653,6 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
             "expectedRev": 2, "title": "새 규칙", "body": "간결하게", "pinned": true, "priority": 4,
             "sourceRef": "session:s-1", "scopeRef": "team-a", "expiresAt": 9000
         ])
-        XCTAssertTrue(requests.contains { $0.method == "PATCH" && $0.path == "/api/sessions/sess-9" && ($0.bodyString?.contains("\"autoCompactThresholdPercent\":60") == true) })
-        XCTAssertTrue(requests.contains { $0.method == "PATCH" && $0.path == "/api/sessions/sess-9" && ($0.bodyString?.contains("\"autoCompactMode\":\"provider\"") == true) && ($0.bodyString?.contains("autoCompactThresholdPercent") == false) })
         XCTAssertTrue(requests.contains { $0.method == "POST" && $0.path == "/api/sessions/sess-9/compact" })
     }
 
