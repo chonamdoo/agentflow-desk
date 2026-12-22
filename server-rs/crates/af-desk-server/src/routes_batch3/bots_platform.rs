@@ -5662,6 +5662,16 @@ async fn handle_bot_subroute(
         } else {
             ctx.actor.to_string()
         };
+        if decision == "approve"
+            && let Err(resp) =
+                crate::routes_batch3::mobile_parity::reject_unsigned_bot_retry_approval(
+                    ctx,
+                    &approval_id,
+                )
+                .await
+        {
+            return Some(*resp);
+        }
         let bid_for_genui = bot_id.clone();
         let aid_for_genui = aid.to_string();
         let decision_for_genui = decision.clone();

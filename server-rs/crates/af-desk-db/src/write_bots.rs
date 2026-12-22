@@ -282,6 +282,15 @@ fn deny_when_estopped(estop: bool) -> Result<(), DbError> {
     Ok(())
 }
 
+pub const COMPUTER_USE_ACTION_ID_PREFIX: &str = "cu-act-";
+pub const QA_MOBILE_ACTION_ID_PREFIX: &str = "qa-act-";
+
+pub fn bot_retries_approved_action(action_id: &str) -> bool {
+    [COMPUTER_USE_ACTION_ID_PREFIX, QA_MOBILE_ACTION_ID_PREFIX]
+        .iter()
+        .any(|prefix| action_id.starts_with(prefix))
+}
+
 pub struct ConsumeBotApprovalInput<'a> {
     pub bot_id: &'a str,
     pub approval_id: &'a str,
@@ -2815,6 +2824,45 @@ pub(crate) fn approve_bot_approval_only_on_tx(
     }))
 }
 
+fn approve_bot_retry_on_tx(
+    tx: &Connection,
+    input: &ConsumeBotApprovalInput<'_>,
+) -> Result<Value, DbError> {
+    if input
+        .channel
+        .is_some_and(|ch| ch.eq_ignore_ascii_case("email"))
+    {
+        return Err(DbError::Forbidden {
+            code: "email_approval_channel_forbidden",
+            message: "Approvals over email channel are forbidden".to_string(),
+        });
+    }
+    let approved = approve_bot_approval_only_on_tx(
+        tx,
+        input.bot_id,
+        input.approval_id,
+        input.actor,
+        now_millis(),
+    )?;
+    let bound = [
+        ("runId", input.run_id),
+        ("actionId", input.step_id),
+        ("payloadSha256", input.expected_payload_sha256),
+    ]
+    .iter()
+    .all(|(key, expected)| expected.is_none_or(|value| approved[*key] == value))
+        && input
+            .expected_policy_epoch
+            .is_none_or(|epoch| approved["policyEpoch"] == epoch);
+    if !bound {
+        return Err(DbError::Conflict {
+            code: "approval_already_consumed_or_mismatched",
+            message: format!("Approval {} does not match the request", input.approval_id),
+        });
+    }
+    Ok(approved)
+}
+
 impl DeskDb {
     /// Returns the current emergency-stop flag and its last update timestamp.
     pub fn get_estop(&self) -> Result<(bool, i64), DbError> {
@@ -3775,6 +3823,21 @@ impl DeskDb {
     ) -> Result<Value, DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let action_id: Option<String> = tx
+                    .query_row(
+                        "SELECT action_id FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                        [input.approval_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if intent_spec.is_none()
+                    && input.decision == "approve"
+                    && action_id
+                        .as_deref()
+                        .is_some_and(bot_retries_approved_action)
+                {
+                    return approve_bot_retry_on_tx(tx, &input).map(Ok);
+                }
                 Self::consume_bot_approval_on_tx(tx, &input, intent_spec.as_ref(), false)
             })?
         })
