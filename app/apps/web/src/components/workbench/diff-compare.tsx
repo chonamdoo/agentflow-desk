@@ -8,6 +8,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import type { ForkRelation, RelatedSession } from "@/lib/fork-origin";
 import { ago } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 
 /**
  * Comparing a session's code with a related session's (§12.3): the "Compare with" entries of
@@ -67,6 +68,7 @@ export function CompareLegend({
   /** Its checkpoint the diff starts from, once loaded. */
   against: DiffAgainst | undefined;
 }) {
+  const { lang, t } = useI18n();
   return (
     <div
       className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-0.5 border-b border-border px-3 py-1.5 text-2xs text-muted-foreground"
@@ -86,7 +88,9 @@ export function CompareLegend({
         </Link>
         {against && (
           <span className="shrink-0">
-            {against.index === 0 ? "as it started" : "as of its last turn"}, {ago(against.at)}
+            {t(against.index === 0 ? "time.compareStart" : "time.compareLastTurn", {
+              ago: ago(against.at, lang),
+            })}
           </span>
         )}
       </span>

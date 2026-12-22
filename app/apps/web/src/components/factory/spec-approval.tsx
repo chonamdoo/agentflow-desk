@@ -120,7 +120,7 @@ const NOT_BUILT: Record<string, string> = {
  * once it stopped, what the revision decided (or that it stopped before one was submitted).
  */
 function ChangesRequested({ item, spec }: { item: FactoryItem; spec: SpecApproval }) {
-  const asked = `Changes requested${spec.decidedAt ? ` ${ago(spec.decidedAt)}` : ""}`;
+  const asked = `Changes requested${spec.decidedAt ? ` ${ago(spec.decidedAt, "en")}` : ""}`;
   const inv = item.investigation;
   const notBuilt = inv?.kind === "analysis" && inv.outcome !== "implement";
   const text =
@@ -159,9 +159,9 @@ export function SpecApprovalCard({ item, projectId }: { item: FactoryItem; proje
             <span className="font-medium">The spec waits for you</span>
             <span className="text-muted-foreground">
               {" "}
-              (submitted {ago(spec.requestedAt)}). Read the analysis and the acceptance criteria
-              above. Approve it and the agent builds it; ask for changes and it revises the spec
-              first.
+              (submitted {ago(spec.requestedAt, "en")}). Read the analysis and the acceptance
+              criteria above. Approve it and the agent builds it; ask for changes and it revises the
+              spec first.
             </span>
           </p>
           {spec.feedback && (
@@ -181,7 +181,7 @@ export function SpecApprovalCard({ item, projectId }: { item: FactoryItem; proje
               <span>
                 {spec.by === "auto"
                   ? "Approved automatically: spec approval was turned off while it waited."
-                  : `Approved by you${spec.decidedAt ? ` ${ago(spec.decidedAt)}` : ""}.`}
+                  : `Approved by you${spec.decidedAt ? ` ${ago(spec.decidedAt, "en")}` : ""}.`}
                 {spec.rounds > 0 &&
                   ` After ${spec.rounds} round${spec.rounds === 1 ? "" : "s"} of changes.`}
               </span>

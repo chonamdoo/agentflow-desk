@@ -346,9 +346,9 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
               totalDurationMs={data.totalDurationMs ?? null}
             />
             <div className="space-y-1 border-t border-[var(--line)] pt-3 text-3xs text-fg4">
-              <p>Found {ago(item.createdAt)}</p>
-              {item.mergedAt && <p>Merged {ago(item.mergedAt)}</p>}
-              {item.finishedAt && <p>Finished {ago(item.finishedAt)}</p>}
+              <p>Found {ago(item.createdAt, "en")}</p>
+              {item.mergedAt && <p>Merged {ago(item.mergedAt, "en")}</p>}
+              {item.finishedAt && <p>Finished {ago(item.finishedAt, "en")}</p>}
             </div>
           </aside>
         </div>
