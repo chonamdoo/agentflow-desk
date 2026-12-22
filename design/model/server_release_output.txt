@@ -1,45 +1,61 @@
-서버 판 배치와 자동 복귀 모델 #2575  상태 12171  전이 29492  반례 0  순환 0
+서버 판 배치와 자동 복귀 모델 #2575 (재부팅 2회)  상태 648595  전이 1662477  반례 0  순환 0
+서버 판 배치와 자동 복귀 모델 #2575 (사람의 조작 3회)  상태 3101059  전이 7956204  반례 0  순환 0
   도달 confirmed_without_db_change
   도달 confirmed_with_db_change
   도달 automatic_return_verified
   도달 automatic_return_after_reboot_unverified
-  도달 halted_on_declared_migration
+  도달 automatic_return_to_second_release
+  도달 automatic_return_after_failed_fix
   도달 halted_on_declared_migration_not_applied
   도달 halted_on_undeclared_db_change
   도달 halted_after_failed_return
-  도달 cancelled_and_base_runs
+  도달 halted_because_stop_was_not_proved
+  도달 cancelled_and_earlier_release_runs
+  도달 cancelled_because_stop_was_not_proved
+  도달 cancelled_unverified_while_port_is_taken
   도달 cancelled_because_a_run_started
   도달 cancelled_fix_stays_halted
   도달 confirmed_fix_after_halt
-  도달 human_rollback_confirmed
-  도달 human_rollback_refused_after_late_db_change
-  도달 failed_human_rollback_halts
-  도달 human_restore_runs_base
-  도달 restore_interrupted_then_base_selected
-도달 가능성: 17 / 17
-  MutIgnoreSchemaDiff -> M1_no_automatic_return_after_db_change
-  MutStartBeforeIntent -> D1_old_release_never_opens_new_db
-  MutRecoverTreatsStartingAsCancel -> D1_old_release_never_opens_new_db
+  도달 rollback_from_confirmed
+  도달 rollback_from_halted
+  도달 rollback_refused_after_late_db_change
+  도달 failed_rollback_halts
+  도달 restore_runs_earlier_release_in_boot_hold
+  도달 interrupted_restore_then_rollback
+도달 가능성: 22 / 22
   MutRollbackSkipsDbCheck -> D1_old_release_never_opens_new_db
   MutRollbackChecksDbBeforeStop -> D1_old_release_never_opens_new_db
-  MutFixCancelStartsBase -> D1_old_release_never_opens_new_db
+  MutFallbackKeepsOldRelease -> D1_old_release_never_opens_new_db
+  MutFixRefreshesChangedDb -> D1_old_release_never_opens_new_db
+  MutDeployOlderRelease -> D1_old_release_never_opens_new_db
+  MutReturningBeforeRestore -> D1_old_release_never_opens_new_db
+  MutFallbackNotUpdated -> R2_return_selects_the_release_before_the_deploy
+  MutReturnTwice -> R1_at_most_one_automatic_return
+  MutIgnoreSchemaDiff -> M1_no_automatic_return_after_db_change
+  MutIgnoreMigrationList -> M1_no_automatic_return_after_db_change
   MutSkipStopWait -> P1_one_server_process
+  MutTrustUnprovedStop -> P1_one_server_process
+  MutStartBeforeIntent -> S1_ended_deploy_selects_one_state
+  MutRecoverTreatsStartingAsCancel -> S1_ended_deploy_selects_one_state
+  MutCancelFromHaltedStarts -> S1_ended_deploy_selects_one_state
   MutNoHold -> S1_ended_deploy_selects_one_state
   MutHaltWithoutHold -> S1_ended_deploy_selects_one_state
-  MutReturnTwice -> R1_at_most_one_automatic_return
-  MutReturnAfterRollback -> R1_at_most_one_automatic_return
-  MutIgnoreMigrationList -> M1_no_automatic_return_after_db_change
   MutAutoRestoreDb -> K1_only_a_human_restores_the_db
-  MutCountAcrossRestarts -> C1_confirm_only_the_selected_process
-  MutAcceptForeignAnswer -> C1_confirm_only_the_selected_process
+  MutCountAcrossRestarts -> C1_verified_means_the_selected_process_answered
+  MutAcceptForeignAnswer -> C1_verified_means_the_selected_process_answered
+  MutCancelAlwaysVerified -> C1_verified_means_the_selected_process_answered
   MutConfirmInBootHold -> H1_no_confirm_in_boot_hold
+  MutBootHoldAfterRestore -> H2_restored_db_opens_in_boot_hold
+  MutResumeIgnoresLock -> H2_restored_db_opens_in_boot_hold
   MutSkipRunRecheck -> W1_no_switch_while_a_run_is_active
   MutSkipBackup -> B1_backup_before_first_start
-  MutBackupBeforeStop -> B2_restore_loses_no_base_write
-  MutRestoreUnchangedDb -> B2_restore_loses_no_base_write
+  MutBackupBeforeStop -> B2_restore_loses_no_earlier_release_write
+  MutReturnKeepsBackup -> B2_restore_loses_no_earlier_release_write
+  MutRestoreAfterConfirm -> B3_no_restore_after_confirm
   MutNoRecover -> L1_every_deploy_ends
+  MutForgetStart -> L2_selected_release_runs
   MutNeverReturn -> 도달 불가 automatic_return_verified
   MutNeverConfirm -> 도달 불가 confirmed_without_db_change
-  MutRefuseEveryRollback -> 도달 불가 human_rollback_confirmed
-변이 검출: 24 / 24
+  MutRefuseEveryRollback -> 도달 불가 rollback_from_confirmed
+변이 검출: 34 / 34
 결과: 기대대로

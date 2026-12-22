@@ -1,63 +1,64 @@
 use af_design_model::{ExploreResult, Outcome, Step, StepKind, explore};
 
 const PROBES_TO_CONFIRM: u8 = 3;
+const NEWEST: u8 = 4;
 const MAX_HOSTCTL_DEATHS: u8 = 1;
-const MAX_REBOOTS: u8 = 2;
 const MAX_SERVER_RESTARTS: u8 = 1;
-const MAX_FOLLOW_UPS: u8 = 1;
+const MAX_STOP_FAILURES: u8 = 1;
 
-const V_D1: u16 = 1 << 0;
-const V_P1: u16 = 1 << 1;
-const V_R1: u16 = 1 << 2;
-const V_M1: u16 = 1 << 3;
-const V_K1: u16 = 1 << 4;
-const V_C1: u16 = 1 << 5;
-const V_H1: u16 = 1 << 6;
-const V_W1: u16 = 1 << 7;
-const V_B1: u16 = 1 << 8;
-const V_B2: u16 = 1 << 9;
+const V_D1: u32 = 1 << 0;
+const V_P1: u32 = 1 << 1;
+const V_R1: u32 = 1 << 2;
+const V_R2: u32 = 1 << 3;
+const V_M1: u32 = 1 << 4;
+const V_K1: u32 = 1 << 5;
+const V_C1: u32 = 1 << 6;
+const V_H1: u32 = 1 << 7;
+const V_H2: u32 = 1 << 8;
+const V_W1: u32 = 1 << 9;
+const V_B1: u32 = 1 << 10;
+const V_B2: u32 = 1 << 11;
+const V_B3: u32 = 1 << 12;
 
-const NAMES: [(u16, &str); 10] = [
-    (V_D1, "D1_old_release_never_opens_new_db"),
-    (V_P1, "P1_one_server_process"),
-    (V_R1, "R1_at_most_one_automatic_return"),
-    (V_M1, "M1_no_automatic_return_after_db_change"),
-    (V_K1, "K1_only_a_human_restores_the_db"),
-    (V_C1, "C1_confirm_only_the_selected_process"),
-    (V_H1, "H1_no_confirm_in_boot_hold"),
-    (V_W1, "W1_no_switch_while_a_run_is_active"),
-    (V_B1, "B1_backup_before_first_start"),
-    (V_B2, "B2_restore_loses_no_base_write"),
+const D1: &str = "D1_old_release_never_opens_new_db";
+const P1: &str = "P1_one_server_process";
+const R1: &str = "R1_at_most_one_automatic_return";
+const R2: &str = "R2_return_selects_the_release_before_the_deploy";
+const M1: &str = "M1_no_automatic_return_after_db_change";
+const K1: &str = "K1_only_a_human_restores_the_db";
+const C1: &str = "C1_verified_means_the_selected_process_answered";
+const H1: &str = "H1_no_confirm_in_boot_hold";
+const H2: &str = "H2_restored_db_opens_in_boot_hold";
+const W1: &str = "W1_no_switch_while_a_run_is_active";
+const B1: &str = "B1_backup_before_first_start";
+const B2: &str = "B2_restore_loses_no_earlier_release_write";
+const B3: &str = "B3_no_restore_after_confirm";
+const S1: &str = "S1_ended_deploy_selects_one_state";
+const L1: &str = "L1_every_deploy_ends";
+const L2: &str = "L2_selected_release_runs";
+
+const NAMES: [(u32, &str); 13] = [
+    (V_D1, D1),
+    (V_P1, P1),
+    (V_R1, R1),
+    (V_R2, R2),
+    (V_M1, M1),
+    (V_K1, K1),
+    (V_C1, C1),
+    (V_H1, H1),
+    (V_H2, H2),
+    (V_W1, W1),
+    (V_B1, B1),
+    (V_B2, B2),
+    (V_B3, B3),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Release {
-    Base,
-    Next,
-    Fix,
-}
-
-impl Release {
-    fn bit(self) -> u8 {
-        match self {
-            Release::Base => 1,
-            Release::Next => 2,
-            Release::Fix => 4,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Change {
+    Unset,
     None,
     Declared,
     Undeclared,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Db {
-    Old,
-    New,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -70,7 +71,6 @@ enum Backup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Kind {
     Deploy,
-    DeployFromHalted,
     Rollback,
     RestoreDb,
 }
@@ -92,25 +92,36 @@ enum Finish {
     Confirmed,
     Cancelled,
     RolledBack,
-    RolledBackUnverified,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Fallback {
+    release: u8,
+    db: u8,
+    backup: Backup,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct State {
     phase: Phase,
     kind: Kind,
-    change: Change,
-    base: Release,
-    target: Release,
-    link: Release,
+    from_halted: bool,
+    changes: [Change; NEWEST as usize + 1],
+    origin: u8,
+    target: u8,
+    fallback: Fallback,
+    pending: Backup,
+    link: u8,
     hold: bool,
+    unit_off: bool,
     procs: u8,
     ready: bool,
+    stuck: bool,
     probes: u8,
     tainted: bool,
-    db: Db,
-    backup: Backup,
+    db: u8,
     boot_hold: bool,
+    needs_review: bool,
     booting: bool,
     hostctl: bool,
     cancelling: bool,
@@ -118,13 +129,33 @@ struct State {
     run_active: bool,
     returns: u8,
     finish: Finish,
-    deployed: bool,
-    follow_ups: u8,
+    verified: bool,
+    actions: u8,
     deaths: u8,
     reboots: u8,
     restarts: u8,
-    viol: u16,
+    stop_failures: u8,
+    viol: u32,
 }
+
+#[derive(Clone, Copy)]
+struct Bounds {
+    actions: u8,
+    reboots: u8,
+}
+
+const LONG_HISTORY: Bounds = Bounds {
+    actions: 3,
+    reboots: 1,
+};
+const TWO_REBOOTS: Bounds = Bounds {
+    actions: 2,
+    reboots: 2,
+};
+const SHORT: Bounds = Bounds {
+    actions: 2,
+    reboots: 1,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mutation {
@@ -135,42 +166,65 @@ enum Mutation {
     MutRecoverTreatsStartingAsCancel,
     MutRollbackSkipsDbCheck,
     MutRollbackChecksDbBeforeStop,
-    MutFixCancelStartsBase,
+    MutCancelFromHaltedStarts,
+    MutFallbackKeepsOldRelease,
+    MutFallbackNotUpdated,
+    MutFixRefreshesChangedDb,
+    MutReturnKeepsBackup,
+    MutDeployOlderRelease,
+    MutReturningBeforeRestore,
+    MutBootHoldAfterRestore,
+    MutResumeIgnoresLock,
+    MutRestoreAfterConfirm,
     MutAutoRestoreDb,
     MutSkipStopWait,
+    MutTrustUnprovedStop,
     MutNoHold,
     MutHaltWithoutHold,
     MutReturnTwice,
-    MutReturnAfterRollback,
     MutCountAcrossRestarts,
     MutAcceptForeignAnswer,
+    MutCancelAlwaysVerified,
     MutConfirmInBootHold,
     MutSkipRunRecheck,
     MutSkipBackup,
     MutBackupBeforeStop,
-    MutRestoreUnchangedDb,
     MutNoRecover,
+    MutForgetStart,
     MutNeverReturn,
     MutNeverConfirm,
     MutRefuseEveryRollback,
+}
+
+fn bit(release: u8) -> u8 {
+    1 << release
 }
 
 fn init_state() -> State {
     State {
         phase: Phase::Settled,
         kind: Kind::Deploy,
-        change: Change::None,
-        base: Release::Base,
-        target: Release::Base,
-        link: Release::Base,
+        from_halted: false,
+        changes: [Change::Unset; NEWEST as usize + 1],
+        origin: 1,
+        target: 1,
+        fallback: Fallback {
+            release: 0,
+            db: 0,
+            backup: Backup::None,
+        },
+        pending: Backup::None,
+        link: 1,
         hold: false,
-        procs: Release::Base.bit(),
+        unit_off: false,
+        procs: bit(1),
         ready: true,
+        stuck: false,
         probes: 0,
         tainted: false,
-        db: Db::Old,
-        backup: Backup::None,
+        db: 0,
         boot_hold: false,
+        needs_review: false,
         booting: false,
         hostctl: true,
         cancelling: false,
@@ -178,32 +232,34 @@ fn init_state() -> State {
         run_active: false,
         returns: 0,
         finish: Finish::None,
-        deployed: false,
-        follow_ups: 0,
+        verified: true,
+        actions: 0,
         deaths: 0,
         reboots: 0,
         restarts: 0,
+        stop_failures: 0,
         viol: 0,
     }
 }
 
 fn violated(s: &State) -> Option<&'static str> {
-    for (bit, name) in NAMES {
-        if s.viol & bit != 0 {
+    for (flag, name) in NAMES {
+        if s.viol & flag != 0 {
             return Some(name);
         }
     }
-    if s.hostctl && s.phase == Phase::Halted && (s.procs != 0 || !s.hold) {
-        return Some("S1_ended_deploy_selects_one_state");
+    if s.hostctl && s.phase == Phase::Halted && ((s.procs != 0 && !s.stuck) || !s.hold) {
+        return Some(S1);
     }
     if s.hostctl && s.phase == Phase::Settled {
         let selected = match s.finish {
-            Finish::None | Finish::Cancelled => s.base,
-            Finish::RolledBack | Finish::RolledBackUnverified => s.base,
+            Finish::None | Finish::Cancelled => s.origin,
+            Finish::RolledBack => s.fallback.release,
             Finish::Confirmed => s.target,
         };
-        if s.hold || s.link != selected {
-            return Some("S1_ended_deploy_selects_one_state");
+        let halted_was_left = s.finish == Finish::Cancelled && s.from_halted;
+        if s.hold || s.link != selected || halted_was_left {
+            return Some(S1);
         }
     }
     None
@@ -221,85 +277,156 @@ fn push(out: &mut Vec<Step<State>>, label: &str, kind: StepKind, next: State) {
     });
 }
 
+fn declares_between(s: &State, older: u8, newer: u8) -> bool {
+    (older + 1..=newer).any(|r| s.changes[r as usize] == Change::Declared)
+}
+
+fn unapplied(s: &State, release: u8, declared_only: bool) -> u8 {
+    (1..=release)
+        .filter(|r| match s.changes[*r as usize] {
+            Change::Declared => true,
+            Change::Undeclared => !declared_only,
+            Change::Unset | Change::None => false,
+        })
+        .map(bit)
+        .filter(|b| s.db & b == 0)
+        .sum()
+}
+
 fn start_server(n: &mut State) {
-    if n.procs != 0 {
-        n.viol |= V_P1;
-    }
-    if n.link == Release::Base && n.db == Db::New {
+    if n.db >= bit(n.link + 1) {
         n.viol |= V_D1;
     }
-    if n.link != Release::Base && n.backup == Backup::None {
+    if n.phase == Phase::Starting && n.fallback.backup == Backup::None {
         n.viol |= V_B1;
     }
-    n.procs |= n.link.bit();
+    if n.needs_review && !n.boot_hold {
+        n.viol |= V_H2;
+    }
+    n.procs |= bit(n.link);
     n.ready = false;
 }
 
 fn stop_server(n: &mut State) {
     n.procs = 0;
     n.ready = false;
+    n.stuck = false;
     n.probes = 0;
     n.tainted = false;
+    n.unit_off = true;
+}
+
+fn stop_unproved(n: &mut State, hangs: bool) {
+    if hangs {
+        n.unit_off = true;
+        n.probes = 0;
+        n.tainted = false;
+        n.stop_failures += 1;
+        n.stuck = true;
+    } else {
+        stop_server(n);
+    }
 }
 
 fn halt(n: &mut State, m: Mutation) {
-    stop_server(n);
     n.phase = Phase::Halted;
     n.finish = Finish::None;
+    n.pending = Backup::None;
+    n.unit_off = true;
     n.hold = m != Mutation::MutHaltWithoutHold;
 }
 
 fn cancel(n: &mut State, m: Mutation) {
-    if n.kind == Kind::DeployFromHalted && m != Mutation::MutFixCancelStartsBase {
+    n.pending = Backup::None;
+    if n.from_halted && m != Mutation::MutCancelFromHaltedStarts {
         halt(n, m);
         return;
     }
-    n.link = n.base;
     n.hold = false;
     n.cancelling = true;
 }
 
-fn begin_return(n: &mut State) {
+fn begin_return(n: &mut State, m: Mutation) {
     n.returns += 1;
-    if n.returns > 1 || matches!(n.kind, Kind::Rollback | Kind::DeployFromHalted) {
+    if n.returns > 1 {
         n.viol |= V_R1;
     }
-    if n.change == Change::Declared || n.db == Db::New {
+    if !n.from_halted && n.fallback.release != n.origin {
+        n.viol |= V_R2;
+    }
+    if declares_between(n, n.fallback.release, n.target) || n.db != n.fallback.db {
         n.viol |= V_M1;
     }
-    n.phase = Phase::Returning;
-    n.hold = true;
+    record_returning(n, m);
 }
 
-fn attempt_failed(n: &mut State, m: Mutation) {
-    let was_returning = n.phase == Phase::Returning;
-    stop_server(n);
-    n.hold = true;
-    if was_returning {
-        if m == Mutation::MutReturnTwice && n.kind == Kind::Deploy && n.returns == 1 {
-            std::mem::swap(&mut n.base, &mut n.target);
-            begin_return(n);
+fn record_returning(n: &mut State, m: Mutation) {
+    n.phase = Phase::Returning;
+    if m != Mutation::MutReturnKeepsBackup {
+        n.fallback.backup = Backup::None;
+    }
+}
+
+fn replace_db(n: &mut State) {
+    if n.kind != Kind::RestoreDb {
+        n.viol |= V_K1;
+    }
+    if !n.from_halted {
+        n.viol |= V_B3;
+    }
+    if n.fallback.backup == Backup::Stale {
+        n.viol |= V_B2;
+    }
+    n.db = n.fallback.db;
+    n.needs_review = true;
+}
+
+fn failed_after_stop(n: &mut State, m: Mutation) {
+    if n.phase == Phase::Returning {
+        if m == Mutation::MutReturnTwice && n.kind == Kind::Deploy {
+            begin_return(n, m);
         } else {
             halt(n, m);
         }
         return;
     }
-    if m == Mutation::MutAutoRestoreDb && n.db == Db::New && n.backup != Backup::None {
-        n.db = Db::Old;
-        n.viol |= V_K1;
+    if m == Mutation::MutAutoRestoreDb && n.db != n.fallback.db {
+        replace_db(n);
     }
-    let kind_allows = n.kind == Kind::Deploy
-        || (m == Mutation::MutReturnAfterRollback && n.kind == Kind::Rollback);
-    let list_allows = n.change != Change::Declared || m == Mutation::MutIgnoreMigrationList;
-    let schema_allows = n.db == Db::Old || m == Mutation::MutIgnoreSchemaDiff;
-    if kind_allows && list_allows && schema_allows && m != Mutation::MutNeverReturn {
-        begin_return(n);
+    let list_allows =
+        !declares_between(n, n.fallback.release, n.target) || m == Mutation::MutIgnoreMigrationList;
+    let db_allows = n.db == n.fallback.db || m == Mutation::MutIgnoreSchemaDiff;
+    if list_allows && db_allows && m != Mutation::MutNeverReturn {
+        begin_return(n, m);
     } else {
         halt(n, m);
     }
 }
 
-fn recover(s: &State, m: Mutation) -> State {
+fn attempt_failed(s: &State, label: &str, m: Mutation, out: &mut Vec<Step<State>>) {
+    let mut base = s.clone();
+    base.hostctl = true;
+    base.booting = false;
+    base.hold = true;
+    let may_hang = s.procs != 0 && s.stop_failures < MAX_STOP_FAILURES;
+    if may_hang || s.foreign {
+        let mut n = base.clone();
+        stop_unproved(&mut n, may_hang);
+        if m == Mutation::MutTrustUnprovedStop {
+            failed_after_stop(&mut n, m);
+        } else {
+            halt(&mut n, m);
+        }
+        push(out, &format!("{label}:stop_not_proved"), StepKind::Prog, n);
+    }
+    if !s.foreign {
+        stop_server(&mut base);
+        failed_after_stop(&mut base, m);
+        push(out, label, StepKind::Prog, base);
+    }
+}
+
+fn recover(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
     let mut n = s.clone();
     n.hostctl = true;
     n.booting = false;
@@ -308,106 +435,93 @@ fn recover(s: &State, m: Mutation) -> State {
         Phase::Prepared | Phase::Stopping | Phase::BackedUp => cancel(&mut n, m),
         Phase::Starting => {
             if m == Mutation::MutRecoverTreatsStartingAsCancel {
-                stop_server(&mut n);
                 cancel(&mut n, m);
             } else if m != Mutation::MutConfirmInBootHold || !s.boot_hold {
-                attempt_failed(&mut n, m);
+                attempt_failed(s, "recover", m, out);
+                return;
             }
         }
         Phase::Returning => {
-            stop_server(&mut n);
-            n.hold = true;
+            n.probes = 0;
+            n.tainted = false;
         }
         Phase::Halted => n.hold = m != Mutation::MutHaltWithoutHold,
     }
+    push(out, "recover", StepKind::Prog, n);
+}
+
+fn begin(s: &State, kind: Kind, phase: Phase) -> State {
+    let mut n = s.clone();
+    n.actions += 1;
+    n.kind = kind;
+    n.phase = phase;
+    n.from_halted = s.phase == Phase::Halted;
+    n.origin = s.link;
+    n.returns = 0;
+    n.finish = Finish::None;
+    n.verified = false;
+    n.probes = 0;
+    n.tainted = false;
     n
 }
 
-fn human_steps(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
-    let idle = s.hostctl && !s.booting && !s.cancelling;
-    if !idle {
+fn human_steps(s: &State, m: Mutation, b: Bounds, out: &mut Vec<Step<State>>) {
+    let ended = matches!(s.phase, Phase::Settled | Phase::Halted);
+    if !s.hostctl || s.booting || s.cancelling || !ended {
         return;
     }
-    if s.phase == Phase::Settled && !s.deployed && !s.boot_hold && !s.run_active {
-        for change in [Change::None, Change::Declared, Change::Undeclared] {
-            let mut n = s.clone();
-            n.deployed = true;
-            n.kind = Kind::Deploy;
-            n.change = change;
-            n.target = Release::Next;
-            n.phase = Phase::Prepared;
-            if m == Mutation::MutBackupBeforeStop {
-                n.backup = Backup::Current;
+    if s.actions >= b.actions || s.run_active {
+        return;
+    }
+    let halted = s.phase == Phase::Halted;
+    if !s.boot_hold {
+        for target in 2..=NEWEST {
+            let newer = target > s.link || (halted && target == s.link);
+            if !newer && m != Mutation::MutDeployOlderRelease {
+                continue;
             }
-            push(out, &format!("deploy({change:?})"), StepKind::Env, n);
+            let seen = s.changes[target as usize];
+            let options: &[Change] = if seen == Change::Unset {
+                &[Change::None, Change::Declared, Change::Undeclared]
+            } else {
+                std::slice::from_ref(&seen)
+            };
+            for change in options {
+                let mut n = begin(s, Kind::Deploy, Phase::Prepared);
+                n.target = target;
+                n.changes[target as usize] = *change;
+                if m == Mutation::MutBackupBeforeStop {
+                    n.pending = Backup::Current;
+                }
+                push(
+                    out,
+                    &format!("deploy(v{target}, {change:?})"),
+                    StepKind::Env,
+                    n,
+                );
+            }
         }
     }
-    if s.follow_ups >= MAX_FOLLOW_UPS {
+    let has_fallback = s.fallback.release != 0 && (halted || s.fallback.release != s.link);
+    if !has_fallback || (s.boot_hold && !halted) {
         return;
     }
-    if s.phase == Phase::Settled
-        && s.finish == Finish::Confirmed
-        && s.kind == Kind::Deploy
-        && !s.boot_hold
-        && !s.run_active
-        && (s.db == Db::Old || m == Mutation::MutRollbackSkipsDbCheck)
-        && m != Mutation::MutRefuseEveryRollback
+    let same_db = s.db == s.fallback.db;
+    if (same_db || m == Mutation::MutRollbackSkipsDbCheck) && m != Mutation::MutRefuseEveryRollback
     {
-        let mut n = s.clone();
-        n.follow_ups += 1;
-        n.kind = Kind::Rollback;
-        n.base = s.target;
-        n.target = s.base;
-        n.finish = Finish::None;
-        n.returns = 0;
-        n.probes = 0;
-        n.phase = Phase::Prepared;
-        push(out, "rollback(confirmed)", StepKind::Env, n);
+        let mut n = begin(s, Kind::Rollback, Phase::Stopping);
+        n.hold = true;
+        push(out, "rollback", StepKind::Env, n);
     }
-    if s.phase != Phase::Halted {
-        return;
-    }
-    if s.backup != Backup::None && (s.db == Db::New || m == Mutation::MutRestoreUnchangedDb) {
-        let mut n = s.clone();
-        n.follow_ups += 1;
-        n.kind = Kind::RestoreDb;
-        n.db = Db::Old;
-        n.boot_hold = true;
-        if s.backup == Backup::Stale {
-            n.viol |= V_B2;
-        }
-        let mut interrupted = n.clone();
-        interrupted.follow_ups = s.follow_ups;
-        interrupted.kind = s.kind;
-        interrupted.hostctl = false;
-        n.phase = Phase::Returning;
+    let restore_allowed = halted || m == Mutation::MutRestoreAfterConfirm;
+    if restore_allowed && s.fallback.backup != Backup::None {
+        let mut n = begin(s, Kind::RestoreDb, Phase::Stopping);
+        n.hold = true;
         push(out, "rollback(--restore-db)", StepKind::Env, n);
-        push(
-            out,
-            "rollback(--restore-db) dies after db replace",
-            StepKind::Env,
-            interrupted,
-        );
-    }
-    if s.db == Db::Old {
-        let mut n = s.clone();
-        n.follow_ups += 1;
-        n.kind = Kind::Rollback;
-        n.phase = Phase::Returning;
-        push(out, "rollback(halted, db unchanged)", StepKind::Env, n);
-    }
-    if !s.boot_hold && !s.run_active {
-        let mut n = s.clone();
-        n.follow_ups += 1;
-        n.kind = Kind::DeployFromHalted;
-        n.target = Release::Fix;
-        n.returns = 0;
-        n.phase = Phase::Stopping;
-        push(out, "deploy(fix, from halted)", StepKind::Env, n);
     }
 }
 
-fn environment_steps(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
+fn environment_steps(s: &State, m: Mutation, b: Bounds, out: &mut Vec<Step<State>>) {
     let active = !matches!(s.phase, Phase::Settled | Phase::Halted);
     if s.hostctl && s.deaths < MAX_HOSTCTL_DEATHS && active {
         let mut n = s.clone();
@@ -416,9 +530,10 @@ fn environment_steps(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
         n.cancelling = false;
         push(out, "hostctl_dies", StepKind::Env, n);
     }
-    if s.reboots < MAX_REBOOTS && s.deployed && !s.booting {
+    if s.reboots < b.reboots && s.actions > 0 && !s.booting {
         let mut n = s.clone();
         stop_server(&mut n);
+        n.unit_off = false;
         n.reboots += 1;
         n.hostctl = false;
         n.cancelling = false;
@@ -428,9 +543,11 @@ fn environment_steps(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
         n.run_active = false;
         push(out, "host_reboots", StepKind::Env, n);
     }
-    if s.boot_hold && !s.booting && s.hostctl && !active {
+    let lock_free = !active || m == Mutation::MutResumeIgnoresLock;
+    if s.boot_hold && !s.booting && s.hostctl && lock_free {
         let mut n = s.clone();
         n.boot_hold = false;
+        n.needs_review = s.needs_review && active;
         push(out, "human_resumes_host", StepKind::Env, n);
     }
     if !s.run_active && matches!(s.phase, Phase::Prepared | Phase::Stopping) && !s.boot_hold {
@@ -438,28 +555,35 @@ fn environment_steps(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
         n.run_active = true;
         push(out, "run_starts", StepKind::Env, n);
     }
-    if s.run_active && matches!(s.phase, Phase::Settled | Phase::Halted) {
+    if s.run_active && !active {
         let mut n = s.clone();
         n.run_active = false;
         push(out, "run_ends", StepKind::Env, n);
     }
-    if !s.foreign
-        && s.procs == 0
-        && matches!(s.phase, Phase::Stopping | Phase::BackedUp | Phase::Starting)
-        && !s.boot_hold
-    {
+    if !s.foreign && s.procs == 0 && active && !s.boot_hold {
         let mut n = s.clone();
         n.foreign = true;
         push(out, "foreign_process_takes_port", StepKind::Env, n);
     }
-    let migrated = s.change != Change::Declared || s.db == Db::New;
-    let opened = s.procs & Release::Base.bit() != 0 || migrated;
-    if s.procs != 0 && !s.ready && !s.foreign && opened {
+    if s.foreign && !active {
+        let mut n = s.clone();
+        n.foreign = false;
+        push(out, "foreign_process_leaves", StepKind::Env, n);
+    }
+    if s.stuck {
+        let mut n = s.clone();
+        stop_server(&mut n);
+        n.unit_off = s.unit_off;
+        push(out, "stuck_server_exits", StepKind::Env, n);
+    }
+    let running = s.procs != 0 && !s.stuck;
+    let opened = s.procs != 0 && unapplied(s, s.procs.trailing_zeros() as u8, true) == 0;
+    if running && !s.ready && !s.foreign && opened {
         let mut n = s.clone();
         n.ready = true;
         push(out, "server_becomes_ready", StepKind::Env, n);
     }
-    if s.procs != 0
+    if running
         && s.restarts < MAX_SERVER_RESTARTS
         && matches!(s.phase, Phase::Starting | Phase::Returning)
     {
@@ -474,54 +598,80 @@ fn environment_steps(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
         }
         push(out, "server_crashes_and_restarts", StepKind::Env, n);
     }
-    if s.procs & Release::Base.bit() != 0 && s.backup == Backup::Current && s.db == Db::Old {
+    let writes_past_pending = s.pending == Backup::Current && s.procs != 0;
+    let writes_past_fallback = s.fallback.backup == Backup::Current
+        && s.fallback.release != 0
+        && s.procs & bit(s.fallback.release) != 0;
+    if writes_past_pending || writes_past_fallback {
         let mut n = s.clone();
-        n.backup = Backup::Stale;
-        push(out, "base_writes_after_backup", StepKind::Env, n);
+        if writes_past_pending {
+            n.pending = Backup::Stale;
+        }
+        if writes_past_fallback {
+            n.fallback.backup = Backup::Stale;
+        }
+        push(out, "earlier_release_writes", StepKind::Env, n);
     }
 }
 
 fn server_steps(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
     let held = s.hold && m != Mutation::MutNoHold;
-    if !s.booting && !held && s.procs == 0 {
+    if !s.booting && !held && !s.unit_off && s.procs == 0 {
         let mut n = s.clone();
         start_server(&mut n);
         push(out, "systemd_starts_selected", StepKind::Prog, n);
     }
-    if s.procs & (Release::Next.bit() | Release::Fix.bit()) != 0
-        && s.change != Change::None
-        && s.db == Db::Old
-    {
-        let mut n = s.clone();
-        n.db = Db::New;
-        push(out, "new_release_changes_db", StepKind::Prog, n);
+    if s.procs != 0 {
+        let release = s.procs.trailing_zeros() as u8;
+        let added = unapplied(s, release, false);
+        if added != 0 {
+            let mut n = s.clone();
+            n.db |= added;
+            push(out, "release_changes_db", StepKind::Prog, n);
+        }
     }
 }
 
-fn select(s: &State, label: &str, release: Release, out: &mut Vec<Step<State>>) {
+fn select(s: &State, release: u8, out: &mut Vec<Step<State>>) -> bool {
     let mut n = s.clone();
-    n.link = release;
-    push(out, &format!("{label}:link"), StepKind::Prog, n.clone());
-    if s.link == release {
-        n.hold = false;
-        out.pop();
-        push(out, &format!("{label}:release_hold"), StepKind::Prog, n);
+    if s.link != release {
+        n.link = release;
+        push(out, "switch_link", StepKind::Prog, n);
+        return true;
     }
+    if s.hold {
+        n.hold = false;
+        push(out, "release_hold", StepKind::Prog, n);
+        return true;
+    }
+    false
+}
+
+fn start_unit(s: &State, m: Mutation, out: &mut Vec<Step<State>>) -> bool {
+    if !s.unit_off || m == Mutation::MutForgetStart {
+        return false;
+    }
+    let mut n = s.clone();
+    n.unit_off = false;
+    if s.procs & !bit(s.link) != 0 {
+        n.viol |= V_P1;
+    }
+    push(out, "start_unit", StepKind::Prog, n);
+    true
+}
+
+fn own_answer(s: &State) -> bool {
+    s.ready && s.procs == bit(s.link) && !s.foreign
 }
 
 fn probe_steps(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
-    let selected = if s.phase == Phase::Returning {
-        s.base
-    } else {
-        s.target
-    };
-    let own_answer = s.ready && s.procs == selected.bit();
+    let own = own_answer(s);
     let mode_allows = !s.boot_hold || m == Mutation::MutConfirmInBootHold;
     let foreign_answer = s.foreign && m == Mutation::MutAcceptForeignAnswer;
-    if s.probes < PROBES_TO_CONFIRM && ((own_answer && mode_allows) || foreign_answer) {
+    if s.probes < PROBES_TO_CONFIRM && ((own && mode_allows) || foreign_answer) {
         let mut n = s.clone();
         n.probes += 1;
-        n.tainted = s.tainted || !own_answer;
+        n.tainted = s.tainted || !own;
         push(out, "probe_ok", StepKind::Prog, n);
     }
     if s.probes == PROBES_TO_CONFIRM && m != Mutation::MutNeverConfirm {
@@ -532,6 +682,7 @@ fn probe_steps(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
             Finish::Confirmed
         };
         n.phase = Phase::Settled;
+        n.verified = true;
         n.probes = 0;
         if s.tainted {
             n.viol |= V_C1;
@@ -541,9 +692,89 @@ fn probe_steps(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
         }
         push(out, "confirm", StepKind::Prog, n);
     }
+    attempt_failed(s, "deadline_or_failure", m, out);
+}
+
+fn stopping_steps(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
     let mut n = s.clone();
-    attempt_failed(&mut n, m);
-    push(out, "deadline_or_failure", StepKind::Prog, n);
+    let may_hang = s.procs != 0 && s.stop_failures < MAX_STOP_FAILURES;
+    if s.foreign || may_hang {
+        let mut unproved = s.clone();
+        stop_unproved(&mut unproved, may_hang);
+        cancel(&mut unproved, m);
+        push(out, "stop_not_proved", StepKind::Prog, unproved);
+        if s.foreign {
+            return;
+        }
+    }
+    if s.procs != 0 && m != Mutation::MutSkipStopWait {
+        stop_server(&mut n);
+        push(out, "server_stopped", StepKind::Prog, n);
+        return;
+    }
+    n.unit_off = true;
+    if s.run_active && m != Mutation::MutSkipRunRecheck {
+        cancel(&mut n, m);
+        push(out, "run_found_after_stop", StepKind::Prog, n);
+        return;
+    }
+    if s.run_active {
+        n.viol |= V_W1;
+    }
+    if s.kind == Kind::Deploy {
+        n.phase = Phase::BackedUp;
+        if m != Mutation::MutSkipBackup && m != Mutation::MutBackupBeforeStop {
+            n.pending = Backup::Current;
+        }
+        push(out, "backup_verified", StepKind::Prog, n);
+        return;
+    }
+    let same_db = s.db == s.fallback.db;
+    let restoring = s.kind == Kind::RestoreDb && !s.needs_review;
+    if restoring && m == Mutation::MutReturningBeforeRestore {
+        n.phase = Phase::Returning;
+        push(out, "record_returning_before_restore", StepKind::Prog, n);
+    } else if restoring && !s.boot_hold && m != Mutation::MutBootHoldAfterRestore {
+        n.boot_hold = true;
+        push(out, "write_boot_hold", StepKind::Prog, n);
+    } else if restoring {
+        replace_db(&mut n);
+        push(out, "restore_db", StepKind::Prog, n);
+    } else if s.kind == Kind::RestoreDb && !s.boot_hold && m == Mutation::MutBootHoldAfterRestore {
+        n.boot_hold = true;
+        push(out, "write_boot_hold", StepKind::Prog, n);
+    } else if same_db
+        || matches!(
+            m,
+            Mutation::MutRollbackSkipsDbCheck | Mutation::MutRollbackChecksDbBeforeStop
+        )
+    {
+        record_returning(&mut n, m);
+        push(out, "record_returning", StepKind::Prog, n);
+    } else {
+        cancel(&mut n, m);
+        push(out, "db_changed_before_stop", StepKind::Prog, n);
+    }
+}
+
+fn record_fallback(n: &mut State, m: Mutation) {
+    let taken = Fallback {
+        release: n.link,
+        db: n.db,
+        backup: n.pending,
+    };
+    n.pending = Backup::None;
+    let earlier = n.fallback;
+    let open_attempt = n.from_halted && earlier.backup != Backup::None;
+    match m {
+        Mutation::MutFixRefreshesChangedDb if open_attempt => n.fallback.db = n.db,
+        Mutation::MutFallbackNotUpdated if earlier.release != 0 => {}
+        _ if open_attempt => {}
+        _ => n.fallback = taken,
+    }
+    if m == Mutation::MutFallbackKeepsOldRelease && earlier.release != 0 {
+        n.fallback.release = earlier.release;
+    }
 }
 
 fn hostctl_steps(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
@@ -555,89 +786,73 @@ fn hostctl_steps(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
                 push(out, "boot_without_recover", StepKind::Prog, n);
             }
         } else {
-            push(out, "recover", StepKind::Prog, recover(s, m));
+            recover(s, m, out);
         }
         return;
     }
     if s.cancelling {
+        if start_unit(s, m, out) {
+            return;
+        }
         let mut n = s.clone();
         n.cancelling = false;
         n.phase = Phase::Settled;
         n.finish = Finish::Cancelled;
-        push(out, "record_cancelled", StepKind::Prog, n);
+        let answered = own_answer(s) && !s.boot_hold;
+        if answered {
+            let mut verified = n.clone();
+            verified.verified = true;
+            push(out, "record_cancelled", StepKind::Prog, verified);
+        }
+        if m == Mutation::MutCancelAlwaysVerified {
+            n.verified = true;
+            if !answered {
+                n.viol |= V_C1;
+            }
+        }
+        push(out, "record_cancelled_unverified", StepKind::Prog, n);
         return;
     }
+    let mut n = s.clone();
     match s.phase {
         Phase::Settled | Phase::Halted => {}
         Phase::Prepared => {
-            let mut n = s.clone();
             n.phase = Phase::Stopping;
             n.hold = true;
             push(out, "record_stopping_and_hold", StepKind::Prog, n);
         }
-        Phase::Stopping => {
-            if s.procs != 0 && m != Mutation::MutSkipStopWait {
-                let mut n = s.clone();
-                stop_server(&mut n);
-                push(out, "server_stopped", StepKind::Prog, n);
-            } else if s.run_active && m != Mutation::MutSkipRunRecheck {
-                let mut n = s.clone();
-                cancel(&mut n, m);
-                push(out, "run_found_after_stop", StepKind::Prog, n);
-            } else if s.kind == Kind::Rollback
-                && s.db == Db::New
-                && !matches!(
-                    m,
-                    Mutation::MutRollbackSkipsDbCheck | Mutation::MutRollbackChecksDbBeforeStop
-                )
-            {
-                let mut n = s.clone();
-                cancel(&mut n, m);
-                push(out, "db_changed_before_stop", StepKind::Prog, n);
-            } else {
-                let mut n = s.clone();
-                n.phase = Phase::BackedUp;
-                if s.run_active {
-                    n.viol |= V_W1;
-                }
-                let keep = s.db == Db::New || m == Mutation::MutBackupBeforeStop;
-                if !keep && m != Mutation::MutSkipBackup {
-                    n.backup = Backup::Current;
-                }
-                push(out, "backup_verified", StepKind::Prog, n);
-            }
-        }
+        Phase::Stopping => stopping_steps(s, m, out),
         Phase::BackedUp => {
-            let mut n = s.clone();
             if m == Mutation::MutStartBeforeIntent && s.link != s.target {
                 n.link = s.target;
                 n.hold = false;
+                n.unit_off = false;
                 push(out, "start_without_intent", StepKind::Prog, n);
             } else {
+                record_fallback(&mut n, m);
                 n.phase = Phase::Starting;
                 push(out, "record_starting", StepKind::Prog, n);
             }
         }
         Phase::Starting => {
-            if m == Mutation::MutSkipStopWait && s.link != s.target {
-                let mut n = s.clone();
-                n.link = s.target;
-                n.hold = false;
-                start_server(&mut n);
-                push(out, "start_without_stop", StepKind::Prog, n);
-            } else if s.link != s.target || s.hold {
-                select(s, "select_target", s.target, out);
-            } else {
+            if !select(s, s.target, out) && !start_unit(s, m, out) {
                 probe_steps(s, m, out);
             }
         }
         Phase::Returning => {
-            if s.link != s.base || s.hold {
-                select(s, "select_base", s.base, out);
+            let first_try = s.deaths == 0 && s.reboots == 0;
+            if m == Mutation::MutReturningBeforeRestore
+                && s.kind == Kind::RestoreDb
+                && s.db != s.fallback.db
+                && first_try
+            {
+                n.boot_hold = true;
+                replace_db(&mut n);
+                push(out, "restore_db", StepKind::Prog, n);
+            } else if select(s, s.fallback.release, out) || start_unit(s, m, out) {
             } else if s.boot_hold {
-                let mut n = s.clone();
                 n.phase = Phase::Settled;
-                n.finish = Finish::RolledBackUnverified;
+                n.finish = Finish::RolledBack;
                 push(out, "record_unverified_return", StepKind::Prog, n);
             } else {
                 probe_steps(s, m, out);
@@ -646,12 +861,13 @@ fn hostctl_steps(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
     }
 }
 
-fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
+fn transitions(s: &State, ctx: &(Mutation, Bounds)) -> Vec<Step<State>> {
     let mut out = Vec::new();
-    human_steps(s, *m, &mut out);
-    environment_steps(s, *m, &mut out);
-    server_steps(s, *m, &mut out);
-    hostctl_steps(s, *m, &mut out);
+    let (m, b) = *ctx;
+    human_steps(s, m, b, &mut out);
+    environment_steps(s, m, b, &mut out);
+    server_steps(s, m, &mut out);
+    hostctl_steps(s, m, &mut out);
     out
 }
 
@@ -659,10 +875,10 @@ fn sinks(s: &State) -> Vec<&'static str> {
     let ended = matches!(s.phase, Phase::Settled | Phase::Halted) && s.hostctl;
     let mut out = Vec::new();
     if !ended {
-        out.push("L1_every_deploy_ends");
+        out.push(L1);
     }
-    if s.phase == Phase::Settled && s.procs != s.link.bit() {
-        out.push("L2_selected_release_runs");
+    if s.phase == Phase::Settled && s.procs != bit(s.link) {
+        out.push(L2);
     }
     out
 }
@@ -672,75 +888,95 @@ type Reach = (&'static str, fn(&State) -> bool);
 fn reachable() -> Vec<Reach> {
     vec![
         ("confirmed_without_db_change", |s| {
-            s.finish == Finish::Confirmed && s.kind == Kind::Deploy && s.db == Db::Old
+            s.finish == Finish::Confirmed && s.db == 0
         }),
         ("confirmed_with_db_change", |s| {
-            s.finish == Finish::Confirmed && s.kind == Kind::Deploy && s.db == Db::New
+            s.finish == Finish::Confirmed && s.db & bit(s.target) != 0
         }),
         ("automatic_return_verified", |s| {
-            s.finish == Finish::RolledBack && s.kind == Kind::Deploy && s.returns == 1
+            s.finish == Finish::RolledBack && s.kind == Kind::Deploy && s.verified
         }),
         ("automatic_return_after_reboot_unverified", |s| {
-            s.finish == Finish::RolledBackUnverified && s.kind == Kind::Deploy && s.reboots > 0
+            s.finish == Finish::RolledBack && s.kind == Kind::Deploy && !s.verified
         }),
-        ("halted_on_declared_migration", |s| {
-            s.phase == Phase::Halted && s.change == Change::Declared && s.returns == 0
+        ("automatic_return_to_second_release", |s| {
+            s.finish == Finish::RolledBack && s.kind == Kind::Deploy && s.link == 2
+        }),
+        ("automatic_return_after_failed_fix", |s| {
+            s.finish == Finish::RolledBack && s.kind == Kind::Deploy && s.from_halted
         }),
         ("halted_on_declared_migration_not_applied", |s| {
-            s.phase == Phase::Halted && s.change == Change::Declared && s.db == Db::Old
+            s.phase == Phase::Halted
+                && s.kind == Kind::Deploy
+                && s.changes[s.target as usize] == Change::Declared
+                && s.db == s.fallback.db
+                && s.returns == 0
+                && s.link == s.target
+                && !s.stuck
+                && !s.from_halted
         }),
         ("halted_on_undeclared_db_change", |s| {
-            s.phase == Phase::Halted && s.change == Change::Undeclared && s.db == Db::New
+            s.phase == Phase::Halted
+                && s.changes[s.target as usize] == Change::Undeclared
+                && s.db != s.fallback.db
         }),
         ("halted_after_failed_return", |s| {
             s.phase == Phase::Halted && s.returns == 1
         }),
-        ("cancelled_and_base_runs", |s| {
-            s.finish == Finish::Cancelled && s.procs == Release::Base.bit()
+        ("halted_because_stop_was_not_proved", |s| {
+            s.phase == Phase::Halted && s.stuck && s.procs != 0
+        }),
+        ("cancelled_and_earlier_release_runs", |s| {
+            s.finish == Finish::Cancelled && s.verified && s.procs == bit(1)
+        }),
+        ("cancelled_because_stop_was_not_proved", |s| {
+            s.finish == Finish::Cancelled && s.stuck && s.procs == bit(s.link)
+        }),
+        ("cancelled_unverified_while_port_is_taken", |s| {
+            s.finish == Finish::Cancelled && !s.verified && s.foreign
         }),
         ("cancelled_because_a_run_started", |s| {
             s.finish == Finish::Cancelled && s.run_active && s.deaths == 0 && s.reboots == 0
         }),
         ("cancelled_fix_stays_halted", |s| {
-            s.phase == Phase::Halted && s.kind == Kind::DeployFromHalted && s.db == Db::New
+            s.phase == Phase::Halted && s.kind == Kind::Deploy && s.from_halted
         }),
         ("confirmed_fix_after_halt", |s| {
-            s.finish == Finish::Confirmed && s.kind == Kind::DeployFromHalted
+            s.finish == Finish::Confirmed && s.from_halted
         }),
-        ("human_rollback_confirmed", |s| {
-            s.finish == Finish::Confirmed && s.kind == Kind::Rollback
-        }),
-        ("human_rollback_refused_after_late_db_change", |s| {
-            s.finish == Finish::Cancelled
+        ("rollback_from_confirmed", |s| {
+            s.finish == Finish::RolledBack
                 && s.kind == Kind::Rollback
-                && s.db == Db::New
-                && s.procs == Release::Next.bit()
+                && s.verified
+                && !s.from_halted
         }),
-        ("failed_human_rollback_halts", |s| {
-            s.phase == Phase::Halted && s.kind == Kind::Rollback && s.base == Release::Next
+        ("rollback_from_halted", |s| {
+            s.finish == Finish::RolledBack && s.kind == Kind::Rollback && s.from_halted
         }),
-        ("human_restore_runs_base", |s| {
+        ("rollback_refused_after_late_db_change", |s| {
+            s.finish == Finish::Cancelled && s.kind == Kind::Rollback && s.db != s.fallback.db
+        }),
+        ("failed_rollback_halts", |s| {
+            s.phase == Phase::Halted && s.kind == Kind::Rollback && s.link == s.fallback.release
+        }),
+        ("restore_runs_earlier_release_in_boot_hold", |s| {
             s.kind == Kind::RestoreDb
-                && s.finish == Finish::RolledBackUnverified
-                && s.procs == Release::Base.bit()
+                && s.finish == Finish::RolledBack
+                && s.boot_hold
+                && s.procs == bit(s.fallback.release)
         }),
-        ("restore_interrupted_then_base_selected", |s| {
-            s.kind == Kind::Rollback
-                && s.phase == Phase::Settled
-                && s.change != Change::None
-                && s.returns == 0
-                && s.db == Db::Old
-                && s.procs == Release::Base.bit()
+        ("interrupted_restore_then_rollback", |s| {
+            s.kind == Kind::Rollback && s.finish == Finish::RolledBack && s.needs_review
         }),
     ]
 }
 
-fn run(m: Mutation) -> ExploreResult<State> {
+fn run(m: Mutation, bounds: Bounds) -> ExploreResult<State> {
     let no_class: Option<fn(&State) -> &'static str> = None;
     let no_terminal: Option<fn(&State) -> bool> = None;
     explore(
         init_state(),
-        &m,
+        &(m, bounds),
         false,
         transitions,
         sinks,
@@ -768,20 +1004,25 @@ fn print_trace(res: &ExploreResult<State>, name: &str) {
     }
 }
 
+fn check_design(label: &str, bounds: Bounds) -> ExploreResult<State> {
+    let res = run(Mutation::None, bounds);
+    for name in res.viol.keys().chain(res.bad.keys()) {
+        println!("설계 반례: {name}");
+        print_trace(&res, name);
+    }
+    assert!(res.viol.is_empty() && res.bad.is_empty(), "design fails");
+    assert!(res.cycle.is_none(), "design has a progress cycle");
+    println!(
+        "서버 판 배치와 자동 복귀 모델 #2575 ({label})  상태 {}  전이 {}  반례 0  순환 0",
+        res.states, res.transitions
+    );
+    res
+}
+
 fn main() {
     let trace = std::env::args().any(|a| a == "--trace");
-    let base = run(Mutation::None);
-    for name in base.viol.keys().chain(base.bad.keys()) {
-        println!("설계 반례: {name}");
-        print_trace(&base, name);
-    }
-    assert!(base.viol.is_empty() && base.bad.is_empty(), "design fails");
-    assert!(base.cycle.is_none(), "design has a progress cycle");
-    println!(
-        "서버 판 배치와 자동 복귀 모델 #2575  상태 {}  전이 {}  반례 0  순환 0",
-        base.states, base.transitions
-    );
-
+    check_design("재부팅 2회", TWO_REBOOTS);
+    let base = check_design("사람의 조작 3회", LONG_HISTORY);
     let lost = missing(&base);
     assert!(lost.is_empty(), "unreachable: {lost:?}");
     for (name, _) in reachable() {
@@ -790,75 +1031,46 @@ fn main() {
     println!("도달 가능성: {0} / {0}", reachable().len());
 
     let unsafe_mutations = [
-        (
-            Mutation::MutIgnoreSchemaDiff,
-            "M1_no_automatic_return_after_db_change",
-        ),
-        (
-            Mutation::MutStartBeforeIntent,
-            "D1_old_release_never_opens_new_db",
-        ),
-        (
-            Mutation::MutRecoverTreatsStartingAsCancel,
-            "D1_old_release_never_opens_new_db",
-        ),
-        (
-            Mutation::MutRollbackSkipsDbCheck,
-            "D1_old_release_never_opens_new_db",
-        ),
-        (
-            Mutation::MutRollbackChecksDbBeforeStop,
-            "D1_old_release_never_opens_new_db",
-        ),
-        (
-            Mutation::MutFixCancelStartsBase,
-            "D1_old_release_never_opens_new_db",
-        ),
-        (Mutation::MutSkipStopWait, "P1_one_server_process"),
-        (Mutation::MutNoHold, "S1_ended_deploy_selects_one_state"),
-        (
-            Mutation::MutHaltWithoutHold,
-            "S1_ended_deploy_selects_one_state",
-        ),
-        (Mutation::MutReturnTwice, "R1_at_most_one_automatic_return"),
-        (
-            Mutation::MutReturnAfterRollback,
-            "R1_at_most_one_automatic_return",
-        ),
-        (
-            Mutation::MutIgnoreMigrationList,
-            "M1_no_automatic_return_after_db_change",
-        ),
-        (
-            Mutation::MutAutoRestoreDb,
-            "K1_only_a_human_restores_the_db",
-        ),
-        (
-            Mutation::MutCountAcrossRestarts,
-            "C1_confirm_only_the_selected_process",
-        ),
-        (
-            Mutation::MutAcceptForeignAnswer,
-            "C1_confirm_only_the_selected_process",
-        ),
-        (Mutation::MutConfirmInBootHold, "H1_no_confirm_in_boot_hold"),
-        (
-            Mutation::MutSkipRunRecheck,
-            "W1_no_switch_while_a_run_is_active",
-        ),
-        (Mutation::MutSkipBackup, "B1_backup_before_first_start"),
-        (
-            Mutation::MutBackupBeforeStop,
-            "B2_restore_loses_no_base_write",
-        ),
-        (
-            Mutation::MutRestoreUnchangedDb,
-            "B2_restore_loses_no_base_write",
-        ),
-        (Mutation::MutNoRecover, "L1_every_deploy_ends"),
+        (Mutation::MutRollbackSkipsDbCheck, D1),
+        (Mutation::MutRollbackChecksDbBeforeStop, D1),
+        (Mutation::MutFallbackKeepsOldRelease, D1),
+        (Mutation::MutFixRefreshesChangedDb, D1),
+        (Mutation::MutDeployOlderRelease, D1),
+        (Mutation::MutReturningBeforeRestore, D1),
+        (Mutation::MutFallbackNotUpdated, R2),
+        (Mutation::MutReturnTwice, R1),
+        (Mutation::MutIgnoreSchemaDiff, M1),
+        (Mutation::MutIgnoreMigrationList, M1),
+        (Mutation::MutSkipStopWait, P1),
+        (Mutation::MutTrustUnprovedStop, P1),
+        (Mutation::MutStartBeforeIntent, S1),
+        (Mutation::MutRecoverTreatsStartingAsCancel, S1),
+        (Mutation::MutCancelFromHaltedStarts, S1),
+        (Mutation::MutNoHold, S1),
+        (Mutation::MutHaltWithoutHold, S1),
+        (Mutation::MutAutoRestoreDb, K1),
+        (Mutation::MutCountAcrossRestarts, C1),
+        (Mutation::MutAcceptForeignAnswer, C1),
+        (Mutation::MutCancelAlwaysVerified, C1),
+        (Mutation::MutConfirmInBootHold, H1),
+        (Mutation::MutBootHoldAfterRestore, H2),
+        (Mutation::MutResumeIgnoresLock, H2),
+        (Mutation::MutSkipRunRecheck, W1),
+        (Mutation::MutSkipBackup, B1),
+        (Mutation::MutBackupBeforeStop, B2),
+        (Mutation::MutReturnKeepsBackup, B2),
+        (Mutation::MutRestoreAfterConfirm, B3),
+        (Mutation::MutNoRecover, L1),
+        (Mutation::MutForgetStart, L2),
     ];
     for (mutation, expected) in unsafe_mutations {
-        let res = run(mutation);
+        let bounds = match mutation {
+            Mutation::MutFallbackKeepsOldRelease | Mutation::MutBootHoldAfterRestore => {
+                LONG_HISTORY
+            }
+            _ => SHORT,
+        };
+        let res = run(mutation, bounds);
         assert!(
             res.viol.contains_key(expected) || res.bad.contains_key(expected),
             "{mutation:?} did not break {expected}: viol={:?} bad={:?}",
@@ -874,10 +1086,10 @@ fn main() {
     let blocking_mutations = [
         (Mutation::MutNeverReturn, "automatic_return_verified"),
         (Mutation::MutNeverConfirm, "confirmed_without_db_change"),
-        (Mutation::MutRefuseEveryRollback, "human_rollback_confirmed"),
+        (Mutation::MutRefuseEveryRollback, "rollback_from_confirmed"),
     ];
     for (mutation, expected) in blocking_mutations {
-        let lost = missing(&run(mutation));
+        let lost = missing(&run(mutation, SHORT));
         assert!(
             lost.contains(&expected),
             "{mutation:?} still reaches {expected}"
