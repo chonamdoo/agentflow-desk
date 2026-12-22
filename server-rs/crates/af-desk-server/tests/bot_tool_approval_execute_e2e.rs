@@ -594,14 +594,16 @@ async fn late_screen_approval_does_not_burn_a_phone_approval() {
     let fx = Fixture::start();
     let bot = fx.create_bot("Phone Bot", "claude").await;
     let approval = fx.ask_boot(&bot).await;
-    let ticket = fx.issue_ticket(TOKEN, &approval).await;
-    let (status, dispatched) = fx
-        .owner(
-            Method::POST,
-            "/api/bots/tickets/dispatch",
-            Some(json!({ "kind": "ticket", "ticket": ticket })),
-        )
-        .await;
+    let phone = fx.pair("mobile:standard").await;
+    let ticket = fx.issue_ticket(&phone, &approval).await;
+    let (status, dispatched) = request(
+        fx.port(),
+        Some(&phone),
+        Method::POST,
+        "/api/bots/tickets/dispatch",
+        Some(json!({ "kind": "ticket", "ticket": ticket })),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{dispatched}");
 
     let (status, late) = fx.screen_approve(&bot, &approval).await;
