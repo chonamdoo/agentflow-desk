@@ -1,10 +1,10 @@
 use af_factory_core::{
     ChangedFile, Deployment, DeploymentStatus, FactoryLimits, GatePolicy, HealthProgress,
-    HumanReason, ItemEvent, ItemStage, ItemState, MergeCommitFacts, PostMergeRecord,
-    PullRequestFacts, RevertCheck, RevertComparison, RevertFacts, RevertPrRecord, SignalReading,
-    SignalReadings, SignalSource, SignalVerdict, TreeFile, TreeListing, WatchOutcome, WatchResult,
-    WorkflowRun, build_protected_path_policy_with_vision, check_revert_conditions, compare_revert,
-    decide_watch, judge_ci, judge_deployments, next,
+    HumanReason, ItemEvent, ItemStage, ItemState, MergeCommitFacts, MergeEvidence, PostMergeRecord,
+    PreviousPath, PullRequestFacts, RevertCheck, RevertComparison, RevertFacts, RevertPrRecord,
+    SignalReading, SignalReadings, SignalSource, SignalVerdict, TreeFile, TreeListing,
+    WatchOutcome, WatchResult, WorkflowRun, build_protected_path_policy_with_vision,
+    check_revert_conditions, compare_revert, decide_watch, judge_ci, judge_deployments, next,
 };
 
 const SINCE: i64 = 1_000;
@@ -183,6 +183,22 @@ fn regression_deployment_uses_the_newest_status_of_the_newest_deployment() {
     assert_eq!(
         judge_deployments(&environments, Some(&now_failing)),
         SignalVerdict::Fail
+    );
+    let lower_id_is_newer = [
+        deployment(1, 20, "production", &["success"]),
+        deployment(2, 10, "production", &["failure"]),
+    ];
+    assert_eq!(
+        judge_deployments(&environments, Some(&lower_id_is_newer)),
+        SignalVerdict::Pass
+    );
+    let same_second = [
+        deployment(2, 10, "production", &["success"]),
+        deployment(1, 10, "production", &["failure"]),
+    ];
+    assert_eq!(
+        judge_deployments(&environments, Some(&same_second)),
+        SignalVerdict::Pass
     );
     let mut out_of_order = deployment(1, 10, "production", &["success", "failure"]);
     if let Some(statuses) = out_of_order.statuses.as_mut() {
@@ -472,7 +488,7 @@ fn regression_watch_needs_every_signal_and_names_failures_in_table_order() {
 fn changed(path: &str, additions: u64, deletions: u64) -> ChangedFile {
     ChangedFile {
         path: path.to_string(),
-        previous_path: None,
+        previous_path: PreviousPath::NotRenamed,
         additions,
         deletions,
     }
@@ -480,7 +496,7 @@ fn changed(path: &str, additions: u64, deletions: u64) -> ChangedFile {
 
 fn renamed(from: &str, to: &str) -> ChangedFile {
     ChangedFile {
-        previous_path: Some(from.to_string()),
+        previous_path: PreviousPath::Renamed(from.to_string()),
         ..changed(to, 0, 0)
     }
 }
@@ -524,14 +540,8 @@ impl Merge {
         }
     }
 
-    fn facts(&self) -> RevertFacts<'_> {
-        RevertFacts {
-            same_repository: true,
-            failed_signals: &[SignalSource::Ci],
-            previous_ci: SignalVerdict::Pass,
-            previous_deployment: SignalVerdict::Pass,
-            merge_sha: MERGE_SHA,
-            base_tip_sha: Some(MERGE_SHA),
+    fn evidence(&self) -> MergeEvidence<'_> {
+        MergeEvidence {
             pull_request: Some(PullRequestFacts {
                 title: "Add button",
                 body: "Closes #3",
@@ -545,6 +555,18 @@ impl Merge {
                 parents: 1,
             }),
             merge_commit_files: Some(&self.merge_files),
+        }
+    }
+
+    fn facts(&self) -> RevertFacts<'_> {
+        RevertFacts {
+            same_repository: true,
+            failed_signals: &[SignalSource::Ci],
+            previous_ci: SignalVerdict::Pass,
+            previous_deployment: SignalVerdict::Pass,
+            merge_sha: MERGE_SHA,
+            base_tip_sha: Some(MERGE_SHA),
+            evidence: self.evidence(),
             merge_tree: Some(&self.tree),
             migration_paths: None,
             protected_policy: Some(&self.policy),
@@ -571,12 +593,12 @@ const BREAKS: [(HumanReason, Break); 7] = [
         facts.protected_policy = None;
     }),
     (HumanReason::IsRevert, |facts| {
-        if let Some(pull_request) = facts.pull_request.as_mut() {
+        if let Some(pull_request) = facts.evidence.pull_request.as_mut() {
             pull_request.title = "Revert \"Add button\"";
         }
     }),
     (HumanReason::MultiCommitRebase, |facts| {
-        facts.merge_commit_files = None;
+        facts.evidence.merge_commit_files = None;
     }),
 ];
 
@@ -760,7 +782,10 @@ fn regression_changed_files_must_be_read_completely() {
     let repeated = [whole[0].clone(), whole[0].clone()];
     let check = |pull_request_files| {
         check_revert_conditions(&RevertFacts {
-            pull_request_files,
+            evidence: MergeEvidence {
+                pull_request_files,
+                ..merge.evidence()
+            },
             ..merge.facts()
         })
     };
@@ -808,12 +833,16 @@ fn check_text(
     let mut merge = Merge::new();
     merge.messages = vec![commit_message.to_string()];
     let mut facts = merge.facts();
-    facts.pull_request = facts.pull_request.map(|pull_request| PullRequestFacts {
-        title,
-        body,
-        ..pull_request
-    });
-    facts.merge_commit = Some(MergeCommitFacts {
+    facts.evidence.pull_request =
+        facts
+            .evidence
+            .pull_request
+            .map(|pull_request| PullRequestFacts {
+                title,
+                body,
+                ..pull_request
+            });
+    facts.evidence.merge_commit = Some(MergeCommitFacts {
         message: merge_message,
         parents: 1,
     });
@@ -864,7 +893,10 @@ fn regression_revert_marks_that_were_not_read_are_refused() {
     for pull_request_commit_messages in [None, Some(partial.as_slice())] {
         assert_eq!(
             check_revert_conditions(&RevertFacts {
-                pull_request_commit_messages,
+                evidence: MergeEvidence {
+                    pull_request_commit_messages,
+                    ..merge.evidence()
+                },
                 ..merge.facts()
             }),
             Err(HumanReason::IsRevert)
@@ -872,47 +904,240 @@ fn regression_revert_marks_that_were_not_read_are_refused() {
     }
     assert_eq!(
         check_revert_conditions(&RevertFacts {
-            merge_commit: None,
+            evidence: MergeEvidence {
+                merge_commit: None,
+                ..merge.evidence()
+            },
             ..merge.facts()
         }),
         Err(HumanReason::IsRevert)
     );
 }
 
-#[test]
-fn regression_multi_commit_rebase_is_told_apart_from_squash_and_merge_commit() {
+fn check_merge(
+    pull_request: (&[&str], &[ChangedFile]),
+    merge_commit: (&str, usize, Option<&[ChangedFile]>),
+) -> (Result<(), HumanReason>, RevertCheck) {
+    let (messages, files) = pull_request;
+    let (message, parents, merge_commit_files) = merge_commit;
     let mut merge = Merge::new();
-    merge.files.push(changed("src/lib.rs", 5, 0));
-    let last_commit_only = vec![changed("src/lib.rs", 5, 0)];
-    let same_names_other_sizes = vec![changed("src/app.rs", 1, 1), changed("src/lib.rs", 5, 0)];
-    let same_additions_other_deletions =
-        vec![changed("src/app.rs", 3, 0), changed("src/lib.rs", 5, 0)];
-    let squash = merge.files.clone();
-    let refused = Err(HumanReason::MultiCommitRebase);
-    for (commits, parents, merge_files, expected) in [
-        (1, 1, None, Ok(())),
-        (2, 1, Some(&squash), Ok(())),
-        (2, 2, None, Ok(())),
-        (2, 1, Some(&last_commit_only), refused),
-        (2, 1, Some(&same_names_other_sizes), refused),
-        (2, 1, Some(&same_additions_other_deletions), refused),
-        (2, 1, None, refused),
-        (2, 0, Some(&squash), refused),
-        (2, 3, Some(&squash), refused),
+    merge.files = files.to_vec();
+    merge.messages = messages.iter().map(|text| (*text).to_string()).collect();
+    let evidence = MergeEvidence {
+        merge_commit: Some(MergeCommitFacts { message, parents }),
+        merge_commit_files,
+        ..merge.evidence()
+    };
+    let conditions = check_revert_conditions(&RevertFacts {
+        evidence,
+        ..merge.facts()
+    });
+    let (merged, parent) = (tree(&MERGED), tree(&PARENT));
+    let check = compare_revert(&RevertComparison {
+        mergeable: Some("MERGEABLE"),
+        evidence,
+        merge: Some(&merged),
+        first_parent: Some(&parent),
+        base_tip: Some(&merged),
+        head: Some(&parent),
+    });
+    (conditions, check)
+}
+
+const SINGLE: (Result<(), HumanReason>, RevertCheck) = (Ok(()), RevertCheck::Exact);
+const UNPROVEN: (Result<(), HumanReason>, RevertCheck) =
+    (Err(HumanReason::MultiCommitRebase), RevertCheck::Pending);
+const TWO_COMMITS: [&str; 2] = ["feat: first", "feat: second\n\nbody"];
+const SQUASHED: &str = "Add button (#4)\n\n* feat: first\n\n* feat: second";
+
+#[test]
+fn regression_single_commit_squash_and_merge_commit_are_proven() {
+    let files = [changed("src/app.rs", 3, 1), changed("src/lib.rs", 5, 0)];
+    let reordered = [files[1].clone(), files[0].clone()];
+    for (messages, message, parents, merge_files) in [
+        (&TWO_COMMITS[..1], TWO_COMMITS[0], 1, None),
+        (&TWO_COMMITS[..], SQUASHED, 1, Some(&files[..])),
+        (&TWO_COMMITS[..], SQUASHED, 1, Some(&reordered[..])),
+        (&TWO_COMMITS[..], "Merge pull request #4", 2, None),
+        (&TWO_COMMITS[..1], "Merge pull request #4", 2, None),
     ] {
-        merge.messages = vec!["feat: part".to_string(); commits];
-        let facts = RevertFacts {
-            merge_commit: Some(MergeCommitFacts {
-                message: "Add button (#4)",
-                parents,
-            }),
-            merge_commit_files: merge_files.map(Vec::as_slice),
-            ..merge.facts()
-        };
         assert_eq!(
-            check_revert_conditions(&facts),
+            check_merge((messages, &files), (message, parents, merge_files)),
+            SINGLE,
+            "{message}, parents {parents}"
+        );
+    }
+}
+
+#[test]
+fn regression_rebase_that_keeps_the_same_file_list_is_refused_by_its_headline() {
+    let edited_twice = [changed("src/app.rs", 1, 1)];
+    let changed_and_changed_back = [changed("src/lib.rs", 5, 0)];
+    for files in [&edited_twice, &changed_and_changed_back] {
+        for message in [
+            "feat: second\n\nbody",
+            "  feat: second \r\n\r\nSigned-off-by: a",
+        ] {
+            assert_eq!(
+                check_merge((&TWO_COMMITS, files), (message, 1, Some(files))),
+                UNPROVEN,
+                "{message}"
+            );
+        }
+        assert_eq!(
+            check_merge((&TWO_COMMITS, files), (SQUASHED, 1, Some(files))),
+            SINGLE
+        );
+    }
+}
+
+#[test]
+fn regression_pushed_branch_that_ends_in_a_merge_commit_is_not_a_merged_pull_request() {
+    let files = [changed("src/app.rs", 3, 1)];
+    let messages = ["feat: first", "Merge branch 'main' into feature"];
+    assert_eq!(
+        check_merge((&messages, &files), (messages[1], 2, Some(&files))),
+        UNPROVEN
+    );
+    assert_eq!(
+        check_merge((&messages[1..], &files), (messages[1], 2, Some(&files))),
+        UNPROVEN
+    );
+}
+
+#[test]
+fn regression_merge_commit_must_carry_every_file_of_the_pull_request() {
+    let edited = changed("src/b.rs", 5, 2);
+    let renamed_and_edited = ChangedFile {
+        previous_path: PreviousPath::Renamed("src/a.rs".to_string()),
+        ..edited.clone()
+    };
+    let old_name_not_read = ChangedFile {
+        previous_path: PreviousPath::Unread,
+        ..edited.clone()
+    };
+    let other = changed("src/lib.rs", 1, 0);
+    for (whole, last_commit) in [
+        (vec![renamed_and_edited.clone()], vec![edited.clone()]),
+        (
+            vec![renamed("src/a.rs", "src/c.rs")],
+            vec![renamed("src/b.rs", "src/c.rs")],
+        ),
+        (vec![renamed_and_edited], vec![old_name_not_read]),
+        (vec![edited.clone(), other.clone()], vec![other.clone()]),
+        (vec![other.clone()], vec![other.clone(), edited.clone()]),
+        (vec![other.clone()], vec![other.clone(), other.clone()]),
+        (vec![edited.clone()], vec![changed("src/b.rs", 4, 2)]),
+        (vec![edited.clone()], vec![changed("src/b.rs", 5, 1)]),
+        (vec![edited], vec![changed("src/z.rs", 5, 2)]),
+    ] {
+        assert_eq!(
+            check_merge((&TWO_COMMITS, &whole), (SQUASHED, 1, Some(&whole))),
+            SINGLE,
+            "{whole:?}"
+        );
+        assert_eq!(
+            check_merge((&TWO_COMMITS, &whole), (SQUASHED, 1, Some(&last_commit))),
+            UNPROVEN,
+            "{whole:?} against {last_commit:?}"
+        );
+    }
+}
+
+#[test]
+fn regression_merge_without_enough_evidence_is_refused() {
+    let files = [changed("src/app.rs", 3, 1)];
+    for (message, parents, merge_files) in [
+        (SQUASHED, 1, None),
+        (SQUASHED, 0, Some(&files[..])),
+        (SQUASHED, 3, Some(&files[..])),
+        (" \n", 1, Some(&files[..])),
+        ("", 2, Some(&files[..])),
+    ] {
+        assert_eq!(
+            check_merge((&TWO_COMMITS, &files), (message, parents, merge_files)),
+            UNPROVEN,
+            "{message:?}, parents {parents}"
+        );
+    }
+    let mut merge = Merge::new();
+    merge.messages.push("fix: review".to_string());
+    let (merged, parent) = (tree(&MERGED), tree(&PARENT));
+    let compare_with = |evidence| {
+        compare_revert(&RevertComparison {
+            mergeable: Some("MERGEABLE"),
+            evidence,
+            merge: Some(&merged),
+            first_parent: Some(&parent),
+            base_tip: Some(&merged),
+            head: Some(&parent),
+        })
+    };
+    let whole = merge.evidence();
+    assert_eq!(compare_with(whole), RevertCheck::Exact);
+    for unread in [
+        MergeEvidence {
+            pull_request: None,
+            ..whole
+        },
+        MergeEvidence {
+            pull_request_files: None,
+            ..whole
+        },
+        MergeEvidence {
+            pull_request_commit_messages: None,
+            ..whole
+        },
+        MergeEvidence {
+            pull_request_commit_messages: Some(&merge.messages[..1]),
+            ..whole
+        },
+        MergeEvidence {
+            merge_commit: None,
+            ..whole
+        },
+    ] {
+        assert_eq!(compare_with(unread), RevertCheck::Pending);
+    }
+    let no_commits = MergeEvidence {
+        pull_request: whole.pull_request.map(|pull_request| PullRequestFacts {
+            commits: 0,
+            ..pull_request
+        }),
+        pull_request_commit_messages: Some(&[]),
+        merge_commit: Some(MergeCommitFacts {
+            message: SQUASHED,
+            parents: 2,
+        }),
+        ..whole
+    };
+    assert_eq!(compare_with(no_commits), RevertCheck::Pending);
+}
+
+#[test]
+fn regression_renamed_file_without_its_old_name_is_refused() {
+    let mut merge = Merge::new();
+    for (previous_path, expected) in [
+        (PreviousPath::NotRenamed, Ok(())),
+        (PreviousPath::Renamed("src/old.rs".to_string()), Ok(())),
+        (
+            PreviousPath::Renamed(".github/workflows/ci.yml".to_string()),
+            Err(HumanReason::ProtectedPath),
+        ),
+        (
+            PreviousPath::Renamed("db/migrations/001.up".to_string()),
+            Err(HumanReason::MigrationChanged),
+        ),
+        (PreviousPath::Unread, Err(HumanReason::MigrationChanged)),
+    ] {
+        merge.files = vec![ChangedFile {
+            previous_path: previous_path.clone(),
+            ..changed("src/new.rs", 0, 0)
+        }];
+        assert_eq!(
+            check_revert_conditions(&merge.facts()),
             expected,
-            "commits {commits}, parents {parents}, files {merge_files:?}"
+            "{previous_path:?}"
         );
     }
 }
@@ -933,6 +1158,7 @@ const MERGED: [(&str, &str); 4] = [
 fn compare(base_tip: &TreeListing, head: &TreeListing) -> RevertCheck {
     compare_revert(&RevertComparison {
         mergeable: Some("MERGEABLE"),
+        evidence: Merge::new().evidence(),
         merge: Some(&tree(&MERGED)),
         first_parent: Some(&tree(&PARENT)),
         base_tip: Some(base_tip),
@@ -993,10 +1219,21 @@ fn regression_compare_follows_the_current_base_tip() {
     overlapping_base
         .files
         .extend(tree(&[("app.rs", "app-3")]).files);
-    assert_eq!(
-        compare(&overlapping_base, &tree(&PARENT)),
-        RevertCheck::Pending
-    );
+    let mut mismatch_before = tree(&PARENT);
+    mismatch_before
+        .files
+        .extend(tree(&[("a-extra.rs", "extra-1")]).files);
+    let mut mismatch_after = tree(&PARENT);
+    mismatch_after
+        .files
+        .extend(tree(&[("z-extra.rs", "extra-1")]).files);
+    for head in [tree(&PARENT), mismatch_before, mismatch_after] {
+        assert_eq!(
+            compare(&overlapping_base, &head),
+            RevertCheck::Pending,
+            "{head:?}"
+        );
+    }
 }
 
 #[test]
@@ -1004,8 +1241,10 @@ fn regression_compare_checks_conflict_then_unread_then_content() {
     let (merge, parent) = (tree(&MERGED), tree(&PARENT));
     let mut truncated = tree(&PARENT);
     truncated.truncated = true;
+    let single = Merge::new();
     let readable = RevertComparison {
         mergeable: Some("MERGEABLE"),
+        evidence: single.evidence(),
         merge: Some(&merge),
         first_parent: Some(&parent),
         base_tip: Some(&merge),
@@ -1048,6 +1287,23 @@ fn regression_compare_checks_conflict_then_unread_then_content() {
         }),
         RevertCheck::Conflict
     );
+    let without_evidence = MergeEvidence {
+        merge_commit: None,
+        ..single.evidence()
+    };
+    for (mergeable, expected) in [
+        ("CONFLICTING", RevertCheck::Conflict),
+        ("MERGEABLE", RevertCheck::Pending),
+    ] {
+        assert_eq!(
+            compare_revert(&RevertComparison {
+                mergeable: Some(mergeable),
+                evidence: without_evidence,
+                ..readable
+            }),
+            expected
+        );
+    }
     for mergeable in [None, Some("UNKNOWN"), Some("A_FUTURE_VALUE")] {
         assert_eq!(
             compare_revert(&RevertComparison {

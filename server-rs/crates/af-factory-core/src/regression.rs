@@ -150,10 +150,17 @@ pub struct PostMergeRecord {
     pub revert: Option<RevertPrRecord>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PreviousPath {
+    NotRenamed,
+    Renamed(String),
+    Unread,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ChangedFile {
     pub path: String,
-    pub previous_path: Option<String>,
+    pub previous_path: PreviousPath,
     pub additions: u64,
     pub deletions: u64,
 }
@@ -185,6 +192,15 @@ pub struct MergeCommitFacts<'a> {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct MergeEvidence<'a> {
+    pub pull_request: Option<PullRequestFacts<'a>>,
+    pub pull_request_files: Option<&'a [ChangedFile]>,
+    pub pull_request_commit_messages: Option<&'a [String]>,
+    pub merge_commit: Option<MergeCommitFacts<'a>>,
+    pub merge_commit_files: Option<&'a [ChangedFile]>,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct RevertFacts<'a> {
     pub same_repository: bool,
     pub failed_signals: &'a [SignalSource],
@@ -192,11 +208,7 @@ pub struct RevertFacts<'a> {
     pub previous_deployment: SignalVerdict,
     pub merge_sha: &'a str,
     pub base_tip_sha: Option<&'a str>,
-    pub pull_request: Option<PullRequestFacts<'a>>,
-    pub pull_request_files: Option<&'a [ChangedFile]>,
-    pub pull_request_commit_messages: Option<&'a [String]>,
-    pub merge_commit: Option<MergeCommitFacts<'a>>,
-    pub merge_commit_files: Option<&'a [ChangedFile]>,
+    pub evidence: MergeEvidence<'a>,
     pub merge_tree: Option<&'a TreeListing>,
     pub migration_paths: Option<&'a [String]>,
     pub protected_policy: Option<&'a GatePolicy>,
@@ -205,6 +217,7 @@ pub struct RevertFacts<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct RevertComparison<'a> {
     pub mergeable: Option<&'a str>,
+    pub evidence: MergeEvidence<'a>,
     pub merge: Option<&'a TreeListing>,
     pub first_parent: Option<&'a TreeListing>,
     pub base_tip: Option<&'a TreeListing>,
@@ -366,7 +379,7 @@ pub fn decide_watch(readings: &SignalReadings, until: Timestamp) -> WatchOutcome
 }
 
 pub fn check_revert_conditions(facts: &RevertFacts<'_>) -> Result<(), HumanReason> {
-    let files = complete_pull_request_files(facts);
+    let files = facts.evidence.complete_pull_request_files();
     [
         (facts.same_repository, HumanReason::RepoChanged),
         (previous_was_green(facts), HumanReason::PreviousNotGreen),
@@ -388,9 +401,9 @@ pub fn check_revert_conditions(facts: &RevertFacts<'_>) -> Result<(), HumanReaso
                 }),
             HumanReason::ProtectedPath,
         ),
-        (is_known_non_revert(facts), HumanReason::IsRevert),
+        (facts.evidence.has_no_revert_mark(), HumanReason::IsRevert),
         (
-            is_single_change_merge(facts, files),
+            facts.evidence.proves_single_change(),
             HumanReason::MultiCommitRebase,
         ),
     ]
@@ -412,18 +425,14 @@ fn previous_was_green(facts: &RevertFacts<'_>) -> bool {
     combine_verdicts(&verdicts) == SignalVerdict::Pass
 }
 
-fn complete_pull_request_files<'a>(facts: &RevertFacts<'a>) -> Option<&'a [ChangedFile]> {
-    let expected = facts.pull_request?.changed_files;
-    facts.pull_request_files.filter(|files| {
-        let distinct: BTreeSet<&str> = files.iter().map(|file| file.path.as_str()).collect();
-        files.len() == expected && distinct.len() == expected
-    })
-}
-
 fn changed_paths(files: &[ChangedFile]) -> impl Iterator<Item = &str> {
-    files
-        .iter()
-        .flat_map(|file| std::iter::once(file.path.as_str()).chain(file.previous_path.as_deref()))
+    files.iter().flat_map(|file| {
+        let previous = match &file.previous_path {
+            PreviousPath::Renamed(path) => Some(path.as_str()),
+            PreviousPath::NotRenamed | PreviousPath::Unread => None,
+        };
+        std::iter::once(file.path.as_str()).chain(previous)
+    })
 }
 
 fn is_migration_path(path: &str) -> bool {
@@ -456,30 +465,6 @@ fn leaves_migrations_alone(facts: &RevertFacts<'_>, files: &[ChangedFile]) -> bo
             .any(|path| is_migration_path(path) || declared.is_policy_path(path))
 }
 
-fn is_known_non_revert(facts: &RevertFacts<'_>) -> bool {
-    let (Some(pull_request), Some(messages), Some(merge_commit)) = (
-        facts.pull_request,
-        facts.pull_request_commit_messages,
-        facts.merge_commit,
-    ) else {
-        return false;
-    };
-    let body = pull_request.body.to_ascii_lowercase();
-    messages.len() == pull_request.commits
-        && !pull_request
-            .title
-            .trim_start()
-            .to_ascii_lowercase()
-            .starts_with("revert")
-        && !body.contains("<!-- afdesk-revert:")
-        && !tokens_after(&body, "reverts").any(is_pull_request_reference)
-        && !messages
-            .iter()
-            .map(String::as_str)
-            .chain([merge_commit.message])
-            .any(names_reverted_commit)
-}
-
 fn tokens_after<'a>(text: &'a str, marker: &'a str) -> impl Iterator<Item = &'a str> {
     text.split(marker)
         .skip(1)
@@ -501,25 +486,84 @@ fn names_reverted_commit(message: &str) -> bool {
         .any(|token| token.chars().take_while(char::is_ascii_hexdigit).count() >= 7)
 }
 
-fn is_single_change_merge(facts: &RevertFacts<'_>, files: Option<&[ChangedFile]>) -> bool {
-    let (Some(pull_request), Some(merge_commit)) = (facts.pull_request, facts.merge_commit) else {
-        return false;
-    };
-    if merge_commit.parents == 2 || pull_request.commits == 1 {
-        return true;
-    }
-    merge_commit.parents == 1
-        && pull_request.commits >= 2
-        && files
-            .zip(facts.merge_commit_files)
-            .is_some_and(|(whole, merged)| change_sizes(whole) == change_sizes(merged))
+fn headline(message: &str) -> &str {
+    message.trim_start().lines().next().unwrap_or("").trim_end()
 }
 
-fn change_sizes(files: &[ChangedFile]) -> BTreeSet<(&str, u64, u64)> {
-    files
-        .iter()
-        .map(|file| (file.path.as_str(), file.additions, file.deletions))
-        .collect()
+impl<'a> MergeEvidence<'a> {
+    fn complete_pull_request_files(&self) -> Option<&'a [ChangedFile]> {
+        let expected = self.pull_request?.changed_files;
+        self.pull_request_files.filter(|files| {
+            let distinct: BTreeSet<&str> = files.iter().map(|file| file.path.as_str()).collect();
+            files.len() == expected
+                && distinct.len() == expected
+                && !files
+                    .iter()
+                    .any(|file| file.previous_path == PreviousPath::Unread)
+        })
+    }
+
+    fn complete_commit_messages(&self) -> Option<&'a [String]> {
+        let expected = self.pull_request?.commits;
+        self.pull_request_commit_messages
+            .filter(|messages| !messages.is_empty() && messages.len() == expected)
+    }
+
+    fn has_no_revert_mark(&self) -> bool {
+        let (Some(pull_request), Some(messages), Some(merge_commit)) = (
+            self.pull_request,
+            self.complete_commit_messages(),
+            self.merge_commit,
+        ) else {
+            return false;
+        };
+        let body = pull_request.body.to_ascii_lowercase();
+        !pull_request
+            .title
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("revert")
+            && !body.contains("<!-- afdesk-revert:")
+            && !tokens_after(&body, "reverts").any(is_pull_request_reference)
+            && !messages
+                .iter()
+                .map(String::as_str)
+                .chain([merge_commit.message])
+                .any(names_reverted_commit)
+    }
+
+    fn proves_single_change(&self) -> bool {
+        let (Some(pull_request), Some(merge_commit)) = (self.pull_request, self.merge_commit)
+        else {
+            return false;
+        };
+        if merge_commit.parents == 1 && pull_request.commits == 1 {
+            return true;
+        }
+        let merge_headline = headline(merge_commit.message);
+        let is_new_commit = !merge_headline.is_empty()
+            && self.complete_commit_messages().is_some_and(|messages| {
+                !messages
+                    .iter()
+                    .any(|message| headline(message) == merge_headline)
+            });
+        is_new_commit
+            && match merge_commit.parents {
+                1 => self.merge_carries_every_file(),
+                2 => true,
+                _ => false,
+            }
+    }
+
+    fn merge_carries_every_file(&self) -> bool {
+        self.complete_pull_request_files()
+            .zip(self.merge_commit_files)
+            .is_some_and(|(whole, merged)| {
+                whole.len() == merged.len()
+                    && whole.iter().collect::<BTreeSet<_>>()
+                        == merged.iter().collect::<BTreeSet<_>>()
+            })
+    }
 }
 
 pub fn compare_revert(input: &RevertComparison<'_>) -> RevertCheck {
@@ -527,6 +571,9 @@ pub fn compare_revert(input: &RevertComparison<'_>) -> RevertCheck {
         Some("CONFLICTING") => return RevertCheck::Conflict,
         Some("MERGEABLE") => {}
         _ => return RevertCheck::Pending,
+    }
+    if !input.evidence.proves_single_change() {
+        return RevertCheck::Pending;
     }
     let (Some(merge), Some(first_parent), Some(base_tip), Some(head)) =
         (input.merge, input.first_parent, input.base_tip, input.head)
