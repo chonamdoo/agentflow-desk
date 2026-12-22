@@ -225,6 +225,7 @@ function adaptFactoryLimits(raw: unknown): FactoryLimits {
     ...(Array.isArray(raw.protectedPaths) ? { protectedPaths: raw.protectedPaths } : {}),
     ...(Array.isArray(raw.trustedAuthors) ? { trustedAuthors: raw.trustedAuthors } : {}),
     ...(typeof raw.autoMerge === "boolean" ? { autoMerge: raw.autoMerge } : {}),
+    ...(typeof raw.specApproval === "boolean" ? { specApproval: raw.specApproval } : {}),
   });
   return parsed.success ? parsed.data : FactoryLimits.parse({});
 }

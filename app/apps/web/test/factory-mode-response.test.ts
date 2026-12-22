@@ -29,6 +29,7 @@ describe("project mode acknowledgement", () => {
       pauseAfterConsecutiveFailures: 4,
       protectedPaths: ["private/**"],
       autoMerge: false,
+      specApproval: true,
     };
     await api.setMode("p1", { mode: "manual", limits });
     expect(JSON.parse(send.mock.calls[0]?.[1].body)).toEqual({
@@ -60,6 +61,7 @@ describe("project mode acknowledgement", () => {
       consecutiveFailureLimit: 2,
       protectedPaths: ["private/**"],
       autoMerge: true,
+      specApproval: true,
     };
     await expect(save(Response.json({ ...saved, factoryLimits }))).resolves.toMatchObject({
       limits: {
@@ -69,6 +71,7 @@ describe("project mode acknowledgement", () => {
         pauseAfterConsecutiveFailures: 2,
         protectedPaths: ["private/**"],
         autoMerge: true,
+        specApproval: true,
       },
     });
   });
