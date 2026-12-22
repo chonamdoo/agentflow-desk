@@ -45,6 +45,8 @@ public enum WorkTaskStatus: String, CaseIterable, Sendable, Equatable, Hashable 
 }
 
 public struct WorkTaskRequest: Identifiable, Sendable, Equatable, Hashable {
+    public static func isRequestId(_ id: String) -> Bool { id.hasPrefix("wreq-") }
+
     public enum Kind: String, Sendable, Equatable, Hashable {
         case result
         case question

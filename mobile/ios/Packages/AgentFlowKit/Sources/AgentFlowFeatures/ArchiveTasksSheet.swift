@@ -31,7 +31,7 @@ final class SessionArchiving {
             switch choice {
             case .stop: "작업 \(tasks.count)개를 모두 멈췄어요. 바뀐 파일은 남아 있어요."
             case .keep where stopFailed: "확인하지 못한 작업 \(tasks.count)개는 그대로 뒀어요."
-            case .keep: "작업 \(tasks.count)개는 계속하고 있어요."
+            case .keep: "작업 \(tasks.count)개는 계속하고 있어요. 확인할 일이 생기면 확인 화면에 나와요."
             }
         }
     }

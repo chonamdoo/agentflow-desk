@@ -48,6 +48,7 @@ public struct NotificationItem: Identifiable, Sendable, Equatable, Hashable {
     public let needsYou: Bool
     public let sessionId: String?
     public let projectId: String?
+    public var isWorkRequest: Bool { WorkTaskRequest.isRequestId(id) }
 
     public init(
         id: String,

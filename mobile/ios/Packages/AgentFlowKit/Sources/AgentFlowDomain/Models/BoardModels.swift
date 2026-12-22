@@ -44,6 +44,7 @@ public struct BoardCard: Identifiable, Sendable, Equatable, Hashable {
     public enum Origin: Sendable, Equatable, Hashable {
         case afRun(project: String, run: String)
         case approval(approvalId: String)
+        case workTask(projectId: String, sessionId: String)
     }
 
     public let id: String
@@ -130,6 +131,9 @@ public struct BoardCard: Identifiable, Sendable, Equatable, Hashable {
         }
         if case .approval = origin {
             return "확인 요청"
+        }
+        if case .workTask = origin {
+            return "나눈 작업"
         }
         return "코딩 작업"
     }

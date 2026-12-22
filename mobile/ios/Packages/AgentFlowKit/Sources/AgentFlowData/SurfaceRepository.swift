@@ -23,13 +23,15 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
         self.imageGate = imageGate
     }
 
-    private func fetchPinnedPendingApprovals(in context: HostRequestContext) async throws -> [ApprovalRequest] {
+    private func fetchPinnedConfirmations(
+        in context: HostRequestContext
+    ) async throws -> (approvals: [ApprovalRequest], workRequests: [NotificationItem]) {
         if let live = approvals as? LiveAgentFlowRepository {
-            return try await live.fetchPendingApprovals(in: context)
+            return try await live.fetchPendingConfirmations(in: context)
         }
         let pending = try await approvals.fetchPendingApprovals()
         try await profileStore.verifyContextActive(context)
-        return pending
+        return (pending, [])
     }
 
     public func fetchBoard() async throws -> BoardSnapshot {
@@ -40,8 +42,8 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
                 bearerToken: context.token
             )
             try await profileStore.verifyContextActive(context)
-            let pending = try await fetchPinnedPendingApprovals(in: context)
-            return SurfaceMapper.board(state: state, approvals: pending)
+            let pending = try await fetchPinnedConfirmations(in: context)
+            return SurfaceMapper.board(state: state, approvals: pending.approvals, workRequests: pending.workRequests)
         }
     }
 
