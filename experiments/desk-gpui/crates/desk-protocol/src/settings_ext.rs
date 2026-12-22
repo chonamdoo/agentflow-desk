@@ -717,6 +717,10 @@ pub struct VoiceSettings {
 pub struct CompactionSettings {
     #[serde(default)]
     pub auto_compact_threshold_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_compact_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_compact_min_used_percent: Option<u8>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1779,6 +1783,21 @@ mod tests {
             let roundtripped: SettingsDocument = serde_json::from_value(serialized).unwrap();
             assert_eq!(roundtripped.response_style, parsed.response_style);
         }
+    }
+
+    #[test]
+    fn idle_compaction_is_known_only_when_the_server_reports_it() {
+        let old_server = SettingsDocument::from_snapshot_value(&serde_json::json!({
+            "compaction": { "autoCompactThresholdPercent": 60 }
+        }));
+        assert_eq!(old_server.compaction.idle_compact_enabled, None);
+        assert_eq!(old_server.compaction.idle_compact_min_used_percent, None);
+
+        let server = SettingsDocument::from_snapshot_value(&serde_json::json!({
+            "compaction": { "idleCompactEnabled": false, "idleCompactMinUsedPercent": 50 }
+        }));
+        assert_eq!(server.compaction.idle_compact_enabled, Some(false));
+        assert_eq!(server.compaction.idle_compact_min_used_percent, Some(50));
     }
 
     #[test]
