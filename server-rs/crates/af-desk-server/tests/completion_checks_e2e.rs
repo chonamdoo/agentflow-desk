@@ -29,9 +29,10 @@ use af_desk_server::capability::{Capability, CapabilityState};
 use af_desk_server::completion_checks::{
     AutoTurnStartDecision, CheckEnv, MAX_FAILURE_LOG_TAIL_BYTES, TurnCompletedContext,
     before_auto_turn_start, build_check_command, build_retry_prompt, can_auto_retry_provider,
-    compute_failure_signature, is_class_b_off_value, map_policy_deny_reason, on_turn_completed,
-    on_turn_start, parse_autonomy_level_fail_closed, parse_elevation_grant_fail_closed,
-    reconcile_on_boot, reconcile_orphan_check_chain, redact_and_tail_8kb,
+    compute_code_fingerprint, compute_failure_signature, is_class_b_off_value,
+    map_policy_deny_reason, on_turn_completed, on_turn_start, parse_autonomy_level_fail_closed,
+    parse_elevation_grant_fail_closed, reconcile_on_boot, reconcile_orphan_check_chain,
+    redact_and_tail_8kb,
 };
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::policy_shadow::TurnProvenance;
@@ -702,15 +703,22 @@ fn invariant_t1_descriptor_driven_no_provider_name_branching() {
         AutonomyLevel::ReadOnly
     );
     assert_eq!(map_policy_deny_reason(PolicyDenyReason::HostBootHold), None);
-    for (reason, detail) in [
-        (PolicyDenyReason::ModelNotAllowed, "model_not_allowed"),
-        (PolicyDenyReason::ProtectedPath, "protected_path"),
-        (PolicyDenyReason::ScopePaused, "scope_paused"),
+    for (code, stopped_by) in [
+        ("estop_active", STOP_ESTOP),
+        ("project_paused", STOP_PROJECT_PAUSED),
+        ("provider_disabled", STOP_PROVIDER_DISABLED),
+        ("scope_paused", STOP_POLICY_DENIED),
+        ("credential_forwarding_forbidden", STOP_POLICY_DENIED),
+        ("completion_spoofing_forbidden", STOP_POLICY_DENIED),
+        ("permission_escalation_denied", STOP_POLICY_DENIED),
+        ("provider_contract_unsupported", STOP_POLICY_DENIED),
+        ("model_not_allowed", STOP_POLICY_DENIED),
+        ("account_unavailable", STOP_POLICY_DENIED),
+        ("protected_path", STOP_POLICY_DENIED),
+        ("capability_unavailable", STOP_POLICY_DENIED),
     ] {
-        assert_eq!(
-            map_policy_deny_reason(reason),
-            Some((STOP_POLICY_DENIED, detail))
-        );
+        let reason: PolicyDenyReason = serde_json::from_value(json!(code)).expect("deny code");
+        assert_eq!(map_policy_deny_reason(reason), Some((stopped_by, code)));
     }
     assert_eq!(
         parse_elevation_grant_fail_closed("corrupt"),
@@ -1432,6 +1440,18 @@ impl Chat {
             .collect()
     }
 
+    fn first_turn(&self, session: &str) -> (String, String) {
+        self.db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT id, thread_id FROM turns WHERE session_id = ?1 ORDER BY rowid LIMIT 1",
+                    [session],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .expect("first turn")
+    }
+
     async fn reported(&self, session: &str, count: usize) -> Vec<CompletionCheckChainRecord> {
         wait_until("completion checks to be reported", || {
             let chains = self.chains(session);
@@ -1592,11 +1612,61 @@ async fn n1_turns_that_change_nothing_read_only_turns_and_disabled_projects_run_
         })
         .await;
         chat.turns_settled(&session).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(chat.provider_calls(), 1, "{case}");
         assert!(chat.chains(&session).is_empty(), "{case}");
         assert!(!marker.exists(), "{case}");
+
+        let (turn, thread) = chat.first_turn(&session);
+        let record = chat.db.get_session(&session).expect("session");
+        let env = chat.check_env();
+        let start_fingerprint = if case == "no file change" {
+            compute_code_fingerprint(&chat.repo)
+                .await
+                .expect("fingerprint")
+        } else {
+            "before".to_string()
+        };
+        end_user_turn(
+            &env,
+            &record,
+            &turn,
+            &thread,
+            &chat.repo,
+            &start_fingerprint,
+        )
+        .await;
+        assert!(chat.chains(&session).is_empty(), "{case}");
+        if case == "no file change" {
+            end_user_turn(&env, &record, &turn, &thread, &chat.repo, "before").await;
+            assert_eq!(chat.reported(&session, 1).await.len(), 1);
+            assert!(marker.exists(), "a changed file must start the check");
+        }
         chat.stop().await;
     }
+}
+
+async fn end_user_turn(
+    env: &CheckEnv,
+    session: &SessionRecord,
+    turn: &str,
+    thread: &str,
+    repo: &Path,
+    start_fingerprint: &str,
+) {
+    on_turn_completed(TurnCompletedContext {
+        db: &env.db,
+        state: &env.state,
+        realtime: &env.realtime,
+        data_dir: &env.data_dir,
+        session,
+        thread_id: thread,
+        turn_id: turn,
+        provenance: TurnProvenance::unattended(ElevationGrant::Owner),
+        cwd: repo,
+        start_fingerprint: Some(Ok(start_fingerprint.to_string())),
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1659,21 +1729,7 @@ async fn sessions_that_other_runners_own_never_get_a_check() {
     ];
     let finish = |session: SessionRecord| {
         let (env, turn, thread, repo) = (&env, &turn, &thread, &chat.repo);
-        async move {
-            on_turn_completed(TurnCompletedContext {
-                db: &env.db,
-                state: &env.state,
-                realtime: &env.realtime,
-                data_dir: &env.data_dir,
-                session: &session,
-                thread_id: thread,
-                turn_id: turn,
-                provenance: TurnProvenance::unattended(ElevationGrant::Owner),
-                cwd: repo,
-                start_fingerprint: Some(Ok("before".to_string())),
-            })
-            .await;
-        }
+        async move { end_user_turn(env, &session, turn, thread, repo, "before").await }
     };
     for (who, session) in owned {
         assert!(
@@ -1894,6 +1950,11 @@ fn record_oneshot_panics() {
     });
 }
 
+fn assert_no_oneshot_panic() {
+    let panics = PANICS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    assert!(panics.is_empty(), "{panics:?}");
+}
+
 const WORK_IS_SLOW_ON_SECOND_TURN: &str = "case \"$calls\" in 1) touch \"$REPO/first.txt\" ;; 2) touch \"$ROOT/retry-started\"; sleep 1; touch \"$REPO/second.txt\" ;; *) touch \"$REPO/ok.txt\" ;; esac";
 
 async fn stop_during_retry_turn(stop: LiveStop) -> (Chat, String) {
@@ -1921,8 +1982,7 @@ async fn a_user_message_during_a_retry_turn_runs_once_after_it() {
     assert_eq!(chains[0].returned_count, 1);
     assert_eq!(chains[1].status.as_deref(), Some(STATUS_PASSED));
     assert_eq!(chat.provider_calls(), 3);
-    let panics = PANICS.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    assert!(panics.is_empty(), "{panics:?}");
+    assert_no_oneshot_panic();
     chat.stop().await;
 }
 
@@ -2069,6 +2129,7 @@ async fn check_commands_get_only_the_allowed_environment() {
 
 #[tokio::test]
 async fn k2_a_restart_sends_the_waiting_retry_once_and_keeps_the_cap() {
+    record_oneshot_panics();
     let chat = Chat::start(
         "restart",
         json!([CHECK_PASSES_WHEN_FIXED]),
@@ -2083,16 +2144,7 @@ async fn k2_a_restart_sends_the_waiting_retry_once_and_keeps_the_cap() {
     })
     .await;
     chat.turns_settled(&session).await;
-    let (turn, thread): (String, String) = chat
-        .db
-        .with_conn(|conn| {
-            Ok(conn.query_row(
-                "SELECT id, thread_id FROM turns WHERE session_id = ?1 LIMIT 1",
-                [&session],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?)
-        })
-        .expect("turn");
+    let (turn, thread) = chat.first_turn(&session);
     let chain = create_pending_chain(&chat.db, &chat.project, &session, &turn, &thread, &hash);
     let failure = sample_failure(0, 1);
     for returned in 0..COMPLETION_CHECK_MAX_RETURNS {
@@ -2150,7 +2202,13 @@ async fn k2_a_restart_sends_the_waiting_retry_once_and_keeps_the_cap() {
 
     chat.srv.set_test_completion_checks_enabled(true);
     let env = chat.check_env();
-    tokio::join!(reconcile_on_boot(&env), reconcile_on_boot(&env));
+    let recovery = format!("/api/sessions/{session}/resume-recovery");
+    tokio::join!(
+        reconcile_on_boot(&env),
+        chat.call(Method::POST, &recovery, json!({})),
+        reconcile_on_boot(&env),
+        chat.call(Method::POST, &recovery, json!({}))
+    );
     let chains = chat.reported(&session, 1).await;
     chat.turns_settled(&session).await;
     assert_eq!(chains[0].reason.as_deref(), Some(REASON_LIMIT_REACHED));
@@ -2160,6 +2218,7 @@ async fn k2_a_restart_sends_the_waiting_retry_once_and_keeps_the_cap() {
         2,
         "a restart must send the waiting retry exactly once"
     );
+    assert_no_oneshot_panic();
     chat.stop().await;
 }
 
@@ -2228,5 +2287,88 @@ async fn remote_projects_report_remote_host_and_run_no_command() {
     assert_eq!(chains[0].reason.as_deref(), Some(REASON_REMOTE_HOST));
     assert!(!chat.repo.join(".git/check-ran").exists());
     assert_eq!(chat.provider_calls(), 1);
+    chat.stop().await;
+}
+
+#[tokio::test]
+async fn a_policy_denial_stops_the_waiting_retry_with_its_code() {
+    let chat = Chat::start("denied", json!(["false"]), "true").await;
+    let hash = chat.approve().await;
+    let (session, _) = chat
+        .db
+        .create_session(
+            &json!({
+                "projectId": chat.project,
+                "role": "agent",
+                "provider": "claude",
+                "purpose": "denied",
+                "autonomy": "full",
+                "cwd": chat.repo.display().to_string(),
+            }),
+            UsageInitiatorKind::Owner,
+        )
+        .expect("session");
+    let turn = chat
+        .db
+        .append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({ "text": "x" }),
+            TurnOrigin::Owner,
+        )
+        .expect("turn");
+    let thread = turn["threadId"].as_str().expect("thread id");
+    let chain = create_pending_chain(
+        &chat.db,
+        &chat.project,
+        &session.id,
+        turn["turnId"].as_str().expect("turn id"),
+        thread,
+        &hash,
+    );
+    chat.db
+        .try_start_completion_check(&chain, None)
+        .expect("start check");
+    let queued = chat
+        .db
+        .finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
+            chain_id: &chain,
+            expected_returned_count: 0,
+            code_fingerprint: "fp-1",
+            failure_signature: "sig",
+            failures: &[sample_failure(0, 1)],
+            prompt: "fix it",
+            origin_thread_id: thread,
+            origin_elevation_grant: "owner",
+        })
+        .expect("queue retry");
+    let EnqueueRetryTurnOutcome::Enqueued { auto_turn_id, .. } = queued else {
+        panic!("retry must be queued");
+    };
+    chat.call(
+        Method::PATCH,
+        "/api/settings",
+        json!({ "providers": { "allowlist": [
+            { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" }
+        ] } }),
+    )
+    .await;
+    let env = chat.check_env();
+    let decision = before_auto_turn_start(
+        &env.db,
+        &env.state,
+        &env.realtime,
+        &env.data_dir,
+        &session,
+        &auto_turn_id,
+        TurnProvenance::unattended(ElevationGrant::Owner),
+    )
+    .await;
+    assert_eq!(decision, AutoTurnStartDecision::Denied);
+    let closed = chat.chains(&session.id).remove(0);
+    assert_eq!(closed.reason.as_deref(), Some(REASON_STOPPED));
+    assert_eq!(closed.stopped_by.as_deref(), Some(STOP_POLICY_DENIED));
+    assert_eq!(closed.stop_detail.as_deref(), Some("model_not_allowed"));
+    assert_eq!(chat.provider_calls(), 0);
     chat.stop().await;
 }

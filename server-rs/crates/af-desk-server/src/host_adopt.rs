@@ -4076,10 +4076,18 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
+    struct RemoveOnDrop(PathBuf);
+
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn sanitize_and_verify_restored_desk_db_clears_completion_check_process_identity() {
-        let home = temp_home("cc-ident");
-        let staged = home.join("agentflow.db");
+        let home = RemoveOnDrop(temp_home("cc-ident"));
+        let staged = home.0.join("agentflow.db");
         let db =
             af_desk_db::DeskDb::open(&staged, Some(&af_desk_db::test_support::migrations_dir()))
                 .expect("open db");
@@ -4140,6 +4148,5 @@ mod tests {
             )
             .expect("query identity");
         assert_eq!(row, (None, None, None, None, None));
-        let _ = fs::remove_dir_all(&home);
     }
 }
