@@ -2626,6 +2626,7 @@ pub async fn handle(
                     is_conflict_resolution,
                     is_everyday,
                     role,
+                    top_blackbox_create,
                 ) {
                     return Err(DbError::InvalidInput {
                         code: "invalid_headroom_selection",

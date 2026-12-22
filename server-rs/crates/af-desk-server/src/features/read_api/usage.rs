@@ -205,7 +205,7 @@ pub async fn handle(
             if raw_headroom != "new_task" {
                 return Some(crate::routes_wave0::json_error_opts(
                     StatusCode::BAD_REQUEST,
-                    "invalid_headroom_query",
+                    "invalid_request",
                     "headroom query parameter must be 'new_task'",
                     ctx.csp_host,
                     ctx.skip_csp,
@@ -237,6 +237,11 @@ pub async fn handle(
                         message: "Project access denied for headroom query".to_string(),
                     });
                 }
+                let (limits, _) = db.usage_limits_with_accounts()?;
+                let (window_meta, _) =
+                    crate::quota_summary::load_active_window_meta_and_generations(db)?;
+                let enriched_windows =
+                    crate::quota_summary::enrich_windows(limits.windows, &window_meta);
                 let now = Utc::now();
                 let headroom = crate::provider_headroom::evaluate_new_task_headroom_from_db(
                     db,
@@ -245,16 +250,18 @@ pub async fn handle(
                     &std::collections::BTreeMap::new(),
                     now,
                 )?;
-                Ok(headroom)
+                Ok(json!({
+                    "windows": enriched_windows,
+                    "warnPercent": limits.warn_percent,
+                    "billing": limits.billing,
+                    "headroom": headroom,
+                }))
             })
             .await;
             return Some(match res {
-                Ok(headroom) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "headroom": headroom }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(payload) => {
+                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, ctx),
             });
         }

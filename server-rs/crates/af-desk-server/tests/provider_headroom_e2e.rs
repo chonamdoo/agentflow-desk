@@ -401,6 +401,9 @@ async fn headroom_get_is_readonly_100_requests_zero_cli_spawns_and_validates_con
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(body["windows"].is_array(), "missing windows: {body}");
+        assert!(body["warnPercent"].is_i64(), "missing warnPercent: {body}");
+        assert!(body["billing"].is_object(), "missing billing: {body}");
         let parsed: NewTaskHeadroom =
             serde_json::from_value(body["headroom"].clone()).expect("parse NewTaskHeadroom");
         assert!(parsed.validate().is_ok(), "{parsed:?}");
@@ -430,7 +433,7 @@ async fn headroom_get_is_readonly_100_requests_zero_cli_spawns_and_validates_con
     )
     .await;
     assert_eq!(st_bad, StatusCode::BAD_REQUEST, "{bad}");
-    assert_eq!(bad["error"]["code"], "invalid_headroom_query");
+    assert_eq!(bad["error"]["code"], "invalid_request");
 
     let (st_missing_proj, missing_proj) = http_req(
         port,
@@ -495,8 +498,15 @@ async fn headroom_selection_strips_forged_marker_revalidates_and_blocks_all_auto
             "sessions": { "autoRetry": true },
             "providers": {
                 "autoSwitchOnLimit": true,
+                "accountFailover": {
+                    "codex": {
+                        "autoDowngradeModelOnLimit": true,
+                        "fallbackModels": ["gpt-5.3-codex"]
+                    }
+                },
                 "allowlist": [
-                    { "provider": "codex", "model": "gpt-5.4", "account": "acc-codex-a" }
+                    { "provider": "codex", "model": "gpt-5.4", "account": "acc-codex-a" },
+                    { "provider": "codex", "model": "gpt-5.3-codex", "account": "acc-codex-a" }
                 ]
             }
         })),
@@ -795,6 +805,24 @@ async fn headroom_selection_rejects_mismatch_unsupported_stale_default_change_an
     .await;
     assert_eq!(st_kind, StatusCode::BAD_REQUEST, "{kind}");
     assert_eq!(kind["error"]["code"], "invalid_headroom_selection");
+
+    let (st_bb, bb) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        TEST_TOKEN,
+        Some(json!({
+            "projectId": project_id,
+            "role": "agent",
+            "provider": "codex",
+            "startMeta": { "blackbox": true },
+            "cwd": root.repo_dir().display().to_string(),
+            "headroomSelection": sel
+        })),
+    )
+    .await;
+    assert_eq!(st_bb, StatusCode::BAD_REQUEST, "{bb}");
+    assert_eq!(bb["error"]["code"], "invalid_headroom_selection");
 
     let mut forged_sel = sel.clone();
     forged_sel["headroomSelectionConfirmed"] = json!(true);

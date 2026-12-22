@@ -98,8 +98,9 @@ pub(crate) fn is_headroom_session_kind_supported(
     is_conflict_resolution: bool,
     is_everyday: bool,
     role: &str,
+    is_blackbox: bool,
 ) -> bool {
-    if is_conflict_resolution {
+    if is_conflict_resolution || is_blackbox {
         return false;
     }
     let has_non_null = |camel: &str, snake: &str| {
@@ -116,9 +117,6 @@ pub(crate) fn is_headroom_session_kind_supported(
         || has_non_null("automationId", "automation_id")
         || has_non_null("forkedFrom", "forked_from")
     {
-        return false;
-    }
-    if body.get("blackbox").and_then(Value::as_bool) == Some(true) {
         return false;
     }
     if is_everyday {
@@ -529,7 +527,12 @@ fn verify_account_identity(
 }
 
 fn is_model_scoped_window_id(window_id: &str) -> bool {
-    window_id.starts_with("model:") || matches!(window_id, "weekly-opus" | "weekly-sonnet")
+    let lower = window_id.trim().to_ascii_lowercase();
+    lower.starts_with("model:")
+        || matches!(
+            lower.as_str(),
+            "weekly-opus" | "weekly-sonnet" | "seven_day_opus" | "seven_day_sonnet"
+        )
 }
 
 fn is_official_observation_source(source: RateLimitObservationSource) -> bool {
@@ -1437,37 +1440,54 @@ mod tests {
             &json!({}),
             false,
             false,
-            "agent"
+            "agent",
+            false
         ));
         assert!(is_headroom_session_kind_supported(
             &json!({}),
             false,
             true,
-            ""
+            "",
+            false
         ));
         assert!(!is_headroom_session_kind_supported(
             &json!({}),
             true,
             false,
-            "agent"
-        ));
-        assert!(!is_headroom_session_kind_supported(
-            &json!({ "workKey": "k1" }),
-            false,
-            false,
-            "agent"
-        ));
-        assert!(!is_headroom_session_kind_supported(
-            &json!({ "botId": "b1" }),
-            false,
-            false,
-            "agent"
+            "agent",
+            false
         ));
         assert!(!is_headroom_session_kind_supported(
             &json!({}),
             false,
             false,
-            "orchestrator"
+            "agent",
+            true
         ));
+        assert!(!is_headroom_session_kind_supported(
+            &json!({ "workKey": "k1" }),
+            false,
+            false,
+            "agent",
+            false
+        ));
+        assert!(!is_headroom_session_kind_supported(
+            &json!({ "botId": "b1" }),
+            false,
+            false,
+            "agent",
+            false
+        ));
+        assert!(!is_headroom_session_kind_supported(
+            &json!({}),
+            false,
+            false,
+            "orchestrator",
+            false
+        ));
+        assert!(is_model_scoped_window_id("seven_day_opus"));
+        assert!(is_model_scoped_window_id("SEVEN_DAY_SONNET"));
+        assert!(is_model_scoped_window_id("model:foo"));
+        assert!(!is_model_scoped_window_id("weekly"));
     }
 }
