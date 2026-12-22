@@ -144,6 +144,7 @@ pub fn err_tool_call_result(schema_id: &str, code: &str, message: &str) -> Value
 }
 
 /// Validates that a `tools/list` descriptor declares honest 4-hint boolean `annotations`.
+#[cfg(any(test, feature = "test-support"))]
 pub fn validate_tool_annotations(descriptor: &Value, path: &str) -> Result<(), String> {
     let Some(annotations) = descriptor.get("annotations").and_then(Value::as_object) else {
         return Err(format!("{path}: missing annotations object"));
@@ -161,11 +162,13 @@ pub fn validate_tool_annotations(descriptor: &Value, path: &str) -> Result<(), S
 }
 
 /// Validates that an MCP `inputSchema` declares `additionalProperties: false` on every object node.
+#[cfg(any(test, feature = "test-support"))]
 pub fn validate_strict_input_schema(schema: &Value, path: &str) -> Result<(), String> {
     validate_strict_input_node(schema, path, true)
 }
 
 /// Validates a complete `tools/list` descriptor for tri-provider Code Mode compliance.
+#[cfg(any(test, feature = "test-support"))]
 pub fn validate_codemode_tool_descriptor(descriptor: &Value, path: &str) -> Result<(), String> {
     let Some(obj) = descriptor.as_object() else {
         return Err(format!("{path}: tool descriptor must be an object"));
@@ -199,6 +202,7 @@ pub fn validate_codemode_tool_descriptor(descriptor: &Value, path: &str) -> Resu
 }
 
 /// Enforces strict Code Mode meta-schema rules on an `outputSchema`.
+#[cfg(any(test, feature = "test-support"))]
 pub fn validate_codemode_output_schema(schema: &Value, path: &str) -> Result<(), String> {
     validate_codemode_output_node(schema, path, true)
 }
@@ -319,6 +323,7 @@ pub fn validate_value_against_schema(
 }
 
 /// Validates a dual-payload MCP `CallToolResult` (`structuredContent` + identical `content[0].text`) against `output_schema`.
+#[cfg(any(test, feature = "test-support"))]
 pub fn validate_dual_payload_tool_call_result(
     result: &Value,
     output_schema: &Value,
@@ -366,6 +371,7 @@ pub fn validate_dual_payload_tool_call_result(
 }
 
 /// Validates a unified envelope `CallToolResult`, enforcing strict schema and bidirectional `isError` <-> `ok`/`error`/`data` correlation.
+#[cfg(any(test, feature = "test-support"))]
 pub fn validate_tool_call_result_envelope(
     result: &Value,
     output_schema: &Value,
@@ -471,6 +477,7 @@ fn make_object_schema_nullable(mut schema: Value) -> Value {
     schema
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn require_bool_field(obj: &Map<String, Value>, key: &str, path: &str) -> Result<bool, String> {
     obj.get(key)
         .and_then(Value::as_bool)
@@ -518,6 +525,7 @@ fn reject_unsupported_schema_keywords(obj: &Map<String, Value>, path: &str) -> R
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn validate_codemode_output_node(schema: &Value, path: &str, is_root: bool) -> Result<(), String> {
     let Some(obj) = schema.as_object() else {
         return Err(format!("{path}: schema node must be an object"));
@@ -590,6 +598,7 @@ fn validate_codemode_output_node(schema: &Value, path: &str, is_root: bool) -> R
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn validate_strict_input_node(schema: &Value, path: &str, is_root: bool) -> Result<(), String> {
     let Some(obj) = schema.as_object() else {
         return Err(format!("{path}: inputSchema node must be an object"));

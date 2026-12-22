@@ -159,11 +159,17 @@ pub struct PendingWorktreeRetirement {
     pub has_open_pr: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ClaimIntentKind {
     Archive,
-    Ttl,
+    Ttl { cutoff: String },
     Manual,
+}
+
+struct ClaimedSessionRow {
+    retire_state_raw: String,
+    updated_at: String,
+    pr: Option<String>,
 }
 
 struct ClaimedPath {
@@ -190,6 +196,15 @@ pub struct WorktreeRetirementClaim {
     pub verified_fingerprint: String,
     pub recorded_identity: Option<String>,
     pub peer_ids: Vec<String>,
+}
+
+impl WorktreeRetirementClaim {
+    fn requires_desk_created(&self) -> bool {
+        matches!(
+            self.intent_kind,
+            ClaimIntentKind::Archive | ClaimIntentKind::Ttl { .. }
+        )
+    }
 }
 
 impl Drop for WorktreeRetirementClaim {
@@ -354,6 +369,161 @@ fn conflict(code: &'static str, message: impl Into<String>) -> DbError {
         code,
         message: message.into(),
     }
+}
+
+fn ensure_ttl_eligible(
+    retire_state: WorktreeRetireState,
+    updated_at: &str,
+    pr: Option<&str>,
+    cutoff: &str,
+) -> Result<(), DbError> {
+    if matches!(
+        retire_state,
+        WorktreeRetireState::Missing | WorktreeRetireState::Replaced
+    ) {
+        return Err(conflict(
+            "worktree_identity_mismatch",
+            "Worktree is excluded from TTL retirement",
+        ));
+    }
+    if updated_at > cutoff || has_open_pull_request(pr) {
+        return Err(conflict(
+            "worktree_active_session",
+            "Session is no longer eligible for TTL worktree retirement",
+        ));
+    }
+    Ok(())
+}
+
+fn claimed_session_row_on_conn(
+    conn: &Connection,
+    claim: &WorktreeRetirementClaim,
+) -> Result<ClaimedSessionRow, DbError> {
+    let still_claimed = claimed_paths()
+        .iter()
+        .any(|entry| entry.token == claim.token);
+    if !still_claimed {
+        return Err(conflict(
+            "worktree_retiring",
+            "Worktree retirement claim is no longer active",
+        ));
+    }
+    let row: Option<(
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        bool,
+        bool,
+        Option<String>,
+        String,
+        Option<String>,
+    )> = conn
+        .query_row(
+            "SELECT worktree_path, project_id, worktree_origin, worktree_retire_state, \
+             worktree_removed_at IS NOT NULL, archived_at IS NOT NULL, af_run, updated_at, pr \
+             FROM sessions WHERE id = ?1",
+            [claim.session_id.as_str()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        current_path,
+        current_project,
+        origin_raw,
+        retire_state_raw,
+        removed,
+        archived,
+        af_run,
+        updated_at,
+        pr,
+    )) = row
+    else {
+        return Err(DbError::NotFound {
+            code: "session_not_found",
+            message: "Session not found".to_string(),
+        });
+    };
+    if af_run.as_deref().is_some_and(|v| !v.trim().is_empty())
+        || claim.session_id.starts_with(AF_SESSION_ID_PREFIX)
+    {
+        return Err(conflict(
+            "af_worktree_forbidden",
+            "af-bound sessions are managed by af gc",
+        ));
+    }
+    if removed {
+        return Err(conflict(
+            "worktree_removed",
+            "Worktree has already been removed",
+        ));
+    }
+    if !archived {
+        return Err(conflict(
+            "session_not_archived",
+            "Session is no longer archived",
+        ));
+    }
+    if current_project.as_deref() != Some(claim.project_id.as_str())
+        || current_path.as_deref() != Some(claim.db_worktree_path.as_str())
+    {
+        return Err(conflict(
+            "worktree_binding_mismatch",
+            "Session binding changed before completion",
+        ));
+    }
+    let origin = WorktreeOrigin::from_db(&origin_raw);
+    if claim.requires_desk_created() && origin != WorktreeOrigin::DeskCreated {
+        return Err(conflict(
+            origin_conflict_code(origin),
+            "Automatic worktree completion requires desk_created origin",
+        ));
+    }
+    Ok(ClaimedSessionRow {
+        retire_state_raw,
+        updated_at,
+        pr,
+    })
+}
+
+fn ensure_claim_finishable_on_conn(
+    conn: &Connection,
+    claim: &WorktreeRetirementClaim,
+    row: &ClaimedSessionRow,
+) -> Result<(), DbError> {
+    let retire_state = WorktreeRetireState::from_db(&row.retire_state_raw);
+    if retire_state != claim.initial_retire_state
+        && matches!(
+            retire_state,
+            WorktreeRetireState::Missing | WorktreeRetireState::Replaced
+        )
+    {
+        return Err(conflict(
+            "worktree_binding_mismatch",
+            "Worktree retirement state changed before completion",
+        ));
+    }
+    let recorded = recorded_identity_on_conn(conn, &claim.session_id, &claim.worktree_path)?;
+    if recorded.as_deref() != Some(claim.verified_fingerprint.as_str()) {
+        return Err(conflict(
+            "worktree_identity_mismatch",
+            "Recorded worktree fingerprint changed before completion",
+        ));
+    }
+    get_session_on_conn(conn, &claim.session_id)?.validate_wire_role()?;
+    Ok(())
 }
 
 fn is_shared_worktree_on_conn(
@@ -840,7 +1010,9 @@ impl DeskDb {
             .map_or_else(|| stored.clone(), |path| path.display().to_string());
         let intent_kind = match intent {
             RetirementIntent::Archive => ClaimIntentKind::Archive,
-            RetirementIntent::Ttl { .. } => ClaimIntentKind::Ttl,
+            RetirementIntent::Ttl { cutoff } => ClaimIntentKind::Ttl {
+                cutoff: cutoff.to_string(),
+            },
             RetirementIntent::Manual { .. } => ClaimIntentKind::Manual,
         };
         let target = ClaimedPath {
@@ -959,21 +1131,7 @@ impl DeskDb {
                             "TTL worktree retirement requires desk_created origin",
                         ));
                     }
-                    if matches!(
-                        retire_state,
-                        WorktreeRetireState::Missing | WorktreeRetireState::Replaced
-                    ) {
-                        return Err(conflict(
-                            "worktree_identity_mismatch",
-                            "Worktree is excluded from TTL retirement",
-                        ));
-                    }
-                    if updated_at.as_str() > cutoff || has_open_pull_request(pr.as_deref()) {
-                        return Err(conflict(
-                            "worktree_active_session",
-                            "Session is no longer eligible for TTL worktree retirement",
-                        ));
-                    }
+                    ensure_ttl_eligible(retire_state, &updated_at, pr.as_deref(), cutoff)?;
                 }
                 RetirementIntent::Manual {
                     project_id: expected_project,
@@ -1113,122 +1271,33 @@ impl DeskDb {
         }
     }
 
+    pub fn recheck_worktree_retirement(
+        &self,
+        claim: &WorktreeRetirementClaim,
+    ) -> Result<(), DbError> {
+        let ClaimIntentKind::Ttl { cutoff } = &claim.intent_kind else {
+            return Ok(());
+        };
+        self.with_conn(|conn| {
+            let row = claimed_session_row_on_conn(conn, claim)?;
+            ensure_ttl_eligible(
+                WorktreeRetireState::from_db(&row.retire_state_raw),
+                &row.updated_at,
+                row.pr.as_deref(),
+                cutoff,
+            )?;
+            ensure_claim_finishable_on_conn(conn, claim, &row)
+        })
+    }
+
     pub fn finish_worktree_retirement(
         &self,
         claim: &WorktreeRetirementClaim,
     ) -> Result<SessionRecord, DbError> {
-        let still_claimed = claimed_paths()
-            .iter()
-            .any(|entry| entry.token == claim.token);
-        if !still_claimed {
-            return Err(conflict(
-                "worktree_retiring",
-                "Worktree retirement claim is no longer active",
-            ));
-        }
         let now = now_iso();
         self.with_write_tx(|tx| {
-            let row: Option<(
-                Option<String>,
-                Option<String>,
-                String,
-                String,
-                bool,
-                bool,
-                Option<String>,
-            )> = tx
-                .query_row(
-                    "SELECT worktree_path, project_id, worktree_origin, worktree_retire_state, \
-                     worktree_removed_at IS NOT NULL, archived_at IS NOT NULL, af_run \
-                     FROM sessions WHERE id = ?1",
-                    [claim.session_id.as_str()],
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                            row.get(6)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            let Some((
-                current_path,
-                current_project,
-                origin_raw,
-                retire_state_raw,
-                removed,
-                archived,
-                af_run,
-            )) = row
-            else {
-                return Err(DbError::NotFound {
-                    code: "session_not_found",
-                    message: "Session not found".to_string(),
-                });
-            };
-            if af_run.as_deref().is_some_and(|v| !v.trim().is_empty())
-                || claim.session_id.starts_with(AF_SESSION_ID_PREFIX)
-            {
-                return Err(conflict(
-                    "af_worktree_forbidden",
-                    "af-bound sessions are managed by af gc",
-                ));
-            }
-            if removed {
-                return Err(conflict(
-                    "worktree_removed",
-                    "Worktree has already been removed",
-                ));
-            }
-            if !archived {
-                return Err(conflict(
-                    "session_not_archived",
-                    "Session is no longer archived",
-                ));
-            }
-            if current_project.as_deref() != Some(claim.project_id.as_str())
-                || current_path.as_deref() != Some(claim.db_worktree_path.as_str())
-            {
-                return Err(conflict(
-                    "worktree_binding_mismatch",
-                    "Session binding changed before completion",
-                ));
-            }
-            let require_desk_created = matches!(
-                claim.intent_kind,
-                ClaimIntentKind::Archive | ClaimIntentKind::Ttl
-            );
-            if require_desk_created
-                && WorktreeOrigin::from_db(&origin_raw) != WorktreeOrigin::DeskCreated
-            {
-                return Err(conflict(
-                    origin_conflict_code(WorktreeOrigin::from_db(&origin_raw)),
-                    "Automatic worktree completion requires desk_created origin",
-                ));
-            }
-            let retire_state = WorktreeRetireState::from_db(&retire_state_raw);
-            if retire_state != claim.initial_retire_state
-                && matches!(
-                    retire_state,
-                    WorktreeRetireState::Missing | WorktreeRetireState::Replaced
-                )
-            {
-                return Err(conflict(
-                    "worktree_binding_mismatch",
-                    "Worktree retirement state changed before completion",
-                ));
-            }
-            let recorded = recorded_identity_on_conn(tx, &claim.session_id, &claim.worktree_path)?;
-            if recorded.as_deref() != Some(claim.verified_fingerprint.as_str()) {
-                return Err(conflict(
-                    "worktree_identity_mismatch",
-                    "Recorded worktree fingerprint changed before completion",
-                ));
-            }
+            let row = claimed_session_row_on_conn(tx, claim)?;
+            ensure_claim_finishable_on_conn(tx, claim, &row)?;
             let affected = tx.execute(
                 "UPDATE sessions \
                  SET worktree_removed_at = ?2, \
@@ -1246,8 +1315,8 @@ impl DeskDb {
                     now,
                     claim.project_id,
                     claim.db_worktree_path,
-                    retire_state_raw,
-                    i64::from(require_desk_created)
+                    row.retire_state_raw,
+                    i64::from(claim.requires_desk_created())
                 ],
             )?;
             if affected != 1 {
@@ -1257,7 +1326,6 @@ impl DeskDb {
                 ));
             }
             let updated = get_session_on_conn(tx, &claim.session_id)?;
-            updated.validate_wire_role()?;
             let updated_val = serialize_session_record_value(&updated)?;
             append_event_on_conn(
                 tx,
@@ -1491,6 +1559,39 @@ mod tests {
                     Ok(())
                 })
                 .expect("set project");
+        }
+
+        fn set_session_column(&self, id: &str, column: &str, value: Option<&str>) {
+            self.db
+                .with_conn(|conn| {
+                    conn.execute(
+                        &format!("UPDATE sessions SET {column} = ?2 WHERE id = ?1"),
+                        params![id, value],
+                    )?;
+                    Ok(())
+                })
+                .expect("set session column");
+        }
+
+        fn ttl_claim(&self, id: &str) -> WorktreeRetirementClaim {
+            self.set_session_column(id, "updated_at", Some("2026-01-01T00:00:00Z"));
+            self.db
+                .claim_worktree_retirement_for(
+                    id,
+                    &self.path(),
+                    RetirementIntent::Ttl {
+                        cutoff: "2026-02-01T00:00:00Z",
+                    },
+                )
+                .expect("ttl claim")
+        }
+
+        fn recheck_code(&self, claim: &WorktreeRetirementClaim) -> Option<&'static str> {
+            match self.db.recheck_worktree_retirement(claim) {
+                Ok(()) => None,
+                Err(DbError::Conflict { code, .. }) => Some(code),
+                Err(err) => panic!("recheck must refuse with a conflict: {err:?}"),
+            }
         }
 
         fn ensure_project(&self, project_id: &str) {
@@ -2583,6 +2684,158 @@ mod tests {
             .expect("ttl list");
         let ids: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
         assert_eq!(ids, vec!["eligible-after-pr"]);
+    }
+
+    #[test]
+    fn ttl_recheck_refuses_activity_past_the_cutoff_after_the_claim() {
+        let fixture = Fixture::new();
+        let owner = fixture.desk_created_session();
+        fixture.archive(&owner);
+        let claim = fixture.ttl_claim(&owner);
+
+        fixture.set_session_column(&owner, "updated_at", Some("2026-02-01T00:00:01Z"));
+
+        assert_eq!(
+            fixture.recheck_code(&claim),
+            Some("worktree_active_session")
+        );
+        assert!(!fixture.is_detached(&owner));
+    }
+
+    #[test]
+    fn ttl_recheck_refuses_a_pull_request_opened_after_the_claim() {
+        let fixture = Fixture::new();
+        let owner = fixture.desk_created_session();
+        fixture.archive(&owner);
+        let claim = fixture.ttl_claim(&owner);
+
+        fixture.set_session_column(&owner, "pr", Some(r#"{"state":"open"}"#));
+        assert_eq!(
+            fixture.recheck_code(&claim),
+            Some("worktree_active_session")
+        );
+        assert!(!fixture.is_detached(&owner));
+
+        fixture.set_session_column(&owner, "pr", Some(r#"{"state":"merged"}"#));
+        assert_eq!(fixture.recheck_code(&claim), None);
+    }
+
+    #[test]
+    fn ttl_recheck_allows_an_unchanged_row() {
+        let fixture = Fixture::new();
+        let owner = fixture.desk_created_session();
+        fixture.archive(&owner);
+        let claim = fixture.ttl_claim(&owner);
+
+        assert_eq!(fixture.recheck_code(&claim), None);
+        assert!(!fixture.is_detached(&owner));
+        let finished = fixture
+            .db
+            .finish_worktree_retirement(&claim)
+            .expect("finish after recheck");
+        assert!(finished.worktree_removed_at.is_some());
+    }
+
+    #[test]
+    fn ttl_recheck_refuses_a_row_that_left_the_claimed_state() {
+        let fixture = Fixture::new();
+        let owner = fixture.desk_created_session();
+        fixture.archive(&owner);
+        let claim = fixture.ttl_claim(&owner);
+        let session = fixture.db.get_session(&owner).expect("session");
+        let archived_at = session.archived_at.as_deref();
+        let project_id = session.project_id.as_deref();
+        let worktree_path = session.worktree_path.as_deref();
+        let stamp = Some("2026-01-01T00:00:00Z");
+
+        for (column, changed, original, code) in [
+            ("archived_at", None, archived_at, "session_not_archived"),
+            ("worktree_removed_at", stamp, None, "worktree_removed"),
+            (
+                "worktree_path",
+                Some("/tmp/elsewhere"),
+                worktree_path,
+                "worktree_binding_mismatch",
+            ),
+            (
+                "project_id",
+                Some("proj-other"),
+                project_id,
+                "worktree_binding_mismatch",
+            ),
+            (
+                "worktree_origin",
+                Some("external"),
+                Some("desk_created"),
+                "external_origin",
+            ),
+            (
+                "worktree_retire_state",
+                Some("replaced"),
+                Some("pending"),
+                "worktree_identity_mismatch",
+            ),
+        ] {
+            fixture.set_session_column(&owner, column, changed);
+            assert_eq!(fixture.recheck_code(&claim), Some(code), "{column}");
+            fixture.set_session_column(&owner, column, original);
+            assert_eq!(fixture.recheck_code(&claim), None, "{column} restored");
+        }
+    }
+
+    #[test]
+    fn ttl_recheck_refuses_a_recorded_fingerprint_changed_after_the_claim() {
+        let fixture = Fixture::new();
+        let owner = fixture.desk_created_session();
+        fixture.archive(&owner);
+        let claim = fixture.ttl_claim(&owner);
+        let recorded = fixture.recorded(&owner).expect("recorded");
+
+        fixture.set_identity(&owner, &format!("{recorded}-changed"));
+        assert_eq!(
+            fixture.recheck_code(&claim),
+            Some("worktree_identity_mismatch")
+        );
+        assert!(matches!(
+            fixture.db.finish_worktree_retirement(&claim),
+            Err(DbError::Conflict {
+                code: "worktree_identity_mismatch",
+                ..
+            })
+        ));
+        assert!(!fixture.is_detached(&owner));
+
+        fixture.set_identity(&owner, &recorded);
+        assert_eq!(fixture.recheck_code(&claim), None);
+    }
+
+    #[test]
+    fn ttl_recheck_leaves_archive_and_manual_claims_unaffected() {
+        let fixture = Fixture::new();
+        let owner = fixture.desk_created_session();
+        fixture.archive(&owner);
+        let recorded = fixture.recorded(&owner).expect("recorded");
+        let expected = expected_worktree_fingerprint(&owner, "proj-a", &fixture.path(), &recorded)
+            .expect("expected");
+
+        for intent in [
+            RetirementIntent::Archive,
+            RetirementIntent::Manual {
+                project_id: "proj-a",
+                expected_fingerprint: &expected,
+            },
+        ] {
+            fixture.set_session_column(&owner, "updated_at", Some("2026-01-01T00:00:00Z"));
+            fixture.set_session_column(&owner, "pr", None);
+            let claim = fixture
+                .db
+                .claim_worktree_retirement_for(&owner, &fixture.path(), intent)
+                .expect("claim");
+            fixture.set_session_column(&owner, "updated_at", Some("9999-12-31T00:00:00Z"));
+            fixture.set_session_column(&owner, "pr", Some(r#"{"state":"open"}"#));
+
+            assert_eq!(fixture.recheck_code(&claim), None, "{intent:?}");
+        }
     }
 
     #[test]

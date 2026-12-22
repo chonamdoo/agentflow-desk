@@ -225,10 +225,6 @@ pub fn is_agy_pm_sandbox_opted_in_value(raw: Option<&str>) -> bool {
     raw.is_some_and(|val| val.trim() == "1")
 }
 
-pub fn is_agy_pm_sandbox_opted_in() -> bool {
-    is_agy_pm_sandbox_opted_in_value(std::env::var(AGY_PM_SANDBOX_OPT_IN_ENV).ok().as_deref())
-}
-
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
@@ -288,6 +284,7 @@ pub fn agy_pm_sandbox_effective_support_with(
     host_support
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn agy_pm_sandbox_effective_support() -> AgyPmSandboxSupport {
     agy_pm_sandbox_support_for_desk(None)
 }
@@ -958,6 +955,7 @@ pub(crate) fn sandbox_catalog_root() -> std::io::Result<PathBuf> {
     Ok(fs::canonicalize(std::env::temp_dir())?.join("af-private-skill-catalogs"))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_seatbelt_profile(config: &AgyPmSandboxConfig) -> Result<String, AgyPmSandboxError> {
     build_seatbelt_profile_with_leader(config).map(|(profile, _)| profile)
 }
@@ -1752,6 +1750,7 @@ fn is_stripped_secret_env_key(key: &OsStr) -> bool {
         || af_vault::is_scrubbed_vault_env_key(raw)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn wrap_std_command_with_support(
     program: &OsStr,
     args: &[OsString],
@@ -1814,21 +1813,6 @@ pub fn wrap_tokio_command_with_options(
     crate::vault::scrub_child_command_env(&mut wrapped);
     wrapped.env("TMPDIR", canon_leader_tmp);
     Ok((wrapped, guard))
-}
-
-pub fn wrap_tokio_command_with_support(
-    command: Command,
-    config: &AgyPmSandboxConfig,
-    support: AgyPmSandboxSupport,
-) -> Result<(Command, SandboxProfileGuard), AgyPmSandboxError> {
-    wrap_tokio_command_with_options(command, config, support, false)
-}
-
-pub fn wrap_tokio_command(
-    command: Command,
-    config: &AgyPmSandboxConfig,
-) -> Result<(Command, SandboxProfileGuard), AgyPmSandboxError> {
-    wrap_tokio_command_with_support(command, config, agy_pm_sandbox_effective_support())
 }
 
 #[cfg(test)]

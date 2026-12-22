@@ -5016,3 +5016,625 @@ async fn channels_connectors_messenger_adapter_contract_e2e() {
 
     h2.shutdown().await;
 }
+
+struct RecordingWebhookRunner {
+    woken: Arc<std::sync::Mutex<Vec<(String, i64, i64, String)>>>,
+}
+
+impl af_desk_server::workflow_runtime::WebhookWakeRunner for RecordingWebhookRunner {
+    fn execute_wake<'a>(
+        &'a self,
+        job: &'a af_desk_db::WebhookBotWakeJobRecord,
+    ) -> af_desk_server::workflow_runtime::webhook_wake::WebhookWakeFuture<'a> {
+        let woken = Arc::clone(&self.woken);
+        let entry = (
+            job.bot_id.clone(),
+            job.taint_level,
+            job.authority_ceiling,
+            job.delivery_key.clone(),
+        );
+        Box::pin(async move {
+            woken.lock().unwrap_or_else(|p| p.into_inner()).push(entry);
+            Ok(())
+        })
+    }
+}
+
+fn sign_wh_headers(secret: &str, body: &[u8]) -> (String, String) {
+    let ts = (af_desk_db::write::now_millis() / 1_000).to_string();
+    let mut signed = Vec::with_capacity(ts.len() + 1 + body.len());
+    signed.extend_from_slice(ts.as_bytes());
+    signed.push(b'.');
+    signed.extend_from_slice(body);
+    let sig = format!(
+        "sha256={}",
+        af_desk_server::routes_batch3::channels_ops::hmac_sha256_lower_hex(
+            secret.as_bytes(),
+            &signed,
+        )
+    );
+    (ts, sig)
+}
+
+#[tokio::test]
+async fn webhook_verified_delivery_wakes_only_bound_bot() {
+    let data_root = temp_data_dir("wh-wake-bound");
+    let h = Harness::start_with_dir(data_root, true).await;
+    let p = h.port();
+    let woken = Arc::new(std::sync::Mutex::new(Vec::new()));
+    h.server
+        .set_test_webhook_wake_runner(Some(Arc::new(RecordingWebhookRunner {
+            woken: Arc::clone(&woken),
+        })));
+    let secret = "whsec-bound-synthetic-012345";
+    let (st, _, conn) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "label": "Slack Bound",
+            "transportMode": "webhook",
+            "secrets": { "webhookSecret": secret },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{conn}");
+    let db = h.db();
+    let now = af_desk_db::write::now_millis();
+    db.with_conn(|conn| {
+        for bid in ["bot-bound", "bot-other"] {
+            conn.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, state, policy_epoch, created_at, updated_at) \
+                 VALUES (?1, ?1, ?1, 'specialist', 'assistant', ?2, 'active', 1, ?3, ?3)",
+                af_desk_db::rusqlite::params![
+                    bid,
+                    af_desk_db::write::sha256_lower_hex(bid.as_bytes()),
+                    now
+                ],
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO bot_channel_bindings (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
+             VALUES ('bot-bound', 'slack', 'owner_chat', 0, '{}', ?1, ?1)",
+            [now],
+        )?;
+        Ok(())
+    })
+    .expect("seed bots and binding");
+
+    let body = serde_json::to_vec(&json!({
+        "event_id": "evt-bound-1",
+        "botId": "bot-other",
+        "senderId": "U_EXT",
+        "text": "Ping",
+    }))
+    .expect("json");
+    let (ts, sig) = sign_wh_headers(secret, &body);
+    let (st, _, resp) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts),
+            ("x-agentflow-signature", &sig),
+            ("content-type", "application/json"),
+        ],
+        Some(body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["accepted"], true);
+    assert_eq!(resp["wokenBots"], json!(["bot-bound"]));
+    h.server.notify_webhook_wake_worker();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if !woken.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    let captured = woken.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].0, "bot-bound");
+    assert_eq!(captured[0].1, 1);
+    assert!(captured[0].2 <= 1);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn webhook_replay_rate_estop_and_taint() {
+    let data_root = temp_data_dir("wh-replay-rate-estop");
+    let h = Harness::start_with_dir(data_root, true).await;
+    let p = h.port();
+    let woken = Arc::new(std::sync::Mutex::new(Vec::new()));
+    h.server
+        .set_test_webhook_wake_runner(Some(Arc::new(RecordingWebhookRunner {
+            woken: Arc::clone(&woken),
+        })));
+    let secret = "whsec-rate-synthetic-012345";
+    let (st, _, conn) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "label": "Slack Rate",
+            "transportMode": "webhook",
+            "secrets": { "webhookSecret": secret },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{conn}");
+    let db = h.db();
+    let now = af_desk_db::write::now_millis();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, state, policy_epoch, created_at, updated_at) \
+             VALUES ('bot-rate', 'bot-rate', 'Bot Rate', 'specialist', 'assistant', ?1, 'active', 1, ?2, ?2)",
+            af_desk_db::rusqlite::params![af_desk_db::write::sha256_lower_hex(b"bot-rate"), now],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_channel_bindings (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
+             VALUES ('bot-rate', 'slack', 'owner_chat', 1, '{\"senders\":[\"U_OWNER\"]}', ?1, ?1)",
+            [now],
+        )?;
+        Ok(())
+    })
+    .expect("seed");
+
+    let denied_body =
+        serde_json::to_vec(&json!({ "event_id": "evt-deny", "senderId": "U_STRANGER" }))
+            .expect("json");
+    let (ts, sig) = sign_wh_headers(secret, &denied_body);
+    let (st, _, deny_resp) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts),
+            ("x-agentflow-signature", &sig),
+        ],
+        Some(denied_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{deny_resp}");
+    assert_eq!(deny_resp["error"]["code"], "webhook_sender_forbidden");
+
+    let first_body =
+        serde_json::to_vec(&json!({ "event_id": "evt-r-0", "senderId": "U_OWNER" })).expect("json");
+    let (ts, sig) = sign_wh_headers(secret, &first_body);
+    let (st, _, ok1) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts),
+            ("x-agentflow-signature", &sig),
+        ],
+        Some(first_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok1}");
+    assert_eq!(ok1["accepted"], true);
+    let (st, _, dup1) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts),
+            ("x-agentflow-signature", &sig),
+        ],
+        Some(first_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{dup1}");
+    assert_eq!(dup1["duplicate"], true);
+
+    for i in 1..10 {
+        let body =
+            serde_json::to_vec(&json!({ "event_id": format!("evt-r-{i}"), "senderId": "U_OWNER" }))
+                .expect("json");
+        let (ts, sig) = sign_wh_headers(secret, &body);
+        let (st, _, r) = send_raw(
+            p,
+            "POST",
+            "/api/webhooks/slack",
+            Some(TOKEN),
+            &[
+                ("x-agentflow-timestamp", &ts),
+                ("x-agentflow-signature", &sig),
+            ],
+            Some(body),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{i}: {r}");
+    }
+    let over_body = serde_json::to_vec(&json!({ "event_id": "evt-r-over", "senderId": "U_OWNER" }))
+        .expect("json");
+    let (ts, sig) = sign_wh_headers(secret, &over_body);
+    let (st, hdrs, over_resp) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts),
+            ("x-agentflow-signature", &sig),
+        ],
+        Some(over_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{over_resp}");
+    assert_eq!(over_resp["error"]["code"], "webhook_rate_limited");
+    assert!(
+        hdrs.contains_key("retry-after"),
+        "expected Retry-After header: {hdrs:?}"
+    );
+
+    let bad_json = b"not-json".to_vec();
+    let (ts, sig) = sign_wh_headers(secret, &bad_json);
+    let (st, _, bad_resp) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts),
+            ("x-agentflow-signature", &sig),
+        ],
+        Some(bad_json),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_resp}");
+    assert_eq!(bad_resp["error"]["code"], "invalid_webhook_payload");
+
+    let resigned_body =
+        serde_json::to_vec(&json!({ "event_id": "evt-r-0", "senderId": "U_OWNER" })).expect("json");
+    let ts_resigned = ((af_desk_db::write::now_millis() / 1_000) + 1).to_string();
+    let mut signed_resigned = Vec::with_capacity(ts_resigned.len() + 1 + resigned_body.len());
+    signed_resigned.extend_from_slice(ts_resigned.as_bytes());
+    signed_resigned.push(b'.');
+    signed_resigned.extend_from_slice(&resigned_body);
+    let sig_resigned = format!(
+        "sha256={}",
+        af_desk_server::routes_batch3::channels_ops::hmac_sha256_lower_hex(
+            secret.as_bytes(),
+            &signed_resigned
+        )
+    );
+    let (st, _, dup_after_cap) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts_resigned),
+            ("x-agentflow-signature", &sig_resigned),
+        ],
+        Some(resigned_body),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "re-signed replay must return 200 duplicate even at rate limit: {dup_after_cap}"
+    );
+    assert_eq!(dup_after_cap["duplicate"], true);
+
+    h.shutdown().await;
+
+    let h_estop = Harness::start_with_dir(temp_data_dir("wh-estop-fresh"), true).await;
+    let pe = h_estop.port();
+    let sec_e = "whsec-estop-fresh-012345";
+    let (st, _, _) = req_json(
+        pe,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "label": "Slack Estop",
+            "transportMode": "webhook",
+            "secrets": { "webhookSecret": sec_e },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let db_e = h_estop.db();
+    let now_e = af_desk_db::write::now_millis();
+    db_e.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, state, policy_epoch, created_at, updated_at) \
+             VALUES ('bot-estop-e', 'bot-estop-e', 'Bot Estop', 'specialist', 'assistant', ?1, 'active', 1, ?2, ?2)",
+            af_desk_db::rusqlite::params![af_desk_db::write::sha256_lower_hex(b"bot-estop-e"), now_e],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_channel_bindings (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
+             VALUES ('bot-estop-e', 'slack', 'owner_chat', 0, '{}', ?1, ?1)",
+            [now_e],
+        )?;
+        Ok(())
+    })
+    .expect("seed estop bot");
+    let (st, _, _estop) = req_json(
+        pe,
+        "POST",
+        "/api/bots/estop",
+        Some(json!({ "active": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let estop_body = serde_json::to_vec(&json!({ "event_id": "evt-estop", "senderId": "U_OWNER" }))
+        .expect("json");
+    let (ts, sig) = sign_wh_headers(sec_e, &estop_body);
+    let (st, _, estop_resp) = send_raw(
+        pe,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts),
+            ("x-agentflow-signature", &sig),
+        ],
+        Some(estop_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{estop_resp}");
+    assert_eq!(estop_resp["error"]["code"], "estop_active");
+    h_estop.shutdown().await;
+}
+
+#[tokio::test]
+async fn webhook_crash_after_commit_recovers_once() {
+    let data_root = temp_data_dir("wh-crash-recover");
+    let h = Harness::start_with_dir(data_root.clone(), true).await;
+    let db = Arc::new(h.db());
+    let now = af_desk_db::write::now_millis();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO external_connectors \
+             (id, kind, label, transport_mode, state, vault_ref, config_json_nonsecret, cursor_json, allowlist_json, created_at, updated_at) \
+             VALUES ('slack', 'slack', 'Slack Recover', 'webhook', 'connected', 'vault:connector.slack.rec', '{}', '{}', '{}', ?1, ?1)",
+            [now],
+        )?;
+        conn.execute(
+            "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, state, policy_epoch, created_at, updated_at) \
+             VALUES ('bot-rec', 'bot-rec', 'Bot Rec', 'specialist', 'assistant', ?1, 'active', 1, ?2, ?2)",
+            af_desk_db::rusqlite::params![af_desk_db::write::sha256_lower_hex(b"bot-rec"), now],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_channel_bindings (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
+             VALUES ('bot-rec', 'slack', 'owner_chat', 0, '{}', ?1, ?1)",
+            [now],
+        )?;
+        Ok(())
+    })
+    .expect("seed connector and bot");
+    use af_desk_db::WebhookBotWakeStore;
+    let _ = db
+        .record_signed_webhook_delivery_and_enqueue_wake(af_desk_db::WebhookDeliveryWakeInput {
+            delivery: af_desk_db::channel_tickets::RecordSignedWebhookDeliveryInput {
+                provider: "slack",
+                connector_id: "slack",
+                envelope_digest: &af_desk_db::write::sha256_lower_hex(b"env-rec"),
+                body_digest: &af_desk_db::write::sha256_lower_hex(b"{}"),
+                explicit_delivery_id: Some("dlv-rec-1"),
+                body_event_id: None,
+                ttl_ms: 660_000,
+            },
+            bot_id: "bot-rec",
+            payload_json: "{\"text\":\"survive\"}",
+            taint_level: 1,
+            authority_ceiling: 1,
+            now_ms: now,
+        })
+        .expect("enqueue pending wake");
+    let db_path = h.data_dir.join("agentflow.db");
+    h.shutdown().await;
+
+    let woken = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let db_rec = Arc::new(
+        af_desk_db::DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("reopen db after crash"),
+    );
+    let _ = db_rec.with_conn(|conn| {
+        conn.execute(
+            "UPDATE webhook_bot_wake_jobs SET status = 'claimed', lease_owner = 'crashed-proc', error_code = NULL, claimed_at = ?1, completed_at = NULL WHERE bot_id = 'bot-rec'",
+            [now],
+        )?;
+        Ok(())
+    });
+    let rt_rec = Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let worker = af_desk_server::workflow_runtime::WebhookWakeWorker::new(
+        Arc::clone(&db_rec),
+        Arc::clone(&rt_rec),
+        Arc::new(RecordingWebhookRunner {
+            woken: Arc::clone(&woken),
+        }),
+        "rec-worker",
+    );
+    let recovered = worker
+        .recover_stale_wakes(
+            af_desk_db::write::now_millis(),
+            10,
+            af_desk_db::write::now_millis(),
+        )
+        .await
+        .expect("recover claimed wake");
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].status, "failed");
+    assert_eq!(
+        recovered[0].error_code.as_deref(),
+        Some("webhook_wake_recovered_stale")
+    );
+    let completed_again = worker
+        .drain_pending(10, af_desk_db::write::now_millis())
+        .await
+        .expect("drain2");
+    assert_eq!(completed_again, 0);
+    assert_eq!(woken.lock().unwrap_or_else(|p| p.into_inner()).len(), 0);
+    drop(db_rec);
+
+    let h2 = Harness::start_with_dir(data_root, true).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let db2 = h2.db();
+    let status: String = db2
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT status FROM webhook_bot_wake_jobs WHERE bot_id = 'bot-rec' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(af_desk_db::migrate::DbError::from)
+        })
+        .expect("status");
+    assert_eq!(status, "failed");
+    assert_eq!(woken.lock().unwrap_or_else(|p| p.into_inner()).len(), 0);
+    h2.shutdown().await;
+}
+
+#[tokio::test]
+async fn webhook_real_runner_isolates_conversation_from_owner_default() {
+    let data_root = temp_data_dir("wh-real-iso");
+    let h = Harness::start_with_dir(data_root.clone(), true).await;
+    let db = Arc::new(h.db());
+    let now = af_desk_db::write::now_millis();
+    let bot = db
+        .create_bot(&json!({
+            "displayName": "Bot Wh Iso",
+            "role": "assistant",
+            "agentHarness": "claude",
+        }))
+        .expect("create bot");
+    let bot_id = bot["botId"].as_str().expect("botId").to_string();
+    let fake_cli = h.data_dir.join("fake-claude-wh");
+    fs::write(
+        &fake_cli,
+        "#!/bin/sh\nprintf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ack\"}\\n'\nexit 0\n",
+    )
+    .expect("write fake cli");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&fake_cli).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_cli, perms).expect("chmod");
+    }
+    let b3 = Arc::new(af_desk_server::routes_batch3::Batch3State::default());
+    *b3.test_provider_bin.lock().expect("lock") = Some(fake_cli);
+    let b4 = Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let runner = af_desk_server::workflow_runtime::RealBotWebhookWakeRunner::new(
+        af_desk_server::bot_chat_runner::BotChatRuntime {
+            db: Arc::clone(&db),
+            state: b3,
+            realtime: b4,
+            data_dir: h.data_dir.clone(),
+        },
+    );
+    let job = af_desk_db::WebhookBotWakeJobRecord {
+        delivery_key: format!("slack:slack:{bot_id}:dlv-iso-1"),
+        connector_id: "slack".to_string(),
+        bot_id: bot_id.clone(),
+        payload_json: "{\"text\":\"WH_ISOLATION_MARKER_PAYLOAD\"}".to_string(),
+        taint_level: 1,
+        authority_ceiling: 1,
+        status: "claimed".to_string(),
+        lease_owner: Some("w-iso".to_string()),
+        error_code: None,
+        created_at: now,
+        claimed_at: Some(now),
+        completed_at: None,
+    };
+    use af_desk_server::workflow_runtime::WebhookWakeRunner;
+    runner
+        .execute_wake(&job)
+        .await
+        .expect("real webhook wake ok");
+    let isolated_conv = format!("webhook-slack-{bot_id}");
+    let owner_hits: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM bot_chat_messages WHERE bot_id = ?1 AND conversation_id != ?2 AND content LIKE '%WH_ISOLATION_MARKER_PAYLOAD%'",
+                af_desk_db::rusqlite::params![bot_id, isolated_conv],
+                |r| r.get(0),
+            )
+            .map_err(af_desk_db::migrate::DbError::from)
+        })
+        .expect("query owner conv");
+    assert_eq!(owner_hits, 0);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn webhook_in_flight_job_survives_periodic_recovery() {
+    let data_root = temp_data_dir("wh-inflight-keep");
+    let h = Harness::start_with_dir(data_root, true).await;
+    let db = Arc::new(h.db());
+    let now = af_desk_db::write::now_millis();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO external_connectors \
+             (id, kind, label, transport_mode, state, vault_ref, config_json_nonsecret, cursor_json, allowlist_json, created_at, updated_at) \
+             VALUES ('slack', 'slack', 'Slack Inflight', 'webhook', 'connected', 'vault:connector.slack.if', '{}', '{}', '{}', ?1, ?1)",
+            [now],
+        )?;
+        conn.execute(
+            "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, state, policy_epoch, created_at, updated_at) \
+             VALUES ('bot-if', 'bot-if', 'Bot If', 'specialist', 'assistant', ?1, 'active', 1, ?2, ?2)",
+            af_desk_db::rusqlite::params![af_desk_db::write::sha256_lower_hex(b"bot-if"), now],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_channel_bindings (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
+             VALUES ('bot-if', 'slack', 'owner_chat', 0, '{}', ?1, ?1)",
+            [now],
+        )?;
+        Ok(())
+    })
+    .expect("seed");
+    let key = "slack:slack:bot-if:dlv-if-1";
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO webhook_bot_wake_jobs \
+             (delivery_key, connector_id, bot_id, payload_json, taint_level, authority_ceiling, status, lease_owner, error_code, created_at, claimed_at, completed_at) \
+             VALUES (?1, 'slack', 'bot-if', '{}', 1, 1, 'claimed', 'worker-live', NULL, ?2, ?2, NULL)",
+            af_desk_db::rusqlite::params![key, now - 180_000],
+        )?;
+        Ok(())
+    })
+    .expect("insert claimed job");
+    let rt = Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let worker = af_desk_server::workflow_runtime::WebhookWakeWorker::new(
+        Arc::clone(&db),
+        Arc::clone(&rt),
+        Arc::new(RecordingWebhookRunner {
+            woken: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }),
+        "worker-live",
+    );
+    worker.mark_in_flight_for_test(key);
+    let recovered = worker
+        .recover_stale_wakes(now - 120_000, 10, now)
+        .await
+        .expect("recover check");
+    assert!(
+        recovered.is_empty(),
+        "in-flight job must not be killed by periodic recovery"
+    );
+    let status: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT status FROM webhook_bot_wake_jobs WHERE delivery_key = ?1",
+                [key],
+                |r| r.get(0),
+            )
+            .map_err(af_desk_db::migrate::DbError::from)
+        })
+        .expect("status");
+    assert_eq!(status, "claimed");
+    h.shutdown().await;
+}

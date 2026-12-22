@@ -489,12 +489,3 @@ pub fn json_error_for_bot_opts(
         skip_csp,
     )
 }
-
-pub fn json_error(
-    status: StatusCode,
-    code: &str,
-    message: &str,
-    csp_host: Option<&str>,
-) -> Response<Full<Bytes>> {
-    json_error_opts(status, code, message, csp_host, false)
-}

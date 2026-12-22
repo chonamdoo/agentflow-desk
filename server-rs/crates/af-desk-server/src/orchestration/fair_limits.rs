@@ -109,6 +109,7 @@ impl FairLimitsConfig {
     }
 
     /// Builds configuration from an explicit optional `AFDESK_B_OFF` string value.
+    #[cfg(test)]
     pub fn from_env_value(raw: Option<&str>) -> Self {
         Self {
             class_b_off: is_class_b_disabled_value(raw),
@@ -117,6 +118,7 @@ impl FairLimitsConfig {
     }
 
     /// Returns a copy with `class_b_off` set to `off`.
+    #[cfg(test)]
     pub fn with_passthrough(mut self, off: bool) -> Self {
         self.class_b_off = off;
         self
@@ -154,6 +156,7 @@ impl FairLimitsConfig {
     }
 
     /// Returns the monopoly-prevention Burst Cap `max(1, global_cap / 2)`, or `None` when unlimited.
+    #[cfg(test)]
     pub fn burst_cap(&self) -> Option<usize> {
         self.effective_global_cap().map(|cap| (cap / 2).max(1))
     }
@@ -333,7 +336,9 @@ struct PolicyGuards {
 #[derive(Debug, Clone)]
 pub struct FairScheduler {
     config: FairLimitsConfig,
+    #[cfg(test)]
     next_admit_seq: u64,
+    #[cfg(test)]
     last_admitted_seq: BTreeMap<String, u64>,
     in_flight_reservations: BTreeMap<String, InFlightReservation>,
     #[cfg(test)]
@@ -345,7 +350,9 @@ impl FairScheduler {
     pub fn new(config: FairLimitsConfig) -> Self {
         Self {
             config,
+            #[cfg(test)]
             next_admit_seq: 0,
+            #[cfg(test)]
             last_admitted_seq: BTreeMap::new(),
             in_flight_reservations: BTreeMap::new(),
             #[cfg(test)]
@@ -363,27 +370,26 @@ impl FairScheduler {
         &self.config
     }
 
-    /// Updates the scheduler configuration while preserving fairness sequence history and active reservations.
-    pub fn set_config(&mut self, config: FairLimitsConfig) {
-        self.config = config;
-    }
-
     /// Returns the last monotonic admission sequence recorded for `project_id`, or `0` if never admitted.
+    #[cfg(test)]
     pub fn last_admitted_seq(&self, project_id: &str) -> u64 {
         self.last_admitted_seq.get(project_id).copied().unwrap_or(0)
     }
 
     /// Returns all currently active in-flight admission reservations keyed by `request_id`.
+    #[cfg(test)]
     pub fn in_flight_reservations(&self) -> &BTreeMap<String, InFlightReservation> {
         &self.in_flight_reservations
     }
 
     /// Releases an in-flight admission reservation when `af start` fails, cancels, or completes.
+    #[cfg(test)]
     pub fn release_reservation(&mut self, request_id: &str) -> Option<InFlightReservation> {
         self.in_flight_reservations.remove(request_id)
     }
 
     /// Drops in-flight reservations that are now reflected as live runs in healthy project snapshots.
+    #[cfg(test)]
     pub fn reconcile_reservations(&mut self, snapshots: &[ProjectCapacitySnapshot]) -> usize {
         let observed = observed_healthy_request_ids(snapshots);
         let before = self.in_flight_reservations.len();
@@ -460,6 +466,7 @@ impl FairScheduler {
     }
 
     /// Selects and reserves the next fair admission across all projects (`G1`–`G5`, `FL-L1`).
+    #[cfg(test)]
     pub fn select_next_admission(
         &mut self,
         hold_gate: &GlobalHoldGate,
@@ -698,6 +705,7 @@ impl FairScheduler {
         AttachDecision::Allowed
     }
 
+    #[cfg(test)]
     fn unreflected_reservations_by_project(
         &self,
         observed: &BTreeSet<String>,
@@ -803,6 +811,7 @@ impl FairScheduler {
         }
     }
 
+    #[cfg(test)]
     fn guard_fifo_order(&self) -> bool {
         #[cfg(test)]
         {
@@ -814,6 +823,7 @@ impl FairScheduler {
         }
     }
 
+    #[cfg(test)]
     fn guard_no_burst_cap(&self) -> bool {
         #[cfg(test)]
         {
@@ -825,6 +835,7 @@ impl FairScheduler {
         }
     }
 
+    #[cfg(test)]
     fn guard_no_last_seq_tiebreak(&self) -> bool {
         #[cfg(test)]
         {
@@ -847,6 +858,7 @@ impl FairScheduler {
         }
     }
 
+    #[cfg(test)]
     fn guard_admit_ignores_hold(&self) -> bool {
         #[cfg(test)]
         {

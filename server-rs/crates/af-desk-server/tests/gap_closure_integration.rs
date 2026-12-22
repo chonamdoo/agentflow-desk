@@ -682,10 +682,33 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     assert_eq!(st, StatusCode::OK);
     assert_eq!(pb_list["playbooks"][0]["playbookId"], "pb-1");
 
+    db_reopen
+        .create_bot_workflow_definition(
+            &bot_id,
+            &json!({
+                "workflowId": "wf-gap",
+                "name": "Gap Approval",
+                "enabled": true,
+                "steps": [{
+                    "stepName": "approve",
+                    "kind": "ask_owner",
+                    "question": "Approve gap workflow?",
+                    "outputKey": "decision"
+                }]
+            }),
+        )
+        .expect("create wf1 def");
     let wf1 = db_reopen
-        .create_workflow_run(&bot_id, &json!({ "workflowId": "wf-gap", "stepCount": 1 }))
-        .expect("create wf1 run");
-    let wfr1 = wf1["workflowRunId"].as_str().expect("wfr1").to_string();
+        .start_bot_workflow_run(&bot_id, "wf-gap", &json!({}))
+        .expect("start wf1 run");
+    let wfr1 = wf1["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("wfr1")
+        .to_string();
+    let ho1_id = wf1["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("ho1")
+        .to_string();
     let wf2 = db_reopen
         .create_workflow_run(
             &bot_id,
@@ -693,18 +716,6 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         )
         .expect("create wf2 run");
     let wfr2 = wf2["workflowRunId"].as_str().expect("wfr2").to_string();
-
-    db_reopen
-        .with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO workflow_handoffs \
-                 (handoff_id, workflow_run_id, step_index, generation, kind, token_sha256, goal_json, deadline_at, state, created_at, updated_at) \
-                 VALUES ('ho-1', ?1, 0, 1, 'human', ?2, '{}', ?3, 'dispatched', ?4, ?4)",
-                params![wfr1, sha64, now_ms + 60_000, now_ms],
-            )?;
-            Ok(())
-        })
-        .expect("seed handoff");
 
     let (st, wf_list) = http_req(
         port,
@@ -725,13 +736,13 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(wf_steps["handoffs"][0]["handoffId"], "ho-1");
+    assert_eq!(wf_steps["handoffs"][0]["handoffId"], ho1_id);
 
     let (st, ho_done) = http_req(
         port,
         token,
         Method::POST,
-        &format!("/api/bots/workflows/{wfr1}/handoffs/ho-1/complete"),
+        &format!("/api/bots/workflows/{wfr1}/handoffs/{ho1_id}/complete"),
         Some(json!({ "output": { "approved": true } })),
     )
     .await;
@@ -1133,6 +1144,16 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-bytes";
     fs::write(qa_root.join("shots/after.png"), png_bytes).expect("write png");
     let png_sha = sha256_lower_hex(png_bytes);
+    let valid_build = json!({
+        "platform": "android",
+        "packageName": "com.example.gap",
+        "sourceCommitSha": "a".repeat(40),
+        "artifactSha256": "b".repeat(64),
+        "versionCode": 1,
+        "versionName": "1.0.0",
+        "buildVariant": "release",
+        "producer": "ci"
+    });
     let (st, qa_post) = http_req(
         port,
         token,
@@ -1141,12 +1162,17 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         Some(json!({
             "projectId": proj.id,
             "layer": "release_build",
+            "hostCli": "codex",
+            "build": valid_build,
             "artifacts": [{
                 "artifactId": "shot-after",
-                "kind": "screenshot",
+                "kind": "moru_screenshot_jpeg",
                 "mimeType": "image/png",
                 "relativePath": "shots/after.png",
-                "sha256": png_sha
+                "sha256": png_sha,
+                "sizeBytes": png_bytes.len(),
+                "capturedAt": "2026-12-22T04:30:00.000Z",
+                "humanExportApproved": false
             }]
         })),
     )
@@ -1172,11 +1198,17 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         Some(json!({
             "projectId": proj.id,
             "layer": "release_build",
+            "hostCli": "codex",
+            "build": valid_build,
             "artifacts": [{
                 "artifactId": "bad",
+                "kind": "moru_screenshot_jpeg",
                 "mimeType": "image/png",
                 "relativePath": "../../etc/passwd",
-                "sha256": png_sha
+                "sha256": png_sha,
+                "sizeBytes": png_bytes.len(),
+                "capturedAt": "2026-12-22T04:30:00.000Z",
+                "humanExportApproved": false
             }]
         })),
     )
@@ -1192,11 +1224,17 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         Some(json!({
             "projectId": proj.id,
             "layer": "release_build",
+            "hostCli": "codex",
+            "build": valid_build,
             "artifacts": [{
                 "artifactId": "abs",
+                "kind": "moru_screenshot_jpeg",
                 "mimeType": "image/png",
                 "relativePath": "/etc/passwd",
-                "sha256": png_sha
+                "sha256": png_sha,
+                "sizeBytes": png_bytes.len(),
+                "capturedAt": "2026-12-22T04:30:00.000Z",
+                "humanExportApproved": false
             }]
         })),
     )
@@ -1218,11 +1256,17 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
             Some(json!({
                 "projectId": proj.id,
                 "layer": "release_build",
+                "hostCli": "codex",
+                "build": valid_build,
                 "artifacts": [{
                     "artifactId": "sym",
+                    "kind": "moru_screenshot_jpeg",
                     "mimeType": "image/png",
                     "relativePath": "shots/escape-link.png",
-                    "sha256": png_sha
+                    "sha256": png_sha,
+                    "sizeBytes": png_bytes.len(),
+                    "capturedAt": "2026-12-22T04:30:00.000Z",
+                    "humanExportApproved": false
                 }]
             })),
         )
@@ -1239,10 +1283,16 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         Some(json!({
             "projectId": proj.id,
             "layer": "release_build",
+            "hostCli": "codex",
+            "build": valid_build,
             "artifacts": [{
                 "artifactId": "no-sha",
+                "kind": "moru_screenshot_jpeg",
                 "mimeType": "image/png",
-                "relativePath": "shots/after.png"
+                "relativePath": "shots/after.png",
+                "sizeBytes": png_bytes.len(),
+                "capturedAt": "2026-12-22T04:30:00.000Z",
+                "humanExportApproved": false
             }]
         })),
     )
@@ -1258,11 +1308,17 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         Some(json!({
             "projectId": proj.id,
             "layer": "release_build",
+            "hostCli": "codex",
+            "build": valid_build,
             "artifacts": [{
                 "artifactId": "wrong-sha",
+                "kind": "moru_screenshot_jpeg",
                 "mimeType": "image/png",
                 "relativePath": "shots/after.png",
-                "sha256": "0".repeat(64)
+                "sha256": "0".repeat(64),
+                "sizeBytes": png_bytes.len(),
+                "capturedAt": "2026-12-22T04:30:00.000Z",
+                "humanExportApproved": false
             }]
         })),
     )
@@ -1278,12 +1334,17 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         Some(json!({
             "projectId": proj.id,
             "layer": "release_build",
+            "hostCli": "codex",
+            "build": valid_build,
             "artifacts": [{
                 "artifactId": "bad-size",
+                "kind": "moru_screenshot_jpeg",
                 "mimeType": "image/png",
                 "relativePath": "shots/after.png",
                 "sha256": png_sha,
-                "sizeBytes": 99999
+                "sizeBytes": 99999,
+                "capturedAt": "2026-12-22T04:30:00.000Z",
+                "humanExportApproved": false
             }]
         })),
     )
@@ -1299,6 +1360,8 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         Some(json!({
             "projectId": proj.id,
             "layer": "release_build",
+            "hostCli": "codex",
+            "build": valid_build,
             "artifacts": "not-an-array"
         })),
     )

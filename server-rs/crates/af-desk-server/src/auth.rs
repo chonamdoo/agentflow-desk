@@ -116,7 +116,7 @@ impl AuthConfig {
         format!("http://{}:{}", self.ui_host, self.port)
     }
 
-    pub fn ui_launch_url(&self) -> String {
+    pub(crate) fn ui_launch_url(&self) -> String {
         format!(
             "{}/?token={}",
             self.ui_base_url(),

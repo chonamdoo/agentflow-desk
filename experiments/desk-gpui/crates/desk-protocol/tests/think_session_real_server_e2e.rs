@@ -444,6 +444,34 @@ async fn wait_for_completed_turn(
     }
 }
 
+async fn wait_for_latest_turn_terminal(
+    client: &DeskClient,
+    session_id: &str,
+    min_turns: usize,
+) -> desk_protocol::SessionSnapshot {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let snap = client
+            .get_session_snapshot(session_id, None)
+            .await
+            .expect("get_session_snapshot");
+        if snap.turns.len() >= min_turns
+            && matches!(snap.session.status, desk_protocol::SessionStatus::Idle)
+            && snap
+                .turns
+                .last()
+                .is_some_and(|t| t.status != TurnStatus::Running)
+        {
+            return snap;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for terminal turn >= {min_turns} on {session_id}: {snap:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
 fn read_call_log(root: &Path, call_index: usize) -> String {
     let path = root.join(format!("logs/call-{call_index}.log"));
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -673,8 +701,65 @@ async fn think_session_real_server_subprocesses_deliver_instructions_reload_and_
         | StartSessionOutcome::Joined { session_id } => session_id,
         other => panic!("unexpected StartSessionOutcome: {other:?}"),
     };
-    let snap_fo = wait_for_completed_turn(&client2, &sid_fo).await;
+    let snap_fo_failed = wait_for_latest_turn_terminal(&client2, &sid_fo, 1).await;
+    assert_eq!(snap_fo_failed.session.session_mode.as_deref(), Some("doc"));
+    assert_eq!(snap_fo_failed.session.account_id.as_deref(), Some("acc-c1"));
+    let failed_turn = snap_fo_failed
+        .turns
+        .last()
+        .expect("usage limit turn exists");
+    assert_eq!(
+        failed_turn.status,
+        TurnStatus::Failed,
+        "expected failed turn without auto-failover: {snap_fo_failed:?}"
+    );
+    assert_eq!(
+        failed_turn.error.as_ref().and_then(|e| e.code.as_deref()),
+        Some("usage_limit_reached"),
+        "expected usage_limit_reached error code: {failed_turn:?}"
+    );
+
+    let call2 = read_call_log(&probe_root, 2);
+    assert!(call2.contains("acc-c1"), "call2={call2}");
+    assert!(
+        !probe_root.join("logs/call-3.log").exists(),
+        "automatic failover must not invoke acc-c2"
+    );
+
+    let (sw_st, sw_body) = send_request(
+        &http,
+        srv2.port(),
+        reqwest::Method::POST,
+        &format!("/api/sessions/{sid_fo}/switch-account"),
+        Some(&json!({ "accountId": "acc-c2" })),
+    )
+    .await;
+    assert_eq!(sw_st, StatusCode::OK, "switch-account failed: {sw_body}");
+    assert_eq!(sw_body["accountId"], json!("acc-c2"));
+    assert_eq!(sw_body["autoSwitchOnLimit"], json!(false));
+
+    let (msg_st, msg_body) = send_request(
+        &http,
+        srv2.port(),
+        reqwest::Method::POST,
+        &format!("/api/sessions/{sid_fo}/messages"),
+        Some(&json!({ "text": "Continue architecture brief on backup account" })),
+    )
+    .await;
+    assert_eq!(
+        msg_st,
+        StatusCode::OK,
+        "manual follow-up failed: {msg_body}"
+    );
+
+    let snap_fo = wait_for_latest_turn_terminal(&client2, &sid_fo, 2).await;
     assert_eq!(snap_fo.session.session_mode.as_deref(), Some("doc"));
+    assert_eq!(snap_fo.session.account_id.as_deref(), Some("acc-c2"));
+    assert_eq!(
+        snap_fo.turns.last().map(|t| t.status),
+        Some(TurnStatus::Completed),
+        "manual follow-up turn did not complete: {snap_fo:?}"
+    );
     assert!(snap_fo.items.iter().any(|rec| {
         matches!(
             &rec.item,
@@ -682,9 +767,7 @@ async fn think_session_real_server_subprocesses_deliver_instructions_reload_and_
         )
     }));
 
-    let call2 = read_call_log(&probe_root, 2);
     let call3 = read_call_log(&probe_root, 3);
-    assert!(call2.contains("acc-c1"), "call2={call2}");
     assert!(call3.contains("acc-c2"), "call3={call3}");
     for log in [&call2, &call3] {
         assert!(log.contains("MCP_SEEN=0"), "log={log}");

@@ -7,7 +7,6 @@ use std::time::Duration;
 use af_desk_db::{DbError, DeskDb, PmSwarmSlice, SliceState, slice_ref_for_plan};
 use serde::Serialize;
 
-use crate::config::{AFDESK_HOME_ENV_VAR, resolve_user_home_resolution};
 use crate::features::af_cli::attach_plan::{BoardSnapshot, parse_all_board_snapshot};
 use crate::features::af_cli::cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
 use crate::routes_batch1::run_db;
@@ -41,25 +40,6 @@ impl AfBoardRunWorktrees {
     pub fn new(home_dir: PathBuf) -> Self {
         Self { home_dir }
     }
-
-    /// Builds a resolver from `AFDESK_HOME` or `~/.agentflow-desk`.
-    pub fn from_environment() -> Self {
-        Self::new(default_af_home_dir())
-    }
-}
-
-fn default_af_home_dir() -> PathBuf {
-    if let Ok(value) = std::env::var(AFDESK_HOME_ENV_VAR) {
-        let trimmed = value.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    resolve_user_home_resolution()
-        .dirs
-        .first()
-        .map(|home| home.join(".agentflow-desk"))
-        .unwrap_or_else(|| PathBuf::from(".agentflow-desk"))
 }
 
 impl RunWorktreeResolver for AfBoardRunWorktrees {
@@ -350,17 +330,8 @@ fn join_degraded(degraded: BTreeSet<String>) -> Option<String> {
     }
 }
 
-/// Computes scope drift and runtime conflicts for a project using the `af` board to resolve run worktrees.
-pub async fn compute_project_scope_status(
-    db: &Arc<DeskDb>,
-    project_id: &str,
-    project_root: &Path,
-) -> Result<ProjectScopeStatus, DbError> {
-    let resolver = AfBoardRunWorktrees::from_environment();
-    compute_project_scope_status_with(db, project_id, project_root, &resolver).await
-}
-
 /// Same as `compute_project_scope_status` with an explicit worktree resolver.
+#[cfg(test)]
 pub async fn compute_project_scope_status_with(
     db: &Arc<DeskDb>,
     project_id: &str,

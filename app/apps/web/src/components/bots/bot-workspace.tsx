@@ -2,6 +2,7 @@ import {
   BOT_BROWSER_INTERACT_CAPABILITY,
   BOT_BROWSER_READ_CAPABILITY,
   type BotRealtimeEvent,
+  type BotResultChecklistResponse,
   isBotEnvelope,
   type MaterialRef,
   type PatchBotResultChecklistItemRequest,
@@ -92,6 +93,10 @@ import {
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { isViewOnlyReason, VIEW_ONLY_CHANGE_REASON, VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
+import {
+  useBotConversationStopLocked,
+  useBotConversationStopStore,
+} from "@/stores/bot-conversation-stop";
 import { type BotDraftHandle, useBotDraftStore } from "@/stores/bot-drafts";
 import { type ComposerAttachment, newSessionDraftKey, useComposerStore } from "@/stores/composer";
 import {
@@ -214,6 +219,64 @@ export type BotInspectorTab = "overview" | "permissions" | "history";
 const fallbackChecklistQueryClient = new QueryClient({
   defaultOptions: { queries: { retry: false } },
 });
+
+type ChecklistFailure = Extract<BotResultChecklistResult, { readonly ok: false }>;
+
+interface ChecklistToggle {
+  readonly stateKey: string;
+  readonly itemId: string;
+  readonly checked: boolean;
+  readonly failure: ChecklistFailure | null;
+}
+
+interface ChecklistServerState {
+  readonly checklist: BotResultChecklistResponse | null;
+  readonly failure: ChecklistFailure | null;
+}
+
+let nextChecklistScope = 0;
+
+const botResultChecklistKey = (scope: number, botId: string, blockId: string) =>
+  ["bot-result-checklist", scope, botId, blockId] as const;
+
+const isUncertainFailure = ({ statusCode }: ChecklistFailure) =>
+  statusCode === undefined || statusCode >= 500;
+
+function withoutConfirmedToggles(
+  toggles: readonly ChecklistToggle[],
+  stateKey: string,
+  checklist: BotResultChecklistResponse | null | undefined,
+): readonly ChecklistToggle[] {
+  const checkedByItem = new Map(checklist?.items.map((item) => [item.itemId, item.checked]));
+  const remaining = toggles.filter(
+    (toggle) =>
+      toggle.stateKey !== stateKey ||
+      !toggle.failure ||
+      !isUncertainFailure(toggle.failure) ||
+      checkedByItem.get(toggle.itemId) !== toggle.checked,
+  );
+  return remaining.length === toggles.length ? toggles : remaining;
+}
+
+function mergeSavedChecklist(
+  current: BotResultChecklistResponse | null | undefined,
+  saved: BotResultChecklistResponse,
+  savedItemId: string,
+): BotResultChecklistResponse {
+  if (!current) return saved;
+  const itemsById = new Map(current.items.map((item) => [item.itemId, item]));
+  for (const item of saved.items) {
+    const known = itemsById.get(item.itemId);
+    if (
+      !known ||
+      item.itemId === savedItemId ||
+      Date.parse(item.updatedAt) > Date.parse(known.updatedAt)
+    ) {
+      itemsById.set(item.itemId, item);
+    }
+  }
+  return { ...saved, items: [...itemsById.values()] };
+}
 
 export interface LiveComputerFrame {
   readonly seq?: number;
@@ -405,6 +468,7 @@ export interface BotWorkspaceProps {
   liveComputerFrame?: LiveComputerFrame | null;
   liveComputerConnected?: boolean;
   onToggleBotState?: (botId: string, nextState: "active" | "paused") => void;
+  readonly onStopBotConversation?: (botId: string, conversationId: string) => Promise<boolean>;
   onDeleteBot?: (botId: string) => void;
   readonly focusBotTrigger?: number;
   readonly botRuns?: readonly BotRunSummaryRow[];
@@ -415,6 +479,7 @@ export interface BotWorkspaceProps {
   readonly onFindBotMessage?: FindBotMessage;
   readonly streamingChatMessage?: {
     readonly messageId: string;
+    readonly conversationId?: string;
     readonly content: string;
     readonly startedAt?: number;
   } | null;
@@ -1270,6 +1335,7 @@ export function BotWorkspace({
   liveComputerFrame,
   liveComputerConnected,
   onToggleBotState,
+  onStopBotConversation,
   onDeleteBot,
   focusBotTrigger,
   botRuns = [],
@@ -2044,16 +2110,82 @@ export function BotWorkspace({
     return [...botMessages].sort(compareBotChatMessages);
   }, [botMessages]);
 
-  const activeBotConversationId = chronologicalMessages.at(-1)?.conversationId || null;
+  const activeBotConversationId =
+    activeConversationId?.trim() || chronologicalMessages.at(-1)?.conversationId?.trim() || null;
+  const streamConversationId = streamingChatMessage?.conversationId?.trim() || null;
+  const scopedStreamingChatMessage =
+    streamingChatMessage &&
+    (!activeBotConversationId ||
+      !streamConversationId ||
+      streamConversationId === activeBotConversationId)
+      ? streamingChatMessage
+      : null;
   const lastFinishedAnswerId = chronologicalMessages.findLast(
     (message) => message.role === "assistant" && isBotChatRowTerminal(message),
   )?.messageId;
 
   const liveBotProgress = useBotChatProgress(
     activeBot?.botId ?? null,
-    activeBotConversationId,
+    activeBotConversationId ?? streamConversationId,
     chronologicalMessages,
   );
+
+  const stopConversationId =
+    liveBotProgress?.conversationId?.trim() ||
+    scopedStreamingChatMessage?.conversationId?.trim() ||
+    activeBotConversationId ||
+    null;
+  const activeBotIdForStop = activeBot?.botId ?? null;
+  const activeBotStopMessageId =
+    liveBotProgress?.messageId?.trim() || scopedStreamingChatMessage?.messageId?.trim() || null;
+  const hasActiveBotAnswer = Boolean(scopedStreamingChatMessage || liveBotProgress || runBusy);
+  const botStopPending = useBotConversationStopLocked(
+    activeBotIdForStop,
+    stopConversationId,
+    activeBotStopMessageId,
+  );
+
+  useLayoutEffect(() => {
+    if (activeRoom || !activeBotIdForStop || !stopConversationId) return;
+    useBotConversationStopStore
+      .getState()
+      .reconcileTranscript(activeBotIdForStop, stopConversationId, chronologicalMessages);
+  }, [activeBotIdForStop, activeRoom, chronologicalMessages, stopConversationId]);
+
+  const handleStopActiveBotAnswer = useMemo<(() => void) | undefined>(() => {
+    if (!activeBotIdForStop) return undefined;
+    if (stopConversationId && onStopBotConversation) {
+      return () => {
+        if (useConnectionStore.getState().viewOnly) return;
+        useBotConversationStopStore
+          .getState()
+          .requestStop(activeBotIdForStop, stopConversationId, activeBotStopMessageId, async () => {
+            try {
+              return (await onStopBotConversation(activeBotIdForStop, stopConversationId)) === true;
+            } catch {
+              toast.error("답변을 멈추지 못했습니다.");
+              return false;
+            }
+          });
+      };
+    }
+    if ((!onStopBotConversation || (!stopConversationId && runBusy)) && onToggleBotState) {
+      return () => {
+        if (useConnectionStore.getState().viewOnly) return;
+        onToggleBotState(activeBotIdForStop, "paused");
+      };
+    }
+    return undefined;
+  }, [
+    activeBotIdForStop,
+    activeBotStopMessageId,
+    onStopBotConversation,
+    onToggleBotState,
+    runBusy,
+    stopConversationId,
+  ]);
+  const canShowBotStop =
+    hasActiveBotAnswer && !runPrompt.trim() && !hasBotFiles && Boolean(handleStopActiveBotAnswer);
 
   const normalizedGenUiBlocks = useMemo(() => {
     return genUiBlocks
@@ -2069,14 +2201,12 @@ export function BotWorkspace({
 
   type ChecklistBlockState = {
     readonly items: Record<string, boolean>;
-    readonly conversationId: string | null;
     readonly readOnly: boolean;
     readonly pendingItemId: string | null;
     readonly error: { readonly code?: string; readonly message: string } | null;
   };
-  const [checklistOverrideByKey, setChecklistOverrideByKey] = useState<
-    Record<string, ChecklistBlockState>
-  >({});
+  const [checklistScope] = useState(() => nextChecklistScope++);
+  const [checklistToggles, setChecklistToggles] = useState<readonly ChecklistToggle[]>([]);
   const [botMaterialBlocked, setBotMaterialBlocked] = useState<BlockedMaterialSend | null>(null);
   const [roomMaterialBlocked, setRoomMaterialBlocked] = useState<BlockedMaterialSend | null>(null);
   const botMaterialRefRef = useRef(botMaterialRef);
@@ -2096,156 +2226,135 @@ export function BotWorkspace({
   const checklistQueries = useQueries(
     {
       queries: toggleBlockIds.map((blockId) => ({
-        queryKey: ["bot-result-checklist", activeBot?.botId ?? "", blockId, disconnected ? 0 : 1],
+        queryKey: botResultChecklistKey(checklistScope, activeBot?.botId ?? "", blockId),
         enabled: Boolean(
           ambientQueryClient && activeBot && resultChecklistsSupported && !disconnected,
         ),
         staleTime: 0,
-        gcTime: 0,
         retry: false,
         networkMode: "always" as const,
-        queryFn: ({ signal }: { signal: AbortSignal }) =>
-          checklistLoader(activeBot?.botId ?? "", blockId, signal),
+        queryFn: async ({ signal }: { signal: AbortSignal }): Promise<ChecklistServerState> => {
+          const botId = activeBot?.botId ?? "";
+          const result = await checklistLoader(botId, blockId, signal);
+          if (result.ok) {
+            if (!signal.aborted) {
+              setChecklistToggles((toggles) =>
+                withoutConfirmedToggles(toggles, `${botId}:${blockId}`, result.checklist),
+              );
+            }
+            return { checklist: result.checklist, failure: null };
+          }
+          if (result.statusCode === 404) return { checklist: null, failure: null };
+          const known = checklistQueryClient.getQueryData<ChecklistServerState>(
+            botResultChecklistKey(checklistScope, botId, blockId),
+          );
+          return { checklist: known?.checklist ?? null, failure: result };
+        },
       })),
     },
     checklistQueryClient,
   );
 
   const checklistStateByKey = useMemo(() => {
-    const out: Record<string, ChecklistBlockState> = { ...checklistOverrideByKey };
+    const out: Record<string, ChecklistBlockState> = {};
     if (!activeBot || !resultChecklistsSupported) return out;
     toggleBlockIds.forEach((blockId, index) => {
       const stateKey = `${activeBot.botId}:${blockId}`;
-      if (out[stateKey]) return;
-      const result = checklistQueries[index]?.data;
-      if (!result) return;
-      if (result.ok) {
-        const itemMap: Record<string, boolean> = {};
-        for (const item of result.checklist.items) {
-          itemMap[item.itemId] = item.checked;
-        }
-        out[stateKey] = {
-          items: itemMap,
-          conversationId: result.checklist.conversationId,
-          readOnly: false,
-          pendingItemId: null,
-          error: null,
-        };
-        return;
+      const server = checklistQueries[index]?.data;
+      const toggles = checklistToggles.filter((toggle) => toggle.stateKey === stateKey);
+      const pending = toggles.filter((toggle) => !toggle.failure);
+      const items: Record<string, boolean> = {};
+      for (const item of [...(server?.checklist?.items ?? []), ...pending]) {
+        items[item.itemId] = item.checked;
       }
-      if (result.statusCode === 404) return;
-      const formatted = formatChecklistErrorMessage(lang, result.code, result.statusCode);
+      const notices = [server, ...toggles].flatMap((source) => {
+        if (!source?.failure) return [];
+        const { code, statusCode } = source.failure;
+        return [{ code, ...formatChecklistErrorMessage(lang, code, statusCode) }];
+      });
+      const notice = notices.findLast(({ readOnly }) => readOnly) ?? notices.at(-1) ?? null;
       out[stateKey] = {
-        items: {},
-        conversationId: activeConversationId,
-        readOnly: formatted.readOnly,
-        pendingItemId: null,
-        error: { code: result.code, message: formatted.message },
+        items,
+        readOnly: notice?.readOnly ?? false,
+        pendingItemId: pending.at(-1)?.itemId ?? null,
+        error: notice,
       };
     });
     return out;
   }, [
     activeBot,
-    activeConversationId,
-    checklistOverrideByKey,
     checklistQueries,
+    checklistToggles,
     lang,
     resultChecklistsSupported,
     toggleBlockIds,
   ]);
-  const checklistStateRef = useRef(checklistStateByKey);
-  checklistStateRef.current = checklistStateByKey;
-  const checklistSeqRef = useRef(0);
-  const checklistItemSeqRef = useRef<Record<string, number>>({});
-  const checklistPendingItemsRef = useRef<Record<string, Set<string>>>({});
+  const checklistRequestByItemRef = useRef(new Map<string, Promise<void>>());
+  const checklistWritesRef = useRef(Promise.resolve());
 
   const handleToggleChecklistItem = useCallback(
     async (botId: string, blockId: string, itemId: string, nextChecked: boolean) => {
       if (!resultChecklistsSupported) return;
       const stateKey = `${botId}:${blockId}`;
       const itemKey = `${stateKey}:${itemId}`;
-      const reqSeq = ++checklistSeqRef.current;
-      checklistItemSeqRef.current[itemKey] = reqSeq;
-      let pendingSet = checklistPendingItemsRef.current[stateKey];
-      if (!pendingSet) {
-        pendingSet = new Set<string>();
-        checklistPendingItemsRef.current[stateKey] = pendingSet;
-      }
-      pendingSet.add(itemId);
-      const prevBlock = checklistStateRef.current[stateKey];
-      const baseItems = prevBlock?.items ?? {};
-      const prevChecked = baseItems[itemId] ?? !nextChecked;
-      const effectiveConversationId =
-        prevBlock?.conversationId ?? activeConversationId ?? undefined;
-      setChecklistOverrideByKey((prev) => ({
-        ...prev,
-        [stateKey]: {
-          items: { ...baseItems, ...(prev[stateKey]?.items ?? {}), [itemId]: nextChecked },
-          conversationId:
-            prev[stateKey]?.conversationId ?? prevBlock?.conversationId ?? activeConversationId,
-          readOnly: prev[stateKey]?.readOnly ?? prevBlock?.readOnly ?? false,
-          pendingItemId: itemId,
-          error: null,
-        },
-      }));
+      const queryKey = botResultChecklistKey(checklistScope, botId, blockId);
+      const known = checklistQueryClient.getQueryData<ChecklistServerState>(queryKey);
+      const conversationId = known?.checklist?.conversationId ?? activeConversationId;
+      const toggle: ChecklistToggle = { stateKey, itemId, checked: nextChecked, failure: null };
+      setChecklistToggles((toggles) => [
+        ...toggles.filter((other) => other.stateKey !== stateKey || other.itemId !== itemId),
+        toggle,
+      ]);
       const patcher = onToggleResultChecklistItem ?? patchBotResultChecklistItem;
-      const result = await patcher(botId, blockId, itemId, {
-        checked: nextChecked,
-        ...(effectiveConversationId ? { conversationId: effectiveConversationId } : {}),
-      });
-      const isLatestForItem = checklistItemSeqRef.current[itemKey] === reqSeq;
-      if (isLatestForItem) {
-        pendingSet.delete(itemId);
-      }
-      const nextPendingItemId = pendingSet.size > 0 ? (Array.from(pendingSet)[0] ?? null) : null;
-      if (result.ok) {
-        setChecklistOverrideByKey((prev) => {
-          const mergedItems: Record<string, boolean> = {
-            ...baseItems,
-            ...(prev[stateKey]?.items ?? {}),
-          };
-          for (const item of result.checklist.items) {
-            const otherKey = `${stateKey}:${item.itemId}`;
-            const otherSeq = checklistItemSeqRef.current[otherKey] ?? 0;
-            if (item.itemId === itemId) {
-              if (isLatestForItem) {
-                mergedItems[item.itemId] = item.checked;
-              }
-            } else if (!pendingSet.has(item.itemId) && otherSeq <= reqSeq) {
-              mergedItems[item.itemId] = item.checked;
-            }
-          }
-          return {
-            ...prev,
-            [stateKey]: {
-              items: mergedItems,
-              conversationId: result.checklist.conversationId,
-              readOnly: false,
-              pendingItemId: nextPendingItemId,
-              error: prev[stateKey]?.error ?? null,
-            },
-          };
+      const send = async (): Promise<BotResultChecklistResult> => {
+        try {
+          return await patcher(botId, blockId, itemId, {
+            checked: nextChecked,
+            ...(conversationId ? { conversationId } : {}),
+          });
+        } catch {
+          return { ok: false, error: "Failed to save checklist item" };
+        }
+      };
+      const settle = async (result: BotResultChecklistResult) => {
+        const hadOutdatedRead = checklistQueryClient.isFetching({ queryKey }) > 0;
+        await checklistQueryClient.cancelQueries({ queryKey }, { revert: false });
+        if (result.ok) {
+          const saved = result.checklist;
+          checklistQueryClient.setQueryData<ChecklistServerState>(queryKey, (current) => ({
+            checklist: mergeSavedChecklist(current?.checklist, saved, itemId),
+            failure: current?.failure ?? null,
+          }));
+        }
+        const server = checklistQueryClient.getQueryData<ChecklistServerState>(queryKey);
+        setChecklistToggles((toggles) => {
+          const others = toggles.filter((other) => other !== toggle);
+          if (result.ok) return withoutConfirmedToggles(others, stateKey, server?.checklist);
+          return others.length < toggles.length
+            ? [...others, { ...toggle, failure: result }]
+            : toggles;
         });
-        return;
-      }
-      if (!isLatestForItem) {
-        return;
-      }
-      const formatted = formatChecklistErrorMessage(lang, result.code, result.statusCode);
-      setChecklistOverrideByKey((prev) => ({
-        ...prev,
-        [stateKey]: {
-          items: { ...baseItems, ...(prev[stateKey]?.items ?? {}), [itemId]: prevChecked },
-          conversationId:
-            prev[stateKey]?.conversationId ?? prevBlock?.conversationId ?? activeConversationId,
-          readOnly:
-            formatted.readOnly || (prev[stateKey]?.readOnly ?? prevBlock?.readOnly ?? false),
-          pendingItemId: nextPendingItemId,
-          error: { code: result.code, message: formatted.message },
-        },
-      }));
+        if (!result.ok || hadOutdatedRead || server?.failure) {
+          void checklistQueryClient.invalidateQueries({ queryKey });
+        }
+      };
+      const requests = checklistRequestByItemRef.current;
+      const earlierRequest = requests.get(itemKey);
+      const request = (earlierRequest ? earlierRequest.then(send) : send()).then((result) => {
+        checklistWritesRef.current = checklistWritesRef.current.then(() => settle(result));
+        return checklistWritesRef.current;
+      });
+      requests.set(itemKey, request);
+      await request;
+      if (requests.get(itemKey) === request) requests.delete(itemKey);
     },
-    [activeConversationId, lang, onToggleResultChecklistItem, resultChecklistsSupported],
+    [
+      activeConversationId,
+      checklistQueryClient,
+      checklistScope,
+      onToggleResultChecklistItem,
+      resultChecklistsSupported,
+    ],
   );
 
   const selectBot = (botId: string) => {
@@ -4413,18 +4522,20 @@ export function BotWorkspace({
                           );
                         })
                       : null}
-                    {streamingChatMessage ? (
+                    {scopedStreamingChatMessage ? (
                       <li
-                        key={`streaming-${streamingChatMessage.messageId}`}
+                        key={`streaming-${scopedStreamingChatMessage.messageId}`}
                         data-testid="bot-chat-streaming"
                         data-progress-phase={liveBotProgress?.phase ?? "streaming"}
                         className="flex flex-col"
                       >
                         <WorkingCard
                           bot={{ id: activeBot.botId, name: activeBot.name }}
-                          stage={streamingChatMessage.content.length > 0 ? "writing" : "thinking"}
+                          stage={
+                            scopedStreamingChatMessage.content.length > 0 ? "writing" : "thinking"
+                          }
                           startedAt={
-                            streamingChatMessage.startedAt ??
+                            scopedStreamingChatMessage.startedAt ??
                             liveBotProgress?.startedAt ??
                             streamFallbackStartedAt ??
                             runBusyStartedAt ??
@@ -4432,7 +4543,7 @@ export function BotWorkspace({
                           }
                           lastActivityAt={liveBotProgress?.updatedAt}
                           liveText={liveBotProgress?.label}
-                          streamingText={streamingChatMessage.content}
+                          streamingText={scopedStreamingChatMessage.content}
                           testId="bot-chat-streaming-card"
                         />
                       </li>
@@ -4755,12 +4866,11 @@ export function BotWorkspace({
                     store.writeDraft(activeHandle, text, text.length);
                     return true;
                   }}
-                  busy={Boolean(streamingChatMessage) || runBusy}
+                  busy={hasActiveBotAnswer}
                   stopWork={
-                    onToggleBotState && !viewOnly
-                      ? () => onToggleBotState(activeBot.botId, "paused")
-                      : undefined
+                    !viewOnly && handleStopActiveBotAnswer ? handleStopActiveBotAnswer : undefined
                   }
+                  stopping={botStopPending}
                   onVoiceSend={
                     !directSendDisabled && activeBot.status !== "paused"
                       ? () => runPromptRef.current?.form?.requestSubmit()
@@ -4990,16 +5100,13 @@ export function BotWorkspace({
                         </div>
                         <div className="message-send">
                           {voice.button}
-                          {(Boolean(streamingChatMessage) || runBusy) &&
-                          !runPrompt.trim() &&
-                          !hasBotFiles &&
-                          onToggleBotState ? (
+                          {canShowBotStop ? (
                             <button
                               type="button"
                               data-testid="bot-run-stop-btn"
-                              disabled={viewOnly}
+                              disabled={viewOnly || botStopPending}
                               aria-label="답변 멈추기"
-                              onClick={() => onToggleBotState(activeBot.botId, "paused")}
+                              onClick={handleStopActiveBotAnswer}
                               data-composer-stop=""
                               className="ds-press"
                             >

@@ -80,6 +80,7 @@ impl TurnOrderRegistry {
         Ok((value, ticket))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn queue_snapshot(&self, conversation_id: &str) -> Vec<i64> {
         let guard = self.lock_inner();
         guard
@@ -111,10 +112,6 @@ impl TurnTicket {
 
     pub fn assistant_message_id(&self) -> &str {
         &self.assistant_message_id
-    }
-
-    pub fn is_terminal_committed(&self) -> bool {
-        self.terminal_committed.load(Ordering::Acquire)
     }
 
     pub fn attach_realtime(&self, realtime: Arc<Batch4State>) {

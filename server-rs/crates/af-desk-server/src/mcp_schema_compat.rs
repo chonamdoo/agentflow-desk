@@ -202,11 +202,6 @@ fn sanitize_schema_node(node: &mut Value) {
     }
 }
 
-/// Performs Class B runtime pre-flight validation on a candidate external MCP install before turn launch.
-pub fn preflight_external_mcp_server(input: &ExternalMcpPreflightInput<'_>) -> Result<(), String> {
-    preflight_external_mcp_server_with_class_b_off(input, is_class_b_off())
-}
-
 /// Performs Class B runtime pre-flight validation with an explicit Class B off toggle.
 pub fn preflight_external_mcp_server_with_class_b_off(
     input: &ExternalMcpPreflightInput<'_>,

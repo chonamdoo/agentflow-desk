@@ -2550,7 +2550,7 @@ async fn commit_drop_receipt_conflict_409_and_non_idempotent_bot_single_row() {
         .request(Method::POST, "/api/bots", Some(bot_body))
         .await
         .expect("retry POST /api/bots");
-    assert_eq!(bot_retry_st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(bot_retry_st, StatusCode::CONFLICT);
     assert_eq!(
         count_sqlite_rows(
             &sb.db_path(),
@@ -3565,75 +3565,121 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
 
     let dup_seq = vec![
         JourneyCommand::CreateBot {
-            slug: "cli-dup-500".into(),
+            slug: "cli-dup-409".into(),
             display_name: format!("{private_body} dup {canary}"),
             actor: ModelActor::Owner,
         },
         JourneyCommand::CreateBot {
-            slug: "cli-dup-500".into(),
+            slug: "cli-dup-409".into(),
             display_name: format!("{private_body} dup {canary}"),
             actor: ModelActor::Owner,
         },
     ];
-    let af_journey_runner::state_model::RunOutcome::Mismatch(dup_init) =
+    let dup_enforced = run_sequence_against_real_server(
+        &dup_seq,
+        Surface::Web,
+        &build_a,
+        true,
+        GuardControl::Enforced,
+        &paths,
+    )
+    .await;
+    assert!(
+        matches!(
+            dup_enforced,
+            af_journey_runner::state_model::RunOutcome::Pass { .. }
+        ),
+        "duplicate POST /api/bots must return 409 Conflict under enforced guard: {dup_enforced:?}"
+    );
+
+    let cli_pid_log = dir.join("cli-replay-proxy-pids.log");
+    let buggy_cli_bin = compile_wire_fault_server_proxy(
+        &dir,
+        "cli-replay-buggy-proxy",
+        &paths.server_bin,
+        &cli_pid_log,
+        None,
+    );
+    let mut paths_buggy = paths.clone();
+    paths_buggy.server_bin = buggy_cli_bin;
+    let build_buggy =
+        RuntimeBuildContext::from_runtime(&paths_buggy, None, None).expect("buggy build");
+    let repro_seq = vec![
+        JourneyCommand::CreateBot {
+            slug: "cli-repro-bot".into(),
+            display_name: format!("{private_body} repro {canary}"),
+            actor: ModelActor::Owner,
+        },
+        JourneyCommand::UpdateTone {
+            preset: "concise".into(),
+            actor: ModelActor::MobileReadonly,
+        },
+    ];
+    let af_journey_runner::state_model::RunOutcome::Mismatch(repro_init) =
         run_sequence_against_real_server(
-            &dup_seq,
+            &repro_seq,
             Surface::Web,
-            &build_a,
+            &build_buggy,
             true,
             GuardControl::Enforced,
-            &paths,
+            &paths_buggy,
         )
         .await
     else {
-        panic!("expected 500 mismatch on duplicate bot");
+        cleanup_logged_pids(&cli_pid_log);
+        panic!("expected readonly mutation mismatch on wire-fault proxy");
     };
-    let dup_shrink = af_journey_runner::state_model::ShrinkResult {
-        original: dup_seq.clone(),
-        minimal: dup_seq,
-        initial_mismatch: (*dup_init).clone(),
-        minimal_mismatch: *dup_init,
+    assert_eq!(repro_init.code, "READONLY_MUTATION_ALLOWED");
+    let repro_shrink = af_journey_runner::state_model::ShrinkResult {
+        original: repro_seq.clone(),
+        minimal: repro_seq,
+        initial_mismatch: (*repro_init).clone(),
+        minimal_mismatch: *repro_init,
         shrink_attempts: 1,
     };
-    let dup_prov = ExecutionProvenance {
+    let repro_prov = ExecutionProvenance {
         authority: EvidenceAuthority::ClassARunner,
         client_kind: ClientExecutionKind::ServerApiContractOnly,
-        server_version: dup_shrink.minimal_mismatch.server_version.clone(),
-        server_bin_sha256: build_a.server.server_bin_sha256.clone(),
-        runner_bin_sha256: build_a.run_metadata.runner_bin_sha256.clone(),
+        server_version: repro_shrink.minimal_mismatch.server_version.clone(),
+        server_bin_sha256: build_buggy.server.server_bin_sha256.clone(),
+        runner_bin_sha256: build_buggy.run_metadata.runner_bin_sha256.clone(),
         key_id: None,
     };
-    let dup_cfg = GeneratorConfig {
+    let repro_cfg = GeneratorConfig {
         seed: 0x856,
         surface: Surface::Web,
         provider: ModelProvider::Claude,
         length: 2,
-        build: build_a.clone(),
+        build: build_buggy.clone(),
         class_b_off: true,
     };
-    let dup_artifact =
-        CounterexampleArtifact::from_shrink_signed(&dup_cfg, &dup_shrink, dup_prov, &key_a)
-            .expect("dup art");
-    let dup_saved = dup_artifact.save_to_dir(&dir).expect("save dup");
-    let dup_file_text = fs::read_to_string(&dup_saved).expect("read dup");
-    assert!(!dup_file_text.contains(&canary), "canary in dup artifact");
+    let repro_artifact =
+        CounterexampleArtifact::from_shrink_signed(&repro_cfg, &repro_shrink, repro_prov, &key_a)
+            .expect("repro art");
+    let repro_saved = repro_artifact.save_to_dir(&dir).expect("save repro");
+    let repro_file_text = fs::read_to_string(&repro_saved).expect("read repro");
     assert!(
-        !dup_file_text.contains(private_body),
-        "private body in dup artifact"
+        !repro_file_text.contains(&canary),
+        "canary in repro artifact"
     );
-    assert_no_signing_secret_leak("dup artifact", &dup_file_text, secret_a);
+    assert!(
+        !repro_file_text.contains(private_body),
+        "private body in repro artifact"
+    );
+    assert_no_signing_secret_leak("repro artifact", &repro_file_text, secret_a);
 
     let replay_reproduced = Command::new(&paths.runner_bin)
         .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
         .env(PROVENANCE_KEY_ID_ENV, key_id_a)
         .args(["state-model", "--replay"])
-        .arg(&dup_saved)
+        .arg(&repro_saved)
         .args(["--class-b-off", "--server-bin"])
-        .arg(&paths.server_bin)
+        .arg(&paths_buggy.server_bin)
         .arg("--migrations-dir")
         .arg(&paths.migrations_dir)
         .output()
         .expect("replay reproduced cli");
+    cleanup_logged_pids(&cli_pid_log);
     let rep_stdout = String::from_utf8_lossy(&replay_reproduced.stdout);
     let rep_stderr = String::from_utf8_lossy(&replay_reproduced.stderr);
     assert_eq!(

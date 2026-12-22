@@ -222,6 +222,373 @@ impl ParsedCron {
         }
         out
     }
+
+    pub fn latest_in_range(&self, start_ms: i64, end_ms: i64, offset: FixedOffset) -> Option<i64> {
+        if end_ms < start_ms {
+            return None;
+        }
+        let start_utc = DateTime::from_timestamp_millis(start_ms)?;
+        let end_utc = DateTime::from_timestamp_millis(end_ms)?;
+        let start_naive = start_utc.with_timezone(&offset).naive_local();
+        let mut cur_naive = end_utc
+            .with_timezone(&offset)
+            .naive_local()
+            .with_second(0)?
+            .with_nanosecond(0)?;
+        let mut steps = 0usize;
+        while cur_naive >= start_naive && steps < MAX_CRON_EXPAND_STEPS {
+            steps += 1;
+            let month = cur_naive.month() as usize;
+            if !self.months[month] {
+                cur_naive = retreat_to_prev_month(cur_naive, &self.months)?;
+                continue;
+            }
+            let dom = cur_naive.day();
+            let dow = cur_naive.weekday().num_days_from_sunday();
+            if !self.matches_day(dom, dow) {
+                cur_naive = retreat_to_prev_day(cur_naive)?;
+                continue;
+            }
+            let hour = cur_naive.hour() as usize;
+            if !self.hours[hour] {
+                if let Some(prev_h) = (0..hour).rev().find(|&h| self.hours[h]) {
+                    cur_naive = cur_naive.date().and_hms_opt(prev_h as u32, 59, 0)?;
+                } else {
+                    cur_naive = retreat_to_prev_day(cur_naive)?;
+                }
+                continue;
+            }
+            let minute = cur_naive.minute() as usize;
+            if !self.minutes[minute] {
+                if let Some(prev_m) = (0..minute).rev().find(|&m| self.minutes[m]) {
+                    cur_naive = cur_naive
+                        .date()
+                        .and_hms_opt(hour as u32, prev_m as u32, 0)?;
+                } else if let Some(prev_h) = (0..hour).rev().find(|&h| self.hours[h]) {
+                    cur_naive = cur_naive.date().and_hms_opt(prev_h as u32, 59, 0)?;
+                } else {
+                    cur_naive = retreat_to_prev_day(cur_naive)?;
+                }
+                continue;
+            }
+            if let Some(dt) = offset.from_local_datetime(&cur_naive).single() {
+                let ts = dt.timestamp_millis();
+                if ts >= start_ms && ts <= end_ms {
+                    return Some(ts);
+                }
+            }
+            cur_naive -= chrono::Duration::minutes(1);
+        }
+        None
+    }
+}
+
+fn retreat_to_prev_day(dt: chrono::NaiveDateTime) -> Option<chrono::NaiveDateTime> {
+    dt.date().pred_opt()?.and_hms_opt(23, 59, 0)
+}
+
+fn retreat_to_prev_month(
+    dt: chrono::NaiveDateTime,
+    months: &[bool; 13],
+) -> Option<chrono::NaiveDateTime> {
+    let mut year = dt.year();
+    let mut month = dt.month();
+    for _ in 0..96 {
+        if month == 1 {
+            month = 12;
+            year = year.checked_sub(1)?;
+        } else {
+            month -= 1;
+        }
+        if months[month as usize] {
+            let last_day = last_day_of_month(year, month)?;
+            return NaiveDate::from_ymd_opt(year, month, last_day)?.and_hms_opt(23, 59, 0);
+        }
+    }
+    None
+}
+
+fn last_day_of_month(year: i32, month: u32) -> Option<u32> {
+    let (ny, nm) = if month == 12 {
+        (year.checked_add(1)?, 1)
+    } else {
+        (year, month + 1)
+    };
+    NaiveDate::from_ymd_opt(ny, nm, 1)?
+        .pred_opt()
+        .map(|d| d.day())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CronTimezone {
+    Iana(chrono_tz::Tz),
+    Local,
+    Fixed(FixedOffset),
+}
+
+impl CronTimezone {
+    fn resolve(tz_name: Option<&str>) -> Self {
+        let trimmed = tz_name.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(name) = trimmed {
+            if let Ok(tz) = name.parse::<chrono_tz::Tz>() {
+                return Self::Iana(tz);
+            }
+            return Self::Fixed(resolve_timezone_offset(Some(name), 0));
+        }
+        if let Ok(env_tz) = std::env::var("TZ")
+            && let Ok(tz) = env_tz.trim().parse::<chrono_tz::Tz>()
+        {
+            return Self::Iana(tz);
+        }
+        Self::Local
+    }
+
+    fn components(self, dt_utc: DateTime<Utc>) -> (usize, u32, u32, usize, usize) {
+        match self {
+            Self::Iana(tz) => {
+                let local = dt_utc.with_timezone(&tz);
+                (
+                    local.month() as usize,
+                    local.day(),
+                    local.weekday().num_days_from_sunday(),
+                    local.hour() as usize,
+                    local.minute() as usize,
+                )
+            }
+            Self::Local => {
+                let local = dt_utc.with_timezone(&chrono::Local);
+                (
+                    local.month() as usize,
+                    local.day(),
+                    local.weekday().num_days_from_sunday(),
+                    local.hour() as usize,
+                    local.minute() as usize,
+                )
+            }
+            Self::Fixed(offset) => {
+                let local = dt_utc.with_timezone(&offset);
+                (
+                    local.month() as usize,
+                    local.day(),
+                    local.weekday().num_days_from_sunday(),
+                    local.hour() as usize,
+                    local.minute() as usize,
+                )
+            }
+        }
+    }
+}
+
+impl ParsedCron {
+    pub(crate) fn expand_in_range_tz(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        tz_name: Option<&str>,
+        limit: usize,
+    ) -> Vec<i64> {
+        if end_ms < start_ms || limit == 0 {
+            return Vec::new();
+        }
+        let mut cur_ms = start_ms.div_euclid(60_000) * 60_000;
+        if cur_ms < start_ms {
+            cur_ms += 60_000;
+        }
+        let end_min = end_ms.div_euclid(60_000) * 60_000;
+        if cur_ms > end_min {
+            return Vec::new();
+        }
+        let tz = CronTimezone::resolve(tz_name);
+        let mut out = Vec::new();
+        let mut steps = 0usize;
+        let max_steps = 527_040_usize;
+        while cur_ms <= end_min && out.len() < limit && steps < max_steps {
+            steps += 1;
+            let Some(dt_utc) = DateTime::from_timestamp_millis(cur_ms) else {
+                cur_ms += 60_000;
+                continue;
+            };
+            let (month, dom, dow, hour, minute) = tz.components(dt_utc);
+            if self.months[month]
+                && self.matches_day(dom, dow)
+                && self.hours[hour]
+                && self.minutes[minute]
+            {
+                out.push(cur_ms);
+                cur_ms += 60_000;
+            } else if !self.minutes[minute] && minute < 59 {
+                if let Some(next_m) = ((minute + 1)..60).find(|&m| self.minutes[m]) {
+                    let delta = (next_m - minute) as i64;
+                    cur_ms += delta * 60_000;
+                } else {
+                    cur_ms += ((60 - minute) as i64) * 60_000;
+                }
+            } else {
+                cur_ms += 60_000;
+            }
+        }
+        out
+    }
+
+    pub(crate) fn latest_due_in_range_tz(
+        &self,
+        start_ms_exclusive: i64,
+        end_ms_inclusive: i64,
+        tz_name: Option<&str>,
+    ) -> (Option<i64>, usize) {
+        if end_ms_inclusive <= start_ms_exclusive {
+            return (None, 0);
+        }
+        let end_min = end_ms_inclusive.div_euclid(60_000) * 60_000;
+        let start_min = start_ms_exclusive.div_euclid(60_000) * 60_000 + 60_000;
+        if end_min < start_min {
+            return (None, 0);
+        }
+        let tz = CronTimezone::resolve(tz_name);
+
+        let mut latest: Option<i64> = None;
+        let mut count = 0usize;
+        let mut cur_ms = end_min;
+        let mut steps = 0usize;
+        let max_steps = 527_040_usize;
+        while cur_ms >= start_min && steps < max_steps {
+            steps += 1;
+            let Some(dt_utc) = DateTime::from_timestamp_millis(cur_ms) else {
+                cur_ms -= 60_000;
+                continue;
+            };
+            let (month, dom, dow, hour, minute) = tz.components(dt_utc);
+            if self.months[month]
+                && self.matches_day(dom, dow)
+                && self.hours[hour]
+                && self.minutes[minute]
+            {
+                if latest.is_none() {
+                    latest = Some(cur_ms);
+                }
+                count += 1;
+            } else if !self.minutes[minute] && minute > 0 {
+                if let Some(prev_m) = (0..minute).rev().find(|&m| self.minutes[m]) {
+                    let delta = (minute - prev_m) as i64;
+                    cur_ms -= delta * 60_000;
+                    continue;
+                }
+                cur_ms -= ((minute + 1) as i64) * 60_000;
+                continue;
+            }
+            cur_ms -= 60_000;
+        }
+        (latest, count)
+    }
+}
+
+pub(crate) fn parse_iana_timezone(tz_name: &str) -> Result<chrono_tz::Tz, String> {
+    tz_name
+        .trim()
+        .parse::<chrono_tz::Tz>()
+        .map_err(|_| format!("Invalid IANA timezone: {tz_name}"))
+}
+
+pub(crate) fn validate_quiet_hours_config(quiet: &Value) -> Result<(), String> {
+    if quiet.is_null() {
+        return Ok(());
+    }
+    let obj = quiet
+        .as_object()
+        .ok_or_else(|| "quietHours must be an object or null".to_string())?;
+    parse_time_of_day(obj.get("start").and_then(Value::as_str))
+        .ok_or_else(|| "quietHours.start must be HH:MM".to_string())?;
+    parse_time_of_day(obj.get("end").and_then(Value::as_str))
+        .ok_or_else(|| "quietHours.end must be HH:MM".to_string())?;
+    if let Some(tz_val) = obj.get("timezone").filter(|v| !v.is_null()) {
+        let tz_str = tz_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "quietHours.timezone must be a non-empty IANA string".to_string())?;
+        parse_iana_timezone(tz_str)?;
+    }
+    Ok(())
+}
+
+fn local_hour_minute_for_tz(
+    ts_ms: i64,
+    tz_name: Option<&str>,
+) -> Result<(u32, u32, String), String> {
+    let dt_utc = DateTime::from_timestamp_millis(ts_ms)
+        .ok_or_else(|| format!("Timestamp out of range: {ts_ms}"))?;
+    if let Some(name) = tz_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let tz = parse_iana_timezone(name)?;
+        let local = dt_utc.with_timezone(&tz);
+        return Ok((local.hour(), local.minute(), name.to_string()));
+    }
+    if let Ok(env_tz) = std::env::var("TZ")
+        && let Ok(tz) = env_tz.trim().parse::<chrono_tz::Tz>()
+    {
+        let local = dt_utc.with_timezone(&tz);
+        return Ok((local.hour(), local.minute(), env_tz.trim().to_string()));
+    }
+    let local = dt_utc.with_timezone(&chrono::Local);
+    Ok((local.hour(), local.minute(), "local".to_string()))
+}
+
+pub(crate) fn is_in_quiet_hours_tz(
+    now_ms: i64,
+    quiet: &Value,
+    default_tz: Option<&str>,
+) -> Result<bool, String> {
+    if quiet.is_null() {
+        return Ok(false);
+    }
+    validate_quiet_hours_config(quiet)?;
+    let obj = quiet.as_object().expect("validated object");
+    let start = parse_time_of_day(obj.get("start").and_then(Value::as_str)).expect("start");
+    let end = parse_time_of_day(obj.get("end").and_then(Value::as_str)).expect("end");
+    let start_mins = start.0 * 60 + start.1;
+    let end_mins = end.0 * 60 + end.1;
+    let tz_name = obj
+        .get("timezone")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(default_tz);
+    let (h, m, _) = local_hour_minute_for_tz(now_ms, tz_name)?;
+    let now_mins = h * 60 + m;
+    if start_mins <= end_mins {
+        Ok(now_mins >= start_mins && now_mins < end_mins)
+    } else {
+        Ok(now_mins >= start_mins || now_mins < end_mins)
+    }
+}
+
+pub(crate) fn next_quiet_hours_exit_rfc3339(
+    now_ms: i64,
+    quiet: &Value,
+    default_tz: Option<&str>,
+) -> Option<String> {
+    if !is_in_quiet_hours_tz(now_ms, quiet, default_tz).unwrap_or(false) {
+        return None;
+    }
+    let tz_name = quiet
+        .get("timezone")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(default_tz);
+    let mut probe = now_ms.div_euclid(60_000) * 60_000 + 60_000;
+    for _ in 0..(26 * 60) {
+        if !is_in_quiet_hours_tz(probe, quiet, default_tz).unwrap_or(false) {
+            let dt_utc = DateTime::from_timestamp_millis(probe)?;
+            if let Some(name) = tz_name
+                && let Ok(tz) = name.parse::<chrono_tz::Tz>()
+            {
+                return Some(dt_utc.with_timezone(&tz).to_rfc3339());
+            }
+            return Some(dt_utc.to_rfc3339());
+        }
+        probe += 60_000;
+    }
+    None
 }
 
 fn max_days_in_month(month: u32) -> u32 {
@@ -651,6 +1018,56 @@ pub fn expand_routine_occurrences(
         return Vec::new();
     };
     parsed.expand_in_range(start_ms, end_ms, offset, capped_limit)
+}
+
+pub fn latest_routine_occurrence_in_window(
+    meta: &Value,
+    start_ms: i64,
+    end_ms: i64,
+    fallback_tz_offset_minutes: i32,
+) -> Option<i64> {
+    if end_ms < start_ms {
+        return None;
+    }
+    let mode = resolve_schedule_mode(meta);
+    let offset = resolve_timezone_offset(
+        meta.get("timezone").and_then(Value::as_str),
+        fallback_tz_offset_minutes,
+    );
+    if mode == "off" || mode == "first_chat" {
+        return None;
+    }
+    if mode == "interval" {
+        let interval_mins = parse_interval_minutes(meta).unwrap_or(60).max(1);
+        let step_ms = i64::from(interval_mins) * 60_000;
+        let offset_ms = i64::from(offset.local_minus_utc()) * 1000;
+        let shifted_end = end_ms.saturating_add(offset_ms);
+        let rem = shifted_end.rem_euclid(step_ms);
+        let slot = shifted_end.saturating_sub(rem).saturating_sub(offset_ms);
+        return (slot >= start_ms && slot <= end_ms).then_some(slot);
+    }
+    let cron_expr = effective_cron_for_preset(&mode, meta)?;
+    let parsed = ParsedCron::parse(&cron_expr).ok()?;
+    parsed.latest_in_range(start_ms, end_ms, offset)
+}
+
+fn routine_schedule_version(meta: &Value) -> i64 {
+    let key = json!({
+        "mode": resolve_schedule_mode(meta),
+        "cron": meta.get("cron"),
+        "timeOfDay": meta.get("timeOfDay"),
+        "daysOfWeek": meta.get("daysOfWeek"),
+        "dayOfMonth": meta.get("dayOfMonth"),
+        "intervalMinutes": meta.get("intervalMinutes"),
+        "timezone": meta.get("timezone"),
+        "missedPolicy": meta.get("missedPolicy"),
+    });
+    let hex = af_desk_db::write::sha256_lower_hex(
+        serde_json::to_string(&key).unwrap_or_default().as_bytes(),
+    );
+    let prefix = &hex[..16];
+    let raw = u64::from_str_radix(prefix, 16).unwrap_or(1) & 0x7fff_ffff_ffff_ffff;
+    (raw as i64).max(1)
 }
 
 /// Formats a concise human-readable Korean schedule summary from `routineMeta`.
@@ -1690,6 +2107,13 @@ impl RoutineSchedulerState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWakeClaim {
+    pub schedule_version: i64,
+    pub candidate_slot_ms: Option<i64>,
+    pub eval_now_ms: i64,
+}
+
 /// Due routine execution slot produced by evaluating scheduler tick windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DueRoutineSlot {
@@ -1700,6 +2124,7 @@ pub struct DueRoutineSlot {
     pub overlap_policy: String,
     pub workflow_id: Option<String>,
     pub trigger_source: String,
+    pub wake_claim: Option<PendingWakeClaim>,
 }
 
 fn routine_queue_notify() -> &'static Notify {
@@ -1761,6 +2186,65 @@ pub(crate) fn resolve_routine_prompt(routine_id: &str, meta: &Value) -> String {
     }
 }
 
+fn reset_all_run_once_on_wake_cursors_disabled(db: &DeskDb, now_ms: i64) {
+    use af_desk_db::RoutineWakeCursorStore;
+    if let Ok(routines) = db.list_all_bot_routines() {
+        for routine in routines {
+            if let (Some(bot_id), Some(routine_id)) = (
+                routine.get("botId").and_then(Value::as_str),
+                routine.get("routineId").and_then(Value::as_str),
+            ) {
+                let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
+                let missed_policy = meta
+                    .get("missedPolicy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("skip");
+                if missed_policy
+                    .trim()
+                    .eq_ignore_ascii_case("run_once_on_wake")
+                {
+                    let _ = db.load_or_init_routine_wake_cursor(
+                        bot_id,
+                        routine_id,
+                        routine_schedule_version(&meta),
+                        false,
+                        now_ms,
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub fn restore_pending_run_once_on_wake_slot(
+    db: &DeskDb,
+    bot_id: &str,
+    routine_id: &str,
+    schedule_version: i64,
+    slot_ms: i64,
+    claimed_run_id: &str,
+    now_ms: i64,
+) -> Result<bool, DbError> {
+    db.with_conn(|conn| {
+        let changed = conn.execute(
+            "UPDATE routine_wake_cursors \
+             SET last_claimed_slot_ms = NULL, pending_slot_ms = ?4, \
+                 claimed_run_id = NULL, status = 'deferred_quiet', updated_at = ?6 \
+             WHERE bot_id = ?1 AND routine_id = ?2 AND schedule_version = ?3 \
+               AND last_claimed_slot_ms = ?4 AND claimed_run_id = ?5",
+            af_desk_db::rusqlite::params![
+                bot_id,
+                routine_id,
+                schedule_version,
+                slot_ms,
+                claimed_run_id,
+                now_ms
+            ],
+        )?;
+        Ok(changed == 1)
+    })
+}
+
 /// Collects due routine slots while honoring `settings.automations.enabled`.
 pub fn collect_due_routine_slots_in_dir(
     db: &DeskDb,
@@ -1769,6 +2253,7 @@ pub fn collect_due_routine_slots_in_dir(
     now_ms: i64,
 ) -> Result<Vec<DueRoutineSlot>, DbError> {
     if !read_automations_enabled(&read_settings_json(data_dir)) {
+        reset_all_run_once_on_wake_cursors_disabled(db, now_ms);
         state.last_tick_ms = now_ms;
         return Ok(Vec::new());
     }
@@ -1783,6 +2268,7 @@ pub fn collect_due_routine_slots(
 ) -> Result<Vec<DueRoutineSlot>, DbError> {
     let (estop, _) = db.get_estop()?;
     if estop {
+        reset_all_run_once_on_wake_cursors_disabled(db, now_ms);
         state.last_tick_ms = now_ms;
         return Ok(Vec::new());
     }
@@ -1813,6 +2299,29 @@ pub fn collect_due_routine_slots(
             || routine_state == "paused"
             || matches!(bot_state, "paused" | "estopped" | "archived")
         {
+            if let (Some(bot_id), Some(routine_id)) = (
+                routine.get("botId").and_then(Value::as_str),
+                routine.get("routineId").and_then(Value::as_str),
+            ) {
+                let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
+                let missed_policy = meta
+                    .get("missedPolicy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("skip");
+                if missed_policy
+                    .trim()
+                    .eq_ignore_ascii_case("run_once_on_wake")
+                {
+                    use af_desk_db::RoutineWakeCursorStore;
+                    let _ = db.load_or_init_routine_wake_cursor(
+                        bot_id,
+                        routine_id,
+                        routine_schedule_version(&meta),
+                        false,
+                        now_ms,
+                    );
+                }
+            }
             continue;
         }
         let Some(bot_id) = routine.get("botId").and_then(Value::as_str) else {
@@ -1835,6 +2344,25 @@ pub fn collect_due_routine_slots(
             }
         };
         if !bot_is_active {
+            if let Some(routine_id) = routine.get("routineId").and_then(Value::as_str) {
+                let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
+                if meta
+                    .get("missedPolicy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("skip")
+                    .trim()
+                    .eq_ignore_ascii_case("run_once_on_wake")
+                {
+                    use af_desk_db::RoutineWakeCursorStore;
+                    let _ = db.load_or_init_routine_wake_cursor(
+                        bot_id,
+                        routine_id,
+                        routine_schedule_version(&meta),
+                        false,
+                        now_ms,
+                    );
+                }
+            }
             continue;
         }
         let Some(routine_id) = routine.get("routineId").and_then(Value::as_str) else {
@@ -1873,7 +2401,76 @@ pub fn collect_due_routine_slots(
                 overlap_policy,
                 workflow_id,
                 trigger_source: "first_chat".to_string(),
+                wake_claim: None,
             });
+            continue;
+        }
+        let missed_policy = meta
+            .get("missedPolicy")
+            .and_then(Value::as_str)
+            .unwrap_or("skip");
+        if missed_policy
+            .trim()
+            .eq_ignore_ascii_case("run_once_on_wake")
+        {
+            use af_desk_db::{ClaimRoutineWakeSlotInput, RoutineWakeCursorStore};
+            let sched_ver = routine_schedule_version(&meta);
+            let cursor =
+                db.load_or_init_routine_wake_cursor(bot_id, routine_id, sched_ver, true, now_ms)?;
+            let eval_from = cursor.evaluated_through_ms;
+            let candidate_slot_ms = if now_ms > eval_from {
+                latest_routine_occurrence_in_window(&meta, eval_from.saturating_add(1), now_ms, 0)
+            } else {
+                None
+            };
+            let in_quiet = !critical
+                && quiet_hours
+                    .as_ref()
+                    .is_some_and(|qh| slot_in_quiet_hours(now_ms, qh, default_offset));
+            if overlap_policy == "skip" && db.has_active_bot_routine_run(bot_id, routine_id)? {
+                continue;
+            }
+            if in_quiet {
+                let _ = db.claim_routine_wake_slot(&ClaimRoutineWakeSlotInput {
+                    bot_id: bot_id.to_string(),
+                    routine_id: routine_id.to_string(),
+                    schedule_version: sched_ver,
+                    enabled: true,
+                    now_ms,
+                    candidate_slot_ms,
+                    quiet_hours: true,
+                    dark_wake: false,
+                    proposed_run_id: None,
+                })?;
+                continue;
+            }
+            let fresh_candidate = candidate_slot_ms.filter(|&s| s > eval_from && s <= now_ms);
+            let pending_slot = cursor.pending_slot_ms.filter(|&s| s <= now_ms);
+            let effective_slot = match (fresh_candidate, pending_slot) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(slot_ms) =
+                effective_slot.filter(|&s| cursor.last_claimed_slot_ms.is_none_or(|prev| s > prev))
+            {
+                let prompt = resolve_routine_prompt(routine_id, &meta);
+                due.push(DueRoutineSlot {
+                    bot_id: bot_id.to_string(),
+                    routine_id: routine_id.to_string(),
+                    prompt,
+                    slot_ms,
+                    overlap_policy,
+                    workflow_id,
+                    trigger_source: "run_once_on_wake".to_string(),
+                    wake_claim: Some(PendingWakeClaim {
+                        schedule_version: sched_ver,
+                        candidate_slot_ms,
+                        eval_now_ms: now_ms,
+                    }),
+                });
+            }
             continue;
         }
         let since_ms = state
@@ -1884,10 +2481,6 @@ pub fn collect_due_routine_slots(
         if now_ms <= since_ms {
             continue;
         }
-        let missed_policy = meta
-            .get("missedPolicy")
-            .and_then(Value::as_str)
-            .unwrap_or("skip");
         let max_catch_up = meta.get("maxCatchUp").and_then(Value::as_u64).unwrap_or(1) as usize;
         let lookback_floor = match missed_policy.trim().to_ascii_lowercase().as_str() {
             "catch_up" | "run_once" => now_ms.saturating_sub(86_400_000),
@@ -1937,6 +2530,7 @@ pub fn collect_due_routine_slots(
                 overlap_policy: overlap_policy.clone(),
                 workflow_id: workflow_id.clone(),
                 trigger_source: "schedule".to_string(),
+                wake_claim: None,
             });
             state
                 .last_dispatched_slot_ms
@@ -1975,6 +2569,29 @@ pub fn run_scheduler_tick_sync(
         {
             continue;
         }
+        let claimed_wake = if let Some(wake_spec) = &slot.wake_claim {
+            use af_desk_db::{
+                ClaimRoutineWakeSlotInput, RoutineWakeClaimOutcome, RoutineWakeCursorStore,
+            };
+            match db.claim_routine_wake_slot(&ClaimRoutineWakeSlotInput {
+                bot_id: slot.bot_id.clone(),
+                routine_id: slot.routine_id.clone(),
+                schedule_version: wake_spec.schedule_version,
+                enabled: true,
+                now_ms: wake_spec.eval_now_ms,
+                candidate_slot_ms: wake_spec.candidate_slot_ms,
+                quiet_hours: false,
+                dark_wake: false,
+                proposed_run_id: None,
+            })? {
+                RoutineWakeClaimOutcome::Claimed {
+                    slot_ms, run_id, ..
+                } => Some((wake_spec.schedule_version, slot_ms, run_id)),
+                _ => continue,
+            }
+        } else {
+            None
+        };
         let run_input = json!({
             "domain": "custom",
             "routineId": slot.routine_id,
@@ -1987,7 +2604,22 @@ pub fn run_scheduler_tick_sync(
             .create_bot_run(&slot.bot_id, &run_input, UsageInitiatorKind::OwnerRoutine)
             .is_ok()
         {
+            if let Some((_, slot_ms, _)) = claimed_wake {
+                state
+                    .last_dispatched_slot_ms
+                    .insert((slot.bot_id.clone(), slot.routine_id.clone()), slot_ms);
+            }
             started += 1;
+        } else if let Some((sched_ver, slot_ms, run_id)) = claimed_wake {
+            let _ = restore_pending_run_once_on_wake_slot(
+                db,
+                &slot.bot_id,
+                &slot.routine_id,
+                sched_ver,
+                slot_ms,
+                &run_id,
+                now_ms,
+            )?;
         }
     }
     Ok(started)
@@ -2173,19 +2805,27 @@ fn slot_in_quiet_hours(slot_ms: i64, quiet: &Value, default_offset: FixedOffset)
     if start_mins == end_mins {
         return false;
     }
-    let fallback_mins = default_offset.local_minus_utc() / 60;
-    let quiet_offset = quiet
-        .get("timezone")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|tz| resolve_timezone_offset(Some(tz), fallback_mins))
-        .unwrap_or(default_offset);
     let Some(dt_utc) = DateTime::from_timestamp_millis(slot_ms) else {
         return false;
     };
-    let local = dt_utc.with_timezone(&quiet_offset);
-    let slot_mins = local.hour() * 60 + local.minute();
+    let tz_str = quiet
+        .get("timezone")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let slot_mins = if let Some(tz_name) = tz_str
+        && let Ok(tz) = tz_name.parse::<chrono_tz::Tz>()
+    {
+        let local = dt_utc.with_timezone(&tz);
+        local.hour() * 60 + local.minute()
+    } else {
+        let fallback_mins = default_offset.local_minus_utc() / 60;
+        let quiet_offset = tz_str
+            .map(|tz| resolve_timezone_offset(Some(tz), fallback_mins))
+            .unwrap_or(default_offset);
+        let local = dt_utc.with_timezone(&quiet_offset);
+        local.hour() * 60 + local.minute()
+    };
     if start_mins < end_mins {
         slot_mins >= start_mins && slot_mins < end_mins
     } else {
@@ -3423,7 +4063,7 @@ pub async fn run_routine_scheduler_tick(
     let prev_state = scheduler_state.clone();
     let tick_db = Arc::clone(&runtime.db);
     let tick_data_dir = runtime.data_dir.clone();
-    let Ok((next_state, due_res)) = tokio::task::spawn_blocking(move || {
+    let Ok((mut next_state, due_res)) = tokio::task::spawn_blocking(move || {
         let mut st = prev_state;
         let due = collect_due_routine_slots_in_dir(&tick_db, &tick_data_dir, &mut st, tick_now);
         (st, due)
@@ -3444,17 +4084,64 @@ pub async fn run_routine_scheduler_tick(
     }
     let mut interrupted = false;
     for slot in due_slots {
+        if *shutdown_rx.borrow()
+            || !current_power.check_full_wake()
+            || current_power.current_epoch() != initial_epoch
+        {
+            interrupted = true;
+            break;
+        }
         let reason = format!("routine:{}:{}", slot.bot_id, slot.routine_id);
-        let Ok(lease) = (!*shutdown_rx.borrow())
-            .then(|| current_power.begin_run(&reason).ok())
-            .flatten()
-            .ok_or(())
-        else {
+        let Ok(lease) = current_power.begin_run(&reason) else {
             interrupted = true;
             break;
         };
+        let claimed_wake = if let Some(wake_spec) = slot.wake_claim.clone() {
+            let db_claim = Arc::clone(&runtime.db);
+            let bid_c = slot.bot_id.clone();
+            let rid_c = slot.routine_id.clone();
+            let claim_res = run_db(&db_claim, move |db| {
+                use af_desk_db::{
+                    ClaimRoutineWakeSlotInput, RoutineWakeClaimOutcome, RoutineWakeCursorStore,
+                };
+                match db.claim_routine_wake_slot(&ClaimRoutineWakeSlotInput {
+                    bot_id: bid_c,
+                    routine_id: rid_c,
+                    schedule_version: wake_spec.schedule_version,
+                    enabled: true,
+                    now_ms: wake_spec.eval_now_ms,
+                    candidate_slot_ms: wake_spec.candidate_slot_ms,
+                    quiet_hours: false,
+                    dark_wake: false,
+                    proposed_run_id: None,
+                })? {
+                    RoutineWakeClaimOutcome::Claimed {
+                        slot_ms, run_id, ..
+                    } => Ok(Some((wake_spec.schedule_version, slot_ms, run_id))),
+                    _ => Ok(None),
+                }
+            })
+            .await;
+            match claim_res {
+                Ok(Some(claimed)) => Some(claimed),
+                Ok(None) => {
+                    drop(lease);
+                    continue;
+                }
+                Err(_) => {
+                    drop(lease);
+                    interrupted = true;
+                    break;
+                }
+            }
+        } else {
+            None
+        };
         let slot_key = (slot.bot_id.clone(), slot.routine_id.clone());
-        let slot_ms = slot.slot_ms;
+        let slot_ms = claimed_wake
+            .as_ref()
+            .map(|(_, s, _)| *s)
+            .unwrap_or(slot.slot_ms);
         let rt = BotChatRuntime {
             db: Arc::clone(&runtime.db),
             state: Arc::clone(&runtime.state),
@@ -3473,11 +4160,34 @@ pub async fn run_routine_scheduler_tick(
         .await
         .is_ok()
         {
+            next_state
+                .last_dispatched_slot_ms
+                .entry(slot_key.clone())
+                .and_modify(|prev| *prev = (*prev).max(slot_ms))
+                .or_insert(slot_ms);
             scheduler_state
                 .last_dispatched_slot_ms
                 .entry(slot_key)
                 .and_modify(|prev| *prev = (*prev).max(slot_ms))
                 .or_insert(slot_ms);
+        } else if let Some((sched_ver, claimed_slot_ms, run_id)) = claimed_wake {
+            let db_res = Arc::clone(&runtime.db);
+            let bid_r = slot_key.0;
+            let rid_r = slot_key.1;
+            let restore_now = now_millis();
+            let _ = run_db(&db_res, move |db| {
+                let _ = restore_pending_run_once_on_wake_slot(
+                    db,
+                    &bid_r,
+                    &rid_r,
+                    sched_ver,
+                    claimed_slot_ms,
+                    &run_id,
+                    restore_now,
+                )?;
+                Ok(())
+            })
+            .await;
         }
     }
     if !interrupted {
@@ -5376,5 +6086,389 @@ mod tests {
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn workflow_routine_run_once_on_wake_survives_restart() {
+        use super::{ParsedCron, RoutineSchedulerState, collect_due_routine_slots};
+        use chrono::FixedOffset;
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-sched-wake-once-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let db = DeskDb::open(
+            &dir.join("desk.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db");
+        let bot = db
+            .create_bot(&json!({ "displayName": "Wake Bot", "role": "assistant" }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("bot id").to_string();
+        let start_ms = DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .expect("parse")
+            .timestamp_millis();
+        let after_100_missed = start_ms + 100 * 60_000;
+        let meta = json!({
+            "routineId": "rt-wake",
+            "title": "Wake Ping",
+            "scheduleMode": "interval",
+            "intervalMinutes": 1,
+            "missedPolicy": "run_once_on_wake",
+            "timezone": "UTC",
+            "paused": false,
+            "promptMd": "wake ping",
+        });
+        let rt = db
+            .create_bot_routine(&bot_id, &meta)
+            .expect("create routine");
+        let routine_id = rt["routineId"].as_str().expect("routineId").to_string();
+
+        let mut s1 = RoutineSchedulerState::new(start_ms);
+        let first = collect_due_routine_slots(&db, &mut s1, start_ms).expect("init tick");
+        assert!(
+            first.is_empty(),
+            "initial registration must not fire retroactively"
+        );
+
+        let mut s2 = RoutineSchedulerState::new(after_100_missed);
+        let wake = collect_due_routine_slots(&db, &mut s2, after_100_missed).expect("wake tick");
+        assert_eq!(
+            wake.len(),
+            1,
+            "100 missed slots must collapse to exactly 1 run"
+        );
+        assert_eq!(wake[0].slot_ms, after_100_missed);
+        assert_eq!(wake[0].trigger_source, "run_once_on_wake");
+        let wake_spec = wake[0].wake_claim.clone().expect("pending wake claim");
+
+        let cursor_before_claim = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT last_claimed_slot_ms FROM routine_wake_cursors WHERE bot_id = ?1 AND routine_id = ?2",
+                    af_desk_db::rusqlite::params![bot_id, routine_id],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .map_err(af_desk_db::migrate::DbError::from)
+            })
+            .expect("read cursor before claim");
+        assert_eq!(
+            cursor_before_claim, None,
+            "collect must not commit claim upfront"
+        );
+
+        use af_desk_db::{
+            ClaimRoutineWakeSlotInput, RoutineWakeClaimOutcome, RoutineWakeCursorStore,
+        };
+        let claimed = db
+            .claim_routine_wake_slot(&ClaimRoutineWakeSlotInput {
+                bot_id: bot_id.clone(),
+                routine_id: routine_id.clone(),
+                schedule_version: wake_spec.schedule_version,
+                enabled: true,
+                now_ms: wake_spec.eval_now_ms,
+                candidate_slot_ms: wake_spec.candidate_slot_ms,
+                quiet_hours: false,
+                dark_wake: false,
+                proposed_run_id: None,
+            })
+            .expect("claim slot");
+        let run_id_1 = match claimed {
+            RoutineWakeClaimOutcome::Claimed { run_id, .. } => run_id,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+
+        let dup_claim = db
+            .claim_routine_wake_slot(&ClaimRoutineWakeSlotInput {
+                bot_id: bot_id.clone(),
+                routine_id: routine_id.clone(),
+                schedule_version: wake_spec.schedule_version,
+                enabled: true,
+                now_ms: wake_spec.eval_now_ms,
+                candidate_slot_ms: wake_spec.candidate_slot_ms,
+                quiet_hours: false,
+                dark_wake: false,
+                proposed_run_id: None,
+            })
+            .expect("dup claim");
+        assert!(
+            matches!(dup_claim, RoutineWakeClaimOutcome::NoDueSlot { .. }),
+            "duplicate claim race must have exactly 1 winner"
+        );
+
+        let mut s3 = RoutineSchedulerState::new(after_100_missed);
+        let after_restart =
+            collect_due_routine_slots(&db, &mut s3, after_100_missed).expect("restart tick");
+        assert!(
+            after_restart.is_empty(),
+            "restart at same time must execute 0 times"
+        );
+
+        let stale_restored = super::restore_pending_run_once_on_wake_slot(
+            &db,
+            &bot_id,
+            &routine_id,
+            wake_spec.schedule_version,
+            after_100_missed,
+            "stale-run-id-mismatch",
+            after_100_missed + 1_000,
+        )
+        .expect("stale restore query ok");
+        assert!(
+            !stale_restored,
+            "stale restore must not clobber a newer claim"
+        );
+
+        let restored = super::restore_pending_run_once_on_wake_slot(
+            &db,
+            &bot_id,
+            &routine_id,
+            wake_spec.schedule_version,
+            after_100_missed,
+            &run_id_1,
+            after_100_missed + 1_000,
+        )
+        .expect("restore query ok");
+        assert!(restored);
+        drop(db);
+
+        let db_reopen = DeskDb::open(
+            &dir.join("desk.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("reopen db");
+        let mut s_retry = RoutineSchedulerState::new(after_100_missed + 2_000);
+        let retried = collect_due_routine_slots(&db_reopen, &mut s_retry, after_100_missed + 2_000)
+            .expect("retry wake tick");
+        assert_eq!(retried.len(), 1, "restored pending slot must re-fire once");
+        assert_eq!(retried[0].slot_ms, after_100_missed);
+
+        let mut qh_meta = meta.clone();
+        qh_meta["quietHours"] = json!({ "start": "00:00", "end": "23:59", "timezone": "UTC" });
+        let qh_ms = after_100_missed + 5 * 60_000;
+        db_reopen
+            .patch_bot_routine(&bot_id, &routine_id, &qh_meta)
+            .expect("patch quiet hours");
+        let mut s4 = RoutineSchedulerState::new(qh_ms);
+        assert!(
+            collect_due_routine_slots(&db_reopen, &mut s4, qh_ms)
+                .expect("quiet init")
+                .is_empty()
+        );
+
+        let cron = ParsedCron::parse("*/15 * * * *").expect("parse cron");
+        let offset = FixedOffset::east_opt(0).expect("utc");
+        let latest = cron.latest_in_range(start_ms, start_ms + 30 * 24 * 3_600_000, offset);
+        assert_eq!(latest, Some(start_ms + 30 * 24 * 3_600_000));
+
+        drop(db_reopen);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn run_once_on_wake_multi_routine_lease_failure_preserves_remaining_slots() {
+        use std::fs;
+        use std::sync::Arc;
+
+        use tokio::sync::watch;
+
+        use super::{BotChatRuntime, RoutineSchedulerState, run_routine_scheduler_tick};
+        use crate::event_hub::Batch4State;
+        use crate::power_gate::{FakePowerStateProvider, PowerGate, PowerStateProvider};
+        use crate::routes_batch3::Batch3State;
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-sched-multi-wake-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("desk.db");
+        let db = Arc::new(
+            DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        let state = Arc::new(Batch3State::default());
+        let realtime = Arc::new(Batch4State::default());
+        let bot = db
+            .create_bot(&json!({ "displayName": "Multi Wake Bot", "role": "assistant" }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        let mut rids = Vec::new();
+        for name in ["A", "B", "C"] {
+            let rt = db
+                .create_bot_routine(
+                    &bot_id,
+                    &json!({
+                        "title": format!("Wake {name}"),
+                        "scheduleMode": "interval",
+                        "intervalMinutes": 1,
+                        "missedPolicy": "run_once_on_wake",
+                        "timezone": "UTC",
+                        "paused": false,
+                        "promptMd": format!("ping {name}")
+                    }),
+                )
+                .expect("create routine");
+            rids.push(rt["routineId"].as_str().expect("rid").to_string());
+        }
+
+        let start_ms = DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .expect("parse")
+            .timestamp_millis();
+        let wake_ms = start_ms + 10 * 60_000;
+        let awake_fake = FakePowerStateProvider::new(false, true, 1);
+        let awake_gate = Arc::new(PowerGate::from_provider(
+            Arc::clone(&awake_fake) as Arc<dyn PowerStateProvider>
+        ));
+        let (_tx, rx) = watch::channel(false);
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::clone(&realtime),
+            data_dir: dir.clone(),
+        };
+        let mut init_state = RoutineSchedulerState::new(start_ms);
+        run_routine_scheduler_tick(&runtime, &awake_gate, &mut init_state, start_ms, &rx).await;
+
+        struct FlipAfterFirstHoldProvider {
+            inner: Arc<FakePowerStateProvider>,
+            hold_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl PowerStateProvider for FlipAfterFirstHoldProvider {
+            fn state(&self) -> (bool, bool, u64) {
+                self.inner.state()
+            }
+            fn hold_awake(&self, reason: &str) -> crate::power_gate::AwakeHoldGuard {
+                let n = self
+                    .hold_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let guard = self.inner.hold_awake(reason);
+                if n == 0 {
+                    self.inner.set_dark_wake(true);
+                    self.inner.bump_epoch();
+                }
+                guard
+            }
+            fn awake_now_ms(&self) -> u64 {
+                self.inner.awake_now_ms()
+            }
+            fn wall_now_ms(&self) -> u64 {
+                self.inner.wall_now_ms()
+            }
+        }
+
+        let flip_inner = FakePowerStateProvider::new(false, true, 1);
+        let flip_provider = Arc::new(FlipAfterFirstHoldProvider {
+            inner: Arc::clone(&flip_inner),
+            hold_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let flip_gate = Arc::new(PowerGate::from_provider(
+            Arc::clone(&flip_provider) as Arc<dyn PowerStateProvider>
+        ));
+        let mut wake_state = RoutineSchedulerState::new(wake_ms);
+        run_routine_scheduler_tick(&runtime, &flip_gate, &mut wake_state, wake_ms, &rx).await;
+
+        assert_eq!(
+            flip_provider
+                .hold_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "tick must enter loop and invoke begin_run/hold_awake on routine A before flipping to dark wake"
+        );
+        let claimed_count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM routine_wake_cursors WHERE bot_id = ?1 AND last_claimed_slot_ms IS NOT NULL",
+                    [bot_id.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(af_desk_db::migrate::DbError::from)
+            })
+            .expect("count claimed");
+        assert_eq!(
+            claimed_count, 1,
+            "only routine A may claim before dark wake; B and C must remain unclaimed"
+        );
+
+        drop(runtime);
+        drop(db);
+        let db2 = DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("reopen db");
+        let mut recover_state = RoutineSchedulerState::new(wake_ms);
+        let due_after_reopen = super::collect_due_routine_slots(&db2, &mut recover_state, wake_ms)
+            .expect("collect after reopen");
+        assert_eq!(
+            due_after_reopen.len(),
+            2,
+            "routines B and C must remain preserved across reopen"
+        );
+
+        drop(db2);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn cron_preview_and_scheduler_share_iana_dst_timezone() {
+        let parsed = ParsedCron::parse("0 9 * * *").expect("parse cron");
+        let summer_start = DateTime::parse_from_rfc3339("2026-07-15T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let summer_end = DateTime::parse_from_rfc3339("2026-07-16T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let expected_summer_edt = DateTime::parse_from_rfc3339("2026-07-15T13:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let preview_summer =
+            parsed.expand_in_range_tz(summer_start, summer_end, Some("America/New_York"), 1);
+        let (sched_summer, summer_count) =
+            parsed.latest_due_in_range_tz(summer_start, summer_end, Some("America/New_York"));
+        assert_eq!(preview_summer, vec![expected_summer_edt]);
+        assert_eq!(sched_summer, Some(expected_summer_edt));
+        assert_eq!(summer_count, 1);
+
+        let winter_start = DateTime::parse_from_rfc3339("2026-01-15T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let winter_end = DateTime::parse_from_rfc3339("2026-01-16T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let expected_winter_est = DateTime::parse_from_rfc3339("2026-01-15T14:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let preview_winter =
+            parsed.expand_in_range_tz(winter_start, winter_end, Some("America/New_York"), 1);
+        let (sched_winter, winter_count) =
+            parsed.latest_due_in_range_tz(winter_start, winter_end, Some("America/New_York"));
+        assert_eq!(preview_winter, vec![expected_winter_est]);
+        assert_eq!(sched_winter, Some(expected_winter_est));
+        assert_eq!(winter_count, 1);
+
+        let hourly = ParsedCron::parse("0 * * * *").expect("parse hourly");
+        let (latest_hourly, hourly_count) = hourly.latest_due_in_range_tz(
+            DateTime::parse_from_rfc3339("2026-06-10T00:00:00Z")
+                .unwrap()
+                .timestamp_millis(),
+            DateTime::parse_from_rfc3339("2026-06-10T05:30:00Z")
+                .unwrap()
+                .timestamp_millis(),
+            Some("UTC"),
+        );
+        assert_eq!(
+            latest_hourly,
+            Some(
+                DateTime::parse_from_rfc3339("2026-06-10T05:00:00Z")
+                    .unwrap()
+                    .timestamp_millis()
+            )
+        );
+        assert_eq!(hourly_count, 5);
     }
 }

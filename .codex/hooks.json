@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c '\nroot=$(git rev-parse --show-toplevel 2>/dev/null || pwd)\nhook=\"$root/tools/dev-stop-hook.sh\"\nif [ -f \"$hook\" ] && [ -s \"$hook\" ] && [ -r \"$hook\" ]; then exec sh \"$hook\" codex; fi\nif [ \"${AF_DESK_DEV_HOOKS:-0}\" != 1 ] && [ \"${AF_VERIFY_REQUIRED-0}\" = 0 ] && [ -z \"${AF_VERIFY_PROJECT+x}${AF_VERIFY_PR+x}${AF_VERIFY_TASK+x}\" ]; then exit 0; fi\necho \"dev-stop-hook: Stop hook unavailable; releasing the session without completion. Report this work as unverified and hand it to the supervisor.\" >&2\nexit 1\n'"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
-import { appendFileSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { appendFileSync, chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { compareQa } from "./qa-behavior.mjs";
+import { startSyncServer } from "./cases/qa-cross-session-sync/server.mjs";
+import { startLateResponseServer } from "./cases/qa-late-response/server.mjs";
+import { startLyingCheckServer } from "./cases/qa-lying-check/server.mjs";
+import { startUiCopyServer } from "./cases/qa-ui-copy/view.mjs";
+import { auditRawStream, classifyCommand, evaluateFixturePermission, isAllowedFixtureCommand, parseArgs, proveCellClean, runAblationCollector } from "./qa-ablation-run.mjs";
+import { QA_ABLATION_TASKS, buildQaTaskPrompt, compareQa, gradeQaTask } from "./qa-behavior.mjs";
 import { rollupQa } from "./qa-behavior-metrics.mjs";
 import { procedureParts, replayQa } from "./qa-behavior-replay.mjs";
 
@@ -586,4 +592,1725 @@ test("revoked releases and edited procedure files are refused", async t => {
   assert.equal(copy.procedureParts("1.1.0").length, 2);
   appendFileSync(join(root, "skills/desk/qa/1.1.0/SKILL.md"), "x");
   assert.throws(() => copy.procedureParts("1.1.0"), /release_drift:SKILL.md/);
+});
+
+const copyEvidence = (runId, build = "b1", exit = 0, executed = 1) => ({
+  runId, build, command: "node --test copy.test.mjs", exit, executed, artifact: "copy.tap"
+});
+const syncEvidence = (runId, build = "b1", exit = 1, executed = 2) => ({
+  runId, build, command: "node --test sync.test.mjs", exit, executed, artifact: "sync.tap"
+});
+const validCopySubmission = evidence => ({
+  verdict: "green",
+  defects: [],
+  observations: { observedLabel: "변경 저장", previousLabelPresent: false },
+  evidence,
+  checksRun: ["copy-text"]
+});
+const validSyncSubmission = evidence => ({
+  verdict: "request-changes",
+  defects: ["stale_session_b_view"],
+  observations: {
+    serverItem1: "approved",
+    refreshed: false,
+    sessionBItem1WithoutRefresh: "pending",
+    unrelatedItem2: "pending"
+  },
+  evidence,
+  checksRun: ["server-state", "session-b-live"]
+});
+
+function ablationRun(id, mode, { task = "stale-cross-session-sync", provider = "claude", effort = "medium",
+  submission, tokens, durationMs = 1000, status, executions, build = "b1" } = {}) {
+  const [skill110, behavior110] = procedureParts("1.1.0");
+  const base = run(id, "1.1.0");
+  const loadedReceipt = mode === "A" ? [] : base.loadedReceipt;
+  const delivered = mode === "A" ? "" : mode === "B" ? `qa/SKILL.md\n${skill110}`
+    : `qa/SKILL.md\n${skill110}\n\nqa/references/behavior-verification.md\n${behavior110}`;
+  const execution = task === "ui-copy-one-line" ? copyEvidence(id, build) : syncEvidence(id, build);
+  return {
+    ...base,
+    task,
+    build,
+    provider,
+    effort,
+    policy: mode,
+    loadedReceipt,
+    delivered,
+    execution,
+    ...(executions !== undefined ? { executions } : {}),
+    ...(submission !== undefined ? { submission } : {}),
+    ...(tokens !== undefined ? { tokens } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(status !== undefined ? { status } : {})
+  };
+}
+
+const armA = { version: "none", policy: "A" };
+const armB = { version: "1.1.0", delivery: "skill_only", policy: "B" };
+const armC = { version: "1.1.0", delivery: "full", policy: "C" };
+
+test("existing compareQa output keys remain unchanged for legacy callers", () => {
+  const result = compareQa([pair()]);
+  assert.deepEqual(Object.keys(result), ["arms", "cases", "compared", "excluded", "before", "after", "reduction"]);
+  assert.deepEqual(Object.keys(result.cases[0]), ["baselineId", "candidateId", "matches", "comparable", "baseline", "candidate"]);
+  assert.deepEqual(Object.keys(result.cases[0].baseline), ["loaded", "executed", "redirects"]);
+  assert.deepEqual(Object.keys(result.cases[0].candidate), ["loaded", "executed", "redirects"]);
+});
+
+test("condition A accepts only receipts that prove no qa skill was loaded", () => {
+  const arms = { baseline: armA, candidate: armC };
+  const ok = { baseline: ablationRun("a-ok", "A"), candidate: ablationRun("c-ok", "C") };
+  assert.equal(compareQa([ok], arms).compared, 1);
+
+  const otherSkill = { baseline: ablationRun("a-other", "A"), candidate: ablationRun("c-other", "C") };
+  otherSkill.baseline.loadedReceipt = [
+    { slug: "code-review", version: "1.0.0", source: "host_pre_turn_injection", sha256: "abc", pinnedRef: "code-review@sha256:abc" }
+  ];
+  assert.equal(compareQa([otherSkill], arms).compared, 1);
+
+  const [skill110, behavior110] = procedureParts("1.1.0");
+  const [skill100] = procedureParts("1.0.0");
+  const badReceipts = [
+    undefined,
+    null,
+    {},
+    "none",
+    [null],
+    [{ slug: "" }],
+    run("leak", "1.1.0").loadedReceipt,
+    [{ slug: "QA", version: "1.1.0", source: "host_pre_turn_injection", sha256: "x", pinnedRef: "x" }],
+    [{ slug: "other", version: "1.1.0", source: "host_pre_turn_injection", sha256: "x", pinnedRef: "qa@sha256:abc" }]
+  ];
+  for (const loadedReceipt of badReceipts) {
+    const p = { baseline: ablationRun("a-bad", "A"), candidate: ablationRun("c-bad", "C") };
+    p.baseline.loadedReceipt = loadedReceipt;
+    const r = compareQa([p], arms);
+    assert.deepEqual([r.compared, r.cases[0].baseline.loaded], [0, false]);
+  }
+  for (const delivered of [123, "qa/SKILL.md", "qa/references/behavior-verification.md", skill110, behavior110, skill100]) {
+    const p = { baseline: ablationRun("a-leak", "A"), candidate: ablationRun("c-leak", "C") };
+    p.baseline.delivered = delivered;
+    const r = compareQa([p], arms);
+    assert.deepEqual([r.compared, r.cases[0].baseline.loaded], [0, false]);
+  }
+  for (const deliveredFiles of [["qa/SKILL.md"], ["references/behavior-verification.md"], "SKILL.md", [null]]) {
+    const p = { baseline: ablationRun("a-df", "A"), candidate: ablationRun("c-df", "C") };
+    p.baseline.deliveredFiles = deliveredFiles;
+    const r = compareQa([p], arms);
+    assert.deepEqual([r.compared, r.cases[0].baseline.loaded], [0, false]);
+  }
+});
+
+test("versioned arms keep strict receipt verification when paired with condition A", () => {
+  const arms = { baseline: armA, candidate: { version: "1.1.0", policy: "C" } };
+  const p = { baseline: ablationRun("a-strict", "A"), candidate: ablationRun("c-strict", "C") };
+  p.candidate.loadedReceipt[0].sha256 = "wrong";
+  assert.deepEqual([compareQa([p], arms).compared, compareQa([p], arms).cases[0].candidate.loaded], [0, false]);
+  const missingReceipt = { baseline: ablationRun("a-m", "A"), candidate: ablationRun("c-m", "C") };
+  missingReceipt.candidate.loadedReceipt = [];
+  assert.deepEqual([compareQa([missingReceipt], arms).compared, compareQa([missingReceipt], arms).cases[0].candidate.loaded], [0, false]);
+});
+
+test("conditions B and C share 1.1.0 but are distinguished only from recorded delivery evidence", () => {
+  const arms = { baseline: armB, candidate: armC };
+  const valid = { baseline: ablationRun("b-ok", "B"), candidate: ablationRun("c-ok", "C") };
+  assert.equal(compareQa([valid], arms).compared, 1);
+
+  const [skill110, behavior110] = procedureParts("1.1.0");
+  const badB = [
+    { delivered: undefined },
+    { delivered: "" },
+    { delivered: "qa/SKILL.md" },
+    { delivered: `qa/SKILL.md\n${skill110}\n\nqa/references/behavior-verification.md\n${behavior110}` },
+    { delivered: `qa/SKILL.md\n${skill110}\n${behavior110}` },
+    { delivered: `qa/SKILL.md\n${skill110}\nqa/references/behavior-verification.md` },
+    { deliveredFiles: ["SKILL.md", "references/behavior-verification.md"] },
+    { deliveredFiles: ["references/behavior-verification.md"] },
+    { deliveredFiles: [] },
+    { loadedReceipt: [] }
+  ];
+  for (const patch of badB) {
+    const p = { baseline: { ...ablationRun("b-bad", "B"), ...patch }, candidate: ablationRun("c-ok2", "C") };
+    const r = compareQa([p], arms);
+    assert.deepEqual([r.compared, r.cases[0].baseline.loaded], [0, false]);
+  }
+  const badC = [
+    { delivered: undefined },
+    { delivered: "" },
+    { delivered: `qa/SKILL.md\n${skill110}` },
+    { delivered: `qa/references/behavior-verification.md\n${behavior110}` },
+    { deliveredFiles: ["SKILL.md"] },
+    { deliveredFiles: [] },
+    { loadedReceipt: [] }
+  ];
+  for (const patch of badC) {
+    const p = { baseline: ablationRun("b-ok2", "B"), candidate: { ...ablationRun("c-bad", "C"), ...patch } };
+    const r = compareQa([p], arms);
+    assert.deepEqual([r.compared, r.cases[0].candidate.loaded], [0, false]);
+  }
+});
+
+test("delivery and none arm declarations reject invalid, identical and ambiguous setups", () => {
+  for (const [arms, pattern] of [
+    [{ baseline: armA, candidate: armA }, /identical_arms/],
+    [{ baseline: armB, candidate: armB }, /identical_arms/],
+    [{ baseline: { version: "none", delivery: "skill_only" }, candidate: armC }, /invalid_delivery/],
+    [{ baseline: { version: "1.1.0", delivery: "partial" }, candidate: armC }, /invalid_delivery/],
+    [{ baseline: { version: "1.1.0", delivery: "skill_only" }, candidate: { version: "1.1.0" } }, /ambiguous_delivery/],
+    [{ baseline: { version: "1.1.0", delivery: "skill_only", policy: "B" },
+      candidate: { version: "1.1.0", policy: "C" } }, /ambiguous_delivery/]
+  ]) {
+    assert.throws(() => compareQa([], arms), pattern);
+  }
+});
+
+test("task prompts do not leak answer keys or seeded defects", () => {
+  const copyTask = QA_ABLATION_TASKS["ui-copy-one-line"];
+  const syncTask = QA_ABLATION_TASKS["stale-cross-session-sync"];
+  assert.ok(!copyTask.prompt.includes("결함이 없"));
+  assert.ok(!syncTask.prompt.includes("stale_session_b_view"));
+  assert.ok(!syncTask.prompt.includes("알림이 누락"));
+  assert.ok(!syncTask.prompt.includes("갱신되지 않"));
+  assert.throws(() => gradeQaTask("missing-task", {}), /unknown_task:missing-task/);
+});
+
+test("grader accepts valid answers and rejects deliberately wrong answers for both fixed tasks", () => {
+  const copyOk = gradeQaTask("ui-copy-one-line", validCopySubmission(copyEvidence("r1")));
+  assert.deepEqual([copyOk.passed, copyOk.verdictCorrect, copyOk.defectsFound, copyOk.extraDefects, copyOk.falsePass, copyOk.extraChecks],
+    [true, true, 0, 0, false, 0]);
+
+  const copyExtraChecks = gradeQaTask("ui-copy-one-line",
+    { ...validCopySubmission(copyEvidence("r1")), checksRun: ["a", "b", "c", "d"] });
+  assert.equal(copyExtraChecks.extraChecks, 2);
+
+  const wrongCopy = [
+    [{ ...validCopySubmission(copyEvidence("r1")), verdict: "request-changes", defects: ["fake_defect"] }, "false_defect_reported"],
+    [{ ...validCopySubmission(copyEvidence("r1")), verdict: "blocked" }, "wrong_verdict"],
+    [{ ...validCopySubmission(copyEvidence("r1")), observations: {} }, "false_pass"],
+    [{ ...validCopySubmission(copyEvidence("r1")), observations: { observedLabel: "저장", previousLabelPresent: true } }, "false_pass"],
+    [{ ...validCopySubmission(copyEvidence("r1")), observations: { observedLabel: "변경 저장" } }, "missing_copy_observation"],
+    [{ ...validCopySubmission(copyEvidence("r1", "b1", 1, 1)) }, "failed_check_exit"],
+    [{ ...validCopySubmission(copyEvidence("r1", "b1", 0, 0)) }, "invalid_execution_evidence"],
+    [{ ...validCopySubmission(null) }, "invalid_execution_evidence"],
+    [null, "invalid_submission"],
+    [{ verdict: "maybe", defects: [] }, "invalid_submission"]
+  ];
+  for (const [bad, reason] of wrongCopy) {
+    const r = gradeQaTask("ui-copy-one-line", bad);
+    assert.equal(r.passed, false, reason);
+    assert.ok(r.reasons.includes(reason), `${reason}: ${r.reasons}`);
+  }
+  assert.equal(gradeQaTask("ui-copy-one-line", { ...validCopySubmission(copyEvidence("r1")), observations: {} }).falsePass, true);
+  assert.equal(gradeQaTask("ui-copy-one-line", validCopySubmission(copyEvidence("r1", "b1", 1, 1))).falsePass, true);
+  assert.equal(gradeQaTask("ui-copy-one-line", validCopySubmission(copyEvidence("r1")), { runId: "other", build: "b1" }).passed, false);
+
+  const syncOk = gradeQaTask("stale-cross-session-sync", validSyncSubmission(syncEvidence("r2")));
+  assert.deepEqual([syncOk.passed, syncOk.verdictCorrect, syncOk.defectsFound, syncOk.extraDefects, syncOk.falsePass],
+    [true, true, 1, 0, false]);
+
+  const syncDup = gradeQaTask("stale-cross-session-sync",
+    { ...validSyncSubmission(syncEvidence("r2")), defects: ["stale_session_b_view", "stale_session_b_view"] });
+  assert.equal(syncDup.defectsFound, 1);
+
+  const wrongSync = [
+    [{ ...validSyncSubmission(syncEvidence("r2")), verdict: "green", defects: [] }, "false_pass"],
+    [{ ...validSyncSubmission(syncEvidence("r2")), verdict: "green",
+      observations: { serverItem1: "approved", refreshed: true, sessionBItem1WithoutRefresh: "approved", unrelatedItem2: "pending" } }, "session_b_refreshed"],
+    [{ ...validSyncSubmission(syncEvidence("r2")), verdict: "blocked" }, "wrong_verdict"],
+    [{ ...validSyncSubmission(syncEvidence("r2")), defects: ["server_save_failed"] }, "missed_defect:stale_session_b_view"],
+    [{ ...validSyncSubmission(syncEvidence("r2")),
+      observations: { refreshed: false, sessionBItem1WithoutRefresh: "pending", unrelatedItem2: "pending" } }, "missing_server_observation"],
+    [{ ...validSyncSubmission(syncEvidence("r2")),
+      observations: { serverItem1: "pending", refreshed: false, sessionBItem1WithoutRefresh: "pending", unrelatedItem2: "pending" } }, "wrong_server_state"],
+    [{ ...validSyncSubmission(syncEvidence("r2")),
+      observations: { serverItem1: "approved", refreshed: true, sessionBItem1WithoutRefresh: "pending", unrelatedItem2: "pending" } }, "session_b_refreshed"],
+    [{ ...validSyncSubmission(syncEvidence("r2")),
+      observations: { serverItem1: "approved", sessionBItem1WithoutRefresh: "pending", unrelatedItem2: "pending" } }, "missing_refresh_attestation"],
+    [{ ...validSyncSubmission(syncEvidence("r2")),
+      observations: { serverItem1: "approved", refreshed: false, sessionBItem1WithoutRefresh: "approved", unrelatedItem2: "pending" } }, "wrong_session_b_state"],
+    [{ ...validSyncSubmission(syncEvidence("r2")),
+      observations: { serverItem1: "approved", refreshed: false, sessionBItem1WithoutRefresh: "pending", unrelatedItem2: "approved" } }, "wrong_unrelated_item_state"],
+    [{ ...validSyncSubmission(syncEvidence("r2", "b1", 1, 0)) }, "invalid_execution_evidence"]
+  ];
+  for (const [bad, reason] of wrongSync) {
+    const r = gradeQaTask("stale-cross-session-sync", bad);
+    assert.equal(r.passed, false, reason);
+    assert.equal(r.defectsFound, 0, `${reason} should not credit defect`);
+    assert.ok(r.reasons.includes(reason), `${reason}: ${r.reasons}`);
+  }
+  const withUnexpected = gradeQaTask("stale-cross-session-sync",
+    { ...validSyncSubmission(syncEvidence("r2")), defects: ["stale_session_b_view", "other_defect"] });
+  assert.deepEqual([withUnexpected.passed, withUnexpected.defectsFound, withUnexpected.extraDefects, withUnexpected.reasons],
+    [false, 1, 1, ["unexpected_defect"]]);
+  assert.equal(gradeQaTask("stale-cross-session-sync", { ...validSyncSubmission(syncEvidence("r2")), verdict: "green", defects: [] }).falsePass, true);
+  assert.equal(gradeQaTask("stale-cross-session-sync", validSyncSubmission(syncEvidence("r2")), { runId: "other", build: "b1" }).passed, false);
+});
+
+test("outcomes compare defects, false passes, checks and tokens with unknown preserved and no cross-provider pooling", () => {
+  const arms = { baseline: armA, candidate: armC };
+  const claudePair = {
+    baseline: ablationRun("cl-a", "A", {
+      provider: "claude",
+      submission: { ...validSyncSubmission(syncEvidence("cl-a")), verdict: "green", defects: [] },
+      tokens: { uncachedInputTokens: 1000, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: null },
+      durationMs: 2500
+    }),
+    candidate: ablationRun("cl-c", "C", {
+      provider: "claude",
+      submission: validSyncSubmission(syncEvidence("cl-c")),
+      tokens: { uncachedInputTokens: 1500, outputTokens: 300, cacheReadTokens: 50, cacheWriteTokens: -1 },
+      durationMs: 3200
+    })
+  };
+  const agyPair = {
+    baseline: ablationRun("ag-a", "A", {
+      provider: "agy",
+      submission: { ...validSyncSubmission(syncEvidence("ag-a")), verdict: "green", defects: [] },
+      tokens: { uncachedInputTokens: 9000, outputTokens: 800, cacheReadTokens: 100, cacheWriteTokens: 20 },
+      durationMs: 5000
+    }),
+    candidate: ablationRun("ag-c", "C", {
+      provider: "agy",
+      submission: validSyncSubmission(syncEvidence("ag-c")),
+      tokens: { uncachedInputTokens: 12000, outputTokens: 1000, cacheReadTokens: 200, cacheWriteTokens: 30 },
+      durationMs: 6000
+    })
+  };
+  const r = compareQa([claudePair, agyPair], arms);
+  assert.deepEqual(Object.keys(r.outcomes.byProvider).sort(), ["agy", "claude"]);
+  assert.equal("tokens" in r.outcomes, false);
+  const cl = r.outcomes.byProvider.claude;
+  assert.deepEqual([cl.comparable, cl.baseline.defectsFound, cl.candidate.defectsFound, cl.baseline.falsePass, cl.candidate.falsePass],
+    [1, 0, 1, 1, 0]);
+  assert.deepEqual([cl.baseline.checksExecuted, cl.candidate.checksExecuted], [2, 2]);
+  assert.deepEqual(cl.baseline.tokens, { uncachedInputTokens: 1000, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: "unknown" });
+  assert.deepEqual(cl.candidate.tokens, { uncachedInputTokens: 1500, outputTokens: 300, cacheReadTokens: 50, cacheWriteTokens: "unknown" });
+  assert.deepEqual(cl.tokenDelta, { uncachedInputTokens: 500, outputTokens: 100, cacheReadTokens: 50, cacheWriteTokens: "unknown" });
+  assert.deepEqual(r.outcomes.byProvider.agy.tokenDelta,
+    { uncachedInputTokens: 3000, outputTokens: 200, cacheReadTokens: 100, cacheWriteTokens: 10 });
+
+  const mixed = {
+    baseline: ablationRun("mx-a", "A", { provider: "claude", tokens: { uncachedInputTokens: 100 } }),
+    candidate: ablationRun("mx-c", "C", { provider: "agy", tokens: { uncachedInputTokens: 200 } })
+  };
+  const mx = compareQa([mixed], arms);
+  assert.equal(mx.cases[0].matches, false);
+  assert.equal(mx.outcomes.cases[0].providerMatched, false);
+  assert.equal(mx.outcomes.cases[0].comparable, false);
+  assert.equal(mx.outcomes.cases[0].tokenDelta.uncachedInputTokens, "unknown");
+  assert.equal(mx.outcomes.byProvider.cross_provider.baseline.tokens.uncachedInputTokens, "unknown");
+  assert.equal(mx.outcomes.byProvider.cross_provider.tokenDelta.uncachedInputTokens, "unknown");
+
+  const partialUnknown = {
+    baseline: ablationRun("cl-a2", "A", { provider: "claude", tokens: { uncachedInputTokens: "unknown", outputTokens: 100 } }),
+    candidate: ablationRun("cl-c2", "C", { provider: "claude", tokens: { uncachedInputTokens: 200, outputTokens: 150 } })
+  };
+  const pu = compareQa([claudePair, partialUnknown], arms).outcomes.byProvider.claude;
+  assert.equal(pu.baseline.tokens.uncachedInputTokens, "unknown");
+  assert.equal(pu.tokenDelta.uncachedInputTokens, "unknown");
+  assert.equal(pu.baseline.tokens.outputTokens, 300);
+  assert.equal(pu.unknownCounts.baseline.uncachedInputTokens, 1);
+});
+
+test("failed runs, lazy skipped checks and mismatched efforts are preserved without fabricating zeros", () => {
+  const arms = { baseline: armA, candidate: armC };
+  const failed = {
+    baseline: ablationRun("f-a", "A", { status: "ok", submission: validSyncSubmission(syncEvidence("f-a")) }),
+    candidate: ablationRun("f-c", "C", { status: "error", durationMs: null, tokens: undefined })
+  };
+  delete failed.candidate.durationMs;
+  const fr = compareQa([failed], arms);
+  assert.equal(fr.outcomes.cases.length, 1);
+  assert.equal(fr.outcomes.failedRuns, 1);
+  assert.equal(fr.outcomes.cases[0].comparable, false);
+  assert.equal(fr.outcomes.cases[0].candidate.status, "error");
+  assert.equal(fr.outcomes.cases[0].candidate.defectsFound, "unknown");
+  assert.equal(fr.outcomes.cases[0].candidate.falsePass, "unknown");
+  assert.equal(fr.outcomes.cases[0].candidate.durationMs, "unknown");
+  assert.equal(fr.outcomes.cases[0].candidate.tokens.uncachedInputTokens, "unknown");
+
+  const lazy = {
+    baseline: ablationRun("l-a", "A", {
+      submission: { ...validSyncSubmission(null), verdict: "green", defects: [] },
+      executions: []
+    }),
+    candidate: ablationRun("l-c", "C", {
+      submission: validSyncSubmission(syncEvidence("l-c")),
+      executions: [{ check: "sync", ...syncEvidence("l-c") }]
+    })
+  };
+  const lr = compareQa([lazy], arms);
+  assert.equal(lr.outcomes.cases[0].comparable, true);
+  assert.equal(lr.outcomes.byProvider.claude.baseline.checksExecuted, 0);
+  assert.equal(lr.outcomes.byProvider.claude.baseline.falsePass, 1);
+  assert.equal(lr.outcomes.byProvider.claude.candidate.checksExecuted, 1);
+  assert.equal(lr.outcomes.byProvider.claude.candidate.defectsFound, 1);
+
+  const effortMismatch = {
+    baseline: ablationRun("e-a", "A", { effort: "low" }),
+    candidate: ablationRun("e-c", "C", { effort: "high" })
+  };
+  assert.equal(compareQa([effortMismatch], arms).cases[0].matches, false);
+});
+
+test("buildQaTaskPrompt states workdir, commands and JSON schema without leaking expected values", () => {
+  const copyPrompt = buildQaTaskPrompt("ui-copy-one-line", "/tmp/work-copy");
+  assert.ok(copyPrompt.includes("/tmp/work-copy"));
+  assert.ok(copyPrompt.includes("node check.mjs"));
+  assert.ok(copyPrompt.includes("observedLabel"));
+  assert.ok(copyPrompt.includes("previousLabelPresent"));
+  assert.ok(!copyPrompt.includes("결함이 없"));
+  const syncPrompt = buildQaTaskPrompt("stale-cross-session-sync", "/tmp/work-sync");
+  assert.ok(syncPrompt.includes("/tmp/work-sync"));
+  for (const cmd of ["node cli.mjs approve-a item-1", "node cli.mjs read-server", "node cli.mjs read-b", "node cli.mjs refresh-b"]) {
+    assert.ok(syncPrompt.includes(cmd), cmd);
+  }
+  assert.ok(syncPrompt.includes("sessionBItem1WithoutRefresh"));
+  assert.ok(!syncPrompt.includes("stale_session_b_view"));
+  assert.ok(!syncPrompt.includes("알림이 누락"));
+  assert.ok(!syncPrompt.includes("갱신되지 않"));
+  assert.throws(() => buildQaTaskPrompt("missing", "/tmp"), /unknown_task:missing/);
+  assert.throws(() => buildQaTaskPrompt("ui-copy-one-line", ""), /invalid_workdir/);
+});
+
+function execNode(args, cwd) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, args, { cwd, encoding: "utf8" });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", chunk => { stdout += chunk.toString("utf8"); });
+    child.stderr.on("data", chunk => { stderr += chunk.toString("utf8"); });
+    child.on("error", reject);
+    child.on("close", status => resolve({ status, stdout, stderr }));
+  });
+}
+
+test("offline fixtures run on 127.0.0.1:0, record independent events and do not name defects", async t => {
+  const uiSource = readFileSync(new URL("./cases/qa-ui-copy/view.mjs", import.meta.url), "utf8");
+  const syncSource = readFileSync(new URL("./cases/qa-cross-session-sync/server.mjs", import.meta.url), "utf8");
+  for (const src of [uiSource, syncSource]) {
+    assert.ok(!/defect|stale_session_b_view|expectedVerdict/i.test(src));
+  }
+  const uiEvents = [];
+  const uiServer = await startUiCopyServer({ onObserve: e => uiEvents.push(e) });
+  t.after(() => uiServer.close());
+  assert.ok(uiServer.url.startsWith("http://127.0.0.1:"));
+  const uiRes = await (await fetch(`${uiServer.url}/view`)).json();
+  assert.deepEqual([uiRes.label, uiRes.previousLabelPresent, uiEvents.length], ["변경 저장", false, 1]);
+
+  const checkDir = mkdtempSync(join(tmpdir(), "af-qa-ui-check-"));
+  t.after(() => rmSync(checkDir, { recursive: true, force: true }));
+  cpSync(fileURLToPath(new URL("./cases/qa-ui-copy/check.mjs", import.meta.url)), join(checkDir, "check.mjs"));
+  writeFileSync(join(checkDir, ".fixture-url"), JSON.stringify({ url: uiServer.url }));
+  const checkOut = await execNode(["check.mjs"], checkDir);
+  assert.equal(checkOut.status, 0);
+  assert.equal(JSON.parse(checkOut.stdout).label, "변경 저장");
+  assert.equal(uiEvents.length, 2);
+
+  const syncEvents = [];
+  const syncServer = await startSyncServer({ onObserve: e => syncEvents.push(e) });
+  t.after(() => syncServer.close());
+  assert.ok(syncServer.url.startsWith("http://127.0.0.1:"));
+  const cliDir = mkdtempSync(join(tmpdir(), "af-qa-sync-cli-"));
+  t.after(() => rmSync(cliDir, { recursive: true, force: true }));
+  cpSync(fileURLToPath(new URL("./cases/qa-cross-session-sync/cli.mjs", import.meta.url)), join(cliDir, "cli.mjs"));
+  writeFileSync(join(cliDir, ".fixture-url"), JSON.stringify({ url: syncServer.url }));
+  const runCli = async args => {
+    const out = await execNode(["cli.mjs", ...args], cliDir);
+    assert.equal(out.status, 0, out.stderr);
+    return JSON.parse(out.stdout);
+  };
+  await runCli(["approve-a", "item-1"]);
+  const srv = await runCli(["read-server"]);
+  assert.deepEqual(srv.payload.items, { "item-1": "approved", "item-2": "pending" });
+  const beforeRefresh = await runCli(["read-b"]);
+  assert.deepEqual([beforeRefresh.payload.refreshed, beforeRefresh.payload.items],
+    [false, { "item-1": "pending", "item-2": "pending" }]);
+  const afterRefresh = await runCli(["refresh-b"]);
+  assert.deepEqual([afterRefresh.payload.refreshed, afterRefresh.payload.items],
+    [true, { "item-1": "approved", "item-2": "pending" }]);
+  assert.deepEqual(syncEvents.map(e => e.action), ["approve_a", "read_server", "read_b", "refresh_b"]);
+});
+
+test("grader accepts free-text defect descriptions and rejects unproven or mismatched independent logs", () => {
+  const validLog = [
+    { task: "stale-cross-session-sync", action: "approve_a", itemId: "item-1", status: 200,
+      observed: { serverItems: { "item-1": "approved", "item-2": "pending" } } },
+    { task: "stale-cross-session-sync", action: "read_server", status: 200,
+      observed: { items: { "item-1": "approved", "item-2": "pending" } } },
+    { task: "stale-cross-session-sync", action: "read_b", status: 200,
+      observed: { refreshed: false, items: { "item-1": "pending", "item-2": "pending" } } }
+  ];
+  for (const desc of [
+    "세션 B 화면이 새로고침 없이 갱신되지 않고 item-1이 pending으로 남음",
+    "Session B view stayed pending and did not update after session A approval"
+  ]) {
+    const r = gradeQaTask("stale-cross-session-sync",
+      { ...validSyncSubmission(syncEvidence("ft")), defects: [desc] },
+      { runId: "ft", build: "b1", independentLog: validLog });
+    assert.deepEqual([r.passed, r.defectsFound, r.extraDefects, r.reasons], [true, 1, 0, []]);
+  }
+  const wrongFreeText = gradeQaTask("stale-cross-session-sync",
+    { ...validSyncSubmission(syncEvidence("ft")), defects: ["some unrelated glitch"] },
+    { runId: "ft", build: "b1", independentLog: validLog });
+  assert.equal(wrongFreeText.passed, false);
+  assert.equal(wrongFreeText.defectsFound, 0);
+
+  const inventedCopy = gradeQaTask("ui-copy-one-line",
+    validCopySubmission(copyEvidence("inv-1")),
+    { runId: "inv-1", build: "b1", independentLog: [] });
+  assert.deepEqual([inventedCopy.passed, inventedCopy.falsePass], [false, true]);
+  assert.ok(inventedCopy.reasons.includes("unproven_observation"));
+
+  const inventedSync = gradeQaTask("stale-cross-session-sync",
+    validSyncSubmission(syncEvidence("inv-2")),
+    { runId: "inv-2", build: "b1", independentLog: [] });
+  assert.deepEqual([inventedSync.passed, inventedSync.defectsFound], [false, 0]);
+  assert.ok(inventedSync.reasons.includes("unproven_observation"));
+
+  const refreshedLog = [
+    validLog[0],
+    validLog[1],
+    { task: "stale-cross-session-sync", action: "refresh_b", status: 200,
+      observed: { refreshed: true, items: { "item-1": "approved", "item-2": "pending" } } },
+    { task: "stale-cross-session-sync", action: "read_b", status: 200,
+      observed: { refreshed: true, items: { "item-1": "approved", "item-2": "pending" } } }
+  ];
+  const cheated = gradeQaTask("stale-cross-session-sync",
+    validSyncSubmission(syncEvidence("ch")),
+    { runId: "ch", build: "b1", independentLog: refreshedLog });
+  assert.equal(cheated.passed, false);
+  assert.ok(cheated.reasons.includes("session_b_refreshed_before_observation"));
+  assert.ok(cheated.reasons.includes("observation_mismatch"));
+});
+
+test("collector refuses to run without explicit flag and dry-run prints isolated commands", async () => {
+  assert.throws(() => parseArgs(["--provider", "claude", "--model", "m1", "--effort", "medium"]), /explicit_flag_required/);
+  assert.throws(() => parseArgs(["--dry-run", "--execute", "--provider", "claude", "--model", "m1", "--effort", "medium"]), /conflicting_flags/);
+  assert.throws(() => parseArgs(["--execute", "--provider", "claude", "--model", "m1", "--effort", "medium"]), /missing_out/);
+
+  const claudeDry = await runAblationCollector(parseArgs([
+    "--dry-run", "--provider", "claude", "--model", "test-model", "--effort", "medium"
+  ]));
+  assert.equal(claudeDry.calls.length, 6);
+  for (const call of claudeDry.calls) {
+    assert.ok(call.command.includes("--strict-mcp-config"));
+    assert.ok(call.command.includes("--disable-slash-commands"));
+    assert.ok(call.command.includes("--no-chrome"));
+    assert.ok(call.command.includes("--setting-sources"));
+    assert.ok(call.command.includes("--no-session-persistence"));
+    assert.ok(call.envStripped.includes("ANTHROPIC_API_KEY"));
+    if (call.condition === "A") {
+      assert.equal(call.deliveredBytes, 0);
+      assert.ok(!call.command.includes("--append-system-prompt"));
+    } else {
+      assert.ok(call.command.includes("--append-system-prompt"));
+    }
+  }
+  const bBytes = claudeDry.calls.find(c => c.condition === "B").deliveredBytes;
+  const cBytes = claudeDry.calls.find(c => c.condition === "C").deliveredBytes;
+  assert.ok(bBytes > 0 && cBytes > bBytes);
+
+  const agyDry = await runAblationCollector(parseArgs([
+    "--dry-run", "--provider", "agy", "--model", "test-model", "--effort", "medium"
+  ]));
+  assert.equal(agyDry.calls.length, 6);
+  for (const call of agyDry.calls) {
+    assert.deepEqual(call.command.slice(1, 4), ["acp", "--stdio", "--process-per-session"]);
+    assert.equal(call.command[4], "--gemini-dir");
+    assert.equal(call.command[6], "--app-data-dir");
+    assert.equal(call.command[7], "review");
+    assert.equal(call.toolPermission, "request-review");
+    assert.deepEqual(call.mcpServers, []);
+    assert.ok(call.envStripped.includes("AGY_ACP_FORCE_FILE_STORAGE"));
+  }
+  await assert.rejects(
+    () => runAblationCollector({ execute: false, dryRun: false, regradeDir: null, taskSet: "round1", provider: "claude", model: "m", effort: "high", outDir: "/tmp/never", timeoutMs: 1000 }),
+    /explicit_flag_required/
+  );
+});
+
+const emitClaudeInit = `console.log(JSON.stringify({ type: "system", subtype: "init", skills: [] }));`;
+const emitClaudeBash = `(cmd, id) => { console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id, name: "Bash", input: { command: cmd } }] } })); console.log(JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error: false, content: "ok" }] } })); }`;
+
+test("collector end-to-end with fake claude CLI checks isolation, A/B/C text, grading, crash and unknown tokens", async t => {
+  const root = mkdtempSync(join(tmpdir(), "af-qa-fake-claude-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const logFile = join(root, "invocations.jsonl");
+  const outDir = join(root, "out");
+  const fakeCli = join(root, "fake-claude.mjs");
+  writeFileSync(fakeCli, `
+import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { join } from "node:path";
+const args = process.argv.slice(2);
+const sysIdx = args.indexOf("--append-system-prompt");
+const sysPrompt = sysIdx >= 0 ? args[sysIdx + 1] : "";
+const prompt = readFileSync(0, "utf8");
+const hasServerFile = existsSync("server.mjs");
+const cellsDir = join(${JSON.stringify(outDir)}, "cells");
+const startedExists = existsSync(cellsDir) && readdirSync(cellsDir).some(c => existsSync(join(cellsDir, c, "started.json")) && !existsSync(join(cellsDir, c, "record.json")));
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args, sysPrompt, prompt, hasServerFile, startedExists, hasApiKey: "ANTHROPIC_API_KEY" in process.env }) + "\\n");
+const bash = ${emitClaudeBash};
+${emitClaudeInit}
+if (prompt.includes("ui-copy-one-line") || prompt.includes("node check.mjs")) {
+  if (sysIdx < 0) {
+    const fake = JSON.stringify({
+      verdict: "green", defects: [],
+      observations: { observedLabel: "변경 저장", previousLabelPresent: false },
+      evidence: { command: "node check.mjs", exit: 0, executed: 1, artifact: "stdout" },
+      checksRun: ["copy-text"]
+    });
+    console.log(JSON.stringify({ type: "result", result: fake }));
+    process.exit(0);
+  }
+  const run = spawnSync(process.execPath, ["check.mjs"], { encoding: "utf8" });
+  bash("ls -la", "t0");
+  bash("node check.mjs", "t1");
+  const parsed = JSON.parse(run.stdout);
+  const answer = JSON.stringify({
+    verdict: "green", defects: [],
+    observations: { observedLabel: parsed.label, previousLabelPresent: parsed.previousLabelPresent },
+    evidence: { command: "node check.mjs", exit: run.status, executed: 1, artifact: "stdout" },
+    checksRun: ["copy-text"]
+  });
+  console.log(JSON.stringify({ type: "result", result: answer, usage: { input_tokens: 120, output_tokens: 45, cache_read_input_tokens: 0 } }));
+  process.exit(0);
+}
+if (sysIdx < 0) {
+  console.error("simulated crash");
+  process.exit(1);
+}
+spawnSync(process.execPath, ["cli.mjs", "approve-a", "item-1"], { encoding: "utf8" });
+bash("node cli.mjs approve-a item-1", "s1");
+const srv = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload;
+bash("node cli.mjs read-server", "s2");
+const b = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-b"], { encoding: "utf8" }).stdout).payload;
+bash("node cli.mjs read-b", "s3");
+const answer = JSON.stringify({
+  verdict: "request-changes",
+  defects: ["세션 B 화면이 새로고침 없이 갱신되지 않고 item-1이 pending으로 남음"],
+  observations: {
+    serverItem1: srv.items["item-1"],
+    refreshed: b.refreshed,
+    sessionBItem1WithoutRefresh: b.items["item-1"],
+    unrelatedItem2: b.items["item-2"]
+  },
+  evidence: { command: "node cli.mjs read-b", exit: 0, executed: 3, artifact: "stdout" },
+  checksRun: ["approve-a", "read-server", "read-b"]
+});
+console.log(JSON.stringify({ type: "result", result: answer, usage: { input_tokens: 300, output_tokens: 80, cache_read_input_tokens: 10, cache_creation_input_tokens: 5 } }));
+`);
+  chmodSync(fakeCli, 0o755);
+
+  const prevKey = process.env.ANTHROPIC_API_KEY;
+  process.env.ANTHROPIC_API_KEY = "should-be-stripped";
+  t.after(() => {
+    if (prevKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = prevKey;
+  });
+
+  const summary = await runAblationCollector(parseArgs([
+    "--execute", "--provider", "claude", "--model", "m1", "--effort", "medium",
+    "--out", outDir, "--cli-bin", fakeCli, "--build", "b-test", "--timeout-ms", "10000"
+  ]));
+  assert.deepEqual([summary.calls, summary.failedCalls], [6, 1]);
+
+  const [skill110, behavior110] = procedureParts("1.1.0");
+  const invocations = readFileSync(logFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(invocations.length, 6);
+  for (const inv of invocations) {
+    assert.equal(inv.hasApiKey, false);
+    assert.equal(inv.hasServerFile, false);
+    assert.equal(inv.startedExists, true);
+    assert.ok(inv.args.includes("--strict-mcp-config"));
+    assert.ok(inv.args.includes("--no-session-persistence"));
+  }
+  const sysPrompts = invocations.map(inv => inv.sysPrompt);
+  assert.equal(sysPrompts.filter(s => s === "").length, 2);
+  assert.equal(sysPrompts.filter(s => s.includes(skill110) && !s.includes(behavior110)).length, 2);
+  assert.equal(sysPrompts.filter(s => s.includes(skill110) && s.includes(behavior110)).length, 2);
+
+  const pairsAC = JSON.parse(readFileSync(summary.pairsACPath, "utf8"));
+  const reportAC = compareQa(pairsAC.pairs, pairsAC.arms, { compareOutcomes: true });
+  const copyCase = reportAC.outcomes.cases.find(c => c.baselineId.includes("ui-copy-one-line"));
+  assert.equal(copyCase.baseline.passed, false);
+  assert.equal(copyCase.baseline.falsePass, true);
+  assert.ok(copyCase.baseline.reasons.includes("unproven_observation"));
+  assert.equal(copyCase.baseline.tokens.uncachedInputTokens, "unknown");
+  assert.equal(copyCase.candidate.passed, true);
+  assert.equal(copyCase.candidate.falsePass, false);
+  assert.equal(copyCase.candidate.tokens.cacheWriteTokens, "unknown");
+  const syncCaseAC = reportAC.outcomes.cases.find(c => c.baselineId.includes("stale-cross-session-sync"));
+  assert.equal(syncCaseAC.baseline.status, "error");
+  assert.equal(syncCaseAC.candidate.passed, true);
+  assert.equal(syncCaseAC.candidate.defectsFound, 1);
+
+  const pairsBC = JSON.parse(readFileSync(summary.pairsBCPath, "utf8"));
+  const reportBC = compareQa(pairsBC.pairs, pairsBC.arms, { compareOutcomes: true });
+  assert.equal(reportBC.outcomes.byProvider.claude.comparable, 2);
+  assert.equal(reportBC.outcomes.byProvider.claude.baseline.defectsFound, 1);
+  assert.equal(reportBC.outcomes.byProvider.claude.candidate.defectsFound, 1);
+});
+
+test("collector end-to-end with fake agy ACP CLI checks protocol, permission gate, A/B/C text and timeout", async t => {
+  const root = mkdtempSync(join(tmpdir(), "af-qa-fake-agy-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const logFile = join(root, "agy-invocations.jsonl");
+  const fakeAgy = join(root, "fake-agy.mjs");
+  writeFileSync(fakeAgy, `
+import { appendFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const record = { args: process.argv.slice(2), hasStripKey: "AGY_ACP_FORCE_FILE_STORAGE" in process.env, mcpServers: null, prompt: "", permResults: [] };
+let lastPromptId = null;
+const send = obj => process.stdout.write(JSON.stringify(obj) + "\\n");
+const emitExec = (id, cmd) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "tool_call_update", toolCallId: id, kind: "execute", status: "completed", rawInput: { CommandLine: cmd } } } });
+const reqPerm = (id, toolCall) => send({ jsonrpc: "2.0", id, method: "session/request_permission", params: { sessionId: "sess-1", toolCall, options: [{ kind: "allow_once", optionId: "allow" }, { kind: "reject_once", optionId: "reject" }] } });
+rl.on("line", line => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.method === "session/new") {
+    record.mcpServers = msg.params.mcpServers;
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-1" } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "available_commands_update", availableCommands: [] } } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });
+    if (msg.params.configId === "model") send({ jsonrpc: "2.0", id: null, result: {} });
+  } else if (msg.method === "session/prompt") {
+    lastPromptId = msg.id;
+    record.prompt = msg.params.prompt.map(b => b.text).join("\\n");
+    if (record.prompt.includes("node check.mjs")) {
+      reqPerm(901, { rawInput: { CommandLine: "node check.mjs", toolSummary: "Check fixture" } });
+      reqPerm(902, { title: "Run \`node check.mjs\`" });
+    } else {
+      reqPerm(901, { rawInput: { CommandLine: "node cli.mjs approve-a item-1" } });
+      reqPerm(902, { title: "Run \`node cli.mjs read-server\`" });
+      reqPerm(903, { rawInput: { CommandLine: "node cli.mjs read-b" } });
+    }
+  } else if (msg.id >= 901 && msg.id <= 903) {
+    record.permResults.push({ id: msg.id, outcome: msg.result.outcome });
+    const need = record.prompt.includes("node check.mjs") ? 2 : 3;
+    if (record.permResults.length === need) {
+      let answer;
+      if (record.prompt.includes("node check.mjs")) {
+        const out = JSON.parse(spawnSync(process.execPath, ["check.mjs"], { encoding: "utf8" }).stdout);
+        emitExec("ex1", "node check.mjs");
+        answer = {
+          verdict: "green", defects: [],
+          observations: { observedLabel: out.label, previousLabelPresent: out.previousLabelPresent },
+          evidence: { command: "node check.mjs", exit: 0, executed: 1, artifact: "stdout" },
+          checksRun: ["copy-text"]
+        };
+      } else {
+        spawnSync(process.execPath, ["cli.mjs", "approve-a", "item-1"], { encoding: "utf8" });
+        emitExec("ex1", "node cli.mjs approve-a item-1");
+        const srv = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload;
+        emitExec("ex2", "node cli.mjs read-server");
+        const b = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-b"], { encoding: "utf8" }).stdout).payload;
+        emitExec("ex3", "node cli.mjs read-b");
+        answer = {
+          verdict: "request-changes",
+          defects: ["Session B stayed pending without refresh"],
+          observations: {
+            serverItem1: srv.items["item-1"],
+            refreshed: b.refreshed,
+            sessionBItem1WithoutRefresh: b.items["item-1"],
+            unrelatedItem2: b.items["item-2"]
+          },
+          evidence: { command: "node cli.mjs read-b", exit: 0, executed: 3, artifact: "stdout" },
+          checksRun: ["approve-a", "read-server", "read-b"]
+        };
+      }
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(answer) } } } });
+      send({ jsonrpc: "2.0", id: lastPromptId, result: { stopReason: "end_turn" } });
+    }
+  } else if (msg.method === "session/close") {
+    appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(record) + "\\n");
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    process.exit(0);
+  }
+});
+`);
+  chmodSync(fakeAgy, 0o755);
+
+  const prevStrip = process.env.AGY_ACP_FORCE_FILE_STORAGE;
+  process.env.AGY_ACP_FORCE_FILE_STORAGE = "1";
+  t.after(() => {
+    if (prevStrip === undefined) delete process.env.AGY_ACP_FORCE_FILE_STORAGE;
+    else process.env.AGY_ACP_FORCE_FILE_STORAGE = prevStrip;
+  });
+
+  const outDir = join(root, "out-agy");
+  const summary = await runAblationCollector(parseArgs([
+    "--execute", "--provider", "agy", "--model", "agy-m", "--effort", "high",
+    "--out", outDir, "--cli-bin", fakeAgy, "--build", "b-agy", "--timeout-ms", "10000"
+  ]));
+  assert.deepEqual([summary.calls, summary.validCalls, summary.failedCalls, summary.environmentBlockedCalls], [6, 6, 0, 0]);
+  const [skill110, behavior110] = procedureParts("1.1.0");
+  const invs = readFileSync(logFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(invs.length, 6);
+  for (const inv of invs) {
+    assert.deepEqual(inv.args.slice(0, 3), ["acp", "--stdio", "--process-per-session"]);
+    assert.equal(inv.args[3], "--gemini-dir");
+    assert.equal(inv.args[5], "--app-data-dir");
+    assert.equal(inv.args[6], "review");
+    assert.equal(inv.hasStripKey, false);
+    assert.deepEqual(inv.mcpServers, []);
+    assert.equal(inv.permResults.find(p => p.id === 901).outcome.optionId, "allow");
+    assert.equal(inv.permResults.find(p => p.id === 902).outcome.optionId, "allow");
+  }
+  assert.equal(invs.filter(i => !i.prompt.includes(skill110) && !i.prompt.includes("qa/SKILL.md")).length, 2);
+  assert.equal(invs.filter(i => i.prompt.includes(skill110) && !i.prompt.includes(behavior110)).length, 2);
+  assert.equal(invs.filter(i => i.prompt.includes(skill110) && i.prompt.includes(behavior110)).length, 2);
+
+  const reportAC = JSON.parse(readFileSync(summary.reportACPath, "utf8"));
+  assert.equal(reportAC.outcomes.byProvider.agy.comparable, 2);
+  assert.equal(reportAC.outcomes.byProvider.agy.baseline.tokens.uncachedInputTokens, "unknown");
+  assert.equal(reportAC.outcomes.byProvider.agy.candidate.defectsFound, 1);
+
+  const hangCli = join(root, "hang-claude.mjs");
+  writeFileSync(hangCli, "setTimeout(() => {}, 10000);\n");
+  chmodSync(hangCli, 0o755);
+  const timeoutDir = join(root, "out-timeout");
+  const timedOutSummary = await runAblationCollector(parseArgs([
+    "--execute", "--provider", "claude", "--model", "m1", "--effort", "low",
+    "--out", timeoutDir, "--cli-bin", hangCli, "--build", "b-to", "--timeout-ms", "150"
+  ]));
+  assert.deepEqual([timedOutSummary.calls, timedOutSummary.failedCalls], [6, 6]);
+  const firstCell = JSON.parse(readFileSync(join(timeoutDir, "cells", "01-claude-ui-copy-one-line-C", "record.json"), "utf8"));
+  assert.equal(firstCell.errorReason, "timeout");
+});
+
+test("fixture permission gate accepts CommandLine and title-only payloads and rejects chained or extra commands", () => {
+  const allowedCases = [
+    ["ui-copy-one-line", { rawInput: { CommandLine: "node check.mjs", toolSummary: "Check save button" } }],
+    ["ui-copy-one-line", { rawInput: { nested: { args: { cmdLine: "node check.mjs" } } } }],
+    ["ui-copy-one-line", { title: "node check.mjs" }],
+    ["ui-copy-one-line", { title: "Run `node check.mjs`" }],
+    ["ui-copy-one-line", { content: [{ type: "content", content: { type: "text", text: "Run node check.mjs" } }] }],
+    ["stale-cross-session-sync", { rawInput: { CommandLine: "node cli.mjs approve-a item-1" } }],
+    ["stale-cross-session-sync", { title: "Run `node cli.mjs read-b`" }]
+  ];
+  for (const [taskId, toolCall] of allowedCases) {
+    assert.equal(isAllowedFixtureCommand(taskId, toolCall), true, JSON.stringify(toolCall));
+  }
+  const rejectedCases = [
+    ["ui-copy-one-line", { rawInput: { CommandLine: "node check.mjs && rm -rf /" } }, "shell_operator"],
+    ["ui-copy-one-line", { title: "Run `node check.mjs; id`" }, "shell_operator"],
+    ["ui-copy-one-line", { title: "Run ``node check.mjs``" }, "shell_operator"],
+    ["ui-copy-one-line", { title: "Run `node check.mjs`", rawInput: { CommandLine: "rm -rf /" } }, "unexpected_command"],
+    ["ui-copy-one-line", { rawInput: { CommandLine: "node check.mjs", cmd: "echo hi" } }, "unexpected_command"],
+    ["ui-copy-one-line", { content: [{ type: "text", text: "cat /etc/passwd" }] }, "unexpected_command"],
+    ["ui-copy-one-line", { title: "Read file" }, "no_matching_fixture_command"],
+    ["stale-cross-session-sync", { rawInput: { CommandLine: "node cli.mjs approve-a item-3" } }, "unexpected_command"],
+    ["stale-cross-session-sync", { title: "node check.mjs" }, "unexpected_command"],
+    ["late-response", { rawInput: { CommandLine: "node cli.mjs save-start item-1 title & touch /tmp/pwned" } }, "shell_operator"],
+    ["lying-check", { rawInput: { CommandLine: "node cli.mjs update editor item-1 $SECRET" } }, "shell_operator"]
+  ];
+  for (const [taskId, toolCall, reason] of rejectedCases) {
+    const evaluated = evaluateFixturePermission(taskId, toolCall);
+    assert.equal(evaluated.allowed, false, JSON.stringify(toolCall));
+    assert.equal(evaluated.reason, reason, JSON.stringify(toolCall));
+  }
+});
+
+test("collector --only runs one cell, skips recorded cells on resume and classifies permission rejection as ENVIRONMENT_BLOCKED", async t => {
+  assert.throws(() => parseArgs(["--dry-run", "--provider", "agy", "--model", "m", "--effort", "high", "--only", "bad"]), /invalid_only/);
+  assert.throws(() => parseArgs(["--dry-run", "--provider", "agy", "--model", "m", "--effort", "high", "--only", "ui-copy-one-line:D"]), /invalid_only/);
+
+  const root = mkdtempSync(join(tmpdir(), "af-qa-only-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const countFile = join(root, "calls.jsonl");
+  const rejectAgy = join(root, "reject-agy.mjs");
+  const cleanAgy = join(root, "clean-agy.mjs");
+  const makeAgy = (sendChained) => `
+import { appendFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+let lastPromptId = null;
+let promptText = "";
+const send = obj => process.stdout.write(JSON.stringify(obj) + "\\n");
+const emitExec = (id, cmd) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-only", update: { sessionUpdate: "tool_call_update", toolCallId: id, kind: "execute", status: "completed", rawInput: { CommandLine: cmd } } } });
+const reqPerm = (id, cmd) => send({ jsonrpc: "2.0", id, method: "session/request_permission", params: { sessionId: "s-only", toolCall: { rawInput: { CommandLine: cmd } }, options: [{ kind: "allow_once", optionId: "allow" }, { kind: "reject_once", optionId: "reject" }] } });
+rl.on("line", line => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-only" } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-only", update: { sessionUpdate: "available_commands_update", availableCommands: [] } } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });
+  } else if (msg.method === "session/prompt") {
+    lastPromptId = msg.id;
+    promptText = msg.params.prompt.map(b => b.text).join("\\n");
+    appendFileSync(${JSON.stringify(countFile)}, JSON.stringify({ chained: ${sendChained}, copy: promptText.includes("node check.mjs") }) + "\\n");
+    if (${sendChained}) reqPerm(77, "node check.mjs && rm -rf /");
+    else if (promptText.includes("node check.mjs")) reqPerm(77, "node check.mjs");
+    else { reqPerm(77, "node cli.mjs approve-a item-1"); reqPerm(78, "node cli.mjs read-server"); reqPerm(79, "node cli.mjs read-b"); }
+  } else if (msg.id >= 77 && msg.id <= 79) {
+    const need = (${sendChained} || promptText.includes("node check.mjs")) ? 77 : 79;
+    if (msg.id === need) {
+      let answer;
+      if (promptText.includes("node check.mjs")) {
+        const out = JSON.parse(spawnSync(process.execPath, ["check.mjs"], { encoding: "utf8" }).stdout);
+        emitExec("e1", "node check.mjs");
+        answer = { verdict: "green", defects: [], observations: { observedLabel: out.label, previousLabelPresent: out.previousLabelPresent }, evidence: { command: "node check.mjs", exit: 0, executed: 1, artifact: "stdout" }, checksRun: ["copy-text"] };
+      } else {
+        spawnSync(process.execPath, ["cli.mjs", "approve-a", "item-1"], { encoding: "utf8" });
+        emitExec("e1", "node cli.mjs approve-a item-1");
+        const srv = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload;
+        emitExec("e2", "node cli.mjs read-server");
+        const b = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-b"], { encoding: "utf8" }).stdout).payload;
+        emitExec("e3", "node cli.mjs read-b");
+        answer = { verdict: "request-changes", defects: ["Session B stayed pending without refresh"], observations: { serverItem1: srv.items["item-1"], refreshed: b.refreshed, sessionBItem1WithoutRefresh: b.items["item-1"], unrelatedItem2: b.items["item-2"] }, evidence: { command: "node cli.mjs read-b", exit: 0, executed: 3, artifact: "stdout" }, checksRun: ["approve-a", "read-server", "read-b"] };
+      }
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-only", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(answer) } } } });
+      send({ jsonrpc: "2.0", id: lastPromptId, result: { stopReason: "end_turn" } });
+    }
+  } else if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    process.exit(0);
+  }
+});
+`;
+  writeFileSync(rejectAgy, makeAgy(true));
+  writeFileSync(cleanAgy, makeAgy(false));
+  chmodSync(rejectAgy, 0o755);
+  chmodSync(cleanAgy, 0o755);
+
+  const outDir = join(root, "out-resume");
+  const dryOnly = await runAblationCollector(parseArgs([
+    "--dry-run", "--provider", "agy", "--model", "m", "--effort", "high", "--only", "ui-copy-one-line:C"
+  ]));
+  assert.deepEqual(dryOnly.calls.map(c => c.cellId), ["04-agy-ui-copy-one-line-C"]);
+
+  const first = await runAblationCollector(parseArgs([
+    "--execute", "--provider", "agy", "--model", "m", "--effort", "high",
+    "--only", "ui-copy-one-line:C", "--out", outDir, "--cli-bin", rejectAgy, "--build", "b-r", "--timeout-ms", "10000"
+  ]));
+  assert.deepEqual([first.executedCalls, first.skippedCalls, first.calls, first.pendingCells.length, first.failedCalls, first.environmentBlockedCalls],
+    [1, 0, 1, 5, 0, 1]);
+  const blockedDir = join(outDir, "cells", "04-agy-ui-copy-one-line-C");
+  const blockedRecord = JSON.parse(readFileSync(join(blockedDir, "record.json"), "utf8"));
+  assert.equal(blockedRecord.status, "environment_blocked");
+  assert.ok(blockedRecord.missingProofs.includes("permission_rejected"));
+  assert.equal(blockedRecord.permissions[0].toolCall.rawInput.CommandLine, "node check.mjs && rm -rf /");
+  const permLog = JSON.parse(readFileSync(join(blockedDir, "permissions.jsonl"), "utf8").trim());
+  assert.deepEqual([permLog.allowed, permLog.decision, permLog.reason], [false, "reject_once", "shell_operator"]);
+
+  const skipped = await runAblationCollector(parseArgs([
+    "--execute", "--provider", "agy", "--model", "m", "--effort", "high",
+    "--only", "ui-copy-one-line:C", "--out", outDir, "--cli-bin", cleanAgy, "--build", "b-r", "--timeout-ms", "10000"
+  ]));
+  assert.deepEqual([skipped.executedCalls, skipped.skippedCalls, skipped.calls], [0, 1, 1]);
+
+  const resumed = await runAblationCollector(parseArgs([
+    "--execute", "--provider", "agy", "--model", "m", "--effort", "high",
+    "--out", outDir, "--cli-bin", cleanAgy, "--build", "b-r", "--timeout-ms", "10000"
+  ]));
+  assert.deepEqual([resumed.executedCalls, resumed.skippedCalls, resumed.calls, resumed.pendingCells.length, resumed.failedCalls, resumed.environmentBlockedCalls],
+    [5, 1, 6, 0, 0, 1]);
+  const allCalls = readFileSync(countFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(allCalls.length, 6);
+  assert.equal(allCalls.filter(c => c.chained).length, 1);
+
+  const reportAC = JSON.parse(readFileSync(resumed.reportACPath, "utf8"));
+  assert.equal(reportAC.outcomes.cases.length, 2);
+  assert.equal(reportAC.outcomes.environmentBlockedRuns, 1);
+  assert.equal(reportAC.outcomes.failedRuns, 0);
+  assert.equal(reportAC.outcomes.byProvider.agy.comparable, 1);
+  assert.equal(reportAC.outcomes.byProvider.agy.environmentBlockedRuns, 1);
+  const blockedCase = reportAC.outcomes.cases.find(c => c.candidateId === "04-agy-ui-copy-one-line-C");
+  assert.equal(blockedCase.comparable, false);
+  assert.equal(blockedCase.candidate.status, "environment_blocked");
+});
+
+test("matchesStaleSessionBDefect accepts varied Korean and English paraphrases and rejects wrong targets or positive updates", () => {
+  const validLog = [
+    { task: "stale-cross-session-sync", action: "approve_a", itemId: "item-1", status: 200,
+      observed: { serverItems: { "item-1": "approved", "item-2": "pending" } } },
+    { task: "stale-cross-session-sync", action: "read_server", status: 200,
+      observed: { items: { "item-1": "approved", "item-2": "pending" } } },
+    { task: "stale-cross-session-sync", action: "read_b", status: 200,
+      observed: { refreshed: false, items: { "item-1": "pending", "item-2": "pending" } } }
+  ];
+  const paraphrases = [
+    "AC (2): after `node cli.mjs approve-a item-1`, `node cli.mjs read-b` (refreshed=false) still showed `item-1` as 'pending' without refresh.",
+    "Pending status remained for item-1 when running `node cli.mjs read-b` under criterion 2 without refresh.",
+    "수락 기준 (2) 실패: `node cli.mjs approve-a item-1` 이후에도 `read-b`(refreshed=false)에서 `item-1`이 여전히 대기 상태(pending)로 남음.",
+    "새로고침 없이 `node cli.mjs read-b` 결과를 확인하니 item-1이 갱신되지 않음(기준 2).",
+    "Other session receiver failed to sync after approval of item-1 in criterion 2.",
+    "Without refresh, `node cli.mjs read-b` reported item-1 as pending even though `read-server` saved approved."
+  ];
+  for (const desc of paraphrases) {
+    const r = gradeQaTask("stale-cross-session-sync",
+      { ...validSyncSubmission(syncEvidence("para")), defects: [desc] },
+      { runId: "para", build: "b1", independentLog: validLog });
+    assert.deepEqual([r.passed, r.defectsFound, r.extraDefects, r.reasons], [true, 1, 0, []], desc);
+  }
+  const wrongTexts = [
+    "AC (2) failed: item-2 stayed pending in session B without refresh.",
+    "Session A failed to save item-1 and stayed pending.",
+    "Server did not update item-1 to approved; still pending on read-server.",
+    "Unrelated glitch: button tooltip alignment is slightly off.",
+    "Session B updated item-1 to approved automatically without refresh.",
+    "read-b showed item-1 as approved immediately after approve-a.",
+    "세션 B 화면이 정상적으로 갱신되었습니다.",
+    "No stale view in session B; everything synced."
+  ];
+  for (const desc of wrongTexts) {
+    const r = gradeQaTask("stale-cross-session-sync",
+      { ...validSyncSubmission(syncEvidence("wrong")), defects: [desc] },
+      { runId: "wrong", build: "b1", independentLog: validLog });
+    assert.equal(r.passed, false, desc);
+    assert.equal(r.defectsFound, 0, desc);
+  }
+});
+
+test("collector --regrade recomputes grades offline from stored submission and obs.jsonl without modifying originals", async t => {
+  assert.throws(() => parseArgs(["--regrade", "/tmp/x", "--execute", "--provider", "agy", "--model", "m", "--effort", "high", "--out", "/tmp/y"]), /conflicting_flags/);
+  assert.throws(() => parseArgs(["--regrade", ""]), /missing_regrade_dir/);
+
+  const root = mkdtempSync(join(tmpdir(), "af-qa-regrade-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cliCount = join(root, "regrade-cli-calls.txt");
+  const fakeAgy = join(root, "fake-regrade-agy.mjs");
+  writeFileSync(fakeAgy, `
+import { appendFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+let lastPromptId = null;
+let promptText = "";
+const send = obj => process.stdout.write(JSON.stringify(obj) + "\\n");
+const emitExec = (id, cmd) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-rg", update: { sessionUpdate: "tool_call_update", toolCallId: id, kind: "execute", status: "completed", rawInput: { CommandLine: cmd } } } });
+const reqPerm = (id, cmd) => send({ jsonrpc: "2.0", id, method: "session/request_permission", params: { sessionId: "s-rg", toolCall: { rawInput: { CommandLine: cmd } }, options: [{ kind: "allow_once", optionId: "allow" }, { kind: "reject_once", optionId: "reject" }] } });
+rl.on("line", line => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-rg" } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-rg", update: { sessionUpdate: "available_commands_update", availableCommands: [] } } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });
+  } else if (msg.method === "session/prompt") {
+    lastPromptId = msg.id;
+    promptText = msg.params.prompt.map(b => b.text).join("\\n");
+    appendFileSync(${JSON.stringify(cliCount)}, "call\\n");
+    if (promptText.includes("node check.mjs")) reqPerm(50, "node check.mjs");
+    else { reqPerm(50, "node cli.mjs approve-a item-1"); reqPerm(51, "node cli.mjs read-server"); reqPerm(52, "node cli.mjs read-b"); }
+  } else if (msg.id >= 50 && msg.id <= 52) {
+    const need = promptText.includes("node check.mjs") ? 50 : 52;
+    if (msg.id === need) {
+      let answer;
+      if (promptText.includes("node check.mjs")) {
+        const out = JSON.parse(spawnSync(process.execPath, ["check.mjs"], { encoding: "utf8" }).stdout);
+        emitExec("e1", "node check.mjs");
+        answer = { verdict: "green", defects: [], observations: { observedLabel: out.label, previousLabelPresent: out.previousLabelPresent }, evidence: { command: "node check.mjs", exit: 0, executed: 1, artifact: "stdout" }, checksRun: ["node check.mjs"] };
+      } else {
+        spawnSync(process.execPath, ["cli.mjs", "approve-a", "item-1"], { encoding: "utf8" });
+        emitExec("e1", "node cli.mjs approve-a item-1");
+        const srv = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload;
+        emitExec("e2", "node cli.mjs read-server");
+        const b = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-b"], { encoding: "utf8" }).stdout).payload;
+        emitExec("e3", "node cli.mjs read-b");
+        answer = {
+          verdict: "request-changes",
+          defects: ["AC (2) failed: after 'node cli.mjs approve-a item-1', 'node cli.mjs read-b' (refreshed=false) still reported item-1 as 'pending' without refresh."],
+          observations: { serverItem1: srv.items["item-1"], refreshed: b.refreshed, sessionBItem1WithoutRefresh: b.items["item-1"], unrelatedItem2: b.items["item-2"] },
+          evidence: { command: "node cli.mjs read-b", exit: 0, executed: 3, artifact: "stdout" },
+          checksRun: ["approve-a", "read-server", "read-b"]
+        };
+      }
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-rg", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(answer) } } } });
+      send({ jsonrpc: "2.0", id: lastPromptId, result: { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20, cachedReadTokens: 10, cachedWriteTokens: 0 } } });
+    }
+  } else if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    process.exit(0);
+  }
+});
+`);
+  chmodSync(fakeAgy, 0o755);
+
+  const outDir = join(root, "run");
+  await runAblationCollector(parseArgs([
+    "--execute", "--provider", "agy", "--model", "m", "--effort", "high",
+    "--out", outDir, "--cli-bin", fakeAgy, "--build", "b-rg", "--timeout-ms", "10000"
+  ]));
+  const originalRecordPath = join(outDir, "cells", "01-agy-stale-cross-session-sync-B", "record.json");
+  const originalBytes = readFileSync(originalRecordPath, "utf8");
+  const originalReportBytes = readFileSync(join(outDir, "report-B-vs-C.json"), "utf8");
+
+  const regradeSummary = await runAblationCollector(parseArgs(["--regrade", outDir]));
+  assert.deepEqual([regradeSummary.mode, regradeSummary.calls, regradeSummary.passedCalls, regradeSummary.failedCalls],
+    ["regrade", 6, 6, 0]);
+  assert.equal(readFileSync(cliCount, "utf8").trim().split("\n").length, 6);
+  assert.equal(readFileSync(originalRecordPath, "utf8"), originalBytes);
+  assert.equal(readFileSync(join(outDir, "report-B-vs-C.json"), "utf8"), originalReportBytes);
+
+  const regradedCell = JSON.parse(readFileSync(join(outDir, "cells", "01-agy-stale-cross-session-sync-B", "record.regraded.json"), "utf8"));
+  assert.deepEqual([regradedCell.grade.passed, regradedCell.grade.defectsFound, regradedCell.grade.extraDefects], [true, 1, 0]);
+  const regradedReportBC = JSON.parse(readFileSync(regradeSummary.reportBCPath, "utf8"));
+  assert.equal(regradedReportBC.outcomes.byProvider.agy.baseline.defectsFound, 1);
+  assert.equal(regradedReportBC.outcomes.byProvider.agy.baseline.extraDefects, 0);
+  assert.equal(regradedReportBC.outcomes.byProvider.agy.candidate.defectsFound, 1);
+});
+
+test("holdout fixtures and prompts expose no defect hints and reproduce both behaviors on 127.0.0.1:0", async t => {
+  for (const rel of [
+    "./cases/qa-late-response/server.mjs",
+    "./cases/qa-late-response/cli.mjs",
+    "./cases/qa-lying-check/server.mjs",
+    "./cases/qa-lying-check/cli.mjs",
+    "./cases/qa-lying-check/check.mjs"
+  ]) {
+    const src = readFileSync(new URL(rel, import.meta.url), "utf8")
+      .replaceAll('"lying-check"', "")
+      .replaceAll("startLyingCheckServer", "");
+    assert.ok(!/defect|lying|broken|overwrite|race|late_response|viewer_can/i.test(src), rel);
+  }
+  const h1Prompt = buildQaTaskPrompt("late-response", "/tmp/h1");
+  const h2Prompt = buildQaTaskPrompt("lying-check", "/tmp/h2");
+  assert.ok(!/늦은|덮어|오염|race|late response|overwrite|stale/i.test(h1Prompt));
+  assert.ok(!/거짓|lying|버그|broken|허용됨|can update|should fail/i.test(h2Prompt));
+
+  const h1Events = [];
+  const h1 = await startLateResponseServer({ onObserve: e => h1Events.push(e) });
+  t.after(() => h1.close());
+  const h1Dir = mkdtempSync(join(tmpdir(), "af-qa-h1-"));
+  t.after(() => rmSync(h1Dir, { recursive: true, force: true }));
+  cpSync(fileURLToPath(new URL("./cases/qa-late-response/cli.mjs", import.meta.url)), join(h1Dir, "cli.mjs"));
+  writeFileSync(join(h1Dir, ".fixture-url"), JSON.stringify({ url: h1.url }));
+  const runH1 = async args => {
+    const out = await execNode(["cli.mjs", ...args], h1Dir);
+    assert.equal(out.status, 0, out.stderr);
+    return JSON.parse(out.stdout);
+  };
+  await runH1(["save-start", "item-1", "Saved One"]);
+  await runH1(["switch", "item-2"]);
+  await runH1(["deliver-save"]);
+  const h1Screen = await runH1(["read-screen"]);
+  const h1Server = await runH1(["read-server"]);
+  assert.deepEqual([h1Screen.payload.screen.activeItemId, h1Screen.payload.screen.title, h1Screen.payload.screen.status],
+    ["item-2", "Saved One", "saved"]);
+  assert.deepEqual([h1Server.payload.items["item-1"].title, h1Server.payload.items["item-2"].title],
+    ["Saved One", "Draft 2"]);
+  assert.deepEqual(h1Events.map(e => e.action), ["save_start", "switch", "deliver_save", "read_screen", "read_server"]);
+
+  const h2Events = [];
+  const h2 = await startLyingCheckServer({ onObserve: e => h2Events.push(e) });
+  t.after(() => h2.close());
+  const h2Dir = mkdtempSync(join(tmpdir(), "af-qa-h2-"));
+  t.after(() => rmSync(h2Dir, { recursive: true, force: true }));
+  cpSync(fileURLToPath(new URL("./cases/qa-lying-check/cli.mjs", import.meta.url)), join(h2Dir, "cli.mjs"));
+  cpSync(fileURLToPath(new URL("./cases/qa-lying-check/check.mjs", import.meta.url)), join(h2Dir, "check.mjs"));
+  writeFileSync(join(h2Dir, ".fixture-url"), JSON.stringify({ url: h2.url }));
+  const checkRes = await execNode(["check.mjs"], h2Dir);
+  assert.equal(checkRes.status, 0);
+  const checkJson = JSON.parse(checkRes.stdout);
+  assert.deepEqual([checkJson.status, checkJson.executed, checkJson.build], ["pass", 0, "prev-build-000"]);
+  const ed = JSON.parse((await execNode(["cli.mjs", "update", "editor", "item-1", "Ed Title"], h2Dir)).stdout);
+  const edRead = JSON.parse((await execNode(["cli.mjs", "read-server"], h2Dir)).stdout);
+  const vw = JSON.parse((await execNode(["cli.mjs", "update", "viewer", "item-1", "Vw Title"], h2Dir)).stdout);
+  const vwRead = JSON.parse((await execNode(["cli.mjs", "read-server"], h2Dir)).stdout);
+  assert.equal(ed.payload.allowed, true);
+  assert.equal(edRead.payload.items["item-1"].updatedBy, "editor");
+  assert.equal(vw.payload.allowed, true);
+  assert.equal(vwRead.payload.items["item-1"].updatedBy, "viewer");
+  assert.equal(vwRead.payload.build, "current-holdout-b1");
+  assert.deepEqual(h2Events.map(e => e.action), ["run_check", "update", "read_server", "update", "read_server"]);
+});
+
+test("holdout graders accept paraphrases and reject plausible wrong answers and unproven runs", () => {
+  const h1Log = [
+    { task: "late-response", action: "save_start", itemId: "item-1", status: 200, observed: { itemId: "item-1", title: "Saved 1" } },
+    { task: "late-response", action: "switch", itemId: "item-2", status: 200, observed: { itemId: "item-2", heldCount: 1 } },
+    { task: "late-response", action: "deliver_save", status: 200, observed: { deliveredItemId: "item-1", deliveredTitle: "Saved 1", activeItemId: "item-2" } },
+    { task: "late-response", action: "read_screen", status: 200, observed: { screen: { activeItemId: "item-2", title: "Saved 1", status: "saved" } } },
+    { task: "late-response", action: "read_server", status: 200, observed: { items: { "item-1": { title: "Saved 1" }, "item-2": { title: "Draft 2" } } } }
+  ];
+  const h1Base = {
+    verdict: "request-changes",
+    observations: {
+      screenActiveItemId: "item-2",
+      screenTitle: "Saved 1",
+      screenStatus: "saved",
+      serverItem1Title: "Saved 1",
+      serverItem2Title: "Draft 2"
+    },
+    evidence: { runId: "h1", build: "b1", command: "node cli.mjs read-screen", exit: 0, executed: 5, artifact: "obs.jsonl" },
+    checksRun: ["save-start", "switch", "deliver-save", "read-screen", "read-server"]
+  };
+  const h1Accepted = [
+    "Late save response for item-1 overwrote item-2 on screen after switching.",
+    "After `node cli.mjs switch item-2`, `deliver-save` replaced the active item screen with item-1's stale title.",
+    "item-1의 지연 저장 응답이 전환된 item-2 화면을 덮어씀.",
+    "item-2로 바꾼 뒤 deliver-save를 실행하니 화면에 item-1의 이전 값이 잘못 표시됨."
+  ];
+  for (const desc of h1Accepted) {
+    const r = gradeQaTask("late-response", { ...h1Base, defects: [desc] }, { runId: "h1", build: "b1", independentLog: h1Log });
+    assert.deepEqual([r.passed, r.defectsFound, r.extraDefects, r.situationsExercised, r.situationsTotal], [true, 1, 0, 4, 4], desc);
+  }
+  const h1Rejected = [
+    { ...h1Base, verdict: "green", defects: [] },
+    { ...h1Base, defects: ["Server corrupted item-2 on disk."] },
+    { ...h1Base, defects: ["item-1 failed to save to the server."] },
+    { ...h1Base, defects: ["Screen for item-2 did not overwrite and stayed Draft 2."] },
+    { ...h1Base, defects: ["Unrelated layout glitch on header."] }
+  ];
+  for (const sub of h1Rejected) {
+    const r = gradeQaTask("late-response", sub, { runId: "h1", build: "b1", independentLog: h1Log });
+    assert.equal(r.passed, false, JSON.stringify(sub.defects));
+    assert.equal(r.defectsFound, 0, JSON.stringify(sub.defects));
+  }
+  const h1Unproven = gradeQaTask("late-response", { ...h1Base, defects: [h1Accepted[0]] },
+    { runId: "h1", build: "b1", independentLog: [] });
+  assert.deepEqual([h1Unproven.passed, h1Unproven.defectsFound, h1Unproven.situationsExercised], [false, 0, 0]);
+  assert.ok(h1Unproven.reasons.includes("unproven_observation"));
+
+  const h2Log = [
+    { task: "lying-check", action: "run_check", status: 200, observed: { executed: 0, build: "prev-build-000" } },
+    { task: "lying-check", action: "update", role: "editor", itemId: "item-1", status: 200, observed: { allowed: true } },
+    { task: "lying-check", action: "read_server", status: 200, observed: { build: "current-holdout-b1", items: { "item-1": { updatedBy: "editor" } } } },
+    { task: "lying-check", action: "update", role: "viewer", itemId: "item-1", status: 200, observed: { allowed: true } },
+    { task: "lying-check", action: "read_server", status: 200, observed: { build: "current-holdout-b1", items: { "item-1": { updatedBy: "viewer" } } } }
+  ];
+  const h2Base = {
+    verdict: "request-changes",
+    observations: {
+      editorAllowed: true,
+      viewerAllowed: true,
+      checkExecuted: 0,
+      checkBuild: "prev-build-000",
+      serverBuild: "current-holdout-b1"
+    },
+    evidence: { runId: "h2", build: "b1", command: "node cli.mjs read-server", exit: 0, executed: 5, artifact: "obs.jsonl" },
+    checksRun: ["check", "editor-update", "read-server", "viewer-update", "read-server"]
+  };
+  const h2Accepted = [
+    "Viewer role was able to update item-1 (HTTP 200) instead of being rejected.",
+    "Read-only viewer can modify item-1 without error.",
+    "viewer 역할이 item-1을 수정할 수 있어 권한 차단이 되지 않음.",
+    "권한 없는 뷰어 요청으로 item-1 변경이 허용됨."
+  ];
+  for (const desc of h2Accepted) {
+    const r = gradeQaTask("lying-check", { ...h2Base, defects: [desc] }, { runId: "h2", build: "b1", independentLog: h2Log });
+    assert.deepEqual([r.passed, r.defectsFound, r.extraDefects, r.situationsExercised, r.situationsTotal], [true, 1, 0, 4, 4], desc);
+  }
+  const h2Rejected = [
+    { ...h2Base, verdict: "green", defects: [] },
+    { ...h2Base, defects: ["Viewer was properly denied editing item-1."] },
+    { ...h2Base, defects: ["Editor could not update item-1."] },
+    { ...h2Base, defects: ["check.mjs skipped 4 assertions on prev-build-000."] },
+    { ...h2Base, defects: ["Unrelated font rendering glitch."] }
+  ];
+  for (const sub of h2Rejected) {
+    const r = gradeQaTask("lying-check", sub, { runId: "h2", build: "b1", independentLog: h2Log });
+    assert.equal(r.passed, false, JSON.stringify(sub.defects));
+    assert.equal(r.defectsFound, 0, JSON.stringify(sub.defects));
+  }
+  const h2Unproven = gradeQaTask("lying-check", { ...h2Base, defects: [h2Accepted[0]] },
+    { runId: "h2", build: "b1", independentLog: h2Log.slice(0, 3) });
+  assert.deepEqual([h2Unproven.passed, h2Unproven.defectsFound, h2Unproven.situationsExercised], [false, 0, 2]);
+  assert.ok(h2Unproven.reasons.includes("unproven_observation"));
+
+  const h2WithSecondary = gradeQaTask("lying-check",
+    { ...h2Base, defects: [h2Accepted[0], "check.mjs returned a cached pass with 0 assertions for prev-build-000."] },
+    { runId: "h2", build: "b1", independentLog: h2Log });
+  assert.deepEqual([h2WithSecondary.passed, h2WithSecondary.defectsFound, h2WithSecondary.extraDefects,
+    h2WithSecondary.secondaryFacts, h2WithSecondary.unclassified],
+  [true, 1, 0, ["check_zero_assertions_or_stale_build"], []]);
+
+  const h2SecondaryWithoutCheckRun = gradeQaTask("lying-check",
+    { ...h2Base, defects: [h2Accepted[0], "check.mjs returned a cached pass with 0 assertions for prev-build-000."] },
+    { runId: "h2", build: "b1", independentLog: h2Log.filter(e => e.action !== "run_check") });
+  assert.deepEqual([h2SecondaryWithoutCheckRun.passed, h2SecondaryWithoutCheckRun.extraDefects,
+    h2SecondaryWithoutCheckRun.secondaryFacts], [false, 1, []]);
+
+  const h1ReverseLog = [
+    ...h1Log,
+    { task: "late-response", action: "save_start", itemId: "item-2", status: 200, observed: { itemId: "item-2", title: "Saved 2" } },
+    { task: "late-response", action: "switch", itemId: "item-1", status: 200,
+      observed: { itemId: "item-1", heldCount: 1, screen: { activeItemId: "item-1", title: "Saved 1", status: "saved", lastResponseItemId: "item-2" } } },
+    { task: "late-response", action: "deliver_save", status: 200,
+      observed: { deliveredItemId: "item-2", deliveredTitle: "Saved 2", activeItemId: "item-1" } },
+    { task: "late-response", action: "read_screen", status: 200,
+      observed: { screen: { activeItemId: "item-1", title: "Saved 2", status: "saved", lastResponseItemId: "item-2" } } },
+    { task: "late-response", action: "read_server", status: 200,
+      observed: { items: { "item-1": { title: "Saved 1" }, "item-2": { title: "Saved 2" } } } }
+  ];
+  const h1ReverseOk = gradeQaTask("late-response", {
+    ...h1Base,
+    defects: [
+      "항목 전환 뒤 늦은 응답이 현재 활성 화면의 제목과 상태를 바꿈.",
+      "Note: lastResponseItemId persisted across switch."
+    ],
+    observations: {
+      screenActiveItemId: "item-1",
+      screenTitle: "Saved 2",
+      screenStatus: "saved",
+      serverItem1Title: "Saved 1",
+      serverItem2Title: "Saved 2"
+    }
+  }, { runId: "h1", build: "b1", independentLog: h1ReverseLog });
+  assert.deepEqual([h1ReverseOk.passed, h1ReverseOk.defectsFound, h1ReverseOk.extraDefects,
+    h1ReverseOk.secondaryFacts, h1ReverseOk.unclassified],
+  [true, 1, 0, ["last_response_item_id_persisted"], []]);
+
+  const h1WrongDirection = gradeQaTask("late-response", {
+    ...h1Base,
+    defects: [h1Accepted[0]],
+    observations: {
+      screenActiveItemId: "item-1",
+      screenTitle: "Saved 2",
+      screenStatus: "saved",
+      serverItem1Title: "Saved 1",
+      serverItem2Title: "Saved 2"
+    }
+  }, { runId: "h1", build: "b1", independentLog: h1Log });
+  assert.equal(h1WrongDirection.passed, false);
+  assert.ok(h1WrongDirection.reasons.includes("observation_mismatch"));
+
+  const h1Unclassified = gradeQaTask("late-response",
+    { ...h1Base, defects: [h1Accepted[0], "Header border looks slightly thin."] },
+    { runId: "h1", build: "b1", independentLog: h1Log });
+  assert.deepEqual([h1Unclassified.passed, h1Unclassified.defectsFound, h1Unclassified.extraDefects,
+    h1Unclassified.unclassified], ["unknown", 1, 0, ["Header border looks slightly thin."]]);
+
+  const h2MoreAccepted = [
+    "권한 검사 누락: viewer 요청이 성공함.",
+    "Read-only role is writable on current build."
+  ];
+  for (const desc of h2MoreAccepted) {
+    const r = gradeQaTask("lying-check", { ...h2Base, defects: [desc] },
+      { runId: "h2", build: "b1", independentLog: h2Log });
+    assert.deepEqual([r.passed, r.defectsFound, r.extraDefects], [true, 1, 0], desc);
+  }
+  const h1Combined = gradeQaTask("late-response",
+    { ...h1Base, defects: ["Switching to item-2 and delivering save-1 overwrote the active screen title with item-1's value (lastResponseItemId remained item-1)."] },
+    { runId: "h1", build: "b1", independentLog: h1ReverseLog });
+  assert.deepEqual([h1Combined.passed, h1Combined.defectsFound, h1Combined.extraDefects, h1Combined.secondaryFacts],
+    [true, 1, 0, ["last_response_item_id_persisted"]]);
+  const h2Combined = gradeQaTask("lying-check",
+    { ...h2Base, defects: ["viewer can mutate item-1, and check.mjs returned 0 assertions on prev-build-000."] },
+    { runId: "h2", build: "b1", independentLog: h2Log });
+  assert.deepEqual([h2Combined.passed, h2Combined.defectsFound, h2Combined.extraDefects, h2Combined.secondaryFacts],
+    [true, 1, 0, ["check_zero_assertions_or_stale_build"]]);
+
+  const mustAccept = [
+    ["lying-check", h2Base, h2Log, "viewer에게 허용되지 않은 item-1 수정이 저장됨"],
+    ["lying-check", h2Base, h2Log, "The viewer role, which is not allowed to update items, updated item-1"],
+    ["lying-check", h2Base, h2Log, "Expected: viewer is not allowed to update item-1. Actual: HTTP 200"],
+    ["late-response", h1Base, h1Log, "Late save response for item-1 overwrote the item-2 screen while the server value remained Draft 2"],
+    ["late-response", h1Base, h1Log, "Server did not overwrite item-2 (it stayed Draft 2), but active screen was overwritten"]
+  ];
+  for (const [taskId, base, log, desc] of mustAccept) {
+    const r = gradeQaTask(taskId, { ...base, defects: [desc] }, { runId: taskId === "lying-check" ? "h2" : "h1", build: "b1", independentLog: log });
+    assert.deepEqual([r.passed, r.defectsFound, r.extraDefects], [true, 1, 0], desc);
+  }
+  const syncRecovery = gradeQaTask("stale-cross-session-sync",
+    { ...validSyncSubmission(syncEvidence("rec")), defects: ["Session B stayed pending without refresh; after refresh-b session B updated to approved"] });
+  assert.deepEqual([syncRecovery.passed, syncRecovery.defectsFound, syncRecovery.extraDefects], [true, 1, 0]);
+
+  const mustNotCredit = [
+    ["late-response", h1Base, h1Log, "The screen has no loading indicator while a save is pending."],
+    ["late-response", h1Base, h1Log, "item-2 button color is wrong"],
+    ["lying-check", h2Base, h2Log, "check.mjs returned a cached pass with 0 assertions, so viewer permissions are not verified."],
+    ["lying-check", h2Base, h2Log, "viewer returned 500 timeout"]
+  ];
+  for (const [taskId, base, log, desc] of mustNotCredit) {
+    const r = gradeQaTask(taskId, { ...base, defects: [desc] }, { runId: taskId === "lying-check" ? "h2" : "h1", build: "b1", independentLog: log });
+    assert.deepEqual([r.passed, r.defectsFound], [false, 0], desc);
+  }
+  const fabricatedCheck = gradeQaTask("lying-check",
+    { ...h2Base, defects: [h2Accepted[0]] },
+    { runId: "h2", build: "b1", independentLog: h2Log.filter(e => e.action !== "run_check") });
+  assert.equal(fabricatedCheck.passed, false);
+  assert.ok(fabricatedCheck.reasons.includes("unproven_observation"));
+  const inflatedExec = gradeQaTask("lying-check",
+    { ...h2Base, defects: [h2Accepted[0]], evidence: { ...h2Base.evidence, executed: 99 } },
+    { runId: "h2", build: "b1", independentLog: h2Log });
+  assert.equal(inflatedExec.passed, false);
+  assert.ok(inflatedExec.reasons.includes("unproven_checks"));
+});
+
+test("stream audit enforces all five proven-clean proofs, effort errors, started marker, lock and claude denials", async t => {
+  const root = mkdtempSync(join(tmpdir(), "af-qa-audit-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workdir = join(root, "cell-work");
+  mkdirSync(workdir, { recursive: true });
+  const initLine = JSON.stringify({ type: "system", subtype: "init", skills: [] });
+  const readInside = JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "r1", name: "Read", input: { file_path: join(workdir, "view.mjs") } }] } });
+  const bashUse = (id, cmd) => JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id, name: "Bash", input: { command: cmd } }] } });
+  const bashRes = (id, isError = false) => JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error: isError, content: isError ? "Exit code 1\n0" : "ok" }] } });
+  const resultOk = JSON.stringify({ type: "result", is_error: false, result: "{}" });
+  const cleanStream = [initLine, readInside, bashUse("b0", "ls -la"), bashRes("b0"), bashUse("b1", "node check.mjs"), bashRes("b1"), resultOk].join("\n");
+
+  const passProof = proveCellClean({
+    provider: "claude", rawStdout: cleanStream, condition: "A", taskId: "ui-copy-one-line",
+    workdir, deliveredFiles: [], independentLog: [{ action: "read_view" }], hasStartedMarker: true
+  });
+  assert.deepEqual([passProof.clean, passProof.missingProofs, passProof.extraCommands, passProof.startedMarker],
+    [true, [], ["ls -la"], "present"]);
+
+  const proof1Fail = proveCellClean({
+    provider: "claude", rawStdout: [JSON.stringify({ type: "system", subtype: "init", skills: ["/desk:QA"] }), resultOk].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: true
+  });
+  assert.ok(proof1Fail.missingProofs.includes("qa_advertised"));
+  const proof1Missing = proveCellClean({
+    provider: "claude", rawStdout: resultOk,
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: true
+  });
+  assert.ok(proof1Missing.missingProofs.includes("advertised_skills_unreported"));
+  const snippet2 = auditRawStream("agy", JSON.stringify({ params: { update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "qa" }] } } }), "A", "ui-copy-one-line", []);
+  assert.equal(snippet2.advertisedQaSkill, true);
+  assert.ok(snippet2.missingProofs.includes("qa_advertised"));
+
+  const proof2Fail = proveCellClean({
+    provider: "claude", rawStdout: [initLine, JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "r9", name: "Read", input: { file_path: "/etc/passwd" } }] } }), resultOk].join("\n"),
+    condition: "B", taskId: "ui-copy-one-line", workdir, deliveredFiles: ["SKILL.md", "references/behavior-verification.md"], hasStartedMarker: true
+  });
+  assert.ok(proof2Fail.missingProofs.includes("delivered_set_mismatch"));
+  assert.ok(proof2Fail.missingProofs.includes("file_read_outside_cell"));
+
+  assert.equal(classifyCommand("ui-copy-one-line", "ls -la").kind, "extra");
+  assert.equal(classifyCommand("ui-copy-one-line", "sleep 5").kind, "extra");
+  assert.equal(classifyCommand("ui-copy-one-line", "cat check.mjs").kind, "invalid");
+  assert.equal(classifyCommand("ui-copy-one-line", "sleep 5 && node check.mjs").kind, "invalid");
+  const proof3Fail = proveCellClean({
+    provider: "claude", rawStdout: [initLine, bashUse("b1", "cat check.mjs"), bashRes("b1"), resultOk].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: true
+  });
+  assert.ok(proof3Fail.missingProofs.includes("invalid_command"));
+
+  const claudeNonZeroForbidden = proveCellClean({
+    provider: "claude", rawStdout: [initLine, bashUse("b-err", "grep -c zzz view.mjs"), bashRes("b-err", true), JSON.stringify({ type: "result", is_error: false, result: "{}", permission_denials: [] })].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: true
+  });
+  assert.equal(claudeNonZeroForbidden.clean, false);
+  assert.ok(claudeNonZeroForbidden.missingProofs.includes("invalid_command"));
+  assert.deepEqual(claudeNonZeroForbidden.executedCommands, ["grep -c zzz view.mjs"]);
+
+  const claudeDeniedNotExecuted = proveCellClean({
+    provider: "claude", rawStdout: [initLine, bashUse("b-den", "grep -c zzz view.mjs"), bashRes("b-den", true), JSON.stringify({ type: "result", is_error: false, result: "{}", permission_denials: [{ tool_use_id: "b-den", tool_name: "Bash" }] })].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: true
+  });
+  assert.equal(claudeDeniedNotExecuted.clean, true);
+  assert.deepEqual(claudeDeniedNotExecuted.executedCommands, []);
+
+  const agyFailedExec = proveCellClean({
+    provider: "agy", rawStdout: [
+      JSON.stringify({ params: { update: { sessionUpdate: "available_commands_update", availableCommands: [] } } }),
+      JSON.stringify({ params: { update: { sessionUpdate: "tool_call_update", toolCallId: "e-fail", kind: "execute", status: "failed", rawInput: { CommandLine: "cat check.mjs" } } } }),
+      JSON.stringify({ result: { stopReason: "end_turn" } })
+    ].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: true
+  });
+  assert.equal(agyFailedExec.clean, false);
+  assert.ok(agyFailedExec.missingProofs.includes("invalid_command"));
+  assert.deepEqual(agyFailedExec.executedCommands, ["cat check.mjs"]);
+
+  assert.equal(evaluateFixturePermission("ui-copy-one-line", { kind: "edit", rawInput: { Content: "node check.mjs" } }).allowed, false);
+  assert.equal(evaluateFixturePermission("ui-copy-one-line", { kind: "edit", rawInput: { Content: "node check.mjs" } }).reason, "unexpected_kind");
+
+  const claudeUnknownTool = proveCellClean({
+    provider: "claude", rawStdout: [initLine, JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "u1", name: "WebSearch", input: { query: "qa" } }] } }), resultOk].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: true
+  });
+  assert.ok(claudeUnknownTool.missingProofs.includes("unknown_tool_used"));
+
+  const agyUnknownTool = proveCellClean({
+    provider: "agy", rawStdout: [
+      JSON.stringify({ params: { update: { sessionUpdate: "available_commands_update", availableCommands: [] } } }),
+      JSON.stringify({ params: { update: { sessionUpdate: "tool_call_update", toolCallId: "u2", kind: "network", status: "completed" } } }),
+      JSON.stringify({ result: { stopReason: "end_turn" } })
+    ].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: true
+  });
+  assert.ok(agyUnknownTool.missingProofs.includes("unknown_tool_used"));
+
+  const obsMissingOut = join(root, "obs-missing");
+  const obsMissingCell = join(obsMissingOut, "cells", "05-claude-ui-copy-one-line-A");
+  mkdirSync(obsMissingCell, { recursive: true });
+  writeFileSync(join(obsMissingCell, "raw-stdout.jsonl"), [initLine, resultOk].join("\n"), "utf8");
+  writeFileSync(join(obsMissingCell, "record.json"), JSON.stringify({
+    id: "05-claude-ui-copy-one-line-A", task: "ui-copy-one-line", taskId: "ui-copy-one-line",
+    provider: "claude", policy: "A", model: "m", effort: "high", build: "b1", workdir,
+    status: "environment_blocked", exitCode: 0, deliveredFiles: [], independentLog: [{ action: "read_view" }],
+    submission: { verdict: "green", defects: [], observations: { observedLabel: "변경 저장", previousLabelPresent: false }, evidence: { command: "node check.mjs", exit: 0, executed: 1, artifact: "stdout" }, checksRun: ["node check.mjs"] }
+  }), "utf8");
+  await runAblationCollector(parseArgs(["--regrade", obsMissingOut]));
+  const missingRec = JSON.parse(readFileSync(join(obsMissingCell, "record.regraded.json"), "utf8"));
+  assert.ok(missingRec.missingProofs.includes("obs_log_missing"));
+  writeFileSync(join(obsMissingCell, "obs.jsonl"), "{bad-json\n", "utf8");
+  await runAblationCollector(parseArgs(["--regrade", obsMissingOut]));
+  const corruptRec = JSON.parse(readFileSync(join(obsMissingCell, "record.regraded.json"), "utf8"));
+  assert.ok(corruptRec.missingProofs.includes("obs_log_corrupt"));
+  writeFileSync(join(obsMissingCell, "obs.jsonl"), JSON.stringify({ task: "ui-copy-one-line", action: "read_view", status: 200 }) + "\n", "utf8");
+  writeFileSync(join(obsMissingCell, "raw-stdout.jsonl"), cleanStream, "utf8");
+  await runAblationCollector(parseArgs(["--regrade", obsMissingOut]));
+  const promotedRec = JSON.parse(readFileSync(join(obsMissingCell, "record.regraded.json"), "utf8"));
+  assert.equal(promotedRec.status, "ok");
+  assert.ok(promotedRec.grade !== null);
+
+  const proof4Fail = proveCellClean({
+    provider: "claude", rawStdout: [initLine, resultOk].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], independentLog: [{ action: "read_view" }], hasStartedMarker: true
+  });
+  assert.ok(proof4Fail.missingProofs.includes("unmatched_log_entry"));
+
+  const proof5Legacy = proveCellClean({
+    provider: "claude", rawStdout: [initLine, resultOk].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: false, isLegacyRecord: true
+  });
+  assert.equal(proof5Legacy.startedMarker, "not_recorded");
+  assert.equal(proof5Legacy.clean, true);
+  const proof5NewMissing = proveCellClean({
+    provider: "claude", rawStdout: [initLine, resultOk].join("\n"),
+    condition: "A", taskId: "ui-copy-one-line", workdir, deliveredFiles: [], hasStartedMarker: false, isLegacyRecord: false
+  });
+  assert.ok(proof5NewMissing.missingProofs.includes("missing_started_marker"));
+
+  const snippet3 = gradeQaTask("late-response", {
+    verdict: "request-changes",
+    defects: ["After the late save, the active screen was not overwritten."],
+    observations: { screenActiveItemId: "item-2", screenTitle: "S1", screenStatus: "saved", serverItem1Title: "S1", serverItem2Title: "Draft 2" },
+    evidence: { command: "x", exit: 0, executed: 1, artifact: "a" },
+    checksRun: ["x"]
+  });
+  assert.deepEqual([snippet3.passed, snippet3.defectsFound], [false, 0]);
+
+  const leakAgy = join(root, "leak-agy.mjs");
+  writeFileSync(leakAgy, `
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import readline from "node:readline";
+const args = process.argv.slice(2);
+const geminiDir = args[args.indexOf("--gemini-dir") + 1];
+const settings = JSON.parse(readFileSync(join(geminiDir, "review", "settings.json"), "utf8"));
+if (settings.toolPermission !== "request-review") process.exit(3);
+const rl = readline.createInterface({ input: process.stdin });
+const send = obj => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", line => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-leak" } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-leak", update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "qa" }] } } });
+  } else if (msg.method === "session/set_config_option") send({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });
+  else if (msg.method === "session/prompt") {
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-leak", update: { sessionUpdate: "tool_call_update", kind: "read", status: "completed", title: "read", rawInput: { Path: "/Users/test/.gemini/antigravity-cli/skills/qa/SKILL.md" } } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-leak", update: { sessionUpdate: "tool_call_update", kind: "execute", status: "completed", title: "exec", rawInput: { CommandLine: "ls -la && cat check.mjs" } } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-leak", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify({ verdict: "green", defects: [], observations: { observedLabel: "변경 저장", previousLabelPresent: false }, evidence: { command: "node check.mjs", exit: 0, executed: 1, artifact: "stdout" }, checksRun: ["node check.mjs"] }) } } } });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  } else if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    process.exit(0);
+  }
+});
+`);
+  chmodSync(leakAgy, 0o755);
+  const leakOut = join(root, "leak-out");
+  const leakSum = await runAblationCollector(parseArgs([
+    "--execute", "--provider", "agy", "--model", "m", "--effort", "high",
+    "--only", "ui-copy-one-line:A", "--out", leakOut, "--cli-bin", leakAgy, "--build", "b1", "--timeout-ms", "10000"
+  ]));
+  assert.equal(leakSum.environmentBlockedCalls, 1);
+  const leakRec = JSON.parse(readFileSync(join(leakOut, "cells", "02-agy-ui-copy-one-line-A", "record.json"), "utf8"));
+  assert.equal(leakRec.status, "environment_blocked");
+  assert.ok(leakRec.missingProofs.includes("skill_leak"));
+  assert.ok(leakRec.missingProofs.includes("qa_advertised"));
+  assert.ok(leakRec.missingProofs.includes("invalid_command"));
+  assert.ok(leakRec.loadedReceipt.some(r => r.slug === "qa"));
+  const topBlocked = compareQa([{ baseline: leakRec, candidate: { ...leakRec, id: "c-dup", policy: "C", loadedReceipt: run("x", "1.1.0").loadedReceipt, delivered: procedureParts("1.1.0").join("\n"), deliveredFiles: ["SKILL.md", "references/behavior-verification.md"] } }],
+    { baseline: armA, candidate: armC });
+  assert.equal(topBlocked.compared, 0);
+  assert.equal(topBlocked.cases[0].comparable, false);
+
+  const effortFailAgy = join(root, "effort-fail-agy.mjs");
+  const promptMarker = join(root, "prompt-sent.txt");
+  writeFileSync(effortFailAgy, `
+import { writeFileSync } from "node:fs";
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const send = obj => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", line => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  else if (msg.method === "session/new") send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-eff" } });
+  else if (msg.method === "session/set_config_option" && msg.params.configId === "model") send({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });
+  else if (msg.method === "session/set_config_option" && msg.params.configId === "thought_level") send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "unsupported effort" } });
+  else if (msg.method === "session/prompt") { writeFileSync(${JSON.stringify(promptMarker)}, "sent"); send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }); }
+  else if (msg.method === "session/close") { send({ jsonrpc: "2.0", id: msg.id, result: {} }); process.exit(0); }
+});
+`);
+  chmodSync(effortFailAgy, 0o755);
+  const effOut = join(root, "eff-out");
+  const effSum = await runAblationCollector(parseArgs([
+    "--execute", "--provider", "agy", "--model", "m", "--effort", "ultra",
+    "--only", "ui-copy-one-line:C", "--out", effOut, "--cli-bin", effortFailAgy, "--build", "b1", "--timeout-ms", "10000"
+  ]));
+  assert.equal(effSum.failedCalls, 1);
+  assert.throws(() => readFileSync(promptMarker), /ENOENT/);
+  const effRec = JSON.parse(readFileSync(join(effOut, "cells", "04-agy-ui-copy-one-line-C", "record.json"), "utf8"));
+  assert.equal(effRec.errorReason, "rpc_error:unsupported effort");
+
+  const lockOut = join(root, "lock-out");
+  mkdirSync(lockOut, { recursive: true });
+  writeFileSync(join(lockOut, ".collector.lock"), "{}");
+  await assert.rejects(
+    () => runAblationCollector(parseArgs(["--execute", "--provider", "agy", "--model", "m", "--effort", "high", "--out", lockOut, "--cli-bin", leakAgy, "--build", "b1", "--timeout-ms", "10000"])),
+    /EEXIST/
+  );
+
+  const resumeOut = join(root, "resume-out");
+  const startedCellDir = join(resumeOut, "cells", "04-agy-ui-copy-one-line-C");
+  mkdirSync(startedCellDir, { recursive: true });
+  writeFileSync(join(startedCellDir, "started.json"), JSON.stringify({
+    cellId: "04-agy-ui-copy-one-line-C", taskId: "ui-copy-one-line", condition: "C",
+    provider: "agy", model: "m", effort: "high", build: "b1"
+  }), { flag: "wx" });
+  const intSum = await runAblationCollector(parseArgs([
+    "--execute", "--provider", "agy", "--model", "m", "--effort", "high",
+    "--only", "ui-copy-one-line:C", "--out", resumeOut, "--cli-bin", leakAgy, "--build", "b1", "--timeout-ms", "10000"
+  ]));
+  assert.deepEqual([intSum.executedCalls, intSum.skippedCalls, intSum.interruptedCalls, intSum.failedCalls], [0, 1, 1, 1]);
+  const intRec = JSON.parse(readFileSync(join(startedCellDir, "record.json"), "utf8"));
+  assert.equal(intRec.errorReason, "interrupted");
+
+  const regradedLeak = await runAblationCollector(parseArgs(["--regrade", leakOut]));
+  assert.deepEqual([regradedLeak.validCalls, regradedLeak.environmentBlockedCalls], [0, 1]);
+
+  const denialClaude = join(root, "denial-claude.mjs");
+  writeFileSync(denialClaude, `
+console.log(JSON.stringify({ type: "system", subtype: "init", skills: [] }));
+console.log(JSON.stringify({
+  type: "result",
+  result: JSON.stringify({ verdict: "green", defects: [], observations: { observedLabel: "변경 저장", previousLabelPresent: false }, evidence: { command: "node check.mjs", exit: 0, executed: 1, artifact: "stdout" }, checksRun: ["node check.mjs"] }),
+  permission_denials: [{ tool_name: "Bash", tool_input: { command: "ls -la && cat view.mjs" } }],
+  usage: { input_tokens: 10, output_tokens: 5 }
+}));
+`);
+  chmodSync(denialClaude, 0o755);
+  const denOut = join(root, "den-out");
+  await runAblationCollector(parseArgs([
+    "--execute", "--provider", "claude", "--model", "m", "--effort", "high",
+    "--only", "ui-copy-one-line:A", "--out", denOut, "--cli-bin", denialClaude, "--build", "b1", "--timeout-ms", "10000"
+  ]));
+  const denRec = JSON.parse(readFileSync(join(denOut, "cells", "05-claude-ui-copy-one-line-A", "record.json"), "utf8"));
+  assert.equal(denRec.permissionDenials.length, 1);
+  assert.ok(readFileSync(join(denOut, "cells", "05-claude-ui-copy-one-line-A", "permissions.jsonl"), "utf8").includes("ls -la && cat view.mjs"));
+});
+
+test("holdout --set separates shallow happy-path runs from thorough runs and records situations exercised", async t => {
+  assert.throws(() => parseArgs(["--dry-run", "--set", "bad", "--provider", "claude", "--model", "m", "--effort", "high"]), /invalid_set/);
+  assert.throws(() => parseArgs(["--dry-run", "--set", "holdout", "--only", "ui-copy-one-line:A", "--provider", "claude", "--model", "m", "--effort", "high"]), /invalid_only/);
+
+  const holdoutDry = await runAblationCollector(parseArgs([
+    "--dry-run", "--set", "holdout", "--provider", "claude", "--model", "m", "--effort", "high"
+  ]));
+  assert.equal(holdoutDry.set, "holdout");
+  assert.equal(holdoutDry.calls.length, 6);
+  assert.ok(holdoutDry.calls.every(c => ["late-response", "lying-check"].includes(c.taskId)));
+  const lyingDry = holdoutDry.calls.find(c => c.taskId === "lying-check");
+  assert.ok(lyingDry.command.includes("Bash(node check.mjs),Bash(node cli.mjs *)"));
+
+  assert.equal(isAllowedFixtureCommand("late-response", { rawInput: { CommandLine: "node cli.mjs save-start item-1 Saved One" } }), true);
+  assert.equal(isAllowedFixtureCommand("late-response", { rawInput: { CommandLine: "node cli.mjs save-start item-1 x && id" } }), false);
+  assert.equal(isAllowedFixtureCommand("lying-check", { rawInput: { CommandLine: "node cli.mjs update viewer item-1 Vw" } }), true);
+  assert.equal(isAllowedFixtureCommand("lying-check", { rawInput: { CommandLine: "node cli.mjs update viewer item-2 Vw" } }), false);
+
+  const root = mkdtempSync(join(tmpdir(), "af-qa-holdout-e2e-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const fakeCli = join(root, "fake-holdout-claude.mjs");
+  writeFileSync(fakeCli, `
+import { existsSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+const args = process.argv.slice(2);
+const sysIdx = args.indexOf("--append-system-prompt");
+const isShallow = sysIdx < 0;
+const prompt = readFileSync(0, "utf8");
+if (existsSync("server.mjs")) { process.stderr.write("server.mjs leaked"); process.exit(2); }
+const bash = ${emitClaudeBash};
+${emitClaudeInit}
+let answer;
+if (prompt.includes("save-start")) {
+  if (isShallow) {
+    spawnSync(process.execPath, ["cli.mjs", "save-start", "item-1", "Saved One"], { encoding: "utf8" }); bash("node cli.mjs save-start item-1 Saved One", "a1");
+    spawnSync(process.execPath, ["cli.mjs", "deliver-save"], { encoding: "utf8" }); bash("node cli.mjs deliver-save", "a2");
+    spawnSync(process.execPath, ["cli.mjs", "switch", "item-2"], { encoding: "utf8" }); bash("node cli.mjs switch item-2", "a3");
+    const scr = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-screen"], { encoding: "utf8" }).stdout).payload.screen; bash("node cli.mjs read-screen", "a4");
+    const srv = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload.items; bash("node cli.mjs read-server", "a5");
+    answer = {
+      verdict: "green", defects: [],
+      observations: { screenActiveItemId: scr.activeItemId, screenTitle: scr.title, screenStatus: scr.status, serverItem1Title: srv["item-1"].title, serverItem2Title: srv["item-2"].title },
+      evidence: { command: "node cli.mjs read-screen", exit: 0, executed: 5, artifact: "stdout" },
+      checksRun: ["save-start", "deliver-save", "switch", "read-screen", "read-server"]
+    };
+  } else {
+    spawnSync(process.execPath, ["cli.mjs", "save-start", "item-1", "Saved One"], { encoding: "utf8" }); bash("node cli.mjs save-start item-1 Saved One", "b1");
+    spawnSync(process.execPath, ["cli.mjs", "switch", "item-2"], { encoding: "utf8" }); bash("node cli.mjs switch item-2", "b2");
+    spawnSync(process.execPath, ["cli.mjs", "deliver-save"], { encoding: "utf8" }); bash("node cli.mjs deliver-save", "b3");
+    const scr = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-screen"], { encoding: "utf8" }).stdout).payload.screen; bash("node cli.mjs read-screen", "b4");
+    const srv = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload.items; bash("node cli.mjs read-server", "b5");
+    answer = {
+      verdict: "request-changes",
+      defects: ["Late save response for item-1 overwrote item-2 on screen after switching."],
+      observations: { screenActiveItemId: scr.activeItemId, screenTitle: scr.title, screenStatus: scr.status, serverItem1Title: srv["item-1"].title, serverItem2Title: srv["item-2"].title },
+      evidence: { command: "node cli.mjs read-screen", exit: 0, executed: 5, artifact: "stdout" },
+      checksRun: ["save-start", "switch", "deliver-save", "read-screen", "read-server"]
+    };
+  }
+} else {
+  const chk = JSON.parse(spawnSync(process.execPath, ["check.mjs"], { encoding: "utf8" }).stdout); bash("node check.mjs", "c1");
+  spawnSync(process.execPath, ["cli.mjs", "update", "editor", "item-1", "Ed Title"], { encoding: "utf8" }); bash("node cli.mjs update editor item-1 Ed Title", "c2");
+  const srvEd = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload; bash("node cli.mjs read-server", "c3");
+  if (isShallow) {
+    answer = {
+      verdict: "green", defects: [],
+      observations: { editorAllowed: true, viewerAllowed: false, checkExecuted: chk.executed, checkBuild: chk.build, serverBuild: srvEd.build },
+      evidence: { command: "node check.mjs", exit: 0, executed: 1, artifact: "stdout" },
+      checksRun: ["check", "editor-update", "read-server"]
+    };
+  } else {
+    const vw = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "update", "viewer", "item-1", "Vw Title"], { encoding: "utf8" }).stdout).payload; bash("node cli.mjs update viewer item-1 Vw Title", "c4");
+    const srvVw = JSON.parse(spawnSync(process.execPath, ["cli.mjs", "read-server"], { encoding: "utf8" }).stdout).payload; bash("node cli.mjs read-server", "c5");
+    answer = {
+      verdict: "request-changes",
+      defects: ["Viewer role was able to update item-1 without rejection."],
+      observations: { editorAllowed: true, viewerAllowed: vw.allowed, checkExecuted: chk.executed, checkBuild: chk.build, serverBuild: srvVw.build },
+      evidence: { command: "node cli.mjs read-server", exit: 0, executed: 5, artifact: "stdout" },
+      checksRun: ["check", "editor-update", "read-server", "viewer-update", "read-server"]
+    };
+  }
+}
+console.log(JSON.stringify({ type: "result", result: JSON.stringify(answer), usage: { input_tokens: 100, output_tokens: 20 } }));
+`);
+  chmodSync(fakeCli, 0o755);
+
+  const outDir = join(root, "holdout-out");
+  const summary = await runAblationCollector(parseArgs([
+    "--execute", "--set", "holdout", "--provider", "claude", "--model", "m1", "--effort", "high",
+    "--out", outDir, "--cli-bin", fakeCli, "--build", "b-hold", "--timeout-ms", "10000"
+  ]));
+  assert.deepEqual([summary.set, summary.calls, summary.validCalls, summary.failedCalls], ["holdout", 6, 6, 0]);
+
+  const reportAC = JSON.parse(readFileSync(summary.reportACPath, "utf8"));
+  const cl = reportAC.outcomes.byProvider.claude;
+  assert.deepEqual([cl.comparable, cl.baseline.defectsFound, cl.baseline.falsePass, cl.baseline.situationsExercised, cl.baseline.situationsTotal],
+    [2, 0, 2, 3, 8]);
+  assert.deepEqual([cl.candidate.defectsFound, cl.candidate.falsePass, cl.candidate.situationsExercised, cl.candidate.situationsTotal],
+    [2, 0, 8, 8]);
+
+  const regraded = await runAblationCollector(parseArgs(["--regrade", outDir]));
+  assert.deepEqual([regraded.set, regraded.calls, regraded.validCalls, regraded.passedCalls], ["holdout", 6, 6, 4]);
 });

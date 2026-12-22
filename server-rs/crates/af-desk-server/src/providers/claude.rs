@@ -676,20 +676,6 @@ mod auto_mode_fallback {
         })
     }
 
-    /// Returns `true` when `(account_id, cli_version, model)` has an active cached `--permission-mode auto` rejection.
-    pub fn is_claude_auto_mode_rejected(
-        account_id: Option<&str>,
-        cli_version: &str,
-        model: Option<&str>,
-    ) -> bool {
-        is_claude_auto_mode_rejected_with_class_b_off(
-            account_id,
-            cli_version,
-            model,
-            class_b_is_off(),
-        )
-    }
-
     fn record_claude_auto_mode_rejection_with_class_b_off(
         account_id: Option<&str>,
         cli_version: &str,
@@ -705,6 +691,7 @@ mod auto_mode_fallback {
     }
 
     /// Records an explicit `--permission-mode auto` rejection in the process-local short-TTL cache.
+    #[cfg(test)]
     pub fn record_claude_auto_mode_rejection(
         account_id: Option<&str>,
         cli_version: &str,
@@ -729,6 +716,7 @@ mod auto_mode_fallback {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn apply_cached_claude_auto_fallback_with_class_b_off(
         transport: TurnTransport,
         account_id: Option<&str>,
@@ -748,6 +736,7 @@ mod auto_mode_fallback {
     }
 
     /// Rewrites `transport` to `--permission-mode acceptEdits` up front when `(account_id, cli_version, model)` is in the short-TTL rejection cache.
+    #[cfg(test)]
     pub fn apply_cached_claude_auto_fallback(
         transport: TurnTransport,
         account_id: Option<&str>,
@@ -1049,14 +1038,16 @@ mod auto_mode_fallback {
 pub use auto_mode_fallback::{
     CLAUDE_AUTO_MODE_REJECTION_TTL, ClaudeAutoCompletion, ClaudeAutoFallbackDecision,
     ClaudeAutoFallbackRequest, ClaudeAutoFallbackSession, ClaudeAutoModeRejectionCache,
-    ClaudePermissionObservation, apply_cached_claude_auto_fallback,
-    cached_claude_subagent_stop_support, claude_binary_fingerprint, claude_cli_version_key,
-    claude_rejected_auto_permission_mode, claude_version_supports_subagent_stop,
-    clear_claude_auto_mode_rejection, is_claude_auto_mode_rejected,
+    ClaudePermissionObservation, cached_claude_subagent_stop_support, claude_binary_fingerprint,
+    claude_cli_version_key, claude_rejected_auto_permission_mode,
+    claude_version_supports_subagent_stop, clear_claude_auto_mode_rejection,
     maybe_fallback_after_claude_auto_rejection, probe_claude_subagent_stop_support,
-    probe_claude_subagent_stop_support_for_fingerprint, record_claude_auto_mode_rejection,
-    record_claude_cli_version, record_claude_subagent_stop_version_output,
-    transport_with_claude_accept_edits_fallback,
+    probe_claude_subagent_stop_support_for_fingerprint, record_claude_cli_version,
+    record_claude_subagent_stop_version_output, transport_with_claude_accept_edits_fallback,
+};
+#[cfg(test)]
+pub use auto_mode_fallback::{
+    apply_cached_claude_auto_fallback, record_claude_auto_mode_rejection,
 };
 
 /// Adapter implementation for the `claude` (Claude Code) provider CLI.

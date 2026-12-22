@@ -187,6 +187,7 @@ pub fn evaluate_tool_request(
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn validate_capability_config(
     config: &BotBrowserCapabilityConfig,
 ) -> Result<Vec<String>, PolicyError> {

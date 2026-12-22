@@ -337,6 +337,7 @@ struct PassWorkCtx<'a> {
     gh_repo: GhRepoState<'a>,
     observed_issues: &'a BTreeMap<u64, IssueSnapshot>,
     observed_prs: &'a BTreeMap<u64, PrSnapshot>,
+    awaiting_merge_commit: &'a HashSet<String>,
     loop_state: &'a mut LoopState,
     progress: &'a mut PassProgress,
     last_error: &'a mut Option<String>,
@@ -494,6 +495,8 @@ pub struct FactorySupervisor {
     server_shutdown_rx: watch::Receiver<bool>,
     projects: Mutex<HashMap<String, Arc<ProjectWorkerHandle>>>,
     reconciler_task: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(test)]
+    on_test_hook: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
 }
 
 impl FactorySupervisor {
@@ -524,6 +527,8 @@ impl FactorySupervisor {
             server_shutdown_rx,
             projects: Mutex::new(HashMap::new()),
             reconciler_task: Mutex::new(None),
+            #[cfg(test)]
+            on_test_hook: None,
         })
     }
 
@@ -1140,6 +1145,7 @@ impl FactorySupervisor {
             ) {
                 let empty_issues = BTreeMap::new();
                 let empty_prs = BTreeMap::new();
+                let no_merge_wait = HashSet::new();
                 let mut err_slot = None;
                 let mut dirty = false;
                 let mut abort_ctx = PassWorkCtx {
@@ -1154,6 +1160,7 @@ impl FactorySupervisor {
                     gh_repo: GhRepoState::Unconfigured,
                     observed_issues: &empty_issues,
                     observed_prs: &empty_prs,
+                    awaiting_merge_commit: &no_merge_wait,
                     loop_state: &mut loop_state,
                     progress: &mut progress,
                     last_error: &mut err_slot,
@@ -1163,7 +1170,7 @@ impl FactorySupervisor {
                 self.abort_unpublished_builds_under_kill_switch(&mut abort_ctx, &mut items)
                     .await?;
             }
-            recompute_loop_counts(&mut loop_state, &items);
+            recompute_loop_counts(&mut loop_state, &items, &HashSet::new());
             let core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
             normalize_sticky_pause(&mut loop_state, &limits);
             let phase = loop_state.compute_phase(&core_items, &limits);
@@ -1558,6 +1565,7 @@ impl FactorySupervisor {
             loop_state.current_day = today;
         }
 
+        let mut awaiting_merge_commit = HashSet::new();
         for row in &mut items {
             if row.state.is_terminal() {
                 continue;
@@ -1570,31 +1578,23 @@ impl FactorySupervisor {
                 ItemStage::Ready | ItemStage::Held | ItemStage::Verifying
             ) && let Some(pr) = current_state.attached_pr()
             {
-                let merged_sha = if let Some(pr_snap) = observed_prs.get(&pr.number)
-                    && pr_snap.state == PrState::Merged
-                {
-                    let sha = pr_snap.head_sha.trim();
-                    if sha.is_empty() {
-                        Some(pr.head_sha.clone())
-                    } else {
-                        Some(sha.to_string())
-                    }
-                } else if let Some(board) = board_snapshot.as_ref()
-                    && let Some(bp) = board
-                        .prs
-                        .iter()
-                        .find(|entry| entry.number == pr.number && entry.merged)
-                {
-                    let sha = bp.sha.trim();
-                    if sha.is_empty() {
-                        Some(pr.head_sha.clone())
-                    } else {
-                        Some(sha.to_string())
-                    }
-                } else {
-                    None
-                };
-                if let Some(sha) = merged_sha {
+                let pr_snap = observed_prs.get(&pr.number);
+                let merged = pr_snap.is_some_and(|snap| snap.state == PrState::Merged)
+                    || board_snapshot.as_ref().is_some_and(|board| {
+                        board
+                            .prs
+                            .iter()
+                            .any(|entry| entry.number == pr.number && entry.merged)
+                    });
+                if merged {
+                    let Some(sha) = pr_snap.and_then(|snap| snap.merge_sha.clone()) else {
+                        record_error(
+                            &mut last_gh_error,
+                            format!("merge commit for PR #{} is not available yet", pr.number),
+                        );
+                        awaiting_merge_commit.insert(row.id.clone());
+                        continue;
+                    };
                     let prev_stage = current_state.stage();
                     if let Some(report) = self
                         .check_mid_pass_or_stop(MidPassStopArgs {
@@ -1868,7 +1868,10 @@ impl FactorySupervisor {
                 }
             };
             if limits.item_budget_usd.is_some() {
-                for row in &mut items {
+                for row in items
+                    .iter_mut()
+                    .filter(|row| !awaiting_merge_commit.contains(&row.id))
+                {
                     let active_run_id = match &row.state.data {
                         StageData::Building { run: Some(run), .. }
                         | StageData::Verifying { run, .. } => Some(run.clone()),
@@ -1957,7 +1960,7 @@ impl FactorySupervisor {
             }
         }
 
-        recompute_loop_counts(&mut loop_state, &items);
+        recompute_loop_counts(&mut loop_state, &items, &awaiting_merge_commit);
         let mut board_dirty = false;
         let mut start_throttled = cost_unverified_throttle.is_some();
 
@@ -1980,6 +1983,7 @@ impl FactorySupervisor {
                 gh_repo,
                 observed_issues: &observed_issues,
                 observed_prs: &observed_prs,
+                awaiting_merge_commit: &awaiting_merge_commit,
                 loop_state: &mut loop_state,
                 progress: &mut progress,
                 last_error: &mut last_gh_error,
@@ -2087,7 +2091,7 @@ impl FactorySupervisor {
                 .await
                 .map_err(|err| err.to_string())?;
         }
-        recompute_loop_counts(&mut loop_state, &items);
+        recompute_loop_counts(&mut loop_state, &items, &awaiting_merge_commit);
 
         {
             let mut work_ctx = PassWorkCtx {
@@ -2102,6 +2106,7 @@ impl FactorySupervisor {
                 gh_repo,
                 observed_issues: &observed_issues,
                 observed_prs: &observed_prs,
+                awaiting_merge_commit: &awaiting_merge_commit,
                 loop_state: &mut loop_state,
                 progress: &mut progress,
                 last_error: &mut last_gh_error,
@@ -2155,8 +2160,7 @@ impl FactorySupervisor {
             should_check_cost && cost_unverified_throttle.is_none(),
         );
         let core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
-        loop_state.active_builds = count_active_builds(&core_items);
-        loop_state.open_prs = count_open_prs(&core_items);
+        recompute_loop_counts(&mut loop_state, &items, &awaiting_merge_commit);
         let (inbox_raised, inbox_resolved, inbox_err) = self
             .reconcile_inboxes(project_id, &items, &loop_state, &limits, now)
             .await;
@@ -2379,20 +2383,22 @@ impl FactorySupervisor {
         board: Option<&BoardSnapshot>,
         initial_start_throttled: bool,
     ) -> Result<StartCallResult, String> {
-        let mut stepped: HashSet<String> = HashSet::new();
+        let mut stepped = ctx.awaiting_merge_commit.clone();
         for idx in 0..items.len() {
-            if matches!(
-                items[idx].state.data,
-                StageData::Verifying {
-                    substage: VerifySubstage::Gates,
-                    ..
-                }
-            ) {
+            if !stepped.contains(&items[idx].id)
+                && matches!(
+                    items[idx].state.data,
+                    StageData::Verifying {
+                        substage: VerifySubstage::Gates,
+                        ..
+                    }
+                )
+            {
                 if let Some(report) = self.process_verifying_gates(ctx, &mut items[idx]).await? {
                     return Ok(StartCallResult::Stopped(report));
                 }
                 stepped.insert(items[idx].id.clone());
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         for idx in 0..items.len() {
@@ -2409,7 +2415,7 @@ impl FactorySupervisor {
                     return Ok(StartCallResult::Stopped(report));
                 }
                 stepped.insert(items[idx].id.clone());
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         for idx in 0..items.len() {
@@ -2420,7 +2426,7 @@ impl FactorySupervisor {
                     return Ok(StartCallResult::Stopped(report));
                 }
                 stepped.insert(items[idx].id.clone());
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         for idx in 0..items.len() {
@@ -2445,7 +2451,7 @@ impl FactorySupervisor {
                     return Ok(StartCallResult::Stopped(report));
                 }
                 stepped.insert(items[idx].id.clone());
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         for item in items.iter_mut() {
@@ -2486,7 +2492,7 @@ impl FactorySupervisor {
                 {
                     return Ok(StartCallResult::Stopped(report));
                 }
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         for idx in 0..items.len() {
@@ -2504,7 +2510,7 @@ impl FactorySupervisor {
                 {
                     return Ok(StartCallResult::Stopped(report));
                 }
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         let mut throttled = initial_start_throttled;
@@ -2522,7 +2528,7 @@ impl FactorySupervisor {
                     StartCallResult::Continued => {}
                     StartCallResult::StopStartingMore => throttled = true,
                 }
-                recompute_loop_counts(ctx.loop_state, items);
+                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
             }
         }
         Ok(if throttled {
@@ -2614,7 +2620,15 @@ impl FactorySupervisor {
                         }
                         let (comment_policy_violations, comment_policy_summary) =
                             if ctx.project.no_comment_policy {
-                                evaluate_diff_comment_policy(diff_text.clone()).await?
+                                let res = evaluate_diff_comment_policy(diff_text.clone()).await?;
+                                #[cfg(test)]
+                                if let Some(hook) = &self.on_test_hook {
+                                    hook("comment_policy");
+                                }
+                                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                                    return Ok(Some(report));
+                                }
+                                res
                             } else {
                                 (0, Vec::new())
                             };
@@ -2941,7 +2955,14 @@ impl FactorySupervisor {
                 }
                 _ => Err("invalid_target"),
             };
+            #[cfg(test)]
+            if let Some(hook) = &self.on_test_hook {
+                hook("readiness");
+            }
             if let Err(reason) = check {
+                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                    return Ok(Some(report));
+                }
                 record_error(
                     ctx.last_error,
                     format!("factory_readiness: PR {pr_number} {reason}"),
@@ -3700,7 +3721,7 @@ impl FactorySupervisor {
                         .await?
                     {
                         ctx.progress.spec_requests = ctx.progress.spec_requests.saturating_add(1);
-                        recompute_loop_counts(ctx.loop_state, items);
+                        recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
                     }
                     continue;
                 }
@@ -3714,7 +3735,7 @@ impl FactorySupervisor {
                 StartCallResult::Continued => {}
                 StartCallResult::StopStartingMore => start_throttled = true,
             }
-            recompute_loop_counts(ctx.loop_state, items);
+            recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
         }
         Ok(None)
     }
@@ -3752,10 +3773,11 @@ impl FactorySupervisor {
                             stop_reason == StopReason::GlobalKillSwitch;
                         abort_loop_state.project_kill_switch =
                             stop_reason == StopReason::ProjectKillSwitch;
-                        recompute_loop_counts(&mut abort_loop_state, &items);
+                        recompute_loop_counts(&mut abort_loop_state, &items, &HashSet::new());
                         let project_ref = ProjectRef::new(&project.id, &project.path);
                         let empty_issues = BTreeMap::new();
                         let empty_prs = BTreeMap::new();
+                        let no_merge_wait = HashSet::new();
                         let mut err_slot = None;
                         let mut dirty = false;
                         let mut abort_resume = *args.resume;
@@ -3771,6 +3793,7 @@ impl FactorySupervisor {
                             gh_repo: GhRepoState::Unconfigured,
                             observed_issues: &empty_issues,
                             observed_prs: &empty_prs,
+                            awaiting_merge_commit: &no_merge_wait,
                             loop_state: &mut abort_loop_state,
                             progress: &mut args.progress,
                             last_error: &mut err_slot,
@@ -4498,9 +4521,14 @@ fn af_coding_provider(raw: Option<&str>) -> Option<String> {
         .then(|| provider.id().to_string())
 }
 
-fn recompute_loop_counts(loop_state: &mut LoopState, items: &[FactoryItemStateRow]) {
-    let core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
+fn recompute_loop_counts(
+    loop_state: &mut LoopState,
+    items: &[FactoryItemStateRow],
+    awaiting_merge_commit: &HashSet<String>,
+) {
+    let mut core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
     loop_state.active_builds = count_active_builds(&core_items);
+    core_items.retain(|item| !awaiting_merge_commit.contains(&item.id));
     loop_state.open_prs = count_open_prs(&core_items);
 }
 
@@ -4696,6 +4724,8 @@ mod tests {
         FakeGithub, FakeInbox, GithubCall, PrMergeable,
     };
     use crate::routes_wave0::HostRuntimeState;
+
+    const MERGE_SHA: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
     struct UnitHarness {
         root: PathBuf,
@@ -5142,6 +5172,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/99".to_string(),
                 state: PrState::Closed,
                 head_sha: "abc123def456".to_string(),
+                merge_sha: None,
                 mergeable: PrMergeable::Unknown,
                 checks: CiSnapshot::default(),
             },
@@ -5508,6 +5539,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/77".to_string(),
                 state: PrState::Open,
                 head_sha: "abc123def".to_string(),
+                merge_sha: None,
                 mergeable: PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
             },
@@ -5532,6 +5564,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/77".to_string(),
                 state: PrState::Closed,
                 head_sha: "abc123def".to_string(),
+                merge_sha: None,
                 mergeable: PrMergeable::Unknown,
                 checks: CiSnapshot::default(),
             },
@@ -7027,6 +7060,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/701".to_string(),
                 state: PrState::Open,
                 head_sha: sha_head.clone(),
+                merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: if green {
                     CiSnapshot {
@@ -7465,6 +7499,7 @@ mod tests {
                     url: format!("https://github.com/acme/demo/pull/{num}"),
                     state: PrState::Open,
                     head_sha: sha.to_string(),
+                    merge_sha: None,
                     mergeable: crate::factory::ports::PrMergeable::Mergeable,
                     checks: ci,
                 },
@@ -7618,6 +7653,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/601".to_string(),
                 state: PrState::Merged,
                 head_sha: sha_grace.clone(),
+                merge_sha: Some(MERGE_SHA.to_string()),
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
             },
@@ -7791,6 +7827,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/701".to_string(),
                 state: PrState::Open,
                 head_sha: sha,
+                merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
             },
@@ -7849,6 +7886,350 @@ mod tests {
             reports.is_empty(),
             "mid-pass stop on NotFound must abort before persisting fail-closed GateReport"
         );
+    }
+
+    #[tokio::test]
+    async fn ready_revoked_proof_mid_pass_stop_keeps_ready_until_resumed() {
+        use super::super::signed_readiness::test_support::make_private_dir;
+
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            "ready-revoked-proof-stop",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut sup = FactorySupervisor::new(
+            Arc::clone(&h.db),
+            h.data_dir.clone(),
+            h.host_state.mode_handle(),
+            Arc::clone(&h.realtime),
+            FactoryPorts {
+                github: h.gh.clone(),
+                af: h.af.clone(),
+                clock: h.clock.clone(),
+                inbox: Arc::new(DbInboxPort::new(Arc::clone(&h.db))),
+            },
+            FactoryLoopConfig {
+                pass_interval: Duration::from_millis(50),
+                intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+                viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
+                spawn_background_tasks: false,
+            },
+            shutdown_rx,
+        );
+
+        let history_root = h.root.join("history-root");
+        make_private_dir(&history_root);
+        let project_hash = af_review_gate::sha256_hex(h.project_id.as_bytes());
+        let signed_dir = h.data_dir.join("verified-projects").join(&project_hash);
+        let history_dir = history_root.join(&project_hash);
+        make_private_dir(&signed_dir);
+        make_private_dir(&history_dir);
+
+        let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop_once = Arc::new(AtomicBool::new(true));
+        let db_for_hook = Arc::clone(&h.db);
+        let project_id_for_hook = h.project_id.clone();
+        let hook_calls_ref = Arc::clone(&hook_calls);
+        let stop_once_ref = Arc::clone(&stop_once);
+        {
+            let sup_mut = Arc::get_mut(&mut sup).expect("unique supervisor");
+            sup_mut.history_root = Some(history_root);
+            sup_mut.on_test_hook = Some(Arc::new(move |stage| {
+                if stage != "readiness" {
+                    return;
+                }
+                hook_calls_ref.fetch_add(1, Ordering::SeqCst);
+                if stop_once_ref.swap(false, Ordering::SeqCst) {
+                    let _ = db_for_hook.set_project_kill_switch(&project_id_for_hook, true);
+                }
+            }));
+        }
+
+        let sha_head = "a".repeat(40);
+        let sha_base = "f".repeat(40);
+        let issue_snap = sample_issue(702, "maintainer", "Ready revoked proof stop", base_ts);
+        let pr = PrRef {
+            number: 702,
+            url: "https://github.com/acme/demo/pull/702".to_string(),
+            head_sha: sha_head.clone(),
+        };
+        let item = ItemState {
+            id: "ready-stop-702".to_string(),
+            issue: issue_snap.to_issue_ref(&h.repo_ref),
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some("req-702".to_string()),
+            protected_touched: false,
+            retry_count: 0,
+            spec_approval: None,
+            data: StageData::Ready {
+                run: "run-702".to_string(),
+                done_sha: sha_head.clone(),
+                pr,
+                head_sha: sha_head.clone(),
+            },
+        };
+        let inserted =
+            h.db.insert_factory_item_from_issue(
+                &h.project_id,
+                &item,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some("req-702".to_string()),
+                },
+                "2026-12-06T00:00:00Z",
+            )
+            .expect("insert 702");
+        let initial_rev = inserted.rev;
+        h.gh.upsert_pr(
+            &h.repo_ref,
+            PrSnapshot {
+                base: Some(("main".to_string(), sha_base)),
+                number: 702,
+                url: "https://github.com/acme/demo/pull/702".to_string(),
+                state: PrState::Open,
+                head_sha: sha_head,
+                merge_sha: None,
+                mergeable: PrMergeable::Mergeable,
+                checks: CiSnapshot::default(),
+            },
+        );
+
+        let r1 = sup
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("first pass");
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r1.phase, LoopPhase::Stopped);
+        assert_eq!(r1.stop_reason, Some(StopReason::ProjectKillSwitch));
+        let row1 =
+            h.db.get_factory_item_state(&h.project_id, "ready-stop-702")
+                .expect("get 702 after stop")
+                .expect("item 702 exists");
+        assert_eq!(row1.rev, initial_rev);
+        assert!(matches!(row1.state.data, StageData::Ready { .. }));
+        assert!(
+            !h.af
+                .calls()
+                .iter()
+                .any(|c| matches!(c, AfCallRecord::Start { .. }))
+        );
+        let loop1 =
+            h.db.get_factory_loop_row(&h.project_id)
+                .expect("get loop row")
+                .expect("loop row exists");
+        assert!(loop1.loop_data.get("lastError").is_none_or(Value::is_null));
+
+        h.db.set_project_kill_switch(&h.project_id, false)
+            .expect("clear kill switch");
+        let r2 = sup
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("second pass");
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(r2.stop_reason, None);
+        let row2 =
+            h.db.get_factory_item_state(&h.project_id, "ready-stop-702")
+                .expect("get 702 after resume")
+                .expect("item 702 exists");
+        assert_eq!(row2.rev, initial_rev + 1);
+        assert!(matches!(
+            row2.state.data,
+            StageData::Verifying {
+                substage: VerifySubstage::Gates,
+                ..
+            }
+        ));
+        assert!(
+            !h.af
+                .calls()
+                .iter()
+                .any(|c| matches!(c, AfCallRecord::Start { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn gates_comment_policy_mid_pass_stop_keeps_gates_until_resumed() {
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            "gates-comment-policy-stop",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        let vision_dir = h.root.join("repo").join(".agent-flow");
+        fs::create_dir_all(&vision_dir).expect("mkdir .agent-flow");
+        fs::write(vision_dir.join("VISION.md"), "# Goals\n- Safe gates\n")
+            .expect("write VISION.md");
+        let proj =
+            h.db.update_project(&h.project_id, &json!({ "noCommentPolicy": true }))
+                .expect("enable noCommentPolicy");
+        let base_branch = proj
+            .default_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main");
+
+        let sha_head = "a".repeat(40);
+        let sha_base = "f".repeat(40);
+        let diff_text = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn f() -> u8 { 1 }\n+pub fn f() -> u8 { 2 }\n";
+        h.af.set_diff(
+            &h.project_id,
+            base_branch,
+            &sha_head,
+            Ok(diff_text.to_string()),
+        );
+
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut sup = FactorySupervisor::new(
+            Arc::clone(&h.db),
+            h.data_dir.clone(),
+            h.host_state.mode_handle(),
+            Arc::clone(&h.realtime),
+            FactoryPorts {
+                github: h.gh.clone(),
+                af: h.af.clone(),
+                clock: h.clock.clone(),
+                inbox: Arc::new(DbInboxPort::new(Arc::clone(&h.db))),
+            },
+            FactoryLoopConfig {
+                pass_interval: Duration::from_millis(50),
+                intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+                viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
+                spawn_background_tasks: false,
+            },
+            shutdown_rx,
+        );
+
+        let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop_once = Arc::new(AtomicBool::new(true));
+        let db_for_hook = Arc::clone(&h.db);
+        let project_id_for_hook = h.project_id.clone();
+        let hook_calls_ref = Arc::clone(&hook_calls);
+        let stop_once_ref = Arc::clone(&stop_once);
+        Arc::get_mut(&mut sup)
+            .expect("unique supervisor")
+            .on_test_hook = Some(Arc::new(move |stage| {
+            if stage != "comment_policy" {
+                return;
+            }
+            hook_calls_ref.fetch_add(1, Ordering::SeqCst);
+            if stop_once_ref.swap(false, Ordering::SeqCst) {
+                let _ = db_for_hook.set_project_kill_switch(&project_id_for_hook, true);
+            }
+        }));
+
+        let issue_snap = sample_issue(703, "maintainer", "Gates comment policy stop", base_ts);
+        let item = ItemState {
+            id: "gates-stop-703".to_string(),
+            issue: issue_snap.to_issue_ref(&h.repo_ref),
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some("req-703".to_string()),
+            protected_touched: false,
+            retry_count: 0,
+            spec_approval: None,
+            data: StageData::Verifying {
+                substage: VerifySubstage::Gates,
+                run: "run-703".to_string(),
+                done_sha: sha_head.clone(),
+                pr: Some(PrRef {
+                    number: 703,
+                    url: "https://github.com/acme/demo/pull/703".to_string(),
+                    head_sha: sha_head.clone(),
+                }),
+                gates: None,
+                ci_wait_since: None,
+            },
+        };
+        let inserted =
+            h.db.insert_factory_item_from_issue(
+                &h.project_id,
+                &item,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some("req-703".to_string()),
+                },
+                "2026-12-06T00:00:00Z",
+            )
+            .expect("insert 703");
+        let initial_rev = inserted.rev;
+        h.gh.upsert_pr(
+            &h.repo_ref,
+            PrSnapshot {
+                base: Some((base_branch.to_string(), sha_base)),
+                number: 703,
+                url: "https://github.com/acme/demo/pull/703".to_string(),
+                state: PrState::Open,
+                head_sha: sha_head,
+                merge_sha: None,
+                mergeable: PrMergeable::Mergeable,
+                checks: CiSnapshot::default(),
+            },
+        );
+
+        let r1 = sup
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("first pass");
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r1.phase, LoopPhase::Stopped);
+        assert_eq!(r1.stop_reason, Some(StopReason::ProjectKillSwitch));
+        assert_eq!(r1.gates_evaluated, 0);
+        let row1 =
+            h.db.get_factory_item_state(&h.project_id, "gates-stop-703")
+                .expect("get 703 after stop")
+                .expect("item 703 exists");
+        assert_eq!(row1.rev, initial_rev);
+        assert!(matches!(
+            row1.state.data,
+            StageData::Verifying {
+                substage: VerifySubstage::Gates,
+                ..
+            }
+        ));
+        let reports1 =
+            h.db.list_factory_review_gate_reports(&h.project_id, "gates-stop-703")
+                .expect("reports after stop");
+        assert!(reports1.is_empty());
+        assert!(
+            !h.af
+                .calls()
+                .iter()
+                .any(|c| matches!(c, AfCallRecord::Start { .. }))
+        );
+
+        h.db.set_project_kill_switch(&h.project_id, false)
+            .expect("clear kill switch");
+        let r2 = sup
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("second pass");
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(r2.stop_reason, None);
+        assert_eq!(r2.gates_evaluated, 1);
+        let reports2 =
+            h.db.list_factory_review_gate_reports(&h.project_id, "gates-stop-703")
+                .expect("reports after resume");
+        assert_eq!(reports2.len(), 1);
+        let row2 =
+            h.db.get_factory_item_state(&h.project_id, "gates-stop-703")
+                .expect("get 703 after resume")
+                .expect("item 703 exists");
+        assert_eq!(row2.rev, initial_rev + 1);
+        assert!(matches!(
+            row2.state.data,
+            StageData::Verifying {
+                substage: VerifySubstage::Ci,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
@@ -8331,6 +8712,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/921".to_string(),
                 state: PrState::Open,
                 head_sha: sha,
+                merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
             },
@@ -8730,6 +9112,7 @@ mod tests {
                 url: "https://github.com/acme/demo/pull/931".to_string(),
                 state: PrState::Open,
                 head_sha: sha,
+                merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
             },

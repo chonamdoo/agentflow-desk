@@ -21,7 +21,6 @@ use tokio::sync::watch;
 use crate::auth::{is_valid_csp_host, strip_query_param, with_csp_header};
 use crate::http1::{
     BoxBody, BoxBodyError, MAX_HEADERS, PreResponse1xx, boxed_response, empty_body,
-    empty_status_response,
 };
 use crate::routes_wave0::json_error_opts;
 
@@ -295,13 +294,6 @@ fn has_upgrade_connection(headers: &HeaderMap) -> bool {
     })
 }
 
-pub fn is_http_upgrade(headers: &HeaderMap) -> bool {
-    has_upgrade_connection(headers)
-        && crate::auth::has_upgrade_header_values(
-            headers.get_all(UPGRADE).iter().map(HeaderValue::as_bytes),
-        )
-}
-
 pub fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
     if !has_upgrade_connection(headers) {
         return false;
@@ -491,17 +483,6 @@ fn format_informational_response(
 pub enum ForwardOutcome {
     Response(Response<BoxBody>),
     ClientDisconnected,
-}
-
-pub async fn forward_request(
-    upstream: &UpstreamTarget,
-    req: Request<Bytes>,
-    opts: ProxyForwardOpts<'_>,
-) -> Response<BoxBody> {
-    match forward_request_outcome(upstream, req, opts).await {
-        ForwardOutcome::Response(resp) => resp,
-        ForwardOutcome::ClientDisconnected => empty_status_response(StatusCode::BAD_GATEWAY),
-    }
 }
 
 pub async fn forward_request_outcome(
@@ -1126,6 +1107,7 @@ fn replace_authority_bounded(input: &str, from: &str, to: &str) -> String {
     out
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn rewrite_csp_host(
     raw_csp: &str,
     upstream_authority: &str,

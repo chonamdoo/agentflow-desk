@@ -71,7 +71,15 @@ AF_BIN=/absolute/path/to/af node tools/local-verification/managed-task.mjs done 
 - 둘 다 맞아야 `complete: true`다. 확인할 수 없는 값은 통과시키지 않고 `blocked`와 `reason`으로 알린다. 예를 들어 `af_unavailable`, `provider_unbound`, `summary_unverified`가 있다. 아직 실행 중이면 `pending`이다.
 - 모든 작업이 통과하면 종료 코드 0, 하나라도 아니면 1, 요청이 잘못됐으면 2다. `done` 대신 `evidence`를 쓰면 로컬 결과만 본다. 열린 PR만 받으므로 병합 전에 실행한다. 원장에는 쓰지 않는다.
 
-Claude 종료 훅은 두 경우에만 동작한다. `AF_DESK_DEV_HOOKS=1`을 선택하면 스테이징 린트와 지침 안내를 실행한다. 관리 대상 세션에서는 이 선택과 관계없이 완료를 확인한다. 실패하면 종료를 한 번 막고, 다시 실패하면 미검증으로 세션을 놓아준다. 세션 종료는 완료가 아니다. 공급자와 관계없이 감독자가 위 명령으로 확인한다.
+공통 종료 훅(`tools/dev-stop-hook.sh`)은 Claude(`.claude/settings.json`), Codex(`.codex/hooks.json`), agy(`.agents/hooks.json`)에서 같은 규칙으로 동작한다. 일반 대화와 작은 문구 수정에는 검사도 모델 호출도 추가하지 않는다. `AF_DESK_DEV_HOOKS=1`을 선택하면 스테이징 린트와 지침 안내를 실행한다. 관리 대상 세션에서는 이 선택과 관계없이 `complete.sh <provider>`로 완료를 확인한다.
+
+실패 처리는 세 가지다.
+
+- 고칠 수 있는 실패는 프로바이더와 세션 식별자별 횟수를 `git rev-parse --git-dir` 아래에 저장해 최대 3번 막고, 4번째에는 미검증으로 세션을 놓아준다.
+- 직전 차단과 `HEAD`, 인덱스·작업 트리 상태, 실패 이유가 모두 같으면 남은 횟수를 쓰지 않고 바로 미검증으로 놓아준다.
+- 검증기 미설치·서명·프로젝트 불일치·잘못된 환경값처럼 세션에서 고칠 수 없는 실패(`complete.sh` 종료 코드 3)와 손상된 이벤트·식별자 누락·손상된 횟수 파일은 재시도 없이 바로 미검증으로 놓아준다.
+
+agy 어댑터는 내부 오류와 시간 초과를 포함해 항상 종료 코드 0과 유효한 JSON으로 답하며, `continuationActive`로 횟수를 판단하지 않는다. 세션 종료는 완료가 아니다. 공급자와 관계없이 감독자가 `managed-task.mjs`와 `managed-run.mjs`로 확인한다.
 
 ### 병합 순서
 

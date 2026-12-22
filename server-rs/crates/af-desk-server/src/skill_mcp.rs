@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_skill_bundle::auto_resolve::{
-    AutoSkillResolution, AutoSkillTaskKind, ResolvedAutoSkill, is_mandatory_skill_for_task,
+    AutoSkillResolution, ResolvedAutoSkill, is_mandatory_skill_for_task,
 };
 use af_skill_bundle::registry::{ReviewedRelease, find_reviewed_release};
 use af_skill_bundle::tree::sha256_lower_hex;
@@ -750,8 +750,4 @@ async fn prepare_bot_catalog(
     }
     let af_bin = resolve_af_executable(&data_dir, None).ok()?;
     prepare_pins(db, data_dir, bot_id, af_bin, transport, query).await
-}
-
-pub fn auto_skill_task_kind_mandatory_flag(id: &str, task_kind: AutoSkillTaskKind) -> bool {
-    is_mandatory_skill_for_task(id, task_kind)
 }

@@ -27,7 +27,7 @@ const DEFAULT_ISSUE_PAGE_LIMIT: usize = 100;
 const MAX_ISSUE_PAGES: usize = 100;
 const ISSUE_JSON_FIELDS: &str = "number,title,body,author,labels,state,createdAt,updatedAt,url";
 const PR_JSON_FIELDS: &str =
-    "number,url,state,headRefOid,baseRefName,baseRefOid,mergeable,statusCheckRollup";
+    "number,url,state,headRefOid,baseRefName,baseRefOid,mergeCommit,mergeable,statusCheckRollup";
 const RUN_JSON_FIELDS: &str = "name,status,conclusion,headSha";
 
 #[derive(Debug, Clone)]
@@ -1017,6 +1017,13 @@ fn parse_pr_snapshot(val: &Value, expected_number: u64) -> Result<PrSnapshot, Po
         .filter(|s| !s.is_empty())
         .ok_or_else(|| PortError::ParseError("PR missing headRefOid".to_string()))?
         .to_string();
+    let merge_sha = obj
+        .get("mergeCommit")
+        .and_then(|commit| commit.get("oid"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|sha| super::af_port::is_valid_commit_sha(sha))
+        .map(str::to_string);
     let mergeable = match obj
         .get("mergeable")
         .and_then(Value::as_str)
@@ -1043,6 +1050,7 @@ fn parse_pr_snapshot(val: &Value, expected_number: u64) -> Result<PrSnapshot, Po
         url,
         state,
         head_sha,
+        merge_sha,
         mergeable,
         checks,
     })

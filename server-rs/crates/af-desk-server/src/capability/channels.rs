@@ -123,6 +123,6 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::ChannelsWebhookBotWake,
         routes: &[],
-        state: disabled,
+        state: available,
     },
 ];
