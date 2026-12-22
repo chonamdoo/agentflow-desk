@@ -73,6 +73,7 @@ function CheckRow({ check }: { check: CheckResult }) {
 
 export function CheckRunCard({ item, data }: { item: ItemOf<"notice">; data: CheckRunData }) {
   const failed = data.outcome !== undefined && data.outcome !== "passed";
+  const checks = data.checks.map((check, index) => ({ key: `${index}:${check.command}`, check }));
   return (
     <div
       className={cn(
@@ -93,10 +94,8 @@ export function CheckRunCard({ item, data }: { item: ItemOf<"notice">; data: Che
         )}
       </div>
       <ul>
-        {data.checks.map((check, i) => (
-          // Commands can repeat; their place in the run is stable.
-          // biome-ignore lint/suspicious/noArrayIndexKey: the order never changes
-          <CheckRow key={i} check={check} />
+        {checks.map(({ key, check }) => (
+          <CheckRow key={key} check={check} />
         ))}
       </ul>
     </div>
