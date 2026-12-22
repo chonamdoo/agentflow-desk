@@ -61,6 +61,28 @@ fn create_turn(db: &DeskDb, bot_id: &str, conv_id: &str, content: &str) -> (Stri
     (assistant_id, user_seq, assistant_seq)
 }
 
+fn read_message_state(db: &DeskDb, message_id: &str) -> (String, String, i64) {
+    db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT phase, content, content_revision
+             FROM bot_chat_messages
+             WHERE message_id = ?1",
+            params![message_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(DbError::from)
+    })
+    .expect("read bot_chat_messages state")
+}
+
+fn count_events(db: &DeskDb) -> i64 {
+    db.with_conn(|conn| {
+        conn.query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .map_err(DbError::from)
+    })
+    .expect("count events")
+}
+
 #[test]
 fn b01_preclear_atomically_reads_and_nulls_slot_while_bumping_epoch() {
     let db = setup_db_with_bot("bot-b01");
@@ -92,6 +114,7 @@ fn b01_preclear_atomically_reads_and_nulls_slot_while_bumping_epoch() {
                 resume_token: "sess-tok-1",
                 resume_binding_hash: "hash-1",
             }),
+            db.get_estop_epoch().expect("estop epoch"),
         )
         .expect("complete turn 1");
     assert!(rotated);
@@ -141,6 +164,7 @@ fn b02_failed_or_abandoned_turn_leaves_resume_token_null() {
                 resume_token: "sess-tok-1",
                 resume_binding_hash: "hash-1",
             }),
+            db.get_estop_epoch().expect("estop epoch"),
         )
         .expect("rotate 1")
     );
@@ -206,6 +230,7 @@ fn b03_failed_done_update_rolls_back_resume_rotation_atomically() {
                 resume_token: "must-not-write",
                 resume_binding_hash: "must-not-write-hash",
             }),
+            db.get_estop_epoch().expect("estop epoch"),
         )
         .expect_err("done after failed must fail");
     assert!(matches!(
@@ -247,6 +272,7 @@ fn b04_stale_epoch_rotation_writes_zero_rows_and_preserves_newer_slot() {
                 resume_token: "newer-tok-2",
                 resume_binding_hash: "newer-hash-2",
             }),
+            db.get_estop_epoch().expect("estop epoch"),
         )
         .expect("rotate newer")
     );
@@ -262,6 +288,7 @@ fn b04_stale_epoch_rotation_writes_zero_rows_and_preserves_newer_slot() {
                 resume_token: "stale-tok-1",
                 resume_binding_hash: "stale-hash-1",
             }),
+            db.get_estop_epoch().expect("estop epoch"),
         )
         .expect("stale done commits message without clobbering slot");
     assert!(!stale_rotated);
@@ -293,6 +320,7 @@ fn b13_estop_blocks_preclear_without_touching_slot_and_blocks_done_rotation() {
                 resume_token: "saved-tok-1",
                 resume_binding_hash: "saved-hash-1",
             }),
+            db.get_estop_epoch().expect("estop epoch"),
         )
         .expect("rotate 1")
     );
@@ -330,6 +358,7 @@ fn b13_estop_blocks_preclear_without_touching_slot_and_blocks_done_rotation() {
                 resume_token: "blocked-tok-2",
                 resume_binding_hash: "blocked-hash-2",
             }),
+            db.get_estop_epoch().expect("estop epoch"),
         )
         .expect_err("estop must block done+rotate");
     assert!(matches!(
@@ -347,6 +376,100 @@ fn b13_estop_blocks_preclear_without_touching_slot_and_blocks_done_rotation() {
             1
         )
     );
+}
+
+#[test]
+fn estop_toggled_on_then_off_refuses_done_and_rotation_for_pre_stop_turn() {
+    let db = setup_db_with_bot("bot-epoch-stale");
+    let captured_epoch = db.get_estop_epoch().expect("captured estop epoch");
+    let (assistant, _, _) = create_turn(&db, "bot-epoch-stale", "conv-epoch-stale", "turn 1");
+    let lease = db
+        .consume_bot_conversation_resume_token("bot-epoch-stale", "conv-epoch-stale")
+        .expect("preclear");
+
+    db.set_estop(true).expect("enable estop");
+    db.set_estop(false).expect("disable estop");
+    let (estop_active, _, current_epoch) = db.get_estop_state().expect("estop state");
+    assert!(!estop_active);
+    assert_ne!(current_epoch, captured_epoch);
+
+    let message_before = read_message_state(&db, &assistant);
+    let slot_before = read_resume_slot(&db, "bot-epoch-stale", "conv-epoch-stale");
+    let events_before = count_events(&db);
+    assert_ne!(message_before.0, BotMessagePhase::Done.as_str());
+    assert_eq!(slot_before, (None, None, lease.resume_epoch));
+
+    let err = db
+        .complete_bot_chat_message_and_rotate_resume(
+            &assistant,
+            "pre-stop answer",
+            &[],
+            Some(BotResumeRotation {
+                conversation_id: "conv-epoch-stale",
+                expected_epoch: lease.resume_epoch,
+                resume_token: "pre-stop-tok",
+                resume_binding_hash: "pre-stop-hash",
+            }),
+            captured_epoch,
+        )
+        .expect_err("pre-stop turn must not complete after estop toggled on and off");
+    assert!(matches!(
+        err,
+        DbError::Forbidden {
+            code: "estop_active",
+            ..
+        }
+    ));
+    assert_eq!(read_message_state(&db, &assistant), message_before);
+    assert_eq!(
+        read_resume_slot(&db, "bot-epoch-stale", "conv-epoch-stale"),
+        slot_before
+    );
+    assert_eq!(count_events(&db), events_before);
+}
+
+#[test]
+fn current_estop_epoch_after_toggle_completes_done_and_rotates_resume() {
+    let db = setup_db_with_bot("bot-epoch-current");
+    let initial_epoch = db.get_estop_epoch().expect("initial estop epoch");
+    db.set_estop(true).expect("enable estop");
+    db.set_estop(false).expect("disable estop");
+    let current_epoch = db.get_estop_epoch().expect("current estop epoch");
+    assert_ne!(current_epoch, initial_epoch);
+
+    let (assistant, _, _) = create_turn(&db, "bot-epoch-current", "conv-epoch-current", "turn 1");
+    let lease = db
+        .consume_bot_conversation_resume_token("bot-epoch-current", "conv-epoch-current")
+        .expect("preclear");
+    let events_before = count_events(&db);
+
+    let rotated = db
+        .complete_bot_chat_message_and_rotate_resume(
+            &assistant,
+            "post-stop answer",
+            &[],
+            Some(BotResumeRotation {
+                conversation_id: "conv-epoch-current",
+                expected_epoch: lease.resume_epoch,
+                resume_token: "post-stop-tok",
+                resume_binding_hash: "post-stop-hash",
+            }),
+            current_epoch,
+        )
+        .expect("turn with current estop epoch completes");
+    assert!(rotated);
+    let (phase, content, _) = read_message_state(&db, &assistant);
+    assert_eq!(phase, BotMessagePhase::Done.as_str());
+    assert_eq!(content, "post-stop answer");
+    assert_eq!(
+        read_resume_slot(&db, "bot-epoch-current", "conv-epoch-current"),
+        (
+            Some("post-stop-tok".to_string()),
+            Some("post-stop-hash".to_string()),
+            lease.resume_epoch
+        )
+    );
+    assert_eq!(count_events(&db), events_before + 1);
 }
 
 #[test]
@@ -370,8 +493,14 @@ fn g6a_resume_fields_never_appear_in_debug_events_or_message_queries() {
     assert!(!rot_debug.contains(hash_sentinel), "{rot_debug}");
 
     assert!(
-        db.complete_bot_chat_message_and_rotate_resume(&assistant_1, "done reply", &[], Some(rot))
-            .expect("complete")
+        db.complete_bot_chat_message_and_rotate_resume(
+            &assistant_1,
+            "done reply",
+            &[],
+            Some(rot),
+            db.get_estop_epoch().expect("estop epoch"),
+        )
+        .expect("complete")
     );
 
     let lease_2 = db
