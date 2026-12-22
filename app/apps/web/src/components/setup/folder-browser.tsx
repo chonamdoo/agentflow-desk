@@ -73,7 +73,6 @@ export function FolderBrowser({
             type="checkbox"
             checked={showHidden}
             onChange={(e) => setShowHidden(e.target.checked)}
-            className="accent-primary"
           />{" "}
           hidden
         </label>

@@ -289,6 +289,69 @@
   ::selection {
     background: color-mix(in oklch, var(--ember) 30%, transparent);
   }
+  @media (forced-colors: none) {
+    input:is([type="checkbox"], [type="radio"]),
+    .check-mark {
+      appearance: none;
+      position: relative;
+      flex: none;
+      box-sizing: border-box;
+      width: var(--s5u);
+      height: var(--s5u);
+      border: 1.5px solid var(--line-2);
+      border-radius: min(var(--r-sm), 6px);
+      background: var(--s1);
+    }
+    input[type="radio"],
+    .check-mark[data-kind="radio"] {
+      border-radius: 50%;
+    }
+    input:is([type="checkbox"], [type="radio"]):checked,
+    .check-mark[data-checked="true"] {
+      border-color: var(--action);
+      background: var(--action);
+    }
+    input[type="checkbox"]:checked::after,
+    .check-mark[data-kind="checkbox"][data-checked="true"]::after {
+      content: "";
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      box-sizing: content-box;
+      width: 5px;
+      height: 9px;
+      border: solid var(--action-ink);
+      border-width: 0 2px 2px 0;
+      transform: translate(-50%, -60%) rotate(45deg);
+    }
+    input[type="radio"]:checked::after,
+    .check-mark[data-kind="radio"][data-checked="true"]::after {
+      content: "";
+      position: absolute;
+      inset: 4.5px;
+      border-radius: 50%;
+      background: var(--action-ink);
+    }
+    input:is([type="checkbox"], [type="radio"]):focus-visible {
+      outline: 2px solid var(--ring);
+      outline-offset: 2px;
+    }
+    input:is([type="checkbox"], [type="radio"]):disabled {
+      opacity: var(--op-disabled);
+    }
+  }
+  @media (forced-colors: active) {
+    .check-mark {
+      flex: none;
+      width: var(--s5u);
+      height: var(--s5u);
+      border: 1px solid CanvasText;
+    }
+    .check-mark[data-checked="true"] {
+      forced-color-adjust: none;
+      background: Highlight;
+    }
+  }
 }
 
 @layer components {
@@ -1583,9 +1646,9 @@
     justify-self: center;
   }
   .mk {
-    inline-size: 26px;
-    block-size: 26px;
-    border-radius: 26px;
+    inline-size: var(--s6u);
+    block-size: var(--s6u);
+    border-radius: 50%;
     display: grid;
     place-items: center;
     --od-icon-size: 16px;
@@ -1635,9 +1698,9 @@
     color: var(--fg2);
   }
   .step-n {
-    inline-size: 23px;
-    block-size: 23px;
-    border-radius: 23px;
+    inline-size: var(--s6u);
+    block-size: var(--s6u);
+    border-radius: 50%;
     flex: none;
     display: grid;
     place-items: center;
