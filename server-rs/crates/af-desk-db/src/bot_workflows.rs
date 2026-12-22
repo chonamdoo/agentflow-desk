@@ -510,6 +510,18 @@ fn invalidate_pending_handoffs_on_def_change(
         params![bot_id, wf_id, now],
     )?;
     tx.execute(
+        "UPDATE workflow_handoffs SET state='superseded',updated_at=?3 \
+         WHERE state='consumed' AND kind='delegate_af' \
+         AND handoff_id IN ( \
+             SELECT l.handoff_id FROM workflow_af_delegations AS l \
+             JOIN workflow_runs AS r ON r.workflow_run_id=l.workflow_run_id \
+             WHERE r.bot_id=?1 AND r.workflow_id=?2 \
+               AND r.status IN ('RUNNING','NEEDS_YOU') \
+               AND r.current_step_index=l.step_index \
+         )",
+        params![bot_id, wf_id, now],
+    )?;
+    tx.execute(
         "UPDATE workflow_af_delegations SET updated_at=?3 \
          WHERE workflow_run_id IN ( \
              SELECT workflow_run_id FROM workflow_runs \
@@ -4323,6 +4335,171 @@ mod handoff_guard_tests {
             "unexpected err: {err2:?}"
         );
         assert!(!effect_file.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn single_delegate_steps() -> Value {
+        json!([
+            {
+                "stepName": "impl",
+                "kind": "delegate_af",
+                "repoId": "repo-1",
+                "taskSummary": "Fix bug",
+                "outputKey": "af_out"
+            }
+        ])
+    }
+
+    fn seed_bound_delegation(db: &DeskDb, bot_id: &str, key: &str) -> (String, String) {
+        let run = format!("{key}-run");
+        let hoff = format!("{key}-hoff");
+        let (sha, ..) = seed_waiting_delegate_multi_step_run(
+            db,
+            bot_id,
+            &format!("{key}-wf"),
+            &run,
+            &hoff,
+            single_delegate_steps(),
+        );
+        let started = db
+            .approve_workflow_af_delegation(&make_delegation_input(
+                &run,
+                &hoff,
+                1,
+                bot_id,
+                &format!("{key}-dr"),
+                &format!("{key}-st"),
+                "repo-1",
+                "Fix bug",
+            ))
+            .expect("approve delegation");
+        let delegation_id = started.delegation.delegation_id;
+        bind_delegation_running(db, &delegation_id, &format!("{key}-af"));
+        (sha, delegation_id)
+    }
+
+    fn mark_observation_lost(db: &DeskDb, delegation_id: &str, af_run_id: &str) {
+        db.update_af_delegation_status(&crate::af_delegations::UpdateAfDelegationStatusInput {
+            delegation_id: delegation_id.to_string(),
+            status: AF_DELEGATION_STATUS_NEEDS_YOU.to_string(),
+            af_run_id: Some(af_run_id.to_string()),
+            run_done_event_sha256: None,
+            tamper_verdict_sha256: None,
+            receipt_json: Some(json!({ "reason": "observation_unavailable" })),
+        })
+        .expect("observation lost");
+    }
+
+    fn recreate_identical_delegate_definition(db: &DeskDb, bot_id: &str, wf_id: &str) {
+        db.delete_bot_workflow_definition(bot_id, wf_id)
+            .expect("delete definition");
+        db.create_bot_workflow_definition(
+            bot_id,
+            &json!({
+                "workflowId": wf_id,
+                "name": "Delegate Flow",
+                "enabled": true,
+                "steps": single_delegate_steps(),
+            }),
+        )
+        .expect("recreate identical definition");
+    }
+
+    #[test]
+    fn invalidated_delegation_stays_closed_after_identical_definition_returns() {
+        let (root, db) = open_test_db("d1-invalidated-return");
+        seed_bot_only(&db, "d1-re-bot");
+        for (key, observation_lost, toggle_enabled) in [
+            ("re-run-recreate", false, false),
+            ("re-run-toggle", false, true),
+            ("re-lost-recreate", true, false),
+            ("re-lost-toggle", true, true),
+        ] {
+            let (wf, run) = (format!("{key}-wf"), format!("{key}-run"));
+            let (pinned_sha, delegation_id) = seed_bound_delegation(&db, "d1-re-bot", key);
+            if observation_lost {
+                mark_observation_lost(&db, &delegation_id, &format!("{key}-af"));
+            }
+            if toggle_enabled {
+                for enabled in [false, true] {
+                    let patch = json!({ "enabled": enabled });
+                    db.update_bot_workflow_definition("d1-re-bot", &wf, &patch)
+                        .expect("toggle enabled");
+                }
+            } else {
+                recreate_identical_delegate_definition(&db, "d1-re-bot", &wf);
+            }
+
+            let def = db
+                .get_bot_workflow_definition("d1-re-bot", &wf)
+                .expect("current definition");
+            let before = db.list_workflow_steps(&run).expect("before");
+            let wf_run = &before["workflowRun"];
+            assert_eq!(jstr(&def, "definitionSha256"), pinned_sha, "{key}");
+            assert_eq!(wf_run["definitionVersion"], def["version"], "{key}");
+            assert_eq!(wf_run["status"], "NEEDS_YOU", "{key}");
+            assert_eq!(wf_run["completedSteps"], 0, "{key}");
+
+            let recoverable = db
+                .list_recoverable_workflow_af_delegations()
+                .expect("recoverable");
+            assert!(recoverable.is_empty(), "{key}");
+
+            let record_before = db.get_af_delegation(&delegation_id).expect("record");
+            let evidence = build_valid_evidence(
+                &delegation_id,
+                &format!("{key}-st"),
+                &format!("{key}-af"),
+                "repo-1",
+            );
+            let (record, advance) = db
+                .complete_workflow_af_delegation_verified(&evidence)
+                .expect("late completion ignored");
+            assert_eq!(advance, WorkflowDelegationAdvance::Ignored, "{key}");
+            assert_eq!(record, record_before, "{key}");
+            let seal = db.get_af_run_seal(&delegation_id).expect("read seal");
+            assert!(seal.is_none(), "{key}");
+            let after = db.list_workflow_steps(&run).expect("after");
+            assert_eq!(after, before, "{key}");
+            assert_eq!(after["handoffs"][0]["state"], "superseded", "{key}");
+
+            let cancelled = db.cancel_workflow_run(&run).expect("owner cancel");
+            assert_eq!(cancelled["status"], "CANCELLED", "{key}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn intact_needs_you_delegation_completes_after_unrelated_definition_changes() {
+        let (root, db) = open_test_db("d1-intact-needs-you");
+        seed_bot_only(&db, "d1-in-bot");
+        let (_, kept_id) = seed_bound_delegation(&db, "d1-in-bot", "in-kept");
+        let (_, other_id) = seed_bound_delegation(&db, "d1-in-bot", "in-other");
+        mark_observation_lost(&db, &kept_id, "in-kept-af");
+        mark_observation_lost(&db, &other_id, "in-other-af");
+        recreate_identical_delegate_definition(&db, "d1-in-bot", "in-other-wf");
+        let patch = json!({ "enabled": true });
+        db.update_bot_workflow_definition("d1-in-bot", "in-kept-wf", &patch)
+            .expect("unchanged definition update");
+
+        let before = db.list_workflow_steps("in-kept-run").expect("before");
+        assert_eq!(before["workflowRun"]["status"], "NEEDS_YOU");
+        assert_eq!(before["handoffs"][0]["state"], "consumed");
+        let recoverable = db
+            .list_recoverable_workflow_af_delegations()
+            .expect("recoverable");
+        assert_eq!(recoverable.len(), 1);
+        assert_eq!(recoverable[0].delegation_id, kept_id);
+
+        let evidence = build_valid_evidence(&kept_id, "in-kept-st", "in-kept-af", "repo-1");
+        let (record, advance) = db
+            .complete_workflow_af_delegation_verified(&evidence)
+            .expect("intact delegation completes");
+        assert_eq!(record.status, AF_DELEGATION_STATUS_DONE_VERIFIED);
+        assert_eq!(advance, WorkflowDelegationAdvance::Succeeded);
+        let after = db.list_workflow_steps("in-kept-run").expect("after");
+        assert_eq!(after["workflowRun"]["status"], "SUCCEEDED");
+        assert_eq!(after["workflowRun"]["completedSteps"], 1);
         let _ = fs::remove_dir_all(&root);
     }
 
