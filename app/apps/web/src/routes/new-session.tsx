@@ -1,4 +1,4 @@
-import type { AutonomyLevel, UserInputInit } from "@codeden/contracts";
+import type { AutonomyLevel, NewTaskHeadroomSelection, UserInputInit } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { FolderX, MessageSquareDashed } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
@@ -9,6 +9,10 @@ import { DraftOptions } from "@/components/composer/draft-options";
 import { NewSessionStarters } from "@/components/new-session-starters";
 import { ConflictCard } from "@/components/project/conflict-card";
 import { NewSessionHeader } from "@/components/project/new-session-header";
+import {
+  ProviderHeadroom,
+  type ProviderHeadroomHandle,
+} from "@/components/project/provider-headroom";
 import { useDraftPolicy } from "@/components/project/use-draft-policy";
 import { useStartDraft } from "@/components/project/use-start-draft";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
@@ -16,7 +20,11 @@ import { NextChatMemories, QuoteDraftBanner } from "@/components/recall/recall-p
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
-import { resolveDraftChoice } from "@/lib/new-session";
+import {
+  applyHeadroomProvider,
+  normalizeHeadroomProvider,
+  resolveDraftChoice,
+} from "@/lib/new-session";
 import { getStarterCopy, resolveStarterBlockKind } from "@/lib/new-session-starters";
 import {
   useEnabledProviders,
@@ -110,11 +118,31 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const verifyRecall = quoteGate.ok
     ? () => verifyRecallForSend(client, queryClient, check)
     : async () => recallSendBlock(check);
-  const start = useStartDraft(projectId, resolved, draft.workKey, policy, {
-    quoteRefs,
-    excludeMemoryIds,
-    verify: verifyRecall,
-  });
+  const [headroomState, setHeadroomState] = useState<{
+    projectId: string;
+    selection: NewTaskHeadroomSelection | null;
+  }>({ projectId, selection: null });
+  const headroomRef = useRef<ProviderHeadroomHandle | null>(null);
+  const activeHeadroomSelection =
+    headroomState.projectId === projectId ? headroomState.selection : null;
+  const clearHeadroomSelection = useCallback(() => {
+    setHeadroomState({ projectId, selection: null });
+  }, [projectId]);
+  const start = useStartDraft(
+    projectId,
+    resolved,
+    draft.workKey,
+    policy,
+    {
+      quoteRefs,
+      excludeMemoryIds,
+      verify: verifyRecall,
+    },
+    {
+      selection: activeHeadroomSelection,
+      onInvalidated: clearHeadroomSelection,
+    },
+  );
   const checks = useProjectChecks(projectId);
   const [composingProjectId, setComposingProjectId] = useState<string | null>(null);
   const mountedRef = useRef(false);
@@ -215,7 +243,12 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
       <NewSessionHeader
         project={project}
         workKey={draft.workKey}
-        onWorkKey={(key) => setWorkKey(projectId, key)}
+        onWorkKey={(key) => {
+          if (key.trim().length > 0) {
+            clearHeadroomSelection();
+          }
+          setWorkKey(projectId, key);
+        }}
       />
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-[var(--s4u)] pt-[var(--s1_5u)] pb-[var(--s7u)] scroll-pb-[var(--s8u)] scroll-thin sm:px-[var(--s6u)] sm:py-[var(--s6u)] sm:scroll-pb-[var(--s6u)]">
         <div className="mx-auto mt-auto flex w-full max-w-[860px] flex-col items-center py-[var(--s1u)] text-center sm:py-[var(--s4u)]">
@@ -280,6 +313,38 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                 : t("newSession.checksOff")}
             </span>
           </div>
+          <ProviderHeadroom
+            ref={headroomRef}
+            key={`headroom-${project.id}`}
+            projectId={project.id}
+            providers={providers}
+            currentAccountId={resolved.accountId ?? null}
+            appliedSelection={activeHeadroomSelection}
+            hasWorkKey={draft.workKey.trim().length > 0}
+            disabled={start.sending || Boolean(start.conflict)}
+            onApply={(selection) => {
+              const targetNorm = normalizeHeadroomProvider(selection.provider);
+              const matchedProvider = providers.find(
+                (p) => normalizeHeadroomProvider(p.id) === targetNorm,
+              );
+              const nextProviderId = matchedProvider?.id ?? selection.provider;
+              const nextChoice = applyHeadroomProvider(
+                draft.choice,
+                nextProviderId,
+                resolved.provider?.id ?? null,
+              );
+              setChoice(projectId, nextChoice);
+              setHeadroomState({ projectId, selection });
+              start.clearStartNotice();
+            }}
+            onClearSelection={() => {
+              clearHeadroomSelection();
+            }}
+            onKeepCurrent={() => {
+              clearHeadroomSelection();
+              start.clearStartNotice();
+            }}
+          />
           <NewSessionStarters
             key={project.id}
             project={project}
@@ -341,11 +406,22 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             resolved={resolved}
             checks={checks}
             projectPath={project.path}
-            onChange={(choice) => setChoice(projectId, choice)}
+            onChange={(choice) => {
+              const prevProvider = draft.choice.provider ?? resolved.provider?.id ?? null;
+              const nextProvider = choice.provider ?? resolved.provider?.id ?? null;
+              const prevAccount = draft.choice.accountId ?? resolved.accountId ?? null;
+              const nextAccount = choice.accountId ?? null;
+              if (prevProvider !== nextProvider || prevAccount !== nextAccount) {
+                clearHeadroomSelection();
+                start.clearStartNotice();
+              }
+              setChoice(projectId, choice);
+            }}
           />
         }
         pinnedBanner={
           policy.message ||
+          start.startNotice ||
           start.issueBlocked ||
           draft.starterIssue ||
           start.materialBlocked ||
@@ -353,6 +429,48 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
           quoteChecks.length > 0 ||
           start.recallBlocked ? (
             <div className="flex flex-col divide-y divide-[var(--line)]">
+              {start.startNotice && (
+                <div
+                  role="status"
+                  data-testid="new-session-start-notice"
+                  data-notice-kind={start.startNotice.kind}
+                  className="flex flex-wrap items-center justify-between gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--fg)]"
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="font-medium text-[var(--needs)]">
+                      {start.startNotice.kind === "account_selection_required"
+                        ? t("newSession.headroom.accountSelectionTitle")
+                        : start.startNotice.kind === "invalid_headroom_selection"
+                          ? t("newSession.headroom.invalidTitle")
+                          : t("newSession.headroom.changedTitle")}
+                    </p>
+                    <p className="mt-0.5 text-[var(--fg2)]">
+                      {start.startNotice.kind === "account_selection_required"
+                        ? t("newSession.headroom.accountSelectionBody")
+                        : start.startNotice.kind === "invalid_headroom_selection"
+                          ? t("newSession.headroom.invalidBody")
+                          : t("newSession.headroom.changedBody")}
+                    </p>
+                  </div>
+                  {(start.startNotice.kind === "headroom_changed" ||
+                    start.startNotice.kind === "invalid_headroom_selection") && (
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="headroom-recheck-from-notice-btn"
+                        className="chip min-h-9 px-3 text-xs"
+                        disabled={start.sending}
+                        onClick={() => {
+                          start.clearStartNotice();
+                          headroomRef.current?.recheck();
+                        }}
+                      >
+                        {t("newSession.headroom.recheck")}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
               {policy.message && (
                 <div
                   role="status"
@@ -366,15 +484,17 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                       type="button"
                       className="chip"
                       disabled={start.sending}
-                      onClick={() =>
+                      onClick={() => {
+                        clearHeadroomSelection();
+                        start.clearStartNotice();
                         setChoice(projectId, {
                           ...draft.choice,
                           provider,
                           accountId: account === "default" ? null : account,
                           model,
                           effort: null,
-                        })
-                      }
+                        });
+                      }}
                     >
                       {provider} · {model} · {account}
                     </button>

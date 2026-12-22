@@ -896,6 +896,8 @@ describe("Multi-account & session settings UI (#1989)", () => {
     expect(legacyRow.textContent).not.toContain("초기화");
 
     expect(screen.queryByTestId("account-failover-section")).toBeNull();
+    expect(screen.queryByTestId("provider-headroom")).toBeNull();
+    expect(screen.queryByTestId("compare-headroom-btn")).toBeNull();
   });
 
   it("decodes legacy failover settings payloads without obsolete fields", () => {

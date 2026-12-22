@@ -56,8 +56,26 @@ export const useNewSessionStore = create<NewSessionState>()((set) => {
     setChoice: (projectId, choice) =>
       update((s) => {
         const d = getNewSessionDraft(s, projectId);
+        const switchingProvider =
+          choice.provider !== undefined && choice.provider !== d.choice.provider;
+        let nextChoice: DraftChoice;
+        if (switchingProvider) {
+          const { accountId: _prevAccountId, ...rest } = d.choice;
+          nextChoice = {
+            ...rest,
+            model: null,
+            effort: null,
+            ...choice,
+          };
+        } else {
+          nextChoice = { ...d.choice, ...choice };
+        }
+        if (nextChoice.accountId === null) {
+          const { accountId: _cleared, ...withoutAccount } = nextChoice;
+          nextChoice = withoutAccount;
+        }
         return {
-          drafts: { ...s.drafts, [projectId]: { ...d, choice: { ...d.choice, ...choice } } },
+          drafts: { ...s.drafts, [projectId]: { ...d, choice: nextChoice } },
         };
       }),
     setWorkKey: (projectId, workKey) =>

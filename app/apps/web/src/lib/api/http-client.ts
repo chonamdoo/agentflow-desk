@@ -696,6 +696,23 @@ export function rankMentions(list: SessionFileList, query: string): MentionCandi
     .map((e) => ({ path: e.path, kind: e.kind }));
 }
 
+export type StartSessionErrorKind =
+  | "headroom_changed"
+  | "invalid_headroom_selection"
+  | "account_selection_required";
+
+export function classifyStartSessionError(error: unknown): StartSessionErrorKind | null {
+  if (!(error instanceof ApiRequestError)) return null;
+  if (error.status === 409 && error.code === "headroom_changed") return "headroom_changed";
+  if (error.status === 400 && error.code === "invalid_headroom_selection") {
+    return "invalid_headroom_selection";
+  }
+  if (error.status === 409 && error.code === "account_selection_required") {
+    return "account_selection_required";
+  }
+  return null;
+}
+
 /** `POST /api/sessions` answers 409 for a conflict; that body is a result, not an error. */
 async function fetchStart(http: Fetcher, input: unknown): Promise<StartSessionResponse> {
   const res = await http.raw("POST", "/sessions", {
@@ -706,13 +723,22 @@ async function fetchStart(http: Fetcher, input: unknown): Promise<StartSessionRe
   const json: unknown = await res.json().catch(() => null);
   const parsed = StartSessionResponse.safeParse(json);
   if (parsed.success && (res.ok || parsed.data.status === "conflict")) return parsed.data;
-  const errObj =
+  const record =
     json && typeof json === "object" && !Array.isArray(json)
-      ? (json as { error?: string | { code?: string; message?: string } }).error
+      ? (json as {
+          error?: string | { code?: string; message?: string };
+          code?: string;
+          message?: string;
+        })
       : undefined;
-  const errCode = typeof errObj === "string" ? errObj : errObj?.code;
+  const errObj = record?.error;
+  const errCode =
+    (typeof errObj === "string" ? errObj : errObj?.code) ??
+    (typeof record?.code === "string" ? record.code : undefined);
   const message =
-    (typeof errObj === "string" ? errObj : errObj?.message) ??
+    (typeof errObj === "object" && errObj !== null ? errObj.message : undefined) ??
+    (typeof record?.message === "string" ? record.message : undefined) ??
+    (typeof errObj === "string" ? errObj : undefined) ??
     `Couldn't start the session (${res.status})`;
   throw new ApiRequestError(
     res.status,

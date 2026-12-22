@@ -6,6 +6,7 @@ import {
 } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it } from "vitest";
+import { ApiRequestError } from "@/lib/api";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import { NewSessionPage } from "@/routes/new-session";
@@ -267,5 +268,22 @@ describe("the work key a New session conflict decision starts under (#187)", () 
       workKey: "issue:10",
       replacesConflict: "conflict:1",
     });
+  });
+
+  it("keeps 409 headroom_changed separate from duplicate-work ConflictCard", async () => {
+    const client: CodeDenClient = {
+      ...createMockClient(),
+      async startSession() {
+        throw new ApiRequestError(409, "headroom_changed", "Headroom changed");
+      },
+    };
+    const box = await openDraft(client);
+    fireEvent.change(box, { target: { value: "Task with stale headroom" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    const notice = await screen.findByTestId("new-session-start-notice");
+    expect(notice.getAttribute("data-notice-kind")).toBe("headroom_changed");
+    expect(screen.queryByTestId("conflict-card")).toBeNull();
+    expect(box.value).toBe("Task with stale headroom");
   });
 });

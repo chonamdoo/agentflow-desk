@@ -4,6 +4,8 @@ import {
   DEFAULT_CHECK_ROUNDS,
   type GitHubIssueRef,
   type MaterialRef,
+  type NewTaskHeadroom,
+  type NewTaskHeadroomSelection,
   type ProviderInfo,
   type QuoteRef,
   type ReasoningEffort,
@@ -147,6 +149,11 @@ export function pickModel(
     effort: ReasoningEffort | null;
   },
 ): DraftChoice {
+  const switchingProvider = choice.provider !== next.provider;
+  if (switchingProvider && next.accountId === undefined) {
+    const { accountId: _prevAccountId, ...rest } = choice;
+    return { ...rest, ...next };
+  }
   return { ...choice, ...next };
 }
 
@@ -157,6 +164,71 @@ export interface StartRecall {
   verify?: () => Promise<RecallBlockReason | null>;
 }
 
+export function normalizeHeadroomProvider(provider: string): string {
+  const normalized = provider.trim().toLowerCase();
+  return normalized === "antigravity" ? "agy" : normalized;
+}
+
+export function buildHeadroomSelection(headroom: NewTaskHeadroom): NewTaskHeadroomSelection | null {
+  if (headroom.state !== "recommended" || !headroom.recommendedProvider) return null;
+  const target = normalizeHeadroomProvider(headroom.recommendedProvider);
+  const candidate = headroom.candidates.find(
+    (entry) =>
+      entry.eligibility === "eligible" && normalizeHeadroomProvider(entry.provider) === target,
+  );
+  if (
+    !candidate?.limitingWindowId ||
+    !candidate.limitingUsedPercentAt ||
+    candidate.authGeneration === null ||
+    candidate.authGeneration < 1
+  ) {
+    return null;
+  }
+  return {
+    provider: candidate.provider,
+    limitingWindowId: candidate.limitingWindowId,
+    limitingUsedPercentAt: candidate.limitingUsedPercentAt,
+    authGeneration: candidate.authGeneration,
+    evaluatedAt: headroom.evaluatedAt,
+  };
+}
+
+export function isHeadroomSelectionExpired(
+  selection: NewTaskHeadroomSelection,
+  nowMs = Date.now(),
+): boolean {
+  const evaluatedMs = Date.parse(selection.evaluatedAt);
+  if (!Number.isFinite(evaluatedMs)) return true;
+  const freshnessWindowMs =
+    normalizeHeadroomProvider(selection.provider) === "agy" ? 300_000 : 60_000;
+  return nowMs - evaluatedMs > freshnessWindowMs;
+}
+
+export function applyHeadroomProvider(
+  choice: DraftChoice,
+  provider: string,
+  currentProviderId?: string | null,
+): DraftChoice {
+  const sameProvider =
+    currentProviderId !== undefined &&
+    currentProviderId !== null &&
+    normalizeHeadroomProvider(currentProviderId) === normalizeHeadroomProvider(provider);
+  if (sameProvider) {
+    return {
+      ...choice,
+      provider,
+      accountId: null,
+    };
+  }
+  return {
+    ...choice,
+    provider,
+    accountId: null,
+    model: null,
+    effort: null,
+  };
+}
+
 export function buildStartRequest(
   projectId: string,
   input: UserInputInit,
@@ -165,8 +237,17 @@ export function buildStartRequest(
   issue?: GitHubIssueRef | null,
   materialRef?: MaterialRef | null,
   recall?: StartRecall,
+  headroomSelection?: NewTaskHeadroomSelection | null,
 ): StartSessionRequestInit {
   const key = workKey.trim();
+  const validHeadroom =
+    !key &&
+    headroomSelection &&
+    resolved.provider &&
+    normalizeHeadroomProvider(headroomSelection.provider) ===
+      normalizeHeadroomProvider(resolved.provider.id)
+      ? headroomSelection
+      : undefined;
   return {
     projectId,
     role: "agent",
@@ -185,6 +266,7 @@ export function buildStartRequest(
     ...(materialRef ? { materialRef } : {}),
     ...(recall?.quoteRefs?.length ? { quoteRefs: [...recall.quoteRefs] } : {}),
     ...(recall?.excludeMemoryIds?.length ? { excludeMemoryIds: [...recall.excludeMemoryIds] } : {}),
+    ...(validHeadroom ? { headroomSelection: validHeadroom } : {}),
     ...(resolved.workspace === "repo_root" ? { workspace: { mode: "repo_root" as const } } : {}),
   };
 }

@@ -397,6 +397,67 @@ export const enPages = {
   "newSession.checksCount": "Checks ×{rounds}",
   "newSession.checksOff": "Checks: off",
   "newSession.placeholder": "Describe the task",
+  "newSession.headroom.compare": "Compare remaining usage",
+  "newSession.headroom.comparing": "Checking remaining usage...",
+  "newSession.headroom.recheck": "Compare again",
+  "newSession.headroom.title": "Remaining usage comparison",
+  "newSession.headroom.recommendedBadge": "Recommended",
+  "newSession.headroom.appliedBadge": "Applied",
+  "newSession.headroom.remaining": "{percent}% remaining",
+  "newSession.headroom.windowLimit": "{window} limit",
+  "newSession.headroom.resetsAt": "Resets {time}",
+  "newSession.headroom.measuredAt": "Measured {time}",
+  "newSession.headroom.secondsAgo": "{count}s ago",
+  "newSession.headroom.minutesAgo": "{count}m ago",
+  "newSession.headroom.keepCurrent": "Keep current selection",
+  "newSession.headroom.clearApplied": "Clear recommendation",
+  "newSession.headroom.applyRecommended": "Apply recommended provider",
+  "newSession.headroom.workKeyBlocked":
+    "Applying a recommendation is unavailable when a work key is set. Clear the work key or choose a provider manually.",
+  "newSession.headroom.accountClearWarning":
+    "Applying the recommended provider clears the account selected for the previous provider.",
+  "newSession.headroom.insufficientTitle": "Not enough providers to compare.",
+  "newSession.headroom.insufficientBody":
+    "At least two providers with verified identity and fresh usage are required.",
+  "newSession.headroom.tieTitle": "Top providers are tied on remaining usage.",
+  "newSession.headroom.tieBody":
+    "No provider was recommended automatically. Choose a provider manually.",
+  "newSession.headroom.unavailableTitle": "Remaining usage comparison is unavailable.",
+  "newSession.headroom.unavailableBody": "Try again later or choose a provider manually.",
+  "newSession.headroom.fetchError": "Couldn't load remaining usage.",
+  "newSession.headroom.unsupportedServer": "The server did not return new-task headroom data.",
+  "newSession.headroom.changedTitle": "Recommended usage headroom changed.",
+  "newSession.headroom.changedBody":
+    "The previous recommendation was not applied. Re-check remaining usage or start with your current provider.",
+  "newSession.headroom.invalidTitle": "Recommendation no longer matches this draft.",
+  "newSession.headroom.invalidBody":
+    "Re-check remaining usage or start with your current provider.",
+  "newSession.headroom.accountSelectionTitle": "Select an account manually.",
+  "newSession.headroom.accountSelectionBody":
+    "Multiple accounts are configured for this provider. Pick an account in the model picker below, then start again.",
+  "newSession.headroom.reason.provider_disabled": "Excluded because this provider is disabled.",
+  "newSession.headroom.reason.not_subscription_cli":
+    "Excluded because this is not a subscription CLI provider.",
+  "newSession.headroom.reason.not_tracked": "Excluded because usage is not tracked.",
+  "newSession.headroom.reason.account_selection_required":
+    "Excluded because no default account is selected.",
+  "newSession.headroom.reason.account_unavailable": "Excluded because no account is available.",
+  "newSession.headroom.reason.identity_unverified":
+    "Excluded because account identity is not verified.",
+  "newSession.headroom.reason.login_required": "Excluded because login is required.",
+  "newSession.headroom.reason.auth_generation_mismatch":
+    "Excluded because authentication state changed.",
+  "newSession.headroom.reason.unverified_observation_source":
+    "Excluded because the usage source is unverified.",
+  "newSession.headroom.reason.usage_unavailable": "Excluded because usage data is unavailable.",
+  "newSession.headroom.reason.usage_stale": "Excluded because usage data is stale.",
+  "newSession.headroom.reason.usage_expired": "Excluded because usage data has expired.",
+  "newSession.headroom.reason.missing_reset_time": "Excluded because reset time is missing.",
+  "newSession.headroom.reason.missing_measured_at": "Excluded because measurement time is missing.",
+  "newSession.headroom.reason.exhausted": "Excluded because remaining usage is exhausted.",
+  "newSession.headroom.reason.model_scope_unknown":
+    "Excluded because the model limit scope is unknown.",
+  "newSession.headroom.reason.manual_only": "Excluded because this provider is manual-only.",
   "composer.effort.heading": "Effort",
   "composer.effort.default": "Default",
   "composer.model.defaultRecommended": "Default (recommended)",
