@@ -39,6 +39,18 @@ public enum UserFacingCopy {
     public static let needsConfirmationLabel = "확인 필요"
     public static let diagnosticsSectionTitle = "문제 해결 정보"
 
+    public static func permissionLevelLabelKo(_ raw: String?) -> String {
+        let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch value.lowercased() {
+        case "": return "기본값"
+        case "read_only": return "읽기 전용"
+        case "supervised": return "승인 후 실행"
+        case "auto": return "자동"
+        case "full": return "전체 허용"
+        default: return value
+        }
+    }
+
     public static func botRoleLabelKo(_ rawRole: String) -> String {
         switch rawRole.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "", "general":
