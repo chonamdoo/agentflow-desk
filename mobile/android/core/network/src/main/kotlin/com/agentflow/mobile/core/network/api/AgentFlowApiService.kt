@@ -1,7 +1,6 @@
 package com.agentflow.mobile.core.network.api
 
 import com.agentflow.mobile.core.network.dto.AfActRequestDto
-import com.agentflow.mobile.core.network.dto.AfOperationRequestDto
 import com.agentflow.mobile.core.network.dto.AfOperationResponseDto
 import com.agentflow.mobile.core.network.dto.AuthStatusDto
 import com.agentflow.mobile.core.network.dto.BiometricChallengeRequestDto
@@ -213,12 +212,6 @@ interface AgentFlowApiService {
         @Path("id") id: String,
         @Body request: ResolveInboxRequestDto,
     ): Response<Unit>
-
-    @POST("/api/af/{op}")
-    suspend fun invokeAfOp(
-        @Path("op") op: String,
-        @Body request: AfOperationRequestDto,
-    ): Response<AfOperationResponseDto>
 
     @POST("/api/af/act")
     suspend fun actOnRun(

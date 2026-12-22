@@ -1107,13 +1107,6 @@ data class ResolveInboxRequestDto(
 )
 
 @Serializable
-data class AfOperationRequestDto(
-    val mode: String? = null,
-    val project: String? = null,
-    val run: String? = null,
-)
-
-@Serializable
 data class AfOperationResponseDto(
     val code: Int = 0,
     val stdout: String = "",
