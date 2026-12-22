@@ -25,6 +25,9 @@ for (const registered of [false, true]) {
       const projectId: string = registered
         ? (await api("POST", "/af/project-add", { path: server.repo })).registration.project.id
         : added.project.id;
+      await expect
+        .poll(async () => (await api("GET", "/projects")).map((entry: { id: string }) => entry.id))
+        .toContain(projectId);
       const { session: pm } = await api("POST", `/orchestration/projects/${projectId}/pm`, {
         provider: "claude",
       });
@@ -62,11 +65,8 @@ for (const registered of [false, true]) {
 
       const poster = await task("poster");
       await page.goto(`${server.url}/sessions/${poster.sessionId}`);
-      await page.keyboard.press("ControlOrMeta+k");
-      await page
-        .getByRole("option", { name: /^Archive|^보관/ })
-        .first()
-        .click();
+      await page.locator("main").getByRole("button", { name: "더보기", exact: true }).click();
+      await page.getByRole("menuitem", { name: "세션 보관" }).click();
       const own = page.getByRole("alertdialog", { name: "이 작업은 아직 끝나지 않았어요" });
       await expect(own.getByRole("listitem")).toHaveCount(1);
       await page.screenshot({ path: info.outputPath("session.png") });

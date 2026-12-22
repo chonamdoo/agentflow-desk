@@ -12,6 +12,7 @@ import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ArchiveProjectDialog } from "@/components/shell/sidebar/archive-project-dialog";
 import { ChildTaskRow } from "@/components/shell/sidebar/project-group";
+import { ThreadHeader } from "@/components/thread/thread-header";
 import { ArchiveWorkDialog } from "@/components/work/archive-work-dialog";
 import type { CodeDenClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
@@ -92,6 +93,26 @@ describe("archiving a task's own session", () => {
     );
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     expect(done).toHaveBeenCalledWith(t("work.sessionArchived"), expect.anything());
+  });
+
+  it("can be archived from its own menu, though its role is not agent", async () => {
+    const client = createMockClient();
+    const { session } = await workSession(client);
+    const archive = vi.spyOn(client, "archiveSession").mockRejectedValueOnce(active([task()]));
+    renderWithClient(
+      <>
+        <ThreadHeader session={{ ...session, role: "worker" }} running={false} />
+        <ArchiveWorkDialog />
+      </>,
+      client,
+      { withRouter: true },
+    );
+    fireEvent.keyDown(await screen.findByRole("button", { name: t("thread.more") }), {
+      key: "Enter",
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: t("thread.archiveSession") }));
+    await screen.findByRole("alertdialog", { name: t("work.sessionTitle") });
+    expect(archive).toHaveBeenCalledTimes(1);
   });
 
   it("offers only another try when the task could not be stopped", async () => {

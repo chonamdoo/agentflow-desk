@@ -254,7 +254,7 @@ export class MockWorkTasks {
         session: makeSession({
           id,
           projectId: parent?.projectId ?? null,
-          role: "agent",
+          role: "worker",
           parentSessionId: sessionId,
           status: "running",
           provider: task.provider ?? "claude",

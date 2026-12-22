@@ -1,4 +1,9 @@
-import { type ForkOrigin, isEverydaySession, type Session } from "@codeden/contracts";
+import {
+  type ForkOrigin,
+  isEverydaySession,
+  isWorkTaskSession,
+  type Session,
+} from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import {
   Archive,
@@ -359,7 +364,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
                 </DropdownMenuItem>
               </>
             )}
-            {session.role === "agent" && (
+            {(session.role === "agent" || isWorkTaskSession(session)) && (
               <>
                 <DropdownMenuSeparator />
                 {actions.archived ? (
