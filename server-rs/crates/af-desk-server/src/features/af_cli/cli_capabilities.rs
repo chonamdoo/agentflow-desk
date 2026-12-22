@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-use crate::capability::{Reason, State};
+use crate::capability::{AfCliCapabilitySummary, FeatureSupport};
 use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,
 };
@@ -31,26 +31,6 @@ const AFDESK_PARALLEL_REVIEW_KIT_CAP: &str = "afdesk/9";
 type FileStatTuple = ((u64, u64), u64, u128);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FeatureSupport {
-    Supported,
-    Unsupported,
-    MissingDependency,
-    ProbeFailed,
-}
-
-impl FeatureSupport {
-    pub(crate) fn to_capability_state(self) -> State {
-        match self {
-            Self::Supported => State::Available,
-            Self::Unsupported => State::Unavailable(Reason::Disabled),
-            Self::MissingDependency | Self::ProbeFailed => {
-                State::Unavailable(Reason::MissingDependency)
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StageModelSyntax {
     StageModelFlag,
     ModelRolePrefix,
@@ -60,14 +40,6 @@ pub(crate) enum StageModelSyntax {
 pub(crate) enum EffortMaxSyntax {
     RolePrefixed,
     Plain,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AfCliCapabilitySummary {
-    pub(crate) stage_models: FeatureSupport,
-    pub(crate) parallel_review: FeatureSupport,
-    pub(crate) effort_max: FeatureSupport,
-    pub(crate) managed_cost_observation: FeatureSupport,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
