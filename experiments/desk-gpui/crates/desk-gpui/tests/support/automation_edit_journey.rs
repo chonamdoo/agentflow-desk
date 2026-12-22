@@ -1,7 +1,11 @@
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use desk_protocol::{
-    AutomationRecord, CreateAutomationRequest, DeskClient, UpdateAutomationRequest,
+    AutomationRecord, CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
+    CreateAutomationRequest, DeskClient, DeskConfig, UpdateAutomationRequest,
 };
 use gpui::{AnyWindowHandle, AsyncApp, Context, Entity, Keystroke, Modifiers, Window, px};
 use serde_json::{Value, json};
@@ -11,7 +15,82 @@ use crate::automations_pane::{AutoField, AutomationsPane, TriggerKindFilter};
 use crate::ui_components::ChildLayoutProbe;
 use crate::{CenterMode, DeskApp};
 
+type Held = Arc<Mutex<Vec<(String, mpsc::Receiver<()>)>>>;
+
+struct Gate {
+    client: DeskClient,
+    held: Held,
+}
+
+impl Gate {
+    fn before(server: &DeskClient) -> Self {
+        let target = server
+            .config()
+            .base_url()
+            .socket_addrs(|| None)
+            .expect("server address");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind gate");
+        let url = format!("http://{}", listener.local_addr().expect("gate address"));
+        let held = Held::default();
+        let gates = Arc::clone(&held);
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let server = TcpStream::connect(&*target).expect("reach the real server");
+                let mut answers = server.try_clone().expect("clone server stream");
+                let mut back = client.try_clone().expect("clone client stream");
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut answers, &mut back);
+                    let _ = back.shutdown(Shutdown::Both);
+                });
+                let gates = Arc::clone(&gates);
+                std::thread::spawn(move || forward(client, server, &gates));
+            }
+        });
+        let config = DeskConfig::new(url, server.config().token()).expect("gate config");
+        Self {
+            client: DeskClient::new(config).expect("gate client"),
+            held,
+        }
+    }
+
+    fn hold(&self, request: String) -> mpsc::Sender<()> {
+        let (release, waiting) = mpsc::channel();
+        let mut held = self.held.lock().expect("gate");
+        held.retain(|(other, _)| *other != request);
+        held.push((request, waiting));
+        release
+    }
+}
+
+fn forward(mut from: TcpStream, mut to: TcpStream, gates: &Held) {
+    let mut chunk = [0; 16 * 1024];
+    while let Ok(size @ 1..) = from.read(&mut chunk) {
+        let waiting = {
+            let mut held = gates.lock().expect("gate");
+            held.iter()
+                .position(|(request, _)| chunk[..size].starts_with(request.as_bytes()))
+                .map(|at| held.remove(at).1)
+        };
+        if let Some(waiting) = waiting {
+            let _ = waiting.recv();
+        }
+        if to.write_all(&chunk[..size]).is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown(Shutdown::Both);
+}
+
+fn notice(pane: &AutomationsPane) -> Option<&str> {
+    pane.error_message.as_deref()
+}
+
+fn saving(pane: &AutomationsPane) -> bool {
+    pane.busy
+}
+
 struct Screen<'a> {
+    app: &'a Entity<DeskApp>,
     pane: Entity<AutomationsPane>,
     probe: ChildLayoutProbe,
     win: AnyWindowHandle,
@@ -86,6 +165,7 @@ impl Screen<'_> {
                 started.elapsed() < Duration::from_secs(10),
                 "timed out waiting for {what}: {:?}",
                 self.pane.read_with(cx, |pane, _| (
+                    notice(pane).map(str::to_string),
                     pane.error_message.clone(),
                     pane.status_message.clone()
                 ))
@@ -117,8 +197,10 @@ impl Screen<'_> {
 
     async fn save(&self, cx: &mut AsyncApp) {
         self.act(cx, |pane, _, cx| pane.save_editor(cx));
-        self.wait(cx, "save to finish", |pane| !pane.busy && !pane.editor_open)
-            .await;
+        self.wait(cx, "save to finish", |pane| {
+            !saving(pane) && !pane.editor_open
+        })
+        .await;
     }
 
     fn seed(&self, trigger: Value, action: Value) -> AutomationRecord {
@@ -160,6 +242,39 @@ impl Screen<'_> {
         assert_eq!(saved, expected);
     }
 
+    fn check(&self, cx: &mut AsyncApp, what: &str, holds: impl Fn(&AutomationsPane) -> bool) {
+        self.pane
+            .read_with(cx, |pane, _| {
+                assert!(
+                    holds(pane),
+                    "{what}: open={} saving={} notice={:?} error={:?} status={:?}",
+                    pane.editor_open,
+                    saving(pane),
+                    notice(pane),
+                    pane.error_message,
+                    pane.status_message
+                );
+            })
+            .expect("read automations pane");
+    }
+
+    fn show(&self, cx: &mut AsyncApp, mode: CenterMode) {
+        self.win
+            .update(cx, |_, window, cx| {
+                self.app
+                    .update(cx, |app, cx| app.switch_session_submode(mode, window, cx));
+            })
+            .expect("switch the screen");
+        self.draw(cx);
+    }
+
+    fn change_elsewhere(&self, id: &str, patch: UpdateAutomationRequest) -> AutomationRecord {
+        self.runtime
+            .block_on(self.client.update_automation(id, &patch))
+            .expect("change the automation elsewhere");
+        self.read(id)
+    }
+
     async fn outlive_a_change_elsewhere(
         &self,
         cx: &mut AsyncApp,
@@ -175,15 +290,11 @@ impl Screen<'_> {
             !pane.loading && pane.automations.iter().all(|auto| auto.id != other.id)
         })
         .await;
-        self.pane
-            .read_with(cx, |pane, _| {
-                assert!(
-                    still(pane),
-                    "a change elsewhere erased what the screen was telling the user: {:?}",
-                    pane.error_message
-                );
-            })
-            .expect("read automations pane");
+        self.check(
+            cx,
+            "a change elsewhere erased what the screen was telling the user",
+            still,
+        );
     }
 
     fn remove(&self, id: &str) {
@@ -385,12 +496,7 @@ async fn edits_from_elsewhere_survive(screen: &Screen<'_>, cx: &mut AsyncApp) {
     screen.retype(cx, AutoField::Prompt, "mine", "newer");
     screen.act(cx, |pane, _, cx| pane.save_editor(cx));
     let reported = |pane: &AutomationsPane| {
-        !pane.busy
-            && pane.editor_open
-            && pane
-                .error_message
-                .as_deref()
-                .is_some_and(|text| text.contains("요청"))
+        !saving(pane) && pane.editor_open && notice(pane).is_some_and(|text| text.contains("요청"))
     };
     screen.wait(cx, "the clash to be reported", reported).await;
     screen.outlive_a_change_elsewhere(cx, reported).await;
@@ -416,7 +522,7 @@ async fn deleted_elsewhere_is_explained(screen: &Screen<'_>, cx: &mut AsyncApp) 
             screen.act(cx, |pane, _, cx| pane.save_editor(cx));
         }
         let explained = |pane: &AutomationsPane| {
-            !pane.busy
+            !saving(pane)
                 && !pane.editor_open
                 && pane
                     .error_message
@@ -428,6 +534,264 @@ async fn deleted_elsewhere_is_explained(screen: &Screen<'_>, cx: &mut AsyncApp) 
             .await;
         screen.outlive_a_change_elsewhere(cx, explained).await;
     }
+}
+
+async fn typing_after_save_is_kept(screen: &Screen<'_>, cx: &mut AsyncApp) {
+    let kept = |pane: &AutomationsPane| {
+        pane.editor_open
+            && notice(pane).is_some_and(|text| text.contains("아직 저장하지 않았습니다"))
+    };
+    let seeded = screen.seed(cron_trigger(), session_action());
+    screen.open(cx, &seeded.id).await;
+    screen.retype(cx, AutoField::Name, "before", "first");
+    screen.act(cx, |pane, _, cx| pane.save_editor(cx));
+    screen.retype(cx, AutoField::Prompt, "ask", "ask more");
+    screen.act(cx, |pane, _, cx| pane.save_editor(cx));
+    screen
+        .wait(cx, "the first save to finish", |pane| !saving(pane))
+        .await;
+    screen.check(cx, "text typed after save was dropped", kept);
+    let mut expected = seeded.clone();
+    expected.name = "first".to_string();
+    screen.expect_saved(expected.clone());
+    screen.save(cx).await;
+    expected.action["prompt"] = json!("ask more");
+    screen.expect_saved(expected);
+    screen.remove(&seeded.id);
+
+    screen.act(cx, |pane, _, cx| pane.open_create_editor(cx));
+    screen.retype(cx, AutoField::Name, "", "made");
+    screen.retype(cx, AutoField::Prompt, "", "do it");
+    screen.act(cx, |pane, _, cx| pane.save_editor(cx));
+    screen.retype(cx, AutoField::Name, "made", "made once");
+    screen.act(cx, |pane, _, cx| pane.save_editor(cx));
+    screen
+        .wait(cx, "the creation to finish", |pane| !saving(pane))
+        .await;
+    screen.check(cx, "text typed while creating was dropped", kept);
+    screen.save(cx).await;
+    let made = screen
+        .runtime
+        .block_on(screen.client.list_all_automations(None))
+        .expect("list created automations");
+    assert_eq!(
+        made.iter()
+            .map(|auto| (auto.name.as_str(), &auto.action["prompt"]))
+            .collect::<Vec<_>>(),
+        [("made once", &json!("do it"))]
+    );
+    screen.remove(&made[0].id);
+}
+
+async fn late_answers_leave_the_open_editor_alone(screen: &Screen<'_>, cx: &mut AsyncApp) {
+    let gate = Gate::before(screen.client);
+    for (deleted, typed) in [(false, true), (false, false), (true, true), (true, false)] {
+        let seeded = screen.seed(cron_trigger(), session_action());
+        screen.open(cx, &seeded.id).await;
+        screen.act(cx, |pane, _, cx| {
+            pane.set_context(
+                Some(gate.client.clone()),
+                Some("proj-nav-1".to_string()),
+                None,
+                cx,
+            )
+        });
+        screen
+            .wait(cx, "the gated list", |pane| !pane.loading)
+            .await;
+        let closed = gate.hold(format!("GET /api/automations/{} ", seeded.id));
+        let opened = gate.hold("POST /api/automations ".to_string());
+        screen.retype(cx, AutoField::Name, "before", "late");
+        screen.act(cx, |pane, _, cx| pane.save_editor(cx));
+        screen.act(cx, |pane, _, cx| {
+            pane.close_editor();
+            pane.open_create_editor(cx);
+            pane.status_message = None;
+        });
+        if typed {
+            screen.retype(cx, AutoField::Name, "", "mine");
+        }
+        screen.act(cx, |pane, _, cx| pane.save_editor(cx));
+        screen.show(cx, CenterMode::Reports);
+        if deleted {
+            screen.remove(&seeded.id);
+        }
+        drop(closed);
+        screen
+            .wait(cx, "the late answer to refresh the list", |pane| {
+                if deleted {
+                    !pane.loading && pane.automations.is_empty()
+                } else {
+                    pane.automations.iter().any(|auto| auto.name == "late")
+                }
+            })
+            .await;
+        screen.check(cx, "a late answer touched the open editor", |pane| {
+            pane.editor_open
+                && saving(pane) == typed
+                && notice(pane).is_some() != typed
+                && notice(pane).is_none_or(|text| text.contains("이름을 입력"))
+                && pane.status_message.is_none()
+                && pane
+                    .error_message
+                    .as_deref()
+                    .is_some_and(|text| text.contains("before"))
+                    == deleted
+        });
+        drop(opened);
+        if typed {
+            screen
+                .wait(cx, "the open editor to finish saving", |pane| {
+                    !saving(pane) && !pane.editor_open
+                })
+                .await;
+        }
+        screen.act(cx, |pane, _, _| pane.close_editor());
+        let left = screen
+            .runtime
+            .block_on(screen.client.list_all_automations(None))
+            .expect("list automations");
+        assert_eq!(left.len(), usize::from(!deleted) + usize::from(typed));
+        for auto in left {
+            screen.remove(&auto.id);
+        }
+        screen.show(cx, CenterMode::Automations);
+    }
+}
+
+async fn clash_while_loading_is_reported(screen: &Screen<'_>, cx: &mut AsyncApp) {
+    let seeded = screen.seed(cron_trigger(), session_action());
+    let mut action = session_action();
+    action["prompt"] = json!("theirs");
+    let mut theirs = screen.change_elsewhere(
+        &seeded.id,
+        UpdateAutomationRequest {
+            action: Some(action),
+            ..Default::default()
+        },
+    );
+    screen.act(cx, |pane, _, cx| pane.open_edit_editor(&seeded, cx));
+    screen.retype(cx, AutoField::Prompt, "ask", "mine");
+    screen
+        .wait(cx, "the latest automation", |pane| !pane.edit_loading)
+        .await;
+    screen.check(cx, "a clash found while loading was hidden", |pane| {
+        pane.editor_open && notice(pane).is_some_and(|text| text.contains("요청"))
+    });
+    screen.expect_saved(theirs.clone());
+    screen.save(cx).await;
+    theirs.action["prompt"] = json!("mine");
+    screen.expect_saved(theirs);
+    screen.remove(&seeded.id);
+}
+
+async fn a_request_that_lost_its_action_is_not_dropped(screen: &Screen<'_>, cx: &mut AsyncApp) {
+    let seeded = screen.seed(cron_trigger(), session_action());
+    screen.open(cx, &seeded.id).await;
+    let mut theirs = screen.change_elsewhere(
+        &seeded.id,
+        UpdateAutomationRequest {
+            action: Some(json!({ "type": "triage", "instructions": "theirs" })),
+            ..Default::default()
+        },
+    );
+    screen.retype(cx, AutoField::Name, "before", "after");
+    screen.retype(cx, AutoField::Prompt, "ask", "mine");
+    screen.act(cx, |pane, _, cx| pane.save_editor(cx));
+    screen
+        .wait(cx, "the save to be refused", |pane| !saving(pane))
+        .await;
+    screen.check(cx, "the lost request was not explained", |pane| {
+        pane.editor_open
+            && pane.composer_for(AutoField::Prompt).text() == "mine"
+            && notice(pane).is_some_and(|text| {
+                text.contains("요청은 저장할 수 없") && !text.contains("이 화면의 값으로")
+            })
+    });
+    screen.draw(cx);
+    assert!(screen.shows("auto-field:Prompt"));
+    screen.expect_saved(theirs.clone());
+    screen.save(cx).await;
+    theirs.name = "after".to_string();
+    screen.expect_saved(theirs);
+    screen.remove(&seeded.id);
+}
+
+async fn a_warning_lives_as_long_as_its_editor(screen: &Screen<'_>, cx: &mut AsyncApp) {
+    let seeded = screen.seed(cron_trigger(), session_action());
+    screen.open(cx, &seeded.id).await;
+    let theirs = screen.change_elsewhere(
+        &seeded.id,
+        UpdateAutomationRequest {
+            description: Some("theirs".to_string()),
+            ..Default::default()
+        },
+    );
+    screen.retype(cx, AutoField::Description, "kept description", "mine");
+    screen.act(cx, |pane, _, cx| pane.save_editor(cx));
+    let warned = |pane: &AutomationsPane| {
+        pane.editor_open && notice(pane).is_some_and(|text| text.contains("설명"))
+    };
+    screen
+        .wait(cx, "the save to be refused", |pane| !saving(pane))
+        .await;
+    screen.check(cx, "the clash was not reported", warned);
+    let upcoming = Capabilities {
+        schema: CAPABILITIES_SCHEMA,
+        items: [(
+            CapabilityId::AutomationsUpcoming.id().to_string(),
+            CapabilityState::Available,
+        )]
+        .into(),
+    };
+    for step in ["project", "context", "capabilities"] {
+        screen.act(cx, |pane, _, cx| match step {
+            "project" => pane.sync_project_context(Some("another-project".to_string()), None, cx),
+            "context" => pane.set_context(
+                Some(screen.client.clone()),
+                Some("proj-nav-1".to_string()),
+                None,
+                cx,
+            ),
+            _ => {
+                pane.set_capabilities(None, cx);
+                pane.set_capabilities(Some(upcoming.clone()), cx);
+            }
+        });
+        screen.wait(cx, step, |pane| !pane.loading).await;
+        screen.check(cx, step, warned);
+    }
+    screen.act(cx, |pane, _, _| pane.close_editor());
+    screen.check(cx, "the warning outlived its editor", |pane| {
+        !pane.editor_open && notice(pane).is_none() && pane.error_message.is_none()
+    });
+    screen.expect_saved(theirs);
+    screen.remove(&seeded.id);
+}
+
+async fn nothing_to_keep_shows_no_box(screen: &Screen<'_>, cx: &mut AsyncApp) {
+    let plain = screen
+        .runtime
+        .block_on(screen.client.create_automation(&CreateAutomationRequest {
+            name: "plain".to_string(),
+            description: None,
+            enabled: true,
+            trigger: json!({ "type": "manual" }),
+            action: json!({ "type": "prompt", "prompt": "ask" }),
+            target: json!({}),
+            guards: json!({}),
+            work_key: None,
+        }))
+        .expect("create a plain automation");
+    screen.open(cx, &plain.id).await;
+    screen.draw(cx);
+    assert!(screen.shows("auto-field:Prompt"));
+    assert!(
+        !screen.shows("이 화면에서 고칠 수 없습니다"),
+        "an empty box is shown for {plain:?}"
+    );
+    screen.act(cx, |pane, _, _| pane.close_editor());
+    screen.remove(&plain.id);
 }
 
 async fn create_toggle_and_delete_still_work(screen: &Screen<'_>, cx: &mut AsyncApp) {
@@ -513,6 +877,7 @@ pub(super) async fn verify(
         })
         .expect("open automations from the app");
     let screen = Screen {
+        app,
         pane,
         probe,
         win,
@@ -524,6 +889,12 @@ pub(super) async fn verify(
     trigger_changes_only_when_its_kind_is_picked(&screen, cx).await;
     edits_from_elsewhere_survive(&screen, cx).await;
     deleted_elsewhere_is_explained(&screen, cx).await;
+    typing_after_save_is_kept(&screen, cx).await;
+    late_answers_leave_the_open_editor_alone(&screen, cx).await;
+    clash_while_loading_is_reported(&screen, cx).await;
+    a_request_that_lost_its_action_is_not_dropped(&screen, cx).await;
+    a_warning_lives_as_long_as_its_editor(&screen, cx).await;
+    nothing_to_keep_shows_no_box(&screen, cx).await;
     create_toggle_and_delete_still_work(&screen, cx).await;
     println!("automation_edit_journey: PASSED");
 }

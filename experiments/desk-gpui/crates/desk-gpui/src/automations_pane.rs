@@ -863,7 +863,7 @@ impl AutomationsPane {
         }
     }
 
-    fn composer_for(&self, field: AutoField) -> &ComposerBuffer {
+    pub(crate) fn composer_for(&self, field: AutoField) -> &ComposerBuffer {
         match field {
             AutoField::Name => &self.name_composer,
             AutoField::Description => &self.desc_composer,
@@ -1010,7 +1010,7 @@ impl AutomationsPane {
         self.refresh(cx);
     }
 
-    fn close_editor(&mut self) {
+    pub(crate) fn close_editor(&mut self) {
         self.edit_request_gen = self.edit_request_gen.wrapping_add(1);
         self.edit_loading = false;
         self.editor_open = false;
