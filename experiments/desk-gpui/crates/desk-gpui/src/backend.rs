@@ -903,6 +903,11 @@ pub enum BackendMsg {
         png_bytes: Option<Vec<u8>>,
     },
     BotBrowserWall(BotBrowserWallEvent),
+    BotBrowserWallQuit {
+        bot_id: String,
+        run_id: Option<String>,
+        result: Result<(), String>,
+    },
     BotsBusy(bool),
     BotsError(Option<String>),
     BotsActionResult(Result<(), String>),
@@ -1275,6 +1280,7 @@ impl BackendMsg {
                 | Self::BotModelPreferencesLoaded { .. }
                 | Self::BotInstructionsSnapshotsLoaded { .. }
                 | Self::BotBrowserCapabilities { .. }
+                | Self::BotBrowserWallQuit { .. }
                 | Self::McpPreviewLoaded { .. }
                 | Self::BotApprovalCardsLoaded(_)
                 | Self::BotsActionResult(_)
@@ -8116,26 +8122,39 @@ impl BackendController {
     pub fn resolve_bot_browser_wall(&self, bot_id: String, action: String, run_id: Option<String>) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
-            let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Not connected to Desk server".to_string(),
-            )));
+            let _ = tx.try_send(BackendMsg::BotBrowserWallQuit {
+                bot_id,
+                run_id,
+                result: Err(WALL_QUIT_DISCONNECTED_KO.to_string()),
+            });
             return;
         };
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
-            let result = match client
+            let result = client
                 .resolve_bot_browser_wall(&bot_id, &action, run_id.as_deref())
                 .await
-            {
-                Ok(_) => {
+                .map(|_| ())
+                .map_err(|err| browser_wall_quit_error_ko(&err).to_string());
+            let quit = result.is_ok();
+            let _ = tx
+                .send(BackendMsg::BotBrowserWallQuit {
+                    bot_id,
+                    run_id,
+                    result,
+                })
+                .await;
+            let settled = if quit {
+                BackendMsg::BotsActionResult(
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
-                        .await
-                }
-                Err(err) => Err(err.to_string()),
+                        .await,
+                )
+            } else {
+                BackendMsg::BotsBusy(false)
             };
-            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+            let _ = tx.send(settled).await;
         });
     }
 
@@ -11925,6 +11944,21 @@ fn format_archive_session_error(err: &DeskError) -> String {
             format!("대화를 삭제하지 못했습니다 (HTTP {status}).")
         }
         _ => "대화를 삭제하지 못했습니다.".to_string(),
+    }
+}
+
+const WALL_QUIT_DISCONNECTED_KO: &str = "서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.";
+
+fn browser_wall_quit_error_ko(err: &DeskError) -> &'static str {
+    if err.api_error_code().as_deref() == Some("run_state_not_waiting_human_wall") {
+        return "이미 끝났거나 취소한 일이에요.";
+    }
+    match err {
+        DeskError::Transport(_) | DeskError::SessionRevoked => WALL_QUIT_DISCONNECTED_KO,
+        _ if err.is_forbidden() || err.is_read_only_device() => {
+            "이 연결로는 그만둘 수 없어요. 소유자 기기에서 눌러 주세요."
+        }
+        _ => "서버가 요청을 처리하지 못했어요. 잠시 뒤 다시 눌러 주세요.",
     }
 }
 

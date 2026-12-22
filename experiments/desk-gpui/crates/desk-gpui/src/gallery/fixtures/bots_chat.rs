@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use desk_protocol::{
-    BotDirectWriteScope, BotEffectiveWriteScope, BotMessagePhase, BotWriteScopeReason,
-    EffectiveWriteScopeView,
+    BotBrowserWallEvent, BotDirectWriteScope, BotEffectiveWriteScope, BotMessagePhase,
+    BotWriteScopeReason, EffectiveWriteScopeView,
 };
 use gpui::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb,
@@ -27,6 +27,7 @@ const SOURCES: &[&str] = &[
 ];
 const BOT_ID: &str = "bot-demo";
 const CONVERSATION_ID: &str = "conv-demo";
+const WALL_RUN_ID: &str = "run-demo";
 
 fn expected_composer_actions() -> Vec<String> {
     super::sv(&[
@@ -70,6 +71,71 @@ pub const ENTRIES: &[GalleryEntry] = &[
             let mut expected = expected_composer_actions();
             expected.push("!id:bot-pages".into());
             expected
+        }),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
+        state: "browser-wall",
+        class: StateClass::Blocked,
+        build: |fx| browser_wall(fx, |_, _| {}),
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: &["bots_pane.rs"],
+        expect: Some(|| {
+            super::sv(&[
+                "id:bots-browser-wall-card",
+                "나중에",
+                "그만두기",
+                "!text:작업 끝내기",
+            ])
+        }),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
+        state: "browser-wall-later",
+        class: StateClass::Blocked,
+        build: |fx| {
+            browser_wall(fx, |pane, cx| {
+                pane.set_browser_wall_collapsed(BOT_ID, true, cx);
+            })
+        },
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: &["bots_pane.rs"],
+        expect: Some(|| {
+            super::sv(&[
+                "id:bots-browser-wall-collapsed",
+                "확인 필요 · 로그인 확인 필요",
+                "!id:bots-browser-wall-abort",
+            ])
+        }),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
+        state: "browser-wall-failed",
+        class: StateClass::Blocked,
+        build: |fx| {
+            browser_wall(fx, |pane, cx| {
+                pane.finish_browser_wall_quit(
+                    BOT_ID,
+                    Some(WALL_RUN_ID),
+                    Err("서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.".to_string()),
+                    cx,
+                );
+            })
+        },
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: &["bots_pane.rs"],
+        expect: Some(|| {
+            super::sv(&[
+                "id:bots-browser-wall-error",
+                "id:bots-browser-wall-abort",
+                "그만두지 못했어요. 서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.",
+            ])
         }),
         min_nodes: None,
     },
@@ -296,8 +362,39 @@ fn chat_with_pages(
     messages: Vec<BotChatMessageView>,
     pages_enabled: bool,
 ) -> GalleryView {
+    let pane = chat_pane(fx, messages, pages_enabled);
+    Box::new(move || pane.clone().into_any_element())
+}
+
+fn browser_wall(
+    fx: &mut FixtureCx,
+    prepare: fn(&mut BotsPane, &mut Context<BotsPane>),
+) -> GalleryView {
+    let messages = vec![message(1, "user", "책방 계정의 새 댓글을 정리해 주세요.")];
+    let pane = chat_pane(fx, messages, false);
+    pane.update(fx.app, |pane, cx| {
+        pane.apply_browser_wall(
+            BotBrowserWallEvent {
+                bot_id: BOT_ID.to_string(),
+                run_id: Some(WALL_RUN_ID.to_string()),
+                wall_kind: "sign_in".to_string(),
+                site_etld1: "example.com".to_string(),
+                ..Default::default()
+            },
+            cx,
+        );
+        prepare(pane, cx);
+    });
+    Box::new(move || pane.clone().into_any_element())
+}
+
+fn chat_pane(
+    fx: &mut FixtureCx,
+    messages: Vec<BotChatMessageView>,
+    pages_enabled: bool,
+) -> Entity<BotsPane> {
     let theme = fx.theme;
-    let pane = fx.app.new(|cx| {
+    fx.app.new(|cx| {
         let mut pane = BotsPane::new(cx, noop_callbacks());
         if pages_enabled {
             pane.on_pages = Some(Arc::new(|_, _, _| {}));
@@ -323,8 +420,7 @@ fn chat_with_pages(
             cx,
         );
         pane
-    });
-    Box::new(move || pane.clone().into_any_element())
+    })
 }
 
 fn demo_bot() -> BotListItemView {
