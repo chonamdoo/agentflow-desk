@@ -373,7 +373,7 @@ for (const displayName of ["Discovered Claude", "Lite"]) {
         await expect(model).toHaveCount(1);
         await expect(model).toHaveAccessibleName(new RegExp(displayName));
         const body = page.locator(".message-body");
-        if (path !== "/") {
+        if (path !== "/home") {
           await body.fill("/pm");
           await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
           await body.fill("/project");
@@ -395,7 +395,7 @@ for (const displayName of ["Discovered Claude", "Lite"]) {
           const send = await readableBox(tools.getByRole("button", { name: /^(Send|전송)$/ }));
           expect(trigger.right).toBeLessThanOrEqual(mic.left);
           expect(mic.right).toBeLessThanOrEqual(send.left);
-          const capture = displayName === "Discovered Claude" && path === "/";
+          const capture = displayName === "Discovered Claude" && path === "/home";
           await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
           if (capture) {
             await page.locator(".message-dock").screenshot({
@@ -456,7 +456,7 @@ for (const displayName of ["Discovered Claude", "Lite"]) {
             await page.keyboard.press("Escape");
             await expect(hint).toHaveCount(0);
           }
-          if (path !== "/") {
+          if (path !== "/home") {
             await expect(
               page
                 .getByRole("main")

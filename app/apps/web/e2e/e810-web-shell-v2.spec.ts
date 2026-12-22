@@ -445,14 +445,14 @@ touchTest(
     const pill = page.getByTestId("mobile-bottom-nav-pill");
     const projects = page.getByTestId("mobile-tab-projects");
     const bots = page.getByTestId("mobile-tab-bots");
-    await expect(pill.locator(">a,>button")).toHaveText(["홈", "확인", "프로젝트", "봇"]);
+    await expect(pill.locator(">a,>button")).toHaveText(["확인", "프로젝트", "봇"]);
     await expect(projects).toHaveAttribute("aria-current", "page");
     await expect(page.getByTestId("ambient-footer")).toHaveCount(0);
     await bots.tap();
     await expect(page).toHaveURL(/\/bots$/);
     await expect(bots).toHaveAttribute("aria-current", "page");
     await page.setViewportSize({ width: 767, height: 1024 });
-    await expect(pill.locator(">a,>button")).toHaveText(["홈", "확인", "프로젝트"]);
+    await expect(pill.locator(">a,>button")).toHaveText(["확인", "프로젝트"]);
     await expect(pill.locator('[aria-current="page"]')).toHaveCount(0);
     await page.setViewportSize({ width: 1024, height: 768 });
     await expect(bots).toHaveAttribute("aria-current", "page");
