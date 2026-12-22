@@ -212,7 +212,7 @@ describe("compaction in the usage window", () => {
     });
     const line = await screen.findByTestId("context-compaction-idle");
     expect(line.textContent).toBe(
-      "Compact when long idle · from 50% · 2 times · compacts before your next message",
+      "Compact idle conversations early · from 50% · 2 times · compacts before your next message",
     );
 
     cleanup();
@@ -223,7 +223,7 @@ describe("compaction in the usage window", () => {
       withRouter: true,
     });
     expect((await screen.findByTestId("context-compaction-idle")).textContent).toBe(
-      "Compact when long idle · from 50% · 2 times",
+      "Compact idle conversations early · from 50% · 2 times",
     );
   });
 });

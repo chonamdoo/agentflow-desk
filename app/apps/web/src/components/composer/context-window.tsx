@@ -529,8 +529,8 @@ function ContextPanel({
 
 function idleCompactionText(idle: SessionIdleCompaction, isKo: boolean): string {
   const base = isKo
-    ? `오래 쉰 대화 미리 압축 · ${idle.minUsedPercent}% 이상 · ${idle.idleCompactCount}회`
-    : `Compact when long idle · from ${idle.minUsedPercent}% · ${idle.idleCompactCount} times`;
+    ? `쉬는 대화 미리 압축 · ${idle.minUsedPercent}% 이상 · ${idle.idleCompactCount}회`
+    : `Compact idle conversations early · from ${idle.minUsedPercent}% · ${idle.idleCompactCount} times`;
   if (idle.wouldTrigger !== true) return base;
   return isKo
     ? `${base} · 다음 메시지를 보낼 때 먼저 압축`

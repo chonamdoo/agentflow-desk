@@ -98,6 +98,7 @@ function PercentSetting({
         max={max}
         step={1}
         aria-label={label}
+        title={label}
         data-testid={`${testId}-input`}
         value={draft}
         onChange={(e) => setDraftState({ base, value: e.target.value })}
@@ -168,12 +169,7 @@ function CompactionSettings() {
           <div data-testid="idle-compaction-setting">
             <SettingRow
               label={t("settings.compaction.idle")}
-              help={
-                <>
-                  <p>{t("settings.compaction.idleHelp")}</p>
-                  <p>{t("settings.compaction.idleCondition")}</p>
-                </>
-              }
+              help={t("settings.compaction.idleHelp")}
             >
               <Switch
                 aria-label={t("settings.compaction.idle")}

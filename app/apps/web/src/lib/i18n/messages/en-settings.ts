@@ -120,15 +120,12 @@ export const enSettings = {
   "settings.compaction.thresholdInput": "Global auto-compact threshold (%)",
   "settings.compaction.apply": "Apply",
   "settings.compaction.reset": "Reset",
-  "settings.compaction.idle": "Compact long-idle conversations first",
+  "settings.compaction.idle": "Compact idle conversations early",
   "settings.compaction.idleHelp":
-    "When you message a long conversation that has been idle for over an hour, it is compacted before it continues.",
-  "settings.compaction.idleCondition":
-    "Works only for Claude conversations that recorded a 1-hour cache.",
-  "settings.compaction.idleMin": "Minimum usage to compact first",
-  "settings.compaction.idleMinHelp":
-    "Only conversations that used at least this much context are compacted first. Choose 40% to 90%.",
-  "settings.compaction.idleMinInput": "Minimum usage to compact first (%)",
+    "When you return to a long conversation after more than an hour, only a summary and the recent messages are sent instead of everything. The AI may need to read files again. Currently applies only to Claude conversations.",
+  "settings.compaction.idleMin": "Conversations to compact",
+  "settings.compaction.idleMinHelp": "Conversations less full than this stay as they are.",
+  "settings.compaction.idleMinInput": "Minimum usage of conversations to compact (40–90%)",
   "settings.general.backgroundTitle": "Background work",
   "settings.general.automations": "Automations",
   "settings.general.automationsHelp":
