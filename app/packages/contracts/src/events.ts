@@ -602,6 +602,16 @@ export const ProviderFailoverPayload = z.object({
 });
 export type ProviderFailoverPayload = z.infer<typeof ProviderFailoverPayload>;
 
+export const ProviderLimitReachedPayload = z.object({
+  sessionId: Id,
+  projectId: Id.nullable(),
+  provider: ProviderId,
+  message: z.string(),
+  resetsAt: z.string().nullable(),
+  accountId: ProviderAccountId.nullish(),
+});
+export type ProviderLimitReachedPayload = z.infer<typeof ProviderLimitReachedPayload>;
+
 const AGENT_TURN_SCOPED_TYPES = new Set([
   "turn.started",
   "turn.completed",
@@ -887,6 +897,7 @@ const EventEnvelopeUnion = z.discriminatedUnion("type", [
   globalEvent("host.mode_changed", HostModeChangedPayload),
   globalEvent("qa.result", QaResultEvent),
   globalEvent("provider.failover", ProviderFailoverPayload),
+  globalEvent("provider.limit_reached", ProviderLimitReachedPayload),
   globalEvent("session.work_items.updated", SessionWorkItemsUpdatedPayload),
   globalEvent("session.tool_approval.requested", SessionToolApprovalRequestedPayload),
   globalEvent("session.tool_approval.resolved", SessionToolApprovalResolvedPayload),

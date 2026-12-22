@@ -17,6 +17,20 @@ export function applySession(queryClient: QueryClient, updated: Session) {
   );
 }
 
+export function addSession(queryClient: QueryClient, session: Session) {
+  queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+    s
+      ? {
+          ...s,
+          sessions: s.sessions.some((entry) => entry.id === session.id)
+            ? s.sessions.map((entry) => (entry.id === session.id ? session : entry))
+            : [session, ...s.sessions],
+        }
+      : s,
+  );
+  queryClient.setQueryData<Session | null>(sessionRecordKey(session.id), session);
+}
+
 export async function confirmAccount(client: CodeDenClient, queryClient: QueryClient, id: string) {
   try {
     const [latest] = await client.getSessions([id]);

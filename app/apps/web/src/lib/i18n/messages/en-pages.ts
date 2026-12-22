@@ -718,6 +718,28 @@ export const enPages = {
   "authRetry.sent": "Request sent again.",
   "authRetry.retry": "Retry only this request",
   "authRetry.changed": "Could not verify the original request. Check the conversation.",
+  "limit.title": "{account} reached its usage limit",
+  "limit.windowTitle": "{account} reached its {window} limit",
+  "limit.outlook.resumes":
+    "Available again {when}. Keep AgentFlow running and this conversation continues after the limit resets. If it does not, send your message again.",
+  "limit.outlook.manual":
+    "Available again {when}. Send your message again after that. Turning the setting on now does not resume a conversation that already stopped.",
+  "limit.outlook.unsure":
+    "Available again {when}. If the conversation does not continue then, send your message again.",
+  "limit.outlook.passed":
+    "The reset time has passed. If the conversation does not continue, send your message again.",
+  "limit.outlook.unknown": "The reset time is unknown. Send your message again later.",
+  "limit.otherAccount":
+    "To continue now, start a new conversation with another account. This conversation is not carried over and stays here.",
+  "limit.pick": "Account for the new conversation",
+  "limit.noQuota": "No limit information",
+  "limit.start": "Start a new conversation",
+  "limit.retry": "Try again",
+  "limit.settings": "Limit settings",
+  "limit.started": "Started a new conversation with another account",
+  "limit.startedHint":
+    "The earlier conversation was not carried over. It is still there, and changed files are in the same folder.",
+  "limit.startError": "Couldn't start a new conversation",
   "setup.fix.upgrade": "Upgrade",
   "setup.fix.configure": "Set up",
   "setup.details": "Troubleshooting details",

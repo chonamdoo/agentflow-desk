@@ -19,7 +19,7 @@ import { PickerFooterAction } from "./model-picker/footer";
 import { roleSwitchHint } from "./model-picker/logic";
 import { ModelPicker } from "./model-picker/model-picker";
 import { AutonomyPicker, PlanToggle } from "./pickers";
-import { applySession, confirmAccount } from "./session-account";
+import { addSession, applySession, confirmAccount } from "./session-account";
 
 function changeSummary(patch: UpdateSessionRequest): string {
   if (patch.planMode !== undefined)
@@ -98,22 +98,7 @@ export function SessionOptions({
           applySession(queryClient, outcome.updated);
           await confirmAccount(client, queryClient, sessionId);
         } else {
-          queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-            s
-              ? {
-                  ...s,
-                  sessions: s.sessions.some((entry) => entry.id === outcome.updated.id)
-                    ? s.sessions.map((entry) =>
-                        entry.id === outcome.updated.id ? outcome.updated : entry,
-                      )
-                    : [outcome.updated, ...s.sessions],
-                }
-              : s,
-          );
-          queryClient.setQueryData<Session | null>(
-            sessionRecordKey(outcome.updated.id),
-            outcome.updated,
-          );
+          addSession(queryClient, outcome.updated);
         }
         return outcome.updated;
       }

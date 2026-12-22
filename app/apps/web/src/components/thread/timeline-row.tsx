@@ -59,7 +59,7 @@ function TurnFooter({
   return (
     <div className="group relative flex items-center gap-3 py-1 text-3xs text-muted-foreground/70">
       <div className="h-px flex-1 bg-border/70" />
-      {row.hasAuthCard && turn.error?.code === "auth_required" ? (
+      {row.cardErrorCode && row.cardErrorCode === turn.error?.code ? (
         <span>{parts.join(" · ")}</span>
       ) : turn.status === "failed" ? (
         <span className="flex items-center gap-1 text-status-failed">

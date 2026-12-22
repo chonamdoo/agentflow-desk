@@ -1,0 +1,273 @@
+import type {
+  ItemOf,
+  ProviderAccountWithStatus,
+  ProviderLimitReachedPayload,
+} from "@codeden/contracts";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { ReactNode } from "react";
+import { toast } from "sonner";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ErrorCard } from "@/components/thread/cards/simple-cards";
+import { providerAccountsKey } from "@/lib/api/provider-accounts-api";
+import { sessionRecordKey, snapshotKey } from "@/lib/queries";
+import { emptyTranscript } from "@/lib/transcript/reducer";
+import { limitOutlook, limitResetLabel } from "@/lib/usage-limit";
+import { useLocaleStore } from "@/stores/locale";
+import { useSessionLimitsStore } from "@/stores/session-limits";
+import { useTranscriptsStore } from "@/stores/transcripts";
+
+const live = vi.hoisted(() => ({
+  switchAccount: vi.fn(),
+  send: vi.fn(),
+  navigate: vi.fn(),
+  autoRetry: true,
+  role: "agent",
+  accounts: [] as unknown[],
+}));
+
+vi.mock("@/lib/api", () => ({
+  useClient: () => ({
+    setSessionAccount: live.switchAccount,
+    sendMessage: live.send,
+    providerAccounts: { list: async () => ({ accounts: live.accounts }) },
+  }),
+}));
+vi.mock("@tanstack/react-router", () => ({
+  useNavigate: () => live.navigate,
+  Link: ({ children }: { children: ReactNode }) => <a href="/settings/general">{children}</a>,
+}));
+vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
+vi.mock("@/lib/queries", async (original) => ({
+  ...(await original<typeof import("@/lib/queries")>()),
+  useProjectArchived: () => false,
+  useSetupStatus: () => ({ data: undefined }),
+  useSnapshotData: () => live.autoRetry,
+  useEnabledProviders: () => [{ id: "claude", displayName: "Claude" }],
+  useSession: () => ({
+    id: "s1",
+    provider: "claude",
+    role: live.role,
+    status: "idle",
+    projectId: "p1",
+    accountId: "a1",
+  }),
+}));
+
+const account = (
+  id: string,
+  label: string,
+  quota: Record<string, unknown>,
+  overrides: { provider?: string; verificationState?: string; identitySource?: string } = {},
+) =>
+  ({
+    account: {
+      id,
+      label,
+      providerKind: overrides.provider ?? "claude",
+      authMode: "subscription_cli",
+      enabled: true,
+      archivedAt: null,
+      priority: 0,
+    },
+    status: {
+      authState: "ready",
+      verificationState: overrides.verificationState ?? "verified",
+      identitySource: overrides.identitySource ?? "official_cli",
+      quotaSnapshot: { status: "ok", resetsAt: null, worstRemainingPercent: null, ...quota },
+    },
+  }) as unknown as ProviderAccountWithStatus;
+
+const inHours = (hours: number) => new Date(Date.now() + hours * 3_600_000).toISOString();
+const limited = () => ({
+  status: "limited",
+  limitingWindowId: "five_hour",
+  limitingRemainingPercent: 0,
+  limitingResetsAt: inHours(2),
+});
+const item = {
+  id: "e1",
+  kind: "error",
+  error: { code: "usage_limit_reached", message: "raw limit text", retryable: true },
+} as ItemOf<"error">;
+const reached = (resetsAt: string | null): ProviderLimitReachedPayload => ({
+  sessionId: "s1",
+  projectId: "p1",
+  provider: "claude",
+  message: "raw limit text",
+  resetsAt,
+  accountId: "a1",
+});
+
+let queries: QueryClient;
+function show(latest = true) {
+  queries = new QueryClient();
+  queries.setQueryData(providerAccountsKey, { accounts: live.accounts });
+  queries.setQueryData(snapshotKey, { sessions: [{ id: "s1", title: "earlier" }] });
+  render(
+    <QueryClientProvider client={queries}>
+      <ErrorCard item={item} sessionId="s1" retryTurnId={latest ? "t1" : null} />
+    </QueryClientProvider>,
+  );
+}
+const outlook = () => screen.getByTestId("usage-limit-outlook").textContent ?? "";
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  useLocaleStore.setState({ language: "ko" });
+  useSessionLimitsStore.getState().clear();
+  useTranscriptsStore.setState({ byId: {} });
+  live.autoRetry = true;
+  live.role = "agent";
+  live.accounts = [
+    account("a1", "계정 1", limited()),
+    account("a2", "계정 2", { limitingWindowId: "weekly", limitingRemainingPercent: 41 }),
+    account("a3", "계정 3", {}),
+    account("a4", "로그인 필요", {}, { verificationState: "needs_login" }),
+    account("a5", "모름", {}, { verificationState: "unverified" }),
+    account("a6", "다 쓴 계정", limited()),
+    account("a7", "확인한 적 없음", {}, { identitySource: "none" }),
+    account("b1", "다른 도구", {}, { provider: "codex" }),
+  ];
+});
+afterEach(cleanup);
+
+describe("usage limit card", () => {
+  it("promises to continue only when the server scheduled it", () => {
+    useSessionLimitsStore.getState().record(reached(inHours(2)), true);
+    show();
+    expect(screen.getByText("Claude · 계정 1의 5시간 한도가 찼어요")).toBeTruthy();
+    expect(outlook()).toContain("AgentFlow를 켜 두면 한도가 풀린 뒤 이 대화를 이어서 해요");
+    expect(screen.queryByRole("button", { name: "다시 시도하기" })).toBeNull();
+    expect(screen.queryByText(/기다리기/)).toBeNull();
+  });
+
+  it("does not promise it when the setting was off as the conversation stopped", () => {
+    useSessionLimitsStore.getState().record(reached(inHours(2)), false);
+    show();
+    expect(outlook()).toContain("이미 멈춘 대화는 이어지지 않아요");
+    expect(outlook()).not.toContain("켜 두면");
+  });
+
+  it("does not promise it after a reload, when the setting is off, or after a fourth limit", () => {
+    show();
+    expect(outlook()).toContain("그때 대화가 이어지지 않으면");
+    cleanup();
+
+    live.autoRetry = false;
+    useSessionLimitsStore.getState().record(reached(inHours(2)), true);
+    show();
+    expect(outlook()).toContain("이미 멈춘 대화는 이어지지 않아요");
+    cleanup();
+
+    live.autoRetry = true;
+    const transcript = emptyTranscript("s1");
+    transcript.rootThreadId = "r";
+    const turnIds = ["t1", "t2", "t3", "t4"];
+    transcript.threads.r = { ...transcript.threads.r, id: "r", turnIds } as never;
+    for (const id of turnIds) {
+      transcript.turns[id] = {
+        id,
+        threadId: "r",
+        status: "failed",
+        startedAt: null,
+        completedAt: null,
+        error: { code: "usage_limit_reached", message: "" },
+        kind: null,
+      } as never;
+    }
+    useTranscriptsStore.setState({ byId: { s1: transcript } });
+    show();
+    expect(outlook()).toContain("이미 멈춘 대화는 이어지지 않아요");
+  });
+
+  it("says so when the reset time is unknown and lets the user try again", async () => {
+    useSessionLimitsStore.getState().record(reached(null), true);
+    show();
+    expect(outlook()).toBe("언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요.");
+    live.send.mockResolvedValue({});
+    fireEvent.click(screen.getByRole("button", { name: "다시 시도하기" }));
+    await waitFor(() => expect(live.send).toHaveBeenCalledTimes(1));
+  });
+
+  it("offers only verified accounts of the same provider and always starts a new session", async () => {
+    const created = { id: "s2", accountId: "a3" };
+    live.switchAccount.mockResolvedValue(created);
+    show();
+    const choices = screen.getByRole("group", { name: "새 대화에 쓸 계정" });
+    expect([...choices.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
+      "Claude · 계정 2주간 41% 남음",
+      "Claude · 계정 3한도 정보 없음",
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: /계정 3/ }));
+    fireEvent.click(screen.getByRole("button", { name: "새 대화 시작하기" }));
+    await waitFor(() => expect(live.navigate).toHaveBeenCalled());
+    expect(live.switchAccount).toHaveBeenCalledExactlyOnceWith("s1", "a3", {
+      startNewSession: true,
+    });
+    expect(live.navigate).toHaveBeenCalledWith({
+      to: "/sessions/$sessionId",
+      params: { sessionId: "s2" },
+    });
+    expect(live.send).not.toHaveBeenCalled();
+    expect(queries.getQueryData(snapshotKey)).toEqual({
+      sessions: [created, { id: "s1", title: "earlier" }],
+    });
+    expect(queries.getQueryData(sessionRecordKey("s2"))).toEqual(created);
+  });
+
+  it("stays in place and tells why when the server refuses", async () => {
+    live.switchAccount.mockRejectedValue(new Error("Target account identity must be verified"));
+    show();
+    fireEvent.click(screen.getByRole("button", { name: "새 대화 시작하기" }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(live.navigate).not.toHaveBeenCalled();
+  });
+
+  it("has no start button without another account, in a role chat, or on an earlier turn", () => {
+    const start = () => screen.queryByRole("button", { name: "새 대화 시작하기" });
+    const all = live.accounts;
+    live.accounts = all.slice(0, 1);
+    show();
+    expect(start()).toBeNull();
+    cleanup();
+
+    live.accounts = all;
+    live.role = "pm";
+    show();
+    expect(start()).toBeNull();
+    cleanup();
+
+    live.role = "agent";
+    show(false);
+    expect(screen.getByTestId("usage-limit-card")).toBeTruthy();
+    expect(screen.queryByTestId("usage-limit-outlook")).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+});
+
+describe("limit times", () => {
+  const now = new Date(2026, 11, 23, 10, 0);
+  const at = (day: number, hour: number) => new Date(2026, 11, day, hour, 30).toISOString();
+
+  it("names the day the way people do", () => {
+    expect(limitResetLabel(at(23, 14), "ko", now)).toBe("오늘 14:30");
+    expect(limitResetLabel(at(24, 9), "ko", now)).toBe("내일 09:30");
+    expect(limitResetLabel(at(27, 9), "ko", now)).toBe("12월 27일 09:30");
+    expect(limitResetLabel(at(23, 14), "en", now)).toBe("today at 14:30");
+  });
+
+  it("does not schedule a reset more than eight days away", () => {
+    const store = useSessionLimitsStore.getState();
+    store.record(reached(inHours(24 * 9)), true);
+    expect(useSessionLimitsStore.getState().byId.s1?.resumes).toBe(false);
+    store.record(reached("tomorrow at 3pm"), true);
+    expect(useSessionLimitsStore.getState().byId.s1).toMatchObject({
+      resetsAt: null,
+      resumes: false,
+    });
+    expect(limitOutlook({ resetsAt: inHours(-1), scheduled: true, autoRetry: true })).toBe(
+      "passed",
+    );
+  });
+});

@@ -716,6 +716,28 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "authRetry.sent": "요청을 다시 보냈어요.",
   "authRetry.retry": "이 요청만 다시 시도",
   "authRetry.changed": "원래 요청을 확인할 수 없어요. 대화를 확인해 주세요.",
+  "limit.title": "{account}의 사용 한도가 찼어요",
+  "limit.windowTitle": "{account}의 {window} 한도가 찼어요",
+  "limit.outlook.resumes":
+    "{when}에 다시 쓸 수 있어요. AgentFlow를 켜 두면 한도가 풀린 뒤 이 대화를 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요.",
+  "limit.outlook.manual":
+    "{when}에 다시 쓸 수 있어요. 그 뒤에 직접 다시 보내 주세요. 지금 설정을 켜도 이미 멈춘 대화는 이어지지 않아요.",
+  "limit.outlook.unsure":
+    "{when}에 다시 쓸 수 있어요. 그때 대화가 이어지지 않으면 직접 다시 보내 주세요.",
+  "limit.outlook.passed":
+    "한도가 풀릴 시각이 지났어요. 대화가 이어지지 않으면 직접 다시 보내 주세요.",
+  "limit.outlook.unknown": "언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요.",
+  "limit.otherAccount":
+    "기다리지 않으려면 다른 계정으로 새 대화를 시작하세요. 이전 대화 내용은 넘어가지 않고 여기에 그대로 남아요.",
+  "limit.pick": "새 대화에 쓸 계정",
+  "limit.noQuota": "한도 정보 없음",
+  "limit.start": "새 대화 시작하기",
+  "limit.retry": "다시 시도하기",
+  "limit.settings": "한도 설정",
+  "limit.started": "다른 계정으로 새 대화를 시작했어요",
+  "limit.startedHint":
+    "이전 대화 내용은 넘어가지 않았어요. 이전 대화는 그대로 남아 있고, 바뀐 파일은 같은 폴더에 있어요.",
+  "limit.startError": "새 대화를 시작하지 못했어요",
   "setup.fix.upgrade": "업그레이드",
   "setup.fix.configure": "설정",
   "setup.details": "문제 해결 정보",

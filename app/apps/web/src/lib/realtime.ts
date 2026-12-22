@@ -31,6 +31,7 @@ import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { purgePersistedComposerDrafts } from "@/stores/composer";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
+import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { recordAfSnapshotCards } from "./af-diagnostics";
 import type { CodeDenClient } from "./api/client";
@@ -554,7 +555,11 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         void queryClient.invalidateQueries({ queryKey: ["settings", "feature-status"] });
         void queryClient.invalidateQueries({ queryKey: ["lsp-status"] });
       }
-      if (env.type === "provider.failover") {
+      if (env.type === "provider.limit_reached") {
+        const settings = queryClient.getQueryData<Snapshot>(snapshotKey)?.settings;
+        useSessionLimitsStore.getState().record(env.payload, settings?.sessions.autoRetry ?? false);
+      }
+      if (env.type === "provider.failover" || env.type === "provider.limit_reached") {
         void queryClient.invalidateQueries({ queryKey: providerAccountsKey });
         void queryClient.invalidateQueries({ queryKey: usageKeys.limits });
       }
@@ -608,6 +613,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   };
 
   const recoverRestart = async () => {
+    useSessionLimitsStore.getState().clear();
     const epoch = getComposerDraftAuthEpoch();
     const read = snapshotReadGuard(queryClient);
     const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
