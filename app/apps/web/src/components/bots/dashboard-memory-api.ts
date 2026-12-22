@@ -186,6 +186,22 @@ export async function addBotDashboardDecision(
   });
 }
 
+export async function resolveBotDashboardDecision(
+  botId: string,
+  itemId: string,
+): Promise<BotDashboardDecisionsResponse> {
+  const latest = await fetchBotDashboard(botId);
+  const saved = latest.state === "deleted" ? [] : latest.decisionItems;
+  if (!saved.some((item) => item.itemId === itemId)) {
+    throw new BotDashboardMemoryError(404, "decision_gone", "Decision not found");
+  }
+  return upsertBotDashboardDecisions(botId, {
+    decisionItems: saved.map(({ updatedAt: _updatedAt, ...item }) =>
+      item.itemId === itemId ? { ...item, status: "resolved" as const } : item,
+    ),
+  });
+}
+
 export function deleteBotDashboard(botId: string, signal?: AbortSignal) {
   return requestJson(botPath(botId, "dashboard/delete"), BotDashboardDeleteResponseSchema, {
     method: "POST",

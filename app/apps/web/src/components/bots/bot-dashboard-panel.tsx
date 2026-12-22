@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Chip } from "@/components/ui/design-system";
 import { Input } from "@/components/ui/input";
 import { useI18n } from "@/lib/i18n";
 import {
@@ -13,6 +14,7 @@ import {
   fetchBotDashboardDiagnostics,
   previewBotDashboard,
   recordBotDashboardMetrics,
+  resolveBotDashboardDecision,
   restoreBotDashboard,
   revokeBotDashboard,
 } from "./dashboard-memory-api";
@@ -21,6 +23,12 @@ import type {
   BotDashboardDiagnostics,
   BotDashboardMetric,
 } from "./dashboard-memory-schemas";
+
+const DECISION_STATUS_LABELS = {
+  open: "bots.dashboard.decisionOpen",
+  resolved: "bots.dashboard.decisionResolved",
+  dismissed: "bots.dashboard.decisionDismissed",
+} as const;
 
 export interface BotDashboardPanelProps {
   readonly botId: string;
@@ -82,6 +90,10 @@ export function BotDashboardPanel({
     }
     if (error instanceof BotDashboardMemoryError && error.code === "decision_limit") {
       setStatusMessage(t("bots.dashboard.decisionsFull"));
+      return;
+    }
+    if (error instanceof BotDashboardMemoryError && error.code === "decision_gone") {
+      setStatusMessage(t("bots.dashboard.decisionGone"));
       return;
     }
     setStatusMessage(error instanceof Error ? error.message : String(error));
@@ -204,6 +216,13 @@ export function BotDashboardPanel({
     onError: handleDashboardError,
   });
 
+  const resolveDecisionMutation = useMutation({
+    mutationFn: (itemId: string) => resolveBotDashboardDecision(botId, itemId),
+    onSuccess: () => setStatusMessage(null),
+    onError: handleDashboardError,
+    onSettled: invalidate,
+  });
+
   const deleteMutation = useMutation({
     mutationFn: () => deleteBotDashboard(botId),
     onSuccess: async () => {
@@ -253,6 +272,7 @@ export function BotDashboardPanel({
     confirmMutation.isPending ||
     metricsMutation.isPending ||
     decisionsMutation.isPending ||
+    resolveDecisionMutation.isPending ||
     deleteMutation.isPending ||
     restoreMutation.isPending ||
     revokeMutation.isPending;
@@ -556,9 +576,25 @@ export function BotDashboardPanel({
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-medium text-foreground">{item.title}</span>
-                        <span className="font-mono text-3xs text-muted-foreground">
-                          {item.status}
-                        </span>
+                        {item.status === "open" && !readOnly ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            data-testid={`bot-dashboard-decision-resolve-${item.itemId}`}
+                            aria-label={t("bots.dashboard.decisionResolveNamed", {
+                              title: item.title,
+                            })}
+                            disabled={busy}
+                            onClick={() => resolveDecisionMutation.mutate(item.itemId)}
+                          >
+                            {t("bots.dashboard.decisionResolve")}
+                          </Button>
+                        ) : (
+                          <Chip tone={item.status === "resolved" ? "done" : "idle"}>
+                            {t(DECISION_STATUS_LABELS[item.status])}
+                          </Chip>
+                        )}
                       </div>
                       {item.reason && (
                         <p className="text-2xs text-muted-foreground">{item.reason}</p>
