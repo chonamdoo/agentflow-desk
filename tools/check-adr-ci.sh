@@ -189,6 +189,7 @@ STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "security_fs_cors_repairing"
   "settings_g48_e2e"
   "w8_ux_2b_e2e"
+  "work_board_snapshot_e2e"
 )
 MODEL_MANIFEST_REL="design/model/Cargo.toml"
 MODEL_MANIFEST="$REPO_ROOT/$MODEL_MANIFEST_REL"

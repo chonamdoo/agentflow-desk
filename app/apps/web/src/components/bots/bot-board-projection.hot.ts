@@ -154,19 +154,12 @@ export function applyWorkBoardSnapshot(
   if (snapshot.epoch === current.epoch && snapshot.seq < current.seq) {
     return current;
   }
-  const mergeRows = options?.merge === true && snapshot.epoch === current.epoch;
-  const deduped = new Map<string, WorkBoardRow>();
-  if (mergeRows) {
-    for (let i = 0; i < current.rows.length; i += 1) {
-      const row = current.rows[i];
-      if (row) deduped.set(row.rowId, row);
-    }
+  const rowsById = new Map<string, WorkBoardRow>();
+  if (options?.merge) {
+    for (const row of current.rows) rowsById.set(row.rowId, row);
   }
-  for (let i = 0; i < snapshot.rows.length; i += 1) {
-    const row = snapshot.rows[i];
-    if (row) deduped.set(row.rowId, row);
-  }
-  const sortedRows = sortRowsDesc(Array.from(deduped.values()));
+  for (const row of snapshot.rows) rowsById.set(row.rowId, row);
+  const sortedRows = sortRowsDesc(Array.from(rowsById.values()));
   const bots = Array.isArray(snapshot.bots) ? snapshot.bots.slice() : current.bots.slice();
   getRowIndexMap(sortedRows);
   getBotIndexMap(bots);

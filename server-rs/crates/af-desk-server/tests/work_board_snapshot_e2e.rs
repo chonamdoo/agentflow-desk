@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -174,6 +174,15 @@ fn object_keys(v: &Value) -> BTreeSet<String> {
         .collect()
 }
 
+fn row_ids(snap: &Value) -> Vec<String> {
+    snap["rows"]
+        .as_array()
+        .expect("rows array")
+        .iter()
+        .map(|row| row["rowId"].as_str().expect("rowId").to_string())
+        .collect()
+}
+
 fn load_shared_fixture() -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../design/fixtures/work-board/snapshot-v1.json");
@@ -306,7 +315,7 @@ fn insert_sealed_deliverable(db: &DeskDb, deliverable_id: &str, run_id: &str, bo
 }
 
 #[tokio::test]
-async fn work_board_snapshot_contract_default_compat_auth_and_restart_epoch() {
+async fn work_board_snapshot_matches_contract_and_keeps_default_view_and_refusal() {
     let fixture = load_shared_fixture();
     let fx = Harness::start("contract").await;
 
@@ -389,20 +398,19 @@ async fn work_board_snapshot_contract_default_compat_auth_and_restart_epoch() {
     );
     fx.db().archive_bot(&archived_id).expect("archive bot");
 
-    let (st_unauth_def, _) = send_with_auth(fx.port, "GET", "/api/bots/board", None, None).await;
-    let (st_unauth_snap, _) =
-        send_with_auth(fx.port, "GET", "/api/bots/board?view=snapshot", None, None).await;
-    let (st_bad_snap, _) = send_with_auth(
-        fx.port,
-        "GET",
-        "/api/bots/board?view=snapshot",
-        Some("bad-token"),
-        None,
-    )
-    .await;
-    assert_eq!(st_unauth_def, StatusCode::UNAUTHORIZED);
-    assert_eq!(st_unauth_snap, st_unauth_def);
-    assert_eq!(st_bad_snap, st_unauth_def);
+    for bearer in [None, Some("bad-token")] {
+        let refused_default = send_with_auth(fx.port, "GET", "/api/bots/board", bearer, None).await;
+        let refused_snapshot = send_with_auth(
+            fx.port,
+            "GET",
+            "/api/bots/board?view=snapshot",
+            bearer,
+            None,
+        )
+        .await;
+        assert_eq!(refused_default.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(refused_snapshot, refused_default);
+    }
 
     let (st, default_body) = send(fx.port, "GET", "/api/bots/board", None).await;
     assert_eq!(st, StatusCode::OK, "{default_body}");
@@ -410,61 +418,36 @@ async fn work_board_snapshot_contract_default_compat_auth_and_restart_epoch() {
         object_keys(&default_body),
         object_keys(&json!({ "items": [], "bots": [], "approvals": [] }))
     );
-    assert!(
-        default_body["bots"]
-            .as_array()
-            .is_some_and(|b| b.len() == 1)
-    );
-    assert!(default_body["bots"][0]["effectiveWriteScope"].is_object());
+    let (st, bot_list) = send(fx.port, "GET", "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK, "{bot_list}");
+    assert_eq!(bot_list["bots"].as_array().map(Vec::len), Some(1));
+    assert_eq!(default_body["bots"], bot_list["bots"]);
+    assert_eq!(default_body["items"], bot_list["bots"]);
+    assert_eq!(default_body["approvals"], json!([]));
 
     let (st, bad_view) = send(fx.port, "GET", "/api/bots/board?view=bogus", None).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_view}");
     assert_eq!(bad_view["error"]["code"], "invalid_view");
 
-    let (st, bad_bucket) = send(
-        fx.port,
-        "GET",
-        "/api/bots/board?view=snapshot&bucket=bogus",
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_bucket}");
-    assert_eq!(bad_bucket["error"]["code"], "invalid_bucket");
-
-    let (st, bad_limit) = send(
-        fx.port,
-        "GET",
-        "/api/bots/board?view=snapshot&limit=0",
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_limit}");
-    assert_eq!(bad_limit["error"]["code"], "invalid_limit");
-
-    let (st, bad_cursor) = send(
-        fx.port,
-        "GET",
-        "/api/bots/board?view=snapshot&cursor=bad",
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_cursor}");
-    assert_eq!(bad_cursor["error"]["code"], "invalid_cursor");
-
-    let (st, neg_cursor) = send(
-        fx.port,
-        "GET",
-        "/api/bots/board?view=snapshot&cursor=-1:bot:run-digest",
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{neg_cursor}");
-    assert_eq!(neg_cursor["error"]["code"], "invalid_cursor");
+    for (param, code) in [
+        ("bucket=bogus", "invalid_bucket"),
+        ("limit=0", "invalid_limit"),
+        ("limit=201", "invalid_limit"),
+        ("limit=abc", "invalid_limit"),
+        ("cursor=bad", "invalid_cursor"),
+        ("cursor=4000:bot:run-digest", "invalid_cursor"),
+        ("cursor=4000:5000:", "invalid_cursor"),
+    ] {
+        let uri = format!("/api/bots/board?view=snapshot&{param}");
+        let (st, body) = send(fx.port, "GET", &uri, None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{param}: {body}");
+        assert_eq!(body["error"]["code"], code, "{param}");
+    }
 
     let (st, snap1) = send(fx.port, "GET", "/api/bots/board?view=snapshot", None).await;
     assert_eq!(st, StatusCode::OK, "{snap1}");
     assert_snapshot_matches_contract(&snap1, &fixture);
-    assert_eq!(snap1["epoch"], 1);
+    let first_epoch = snap1["epoch"].as_i64().expect("epoch");
     assert_eq!(snap1["seq"], 1);
     assert_eq!(snap1["workingCount"], 1);
     assert_eq!(snap1["needsYouCount"], 1);
@@ -491,7 +474,7 @@ async fn work_board_snapshot_contract_default_compat_auth_and_restart_epoch() {
     .await;
     assert_eq!(st, StatusCode::OK, "{auto_snap}");
     assert_snapshot_matches_contract(&auto_snap, &fixture);
-    assert_eq!(auto_snap["epoch"], 1);
+    assert_eq!(auto_snap["epoch"], first_epoch);
     assert_eq!(auto_snap["seq"], 2);
     assert_eq!(auto_snap["rows"].as_array().expect("rows").len(), 0);
 
@@ -513,13 +496,12 @@ async fn work_board_snapshot_contract_default_compat_auth_and_restart_epoch() {
     .await;
     assert_eq!(st, StatusCode::OK, "{paused_snap}");
     assert_snapshot_matches_contract(&paused_snap, &fixture);
-    let paused_rows = paused_snap["rows"].as_array().expect("paused rows");
-    assert_eq!(paused_rows.len(), 1);
-    assert_eq!(paused_rows[0]["rowId"], "bot:run-plain");
+    assert_eq!(row_ids(&paused_snap), ["bot:run-plain", "bot:run-sealed"]);
     assert_eq!(
-        paused_rows[0]["stopReason"],
+        paused_snap["rows"][0]["stopReason"],
         json!({ "kind": "human_hold", "mode": "paused" })
     );
+    assert!(paused_snap["rows"][1]["stopReason"].is_null());
 
     fx.db()
         .with_conn(|conn| {
@@ -547,41 +529,75 @@ async fn work_board_snapshot_contract_default_compat_auth_and_restart_epoch() {
     assert_eq!(estop_rows.len(), 1);
     assert_eq!(estop_rows[0]["stopReason"]["kind"], "estop");
 
-    let fx2 = fx.restart("contract-restarted").await;
-    let (st, snap_after_restart) =
-        send(fx2.port, "GET", "/api/bots/board?view=snapshot", None).await;
-    assert_eq!(st, StatusCode::OK, "{snap_after_restart}");
-    assert_snapshot_matches_contract(&snap_after_restart, &fixture);
-    assert_eq!(snap_after_restart["epoch"], 2);
-    assert_eq!(snap_after_restart["seq"], 1);
+    let (st, default_after) = send(fx.port, "GET", "/api/bots/board", None).await;
+    assert_eq!(st, StatusCode::OK, "{default_after}");
+    assert_eq!(
+        object_keys(&default_after["bots"][0]),
+        object_keys(&default_body["bots"][0])
+    );
+    fx.stop();
+}
 
-    let stored_epoch: String = fx2
-        .db()
-        .with_conn(|conn| {
-            let v: String = conn.query_row(
-                "SELECT value FROM desk_flags WHERE key = 'work_board_epoch' LIMIT 1",
-                [],
-                |r| r.get(0),
-            )?;
-            Ok(v)
-        })
-        .expect("read stored epoch");
-    assert_eq!(stored_epoch, "2");
+async fn snapshot_epoch(port: u16) -> i64 {
+    let (st, snap) = send(port, "GET", "/api/bots/board?view=snapshot", None).await;
+    assert_eq!(st, StatusCode::OK, "{snap}");
+    assert_eq!(snap["seq"], 1);
+    snap["epoch"].as_i64().expect("epoch")
+}
 
-    fx2.db()
-        .with_conn(|conn| {
-            conn.execute(
-                "UPDATE desk_flags SET value = 'corrupt' WHERE key = 'work_board_epoch'",
-                [],
-            )?;
-            Ok(())
+fn store_epoch(db: &DeskDb, epoch: i64) {
+    db.set_policy_flag("work_board_epoch", &epoch.to_string())
+        .expect("store epoch");
+}
+
+#[tokio::test]
+async fn work_board_epoch_never_goes_back_across_restart_clock_rollback_or_restored_database() {
+    let fx = Harness::start("epoch").await;
+    let first = snapshot_epoch(fx.port).await;
+
+    let fx = fx.restart("epoch-restarted").await;
+    let restarted = snapshot_epoch(fx.port).await;
+    assert!(restarted > first, "{restarted} <= {first}");
+
+    let ahead_of_clock = restarted + 86_400_000;
+    store_epoch(fx.db(), ahead_of_clock);
+    let fx = fx.restart("epoch-clock-rollback").await;
+    assert_eq!(snapshot_epoch(fx.port).await, ahead_of_clock + 1);
+
+    store_epoch(fx.db(), first - 1);
+    let fx = fx.restart("epoch-restored-database").await;
+    let restored = snapshot_epoch(fx.port).await;
+    assert!(restored > restarted, "{restored} <= {restarted}");
+    fx.stop();
+}
+
+#[tokio::test]
+async fn work_board_seq_is_unique_and_ordered_for_concurrent_requests() {
+    let fx = Harness::start("seq").await;
+    let port = fx.port;
+    let requests: Vec<_> = (0..16)
+        .map(|_| {
+            tokio::spawn(
+                async move { send(port, "GET", "/api/bots/board?view=snapshot", None).await },
+            )
         })
-        .expect("corrupt epoch");
-    let fx3 = fx2.restart("contract-corrupt-epoch").await;
-    let (st, corrupt_resp) = send(fx3.port, "GET", "/api/bots/board?view=snapshot", None).await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{corrupt_resp}");
-    assert_eq!(corrupt_resp["error"]["code"], "invalid_work_board_epoch");
-    fx3.stop();
+        .collect();
+    let mut stamps = Vec::new();
+    for request in requests {
+        let (st, snap) = request.await.expect("join");
+        assert_eq!(st, StatusCode::OK, "{snap}");
+        stamps.push((
+            snap["seq"].as_i64().expect("seq"),
+            snap["asOf"].as_i64().expect("asOf"),
+            snap["epoch"].as_i64().expect("epoch"),
+        ));
+    }
+    stamps.sort_unstable();
+    let seqs: Vec<i64> = stamps.iter().map(|stamp| stamp.0).collect();
+    assert_eq!(seqs, (1..=16).collect::<Vec<i64>>());
+    assert!(stamps.windows(2).all(|pair| pair[0].1 <= pair[1].1));
+    assert!(stamps.iter().all(|stamp| stamp.2 == stamps[0].2));
+    fx.stop();
 }
 
 #[tokio::test]
@@ -626,44 +642,68 @@ async fn work_board_snapshot_paging_handles_ties_and_live_updates_without_loss_o
     assert_eq!(p1_rows[0]["rowId"], "bot:r-5");
     assert_eq!(p1_rows[1]["rowId"], "bot:r-4");
     let c1 = p1["nextCursor"].as_str().expect("cursor 1").to_string();
-    assert_eq!(c1, "4000:bot:r-4");
 
     fx.db()
         .with_conn(|conn| {
             conn.execute(
-                "UPDATE bot_runs SET updated_at = 9000, state = 'DONE' WHERE run_id = 'r-5'",
-                [],
+                "UPDATE bot_runs SET updated_at = ?1, state = 'FAILED' WHERE run_id IN ('r-5', 'r-1')",
+                params![af_desk_db::write::now_millis()],
             )?;
             Ok(())
         })
-        .expect("update page 1 row");
+        .expect("update one served and one unserved row");
 
     let p2_uri = format!("/api/bots/board?view=snapshot&limit=2&cursor={c1}");
     let (st, p2) = send(fx.port, "GET", &p2_uri, None).await;
     assert_eq!(st, StatusCode::OK, "{p2}");
     assert_snapshot_matches_contract(&p2, &fixture);
     assert_eq!(p2["seq"], 2);
-    let p2_rows = p2["rows"].as_array().expect("p2 rows");
-    assert_eq!(p2_rows.len(), 2);
-    assert_eq!(p2_rows[0]["rowId"], "bot:r-3");
-    assert_eq!(p2_rows[1]["rowId"], "bot:r-2");
-    let c2 = p2["nextCursor"].as_str().expect("cursor 2").to_string();
+    assert_eq!(row_ids(&p2), ["bot:r-5", "bot:r-1", "bot:r-3", "bot:r-2"]);
+    assert_eq!(p2["rows"][0]["botRunState"], "FAILED");
+    assert_eq!(p2["rows"][1]["botRunState"], "FAILED");
+    assert!(p2["nextCursor"].is_null());
 
-    let p3_uri = format!("/api/bots/board?view=snapshot&limit=2&cursor={c2}");
-    let (st, p3) = send(fx.port, "GET", &p3_uri, None).await;
-    assert_eq!(st, StatusCode::OK, "{p3}");
-    assert_snapshot_matches_contract(&p3, &fixture);
-    assert_eq!(p3["seq"], 3);
-    let p3_rows = p3["rows"].as_array().expect("p3 rows");
-    assert_eq!(p3_rows.len(), 1);
-    assert_eq!(p3_rows[0]["rowId"], "bot:r-1");
-    assert!(p3["nextCursor"].is_null());
-
-    let mut seen = HashSet::new();
-    for row in p1_rows.iter().chain(p2_rows.iter()).chain(p3_rows.iter()) {
-        let rid = row["rowId"].as_str().expect("rowId");
-        assert!(seen.insert(rid.to_string()), "duplicate rowId {rid}");
+    let mut merged: BTreeMap<String, Value> = BTreeMap::new();
+    for row in p1_rows
+        .iter()
+        .chain(p2["rows"].as_array().expect("p2 rows"))
+    {
+        merged.insert(
+            row["rowId"].as_str().expect("rowId").to_string(),
+            row.clone(),
+        );
     }
-    assert_eq!(seen.len(), 5);
+    let (st, fresh) = send(fx.port, "GET", "/api/bots/board?view=snapshot", None).await;
+    assert_eq!(st, StatusCode::OK, "{fresh}");
+    let fresh: BTreeMap<String, Value> = fresh["rows"]
+        .as_array()
+        .expect("fresh rows")
+        .iter()
+        .map(|row| {
+            (
+                row["rowId"].as_str().expect("rowId").to_string(),
+                row.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(merged.len(), 5);
+    assert_eq!(merged, fresh);
+
+    let mut served = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        let uri = format!("/api/bots/board?view=snapshot&limit=2&cursor={cursor}");
+        let (st, page) = send(fx.port, "GET", &uri, None).await;
+        assert_eq!(st, StatusCode::OK, "{page}");
+        served.extend(row_ids(&page));
+        match page["nextCursor"].as_str() {
+            Some(next) => cursor = next.to_string(),
+            None => break,
+        }
+    }
+    assert_eq!(
+        served,
+        ["bot:r-5", "bot:r-1", "bot:r-4", "bot:r-3", "bot:r-2"]
+    );
     fx.stop();
 }

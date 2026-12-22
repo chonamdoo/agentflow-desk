@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 let server: E2eServer;
@@ -24,33 +24,28 @@ test.beforeEach(async ({ page }) => {
   expect(res.status()).toBeLessThan(300);
 });
 
+async function createBot(page: Page, displayName: string, slug: string): Promise<string> {
+  const res = await page.request.post(`${server.url}/api/bots`, {
+    headers: auth(),
+    data: { displayName, slug, role: "researcher", agentHarness: "claude", model: "offline-model" },
+  });
+  expect(res.status()).toBe(201);
+  return ((await res.json()) as { bot: { botId: string } }).bot.botId;
+}
+
+async function createRun(page: Page, botId: string, runId: string, state: string): Promise<void> {
+  const res = await page.request.post(`${server.url}/api/bots/${botId}/runs`, {
+    headers: auth(),
+    data: { runId, domain: "custom", state },
+  });
+  expect(res.status(), await res.text()).toBe(201);
+}
+
 test("work board collapsible panel shows a created bot run and persists after reload", async ({
   page,
 }) => {
-  const botRes = await page.request.fetch(`${server.url}/api/bots`, {
-    method: "POST",
-    headers: auth(),
-    data: {
-      displayName: "Work Board Bot",
-      slug: "work-board-bot",
-      role: "researcher",
-      agentHarness: "claude",
-      model: "offline-model",
-    },
-  });
-  expect(botRes.status()).toBe(201);
-  const botId = ((await botRes.json()) as { bot: { botId: string } }).bot.botId;
-
-  const runRes = await page.request.fetch(`${server.url}/api/bots/${botId}/runs`, {
-    method: "POST",
-    headers: auth(),
-    data: {
-      runId: "wb-e2e-run-1",
-      domain: "custom",
-      state: "RUNNING",
-    },
-  });
-  expect(runRes.status()).toBe(201);
+  const botId = await createBot(page, "Work Board Bot", "work-board-bot");
+  await createRun(page, botId, "wb-e2e-run-1", "RUNNING");
 
   const defaultRes = await page.request.fetch(`${server.url}/api/bots/board`, {
     headers: auth(),
@@ -83,4 +78,57 @@ test("work board collapsible panel shows a created bot run and persists after re
   await expect(toggleAfterReload).toContainText("진행 중 1");
   await toggleAfterReload.click();
   await expect(page.getByTestId("work-board-row-bot:wb-e2e-run-1")).toBeVisible();
+});
+
+test("work board retries a failed load, pages without duplicates and fits both themes", async ({
+  page,
+}, testInfo) => {
+  const botId = await createBot(page, "Paging Bot", "paging-bot");
+  for (let index = 0; index < 55; index += 1) {
+    await createRun(page, botId, `wb-page-${index}`, "RUNNING");
+  }
+
+  const snapshotUrl = "**/api/bots/board?view=snapshot*";
+  await page.route(snapshotUrl, (route) => route.abort());
+  await page.goto(`${server.url}/bots`);
+  await page.getByTestId("work-board-toggle").click();
+  await expect(page.getByTestId("work-board-error")).toBeVisible();
+  await page.unroute(snapshotUrl);
+  await page.getByTestId("work-board-retry").click();
+  await expect(page.getByTestId("work-board-error")).toHaveCount(0);
+
+  const rows = page.locator('[data-testid^="work-board-row-bot:"]');
+  await expect(rows).toHaveCount(50);
+  await expect(page.getByTestId("work-board-row-bot:wb-page-0")).toHaveCount(0);
+  await page.getByTestId("work-board-load-more").click();
+  await expect(page.getByTestId("work-board-row-bot:wb-page-0")).toBeVisible();
+  await expect(page.getByTestId("work-board-load-more")).toHaveCount(0);
+  const ids = await rows.evaluateAll((els) => els.map((el) => el.getAttribute("data-testid")));
+  expect(new Set(ids).size).toBe(ids.length);
+  expect(ids.filter((id) => id?.includes("wb-page-"))).toHaveLength(55);
+
+  await createRun(page, botId, "wb-live", "RUNNING");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByTestId("work-board-row-bot:wb-live")).toBeVisible();
+  await expect(page.getByTestId("work-board-row-bot:wb-page-0")).toBeVisible();
+
+  for (const theme of ["light", "dark"]) {
+    await page.evaluate((mode) => {
+      document.documentElement.dataset.theme = mode;
+      document.documentElement.classList.toggle("dark", mode === "dark");
+    }, theme);
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      const panel = page.getByTestId("work-board-panel");
+      await expect(panel).toBeVisible();
+      const overflow = await panel.evaluate((el) => ({
+        panel: el.scrollWidth - el.clientWidth,
+        page: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      }));
+      expect(overflow.panel).toBeLessThanOrEqual(1);
+      expect(overflow.page).toBeLessThanOrEqual(1);
+      await page.getByTestId("bots-content-scroll").evaluate((el) => el.scrollTo({ top: 0 }));
+      await page.screenshot({ path: testInfo.outputPath(`work-board-${theme}-${width}.png`) });
+    }
+  }
 });

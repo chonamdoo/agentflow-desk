@@ -136,17 +136,27 @@ describe("work board projection merge and panel", () => {
     );
     expect(freshPage1.rows.map((r) => r.rowId)).toEqual(["bot:r-1"]);
 
-    const nextEpoch = applyWorkBoardSnapshot(
+    const pageAfterRestart = applyWorkBoardSnapshot(
       merged,
       makeSnapshot({
         epoch: 2,
         seq: 1,
-        rows: [makeBotRow({ rowId: "bot:r-new", runId: "r-new", updatedAt: 9000 })],
+        rows: [makeBotRow({ rowId: "bot:r-0", runId: "r-0", updatedAt: 500 })],
         nextCursor: null,
       }),
       { merge: true },
     );
-    expect(nextEpoch.rows.map((r) => r.rowId)).toEqual(["bot:r-new"]);
+    expect(pageAfterRestart.rows.map((r) => r.rowId)).toEqual([
+      "bot:r-3",
+      "bot:r-2",
+      "bot:r-1",
+      "bot:r-0",
+    ]);
+    const lateResponseFromOldEpoch = applyWorkBoardSnapshot(
+      pageAfterRestart,
+      makeSnapshot({ epoch: 1, seq: 99, rows: [] }),
+    );
+    expect(lateResponseFromOldEpoch).toBe(pageAfterRestart);
   });
 
   it("renders shared fixture without read/unread indicator even if unread is true", () => {
@@ -163,6 +173,27 @@ describe("work board projection merge and panel", () => {
     const rowEl = screen.getByTestId("work-board-row-bot:run-2");
     expect(rowEl.textContent).toContain("Daily Digest");
     expect(rowEl.querySelector("span.rounded-full")).toBeNull();
+  });
+
+  it("shows the completion mark only on runs with a sealed deliverable", () => {
+    const projection = applyWorkBoardSnapshot(
+      createEmptyWorkBoardProjection(),
+      makeSnapshot({
+        rows: [
+          makeBotRow({ rowId: "bot:open", runId: "open" }),
+          makeBotRow({
+            rowId: "bot:sealed",
+            runId: "sealed",
+            bucket: "closed",
+            botRunState: "DONE",
+            deliverableSealed: true,
+          }),
+        ],
+      }),
+    );
+    render(<WorkBoardPanel projection={projection} />);
+    expect(screen.getByTestId("work-board-row-bot:open").querySelector("svg")).toBeNull();
+    expect(screen.getByTestId("work-board-row-bot:sealed").querySelector("svg")).toBeTruthy();
   });
 
   it("toggles collapsible area and handles loading, empty, error, retry, and load more states", () => {
@@ -314,6 +345,45 @@ describe("work board projection merge and panel", () => {
     await waitFor(() => {
       expect(screen.queryByTestId("work-board-row-bot:r-2")).toBeNull();
     });
+    expect(urls[4]).not.toContain("cursor=");
     expect(screen.getByTestId("work-board-row-bot:r-1")).toBeTruthy();
+  });
+
+  it("keeps the requested pages when a live refresh overtakes a pending page load", async () => {
+    const allRows = Array.from({ length: 60 }, (_, index) =>
+      makeBotRow({ rowId: `bot:r-${index}`, runId: `r-${index}`, updatedAt: 1000 - index }),
+    );
+    let seq = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const query = new URL(String(input), "http://localhost").searchParams;
+      if (query.has("cursor")) return new Promise<Response>(() => undefined);
+      seq += 1;
+      const limit = Number(query.get("limit"));
+      return Promise.resolve(
+        new Response(
+          JSON.stringify(
+            makeSnapshot({
+              seq,
+              rows: allRows.slice(0, limit),
+              nextCursor: limit < allRows.length ? "951:5000:bot:r-49" : null,
+            }),
+          ),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    });
+
+    render(<HookHarness />);
+    await waitFor(() => {
+      expect(screen.getByTestId("work-board-row-bot:r-49")).toBeTruthy();
+    });
+    expect(screen.queryByTestId("work-board-row-bot:r-50")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("work-board-load-more"));
+    fireEvent.click(screen.getByTestId("trigger-refresh"));
+    await waitFor(() => {
+      expect(screen.getByTestId("work-board-row-bot:r-59")).toBeTruthy();
+    });
+    expect(screen.queryByTestId("work-board-load-more")).toBeNull();
   });
 });

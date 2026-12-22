@@ -1,400 +1,309 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
 
-use rusqlite::types::ValueRef;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
-use crate::write::{now_millis, with_write_tx};
+use crate::read_bots::parse_json_str;
+use crate::write::now_millis;
 use crate::write_bots::{estop_epoch_on_conn, is_estop_on_conn};
 
-pub const DEFAULT_WORK_BOARD_LIMIT: usize = 50;
-pub const MAX_WORK_BOARD_LIMIT: usize = 200;
-pub const WORK_BOARD_EPOCH_KEY: &str = "work_board_epoch";
+const DEFAULT_LIMIT: usize = 50;
+const MAX_LIMIT: usize = 200;
+const EPOCH_KEY: &str = "work_board_epoch";
 
-pub struct WorkBoardQuery<'a> {
-    pub bot_id: Option<&'a str>,
-    pub bucket: Option<&'a str>,
-    pub search: Option<&'a str>,
-    pub cursor: Option<&'a str>,
-    pub limit: usize,
-    pub epoch: i64,
-    pub seq: i64,
-    pub as_of: i64,
+struct WorkBoardCursor {
+    updated_at: i64,
+    issued_as_of: i64,
+    row_id: String,
 }
 
-pub fn parse_work_board_bucket(raw: &str) -> Result<&'static str, DbError> {
-    match raw {
-        "needs_you" => Ok("needs_you"),
-        "in_progress" => Ok("in_progress"),
-        "planned" => Ok("planned"),
-        "closed" => Ok("closed"),
-        "automations" => Ok("automations"),
-        _ => Err(DbError::InvalidInput {
-            code: "invalid_bucket",
-            message: format!("Unknown work board bucket: {raw}"),
-        }),
+impl WorkBoardCursor {
+    fn parse(raw: &str) -> Option<Self> {
+        let mut parts = raw.splitn(3, ':');
+        let updated_at = parts.next()?.parse().ok()?;
+        let issued_as_of = parts.next()?.parse().ok()?;
+        let row_id = parts.next().filter(|id| !id.is_empty())?.to_string();
+        Some(Self {
+            updated_at,
+            issued_as_of,
+            row_id,
+        })
+    }
+
+    fn is_before(&self, updated_at: i64, row_id: &str) -> bool {
+        (updated_at, row_id) < (self.updated_at, self.row_id.as_str())
     }
 }
 
-pub fn parse_work_board_limit(raw: Option<&str>) -> Result<usize, DbError> {
-    let Some(raw) = raw else {
-        return Ok(DEFAULT_WORK_BOARD_LIMIT);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(DbError::InvalidInput {
-            code: "invalid_limit",
-            message: format!("limit must be an integer between 1 and {MAX_WORK_BOARD_LIMIT}"),
-        });
-    }
-    let parsed = trimmed
-        .parse::<usize>()
-        .map_err(|_| DbError::InvalidInput {
-            code: "invalid_limit",
-            message: format!("limit must be an integer between 1 and {MAX_WORK_BOARD_LIMIT}"),
-        })?;
-    if !(1..=MAX_WORK_BOARD_LIMIT).contains(&parsed) {
-        return Err(DbError::InvalidInput {
-            code: "invalid_limit",
-            message: format!("limit must be an integer between 1 and {MAX_WORK_BOARD_LIMIT}"),
-        });
-    }
-    Ok(parsed)
+pub struct WorkBoardQuery {
+    bot_id: Option<String>,
+    bucket: Option<String>,
+    search: Option<String>,
+    cursor: Option<WorkBoardCursor>,
+    limit: usize,
 }
 
-pub fn parse_work_board_cursor(raw: &str) -> Result<(i64, String), DbError> {
-    let Some((ts_raw, row_id)) = raw.split_once(':') else {
-        return Err(DbError::InvalidInput {
-            code: "invalid_cursor",
-            message: "cursor must be formatted as <updatedAt>:<rowId>".to_string(),
-        });
-    };
-    if ts_raw.is_empty() || !ts_raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(DbError::InvalidInput {
-            code: "invalid_cursor",
-            message: "cursor timestamp must be a non-negative integer".to_string(),
-        });
-    }
-    let updated_at = ts_raw.parse::<i64>().map_err(|_| DbError::InvalidInput {
-        code: "invalid_cursor",
-        message: "cursor timestamp must be a non-negative integer".to_string(),
-    })?;
-    if row_id.is_empty() || row_id.trim() != row_id {
-        return Err(DbError::InvalidInput {
-            code: "invalid_cursor",
-            message: "cursor rowId must be a non-empty string".to_string(),
-        });
-    }
-    Ok((updated_at, row_id.to_string()))
+fn invalid(code: &'static str, message: String) -> DbError {
+    DbError::InvalidInput { code, message }
 }
 
-fn format_work_board_cursor(updated_at: i64, row_id: &str) -> String {
-    format!("{updated_at}:{row_id}")
+impl WorkBoardQuery {
+    pub fn from_params(params: &BTreeMap<String, String>) -> Result<Self, DbError> {
+        let text = |key: &str| {
+            params
+                .get(key)
+                .map(|raw| raw.trim())
+                .filter(|raw| !raw.is_empty())
+        };
+        let bucket = text("bucket").map(ToString::to_string);
+        if let Some(raw) = bucket.as_deref()
+            && !matches!(
+                raw,
+                "needs_you" | "in_progress" | "planned" | "closed" | "automations"
+            )
+        {
+            return Err(invalid(
+                "invalid_bucket",
+                format!("Unknown work board bucket: {raw}"),
+            ));
+        }
+        let limit = match params.get("limit") {
+            None => DEFAULT_LIMIT,
+            Some(raw) => raw
+                .parse()
+                .ok()
+                .filter(|limit| (1..=MAX_LIMIT).contains(limit))
+                .ok_or_else(|| {
+                    invalid(
+                        "invalid_limit",
+                        format!("limit must be an integer between 1 and {MAX_LIMIT}"),
+                    )
+                })?,
+        };
+        let cursor = text("cursor")
+            .map(|raw| {
+                WorkBoardCursor::parse(raw).ok_or_else(|| {
+                    invalid(
+                        "invalid_cursor",
+                        "cursor must be a nextCursor value from this endpoint".to_string(),
+                    )
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            bot_id: text("botId").map(ToString::to_string),
+            bucket,
+            search: text("search").map(str::to_lowercase),
+            cursor,
+            limit,
+        })
+    }
 }
 
-fn bucket_for_bot_run_state(state: &str) -> &'static str {
+fn bucket_for_run_state(state: &str) -> &'static str {
     match state {
         "WAITING_APPROVAL" | "WAITING_HUMAN_WALL" | "AWAITING_SIGNOFF" | "NEEDS_YOU" => "needs_you",
         "PRECHECK" | "RUNNING" | "VERIFYING" | "WAITING_DELEGATION" => "in_progress",
-        "QUEUED" => "planned",
         "DONE" | "FAILED" | "CANCELLED" | "ESTOPPED" | "QUIET_SKIP" => "closed",
         _ => "planned",
     }
 }
 
-fn is_active_working_bot_run_state(state: &str) -> bool {
-    matches!(
-        state,
-        "PRECHECK" | "RUNNING" | "VERIFYING" | "WAITING_DELEGATION"
-    )
-}
-
-fn resolve_work_board_title(
-    routine_title: Option<&str>,
-    display_name: &str,
-    bot_id: &str,
-) -> String {
-    if let Some(title) = routine_title.map(str::trim).filter(|s| !s.is_empty()) {
-        return title.to_string();
-    }
-    let name = display_name.trim();
-    if !name.is_empty() {
-        return name.to_string();
-    }
-    bot_id.to_string()
-}
-
-fn resolve_stop_reason(
-    run_state: &str,
-    bucket: &str,
-    bot_state: &str,
-    estop_active: bool,
-    estop_epoch: i64,
-) -> Option<Value> {
-    if run_state == "ESTOPPED" || (bucket != "closed" && (estop_active || bot_state == "estopped"))
-    {
-        return Some(json!({
-            "kind": "estop",
-            "estopEpoch": estop_epoch.max(0),
-        }));
-    }
-    if bucket != "closed" && bot_state == "paused" {
-        return Some(json!({
-            "kind": "human_hold",
-            "mode": "paused",
-        }));
-    }
-    None
-}
-
-struct BotSummaryAcc {
+struct BotSummary {
     display_name: String,
     state: String,
     working_count: i64,
     needs_you_count: i64,
 }
 
+fn stop_reason(run_state: &str, bucket: &str, bot_state: &str, estop: bool, epoch: i64) -> Value {
+    let open = bucket != "closed";
+    if run_state == "ESTOPPED" || (open && (estop || bot_state == "estopped")) {
+        json!({ "kind": "estop", "estopEpoch": epoch.max(0) })
+    } else if open && bot_state == "paused" {
+        json!({ "kind": "human_hold", "mode": "paused" })
+    } else {
+        Value::Null
+    }
+}
+
 impl DeskDb {
-    pub fn bump_work_board_epoch(&self) -> Result<i64, DbError> {
-        let now = now_millis().max(0);
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let stored: Option<String> = tx
-                    .query_row(
-                        "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
-                        params![WORK_BOARD_EPOCH_KEY],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let next = match stored {
-                    None => 1i64,
-                    Some(raw) => {
-                        let parsed = raw
-                            .trim()
-                            .parse::<i64>()
-                            .ok()
-                            .filter(|v| *v >= 1)
-                            .ok_or_else(|| DbError::InvalidInput {
-                                code: "invalid_work_board_epoch",
-                                message: "Stored work board epoch must be a positive integer"
-                                    .to_string(),
-                            })?;
-                        parsed.checked_add(1).ok_or_else(|| DbError::InvalidInput {
-                            code: "invalid_work_board_epoch",
-                            message: "Stored work board epoch overflowed".to_string(),
-                        })?
-                    }
-                };
-                tx.execute(
-                    "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                    params![WORK_BOARD_EPOCH_KEY, next.to_string(), now],
-                )?;
-                Ok(next)
-            })
+    pub fn advance_work_board_epoch(&self) -> Result<i64, DbError> {
+        let now = now_millis();
+        self.with_write_tx(|tx| {
+            Ok(tx.query_row(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET \
+                   value = MAX(CAST(value AS INTEGER) + 1, CAST(excluded.value AS INTEGER)), \
+                   updated_at = excluded.updated_at \
+                 RETURNING CAST(value AS INTEGER)",
+                params![EPOCH_KEY, now],
+                |r| r.get(0),
+            )?)
         })
     }
 
-    pub fn get_work_board_snapshot(&self, query: &WorkBoardQuery<'_>) -> Result<Value, DbError> {
-        if !(1..=MAX_WORK_BOARD_LIMIT).contains(&query.limit) {
-            return Err(DbError::InvalidInput {
-                code: "invalid_limit",
-                message: format!("limit must be an integer between 1 and {MAX_WORK_BOARD_LIMIT}"),
-            });
-        }
-        if query.epoch < 0 || query.seq < 0 || query.as_of < 0 {
-            return Err(DbError::InvalidInput {
-                code: "invalid_snapshot_clock",
-                message: "snapshot epoch, seq, and asOf must be non-negative".to_string(),
-            });
-        }
-        let bucket_filter = match query.bucket {
-            Some(raw) => Some(parse_work_board_bucket(raw)?),
-            None => None,
-        };
-        let cursor_filter = match query.cursor {
-            Some(raw) => Some(parse_work_board_cursor(raw)?),
-            None => None,
-        };
-        let bot_filter = query.bot_id.map(str::trim).filter(|s| !s.is_empty());
-        let search_filter = query
-            .search
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_lowercase);
-
+    pub fn work_board_snapshot(
+        &self,
+        query: &WorkBoardQuery,
+        epoch: i64,
+        seq: &AtomicI64,
+    ) -> Result<Value, DbError> {
         self.with_conn(|conn| {
-            let estop_active = is_estop_on_conn(conn)?;
+            let seq = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let as_of = now_millis();
+            let estop = is_estop_on_conn(conn)?;
             let estop_epoch = estop_epoch_on_conn(conn)?;
 
-            let mut bot_stmt = conn.prepare(
-                "SELECT bot_id, display_name, state FROM bots WHERE state != 'archived' ORDER BY bot_id ASC",
-            )?;
-            let bot_rows = bot_stmt
+            let mut bots: BTreeMap<String, BotSummary> = conn
+                .prepare("SELECT bot_id, display_name, state FROM bots WHERE state != 'archived'")?
                 .query_map([], |r| {
+                    let bot_id: String = r.get(0)?;
+                    let name: String = r.get(1)?;
+                    let display_name = match name.trim() {
+                        "" => bot_id.clone(),
+                        trimmed => trimmed.to_string(),
+                    };
                     Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
+                        bot_id,
+                        BotSummary {
+                            display_name,
+                            state: r.get(2)?,
+                            working_count: 0,
+                            needs_you_count: 0,
+                        },
                     ))
                 })?
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect::<Result<_, _>>()?;
 
-            let mut bot_map: BTreeMap<String, BotSummaryAcc> = BTreeMap::new();
-            for (bot_id, display_name, state) in bot_rows {
-                let resolved_name = if display_name.trim().is_empty() {
-                    bot_id.clone()
-                } else {
-                    display_name.trim().to_string()
-                };
-                bot_map.insert(
-                    bot_id,
-                    BotSummaryAcc {
-                        display_name: resolved_name,
-                        state,
-                        working_count: 0,
-                        needs_you_count: 0,
-                    },
-                );
+            let mut routine_titles: HashMap<(String, String), String> = HashMap::new();
+            let mut titles = conn.prepare(
+                "SELECT bot_id, routine_id, watermark_json FROM bot_watch_cursors \
+                 ORDER BY updated_at ASC, watch_id ASC",
+            )?;
+            let mut title_rows = titles.query([])?;
+            while let Some(row) = title_rows.next()? {
+                let meta = parse_json_str(&row.get::<_, String>(2)?, Value::Null);
+                if let Some(title) = meta
+                    .pointer("/routineMeta/title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                {
+                    routine_titles.insert((row.get(0)?, row.get(1)?), title.to_string());
+                }
             }
 
-            let mut run_stmt = conn.prepare(
-                "SELECT r.run_id, r.bot_id, r.state, r.updated_at, b.display_name, b.state, \
-                 (SELECT json_extract(c.watermark_json, '$.routineMeta.title') \
-                  FROM bot_watch_cursors c \
-                  WHERE c.bot_id = r.bot_id AND c.routine_id = r.routine_id \
-                  ORDER BY c.updated_at DESC \
-                  LIMIT 1), \
-                 EXISTS( \
-                   SELECT 1 FROM bot_deliverables d \
-                   WHERE d.run_id = r.run_id AND d.receipt_state = 'SEALED' \
-                 ) \
-                 FROM bot_runs r \
-                 INNER JOIN bots b ON b.bot_id = r.bot_id \
-                 WHERE b.state != 'archived' \
-                 ORDER BY r.updated_at DESC, ('bot:' || r.run_id) DESC",
+            let sealed_runs: HashSet<String> = conn
+                .prepare("SELECT run_id FROM bot_deliverables WHERE receipt_state = 'SEALED'")?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+
+            let mut working_count = 0i64;
+            let mut needs_you_count = 0i64;
+            let mut rows: Vec<Value> = Vec::new();
+            let mut page_len = 0usize;
+            let mut last_key: Option<(i64, String)> = None;
+            let mut has_more = false;
+
+            let mut runs = conn.prepare(
+                "SELECT run_id, bot_id, routine_id, state, updated_at FROM bot_runs \
+                 ORDER BY updated_at DESC, run_id DESC",
             )?;
-
-            let mut total_working = 0i64;
-            let mut total_needs_you = 0i64;
-            let mut page_candidates: Vec<(i64, String, Value)> = Vec::new();
-            let mut rows_iter = run_stmt.query([])?;
-
-            while let Some(row) = rows_iter.next()? {
-                let run_id: String = row.get(0)?;
+            let mut run_rows = runs.query([])?;
+            while let Some(row) = run_rows.next()? {
                 let bot_id: String = row.get(1)?;
-                let run_state: String = row.get(2)?;
-                let updated_at = row.get::<_, i64>(3)?.max(0);
-                let display_name: String = row.get(4)?;
-                let bot_state: String = row.get(5)?;
-                let routine_title = match row.get_ref(6)? {
-                    ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok().map(ToString::to_string),
-                    _ => None,
+                let Some(bot) = bots.get_mut(&bot_id) else {
+                    continue;
                 };
-                let deliverable_sealed = row.get::<_, i64>(7)? != 0;
-
-                let bucket = bucket_for_bot_run_state(&run_state);
-                let is_working = is_active_working_bot_run_state(&run_state);
-                let is_needs_you = bucket == "needs_you";
-
-                if let Some(acc) = bot_map.get_mut(&bot_id) {
-                    if is_working {
-                        acc.working_count += 1;
-                    }
-                    if is_needs_you {
-                        acc.needs_you_count += 1;
-                    }
+                let run_state: String = row.get(3)?;
+                let bucket = bucket_for_run_state(&run_state);
+                let selected = query.bot_id.as_ref().is_none_or(|id| *id == bot_id);
+                if bucket == "in_progress" {
+                    bot.working_count += 1;
+                    working_count += i64::from(selected);
+                } else if bucket == "needs_you" {
+                    bot.needs_you_count += 1;
+                    needs_you_count += i64::from(selected);
                 }
-
-                if bot_filter.is_some_and(|target| target != bot_id) {
+                if has_more || !selected || query.bucket.as_ref().is_some_and(|b| b != bucket) {
                     continue;
                 }
-                if is_working {
-                    total_working += 1;
-                }
-                if is_needs_you {
-                    total_needs_you += 1;
-                }
 
-                if page_candidates.len() > query.limit {
-                    continue;
-                }
-                if bucket_filter.is_some_and(|target| target != bucket) {
-                    continue;
-                }
+                let run_id: String = row.get(0)?;
                 let row_id = format!("bot:{run_id}");
-                let title = resolve_work_board_title(routine_title.as_deref(), &display_name, &bot_id);
-                if let Some(needle) = search_filter.as_deref()
+                let updated_at: i64 = row.get(4)?;
+                let in_page = query
+                    .cursor
+                    .as_ref()
+                    .is_none_or(|cursor| cursor.is_before(updated_at, &row_id));
+                let changed_since_cursor = query
+                    .cursor
+                    .as_ref()
+                    .is_some_and(|cursor| updated_at >= cursor.issued_as_of);
+                if !in_page && !changed_since_cursor {
+                    continue;
+                }
+
+                let title = row
+                    .get::<_, Option<String>>(2)?
+                    .and_then(|routine_id| routine_titles.get(&(bot_id.clone(), routine_id)))
+                    .unwrap_or(&bot.display_name);
+                if let Some(needle) = query.search.as_deref()
                     && !title.to_lowercase().contains(needle)
                     && !row_id.to_lowercase().contains(needle)
                 {
                     continue;
                 }
-                if let Some((cursor_ts, cursor_row_id)) = cursor_filter.as_ref()
-                    && (updated_at > *cursor_ts
-                        || (updated_at == *cursor_ts && row_id.as_str() >= cursor_row_id.as_str()))
-                {
-                    continue;
+                if in_page {
+                    if page_len == query.limit {
+                        has_more = true;
+                        continue;
+                    }
+                    page_len += 1;
+                    last_key = Some((updated_at, row_id.clone()));
                 }
-
-                let stop_reason = resolve_stop_reason(
-                    &run_state,
-                    bucket,
-                    &bot_state,
-                    estop_active,
-                    estop_epoch,
-                );
-                let row_json = json!({
+                rows.push(json!({
                     "truth": "bot",
                     "rowId": row_id,
                     "bucket": bucket,
                     "botId": bot_id,
                     "runId": run_id,
                     "botRunState": run_state,
-                    "deliverableSealed": deliverable_sealed,
+                    "deliverableSealed": sealed_runs.contains(&run_id),
                     "title": title,
                     "unread": false,
                     "updatedAt": updated_at,
-                    "stopReason": stop_reason,
-                });
-                page_candidates.push((updated_at, row_id, row_json));
+                    "stopReason": stop_reason(&run_state, bucket, &bot.state, estop, estop_epoch),
+                }));
             }
 
-            let has_more = page_candidates.len() > query.limit;
-            if has_more {
-                page_candidates.truncate(query.limit);
-            }
-            let next_cursor = if has_more {
-                page_candidates
-                    .last()
-                    .map(|(ts, rid, _)| format_work_board_cursor(*ts, rid))
-            } else {
-                None
-            };
-            let rows: Vec<Value> = page_candidates.into_iter().map(|(_, _, v)| v).collect();
-
-            let bots: Vec<Value> = bot_map
+            let next_cursor = last_key
+                .filter(|_| has_more)
+                .map(|(updated_at, row_id)| format!("{updated_at}:{as_of}:{row_id}"));
+            let bots: Vec<Value> = bots
                 .into_iter()
-                .map(|(bot_id, acc)| {
+                .map(|(bot_id, bot)| {
                     json!({
                         "botId": bot_id,
-                        "displayName": acc.display_name,
-                        "workingCount": acc.working_count,
-                        "needsYouCount": acc.needs_you_count,
-                        "activeRing": acc.working_count > 0,
-                        "estopped": estop_active || acc.state == "estopped",
+                        "displayName": bot.display_name,
+                        "workingCount": bot.working_count,
+                        "needsYouCount": bot.needs_you_count,
+                        "activeRing": bot.working_count > 0,
+                        "estopped": estop || bot.state == "estopped",
                     })
                 })
                 .collect();
 
             Ok(json!({
                 "kind": "snapshot",
-                "epoch": query.epoch,
-                "seq": query.seq,
-                "asOf": query.as_of,
-                "workingCount": total_working,
-                "needsYouCount": total_needs_you,
+                "epoch": epoch,
+                "seq": seq,
+                "asOf": as_of,
+                "workingCount": working_count,
+                "needsYouCount": needs_you_count,
                 "bots": bots,
                 "rows": rows,
                 "nextCursor": next_cursor,

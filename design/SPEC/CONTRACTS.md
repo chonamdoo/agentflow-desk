@@ -3744,7 +3744,20 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ### 2026-12-22 · #2473 봇 작업 보드 스냅숏 조회(`GET /api/bots/board?view=snapshot`)
 
-소유자 승인(2026-12-22)에 따라 기존 `GET /api/bots/board` 기본 응답(`{ items, bots, approvals }`)은 바이트 호환으로 유지하고, 웹 작업 보드 패널용 `?view=snapshot` 쿼리 모드를 추가한다. 권한 검사는 기본 뷰와 같은 인증 계층(`authorize_request_with_verifiers_and_mode`)을 공유한다. 1차 범위는 보관되지 않은 봇의 `bot_runs` 행(`truth: "bot"`)만 포함하며 `af` 행은 `updatedAt` 출처가 없어 제외한다. 응답은 `app/packages/contracts/src/p5-board.ts`의 `WorkBoardSnapshotSchema`(`strictObject`)를 따르고, `title`은 `bot_watch_cursors`의 `routineMeta.title` 우선·없으면 봇 `display_name`(최후 `botId`), `unread`는 저장소가 없으므로 항상 `false`로 보내고 패널에 읽음/안 읽음 표시를 그리지 않는다. `epoch`는 벽시계 대신 `desk_flags['work_board_epoch']`에 영속 저장해 재시작마다 단조 증가시키고(손상 값은 `400 invalid_work_board_epoch`로 차단), `seq`는 같은 `epoch` 안에서 응답마다 엄격히 증가한다. 커서는 `<updatedAt>:<rowId>` 내림차순 키셋(`ORDER BY updated_at DESC, ('bot:' || run_id) DESC`)이며, 잘못된 `view`·`bucket`·`limit`(1–200)·`cursor`는 `400`으로 거절한다. 웹 스토어는 다음 페이지 병합 시 `rowId` 기준으로 합치고 새 첫 페이지 응답에서는 사라진 행을 제거한다. 영향 범위는 `af-desk-db`(`work_board.rs`), `af-desk-server`(`routes_batch3`), `app/apps/web`(작업 보드 패널·훅·`routes/bots.tsx`), 공용 픽스처(`design/fixtures/work-board/snapshot-v1.json`)다. 별도 `capabilities` 표지는 사용하지 않는다.
+소유자 승인(2026-12-22)에 따라 `GET /api/bots/board`의 기본 응답(`{ items, bots, approvals }`)은 그대로 두고 `?view=snapshot`을 추가한다. 다른 `view` 값은 `400 invalid_view`다.
+
+- **권한:** 기본 응답과 같은 인증을 쓴다. 거절 상태와 본문도 같다. 새 `capabilities` 표지는 없다.
+- **형식:** `app/packages/contracts/src/p5-board.ts`의 `WorkBoardSnapshotSchema`(`strictObject`)다. 서버 시험과 웹 시험은 `design/fixtures/work-board/snapshot-v1.json`을 함께 쓴다.
+- **행 범위:** 보관되지 않은 봇의 `bot_runs`(`truth: "bot"`)만 싣는다. `af` 행은 `updatedAt`의 출처가 없어 1차 범위에서 뺀다.
+- **`title`:** 루틴 제목(`bot_watch_cursors`의 `routineMeta.title`)이다. 없으면 봇 이름, 이름도 비었으면 `botId`다.
+- **`unread`:** 저장된 읽음 상태가 없으므로 항상 `false`다. 화면은 읽음 여부를 표시하지 않는다.
+- **`epoch`:** 서버가 시작한 뒤 첫 조회에서 `desk_flags['work_board_epoch']`를 `max(저장값 + 1, 현재 시각 ms)`로 올려 저장한다. 재시작, 시계 역행, 이전 DB 복원 뒤에도 앞서 보낸 값보다 작아지지 않는다. 시계 역행과 이전 DB 복원이 함께 일어난 경우는 보장하지 않는다.
+- **`seq`·`asOf`:** DB 잠금 안에서 행을 읽기 직전에 정한다. 같은 `epoch`에서 `seq`는 응답마다 커지고, `seq`가 큰 응답이 더 새로운 상태다.
+- **쪽 넘김:** `(updatedAt, rowId)` 내림차순이다. `nextCursor`는 `<updatedAt>:<발급한 응답의 asOf>:<rowId>`이며 클라이언트는 해석하지 않는다. 다음 쪽은 커서보다 오래된 행을 `limit`(기본 50, 1–200)개까지 싣고, 발급 시각 이후 갱신된 행을 추가로 싣는다. 추가 행은 `limit`에 세지 않으며 앞쪽에서 이미 보낸 행의 새 상태일 수 있다. 클라이언트는 `rowId`로 합친다.
+- **필터:** `botId`, `bucket`, `search`는 선택 값이다. 잘못된 값은 `400 invalid_bucket`·`invalid_limit`·`invalid_cursor`다.
+- **웹:** 다음 쪽은 기존 행에 합친다. 첫 쪽을 새로 받으면 전체를 교체해 사라진 행을 없앤다. 새로 받을 때는 이미 펼친 행 수만큼(최대 200) 요청한다.
+
+영향 범위는 `af-desk-db`(`work_board.rs`), `af-desk-server`(`routes_batch3`), `@codeden/web`(작업 보드 패널과 `routes/bots.tsx`)이다.
 
 ### 2026-12-22 · #2408 (#2407) 구독 사용량 제한 창 결합과 교차 제공자 새 작업 추천 경계
 

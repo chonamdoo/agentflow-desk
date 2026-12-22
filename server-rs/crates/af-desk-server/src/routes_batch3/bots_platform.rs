@@ -4743,56 +4743,22 @@ pub async fn handle(
                         "view must be 'snapshot'",
                     ));
                 }
-                let limit = match af_desk_db::work_board::parse_work_board_limit(
-                    q.get("limit").map(String::as_str),
-                ) {
-                    Ok(v) => v,
+                let query = match af_desk_db::work_board::WorkBoardQuery::from_params(&q) {
+                    Ok(query) => query,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
-                let bucket = match q.get("bucket").filter(|s| !s.is_empty()) {
-                    Some(raw) => match af_desk_db::work_board::parse_work_board_bucket(raw) {
-                        Ok(v) => Some(v.to_string()),
-                        Err(err) => return Some(db_error_response(err, &b1)),
-                    },
-                    None => None,
-                };
-                let cursor = match q.get("cursor").filter(|s| !s.is_empty()) {
-                    Some(raw) => {
-                        if let Err(err) = af_desk_db::work_board::parse_work_board_cursor(raw) {
-                            return Some(db_error_response(err, &b1));
-                        }
-                        Some(raw.to_string())
-                    }
-                    None => None,
-                };
-                let bot_id = q.get("botId").filter(|s| !s.is_empty()).cloned();
-                let search = q.get("search").filter(|s| !s.is_empty()).cloned();
                 let epoch = match ctx
                     .state
                     .work_board_epoch
-                    .get_or_try_init(|| run_db(ctx.db, |db| db.bump_work_board_epoch()))
+                    .get_or_try_init(|| run_db(ctx.db, |db| db.advance_work_board_epoch()))
                     .await
                 {
-                    Ok(ep) => *ep,
+                    Ok(epoch) => *epoch,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
-                let seq = ctx
-                    .state
-                    .work_board_seq
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                    + 1;
-                let as_of = now_millis().max(0);
+                let state = Arc::clone(ctx.state);
                 let res = run_db(ctx.db, move |db| {
-                    db.get_work_board_snapshot(&af_desk_db::work_board::WorkBoardQuery {
-                        bot_id: bot_id.as_deref(),
-                        bucket: bucket.as_deref(),
-                        search: search.as_deref(),
-                        cursor: cursor.as_deref(),
-                        limit,
-                        epoch,
-                        seq,
-                        as_of,
-                    })
+                    db.work_board_snapshot(&query, epoch, &state.work_board_seq)
                 })
                 .await;
                 return Some(match res {

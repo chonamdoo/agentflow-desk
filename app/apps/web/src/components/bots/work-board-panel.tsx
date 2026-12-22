@@ -1,6 +1,6 @@
 import type { WorkBoardBucket, WorkBoardRow, WorkBoardSnapshot } from "@codeden/contracts";
 import { ChevronDown, ChevronRight } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { BOT_RUN_STATES, type BotRunState } from "@/components/ui/fsm";
 import {
   applyWorkBoardSnapshot,
@@ -93,7 +93,10 @@ function renderTruthRow(row: WorkBoardRow, asOf: number, onSelectBot?: (botId: s
                 프로젝트 작업 · {row.cardState}
               </ToneBadge>
             ) : (
-              <ToneBadge tone={row.deliverableSealed ? "done" : "idle"} glyph="done">
+              <ToneBadge
+                tone={row.deliverableSealed ? "done" : "idle"}
+                glyph={row.deliverableSealed ? "done" : undefined}
+              >
                 봇 작업 · {row.botRunState}
               </ToneBadge>
             )}
@@ -196,7 +199,7 @@ export function WorkBoardPanel({
               type="button"
               data-testid="work-board-retry"
               onClick={onRetry}
-              className={`${AF_BTN_SECONDARY} shrink-0 px-2.5 py-1 text-[11px]`}
+              className={`${AF_BTN_SECONDARY} shrink-0 px-2.5 py-1 text-[length:var(--t-2xs)]`}
             >
               다시 시도
             </button>
@@ -315,7 +318,7 @@ export function WorkBoardPanel({
             data-testid="work-board-load-more"
             disabled={loading}
             onClick={() => onLoadMore(projection.nextCursor as string)}
-            className={`${AF_BTN_SECONDARY} px-3 py-1 text-[11px] disabled:opacity-60`}
+            className={`${AF_BTN_SECONDARY} px-3 py-1 text-[length:var(--t-2xs)] disabled:opacity-60`}
           >
             {loading ? "불러오는 중..." : "Show more"}
           </button>
@@ -360,10 +363,14 @@ export function CollapsibleWorkBoard({
             확인 필요 {projection.needsYouCount}
           </ToneBadge>
           {error && !open ? (
-            <span className="text-[11px] font-medium text-destructive">불러오기 실패</span>
+            <span className="text-[length:var(--t-2xs)] font-medium text-destructive">
+              불러오기 실패
+            </span>
           ) : null}
         </span>
-        <span className="text-[11px] text-muted-foreground">{open ? "접기" : "펼치기"}</span>
+        <span className="text-[length:var(--t-2xs)] text-muted-foreground">
+          {open ? "접기" : "펼치기"}
+        </span>
       </button>
       {open ? (
         <div id="work-board-collapsible-body" data-testid="work-board-collapsible-body">
@@ -384,36 +391,31 @@ export interface UseWorkBoardSnapshotResult {
   readonly retry: () => Promise<void>;
 }
 
+const WORK_BOARD_PAGE_SIZE = 50;
+const WORK_BOARD_MAX_LIMIT = 200;
+
 export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
   const [projection, setProjection] = useState<WorkBoardProjectionState>(() =>
     createEmptyWorkBoardProjection(),
   );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const mountedRef = useRef(true);
   const requestIdRef = useRef(0);
-  const lastFailedCursorRef = useRef<string | null | undefined>(undefined);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  const wantedRowsRef = useRef(WORK_BOARD_PAGE_SIZE);
+  const lastFailedCursorRef = useRef<string | null>(null);
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
     const reqId = ++requestIdRef.current;
-    lastFailedCursorRef.current = undefined;
+    lastFailedCursorRef.current = null;
     setLoading(true);
     setError(null);
     try {
-      const snap = await fetchWorkBoardSnapshot({ signal });
-      if (!mountedRef.current || signal?.aborted || reqId !== requestIdRef.current) return;
+      const snap = await fetchWorkBoardSnapshot({ limit: wantedRowsRef.current, signal });
+      if (signal?.aborted || reqId !== requestIdRef.current) return;
       setProjection((prev) => applyWorkBoardSnapshot(prev, snap));
       setLoading(false);
     } catch (err) {
-      if (!mountedRef.current || signal?.aborted || reqId !== requestIdRef.current) return;
-      lastFailedCursorRef.current = null;
+      if (signal?.aborted || reqId !== requestIdRef.current) return;
       setError(err instanceof Error ? err.message : "작업 보드를 불러오지 못했습니다.");
       setLoading(false);
     }
@@ -421,16 +423,20 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
 
   const loadMore = useCallback(async (cursor: string) => {
     const reqId = ++requestIdRef.current;
-    lastFailedCursorRef.current = undefined;
+    wantedRowsRef.current = Math.min(
+      WORK_BOARD_MAX_LIMIT,
+      wantedRowsRef.current + WORK_BOARD_PAGE_SIZE,
+    );
+    lastFailedCursorRef.current = null;
     setLoading(true);
     setError(null);
     try {
-      const snap = await fetchWorkBoardSnapshot({ cursor });
-      if (!mountedRef.current || reqId !== requestIdRef.current) return;
+      const snap = await fetchWorkBoardSnapshot({ cursor, limit: WORK_BOARD_PAGE_SIZE });
+      if (reqId !== requestIdRef.current) return;
       setProjection((prev) => applyWorkBoardSnapshot(prev, snap, { merge: true }));
       setLoading(false);
     } catch (err) {
-      if (!mountedRef.current || reqId !== requestIdRef.current) return;
+      if (reqId !== requestIdRef.current) return;
       lastFailedCursorRef.current = cursor;
       setError(err instanceof Error ? err.message : "다음 페이지를 불러오지 못했습니다.");
       setLoading(false);
@@ -446,20 +452,18 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
     await refresh();
   }, [loadMore, refresh]);
 
-  const snapshot = useMemo<WorkBoardSnapshot | null>(() => {
-    if (projection.seq < 0) return null;
-    return {
-      kind: "snapshot",
-      epoch: projection.epoch,
-      seq: projection.seq,
-      asOf: projection.asOf,
-      workingCount: projection.workingCount,
-      needsYouCount: projection.needsYouCount,
-      bots: projection.bots.slice(),
-      rows: projection.rows.slice(),
-      nextCursor: projection.nextCursor,
-    };
-  }, [projection]);
+  const snapshot = useMemo<WorkBoardSnapshot | null>(
+    () =>
+      projection.seq < 0
+        ? null
+        : {
+            ...projection,
+            kind: "snapshot",
+            bots: [...projection.bots],
+            rows: [...projection.rows],
+          },
+    [projection],
+  );
 
   return { projection, snapshot, loading, error, refresh, loadMore, retry };
 }

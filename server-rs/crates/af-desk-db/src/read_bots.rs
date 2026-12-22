@@ -31,7 +31,7 @@ fn millis_to_iso(ms: i64) -> String {
         .unwrap_or_default()
 }
 
-fn parse_json_str(raw: &str, fallback: Value) -> Value {
+pub(crate) fn parse_json_str(raw: &str, fallback: Value) -> Value {
     serde_json::from_str(raw).unwrap_or(fallback)
 }
 
