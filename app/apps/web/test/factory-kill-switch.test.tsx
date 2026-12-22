@@ -70,27 +70,16 @@ function renderHeader(f: FactoryStatus) {
   return Object.assign(killSwitch, { resume });
 }
 
-describe("the kill switch's two ways to stop (#286)", () => {
-  it("offers finishing current work first, then Stop now, and starts a drain", async () => {
+describe("the kill switch", () => {
+  it("offers only Stop now, with one confirmation", async () => {
     const killSwitch = renderHeader(status());
-    const trigger = await screen.findByRole("button", { name: /Kill switch/ });
-    fireEvent.keyDown(trigger, { key: "Enter" });
-    const items = await screen.findAllByRole("menuitem");
-    expect(items.map((i) => i.textContent)).toEqual([
-      expect.stringMatching(/^Finish current work, then stop/),
-      expect.stringMatching(/^Stop now/),
-    ]);
-    fireEvent.click(items[0] as HTMLElement);
-    expect(await screen.findByText("Finish current work, then stop?")).toBeTruthy();
-    expect(screen.getByRole("combobox", { name: "Drain time limit" }).textContent).toBe(
-      "No time limit",
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Finish, then stop" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Kill switch/ }));
+    expect(await screen.findByText("Stop this factory now?")).toBeTruthy();
+    expect(screen.queryByText(/Finish current work/)).toBeNull();
+    expect(screen.queryByRole("combobox")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Stop everything" }));
     await waitFor(() =>
-      expect(killSwitch).toHaveBeenCalledWith({ projectId: "p-app" }, true, {
-        mode: "drain",
-        drainLimitMin: null,
-      }),
+      expect(killSwitch).toHaveBeenCalledWith({ projectId: "p-app" }, true, { mode: "now" }),
     );
   });
 
@@ -108,10 +97,7 @@ describe("the kill switch's two ways to stop (#286)", () => {
     expect(screen.getByRole("button", { name: /Stop now/ })).toBeTruthy();
     fireEvent.click(screen.getByTestId("factory-drain-resume"));
     await waitFor(() =>
-      expect(killSwitch).toHaveBeenCalledWith({ projectId: "p-app" }, false, {
-        mode: undefined,
-        drainLimitMin: undefined,
-      }),
+      expect(killSwitch).toHaveBeenCalledWith({ projectId: "p-app" }, false, {}),
     );
     expect(killSwitch.resume).not.toHaveBeenCalled();
   });

@@ -1,4 +1,9 @@
-import { type AfProjectState, afActionKey, InboxItem } from "@codeden/contracts";
+import {
+  type AfProjectState,
+  afActionKey,
+  CAPABILITIES_SCHEMA,
+  InboxItem,
+} from "@codeden/contracts";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -180,6 +185,32 @@ describe("AgentFlow UI operations", () => {
     firstAbort.resolve(Response.json(cliSuccess));
     secondAbort.resolve(Response.json(cliSuccess));
     await waitFor(() => expect(secondBtn.disabled).toBe(false));
+  });
+
+  it.each([
+    [{ state: "available" }, 1],
+    [{ state: "unavailable", reason: "missing_dependency" }, 0],
+  ] as const)("shows worktree cleanup only while the server offers it: %j", async (gc, count) => {
+    const client = createMockClient();
+    const snapshot = await client.getSnapshot();
+    client.getSnapshot = async () => ({
+      ...snapshot,
+      capabilities: { schema: CAPABILITIES_SCHEMA, items: { "af.gc_run": gc } },
+    });
+    const { queryClient } = renderWithClient(
+      <AfCardRow
+        projectId={project}
+        onRestart={vi.fn()}
+        executeAf={vi.fn(async () => true)}
+        busy={false}
+        card={{ key: "card:task", origin: "card:task", run, card_state: "WORKING" }}
+        matchingRun={{ run, card_state: "WORKING", worktree: "/repos/project-1/task" }}
+      />,
+      client,
+    );
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    expect(await screen.findByTestId("af-action-pause")).toBeTruthy();
+    expect(screen.queryAllByTestId("af-action-gc")).toHaveLength(count);
   });
 
   it("cancels a queued card by request_id and retries its cleanup by request", () => {

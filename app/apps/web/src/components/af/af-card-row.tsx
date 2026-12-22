@@ -22,6 +22,7 @@ import {
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { recordUiCardRendered } from "@/lib/af-diagnostics";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { cn } from "@/lib/utils";
 import { formatAttachBlockedReason } from "./af-attach";
 import { AfCardActions, type ExecuteAf } from "./af-card-actions";
@@ -207,6 +208,7 @@ export function AfCardRow({
     : (card.cleanup?.pending ?? []);
   const abort = resolvePinnedAbortTarget(projectId, card);
   const isAborting = effectiveState === "ABORTING";
+  const canCleanWorktree = isCapabilityAvailable(useCapabilities(), "af.gc_run");
   const [localAbortingSince, setLocalAbortingSince] = useState<number | null>(null);
   const [abortingSlow, setAbortingSlow] = useState(false);
 
@@ -653,7 +655,7 @@ export function AfCardRow({
           </Button>
         )}
 
-        {card.run && matchingRun?.worktree && (
+        {canCleanWorktree && card.run && matchingRun?.worktree && (
           <Button
             size="sm"
             variant="ghost"

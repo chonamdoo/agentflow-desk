@@ -14,8 +14,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
 import { isNotGitRepo } from "@/lib/session-workspace";
 import { useLayoutStore } from "@/stores/layout";
-import { useAskForPullRequest, usePullRequestOffer } from "./open-pr";
-import { PrRequestedButton, PushToastPrAction } from "./open-pr-controls";
+import { PushToastPrAction } from "./push-toast-pr-action";
+import { useSessionPullRequest } from "./session-pr";
 
 /**
  * The session folder's git status, polled. Fails with `not_a_repo` (`isNotGitRepo`) when the
@@ -35,16 +35,14 @@ export function useGitStatus(sessionId: string) {
 /**
  * Branch, ahead/behind and uncommitted count for the session's folder (its worktree, or the
  * project folder it runs in place in), with commit, push and
- * **Open PR** (asks the agent; "PR requested" until the PR is open or the turn that carried the
- * request ends without one) or the session's open PR (§9).
+ * the session's open PR (§9).
  */
 export function GitBar({ sessionId, title }: { sessionId: string; title: string }) {
   const client = useClient();
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
   const [message, setMessage] = useState("");
-  const offer = usePullRequestOffer(sessionId);
-  const askForPr = useAskForPullRequest(sessionId);
+  const pr = useSessionPullRequest(sessionId);
   const openTab = useLayoutStore((s) => s.openRightTab);
   const status = useGitStatus(sessionId);
   const refresh = () => {
@@ -107,28 +105,15 @@ export function GitBar({ sessionId, title }: { sessionId: string; title: string 
         >
           <ArrowUp /> {push.isPending ? "Pushing…" : "Push"}
         </Button>
-        {offer.pr ? (
+        {pr && (
           <Button
             size="xs"
             variant="ghost"
-            title={offer.pr.title ?? `Pull request #${offer.pr.number}`}
+            title={pr.title ?? `Pull request #${pr.number}`}
             onClick={() => openTab("github")}
           >
-            <GitPullRequest /> PR #{offer.pr.number}
+            <GitPullRequest /> PR #{pr.number}
           </Button>
-        ) : offer.requested ? (
-          <PrRequestedButton requested={offer.requested} size="xs" variant="ghost" />
-        ) : (
-          offer.canAsk && (
-            <Button
-              size="xs"
-              variant="ghost"
-              title="Ask the agent to open a pull request for this work"
-              onClick={askForPr}
-            >
-              <GitPullRequest /> Open PR
-            </Button>
-          )
         )}
       </div>
       <Dialog open={open} onOpenChange={setOpen}>

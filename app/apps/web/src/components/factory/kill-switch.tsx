@@ -1,12 +1,11 @@
 import type {
   FactoryDrainStatus,
   GlobalStopSetting,
-  KillSwitchMode,
   KillSwitchResponse,
   ProjectStopSetting,
 } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, Play, Power } from "lucide-react";
+import { Play, Power } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -20,45 +19,18 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { useClient } from "@/lib/api";
 import { factoryKeys, latestGlobalStopSetting } from "@/lib/factory";
 import { snapshotKey } from "@/lib/queries";
 
 type Scope = { projectId: string } | "global";
 /** What the confirmation asks about. */
-type Confirm = "drain" | "now" | "release";
-
-/** The drain's optional time limit, in minutes ("none": no limit). */
-const LIMITS = [
-  { value: "none", label: "No time limit" },
-  { value: "30", label: "30 minutes" },
-  { value: "60", label: "1 hour" },
-  { value: "120", label: "2 hours" },
-  { value: "240", label: "4 hours" },
-] as const;
+type Confirm = "now" | "release";
 
 const COPY: Record<
   Confirm,
   { title: (global: boolean) => string; body: (global: boolean) => string }
 > = {
-  drain: {
-    title: () => "Finish current work, then stop?",
-    body: () =>
-      "The factory takes on no new work: no new issues, builds or scout rounds. Work in flight carries on until it merges, fails or needs you, with the usual checks; then the factory stops by itself. Queued items stay queued.",
-  },
   now: {
     title: (global) => (global ? "Stop every project's factory now?" : "Stop this factory now?"),
     body: (global) =>
@@ -73,15 +45,8 @@ const COPY: Record<
   },
 };
 
-function toastResult(res: KillSwitchResponse, mode: KillSwitchMode | "off") {
-  if (res.draining) {
-    const n = res.inFlight;
-    toast.success("Finishing current work", {
-      description: `${n} item${n === 1 ? "" : "s"} in flight; the factory stops once ${n === 1 ? "it finishes" : "they finish"}.`,
-    });
-  } else if (res.on && mode === "drain") {
-    toast.warning("Factory stopped", { description: "Nothing was in flight." });
-  } else if (res.on) {
+function toastResult(res: KillSwitchResponse) {
+  if (res.on) {
     const n = res.stoppedSessions.length;
     toast.warning("Factory stopped", {
       description: `${n} factory session${n === 1 ? "" : "s"} halted.`,
@@ -91,9 +56,8 @@ function toastResult(res: KillSwitchResponse, mode: KillSwitchMode | "off") {
 
 /**
  * The kill switch (§10.1) with a confirmation: one project's, or every project's (`global`).
- * A project's offers **Finish current work, then stop** (a drain, first) and **Stop now**; while
- * it drains, **Resume** and **Stop now**; once stopped, **Release kill switch**. The global
- * switch only stops now.
+ * It stops now; while a project drains, **Resume** and **Stop now**; once stopped, **Release
+ * kill switch**.
  */
 export function KillSwitchButton({
   scope,
@@ -127,13 +91,10 @@ export function KillSwitchButton({
     projectId: string | null;
   } | null>(null);
   const confirm = prompt?.client === client && prompt.projectId === projectId ? prompt.action : null;
-  const [limit, setLimit] = useState<string>("none");
   const kill = useMutation({
     mutationFn: (req: {
       on: boolean;
       revision?: number;
-      mode?: KillSwitchMode;
-      drainLimitMin?: number | null;
     }): Promise<GlobalStopSetting | ProjectStopSetting | KillSwitchResponse> => {
       if (scope === "global") {
         if (req.on) return client.factory.setGlobalKillSwitch({ active: true });
@@ -141,12 +102,9 @@ export function KillSwitchButton({
           ? { on: false }
           : { active: false, expectedRevision: req.revision });
       }
-      return client.factory.killSwitch(scope, req.on, {
-        mode: req.mode,
-        drainLimitMin: req.drainLimitMin,
-      });
+      return client.factory.killSwitch(scope, req.on, req.on ? { mode: "now" } : {});
     },
-    onSuccess: async (res, req) => {
+    onSuccess: async (res) => {
       if ("killSwitch" in res) {
         await queryClient.cancelQueries({ queryKey: factoryKeys.globalSwitch });
         queryClient.setQueryData<GlobalStopSetting>(factoryKeys.globalSwitch, (previous) =>
@@ -155,7 +113,7 @@ export function KillSwitchButton({
         toast.success(res.killSwitch ? "Global stop setting is on" : "Global stop setting is off");
       } else if ("state" in res) {
         toast.success(res.state === "stopped" ? "Project stop setting is on" : "Project stop setting is off");
-      } else toastResult(res, req.on ? (req.mode ?? "now") : "off");
+      } else toastResult(res);
     },
     onError: (e) => toast.error(global ? "Check the global stop setting" : "Couldn't change the kill switch", { description: e.message }),
     onSettled: () => {
@@ -174,11 +132,9 @@ export function KillSwitchButton({
   const busy = kill.isPending || resumeLoop.isPending;
   const act = (which: Confirm) => {
     if (which === "release") kill.mutate({ on: false, revision: prompt?.revision });
-    else if (which === "now") kill.mutate({ on: true, mode: "now" });
-    else kill.mutate({ on: true, mode: "drain", drainLimitMin: limit === "none" ? null : +limit });
+    else kill.mutate({ on: true });
   };
   const ask = (which: Confirm) => {
-    if (which === "drain") setLimit("none");
     setPrompt({ action: which, revision, client, projectId });
   };
 
@@ -228,35 +184,14 @@ export function KillSwitchButton({
     );
   } else {
     controls = (
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button size={size} variant="destructive" disabled={kill.isPending}>
-            <Power /> Kill switch <ChevronDown aria-hidden />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-72">
-          <DropdownMenuItem onSelect={() => ask("drain")} data-testid="kill-switch-drain">
-            <div>
-              <div className="font-medium">Finish current work, then stop</div>
-              <div className="text-2xs text-muted-foreground">
-                Nothing new starts; work in flight finishes first.
-              </div>
-            </div>
-          </DropdownMenuItem>
-          <DropdownMenuItem
-            onSelect={() => ask("now")}
-            variant="destructive"
-            data-testid="kill-switch-now"
-          >
-            <div>
-              <div className="font-medium">Stop now</div>
-              <div className="text-2xs text-muted-foreground">
-                Every factory session stops immediately.
-              </div>
-            </div>
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
+      <Button
+        size={size}
+        variant="destructive"
+        disabled={kill.isPending}
+        onClick={() => ask("now")}
+      >
+        <Power /> Kill switch
+      </Button>
     );
   }
 
@@ -270,40 +205,13 @@ export function KillSwitchButton({
               <AlertDialogTitle>{COPY[confirm].title(global)}</AlertDialogTitle>
               <AlertDialogDescription>{COPY[confirm].body(global)}</AlertDialogDescription>
             </AlertDialogHeader>
-            {confirm === "drain" && (
-              <div className="flex items-center justify-between gap-3 text-[13px]">
-                <span className="text-muted-foreground" id="drain-limit-hint">
-                  If work is still in flight after this long, stop it all at once
-                </span>
-                <Select value={limit} onValueChange={setLimit}>
-                  <SelectTrigger
-                    className="h-8 w-40 text-[13px]"
-                    aria-label="Drain time limit"
-                    aria-describedby="drain-limit-hint"
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {LIMITS.map((l) => (
-                      <SelectItem key={l.value} value={l.value}>
-                        {l.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            )}
             <AlertDialogFooter>
               <AlertDialogCancel>Cancel</AlertDialogCancel>
               <AlertDialogAction
                 onClick={() => act(confirm)}
                 variant={confirm === "now" ? "destructive" : "default"}
               >
-                {confirm === "release"
-                  ? "Release"
-                  : confirm === "drain"
-                    ? "Finish, then stop"
-                    : "Stop everything"}
+                {confirm === "release" ? "Release" : "Stop everything"}
               </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>
