@@ -3093,7 +3093,7 @@ impl SettingsPane {
                         palette,
                         "PR 검사 실패 · 리뷰 자동 전달",
                         Some(
-                            "직접 시작한 세션의 PR에서 검사 실패·신뢰된 수정 요청·충돌이 생기면 받은편지함 항목과 자동화 이벤트(session.pr_feedback)를 만듭니다. 커밋당 1회, PR당 최대 3회이며 세션에는 직접 보내지 않습니다.".to_string(),
+                            "직접 시작한 세션의 PR에서 검사 실패·신뢰된 수정 요청·충돌이 생기면 확인 항목과 PR 피드백 자동화 이벤트를 만듭니다. 커밋당 1회, PR당 최대 3회이며 세션에는 직접 보내지 않습니다.".to_string(),
                         ),
                         Self::render_toggle_button(
                             "settings-sessions-pr-feedback",
@@ -3662,11 +3662,7 @@ impl SettingsPane {
             for (job_key, job_label, checked) in [
                 ("followups", "후속 제안 생성", jobs.followups),
                 ("sessionTitles", "세션 제목 자동 생성", jobs.session_titles),
-                (
-                    "noticeSummaries",
-                    "받은편지함 알림 요약",
-                    jobs.notice_summaries,
-                ),
+                ("noticeSummaries", "확인 알림 요약", jobs.notice_summaries),
                 ("handoffSummaries", "핸드오프 요약", jobs.handoff_summaries),
             ] {
                 util_card = util_card.child(Self::render_setting_row(

@@ -17,6 +17,7 @@ import { RunsTable } from "@/components/automations/runs-table";
 import { TriggerEditor } from "@/components/automations/trigger-editor";
 import { createMockClient } from "@/lib/api/mock";
 import { AutomationsPage } from "@/routes/automations";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 const toast = vi.hoisted(() =>
@@ -60,8 +61,11 @@ describe("the automation editor", () => {
   });
 
   it("offers pull request feedback as a trigger with the fields the server sends", () => {
+    useLocaleStore.getState().setLanguage("en");
     const trigger = AutomationTrigger.parse({ type: "event", event: "session.pr_feedback" });
-    renderWithClient(<TriggerEditor trigger={trigger} onChange={() => {}} projectTimezone="UTC" />);
+    const { unmount } = renderWithClient(
+      <TriggerEditor trigger={trigger} onChange={() => {}} projectTimezone="UTC" />,
+    );
     expect(screen.getByRole("combobox", { name: "Event" }).textContent).toBe(
       "When a session's pull request needs a fix",
     );
@@ -75,6 +79,22 @@ describe("the automation editor", () => {
       "{{headSha}}",
       "{{sessionId}}",
     ]);
+    unmount();
+
+    useLocaleStore.getState().setLanguage("ko");
+    renderWithClient(<TriggerEditor trigger={trigger} onChange={() => {}} projectTimezone="UTC" />);
+    expect(screen.getByRole("combobox", { name: "Event" }).textContent).toBe(
+      "세션의 PR에 수정이 필요할 때",
+    );
+    const koGroup = placeholdersFor(trigger, "ko").find((g) => g.group === "PR 피드백");
+    expect(koGroup?.items.map((i) => i.label)).toEqual([
+      "수정이 필요한 항목",
+      "PR 링크",
+      "PR 번호",
+      "검사한 커밋",
+      "세션 ID",
+    ]);
+    useLocaleStore.getState().setLanguage("en");
   });
 
   it("sets permissions and warns about Full", () => {

@@ -12,6 +12,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { useI18n } from "@/lib/i18n";
 import { placeholdersFor } from "./meta";
 
 /** The "Insert placeholder" menu: always-available fields plus the trigger event's. */
@@ -27,7 +28,8 @@ function PlaceholderMenu({
   onClosed: () => void;
   disabled?: boolean;
 }) {
-  const groups = placeholdersFor(trigger);
+  const { lang } = useI18n();
+  const groups = placeholdersFor(trigger, lang);
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>

@@ -713,4 +713,27 @@ export const enSettings = {
   "settings.features.reasonUnsupportedPlatform": "unsupported on this operating system",
   "settings.features.reasonReleasePrerequisiteUnmet": "release prerequisites are not met",
   "settings.features.reasonUnknown": "unavailable on this server",
+  "settings.utility.title": "Utility model",
+  "settings.utility.desc":
+    "A model you pick for side jobs. Runs through an installed provider, no extra API key. On Auto no model runs: titles come from the reply text, and suggestions and summaries are skipped.",
+  "settings.utility.model": "Model",
+  "settings.utility.modelHelp": "Only providers that support one-shot text calls are listed.",
+  "settings.utility.incapableWarning":
+    "{provider} can't run side jobs: it lacks one-shot text calls. No model runs until you pick another.",
+  "settings.utility.noCapableProviders":
+    "None of the connected providers support one-shot text calls. Auto (no model) will be used.",
+  "settings.utility.autoPlaceholder": "Auto (no model)",
+  "settings.utility.autoFooter": "Auto: no model, local rules only",
+  "settings.utility.oneShotUnavailableError":
+    "The selected provider does not support one-shot text calls and cannot be saved as the utility model. Pick another provider or Auto.",
+  "settings.utility.job.followups.label": "Follow-up suggestions",
+  "settings.utility.job.followups.help": "When the agent didn't suggest any itself.",
+  "settings.utility.job.sessionTitles.label": "Session titles",
+  "settings.utility.job.sessionTitles.help":
+    "Short titles from the first reply, for sessions without one.",
+  "settings.utility.job.noticeSummaries.label": "Notice summaries",
+  "settings.utility.job.noticeSummaries.help": "Short summaries on long inbox notices.",
+  "settings.utility.job.handoffSummaries.label": "Handoff summaries",
+  "settings.utility.job.handoffSummaries.help":
+    "What a session did, in the brief of a handoff. Off: its last reply.",
 } as const;

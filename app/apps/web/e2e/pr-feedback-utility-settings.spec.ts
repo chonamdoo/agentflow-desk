@@ -47,7 +47,7 @@ test("PR feedback and utility model settings open, save and survive a server res
     const prSwitch = page.getByTestId("settings-pr-feedback-row").getByRole("switch");
     const titles = page
       .getByTestId("settings-utility-model-section")
-      .getByRole("switch", { name: "Session titles" });
+      .getByRole("switch", { name: /Session titles|세션 제목/ });
 
     await test.step("switch PR feedback off", async () => {
       await page.goto(`${server.url}/settings/general`);
@@ -62,7 +62,7 @@ test("PR feedback and utility model settings open, save and survive a server res
     await test.step("switch one utility job off", async () => {
       await page.goto(`${server.url}/settings/utility`);
       await expect(page.getByTestId("settings-utility-model-section")).toContainText(
-        "On Auto no model runs",
+        /On Auto no model runs|자동에서는 모델을 부르지 않고/,
       );
       await expect(titles).toBeChecked();
       await shot("settings-utility-model.png");
@@ -95,7 +95,11 @@ test("PR feedback and utility model settings open, save and survive a server res
       await editor.getByLabel("Name").fill("Fix my pull request");
       await editor.getByRole("button", { name: /When something happens/ }).click();
       await editor.getByRole("combobox", { name: "Event" }).click();
-      await page.getByRole("option", { name: "When a session's pull request needs a fix" }).click();
+      await page
+        .getByRole("option", {
+          name: /When a session's pull request needs a fix|세션의 PR에 수정이 필요할 때/,
+        })
+        .click();
       await editor.locator(".cm-content").click();
       await page.keyboard.type("Fix the pull request.");
       await shot("automation-pr-feedback-event.png");

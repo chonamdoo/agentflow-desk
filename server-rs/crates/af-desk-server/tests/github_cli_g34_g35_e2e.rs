@@ -1109,8 +1109,10 @@ printf '{{"type":"result","result":"ok","session_id":"fake-1","usage":{{"input_t
         .collect();
     assert_eq!(items.len(), 1, "{inbox}");
     assert_eq!(items[0]["sessionId"], sess.id);
+    let title = items[0]["title"].as_str().expect("inbox title");
+    assert!(title.contains("체크 실패"), "{title}");
     let body = items[0]["body"].as_str().expect("inbox body");
-    assert!(body.contains("unit-tests"), "{body}");
+    assert!(body.contains("실패한 체크: unit-tests"), "{body}");
     assert!(!body.contains("OUTSIDER_INSTRUCTION"), "{body}");
 
     let (st, runs) = http_req(
@@ -1141,6 +1143,170 @@ printf '{{"type":"result","result":"ok","session_id":"fake-1","usage":{{"input_t
     let polls_when_off = count_lines_with(&gh_log, "pr view 7");
     tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
     assert_eq!(count_lines_with(&gh_log, "pr view 7"), polls_when_off);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn server_restart_marks_orphan_automation_runs_without_turns_failed_with_reason() {
+    use af_desk_db::{
+        AutomationAdmissionMode, AutomationAdmissionOutcome, AutomationAdmissionRequest,
+        AutomationGuardAdmissionStore,
+    };
+
+    let root = unique_temp_dir("orphan-run-restart");
+    let data_dir = root.join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let migrations_dir = af_desk_db::test_support::migrations_dir();
+    let db_path = data_dir.join("agentflow.db");
+    let gh = write_fake_gh(&root, "fake-gh", "#!/bin/sh\necho '[]'\n");
+
+    let (automation_id, null_session_run_id, no_turn_run_id, waiting_run_id) = {
+        let db = DeskDb::open(&db_path, Some(&migrations_dir)).expect("open db");
+        let (proj, _) = db
+            .create_project(&json!({ "name": "RestartDemo", "path": root.to_str().expect("utf8") }))
+            .expect("project");
+        let auto = db
+            .create_automation(&json!({
+                "name": "PR Feedback Restart Auto",
+                "enabled": true,
+                "trigger": { "type": "event", "event": "session.pr_feedback" },
+                "action": { "type": "start_session", "prompt": "Check PR" },
+                "target": { "type": "project", "projectId": proj.id },
+                "guards": { "maxConcurrent": 3, "overlapPolicy": "run-anyway" }
+            }))
+            .expect("automation");
+        let (sess, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "title": "Orphan automation session",
+                    "provider": "claude",
+                    "role": "agent"
+                }),
+                af_desk_db::UsageInitiatorKind::Automation,
+            )
+            .expect("session");
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let null_run_id = match db
+            .try_admit_automation_run(&AutomationAdmissionRequest {
+                automation_id: &auto.id,
+                project_id: Some(&proj.id),
+                triggered_by: "event",
+                slot_key: Some("pr-feedback:acme/demo#9:aaa"),
+                work_key_override: Some("pr-feedback:acme/demo#9:aaa"),
+                session_id: None,
+                now_ms,
+                max_concurrent: 3,
+                max_per_day: None,
+                quiet_hours_active: false,
+                overlap_policy_skip: false,
+                force: false,
+                allow_when_disabled: false,
+                mode: AutomationAdmissionMode::ReserveSlot,
+                promote_run_id: None,
+                record_skip_run: false,
+            })
+            .expect("admit null session run")
+        {
+            AutomationAdmissionOutcome::Admitted { run_id, .. } => run_id,
+            other => panic!("expected admitted, got {other:?}"),
+        };
+        let no_turn_id = match db
+            .try_admit_automation_run(&AutomationAdmissionRequest {
+                automation_id: &auto.id,
+                project_id: Some(&proj.id),
+                triggered_by: "event",
+                slot_key: Some("pr-feedback:acme/demo#9:bbb"),
+                work_key_override: Some("pr-feedback:acme/demo#9:bbb"),
+                session_id: Some(&sess.id),
+                now_ms: now_ms + 1,
+                max_concurrent: 3,
+                max_per_day: None,
+                quiet_hours_active: false,
+                overlap_policy_skip: false,
+                force: false,
+                allow_when_disabled: false,
+                mode: AutomationAdmissionMode::ReserveSlot,
+                promote_run_id: None,
+                record_skip_run: false,
+            })
+            .expect("admit no-turn run")
+        {
+            AutomationAdmissionOutcome::Admitted { run_id, .. } => run_id,
+            other => panic!("expected admitted, got {other:?}"),
+        };
+        db.update_automation_run_state(&no_turn_id, "running", Some(&sess.id), None, false)
+            .expect("mark running");
+        let waiting_id = match db
+            .try_admit_automation_run(&AutomationAdmissionRequest {
+                automation_id: &auto.id,
+                project_id: Some(&proj.id),
+                triggered_by: "manual",
+                slot_key: None,
+                work_key_override: Some("manual:wait"),
+                session_id: None,
+                now_ms: now_ms + 2,
+                max_concurrent: 3,
+                max_per_day: None,
+                quiet_hours_active: false,
+                overlap_policy_skip: false,
+                force: false,
+                allow_when_disabled: false,
+                mode: AutomationAdmissionMode::EnqueueWait,
+                promote_run_id: None,
+                record_skip_run: false,
+            })
+            .expect("enqueue waiting")
+        {
+            AutomationAdmissionOutcome::Admitted { run_id, .. } => run_id,
+            other => panic!("expected waiting admitted, got {other:?}"),
+        };
+        db.close().expect("close db before server start");
+        (auto.id, null_run_id, no_turn_id, waiting_id)
+    };
+
+    let token = "test-gh-token-restart-0123456789abcdef";
+    let (port, _data_dir, _guard) = spawn_test_server(&root, &gh, token);
+
+    let (st, runs_resp) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/automations/runs?automationId={automation_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{runs_resp}");
+    let runs = runs_resp
+        .as_array()
+        .or_else(|| runs_resp["runs"].as_array())
+        .expect("runs array");
+
+    for orphan_id in [&null_session_run_id, &no_turn_run_id] {
+        let run = runs
+            .iter()
+            .find(|r| r["id"].as_str() == Some(orphan_id.as_str()))
+            .unwrap_or_else(|| panic!("missing orphan run {orphan_id} in {runs:?}"));
+        assert_eq!(run["status"], "failed", "{run}");
+        assert!(run["finishedAt"].as_str().is_some(), "{run}");
+        assert_eq!(run["error"]["code"], "interrupted_by_restart", "{run}");
+        assert!(
+            run["error"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.trim().is_empty()),
+            "{run}"
+        );
+    }
+
+    let waiting = runs
+        .iter()
+        .find(|r| r["id"].as_str() == Some(waiting_run_id.as_str()))
+        .unwrap_or_else(|| panic!("missing waiting run {waiting_run_id} in {runs:?}"));
+    assert_ne!(
+        waiting["error"]["code"], "interrupted_by_restart",
+        "{waiting}"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

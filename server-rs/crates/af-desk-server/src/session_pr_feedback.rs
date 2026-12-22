@@ -784,9 +784,9 @@ pub(crate) fn classify_pr_feedback(
         .collect();
 
     let label = match category {
-        SessionPrFeedbackCategory::CiFailure => "CI failure",
-        SessionPrFeedbackCategory::ChangesRequested => "Changes requested",
-        SessionPrFeedbackCategory::MergeConflict => "Merge conflict",
+        SessionPrFeedbackCategory::CiFailure => "체크 실패",
+        SessionPrFeedbackCategory::ChangesRequested => "수정 요청",
+        SessionPrFeedbackCategory::MergeConflict => "병합 충돌",
     };
     let title = if safe_title.is_empty() {
         format!("[PR #{pr_number}] {label}")
@@ -797,9 +797,9 @@ pub(crate) fn classify_pr_feedback(
     let mut untrusted_lines = Vec::new();
     if has_ci_failure {
         if safe_checks.is_empty() {
-            untrusted_lines.push("Failing checks detected.".to_string());
+            untrusted_lines.push("실패한 체크가 감지되었습니다.".to_string());
         } else {
-            untrusted_lines.push(format!("Failing checks: {}", safe_checks.join(", ")));
+            untrusted_lines.push(format!("실패한 체크: {}", safe_checks.join(", ")));
         }
     }
     if has_changes_requested {
@@ -808,27 +808,27 @@ pub(crate) fn classify_pr_feedback(
                 .author
                 .as_deref()
                 .map(|a| sanitize_label(a, 80))
-                .unwrap_or_else(|| "reviewer".to_string());
+                .unwrap_or_else(|| "리뷰어".to_string());
             let body = redact_bounded(&rev.body, MAX_SNIPPET_CHARS);
-            untrusted_lines.push(format!("Review ({author}): {body}"));
+            untrusted_lines.push(format!("리뷰 ({author}): {body}"));
         }
     }
     if has_conflict {
-        untrusted_lines.push("Pull request has merge conflicts.".to_string());
+        untrusted_lines.push("PR에 병합 충돌이 있습니다.".to_string());
     }
     for comment in trusted_inline.iter().take(3) {
         let path = sanitize_label(&comment.path, 120);
         let body = redact_bounded(&comment.body, 180);
-        untrusted_lines.push(format!("Inline ({path}): {body}"));
+        untrusted_lines.push(format!("코드 댓글 ({path}): {body}"));
     }
     for comment in trusted_issue_comments.iter().take(3) {
         let author = comment
             .author
             .as_deref()
             .map(|a| sanitize_label(a, 80))
-            .unwrap_or_else(|| "commenter".to_string());
+            .unwrap_or_else(|| "작성자".to_string());
         let body = redact_bounded(&comment.body, 180);
-        untrusted_lines.push(format!("Comment ({author}): {body}"));
+        untrusted_lines.push(format!("댓글 ({author}): {body}"));
     }
     let body = wrap_untrusted_block(&untrusted_lines.join("\n"), pr_url, 4_000);
 
@@ -1415,8 +1415,8 @@ fn enrich_created_open_delivery_summary(
         )?;
         if updated > 0 {
             let next_body = match current_body {
-                Some(b) if !b.trim().is_empty() => format!("Summary:\n{wrapped_summary}\n\n{b}"),
-                _ => format!("Summary:\n{wrapped_summary}"),
+                Some(b) if !b.trim().is_empty() => format!("요약:\n{wrapped_summary}\n\n{b}"),
+                _ => format!("요약:\n{wrapped_summary}"),
             };
             tx.execute(
                 "UPDATE inbox_items SET body = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'open' AND resolved_at IS NULL",
@@ -3526,7 +3526,7 @@ mod tests {
             let body = items[0].body.as_deref().unwrap_or("");
             assert!(body.contains("Please fix this"));
             let has_model_summary = expected_calls == 1;
-            assert_eq!(body.contains("Summary:"), has_model_summary);
+            assert_eq!(body.contains("요약:"), has_model_summary);
             assert_eq!(body.contains("Generated summary #1"), has_model_summary);
             let updated_bodies: Vec<String> = runtime
                 .db

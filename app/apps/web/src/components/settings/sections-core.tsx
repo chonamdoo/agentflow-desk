@@ -542,41 +542,59 @@ export function AutonomySettings() {
 export function UtilitySettings() {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const { settings, update } = useSettings();
+  const { t } = useI18n();
   const providers = useEnabledProviders();
   if (!isCapabilityAvailable(capabilities, "settings.utility_model")) {
     return null;
   }
   const jobs = [
-    ["followups", "Follow-up suggestions", "When the agent didn't suggest any itself."],
+    [
+      "followups",
+      t("settings.utility.job.followups.label"),
+      t("settings.utility.job.followups.help"),
+    ],
     [
       "sessionTitles",
-      "Session titles",
-      "Short titles from the first reply, for sessions without one.",
+      t("settings.utility.job.sessionTitles.label"),
+      t("settings.utility.job.sessionTitles.help"),
     ],
-    ["noticeSummaries", "Notice summaries", "Short summaries on long inbox notices."],
+    [
+      "noticeSummaries",
+      t("settings.utility.job.noticeSummaries.label"),
+      t("settings.utility.job.noticeSummaries.help"),
+    ],
     [
       "handoffSummaries",
-      "Handoff summaries",
-      "What a session did, in the brief of a handoff. Off: its last reply.",
+      t("settings.utility.job.handoffSummaries.label"),
+      t("settings.utility.job.handoffSummaries.help"),
     ],
   ] as const;
   const utilityAuto = settings.utilityModel.provider === "auto";
   const capable = providers.filter((p) => p.capabilities.oneShot === true);
+  const hasConnectedNonOneShot = providers.length > 0 && capable.length === 0;
   const incapable = providers.find(
     (p) => p.id === settings.utilityModel.provider && p.capabilities.oneShot !== true,
   );
   return (
     <div data-testid="settings-utility-model-section">
-      <SettingsSection
-        title="Utility model"
-        description="A model you pick for side jobs. Runs through an installed provider, no extra API key. On Auto no model runs: titles come from the reply text, and suggestions and summaries are skipped."
-      >
+      <SettingsSection title={t("settings.utility.title")} description={t("settings.utility.desc")}>
         <SettingRow
-          label="Model"
+          label={t("settings.utility.model")}
           help={
-            incapable
-              ? `${incapable.displayName} can't run side jobs: it lacks one-shot text calls. No model runs until you pick another.`
-              : "Only providers that support one-shot text calls are listed."
+            incapable ? (
+              <span
+                role="alert"
+                data-testid="settings-utility-incapable-warning"
+                className="mt-[var(--s1_5u)] flex items-start gap-[var(--s1_5u)] rounded-[var(--r-md,9px)] border border-[color-mix(in_oklch,var(--status-waiting)_35%,transparent)] bg-[color-mix(in_oklch,var(--status-waiting)_10%,transparent)] px-[var(--s2_5u)] py-[var(--s2u)] text-status-waiting"
+              >
+                <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  {t("settings.utility.incapableWarning", { provider: incapable.displayName })}
+                </span>
+              </span>
+            ) : (
+              t("settings.utility.modelHelp")
+            )
           }
         >
           <div className="rounded-lg border border-border px-[var(--s1u)] py-0.5">
@@ -584,7 +602,15 @@ export function UtilitySettings() {
               providers={capable}
               align="end"
               effort={false}
-              placeholder="Auto (no model)"
+              placeholder={t("settings.utility.autoPlaceholder")}
+              emptyState={
+                hasConnectedNonOneShot
+                  ? {
+                      message: t("settings.utility.noCapableProviders"),
+                      hideConnectShortcut: true,
+                    }
+                  : undefined
+              }
               value={
                 utilityAuto
                   ? null
@@ -605,7 +631,7 @@ export function UtilitySettings() {
                     close();
                   }}
                 >
-                  Auto: no model, local rules only
+                  {t("settings.utility.autoFooter")}
                 </PickerFooterChoice>
               )}
             />
