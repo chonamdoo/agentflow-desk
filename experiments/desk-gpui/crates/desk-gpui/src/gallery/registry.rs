@@ -68,6 +68,12 @@ screens! {
         frame: Center,
         required: [Typical, Busy],
     },
+    TodoList => {
+        key: "thread.todo-list",
+        entries: fixtures::todo_list::ENTRIES,
+        frame: Center,
+        required: [Typical, Dense, Blocked, LongText],
+    },
     ProjectHeader => {
         key: "project.header",
         entries: fixtures::project_header::ENTRIES,
@@ -591,7 +597,7 @@ navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
 });
 
 navigation_table!(ProjectTab, PROJECT_TABS, project_tab_screens, {
-    Chat => [ThreadComposer, ThreadWorkingCard],
+    Chat => [ThreadComposer, ThreadWorkingCard, TodoList],
     TasksPr => [],
     Qa => [QaPane, QaBrowserPanel],
 });
