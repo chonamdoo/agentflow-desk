@@ -4,6 +4,8 @@ import { useId } from "react";
 import { supportsReadOnly } from "@/components/thread/autonomy";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useOptionalSnapshotData } from "@/lib/queries";
 import {
   ActionKindPicker,
   AgentPicker,
@@ -15,6 +17,7 @@ import {
 import type { AutomationDraft } from "./draft";
 import { EditorSection, Field, Segmented } from "./form-bits";
 import { GuardsEditor } from "./guards-editor";
+import { eventsForAction } from "./meta";
 import { PermissionsField } from "./permissions-field";
 import { PromptField } from "./prompt-field";
 import { TriggerEditor } from "./trigger-editor";
@@ -83,6 +86,8 @@ export function AutomationForm({
   const id = useId();
   const set = (patch: Partial<AutomationDraft>) => onChange({ ...draft, ...patch });
   const action = draft.action;
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const pmExternal = isCapabilityAvailable(capabilities, "automations.pm_message_external");
   return (
     <div className="min-w-0 space-y-5" data-testid="automation-editor">
       <EditorSection title="Basics">
@@ -127,7 +132,10 @@ export function AutomationForm({
           onChange={(trigger) => set({ trigger })}
           disabled={disabled}
           projectTimezone={projectTimezone}
-          allowCron={action.type !== "triage"}
+          allowCron={
+            action.type === "start_session" || (action.type === "message_pm" && pmExternal)
+          }
+          events={eventsForAction(action.type, pmExternal)}
         />
       </EditorSection>
 
@@ -136,6 +144,7 @@ export function AutomationForm({
           action={action}
           onChange={(a) => set({ action: a })}
           disabled={disabled}
+          trigger={draft.trigger}
         />
         {action.type === "triage" && (
           <TriagePolicyFields
@@ -152,7 +161,7 @@ export function AutomationForm({
               ? "Prompt for the agent"
               : action.type === "message_pm"
                 ? "Message to the PM"
-                : "Extra guidance for the PM (optional)"
+                : "Extra guidance for the session that resolves the issue (optional)"
           }
           value={actionText(action)}
           onChange={(text) => set({ action: withActionText(action, text) })}

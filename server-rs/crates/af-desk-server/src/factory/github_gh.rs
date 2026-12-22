@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use af_desk_db::automation_events::GithubItemFacts;
 use af_desk_db::write::{
     normalize_github_checks_summary, normalize_github_issue_state_reason,
     normalize_github_mergeable, normalize_github_pr_state, normalize_github_review_decision,
@@ -95,7 +96,9 @@ fn normalize_issue_json(item: &Value) -> Option<Value> {
         .and_then(|c| c.as_i64().or_else(|| c.as_array().map(|a| a.len() as i64)))
         .unwrap_or(0)
         .max(0);
+    let recent_comments = parse_issue_comments(item.get("comments"), url);
     Some(serde_json::json!({
+        "recentComments": recent_comments,
         "number": number, "title": title, "state": state, "url": url, "labels": labels,
         "author": author_login(item), "body": item["body"].as_str(), "comments": comments,
         "createdAt": item["createdAt"].as_str(), "updatedAt": item["updatedAt"].as_str(),
@@ -141,7 +144,7 @@ fn normalize_pr_json(item: &Value) -> Option<Value> {
     let state = normalize_github_pr_state(str_field(item, "state", None), is_draft);
     let head_sha = str_field(item, "headRefOid", Some("headSha"))
         .or_else(|| str_field(item, "head_sha", None));
-    Some(serde_json::json!({
+    let mut pr = serde_json::json!({
         "number": number, "title": title, "state": state, "isDraft": is_draft, "url": url,
         "headBranch": item["headRefName"].as_str().unwrap_or(""), "baseBranch": item["baseRefName"].as_str().unwrap_or(""),
         "headSha": head_sha,
@@ -151,7 +154,18 @@ fn normalize_pr_json(item: &Value) -> Option<Value> {
         "mergeable": normalize_github_mergeable(item["mergeable"].as_str()),
         "createdAt": item["createdAt"].as_str(), "updatedAt": item["updatedAt"].as_str(),
         "mergedAt": item["mergedAt"].as_str(), "closedAt": item["closedAt"].as_str(),
-    }))
+    });
+    if let Some(requests) = item.get("reviewRequests").and_then(Value::as_array) {
+        pr["requestedReviewers"] = requests
+            .iter()
+            .filter_map(|request| {
+                ["login", "slug", "name"]
+                    .into_iter()
+                    .find_map(|key| str_field(request, key, None))
+            })
+            .collect();
+    }
+    Some(pr)
 }
 
 fn parse_issue_comments(raw: Option<&Value>, fallback_url: &str) -> Vec<Value> {
@@ -164,7 +178,10 @@ fn parse_issue_comments(raw: Option<&Value>, fallback_url: &str) -> Vec<Value> {
         let id = c.get("databaseId").or_else(|| c.get("id")).and_then(Value::as_i64)
             .or_else(|| url.rsplit("issuecomment-").next().and_then(|s| s.parse::<i64>().ok()))
             .unwrap_or((ix + 1) as i64);
-        Some(serde_json::json!({ "id": id, "author": author_login(c), "body": body, "createdAt": created_at, "url": url }))
+        Some(serde_json::json!({
+            "id": id, "author": author_login(c), "body": body, "createdAt": created_at, "url": url,
+            "authorAssociation": str_field(c, "authorAssociation", Some("author_association")), "fromCodeden": false,
+        }))
     }).collect()
 }
 
@@ -406,6 +423,26 @@ impl GhCli {
         .await
     }
 
+    pub async fn item_facts(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+    ) -> Result<GithubItemFacts, PortError> {
+        let path = format!("repos/{}/issues/{number}", repo.slug());
+        let raw = self.run_gh_json(&["api", &path], "gh api issue").await?;
+        Ok(GithubItemFacts {
+            author_association: str_field(&raw, "author_association", None)
+                .map(ToString::to_string),
+            labels: raw["labels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|label| label["name"].as_str())
+                .map(ToString::to_string)
+                .collect(),
+        })
+    }
+
     pub async fn view_issue_details(
         &self,
         repo: &RepoRef,
@@ -428,7 +465,7 @@ impl GhCli {
 
     pub async fn sync_project_prs(&self, repo: &RepoRef) -> Result<Vec<Value>, PortError> {
         let slug = repo.slug();
-        let f = "number,title,state,isDraft,url,headRefName,baseRefName,headRefOid,statusCheckRollup,author,reviewDecision,mergeable,createdAt,updatedAt,mergedAt,closedAt";
+        let f = "number,title,state,isDraft,url,headRefName,baseRefName,headRefOid,statusCheckRollup,author,reviewDecision,reviewRequests,mergeable,createdAt,updatedAt,mergedAt,closedAt";
         self.run_gh_list(
             &[
                 "pr", "list", "--repo", &slug, "--state", "all", "--limit", "100", "--json", f,

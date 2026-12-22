@@ -104,6 +104,9 @@ const EXPECTED_IDS: &[&str] = &[
     "personal_assist.reply_style",
     "providers.multi_account_login",
     "skills.sync",
+    "automations.pm_message_external",
+    "automations.triage_writeback",
+    "bots.workflow_watch_trigger",
 ];
 
 const BUILD_FEATURE_IDS: &[&str] = &["skills.sync"];

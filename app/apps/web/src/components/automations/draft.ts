@@ -112,7 +112,10 @@ export function draftProblems(d: AutomationDraft, timezone: string): string[] {
   if (d.action.type !== "triage" && !actionText(d.action).trim()) {
     out.push(d.action.type === "start_session" ? "Write the prompt." : "Write the message.");
   }
-  if (d.action.type === "triage" && d.trigger.type !== "event") {
+  if (
+    d.action.type === "triage" &&
+    !(d.trigger.type === "event" && d.trigger.event.startsWith("issue."))
+  ) {
     out.push("Triage runs when an issue event happens.");
   }
   return out;

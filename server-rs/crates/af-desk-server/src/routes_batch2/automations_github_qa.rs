@@ -22,8 +22,10 @@ use crate::artifact_security::{
     content_disposition_header, validate_artifact_upload, with_sandboxed_artifact_headers,
 };
 use crate::auth::{IngressMode, tokens_equal};
+use crate::automation_actions::{TriageStart, triage_start_defaults};
 use crate::disk_guard::DiskGuard;
 use crate::features::read_api::registry::Registry;
+use crate::github_sync::{GithubSyncError, GithubSyncResult, sync_project_github};
 use crate::qa_browser::{QaBrowserManager, routes as qa_routes};
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{
@@ -801,6 +803,28 @@ fn public_triage_result(aliases: &Registry, mut result: (Value, i64)) -> (Value,
     result
 }
 
+async fn start_triaged_work(
+    ctx: &Batch2Context<'_>,
+    result: &Value,
+) -> Option<Response<Full<Bytes>>> {
+    let server = ctx.server_state.as_ref()?;
+    let start = TriageStart {
+        db: ctx.db,
+        state: &server.batch3_state,
+        realtime: &server.batch4_state,
+        data_dir: ctx.data_dir,
+        actor: ctx.actor,
+    };
+    let (code, message) = start.run(result).await.err()?;
+    Some(json_error_opts(
+        StatusCode::CONFLICT,
+        &code,
+        &message,
+        ctx.csp_host,
+        ctx.skip_csp,
+    ))
+}
+
 async fn handle_triage_route(
     method: &Method,
     path: &str,
@@ -909,6 +933,9 @@ async fn handle_triage_route(
         .await;
         return Some(match res {
             Ok((mut val, seq)) => {
+                if let Some(failed) = start_triaged_work(ctx, &val).await {
+                    return Some(failed);
+                }
                 if let Some(obj) = val.as_object_mut() {
                     obj.entry("seq").or_insert_with(|| json!(seq));
                 }
@@ -956,14 +983,14 @@ async fn handle_triage_route(
             );
             let res = run_db(ctx.db, move |db| {
                 let aliases = Registry::aliases(db)?;
-                let project_id = db.get_inbox_item(&id)?.project_id;
+                let item = db.get_inbox_item(&id)?;
                 let resolved = af_desk_db::resolve_session_body_with_enabled_provider(
                     db,
                     &data_dir,
                     "task",
-                    project_id.as_deref(),
+                    item.project_id.as_deref(),
                     None,
-                    &body,
+                    &triage_start_defaults(item.issue.as_ref(), &body),
                 )?;
                 if crate::providers::is_agy_read_only_resolved_session_body(&data_dir, &resolved) {
                     return Err(af_desk_db::DbError::Conflict {
@@ -979,6 +1006,9 @@ async fn handle_triage_route(
             .await;
             return Some(match res {
                 Ok((mut val, seq)) => {
+                    if let Some(failed) = start_triaged_work(ctx, &val).await {
+                        return Some(failed);
+                    }
                     if let Some(obj) = val.as_object_mut() {
                         obj.entry("seq").or_insert_with(|| json!(seq));
                     }
@@ -2406,15 +2436,6 @@ fn filter_github_list(items: &mut Vec<Value>, raw_query: Option<&str>, is_pr: bo
         items.truncate(limit.clamp(1, 500));
     }
 }
-async fn fail_sync(
-    ctx: &Batch2Context<'_>,
-    project_id: &str,
-    err: crate::factory::ports::PortError,
-) -> Response<Full<Bytes>> {
-    let (pid, msg) = (project_id.to_string(), err.to_string());
-    let _ = run_db(ctx.db, move |db| db.record_github_sync_error(&pid, &msg)).await;
-    github_port_error_response(err, ctx)
-}
 fn public_github_record(aliases: &Registry, record: &mut Value) {
     public_project_id(aliases, record);
     if let Some((stored, suffix)) = record
@@ -2756,26 +2777,20 @@ async fn handle_github(
                 Ok(r) => r,
                 Err(resp) => return Some(*resp),
             };
-            let issues = match gh.sync_project_issues(&repo).await {
-                Ok(list) => list,
-                Err(err) => return Some(fail_sync(ctx, &project_id, err).await),
-            };
-            let prs = match gh.sync_project_prs(&repo).await {
-                Ok(list) => list,
-                Err(err) => return Some(fail_sync(ctx, &project_id, err).await),
-            };
-            let pid_save = project_id.clone();
-            let res = run_db(ctx.db, move |db| {
-                let (saved_issues, saved_prs) = db.sync_github_cache(&pid_save, &issues, &prs)?;
-                Ok((
-                    saved_issues,
-                    saved_prs,
-                    db.get_github_sync_status(&pid_save)?,
-                ))
-            })
+            let res = sync_project_github(
+                ctx.db,
+                ctx.server_state.as_ref().map(|server| &server.batch4_state),
+                &gh,
+                &project_id,
+                &repo,
+            )
             .await;
             return Some(match res {
-                Ok((mut saved_issues, mut saved_prs, sync_status)) => {
+                Ok(GithubSyncResult {
+                    issues: mut saved_issues,
+                    prs: mut saved_prs,
+                    status: sync_status,
+                }) => {
                     for record in saved_issues.iter_mut().chain(&mut saved_prs) {
                         public_github_record(&aliases, record);
                     }
@@ -2795,7 +2810,8 @@ async fn handle_github(
                     public_project_id(&aliases, &mut payload);
                     gh_json(StatusCode::OK, &payload, ctx)
                 }
-                Err(err) => db_error_response(err, &b1),
+                Err(GithubSyncError::Github(err)) => github_port_error_response(err, ctx),
+                Err(GithubSyncError::Db(err)) => db_error_response(err, &b1),
             });
         }
         if sub == "/issues" {

@@ -369,6 +369,48 @@ impl ApprovalFixture {
         }
     }
 
+    async fn watch_needs_input(&self) -> String {
+        let (st, created) = send_json(
+            self.port,
+            "POST",
+            "/api/automations",
+            None,
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "name": "needs input",
+                "trigger": { "type": "event", "event": "session.needs_input" },
+                "action": { "type": "message_pm", "message": "A session waits" },
+                "guards": { "maxConcurrent": 20 },
+            })),
+        )
+        .await;
+        assert!(st.is_success(), "{created}");
+        created["automation"]["id"]
+            .as_str()
+            .or_else(|| created["id"].as_str())
+            .expect("automation id")
+            .to_string()
+    }
+
+    async fn wait_needs_input_runs(&self, automation: &str, count: usize) {
+        let state = self.server.state();
+        let db = state.db.as_ref().unwrap();
+        let read = || {
+            db.list_scheduled_runs_filtered(None, Some(automation), None, 100)
+                .unwrap()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while read().len() < count {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session.needs_input did not start its automation"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(read().len(), count, "session.needs_input must fire once");
+    }
+
     async fn create_supervised_session(&self, provider: &str) -> String {
         self.create_supervised_session_for_project(provider, None)
             .await
@@ -541,9 +583,11 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
         .unwrap();
     assert!(applied.is_complete());
     fs::rename(&fx.workspace, fx.root.join("moved")).unwrap();
+    let needs_input = fx.watch_needs_input().await;
     fx.send_message(&sid, "run two tools").await;
 
     let edit_card = fx.wait_pending_approval(&sid, "Edit").await;
+    fx.wait_needs_input_runs(&needs_input, 1).await;
     assert_eq!(edit_card["riskLevel"], "medium");
     assert_eq!(edit_card["mobileApprovable"], true);
     assert_ne!(project_id, public_id);
@@ -573,6 +617,7 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
     assert_eq!(st, StatusCode::OK, "approve edit: {dec}");
 
     let bash_card = fx.wait_pending_approval(&sid, "Bash").await;
+    fx.wait_needs_input_runs(&needs_input, 2).await;
     assert_eq!(
         bash_card["projectId"], public_id,
         "the public ID checked at turn start is kept without a registry read"
@@ -1939,6 +1984,7 @@ async fn claude_supervised_ask_user_question_live_transport_e2e() {
     let sid = fx.create_supervised_session("claude").await;
     let sid_other = fx.create_supervised_session("claude").await;
 
+    let needs_input = fx.watch_needs_input().await;
     fx.send_message(&sid, "설정 변경을 진행해줘").await;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
@@ -1970,6 +2016,7 @@ async fn claude_supervised_ask_user_question_live_transport_e2e() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
 
+    fx.wait_needs_input_runs(&needs_input, 1).await;
     assert_eq!(inbox_item["kind"], "question");
     assert_eq!(inbox_item["sessionId"], sid);
     let questions = inbox_item["questions"]
@@ -2352,8 +2399,15 @@ impl IsolatedServerProcess {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             if TcpStream::connect(("127.0.0.1", self.port)).await.is_ok() {
-                let (st, _) =
-                    send_json(self.port, "GET", "/api/health", None, Some(TEST_TOKEN), None).await;
+                let (st, _) = send_json(
+                    self.port,
+                    "GET",
+                    "/api/health",
+                    None,
+                    Some(TEST_TOKEN),
+                    None,
+                )
+                .await;
                 if st == StatusCode::OK {
                     return;
                 }
@@ -2447,8 +2501,8 @@ fn relevant_question_events(
         .filter(|ev| {
             let ev_type = ev["type"].as_str().unwrap_or("");
             let payload = &ev["payload"];
-            let matches_session = ev["sessionId"].as_str() == Some(sid)
-                || payload["sessionId"].as_str() == Some(sid);
+            let matches_session =
+                ev["sessionId"].as_str() == Some(sid) || payload["sessionId"].as_str() == Some(sid);
             let matches_inbox = payload["id"].as_str() == Some(live_inbox_id)
                 || payload["item"]["id"].as_str() == Some(live_inbox_id);
             let matches_request = payload["requestId"].as_str() == Some(request_id)
@@ -2469,7 +2523,8 @@ fn relevant_question_events(
 }
 
 #[tokio::test]
-async fn claude_supervised_ask_user_question_restart_expires_orphaned_once_and_preserves_non_live_approvals_e2e() {
+async fn claude_supervised_ask_user_question_restart_expires_orphaned_once_and_preserves_non_live_approvals_e2e()
+ {
     let stage = temp_dir("claude-ask-user-q-restart-stage");
     let fake_claude = stage.join("bin/claude");
     let reply_log = stage.join("reply_log.json");
@@ -2606,7 +2661,10 @@ async fn claude_supervised_ask_user_question_restart_expires_orphaned_once_and_p
     )
     .await;
     assert_eq!(st_sess, StatusCode::CREATED, "create session: {created}");
-    let sid = created["sessionId"].as_str().expect("sessionId").to_string();
+    let sid = created["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
 
     let (st_msg, msg_resp) = send_json(
         fx.port,
@@ -2718,12 +2776,14 @@ async fn claude_supervised_ask_user_question_restart_expires_orphaned_once_and_p
         .expect("items")
         .iter()
         .filter(|row| {
-            row["item"]["kind"] == "user_question"
-                && row["item"]["requestId"] == "req-uq-restart-1"
+            row["item"]["kind"] == "user_question" && row["item"]["requestId"] == "req-uq-restart-1"
         })
         .collect();
     assert_eq!(uq_items_1.len(), 1, "{sess_snap_1}");
-    assert_eq!(uq_items_1[0]["item"]["status"], "cancelled", "{sess_snap_1}");
+    assert_eq!(
+        uq_items_1[0]["item"]["status"], "cancelled",
+        "{sess_snap_1}"
+    );
 
     let events_after_restart_1 = fetch_ws_events(fx.port, 0).await;
     let relevant_after_restart_1 = relevant_question_events(
@@ -2827,7 +2887,9 @@ async fn claude_supervised_ask_user_question_restart_expires_orphaned_once_and_p
     assert_eq!(st_global_open_1, StatusCode::OK, "{global_open_1}");
     let global_open_arr_1 = global_open_1.as_array().expect("global open inbox");
     assert!(
-        global_open_arr_1.iter().any(|it| it["id"] == triage_inbox_id),
+        global_open_arr_1
+            .iter()
+            .any(|it| it["id"] == triage_inbox_id),
         "non-live triage inbox item must survive first restart: {global_open_1}"
     );
     assert!(
@@ -2895,12 +2957,14 @@ async fn claude_supervised_ask_user_question_restart_expires_orphaned_once_and_p
         .expect("items")
         .iter()
         .filter(|row| {
-            row["item"]["kind"] == "user_question"
-                && row["item"]["requestId"] == "req-uq-restart-1"
+            row["item"]["kind"] == "user_question" && row["item"]["requestId"] == "req-uq-restart-1"
         })
         .collect();
     assert_eq!(uq_items_2.len(), 1, "{sess_snap_2}");
-    assert_eq!(uq_items_2[0]["item"]["status"], "cancelled", "{sess_snap_2}");
+    assert_eq!(
+        uq_items_2[0]["item"]["status"], "cancelled",
+        "{sess_snap_2}"
+    );
 
     let events_after_restart_2 = fetch_ws_events(fx.port, 0).await;
     let relevant_after_restart_2 = relevant_question_events(

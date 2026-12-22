@@ -777,6 +777,7 @@ function SingleBotWorkflowBuilder({
     capabilities,
     "bots.workflow_triggers_skills",
   );
+  const watchTriggerAvailable = isCapabilityAvailable(capabilities, "bots.workflow_watch_trigger");
   const visibleStepKindOptions = STEP_KIND_OPTIONS.filter((opt) => {
     if (UNSUPPORTED_STEP_KINDS.has(opt.kind)) return false;
     if (opt.kind === "delegate_af") return handoffStepsAvailable;
@@ -789,6 +790,7 @@ function SingleBotWorkflowBuilder({
   const [nameDraft, setNameDraft] = useState("");
   const [descDraft, setDescDraft] = useState("");
   const [triggerType, setTriggerType] = useState<WorkflowTriggerWeb["type"]>("manual");
+  const [savedTrigger, setSavedTrigger] = useState<WorkflowTriggerWeb | null>(null);
   const [triggerCron, setTriggerCron] = useState("0 9 * * 1-5");
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const [stepsDraft, setStepsDraft] = useState<WorkflowStepDraft[]>(() => [
@@ -1005,6 +1007,7 @@ function SingleBotWorkflowBuilder({
     setNameDraft("");
     setDescDraft("");
     setTriggerType("manual");
+    setSavedTrigger(null);
     setTriggerCron("0 9 * * 1-5");
     setSelectedSkills([]);
     setStepsDraft([createDefaultStepDraft("check", 0), createDefaultStepDraft("ask_owner", 1)]);
@@ -1018,6 +1021,7 @@ function SingleBotWorkflowBuilder({
     setNameDraft(def.name);
     setDescDraft(def.description);
     setTriggerType(def.trigger.type);
+    setSavedTrigger(def.trigger);
     setTriggerCron(def.trigger.cron ?? "0 9 * * 1-5");
     setSelectedSkills([...def.skillIds]);
     setStepsDraft(def.definition.steps.map((step) => toStoredStepDraft(step, legacyMsg)));
@@ -1028,6 +1032,7 @@ function SingleBotWorkflowBuilder({
     if (triggerType === "schedule") {
       return { type: "schedule", cron: triggerCron.trim() || "0 9 * * 1-5" };
     }
+    if (triggerType === savedTrigger?.type) return savedTrigger;
     if (triggerType === "watch") return { type: "watch", watchId: "default-watch" };
     if (triggerType === "event") return { type: "event", event: "pr.opened" };
     return { type: "manual" };
@@ -1380,7 +1385,9 @@ function SingleBotWorkflowBuilder({
                 >
                   <option value="manual">직접 실행</option>
                   <option value="schedule">예약 (Cron)</option>
-                  <option value="watch">감시 변경 시</option>
+                  {watchTriggerAvailable || triggerType === "watch" ? (
+                    <option value="watch">감시 변경 시</option>
+                  ) : null}
                   <option value="event">이벤트 발생 시</option>
                 </select>
               </label>

@@ -412,6 +412,16 @@ pub(super) const ROWS: &[Row] = &[
         state: disabled,
     },
     Row {
+        capability: Capability::AutomationsPmMessageExternal,
+        routes: &[],
+        state: pm_message_external_state,
+    },
+    Row {
+        capability: Capability::AutomationsTriageWriteback,
+        routes: &[],
+        state: disabled,
+    },
+    Row {
         capability: Capability::AfStageModels,
         routes: &[],
         state: af_stage_models_state,
@@ -520,6 +530,14 @@ pub(crate) fn is_multi_account_login_available(
         env_raw.as_deref(),
         MULTI_ACCOUNT_LOGIN_PREREQUISITES_VERIFIED,
     )
+}
+
+fn pm_message_external_state(_: &ProbeCtx<'_>) -> State {
+    if crate::automation_actions::PM_MESSAGE_FROM_EXTERNAL_EVENTS {
+        State::Available
+    } else {
+        State::Unavailable(Reason::Disabled)
+    }
 }
 
 fn providers_multi_account_login_state(probe: &ProbeCtx<'_>) -> State {

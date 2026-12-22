@@ -2510,6 +2510,46 @@ impl DeskDb {
         )
     }
 
+    pub fn has_active_session_for_work_key(
+        &self,
+        project_id: Option<&str>,
+        work_key: &str,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            Ok(crate::session_lifecycle::find_active_session_by_work_key(
+                conn, project_id, work_key,
+            )?
+            .is_some())
+        })
+    }
+
+    pub fn automation_event_limit(
+        &self,
+        automation_id: &str,
+        max_per_day: Option<i64>,
+        max_concurrent: Option<i64>,
+    ) -> Result<Option<&'static str>, DbError> {
+        let day_start = Utc::now().format("%Y-%m-%dT00:00:00").to_string();
+        self.with_conn(|conn| {
+            let (today, active): (i64, i64) = conn.query_row(
+                "SELECT COUNT(*) FILTER (WHERE r.status != 'skipped' AND r.started_at >= ?2),
+                        COUNT(*) FILTER (WHERE r.status IN ('queued', 'running')
+                            AND (s.id IS NULL OR s.status IN ('queued', 'starting', 'running')))
+                 FROM automation_runs r LEFT JOIN sessions s ON s.id = r.session_id
+                 WHERE r.automation_id = ?1",
+                params![automation_id, day_start],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok(if max_per_day.is_some_and(|limit| today >= limit) {
+                Some("daily_cap")
+            } else if max_concurrent.is_some_and(|limit| active >= limit) {
+                Some("concurrency")
+            } else {
+                None
+            })
+        })
+    }
+
     pub fn is_automation_run_session(&self, session_id: &str) -> Result<bool, DbError> {
         let sid = session_id.to_string();
         self.with_conn(|conn| {

@@ -1,6 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
+use crate::automation_events::{SESSION_FAILED, SESSION_FINISHED, emit_session_settled_event};
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{
     InboxItemRecord, SessionRecord, serialize_session_record_value, validate_session_role,
@@ -953,6 +954,16 @@ impl DeskDb {
                         "lifecycleEvent": event_kind,
                     }),
                 )?;
+                let settled = match next_turn_status {
+                    "completed" => Some(SESSION_FINISHED),
+                    "failed" => Some(SESSION_FAILED),
+                    _ => None,
+                };
+                if let Some(event) = settled
+                    && matches!(current_status.as_str(), "running" | "starting" | "queued")
+                {
+                    emit_session_settled_event(tx, &updated, event, turn_id.as_deref())?;
+                }
                 Ok(Some((updated, seq)))
             })
         })

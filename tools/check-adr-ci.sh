@@ -144,6 +144,7 @@ STAGE10_DESK_PROTOCOL_UNIT_TARGETS=(
 STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "agent_config_unified_api"
   "artifact_security"
+  "automation_event_triggers_e2e"
   "automations_engine_g05_g59_e2e"
   "automations_starter_templates_upcoming_e2e"
   "batch1_reads"

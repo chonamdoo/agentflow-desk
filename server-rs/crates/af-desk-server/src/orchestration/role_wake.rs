@@ -346,12 +346,7 @@ pub(crate) async fn relay_to_existing_pm<P: RoleWakePort + Sync>(
     let epoch = parent.grant.estop_epoch;
     let (session_id, turn_no) = run_db(db, move |db| {
         db.recheck_estop_epoch(epoch)?;
-        let sid = db
-            .active_role_session_id("pm", Some(&project))?
-            .ok_or_else(|| DbError::Conflict {
-                code: "pm_not_running",
-                message: "This project has no active PM".into(),
-            })?;
+        let sid = existing_pm_session(db, &project)?;
         let next = db.home_relay_count(&home_turn, MAX_TURNS_PER_USER_MESSAGE)? + 2;
         if next > MAX_TURNS_PER_USER_MESSAGE {
             return Err(DbError::Conflict {
@@ -378,6 +373,50 @@ pub(crate) async fn relay_to_existing_pm<P: RoleWakePort + Sync>(
         turn_index: turn_no,
         may_start_sessions: false,
     };
+    deliver_granted_role(
+        port,
+        db,
+        session_id,
+        grant,
+        json!({"input":{"text":message}}),
+    )
+    .await
+}
+
+fn existing_pm_session(db: &DeskDb, project_id: &str) -> Result<String, DbError> {
+    db.active_role_session_id("pm", Some(project_id))?
+        .ok_or_else(|| DbError::Conflict {
+            code: "pm_not_running",
+            message: "This project has no active PM".into(),
+        })
+}
+
+pub(crate) async fn message_existing_pm<P: RoleWakePort + Sync>(
+    port: &P,
+    db: &Arc<DeskDb>,
+    project_id: String,
+    provenance: WakeProvenance,
+    message: String,
+) -> Result<WakeOutcome, P::Error> {
+    let host_mode = port.host_mode();
+    let (session_id, grant) = run_db(db, move |db| {
+        let session_id = existing_pm_session(db, &project_id)?;
+        let grant = authorize_role_wake_with_host_mode(
+            db,
+            host_mode,
+            RoleTarget::Pm(project_id),
+            provenance,
+            WakeOrigin::Direct,
+        )?;
+        Ok((
+            session_id,
+            WakeGrant {
+                may_start_sessions: false,
+                ..grant
+            },
+        ))
+    })
+    .await?;
     deliver_granted_role(
         port,
         db,

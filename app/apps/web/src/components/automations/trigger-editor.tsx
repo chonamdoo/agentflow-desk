@@ -41,12 +41,15 @@ function EventFields({
   trigger,
   onChange,
   disabled,
+  events,
 }: {
   trigger: EventTrigger;
   onChange: (t: AutomationTrigger) => void;
   disabled?: boolean;
+  events: AutomationEventName[];
 }) {
   const id = useId();
+  const shown = events.includes(trigger.event) ? events : [trigger.event, ...events];
   const setFilter = (key: keyof Filter, value: string) => {
     const next: Filter = { ...trigger.filter, [key]: parseList(value) };
     if (next[key]?.length === 0) delete next[key];
@@ -66,7 +69,7 @@ function EventFields({
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {(Object.keys(EVENT_LABEL) as AutomationEventName[]).map((e) => (
+            {shown.map((e) => (
               <SelectItem key={e} value={e}>
                 When {EVENT_LABEL[e].charAt(0).toLowerCase()}
                 {EVENT_LABEL[e].slice(1)}
@@ -117,6 +120,7 @@ export function TriggerEditor({
   disabled,
   projectTimezone,
   allowCron = true,
+  events,
 }: {
   trigger: AutomationTrigger;
   onChange: (t: AutomationTrigger) => void;
@@ -124,12 +128,15 @@ export function TriggerEditor({
   projectTimezone: string;
   /** Triage runs on issue events only. */
   allowCron?: boolean;
+  events: AutomationEventName[];
 }) {
   const switchTo = (type: AutomationTrigger["type"]) => {
     if (type === trigger.type) return;
     if (type === "cron") onChange({ type: "cron", expression: "0 9 * * 1-5" });
-    else if (type === "event") onChange({ type: "event", event: "pr.checks_failed" });
-    else onChange({ type: "manual" });
+    else if (type === "event") {
+      const event = events.includes("pr.checks_failed") ? "pr.checks_failed" : events[0];
+      if (event) onChange({ type: "event", event });
+    } else onChange({ type: "manual" });
   };
   return (
     <div className="space-y-4">
@@ -167,7 +174,7 @@ export function TriggerEditor({
         />
       )}
       {trigger.type === "event" && (
-        <EventFields trigger={trigger} onChange={onChange} disabled={disabled} />
+        <EventFields trigger={trigger} onChange={onChange} disabled={disabled} events={events} />
       )}
       {trigger.type === "manual" && (
         <p className="text-2xs text-muted-foreground">

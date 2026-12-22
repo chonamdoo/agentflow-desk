@@ -1,9 +1,12 @@
-import type { AutomationAction, TriagePolicy } from "@codeden/contracts";
+import type { AutomationAction, AutomationTrigger, TriagePolicy } from "@codeden/contracts";
 import { Bot, Filter, MessageSquare } from "lucide-react";
+import type { ReactNode } from "react";
 import { ModelPicker } from "@/components/composer/model-picker/model-picker";
 import { Switch } from "@/components/ui/switch";
-import { useSnapshotData } from "@/lib/queries";
+import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
 import { Segmented } from "./form-bits";
+import { actionFitsTrigger } from "./meta";
 
 type SessionAction = Extract<AutomationAction, { type: "start_session" }>;
 
@@ -79,6 +82,8 @@ export function TriagePolicyFields({
   onChange: (p: Partial<TriagePolicy>) => void;
   disabled?: boolean;
 }) {
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const writeback = isCapabilityAvailable(capabilities, "automations.triage_writeback");
   const rows: { key: "comment" | "closeRejected" | "autoStart"; label: string; on: boolean }[] = [
     {
       key: "comment",
@@ -96,9 +101,10 @@ export function TriagePolicyFields({
       on: policy?.autoStart ?? false,
     },
   ];
+  const shown = rows.filter((r) => writeback || r.key === "autoStart");
   return (
     <div className="space-y-2">
-      {rows.map((r) => (
+      {shown.map((r) => (
         <div key={r.key} className="flex items-center gap-2.5 text-xs">
           <Switch
             size="sm"
@@ -132,16 +138,26 @@ export function withActionText(action: AutomationAction, text: string): Automati
   return { ...action, instructions: text || undefined };
 }
 
+const ACTION_OPTIONS: { id: AutomationAction["type"]; label: string; icon: ReactNode }[] = [
+  { id: "start_session", label: "Start an agent session", icon: <Bot /> },
+  { id: "message_pm", label: "Message the PM", icon: <MessageSquare /> },
+  { id: "triage", label: "Triage the issue", icon: <Filter /> },
+];
+
 /** What a run does: start an agent session (default), message the PM, or triage the issue. */
 export function ActionKindPicker({
   action,
   onChange,
   disabled,
+  trigger,
 }: {
   action: AutomationAction;
   onChange: (a: AutomationAction) => void;
   disabled?: boolean;
+  trigger: AutomationTrigger;
 }) {
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const pmExternal = isCapabilityAvailable(capabilities, "automations.pm_message_external");
   const switchTo = (type: AutomationAction["type"]) => {
     if (type === action.type) return;
     const text = actionText(action);
@@ -155,11 +171,9 @@ export function ActionKindPicker({
       value={action.type}
       disabled={disabled}
       onChange={switchTo}
-      options={[
-        { id: "start_session", label: "Start an agent session", icon: <Bot /> },
-        { id: "message_pm", label: "Message the PM", icon: <MessageSquare /> },
-        { id: "triage", label: "Triage the issue", icon: <Filter /> },
-      ]}
+      options={ACTION_OPTIONS.filter(
+        (option) => option.id === action.type || actionFitsTrigger(option.id, trigger, pmExternal),
+      )}
     />
   );
 }

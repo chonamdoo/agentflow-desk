@@ -937,6 +937,15 @@ impl ServerState {
                         Arc::clone(&power_gate),
                         shutdown_tx.subscribe(),
                     );
+                    crate::github_sync::spawn_github_sync_loop(
+                        crate::automation_engine::AutomationRuntime {
+                            db: Arc::clone(sched_db),
+                            state: Arc::clone(&batch3_state),
+                            realtime: Arc::clone(&batch4_state),
+                            data_dir: dir.clone(),
+                        },
+                        shutdown_tx.subscribe(),
+                    );
                 }
                 if std::env::var("AFDESK_DISABLE_WORKFLOW_RUNTIME").as_deref() != Ok("1") {
                     crate::workflow_runtime::spawn_workflow_runtime(

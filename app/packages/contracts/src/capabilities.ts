@@ -87,6 +87,9 @@ export const CapabilityId = z.enum([
   "personal_assist.reply_style",
   "providers.multi_account_login",
   "skills.sync",
+  "automations.pm_message_external",
+  "automations.triage_writeback",
+  "bots.workflow_watch_trigger",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 

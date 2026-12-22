@@ -575,6 +575,12 @@ function agentEvent<T extends string, P extends z.ZodType>(type: T, payload: P) 
   return z.object({ ...sessionBase, type: z.literal(`agent.${type}` as `agent.${T}`), payload });
 }
 
+const SessionSignal = z.object({
+  sessionId: Id,
+  projectId: Id.nullable(),
+  turnId: Id.nullable(),
+});
+
 /** Prefix used for persisted agent events: `agent.turn.started`, `agent.item.delta`, ... */
 export const AGENT_EVENT_PREFIX = "agent.";
 
@@ -762,6 +768,9 @@ const EventEnvelopeUnion = z.discriminatedUnion("type", [
   globalEvent("session.created", z.object({ session: Session })),
   /** Any change to a session row, including status transitions. */
   globalEvent("session.updated", z.object({ session: Session, originalProjectId: Id.optional() })),
+  globalEvent("session.finished", SessionSignal),
+  globalEvent("session.failed", SessionSignal),
+  globalEvent("session.needs_input", SessionSignal),
   globalEvent("inbox.created", z.object({ item: InboxItem })),
   globalEvent("inbox.updated", z.object({ item: InboxItem })),
   globalEvent("automation.saved", z.object({ automation: Automation })),

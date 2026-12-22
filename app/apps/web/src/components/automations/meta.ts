@@ -1,10 +1,10 @@
-import type {
-  Automation,
+import {
+  type Automation,
   AutomationEventName,
-  AutomationRun,
-  AutomationRunStatus,
-  AutomationTrigger,
-  OverlapPolicy,
+  type AutomationRun,
+  type AutomationRunStatus,
+  type AutomationTrigger,
+  type OverlapPolicy,
 } from "@codeden/contracts";
 import type { DsStatusTone } from "@/components/ui/badge";
 import { describeCron } from "@/lib/cron";
@@ -22,6 +22,27 @@ export const EVENT_LABEL: Record<AutomationEventName, string> = {
   "issue.labeled": "An issue is labelled",
   "issue.commented": "Someone comments on an issue",
 };
+
+export function eventsForAction(
+  type: Automation["action"]["type"],
+  pmMessageExternal: boolean,
+): AutomationEventName[] {
+  return AutomationEventName.options.filter((event) => {
+    if (type === "triage") return event.startsWith("issue.");
+    if (type === "message_pm") return pmMessageExternal || event.startsWith("session.");
+    return true;
+  });
+}
+
+export function actionFitsTrigger(
+  type: Automation["action"]["type"],
+  trigger: AutomationTrigger,
+  pmMessageExternal: boolean,
+): boolean {
+  if (type !== "message_pm" || trigger.type === "manual") return true;
+  if (trigger.type === "cron") return pmMessageExternal;
+  return eventsForAction(type, pmMessageExternal).includes(trigger.event);
+}
 
 /** A `{{placeholder}}` the prompt can use, with what it becomes. */
 export interface Placeholder {

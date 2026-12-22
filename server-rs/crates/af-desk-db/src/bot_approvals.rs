@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 
+use crate::automation_events::{SESSION_NEEDS_INPUT, emit_session_automation_event};
 use crate::channel_pairings::ct_eq_hex_64;
 use crate::connectors::millis_to_iso_utc;
 use crate::migrate::{DbError, DeskDb};
@@ -1251,6 +1252,7 @@ impl DeskDb {
             }),
         )?;
         append_event_on_conn(&tx, None, "inbox.created", &json!({ "item": inbox_item }))?;
+        emit_session_automation_event(&tx, &session, SESSION_NEEDS_INPUT, Some(tid))?;
         tx.commit()?;
         Ok((
             LiveSessionQuestionCreated {

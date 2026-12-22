@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
+use af_desk_db::automation_events::{is_automation_event_name, is_github_automation_event};
 use af_desk_db::{DbError, DeskDb, ProjectRecord, ProjectionReader, SessionRecord};
 use serde_json::{Value, json};
 
@@ -253,6 +254,7 @@ impl Registry {
                 | "factory.digest.created" => "/projectId",
                 "session.created" | "session.updated" => "/session/projectId",
                 "inbox.created" | "inbox.updated" => "/item/projectId",
+                name if is_automation_event_name(name) => "/projectId",
                 _ => continue,
             };
             let view = match &registry {
@@ -272,6 +274,13 @@ impl Registry {
                     }
                 }
                 _ => {}
+            }
+            for key in ["/issue/projectId", "/pr/projectId"] {
+                if is_github_automation_event(&event.event_type)
+                    && let Some(Value::String(id)) = payload.pointer_mut(key)
+                {
+                    view.public_id(id);
+                }
             }
             if field == "/session/projectId" {
                 for key in ["/session/scope/projectId", "/originalProjectId"] {

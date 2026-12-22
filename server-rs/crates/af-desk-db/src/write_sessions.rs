@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::automation_events::{SESSION_FAILED, SESSION_FINISHED, emit_session_settled_event};
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{
     InboxItemRecord, QueuedMessageRecord, SessionRecord, serialize_session_record_value,
@@ -4293,6 +4294,12 @@ impl DeskDb {
                     "session.updated",
                     &json!({ "session": updated_val }),
                 )?;
+                emit_session_settled_event(
+                    tx,
+                    &updated,
+                    SESSION_FINISHED,
+                    Some(&trid),
+                )?;
                 Ok(json!({
                     "ok": true,
                     "identityMatches": identity_matches,
@@ -4476,6 +4483,12 @@ impl DeskDb {
                     Some(&sid),
                     "session.updated",
                     &json!({ "session": updated_val }),
+                )?;
+                emit_session_settled_event(
+                    tx,
+                    &updated,
+                    SESSION_FAILED,
+                    Some(&trid),
                 )?;
                 Ok(json!({
                     "ok": true,

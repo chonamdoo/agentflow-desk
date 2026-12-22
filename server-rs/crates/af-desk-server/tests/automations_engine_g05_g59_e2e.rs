@@ -1273,6 +1273,7 @@ async fn g05_cron_overlap_skips_and_event_filter_placeholders_regression() {
             "projectId": pid,
             "payload": {
                 "labels": ["bug"],
+                "authorAssociation": "OWNER",
                 "issue": { "number": 42, "title": "Fix crash on startup" }
             }
         })),

@@ -242,6 +242,8 @@ pub fn parse_import_automations_payload(raw: &str) -> Result<Vec<CreateAutomatio
     Ok(out)
 }
 
+const NEW_EVENT_TRIGGER: &str = "issue.opened";
+
 /// Formats a trigger specification into a concise Korean summary badge string.
 pub fn format_trigger_summary(trigger: &Value) -> String {
     let kind = trigger
@@ -720,7 +722,7 @@ impl AutomationsPane {
             }),
             TriggerKindFilter::Event => json!({
                 "type": "event",
-                "event": "github.issue.opened",
+                "event": NEW_EVENT_TRIGGER,
             }),
             _ => json!({ "type": "manual" }),
         };
@@ -2769,6 +2771,18 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn new_event_trigger_is_a_contract_event() {
+        let contract =
+            include_str!("../../../../../app/packages/contracts/src/entities/automation.ts");
+        let events = contract
+            .split_once("export const AutomationEventName = z.enum([")
+            .and_then(|(_, rest)| rest.split_once("]);"))
+            .expect("contract event list")
+            .0;
+        assert!(events.contains(&format!("\"{NEW_EVENT_TRIGGER}\"")));
+    }
 
     #[test]
     fn parse_import_accepts_bundle_array_and_single_object() {

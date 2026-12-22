@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use af_desk_db::automation_events::canonical_automation_event_name;
 use af_desk_db::migrate::DbError;
 use af_desk_db::write::{new_uuid, sha256_lower_hex};
 use af_desk_db::{
@@ -9,6 +10,7 @@ use af_desk_db::{
 };
 use serde_json::{Value, json};
 
+use crate::automation_events::{automation_event_context, listens_to_github};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::routes_batch1::run_db;
 use crate::schedule::{ParsedCron, resolve_timezone_offset};
@@ -70,6 +72,20 @@ fn list_enabled_workflow_definitions(db: &DeskDb) -> Result<Vec<EnabledWorkflowD
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     })
+}
+
+pub(crate) fn github_event_workflow_scopes(db: &DeskDb) -> Result<Vec<Option<String>>, DbError> {
+    Ok(list_enabled_workflow_definitions(db)?
+        .into_iter()
+        .filter(|def| listens_to_github(&def.trigger))
+        .map(|def| {
+            def.trigger
+                .get("scope")
+                .and_then(Value::as_str)
+                .filter(|scope| !scope.trim().is_empty())
+                .map(ToString::to_string)
+        })
+        .collect())
 }
 
 fn registration_watermark_ms(def: &EnabledWorkflowDef) -> i64 {
@@ -158,6 +174,13 @@ pub async fn dispatch_workflow_event_trigger(
     let db_run = Arc::clone(db);
     let started = run_db(&db_run, move |d| {
         let defs = list_enabled_workflow_definitions(d)?;
+        let event_type = canonical_automation_event_name(&event.event_type);
+        let payload = automation_event_context(
+            d,
+            event_type,
+            event.scope_project_id.as_deref(),
+            &event.payload,
+        )?;
         let mut started_runs = Vec::new();
         for def in defs {
             if def.trigger.get("type").and_then(Value::as_str) != Some("event") {
@@ -169,7 +192,7 @@ pub async fn dispatch_workflow_event_trigger(
             let Some(expected_event) = def.trigger.get("event").and_then(Value::as_str) else {
                 continue;
             };
-            if expected_event != event.event_type {
+            if canonical_automation_event_name(expected_event) != event_type {
                 continue;
             }
             if let Some(expected_scope) = def.trigger.get("scope").and_then(Value::as_str)
@@ -188,10 +211,10 @@ pub async fn dispatch_workflow_event_trigger(
             let initial_state = json!({
                 "trigger": {
                     "type": "event",
-                    "event": event.event_type,
+                    "event": event_type,
                     "eventId": event.event_id,
                     "scope": event.scope_project_id,
-                    "payload": event.payload,
+                    "payload": payload,
                 }
             });
             if let Ok(Some(run_id)) = claim_and_start_triggered_run(

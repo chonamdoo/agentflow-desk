@@ -109,6 +109,9 @@ define_capability_ids!(
     PersonalAssistReplyStyle => "personal_assist.reply_style",
     ProvidersMultiAccountLogin => "providers.multi_account_login",
     SkillsSync => "skills.sync",
+    AutomationsPmMessageExternal => "automations.pm_message_external",
+    AutomationsTriageWriteback => "automations.triage_writeback",
+    BotsWorkflowWatchTrigger => "bots.workflow_watch_trigger",
 );
 
 impl CapabilityId {

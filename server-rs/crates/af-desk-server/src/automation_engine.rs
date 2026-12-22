@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use af_desk_db::automation_events::{
+    SESSION_FINISHED, canonical_automation_event_name, is_automation_event_name,
+};
 use af_desk_db::automations_schedule::AutomationScheduleSnapshot;
 use af_desk_db::write::{AutomationRunSpec, now_millis};
 use af_desk_db::write_sessions::{TurnEffortPatch, TurnOrigin};
@@ -19,6 +22,8 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, watch};
 use url::Url;
 
+use crate::automation_actions::{ActionPlan, ActionRequest, event_limit, plan_action};
+use crate::automation_events::{drain_automation_events, load_automation_event_context};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::power_gate::PowerGate;
 use crate::qa_browser::policy::decode_base64;
@@ -68,7 +73,7 @@ impl From<DbError> for AutomationExecuteError {
     }
 }
 
-fn lock_admission<'a>(
+pub(crate) fn lock_admission<'a>(
     db: &DeskDb,
     state: &'a Batch3State,
 ) -> Result<(std::sync::MutexGuard<'a, ()>, Option<std::fs::File>), DbError> {
@@ -245,7 +250,7 @@ pub fn normalize_trigger_for_contract(trigger: &Value) -> Value {
             out
         }
         "event" => {
-            let mut out = json!({ "type": "event", "event": jstr(trigger, "event").unwrap_or("session.finished") });
+            let mut out = json!({ "type": "event", "event": jstr(trigger, "event").map_or(SESSION_FINISHED, canonical_automation_event_name) });
             if let Some(f) = trigger.get("filter").filter(|v| v.is_object()) {
                 out["filter"] = f.clone();
             }
@@ -1258,7 +1263,7 @@ fn resolve_template_value(ctx: &Value, path: &str) -> Option<String> {
     }
 }
 
-fn render_template_placeholders(template: &str, ctx: &Value) -> String {
+pub(crate) fn render_template_placeholders(template: &str, ctx: &Value) -> String {
     let (mut out, mut rest) = (String::with_capacity(template.len()), template);
     while let Some(start) = rest.find("{{") {
         out.push_str(&rest[..start]);
@@ -1282,7 +1287,10 @@ fn render_template_placeholders(template: &str, ctx: &Value) -> String {
     out
 }
 
-fn build_automation_prompt(auto: &AutomationRecord, trigger_context: Option<&Value>) -> String {
+pub(crate) fn build_automation_prompt(
+    auto: &AutomationRecord,
+    trigger_context: Option<&Value>,
+) -> String {
     let base = jstr(&auto.action, "prompt")
         .or_else(|| jstr(&auto.action, "text"))
         .or_else(|| jstr(&auto.action, "message"))
@@ -1610,6 +1618,22 @@ async fn execute_automation_run_inner(
     project_id: Option<&str>,
     opts: RunDispatchOpts<'_>,
 ) -> Result<AutomationRunRecord, AutomationExecuteError> {
+    let issue_session = match plan_action(
+        runtime,
+        ActionRequest {
+            automation_id: automation_id.to_string(),
+            project_id: project_id.map(ToString::to_string),
+            triggered_by: opts.triggered_by.to_string(),
+            context: opts.trigger_context.cloned(),
+            slot_work_key: opts.slot_work_key.map(ToString::to_string),
+        },
+    )
+    .await?
+    {
+        ActionPlan::Done(run) => return Ok(*run),
+        ActionPlan::IssueSession(issue) => Some(issue),
+        ActionPlan::Session => None,
+    };
     let db = Arc::clone(&runtime.db);
     let data_dir = runtime.data_dir.clone();
     let host_mode = runtime.state.current_host_mode();
@@ -1625,7 +1649,13 @@ async fn execute_automation_run_inner(
     let provider_update_exec = Arc::clone(&runtime.state.provider_update);
     let state = Arc::clone(&runtime.state);
     let prepared = tokio::task::spawn_blocking(move || {
-        let auto = db.get_automation(&aid)?;
+        let mut auto = db.get_automation(&aid)?;
+        if let Some(issue) = &issue_session {
+            auto.action = issue.action.clone();
+            if let Some(level) = issue.autonomy {
+                auto.approved_autonomy = Some(level.as_str().to_string());
+            }
+        }
         let eff_pid = resolve_effective_project_id(&db, &auto, pid_opt.as_deref());
         let settings = af_desk_db::read_settings_json(&data_dir);
         let global_paused = crate::policy_shadow::read_automations_globally_paused(&settings);
@@ -1704,6 +1734,15 @@ async fn execute_automation_run_inner(
             let skipped = db.create_automation_run_with_details(run_spec(&auto.id, eff_pid.as_deref(), &trig, "skipped", None, Some("overlap"), rendered_wk.as_deref()))?;
             return Ok(Err(skipped));
         }
+        let skip_reason = match (event_limit(&db, &auto, &trig)?, &issue_session) {
+            (Some(reason), _) => Some(reason),
+            (None, Some(issue)) if db.has_active_session_for_work_key(eff_pid.as_deref(), &issue.work_key)? => Some("overlap"),
+            _ => None,
+        };
+        if skip_reason.is_some() {
+            let skipped = db.create_automation_run_with_details(run_spec(&auto.id, eff_pid.as_deref(), &trig, "skipped", None, skip_reason, rendered_wk.as_deref()))?;
+            return Ok(Err(skipped));
+        }
         let shadow_db = Arc::clone(&db);
         let shadow_data_dir = data_dir.clone();
         let shadow_auto_id = auto.id.clone();
@@ -1770,6 +1809,11 @@ async fn execute_automation_run_inner(
                 "elevationGrant": crate::policy_shadow::elevation_grant_as_str(auto_grant),
             }
         });
+        if let Some(fields) = issue_session.as_ref().and_then(|issue| issue.session.as_object()) {
+            for (key, value) in fields {
+                session_input[key] = value.clone();
+            }
+        }
         if let Some(ref model) = effective_model {
             session_input["model"] = json!(model);
         }
@@ -2180,7 +2224,7 @@ fn matches_event_filter(trigger: &Value, payload: &Value) -> bool {
         ),
         (
             "branches",
-            "/branch|/ref|/baseRefName|/headRefName|/pull_request/base/ref|/pull_request/head/ref|/pr/baseRefName|/pr/headRefName|/pr/branch|/branches",
+            "/branch|/ref|/baseRefName|/headRefName|/pull_request/base/ref|/pull_request/head/ref|/pr/baseRefName|/pr/headRefName|/pr/headBranch|/pr/baseBranch|/pr/branch|/branches",
             true,
         ),
         (
@@ -2229,9 +2273,15 @@ pub async fn dispatch_automation_event(
     project_id: Option<&str>,
     payload: &Value,
 ) -> Vec<AutomationRunRecord> {
+    let event_type = canonical_automation_event_name(event_type);
     if is_internal_lifecycle_event(event_type) {
         return Vec::new();
     }
+    let Ok(context) =
+        load_automation_event_context(&runtime.db, event_type, project_id, payload).await
+    else {
+        return Vec::new();
+    };
     let Ok(automations) = run_db_err(&runtime.db, DeskDb::list_automations).await else {
         return Vec::new();
     };
@@ -2240,7 +2290,7 @@ pub async fn dispatch_automation_event(
         if !jstr(&auto.trigger, "type")
             .unwrap_or("manual")
             .eq_ignore_ascii_case("event")
-            || jstr(&auto.trigger, "event") != Some(event_type)
+            || jstr(&auto.trigger, "event").map(canonical_automation_event_name) != Some(event_type)
             || !matches_event_filter(&auto.trigger, payload)
         {
             continue;
@@ -2296,7 +2346,7 @@ pub async fn dispatch_automation_event(
             &auto.id,
             resolved_pid.as_deref(),
             "event",
-            Some(payload),
+            Some(&context),
             None,
         )
         .await
@@ -2327,16 +2377,20 @@ pub fn spawn_automation_scheduler(
         let mut ticker = tokio::time::interval(Duration::from_secs(AUTOMATION_SCHEDULER_TICK_SECS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
+        let _ = run_db_err(&runtime.db, DeskDb::ensure_automation_event_cursor).await;
+        drain_automation_events(&runtime).await;
         let mut events_open = true;
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
                     if *shutdown_rx.borrow() { break; }
+                    drain_automation_events(&runtime).await;
                     let _ = run_automation_scheduler_tick(&runtime, &power_gate, &mut sched_state, now_millis()).await;
                 }
                 ev_res = event_rx.recv(), if events_open => {
                     if *shutdown_rx.borrow() { break; }
                     match ev_res {
+                        Ok(ev) if is_automation_event_name(&ev.event_type) => drain_automation_events(&runtime).await,
                         Ok(ev) => {
                             if let Some(sid) = ev.session_id.clone()
                                 && run_db_err(&runtime.db, move |db| db.is_automation_run_session(&sid)).await.unwrap_or(false)
@@ -2345,7 +2399,7 @@ pub fn spawn_automation_scheduler(
                             }
                             let _ = dispatch_automation_event(&runtime, &ev.event_type, ev.payload.get("projectId").and_then(Value::as_str), &ev.payload).await;
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => drain_automation_events(&runtime).await,
                         Err(broadcast::error::RecvError::Closed) => events_open = false,
                     }
                 }

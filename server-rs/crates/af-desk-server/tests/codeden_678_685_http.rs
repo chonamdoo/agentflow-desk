@@ -84,6 +84,17 @@ async fn connect_ws(
     ws
 }
 
+fn write_fake_cli(dir: &std::path::Path) -> PathBuf {
+    let path = dir.join("fake-provider");
+    fs::write(&path, "#!/bin/sh\nsleep 5\necho '{\"result\":\"ok\"}'\n").expect("write fake cli");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    path
+}
+
 #[tokio::test]
 async fn http_and_ws_triage_dedup_and_runner_session_idle_lifecycle() {
     let temp = unique_temp_dir("http-ws");
@@ -114,20 +125,8 @@ async fn http_and_ws_triage_dedup_and_runner_session_idle_lifecycle() {
         resume_cmd: None,
     };
 
-    let fake_cli = temp.join("fake-provider");
-    fs::write(
-        &fake_cli,
-        "#!/bin/sh\nsleep 5\necho '{\"result\":\"ok\"}'\n",
-    )
-    .expect("write fake cli");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
-
     let srv = spawn_server(cfg, None).await.expect("spawn server");
-    srv.set_test_provider_bin(Some(fake_cli));
+    srv.set_test_provider_bin(Some(write_fake_cli(&temp)));
     let port = srv.port();
 
     let (st, proj_resp) = http_req(
@@ -434,6 +433,7 @@ async fn http_triage_accept_and_decline_decode_percent_encoded_item_id_and_popul
     };
 
     let srv = spawn_server(cfg, None).await.expect("spawn server");
+    srv.set_test_provider_bin(Some(write_fake_cli(&temp)));
     let port = srv.port();
 
     let (st, proj_resp) = http_req(

@@ -758,13 +758,14 @@ pub(crate) async fn deliver_user_message_to_session(
     data_dir: &Path,
     session_id: &str,
     message: &str,
+    actor: &str,
 ) -> Result<Value, (String, String)> {
     let env = TurnDispatchEnv {
         db,
         state,
         realtime,
         data_dir,
-        actor: "bot:pm_runtime",
+        actor,
         recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
     };
     let sid = session_id.to_string();
@@ -6193,9 +6194,17 @@ mod tests {
         let realtime = Arc::new(crate::event_hub::Batch4State::default());
 
         let host_sid = seed_decision_card_session(&db, &dir);
-        super::deliver_user_message_to_session(&db, &state, &realtime, &dir, &host_sid, "Alpha")
-            .await
-            .expect("host delivery");
+        super::deliver_user_message_to_session(
+            &db,
+            &state,
+            &realtime,
+            &dir,
+            &host_sid,
+            "Alpha",
+            "bot:pm_runtime",
+        )
+        .await
+        .expect("host delivery");
         assert_eq!(selected_cards(&db), 0, "host text is not a selection");
 
         let owner_sid = seed_decision_card_session(&db, &dir);
