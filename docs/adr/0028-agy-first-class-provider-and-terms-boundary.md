@@ -26,7 +26,7 @@
 
 ### 2.2 개방 조건
 
-1. `af` 코딩 워커: `af start --provider agy --managed`로만 연다. `af` 정본 §33.15의 M-11·M-12·M-13 기록과 kit 능력 표지 `afdesk/7`이 조건이다.
+1. `af` 코딩 워커: `af start --provider agy --managed`로만 연다. `af` 정본 §33.15의 M-11·M-12·M-13 기록과 kit 능력 표지 `afdesk/7`이 조건이다. (2026-12-22: 표지는 `CONTRACTS.md` §53.4의 `afdesk/10`과 `enabled`·`measured` 값이 대신한다. 조건의 뜻은 같다.)
 2. `af` 리뷰어: ACP 런처, OS 샌드박스의 리뷰어 프로필, 호출한 사람의 HOME을 그대로 쓰는 예외로 넣는다. 설계 근거 문서의 측정 R-1~R-6 기록과 `afdesk/8`이 조건이다. 그 전에는 풀 밖이다.
 3. 인증은 옮기지 않는다. 격리 HOME으로 로그인 파일이나 토큰을 복사하는 길을 두지 않는다.
 
