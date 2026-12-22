@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
-use af_desk_db::migrate::find_migrations_dir;
+use af_desk_db::migrate::{DbError, find_migrations_dir};
 use af_desk_db::test_support::migrations_dir;
 
 #[test]
@@ -83,4 +84,94 @@ fn reopening_a_db_with_applied_migration_rows_does_not_reapply_moved_folders() {
     }
     drop(second);
     let _ = fs::remove_dir_all(&root);
+}
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(label: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("{label}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy_migrations(target: &Path) {
+    for entry in fs::read_dir(migrations_dir()).expect("read migrations dir") {
+        let entry = entry.expect("entry");
+        let sql = entry.path().join("migration.sql");
+        if sql.is_file() {
+            let dir = target.join(entry.file_name());
+            fs::create_dir_all(&dir).expect("mkdir");
+            fs::copy(sql, dir.join("migration.sql")).expect("copy");
+        }
+    }
+}
+
+#[test]
+fn unknown_migration_refuses_newer_database_without_touching_it() {
+    let root = TestDir::new("unknown-migration-newer");
+    let newer = root.join("newer");
+    copy_migrations(&newer);
+    let added = newer.join("29990101000000_future");
+    fs::create_dir_all(&added).expect("mkdir future");
+    fs::write(
+        added.join("migration.sql"),
+        "CREATE TABLE future_only (id INTEGER PRIMARY KEY);",
+    )
+    .expect("write future");
+    let db_path = root.join("desk.sqlite");
+    let db = DeskDb::open(&db_path, Some(&newer)).expect("newer server opens");
+    db.close().expect("checkpoint");
+    drop(db);
+    rusqlite::Connection::open(&db_path)
+        .expect("raw open")
+        .execute_batch("PRAGMA journal_mode = DELETE;")
+        .expect("rollback journal");
+    let before = fs::read(&db_path).expect("read before");
+
+    let err = DeskDb::open(&db_path, Some(&migrations_dir()))
+        .err()
+        .expect("older server must refuse");
+    assert!(matches!(
+        &err,
+        DbError::UnknownMigrations(names) if names == "29990101000000_future"
+    ));
+    assert!(before == fs::read(&db_path).expect("read after"));
+
+    DeskDb::open(&db_path, Some(&newer)).expect("newer server still opens");
+}
+
+#[test]
+fn unknown_migration_accepts_renamed_retired_and_unnamed_history() {
+    let root = TestDir::new("unknown-migration-history");
+    let db_path = root.join("desk.sqlite");
+    let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("first open");
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "UPDATE __drizzle_migrations SET name = 'renamed_later' WHERE id = 1;
+             UPDATE __drizzle_migrations SET name = NULL WHERE id = 2;
+             INSERT INTO __drizzle_migrations (hash, created_at, name)
+             VALUES ('retired', 1, '20261122163108_af_project_bindings'),
+                    ('unnamed', 1, NULL);",
+        )?;
+        Ok(())
+    })
+    .expect("rewrite history");
+    drop(db);
+    DeskDb::open(&db_path, Some(&migrations_dir())).expect("known history reopens");
 }
