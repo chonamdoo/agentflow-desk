@@ -1481,8 +1481,12 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     public func fetchPendingApprovals() async throws -> [ApprovalRequest] {
+        try await fetchPendingConfirmations().approvals
+    }
+
+    public func fetchPendingConfirmations() async throws -> PendingConfirmations {
         try await profileStore.executeIsolated { context in
-            try await fetchPendingApprovals(in: context)
+            try await fetchPendingConfirmations(in: context)
         }
     }
 
@@ -1490,9 +1494,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         try await fetchPendingConfirmations(in: context).approvals
     }
 
-    func fetchPendingConfirmations(
-        in context: HostRequestContext
-    ) async throws -> (approvals: [ApprovalRequest], workRequests: [NotificationItem]) {
+    func fetchPendingConfirmations(in context: HostRequestContext) async throws -> PendingConfirmations {
         let dto: ApprovalsListResponseDTO = try await apiClient.get(
             baseURL: context.profile.baseURL,
             path: "/api/bots/approvals",
@@ -1538,8 +1540,10 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         }
         try Task.checkCancellation()
         try await profileStore.verifyContextActive(context)
-        let workRequests = (openInbox ?? []).map(SurfaceMapper.notification).filter(\.isWorkRequest)
-        return (results, workRequests)
+        return PendingConfirmations(
+            approvals: results,
+            workRequests: openInbox.map { $0.map(SurfaceMapper.notification).filter(\.isWorkRequest) }
+        )
     }
 
     public func submitApprovalDecision(

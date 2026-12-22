@@ -642,8 +642,19 @@ public protocol AccountFailoverRepository: Sendable {
     ) async throws -> [AccountFailoverProvider: ProviderFailoverPolicyData]
 }
 
+public struct PendingConfirmations: Sendable {
+    public let approvals: [ApprovalRequest]
+    public let workRequests: [NotificationItem]?
+
+    public init(approvals: [ApprovalRequest], workRequests: [NotificationItem]?) {
+        self.approvals = approvals
+        self.workRequests = workRequests
+    }
+}
+
 public protocol InboxRepository: Sendable {
     func fetchPendingApprovals() async throws -> [ApprovalRequest]
+    func fetchPendingConfirmations() async throws -> PendingConfirmations
     func submitApprovalDecision(
         approval: ApprovalRequest,
         decision: ApprovalResolution,
@@ -653,6 +664,10 @@ public protocol InboxRepository: Sendable {
 }
 
 extension InboxRepository {
+    public func fetchPendingConfirmations() async throws -> PendingConfirmations {
+        PendingConfirmations(approvals: try await fetchPendingApprovals(), workRequests: nil)
+    }
+
     public func submitApprovalDecision(
         approval: ApprovalRequest,
         decision: ApprovalResolution,
