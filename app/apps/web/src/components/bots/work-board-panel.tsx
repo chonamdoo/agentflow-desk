@@ -1,6 +1,6 @@
 import type { WorkBoardBucket, WorkBoardRow, WorkBoardSnapshot } from "@codeden/contracts";
 import { ChevronDown, ChevronRight } from "lucide-react";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CARD_STATE_SPEC } from "@/components/ui/badge";
 import { BOT_RUN_STATES, type BotRunState } from "@/components/ui/fsm";
 import {
@@ -22,9 +22,18 @@ import {
 import { BotApiError, fetchWorkBoardSnapshot } from "./bot-templates-api";
 import { StopReasonBanner } from "./stop-reason-banner";
 
+export interface WorkBoardFilter {
+  readonly bucket: WorkBoardBucket | null;
+  readonly search: string;
+}
+
+const WORK_BOARD_NO_FILTER: WorkBoardFilter = { bucket: null, search: "" };
+
 export interface WorkBoardPanelProps {
   readonly projection: WorkBoardProjectionState;
-  readonly selectedBotId?: string | null;
+  readonly filter?: WorkBoardFilter;
+  readonly filterReady?: boolean;
+  readonly onFilterChange?: (filter: WorkBoardFilter) => void;
   readonly loading?: boolean;
   readonly error?: string | null;
   readonly onRetry?: () => void;
@@ -33,6 +42,7 @@ export interface WorkBoardPanelProps {
 }
 
 const WORK_BOARD_MAX_ROWS = 1_000;
+const WORK_BOARD_SEARCH_WINDOW = 2_000;
 
 const BUCKET_META: ReadonlyArray<{
   readonly id: WorkBoardBucket;
@@ -177,41 +187,54 @@ function isBoardReady(
 
 export function WorkBoardPanel({
   projection,
-  selectedBotId,
+  filter = WORK_BOARD_NO_FILTER,
+  filterReady = true,
+  onFilterChange,
   loading = false,
   error = null,
   onRetry,
   onLoadMore,
   onSelectBot,
 }: WorkBoardPanelProps) {
-  const [search, setSearch] = useState("");
-  const [activeBucket, setActiveBucket] = useState<WorkBoardBucket | "all">("all");
-
-  const q = search.trim().toLowerCase();
-  const visibleRows = projection.rows.filter((row) => {
-    if (selectedBotId && row.botId !== selectedBotId) return false;
-    if (q && !row.title.toLowerCase().includes(q) && !row.rowId.toLowerCase().includes(q)) {
-      return false;
-    }
-    return true;
-  });
+  const q = filter.search.trim().toLowerCase();
+  const visibleRows = projection.rows.filter(
+    (row) =>
+      (!filter.bucket || row.bucket === filter.bucket) &&
+      (!q || row.title.toLowerCase().includes(q) || row.rowId.toLowerCase().includes(q)),
+  );
 
   const ready = isBoardReady(projection, loading, error);
   const botNames = new Map(projection.bots.map((bot) => [bot.botId, bot.displayName]));
-  const boardTotals: Partial<Record<WorkBoardBucket, number>> =
-    q || selectedBotId
-      ? {}
-      : { needs_you: projection.needsYouCount, in_progress: projection.workingCount };
-  const countLabel = (loadedCount: number, bucket?: WorkBoardBucket) => {
+  const boardTotals: Partial<Record<WorkBoardBucket, number>> = q
+    ? {}
+    : { needs_you: projection.needsYouCount, in_progress: projection.workingCount };
+  const countLabel = (loadedCount: number, bucket: WorkBoardBucket | null): string | null => {
     const total = bucket ? boardTotals[bucket] : undefined;
+    if (!filterReady || (filter.bucket && filter.bucket !== bucket)) {
+      return total === undefined ? null : String(total);
+    }
     if (total !== undefined) {
       return total > loadedCount ? `${loadedCount}/${total}` : String(loadedCount);
     }
     return projection.nextCursor ? `${loadedCount}+` : String(loadedCount);
   };
+  const tabLabel = (label: string, count: string | null) =>
+    count === null ? label : `${label} (${count})`;
+  const emptyBucketText = (bucket: WorkBoardBucket) => {
+    if (!filterReady) return loading ? "불러오는 중..." : "불러오지 못했습니다.";
+    const total = boardTotals[bucket] ?? 0;
+    if (total > 0) {
+      return `아직 불러오지 않은 작업이 ${total}개 있습니다. 위 탭을 누르면 볼 수 있습니다.`;
+    }
+    return projection.nextCursor ? "불러온 작업 중에는 없습니다." : "표시할 항목이 없습니다.";
+  };
   const grouped = projectWorkBoardBuckets(visibleRows);
-  const bucketsToShow =
-    activeBucket === "all" ? BUCKET_META : BUCKET_META.filter((meta) => meta.id === activeBucket);
+  const buckets = BUCKET_META.filter(
+    (meta) => meta.id !== "automations" || grouped.automations.length > 0,
+  );
+  const bucketsToShow = filter.bucket
+    ? buckets.filter((meta) => meta.id === filter.bucket)
+    : buckets;
 
   const runStateCounts = new Map<string, number>();
   for (const row of visibleRows) {
@@ -230,12 +253,18 @@ export function WorkBoardPanel({
         <input
           type="search"
           aria-label="작업 검색"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          value={filter.search}
+          onChange={(e) => onFilterChange?.({ ...filter, search: e.target.value })}
           placeholder="작업 검색..."
           className={`${AF_INPUT_CLASS} max-w-[200px] max-md:min-h-11`}
         />
       </header>
+
+      {q ? (
+        <p data-testid="work-board-search-note" className="text-xs text-muted-foreground">
+          최근 작업 {WORK_BOARD_SEARCH_WINDOW.toLocaleString("ko-KR")}개 안에서 찾습니다.
+        </p>
+      ) : null}
 
       {error ? (
         <div
@@ -267,7 +296,7 @@ export function WorkBoardPanel({
         </p>
       ) : null}
 
-      {!loading && !error && visibleRows.length === 0 ? (
+      {!loading && !error && !filter.bucket && visibleRows.length === 0 ? (
         <p
           data-testid="work-board-empty"
           className="py-4 text-center text-xs text-muted-foreground"
@@ -280,21 +309,22 @@ export function WorkBoardPanel({
         <>
           <div className="flex flex-wrap gap-1.5 text-[length:var(--t-2xs)]">
             <BotFilterButton
-              active={activeBucket === "all"}
+              active={filter.bucket === null}
               className="max-md:min-h-11"
-              onClick={() => setActiveBucket("all")}
+              data-testid="work-board-tab-all"
+              onClick={() => onFilterChange?.({ ...filter, bucket: null })}
             >
-              전체 ({countLabel(visibleRows.length)})
+              {tabLabel("전체", countLabel(visibleRows.length, null))}
             </BotFilterButton>
-            {BUCKET_META.map((meta) => (
+            {buckets.map((meta) => (
               <BotFilterButton
                 key={meta.id}
-                active={activeBucket === meta.id}
+                active={filter.bucket === meta.id}
                 className="max-md:min-h-11"
                 data-testid={`work-board-tab-${meta.id}`}
-                onClick={() => setActiveBucket(meta.id)}
+                onClick={() => onFilterChange?.({ ...filter, bucket: meta.id })}
               >
-                {meta.label} ({countLabel(grouped[meta.id].length, meta.id)})
+                {tabLabel(meta.label, countLabel(grouped[meta.id].length, meta.id))}
               </BotFilterButton>
             ))}
           </div>
@@ -316,7 +346,7 @@ export function WorkBoardPanel({
                   </h4>
                   {items.length === 0 ? (
                     <p className="py-3 text-center text-[length:var(--t-2xs)] text-muted-foreground">
-                      표시할 항목이 없습니다.
+                      {emptyBucketText(meta.id)}
                     </p>
                   ) : (
                     <div className="flex flex-col gap-2.5">
@@ -390,12 +420,13 @@ export function WorkBoardPanel({
       {projection.nextCursor && onLoadMore ? (
         <div className="flex flex-col items-center gap-1.5 pt-1">
           <p data-testid="work-board-loaded-note" className="text-xs text-muted-foreground">
-            최근 작업 {projection.rows.length}개를 불러왔습니다.
+            {q || filter.bucket ? "조건에 맞는 " : ""}최근 작업 {projection.rows.length}개를
+            불러왔습니다.
           </p>
           <button
             type="button"
             data-testid="work-board-load-more"
-            disabled={loading}
+            disabled={loading || !filterReady}
             onClick={() => onLoadMore(projection.nextCursor as string)}
             className={`${AF_BTN_SECONDARY} px-3 py-1 text-[length:var(--t-2xs)] disabled:opacity-60 max-md:min-h-11`}
           >
@@ -470,6 +501,9 @@ export function CollapsibleWorkBoard({
 export interface UseWorkBoardSnapshotResult {
   readonly projection: WorkBoardProjectionState;
   readonly snapshot: WorkBoardSnapshot | null;
+  readonly filter: WorkBoardFilter;
+  readonly filterReady: boolean;
+  readonly setFilter: (filter: WorkBoardFilter) => void;
   readonly loading: boolean;
   readonly error: string | null;
   readonly refresh: () => Promise<void>;
@@ -480,6 +514,7 @@ export interface UseWorkBoardSnapshotResult {
 const WORK_BOARD_PAGE_SIZE = 50;
 const WORK_BOARD_MAX_LIMIT = 200;
 const WORK_BOARD_TIMEOUT_MS = 20_000;
+const WORK_BOARD_SEARCH_DELAY_MS = 300;
 const WORK_BOARD_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   unauthorized: "로그인이 만료됐습니다. 서버에 다시 연결해 주세요.",
   sign_in_required: "로그인이 만료됐습니다. 서버에 다시 연결해 주세요.",
@@ -531,13 +566,20 @@ function describeWorkBoardError(err: unknown): string {
   return "서버에 연결하지 못했습니다. 연결을 확인하고 다시 시도해 주세요.";
 }
 
+function isSameFilter(a: WorkBoardFilter, b: WorkBoardFilter): boolean {
+  return a.bucket === b.bucket && a.search.trim() === b.search.trim();
+}
+
 export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
   const [projection, setProjection] = useState<WorkBoardProjectionState>(() =>
     createEmptyWorkBoardProjection(),
   );
-  const [loading, setLoading] = useState(true);
+  const [filter, setFilter] = useState(WORK_BOARD_NO_FILTER);
+  const [loadedFilter, setLoadedFilter] = useState(WORK_BOARD_NO_FILTER);
+  const [requesting, setRequesting] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const queueRef = useRef({
+    filter: WORK_BOARD_NO_FILTER,
     running: false,
     refresh: false,
     more: false,
@@ -554,23 +596,29 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
       queue.rowLimit = Math.min(WORK_BOARD_MAX_LIMIT, queue.rowLimit + WORK_BOARD_PAGE_SIZE);
     };
     while (queue.refresh || queue.more) {
+      const requested = queue.filter;
       const cursor = queue.more ? queue.projection.nextCursor : null;
       queue.more = false;
       if (!cursor) queue.refresh = false;
       try {
         const snap = await fetchWorkBoardSnapshot({
           ...(cursor ? { cursor } : {}),
+          ...(requested.bucket ? { bucket: requested.bucket } : {}),
+          ...(requested.search ? { search: requested.search } : {}),
           limit: cursor ? WORK_BOARD_PAGE_SIZE : queue.rowLimit,
           signal: AbortSignal.timeout(WORK_BOARD_TIMEOUT_MS),
         });
+        if (queue.filter !== requested) continue;
         queue.projection = applyWorkBoardSnapshot(queue.projection, snap, {
           merge: cursor !== null,
         });
         if (cursor) growLimit();
         queue.moreFailed = false;
         setProjection(queue.projection);
+        setLoadedFilter(requested);
         setError(null);
       } catch (err) {
+        if (queue.filter !== requested) continue;
         if (cursor && err instanceof BotApiError && err.code === "cursor_stale") {
           growLimit();
           queue.refresh = true;
@@ -579,10 +627,10 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
         queue.moreFailed = cursor !== null;
         setError(describeWorkBoardError(err));
       }
-      setLoading(queue.more);
+      setRequesting(queue.more);
     }
     queue.running = false;
-    setLoading(false);
+    setRequesting(false);
   }, []);
 
   const refresh = useCallback(() => {
@@ -590,16 +638,34 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
     return drain();
   }, [drain]);
 
+  useEffect(() => {
+    const queue = queueRef.current;
+    if (isSameFilter(filter, queue.filter)) return;
+    const search = filter.search.trim();
+    const timer = setTimeout(
+      () => {
+        queue.filter = { bucket: filter.bucket, search };
+        queue.rowLimit = WORK_BOARD_PAGE_SIZE;
+        queue.more = false;
+        queue.moreFailed = false;
+        setError(null);
+        void refresh();
+      },
+      search === queue.filter.search ? 0 : WORK_BOARD_SEARCH_DELAY_MS,
+    );
+    return () => clearTimeout(timer);
+  }, [filter, refresh]);
+
   const loadMore = useCallback(() => {
     queueRef.current.more = true;
-    setLoading(true);
+    setRequesting(true);
     setError(null);
     return drain();
   }, [drain]);
 
   const retry = useCallback(() => {
     if (queueRef.current.moreFailed) return loadMore();
-    setLoading(true);
+    setRequesting(true);
     setError(null);
     return refresh();
   }, [loadMore, refresh]);
@@ -617,5 +683,17 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
     [projection],
   );
 
-  return { projection, snapshot, loading, error, refresh, loadMore, retry };
+  const filterReady = isSameFilter(filter, loadedFilter);
+  return {
+    projection,
+    snapshot,
+    filter,
+    filterReady,
+    setFilter,
+    loading: requesting || (!filterReady && !error),
+    error,
+    refresh,
+    loadMore,
+    retry,
+  };
 }

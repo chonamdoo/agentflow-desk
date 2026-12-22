@@ -2039,6 +2039,9 @@ function ScopedBotsPage({
       >
         <CollapsibleWorkBoard
           projection={workBoard.projection}
+          filter={workBoard.filter}
+          filterReady={workBoard.filterReady}
+          onFilterChange={workBoard.setFilter}
           loading={workBoard.loading}
           error={workBoard.error}
           onRetry={() => void workBoard.retry()}

@@ -116,6 +116,14 @@ test("work board retries a failed load, pages without duplicates and fits both t
   expect(new Set(ids).size).toBe(ids.length);
   expect(ids.filter((id) => id?.includes("wb-page-"))).toHaveLength(55);
 
+  await page.reload();
+  await page.getByTestId("work-board-toggle").click();
+  await expect(rows).toHaveCount(50);
+  await page.getByTestId("work-board-load-more").click();
+  await expect(page.getByTestId("work-board-row-bot:wb-page-0")).toBeVisible();
+  const reloaded = await rows.evaluateAll((els) => els.map((el) => el.getAttribute("data-testid")));
+  expect(reloaded).toEqual(ids);
+
   await createRun(page, botId, "wb-live", "RUNNING");
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(page.getByTestId("work-board-row-bot:wb-live")).toBeVisible();
@@ -159,6 +167,41 @@ test("work board retries a failed load, pages without duplicates and fits both t
       await page.screenshot({ path: testInfo.outputPath(`work-board-${theme}-${width}.png`) });
     }
   }
+});
+
+test("work board tabs and search reach work that is older than the loaded page", async ({
+  page,
+}) => {
+  const botId = await createBot(page, "Filter Bot", "filter-bot");
+  await createRun(page, botId, "wb-old-approval", "WAITING_APPROVAL");
+  for (let index = 0; index < 51; index += 1) {
+    await createRun(page, botId, `wb-newer-${index}`, "RUNNING");
+  }
+  await page.goto(`${server.url}/bots`);
+  await page.getByTestId("work-board-toggle").click();
+  await expect(page.getByTestId("work-board-row-bot:wb-newer-50")).toBeVisible();
+  const approval = page.getByTestId("work-board-row-bot:wb-old-approval");
+  await expect(approval).toHaveCount(0);
+  const waitingTab = page.getByTestId("work-board-tab-needs_you");
+  await expect(waitingTab).toHaveText("확인 필요 (0/1)");
+  await expect(page.getByTestId("work-board-bucket-needs_you")).toContainText(
+    "아직 불러오지 않은 작업이 1개 있습니다.",
+  );
+
+  await waitingTab.click();
+  await expect(approval).toBeVisible();
+  await expect(waitingTab).toHaveText("확인 필요 (1)");
+  await page.getByTestId("work-board-tab-all").click();
+  await expect(page.getByTestId("work-board-row-bot:wb-newer-50")).toBeVisible();
+  await expect(approval).toHaveCount(0);
+
+  const search = page.getByLabel("작업 검색");
+  await search.fill("old-approval");
+  await expect(approval).toBeVisible();
+  await search.fill("no-such-work");
+  await expect(page.getByTestId("work-board-empty")).toBeVisible();
+  await search.fill("");
+  await expect(page.getByTestId("work-board-row-bot:wb-newer-50")).toBeVisible();
 });
 
 test("work board recovers without losing a run when the server refuses a stale cursor", async ({

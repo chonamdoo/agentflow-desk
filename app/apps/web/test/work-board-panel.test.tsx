@@ -74,6 +74,9 @@ function HookHarness() {
       <CollapsibleWorkBoard
         defaultOpen
         projection={wb.projection}
+        filter={wb.filter}
+        filterReady={wb.filterReady}
+        onFilterChange={wb.setFilter}
         loading={wb.loading}
         error={wb.error}
         onRetry={() => void wb.retry()}
@@ -295,6 +298,21 @@ describe("work board projection merge and panel", () => {
     expect(screen.getByTestId("work-board-tab-in_progress").textContent).toBe("진행 중 (1/55)");
     expect(screen.getByTestId("work-board-tab-needs_you").textContent).toBe("확인 필요 (0)");
     expect(screen.getByTestId("work-board-tab-closed").textContent).toBe("종료 (0+)");
+    expect(screen.queryByTestId("work-board-tab-automations")).toBeNull();
+    expect(screen.getByTestId("work-board-bucket-closed").textContent).toContain(
+      "불러온 작업 중에는 없습니다.",
+    );
+    rerender(
+      <CollapsibleWorkBoard
+        defaultOpen
+        projection={{ ...projection, needsYouCount: 3 }}
+        onLoadMore={() => {}}
+      />,
+    );
+    expect(screen.getByTestId("work-board-tab-needs_you").textContent).toBe("확인 필요 (0/3)");
+    expect(screen.getByTestId("work-board-bucket-needs_you").textContent).toContain(
+      "아직 불러오지 않은 작업이 3개 있습니다.",
+    );
     expect(screen.getByTestId("work-board-load-more").textContent).toBe("더 보기");
     expect(screen.getByTestId("work-board-loaded-note").textContent).toContain("1개");
     expect(screen.queryByTestId("work-board-limit-note")).toBeNull();
@@ -599,6 +617,73 @@ describe("work board projection merge and panel", () => {
       expect(requests[2]?.query.has("cursor")).toBe(false);
       await waitFor(() => expect(row(59)).toBeTruthy());
       expect(screen.queryByTestId("work-board-error")).toBeNull();
+    });
+
+    const waitingRow = makeBotRow({
+      rowId: "bot:waiting",
+      runId: "waiting",
+      bucket: "needs_you",
+      botRunState: "WAITING_APPROVAL",
+      title: "오래 기다린 승인",
+      updatedAt: 1,
+    });
+    const page = (seq: number, rows: WorkBoardRow[]) =>
+      Response.json(makeSnapshot({ seq, workingCount: 60, needsYouCount: 1, rows }));
+
+    it("asks the server for a tab so waiting work outside the loaded page can be reached", async () => {
+      const requests = stubBoard();
+      render(<HookHarness />);
+      await answer(requests, 0, page(1, allRows.slice(0, 50)));
+      await waitFor(() => expect(row(49)).toBeTruthy());
+      expect(screen.queryByTestId("work-board-row-bot:waiting")).toBeNull();
+
+      click("work-board-tab-needs_you");
+      await waitFor(() => expect(requests).toHaveLength(2));
+      expect(requests[1]?.query.get("bucket")).toBe("needs_you");
+      expect(requests[1]?.query.has("cursor")).toBe(false);
+      const lane = () => screen.getByTestId("work-board-bucket-needs_you").textContent;
+      expect(lane()).toContain("불러오는 중");
+      expect(screen.getByTestId("work-board-tab-closed").textContent).toBe("종료");
+      await answer(requests, 1, page(2, [waitingRow]));
+      await waitFor(() => expect(screen.getByTestId("work-board-row-bot:waiting")).toBeTruthy());
+      expect(screen.getByTestId("work-board-tab-needs_you").textContent).toBe("확인 필요 (1)");
+      expect(screen.getByTestId("work-board-tab-in_progress").textContent).toBe("진행 중 (60)");
+      expect(screen.getByTestId("work-board-toggle").textContent).toContain("진행 중 60");
+
+      click("work-board-tab-all");
+      await answer(requests, 2, refusal(500, "database_error"));
+      await waitFor(() => expect(screen.getByTestId("work-board-error")).toBeTruthy());
+      expect(requests[2]?.query.has("bucket")).toBe(false);
+      expect(screen.getByTestId("work-board-bucket-planned").textContent).toContain(
+        "불러오지 못했습니다.",
+      );
+      click("work-board-retry");
+      await answer(requests, 3, page(4, allRows.slice(0, 50)));
+      await waitFor(() => expect(row(49)).toBeTruthy());
+    });
+
+    it("sends one search after typing stops and drops the answer to an older filter", async () => {
+      const requests = stubBoard();
+      render(<HookHarness />);
+      await answer(requests, 0, page(1, allRows.slice(0, 50)));
+      await waitFor(() => expect(row(49)).toBeTruthy());
+
+      const input = screen.getByLabelText("작업 검색");
+      for (const value of ["오", "오래", "오래 "]) fireEvent.change(input, { target: { value } });
+      expect(screen.queryByTestId("work-board-empty")).toBeNull();
+      await waitFor(() => expect(requests).toHaveLength(2));
+      expect(requests[1]?.query.get("search")).toBe("오래");
+
+      click("work-board-tab-needs_you");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await answer(requests, 1, page(2, [makeBotRow({ rowId: "bot:late", title: "오래" })]));
+      await waitFor(() => expect(requests).toHaveLength(3));
+      expect(screen.queryByTestId("work-board-row-bot:late")).toBeNull();
+      expect(requests[2]?.query.get("search")).toBe("오래");
+      expect(requests[2]?.query.get("bucket")).toBe("needs_you");
+      await answer(requests, 2, page(3, [waitingRow]));
+      await waitFor(() => expect(screen.getByTestId("work-board-row-bot:waiting")).toBeTruthy());
+      expect(screen.getByTestId("work-board-search-note").textContent).toContain("2,000개 안에서");
     });
 
     it("does not enlarge the first page when page loads fail", async () => {
