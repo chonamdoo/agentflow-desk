@@ -149,6 +149,11 @@ export function pickModel(
     effort: ReasoningEffort | null;
   },
 ): DraftChoice {
+  const switchingProvider = choice.provider !== next.provider;
+  if (switchingProvider && next.accountId === undefined) {
+    const { accountId: _prevAccountId, ...rest } = choice;
+    return { ...rest, ...next };
+  }
   return { ...choice, ...next };
 }
 
@@ -188,6 +193,17 @@ export function buildHeadroomSelection(headroom: NewTaskHeadroom): NewTaskHeadro
   };
 }
 
+export function isHeadroomSelectionExpired(
+  selection: NewTaskHeadroomSelection,
+  nowMs = Date.now(),
+): boolean {
+  const evaluatedMs = Date.parse(selection.evaluatedAt);
+  if (!Number.isFinite(evaluatedMs)) return true;
+  const freshnessWindowMs =
+    normalizeHeadroomProvider(selection.provider) === "agy" ? 300_000 : 60_000;
+  return nowMs - evaluatedMs > freshnessWindowMs;
+}
+
 export function applyHeadroomProvider(
   choice: DraftChoice,
   provider: string,
@@ -197,13 +213,17 @@ export function applyHeadroomProvider(
     currentProviderId !== undefined &&
     currentProviderId !== null &&
     normalizeHeadroomProvider(currentProviderId) === normalizeHeadroomProvider(provider);
-  const { accountId: _prevAccountId, ...rest } = choice;
   if (sameProvider) {
-    return { ...rest, provider };
+    return {
+      ...choice,
+      provider,
+      accountId: null,
+    };
   }
   return {
-    ...rest,
+    ...choice,
     provider,
+    accountId: null,
     model: null,
     effort: null,
   };
@@ -221,6 +241,7 @@ export function buildStartRequest(
 ): StartSessionRequestInit {
   const key = workKey.trim();
   const validHeadroom =
+    !key &&
     headroomSelection &&
     resolved.provider &&
     normalizeHeadroomProvider(headroomSelection.provider) ===

@@ -404,8 +404,13 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "newSession.headroom.windowLimit": "{window} 한도",
   "newSession.headroom.resetsAt": "{time} 초기화",
   "newSession.headroom.measuredAt": "{time} 측정",
+  "newSession.headroom.secondsAgo": "{count}초 전",
+  "newSession.headroom.minutesAgo": "{count}분 전",
   "newSession.headroom.keepCurrent": "현재 선택 유지",
+  "newSession.headroom.clearApplied": "추천 적용 해제",
   "newSession.headroom.applyRecommended": "추천 제공자 적용",
+  "newSession.headroom.workKeyBlocked":
+    "작업 키가 설정된 새 작업에서는 추천 적용을 사용할 수 없습니다. 작업 키를 비우거나 제공자를 직접 선택해 주세요.",
   "newSession.headroom.accountClearWarning":
     "추천 제공자를 적용하면 이전 제공자에 선택한 계정이 해제됩니다.",
   "newSession.headroom.insufficientTitle": "비교할 수 있는 제공자가 부족합니다.",
@@ -417,6 +422,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "newSession.headroom.unavailableBody":
     "잠시 후 다시 확인하거나 원하는 제공자를 직접 선택해 주세요.",
   "newSession.headroom.fetchError": "남은 사용량을 불러오지 못했습니다.",
+  "newSession.headroom.unsupportedServer":
+    "서버가 새 작업 남은 사용량 비교 응답을 반환하지 않았습니다.",
   "newSession.headroom.changedTitle": "추천 기준 사용량이 변경되었습니다.",
   "newSession.headroom.changedBody":
     "이전 추천은 적용하지 않았습니다. 남은 사용량을 다시 비교하거나 현재 제공자로 시작해 주세요.",

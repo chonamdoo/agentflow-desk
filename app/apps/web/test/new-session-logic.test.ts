@@ -7,6 +7,7 @@ import {
   type DraftChoice,
   type DraftDefaults,
   emptyChoice,
+  isHeadroomSelectionExpired,
   localConflict,
   pickModel,
   resolveDraftChoice,
@@ -18,7 +19,7 @@ import {
   useComposerStore,
 } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
-import { useNewSessionStore } from "@/stores/new-session";
+import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
 
 const caps = (over: Partial<ProviderCapabilities> = {}): ProviderCapabilities => ({
   resume: true,
@@ -321,10 +322,24 @@ describe("buildStartRequest", () => {
     });
     const switched = applyHeadroomProvider(prior, "plain", "planner");
     expect(switched.provider).toBe("plain");
-    expect(switched.accountId).toBeUndefined();
+    expect(switched.accountId).toBeNull();
     expect(switched.model).toBeNull();
     expect(switched.effort).toBeNull();
     expect(switched.planMode).toBe(true);
+
+    const sameProviderApplied = applyHeadroomProvider(prior, "planner", "planner");
+    expect(sameProviderApplied.provider).toBe("planner");
+    expect(sameProviderApplied.accountId).toBeNull();
+    expect(sameProviderApplied.model).toBe("small");
+    expect(sameProviderApplied.effort).toBe("high");
+
+    const pickedOther = pickModel(prior, {
+      provider: "plain",
+      model: "only",
+      effort: null,
+    });
+    expect(pickedOther.provider).toBe("plain");
+    expect(pickedOther.accountId).toBeUndefined();
 
     const headroomSelection = buildHeadroomSelection({
       state: "recommended",
@@ -401,6 +416,32 @@ describe("buildStartRequest", () => {
     );
     expect(reqMismatched.headroomSelection).toBeUndefined();
 
+    const reqWithWorkKey = buildStartRequest(
+      "p1",
+      input,
+      resolvedPlain,
+      "issue:2417",
+      null,
+      null,
+      undefined,
+      headroomSelection,
+    );
+    expect(reqWithWorkKey.workKey).toBe("issue:2417");
+    expect(reqWithWorkKey.headroomSelection).toBeUndefined();
+
+    const evaluatedMs = Date.parse("2026-12-22T10:00:00.000Z");
+    if (!headroomSelection) {
+      throw new Error("expected headroomSelection");
+    }
+    expect(isHeadroomSelectionExpired(headroomSelection, evaluatedMs + 59_000)).toBe(false);
+    expect(isHeadroomSelectionExpired(headroomSelection, evaluatedMs + 61_000)).toBe(true);
+    expect(
+      isHeadroomSelectionExpired({ ...headroomSelection, provider: "agy" }, evaluatedMs + 299_000),
+    ).toBe(false);
+    expect(
+      isHeadroomSelectionExpired({ ...headroomSelection, provider: "agy" }, evaluatedMs + 301_000),
+    ).toBe(true);
+
     const store = useNewSessionStore.getState();
     store.setChoice("p-switch", {
       provider: "planner",
@@ -408,6 +449,35 @@ describe("buildStartRequest", () => {
       model: "small",
       effort: "high",
     });
+    store.setChoice("p-switch", applyHeadroomProvider(prior, "planner", "planner"));
+    expect(useNewSessionStore.getState().drafts["p-switch"]?.choice).toMatchObject({
+      provider: "planner",
+      model: "small",
+      effort: "high",
+    });
+    expect(useNewSessionStore.getState().drafts["p-switch"]?.choice.accountId).toBeUndefined();
+
+    store.setChoice("p-implicit", {
+      provider: null,
+      accountId: "acc-1",
+      model: "small",
+      effort: "high",
+    });
+    store.setChoice(
+      "p-implicit",
+      applyHeadroomProvider(
+        getNewSessionDraft(useNewSessionStore.getState(), "p-implicit").choice,
+        "planner",
+        "planner",
+      ),
+    );
+    expect(useNewSessionStore.getState().drafts["p-implicit"]?.choice).toMatchObject({
+      provider: "planner",
+      model: "small",
+      effort: "high",
+    });
+    expect(useNewSessionStore.getState().drafts["p-implicit"]?.choice.accountId).toBeUndefined();
+
     store.setChoice("p-switch", { provider: "plain" });
     expect(useNewSessionStore.getState().drafts["p-switch"]?.choice).toMatchObject({
       provider: "plain",

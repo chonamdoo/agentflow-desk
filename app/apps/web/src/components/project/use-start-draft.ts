@@ -26,6 +26,7 @@ import { isCapabilityAvailable } from "@/lib/capabilities";
 import {
   buildStartRequest,
   draftPurpose,
+  isHeadroomSelectionExpired,
   LOCAL_CONFLICT_PREFIX,
   localConflict,
   type ResolvedDraft,
@@ -480,7 +481,7 @@ export function useStartDraft(
         verifiedIssue,
         linkedMaterial ? toWireMaterialRef(linkedMaterial) : null,
         recall,
-        attempt.origin.headroomSelection,
+        replaced ? null : attempt.origin.headroomSelection,
       );
       recallSent(submitted, request);
       const result = await client.startSession(
@@ -636,7 +637,7 @@ export function useStartDraft(
         verifiedIssue,
         linkedMaterial ? toWireMaterialRef(linkedMaterial) : null,
         recall,
-        visit.headroomSelection,
+        null,
       );
     }
     if (isClientDisconnected()) throw createOfflineApiError();
@@ -737,6 +738,16 @@ export function useStartDraft(
       }
       if (isClientDisconnected()) {
         toast.error("Couldn't start the session", { description: offlineActionErrorMessage() });
+        return;
+      }
+      if (visit.headroomSelection && isHeadroomSelectionExpired(visit.headroomSelection)) {
+        headroom.onInvalidated?.();
+        setRawStartNotice({
+          projectId,
+          epoch,
+          kind: "headroom_changed",
+          message: "",
+        });
         return;
       }
       const submitted = captureNewSessionDraft(projectId);

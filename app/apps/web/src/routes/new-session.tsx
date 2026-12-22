@@ -9,7 +9,10 @@ import { DraftOptions } from "@/components/composer/draft-options";
 import { NewSessionStarters } from "@/components/new-session-starters";
 import { ConflictCard } from "@/components/project/conflict-card";
 import { NewSessionHeader } from "@/components/project/new-session-header";
-import { ProviderHeadroom } from "@/components/project/provider-headroom";
+import {
+  ProviderHeadroom,
+  type ProviderHeadroomHandle,
+} from "@/components/project/provider-headroom";
 import { useDraftPolicy } from "@/components/project/use-draft-policy";
 import { useStartDraft } from "@/components/project/use-start-draft";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
@@ -119,7 +122,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     projectId: string;
     selection: NewTaskHeadroomSelection | null;
   }>({ projectId, selection: null });
-  const headroomRecheckRef = useRef<(() => void) | null>(null);
+  const headroomRef = useRef<ProviderHeadroomHandle | null>(null);
   const activeHeadroomSelection =
     headroomState.projectId === projectId ? headroomState.selection : null;
   const clearHeadroomSelection = useCallback(() => {
@@ -240,7 +243,12 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
       <NewSessionHeader
         project={project}
         workKey={draft.workKey}
-        onWorkKey={(key) => setWorkKey(projectId, key)}
+        onWorkKey={(key) => {
+          if (key.trim().length > 0) {
+            clearHeadroomSelection();
+          }
+          setWorkKey(projectId, key);
+        }}
       />
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-[var(--s4u)] pt-[var(--s1_5u)] pb-[var(--s7u)] scroll-pb-[var(--s8u)] scroll-thin sm:px-[var(--s6u)] sm:py-[var(--s6u)] sm:scroll-pb-[var(--s6u)]">
         <div className="mx-auto mt-auto flex w-full max-w-[860px] flex-col items-center py-[var(--s1u)] text-center sm:py-[var(--s4u)]">
@@ -306,14 +314,14 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             </span>
           </div>
           <ProviderHeadroom
+            ref={headroomRef}
             key={`headroom-${project.id}`}
             projectId={project.id}
             providers={providers}
-            currentProviderId={resolved.provider?.id ?? null}
             currentAccountId={resolved.accountId ?? null}
             appliedSelection={activeHeadroomSelection}
+            hasWorkKey={draft.workKey.trim().length > 0}
             disabled={start.sending || Boolean(start.conflict)}
-            recheckRef={headroomRecheckRef}
             onApply={(selection) => {
               const targetNorm = normalizeHeadroomProvider(selection.provider);
               const matchedProvider = providers.find(
@@ -329,7 +337,11 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
               setHeadroomState({ projectId, selection });
               start.clearStartNotice();
             }}
+            onClearSelection={() => {
+              clearHeadroomSelection();
+            }}
             onKeepCurrent={() => {
+              clearHeadroomSelection();
               start.clearStartNotice();
             }}
           />
@@ -450,7 +462,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                         disabled={start.sending}
                         onClick={() => {
                           start.clearStartNotice();
-                          headroomRecheckRef.current?.();
+                          headroomRef.current?.recheck();
                         }}
                       >
                         {t("newSession.headroom.recheck")}

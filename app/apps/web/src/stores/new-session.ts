@@ -70,6 +70,10 @@ export const useNewSessionStore = create<NewSessionState>()((set) => {
         } else {
           nextChoice = { ...d.choice, ...choice };
         }
+        if (nextChoice.accountId === null) {
+          const { accountId: _cleared, ...withoutAccount } = nextChoice;
+          nextChoice = withoutAccount;
+        }
         return {
           drafts: { ...s.drafts, [projectId]: { ...d, choice: nextChoice } },
         };

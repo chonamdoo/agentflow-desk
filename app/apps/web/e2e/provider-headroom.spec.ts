@@ -1,3 +1,4 @@
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "@playwright/test";
@@ -62,44 +63,43 @@ test("PR 10 new-session provider headroom comparison and confirmation on real af
     const measuredAt = new Date(nowMs - 15_000).toISOString();
     const resetsClaude = new Date(nowMs + 2 * 3_600_000).toISOString();
     const resetsCodex = new Date(nowMs + 24 * 3_600_000).toISOString();
+    const loginExpiresAt = new Date(nowMs + 3_600_000).toISOString();
+
+    writeFileSync(
+      join(server.home, "provider-account-probes.json"),
+      JSON.stringify(
+        {
+          [codexAccount.account.id]: {
+            authState: "ready",
+            verificationState: "verified",
+            isolationStatus: "isolated_verified",
+            identitySource: "cli_status",
+            identitySubject: "codex-e2e@example.test",
+            boundSubject: "codex-e2e@example.test",
+            authGeneration: codexAccount.account.authGeneration ?? 1,
+            lastCheckedAt: measuredAt,
+            loginExpiresAt,
+          },
+          [claudeAccount.account.id]: {
+            authState: "ready",
+            verificationState: "verified",
+            isolationStatus: "isolated_verified",
+            identitySource: "cli_status",
+            identitySubject: "claude-e2e@example.test",
+            boundSubject: "claude-e2e@example.test",
+            authGeneration: claudeAccount.account.authGeneration ?? 1,
+            lastCheckedAt: measuredAt,
+            loginExpiresAt,
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
 
     const db = new DatabaseSync(join(server.home, "agentflow.db"), { timeout: 5_000 });
     try {
-      const tables = db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-        .all() as Array<{ name: string }>;
-      const hasStatusTable = tables.some((row) => row.name === "provider_account_status");
-      if (hasStatusTable) {
-        const upsertStatus = db.prepare(
-          `INSERT INTO provider_account_status (
-            account_id,
-            auth_state,
-            verification_state,
-            isolation_status,
-            identity_source,
-            auth_generation,
-            last_checked_at
-          ) VALUES (?, 'ready', 'verified', 'isolated_verified', 'cli_status', ?, ?)
-          ON CONFLICT(account_id) DO UPDATE SET
-            auth_state = 'ready',
-            verification_state = 'verified',
-            isolation_status = 'isolated_verified',
-            identity_source = 'cli_status',
-            auth_generation = excluded.auth_generation,
-            last_checked_at = excluded.last_checked_at`,
-        );
-        upsertStatus.run(
-          claudeAccount.account.id,
-          claudeAccount.account.authGeneration ?? 1,
-          measuredAt,
-        );
-        upsertStatus.run(
-          codexAccount.account.id,
-          codexAccount.account.authGeneration ?? 1,
-          measuredAt,
-        );
-      }
-
       const insertWindow = db.prepare(
         `INSERT INTO rate_limit_windows (
           account_id,
@@ -140,7 +140,7 @@ test("PR 10 new-session provider headroom comparison and confirmation on real af
     }
 
     const headroomGets: string[] = [];
-    const sessionPosts: Array<{ url: string; body: unknown }> = [];
+    const sessionPosts: Array<{ url: string; body: Record<string, unknown> }> = [];
     page.on("request", (req) => {
       const url = req.url();
       if (
@@ -151,7 +151,7 @@ test("PR 10 new-session provider headroom comparison and confirmation on real af
         headroomGets.push(url);
       }
       if (req.method() === "POST" && /\/api\/sessions(\?|$)/.test(url)) {
-        sessionPosts.push({ url, body: req.postDataJSON() });
+        sessionPosts.push({ url, body: req.postDataJSON() as Record<string, unknown> });
       }
     });
 
@@ -180,8 +180,22 @@ test("PR 10 new-session provider headroom comparison and confirmation on real af
 
     const panel = page.getByTestId("provider-headroom-panel");
     await expect(panel).toBeVisible();
-    const headroomState = await panel.getAttribute("data-headroom-state");
-    expect(["recommended", "insufficient_data", "tie", "unavailable"]).toContain(headroomState);
+    await expect(panel).toHaveAttribute("data-headroom-state", "insufficient_data");
+    await expect(panel.getByTestId("headroom-state-message")).toContainText(
+      "신원과 최신 사용량을 확인한 제공자가 두 개 이상 필요합니다.",
+    );
+    await expect(panel.getByTestId("headroom-apply-btn")).toHaveCount(0);
+
+    const codexCandidate = panel.getByTestId("headroom-candidate-codex");
+    await expect(codexCandidate).toBeVisible();
+    await expect(codexCandidate).toContainText("남은 사용량 65%");
+    await expect(codexCandidate).toContainText("주간 한도");
+    await expect(codexCandidate).toContainText("초기화");
+    await expect(codexCandidate).toContainText("측정");
+
+    const claudeReason = panel.getByTestId("headroom-reason-claude");
+    await expect(claudeReason).toBeVisible();
+    await expect(claudeReason).toContainText("사용량을 추적하지 않아 비교에서 제외했습니다.");
 
     await page.setViewportSize({ width: 390, height: 844 });
     const panelOverflow = await panel.evaluate((el) => el.scrollWidth - el.clientWidth);
@@ -192,19 +206,15 @@ test("PR 10 new-session provider headroom comparison and confirmation on real af
     expect(pageOverflow).toBeLessThanOrEqual(1);
     await page.setViewportSize({ width: 1280, height: 800 });
 
-    if (headroomState === "recommended") {
-      await expect(panel.getByTestId("headroom-keep-btn")).toBeVisible();
-      await expect(panel.getByTestId("headroom-apply-btn")).toBeVisible();
-      await panel.getByTestId("headroom-apply-btn").click();
-      await expect(panel.getByTestId("headroom-applied-badge")).toBeVisible();
-      expect(sessionPosts).toHaveLength(0);
-    }
-
     const composer = page.getByRole("combobox");
     await composer.fill("Verify explicit start after headroom check");
     await composer.press("Enter");
 
     await expect.poll(() => sessionPosts.length, { timeout: 15_000 }).toBe(1);
+    const postBody = sessionPosts[0]?.body;
+    expect(postBody?.headroomSelection).toBeUndefined();
+    expect(postBody?.accountId).toBeUndefined();
+
     await expect(page).toHaveURL(/\/sessions\//, { timeout: 15_000 });
     await expect(page.getByTestId("provider-headroom")).toHaveCount(0);
     await expect(page.getByTestId("compare-headroom-btn")).toHaveCount(0);

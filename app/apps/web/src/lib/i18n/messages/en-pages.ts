@@ -407,8 +407,13 @@ export const enPages = {
   "newSession.headroom.windowLimit": "{window} limit",
   "newSession.headroom.resetsAt": "Resets {time}",
   "newSession.headroom.measuredAt": "Measured {time}",
+  "newSession.headroom.secondsAgo": "{count}s ago",
+  "newSession.headroom.minutesAgo": "{count}m ago",
   "newSession.headroom.keepCurrent": "Keep current selection",
+  "newSession.headroom.clearApplied": "Clear recommendation",
   "newSession.headroom.applyRecommended": "Apply recommended provider",
+  "newSession.headroom.workKeyBlocked":
+    "Applying a recommendation is unavailable when a work key is set. Clear the work key or choose a provider manually.",
   "newSession.headroom.accountClearWarning":
     "Applying the recommended provider clears the account selected for the previous provider.",
   "newSession.headroom.insufficientTitle": "Not enough providers to compare.",
@@ -420,6 +425,7 @@ export const enPages = {
   "newSession.headroom.unavailableTitle": "Remaining usage comparison is unavailable.",
   "newSession.headroom.unavailableBody": "Try again later or choose a provider manually.",
   "newSession.headroom.fetchError": "Couldn't load remaining usage.",
+  "newSession.headroom.unsupportedServer": "The server did not return new-task headroom data.",
   "newSession.headroom.changedTitle": "Recommended usage headroom changed.",
   "newSession.headroom.changedBody":
     "The previous recommendation was not applied. Re-check remaining usage or start with your current provider.",

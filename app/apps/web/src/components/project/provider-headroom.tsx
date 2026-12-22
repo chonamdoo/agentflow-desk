@@ -7,9 +7,10 @@ import type {
   UiLanguage,
 } from "@codeden/contracts";
 import { Gauge, Loader2 } from "lucide-react";
-import { type RefObject, useCallback, useRef, useState } from "react";
+import { type Ref, useCallback, useImperativeHandle, useRef, useState } from "react";
 import { useUsageApi } from "@/components/usage/api";
 import { PROVIDER_NAMES, quotaWindowPeriod } from "@/components/usage/format";
+import { ApiRequestError } from "@/lib/api";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { buildHeadroomSelection, normalizeHeadroomProvider } from "@/lib/new-session";
 
@@ -59,16 +60,20 @@ function formatResetTimestamp(iso: string, lang: UiLanguage): string {
   });
 }
 
-function formatMeasuredTimestamp(iso: string, lang: UiLanguage): string {
+function formatMeasuredTimestamp(
+  iso: string,
+  lang: UiLanguage,
+  t: (key: MessageKey, params?: Record<string, string | number>) => string,
+): string {
   const parsed = Date.parse(iso);
   if (!Number.isFinite(parsed)) return iso;
   const diffSec = Math.max(0, Math.round((Date.now() - parsed) / 1000));
   if (diffSec < 60) {
-    return lang === "ko" ? `${diffSec}초 전` : `${diffSec}s ago`;
+    return t("newSession.headroom.secondsAgo", { count: diffSec });
   }
   const diffMin = Math.round(diffSec / 60);
   if (diffMin < 60) {
-    return lang === "ko" ? `${diffMin}분 전` : `${diffMin}m ago`;
+    return t("newSession.headroom.minutesAgo", { count: diffMin });
   }
   const locale = lang === "ko" ? "ko-KR" : "en-US";
   return new Date(parsed).toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" });
@@ -81,15 +86,20 @@ function providerDisplayName(providerId: string, providers: readonly ProviderInf
   return PROVIDER_NAMES[normalized] ?? PROVIDER_NAMES[providerId] ?? providerId;
 }
 
+export interface ProviderHeadroomHandle {
+  readonly recheck: () => void;
+}
+
 export interface ProviderHeadroomProps {
+  readonly ref?: Ref<ProviderHeadroomHandle>;
   readonly projectId: string;
   readonly providers: readonly ProviderInfo[];
-  readonly currentProviderId: string | null;
   readonly currentAccountId: string | null;
   readonly appliedSelection: NewTaskHeadroomSelection | null;
+  readonly hasWorkKey?: boolean;
   readonly disabled?: boolean;
-  readonly recheckRef?: RefObject<(() => void) | null>;
   readonly onApply: (selection: NewTaskHeadroomSelection) => void;
+  readonly onClearSelection: () => void;
   readonly onKeepCurrent: () => void;
 }
 
@@ -102,14 +112,15 @@ interface HeadroomPanelState {
 }
 
 export function ProviderHeadroom({
+  ref,
   projectId,
   providers,
-  currentProviderId,
   currentAccountId,
   appliedSelection,
+  hasWorkKey = false,
   disabled = false,
-  recheckRef,
   onApply,
+  onClearSelection,
   onKeepCurrent,
 }: ProviderHeadroomProps) {
   const usageApi = useUsageApi();
@@ -122,8 +133,14 @@ export function ProviderHeadroom({
     headroom: null,
   });
   const requestSeqRef = useRef(0);
-  const activeProjectRef = useRef(projectId);
-  activeProjectRef.current = projectId;
+  const mountedRef = useRef(false);
+
+  const sectionRef = useCallback((node: HTMLElement | null) => {
+    mountedRef.current = node !== null;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const activeState: HeadroomPanelState =
     state.projectId === projectId
@@ -131,6 +148,7 @@ export function ProviderHeadroom({
       : { projectId, open: false, loading: false, error: null, headroom: null };
 
   const compare = useCallback(async () => {
+    onClearSelection();
     const seq = ++requestSeqRef.current;
     const requestedProjectId = projectId;
     setState({
@@ -142,7 +160,17 @@ export function ProviderHeadroom({
     });
     try {
       const response = await usageApi.fetchNewTaskHeadroom(requestedProjectId);
-      if (requestSeqRef.current !== seq || activeProjectRef.current !== requestedProjectId) {
+      if (!mountedRef.current || requestSeqRef.current !== seq) {
+        return;
+      }
+      if (!response.headroom) {
+        setState({
+          projectId: requestedProjectId,
+          open: true,
+          loading: false,
+          error: t("newSession.headroom.unsupportedServer"),
+          headroom: null,
+        });
         return;
       }
       setState({
@@ -150,32 +178,31 @@ export function ProviderHeadroom({
         open: true,
         loading: false,
         error: null,
-        headroom: response.headroom ?? {
-          state: "unavailable",
-          evaluatedAt: new Date().toISOString(),
-          recommendedProvider: null,
-          candidates: [],
-        },
+        headroom: response.headroom,
       });
     } catch (err) {
-      if (requestSeqRef.current !== seq || activeProjectRef.current !== requestedProjectId) {
+      if (!mountedRef.current || requestSeqRef.current !== seq) {
         return;
       }
       setState({
         projectId: requestedProjectId,
         open: true,
         loading: false,
-        error: err instanceof Error ? err.message : t("newSession.headroom.fetchError"),
+        error: err instanceof ApiRequestError ? err.message : t("newSession.headroom.fetchError"),
         headroom: null,
       });
     }
-  }, [projectId, t, usageApi]);
+  }, [onClearSelection, projectId, t, usageApi]);
 
-  if (recheckRef) {
-    recheckRef.current = () => {
-      void compare();
-    };
-  }
+  useImperativeHandle(
+    ref,
+    () => ({
+      recheck: () => {
+        void compare();
+      },
+    }),
+    [compare],
+  );
 
   const selectionCandidate = activeState.headroom
     ? buildHeadroomSelection(activeState.headroom)
@@ -187,16 +214,8 @@ export function ProviderHeadroom({
       normalizeHeadroomProvider(selectionCandidate.provider) &&
     appliedSelection.evaluatedAt === selectionCandidate.evaluatedAt;
 
-  const recommendedDifferentProvider =
-    selectionCandidate !== null &&
-    currentProviderId !== null &&
-    normalizeHeadroomProvider(selectionCandidate.provider) !==
-      normalizeHeadroomProvider(currentProviderId);
   const showAccountClearWarning =
-    selectionCandidate !== null &&
-    !isApplied &&
-    Boolean(currentAccountId) &&
-    recommendedDifferentProvider;
+    selectionCandidate !== null && !isApplied && Boolean(currentAccountId);
 
   const handleKeepCurrent = () => {
     setState((prev) =>
@@ -205,8 +224,12 @@ export function ProviderHeadroom({
     onKeepCurrent();
   };
 
+  const handleClearApplied = () => {
+    onClearSelection();
+  };
+
   const handleApply = () => {
-    if (!selectionCandidate) return;
+    if (!selectionCandidate || hasWorkKey) return;
     onApply(selectionCandidate);
   };
 
@@ -275,7 +298,7 @@ export function ProviderHeadroom({
             {candidate.limitingUsedPercentAt && (
               <p className="text-[var(--fg3)]">
                 {t("newSession.headroom.measuredAt", {
-                  time: formatMeasuredTimestamp(candidate.limitingUsedPercentAt, lang),
+                  time: formatMeasuredTimestamp(candidate.limitingUsedPercentAt, lang, t),
                 })}
               </p>
             )}
@@ -295,6 +318,7 @@ export function ProviderHeadroom({
 
   return (
     <section
+      ref={sectionRef}
       data-testid="provider-headroom"
       className="mt-[var(--s3u)] flex w-full max-w-[560px] flex-col items-center gap-2"
     >
@@ -399,24 +423,46 @@ export function ProviderHeadroom({
                 </p>
               )}
 
+              {activeState.headroom.state === "recommended" && selectionCandidate && hasWorkKey && (
+                <p
+                  role="status"
+                  data-testid="headroom-work-key-blocked"
+                  className="rounded-md border border-[var(--line-2)] bg-[var(--s2)] px-3 py-2 text-xs text-[var(--fg2)]"
+                >
+                  {t("newSession.headroom.workKeyBlocked")}
+                </p>
+              )}
+
               {activeState.headroom.state === "recommended" && selectionCandidate && (
                 <div
                   data-testid="headroom-actions"
                   className="flex flex-wrap items-center justify-end gap-2 pt-1"
                 >
-                  <button
-                    type="button"
-                    data-testid="headroom-keep-btn"
-                    disabled={disabled}
-                    onClick={handleKeepCurrent}
-                    className="chip min-h-9 max-w-full px-3 py-1.5 text-xs font-medium text-[var(--fg2)]"
-                  >
-                    {t("newSession.headroom.keepCurrent")}
-                  </button>
+                  {isApplied ? (
+                    <button
+                      type="button"
+                      data-testid="headroom-clear-btn"
+                      disabled={disabled}
+                      onClick={handleClearApplied}
+                      className="chip min-h-9 max-w-full px-3 py-1.5 text-xs font-medium text-[var(--fg2)]"
+                    >
+                      {t("newSession.headroom.clearApplied")}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="headroom-keep-btn"
+                      disabled={disabled}
+                      onClick={handleKeepCurrent}
+                      className="chip min-h-9 max-w-full px-3 py-1.5 text-xs font-medium text-[var(--fg2)]"
+                    >
+                      {t("newSession.headroom.keepCurrent")}
+                    </button>
+                  )}
                   <button
                     type="button"
                     data-testid="headroom-apply-btn"
-                    disabled={disabled || isApplied}
+                    disabled={disabled || isApplied || hasWorkKey}
                     onClick={handleApply}
                     className="chip min-h-9 max-w-full bg-[var(--fg)] px-3 py-1.5 text-xs font-medium text-[var(--bg)] disabled:opacity-50"
                   >
