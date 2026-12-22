@@ -1147,7 +1147,7 @@ public struct RoomDetailView: View {
                         skippedText: decisionPresentation.groundingSkippedText
                     )
                 }
-                Text("보기 전용 기기에서는 실행하거나 재개할 수 없습니다.")
+                Text(estopActive ? "전체 정지 상태에서는 실행하거나 재개할 수 없습니다." : "보기 전용 기기에서는 실행하거나 재개할 수 없습니다.")
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
                     .accessibilityIdentifier("room-owner-card-readonly-\(card.cardId)")
