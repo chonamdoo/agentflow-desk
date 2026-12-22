@@ -81,7 +81,6 @@ import {
   postCreateBotRoom,
   postStopBotConversation,
   postStopBotRoom,
-  postToggleEstop,
   previewPackInstall,
   submitBotGenUiForm,
   subscribeBotComputerStream,
@@ -106,6 +105,7 @@ import {
   useComposerDraftAuthEpoch,
 } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
+import { useUiStore } from "@/stores/ui";
 
 const FIND_MESSAGE_PAGES = 10;
 const LIVE_BOT_EVENT_DEDUP_MS = 1_000;
@@ -309,7 +309,7 @@ function ScopedBotsPage({
   );
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
-  const [estopBusy, setEstopBusy] = useState(false);
+  const openStopAll = useUiStore((s) => s.setStopAllOpen);
   const [liveComputerFrame, setLiveComputerFrame] = useState<LiveComputerFrame | null>(null);
   const [liveComputerConnected, setLiveComputerConnected] = useState(false);
   const [botFocusNonce, setBotFocusNonce] = useState(0);
@@ -1706,39 +1706,6 @@ function ScopedBotsPage({
     return () => observer.disconnect();
   }, [displayedDispatchError]);
 
-  const estopBusyRef = useRef(false);
-  const handleToggleEstop = useCallback(
-    (button: HTMLButtonElement) => {
-      if (estopBusyRef.current) return;
-      estopBusyRef.current = true;
-      const nextActive = !(status?.estop ?? false);
-      button.focus({ preventScroll: true });
-      setEstopBusy(true);
-      setDispatchError(null);
-      void postToggleEstop(
-        nextActive,
-        nextActive ? "owner_ui_estop_engage" : "owner_ui_estop_release",
-      ).then((result) => {
-        estopBusyRef.current = false;
-        setEstopBusy(false);
-        if (!result.ok) {
-          setDispatchError(result.error);
-          return;
-        }
-        setStatus((prev) => ({
-          estop: result.estop,
-          estopEpoch: result.estopEpoch ?? prev?.estopEpoch,
-          runDriverRunning: prev?.runDriverRunning ?? false,
-          classBEnabled: prev?.classBEnabled ?? false,
-          arbiterOwner: prev?.arbiterOwner ?? null,
-          takeoverState: prev?.takeoverState ?? null,
-        }));
-        triggerRefresh();
-      });
-    },
-    [status?.estop, triggerRefresh],
-  );
-
   const handleCreateBot = useCallback(
     (values: CreateBotFormValues) => {
       setCreateBusy(true);
@@ -1920,15 +1887,14 @@ function ScopedBotsPage({
       className="max-md:h-[var(--sz-control-lg)]"
       ref={stopButtonRef}
       data-testid="estop-toggle-btn"
+      data-opens-stop-all
       disabled={viewOnly}
-      aria-disabled={viewOnly || estopBusy}
-      pending={estopBusy}
-      onKeyDown={(event) => {
-        if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
+      onClick={(event) => {
+        event.currentTarget.focus({ preventScroll: true });
+        openStopAll(true);
       }}
-      onClick={(event) => handleToggleEstop(event.currentTarget)}
     >
-      {status?.estop ? "전체 봇 다시 켜기" : "전체 봇 멈춤"}
+      {status?.estop ? "자동 실행 다시 켜기" : "전체 정지"}
     </Button>
   );
 
@@ -1982,9 +1948,7 @@ function ScopedBotsPage({
             <span>{bots.length}</span>
           </span>
           {status ? (
-            <span className="font-semibold">
-              {status.estop ? "전체 봇 멈춤 활성" : "정상 동작 중"}
-            </span>
+            <span className="font-semibold">{status.estop ? "전체 정지 중" : "정상 동작 중"}</span>
           ) : null}
           {status?.estop ? (
             <>

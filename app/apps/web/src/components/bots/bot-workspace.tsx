@@ -4707,7 +4707,7 @@ export function BotWorkspace({
                 <div className="flex items-center justify-end gap-2 px-3.5 pt-3 pb-2">
                   {estopActive ? (
                     <ToneBadge tone="failed" glyph="lock">
-                      전체 봇 멈춤
+                      전체 정지
                     </ToneBadge>
                   ) : (
                     <ToneBadge tone="refusal" glyph="paused">
@@ -6652,7 +6652,7 @@ export function BotWorkspace({
                   </div>
                   {estopActive || bootHold ? (
                     <p className="mt-1.5 text-[10.5px] text-muted-foreground">
-                      전체 봇 멈춤 또는 시작 확인 중에는 브라우저 권한을 변경할 수 없습니다.
+                      전체 정지 또는 시작 확인 중에는 브라우저 권한을 변경할 수 없습니다.
                     </p>
                   ) : null}
                   {browserCapError ? (

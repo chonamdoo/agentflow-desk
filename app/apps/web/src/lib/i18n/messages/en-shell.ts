@@ -129,6 +129,7 @@ export const enShell = {
   "stopAll.schedules": "Schedules",
   "stopAll.nextRun": "Next run · {time} · {name}",
   "stopAll.noSchedule": "No runs planned",
+  "stopAll.routines": "What bots do at set times stops too.",
   "stopAll.onCount": "{count} on",
   "stopAll.factories": "Factories",
   "stopAll.runningCount": "{count} running",

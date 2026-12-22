@@ -945,7 +945,7 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
         wrapper: ClientWrapper,
       });
       const statusBar = await screen.findByTestId("bots-status-bar");
-      expect(statusBar.textContent).toContain("전체 봇 멈춤 활성");
+      expect(statusBar.textContent).toContain("전체 정지 중");
       const primaryTextWithoutDetails = Array.from(statusBar.childNodes)
         .filter((node) => !(node instanceof Element && node.tagName.toLowerCase() === "details"))
         .map((node) => node.textContent ?? "")

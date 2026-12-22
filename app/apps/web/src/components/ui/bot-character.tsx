@@ -56,7 +56,7 @@ export const BOT_STATE_META: Readonly<
   PAUSED: { pip: "var(--idle)", labelKo: "멈춤", labelEn: "Paused" },
   READY_TO_MERGE: { pip: "var(--done)", labelKo: "머지 준비", labelEn: "Ready to merge" },
   CANCELLED: { pip: "var(--idle)", labelKo: "종료됨", labelEn: "Cancelled" },
-  ESTOPPED: { pip: "var(--failed)", labelKo: "전체 봇 멈춤", labelEn: "E-Stopped" },
+  ESTOPPED: { pip: "var(--failed)", labelKo: "전체 정지", labelEn: "E-Stopped" },
   IDLE: { pip: "var(--idle)", labelKo: "쉬는 중", labelEn: "Idle" },
 };
 

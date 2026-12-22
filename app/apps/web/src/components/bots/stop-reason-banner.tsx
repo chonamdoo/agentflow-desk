@@ -33,10 +33,10 @@ export function StopReasonBanner({ reason, asOf }: StopReasonBannerProps) {
       >
         <div className="flex items-center gap-2">
           <ToneBadge tone="failed" glyph="cancelled">
-            전체 봇 멈춤
+            전체 정지
           </ToneBadge>
           <span className="font-medium text-foreground">
-            전체 봇 멈춤 상태입니다. 해제 전까지 모든 봇 실행과 예약 작업이 멈춥니다.
+            전체 정지 상태입니다. 해제 전까지 모든 봇 실행과 예약 작업이 멈춥니다.
           </span>
         </div>
         <span className="font-mono text-[10px]" style={{ color: TONE_VARS.failed }}>

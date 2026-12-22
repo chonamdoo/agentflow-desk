@@ -1,3 +1,5 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
@@ -80,6 +82,86 @@ test("stopping everything says what is on and what stops, on a phone too", async
     await expect(halted).toHaveCount(0);
     expect(await stopped()).toBe(false);
     await page.screenshot({ path: info.outputPath("settings.png"), animations: "disabled" });
+  } finally {
+    await server.stop();
+  }
+});
+
+const HELD_ANSWER = `#!${process.execPath}
+const args = process.argv.slice(2);
+const emit = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+if (args[0] === "--version") {
+  process.stdout.write("2.1.353 (Claude Code)\\n");
+} else if (args[0] === "auth") {
+  emit({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", apiKeySource: "none", subscriptionType: "max" });
+} else if (args.includes("-p")) {
+  emit({ type: "system", subtype: "init", session_id: "held" });
+  setInterval(() => {}, 1000);
+}
+`;
+
+test("an answer in progress and a running factory are named, then the answer stops", async ({
+  page,
+}, info) => {
+  const server = await startE2eServer({
+    pinPath: true,
+    env: (base, env) => {
+      const bin = join(base, "held-cli");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "claude"), HELD_ANSWER, { mode: 0o755 });
+      return { ...env, AFDESK_ISOLATED_BIN_DIR: bin };
+    },
+  });
+  try {
+    const headers = { authorization: `Bearer ${server.token}` };
+    const api = async (method: string, path: string, data?: unknown) => {
+      const res = await page.request.fetch(`${server.url}/api${path}`, { method, headers, data });
+      expect(res.ok(), `${method} ${path}: ${await res.text()}`).toBe(true);
+      return res.json();
+    };
+    await api("POST", "/setup/complete", {});
+    await api("PATCH", "/settings", {
+      appearance: { language: "ko" },
+      factory: { enabled: true },
+    });
+    const { project } = await api("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    await api("PUT", `/projects/${project.id}/vision`, { content: "# 목표\n\n소개 글을 쓴다.\n" });
+    await api("PUT", `/projects/${project.id}/autonomy`, {
+      mode: "software_factory",
+      limits: { dailyBudgetUsd: 1 },
+    });
+    const { sessionId } = await api("POST", "/sessions", {
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      purpose: "소개 글 쓰기",
+      workKey: "task:held-answer",
+    });
+    const status = async () => (await api("GET", `/sessions/${sessionId}`)).session.status;
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/sessions/${sessionId}`);
+    const message = page.getByRole("combobox", { name: "메시지" });
+    await message.fill("소개 글을 써 줘");
+    await message.press("Enter");
+    const answering = page.getByRole("button", { name: "답변 멈추기" });
+    await expect(answering).toBeVisible();
+    expect(await status()).toBe("running");
+
+    await page.getByTestId("ambient-actions").click();
+    await page.getByTestId("ambient-estop-btn").click();
+    const dialog = page.getByRole("dialog", { name: "전체 정지" });
+    await expect(dialog.getByRole("button", { name: "취소" })).toBeFocused();
+    await expect(dialog.getByRole("listitem").filter({ hasText: "팩토리demo-repo" })).toBeVisible();
+    await expect(dialog).toContainText("봇이 정해진 때에 하는 일도 함께 멈춰요.");
+    await page.screenshot({ path: info.outputPath("running.png"), animations: "disabled" });
+    await dialog.getByRole("button", { name: "모두 멈추기" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect.poll(status).not.toBe("running");
+    await expect(answering).toHaveCount(0);
+    await page.screenshot({ path: info.outputPath("answer-stopped.png"), animations: "disabled" });
   } finally {
     await server.stop();
   }

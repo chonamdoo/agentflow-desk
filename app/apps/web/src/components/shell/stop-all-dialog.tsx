@@ -1,7 +1,7 @@
 import { isFactoryMode, type Project } from "@codeden/contracts";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Lock, Square } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   type BotsStatusPayload,
@@ -166,6 +166,7 @@ function RunningNow() {
       <ul className="divide-y divide-border rounded-lg border border-border text-xs">
         {isMockMode ? null : <BotRow />}
         <ScheduleRow />
+        <li className="px-3 py-2 text-muted-foreground">{t("stopAll.routines")}</li>
         {factories.length > 0 ? <FactoryRow projects={factories} /> : null}
       </ul>
     </section>
@@ -183,23 +184,36 @@ export function StopAllDialog({ live = LIVE }: { live?: boolean }) {
   const stoppedAt = active ? status.data?.updatedAt : undefined;
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const openedFrom = useRef<Element | null>(null);
 
   const show = (next: boolean) => {
     setConfirmed(false);
+    setError(null);
     setOpen(next);
   };
 
+  const returnFocus = () => {
+    const from = openedFrom.current;
+    const target =
+      from instanceof HTMLElement && from.isConnected && from !== document.body
+        ? from
+        : document.querySelector<HTMLElement>("[data-opens-stop-all]");
+    (target?.closest("details:not([open])")?.querySelector("summary") ?? target)?.focus();
+  };
+
   const toggle = async (next: boolean) => {
+    if (busy) return;
     setBusy(true);
+    setError(null);
     try {
       const result = await postToggleEstop(
         next,
         next ? "shell_ambient_estop_engage" : "shell_ambient_estop_release",
       );
       if (!result.ok) {
-        toast.error(t(next ? "stopAll.stopError" : "stopAll.startError"), {
-          description: result.error,
-        });
+        setError(`${t(next ? "stopAll.stopError" : "stopAll.startError")}. ${result.error}`);
         return;
       }
       queryClient.setQueryData<BotsStatusPayload | null>(BOTS_STATUS_KEY, (old) => ({
@@ -218,8 +232,20 @@ export function StopAllDialog({ live = LIVE }: { live?: boolean }) {
   };
 
   return (
-    <Dialog open={open && !status.isLoading} onOpenChange={show}>
-      <DialogContent data-testid="ambient-estop-dialog" className="sm:max-w-md">
+    <Dialog open={open} onOpenChange={show}>
+      <DialogContent
+        data-testid="ambient-estop-dialog"
+        className="sm:max-w-md"
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          openedFrom.current = document.activeElement;
+          cancel.current?.focus();
+        }}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          returnFocus();
+        }}
+      >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <AlertTriangle className="size-4 shrink-0 text-[var(--failed,var(--status-failed))]" />
@@ -252,8 +278,17 @@ export function StopAllDialog({ live = LIVE }: { live?: boolean }) {
             {t(active ? "stopAll.startWarning" : "stopAll.stopWarning")}
           </p>
         ) : null}
+        {error ? (
+          <p
+            role="alert"
+            className="max-h-24 overflow-y-auto text-xs wrap-anywhere text-destructive scroll-thin"
+          >
+            {error}
+          </p>
+        ) : null}
         <DialogFooter>
           <Button
+            ref={cancel}
             type="button"
             variant="outline"
             disabled={busy}
@@ -266,7 +301,7 @@ export function StopAllDialog({ live = LIVE }: { live?: boolean }) {
               type="button"
               variant="destructive"
               data-testid="ambient-estop-confirm"
-              disabled={busy}
+              pending={busy}
               onClick={() => void toggle(true)}
             >
               <Square className="size-3 fill-current" />
@@ -276,8 +311,10 @@ export function StopAllDialog({ live = LIVE }: { live?: boolean }) {
             <Button
               type="button"
               data-testid="ambient-estop-step2"
-              disabled={busy}
-              onClick={() => void toggle(false)}
+              pending={busy}
+              onClick={(event) => {
+                if (event.detail < 2) void toggle(false);
+              }}
             >
               <Lock className="size-3.5" />
               {t("stopAll.startConfirm")}
@@ -286,7 +323,10 @@ export function StopAllDialog({ live = LIVE }: { live?: boolean }) {
             <Button
               type="button"
               data-testid="ambient-estop-step1"
-              onClick={() => setConfirmed(true)}
+              onClick={() => {
+                setConfirmed(true);
+                cancel.current?.focus();
+              }}
             >
               {t("stopAll.start")}
             </Button>

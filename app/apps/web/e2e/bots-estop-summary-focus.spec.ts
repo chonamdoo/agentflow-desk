@@ -37,7 +37,7 @@ for (const [width, height] of [
       await more.focus();
       await expect(more).toBeFocused();
       expect((await post("bots/estop", { active: true })).ok()).toBe(true);
-      await expect(statusBar).toContainText("전체 봇 멈춤 활성");
+      await expect(statusBar).toContainText("전체 정지 중");
       await expect(diagnostics).toBeFocused();
 
       expect((await post("bots/estop", { active: false })).ok()).toBe(true);
@@ -48,7 +48,7 @@ for (const [width, height] of [
       await inspector.focus();
       await expect(inspector).toBeFocused();
       expect((await post("bots/estop", { active: true })).ok()).toBe(true);
-      await expect(statusBar).toContainText("전체 봇 멈춤 활성");
+      await expect(statusBar).toContainText("전체 정지 중");
       await expect(inspector).toBeFocused();
       await expect(diagnostics).not.toBeFocused();
       expect((await post("bots/estop", { active: false })).ok()).toBe(true);

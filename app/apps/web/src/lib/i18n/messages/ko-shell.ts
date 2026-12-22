@@ -134,6 +134,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "stopAll.schedules": "예약",
   "stopAll.nextRun": "다음 실행 · {time} · {name}",
   "stopAll.noSchedule": "예정된 실행이 없어요",
+  "stopAll.routines": "봇이 정해진 때에 하는 일도 함께 멈춰요.",
   "stopAll.onCount": "{count}개 켜짐",
   "stopAll.factories": "팩토리",
   "stopAll.runningCount": "{count}개 실행 중",
