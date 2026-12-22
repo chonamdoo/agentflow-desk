@@ -186,7 +186,9 @@ describe("M4 C23 screen grade and best-effort notices", () => {
       vi.fn(async (url: string, init?: RequestInit) => {
         if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
         if (!url.endsWith("/api/af/doctor")) return Response.json(CLI_OK);
-        checks.push(JSON.parse(String(init?.body)).argv[1]);
+        const { project: target, ...rest } = JSON.parse(String(init?.body));
+        expect(rest).toEqual({});
+        checks.push(target);
         const doctor = {
           project: { id: checks.length === 1 ? "other" : project.id, registered: true },
           state_root: {
