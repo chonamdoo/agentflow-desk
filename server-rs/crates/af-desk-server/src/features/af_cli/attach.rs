@@ -32,8 +32,8 @@ use crate::features::af_cli::cli::{
     resolve_locked_provider_executable_for_cwd, scope_exec_argv, spawn_af_supervised,
 };
 use crate::providers::{
-    AccountRuntimeEnv, IsolationScope, ResolvedPermission, StreamDialect, SupportedProvider,
-    TurnInstructions, TurnRequest, TurnTransport,
+    AccountRuntimeEnv, IsolationScope, ResolvedPermission, SupportedProvider, TurnInstructions,
+    TurnRequest, TurnTransport,
 };
 use crate::publish_credential::PublishCredentialHandle;
 use crate::routes_wave0::HostModeHandle;
@@ -379,18 +379,20 @@ pub fn build_headless_worker_argv_with_policy(
         TurnTransport::OneShotCli { spawn, .. } => spawn.args,
         TurnTransport::AcpSession { .. } => return Err("unsupported"),
     };
-    match provider.stream_dialect() {
-        Some(StreamDialect::ClaudeStreamJson) => {
+    match provider {
+        SupportedProvider::Claude => {
             provider_args.extend(exec_args.iter().cloned());
         }
-        Some(StreamDialect::CodexJsonl) => {
+        SupportedProvider::Codex => {
             let exec_pos = provider_args
                 .iter()
                 .position(|arg| arg == "exec")
                 .unwrap_or(0);
             provider_args.splice(exec_pos..exec_pos, exec_args.iter().cloned());
         }
-        None => return Err("unsupported"),
+        SupportedProvider::Agy => return Err("unsupported"),
+        #[cfg(feature = "synthetic-provider")]
+        SupportedProvider::Synthetic => return Err("unsupported"),
     }
     let mut full = Vec::with_capacity(1 + provider_args.len());
     full.push(provider_bin.display().to_string());

@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::features::af_cli::attach_plan::exec_args_has_non_interactive_permission;
+use af_desk_server::features::af_cli::cli::WorkerAutonomyPreset;
 use af_desk_server::providers::SupportedProvider;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use http::{Method, Request, StatusCode};
@@ -199,4 +201,31 @@ async fn a_removed_fourth_provider_stays_refused_after_a_restart() {
     );
 
     let _ = fs::remove_dir_all(&install.root);
+}
+
+#[test]
+fn a_fourth_provider_never_receives_the_permission_flags_of_the_cli_whose_output_it_shares() {
+    let same_output = SupportedProvider::ALL
+        .into_iter()
+        .find(|other| {
+            *other != NEW && other.descriptor().turn.output == NEW.descriptor().turn.output
+        })
+        .expect("a provider with the same output format");
+    let bypass: Vec<String> = WorkerAutonomyPreset::FullBypass
+        .exec_args(same_output)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(exec_args_has_non_interactive_permission(
+        same_output,
+        &bypass
+    ));
+    assert!(!exec_args_has_non_interactive_permission(NEW, &bypass));
+    for preset in [
+        WorkerAutonomyPreset::Interactive,
+        WorkerAutonomyPreset::WorkspaceAuto,
+        WorkerAutonomyPreset::FullBypass,
+    ] {
+        assert!(preset.exec_args(NEW).is_empty(), "{preset:?}");
+    }
 }

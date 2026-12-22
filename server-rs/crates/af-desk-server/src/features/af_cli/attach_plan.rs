@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use crate::providers::{StreamDialect, SupportedProvider};
+use crate::providers::SupportedProvider;
 
 pub const ATTACH_FIRST_INPUT: &str = "Resume work on the existing run in this worktree using the agent-flow entry skill. Start with `af status` and follow the current run's instructions.";
 pub const DEFAULT_FAST_EXIT_THRESHOLD_MS: u64 = 10_000;
@@ -475,8 +475,8 @@ pub fn exec_args_has_non_interactive_permission(
     provider: SupportedProvider,
     exec_args: &[String],
 ) -> bool {
-    match provider.stream_dialect() {
-        Some(StreamDialect::ClaudeStreamJson) => {
+    match provider {
+        SupportedProvider::Claude => {
             let mut permission_mode: Option<&str> = None;
             let mut dangerously_skip = false;
             let mut allows_bash_tool = false;
@@ -531,7 +531,7 @@ pub fn exec_args_has_non_interactive_permission(
                 _ => false,
             }
         }
-        Some(StreamDialect::CodexJsonl) => {
+        SupportedProvider::Codex => {
             let mut non_interactive = false;
             let mut i = 0usize;
             while i < exec_args.len() {
@@ -561,7 +561,9 @@ pub fn exec_args_has_non_interactive_permission(
             }
             non_interactive
         }
-        None => false,
+        SupportedProvider::Agy => false,
+        #[cfg(feature = "synthetic-provider")]
+        SupportedProvider::Synthetic => false,
     }
 }
 

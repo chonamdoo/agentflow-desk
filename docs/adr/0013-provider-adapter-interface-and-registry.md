@@ -136,6 +136,7 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 - 지금 있는 횟수는 `tools/provider-name-branch-pending.txt`에 `<경로> <횟수>`로 적는다. 횟수가 늘거나 새 파일이 생기면 실패한다. 횟수가 줄었는데 목록을 줄이지 않아도 실패한다. 목록은 줄이기만 하며, 파일 이름을 바꾼 때만 같은 횟수를 새 경로로 옮길 수 있다.
 - 검사하지 않는 곳은 등록부, 서버 어댑터(`server-rs/crates/af-desk-server/src/` 아래에서 경로 조각이 `<ID>`이거나 `<ID>_`로 시작하는 파일), 시험 코드, 생성된 계약이다. `providers/mod.rs`와 `providers/drivers.rs` 같은 공용 코드는 검사한다.
 - 이 규칙은 이름을 센다. 문자열을 이어 붙여 만든 이름, 앞글자만 비교하는 코드, 은퇴한 ID(`gemini`, `cursor`)는 잡지 못한다. 줄어든 목록은 `af-adr-lint --print-provider-name-pending`으로 뽑는다.
+- 출력 형식(`TurnOutput`, `StreamDialect`)은 출력 해석에만 쓴다. 권한 플래그와 실행 인자는 출력 형식으로 고르지 않는다. 형식이 같은 새 프로바이더가 다른 CLI의 권한 우회 플래그를 물려받지 않아야 한다(`fourth_provider_e2e.rs`, `af-arch-lint`의 `agy-forbidden-flags`).
 
 ### 계약·불변식
 

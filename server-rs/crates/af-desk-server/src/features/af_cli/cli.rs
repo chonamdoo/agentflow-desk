@@ -32,7 +32,7 @@ use super::start_model::{
 };
 use crate::capability::FeatureSupport;
 use crate::features::read_api::registry::Registry;
-use crate::providers::{StreamDialect, SupportedProvider};
+use crate::providers::SupportedProvider;
 use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,
 };
@@ -3466,23 +3466,22 @@ impl WorkerAutonomyPreset {
     }
 
     pub const fn exec_args(self, provider: SupportedProvider) -> &'static [&'static str] {
-        match (self, provider.stream_dialect()) {
-            (Self::Interactive, _) | (_, None) => &[],
-            (Self::WorkspaceAuto, Some(StreamDialect::ClaudeStreamJson)) => {
-                &["--permission-mode", "auto"]
-            }
-            (Self::WorkspaceAuto, Some(StreamDialect::CodexJsonl)) => &[
+        match (self, provider) {
+            (Self::Interactive, _) => &[],
+            (Self::WorkspaceAuto, SupportedProvider::Claude) => &["--permission-mode", "auto"],
+            (Self::WorkspaceAuto, SupportedProvider::Codex) => &[
                 "-c",
                 "sandbox_mode=\"workspace-write\"",
                 "-c",
                 "approval_policy=\"never\"",
             ],
-            (Self::FullBypass, Some(StreamDialect::ClaudeStreamJson)) => {
-                &["--dangerously-skip-permissions"]
-            }
-            (Self::FullBypass, Some(StreamDialect::CodexJsonl)) => {
+            (Self::FullBypass, SupportedProvider::Claude) => &["--dangerously-skip-permissions"],
+            (Self::FullBypass, SupportedProvider::Codex) => {
                 &["--dangerously-bypass-approvals-and-sandbox"]
             }
+            (_, SupportedProvider::Agy) => &[],
+            #[cfg(feature = "synthetic-provider")]
+            (_, SupportedProvider::Synthetic) => &[],
         }
     }
 }
