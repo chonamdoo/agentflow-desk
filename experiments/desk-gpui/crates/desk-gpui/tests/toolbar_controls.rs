@@ -44,16 +44,11 @@ fn global_stop_is_in_settings_and_header_only_reports_status() {
 }
 
 #[test]
-fn home_recipient_keeps_folder_and_only_labels_a_selected_project() {
+fn home_target_bar_has_no_add_project_and_only_labels_a_selected_project() {
     let home = between(
         APP,
         "fn render_home_body(",
         "fn render_workspace_empty_body(",
-    );
-    let summary = between(
-        APP,
-        "fn current_home_target_summary(",
-        "fn render_home_body(",
     );
     let picker = between(home, "on_change_target:", "on_clear_target:");
     let pre_send = between(
@@ -66,10 +61,13 @@ fn home_recipient_keeps_folder_and_only_labels_a_selected_project() {
     assert!(!home.contains("on_add_project"));
     assert!(!pre_send.contains("home-add-project"));
     assert!(!pre_send.contains("on_add_project"));
-    assert!(summary.contains(".as_ref()"));
-    assert!(summary.contains(".map("));
-    assert!(home.contains("IconName::Folder"));
-    assert!(pre_send.contains("if !general {"));
+    let label = between(
+        pre_send,
+        "if !general {",
+        "if let Some(on_change) = callbacks.on_change_target",
+    );
+    assert!(label.contains("summary.recipient_label"));
+    assert_eq!(pre_send.matches("summary.recipient_label").count(), 1);
     assert!(picker.contains("pick_project(ProjectPicker::Recipient,"));
     assert!(APP.contains("pane.home_mode_active = home_mode_active_slot.clone()"));
     assert!(include_str!("../src/task_pane.rs").contains("sidebar-add-project-btn"));

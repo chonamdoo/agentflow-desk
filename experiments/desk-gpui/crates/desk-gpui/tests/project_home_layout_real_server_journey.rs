@@ -759,6 +759,101 @@ fn assert_home_bar_state(
 }
 
 #[cfg(feature = "gallery-observe")]
+fn assert_home_target_bar(
+    cx: &mut gpui::AsyncApp,
+    window: AnyWindowHandle,
+    stage: &str,
+    expected: &[&str],
+) {
+    let nodes = observe_frame(cx, window);
+    visible_center(&nodes, PRE_SEND_ACTION_IDS[0]);
+    let row = nodes
+        .iter()
+        .find(|node| node.id.as_deref() == Some(PRE_SEND_ACTION_IDS[0]))
+        .and_then(|node| node.parent)
+        .expect("row around the target button");
+    let shown: Vec<&str> = nodes
+        .iter()
+        .skip(row + 1)
+        .take_while(|child| child.depth > nodes[row].depth)
+        .filter_map(|child| child.text.as_ref().map(|text| text.text.as_str()))
+        .collect();
+    assert_eq!(shown, expected, "Home target bar text at {stage}");
+    println!("HOME_TARGET_BAR_VERIFIED stage={stage} text={shown:?}");
+}
+
+#[cfg(feature = "gallery-observe")]
+async fn assert_home_target_selection(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+    project_id: &str,
+    project_name: &str,
+) {
+    let selected = |cx: &mut gpui::AsyncApp| {
+        app.read_with(cx, |app, cx| app.current_home_target_summary(cx).target)
+            .expect("read Home target")
+    };
+    assert_eq!(selected(cx), PreSendTargetKind::HomeGeneral);
+    assert_home_target_bar(cx, window, "unselected", &["프로젝트 선택"]);
+
+    click_node(cx, window, PRE_SEND_ACTION_IDS[0]);
+    wait_for_ui(cx, app, "project picker open after click", |cx| {
+        app.read_with(cx, |app, _| app.show_global_search_modal)
+            .expect("read project picker")
+    })
+    .await;
+    settle_and_draw(cx, window).await;
+    let nodes = observe_frame(cx, window);
+    let row = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| {
+            node.id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("directory-row-"))
+        })
+        .find(|(index, row)| {
+            nodes
+                .iter()
+                .skip(index + 1)
+                .take_while(|child| child.depth > row.depth)
+                .any(|child| {
+                    child
+                        .text
+                        .as_ref()
+                        .is_some_and(|text| text.text == project_name)
+                })
+        })
+        .and_then(|(_, row)| row.id.clone())
+        .expect("project row in the picker");
+    click_node(cx, window, &row);
+    wait_for_ui(cx, app, "project picked as Home target", |cx| {
+        app.read_with(cx, |app, cx| {
+            !app.show_global_search_modal
+                && app.current_home_target_summary(cx).target != PreSendTargetKind::HomeGeneral
+        })
+        .expect("read picked Home target")
+    })
+    .await;
+    settle_and_draw(cx, window).await;
+    assert_eq!(
+        selected(cx),
+        PreSendTargetKind::ProjectPm {
+            project_id: project_id.to_string(),
+            stale_epoch: false,
+        }
+    );
+    let label = format!("{project_name} · 답장: 프로젝트 담당자");
+    assert_home_target_bar(cx, window, "selected", &[&label, "변경", "대상 해제"]);
+
+    click_node(cx, window, PRE_SEND_ACTION_IDS[1]);
+    settle_and_draw(cx, window).await;
+    assert_eq!(selected(cx), PreSendTargetKind::HomeGeneral);
+    assert_home_target_bar(cx, window, "cleared", &["프로젝트 선택"]);
+}
+
+#[cfg(feature = "gallery-observe")]
 async fn assert_pre_send_keyboard_order(
     cx: &mut gpui::AsyncApp,
     app: &Entity<DeskApp>,
@@ -2115,6 +2210,14 @@ pub fn run() {
                 #[cfg(feature = "gallery-observe")]
                 {
                     assert_home_bar_state(cx, any_win, &["GPUI 초안 경계 프로젝트"], "home");
+                    assert_home_target_selection(
+                        cx,
+                        &app_entity,
+                        any_win,
+                        &project_id_flow,
+                        "GPUI 초안 경계 프로젝트",
+                    )
+                    .await;
                     assert_pre_send_keyboard_order(
                         cx,
                         &app_entity,
@@ -2391,6 +2494,17 @@ pub fn run() {
                     "PRE_SEND_BLOCKED_OBSERVED readiness=BlockedStaleTarget notice={expected_block_notice}"
                 );
                 settle_and_draw(cx, any_win).await;
+                #[cfg(feature = "gallery-observe")]
+                assert_home_target_bar(
+                    cx,
+                    any_win,
+                    "stale",
+                    &[
+                        "다시 선택하세요 · GPUI 초안 경계 프로젝트 · 답장: 프로젝트 담당자",
+                        "변경",
+                        "대상 해제",
+                    ],
+                );
                 let (blocked_text, blocked_files) = read_thread_draft(cx, &app_entity);
                 assert_eq!(
                     blocked_text, "기존 홈 작업 메모",
