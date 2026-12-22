@@ -29,7 +29,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -37,7 +36,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
@@ -220,7 +218,6 @@ fun RoomThreadScreen(
     onDismissCommitHandoff: () -> Unit = {},
     onUpdateRoom: (name: String?, botIds: List<String>?, mode: String?) -> Unit,
     onStopRoom: () -> Unit,
-    onStopBot: ((String) -> Unit)? = null,
     onLoadOlderMessages: () -> Unit = {},
     onRetry: () -> Unit,
     onBack: () -> Unit,
@@ -319,32 +316,6 @@ fun RoomThreadScreen(
             )
             else -> null
         }
-    }
-
-    val stoppableProgress = state.activeProgress?.takeIf {
-        onStopBot != null && canMutate && !state.isStopping && it.botId.isNotBlank()
-    }
-    var confirmingStopBotId by rememberSaveable(
-        room?.roomId,
-        stoppableProgress?.chainId,
-        stoppableProgress?.hop,
-        stoppableProgress?.botId,
-    ) { mutableStateOf<String?>(null) }
-    stoppableProgress?.takeIf { it.botId == confirmingStopBotId }?.let { progress ->
-        AlertDialog(
-            onDismissRequest = { confirmingStopBotId = null },
-            title = { Text("${progress.displayName.ifBlank { progress.botId }} 봇을 멈출까요?") },
-            text = { Text("지금 응답 중인 이 봇의 실행을 멈춥니다. 다음 봇으로 넘어가지 않고 그룹 대화도 함께 멈추며, 나중에 다시 이어서 실행할 수 있습니다.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmingStopBotId = null
-                    onStopBot?.invoke(progress.botId)
-                }) { Text("이 봇 멈추기", color = tokens.failed) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmingStopBotId = null }) { Text("취소") }
-            },
-        )
     }
 
     Column(modifier = modifier.fillMaxSize().background(tokens.bg).imePadding()) {
@@ -603,10 +574,7 @@ fun RoomThreadScreen(
             }
             if (workingCard != null) {
                 item(key = "room-working-card", contentType = "working-card") {
-                    WorkingCard(
-                        model = workingCard,
-                        onStop = stoppableProgress?.let { progress -> { confirmingStopBotId = progress.botId } },
-                    )
+                    WorkingCard(model = workingCard)
                 }
             }
             if (room.isCompleted) {
@@ -1656,7 +1624,7 @@ private fun RoomComposerBar(
                 isRunning && selectedSendMode == RoomSendMode.QUEUE -> "현재 작업이 끝나면 보낼 메시지"
                 isRunning -> "멈추고 새 지시 보내기 (@봇 멘션)"
                 isCompleted -> "후속 메시지를 보내 이어가기 (@봇 멘션)"
-                else -> "그룹에 메시지 보내기, @로 봇 멘션"
+                else -> "그룹에 할 말을 입력하세요…"
             },
             canSend = canSend,
             enabled = enabled,

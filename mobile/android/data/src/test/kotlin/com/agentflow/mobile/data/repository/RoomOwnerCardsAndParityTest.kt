@@ -189,7 +189,7 @@ class RoomOwnerCardsAndParityTest {
                 return Response.success(body)
             }
 
-            override suspend fun haltRoom(
+            override suspend fun stopRoom(
                 roomId: String,
                 request: StopRoomRequestDto,
             ): Response<JsonObject> {
@@ -285,8 +285,8 @@ class RoomOwnerCardsAndParityTest {
         assertEquals(null, sentMessages[0].resume)
         assertEquals(true, sentMessages[1].resume)
 
-        repo.stopRoom(roomId = "room-1", reason = "owner_stop", botId = "bot-a").getOrThrow()
-        assertEquals("bot-a", haltedReq?.botId)
+        repo.stopRoom(roomId = "room-1", reason = "owner_stop").getOrThrow()
+        assertEquals("owner_stop", haltedReq?.reason)
 
         val commitResult = repo.commitRoomCard(
             roomId = "room-1",

@@ -1,23 +1,24 @@
 package com.agentflow.mobile
 
-import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
-import com.agentflow.mobile.core.designsystem.components.WorkingCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
@@ -45,7 +46,7 @@ import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h800dp-xhdpi")
-class RoomBotStopTest {
+class RoomStopTest {
     @get:Rule
     val composeRule = createComposeRule()
 
@@ -62,7 +63,8 @@ class RoomBotStopTest {
         members = listOf("bot-a", "bot-b"),
     )
     private val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 4)
-    private val stops = mutableListOf<String?>()
+    private var stops = 0
+    private var sends = 0
     private var stopResult: Result<RoomSummary> = Result.success(room.copy(state = "HALTED", chainStatus = "halted"))
 
     private val repository = object : TestRoomRepository {
@@ -86,9 +88,8 @@ class RoomBotStopTest {
         ) = Result.success(room)
         override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> =
             error("Unexpected submit")
-        override suspend fun stopRoom(roomId: String, reason: String?) = error("Unexpected whole-room stop")
-        override suspend fun stopRoom(roomId: String, reason: String?, botId: String?): Result<RoomSummary> {
-            stops += botId
+        override suspend fun stopRoom(roomId: String, reason: String?): Result<RoomSummary> {
+            stops += 1
             return stopResult
         }
         override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = events
@@ -98,9 +99,9 @@ class RoomBotStopTest {
     private val botName = "이름이 아주 긴 검증 담당 봇 ".repeat(4).trim()
     private lateinit var vm: RoomThreadViewModel
 
-    private fun show(setContent: (@Composable () -> Unit) -> Unit = composeRule::setContent) {
+    private fun show() {
         vm = RoomThreadViewModel(repository)
-        setContent {
+        composeRule.setContent {
             val state by vm.state.collectAsState()
             AgentFlowTheme(darkTheme = darkTheme) {
                 RoomThreadScreen(
@@ -112,12 +113,11 @@ class RoomBotStopTest {
                     nowMs = System.currentTimeMillis(),
                     onEditInput = {},
                     onInsertMention = {},
-                    onSendMessage = {},
+                    onSendMessage = { sends += 1 },
                     onRetryDelivery = {},
                     onDiscardDelivery = {},
                     onUpdateRoom = { _, _, _ -> },
                     onStopRoom = { vm.stopRoom() },
-                    onStopBot = { vm.stopRoom(botId = it) },
                     onRetry = {},
                     onBack = {},
                 )
@@ -151,60 +151,63 @@ class RoomBotStopTest {
         composeRule.waitForIdle()
     }
 
-    private fun stopAction() = composeRule.onNodeWithText(WorkingCopy.ACTION_STOP)
+    private fun primaryAction() = composeRule.onNodeWithTag("composer-primary-action")
+
+    private fun assertOnlyTheComposerStops() {
+        composeRule.onAllNodesWithText("멈추기", substring = true).assertCountEquals(0)
+        composeRule.onAllNodesWithContentDescription("멈추기").assertCountEquals(1)
+        composeRule.onNode(hasTestTag("composer-primary-action") and hasContentDescription("멈추기")).assertIsDisplayed()
+    }
 
     @Test
-    fun confirmingStopsOnlyTheRespondingBotOnce() {
+    fun theComposerIsTheOnlyPlaceToStopARunningRoom() {
         show()
-        stopAction().performClick()
-        composeRule.onNodeWithText("취소").performClick()
-        assertEquals(emptyList<String?>(), stops)
         listOf(true, false).forEach { dark ->
             darkTheme = dark
             composeRule.waitForIdle()
-            stopAction().performClick()
-            composeRule.onNodeWithText("그룹 대화도 함께 멈추며", substring = true).assertIsDisplayed()
-            composeRule.onNodeWithText("취소").performClick()
+            assertOnlyTheComposerStops()
         }
-        stopAction().performClick()
-        composeRule.onNodeWithText("이 봇 멈추기").performClick()
+        primaryAction().performClick()
         composeRule.waitForIdle()
-        assertEquals(listOf<String?>("bot-b"), stops)
+        assertEquals(1, stops)
         assertTrue(vm.state.value.room!!.isHalted)
     }
 
     @Test
-    fun refusedStopKeepsTheRunningBotAndCanBeRetried() {
-        stopResult = Result.failure(IllegalStateException("현재 응답 중인 봇이 아니어서 멈출 수 없습니다."))
+    fun aDraftTurnsTheStopIntoSendUntilItIsCleared() {
         show()
-        stopAction().performClick()
-        composeRule.onNodeWithText("이 봇 멈추기").performClick()
+        composeRule.runOnIdle { vm.editInput("이어서 볼 내용") }
+        composeRule.onAllNodesWithContentDescription("멈추기").assertCountEquals(0)
+        primaryAction().performClick()
         composeRule.waitForIdle()
-        assertEquals("현재 응답 중인 봇이 아니어서 멈출 수 없습니다.", vm.state.value.errorMessage)
-        assertEquals("bot-b", vm.state.value.activeProgress?.botId)
-        stopAction().assertIsDisplayed()
+        assertEquals(1, sends)
+        assertEquals(0, stops)
+        composeRule.runOnIdle { vm.editInput("") }
+        composeRule.waitForIdle()
+        assertOnlyTheComposerStops()
     }
 
     @Test
-    fun readonlyConnectionHasNoStopAction() {
+    fun refusedStopKeepsTheRunningBotAndCanBeRetried() {
+        stopResult = Result.failure(IllegalStateException("지금은 멈출 수 없습니다."))
         show()
-        stopAction().assertIsDisplayed()
+        primaryAction().performClick()
+        composeRule.waitForIdle()
+        assertEquals("지금은 멈출 수 없습니다.", vm.state.value.errorMessage)
+        assertEquals("bot-b", vm.state.value.activeProgress?.botId)
+        primaryAction().performClick()
+        composeRule.waitForIdle()
+        assertEquals(2, stops)
+    }
+
+    @Test
+    fun readonlyConnectionCannotStop() {
+        show()
         scope = MobileScope.MOBILE_READONLY.wire
         composeRule.waitForIdle()
-        composeRule.onAllNodesWithText(WorkingCopy.ACTION_STOP).assertCountEquals(0)
-    }
-
-    @Test
-    fun anOpenConfirmationNeverComesBackForALaterTurn() {
-        show()
-        stopAction().performClick()
-        respond("bot-b", botName, hop = 1)
-        composeRule.onNodeWithText("이 봇 멈추기").assertIsDisplayed()
-        respond("bot-a", "점검 봇", hop = 2)
-        composeRule.onAllNodesWithText("이 봇 멈추기").assertCountEquals(0)
-        respond("bot-b", botName, hop = 3)
-        composeRule.onAllNodesWithText("이 봇 멈추기").assertCountEquals(0)
-        assertEquals(emptyList<String?>(), stops)
+        primaryAction().assertIsNotEnabled().performClick()
+        composeRule.waitForIdle()
+        assertEquals(0, stops)
     }
 
     @Test
@@ -213,22 +216,9 @@ class RoomBotStopTest {
         assertEquals("unseen-provider · unseen-model-1", vm.state.value.activeProgress?.providerModelBadge)
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("unseen-model-1", substring = true))
         composeRule.onNodeWithText("unseen-model-1", substring = true).assertIsDisplayed()
-        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(WorkingCopy.ACTION_STOP))
-        stopAction().performClick()
-        composeRule.onNodeWithText("이 봇 멈추기").performClick()
+        primaryAction().performClick()
         composeRule.waitForIdle()
-        assertEquals(listOf<String?>("bot-b"), stops)
-    }
-
-    @Test
-    fun theOpenConfirmationSurvivesAThemeChange() {
-        val restoration = StateRestorationTester(composeRule)
-        show { restoration.setContent(it) }
-        stopAction().performClick()
-        restoration.emulateSavedInstanceStateRestore()
-        composeRule.onNodeWithText("이 봇 멈추기").assertIsDisplayed().performClick()
-        composeRule.waitForIdle()
-        assertEquals(listOf<String?>("bot-b"), stops)
+        assertEquals(1, stops)
     }
 
     @Test
@@ -258,8 +248,7 @@ class RoomBotStopTest {
             ),
         )
         show()
-        stopAction().performClick()
-        composeRule.onNodeWithText("이 봇 멈추기").performClick()
+        primaryAction().performClick()
         composeRule.waitForIdle()
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("사용자가 직접 멈췄습니다."))
         composeRule.onAllNodesWithText("사용자가 직접 멈췄습니다.").assertCountEquals(1)

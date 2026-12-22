@@ -192,8 +192,6 @@ class SpacingMigrationLayoutBoundsTest {
                     WorkingRoomStack(
                         roomName = "점검실",
                         items = listOf(runningModel),
-                        onStopAll = {},
-                        onStopBot = {},
                         modifier = Modifier.testTag("working-room-stack"),
                     )
                     WorkingCard(

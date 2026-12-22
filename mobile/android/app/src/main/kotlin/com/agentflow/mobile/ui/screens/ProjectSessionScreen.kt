@@ -515,7 +515,7 @@ fun ProjectSessionScreen(
             }
             UnifiedChatComposer(
                 value = state.inputText,
-                placeholder = "프로젝트 대화에 메시지 보내기",
+                placeholder = "메시지 또는 작업을 입력하세요…",
                 canSend = !composerBusy && (state.inputText.trim().isNotEmpty() || state.attachments.isNotEmpty()),
                 isSending = composerBusy,
                 onEdit = onEditInput,

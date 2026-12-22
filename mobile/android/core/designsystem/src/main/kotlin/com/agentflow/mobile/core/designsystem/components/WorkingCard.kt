@@ -257,9 +257,6 @@ object WorkingCopy {
     const val STATUS_FAILED = "멈춤 — 명령이 실패했습니다"
     const val STATUS_DONE = "완료"
 
-    const val ACTION_STOP = "멈추기"
-    const val ACTION_STOP_TWO = "둘 다 멈추기"
-    const val ACTION_STOP_ALL = "모두 멈추기"
     const val ACTION_RETRY = "다시 하기"
     const val ACTION_DETAILS = "세부 보기"
     const val ACTION_COLLAPSE = "접기"
@@ -296,12 +293,6 @@ object WorkingCopy {
     }
 
     fun roomActiveCountLabel(activeCount: Int): String = "${activeCount.coerceAtLeast(0)}명이 답하는 중"
-
-    fun roomStopLabel(activeCount: Int): String = when {
-        activeCount <= 1 -> ACTION_STOP
-        activeCount == 2 -> ACTION_STOP_TWO
-        else -> ACTION_STOP_ALL
-    }
 
     fun readFilesHeader(fileCount: Int): String = "읽은 파일 ${fileCount}개"
 
@@ -373,7 +364,6 @@ fun WorkingCard(
     modifier: Modifier = Modifier,
     initialExpanded: Boolean = false,
     fillWidth: Boolean = false,
-    onStop: (() -> Unit)? = null,
     onRetry: (() -> Unit)? = null,
     onCopyCommand: ((String) -> Unit)? = null,
 ) {
@@ -472,7 +462,6 @@ fun WorkingCard(
                     model = model,
                     expanded = expanded,
                     onToggleExpanded = { expanded = !expanded },
-                    onStop = onStop,
                     onRetry = onRetry,
                 )
             }
@@ -552,8 +541,6 @@ fun WorkingRoomStack(
     roomName: String,
     items: List<WorkingCardModel>,
     modifier: Modifier = Modifier,
-    onStopAll: (() -> Unit)? = null,
-    onStopBot: ((String) -> Unit)? = null,
     onRetryBot: ((String) -> Unit)? = null,
     onCopyCommand: ((String) -> Unit)? = null,
 ) {
@@ -604,15 +591,6 @@ fun WorkingRoomStack(
                     )
                 }
             }
-            Spacer(modifier = Modifier.weight(1f))
-            if (activeCount > 0 && onStopAll != null) {
-                WorkingCompactButton(
-                    label = WorkingCopy.roomStopLabel(activeCount),
-                    icon = DsIcons.Stop,
-                    danger = false,
-                    onClick = onStopAll,
-                )
-            }
         }
         HorizontalDivider(thickness = 1.dp, color = tokens.line)
         Column(
@@ -625,7 +603,6 @@ fun WorkingRoomStack(
                 WorkingCard(
                     model = item,
                     fillWidth = true,
-                    onStop = onStopBot?.let { cb -> { cb(item.id) } },
                     onRetry = onRetryBot?.let { cb -> { cb(item.id) } },
                     onCopyCommand = onCopyCommand,
                 )
@@ -639,26 +616,10 @@ private fun WorkingHeaderAction(
     model: WorkingCardModel,
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
-    onStop: (() -> Unit)?,
     onRetry: (() -> Unit)?,
 ) {
     when (model.status) {
-        WorkingStatus.RUNNING -> if (!model.isWaiting && onStop != null) {
-            WorkingCompactButton(
-                label = WorkingCopy.ACTION_STOP,
-                icon = DsIcons.Stop,
-                danger = false,
-                onClick = onStop,
-            )
-        }
-        WorkingStatus.LATE -> if (onStop != null) {
-            WorkingCompactButton(
-                label = WorkingCopy.ACTION_STOP,
-                icon = DsIcons.Stop,
-                danger = true,
-                onClick = onStop,
-            )
-        }
+        WorkingStatus.RUNNING, WorkingStatus.LATE -> Unit
         WorkingStatus.STOPPED, WorkingStatus.FAILED -> if (onRetry != null) {
             WorkingCompactButton(
                 label = WorkingCopy.ACTION_RETRY,

@@ -173,9 +173,6 @@ class WorkingCardTest {
         assertEquals("작업 단계 실행 중", WorkingCopy.sanitizeStepLabel("   "))
         assertEquals("파일 3개 읽음", WorkingCopy.sanitizeStepLabel("파일 3개 읽음"))
 
-        assertEquals("멈추기", WorkingCopy.roomStopLabel(1))
-        assertEquals("둘 다 멈추기", WorkingCopy.roomStopLabel(2))
-        assertEquals("모두 멈추기", WorkingCopy.roomStopLabel(3))
         assertEquals("2명이 답하는 중", WorkingCopy.roomActiveCountLabel(2))
         assertEquals("읽은 파일 3개", WorkingCopy.readFilesHeader(3))
         assertEquals("4.2초가 어디에 쓰였나", WorkingCopy.timeSplitHeader("4.2초"))
@@ -188,9 +185,6 @@ class WorkingCardTest {
                     add(WorkingCopy.statusLabel(st, stage))
                 }
             }
-            add(WorkingCopy.ACTION_STOP)
-            add(WorkingCopy.ACTION_STOP_TWO)
-            add(WorkingCopy.ACTION_STOP_ALL)
             add(WorkingCopy.ACTION_RETRY)
             add(WorkingCopy.ACTION_DETAILS)
             add(WorkingCopy.ACTION_COLLAPSE)

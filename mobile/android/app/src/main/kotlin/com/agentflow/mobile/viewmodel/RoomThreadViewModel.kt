@@ -566,18 +566,17 @@ class RoomThreadViewModel @Inject constructor(
         }
     }
 
-    fun stopRoom(reason: String? = null, botId: String? = null) {
+    fun stopRoom(reason: String? = null) {
         val current = mutableState.value
         val roomId = current.roomId ?: current.room?.roomId ?: return
         if (roomId in current.stoppingRoomIds || current.isStopping) return
         mutableState.value = RoomThreadReducer.stopStarted(current, roomId = roomId)
         viewModelScope.launch {
-            roomRepository.stopRoom(roomId = roomId, reason = reason, botId = botId)
+            roomRepository.stopRoom(roomId = roomId, reason = reason)
                 .onSuccess { updated ->
                     mutableState.value = RoomThreadReducer.stopSucceeded(mutableState.value, updated, roomId = roomId)
                     mutatedChannel.trySend(roomId)
-                    val feedback = if (botId.isNullOrBlank()) "그룹 대화를 멈췄습니다" else "선택한 봇과 그룹 대화를 멈췄습니다"
-                    messageChannel.trySend(feedback)
+                    messageChannel.trySend("그룹 대화를 멈췄습니다")
                 }
                 .onFailure { error ->
                     val msg = formatUserFacingNetworkError(error.message ?: "그룹 대화를 멈추지 못했습니다")

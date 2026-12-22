@@ -789,7 +789,7 @@ fun BotThreadScreen(
             BotChatComposerSlot(
                 conversationId = live.conversationId,
                 composerStateFlow = composerStateFlow,
-                placeholder = "${bot.displayName}에게 말하기",
+                placeholder = "${bot.displayName}에게 메시지 입력…",
                 botId = bot.botId,
                 botModel = bot.model,
                 lockReason = composerLockReason,
@@ -1332,7 +1332,6 @@ private fun BotThreadMessageList(
             item(key = "bot-working-card", contentType = "working-card") {
                 WorkingCard(
                     model = workingCard,
-                    onStop = null,
                     onRetry = onRetryWorking,
                 )
             }

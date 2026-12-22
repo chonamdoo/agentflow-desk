@@ -761,10 +761,8 @@ internal fun VoiceMicButton(
 internal fun RowScope.VoiceToolbar(
     finishing: Boolean,
     running: Boolean,
-    stopping: Boolean,
     onCancel: () -> Unit,
     onFinish: (Boolean) -> Unit,
-    onStop: (() -> Unit)?,
 ) {
     val tokens = AgentFlowTokens.colors.voiceComposer
     val control = Modifier
@@ -828,23 +826,7 @@ internal fun RowScope.VoiceToolbar(
             Icon(DsIcons.Stop, contentDescription = null, modifier = Modifier.size(AgentFlowLegacySpacing.dp21), tint = tokens.fg)
         }
     }
-    if (running) {
-        Box(
-            modifier = Modifier
-                .padding(start = AgentFlowSpacing.s0_5u)
-                .widthIn(min = 62.dp)
-                .heightIn(min = 44.dp)
-                .clip(CircleShape)
-                .border(AgentFlowBorder.hairline, tokens.line, CircleShape)
-                .testTag("composer-voice-task-stop")
-                .semantics { contentDescription = "에이전트 작업 중지" }
-                .clickable(enabled = !stopping && onStop != null, role = Role.Button) { onStop?.invoke() }
-                .padding(horizontal = AgentFlowSpacing.s1_5u),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text("작업 중지", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold), color = tokens.fg)
-        }
-    } else if (!finishing) {
+    if (!running && !finishing) {
         Box(
             modifier = control
                 .testTag("composer-voice-send")

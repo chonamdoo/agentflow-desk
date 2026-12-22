@@ -796,7 +796,6 @@ data class SendRoomMessageRequestDto(
 @Serializable
 data class StopRoomRequestDto(
     val reason: String? = null,
-    val botId: String? = null,
 )
 
 @Serializable

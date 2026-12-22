@@ -260,16 +260,15 @@ class ComposerLockVoiceTest {
         compose.runOnIdle { running = true }
         checkDraft()
         compose.onNodeWithTag("composer-voice-send").assertDoesNotExist()
-        positioned("composer-voice-task-stop", 269f, 153f, 61f, 44f)
+        positioned("composer-voice-stop", 286f, 153f, 44f, 44f)
         compose.onNodeWithTag("composer-voice-stop").performClick()
         compose.onNodeWithTag("composer-voice-finishing").assertIsDisplayed()
         checkDraft()
-        compose.onNodeWithTag("composer-voice-task-stop").performClick()
         compose.onNodeWithTag("composer-voice-cancel").performClick()
         compose.runOnIdle { voice.onSpeechIntentSpoken(Activity.RESULT_OK, "늦은 결과") }
         checkDraft()
         compose.onNodeWithTag("composer-plus-button").assertIsDisplayed()
-        assertEquals(1, taskStops)
+        assertEquals(0, taskStops)
         assertTrue(sent.isEmpty())
     }
 
@@ -311,23 +310,28 @@ class ComposerLockVoiceTest {
     }
 
     @Test
-    fun toolbarTaskStopDoesNotCancelVoiceAndRecordingStopDoesNotSend() {
+    fun dictationWhileRunningNeitherStopsNorSendsTheTask() {
         draft = "초안"
         running = true
         show()
         compose.runOnIdle { voice.toggleListening() }
         compose.onNodeWithTag("composer-voice-send").assertDoesNotExist()
-        compose.onNodeWithTag("composer-voice-task-stop").performClick()
+        compose.onNodeWithText("작업 중지").assertDoesNotExist()
         compose.onNodeWithTag("composer-voice-stop").performClick()
-        compose.onNodeWithTag("composer-voice-task-stop").assertIsDisplayed()
         compose.runOnIdle {
             voice.finishDictation(send = true)
             voice.onSpeechIntentSpoken(Activity.RESULT_OK, "확정")
         }
         compose.waitForIdle()
-        assertEquals(1, taskStops)
+        assertEquals(0, taskStops)
         assertEquals("초안 확정", draft)
         assertTrue(sent.isEmpty())
+        compose.onNodeWithTag("composer-primary-action").performClick()
+        compose.runOnIdle { draft = "" }
+        compose.onNodeWithTag("composer-primary-action").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("초안 확정"), sent)
+        assertEquals(1, taskStops)
     }
 
     @Test

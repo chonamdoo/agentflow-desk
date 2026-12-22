@@ -286,12 +286,6 @@ interface AgentFlowApiService {
         @Body request: StopRoomRequestDto = StopRoomRequestDto(),
     ): Response<JsonObject>
 
-    @POST("/api/bots/rooms/{roomId}/halt")
-    suspend fun haltRoom(
-        @Path("roomId") roomId: String,
-        @Body request: StopRoomRequestDto = StopRoomRequestDto(),
-    ): Response<JsonObject>
-
     @POST("/api/bots/rooms/{roomId}/cards/{cardId}/commit")
     suspend fun commitRoomCard(
         @Path("roomId") roomId: String,
