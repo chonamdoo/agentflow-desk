@@ -82,6 +82,17 @@ fn test_rates() -> DirectApiTokenRates {
     }
 }
 
+fn all_runtimes_catalog() -> StaticDirectApiPricingCatalog {
+    [
+        (DirectApiRuntime::AnthropicMessages, "claude-test-model"),
+        (DirectApiRuntime::OpenaiResponses, "gpt-5"),
+        (DirectApiRuntime::GoogleGenerateContent, "gemini-2.5-flash"),
+    ]
+    .into_iter()
+    .map(|(runtime, model)| (runtime, model.to_string(), test_rates()))
+    .collect()
+}
+
 struct OpenGate;
 
 impl DirectApiCapabilityGate for OpenGate {
@@ -580,7 +591,7 @@ fn header_value<'a>(req: &'a RecordedRequest, name: &str) -> Option<&'a str> {
 }
 
 #[test]
-fn direct_api_production_capabilities_remain_disabled() {
+fn direct_api_production_capabilities_fail_closed_without_probe_and_open_when_ready() {
     let gate = ProductionCapabilityGate;
     for runtime in [
         DirectApiRuntime::AnthropicMessages,
@@ -589,10 +600,211 @@ fn direct_api_production_capabilities_remain_disabled() {
     ] {
         assert!(
             !gate.is_runtime_available(runtime),
-            "{} must remain disabled in #2420",
+            "{} must fail closed without a live probe",
             runtime.as_str()
         );
     }
+    let state = super::DirectApiRuntimeState::default();
+    let dir = temp_dir("cap-state");
+    let db = DeskDb::open(
+        &dir.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
+    let ks: Arc<dyn MasterKeyStore> = Arc::new(InMemoryKeyStore::new());
+    let before = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
+    let before_ctx = crate::capability::ProbeCtx::default().with_direct_api(before);
+    for runtime in [
+        DirectApiRuntime::AnthropicMessages,
+        DirectApiRuntime::OpenaiResponses,
+        DirectApiRuntime::GoogleGenerateContent,
+    ] {
+        assert_eq!(
+            crate::capability::capability_state(runtime.capability(), &before_ctx),
+            crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+        );
+        state.set_test_runtime_enabled(runtime, true);
+    }
+    let missing_dep = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
+    let missing_dep_ctx = crate::capability::ProbeCtx::default().with_direct_api(missing_dep);
+    for runtime in [
+        DirectApiRuntime::AnthropicMessages,
+        DirectApiRuntime::OpenaiResponses,
+        DirectApiRuntime::GoogleGenerateContent,
+    ] {
+        let expected = if runtime == DirectApiRuntime::AnthropicMessages {
+            crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+        } else {
+            crate::capability::State::Unavailable(crate::capability::Reason::MissingDependency)
+        };
+        assert_eq!(
+            crate::capability::capability_state(runtime.capability(), &missing_dep_ctx),
+            expected,
+            "{runtime:?}"
+        );
+        state.set_test_runtime_enabled(runtime, false);
+    }
+    state.mark_boot_reconciled(true);
+    state.refresh_schema_ready(&db);
+    let unapproved = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
+    let unapproved_ctx = crate::capability::ProbeCtx::default().with_direct_api(unapproved);
+    for runtime in [
+        DirectApiRuntime::AnthropicMessages,
+        DirectApiRuntime::OpenaiResponses,
+        DirectApiRuntime::GoogleGenerateContent,
+    ] {
+        assert_eq!(
+            crate::capability::capability_state(runtime.capability(), &unapproved_ctx),
+            crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+        );
+        state.set_test_runtime_enabled(runtime, true);
+    }
+    let default_ready = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
+    let default_ready_ctx = crate::capability::ProbeCtx::default().with_direct_api(default_ready);
+    assert_eq!(
+        crate::capability::capability_state(
+            DirectApiRuntime::AnthropicMessages.capability(),
+            &default_ready_ctx
+        ),
+        crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+    );
+    assert_eq!(
+        crate::capability::capability_state(
+            DirectApiRuntime::OpenaiResponses.capability(),
+            &default_ready_ctx
+        ),
+        crate::capability::State::Available
+    );
+    assert_eq!(
+        crate::capability::capability_state(
+            DirectApiRuntime::GoogleGenerateContent.capability(),
+            &default_ready_ctx
+        ),
+        crate::capability::State::Available
+    );
+    state.set_test_pricing(Arc::new(all_runtimes_catalog()));
+    let ready = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
+    let ready_ctx = crate::capability::ProbeCtx::default().with_direct_api(ready);
+    for runtime in [
+        DirectApiRuntime::AnthropicMessages,
+        DirectApiRuntime::OpenaiResponses,
+        DirectApiRuntime::GoogleGenerateContent,
+    ] {
+        assert_eq!(
+            crate::capability::capability_state(runtime.capability(), &ready_ctx),
+            crate::capability::State::Available
+        );
+    }
+    state.set_test_pricing(Arc::new(StaticDirectApiPricingCatalog::default()));
+    let empty_pricing = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
+    let empty_pricing_ctx = crate::capability::ProbeCtx::default().with_direct_api(empty_pricing);
+    for runtime in [
+        DirectApiRuntime::AnthropicMessages,
+        DirectApiRuntime::OpenaiResponses,
+        DirectApiRuntime::GoogleGenerateContent,
+    ] {
+        assert_eq!(
+            crate::capability::capability_state(runtime.capability(), &empty_pricing_ctx),
+            crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+        );
+    }
+    state.set_test_pricing(Arc::new(all_runtimes_catalog()));
+    state.set_test_runtime_enabled(DirectApiRuntime::OpenaiResponses, false);
+    let one_off = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
+    let one_off_ctx = crate::capability::ProbeCtx::default().with_direct_api(one_off);
+    assert_eq!(
+        crate::capability::capability_state(
+            DirectApiRuntime::OpenaiResponses.capability(),
+            &one_off_ctx
+        ),
+        crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+    );
+    assert_eq!(
+        crate::capability::capability_state(
+            DirectApiRuntime::AnthropicMessages.capability(),
+            &one_off_ctx
+        ),
+        crate::capability::State::Available
+    );
+    assert_eq!(
+        crate::capability::capability_state(
+            DirectApiRuntime::GoogleGenerateContent.capability(),
+            &one_off_ctx
+        ),
+        crate::capability::State::Available
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn openai_responses_include_encrypted_reasoning_only_when_needed() {
+    let non_reasoning = DirectApiRequest {
+        model: "gpt-4.1".to_string(),
+        system: None,
+        messages: vec![DirectApiMessage::UserText("hello".to_string())],
+        tools: Vec::new(),
+        max_output_tokens: 64,
+        max_input_tokens: None,
+    };
+    let encoded: Value =
+        serde_json::from_slice(&super::openai_responses::encode_request(&non_reasoning).unwrap())
+            .expect("json");
+    assert!(encoded.get("include").is_none(), "{encoded}");
+
+    let reasoning_model = DirectApiRequest {
+        model: "gpt-5-mini".to_string(),
+        ..non_reasoning.clone()
+    };
+    let encoded: Value =
+        serde_json::from_slice(&super::openai_responses::encode_request(&reasoning_model).unwrap())
+            .expect("json");
+    assert_eq!(encoded["include"], json!(["reasoning.encrypted_content"]));
+
+    let with_reasoning_item = DirectApiRequest {
+        model: "gpt-4.1".to_string(),
+        messages: vec![
+            DirectApiMessage::UserText("hello".to_string()),
+            DirectApiMessage::Assistant {
+                text: String::new(),
+                tool_calls: Vec::new(),
+                provider_payload: Some(json!([{
+                    "type": "reasoning",
+                    "encrypted_content": "enc-blob"
+                }])),
+            },
+        ],
+        ..non_reasoning
+    };
+    let encoded: Value = serde_json::from_slice(
+        &super::openai_responses::encode_request(&with_reasoning_item).unwrap(),
+    )
+    .expect("json");
+    assert_eq!(encoded["include"], json!(["reasoning.encrypted_content"]));
+}
+
+#[test]
+fn policy_shadow_blocks_default_model_and_backups_for_direct_api() {
+    let settings = json!({
+        "providers": {
+            "defaultModels": { "openai-responses": "gpt-5-mini" },
+            "failover": { "openai-responses": { "autoSwitch": true } },
+            "allowlist": [{ "provider": "openai-responses", "model": "gpt-5", "account": "acc-1" }]
+        }
+    });
+    let input = crate::policy_shadow::build_model_resolution_input(
+        &settings,
+        "openai-responses",
+        None,
+        Some("acc-1"),
+        false,
+        vec![af_policy::AccountCandidate {
+            account: "acc-backup".to_string(),
+            ready: true,
+        }],
+    );
+    assert_eq!(input.default_model, None);
+    assert!(!input.backup_switch_enabled);
+    assert!(input.backup_accounts.is_empty());
 }
 
 #[test]
@@ -739,7 +951,7 @@ async fn direct_api_all_three_adapters_reserve_dispatch_and_settle_exact_micro_u
                     Some(format!("Bearer {sentinel}").as_str())
                 );
                 assert_eq!(sent.body["store"], false);
-                assert_eq!(sent.body["include"], json!(["reasoning.encrypted_content"]));
+                assert!(sent.body.get("include").is_none(), "{}", sent.body);
             }
             DirectApiRuntime::GoogleGenerateContent => {
                 assert_eq!(
@@ -1915,4 +2127,246 @@ async fn direct_api_call0_order_account_unavailable_and_google_max_tokens_bounds
         .expect("explicit candidatesTokenCount settles");
     assert_eq!(parsed.usage.input_tokens, 9);
     assert_eq!(parsed.usage.output_tokens, 0);
+}
+
+#[test]
+fn backup_restore_sanitization_disables_direct_api_budgets() {
+    let dir = temp_dir("restore-budget");
+    let db_path = dir.join("agentflow.db");
+    let db =
+        DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
+    db.create_bot(&json!({
+        "botId": "bot-restore-budget",
+        "slug": "bot-restore-budget",
+        "displayName": "Restore Budget Bot"
+    }))
+    .expect("create bot");
+    db.set_direct_api_budget("bot-restore-budget", 500_000, true, 0)
+        .expect("set budget");
+    assert!(
+        db.direct_api_budget("bot-restore-budget")
+            .expect("budget")
+            .active
+    );
+    db.close().expect("close db");
+    drop(db);
+
+    let epochs = std::collections::BTreeMap::new();
+    let _report = crate::host_adopt::sanitize_and_verify_restored_desk_db(
+        &db_path,
+        &epochs,
+        false,
+        0,
+        1_700_000_000_000,
+    )
+    .expect("sanitize restored db");
+
+    let reopened = DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir()))
+        .expect("reopen db");
+    let after = reopened
+        .direct_api_budget("bot-restore-budget")
+        .expect("budget after restore");
+    assert!(
+        !after.active,
+        "restored direct API budgets must be inactive"
+    );
+    assert_eq!(after.cap_micro_usd, 500_000);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn direct_api_production_approval_constants_are_all_false() {
+    assert_eq!(
+        [
+            super::activation::ANTHROPIC_MESSAGES_APPROVED,
+            super::activation::OPENAI_RESPONSES_APPROVED,
+            super::activation::GOOGLE_GENERATE_CONTENT_APPROVED,
+        ],
+        [false; 3]
+    );
+    let fresh = super::DirectApiRuntimeState::default().probe_snapshot(None, None, None);
+    assert_eq!(
+        [
+            fresh.anthropic_approved,
+            fresh.openai_approved,
+            fresh.google_approved,
+        ],
+        [false; 3]
+    );
+}
+
+#[test]
+fn default_verified_drops_unsourced_and_tiered_models_and_covers_upper_bounds() {
+    use super::pricing::DirectApiPricingCatalog as _;
+
+    let catalog = StaticDirectApiPricingCatalog::default_verified();
+    assert!(
+        catalog
+            .lookup_rates(DirectApiRuntime::AnthropicMessages, "claude-sonnet-4-5")
+            .is_none(),
+        "retired claude-sonnet-4-5 must be excluded"
+    );
+    assert!(
+        !catalog.has_verified_rates(DirectApiRuntime::AnthropicMessages),
+        "anthropic catalog must stay empty and fail closed until an active priced model is proven"
+    );
+    assert!(
+        catalog
+            .lookup_rates(DirectApiRuntime::GoogleGenerateContent, "gemini-2.5-pro")
+            .is_none(),
+        "gemini-2.5-pro has tiered >200k pricing with no repo source and must be excluded"
+    );
+    assert!(
+        catalog
+            .lookup_rates(DirectApiRuntime::OpenaiResponses, "gpt-4.1")
+            .is_none(),
+        "gpt-4.1 has no pricing source in the repo and must be excluded"
+    );
+
+    let gpt5 = catalog
+        .lookup_rates(DirectApiRuntime::OpenaiResponses, "gpt-5")
+        .expect("gpt-5 rates");
+    assert!(gpt5.reasoning_micro_usd_per_m >= gpt5.output_micro_usd_per_m);
+    assert!(gpt5.cache_write_micro_usd_per_m >= gpt5.input_micro_usd_per_m);
+
+    let gpt5_mini = catalog
+        .lookup_rates(DirectApiRuntime::OpenaiResponses, "gpt-5-mini")
+        .expect("gpt-5-mini rates");
+    assert_eq!(gpt5_mini.cache_read_micro_usd_per_m, 25_000);
+    assert!(gpt5_mini.reasoning_micro_usd_per_m >= gpt5_mini.output_micro_usd_per_m);
+
+    let flash = catalog
+        .lookup_rates(DirectApiRuntime::GoogleGenerateContent, "gemini-2.5-flash")
+        .expect("gemini-2.5-flash rates");
+    assert!(flash.reasoning_micro_usd_per_m >= flash.output_micro_usd_per_m);
+    assert!(flash.cache_write_micro_usd_per_m >= flash.input_micro_usd_per_m);
+}
+
+#[test]
+fn lookup_verified_rates_rejects_missing_blank_and_invalid_rates() {
+    let catalog = StaticDirectApiPricingCatalog::default_verified();
+    for (runtime, model) in [
+        (DirectApiRuntime::AnthropicMessages, "claude-sonnet-4-5"),
+        (DirectApiRuntime::GoogleGenerateContent, "gemini-2.5-pro"),
+        (DirectApiRuntime::OpenaiResponses, "gpt-4.1"),
+        (DirectApiRuntime::AnthropicMessages, "claude-haiku-4-5"),
+        (DirectApiRuntime::AnthropicMessages, "   "),
+    ] {
+        let err = super::pricing::lookup_verified_rates(&catalog, runtime, model)
+            .expect_err("unpriced model must fail");
+        assert_eq!(err.code(), af_desk_db::DIRECT_API_PRICING_UNAVAILABLE);
+        assert_eq!(err.http_status(), 503);
+    }
+    let ok = super::pricing::lookup_verified_rates(
+        &catalog,
+        DirectApiRuntime::OpenaiResponses,
+        " gpt-5 ",
+    )
+    .expect("trimmed cataloged model must succeed");
+    assert_eq!(ok.output_micro_usd_per_m, 10_000_000);
+
+    let invalid_catalog: StaticDirectApiPricingCatalog = [(
+        DirectApiRuntime::OpenaiResponses,
+        "bad-rate-model".to_string(),
+        DirectApiTokenRates {
+            rate_revision: 0,
+            input_micro_usd_per_m: 1_000_000,
+            cache_read_micro_usd_per_m: 0,
+            cache_write_micro_usd_per_m: 0,
+            output_micro_usd_per_m: 1_000_000,
+            reasoning_micro_usd_per_m: 1_000_000,
+        },
+    )]
+    .into_iter()
+    .collect();
+    let err = super::pricing::lookup_verified_rates(
+        &invalid_catalog,
+        DirectApiRuntime::OpenaiResponses,
+        "bad-rate-model",
+    )
+    .expect_err("invalid rates must fail");
+    assert_eq!(err.code(), af_desk_db::DIRECT_API_PRICING_UNAVAILABLE);
+    assert_eq!(err.http_status(), 503);
+}
+
+#[tokio::test]
+async fn direct_api_service_tier_is_pinned_and_other_tier_keeps_unknown_outcome() {
+    for (runtime, requested, standard) in [
+        (
+            DirectApiRuntime::AnthropicMessages,
+            "standard_only",
+            "standard",
+        ),
+        (DirectApiRuntime::OpenaiResponses, "default", "default"),
+    ] {
+        let answer = |tier: Value| {
+            let mut body = happy_response(runtime);
+            match runtime {
+                DirectApiRuntime::AnthropicMessages => body["usage"]["service_tier"] = tier,
+                _ => body["service_tier"] = tier,
+            }
+            StubAction::Json { status: 200, body }
+        };
+        let fixture = Fixture::new(&format!("tier-{}", runtime.as_str()), runtime, 50_000);
+        let stub = StubServer::start(vec![
+            answer(json!(standard)),
+            answer(json!("priority")),
+            answer(json!(7)),
+        ])
+        .await;
+        let transport = Arc::new(
+            LoopbackDirectApiTransport::for_loopback(
+                stub.addr,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .expect("loopback"),
+        );
+        let keys = Arc::new(StaticKeys::new(&fixture.account_id, sentinel_for(runtime)));
+        let executor = fixture.executor(transport, keys);
+        let outcome = executor
+            .execute(
+                &fixture.context("t-standard", 0),
+                &fixture.request(200),
+                None,
+            )
+            .await
+            .expect("standard tier settles");
+        assert!(matches!(outcome, DirectApiCallOutcome::Executed { .. }));
+        for turn in ["t-priority", "t-not-a-string"] {
+            let err = executor
+                .execute(&fixture.context(turn, 0), &fixture.request(200), None)
+                .await
+                .expect_err("another tier has no verified rate");
+            assert_eq!(
+                err.code(),
+                "direct_api_invalid_response",
+                "{runtime:?} {turn}"
+            );
+            let rec = fixture
+                .db
+                .direct_api_call(&DirectApiCallId {
+                    bot_id: fixture.bot_id.clone(),
+                    turn_id: turn.to_string(),
+                    call_index: 0,
+                })
+                .expect("call lookup")
+                .expect("record exists");
+            assert_eq!(
+                rec.status,
+                DirectApiCallStatus::UnknownOutcome,
+                "{runtime:?} {turn}"
+            );
+        }
+        for sent in stub.recorded() {
+            assert_eq!(sent.body["service_tier"], requested, "{runtime:?}");
+        }
+        let budget = fixture
+            .db
+            .direct_api_budget(&fixture.bot_id)
+            .expect("budget");
+        assert_eq!(budget.settled_micro_usd, expected_happy_charge(runtime));
+        assert_eq!(budget.reserved_micro_usd, 0);
+        assert!(budget.unknown_micro_usd > 0);
+    }
 }

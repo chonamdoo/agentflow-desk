@@ -1539,19 +1539,29 @@ pub fn build_model_resolution_input(
     backup_accounts: Vec<AccountCandidate>,
 ) -> ModelResolutionInput {
     let norm_provider = normalize_provider_key(provider);
+    let is_direct_api =
+        crate::capability::Capability::for_direct_api_runtime(&norm_provider).is_some();
     let failover = read_account_failover_settings(settings);
-    let backup_switch_enabled = failover.is_auto_switch_enabled(&norm_provider);
+    let backup_switch_enabled = !is_direct_api && failover.is_auto_switch_enabled(&norm_provider);
     let req_account = normalize_policy_account_key(requested_account);
     let req_model_clean = normalize_requested_model(requested_model);
-    let default_model = read_provider_default_model(settings, &norm_provider)
-        .or_else(|| Some(af_desk_db::CLI_DEFAULT_MODEL_TOKEN.to_string()));
-    let normalized_backups: Vec<AccountCandidate> = backup_accounts
-        .into_iter()
-        .map(|candidate| AccountCandidate {
-            account: normalize_policy_account_key(Some(&candidate.account)),
-            ready: candidate.ready,
-        })
-        .collect();
+    let default_model = if is_direct_api {
+        None
+    } else {
+        read_provider_default_model(settings, &norm_provider)
+            .or_else(|| Some(af_desk_db::CLI_DEFAULT_MODEL_TOKEN.to_string()))
+    };
+    let normalized_backups: Vec<AccountCandidate> = if is_direct_api {
+        Vec::new()
+    } else {
+        backup_accounts
+            .into_iter()
+            .map(|candidate| AccountCandidate {
+                account: normalize_policy_account_key(Some(&candidate.account)),
+                ready: candidate.ready,
+            })
+            .collect()
+    };
     let allowlist: Vec<AllowlistEntry> = read_provider_allowlist(settings)
         .unwrap_or_default()
         .into_iter()
