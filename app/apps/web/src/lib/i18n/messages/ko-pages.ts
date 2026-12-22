@@ -1225,6 +1225,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "automations.triage.openSession": "세션 열기",
   "automations.triage.openInbox": "받은편지함 열기",
   "automations.triage.failed": "이슈 분류 보고에 실패했습니다",
+  "automations.guards.maxPerDayHelp":
+    "비워 두면 제한이 없습니다. UTC 날짜 기준이며 건너뛴 실행은 세지 않습니다.",
   "decision.metrics.title": "결정 통계",
   "decision.metrics.open": "통계",
   "decision.metrics.noData": "측정값 없음",

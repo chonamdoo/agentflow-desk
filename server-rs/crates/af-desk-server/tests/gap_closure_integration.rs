@@ -1144,6 +1144,16 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-bytes";
     fs::write(qa_root.join("shots/after.png"), png_bytes).expect("write png");
     let png_sha = sha256_lower_hex(png_bytes);
+    let valid_build = json!({
+        "platform": "android",
+        "packageName": "com.example.gap",
+        "sourceCommitSha": "a".repeat(40),
+        "artifactSha256": "b".repeat(64),
+        "versionCode": 1,
+        "versionName": "1.0.0",
+        "buildVariant": "release",
+        "producer": "ci"
+    });
     let (st, qa_post) = http_req(
         port,
         token,
@@ -1152,12 +1162,17 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         Some(json!({
             "projectId": proj.id,
             "layer": "release_build",
+            "hostCli": "codex",
+            "build": valid_build,
             "artifacts": [{
                 "artifactId": "shot-after",
-                "kind": "screenshot",
+                "kind": "moru_screenshot_jpeg",
                 "mimeType": "image/png",
                 "relativePath": "shots/after.png",
-                "sha256": png_sha
+                "sha256": png_sha,
+                "sizeBytes": png_bytes.len(),
+                "capturedAt": "2026-12-22T04:30:00.000Z",
+                "humanExportApproved": false
             }]
         })),
     )
@@ -1183,11 +1198,17 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         Some(json!({
             "projectId": proj.id,
             "layer": "release_build",
+            "hostCli": "codex",
+            "build": valid_build,
             "artifacts": [{
                 "artifactId": "bad",
+                "kind": "moru_screenshot_jpeg",
                 "mimeType": "image/png",
                 "relativePath": "../../etc/passwd",
-                "sha256": png_sha
+                "sha256": png_sha,
+                "sizeBytes": png_bytes.len(),
+                "capturedAt": "2026-12-22T04:30:00.000Z",
+                "humanExportApproved": false
             }]
         })),
     )
@@ -1203,11 +1224,17 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         Some(json!({
             "projectId": proj.id,
             "layer": "release_build",
+            "hostCli": "codex",
+            "build": valid_build,
             "artifacts": [{
                 "artifactId": "abs",
+                "kind": "moru_screenshot_jpeg",
                 "mimeType": "image/png",
                 "relativePath": "/etc/passwd",
-                "sha256": png_sha
+                "sha256": png_sha,
+                "sizeBytes": png_bytes.len(),
+                "capturedAt": "2026-12-22T04:30:00.000Z",
+                "humanExportApproved": false
             }]
         })),
     )
@@ -1229,11 +1256,17 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
             Some(json!({
                 "projectId": proj.id,
                 "layer": "release_build",
+                "hostCli": "codex",
+                "build": valid_build,
                 "artifacts": [{
                     "artifactId": "sym",
+                    "kind": "moru_screenshot_jpeg",
                     "mimeType": "image/png",
                     "relativePath": "shots/escape-link.png",
-                    "sha256": png_sha
+                    "sha256": png_sha,
+                    "sizeBytes": png_bytes.len(),
+                    "capturedAt": "2026-12-22T04:30:00.000Z",
+                    "humanExportApproved": false
                 }]
             })),
         )
@@ -1250,10 +1283,16 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         Some(json!({
             "projectId": proj.id,
             "layer": "release_build",
+            "hostCli": "codex",
+            "build": valid_build,
             "artifacts": [{
                 "artifactId": "no-sha",
+                "kind": "moru_screenshot_jpeg",
                 "mimeType": "image/png",
-                "relativePath": "shots/after.png"
+                "relativePath": "shots/after.png",
+                "sizeBytes": png_bytes.len(),
+                "capturedAt": "2026-12-22T04:30:00.000Z",
+                "humanExportApproved": false
             }]
         })),
     )
@@ -1269,11 +1308,17 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         Some(json!({
             "projectId": proj.id,
             "layer": "release_build",
+            "hostCli": "codex",
+            "build": valid_build,
             "artifacts": [{
                 "artifactId": "wrong-sha",
+                "kind": "moru_screenshot_jpeg",
                 "mimeType": "image/png",
                 "relativePath": "shots/after.png",
-                "sha256": "0".repeat(64)
+                "sha256": "0".repeat(64),
+                "sizeBytes": png_bytes.len(),
+                "capturedAt": "2026-12-22T04:30:00.000Z",
+                "humanExportApproved": false
             }]
         })),
     )
@@ -1289,12 +1334,17 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         Some(json!({
             "projectId": proj.id,
             "layer": "release_build",
+            "hostCli": "codex",
+            "build": valid_build,
             "artifacts": [{
                 "artifactId": "bad-size",
+                "kind": "moru_screenshot_jpeg",
                 "mimeType": "image/png",
                 "relativePath": "shots/after.png",
                 "sha256": png_sha,
-                "sizeBytes": 99999
+                "sizeBytes": 99999,
+                "capturedAt": "2026-12-22T04:30:00.000Z",
+                "humanExportApproved": false
             }]
         })),
     )
@@ -1310,6 +1360,8 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         Some(json!({
             "projectId": proj.id,
             "layer": "release_build",
+            "hostCli": "codex",
+            "build": valid_build,
             "artifacts": "not-an-array"
         })),
     )
