@@ -207,6 +207,11 @@ fn nothing_starts_before_the_owner_approves_the_plan() {
     assert!(fx.task("poster").session_id.is_none());
 
     fx.approve();
+    let plain = fx
+        .db
+        .claim_pm_swarm_slice_slot("slice-poster")
+        .expect_err("start without the work task checks");
+    assert_eq!(code_of(&plain), "work_task_claim_required");
     let started = fx.start("poster").expect("start");
     assert_eq!(started.slice.state, SliceState::Submitted);
     let session = fx
@@ -269,6 +274,22 @@ fn only_an_owner_answer_completes_a_task_and_closes_both_places() {
         fx.answer("poster", &second.id, choose(id))
             .expect_err("unknown choice");
     }
+    for (other, code) in [
+        (first.id.as_str(), "request_already_settled"),
+        ("wreq-unknown", "request_not_found"),
+    ] {
+        let err = fx
+            .answer("poster", other, choose("a"))
+            .expect_err("answer to another request");
+        assert_eq!(code_of(&err), code);
+    }
+    let session_id = fx.task("poster").session_id.expect("session");
+    let mixed_up = fx
+        .db
+        .with_write_tx(|conn| apply_work_answer_on_conn(conn, &session_id, &first.id, &choose("a")))
+        .expect_err("answer applied to another request");
+    assert_eq!(code_of(&mixed_up), "request_already_settled");
+    assert!(!fx.task("poster").is_accepted());
     for refused in [
         json!({ "kind": "cancel" }),
         allow(),
@@ -502,9 +523,16 @@ fn a_stop_after_the_send_approval_prevents_the_send() {
     fx.approve();
     fx.running("copy");
     let send = fx.ask("copy", WorkRequestType::Send).expect("send");
-    fx.answer("copy", &send.id, allow()).expect("allow");
     fx.db.set_estop(true).expect("stop");
+    let stopped = fx
+        .answer("copy", &send.id, allow())
+        .expect_err("approval during a stop");
+    assert_eq!(code_of(&stopped), "estop_active");
+    assert_eq!(fx.inbox_status(&send.id), "open");
     fx.db.set_estop(false).expect("release");
+    fx.answer("copy", &send.id, allow()).expect("allow");
+    fx.db.set_estop(true).expect("stop again");
+    fx.db.set_estop(false).expect("release again");
     assert_eq!(fx.db.begin_pm_work_send("slice-copy").expect("begin"), None);
     let task = fx.task("copy");
     assert!(task.request.is_none());

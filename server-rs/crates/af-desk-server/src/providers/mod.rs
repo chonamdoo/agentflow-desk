@@ -2569,6 +2569,25 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_turn_keeps_only_work_task_and_report_tools() {
+        for (tool, allowed) in [
+            (crate::orchestration::pm_work_tools::SUBMIT_RESULT, true),
+            (crate::self_improvement::REPORT_HARNESS_ISSUE, true),
+            ("desk.session.work_items.list", false),
+        ] {
+            let attachment = SessionWorkItemsMcpAttachment {
+                url: "http://127.0.0.1:45123/mcp".to_string(),
+                token: "token".to_string(),
+                server_name: "afdesk_work_items".to_string(),
+                token_env_var: "AFDESK_WORK_ITEMS_TOKEN".to_string(),
+                allowed_tool_names: vec![tool.to_string()],
+                mcp_config_path: None,
+            };
+            assert_eq!(attachment.allowed_when_read_only(), allowed, "{tool}");
+        }
+    }
+
+    #[test]
     fn resolved_permission_gates_session_work_items_mcp_strictly() {
         assert!(
             ResolvedPermission::from_parts(
