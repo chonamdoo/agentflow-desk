@@ -125,7 +125,7 @@ DESK_TOOLS_PKG="af-desk-tools"
 JOURNEY_RUNNER_PKG="af-journey-runner"
 PROTOCOL_PKG="af-protocol"
 POLICY_PKG="af-policy"
-DESK_PROTOCOL_E2E_TEST_TARGETS=(bots_write_scope_real_server_e2e setup_broken_real_server_e2e provider_cli_update_real_server_e2e c22_subagent_projection personal_management_real_server connectors_real_server_journey github_sdk_real_server_e2e project_add_real_server_e2e routine_dry_run_server_e2e)
+DESK_PROTOCOL_E2E_TEST_TARGETS=(bots_write_scope_real_server_e2e setup_broken_real_server_e2e provider_cli_update_real_server_e2e c22_subagent_projection personal_management_real_server connectors_real_server_journey github_sdk_real_server_e2e project_add_real_server_e2e routine_dry_run_server_e2e think_session_real_server_e2e)
 STAGE10_JOURNEY_RUNNER_E2E_TARGETS=(
   "j09_fake_cost"
   "journey_l1_core"
@@ -166,9 +166,11 @@ STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "codeden_684_project_config_http"
   "dark_factory_integration"
   "decision_evidence_e2e"
+  "derived_sessions_e2e"
   "factory_admit_issue_key"
   "fix_rust_agy_codex_audit"
   "fix_rust_effort_validation"
+  "gap_closure_integration"
   "history_paging"
   "market_research_skill_e2e"
   "mcp_png_boundary"
