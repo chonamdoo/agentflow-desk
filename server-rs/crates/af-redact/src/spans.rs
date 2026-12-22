@@ -305,6 +305,15 @@ pub fn is_sensitive_key_value(key: &str, value: &str) -> bool {
     is_sensitive_key(clean_key)
 }
 
+fn is_password_before_prose(key: &str, first_word: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    ["password", "passwd", "pwd", "passphrase", "passcode"]
+        .iter()
+        .any(|name| key.ends_with(name))
+        && first_word.bytes().any(|b| b.is_ascii_alphabetic())
+        && first_word.bytes().any(|b| b.is_ascii_digit())
+}
+
 fn is_valid_pem_label(label: &str) -> bool {
     !label.is_empty()
         && label
@@ -1211,7 +1220,9 @@ fn scan_unquoted_colon_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                                     });
                                 }
                             }
-                        } else if rest.starts_with(['{', '[']) {
+                        } else if rest.starts_with(['{', '['])
+                            && marker_len_at(text, v_start).is_none()
+                        {
                             let span_end = scan_plain_structured_value_end(text, v_start, false);
                             spans.push(SecretSpan {
                                 start: v_start,
@@ -1226,7 +1237,7 @@ fn scan_unquoted_colon_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                                     kind,
                                 });
                             }
-                        } else if v_start == i + 1 && marker_len_at(text, v_start).is_none() {
+                        } else if marker_len_at(text, v_start).is_none() {
                             let mut end = v_start;
                             while end < line_end {
                                 let Some(ch) = text[end..].chars().next() else {
@@ -1244,7 +1255,10 @@ fn scan_unquoted_colon_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                                 end += ch.len_utf8();
                             }
                             let tok = &text[v_start..end];
-                            if !is_non_secret_literal(tok) && is_sensitive_key_value(key, tok) {
+                            if (v_start == i + 1 || is_password_before_prose(key, tok))
+                                && !is_non_secret_literal(tok)
+                                && is_sensitive_key_value(key, tok)
+                            {
                                 spans.push(SecretSpan {
                                     start: v_start,
                                     end,
