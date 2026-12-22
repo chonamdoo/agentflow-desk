@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use af_desk_db::{
-    DeskDb, PROVIDER_ALLOWLIST_MAX_ENTRIES, ProviderAllowlistEntry, ProviderAllowlistTruncation,
-    fair_share_provider_allowlist, read_provider_allowlist,
+    AccountFailoverSettingsData, DeskDb, PROVIDER_ALLOWLIST_MAX_ENTRIES, ProviderAllowlistEntry,
+    ProviderAllowlistTruncation, fair_share_provider_allowlist, read_provider_allowlist,
 };
 use af_protocol::providers::{AllowlistEnrollment, ProviderId};
 use serde_json::{Value, json};
@@ -541,6 +541,20 @@ fn registered_managed_clis_accept_the_auto_update_opt_in_and_other_ids_are_refus
         .collect();
     assert_eq!(accepted, managed);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failover_policy_exists_exactly_for_providers_registered_to_store_one() {
+    let policies = AccountFailoverSettingsData::default();
+    for provider in ProviderId::ALL {
+        let registration = provider.registration();
+        assert_eq!(
+            policies.policy_for(registration.id).is_some(),
+            registration.stores_account_failover,
+            "{}",
+            registration.id
+        );
+    }
 }
 
 #[test]

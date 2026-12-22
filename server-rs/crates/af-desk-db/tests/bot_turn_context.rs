@@ -1085,6 +1085,43 @@ fn registered_storable_binding_harnesses_succeed_and_non_storable_aliases_fail_c
         }
     }
 
+    for (harness, endpoint, adapter) in [
+        ("gemini", None, None),
+        ("grok", None, None),
+        ("ollama", Some("http://127.0.0.1:9003"), None),
+        ("lmstudio", Some("http://127.0.0.1:9003"), None),
+        ("acp", Some("http://127.0.0.1:9003"), None),
+        ("openai-compat", Some("http://127.0.0.1:9001"), None),
+        (
+            "http-media",
+            Some("http://127.0.0.1:9002"),
+            Some("fake-media"),
+        ),
+    ] {
+        let binding_id = format!("bind-local-{harness}");
+        db.upsert_provider_binding(
+            &binding_id,
+            &json!({
+                "harness": harness,
+                "model": "model-1",
+                "authMode": "none",
+                "endpoint": endpoint,
+                "adapter": adapter
+            }),
+        )
+        .unwrap_or_else(|err| panic!("storable harness {harness} failed: {err:?}"));
+        let stored: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT harness FROM provider_bindings WHERE binding_id = ?1",
+                    [&binding_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("stored harness");
+        assert_eq!(stored, harness);
+    }
+
     for rejected in ["claude", "antigravity", "synthetic"] {
         let err = db
             .upsert_provider_binding(
