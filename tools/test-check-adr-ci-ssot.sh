@@ -507,7 +507,17 @@ EOF
     cat <<'EOF'
 log="${MOCK_LOG:?}"
 cmd="$1"
-echo "cargo:$*" >> "$log"
+call="$*"
+case " $call " in
+  " test "*" --features test-support -p af-desk-server "*)
+    call="$(printf '%s' "$call" | sed 's/ --features test-support//')"
+    ;;
+  " test "*" -p af-desk-server "*)
+    echo "mock cargo: af-desk-server tests need --features test-support" >&2
+    exit 101
+    ;;
+esac
+echo "cargo:$call" >> "$log"
 if [ -n "${AF_DESK_SERVER_BIN:-}" ]; then
   echo "env:AF_DESK_SERVER_BIN=$AF_DESK_SERVER_BIN" >> "$log"
 fi
@@ -817,7 +827,7 @@ for shell_bin in "${shells[@]}"; do
     "cargo:test --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-adr-lint" \
     "lint-diff-stage2:--base main --check-manifests --check-design-tokens --check-pending-zero --check-dead-writes --dead-write-mode ratchet" \
     "rustfmt:--edition 2024 --check" \
-    "cargo:clippy --manifest-path $POS_BOX/server-rs/Cargo.toml --workspace --tests -- -D warnings" \
+    "cargo:clippy --manifest-path $POS_BOX/server-rs/Cargo.toml --workspace --tests --features af-desk-server/test-support -- -D warnings" \
     "cargo:clippy --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --tests -- -D warnings" \
     "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server -p af-desk-tools -p af-journey-runner --release" \
     "gate:size-speed-gate --repo-root $POS_BOX --server-target-dir $POS_BOX/server-rs/target --strict" \

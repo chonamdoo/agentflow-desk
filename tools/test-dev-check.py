@@ -942,6 +942,15 @@ class SameContentRuns(unittest.TestCase):
         self.assertEqual(self.runs(), 7)
 
 
+class IncrementalBuilds(unittest.TestCase):
+    def test_rust_runs_use_the_incremental_default_of_the_profile(self):
+        child = "import os, sys; sys.exit('CARGO_INCREMENTAL' in os.environ)"
+        tasks = {"trial": ("rust", None, [sys.executable, "-c", child])}
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, CARGO_INCREMENTAL="0"):
+            with patch.dict(API, TASKS=tasks), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(RUN("trial", [], 0, False, Path(temp)), 0)
+
+
 class GpuiObserveGate(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -1011,6 +1020,23 @@ class GpuiObserveGate(unittest.TestCase):
         os.environ.pop("GPUI_OBSERVE_LOCK", None)
         self.addCleanup(self.env_patch.stop)
         self.addCleanup(self.api_patch.stop)
+
+    def test_server_tests_get_the_feature_only_when_the_server_crate_is_selected(self):
+        (self.root / "server-rs").mkdir()
+        feature = ["--features", "af-desk-server/test-support"]
+        for args, extra in [
+            ([], feature),
+            (["--workspace"], feature),
+            (["-p", "af-desk-server", "--lib"], feature),
+            (["-p", "af-desk-db", "-paf-desk-server", "--lib"], feature),
+            (["--package=af-desk-*", "--lib"], feature),
+            (["-p", "af-desk-db", "--lib"], []),
+            (["-p", "af-desk-db", "--", "-p", "af-desk-server"], []),
+            (["--workspace", "--exclude", "af-desk-server"], []),
+        ]:
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(RUN("server", args, 0, False, self.folder), 0)
+                self.assertEqual(json.loads(self.cargo_log.read_text())["args"], ["test", "--locked", *extra, *args])
 
     def run_gpui(self, args, platform="darwin"):
         for log in (self.patch_log, self.cargo_log):

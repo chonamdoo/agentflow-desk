@@ -13,8 +13,8 @@
 | 검증 대상 | 명령 |
 |---|---|
 | 포맷 검사 (`edition = "2024"`) | `rustfmt --edition 2024 --check <변경된_.rs_파일>` |
-| 워크스페이스 정적 분석 | `cargo clippy --locked --manifest-path server-rs/Cargo.toml --workspace --tests -- -D warnings` |
-| 대상 크레이트 시험 | `cargo test --locked --manifest-path server-rs/Cargo.toml -p <크레이트>` |
+| 워크스페이스 정적 분석 | `cargo clippy --locked --manifest-path server-rs/Cargo.toml --workspace --tests --features af-desk-server/test-support -- -D warnings` |
+| 대상 크레이트 시험 | `cargo test --locked --manifest-path server-rs/Cargo.toml -p <크레이트>` (`af-desk-server`는 `--features test-support`를 붙인다) |
 | 계약 생성물 드리프트 검사 | `cargo run --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- gen-ts-contracts --out app/apps/web/src/generated/contracts --check` |
 | 아키텍처·메타 정책 게이트 | `cargo run --quiet --manifest-path server-rs/Cargo.toml -p af-arch-lint --bin af-arch-lint -- check --repo-root . --config .agent-flow/arch-rules.toml` |
 | 커밋 전 diff 린트 · 전체 CI 게이트 | `sh tools/lint-diff.sh --staged` · `bash tools/check-adr-ci.sh` |
