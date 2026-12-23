@@ -689,6 +689,8 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 - **프로젝트 주석 금지 정책 diff 결과 (`commentPolicy`).** `POST /api/sessions/:id/diff` 응답의 선택적 읽기 전용 필드다. 해당 프로젝트의 `noCommentPolicy`가 `true`일 때만 `af-adr-lint` 주석 검사기로 diff 추가 줄(Rust, TS/JS, Kotlin, Swift, Python)을 검사해 `{"checked":true,"violations":[{"file","line","kind","rule","message"}],"totalCount":N,"truncated":bool,"partialContext":bool}` 형식으로 싣는다. `noCommentPolicy`가 `false`이거나 부재하면 검사하지 않고 키를 생략한다. `truncated`는 `violations` 목록이 상한(200건)으로 잘렸거나, 입력 diff가 상한으로 잘려 검사하지 못한 추가 줄이 있거나, 워크트리 전체 본문 읽기 상한(2 MiB/파일·누적 16 MiB·256파일)을 초과한 경우 `true`다. `partialContext`는 전체 파일 본문 대신 diff 변경 구간(`synthesize_content`)만으로 검사한 지원 언어 파일이 1개 이상 있을 때(과거 기록 diff, 본문 읽기 상한 초과, 심볼릭 링크·비정규 파일·디스크 부재·본문 불일치 폴백) `true`다. 표시 전용이며 `af`를 부르지 않고 `run.done`을 막지 않는다.
 
+- **줄 선 말 (`#2828`).** 답변 중에 보낸 말은 줄을 서고 앞 턴이 끝나면 차례로 나간다. `POST /api/sessions/:id/queue/:messageId/send-now`는 도는 턴을 멈추고 고른 말을 다음 턴으로 보낸다. 나머지 말은 순서를 지킨다. 어느 프로바이더든 같다(`capabilities.steer`를 보지 않는다). 도는 턴이 없어도 고른 말을 보낸다. 이미 나갔거나 지운 말은 `409 already_sent`다. 그 턴의 권한은 보낸 쪽과 누른 쪽 가운데 좁은 쪽이다. 소유자는 모든 말을 고치고(`PATCH`) 지우고(`DELETE`) 지금 보낼 수 있다. `mobile:standard`는 허용된 프로젝트에서 휴대폰이 보낸 말만 지우고 지금 보낼 수 있다. 내용은 소유자만 고친다. 휴대폰의 고치기와 다른 말은 `403 owner_required`, 다른 프로젝트는 없는 대화와 같은 `404 session_not_found`, `mobile:readonly`는 `403 forbidden`이고 모두 쓰기 0이다.
+
 ---
 
 ### 7.5 같은 동작 — "Codex 앱과 Codex CLI처럼" (요구 2의 정의)
@@ -4243,6 +4245,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
 
 `§52.4`의 `multi_commit_rebase`에 병합 커밋의 제목, 파일의 옛 이름, 파일 수를 더하고, 비교도 같은 증거가 없으면 `pending`으로 두게 했다. 이름이 바뀐 파일의 옛 이름을 읽지 못하면 파일을 다 읽지 못한 것으로 본다. 파일 이름과 줄 수만 보면 rebase 병합의 마지막 커밋이 PR 전체처럼 보일 수 있기 때문이다. 되돌리기 PR을 만들지 않고 사람이 확인하는 경우만 늘어난다. 권한과 자동 동작은 늘지 않는다.
+
+### 2026-12-23 · #2828 줄 선 말 지금 보내기
+
+§7.4에 줄 선 말의 `send-now`, 고치기, 지우기를 적었다. 이전에는 줄 선 말의 `send-now`가 늘 `409 unsupported`였고, 휴대폰은 자기가 보낸 말도 지울 수 없었다. 휴대폰이 내용을 고칠 수 없는 것은 그대로다. 웹에서 `capabilities.steer`가 `false`인 프로바이더에는 단추가 보이지 않았다.
 
 ### 2026-12-22 · #2566 배포 뒤 문제 감지와 되돌리기 계약
 
