@@ -1075,6 +1075,8 @@ impl DeskDb {
                 "subagentConfig": bot["subagentConfig"].clone(),
                 "subagentConfigStatus": bot["subagentConfigStatus"].clone(),
                 "routines": routines,
+                "capabilities":
+                    crate::bot_capability_switches::granted_capabilities_on_conn(conn, id)?,
             }))
         })
     }

@@ -6,6 +6,7 @@ pub mod automation_guards_pr_feedback;
 pub mod automations_schedule;
 pub mod bot_approvals;
 pub mod bot_browser_db;
+pub(crate) mod bot_capability_switches;
 pub mod bot_dashboard;
 pub mod bot_genui;
 pub mod bot_home_skills;
