@@ -19,12 +19,15 @@ extension WorkspaceClient {
     package func startThinking(_ text: String) async throws -> String {
         let context = try await profiles.boundRequestContext(for: host, requireWrite: true)
         return try await profiles.executeIsolated(context: context) { context in
-            let receipt: ThinkStartReceipt = try await api.post(
+            let reply = try await api.postRawAllowingStatuses(
                 baseURL: context.profile.baseURL,
                 path: "/api/sessions",
                 body: ThinkStartRequest(input: ThinkStartRequest.Input(text: text)),
-                bearerToken: context.token
+                bearerToken: context.token,
+                acceptedErrorStatuses: Set(500..<600)
             )
+            guard reply.statusCode < 500 else { throw DomainError.networkFailure("HTTP \(reply.statusCode)") }
+            let receipt = try await api.decode(ThinkStartReceipt.self, from: reply.data)
             guard ["started", "queued", "joined"].contains(receipt.status ?? ""),
                   let sessionId = receipt.sessionId, !sessionId.isEmpty else {
                 throw DomainError.invalidInput("서버가 대화를 시작하지 않았어요.")
