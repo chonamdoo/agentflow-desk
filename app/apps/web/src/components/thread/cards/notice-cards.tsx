@@ -107,7 +107,7 @@ function links(n: Notice): { sessionId: string | null; url: string | null; ref: 
 
 function NoticeRow({ notice }: { notice: Notice }) {
   const project = useProject(notice.projectId);
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const { icon: Icon, tone } = look[notice.type];
   const text = detail(notice);
   const link = links(notice);
@@ -125,7 +125,7 @@ function NoticeRow({ notice }: { notice: Notice }) {
             </span>
           )}
           {workKey && <code className="truncate font-mono">· {workKey}</code>}
-          <span className="ml-auto shrink-0">{ago(notice.createdAt)}</span>
+          <span className="ml-auto shrink-0">{ago(notice.createdAt, lang)}</span>
         </div>
         <p className="truncate text-[13px]">{notice.title}</p>
         {text && <p className="line-clamp-2 text-2xs text-muted-foreground">{text}</p>}
