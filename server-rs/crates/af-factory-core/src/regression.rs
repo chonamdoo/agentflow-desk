@@ -4,7 +4,7 @@ use af_review_gate::policy::GatePolicy;
 use serde::{Deserialize, Serialize};
 
 use crate::metrics::shas_match;
-use crate::state::Timestamp;
+use crate::state::{PrRef, Timestamp};
 
 pub const HEALTH_FAILURE_STREAK: u32 = 3;
 pub const HEALTH_MAX_GAP_SECONDS: i64 = 180;
@@ -148,6 +148,32 @@ pub struct PostMergeRecord {
     pub human_reason: Option<HumanReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revert: Option<RevertPrRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<PrRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_seq: Option<u64>,
+}
+
+impl PostMergeRecord {
+    pub fn watching(since: Timestamp, until: Timestamp, pr: Option<PrRef>) -> Self {
+        Self {
+            outcome: WatchOutcome {
+                result: WatchResult::Watching,
+                failed_signals: Vec::new(),
+            },
+            since,
+            until,
+            health: None,
+            human_reason: None,
+            revert: None,
+            pr,
+            resume_seq: None,
+        }
+    }
+
+    pub fn resumed_after_failure(&self, resume_seq: u64) -> bool {
+        self.outcome.result == WatchResult::Failed && resume_seq > self.resume_seq.unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
