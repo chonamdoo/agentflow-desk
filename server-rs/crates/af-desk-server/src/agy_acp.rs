@@ -2607,6 +2607,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             return;
         }
         if self.capture_updates
+            && !self.cancelling
             && !self.loading_history
             && let Some(todos) = &mut self.todo_reader
         {
@@ -5865,6 +5866,11 @@ mod tests {
                 if todos.len() == 1 && todos[0].to_wire_json()["text"] == "live"
         ));
         assert!(rx.try_recv().is_err());
+
+        state.cancelling = true;
+        state.handle_notification("session/update", &plan("s-todo", "after cancel", false));
+        assert!(rx.try_recv().is_err());
+        state.cancelling = false;
 
         state.todo_reader = None;
         state.handle_notification("session/update", &plan("s-todo", "no listener", false));

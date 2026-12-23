@@ -96,7 +96,7 @@ fn answers(snapshot: &Value) -> Vec<String> {
         .collect()
 }
 
-fn claude_todo_write(id: &str, todos: &Value) -> [Value; 2] {
+fn claude_todo_write(id: &str, todos: &Value, refused: bool) -> [Value; 2] {
     [
         json!({
             "type": "assistant",
@@ -112,7 +112,8 @@ fn claude_todo_write(id: &str, todos: &Value) -> [Value; 2] {
             "message": { "content": [{
                 "type": "tool_result",
                 "tool_use_id": id,
-                "content": "ok",
+                "content": if refused { "refused" } else { "ok" },
+                "is_error": refused,
             }] },
         }),
     ]
@@ -128,15 +129,22 @@ fn codex_plan(entries: &Value) -> Value {
     json!({ "type": "turn.plan.updated", "plan": plan })
 }
 
-fn update_steps_call(update: &str, steps: &Value) -> Value {
-    json!({
-        "sessionUpdate": update,
-        "toolCallId": "steps-1",
-        "name": "update_steps",
-        "title": "Run update_steps",
-        "status": "in_progress",
-        "rawInput": { "steps": steps },
-    })
+fn update_steps_call(id: &str, steps: &Value, end: &str) -> [Value; 2] {
+    [
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": id,
+            "name": "update_steps",
+            "title": "Run update_steps",
+            "status": "pending",
+            "rawInput": { "steps": steps },
+        }),
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": id,
+            "status": end,
+        }),
+    ]
 }
 
 fn acp_plan(entries: &Value) -> Value {
@@ -192,17 +200,17 @@ async fn every_provider_shows_the_same_live_to_do_list() {
     let codex = [&first, &last].map(codex_plan).to_vec();
     let claude = [("todo-1", &first), ("todo-2", &last)]
         .iter()
-        .flat_map(|(id, entries)| claude_todo_write(id, entries))
+        .flat_map(|(id, entries)| claude_todo_write(id, entries, false))
         .collect::<Vec<_>>();
 
     for (label, acp) in [
         ("todo-plan", vec![acp_plan(&first), acp_plan(&last)]),
         (
             "todo-steps",
-            vec![
-                update_steps_call("tool_call", &steps(false)),
-                update_steps_call("tool_call_update", &steps(true)),
-            ],
+            [("steps-1", false), ("steps-2", true)]
+                .iter()
+                .flat_map(|(id, second)| update_steps_call(id, &steps(*second), "completed"))
+                .collect(),
         ),
     ] {
         assert_every_provider_shows(
@@ -216,6 +224,29 @@ async fn every_provider_shows_the_same_live_to_do_list() {
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn a_refused_to_do_call_changes_nothing_on_any_provider() {
+    let kept = json!([{ "content": "Kept", "status": "completed" }]);
+    let refused = json!([{ "content": "Refused", "status": "completed" }]);
+    let as_steps = |entries: &Value| json!([{ "title": entries[0]["content"], "status": "done" }]);
+    let shown = json!([{ "text": "Kept", "status": "completed" }]);
+    let mut acp = update_steps_call("steps-1", &as_steps(&kept), "completed").to_vec();
+    acp.extend(update_steps_call("steps-2", &as_steps(&refused), "failed"));
+    let mut claude = claude_todo_write("todo-1", &kept, false).to_vec();
+    claude.extend(claude_todo_write("todo-2", &refused, true));
+
+    assert_every_provider_shows(
+        "todo-refused",
+        &Signals {
+            acp,
+            codex: vec![codex_plan(&kept)],
+            claude,
+        },
+        Some(&shown),
+    )
+    .await;
 }
 
 #[tokio::test]

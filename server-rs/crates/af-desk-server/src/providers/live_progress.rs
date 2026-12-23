@@ -1222,7 +1222,7 @@ pub(super) fn parse_todo_entries<'a>(
     todos
 }
 
-fn parse_item_status_for_event(
+pub(super) fn parse_item_status_for_event(
     event_type: &str,
     explicit_status: Option<&str>,
 ) -> NormalizedItemStatus {
