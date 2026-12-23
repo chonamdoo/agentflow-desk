@@ -246,6 +246,14 @@ fn af_incident_publish_state(_probe: &ProbeCtx<'_>) -> State {
     AF_INCIDENT_PUBLISH_STATE
 }
 
+fn updates_server_deployment(_probe: &ProbeCtx<'_>) -> State {
+    if crate::server_deployment::deployment_root().is_some() {
+        State::Available
+    } else {
+        State::Unavailable(Reason::Disabled)
+    }
+}
+
 pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::FactorySetType,
@@ -286,6 +294,11 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Post, "/api/updates/rollback"),
         ],
         state: disabled,
+    },
+    Row {
+        capability: Capability::UpdatesServerDeployment,
+        routes: &[route(Verb::Get, "/api/updates/deployment")],
+        state: updates_server_deployment,
     },
     Row {
         capability: Capability::QaSummaryModel,
