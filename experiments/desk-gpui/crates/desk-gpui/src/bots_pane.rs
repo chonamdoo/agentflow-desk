@@ -1458,6 +1458,9 @@ impl BotBrowserViewState {
             return;
         }
         if self.wall_card.error.is_some() {
+            if !self.wall_card.run_over {
+                self.wall_card.error = Some("이미 끝났거나 취소한 일이에요.".into());
+            }
             self.wall_card.run_over = true;
         } else {
             self.clear_wall();
@@ -22854,6 +22857,10 @@ mod tests {
         state.drop_wall_of_finished_run(&runs_in("run-2", "DONE"));
         assert!(state.active_wall.is_some());
         assert!(state.wall_card.run_over);
+        assert_eq!(
+            state.wall_card.error.as_deref(),
+            Some("이미 끝났거나 취소한 일이에요.")
+        );
     }
 
     #[test]
