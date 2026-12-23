@@ -48,4 +48,9 @@ struct ChatStart {
         }
         return (lastProject ?? projects.first).map { ChatStart(project: $0, session: nil) }
     }
+
+    static func waitsForSend(_ project: ProjectSummary?, _ state: OrchestratorState) -> Bool {
+        guard state.isSending, project?.id != state.selectedProjectId else { return false }
+        return project.flatMap { resolve([$0], last: nil)?.session } == nil
+    }
 }

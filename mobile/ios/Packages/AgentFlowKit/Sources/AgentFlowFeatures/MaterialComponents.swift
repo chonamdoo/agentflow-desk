@@ -146,6 +146,7 @@ struct ProjectMaterialsBrowserSheet: View {
     let projects: ProjectsStore
     let canAttachForSend: Bool
     let onAttachMaterial: ((AttachedMaterialDraft) -> Void)?
+    @Environment(\.materialAttachWaits) private var attachWaits
     @State private var query = ""
 
     var body: some View {
@@ -306,7 +307,15 @@ struct ProjectMaterialsBrowserSheet: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(TactilePillButtonStyle())
+                .disabled(attachWaits(projectId))
+                .opacity(attachWaits(projectId) ? 0.5 : 1)
                 .accessibilityIdentifier("project-material-attach")
+                if attachWaits(projectId) {
+                    Text(HomeStartCopy.materialWaitsForSend)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .padding(AgentFlowSpace.u3)

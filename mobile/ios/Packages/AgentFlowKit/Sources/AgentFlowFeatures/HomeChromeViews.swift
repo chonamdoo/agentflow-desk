@@ -817,6 +817,7 @@ struct HomeQuickAccessSheet: View {
     let onClose: () -> Void
     var projects: [ProjectSummary] = []
     var onTarget: ((ProjectSummary) -> Void)?
+    var waits: (ProjectSummary) -> Bool = { _ in false }
     var installedVersion: String = InstalledAppIdentity.current().version
     var availableUpdateVersion: String?
     var onOpenAppUpdates: (() -> Void)?
@@ -888,7 +889,7 @@ struct HomeQuickAccessSheet: View {
                             }
                             if expanded {
                                 WorkspaceSearchField(text: $query, prompt: "메뉴와 프로젝트 검색") {
-                                    if matches.count == 1, let match = matches.first { onTarget?(match) }
+                                    if matches.count == 1, let match = matches.first, !waits(match) { onTarget?(match) }
                                 }
                                 ForEach(matchingItems.filter { ![.settings, .usage].contains($0.id) && !HomeQuickAccessItem.navigation.contains($0.id) && !HomeQuickAccessItem.tools.contains($0.id) }) { item in
                                     entry(item, palette: palette)
@@ -924,6 +925,11 @@ struct HomeQuickAccessSheet: View {
                             }
                             if let onTarget, expanded, !matches.isEmpty {
                                 SectionHeading(text: "프로젝트로 전환 · \(matches.count)개")
+                                if matches.contains(where: waits) {
+                                    Text(HomeStartCopy.waitsForSend)
+                                        .font(.footnote).foregroundStyle(palette.fg2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                                 ForEach(matches) { project in
                                     Button { onTarget(project) } label: {
                                         Label(project.name, systemImage: project.pinned == true ? "pin" : "folder")
@@ -931,6 +937,8 @@ struct HomeQuickAccessSheet: View {
                                             .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
                                             .contentShape(Rectangle())
                                     }
+                                    .disabled(waits(project))
+                                    .accessibilityIdentifier("drawer-project-\(project.id)")
                                 }
                             } else if expanded && !query.isEmpty && matchingItems.isEmpty && !showsUpdates {
                                 Text("검색 결과가 없습니다.")
@@ -951,6 +959,7 @@ struct HomeQuickAccessSheet: View {
                                     .contentShape(Rectangle())
                             }
                             .accessibilityLabel(expanded ? "추가 메뉴 접기" : "추가 메뉴와 프로젝트 검색")
+                            .accessibilityIdentifier("home-drawer-more")
                         }
                     }
                     HStack(spacing: AgentFlowSpace.u2) {

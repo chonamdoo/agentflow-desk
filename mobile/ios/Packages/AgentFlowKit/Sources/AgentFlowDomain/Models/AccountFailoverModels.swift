@@ -172,13 +172,16 @@ public struct AccountFailoverSettingsSlice: Sendable, Equatable {
     public let slices: [ProviderFailoverSlice]
     public let allowConversationAccountSwitch: Bool
     public let selectedNewChatAccounts: [AccountFailoverProvider: String]
+    public let newChatPicks: [AccountFailoverProvider: Int]
     public init(
         isLoading: Bool = false,
         errorMessage: String? = nil,
         slices: [ProviderFailoverSlice] = AccountFailoverProjection.defaultSlices(),
         allowConversationAccountSwitch: Bool = false,
-        selectedNewChatAccounts: [AccountFailoverProvider: String] = [:]
+        selectedNewChatAccounts: [AccountFailoverProvider: String] = [:],
+        newChatPicks: [AccountFailoverProvider: Int] = [:]
     ) {
+        self.newChatPicks = newChatPicks
         self.isLoading = isLoading
         self.errorMessage = errorMessage
         self.slices = slices
@@ -377,6 +380,8 @@ public struct AccountFailoverState: Sendable, Equatable {
     public var hasLoadedSnapshot: Bool = false
     public var providerPatchEpochs: [AccountFailoverProvider: Int] = [:]
     public var selectedNewChatAccounts: [AccountFailoverProvider: String] = [:]
+    public var newChatPicks: [AccountFailoverProvider: Int] = [:]
+    public var pickSerial = 0
 
     public init(
         snapshot: AccountFailoverSnapshot = AccountFailoverSnapshot(),
@@ -411,7 +416,8 @@ public struct AccountFailoverState: Sendable, Equatable {
             errorMessage: errorMessage,
             slices: AccountFailoverProjection.buildSlices(snapshot: snapshot, savingProviders: savingProviders, providerErrors: providerErrors),
             allowConversationAccountSwitch: snapshot.allowConversationAccountSwitch,
-            selectedNewChatAccounts: selectedNewChatAccounts
+            selectedNewChatAccounts: selectedNewChatAccounts,
+            newChatPicks: newChatPicks
         )
     }
 }
@@ -421,6 +427,7 @@ public enum AccountFailoverIntent: Sendable, Equatable {
     case loaded(AccountFailoverSnapshot, generation: Int, startEpoch: Int)
     case loadFailed(String, generation: Int)
     case selectConversationAccount(provider: AccountFailoverProvider, accountId: String)
+    case newChatAccountUsed(NewChatAccount)
     case receivedRealtime(DeskFailoverRealtimeEvent)
 }
 
@@ -471,6 +478,17 @@ public struct AccountFailoverReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.selectedNewChatAccounts[provider] = accountId
+            next.pickSerial += 1
+            next.newChatPicks[provider] = next.pickSerial
+            next.rebuildSlice()
+            return ReduceResult(state: next)
+        case .newChatAccountUsed(let used):
+            guard let provider = AccountFailoverProvider(wire: used.provider),
+                  next.newChatPicks[provider] == used.pick,
+                  next.selectedNewChatAccounts[provider] == used.accountId else {
+                return ReduceResult(state: next)
+            }
+            next.selectedNewChatAccounts[provider] = nil
             next.rebuildSlice()
             return ReduceResult(state: next)
         case .receivedRealtime(.failover(let notice)):
@@ -493,6 +511,7 @@ public struct AccountFailoverReducer: MviReducer {
             next.policyEpoch += 1
             next.providerPatchEpochs = [:]
             next.selectedNewChatAccounts = [:]
+            next.newChatPicks = [:]
             next.snapshot = AccountFailoverSnapshot()
             next.hasLoadedSnapshot = false
             next.savingProviders = []
