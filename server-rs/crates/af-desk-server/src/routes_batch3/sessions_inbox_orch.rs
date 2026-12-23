@@ -4087,19 +4087,15 @@ pub async fn handle(
                     }
                 }
             }
-            let target = if rest == "dismiss" {
-                "dismissed"
-            } else {
-                "open"
-            };
+            let dismiss = rest == "dismiss";
             let (ids, skipped_af_ids) = split_af_inbox_ids(ids);
             let res = run_db(ctx.db, move |db| {
-                db.mutate_inbox_items_in_projects(
-                    &ids,
-                    target,
-                    None,
-                    scope.allowed_in(db)?.as_deref(),
-                )
+                let allowed = scope.allowed_in(db)?;
+                if dismiss {
+                    db.dismiss_open_inbox_items(&ids, allowed.as_deref())
+                } else {
+                    db.reopen_dismissed_inbox_items(&ids, allowed.as_deref())
+                }
             })
             .await;
             return Some(match res {

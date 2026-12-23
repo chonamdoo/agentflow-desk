@@ -2540,3 +2540,44 @@ fn every_new_waiting_approval_is_announced_where_it_is_saved() {
         silent.join("\n")
     );
 }
+
+#[tokio::test]
+async fn bulk_dismiss_from_an_old_screen_keeps_a_finished_notice_finished_e2e() {
+    let h = Harness::start("inbox-bulk").await;
+    let p = h.port();
+    let db = h.db();
+    db.with_conn(|conn| {
+        for id in ["inbox-bulk-open", "inbox-bulk-done"] {
+            conn.execute(
+                "INSERT INTO inbox_items (id, kind, status, priority, notify, title, created_at, updated_at) VALUES (?1, 'message', 'open', 'normal', 'needs_you', ?1, '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')",
+                [id],
+            )?;
+        }
+        Ok(())
+    })
+    .expect("seed inbox items");
+    let status_of = |id: &str| db.get_inbox_item(id).expect("inbox item").status;
+
+    let (st, finished) = req_json(
+        p,
+        "POST",
+        "/api/inbox/inbox-bulk-done/resolve",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{finished}");
+
+    let ids = json!({ "ids": ["inbox-bulk-open", "inbox-bulk-done"] });
+    let (st, dismissed) = req_json(p, "POST", "/api/inbox/dismiss", Some(ids.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{dismissed}");
+    assert_eq!(dismissed["updated"], 1);
+    assert_eq!(status_of("inbox-bulk-open"), "dismissed");
+    assert_eq!(status_of("inbox-bulk-done"), "resolved");
+
+    let (st, restored) = req_json(p, "POST", "/api/inbox/restore", Some(ids)).await;
+    assert_eq!(st, StatusCode::OK, "{restored}");
+    assert_eq!(restored["updated"], 1);
+    assert_eq!(status_of("inbox-bulk-open"), "open");
+    assert_eq!(status_of("inbox-bulk-done"), "resolved");
+    h.shutdown().await;
+}
