@@ -967,7 +967,7 @@ pub fn build_fork_session_autonomy_input(
         actor_grant,
         parent_for_cap,
     );
-    if body.get("autonomy").and_then(Value::as_str).is_none() {
+    if af_desk_db::settings::requested_autonomy(body).is_none() {
         let (source_eff, _) = evaluate_session_autonomy_on_db(db, settings, source, None, None);
         input.requested = source_eff;
     }
@@ -3802,6 +3802,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_fork_checks_and_stores_the_same_permission() {
+        let (_dir, db) = temp_db();
+        let settings = json!({});
+        let providers = crate::providers::SupportedProvider::ALL
+            .iter()
+            .map(|provider| provider.id())
+            .chain(["acme-local"]);
+        let actors = [
+            ElevationGrant::Owner,
+            ElevationGrant::MobileStandard,
+            ElevationGrant::BotOrSessionToken,
+        ];
+        let mut different = Vec::new();
+        for provider in providers {
+            for saved in ["read_only", "supervised", "auto", "full"] {
+                let (source, _) = db
+                    .create_session(
+                        &json!({
+                            "provider": provider,
+                            "role": "agent",
+                            "cwd": "/tmp",
+                            "autonomy": saved,
+                            "startMeta": { "autonomyExplicit": true },
+                        }),
+                        af_desk_db::UsageInitiatorKind::Unknown,
+                    )
+                    .expect("create source");
+                for body in [
+                    json!({}),
+                    json!({ "autonomy": "supervised" }),
+                    json!({ "autonomy": "not-a-level" }),
+                    json!({ "autonomy": "workspace_auto" }),
+                ] {
+                    let (fork, _) = db
+                        .fork_session(&source.id, &body, af_desk_db::UsageInitiatorKind::Unknown)
+                        .expect("fork");
+                    let stored = AutonomyLevel::from_str_lossy(Some(&fork.autonomy));
+                    for actor in actors {
+                        let (input, _) = build_fork_session_autonomy_input(
+                            &db, &settings, &source, &body, &body, "agent", actor,
+                        );
+                        if stored != Some(input.requested) {
+                            different.push(format!(
+                                "{provider} {saved} {body} {actor:?}: {:?} -> {stored:?}",
+                                input.requested
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(different.is_empty(), "{different:#?}");
     }
 
     #[test]

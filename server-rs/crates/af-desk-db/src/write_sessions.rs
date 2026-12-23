@@ -5231,8 +5231,7 @@ impl DeskDb {
             .and_then(Value::as_str)
             .map(ToString::to_string)
             .or_else(|| source.title.clone().map(|t| format!("{t} (fork)")));
-        let body_autonomy =
-            crate::settings::normalize_autonomy_level(body.get("autonomy").and_then(Value::as_str));
+        let body_autonomy = crate::settings::requested_autonomy(body);
         let raw_body_meta = body.get("startMeta").or_else(|| body.get("start_meta"));
         let body_explicit_flag = raw_body_meta
             .and_then(|m| m.get("autonomyExplicit"))
@@ -7801,6 +7800,10 @@ mod tests {
                     };
                     assert_eq!(fork(from_settings), expected, "{label}");
                     assert_eq!(fork(json!({ "autonomy": "full" })), "full", "{label}");
+                    let unknown = json!({ "autonomy": "not-a-level" });
+                    assert_eq!(fork(unknown), inherited, "{label}");
+                    let alias = json!({ "autonomy": "workspace_auto" });
+                    assert_eq!(fork(alias), "auto", "{label}");
                 }
             }
         }
