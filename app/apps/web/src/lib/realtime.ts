@@ -34,7 +34,6 @@ import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
-import { recordAfSnapshotCards } from "./af-diagnostics";
 import type { CodeDenClient } from "./api/client";
 import { ApiRequestError, normalizeConnectionId } from "./api/http";
 import { providerAccountsKey } from "./api/provider-accounts-api";
@@ -351,7 +350,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         ) {
           return;
         }
-        recordAfSnapshotCards(snap.af, { fromLiveUpdate: true });
         queryClient.setQueryData<Snapshot>(snapshotKey, (current) => {
           const merged = mergeGuardedSnapshot(current, snap, queryClient, read);
           return merged.capabilities === snap.capabilities
@@ -619,7 +617,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     const read = snapshotReadGuard(queryClient);
     const authorityEpoch = getPersonalAssistAuthorityState().epoch;
     const snap = await client.getSnapshot();
-    recordAfSnapshotCards(snap.af, { fromLiveUpdate: true });
     if (stopped || requestedGeneration !== generation || restartInProgress) {
       return { snap, stale: false };
     }
@@ -652,7 +649,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
     try {
       const snap = await client.getSnapshot();
-      recordAfSnapshotCards(snap.af, { fromLiveUpdate: true });
       if (stopped || epoch !== getComposerDraftAuthEpoch() || conn().auth === "unauthorized")
         return;
       const guardedSnap = isPersonalAssistEpochCurrent(refetchEpoch)

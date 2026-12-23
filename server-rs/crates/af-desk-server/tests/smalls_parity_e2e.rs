@@ -238,6 +238,133 @@ fn spawn_mock_image_http_server(expected_auth_header: &'static str) -> String {
     format!("http://{addr}")
 }
 
+fn spawn_recording_image_server() -> (String, std::sync::mpsc::Receiver<Value>) {
+    let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind recording http");
+    let addr = listener.local_addr().expect("addr");
+    let png_b64 = encode_base64(ONE_BY_ONE_PNG);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 8192];
+            let body = loop {
+                let Ok(n) = stream.read(&mut buf) else {
+                    break None;
+                };
+                if n == 0 {
+                    break None;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                if let Ok(body) = serde_json::from_slice::<Value>(&raw[head_end + 4..]) {
+                    break Some(body);
+                }
+            };
+            let Some(body) = body else {
+                continue;
+            };
+            let reply = if body.get("contents").is_some() {
+                json!({ "candidates": [{ "content": { "parts": [{
+                    "inlineData": { "mimeType": "image/png", "data": png_b64 }
+                }] } }] })
+            } else {
+                json!({ "data": [{ "b64_json": png_b64 }] })
+            }
+            .to_string();
+            let _ = tx.send(body);
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    (format!("http://{addr}"), rx)
+}
+
+#[tokio::test]
+async fn images_test_asks_for_the_saved_size_and_quality() {
+    let h = Harness::start("img-output").await;
+    let (api, requests) = spawn_recording_image_server();
+    h.server
+        .state()
+        .batch2_state
+        .set_test_image_api_bases(Some(format!("{api}/v1")), Some(api));
+    for key in ["openai.apiKey", "gemini.apiKey"] {
+        let (status, body) = send_req(
+            h.port(),
+            TOKEN,
+            "PUT",
+            &format!("/api/secrets/{key}"),
+            Some(r#"{"value":"test-key"}"#),
+        )
+        .await;
+        assert!(status.is_success(), "save {key}: {body}");
+    }
+    let saved = json!({
+        "defaultSize": "1536x1024",
+        "quality": "high",
+        "projects": { "proj-a": { "defaultSize": "1024x1536", "quality": "medium" } }
+    });
+    let unknown = json!({ "defaultSize": "9x9" });
+    for (settings, request, size, quality, aspect_ratio) in [
+        (json!({}), json!({}), "1024x1024", "low", "1:1"),
+        (
+            json!({ "quality": "auto" }),
+            json!({}),
+            "1024x1024",
+            "auto",
+            "1:1",
+        ),
+        (saved.clone(), json!({}), "1536x1024", "high", "3:2"),
+        (
+            saved,
+            json!({ "projectId": "proj-a" }),
+            "1024x1536",
+            "medium",
+            "2:3",
+        ),
+        (unknown, json!({}), "1024x1024", "low", "1:1"),
+    ] {
+        fs::write(
+            h.data_dir.join("settings.json"),
+            json!({ "imageGeneration": settings }).to_string(),
+        )
+        .expect("settings");
+        for engine in ["openai", "gemini"] {
+            let mut body = request.clone();
+            body["engine"] = json!(engine);
+            body["generate"] = json!(true);
+            let (status, reply) = send_req(
+                h.port(),
+                TOKEN,
+                "POST",
+                "/api/images/test",
+                Some(&body.to_string()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{engine}: {reply}");
+            assert_eq!(reply["ok"], true, "{engine}: {reply}");
+            let sent = requests
+                .recv_timeout(Duration::from_secs(5))
+                .expect("image request");
+            if engine == "openai" {
+                assert_eq!(sent["size"], size);
+                assert_eq!(sent["quality"], quality);
+            } else {
+                assert_eq!(
+                    sent["generationConfig"]["imageConfig"]["aspectRatio"],
+                    aspect_ratio
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn images_connection_test_e2e_covers_engines_artifacts_and_negative_inputs() {
     let h = Harness::start("img-test").await;

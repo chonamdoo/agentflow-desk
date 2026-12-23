@@ -498,17 +498,6 @@ export function latestFailedStarterTurn(
   return latest?.status === "failed" ? latest : undefined;
 }
 
-export function selectProjectFailedSession(
-  sessions: readonly Session[],
-  project: Pick<Project, "id" | "archivedAt" | "killSwitch">,
-  guard: ProjectFailedSessionGuard,
-  inbox: readonly InboxItem[] = [],
-): Session | null {
-  const latest = selectLatestProjectAgentSession(sessions, project, guard);
-  if (!latest) return null;
-  return isSessionDirectlyFailed(latest, inbox) ? latest : null;
-}
-
 export function getStarterCopy(lang: UiLanguage): StarterCopy {
   return lang === "ko" ? KO_COPY : EN_COPY;
 }

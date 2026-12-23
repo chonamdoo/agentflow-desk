@@ -7,6 +7,8 @@ import type {
 } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ApiRequestError } from "@/lib/api";
+import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey } from "@/lib/queries";
 import { IncidentsPage } from "@/routes/incidents";
@@ -929,5 +931,118 @@ describe("Desk #78 IncidentsPage UI (Section A draft review & Section B fix/roll
       "publish_unsupported: server returned 501",
     );
     expect(screen.queryByTestId("incident-draft-feedback")).toBeNull();
+  });
+});
+
+describe("new incident draft", () => {
+  it("saves once with the same key after a lost reply, then opens the new draft", async () => {
+    const overview = makeOverview();
+    const created = {
+      ...(overview.drafts[0] as AfIncidentDraft),
+      draft_id: "9f0b2c1e-new",
+      title: "Board stays on WORKING",
+    };
+    const getOverview = vi
+      .fn(async () => ({ ...overview, drafts: [...overview.drafts, created] }))
+      .mockResolvedValueOnce(overview);
+    const report = vi
+      .fn(async () => ({ id: created.draft_id, duplicate: true }))
+      .mockRejectedValueOnce(new ApiRequestError(0, "network", "raw"));
+    const client = createMockClient();
+    Object.assign(client.incidents, { getOverview, report });
+    renderWithClient(<IncidentsPage />, client);
+    await screen.findByTestId("incident-item-inc-000001");
+
+    fireEvent.click(screen.getByRole("button", { name: "New draft" }));
+    const save = screen.getByRole("button", { name: "Save draft" });
+    expect(save).toHaveProperty("disabled", true);
+    fireEvent.change(screen.getByLabelText("Title"), {
+      target: { value: " Board stays on WORKING " },
+    });
+    fireEvent.change(screen.getByLabelText("What happened"), { target: { value: "Cancelled" } });
+    fireEvent.click(screen.getByLabelText("Sensitive"));
+    fireEvent.click(save);
+    expect((await screen.findByRole("alert")).textContent).toContain("Couldn't reach the server");
+    fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
+
+    const row = await screen.findByTestId("incident-item-9f0b2c1e-new");
+    await waitFor(() => expect(row.getAttribute("aria-current")).toBe("true"));
+    expect(row.textContent).toContain("Board stays on WORKING");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const calls = report.mock.calls as unknown as [Record<string, unknown>][];
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.[0]).toMatchObject({
+      title: "Board stays on WORKING",
+      summary: "Cancelled",
+      ownerRepo: "desk",
+      sensitive: true,
+    });
+    expect(calls[1]).toEqual(calls[0]);
+  });
+
+  it.each(["summary", "sensitive"] as const)(
+    "sends a changed %s as a new draft after a lost reply",
+    async (changed) => {
+      const overview = makeOverview();
+      const saved = new Map<string, { id: string; body: Record<string, unknown> }>();
+      const report = vi.fn(async (body: Record<string, unknown>) => {
+        const key = String(body.idempotencyKey);
+        const known = saved.get(key);
+        if (known) return { id: known.id, duplicate: true };
+        saved.set(key, { id: `new-${saved.size + 1}`, body });
+        if (saved.size === 1) throw new ApiRequestError(0, "network", "raw");
+        return { id: `new-${saved.size}`, duplicate: false };
+      });
+      const client = createMockClient();
+      Object.assign(client.incidents, { getOverview: vi.fn(async () => overview), report });
+      renderWithClient(<IncidentsPage />, client);
+      fireEvent.click(await screen.findByRole("button", { name: "New draft" }));
+      fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Board stays" } });
+      fireEvent.change(screen.getByLabelText("What happened"), { target: { value: "First" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
+      expect((await screen.findByRole("alert")).textContent).toContain("Couldn't reach the server");
+
+      if (changed === "sensitive") fireEvent.click(screen.getByLabelText("Sensitive"));
+      else
+        fireEvent.change(screen.getByLabelText("What happened"), { target: { value: "Edited" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(saved.size).toBe(2);
+      expect([...saved.values()][1]?.body).toMatchObject({
+        title: "Board stays",
+        summary: changed === "summary" ? "Edited" : "First",
+        sensitive: changed === "sensitive",
+      });
+    },
+  );
+
+  it("says in plain words that this device cannot save", async () => {
+    const response = new Response(
+      JSON.stringify({
+        error: {
+          code: "forbidden",
+          message: "This endpoint is not permitted for this mobile session.",
+        },
+      }),
+      { status: 403 },
+    );
+    Object.defineProperty(response, "url", {
+      value: "http://127.0.0.1:1/api/af/incidents/report",
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+    const client = createMockClient();
+    Object.assign(client.incidents, {
+      getOverview: vi.fn(async () => makeOverview()),
+      report: createHttpClient("http://127.0.0.1:1").incidents.report,
+    });
+    renderWithClient(<IncidentsPage />, client);
+    fireEvent.click(await screen.findByRole("button", { name: "New draft" }));
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "a" } });
+    fireEvent.change(screen.getByLabelText("What happened"), { target: { value: "b" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("연결된 기기에서는 할 수 없는 작업입니다.");
+    expect(client.incidents.getOverview).toHaveBeenCalledOnce();
+    vi.unstubAllGlobals();
   });
 });

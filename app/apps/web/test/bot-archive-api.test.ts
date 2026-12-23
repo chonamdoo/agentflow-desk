@@ -5,7 +5,6 @@ import {
   fetchBotsInitialHydration,
   filterActiveApiBots,
   isArchivedBotState,
-  mapApiBotsToRosterItems,
   mapApiBotToRosterItem,
   mapBotStateToStatus,
   mergeBotDetailIntoRosterItem,
@@ -60,7 +59,7 @@ describe("bots-api archived bot handling", () => {
     ];
     expect(filterActiveApiBots(rows).map((row) => row.botId)).toEqual(["bot-active", "bot-paused"]);
 
-    const roster = mapApiBotsToRosterItems(rows);
+    const roster = filterActiveApiBots(rows).map(mapApiBotToRosterItem);
     expect(roster.map((item) => [item.botId, item.status])).toEqual([
       ["bot-active", "idle"],
       ["bot-paused", "paused"],

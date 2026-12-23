@@ -7,7 +7,6 @@ export const QA_EVIDENCE_SCHEMA_VERSION = "mobile-qa-evidence/1" as const;
 export const MAX_HARNESS_PLAN_PHASES = 32;
 export const MAX_HARNESS_PLAN_ITEMS_PER_PHASE = 128;
 export const MAX_HARNESS_CHILDREN_PER_RUN = 128;
-export const DEFAULT_VISIBLE_SUBAGENTS = 3;
 export const MAX_QA_ARTIFACTS_PER_RECORD = 32;
 export const MAX_QA_TRANSITIONS_PER_RECORD = 64;
 export const MAX_MORU_FRAME_STRIP_FRAMES = 16;

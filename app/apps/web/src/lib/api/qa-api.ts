@@ -90,7 +90,6 @@ export interface QaApi {
     query?: QaEvidenceListQuery,
     opts?: { readonly signal?: AbortSignal },
   ): Promise<QaEvidenceListResponse>;
-  getRequest(requestId: string): Promise<QaRequest>;
   createRequest(body: CreateQaRequestBody): Promise<QaRequest>;
   approveRequest(requestId: string, body: ApproveQaRequestBody): Promise<QaRequest>;
   cancelAttempt(requestId: string, platform: QaPlatform, attempt: number): Promise<QaAttempt>;
@@ -173,7 +172,6 @@ export function httpQaApi(http: Fetcher, origin: string): QaApi {
         ? http.get(`/qa-evidence${qs}`, QaEvidenceListResponse.parse, { signal: opts.signal })
         : http.get(`/qa-evidence${qs}`, QaEvidenceListResponse.parse);
     },
-    getRequest: (requestId) => http.get(`/qa/requests/${enc(requestId)}`, QaRequest.parse),
     createRequest: (body) => http.post("/qa/requests", body, QaRequest.parse),
     approveRequest: (requestId, body) =>
       http.post(`/qa/requests/${enc(requestId)}/approve`, body, QaRequest.parse),
@@ -240,11 +238,6 @@ export function mockQaApi(): QaApi {
         store_decision: 0,
       },
     }),
-    getRequest: async (requestId) => {
-      const found = requests.get(requestId);
-      if (!found) throw new Error(`QA request not found: ${requestId}`);
-      return structuredClone(found);
-    },
     createRequest: async (body) => {
       const existing = requests.get(body.requestId);
       if (existing) return structuredClone(existing);
