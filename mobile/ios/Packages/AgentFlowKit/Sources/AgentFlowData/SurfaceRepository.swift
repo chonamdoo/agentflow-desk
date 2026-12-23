@@ -106,7 +106,7 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
             let afState: AfStateDTO = try await apiClient.get(baseURL: context.profile.baseURL, path: "/api/af/state", bearerToken: context.token)
             try await profileStore.verifyContextActive(context)
             let allRuns = (afState.projects ?? []).flatMap { $0.runs ?? [] } + (afState.runs ?? [])
-            let actions = SurfaceMapper.actions(from: allRuns.first { $0.run == run })
+            let actions = RunActionMapper.map(allRuns.first { $0.run == run }?.actions ?? [])
 
             var diffFiles: [DiffFile] = []
             let snapshot: SnapshotSessionsDTO = try await apiClient.get(baseURL: context.profile.baseURL, path: "/api/snapshot", bearerToken: context.token)
@@ -155,18 +155,6 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
                 pullRequest: pullRequests.first { $0.run == run },
                 actions: actions
             )
-        }
-    }
-
-    public func performAction(project: String, run: String, action: RunAction) async throws -> ActionResult {
-        try await profileStore.executeIsolated { context in
-            let result: AfOperationResultDTO = try await apiClient.post(
-                baseURL: context.profile.baseURL,
-                path: "/api/af/act",
-                body: AfActRequestDTO(project: project, run: run, op: action.op, index: action.index),
-                bearerToken: context.token
-            )
-            return ActionResult(exitCode: result.code, stderr: result.stderr ?? "")
         }
     }
 

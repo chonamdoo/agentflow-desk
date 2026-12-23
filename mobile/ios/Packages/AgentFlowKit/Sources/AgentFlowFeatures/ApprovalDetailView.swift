@@ -277,8 +277,13 @@ public struct ApprovalDetailView: View {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(DangerButtonStyle())
-            .disabled(isWorking(phase) || readonlyBlocked || (approval.sessionTool == nil && estopActive))
+            .disabled(isWorking(phase) || readonlyBlocked || approval.runAction != nil || (approval.sessionTool == nil && estopActive))
             .accessibilityIdentifier("deny-open")
+            if approval.runAction != nil {
+                Text(UserFacingCopy.runApprovalHasNoReject)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            }
         }
     }
 

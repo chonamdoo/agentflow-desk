@@ -365,6 +365,12 @@ public struct InboxItemDTO: Decodable, Sendable {
     public let sessionId: String?
     public let requestId: String?
     public let createdAt: FlexibleTimestamp?
+    let resolution: JsonValue?
+
+    var runAction: RunActionTarget? {
+        let af = resolution?.objectValue?["af"]?.objectValue
+        return RunActionMapper.target(af?["body"]?.objectValue, action: af?["action"]?.objectValue)
+    }
 }
 
 public struct RuntimeApprovalResponseDTO: Encodable, Sendable {
@@ -802,7 +808,8 @@ enum DtoMapper {
             tainted: false,
             policyEpoch: 1,
             createdAt: createdAt,
-            expiresAt: createdAt.addingTimeInterval(3600)
+            expiresAt: createdAt.addingTimeInterval(3600),
+            runAction: dto.runAction
         )
     }
 
