@@ -22,19 +22,21 @@ test("saved MCP servers say they aren't connected to chats or bots", async ({ pa
     }
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/agents?tab=mcp&project=${project.id}`);
-    await page.getByTestId("agents-mcp-subtab-manual").click();
-    await expect(page.locator("[data-mcp]")).toHaveCount(saved.length);
     const note = page.getByTestId("mcp-saved-only");
-    await expect(note).toContainText("대화와 봇에는 자동으로 연결되지 않아요");
-    await expect(note).toContainText("마켓플레이스에서 설치한 서버는 따로 관리해요");
+    const showsSavedList = async () => {
+      await page.getByTestId("agents-mcp-subtab-manual").click();
+      await expect(page.locator("[data-mcp]")).toHaveCount(saved.length);
+      await expect(note).toContainText("대화와 봇에는 자동으로 연결되지 않아요");
+      await expect(note).toContainText("마켓플레이스에서 설치한 서버는 따로 관리해요");
+    };
+    await showsSavedList();
     await page.screenshot({ path: info.outputPath("wide.png"), animations: "disabled" });
     await page.setViewportSize({ width: 390, height: 844 });
     await note.scrollIntoViewIfNeeded();
     await expect(note).toBeInViewport();
     await page.screenshot({ path: info.outputPath("narrow.png"), animations: "disabled" });
     await page.reload();
-    await page.getByTestId("agents-mcp-subtab-manual").click();
-    await expect(page.locator("[data-mcp]")).toHaveCount(saved.length);
+    await showsSavedList();
     await page.getByTestId("agents-mcp-subtab-marketplace").click();
     await expect(note).toHaveCount(0);
   } finally {

@@ -64,9 +64,21 @@ describe("the note on saved MCP servers", () => {
       const note = (await screen.findByTestId("mcp-saved-only")).textContent;
       expect(note).toMatch(saved);
       expect(note).toMatch(market);
-      expect(document.body.textContent).not.toContain("give your agents extra tools");
     },
   );
+
+  it.each([
+    ["en", "Servers you add show up here."],
+    ["ko", "추가한 서버가 여기에 보여요."],
+  ] as const)("promises nothing more in %s when the list is empty", async (lang, text) => {
+    useLocaleStore.getState().setLanguage(lang);
+    const client = createMockClient();
+    vi.spyOn(client.agentConfig, "listMcp").mockResolvedValue({ servers: [] });
+    renderWithClient(<McpServers projectId="p-storefront" />, client);
+    expect(await screen.findByText(text)).toBeTruthy();
+    expect(screen.getByTestId("mcp-saved-only")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("give your agents extra tools");
+  });
 
   it("belongs to the saved list, not to the Marketplace", async () => {
     renderWithClient(<AgentsPage tab="mcp" projectId="p-storefront" />);
