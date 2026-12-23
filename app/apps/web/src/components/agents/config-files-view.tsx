@@ -13,15 +13,15 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
-import { PROVIDER_LABELS } from "./agent-config-labels";
+import { providerName } from "./agent-config-labels";
 import { CLI_GUIDES_KEY, CliGuides } from "./cli-guides";
 import { type ConfigFileEdit, ConfigFileEditor } from "./config-file-editor";
 import type { NewConfigKind } from "./config-templates";
 import { NewConfigFileDialog } from "./new-config-file-dialog";
 
-const PROVIDERS = AgentConfigProvider.options.map((id) => ({ id, label: PROVIDER_LABELS[id] }));
 const scopeOrder = { user: 0, project: 1, local: 2 };
 const scopeTone = { user: "text-chart-2", project: "text-primary", local: "text-chart-4" };
 const scopeLabel = { user: "user", project: "project", local: "local" };
@@ -125,6 +125,13 @@ export function ConfigFilesView({
     .sort((a, b) => scopeOrder[a.scope] - scopeOrder[b.scope] || a.path.localeCompare(b.path));
   const unifiedGroup = list.filter((f) => f.provider === "all" || isUnifiedInstructionsFile(f));
   const unifiedKeys = new Set(unifiedGroup.map(fileKey));
+  const providers = useSnapshotData((s) => s.providers, undefined) ?? [];
+  const providerIds = [
+    ...new Set([
+      ...(providers.length > 0 ? providers.map((p) => p.id) : AgentConfigProvider.options),
+      ...list.filter((f) => !unifiedKeys.has(fileKey(f))).map((f) => f.provider),
+    ]),
+  ];
   const current = selectOnClickOnly
     ? (list.find((f) => fileKey(f) === selectedKey) ?? null)
     : (list.find((f) => fileKey(f) === selectedKey) ??
@@ -198,13 +205,13 @@ export function ConfigFilesView({
               </div>
             </div>
           )}
-          {PROVIDERS.map((p) => {
-            const group = list.filter((f) => f.provider === p.id && !unifiedKeys.has(fileKey(f)));
+          {providerIds.map((id) => {
+            const group = list.filter((f) => f.provider === id && !unifiedKeys.has(fileKey(f)));
             if (group.length === 0) return null;
             return (
-              <div key={p.id} className="mb-4 last:mb-0">
+              <div key={id} className="mb-4 last:mb-0">
                 <div className="caps flex items-center gap-2 px-2 pb-1.5 text-3xs font-bold text-fg4">
-                  <ProviderMark provider={p.id} /> {p.label}
+                  <ProviderMark provider={id} /> {providerName(providers, id)}
                 </div>
                 <div className="lst">
                   {group.map((f) => (

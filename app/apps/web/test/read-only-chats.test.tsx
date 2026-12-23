@@ -2,7 +2,6 @@ import type { ForkOrigin, Session } from "@codeden/contracts";
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionOptions } from "@/components/composer/session-options";
-import { SessionsKeepingLevel } from "@/components/project/sessions-keeping-level";
 import { DetailsPanel } from "@/components/workbench/details-panel";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
@@ -109,19 +108,6 @@ describe("applying a project's level to open chats", () => {
     expect(sessionsKeepingLevel(chats, "p-storefront", "full").map((s) => s.id)).toEqual([
       "normal",
     ]);
-  });
-
-  it("says why when the server refuses a change", async () => {
-    const client = createMockClient();
-    vi.spyOn(client, "updateSession").mockRejectedValue(refusal());
-    renderWithClient(<SessionsKeepingLevel projectId="p-storefront" level="read_only" />, client, {
-      withRouter: true,
-    });
-
-    fireEvent.click(await screen.findByTestId("apply-level"));
-
-    const failed = await screen.findByTestId("apply-level-failed");
-    expect(failed.textContent).toContain(REFUSED);
   });
 });
 

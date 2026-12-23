@@ -456,6 +456,8 @@ export const enPages = {
   "composer.levelFullUnattended":
     "Runs everything without asking, even while nobody is watching. Use it only for work you trust.",
   "composer.levelFullImport": "Check the prompt before you switch it on.",
+  "composer.capLowers": "Lowered to {level} when it runs.",
+  "composer.capNote": "The limit is {level}. Change it in Settings, Autonomy.",
   "composer.noReadOnly": "This provider can't enforce read-only.",
   "composer.plan": "Plan",
   "composer.planMode": "Plan mode",
@@ -884,6 +886,8 @@ export const enPages = {
   "authRetry.account": "Check the sign-in status of the account linked to this conversation.",
   "authRetry.expired": "Your {provider} sign-in expired",
   "authRetry.hint": "Sign in again to continue. Your draft will stay here.",
+  "authRetry.noLogin":
+    "{provider} has no sign-in command here. Check its own settings, then send your message again.",
   "authRetry.details": "Error details",
   "authRetry.login": "Sign in again",
   "authRetry.ready": "Signed in again",
