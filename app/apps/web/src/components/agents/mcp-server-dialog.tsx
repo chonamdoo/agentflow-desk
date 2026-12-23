@@ -188,7 +188,7 @@ export function McpServerDialog({
                     resetTest();
                     setScope(nextScope);
                   }}
-                  options={SCOPES[provider] ?? USER_SCOPE}
+                  options={(Object.hasOwn(SCOPES, provider) && SCOPES[provider]) || USER_SCOPE}
                 />
               </div>
             )}

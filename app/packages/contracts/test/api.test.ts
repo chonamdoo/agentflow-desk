@@ -399,7 +399,7 @@ describe("api schemas", () => {
         args: ["auth", "login"],
       }).tool,
     ).toBe("opencode");
-    expect(LoginCommandResponse.safeParse({ tool: "rm", command: "rm", args: [] }).success).toBe(
+    expect(LoginCommandResponse.safeParse({ tool: "", command: "rm", args: [] }).success).toBe(
       false,
     );
     const info = roundTrip(ProviderInfo, {

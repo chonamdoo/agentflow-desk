@@ -487,7 +487,13 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
 
     getSetupStatus: (o) => get(`/setup/status${o?.refresh ? "?refresh=1" : ""}`, parseSetupStatus),
     loginCommand: (tool) =>
-      post(`/setup/login/${encodeURIComponent(tool)}`, {}, parseLoginCommandResponse),
+      post(`/setup/login/${encodeURIComponent(tool)}`, {}, (raw) => {
+        const login = parseLoginCommandResponse(raw);
+        if (login.tool !== tool) {
+          throw new Error(`Sign-in command is for "${login.tool}", not "${tool}"`);
+        }
+        return login;
+      }),
     refreshModels: (providerId) =>
       post(`/providers/${encodeURIComponent(providerId)}/refresh-models`, {}, (v) =>
         RefreshModelsResponse.parse(v),

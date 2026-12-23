@@ -14,25 +14,27 @@ import { SetupChecklist } from "@/components/setup/checklist";
 import { ProviderCliUpdatePanel } from "@/components/setup/provider-cli-update-panel";
 import { StudioSessionView } from "@/components/studios/studio-session-view";
 import { ErrorCard } from "@/components/thread/cards/simple-cards";
+import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { parseSetupStatus } from "@/lib/setup-compat";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 const REGISTRY = [
-  { id: "brand-new-cli", displayName: "Brand New CLI", officialLogin: true, readOnly: true },
-  { id: "claude", displayName: "Claude", officialLogin: true, readOnly: true },
-  { id: "codex", displayName: "Codex", officialLogin: true, readOnly: true },
-  { id: "agy", displayName: "Antigravity", officialLogin: true, readOnly: false },
-  { id: "local-llm", displayName: "Local LLM", officialLogin: false, readOnly: false },
+  { id: "brand-new-cli", displayName: "Brand New CLI", loginCommand: "login", readOnly: true },
+  { id: "claude", displayName: "Claude", loginCommand: "login", readOnly: true },
+  { id: "codex", displayName: "Codex", loginCommand: "login", readOnly: true },
+  { id: "agy", displayName: "Antigravity", loginCommand: "login", readOnly: false },
+  { id: "local-llm", displayName: "Local LLM", loginCommand: "", readOnly: false },
 ];
 const IDS = REGISTRY.map(({ id }) => id);
 
 const DESCRIPTORS: SnapshotProviderDescriptor[] = REGISTRY.map(
-  ({ id, displayName, officialLogin, readOnly }) => ({
+  ({ id, displayName, loginCommand, readOnly }) => ({
     id,
     displayName,
-    capabilities: { officialLogin, readOnly },
+    loginCommand,
+    capabilities: { readOnly },
   }),
 );
 
@@ -96,9 +98,9 @@ describe("screens follow the server's provider list", () => {
       [...IDS, "gh"].includes(row.dataset.check ?? ""),
     );
     expect(rows.map((row) => row.dataset.check)).toEqual([...IDS, "gh"]);
-    for (const { id, officialLogin } of REGISTRY) {
+    for (const { id, loginCommand } of REGISTRY) {
       const row = rows.find((r) => r.dataset.check === id);
-      expect(row?.textContent).toContain(officialLogin ? "subscription CLI" : "provider");
+      expect(row?.textContent).toContain(loginCommand ? "subscription CLI" : "provider");
     }
     expect(rows.at(-1)?.textContent).not.toContain("subscription CLI");
   });
@@ -106,22 +108,21 @@ describe("screens follow the server's provider list", () => {
   it("offers a CLI update for every installed registered provider", async () => {
     const client = await registryClient();
     const snapshot = await client.getSnapshot();
-    const available = { status: "available", reason: null } as const;
+    const available = { state: "available" };
     renderWithClient(<ProviderCliUpdatePanel />, {
       ...client,
       getSnapshot: async () => ({
         ...snapshot,
         runner: { ...snapshot.runner, providers: [] },
         capabilities: {
-          "providers.cli_update": available,
-          "providers.cli_auto_update": available,
+          schema: 1,
+          items: { "providers.cli_update": available, "providers.cli_auto_update": available },
         } as unknown as NonNullable<typeof snapshot.capabilities>,
       }),
     });
     for (const id of IDS) {
-      expect(await screen.findByTestId(`provider-cli-update-row-${id}`)).toHaveTextContent(
-        `${id} check CLI`,
-      );
+      const row = await screen.findByTestId(`provider-cli-update-row-${id}`);
+      expect(row.textContent).toContain(`${id} check CLI`);
     }
   });
 
@@ -271,6 +272,16 @@ describe("screens follow the server's provider list", () => {
     );
     expect(line?.notice).toContain("Brand New CLI, Claude, Codex");
     expect(line?.notice).not.toContain("Antigravity");
+  });
+
+  it.each(IDS)("takes only the sign-in command the server sent for %s", async (id) => {
+    const reply = { tool: id, command: `${id} login`, args: ["login"] };
+    const fetchMock = vi.fn(async () => Response.json(reply));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = createHttpClient("http://desk");
+    await expect(client.loginCommand(id)).resolves.toMatchObject(reply);
+    reply.tool = "rm";
+    await expect(client.loginCommand(id)).rejects.toThrow(`not "${id}"`);
   });
 
   it("offers the models the server lists in a studio session", () => {
