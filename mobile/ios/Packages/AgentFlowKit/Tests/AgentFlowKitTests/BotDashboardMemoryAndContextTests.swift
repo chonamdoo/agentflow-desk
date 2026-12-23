@@ -417,6 +417,28 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
     }
 
     @MainActor
+    func testAnyProviderSendsTheReadVersionAndShowsAConflictAgain() async throws {
+        for provider in ["claude", "codex", "agy", "local-llm"] {
+            let json = #"""
+            {"botId":"bot-1","state":"confirmed","provider":"\#(provider)","confirmedVersion":1,"decisionsVersion":"v-\#(provider)",
+             "decisionItems":[{"itemId":"d1","title":"배포 여부","status":"open","evidenceLinks":[]}]}
+            """#
+            let read = try JSONDecoder().decode(BotDashboardSnapshot.self, from: Data(json.utf8))
+            let shown = try XCTUnwrap(read.decisionItems.first)
+            let (vm, client) = await decisionScreen([shown])
+            await client.setDashboard(.success(read))
+            await client.refuseDecisions(decisionsConflict)
+
+            let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+            XCTAssertFalse(saved, provider)
+            XCTAssertEqual(vm.mutationError, BotDecisionConflict.shownAgain, provider)
+            let versions = await client.sentVersions
+            XCTAssertEqual(versions, ["v-\(provider)"])
+        }
+    }
+
+    @MainActor
     func testAListChangedBetweenReadingAndSavingIsShownAgainAndNotSentTwice() async {
         let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부")
         let added = BotDashboardDecisionItem(itemId: "d2", title: "그 순간 더해진 항목")
