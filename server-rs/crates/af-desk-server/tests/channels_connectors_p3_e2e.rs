@@ -2566,6 +2566,8 @@ async fn a_keystore_locked_after_the_vault_was_read_refuses_remembered_connector
         let (status, _, refused) = post(path, body).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
         assert_eq!(refused["error"]["code"], "vault_write_failed", "{refused}");
+        let message = refused["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("열쇠 보관함을 풀고"), "{refused}");
     }
     assert!(
         vault
