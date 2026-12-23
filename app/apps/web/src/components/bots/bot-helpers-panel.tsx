@@ -1,4 +1,9 @@
-import type { ProviderAccount, SnapshotProviderDescriptor } from "@codeden/contracts";
+import type {
+  BrowserDecisionModel,
+  ProviderAccountWithStatus,
+  SnapshotProviderDescriptor,
+} from "@codeden/contracts";
+import { isDirectApiHarness } from "@codeden/contracts/bots";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import { useState } from "react";
@@ -38,28 +43,62 @@ function canonicalId(descriptors: readonly SnapshotProviderDescriptor[], provide
   return descriptorOf(descriptors, provider)?.id ?? provider;
 }
 
-function isLive(account: ProviderAccount) {
+function isLive({ account, status }: ProviderAccountWithStatus) {
   return (
     account.enabled &&
     account.archivedAt === null &&
-    (account.authMode !== "api_key" || account.vaultSecretRef !== null)
+    status.authState !== "missing_key" &&
+    !isDirectApiHarness(account.providerKind)
   );
 }
 
 function hasLiveAccount(
   spec: HelperSpec,
-  accounts: readonly ProviderAccount[],
+  accounts: readonly ProviderAccountWithStatus[],
   descriptors: readonly SnapshotProviderDescriptor[],
   disabled: readonly string[],
 ) {
   const provider = canonicalId(descriptors, spec.harness);
   if (disabled.includes(provider)) return false;
   const own = accounts.filter(
-    (account) => canonicalId(descriptors, account.providerKind) === provider,
+    ({ account }) => canonicalId(descriptors, account.providerKind) === provider,
   );
   return spec.accountId
-    ? own.some((account) => account.id === spec.accountId && isLive(account))
+    ? own.some((entry) => entry.account.id === spec.accountId && isLive(entry))
     : own.length === 0 || own.some(isLive);
+}
+
+function modelsByAccount(
+  models: readonly BrowserDecisionModel[],
+  accounts: readonly ProviderAccountWithStatus[],
+  descriptors: readonly SnapshotProviderDescriptor[],
+  disabled: readonly string[],
+  defaultLabel: string,
+): BrowserDecisionModel[] {
+  const providerOf = (id: string) => canonicalId(descriptors, id);
+  const registered = new Set(accounts.map(({ account }) => account.id));
+  const managed = new Set(accounts.map(({ account }) => providerOf(account.providerKind)));
+  const listed = models.filter(
+    (option) => registered.has(option.accountId) || !managed.has(providerOf(option.provider)),
+  );
+  const added = accounts.flatMap((entry) => {
+    const { account } = entry;
+    const provider = providerOf(account.providerKind);
+    if (account.authMode === "subscription_cli" || !isLive(entry) || disabled.includes(provider))
+      return [];
+    const known = models
+      .filter((option) => providerOf(option.provider) === provider)
+      .map((option) => option.model);
+    const names = [...new Set([account.defaultModel ?? "", ...known])].filter(Boolean);
+    return (names.length > 0 ? names : [""]).map((model) => ({
+      provider,
+      accountId: account.id,
+      model,
+      label: `${account.label} · ${model || defaultLabel}`,
+      efforts: [],
+    }));
+  });
+  return [...listed, ...added];
 }
 
 export interface BotHelpersPanelProps {
@@ -142,10 +181,10 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
 
   const { config, corrupt } = helpers.data;
   const slots = config.subAgents.map((spec, at) => ({ id: `helper-${at}`, at, spec }));
-  const registered = accounts.data.accounts.map(({ account }) => account);
+  const registered = accounts.data.accounts;
   const noteOf = (spec: HelperSpec) =>
     [
-      registered.find((account) => account.id === spec.accountId)?.label,
+      registered.find(({ account }) => account.id === spec.accountId)?.account.label,
       spec.role,
       hasLiveAccount(spec, registered, descriptors, disabled)
         ? null
@@ -153,22 +192,18 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
     ]
       .filter(Boolean)
       .join(" · ");
-  const accountFor = ({ provider, accountId }: BotModelSelection) => {
-    const id = canonicalId(descriptors, provider);
-    const own = registered.filter(
-      (account) => canonicalId(descriptors, account.providerKind) === id,
+  const arrange = (models: readonly BrowserDecisionModel[]) =>
+    modelsByAccount(
+      models,
+      registered,
+      descriptors,
+      disabled,
+      t("bots.helpers.accountDefaultModel"),
     );
-    if (own.length === 0) return null;
-    return (
-      own.find((account) => account.id === accountId) ??
-      own.find((account) => isLive(account) && account.authMode !== "subscription_cli")
-    );
-  };
-  const accepts = (option: BotModelSelection) => accountFor(option) !== undefined;
-  const specOf = (option: BotModelSelection): HelperSpec => ({
-    harness: option.provider,
-    accountId: accountFor(option)?.id ?? null,
-    model: option.model,
+  const specOf = ({ provider, accountId, model }: BotModelSelection): HelperSpec => ({
+    harness: provider,
+    accountId: registered.some(({ account }) => account.id === accountId) ? accountId : null,
+    model: model || null,
   });
   const locked = readOnly || save.isPending;
   const update = (patch: Partial<HelperConfig>) => save.mutate({ ...config, ...patch });
@@ -232,7 +267,7 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
                       botId={botId}
                       defaultLabel={spec.model ?? spec.harness}
                       allowDefault={false}
-                      accepts={accepts}
+                      arrange={arrange}
                       value={selectionOf(spec)}
                       disabled={locked}
                       onChange={(next) => {
@@ -264,7 +299,7 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
                     botId={botId}
                     defaultLabel={t("bots.helpers.add")}
                     allowDefault={false}
-                    accepts={accepts}
+                    arrange={arrange}
                     value={null}
                     disabled={locked}
                     onChange={(next) => {
@@ -319,7 +354,7 @@ function AutoNote({
   disabled,
 }: {
   readonly config: HelperConfig;
-  readonly accounts: readonly ProviderAccount[];
+  readonly accounts: readonly ProviderAccountWithStatus[];
   readonly descriptors: readonly SnapshotProviderDescriptor[];
   readonly disabled: readonly string[];
 }) {
@@ -331,7 +366,7 @@ function AutoNote({
     return descriptor?.capabilities?.autoFallback === true && !disabled.includes(descriptor.id);
   };
   const ready = accounts.filter(
-    (account) => isLive(account) && splits(account.providerKind),
+    (entry) => isLive(entry) && splits(entry.account.providerKind),
   ).length;
   const chosen = config.subAgents.filter(
     (spec) => splits(spec.harness) && hasLiveAccount(spec, accounts, descriptors, disabled),

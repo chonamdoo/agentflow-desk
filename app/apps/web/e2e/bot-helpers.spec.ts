@@ -223,6 +223,44 @@ test("a helper chosen on the bot page takes part of the work until helpers are t
   expect((await savedHelpers(page, botId)).subAgents).toHaveLength(1);
 });
 
+test("an account with only an API key can be chosen although the server lists no models for it", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await page.goto(server.launchUrl);
+  await call(page, "POST", "/setup/complete", {});
+  await call(page, "PATCH", "/settings", { appearance: { language: "ko" } });
+  await call(page, "PUT", "/secrets/helper_key", { value: "not-a-real-key" });
+  const account = (id: string, label: string, vaultSecretRef: string) =>
+    call(page, "POST", "/provider-accounts", {
+      id,
+      providerKind: "codex",
+      label,
+      authMode: "api_key",
+      vaultSecretRef,
+    });
+  await account("helper-key-a", "회사 키", "vault:helper_key");
+  await account("helper-key-b", "개인 키", "vault:helper_key");
+  await account("helper-key-gone", "지운 키", "vault:never_saved");
+  const botId = await createBot(page, "keyed-bot", "Keyed Bot");
+  const { models } = await call(page, "GET", `/bots/${botId}/chat-models`);
+  expect(models.filter((m: { provider: string }) => m.provider === "codex")).toEqual([]);
+
+  const panel = await openHelpers(page, botId);
+  await panel.getByTestId("bot-helpers-mode").getByRole("button", { name: "직접 고르기" }).click();
+  await panel.getByTestId("bot-helpers-add").getByRole("button").click();
+  const menu = page.getByTestId("bot-model-picker-menu");
+  await expect(menu.getByRole("menuitem", { name: "회사 키 · 계정 기본 모델" })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: /지운 키/ })).toHaveCount(0);
+  await menu.getByRole("menuitem", { name: "개인 키 · 계정 기본 모델" }).click();
+  await expect(panel.getByRole("button", { name: "도우미 1 빼기" })).toBeVisible();
+  await expect(panel.getByText("개인 키")).toBeVisible();
+  await expect(panel.getByText(/일을 맡기지 않아요/)).toHaveCount(0);
+  const [helper] = (await savedHelpers(page, botId)).subAgents;
+  expect(helper).toMatchObject({ harness: "codex", accountId: "helper-key-b" });
+  expect(helper.model ?? null).toBeNull();
+});
+
 test("settings that cannot be read are reset from the same place the warning points to", async ({
   page,
 }) => {

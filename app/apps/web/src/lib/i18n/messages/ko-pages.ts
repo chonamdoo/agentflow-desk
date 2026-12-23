@@ -784,6 +784,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.helpers.off": "끄기",
   "bots.helpers.atOnce": "동시에",
   "bots.helpers.count": "{n}개",
+  "bots.helpers.accountDefaultModel": "계정 기본 모델",
   "bots.helpers.add": "도우미 고르기",
   "bots.helpers.remove": "도우미 {n} 빼기",
   "bots.helpers.manualEmpty": "도우미를 골라야 일을 나눠 맡겨요.",

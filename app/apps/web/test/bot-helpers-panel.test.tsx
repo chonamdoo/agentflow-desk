@@ -1,4 +1,4 @@
-import type { ProviderAccount, Snapshot } from "@codeden/contracts";
+import type { ProviderAccountWithStatus, Snapshot } from "@codeden/contracts";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotHelpersPanel } from "@/components/bots/bot-helpers-panel";
@@ -31,11 +31,11 @@ const json = (body: unknown, status = 200) =>
     headers: { "content-type": "application/json" },
   });
 
-function serveBot(config: unknown, status = "valid", refusal?: string) {
+function serveBot(config: unknown, status = "valid", refusal?: string, models: object = MODELS) {
   let bot = { subagentConfig: config, subagentConfigStatus: status };
   const saved: unknown[] = [];
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-    if (String(input).endsWith("/chat-models")) return json(MODELS);
+    if (String(input).endsWith("/chat-models")) return json(models);
     if (init?.method === "PATCH") {
       const { subagentConfig } = JSON.parse(String(init.body)) as { subagentConfig: unknown };
       saved.push(subagentConfig);
@@ -53,7 +53,10 @@ function serveBot(config: unknown, status = "valid", refusal?: string) {
 async function openPanel(
   enabled: readonly boolean[] = [true, true],
   readOnly = false,
-  { extra = [], disabled = [] }: { extra?: readonly object[]; disabled?: string[] } = {},
+  {
+    extra = [],
+    disabled = [],
+  }: { extra?: readonly { id: string; authState?: string }[]; disabled?: string[] } = {},
 ) {
   const base = createMockClient();
   const snapshot = await base.getSnapshot();
@@ -78,14 +81,15 @@ async function openPanel(
       archivedAt: null,
       authMode: "subscription_cli",
     },
+    status: { authState: "ready" },
   });
   const list = {
     accounts: [
       account("acct-1", "alpha", enabled[0] ?? false),
       account("acct-2", "beta", enabled[1] ?? false),
       account("acct-3", "gamma", true),
-      ...extra.map((account) => ({ account })),
-    ] as unknown as { account: ProviderAccount }[],
+      ...extra.map(({ authState = "ready", ...account }) => ({ account, status: { authState } })),
+    ] as unknown as ProviderAccountWithStatus[],
   };
   const client = {
     ...base,
@@ -207,30 +211,85 @@ describe("bot helpers", () => {
     expect(screen.queryByText(/off or removed/)).toBeNull();
   });
 
+  const keyed = (id: string, over: object = {}) => ({
+    id,
+    providerKind: "acme",
+    label: `Studio ${id}`,
+    enabled: true,
+    archivedAt: null,
+    authMode: "api_key",
+    vaultSecretRef: `vault:${id}`,
+    defaultModel: null,
+    ...over,
+  });
+  const NO_MODELS = { models: [] };
+  const optionNames = async (testId = "bot-helpers-add") => {
+    const row = await screen.findByTestId(testId);
+    fireEvent.keyDown(within(row).getAllByRole("button")[0] as HTMLElement, { key: "ArrowDown" });
+    const menu = await screen.findByTestId("bot-model-picker-menu");
+    await waitFor(() => expect(within(menu).queryByText("Loading models...")).toBeNull());
+    return within(menu)
+      .queryAllByRole("menuitem")
+      .map((item) => item.textContent);
+  };
+
   it.each([
-    ["an API key", "api_key", "vault:1"],
-    ["no login", "local_none", null],
-  ])("offers a provider whose only account uses %s", async (_, authMode, vaultSecretRef) => {
-    const saved = serveBot({ ...SAVED, subAgents: [] });
-    const own = {
-      id: "acct-acme",
-      providerKind: "acme",
-      label: "Studio",
-      enabled: true,
-      archivedAt: null,
-      authMode,
-      vaultSecretRef,
-    };
-    await openPanel([true, true], false, { extra: [own] });
-    const add = await screen.findByTestId("bot-helpers-add");
-    fireEvent.keyDown(within(add).getByRole("button"), { key: "ArrowDown" });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Local model" }));
+    ["an API key", "api_key"],
+    ["no login", "local_none"],
+  ])(
+    "offers an account with %s even when the server lists no models for it",
+    async (_, authMode) => {
+      const saved = serveBot({ ...SAVED, subAgents: [] }, "valid", undefined, NO_MODELS);
+      await openPanel([true, true], false, {
+        extra: [keyed("one", { authMode }), keyed("two", { authMode, defaultModel: "acme-2" })],
+      });
+      expect(await optionNames()).toEqual([
+        "Studio one · Account default model",
+        "Studio two · acme-2",
+      ]);
+      fireEvent.click(screen.getByRole("menuitem", { name: "Studio one · Account default model" }));
+      await waitFor(() => expect(saved).toHaveLength(1));
+      expect(saved[0]).toEqual({
+        ...SAVED,
+        subAgents: [{ harness: "acme", accountId: "one", model: null }],
+      });
+      expect(await screen.findByText("Studio one")).toBeTruthy();
+      expect(screen.queryByText(/off or removed/)).toBeNull();
+    },
+  );
+
+  it("keeps two accounts of one provider apart when only the model changes", async () => {
+    const saved = serveBot({
+      ...SAVED,
+      subAgents: [{ harness: "acme", accountId: "two", model: "acme-0" }],
+    });
+    await openPanel([true, true], false, { extra: [keyed("one"), keyed("two")] });
+    const names = await optionNames("bot-helpers-list");
+    expect(names).toContain("Studio one · acme-1");
+    expect(names).not.toContain("Local model");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Studio two · acme-1" }));
     await waitFor(() => expect(saved).toHaveLength(1));
     expect(saved[0]).toEqual({
       ...SAVED,
-      subAgents: [{ harness: "acme", accountId: "acct-acme", model: "acme-1" }],
+      subAgents: [{ harness: "acme", accountId: "two", model: "acme-1", effort: null }],
     });
-    expect(await screen.findByText("Studio")).toBeTruthy();
+  });
+
+  it.each([
+    ["whose key is gone", { authState: "missing_key" }],
+    ["that is off", { enabled: false }],
+    ["that only answers through a direct API", { providerKind: "openai-responses" }],
+  ])("does not offer an account %s", async (_, over) => {
+    const account = keyed("one", over);
+    serveBot(
+      { ...SAVED, subAgents: [{ harness: account.providerKind, accountId: "one", model: "m" }] },
+      "valid",
+      undefined,
+      NO_MODELS,
+    );
+    await openPanel([true, true], false, { extra: [account] });
+    expect(await screen.findByText(/off or removed/)).toBeTruthy();
+    expect(await optionNames()).toEqual([]);
   });
 
   it("says a saved helper whose provider is switched off gets no work", async () => {

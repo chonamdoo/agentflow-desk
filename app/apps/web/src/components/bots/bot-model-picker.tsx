@@ -40,7 +40,7 @@ export function BotModelPicker({
   botId,
   defaultLabel,
   allowDefault = true,
-  accepts,
+  arrange,
   value,
   disabled,
   onChange,
@@ -48,7 +48,7 @@ export function BotModelPicker({
   botId: string;
   defaultLabel: string;
   allowDefault?: boolean;
-  accepts?: (model: BotModelSelection) => boolean;
+  arrange?: (models: readonly BrowserDecisionModel[]) => readonly BrowserDecisionModel[];
   value: BotModelSelection | null;
   disabled: boolean;
   onChange: (next: BotModelSelection | null) => void;
@@ -131,8 +131,8 @@ export function BotModelPicker({
     : null;
   const models: readonly BrowserDecisionModel[] =
     !isLoading && !modelsQuery.isError && modelsQuery.data
-      ? accepts
-        ? modelsQuery.data.filter(accepts)
+      ? arrange
+        ? arrange(modelsQuery.data)
         : modelsQuery.data
       : [];
   const selectedKey = value ? tupleKey(value) : null;
@@ -247,7 +247,7 @@ export function BotModelPicker({
                   );
                   onChange({ provider, accountId, model });
                 }}
-                title={`${label} (${provider} · ${model})`}
+                title={`${label} (${[provider, model].filter(Boolean).join(" · ")})`}
                 className={selectedKey === key ? "font-medium" : undefined}
               >
                 <span className="min-w-0 flex-1 truncate">{displayLabel}</span>

@@ -789,6 +789,7 @@ export const enPages = {
   "bots.helpers.off": "Off",
   "bots.helpers.atOnce": "At once",
   "bots.helpers.count": "{n}",
+  "bots.helpers.accountDefaultModel": "Account default model",
   "bots.helpers.add": "Choose a helper",
   "bots.helpers.remove": "Remove helper {n}",
   "bots.helpers.manualEmpty": "Choose a helper to split work.",
