@@ -531,6 +531,9 @@ internal fun ProjectSessionScreen(
                     color = tokens.fg3,
                     modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
                 )
+                compactAction?.let { action ->
+                    Column(Modifier.padding(horizontal = AgentFlowSpacing.s4u).padding(bottom = AgentFlowSpacing.s3u)) { action() }
+                }
             }
         } else {
             var showAttachmentSheet by remember(state.sessionId) { mutableStateOf(false) }
