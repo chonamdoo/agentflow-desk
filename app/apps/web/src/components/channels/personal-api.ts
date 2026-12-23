@@ -134,7 +134,7 @@ export async function login(
   remember: boolean,
   open: (url: string) => void,
 ) {
-  const provider = `/connectors/personal-${service.kind}/oauth/`;
+  const provider = `/connectors/${encodeURIComponent(`personal-${service.kind}`)}/oauth/`;
   const start = await call(signal, `${provider}start`, PersonalLoginSchema, "POST", {
     kind: service.kind,
     personal: true,
