@@ -1512,6 +1512,134 @@ async fn b2_mobile_bot_write_mode_and_room_turns_stay_read_only_without_bypass()
 }
 
 #[tokio::test]
+async fn owner_cap_lowers_bot_and_room_turn_arguments() {
+    let fx = AutonomyPolicyFx::start().await;
+    let bots = [("bot-cap-claude", "claude"), ("bot-cap-codex", "codex")];
+
+    for (bot_id, harness) in bots {
+        let (st, created) = fx
+            .req(
+                Method::POST,
+                "/api/bots",
+                Some(json!({
+                    "botId": bot_id,
+                    "slug": bot_id,
+                    "displayName": bot_id,
+                    "role": "developer",
+                    "agentHarness": harness,
+                    "writeMode": "workspace_write",
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+        let (st, room) = fx
+            .req(
+                Method::POST,
+                "/api/rooms",
+                Some(json!({
+                    "roomId": format!("room-{bot_id}"),
+                    "name": format!("Room {bot_id}"),
+                    "mode": "pipeline",
+                    "members": [bot_id],
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{room}");
+    }
+
+    let cases = [
+        ("full", "full", true),
+        ("auto", "full", true),
+        ("full", "read_only", true),
+        ("supervised", "full", false),
+        ("read_only", "full", false),
+    ];
+    for (round, (owner_cap, unattended_cap, writable)) in cases.into_iter().enumerate() {
+        let (st, patched) = fx
+            .req(
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({
+                    "autonomy": { "ownerCap": owner_cap, "unattendedCap": unattended_cap }
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+
+        for (bot_id, harness) in bots {
+            let before_direct = fx.invocation_lines().len();
+            let (st, sent) = fx
+                .req(
+                    Method::POST,
+                    &format!("/api/bots/{bot_id}/messages"),
+                    Some(json!({ "content": format!("CAP_DIRECT_{round}_{harness}") })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::CREATED, "{sent}");
+            let mid = sent["assistantMessage"]["messageId"].as_str().expect("mid");
+            fx.wait_bot_message(bot_id, mid).await;
+            assert_bot_write_arguments(
+                &fx.invocation_lines()[before_direct..],
+                harness,
+                writable,
+                &format!("direct ownerCap={owner_cap} unattendedCap={unattended_cap}"),
+            );
+
+            let before_room = fx.invocation_lines().len();
+            let room_id = format!("room-{bot_id}");
+            let (st, posted) = fx
+                .req(
+                    Method::POST,
+                    &format!("/api/rooms/{room_id}/messages"),
+                    Some(json!({ "content": format!("@{bot_id} CAP_ROOM_{round}_{harness}") })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{posted}");
+            fx.wait_room_idle(&room_id, (round + 1) * 2).await;
+            assert_bot_write_arguments(
+                &fx.invocation_lines()[before_room..],
+                harness,
+                writable,
+                &format!("room ownerCap={owner_cap} unattendedCap={unattended_cap}"),
+            );
+        }
+    }
+
+    fx.shutdown().await;
+}
+
+fn assert_bot_write_arguments(lines: &[String], harness: &str, writable: bool, case: &str) {
+    let write_marker = match harness {
+        "claude" => "Edit,Write",
+        "codex" => "sandbox_mode=\"workspace-write\"",
+        other => panic!("unexpected harness {other}"),
+    };
+    for line in lines {
+        assert!(
+            !line.contains("--dangerously-skip-permissions")
+                && !line.contains("--dangerously-bypass-approvals-and-sandbox"),
+            "{case} {harness}: bot turn must never bypass permissions: {line}"
+        );
+        assert!(
+            writable || !line.contains(write_marker),
+            "{case} {harness}: capped turn must not carry write arguments: {line}"
+        );
+    }
+    let turn = lines.last().expect("provider invocation");
+    assert_eq!(
+        turn.contains(write_marker),
+        writable,
+        "{case} {harness}: write arguments must follow the owner cap: {turn}"
+    );
+    if harness == "codex" && !writable {
+        assert!(
+            turn.contains("--sandbox read-only"),
+            "{case} codex: capped turn must run in the read-only sandbox: {turn}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn m4_queued_turn_provenance_persists_in_db_and_narrows_when_missing() {
     let fx = AutonomyPolicyFx::start().await;
     let db = fx.db();
