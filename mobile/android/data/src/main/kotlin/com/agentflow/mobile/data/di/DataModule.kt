@@ -19,6 +19,7 @@ import com.agentflow.mobile.data.repository.BotOperationsRepositoryImpl
 import com.agentflow.mobile.data.repository.DeviceRepositoryImpl
 import com.agentflow.mobile.data.repository.EvidenceImageRepositoryImpl
 import com.agentflow.mobile.data.repository.GenUiRepositoryImpl
+import com.agentflow.mobile.data.repository.EmptyProjectRepositoryImpl
 import com.agentflow.mobile.data.repository.HealthStudioRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
 import com.agentflow.mobile.data.repository.PushRegistrationRepositoryImpl
@@ -56,6 +57,7 @@ import com.agentflow.mobile.domain.repository.BotOperationsRepository
 import com.agentflow.mobile.domain.repository.DeviceRepository
 import com.agentflow.mobile.domain.repository.EvidenceImageRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
+import com.agentflow.mobile.domain.repository.EmptyProjectRepository
 import com.agentflow.mobile.domain.repository.HealthStudioRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.PushRegistrationRepository
@@ -249,4 +251,8 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindAfParityRepository(impl: AfParityRepositoryImpl): AfParityRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindEmptyProjectRepository(impl: EmptyProjectRepositoryImpl): EmptyProjectRepository
 }

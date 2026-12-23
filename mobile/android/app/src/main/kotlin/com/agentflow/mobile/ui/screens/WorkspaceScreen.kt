@@ -58,6 +58,7 @@ import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
+import com.agentflow.mobile.viewmodel.EmptyProjectViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -97,6 +98,7 @@ internal fun WorkspaceScreen(
     onAllWork: () -> Unit,
     selectedNewChatAccounts: Map<AccountFailoverProvider, String> = emptyMap(),
     onAddProjectAf: (suspend (String) -> Result<String>)? = null,
+    emptyProject: EmptyProjectViewModel? = null,
 ) {
     val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
@@ -105,7 +107,7 @@ internal fun WorkspaceScreen(
     var filter by rememberSaveable { mutableStateOf(ProjectList.ALL) }
     var query by rememberSaveable { mutableStateOf("") }
     var pins by remember(host.id) { mutableStateOf(workspace.pins(host)) }
-    var form by remember { mutableStateOf<ProjectForm?>(null) }
+    var form by remember { mutableStateOf(ProjectForm.ADD.takeIf { emptyProject?.state?.needsAttention == true }) }
     var target by remember { mutableStateOf<ProjectSessionSummary?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -149,6 +151,14 @@ internal fun WorkspaceScreen(
             }
         }
     }
+    EmptyProjectCreated(emptyProject) { id ->
+        show(null)
+        revision++
+        onRefresh()
+        query = ""
+        filter = ProjectList.ALL
+        open(id)
+    }
     fun back() {
         if (selected == null) onBack() else open(null)
     }
@@ -190,6 +200,7 @@ internal fun WorkspaceScreen(
                                 TextButton({ show(ProjectForm.ADD) }, enabled = writable && !busy) { Text("프로젝트 추가") }
                                 TextButton(onAllWork) { Text("전체 작업 · PR") }
                             }
+                            AddProjectBlockedReason(addProjectBlockedReason(online, writable))
                         }
                         if (!online) TextButton(onRefresh) { Text("연결 오류 · 다시 시도") }
                         SectionLabel("프로젝트 ${projects.size}개", Modifier.padding(vertical = AgentFlowSpacing.s2u))
@@ -372,9 +383,18 @@ internal fun WorkspaceScreen(
                 error,
                 onModels,
                 loadVision = { workspace.vision(host, it) },
-                onClose = { show(null) },
+                onClose = { emptyProject?.close(); show(null) },
                 submit = ::apply,
                 selectedNewChatAccounts = if (writable) selectedNewChatAccounts else emptyMap(),
+                emptyProject = emptyProject,
+                blockedReason = addProjectBlockedReason(online, writable),
+                onCheckList = { name ->
+                    emptyProject?.close()
+                    show(null)
+                    query = name
+                    filter = ProjectList.ALL
+                    onRefresh()
+                },
             )
         }
     }

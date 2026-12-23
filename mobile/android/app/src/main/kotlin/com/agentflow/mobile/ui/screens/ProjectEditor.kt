@@ -24,6 +24,7 @@ import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.ui.components.ChatModelPicker
+import com.agentflow.mobile.viewmodel.EmptyProjectViewModel
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 
 @Composable
@@ -39,6 +40,9 @@ internal fun ProjectEditor(
     onClose: () -> Unit,
     submit: (WorkspaceEdit) -> Unit,
     selectedNewChatAccounts: Map<AccountFailoverProvider, String> = emptyMap(),
+    emptyProject: EmptyProjectViewModel? = null,
+    blockedReason: String? = null,
+    onCheckList: (String) -> Unit = {},
 ) {
     val id = project?.projectId.orEmpty()
     var input by remember {
@@ -61,6 +65,12 @@ internal fun ProjectEditor(
             loadVision(id).onSuccess { input = it; loaded = true }.onFailure { failure = it.message }
         }
     }
+    var method by remember {
+        mutableStateOf(if (emptyProject?.state?.needsAttention == true) AddProjectMethod.BLANK else AddProjectMethod.FOLDER)
+    }
+    val adding = emptyProject.takeIf { form == ProjectForm.ADD }
+    val blank = adding.takeIf { method == AddProjectMethod.BLANK }
+    val waiting = busy || adding?.state?.busy == true
     val valid = when (form) {
         ProjectForm.ADD -> input.isNotBlank() && path.trim().startsWith('/')
         ProjectForm.NAME, ProjectForm.RENAME, ProjectForm.START -> input.isNotBlank()
@@ -70,12 +80,13 @@ internal fun ProjectEditor(
     }
     AlertDialog(
         modifier = Modifier.imePadding(),
-        onDismissRequest = { if (!busy) onClose() },
+        onDismissRequest = { if (!waiting) onClose() },
         title = { Text(form.label) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
                 if (form != ProjectForm.ADD) Text(project?.name.orEmpty())
-                when (form) {
+                if (adding != null) AddProjectMethods(method, !waiting, blockedReason) { method = it }
+                if (blank != null) EmptyProjectFields(blank.state, blank::edit, onCheckList) else when (form) {
                     ProjectForm.ARCHIVE -> Text("${session?.title} 대화를 보관하면 실행 중인 작업은 중지되고 작업 폴더가 정리될 수 있습니다.")
                     ProjectForm.RESTORE -> Text("${session?.title} 대화를 활성 목록으로 옮깁니다.")
                     ProjectForm.DISCONNECT -> Text("이 프로젝트의 GitHub 연결을 끊습니다.")
@@ -114,11 +125,11 @@ internal fun ProjectEditor(
                         }
                     }
                 }
-                error?.let { Text(it) }
+                if (blank == null) error?.let { Text(it) }
             }
         },
         confirmButton = {
-            if (writable) TextButton(
+            if (blank != null) EmptyProjectSubmit(blank.state, writable, blank::create) else if (writable) TextButton(
                 enabled = valid && !busy,
                 onClick = {
                     submit(when (form) {
@@ -159,6 +170,6 @@ internal fun ProjectEditor(
                 else -> "저장"
             }) }
         },
-        dismissButton = { TextButton(onClose, enabled = !busy) { Text(if (writable) "취소" else "닫기") } },
+        dismissButton = { TextButton(onClose, enabled = !waiting) { Text(if (writable) "취소" else "닫기") } },
     )
 }

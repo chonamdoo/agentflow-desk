@@ -103,6 +103,7 @@ import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.BriefingViewModel
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
 import com.agentflow.mobile.viewmodel.DevicesViewModel
+import com.agentflow.mobile.viewmodel.EmptyProjectViewModel
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import com.agentflow.mobile.viewmodel.GlobalHaltViewModel
 import com.agentflow.mobile.viewmodel.HealthStudioViewModel
@@ -172,6 +173,7 @@ fun AgentFlowAppShell(
     val botParityViewModel: BotParityViewModel = hiltViewModel()
     val sessionParityViewModel: SessionParityViewModel = hiltViewModel()
     val afParityViewModel: AfParityViewModel = hiltViewModel()
+    val emptyProjectViewModel: EmptyProjectViewModel = hiltViewModel()
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
 
@@ -776,6 +778,7 @@ fun AgentFlowAppShell(
                         }
                         LaunchedEffect(activeHost) {
                             afParityViewModel.bind(activeHost)
+                            emptyProjectViewModel.bind(activeHost)
                         }
                         WorkspaceScreen(
                             onOpenDrawer = { drawer = it },
@@ -805,6 +808,7 @@ fun AgentFlowAppShell(
                                 emptyMap()
                             },
                             onAddProjectAf = afParityViewModel::addProjectAwait,
+                            emptyProject = emptyProjectViewModel,
                         )
                     }
                 }
