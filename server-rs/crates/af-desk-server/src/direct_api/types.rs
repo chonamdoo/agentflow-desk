@@ -17,6 +17,12 @@ pub enum DirectApiRuntime {
 }
 
 impl DirectApiRuntime {
+    pub(crate) const ALL: [Self; 3] = [
+        Self::AnthropicMessages,
+        Self::OpenaiResponses,
+        Self::GoogleGenerateContent,
+    ];
+
     pub(crate) fn from_harness(raw: &str) -> Option<Self> {
         match af_desk_db::direct_api_binding::canonical_direct_api_harness(raw)? {
             "anthropic-messages" => Some(Self::AnthropicMessages),
