@@ -19,7 +19,8 @@ try {
         const screen = frame;
         const add = screen.getByRole("button", {name:"프로젝트 추가", exact:true}).first();
         await add.click();
-        const input = screen.locator("#projectName,#pname").first();
+        await screen.locator('[data-add="kind:blank"]').click();
+        const input = screen.locator('[data-add-field="name"]');
         await input.fill(name);
         await input.press("Enter");
         const row = screen.locator(".scroll .row").filter({ hasText: name }).first();
@@ -62,7 +63,7 @@ try {
   project.setDefaultTimeout(5000);
   const frame = await preview(project, "Web", "light", "project-flow");
   await frame.getByRole("button", {name:"프로젝트 추가", exact:true}).click();
-  await project.frameLocator("#viewport iframe").first().locator("#pname").waitFor();
+  await project.frameLocator("#viewport iframe").first().locator("[data-add-field]").waitFor();
   assert.deepEqual(errors, []);
   console.log(samples, "project additions and standalone navigation passed");
 } finally {
