@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use crate::features::af_cli::cli::{
 };
 use crate::features::read_api::registry::Registry;
 use crate::orchestration::pm_work::{READ_BOARD_MAX_AGE, holds_work_tasks};
-use crate::orchestration::pm_work_view::WorkSnapshot;
+use crate::orchestration::pm_work_view::{RunFacts, WorkSnapshot};
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_wave0::json_response_opts;
 
@@ -290,6 +291,24 @@ pub(crate) async fn stop_before_archive(
         }
     })
     .await
+}
+
+pub(crate) async fn run_facts_for_delete(
+    session_id: &str,
+    ctx: &Batch3Context<'_>,
+) -> Result<HashMap<String, RunFacts>, DbError> {
+    let id = session_id.to_string();
+    let parent = run_db(ctx.db, move |db: &DeskDb| {
+        Ok(db
+            .pm_work_task_for_session(&id)?
+            .map_or(id, |task| task.parent_session_id))
+    })
+    .await?;
+    match load_snapshot(ctx, &parent, Duration::ZERO).await {
+        Ok(Some(snapshot)) => Ok(snapshot.runs),
+        Ok(None) | Err(DbError::NotFound { .. }) => Ok(HashMap::new()),
+        Err(err) => Err(err),
+    }
 }
 
 pub(crate) async fn stop_before_fresh_start(
