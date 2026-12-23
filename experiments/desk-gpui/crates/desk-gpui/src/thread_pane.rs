@@ -10,6 +10,8 @@ pub mod session_tool_approvals;
 pub mod slash_commands;
 #[path = "turn_diff.rs"]
 mod turn_diff;
+#[path = "waiting_messages.rs"]
+pub mod waiting_messages;
 use crate::theme::{border, component_size, dim};
 use crate::ui_components::{
     render_fill_column_clip, render_note_panel, render_ui_title_semibold, render_wrap_row_between,
@@ -2011,6 +2013,7 @@ pub struct ThreadPane {
     working_last_user_item_id: Option<String>,
     working_last_prompt: Option<gpui::SharedString>,
     working_last_attachments: Vec<ComposerAttachment>,
+    waiting_sends: waiting_messages::WaitingSends,
     working_progress: ThreadTurnProgressTracker,
     pub(crate) awaiting_turn_confirmation: bool,
     pub(crate) working_was_active: bool,
@@ -2225,6 +2228,7 @@ impl ThreadPane {
             working_last_user_item_id: None,
             working_last_prompt: None,
             working_last_attachments: Vec::new(),
+            waiting_sends: waiting_messages::WaitingSends::default(),
             working_progress: ThreadTurnProgressTracker::default(),
             awaiting_turn_confirmation: false,
             working_was_active: false,
@@ -4448,8 +4452,13 @@ impl ThreadPane {
 
     fn release_working_attachments(&mut self) {
         let released = std::mem::take(&mut self.working_last_attachments);
-        for att in &released {
+        self.release_attachments(&released);
+    }
+
+    fn release_attachments(&mut self, released: &[ComposerAttachment]) {
+        for att in released {
             let referenced = self.pending_attachments.iter().any(|k| k.path == att.path)
+                || self.waiting_sends.holds(&att.path)
                 || self
                     .saved_inputs
                     .values()
@@ -4476,6 +4485,8 @@ impl ThreadPane {
         self.working_stopped_by_user = false;
         self.working_last_user_item_id = None;
         self.working_last_prompt = None;
+        let waiting = self.waiting_sends.clear();
+        self.release_attachments(&waiting);
         self.release_working_attachments();
         self.working_progress.reset();
         self.awaiting_turn_confirmation = false;
@@ -4647,9 +4658,7 @@ impl ThreadPane {
         self.working_progress.finish_turn();
         self.working_tick_gen = self.working_tick_gen.wrapping_add(1);
         self.working_tick_task = None;
-        if was_sending && !can_interrupt_session(&self.session_status) {
-            self.pending_stop_after_send = true;
-        }
+        self.pending_stop_after_send = was_sending;
         self.trigger_stop_or_interrupt(was_active);
         cx.notify();
     }
@@ -4673,18 +4682,20 @@ impl ThreadPane {
         }
         let trimmed = raw_text.trim();
         let echoes_local = self.working_last_user_item_id.is_none()
-            && self
-                .working_last_prompt
-                .as_ref()
-                .map(|s| s.as_ref())
-                .unwrap_or("")
-                .trim()
-                == trimmed;
+            && waiting_messages::same_prompt(
+                self.working_last_prompt
+                    .as_ref()
+                    .map_or("", |text| text.as_ref()),
+                trimmed,
+            );
         self.working_last_user_item_id = Some(item_id);
         if !echoes_local {
             self.working_last_prompt =
                 (!trimmed.is_empty()).then(|| gpui::SharedString::new(trimmed));
+            let passed = self.waiting_sends.skip_to(trimmed);
+            self.release_attachments(&passed);
             self.release_working_attachments();
+            self.working_last_attachments = self.waiting_sends.start(trimmed);
         }
     }
 
@@ -4700,7 +4711,7 @@ impl ThreadPane {
                 self.items
                     .iter()
                     .rev()
-                    .find(|item| item.role_kind == ThreadRoleKind::User)
+                    .find(|item| waiting_messages::is_delivered_prompt(item))
                     .map(|item| item.body.trim())
                     .filter(|s| !s.is_empty())
                     .map(gpui::SharedString::new)
@@ -4825,6 +4836,9 @@ impl ThreadPane {
             })
             .flatten()
             .unwrap_or_default();
+        if failed {
+            self.waiting_sends.forget(id);
+        }
         let active = self.outbox.finish(id, result.err());
         if !failed && !completed_files.is_empty() {
             for att in &completed_files {
@@ -4832,7 +4846,8 @@ impl ThreadPane {
                     .working_last_attachments
                     .iter()
                     .chain(self.pending_attachments.iter())
-                    .any(|kept| kept.path == att.path);
+                    .any(|kept| kept.path == att.path)
+                    || self.waiting_sends.holds(&att.path);
                 if !still_referenced {
                     cleanup_clipboard_temp_attachment(&att.path);
                 }
@@ -4853,8 +4868,11 @@ impl ThreadPane {
         }
         if let Some(intent) = &active {
             if failed {
+                self.pending_stop_after_send = false;
                 detach_restored_files(&mut self.working_last_attachments, &intent.content.files);
-                self.reset_working_tracking();
+                if !self.answer_underway() {
+                    self.reset_working_tracking();
+                }
                 self.apply_a2ui_send_outcome(true, intent.content.text.as_ref());
             } else {
                 self.apply_a2ui_send_outcome(false, intent.content.text.as_ref());
@@ -4972,6 +4990,16 @@ impl ThreadPane {
                 );
             }
         }
+        let next_prompt_began = was_same_session
+            && waiting_messages::next_prompt_began(
+                &self.items,
+                &items,
+                self.working_last_user_item_id.is_none(),
+            );
+        if was_same_session {
+            let cancelled = self.waiting_sends.drop_cancelled(&self.items, &items);
+            self.release_attachments(&cancelled);
+        }
         self.displayed_session_id = Some(sid);
         self.items = items;
         if self.working_last_prompt.is_none()
@@ -4981,7 +5009,7 @@ impl ThreadPane {
                 .items
                 .iter()
                 .rev()
-                .find(|it| it.role_kind == ThreadRoleKind::User)
+                .find(|it| waiting_messages::is_delivered_prompt(it))
         {
             let trimmed = last_user.body.trim();
             if !trimmed.is_empty() {
@@ -4991,7 +5019,10 @@ impl ThreadPane {
         self.awaiting_turn_confirmation = false;
         let now = Instant::now();
         if self.is_turn_active() {
-            if self.working_started_at.is_none() {
+            if next_prompt_began {
+                self.working_progress.begin_turn();
+            }
+            if next_prompt_began || self.working_started_at.is_none() {
                 self.working_started_at = Some(now);
             }
             if items_changed || self.working_last_activity_at.is_none() {
@@ -5498,7 +5529,7 @@ impl ThreadPane {
             cx.notify();
             return;
         }
-        if can_interrupt_session(&self.session_status) || !self.can_send() {
+        if !self.can_send() {
             return;
         }
         let draft_text = self.composer.text().to_string();
@@ -5576,9 +5607,20 @@ impl ThreadPane {
         true
     }
 
+    fn answer_underway(&self) -> bool {
+        self.awaiting_turn_confirmation || can_interrupt_session(&self.session_status)
+    }
+
     fn dispatch_send(&mut self, intent: Arc<SendIntent>, cx: &mut Context<Self>) {
-        let now = Instant::now();
         self.error_message = None;
+        if self.answer_underway() {
+            self.waiting_sends.add(&intent);
+            self.snap_to_bottom();
+            (self.on_send)(intent);
+            cx.notify();
+            return;
+        }
+        let now = Instant::now();
         self.working_started_at = Some(now);
         self.working_last_activity_at = Some(now);
         self.working_final_elapsed_ms = None;
@@ -7421,11 +7463,10 @@ impl Render for ThreadPane {
         let can_send = self.can_send();
         let has_draft =
             !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty();
-        let turn_active = self.is_turn_active();
         let lookup = is_workflow_lookup(self.composer.text())
             || parse_side_chat_draft(self.composer.text()).is_some()
             || (is_compact_draft(self.composer.text()) && self.session_id.is_some());
-        let send_enabled = lookup || (!turn_active && can_send && has_draft);
+        let send_enabled = lookup || (can_send && has_draft && !self.sending());
         let show_jump =
             item_count > 0 && !self.is_search_filtering() && !self.is_following_latest();
         let selected_detail = self
@@ -7891,7 +7932,7 @@ impl Render for ThreadPane {
                                 });
                                 let has_later_user_message = item.as_ref().is_some_and(|_| {
                                     pane.items.get(orig_ix + 1..).is_some_and(|rest| {
-                                        rest.iter().any(|it| it.role_kind == ThreadRoleKind::User)
+                                        rest.iter().any(waiting_messages::is_delivered_prompt)
                                     })
                                 });
                                 let is_latest_assistant = item.as_ref().is_some_and(|it| {
@@ -8367,14 +8408,15 @@ impl Render for ThreadPane {
                 });
             composer_card = composer_card.child(notices);
         }
-        root = root.when(turn_active && has_draft, |section| {
+        let queues = self.answer_underway() && !self.sending();
+        root = root.when(queues && can_send && has_draft && !lookup, |section| {
             section.child(
                 div()
                     .px(px(space::S3_5U))
                     .pt(px(space::S2U))
                     .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
-                    .child("응답이 끝나면 보낼 수 있습니다."),
+                    .child(waiting_messages::QUEUE_HINT),
             )
         });
         let composer_card = composer_card
@@ -10996,7 +11038,7 @@ pub(crate) fn build_thread_working_card_data(
 
     let last_user_ix = items
         .iter()
-        .rposition(|item| item.role_kind == ThreadRoleKind::User);
+        .rposition(waiting_messages::is_delivered_prompt);
     let turn_items = match last_user_ix {
         Some(ix) => &items[ix + 1..],
         None => items,

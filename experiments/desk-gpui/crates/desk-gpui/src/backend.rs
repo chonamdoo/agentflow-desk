@@ -3163,6 +3163,9 @@ impl BackendController {
                         let Item::UserMessage(u) = &rec.item else {
                             return None;
                         };
+                        if !crate::thread_pane::waiting_messages::was_delivered(rec, &snap.turns) {
+                            return None;
+                        }
                         let id = rec.item.id().unwrap_or("item").to_string();
                         Some((id, sanitize_user_prompt(&u.input.text)))
                     });
@@ -13624,12 +13627,16 @@ fn item_to_view(
                 (true, false) => attach_labels.join(" · "),
                 (false, false) => format!("{text_body}\n{}", attach_labels.join(" · ")),
             };
+            let badge = crate::thread_pane::waiting_messages::prompt_badge(rec, turn);
             Some(ThreadItemView {
                 id,
-                badge: "나".to_string(),
+                badge: badge.to_string(),
                 role_kind: ThreadRoleKind::User,
                 body,
-                meta: thread_timestamp(&rec.created_at, Some(dated_user_days)),
+                meta: crate::thread_pane::waiting_messages::prompt_meta(
+                    badge,
+                    thread_timestamp(&rec.created_at, Some(dated_user_days)),
+                ),
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
