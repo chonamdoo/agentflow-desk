@@ -386,6 +386,7 @@ data class InboxItemDto(
     val kind: String = "approval",
     val status: String = "open",
     val notify: String = "needs_you",
+    val priority: String = "normal",
     val title: String = "",
     val body: String? = null,
     val projectId: String? = null,

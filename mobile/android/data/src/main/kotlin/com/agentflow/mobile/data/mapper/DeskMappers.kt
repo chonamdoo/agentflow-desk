@@ -935,6 +935,7 @@ object DeskMappers {
             isError = dto.notify == "failure" || dto.kind in errorKinds,
             cardState = state,
             sessionId = dto.sessionId,
+            needsYou = dto.status == "open" && inboxWaitsOnYou(dto),
         )
     }
 

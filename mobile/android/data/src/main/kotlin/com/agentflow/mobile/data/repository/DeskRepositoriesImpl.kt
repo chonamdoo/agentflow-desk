@@ -18,6 +18,7 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.HostSessionKey
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.TextFidelity
+import com.agentflow.mobile.core.model.ToolApprovalWait
 import com.agentflow.mobile.core.model.toSessionKey
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.ApiErrorDetailDto
@@ -31,6 +32,7 @@ import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.data.mapper.ParallelReviewMapper
 import com.agentflow.mobile.data.mapper.mapProviderDirectory
+import com.agentflow.mobile.data.mapper.toolApprovalWaits
 import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
 import com.agentflow.mobile.domain.approval.ApprovalFeedStateStore
 import com.agentflow.mobile.domain.repository.ApprovalRepository
@@ -219,6 +221,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     providersWithoutReadOnly = snapBody.runner?.providers.orEmpty()
                         .filter { it.capabilities?.readOnly == false }
                         .mapTo(mutableSetOf()) { it.id.trim().lowercase() },
+                    toolApprovalWaits = readToolApprovalWaits(),
                 ),
             )
         } catch (ce: CancellationException) {
@@ -229,6 +232,14 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
             }
             Result.failure(t)
         }
+    }
+
+    private suspend fun readToolApprovalWaits(): List<ToolApprovalWait> = try {
+        toolApprovalWaits(apiService.getToolApprovals("pending").takeIf { it.isSuccessful }?.body())
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (_: Exception) {
+        emptyList()
     }
 
     private fun fetchFailureFeedState(error: Throwable): ApprovalFeedState.Error = when (error) {

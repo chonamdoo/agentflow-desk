@@ -185,6 +185,13 @@ internal fun WorkspaceScreen(
             ProjectList.PINNED -> matched.filter { (p, sessions) -> p.pinned || sessions.any { it.sessionId in pins } }
         }
     }
+    val groups = remember(snapshot.projects, snapshot.notifications, snapshot.toolApprovalWaits, query, start) {
+        if (start == ProjectStart.LIST) {
+            conversationGroups(snapshot.projects, snapshot.notifications, query, snapshot.toolApprovalWaits)
+        } else {
+            emptyMap()
+        }
+    }
     Box(modifier.fillMaxSize()) {
         Row(Modifier.fillMaxSize()) {
             if (splitProjects || selected == null) {
@@ -213,8 +220,9 @@ internal fun WorkspaceScreen(
                             }
                         }
                         if (!online) TextButton(onRefresh) { Text("연결 오류 · 다시 시도") }
-                        SectionLabel("프로젝트 ${projects.size}개", Modifier.padding(vertical = AgentFlowSpacing.s2u))
                     }
+                    conversationGroupItems(groups) { onSession(it.session.sessionId, it.project.name) }
+                    item { SectionLabel("프로젝트 ${projects.size}개", Modifier.padding(vertical = AgentFlowSpacing.s2u)) }
                     if (projects.isEmpty()) item { Text(if (snapshot.projects.isEmpty()) "등록된 프로젝트가 없습니다" else "검색 결과가 없습니다") }
                     itemsIndexed(projects, key = { _, entry -> entry.first.projectId }) { index, (p, sessions) ->
                         NavigationGroupRow(
