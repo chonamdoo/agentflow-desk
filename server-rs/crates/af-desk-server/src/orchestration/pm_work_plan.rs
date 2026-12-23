@@ -254,6 +254,7 @@ mod tests {
                 depends_on: depends_on.iter().map(ToString::to_string).collect(),
                 ..PmWorkFields::default()
             },
+            composition: None,
         }
     }
 

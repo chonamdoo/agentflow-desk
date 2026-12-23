@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use desk_protocol::{AfCompositionFinding, AfStartRefusalDiagnostic, ProviderRegistry};
+use desk_protocol::{
+    AfCompositionFinding, AfOperationResult, AfStartRefusalDiagnostic, ProviderRegistry,
+};
 
 use crate::model_picker::{PickerModelOption, PickerProvider, effort_label_ko};
 
@@ -1116,6 +1118,73 @@ pub fn format_start_refusal_ko(
             finding_summaries_ko: Vec::new(),
             raw_detail,
         },
+    }
+}
+
+fn explain_start_refusal_ko(stdout: &str) -> Option<String> {
+    let report = stdout
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|report| report["refused"].is_string())?;
+    let text = match report["refused"].as_str()? {
+        "composition_conflicts_team_pin" => {
+            let pin = &report["team_pin"];
+            if pin["routable"] == false {
+                "팀이 정해 둔 흐름 파일은 아직 실행할 수 없습니다. .agent-flow/team.yaml의 composition을 바꾸거나 지워 주세요."
+            } else if let Some(label) = pin["label"].as_str() {
+                return Some(format!(
+                    "이 프로젝트는 팀이 {label} 흐름을 쓰도록 정해 두었습니다. 그 흐름을 고르거나 .agent-flow/team.yaml의 composition을 바꿔 주세요."
+                ));
+            } else {
+                "이 프로젝트는 팀이 쓸 흐름을 정해 두었습니다. .agent-flow/team.yaml의 composition을 확인해 주세요."
+            }
+        }
+        "managed_required" => {
+            "이 작업 흐름은 관리 모드로만 시작할 수 있습니다. 관리 모드를 쓸 수 없으면 다른 흐름을 골라 주세요."
+        }
+        "unknown_composition" => "고른 작업 흐름을 찾지 못했습니다. 작업 흐름을 다시 골라 주세요.",
+        "dirty_leader" => {
+            "프로젝트에 커밋하지 않은 변경이 있어 시작하지 않았습니다. 커밋한 뒤 다시 시작해 주세요."
+        }
+        "detached_head" => {
+            "프로젝트가 브랜치를 쓰고 있지 않습니다. 브랜치로 바꾼 뒤 다시 시작해 주세요."
+        }
+        "on_hold" => "작업이 멈춰 있어 새로 시작할 수 없습니다. 멈춤을 푼 뒤 다시 시작해 주세요.",
+        "at_capacity" => {
+            "동시에 실행할 수 있는 작업 수를 모두 쓰고 있습니다. 실행 중인 작업이 끝난 뒤 다시 시작해 주세요."
+        }
+        _ => return None,
+    };
+    Some(text.to_string())
+}
+
+pub fn format_unfinished_start_ko(op: &AfOperationResult) -> StartRefusalBannerKo {
+    let stderr = op.stderr.trim();
+    let stdout = op.stdout.trim();
+    let mut raw_lines = vec![format!("exitCode={} timedOut={}", op.code, op.timed_out)];
+    if !stderr.is_empty() {
+        raw_lines.push(format!("stderr={stderr}"));
+    }
+    if !stdout.is_empty() {
+        raw_lines.push(format!("stdout={stdout}"));
+    }
+    let known = if op.timed_out {
+        Some("작업이 시작됐는지 확인하지 못했습니다. 작업 목록을 먼저 확인해 주세요.".to_string())
+    } else {
+        explain_start_refusal_ko(stdout)
+    };
+    let finding_summaries_ko = match (&known, stderr, stdout) {
+        (Some(_), _, _) => Vec::new(),
+        (None, "", "") => vec![format!("종료 코드 {}", op.code)],
+        (None, "", reason) | (None, reason, _) => vec![reason.to_string()],
+    };
+    StartRefusalBannerKo {
+        summary_ko: known.unwrap_or_else(|| "작업을 시작하지 못했습니다.".to_string()),
+        action_label_ko: None,
+        action_kind: StartRefusalActionKind::None,
+        finding_summaries_ko,
+        raw_detail: raw_lines.join("\n"),
     }
 }
 
