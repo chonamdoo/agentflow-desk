@@ -3905,7 +3905,7 @@ async fn drive_turn_with_identity_guard<W, R, F>(
     plan: &AcpTurnPlan,
     cwd: &str,
     identity_guard: Option<&AgyAcpIdentityGuard>,
-    resume_withheld: bool,
+    history_needed: bool,
 ) -> Result<String, AcpFailure>
 where
     W: AsyncWrite + Unpin,
@@ -3940,7 +3940,7 @@ where
     state.observed_identity = extract_acp_non_secret_identity(&opened.setup)
         .or_else(|| extract_acp_non_secret_identity(&init));
     verify_reconnect_identity(&init, &opened.setup, identity_guard)?;
-    if resume_withheld && plan.surface_session_not_found {
+    if history_needed && plan.surface_session_not_found {
         return Err(AcpFailure::SessionNotFound {
             detail: "session resume withheld after login failure".to_string(),
         });
@@ -4512,17 +4512,19 @@ where
     let tracker = auth_records.acp_sessions();
     let mut effective_plan = request.plan.clone();
     let mut derived_identity_guard: Option<AgyAcpIdentityGuard> = None;
-    let mut resume_withheld = false;
+    let mut withheld_key: Option<String> = None;
     if let Some(resume_id) = effective_plan.resume_session_id.as_deref() {
         let track_key = format!("{cwd}:{resume_id}");
         let prior_binding = tracker.tracked_binding(&track_key);
         let invalidated =
             tracker.is_session_invalidated(&track_key, &connection_binding.account_id);
         if prior_binding.is_some() || invalidated {
-            if let Some(prior_id) = prior_binding
+            let known_identity = prior_binding
                 .as_ref()
-                .and_then(|binding| binding.identity.clone())
-                && invalidated
+                .and_then(|binding| binding.identity.clone());
+            let identity_known = known_identity.is_some();
+            if let Some(prior_id) = known_identity
+                && tracker.awaits_identity_check(&track_key)
             {
                 derived_identity_guard = Some(AgyAcpIdentityGuard {
                     expected_identity: Some(prior_id),
@@ -4531,14 +4533,14 @@ where
             }
             match tracker.resolve_turn_resume(&track_key, &connection_binding, false) {
                 Ok(Some(_)) => {}
-                Ok(None) => resume_withheld = true,
+                Ok(None) => withheld_key = Some(track_key),
                 Err(reason) => {
                     if matches!(
                         reason,
                         AgyIdentityBlockReason::IdentityUnverifiedAfterDisconnect
                     ) && derived_identity_guard.is_some()
                     {
-                        resume_withheld = true;
+                        withheld_key = Some(track_key);
                     } else {
                         tracker.invalidate_session(&track_key);
                         return Err(CliTurnError::new(
@@ -4548,11 +4550,22 @@ where
                     }
                 }
             }
+            if identity_known
+                && derived_identity_guard.is_none()
+                && let Some(key) = withheld_key.as_deref()
+            {
+                tracker.block_history(key);
+            }
         }
     }
-    if resume_withheld {
+    let history_needed = withheld_key
+        .as_deref()
+        .is_some_and(|key| !tracker.is_history_blocked(key));
+    if withheld_key.is_some() {
         effective_plan.resume_session_id = None;
-        if let Some(fallback) = effective_plan.fallback_prompt.take() {
+        if let Some(fallback) = effective_plan.fallback_prompt.take()
+            && history_needed
+        {
             effective_plan.prompt = fallback;
         }
     }
@@ -4772,7 +4785,7 @@ where
         biased;
         _ = wait_cancel(cancel_rx) => Err(TurnInterrupt::Cancelled),
         _ = tokio::time::sleep(timeout) => Err(TurnInterrupt::TimedOut),
-        driven = drive_turn_with_identity_guard(&mut conn, &mut state, &effective_plan, &cwd, effective_identity_guard, resume_withheld) => match driven {
+        driven = drive_turn_with_identity_guard(&mut conn, &mut state, &effective_plan, &cwd, effective_identity_guard, history_needed) => match driven {
             Ok(stop_reason) => Ok(stop_reason),
             Err(failure) => Err(TurnInterrupt::Failure(failure)),
         },
@@ -4829,6 +4842,9 @@ where
             )))
         }
         Err(TurnInterrupt::Failure(AcpFailure::IdentityUnverified { reason })) => {
+            if let Some(key) = withheld_key.as_deref() {
+                tracker.block_history(key);
+            }
             if let Some(sid) = state.session_id.as_deref() {
                 tracker.invalidate_session(&format!("{cwd}:{sid}"));
             }
@@ -8406,16 +8422,18 @@ while IFS= read -r line; do
     *'"method":"initialize"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":__CAPS__}}\n' "$id" ;;
     *'"method":"session/new"'*)
+      sid="fresh-1"
       printf 'new\n' >> '__CALLS__'
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fresh-1"}}\n' "$id" ;;
     *'"method":"session/resume"'*)
+      sid="old-1"
       printf 'resume\n' >> '__CALLS__'
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"old-1"}}\n' "$id" ;;
     *'"method":"session/prompt"'*)
       case "$line" in
         *'[Previous Conversation Handoff]'*) printf 'handoff\n' >> '__CALLS__' ;;
       esac
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"x","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}\n' "$sid"
       printf '{"jsonrpc":"2.0","id":%s,__REPLY__}\n' "$id" ;;
     *)
       [ -n "$id" ] && printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"not found"}}\n' "$id" ;;
@@ -8489,11 +8507,11 @@ done
             run_unseen_provider_turn(&dir, true, Some("model crashed"), &records).await;
         assert_ne!(failed.err().expect("model failure").code, "auth_required");
         let (resumed, calls) = run_unseen_provider_turn(&dir, true, None, &records).await;
-        assert!(resumed.is_ok());
+        assert_eq!(resumed.expect("resumed answer").parsed.text, "ok");
         assert_eq!(calls, ["resume"]);
 
         let (restarted, calls) = run_unseen_provider_turn(&dir, false, None, &records).await;
-        assert!(restarted.is_ok());
+        assert_eq!(restarted.expect("restarted answer").parsed.text, "ok");
         assert_eq!(calls, ["new", "handoff"]);
 
         let expired = AgyProvenanceUsageCache::default();
@@ -8501,7 +8519,7 @@ done
             run_unseen_provider_turn(&dir, true, Some("Authentication required"), &expired).await;
         assert_eq!(rejected.err().expect("login failure").code, "auth_required");
         let (guarded, calls) = run_unseen_provider_turn(&dir, true, None, &expired).await;
-        assert!(guarded.is_ok());
+        assert_eq!(guarded.expect("guarded answer").parsed.text, "ok");
         assert_eq!(calls, ["new", "handoff"]);
         std::fs::remove_dir_all(dir).expect("cleanup temp dir");
     }

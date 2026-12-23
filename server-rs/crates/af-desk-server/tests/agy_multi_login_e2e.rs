@@ -1229,8 +1229,11 @@ impl LoginFixture {
     }
 
     fn set_logged_in(&self, logged_in: bool) {
-        let state = if logged_in { "in\n" } else { "out\n" };
-        fs::write(self.root.0.join("login"), state).unwrap();
+        self.set_login_state(if logged_in { "in" } else { "out" });
+    }
+
+    fn set_login_state(&self, state: &str) {
+        fs::write(self.root.0.join("login"), format!("{state}\n")).unwrap();
     }
 
     fn set_identity(&self, subject: Option<&str>) {
@@ -1308,6 +1311,10 @@ while IFS= read -r line; do
       if [ "$login" = "out" ]; then
         printf '%s\n' "auth-failed" >> "$DIR/calls"
         printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$id"
+        continue
+      fi
+      if [ "$login" = "broken" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"internal failure"}}\n' "$id"
         continue
       fi
       case "$line" in
@@ -1415,6 +1422,23 @@ async fn real_server_login_failure_never_resumes_a_chat_without_a_confirmed_iden
             send_chat(port, chat, "next question", turns + 1).await;
             assert_eq!(fixture.take_session_calls(), [format!("resume {fresh}")]);
         }
+
+        let tracked = send_chat(port, &control, "after login", 3).await;
+        if before.is_some() {
+            assert_eq!(tracked["turns"][2]["status"], "failed");
+            assert_eq!(
+                tracked["turns"][2]["error"]["code"],
+                "account_identity_unverified"
+            );
+            assert_eq!(fixture.take_session_calls(), ["new conv-6"]);
+            let retried = send_chat(port, &control, "same chat again", 4).await;
+            assert_ne!(retried["turns"][3]["status"], "failed", "{retried}");
+            assert_eq!(fixture.take_session_calls(), ["new conv-7"]);
+            send_chat(port, &control, "next question", 5).await;
+            assert_eq!(fixture.take_session_calls(), ["resume conv-7"]);
+        } else {
+            assert_eq!(fixture.take_session_calls(), ["new conv-6", "handoff"]);
+        }
         server.shutdown();
     }
 }
@@ -1454,6 +1478,41 @@ async fn send_bot_message(port: u16, text: &str, answers: usize) -> Value {
 }
 
 #[tokio::test]
+async fn real_server_checks_identity_again_after_an_interrupted_attempt() {
+    for (after, same_identity) in [("acct-beta", false), ("acct-alpha", true)] {
+        let fixture = LoginFixture::new("login-interrupted");
+        fixture.set_identity(Some("acct-alpha"));
+        let (port, mut server) = fixture.start();
+        let project = fixture.create_project(port).await;
+        let chat = fixture.open_chat(port, &project).await;
+        fixture.set_logged_in(false);
+        let expired = send_chat(port, &chat, "logged out", 2).await;
+        assert_eq!(expired["turns"][1]["error"]["code"], "auth_required");
+        fixture.set_identity(Some(after));
+        fixture.set_login_state("broken");
+        let broken = send_chat(port, &chat, "interrupted", 3).await;
+        assert_eq!(broken["turns"][2]["status"], "failed");
+        fixture.set_logged_in(true);
+        fixture.take_session_calls();
+
+        let checked = send_chat(port, &chat, "after login", 4).await;
+        if same_identity {
+            assert_ne!(checked["turns"][3]["status"], "failed", "{checked}");
+            assert_eq!(fixture.take_session_calls(), ["new conv-2", "handoff"]);
+        } else {
+            assert_eq!(
+                checked["turns"][3]["error"]["code"],
+                "account_identity_unverified"
+            );
+            assert_eq!(fixture.take_session_calls(), ["new conv-2"]);
+            send_chat(port, &chat, "same chat again", 5).await;
+            assert_eq!(fixture.take_session_calls(), ["new conv-3"]);
+        }
+        server.shutdown();
+    }
+}
+
+#[tokio::test]
 async fn real_server_login_failure_restarts_a_bot_chat_with_its_history() {
     for (before, after, continues) in [
         (None, None, true),
@@ -1474,7 +1533,7 @@ async fn real_server_login_failure_restarts_a_bot_chat_with_its_history() {
                 "role": "assistant",
                 "instructionsMd": "answer briefly",
                 "executionMode": "single_pass",
-                "writeMode": "read_only",
+                "writeMode": "workspace_write",
                 "agentHarness": "agy"
             })),
         )
