@@ -75,6 +75,26 @@ impl DeskError {
         })
     }
 
+    pub fn refusal_message(&self) -> Option<String> {
+        let Self::HttpStatus {
+            status: 403,
+            message,
+        } = self
+        else {
+            return None;
+        };
+        if self.is_read_only_device() {
+            return None;
+        }
+        serde_json::from_str::<serde_json::Value>(message)
+            .ok()?
+            .pointer("/error/message")?
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(ToString::to_string)
+    }
+
     pub fn is_attach_loop_not_running(&self) -> bool {
         matches!(
             self,

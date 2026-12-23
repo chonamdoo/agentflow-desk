@@ -1186,3 +1186,28 @@ fn recall_reconnect_or_capability_change_cancels_selection_dispatch_and_retry() 
         x.no_more();
     });
 }
+
+#[test]
+fn classify_send_error_shows_the_words_of_a_refusal_and_keeps_its_own_without_them() {
+    let rejected = |body: &str| {
+        classify_send_error(desk_protocol::DeskError::HttpStatus {
+            status: 403,
+            message: body.to_string(),
+        })
+    };
+    assert_eq!(
+        rejected(r#"{"error":{"code":"protected_path","message":"이 폴더는 쓸 수 없어요."}}"#),
+        SendFailure::Rejected("이 폴더는 쓸 수 없어요.".into())
+    );
+    for body in [
+        "",
+        r#"{"error":{"code":"protected_path"}}"#,
+        r#"{"error":{"code":"forbidden","message":"This endpoint is not permitted for this mobile session."}}"#,
+    ] {
+        assert_eq!(
+            rejected(body),
+            SendFailure::Rejected("이 대화에 메시지를 보낼 권한이 없어요.".into()),
+            "{body}"
+        );
+    }
+}
