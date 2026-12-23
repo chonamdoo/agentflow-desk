@@ -59,6 +59,7 @@ class SessionParityViewModel @Inject constructor(
     private var refreshGeneration: Long = 0L
     private var refreshJob: Job? = null
     private val decidedHere = mutableSetOf<String>()
+    private val unconfirmedHere = mutableSetOf<String>()
 
     fun bind(host: HostProfile?, sessionId: String?) {
         val cleanSession = sessionId?.trim()?.takeIf { it.isNotEmpty() }
@@ -72,6 +73,7 @@ class SessionParityViewModel @Inject constructor(
         boundHost = host
         boundSessionId = cleanSession
         decidedHere.clear()
+        unconfirmedHere.clear()
         _state.value = SessionParityUiState(
             hostId = host?.id,
             sessionId = cleanSession,
@@ -119,13 +121,13 @@ class SessionParityViewModel @Inject constructor(
 
     fun refreshToolApprovals() = reloadToolApprovals(decisionError = null)
 
-    private fun reloadToolApprovals(decisionError: String?) {
+    private fun reloadToolApprovals(decisionError: String?, refused: SessionToolApproval? = null) {
         val host = boundHost ?: return
         val sessionId = boundSessionId ?: return
         val expectedGen = generation
         val expectedRefresh = ++refreshGeneration
         refreshJob?.cancel()
-        val shown = _state.value.toolApprovals
+        val shown = (_state.value.toolApprovals + listOfNotNull(refused)).distinctBy { it.approvalId }
         _state.update { it.copy(loadingApprovals = true, approvalsError = null) }
         refreshJob = viewModelScope.launch {
             try {
@@ -164,7 +166,7 @@ class SessionParityViewModel @Inject constructor(
         if (gone.isEmpty()) return null
         return repository.listToolApprovals(host, sessionId, null).getOrNull().orEmpty()
             .firstOrNull { it.approvalId in gone }
-            ?.let(::settledToolApprovalNotice)
+            ?.let { settledToolApprovalNotice(it, maybeMine = it.approvalId in unconfirmedHere) }
     }
 
     fun decideToolApproval(
@@ -197,23 +199,24 @@ class SessionParityViewModel @Inject constructor(
                     nowEpochMs = nowEpochMs,
                 ).onSuccess {
                     if (isCurrent(expectedGen, host, sessionId)) {
-                        val refreshed = repository.listToolApprovals(host, sessionId, "pending")
-                        if (isCurrent(expectedGen, host, sessionId)) {
-                            _state.update { current ->
-                                current.copy(
-                                    toolApprovals = refreshed.getOrNull()?.toImmutableList()
-                                        ?: current.toolApprovals.filterNot { it.approvalId == approval.approvalId }.toImmutableList(),
-                                    approvalNotice = if (decision == "approve") "도구 실행을 승인했습니다." else "도구 실행을 거절했습니다.",
-                                )
-                            }
+                        _state.update { current ->
+                            current.copy(
+                                toolApprovals = current.toolApprovals.filterNot { it.approvalId == approval.approvalId }.toImmutableList(),
+                                approvalNotice = if (decision == "approve") "도구 실행을 승인했습니다." else "도구 실행을 거절했습니다.",
+                            )
                         }
+                        reloadToolApprovals(decisionError = null)
                     }
                 }.onFailure { err ->
                     if (isCurrent(expectedGen, host, sessionId)) {
                         decidedHere -= approval.approvalId
                         _state.update { it.copy(approvalsError = err.message) }
                         val failure = err as? ParityFailureException
-                        if (failure?.isConflict == true || failure?.httpStatus in SETTLED_STATUSES) reloadToolApprovals(err.message)
+                        if (failure?.isConflict == true || failure?.httpStatus in SETTLED_STATUSES) {
+                            reloadToolApprovals(err.message, refused = approval)
+                        } else if (failure?.httpStatus == null || failure.httpStatus >= SERVER_ERROR) {
+                            unconfirmedHere += approval.approvalId
+                        }
                     }
                 }
             } finally {
@@ -263,14 +266,17 @@ class SessionParityViewModel @Inject constructor(
 
     private companion object {
         val SETTLED_STATUSES = setOf(404, 409)
+        const val SERVER_ERROR = 500
     }
 }
 
-internal fun settledToolApprovalNotice(approval: SessionToolApproval): String {
+internal fun settledToolApprovalNotice(approval: SessionToolApproval, maybeMine: Boolean = false): String {
     val tool = approval.toolName
     return when {
         approval.status == "expired" && approval.decisionReason == "expired" -> "답할 시간이 지나 $tool 요청이 자동으로 거절됐어요."
         approval.status == "expired" -> "작업이 멈춰 $tool 요청이 취소됐어요."
+        maybeMine && approval.decision == "approve" -> "$tool 요청이 승인으로 처리됐어요."
+        maybeMine -> "$tool 요청이 거절로 처리됐어요."
         approval.decision == "approve" -> "다른 기기에서 $tool 실행을 승인했어요."
         else -> "다른 기기에서 $tool 실행을 거절했어요."
     }
