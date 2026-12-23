@@ -217,6 +217,23 @@ describe("AgentFlow UI operations", () => {
     );
   });
 
+  it("says next to worktree cleanup that build caches are removed too", async () => {
+    const snapshot = await snapshotResponse({
+      ...projectState,
+      runs: [{ run, worktree: "/repos/int-run-1", card_state: "DONE" }],
+      cards: [{ key: "card:task", run, card_state: "DONE" }],
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json(snapshot)),
+    );
+    renderWithClient(<AfCardList projectId={project} />, createHttpClient("http://desk"));
+
+    const card = within(await screen.findByTestId("af-card-card:task"));
+    expect(card.getByTestId("af-action-gc").textContent).toContain("워크트리 정리");
+    expect(card.getByText("빌드 캐시도 함께 지워져요.")).toBeTruthy();
+  });
+
   it("shows a cancelled request's AF refusal from a snapshot with a missing kit", async () => {
     const snapshot = await snapshotResponse({
       ...projectState,

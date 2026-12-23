@@ -576,6 +576,24 @@ impl GhCli {
         .await
     }
 
+    pub async fn open_pr_from_branch(
+        &self,
+        repo: &RepoRef,
+        branch: &str,
+    ) -> Result<Option<u64>, PortError> {
+        let slug = repo.slug();
+        let args = [
+            "pr", "list", "--repo", &slug, "--state", "open", "--head", branch, "--limit", "1",
+            "--json", "number",
+        ];
+        let raw = self.run_gh_json(&args, "gh pr list").await?;
+        let unreadable = || PortError::ParseError("gh pr list output was not readable".into());
+        match raw.as_array().ok_or_else(unreadable)?.first() {
+            None => Ok(None),
+            Some(row) => row["number"].as_u64().map(Some).ok_or_else(unreadable),
+        }
+    }
+
     pub async fn view_pr_details(&self, repo: &RepoRef, number: u64) -> Result<Value, PortError> {
         let (num_s, slug) = (number.to_string(), repo.slug());
         let f = "number,title,state,isDraft,url,author,headRefName,baseRefName,headRefOid,headRepository,headRepositoryOwner,statusCheckRollup,reviewDecision,reviews,mergeable,mergeStateStatus,commits,body,additions,deletions,changedFiles,files,createdAt,updatedAt,mergedAt,closedAt";

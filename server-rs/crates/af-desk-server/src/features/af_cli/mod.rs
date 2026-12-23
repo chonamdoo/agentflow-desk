@@ -7,6 +7,7 @@ pub(crate) mod cli_capabilities;
 pub mod completion_receipt;
 pub mod compositions;
 pub mod delegation;
+mod gc;
 pub mod grade_d_model_preset;
 pub mod incidents;
 pub mod js_json;
