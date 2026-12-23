@@ -197,7 +197,7 @@ class BotParityViewModelsAndContractTest {
         runCurrent()
         assertTrue(vm.state.value.bot!!.isPaused)
 
-        vm.resolveBrowserWall("bot-1", "abort", "run-1", "wall-key-1")
+        vm.resolveBrowserWall("bot-1", "finish", "run-1", "wall-key-1")
         runCurrent()
         assertTrue("wall-key-1" in vm.state.value.dismissedWallKeys)
     }
@@ -226,6 +226,7 @@ class BotParityViewModelsAndContractTest {
 
         val copySamples = listOf(
             BotBrowserWallAlert.HEADLINE_KO,
+            BotBrowserWallAlert.FINISH_LABEL_KO,
             BotBrowserWallAlert.ABORT_LABEL_KO,
             BotBrowserWallAlert.LATER_LABEL_KO,
             "데스크톱에서 설치할 수 있습니다",

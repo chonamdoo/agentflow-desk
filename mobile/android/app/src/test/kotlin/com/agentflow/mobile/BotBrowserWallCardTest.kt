@@ -74,6 +74,13 @@ class BotBrowserWallCardTest {
     }
 
     @Test
+    fun finishingRecordsTheRunAsDone() {
+        show(MobileScope.MOBILE_STANDARD)
+        compose.onNodeWithText("작업 끝내기").performClick()
+        assertEquals(listOf<Pair<String, String?>>("finish" to "run-1"), sent)
+    }
+
+    @Test
     fun givingUpCancelsTheRunInsteadOfRecordingItAsDone() {
         show(MobileScope.MOBILE_STANDARD)
         compose.onNodeWithText("로그인한 뒤 이 일을 이어서 하는 기능은 없어요", substring = true).assertExists()
@@ -82,8 +89,9 @@ class BotBrowserWallCardTest {
     }
 
     @Test
-    fun aReadonlyPhoneCanFoldTheCardButNotGiveUp() {
+    fun aReadonlyPhoneCanFoldTheCardButNotEndTheRun() {
         show(MobileScope.MOBILE_READONLY)
+        compose.onNodeWithText("작업 끝내기").assertDoesNotExist()
         compose.onNodeWithText("그만두기").assertDoesNotExist()
         compose.onNodeWithText("나중에").performClick()
         compose.onNodeWithTag("bot-browser-wall-postponed").assertExists()

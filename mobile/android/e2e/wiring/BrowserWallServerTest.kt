@@ -30,7 +30,7 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34], qualifiers = "w360dp-h1400dp-xhdpi")
 class BrowserWallServerTest : WiringServerCase() {
     @Test
-    fun givingUpARealBrowserWallCancelsTheRunAndIsRefusedForReadonly() {
+    fun endingARealBrowserWallCompletesOrCancelsTheRunAndIsRefusedForReadonly() {
         val owner = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
         val staleReadonly = Device(pairedToken(MobileScope.MOBILE_READONLY), MobileScope.MOBILE_STANDARD.wire)
         val botId = call(
@@ -38,12 +38,14 @@ class BrowserWallServerTest : WiringServerCase() {
             "/api/bots",
             """{"slug":"wall-bot","displayName":"로그인 봇","kind":"specialist","role":"ops"}""",
         ).getValue("bot").jsonObject.text("botId")
-        val runId = call("POST", "/api/bots/$botId/runs", """{"prompt":"로그인이 필요한 일"}""").text("runId")
-        sqlite("UPDATE bot_runs SET state = 'WAITING_HUMAN_WALL' WHERE run_id = '$runId';")
+        fun waitingRun(prompt: String) = call("POST", "/api/bots/$botId/runs", """{"prompt":"$prompt"}""").text("runId").also {
+            sqlite("UPDATE bot_runs SET state = 'WAITING_HUMAN_WALL' WHERE run_id = '$it';")
+        }
+        var runId by mutableStateOf(waitingRun("로그인이 필요한 일"))
         fun runState() = sqlite("SELECT state FROM bot_runs WHERE run_id = '$runId';")
 
         val screenshots = MutableStateFlow<ImmutableMap<String, EvidenceViewModel.ImageState>>(persistentMapOf())
-        val wall = BotBrowserWallAlert(
+        fun wall() = BotBrowserWallAlert(
             botId = botId,
             runId = runId,
             wallKind = BotBrowserWallKind.SIGN_IN,
@@ -59,7 +61,7 @@ class BrowserWallServerTest : WiringServerCase() {
             AgentFlowTheme {
                 BotBrowserActivityCard(
                     botId = botId,
-                    activity = BotBrowserActivityState(botId = botId, activeWall = wall),
+                    activity = BotBrowserActivityState(botId = botId, activeWall = wall()),
                     dismissedWallKeys = persistentSetOf(),
                     screenshotsFlow = screenshots,
                     scope = MobileScope.MOBILE_STANDARD.wire,
@@ -84,5 +86,10 @@ class BrowserWallServerTest : WiringServerCase() {
         compose.onNodeWithText("그만두기").performClick()
         await { answers == listOf(false, true) }
         assertEquals("CANCELLED", runState())
+
+        compose.runOnIdle { runId = waitingRun("로그인 화면까지만 볼 일") }
+        compose.onNodeWithText("작업 끝내기").performClick()
+        await { answers == listOf(false, true, true) }
+        assertEquals("DONE", runState())
     }
 }

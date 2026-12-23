@@ -49,6 +49,7 @@ import com.agentflow.mobile.core.designsystem.components.BotProseCard
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
@@ -296,6 +297,7 @@ fun BotBrowserActivityCard(
                     isResolving = isResolvingWall,
                     scope = scope,
                     estopActive = estopActive,
+                    onFinish = { onResolveWall("finish", activeWall.runId, wallKey(activeWall)) },
                     onAbort = { onResolveWall("abort", activeWall.runId, wallKey(activeWall)) },
                     onLater = { postponed = true },
                 )
@@ -448,6 +450,7 @@ private fun BotBrowserWallCard(
     isResolving: Boolean,
     scope: String,
     estopActive: Boolean,
+    onFinish: () -> Unit,
     onAbort: () -> Unit,
     onLater: () -> Unit,
 ) {
@@ -511,6 +514,13 @@ private fun BotBrowserWallCard(
                     else -> "현재 호스트 상태에서는 브라우저 작업을 조작할 수 없습니다."
                 }
                 Text(reason, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
+            } else {
+                PrimaryActionButton(
+                    label = BotBrowserWallAlert.FINISH_LABEL_KO,
+                    onClick = onFinish,
+                    enabled = !isResolving,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
