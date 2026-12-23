@@ -2887,8 +2887,8 @@ async fn a_save_that_cannot_remove_the_remembered_value_changes_nothing() {
         assert_ne!(answer["error"]["code"], "vault_write_failed", "{body}");
         assert_eq!(saved_secrets(&vault, "first"), kept, "{body}");
         assert_eq!(row("first"), before_row, "{body}");
-        srv_reload_matches(&ks, &data_dir, "first", &kept);
-        srv_reload_matches(
+        assert_remembered_on_disk(&ks, &data_dir, "first", &kept);
+        assert_remembered_on_disk(
             &ks,
             &data_dir,
             "second",
@@ -2953,7 +2953,12 @@ async fn a_save_that_cannot_remove_the_remembered_value_changes_nothing() {
     let _ = fs::remove_dir_all(&root);
 }
 
-fn srv_reload_matches(ks: &Arc<InMemoryKeyStore>, data_dir: &Path, id: &str, expected: &Value) {
+fn assert_remembered_on_disk(
+    ks: &Arc<InMemoryKeyStore>,
+    data_dir: &Path,
+    id: &str,
+    expected: &Value,
+) {
     let reopened = ServerVault::with_backends(
         Some(data_dir.to_path_buf()),
         ks.clone(),
