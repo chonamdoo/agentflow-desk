@@ -57,6 +57,25 @@ final class AnyProviderTests: XCTestCase {
         XCTAssertEqual(loaded.providers.name(for: nil as String?), "정해지지 않음")
     }
 
+    func testProviderIdCaseDoesNotSplitAccountsOrDropLimits() async throws {
+        let fixture = try await Wave3TestHarness.makeFixture()
+        serve(
+            accounts: "[\(account("o1", "Ollama")),\(account("o2", "ollama"))]",
+            windows: """
+            [{"provider":"ollama","accountId":"o1","windowId":"5h","label":"5h","status":"ok","usedPercent":30}]
+            """
+        )
+
+        let loaded = try await LiveAccountFailoverRepository(apiClient: fixture.api, profileStore: fixture.store).load()
+        let slices = AccountFailoverProjection.buildSlices(snapshot: loaded)
+            .filter { $0.providerName.lowercased() == "ollama" }
+
+        XCTAssertEqual(loaded.accounts.map(\.provider.wire), ["Ollama", "ollama"])
+        XCTAssertEqual(loaded.accounts.first?.remainingPercent, 70)
+        XCTAssertEqual(slices.count, 1)
+        XCTAssertEqual(slices.first?.availableAccounts.map(\.id), ["o1", "o2"])
+    }
+
     #if os(macOS)
     @MainActor
     func testAccountListShowsNewProvidersAndTheOneWithoutLogin() {
@@ -151,8 +170,30 @@ final class AnyProviderTests: XCTestCase {
 
         XCTAssertEqual(providers, testProviders)
         guard case .available(let items) = result else { return XCTFail("\(result)") }
-        XCTAssertEqual(items.map(\.provider), ["claude", "aurora-cli", "ollama"])
-        XCTAssertEqual(items.map(\.displayName), ["Claude CLI", "오로라 CLI", "ollama CLI"])
+        XCTAssertEqual(items.map(\.provider), ["claude", "aurora-cli", "ollama", "codex", "agy", "nova-local"])
+        XCTAssertEqual(
+            items.map(\.displayName),
+            ["Claude CLI", "오로라 CLI", "ollama CLI", "Codex CLI", "Antigravity CLI", "노바 로컬 CLI"]
+        )
+        let missing: String? = ProviderCliUpdateCopy.missingFromHostKo
+        XCTAssertEqual(items.map(\.loadError), [nil, nil, nil, missing, missing, missing])
+    }
+
+    func testEmptyCliSummaryStillListsProvidersAndOnlyAMissingSummaryMeansUnsupported() async throws {
+        let fixture = try await Wave3TestHarness.makeFixture(scope: .readonly)
+        let client = WorkspaceClient(api: fixture.api, profiles: fixture.store, host: fixture.host)
+
+        serve(summary: "[]")
+        let empty = await client.cachedCliUpdateSummary(providers: testProviders)
+        let emptyWithoutList = await client.cachedCliUpdateSummary()
+        serve(summary: "null")
+        let absent = await client.cachedCliUpdateSummary(providers: testProviders)
+
+        guard case .available(let items) = empty else { return XCTFail("\(empty)") }
+        XCTAssertEqual(items.map(\.provider), testProviders.entries.map(\.id.wire))
+        XCTAssertEqual(Set(items.map(\.loadError)), [ProviderCliUpdateCopy.missingFromHostKo])
+        XCTAssertEqual(emptyWithoutList, .available([]))
+        XCTAssertEqual(absent, .unsupportedCheckOnHost)
     }
 
     func testReviewSettingsAddTheNewProvider() {

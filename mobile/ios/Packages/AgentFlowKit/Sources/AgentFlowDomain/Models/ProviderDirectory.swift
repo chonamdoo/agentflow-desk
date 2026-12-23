@@ -1,14 +1,5 @@
 import Foundation
 
-public struct ProviderId: Hashable, Sendable, Identifiable {
-    public let wire: String
-    public var id: String { wire }
-
-    public init(_ wire: String) {
-        self.wire = wire
-    }
-}
-
 public struct ProviderEntry: Hashable, Sendable {
     public let id: ProviderId
     public let displayName: String
@@ -47,6 +38,10 @@ public struct ProviderDirectory: Hashable, Sendable {
         entry(raw)?.id ?? Self.clean(raw).map { ProviderId($0) }
     }
 
+    public func key(for raw: String) -> String {
+        (id(for: raw)?.wire ?? "").lowercased()
+    }
+
     public func name(for raw: String?) -> String {
         entry(raw)?.displayName ?? Self.clean(raw) ?? Self.undecidedName
     }
@@ -64,31 +59,5 @@ public struct ProviderDirectory: Hashable, Sendable {
             return nil
         }
         return trimmed
-    }
-}
-
-public struct NewChatAccountOverride: Equatable, Sendable {
-    public let provider: String?
-    public let accountId: String?
-
-    public init(provider: String? = nil, accountId: String? = nil) {
-        self.provider = provider
-        self.accountId = accountId
-    }
-
-    public static func resolve(
-        defaultProvider: String?,
-        selected: [ProviderId: String],
-        providers: ProviderDirectory
-    ) -> NewChatAccountOverride {
-        if let defaultProvider,
-           let provider = providers.id(for: defaultProvider),
-           let accountId = selected[provider] {
-            return NewChatAccountOverride(provider: defaultProvider, accountId: accountId)
-        }
-        if defaultProvider == nil, selected.count == 1, let only = selected.first {
-            return NewChatAccountOverride(provider: only.key.wire, accountId: only.value)
-        }
-        return NewChatAccountOverride()
     }
 }

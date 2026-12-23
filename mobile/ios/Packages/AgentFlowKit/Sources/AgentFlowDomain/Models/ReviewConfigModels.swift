@@ -6,13 +6,6 @@ public enum ReviewConfigContract {
     public static let maxRounds = 3
     public static let defaultMaxRounds = 3
     public static let defaultAccountId = "default"
-
-    public static func normalizeProvider(_ raw: String) -> String {
-        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower == "claude-code" { return "claude" }
-        if lower == "antigravity" { return "agy" }
-        return lower
-    }
 }
 
 public enum ReviewFloor: String, Codable, Sendable, Equatable, CaseIterable, Identifiable {
@@ -779,16 +772,17 @@ public protocol ReviewConfigClientProtocol: Sendable {
 public enum ReviewPolicyLogic {
     public static func unitAccountOptions(
         unit: ReviewUnit?,
-        accounts: [ReviewAccountRecord]
+        accounts: [ReviewAccountRecord],
+        providers: ProviderDirectory = ProviderDirectory()
     ) -> [ReviewAccountOption] {
         guard let unit else {
             return [ReviewAccountOption(id: ReviewConfigContract.defaultAccountId, label: ReviewConfigContract.defaultAccountId)]
         }
-        let providerKey = ReviewConfigContract.normalizeProvider(unit.provider)
+        let providerKey = providers.key(for: unit.provider)
         var labelById: [String: String] = [:]
         var orderedDbIds: [String] = []
         for account in accounts {
-            guard ReviewConfigContract.normalizeProvider(account.providerKind) == providerKey,
+            guard providers.key(for: account.providerKind) == providerKey,
                   account.enabled,
                   account.archivedAt == nil else { continue }
             if labelById[account.id] == nil {
@@ -811,20 +805,25 @@ public enum ReviewPolicyLogic {
         return [ReviewAccountOption(id: ReviewConfigContract.defaultAccountId, label: fallback)]
     }
 
-    public static func models(for provider: String, in status: ReviewStatus) -> [ReviewModelOption] {
-        let key = ReviewConfigContract.normalizeProvider(provider)
+    public static func models(
+        for provider: String,
+        in status: ReviewStatus,
+        providers: ProviderDirectory = ProviderDirectory()
+    ) -> [ReviewModelOption] {
+        let key = providers.key(for: provider)
         return status.availableModels[key] ?? status.availableModels[provider] ?? []
     }
 
     public static func efforts(
         for provider: String,
         modelId: String?,
-        in status: ReviewStatus
+        in status: ReviewStatus,
+        providers: ProviderDirectory = ProviderDirectory()
     ) -> [String] {
-        let key = ReviewConfigContract.normalizeProvider(provider)
+        let key = providers.key(for: provider)
         let supported = status.supportsEffort[key] ?? status.supportsEffort[provider] ?? false
         guard supported else { return [] }
-        let providerModels = models(for: key, in: status)
+        let providerModels = models(for: key, in: status, providers: providers)
         let matched: ReviewModelOption? = {
             if let modelId, !modelId.isEmpty {
                 return providerModels.first(where: { $0.id == modelId })
@@ -841,11 +840,12 @@ public enum ReviewPolicyLogic {
         for provider: String,
         status: ReviewStatus,
         accounts: [ReviewAccountRecord],
-        preferredAccountId: String? = nil
+        preferredAccountId: String? = nil,
+        providers: ProviderDirectory = ProviderDirectory()
     ) -> ReviewPolicyCandidate {
-        let normalized = ReviewConfigContract.normalizeProvider(provider)
-        let unit = status.units.first(where: { ReviewConfigContract.normalizeProvider($0.provider) == normalized })
-        let options = unitAccountOptions(unit: unit, accounts: accounts)
+        let normalized = providers.key(for: provider)
+        let unit = status.units.first(where: { providers.key(for: $0.provider) == normalized })
+        let options = unitAccountOptions(unit: unit, accounts: accounts, providers: providers)
         let explicitEmptyAllowlist = unit?.accountIds != nil && unit?.accountIds?.isEmpty == true
         let accountId: String = {
             if let preferred = preferredAccountId, options.contains(where: { $0.id == preferred }) {
@@ -856,9 +856,9 @@ public enum ReviewPolicyLogic {
             }
             return explicitEmptyAllowlist ? "" : ReviewConfigContract.defaultAccountId
         }()
-        let providerModels = models(for: provider, in: status)
+        let providerModels = models(for: provider, in: status, providers: providers)
         let firstModel = providerModels.first
-        let validEfforts = efforts(for: provider, modelId: firstModel?.id, in: status)
+        let validEfforts = efforts(for: provider, modelId: firstModel?.id, in: status, providers: providers)
         let defaultEffort: String? = {
             guard let candidate = firstModel?.defaultEffort, validEfforts.contains(candidate) else { return nil }
             return candidate
@@ -873,7 +873,8 @@ public enum ReviewPolicyLogic {
 
     public static func draft(
         from status: ReviewStatus,
-        accounts: [ReviewAccountRecord] = []
+        accounts: [ReviewAccountRecord] = [],
+        providers: ProviderDirectory = ProviderDirectory()
     ) -> ReviewPolicyDraft {
         let minCap = status.resolvedMinRounds
         let maxCap = status.resolvedMaxRounds
@@ -891,9 +892,9 @@ public enum ReviewPolicyLogic {
         if !status.declared.slots.isEmpty {
             let slots: [ReviewPolicySlot] = status.declared.slots.enumerated().map { idx, declared in
                 let unit = status.units.first(where: {
-                    ReviewConfigContract.normalizeProvider($0.provider) == ReviewConfigContract.normalizeProvider(declared.provider)
+                    providers.key(for: $0.provider) == providers.key(for: declared.provider)
                 })
-                let options = unitAccountOptions(unit: unit, accounts: accounts)
+                let options = unitAccountOptions(unit: unit, accounts: accounts, providers: providers)
                 let explicitEmpty = unit?.accountIds != nil && unit?.accountIds?.isEmpty == true
                 let accountId = options.first?.id ?? (explicitEmpty ? "" : ReviewConfigContract.defaultAccountId)
                 return ReviewPolicySlot(
@@ -914,10 +915,10 @@ public enum ReviewPolicyLogic {
                 slots: slots
             )
         }
-        let firstSlot = defaultProviderForNewSlot(status: status, existingSlots: []).map { provider in
+        let firstSlot = defaultProviderForNewSlot(status: status, existingSlots: [], providers: providers).map { provider in
             ReviewPolicySlot(
                 id: "slot-1",
-                primary: defaultCandidate(for: provider, status: status, accounts: accounts),
+                primary: defaultCandidate(for: provider, status: status, accounts: accounts, providers: providers),
                 backups: []
             )
         }
@@ -931,12 +932,13 @@ public enum ReviewPolicyLogic {
 
     public static func accountBlockers(
         draft: ReviewPolicyDraft,
-        status: ReviewStatus
+        status: ReviewStatus,
+        providers: ProviderDirectory = ProviderDirectory()
     ) -> [String] {
         var blockers: [String] = []
         func inspect(label: String, candidate: ReviewPolicyCandidate) {
-            let normalized = ReviewConfigContract.normalizeProvider(candidate.provider)
-            let unit = status.units.first(where: { ReviewConfigContract.normalizeProvider($0.provider) == normalized })
+            let normalized = providers.key(for: candidate.provider)
+            let unit = status.units.first(where: { providers.key(for: $0.provider) == normalized })
             let explicitEmpty = unit?.accountIds != nil && unit?.accountIds?.isEmpty == true
             if explicitEmpty || candidate.accountId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 blockers.append("\(label) (\(candidate.provider))")
@@ -980,23 +982,27 @@ public enum ReviewPolicyLogic {
     public static func addReviewerSlot(
         to draft: ReviewPolicyDraft,
         status: ReviewStatus,
-        accounts: [ReviewAccountRecord]
+        accounts: [ReviewAccountRecord],
+        providers: ProviderDirectory = ProviderDirectory()
     ) -> ReviewPolicyDraft {
-        guard let provider = defaultProviderForNewSlot(status: status, existingSlots: draft.slots) else {
+        guard let provider = defaultProviderForNewSlot(
+            status: status, existingSlots: draft.slots, providers: providers
+        ) else {
             return draft
         }
-        let normalized = ReviewConfigContract.normalizeProvider(provider)
-        let unit = status.units.first(where: { ReviewConfigContract.normalizeProvider($0.provider) == normalized })
-        let options = unitAccountOptions(unit: unit, accounts: accounts)
+        let normalized = providers.key(for: provider)
+        let unit = status.units.first(where: { providers.key(for: $0.provider) == normalized })
+        let options = unitAccountOptions(unit: unit, accounts: accounts, providers: providers)
         let usedKeys = Set(draft.slots.map {
-            "\(ReviewConfigContract.normalizeProvider($0.primary.provider)):\($0.primary.accountId)"
+            "\(providers.key(for: $0.primary.provider)):\($0.primary.accountId)"
         })
         let unusedAccount = options.first(where: { !usedKeys.contains("\(normalized):\($0.id)") })
         let primary = defaultCandidate(
             for: provider,
             status: status,
             accounts: accounts,
-            preferredAccountId: unusedAccount?.id
+            preferredAccountId: unusedAccount?.id,
+            providers: providers
         )
         var next = draft
         next.slots.append(
@@ -1027,7 +1033,8 @@ public enum ReviewPolicyLogic {
         model: String?? = nil,
         effort: String?? = nil,
         status: ReviewStatus,
-        accounts: [ReviewAccountRecord]
+        accounts: [ReviewAccountRecord],
+        providers: ProviderDirectory = ProviderDirectory()
     ) -> ReviewPolicyDraft {
         guard draft.slots.indices.contains(slotIndex) else { return draft }
         var next = draft
@@ -1039,7 +1046,8 @@ public enum ReviewPolicyLogic {
             model: model,
             effort: effort,
             status: status,
-            accounts: accounts
+            accounts: accounts,
+            providers: providers
         )
         next.slots[slotIndex] = ReviewPolicySlot(
             id: currentSlot.id,
@@ -1053,28 +1061,30 @@ public enum ReviewPolicyLogic {
         to draft: ReviewPolicyDraft,
         slotIndex: Int,
         status: ReviewStatus,
-        accounts: [ReviewAccountRecord]
+        accounts: [ReviewAccountRecord],
+        providers: ProviderDirectory = ProviderDirectory()
     ) -> ReviewPolicyDraft {
         guard draft.slots.indices.contains(slotIndex) else { return draft }
         let target = draft.slots[slotIndex]
         var existingKeys = Set<String>([
-            "\(ReviewConfigContract.normalizeProvider(target.primary.provider)):\(target.primary.accountId)"
+            "\(providers.key(for: target.primary.provider)):\(target.primary.accountId)"
         ])
         for backup in target.backups {
-            existingKeys.insert("\(ReviewConfigContract.normalizeProvider(backup.provider)):\(backup.accountId)")
+            existingKeys.insert("\(providers.key(for: backup.provider)):\(backup.accountId)")
         }
         let usable = status.units.filter(\.usable)
         let pool = usable.isEmpty ? status.units : usable
         var chosen: ReviewPolicyCandidate?
         for unit in pool {
-            for option in unitAccountOptions(unit: unit, accounts: accounts) {
-                let key = "\(ReviewConfigContract.normalizeProvider(unit.provider)):\(option.id)"
+            for option in unitAccountOptions(unit: unit, accounts: accounts, providers: providers) {
+                let key = "\(providers.key(for: unit.provider)):\(option.id)"
                 if !existingKeys.contains(key) {
                     chosen = defaultCandidate(
                         for: unit.provider,
                         status: status,
                         accounts: accounts,
-                        preferredAccountId: option.id
+                        preferredAccountId: option.id,
+                        providers: providers
                     )
                     break
                 }
@@ -1084,7 +1094,8 @@ public enum ReviewPolicyLogic {
         let resolvedBackup = chosen ?? defaultCandidate(
             for: pool.first?.provider ?? target.primary.provider,
             status: status,
-            accounts: accounts
+            accounts: accounts,
+            providers: providers
         )
         var next = draft
         var backups = target.backups
@@ -1102,7 +1113,8 @@ public enum ReviewPolicyLogic {
         model: String?? = nil,
         effort: String?? = nil,
         status: ReviewStatus,
-        accounts: [ReviewAccountRecord]
+        accounts: [ReviewAccountRecord],
+        providers: ProviderDirectory = ProviderDirectory()
     ) -> ReviewPolicyDraft {
         guard draft.slots.indices.contains(slotIndex),
               draft.slots[slotIndex].backups.indices.contains(backupIndex) else { return draft }
@@ -1116,7 +1128,8 @@ public enum ReviewPolicyLogic {
             model: model,
             effort: effort,
             status: status,
-            accounts: accounts
+            accounts: accounts,
+            providers: providers
         )
         next.slots[slotIndex] = ReviewPolicySlot(id: target.id, primary: target.primary, backups: backups)
         return next
@@ -1205,17 +1218,18 @@ public enum ReviewPolicyLogic {
         accounts: [ReviewAccountRecord],
         windows: [ReviewRateLimitWindow],
         projectHeld: Bool,
-        activeRunSlots: [ReviewRunSlotSignal]
+        activeRunSlots: [ReviewRunSlotSignal],
+        providers: ProviderDirectory = ProviderDirectory()
     ) -> [ReviewLifecycleBadge] {
-        let providerKey = ReviewConfigContract.normalizeProvider(unit.provider)
+        let providerKey = providers.key(for: unit.provider)
         var badges: [ReviewLifecycleBadge] = []
         var seenKinds: Set<ReviewLifecycleKind> = []
 
         let matchingAccounts = accounts.filter {
-            ReviewConfigContract.normalizeProvider($0.providerKind) == providerKey
+            providers.key(for: $0.providerKind) == providerKey
         }
         let matchingWindows = windows.filter {
-            ReviewConfigContract.normalizeProvider($0.provider) == providerKey
+            providers.key(for: $0.provider) == providerKey
         } + matchingAccounts.flatMap(\.quotaWindows)
 
         for window in matchingWindows {
@@ -1278,7 +1292,7 @@ public enum ReviewPolicyLogic {
         }
 
         for slot in activeRunSlots {
-            guard ReviewConfigContract.normalizeProvider(slot.reviewer) == providerKey else { continue }
+            guard providers.key(for: slot.reviewer) == providerKey else { continue }
             let verdict = (slot.verdict ?? "").lowercased()
             if verdict.contains("fallback") || verdict.contains("failover") {
                 if !seenKinds.contains(.failingOver) {
@@ -1558,12 +1572,13 @@ public enum ReviewPolicyLogic {
 
     private static func defaultProviderForNewSlot(
         status: ReviewStatus,
-        existingSlots: [ReviewPolicySlot]
+        existingSlots: [ReviewPolicySlot],
+        providers: ProviderDirectory
     ) -> String? {
         let usable = status.units.filter(\.usable)
         let pool = usable.isEmpty ? status.units : usable
-        let used = Set(existingSlots.map { ReviewConfigContract.normalizeProvider($0.primary.provider) })
-        if let unused = pool.first(where: { !used.contains(ReviewConfigContract.normalizeProvider($0.provider)) }) {
+        let used = Set(existingSlots.map { providers.key(for: $0.primary.provider) })
+        if let unused = pool.first(where: { !used.contains(providers.key(for: $0.provider)) }) {
             return unused.provider
         }
         return pool.first?.provider
@@ -1585,18 +1600,19 @@ public enum ReviewPolicyLogic {
         model: String??,
         effort: String??,
         status: ReviewStatus,
-        accounts: [ReviewAccountRecord]
+        accounts: [ReviewAccountRecord],
+        providers: ProviderDirectory
     ) -> ReviewPolicyCandidate {
         let nextProvider = provider ?? current.provider
-        if ReviewConfigContract.normalizeProvider(nextProvider) != ReviewConfigContract.normalizeProvider(current.provider) {
-            return defaultCandidate(for: nextProvider, status: status, accounts: accounts)
+        if providers.key(for: nextProvider) != providers.key(for: current.provider) {
+            return defaultCandidate(for: nextProvider, status: status, accounts: accounts, providers: providers)
         }
         let resolvedModel: String? = {
             guard let model else { return current.model }
             let trimmed = model?.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed?.isEmpty == false ? trimmed : nil
         }()
-        let validEfforts = efforts(for: nextProvider, modelId: resolvedModel, in: status)
+        let validEfforts = efforts(for: nextProvider, modelId: resolvedModel, in: status, providers: providers)
         let rawEffort: String? = {
             guard let effort else { return current.effort }
             let trimmed = effort?.trimmingCharacters(in: .whitespacesAndNewlines)

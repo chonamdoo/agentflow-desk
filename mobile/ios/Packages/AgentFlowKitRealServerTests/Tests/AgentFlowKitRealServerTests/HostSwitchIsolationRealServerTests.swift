@@ -188,7 +188,7 @@ final class HostSwitchIsolationRealServerTests: XCTestCase {
     private func seedHost(
         server: RealAfDeskServerHandle,
         prefix: String
-    ) async throws {
+    ) async throws -> [String] {
         let (setupStatus, _) = try await Self.requestJSON(
             method: "POST",
             url: server.baseURL.appendingPathComponent("/api/setup/complete"),
@@ -197,7 +197,18 @@ final class HostSwitchIsolationRealServerTests: XCTestCase {
         )
         XCTAssertLessThan(setupStatus, 300)
 
-        for provider in ["claude", "codex", "agy"] {
+        let (snapshotStatus, snapshot) = try await Self.requestJSON(
+            method: "GET",
+            url: server.baseURL.appendingPathComponent("/api/snapshot"),
+            token: server.token,
+            body: nil
+        )
+        XCTAssertEqual(snapshotStatus, 200)
+        let listed = try XCTUnwrap(snapshot["providers"] as? [[String: Any]])
+        let kinds = try listed.filter { $0["loginCommand"] is String }.map { try XCTUnwrap($0["id"] as? String) }
+        XCTAssertTrue(Set(kinds).isSuperset(of: ["claude", "codex", "agy"]), "\(kinds)")
+
+        for provider in kinds {
             let (status, body) = try await Self.requestJSON(
                 method: "POST",
                 url: server.baseURL.appendingPathComponent("/api/provider-accounts"),
@@ -212,6 +223,7 @@ final class HostSwitchIsolationRealServerTests: XCTestCase {
             )
             XCTAssertLessThan(status, 300, "Failed seeding \(prefix)-\(provider): \(body)")
         }
+        return kinds
     }
 
     private func pairMobile(
@@ -275,8 +287,8 @@ final class HostSwitchIsolationRealServerTests: XCTestCase {
         let portB = try XCTUnwrap(serverB.baseURL.port)
         XCTAssertNotEqual(portA, portB)
 
-        try await seedHost(server: serverA, prefix: "HostA")
-        try await seedHost(server: serverB, prefix: "HostB")
+        let kindsA = try await seedHost(server: serverA, prefix: "HostA")
+        let kindsB = try await seedHost(server: serverB, prefix: "HostB")
 
         let pairA1 = try await pairMobile(server: serverA, scope: "mobile:standard", deviceName: "iPhone-Host-A-v1")
         let pairBStd = try await pairMobile(server: serverB, scope: "mobile:standard", deviceName: "iPhone-Host-B-std")
@@ -350,12 +362,12 @@ final class HostSwitchIsolationRealServerTests: XCTestCase {
         }
 
         let hostBLabels = Set(hostBFailover.accounts.map(\.label))
-        XCTAssertTrue(hostBLabels.contains("HostB-claude"))
-        XCTAssertTrue(hostBLabels.contains("HostB-codex"))
-        XCTAssertTrue(hostBLabels.contains("HostB-agy"))
-        XCTAssertFalse(hostBLabels.contains("HostA-claude"))
-        XCTAssertFalse(hostBLabels.contains("HostA-codex"))
-        XCTAssertFalse(hostBLabels.contains("HostA-agy"))
+        for kind in kindsB {
+            XCTAssertTrue(hostBLabels.contains("HostB-\(kind)"))
+        }
+        for kind in kindsA {
+            XCTAssertFalse(hostBLabels.contains("HostA-\(kind)"))
+        }
 
         let (revokeStatus, _) = try await Self.requestJSON(
             method: "DELETE",
@@ -427,12 +439,12 @@ final class HostSwitchIsolationRealServerTests: XCTestCase {
 
         let hostAFailoverAfterReturn = try await failoverRepo.load()
         let hostALabels = Set(hostAFailoverAfterReturn.accounts.map(\.label))
-        XCTAssertTrue(hostALabels.contains("HostA-claude"))
-        XCTAssertTrue(hostALabels.contains("HostA-codex"))
-        XCTAssertTrue(hostALabels.contains("HostA-agy"))
-        XCTAssertFalse(hostALabels.contains("HostB-claude"))
-        XCTAssertFalse(hostALabels.contains("HostB-codex"))
-        XCTAssertFalse(hostALabels.contains("HostB-agy"))
+        for kind in kindsA {
+            XCTAssertTrue(hostALabels.contains("HostA-\(kind)"))
+        }
+        for kind in kindsB {
+            XCTAssertFalse(hostALabels.contains("HostB-\(kind)"))
+        }
 
         let allRecords = RealServerForwardingGateProtocol.recorded()
         let allowedTokensA: Set<String> = ["Bearer \(pairA1.token)", "Bearer \(pairA2.token)"]

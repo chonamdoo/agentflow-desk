@@ -41,6 +41,10 @@ public struct ProviderCliUpdateReadOnlySection: View {
             } else {
                 switch result {
                 case .available(let items):
+                    if items.isEmpty {
+                        EmptyStateCard(title: "컴퓨터에서 확인", detail: ProviderCliUpdateCopy.emptySummaryKo)
+                            .accessibilityIdentifier("ios-cli-update-empty")
+                    }
                     ForEach(items) { item in
                         ProviderCliUpdateReadOnlyCard(item: item)
                     }
@@ -121,7 +125,14 @@ public struct ProviderCliUpdateReadOnlyCard: View {
                 }
             }
 
-            KeyValueCard(rows: statusRows)
+            if let reason = item.loadError {
+                Text(reason)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                KeyValueCard(rows: statusRows)
+            }
         }
         .padding(AgentFlowSpace.u3)
         .frame(maxWidth: .infinity, alignment: .leading)
