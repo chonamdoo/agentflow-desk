@@ -9,12 +9,20 @@ use serde_json::Value;
 
 use crate::capability::Capability;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DirectApiRuntime {
-    AnthropicMessages,
-    OpenaiResponses,
-    GoogleGenerateContent,
+macro_rules! direct_api_runtimes {
+    ($($variant:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum DirectApiRuntime {
+            $($variant),+
+        }
+
+        impl DirectApiRuntime {
+            pub(crate) const ALL: [Self; [$(Self::$variant),+].len()] = [$(Self::$variant),+];
+        }
+    };
 }
+
+direct_api_runtimes!(AnthropicMessages, OpenaiResponses, GoogleGenerateContent);
 
 impl DirectApiRuntime {
     pub(crate) fn from_harness(raw: &str) -> Option<Self> {
