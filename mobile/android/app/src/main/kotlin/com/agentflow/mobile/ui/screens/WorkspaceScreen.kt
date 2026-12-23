@@ -134,7 +134,7 @@ internal fun WorkspaceScreen(
         restored = null
     }
     suspend fun openTasks(session: String) = openTasksOf(
-        snapshot.workTasksAvailable, snapshot.projects.flatMap { it.sessions }, session,
+        snapshot.workTasksAvailable, snapshot.projects.flatMap { it.allSessions }, session,
     ) { loadWorkTasks(host, it) }
     fun apply(change: WorkspaceEdit, restoring: ProjectSessionSummary? = null) {
         if (busy || !writable) return
@@ -523,7 +523,7 @@ internal fun TranscriptSearchScreen(
     val sessions = remember(projects, projectId) {
         buildMap {
             projects.forEach { p ->
-                if (projectId == null || p.projectId == projectId) p.sessions.forEach { put(it.sessionId, p.name to it) }
+                if (projectId == null || p.projectId == projectId) p.allSessions.forEach { put(it.sessionId, p.name to it) }
             }
         }
     }

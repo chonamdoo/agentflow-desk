@@ -107,6 +107,19 @@ class WorkTaskMapperTest {
     }
 
     @Test
+    fun aRequestOfAnUnknownKindKeepsTheTextItCameWith() {
+        val dto = wire.decodeFromJsonElement<WorkTaskDetailDto>(wire.parseToJsonElement(
+            """{"task":{"id":"t-1","title":"작업","status":"needs_review"},
+               "request":{"id":"wreq-9","type":"later_kind","title":"새 요청","content":{"summary":"정해 주세요","content":"<p>원문</p>"}}}""",
+        ))
+
+        val detail = WorkTaskMapper.mapDetail(dto, "t-1")
+
+        assertNull(detail.review)
+        assertEquals("정해 주세요", detail.received)
+    }
+
+    @Test
     fun everySharedDetailCanBeShown() {
         val names = fixture.getValue("details").jsonObject.keys
         assertEquals(

@@ -41,6 +41,7 @@ data class WorkTaskDetail(
     val review: WorkTaskReview? = null,
     val context: String? = null,
     val outcome: WorkTaskOutcome? = null,
+    val received: String? = null,
 )
 
 sealed interface WorkTaskAnswer {

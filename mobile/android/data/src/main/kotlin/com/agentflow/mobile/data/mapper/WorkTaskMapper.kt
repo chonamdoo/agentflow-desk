@@ -56,7 +56,13 @@ object WorkTaskMapper {
             review = request?.let { review(it.type, it.content) },
             context = ((request?.content as? JsonObject)?.get("context") as? JsonPrimitive)?.text(),
             outcome = dto.result?.let { WorkTaskOutcome(it.title, review(it.type, it.content), it.choice?.id) },
+            received = received(request?.content),
         )
+    }
+
+    private fun received(content: JsonElement?): String? {
+        if (content !is JsonObject) return content.text()
+        return listOf("summary", "body", "message").mapNotNull { content[it].text() }.distinct().joinToString("\n\n").ifEmpty { null }
     }
 
     fun mapPlan(dto: WorkPlanDto): WorkPlan {

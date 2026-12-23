@@ -614,7 +614,7 @@ fun AgentFlowAppShell(
         ProjectSwitchSheet(
             projects = chatProjects,
             selectedId = chatProjects.firstOrNull { project ->
-                project.sessions.any { it.sessionId == (currentKey as? AppDestination.ProjectSession)?.sessionId }
+                project.allSessions.any { it.sessionId == (currentKey as? AppDestination.ProjectSession)?.sessionId }
             }?.projectId,
             onSelect = { id ->
                 switchingProject = false

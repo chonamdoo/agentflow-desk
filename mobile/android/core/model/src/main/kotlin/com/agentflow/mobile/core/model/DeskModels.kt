@@ -907,7 +907,10 @@ data class RegisteredProject(
     val autonomy: String? = null,
     val githubConnected: Boolean = false,
     val sideChats: ImmutableList<ProjectSessionSummary> = persistentListOf(),
-)
+    val taskSessions: ImmutableList<ProjectSessionSummary> = persistentListOf(),
+) {
+    val allSessions: List<ProjectSessionSummary> get() = sessions + taskSessions
+}
 
 enum class MessageDelivery { SENT, QUEUED, HELD, DROPPED }
 

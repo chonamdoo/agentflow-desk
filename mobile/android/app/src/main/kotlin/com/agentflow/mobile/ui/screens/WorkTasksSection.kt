@@ -300,10 +300,20 @@ internal fun AssignedWorkTask(
         } else if (request != null) {
             NoticeBox(
                 request.title.ifBlank { "확인이 필요해요" },
-                "내용을 보고 정해야 해요. Mac의 작업 패널에서 확인해 주세요.",
-                Modifier.testTag("work-task-review-on-mac"),
+                "내용을 보고 정해야 해요. 휴대폰에서는 이 요청에 답할 수 없어요.",
+                Modifier.testTag("work-task-review-unshown"),
                 tone = NoticeTone.WARN,
             )
+            val received = detail?.received
+            if (received != null || request.options.isNotEmpty()) {
+                DsCard(Modifier.testTag("work-task-request-received")) {
+                    received?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = tokens.fg) }
+                    if (request.options.isNotEmpty()) {
+                        Text("가능한 답", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
+                        request.options.forEach { Text(it.label, style = MaterialTheme.typography.bodyMedium, color = tokens.fg) }
+                    }
+                }
+            }
         } else {
             detail?.outcome?.let { WorkTaskOutcomeCard(it) }
         }

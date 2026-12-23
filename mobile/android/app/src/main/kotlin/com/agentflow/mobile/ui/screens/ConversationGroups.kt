@@ -56,8 +56,12 @@ internal fun conversationGroups(
     notifications: List<NotificationEntry>,
     query: String = "",
 ): Map<ConversationGroup, List<ConversationRow>> {
+    val tasks = projects.flatMap { it.taskSessions }
+    val parents = tasks.associate { it.sessionId to it.parentSessionId }
+    val waiting = tasks.filter { it.statusTone == StatusTone.NEEDS }.mapNotNullTo(mutableSetOf()) { it.parentSessionId }
+    fun row(sessionId: String?) = parents[sessionId] ?: sessionId
     val requests = notifications.filter { it.needsYou }.sortedByDescending { it.createdAtEpochMs }
-        .distinctBy { it.sessionId }.associateBy { it.sessionId }
+        .distinctBy { row(it.sessionId) }.associateBy { row(it.sessionId) }
     val term = query.trim()
     return projects.flatMap { project -> project.activeProjectSessions().map { project to it } }
         .filter { (project, session) -> project.name.contains(term, true) || session.title.contains(term, true) }
@@ -66,7 +70,7 @@ internal fun conversationGroups(
             val request = requests[session.sessionId]
             when {
                 request != null -> ConversationGroup.NEEDS_YOU to ConversationRow(project, session, request.title)
-                session.statusTone == StatusTone.NEEDS ->
+                session.statusTone == StatusTone.NEEDS || session.sessionId in waiting ->
                     ConversationGroup.NEEDS_YOU to ConversationRow(project, session, ConversationGroup.NEEDS_YOU.label)
                 session.isActiveTurn -> ConversationGroup.RUNNING to ConversationRow(project, session, session.statusLabelKo)
                 else -> null

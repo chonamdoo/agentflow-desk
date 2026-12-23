@@ -1050,7 +1050,9 @@ object DeskMappers {
         val activeSessions = sessions.filter {
             it.archivedAt.isNullOrBlank() && !it.status.equals("archived", ignoreCase = true) && !it.projectId.isNullOrBlank()
         }
-        val sessionsByProject = activeSessions.groupBy { it.projectId!!.trim() }
+        val (taskDtos, listedDtos) = activeSessions.partition { it.purpose == WORK_TASK_PURPOSE }
+        val sessionsByProject = listedDtos.groupBy { it.projectId!!.trim() }
+        val tasksByProject = taskDtos.groupBy { it.projectId!!.trim() }
         return activeProjects.map { project ->
             val displayName = firstNonBlank(
                 project.name,
@@ -1070,6 +1072,10 @@ object DeskMappers {
                 defaultModel = project.defaultModel?.takeIf { it.isNotBlank() },
                 sessions = mappedSessions,
                 sideChats = mappedSessions.filter { it.sideChatOf != null }.toImmutableList(),
+                taskSessions = tasksByProject[project.id]
+                    .orEmpty()
+                    .map { session -> mapProjectSession(session, displayName, afRunCardStates) }
+                    .toImmutableList(),
                 pinned = project.pinned,
                 defaultBranch = project.defaultBranch,
                 defaultEffort = project.defaultEffort,

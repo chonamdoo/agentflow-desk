@@ -8,7 +8,6 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasAnyAncestor
-import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
@@ -373,7 +372,10 @@ class WorkTasksShellTest {
         launch()
         openList("확인 필요 2")
         composeRule.onNodeWithTag("work-task-t-poster").performScrollTo().performClick()
-        awaitText("Mac의 작업 패널에서 확인해 주세요.")
+        awaitText("내용을 보고 정해야 해요. 휴대폰에서는 이 요청에 답할 수 없어요.")
+        composeRule.onNodeWithText("두 가지를 만들었어요.").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("따뜻한 색").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Mac", substring = true).assertDoesNotExist()
         composeRule.onNodeWithTag("session-question-submit-wreq-2").assertDoesNotExist()
         composeRule.onNodeWithTag("work-task-accept").assertDoesNotExist()
         composeRule.onNodeWithText("이 작업에 할 말을 입력하세요…").assertIsDisplayed()
@@ -624,13 +626,12 @@ class WorkTasksShellTest {
     }
 
     @Test
-    fun taskSessionsAreListedButTheAppStillOpensThePmConversation() {
+    fun taskSessionsStayOutOfTheProjectConversations() {
         launch()
         composeRule.onNodeWithTag("home-project-target-picker").assertTextContains("봄 모집 준비", substring = true)
-        composeRule.onNodeWithTag("home-drawer-button").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithText("최근 대화").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNode(hasText("모집 문구", substring = true) and hasClickAction()).assertExists()
+        composeRule.onNodeWithTag("home-project-target-picker").performClick()
+        awaitText("프로젝트 바꾸기")
+        composeRule.onNode(isSelectable() and hasText("reading-club")).assertTextContains("현재 프로젝트", substring = true)
+        composeRule.onNodeWithText("대화 3개", substring = true).assertDoesNotExist()
     }
 }
