@@ -4,6 +4,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -30,7 +31,7 @@ class BotDecisionRenderTest {
     @get:Rule
     val compose = createComposeRule()
 
-    private val confirmed = mutableListOf<String>()
+    private val confirmed = mutableListOf<BotDashboardDecisionItem>()
 
     private fun item(id: String, status: String) =
         BotDashboardDecisionItem(id, "일정 $id", "이유 $id", status, emptyList(), 1L)
@@ -49,7 +50,13 @@ class BotDecisionRenderTest {
         stale = false,
     )
 
-    private fun show(writable: Boolean = true, mutating: Boolean = false) {
+    private val everyStatus = listOf(item("a", "open"), item("b", "resolved"), item("c", "dismissed"), item("d", "never-seen-status"))
+
+    private fun show(
+        writable: Boolean = true,
+        mutating: Boolean = false,
+        items: List<BotDashboardDecisionItem> = everyStatus,
+    ) {
         val dashboard = BotDashboardSnapshot.Active(
             botId = "b1",
             starterQuestions = emptyList(),
@@ -63,7 +70,7 @@ class BotDecisionRenderTest {
             confirmedAt = null,
             confirmedBy = null,
             metrics = listOf(metric("a", 42.0), metric("b", 0.0), metric("c", 1.5), metric("d", null, "unknown")),
-            decisionItems = listOf(item("a", "open"), item("b", "resolved"), item("c", "dismissed"), item("d", "never-seen-status")),
+            decisionItems = items,
             pendingApprovalsCount = 0L,
             staleAfterSec = 60L,
             lastDataUpdatedAt = null,
@@ -102,11 +109,22 @@ class BotDecisionRenderTest {
         show()
         compose.onAllNodesWithText("확정하기").assertCountEquals(1)
         compose.onNodeWithTag("bot-decision-confirm-a").assertHeightIsAtLeast(44.dp).performClick()
-        assertEquals(listOf("a"), confirmed)
+        assertEquals(listOf(everyStatus.first()), confirmed)
         compose.onNodeWithText("닫음").assertExists()
         compose.onNodeWithText("상태를 알 수 없음").assertExists()
         compose.onAllNodesWithText("open", substring = true).assertCountEquals(0)
         compose.onAllNodesWithText("confirmed", substring = true).assertCountEquals(0)
+    }
+
+    @Test
+    fun eachRowWithTheSameNumberConfirmsItsOwnItem() {
+        val first = item("a", "open")
+        val second = first.copy(title = "둘째 일정")
+        show(items = listOf(first, second))
+        compose.onNodeWithText("둘째 일정").assertExists()
+        compose.onAllNodesWithTag("bot-decision-confirm-a")[1].performClick()
+        compose.onAllNodesWithTag("bot-decision-confirm-a")[0].performClick()
+        assertEquals(listOf(second, first), confirmed)
     }
 
     @Test

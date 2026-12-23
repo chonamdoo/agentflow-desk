@@ -64,14 +64,14 @@ class BotDecisionVersionServerTest : WiringServerCase() {
             ).getOrThrow()
         }
 
-        vm.confirmDecision(price.itemId)
+        vm.confirmDecision(price)
         await { vm.state.value.dashboardError != null && !vm.state.value.mutatingDashboard }
 
         assertEquals("그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 보고 다시 눌러 주세요.", vm.state.value.dashboardError)
         assertEquals(listOf("가격" to "open", "장소" to "open"), stored().decisionItems.map { it.title to it.status })
         assertEquals(2, (vm.state.value.dashboard as BotDashboardSnapshot.Active).decisionItems.size)
 
-        vm.confirmDecision(price.itemId)
+        vm.confirmDecision(price)
         await { stored().decisionItems.first().status == "resolved" && !vm.state.value.mutatingDashboard }
         assertEquals(listOf("가격" to "resolved", "장소" to "open"), stored().decisionItems.map { it.title to it.status })
     }
