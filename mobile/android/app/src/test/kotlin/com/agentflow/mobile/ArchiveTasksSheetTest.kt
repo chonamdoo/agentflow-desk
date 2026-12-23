@@ -31,6 +31,7 @@ class ArchiveTasksSheetTest {
                     busy = false,
                     error = null,
                     onChoose = { _, _ -> },
+                    onReload = {},
                     onOpenArchive = {},
                     onClose = {},
                 )

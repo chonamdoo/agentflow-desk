@@ -151,10 +151,10 @@ internal fun WorkspaceScreen(
         coroutine.launch {
             try {
                 if (change is WorkspaceEdit.Archive && !change.restore && change.openTasks == null) {
-                    val found = openTasks(change.session).getOrNull()
-                    if (found == null || found.isNotEmpty()) {
+                    val found = openTasks(change.session)
+                    if (found.getOrNull()?.isEmpty() != true) {
                         show(null)
-                        archiveStep = ArchiveStep.Ask(change.session, found.orEmpty())
+                        archiveStep = ArchiveStep.Ask(change.session, emptyList()).read(found)
                         return@launch
                     }
                 }
@@ -180,14 +180,29 @@ internal fun WorkspaceScreen(
                     }
                 }.onFailure {
                     if (it is TasksNotStoppedException && change is WorkspaceEdit.Archive) {
-                        val left = openTasks(change.session).getOrNull().orEmpty().filter { task -> task.status != WorkTaskStatus.PAUSED }
-                        archiveStep = ArchiveStep.Ask(change.session, left, notStopped = it.openCount)
+                        val left = openTasks(change.session).map { tasks -> tasks.filter { task -> task.status != WorkTaskStatus.PAUSED } }
+                        archiveStep = ArchiveStep.Ask(change.session, emptyList(), notStopped = it.openCount).read(left)
                     } else {
                         error = it.message
                     }
                 }
             } finally {
                 busy = false
+            }
+        }
+    }
+    fun rereadTasks(ask: ArchiveStep.Ask) {
+        if (busy) return
+        busy = true
+        error = null
+        coroutine.launch {
+            val found = openTasks(ask.session)
+            busy = false
+            when {
+                ask.notStopped != null ->
+                    archiveStep = ask.read(found.map { tasks -> tasks.filter { it.status != WorkTaskStatus.PAUSED } })
+                found.getOrNull()?.isEmpty() == true -> apply(WorkspaceEdit.Archive(ask.session, restore = false))
+                else -> archiveStep = ask.read(found)
             }
         }
     }
@@ -449,6 +464,7 @@ internal fun WorkspaceScreen(
             busy = busy,
             error = error,
             onChoose = { ask, choice -> apply(WorkspaceEdit.Archive(ask.session, restore = false, openTasks = choice)) },
+            onReload = ::rereadTasks,
             onOpenArchive = {
                 show(null)
                 tab = ProjectTab.ARCHIVE

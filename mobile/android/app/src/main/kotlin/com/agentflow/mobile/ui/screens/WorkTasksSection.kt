@@ -81,7 +81,12 @@ private fun StatusDot(tone: StatusTone) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun WorkTasksStrip(ui: WorkTasksUi, currentSessionId: String, lockedReason: String?, modifier: Modifier = Modifier) {
-    WorkTasksUnavailable(ui, modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u))
+    WorkTasksUnavailable(
+        ui.state.refused,
+        ui.state.loadError,
+        ui.onReload,
+        modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
+    )
     val board = ui.state.board
     if (board == null || !board.isShown) return
     val tokens = AgentFlowTokens.colors
@@ -131,14 +136,19 @@ internal fun WorkTasksStrip(ui: WorkTasksUi, currentSessionId: String, lockedRea
 }
 
 @Composable
-private fun WorkTasksUnavailable(ui: WorkTasksUi, modifier: Modifier) {
-    val error = ui.state.loadError
-    if (!ui.state.refused && error == null) return
+internal fun WorkTasksUnavailable(
+    refused: Boolean,
+    error: String?,
+    onReload: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    if (!refused && error == null) return
     Column(
         modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
-        if (ui.state.refused) {
+        if (refused) {
             NoticeBox(
                 "작업을 볼 수 없어요",
                 "이 휴대폰에는 이 프로젝트의 작업을 볼 권한이 없어요.",
@@ -147,7 +157,7 @@ private fun WorkTasksUnavailable(ui: WorkTasksUi, modifier: Modifier) {
             )
         } else if (error != null) {
             NoticeBox("작업을 불러오지 못했어요", error, Modifier.testTag("work-tasks-failed"), tone = NoticeTone.WARN)
-            SecondaryActionButton("다시 불러오기", ui.onReload, Modifier.testTag("work-tasks-retry"))
+            SecondaryActionButton("다시 불러오기", onReload, Modifier.testTag("work-tasks-retry"), enabled = enabled)
         }
     }
 }
@@ -175,7 +185,7 @@ private fun WorkTaskList(ui: WorkTasksUi, board: WorkTaskBoard, currentSessionId
         }
     }
     Text(board.summary, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
-    WorkTasksUnavailable(ui, Modifier)
+    WorkTasksUnavailable(ui.state.refused, ui.state.loadError, ui.onReload)
     ui.state.error?.let { NoticeBox("작업을 확인해 주세요", it, tone = NoticeTone.WARN) }
     if (lockedReason != null && board.tasks.any { it.canResume }) {
         NoticeBox(

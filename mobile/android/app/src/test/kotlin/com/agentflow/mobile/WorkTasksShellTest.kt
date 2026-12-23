@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.webkit.WebResourceRequest
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasAnyAncestor
@@ -612,11 +613,70 @@ class WorkTasksShellTest {
         tasksStatus = 500
         confirmArchive()
         awaitText("작업 목록을 읽지 못했어요")
+        composeRule.onNodeWithTag("work-tasks-failed").assertExists()
+        composeRule.onNodeWithTag("work-tasks-retry").assertExists()
         composeRule.onNodeWithTag("archive-tasks-stop").assertExists()
         assertEquals(emptyList<String>(), bodies.toList())
         composeRule.onNodeWithTag("archive-tasks-keep").performScrollTo().performClick()
         awaitText("작업은 멈추지 않았어요.")
         assertEquals(listOf("{}"), bodies.toList())
+    }
+
+    @Test
+    fun anArchiveSheetThatLostTheConnectionSaysWhyAndCanReadTheListAgain() {
+        archiveBoard = true
+        dropTasks = true
+        confirmArchive()
+        awaitText("연결이 끊겼습니다. 다시 불러오세요.")
+        composeRule.onNodeWithText("작업 목록을 읽지 못했어요").assertExists()
+        composeRule.onNodeWithTag("archive-tasks-keep").assertIsEnabled()
+        dropTasks = false
+        composeRule.onNodeWithTag("work-tasks-retry").performScrollTo().performClick()
+        awaitText("끝나지 않은 작업이 2개 있어요")
+        composeRule.onNodeWithTag("work-tasks-failed").assertDoesNotExist()
+        assertEquals(emptyList<String>(), bodies.toList())
+    }
+
+    @Test
+    fun aRefusedArchiveSheetGivesTheReasonWithoutAReload() {
+        tasksStatus = 403
+        confirmArchive()
+        awaitText("이 프로젝트의 작업을 볼 권한이 없어요")
+        composeRule.onNodeWithText("작업 목록을 읽지 못했어요").assertExists()
+        composeRule.onNodeWithTag("work-tasks-retry").assertDoesNotExist()
+        composeRule.onNodeWithTag("archive-tasks-keep").assertExists()
+        assertEquals(emptyList<String>(), bodies.toList())
+    }
+
+    @Test
+    fun readingTheListAgainAndFindingNothingFinishesTheConfirmedArchive() {
+        tasksStatus = 500
+        confirmArchive()
+        awaitText("작업 목록을 읽지 못했어요")
+        tasksStatus = 200
+        archiveBoard = true
+        allFinished = true
+        composeRule.onNodeWithTag("work-tasks-retry").performScrollTo().performClick()
+        awaitArchiveRequest()
+        composeRule.onNodeWithTag("archive-tasks").assertDoesNotExist()
+        assertEquals(listOf("{}"), bodies.toList())
+    }
+
+    @Test
+    fun tasksThatCannotBeReadAfterAFailedStopAreNotShownAsNone() {
+        askToArchive()
+        dropTasks = true
+        composeRule.onNodeWithTag("archive-tasks-stop").performScrollTo().performClick()
+        awaitText("작업 1개를 멈추지 못했어요")
+        awaitText("연결이 끊겼습니다. 다시 불러오세요.")
+        dropTasks = false
+        composeRule.onNodeWithTag("work-tasks-retry").performScrollTo().performClick()
+        composeRule.waitUntil(10_000) {
+            composeRule.waitForIdle()
+            composeRule.onAllNodesWithTag("archive-task-t-poster").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("work-tasks-failed").assertDoesNotExist()
+        composeRule.onNodeWithText("작업 1개를 멈추지 못했어요").assertExists()
     }
 
     @Test

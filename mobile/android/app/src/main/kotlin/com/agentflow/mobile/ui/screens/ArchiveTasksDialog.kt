@@ -35,12 +35,28 @@ import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.WorkTask
 import com.agentflow.mobile.core.model.WorkTaskBoard
 import com.agentflow.mobile.domain.repository.OpenTasksChoice
+import com.agentflow.mobile.domain.repository.ParityFailureException
 import com.agentflow.mobile.ui.components.SheetHeaderBar
 
 internal sealed interface ArchiveStep {
     @Immutable
-    data class Ask(val session: String, val tasks: List<WorkTask>, val notStopped: Int? = null) : ArchiveStep {
+    data class Ask(
+        val session: String,
+        val tasks: List<WorkTask>,
+        val notStopped: Int? = null,
+        val loadError: String? = null,
+        val refused: Boolean = false,
+    ) : ArchiveStep {
         val unread: Boolean get() = notStopped == null && tasks.isEmpty()
+
+        fun read(found: Result<List<WorkTask>>): Ask {
+            val failure = found.exceptionOrNull()
+            return copy(
+                tasks = found.getOrNull().orEmpty(),
+                loadError = failure?.message,
+                refused = (failure as? ParityFailureException)?.httpStatus == 403,
+            )
+        }
 
         val title: String
             get() = when {
@@ -92,6 +108,7 @@ internal fun ArchiveTasksSheet(
     busy: Boolean,
     error: String?,
     onChoose: (ArchiveStep.Ask, OpenTasksChoice) -> Unit,
+    onReload: (ArchiveStep.Ask) -> Unit,
     onOpenArchive: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -115,6 +132,7 @@ internal fun ArchiveTasksSheet(
             when (step) {
                 is ArchiveStep.Ask -> {
                     Text(step.body)
+                    WorkTasksUnavailable(step.refused, step.loadError, { onReload(step) }, enabled = !busy)
                     step.tasks.forEach { OpenTaskRow(it) }
                     error?.let { NoticeBox("보관하지 못했어요", it, tone = NoticeTone.WARN) }
                     blockedReason?.let { NoticeBox("지금은 보관할 수 없어요", it, tone = NoticeTone.WARN) }
