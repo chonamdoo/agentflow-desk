@@ -11,6 +11,9 @@ MERGED_FILE="$SERVER_CRATE/tests/suite/$MERGED_BIN.rs"
 NAME_PATTERN='^[A-Za-z0-9_:-]+$'
 NESTED_CARGO_PKG="af-desk-tools"
 NESTED_CARGO_BINARIES=(release_audit_gate settings_effect_gate)
+SERVER_THREADS="${SERVER_TEST_THREADS_SERVER:-}"
+OTHER_THREADS="${SERVER_TEST_THREADS_OTHER:-}"
+NESTED_THREADS="${SERVER_TEST_THREADS_NESTED:-1}"
 NEXTEST_EXTRA_TESTS=(
   "af-protocol lib feature_discovery::tests::ts_gen_declarations_emit_expected_types"
 )
@@ -513,7 +516,7 @@ job_server_build() {
 }
 
 job_server() {
-  test_group server server "${SERVER_TEST_THREADS_SERVER:-}"
+  test_group server server "$SERVER_THREADS"
 }
 
 job_other_build() {
@@ -522,13 +525,13 @@ job_other_build() {
 
 job_other() {
   use_plain_server_bin
-  test_group other other "${SERVER_TEST_THREADS_OTHER:-}"
+  test_group other other "$OTHER_THREADS"
 }
 
 job_nested() {
   use_plain_server_bin
   export CARGO_TARGET_DIR="$NESTED_TARGET_DIR"
-  test_group nested other "${SERVER_TEST_THREADS_NESTED:-1}"
+  test_group nested other "$NESTED_THREADS"
 }
 
 job_gate() {
