@@ -87,6 +87,7 @@ public struct RootView: View {
         }
         #endif
         .environment(projectNotes)
+        .environment(router)
         .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
             if previous != scope { router.reconcileProjects([]) }
             projectNotes.select(scope)
@@ -595,6 +596,8 @@ public struct RootView: View {
                     )
                 }
             )
+        case .thinkSession(let sessionId):
+            ThinkSessionScreen(sessionId: sessionId, stores: stores)
         case .botThread(let botId, let botName, let runId):
             let sessionScope = stores.connection.state.activeProfile?.scope
             let bot = stores.bots.state.bots.first { $0.id == botId }

@@ -11,9 +11,16 @@ final class ProjectNotes {
         let generation: UUID
     }
 
+    let vault: URL
+    let thinking: ProjectNoteThinking
     private var generation = UUID()
     private var scope: DirectoryScope?
     private var saved: [String: String] = [:]
+
+    init(vault: URL = ProjectNoteVault.directory) {
+        self.vault = vault
+        thinking = ProjectNoteThinking()
+    }
 
     func select(_ next: DirectoryScope) {
         guard next != scope else { return }
@@ -46,6 +53,7 @@ struct ProjectWorkspaceTools: View {
     let project: ProjectSummary
     let connection: ConnectionStore
     @Environment(ProjectNotes.self) private var notes
+    @Environment(AppRouter.self) private var router: AppRouter?
     @State private var panel: Panel?
 
     private enum Panel: Identifiable {
@@ -68,6 +76,11 @@ struct ProjectWorkspaceTools: View {
                 NavRowLabel(title: "생각 정리", subtitle: note.isEmpty ? "이 프로젝트에서 잠시 사용할 메모" : "작성한 메모 이어서 보기")
             }
             .accessibilityIdentifier("project-local-note")
+            if let failure = notes.thinking.failure(editor) {
+                Text(failure)
+                    .font(.footnote)
+                    .accessibilityIdentifier("project-local-note-failure")
+            }
             Divider()
             Button { panel = .inspection } label: {
                 NavRowLabel(title: "Diff · PR", subtitle: "대화별 Git 상태와 터미널 명령 수")
@@ -77,13 +90,19 @@ struct ProjectWorkspaceTools: View {
         .buttonStyle(TactileCardButtonStyle())
         .agentFlowCard()
         .onChange(of: editor) { _, _ in panel = nil }
+        .task(id: editor) { await notes.restore(project.id, in: scope, from: connection.state.workspace) }
         .sheet(item: $panel) { panel in
             switch panel {
             case let .note(opened, initial):
                 if opened == editor {
-                    ProjectScratchpad(note: initial, draft: initial) { text in
-                        guard opened.scope == DirectoryScope(connection.state) else { return }
-                        notes.save(text, from: opened)
+                    ProjectScratchpad(
+                        note: initial, draft: initial, editor: opened, notes: notes, connection: connection,
+                        opened: { sessionId in
+                            self.panel = nil
+                            router?.push(.thinkSession(sessionId: sessionId))
+                        }
+                    ) { text in
+                        notes.thinking.keep(text, from: opened, notes: notes, connection: connection)
                     }
                 }
             case .inspection:
@@ -93,20 +112,28 @@ struct ProjectWorkspaceTools: View {
     }
 }
 
-private struct ProjectScratchpad: View {
+struct ProjectScratchpad: View {
     let note: String
     @State var draft: String
+    let editor: ProjectNotes.Editor
+    let notes: ProjectNotes
+    let connection: ConnectionStore
+    let opened: @MainActor (String) -> Void
     let save: (String) -> Void
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismiss) var dismiss
 
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                Text("화면을 이동해도 메모가 유지됩니다. 연결이 끊기거나 바뀌거나 앱을 종료하면 지워집니다.")
+                Text("이 기기에만 암호화해 저장합니다.")
                     .font(.footnote)
                 TextEditor(text: $draft)
                     .accessibilityLabel("다음에 살펴볼 내용")
                     .agentFlowCard()
+                    .disabled(notes.thinking.isSending(editor))
+                ProjectNoteThinkButton(
+                    text: draft, editor: editor, notes: notes, connection: connection, opened: opened
+                )
             }
             .padding(AgentFlowSpace.u4)
             .navigationTitle("생각 정리")

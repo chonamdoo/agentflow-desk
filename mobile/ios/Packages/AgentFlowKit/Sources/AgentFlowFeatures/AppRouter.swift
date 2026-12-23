@@ -12,6 +12,7 @@ public enum AppRoute: Hashable, Sendable {
     case projectWork(projectId: String)
     case projectSession(projectId: String, sessionId: String, projectName: String, initialTitle: String)
     case newProjectSession(projectId: String, projectName: String)
+    case thinkSession(sessionId: String)
     case botThread(botId: String, botName: String, runId: String?)
     case roomDetail(roomId: String, roomName: String)
     case botCatalog
@@ -140,6 +141,8 @@ public final class AppRouter {
             switch route {
             case .projectWork(let id), .newProjectSession(let id, _), .projectSession(let id, _, _, _):
                 include = ids.contains(id)
+            case .thinkSession:
+                include = !ids.isEmpty
             default:
                 break
             }

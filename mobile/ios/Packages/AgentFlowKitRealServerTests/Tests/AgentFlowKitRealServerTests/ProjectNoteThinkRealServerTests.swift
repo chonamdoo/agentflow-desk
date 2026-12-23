@@ -5,6 +5,7 @@ import Foundation
 import XCTest
 
 #if os(macOS)
+@MainActor
 final class ProjectNoteThinkRealServerTests: XCTestCase {
     private func repoRoot() -> URL {
         var url = URL(fileURLWithPath: #filePath)
@@ -13,9 +14,9 @@ final class ProjectNoteThinkRealServerTests: XCTestCase {
     }
 
     private static func call(
-        _ server: RealAfDeskServerHandle, _ method: String, _ path: String, _ body: [String: Any]? = nil, token: String?
+        _ base: URL, _ method: String, _ path: String, _ body: [String: Any]? = nil, token: String?
     ) async throws -> (Int, [String: Any]) {
-        var request = URLRequest(url: server.baseURL.appendingPathComponent(path))
+        var request = URLRequest(url: base.appendingPathComponent(path))
         request.httpMethod = method
         if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         if let body {
@@ -28,27 +29,26 @@ final class ProjectNoteThinkRealServerTests: XCTestCase {
     }
 
     private func pair(
-        _ server: RealAfDeskServerHandle, scope: MobileScope, into profiles: RemoteProfileStore
+        _ base: URL, admin: String, scope: MobileScope, into profiles: RemoteProfileStore
     ) async throws -> RemoteHostProfile {
         let raw = scope.rawValue
-        let (_, pairing) = try await Self.call(server, "POST", "/api/network/mobile-pair", ["allowLoopback": true, "scope": raw], token: server.token)
+        let (_, pairing) = try await Self.call(base, "POST", "/api/network/mobile-pair", ["allowLoopback": true, "scope": raw], token: admin)
         let (status, exchange) = try await Self.call(
-            server, "POST", "/api/auth/pair/exchange",
+            base, "POST", "/api/auth/pair/exchange",
             ["code": try XCTUnwrap(pairing["code"] as? String), "scope": raw, "deviceName": "iOS memo", "platform": "ios"],
             token: nil
         )
         XCTAssertEqual(status, 200)
-        let profile = RemoteHostProfile(id: "\(server.baseURL.absoluteString)#\(raw)", label: raw, baseURL: server.baseURL, scope: scope)
+        let profile = RemoteHostProfile(id: "\(base.absoluteString)#\(raw)", label: raw, baseURL: base, scope: scope)
         try await profiles.saveProfile(profile, bearerToken: try XCTUnwrap(exchange["sessionToken"] as? String))
         return profile
     }
 
-    private func sessionCount(_ server: RealAfDeskServerHandle) async throws -> Int {
-        let (_, snapshot) = try await Self.call(server, "GET", "/api/snapshot", token: server.token)
+    private func sessionCount(_ base: URL, admin: String) async throws -> Int {
+        let (_, snapshot) = try await Self.call(base, "GET", "/api/snapshot", token: admin)
         return (snapshot["sessions"] as? [Any])?.count ?? -1
     }
 
-    @MainActor
     private func connected(
         _ profile: RemoteHostProfile, on repository: LiveAgentFlowRepository, vault: URL
     ) -> (ConnectionStore, ProjectNotes, ProjectNotes.Editor) {
@@ -62,7 +62,6 @@ final class ProjectNoteThinkRealServerTests: XCTestCase {
         return (connection, notes, notes.editor(for: "atlas", in: scope))
     }
 
-    @MainActor
     private func until(_ message: String, _ condition: () async throws -> Bool) async throws {
         for _ in 0..<400 {
             if try await condition() { return }
@@ -71,7 +70,6 @@ final class ProjectNoteThinkRealServerTests: XCTestCase {
         XCTFail("기다렸지만 바뀌지 않았습니다: \(message)")
     }
 
-    @MainActor
     func testAMemoStartsAThinkingConversationThatAnswers() async throws {
         guard let bin = ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -82,6 +80,8 @@ final class ProjectNoteThinkRealServerTests: XCTestCase {
             serverBinPath: bin,
             migrationsDir: repoRoot().appendingPathComponent("server-rs/crates/af-desk-db/migrations", isDirectory: true)
         )
+        let base = server.baseURL
+        let admin = server.token
         let profiles = RemoteProfileStore(tokenStore: RealServerTokenStore())
         let repository = LiveAgentFlowRepository(
             apiClient: AgentFlowAPIClient(), profileStore: profiles, signer: RealServerStubSigner()
@@ -89,18 +89,18 @@ final class ProjectNoteThinkRealServerTests: XCTestCase {
         let vault = server.rootDir.appendingPathComponent("phone-notes", isDirectory: true)
         var caught: Error?
         do {
-            _ = try await Self.call(server, "POST", "/api/setup/complete", [:], token: server.token)
-            let readonly = try await pair(server, scope: .readonly, into: profiles)
-            let standard = try await pair(server, scope: .standard, into: profiles)
+            _ = try await Self.call(base, "POST", "/api/setup/complete", [:], token: admin)
+            let readonly = try await pair(base, admin: admin, scope: .readonly, into: profiles)
+            let standard = try await pair(base, admin: admin, scope: .standard, into: profiles)
 
             _ = try await profiles.selectProfile(id: readonly.id)
-            let before = try await sessionCount(server)
+            let before = try await sessionCount(base, admin: admin)
             let (viewOnly, viewNotes, viewEditor) = connected(readonly, on: repository, vault: vault)
             viewNotes.thinking.start("보기 전용 메모", from: viewEditor, notes: viewNotes, connection: viewOnly) { _ in
                 XCTFail("보기 전용에서 대화를 열면 안 됩니다")
             }
             try await until("보기 전용 실패") { viewNotes.thinking.failure(viewEditor) != nil }
-            let afterReadonly = try await sessionCount(server)
+            let afterReadonly = try await sessionCount(base, admin: admin)
             XCTAssertEqual(afterReadonly, before)
             XCTAssertEqual(viewNotes.value(for: "atlas", in: viewEditor.scope), "보기 전용 메모")
 
@@ -119,17 +119,17 @@ final class ProjectNoteThinkRealServerTests: XCTestCase {
             }
             let detail = try await repository.fetchSessionDetail(sessionId: sessionId)
             XCTAssertTrue(detail.messages.contains { $0.content.contains("메모에서 시작한 생각") })
-            let (_, raw) = try await Self.call(server, "GET", "/api/sessions/\(sessionId)", token: server.token)
+            let (_, raw) = try await Self.call(base, "GET", "/api/sessions/\(sessionId)", token: admin)
             let session = (raw["session"] as? [String: Any]) ?? raw
             XCTAssertEqual(session["sessionMode"] as? String, "ideation", "\(session)")
             XCTAssertEqual(session["lens"] as? String, "free_brainstorm", "\(session)")
-            let after = try await sessionCount(server)
+            let after = try await sessionCount(base, admin: admin)
             XCTAssertEqual(after, before + 1)
         } catch {
             caught = error
         }
         for scope in [MobileScope.standard, .readonly] {
-            try? await profiles.deleteProfile(id: "\(server.baseURL.absoluteString)#\(scope.rawValue)")
+            try? await profiles.deleteProfile(id: "\(base.absoluteString)#\(scope.rawValue)")
         }
         await server.stop()
         if let caught { throw caught }
