@@ -12,6 +12,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -19,12 +20,14 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.AutomaticReturn
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostMode
@@ -146,6 +149,7 @@ class CompletionCheckConversationTest {
         realtime.events.emit(serverEvent("agent.item.started"))
         runCurrent()
         assertEquals(listOf("retry_running"), viewModel.state.value.completionChecks.map { it.state })
+        assertEquals(listOf(AutomaticReturn("u-2", 1, "a-1")), viewModel.state.value.automaticReturns)
         assertEquals(listOf("u-1", "a-1", "a-2"), viewModel.state.value.messages.map { it.messageId })
 
         desk.stored = failed
@@ -159,6 +163,7 @@ class CompletionCheckConversationTest {
         reopened.openSession("s-1", "프로젝트")
         runCurrent()
         assertEquals(shown, reopened.state.value.completionChecks)
+        assertEquals(listOf("u-2"), reopened.state.value.automaticReturns.map { it.id })
         reopened.closeSession("s-1")
     }
 
@@ -167,6 +172,7 @@ class CompletionCheckConversationTest {
         show(failed, open = false)
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("다시 고쳤어요"))
         composeRule.onAllNodesWithTag("completion_check_cc_1").assertCountEquals(0)
+        composeRule.onAllNodesWithTag("automatic_return_u-2").assertCountEquals(0)
         composeRule.onAllNodesWithText("자동으로 보낸 실패 로그", substring = true).assertCountEquals(0)
         assertEquals(listOf("u-1", "a-1", "a-2"), failed.messages.map { it.messageId })
     }
@@ -181,12 +187,33 @@ class CompletionCheckConversationTest {
             composeRule.onNodeWithTag("completion_check_cc_1")
                 .assert(hasText("검사 실패"))
                 .assert(hasText("바뀐 것이 없어 멈췄어요", substring = true))
-                .assert(hasText("자동 턴 1번", substring = true))
-            val layouts = mutableListOf<TextLayoutResult>()
-            composeRule.onNode(hasText(longCommand, substring = true), useUnmergedTree = true)
-                .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
-            assertFalse(layouts.single().hasVisualOverflow)
+                .assert(hasText("저절로 이어 한 횟수"))
+                .assert(hasText("1번"))
+                .assert(hasText("그동안 쓴 양"))
+                .assert(hasText("모름"))
+            for (words in listOf(longCommand, "저절로 이어 한 횟수", "모름")) assertWhole(words)
         }
+    }
+
+    @Test
+    fun anAutomaticMessageIsAThinLineInItsPlaceInsteadOfABubble() {
+        var dark by mutableStateOf(false)
+        show(failed, open = true, fontScale = 2f, dark = { dark })
+        val words = "검사 결과를 봇에게 저절로 돌려줬어요 · 1번째"
+        for (theme in listOf(false, true)) {
+            composeRule.runOnIdle { dark = theme }
+            composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("automatic_return_u-2"))
+            composeRule.onNodeWithText(words).assertIsDisplayed()
+            assertWhole(words)
+        }
+        composeRule.onAllNodesWithText("자동으로 보낸 실패 로그", substring = true).assertCountEquals(0)
+    }
+
+    private fun assertWhole(words: String) {
+        val layouts = mutableListOf<TextLayoutResult>()
+        composeRule.onNode(hasText(words), useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        assertFalse(words, layouts.single().hasVisualOverflow)
     }
 
     private fun show(
@@ -205,6 +232,7 @@ class CompletionCheckConversationTest {
                                 session = detail.session,
                                 messages = detail.messages,
                                 completionChecks = detail.completionChecks,
+                                automaticReturns = detail.automaticReturns,
                             ),
                             scope = MobileScope.MOBILE_READONLY.wire,
                             estopActive = false,
