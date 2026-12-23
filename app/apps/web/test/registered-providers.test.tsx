@@ -12,13 +12,18 @@ import { ConnectorCatalog } from "@/components/channels/connector-catalog";
 import { McpInstallDrawer } from "@/components/mcp-marketplace/McpInstallDrawer";
 import { SetupChecklist } from "@/components/setup/checklist";
 import { ProviderCliUpdatePanel } from "@/components/setup/provider-cli-update-panel";
-import { StudioSessionView } from "@/components/studios/studio-session-view";
 import { ErrorCard } from "@/components/thread/cards/simple-cards";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { parseSetupStatus } from "@/lib/setup-compat";
+import { StudiosPage } from "@/routes/studios";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
+
+vi.mock("@tanstack/react-router", async (original) => ({
+  ...(await original<typeof import("@tanstack/react-router")>()),
+  useNavigate: () => vi.fn(),
+}));
 
 const REGISTRY = [
   { id: "brand-new-cli", displayName: "Brand New CLI", loginCommand: "login", readOnly: true },
@@ -284,31 +289,59 @@ describe("screens follow the server's provider list", () => {
     await expect(client.loginCommand(id)).rejects.toThrow(`not "${id}"`);
   });
 
-  it("offers the models the server lists in a studio session", () => {
-    renderWithClient(
-      <StudioSessionView
-        studioName="쇼츠"
-        session={{
-          id: "s1",
-          studioId: "st1",
-          title: "대본",
-          status: "idle",
-          model: "current-model",
-          provider: "brand-new-cli",
-          effort: "medium",
-          contextUsedPct: 0,
-          activeCount: 0,
-          updatedAt: "2026-12-23T00:00:00.000Z",
-        }}
-        evidence={[]}
-        deliverables={[]}
-        availableModels={IDS.map((id) => ({ id: `${id}-model`, label: id, provider: id }))}
-      />,
+  it("offers the models the server lists in a studio session", async () => {
+    const client = await registryClient();
+    const snapshot = await client.getSnapshot();
+    const updatedAt = "2026-12-23T00:00:00.000Z";
+    const session = {
+      id: "s1",
+      studioId: "st1",
+      title: "대본",
+      status: "idle",
+      model: "current-model",
+      provider: "brand-new-cli",
+      effort: "medium",
+      contextUsedPct: 0,
+      activeCount: 0,
+      updatedAt,
+    };
+    const studio = {
+      id: "st1",
+      name: "쇼츠",
+      category: "youtube",
+      description: "",
+      channelCount: 1,
+      tags: [],
+      sessions: [session],
+      deliverables: [],
+      createdAt: updatedAt,
+      updatedAt,
+    };
+    renderWithClient(<StudiosPage initialTab="sessions" />, {
+      ...client,
+      getSnapshot: async () => ({
+        ...snapshot,
+        runner: {
+          ...snapshot.runner,
+          providers: REGISTRY.map(({ id, displayName }) => ({
+            id,
+            displayName,
+            models: [{ id: `${id}-model`, label: `${displayName} model` }],
+          })) as unknown as typeof snapshot.runner.providers,
+        },
+      }),
+      studios: {
+        ...client.studios,
+        listStudios: async () => ({ studios: [studio] }) as never,
+        listStudioRecipes: async () => ({ recipes: [] }) as never,
+      },
+    });
+    const select = await screen.findByRole<HTMLSelectElement>("combobox", { name: "모델 선택" });
+    await waitFor(() =>
+      expect([...select.options].map((o) => o.value)).toEqual([
+        "current-model",
+        ...IDS.map((id) => `${id}-model`),
+      ]),
     );
-    const select = screen.getByRole<HTMLSelectElement>("combobox", { name: "모델 선택" });
-    expect([...select.options].map((o) => o.value)).toEqual([
-      "current-model",
-      ...IDS.map((id) => `${id}-model`),
-    ]);
   });
 });
