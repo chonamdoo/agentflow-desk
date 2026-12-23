@@ -3422,7 +3422,8 @@ impl DeskDb {
         message_id: &str,
     ) -> Result<Vec<String>, DbError> {
         self.with_conn(|conn| {
-            match load_room_meta(conn, room_id, &format!("attachments:{message_id}"))? {
+            let owner = crate::material_refs::room_request_owner(conn, room_id, message_id)?;
+            match load_room_meta(conn, room_id, &format!("attachments:{owner}"))? {
                 Some(ids) => Ok(serde_json::from_str(&ids)?),
                 None => Ok(Vec::new()),
             }
@@ -3593,6 +3594,7 @@ impl DeskDb {
             .or_else(|| raw_content.clone())
             .unwrap_or_default();
         let now = now_millis();
+        let material = crate::material_refs::MaterialRef::from_payload(body)?;
 
         self.with_conn(|conn| {
             let apply = |tx: &Connection| {
@@ -3936,13 +3938,19 @@ impl DeskDb {
                     source.bind(tx, room_id, id)?;
                 }
                 let summary = serialize_room_summary(tx, &row, true)?;
-                if let Some(publish) = publish {
-                    let owner = queued_item_opt.as_ref().and_then(|q| q["queueId"].as_str())
+                let request_owner = || {
+                    queued_item_opt.as_ref().and_then(|q| q["queueId"].as_str())
                         .or_else(|| msg["messageId"].as_str())
                         .ok_or_else(|| DbError::InvalidInput {
                             code: "invalid_request",
                             message: "Room attachments require a message".to_string(),
-                        })?;
+                        })
+                };
+                if let Some(material) = &material {
+                    crate::material_refs::save_room_material_tx(tx, room_id, request_owner()?, material)?;
+                }
+                if let Some(publish) = publish {
+                    let owner = request_owner()?;
                     let ids = publish(tx)?;
                     set_room_meta_tx(tx, room_id, &format!("attachments:{owner}"), Some(&serde_json::to_string(&ids)?))?;
                 }
