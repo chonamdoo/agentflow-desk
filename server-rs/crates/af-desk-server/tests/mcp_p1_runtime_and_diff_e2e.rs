@@ -44,7 +44,10 @@ struct TestServer {
 
 impl TestServer {
     async fn start(label: &str) -> Self {
-        let root_dir = temp_dir(label);
+        Self::start_in(label, temp_dir(label)).await
+    }
+
+    async fn start_in(label: &str, root_dir: PathBuf) -> Self {
         let data_dir = root_dir.join("data");
         let lock_dir = root_dir.join("lock");
         fs::create_dir_all(&data_dir).expect("mkdir data");
@@ -141,6 +144,72 @@ fn write_fake_stdio_mcp_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod 755");
     }
     path
+}
+
+#[tokio::test]
+async fn an_unread_vault_file_refuses_remembered_connectors_and_mcp_secrets_until_moved() {
+    let root = temp_dir("unread-vault");
+    let vault_file = root.join("data").join(VAULT_FILE_NAME);
+    fs::create_dir_all(root.join("data")).expect("mkdir data");
+    fs::write(&vault_file, "{ damaged vault").expect("write damaged vault");
+    let srv = TestServer::start_in("unread-vault", root.clone()).await;
+    let connector = json!({
+        "id": "slack-unread",
+        "kind": "slack",
+        "label": "Slack",
+        "persistenceMode": "remember",
+        "secrets": { "botToken": "synthetic-connector-secret-7" }
+    });
+    let install = json!({
+        "installId": "unread-vault-probe",
+        "catalogId": "custom",
+        "name": "unread-vault-probe",
+        "titleKo": "로컬 MCP 테스트",
+        "publisher": "test",
+        "trustTier": "community_pinned",
+        "category": "dev_code",
+        "transport": "stdio",
+        "riskTier": "read_only",
+        "pinnedVersion": "1.2.3",
+        "specWithoutSecrets": { "type": "stdio", "command": "/usr/bin/true", "args": [] },
+        "secrets": { "MCP_TEST_SECRET": "synthetic-mcp-secret-7" },
+        "rememberSecrets": true,
+        "targetProviders": ["claude"],
+        "targetBotIds": []
+    });
+    let requests = [
+        ("/api/connectors", connector),
+        ("/api/mcp-marketplace/install", install),
+    ];
+    for (path, body) in &requests {
+        let (status, refused) = srv.send(Method::POST, path, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
+        assert_eq!(refused["error"]["code"], "vault_write_failed", "{refused}");
+        let message = refused["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(VAULT_FILE_NAME), "{refused}");
+        assert!(!refused.to_string().contains("synthetic-"), "{refused}");
+    }
+    assert_eq!(
+        fs::read_to_string(&vault_file).expect("read vault"),
+        "{ damaged vault"
+    );
+    let (_, listed) = srv.send(Method::GET, "/api/connectors", None).await;
+    assert!(!listed.to_string().contains("slack-unread"), "{listed}");
+    let (_, installs) = srv
+        .send(Method::GET, "/api/mcp-marketplace/installs", None)
+        .await;
+    assert!(
+        !installs.to_string().contains("unread-vault-probe"),
+        "{installs}"
+    );
+
+    fs::rename(&vault_file, root.join("moved-vault")).expect("move damaged vault");
+    for (path, body) in requests {
+        let (status, saved) = srv.send(Method::POST, path, Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+    }
+    assert!(vault_file.exists());
+    srv.shutdown();
 }
 
 #[tokio::test]

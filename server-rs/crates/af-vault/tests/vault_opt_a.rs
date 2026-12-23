@@ -485,3 +485,162 @@ fn protected_replacement_never_overwrites_an_unloaded_envelope() {
     assert!(after.get_secret("personal.second").is_some());
     fs::remove_dir_all(dir).unwrap();
 }
+
+const SAVED_KEYS: [&str; 4] = [
+    "connector.slack-one",
+    "connector.telegram-two",
+    "mcp.github.token",
+    "mcp.linear.token",
+];
+
+fn read_value(vault: &SecretVault, key: &str) -> Option<String> {
+    vault.get_secret(key).map(|value| value.to_string())
+}
+
+fn save_known_secrets(vault: &SecretVault) {
+    for key in SAVED_KEYS {
+        vault
+            .set_secret(key, &format!("saved-{key}"), PersistenceMode::Remember)
+            .expect("remember");
+    }
+}
+
+#[test]
+fn a_save_while_locked_is_refused_and_every_earlier_secret_survives_the_next_save() {
+    for new_key in ["connector.discord-new", "mcp.new.token"] {
+        let dir = temp_dir("locked-save");
+        let path = dir.join(VAULT_FILE_NAME);
+        let keystore = Arc::new(InMemoryKeyStore::new());
+        let open = || {
+            SecretVault::new_with_backends(
+                Some(dir.clone()),
+                keystore.clone(),
+                Arc::new(MapEnvLookup::empty()),
+            )
+        };
+        save_known_secrets(&open());
+        let on_disk = fs::read(&path).expect("read vault file");
+
+        keystore.set_read_failure(Some(KeyStoreError::AccessFailed("locked".to_string())));
+        let vault = open();
+        assert!(vault.load_persisted().is_err());
+        assert!(!vault.retry_unread_file());
+        let refused = vault
+            .set_secret(new_key, "new-value", PersistenceMode::Remember)
+            .expect_err("a locked vault file must not be replaced");
+        assert_eq!(refused, VaultError::VaultFileLocked);
+        assert!(refused.to_string().contains("열쇠 보관함을 풀고"));
+        assert_eq!(read_value(&vault, new_key), None);
+        assert_eq!(fs::read(&path).expect("read vault file"), on_disk);
+
+        keystore.set_read_failure(None);
+        vault
+            .set_secret(new_key, "new-value", PersistenceMode::Remember)
+            .expect("save after unlocking without a restart");
+        let reopened = open();
+        assert_eq!(reopened.load_persisted().expect("load").loaded_count, 5);
+        for opened in [&vault, &reopened] {
+            for key in SAVED_KEYS {
+                assert_eq!(read_value(opened, key), Some(format!("saved-{key}")));
+            }
+            assert_eq!(read_value(opened, new_key).as_deref(), Some("new-value"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn a_damaged_or_foreign_vault_file_is_kept_and_a_missing_one_is_created() {
+    let dir = temp_dir("damaged-save");
+    let path = dir.join(VAULT_FILE_NAME);
+    let open = |keystore: &Arc<InMemoryKeyStore>| {
+        SecretVault::new_with_backends(
+            Some(dir.clone()),
+            keystore.clone(),
+            Arc::new(MapEnvLookup::empty()),
+        )
+    };
+    let save = |vault: &SecretVault| {
+        vault.set_secret("mcp.new.token", "new-value", PersistenceMode::Remember)
+    };
+    let owner = Arc::new(InMemoryKeyStore::new());
+    save_known_secrets(&open(&owner));
+    let intact = fs::read(&path).expect("read vault file");
+    let other = Arc::new(InMemoryKeyStore::new());
+    let elsewhere = temp_dir("damaged-other-key");
+    SecretVault::new_with_backends(
+        Some(elsewhere.clone()),
+        other.clone(),
+        Arc::new(MapEnvLookup::empty()),
+    )
+    .set_secret("mcp.other.token", "other", PersistenceMode::Remember)
+    .expect("create the other key");
+
+    for (keystore, content) in [
+        (&owner, b"{ not a vault".to_vec()),
+        (&owner, Vec::new()),
+        (&owner, intact[..intact.len() / 2].to_vec()),
+        (&other, intact.clone()),
+    ] {
+        fs::write(&path, &content).expect("place vault file");
+        for load_first in [true, false] {
+            let vault = open(keystore);
+            if load_first {
+                assert!(vault.load_persisted().is_err());
+            }
+            assert_eq!(save(&vault), Err(VaultError::VaultFileDamaged));
+            assert_eq!(fs::read(&path).expect("read vault file"), content);
+            assert_eq!(read_value(&vault, "mcp.new.token"), None);
+            vault
+                .set_secret("mcp.run.token", "this-run", PersistenceMode::MemoryOnly)
+                .expect("memory only still works");
+            assert_eq!(fs::read(&path).expect("read vault file"), content);
+
+            let aside = dir.join("aside");
+            fs::rename(&path, &aside).expect("move the damaged file away");
+            save(&vault).expect("a missing file is created");
+            let reopened = open(keystore);
+            assert_eq!(reopened.load_persisted().expect("load").loaded_count, 1);
+            fs::rename(&aside, &path).expect("put the damaged file back");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&elsewhere);
+}
+
+#[test]
+fn a_secret_deleted_while_locked_stays_deleted_and_a_newer_memory_value_wins() {
+    let dir = temp_dir("locked-remove");
+    let keystore = Arc::new(InMemoryKeyStore::new());
+    let open = || {
+        SecretVault::new_with_backends(
+            Some(dir.clone()),
+            keystore.clone(),
+            Arc::new(MapEnvLookup::empty()),
+        )
+    };
+    save_known_secrets(&open());
+    keystore.set_read_failure(Some(KeyStoreError::AccessFailed("locked".to_string())));
+    let vault = open();
+    assert!(vault.load_persisted().is_err());
+    let [deleted, replaced, kept, also_kept] = SAVED_KEYS;
+    assert!(!vault.delete_secret(deleted).expect("delete"));
+    vault
+        .set_secret(replaced, "this-run", PersistenceMode::MemoryOnly)
+        .expect("memory only");
+
+    keystore.set_read_failure(None);
+    assert!(vault.retry_unread_file());
+    assert_eq!(read_value(&vault, deleted), None);
+    assert_eq!(read_value(&vault, replaced).as_deref(), Some("this-run"));
+    let reopened = open();
+    assert_eq!(reopened.load_persisted().expect("load").loaded_count, 3);
+    assert_eq!(read_value(&reopened, deleted), None);
+    for key in [replaced, kept, also_kept] {
+        assert_eq!(read_value(&reopened, key), Some(format!("saved-{key}")));
+    }
+    for key in [kept, also_kept] {
+        assert_eq!(read_value(&vault, key), Some(format!("saved-{key}")));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

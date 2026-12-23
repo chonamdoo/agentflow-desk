@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -81,10 +81,22 @@ impl VaultLoadReport {
     }
 }
 
+type StoredSecrets = (BTreeMap<String, Zeroizing<String>>, KeySource);
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum VaultFile {
+    #[default]
+    Unchecked,
+    Unread,
+    Read,
+}
+
 #[derive(Default)]
 struct VaultState {
     memory: BTreeMap<String, Zeroizing<String>>,
     persisted: BTreeMap<String, Zeroizing<String>>,
+    file: VaultFile,
+    deleted_while_unread: BTreeSet<String>,
 }
 
 /// Thread-safe secret vault defaulting to memory-only with opt-in AEAD encrypted persistence.
@@ -134,11 +146,60 @@ impl SecretVault {
 
     /// Hydrates secrets from an existing encrypted vault file without touching the keystore if absent.
     pub fn load_persisted(&self) -> Result<VaultLoadReport, VaultError> {
-        let Some(ref path) = self.vault_path else {
-            return Ok(VaultLoadReport::empty());
-        };
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.read_vault_file(&mut guard)
+    }
+
+    pub fn retry_unread_file(&self) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.file != VaultFile::Unread || self.read_vault_file(&mut guard).is_ok()
+    }
+
+    fn require_vault_file_read(&self, state: &mut VaultState) -> Result<(), VaultError> {
+        if state.file == VaultFile::Read {
+            return Ok(());
+        }
+        match self.read_vault_file(state) {
+            Ok(_) => Ok(()),
+            Err(error @ VaultError::IoFailure(_)) => Err(error),
+            Err(VaultError::ProtectedStorageUnavailable(_) | VaultError::InvalidEnvKey(_)) => {
+                Err(VaultError::VaultFileLocked)
+            }
+            Err(_) => Err(VaultError::VaultFileDamaged),
+        }
+    }
+
+    fn read_vault_file(&self, state: &mut VaultState) -> Result<VaultLoadReport, VaultError> {
+        state.file = VaultFile::Unread;
+        let mut report = VaultLoadReport::empty();
+        if let Some(ref path) = self.vault_path
+            && let Some((mut stored, backend)) = self.decrypt_vault_file(path)?
+        {
+            let stored_count = stored.len();
+            stored.retain(|key, _| !state.deleted_while_unread.contains(key));
+            if stored.len() != stored_count {
+                self.flush_persisted_map(path, &stored)?;
+            }
+            report = VaultLoadReport {
+                loaded_count: stored.len(),
+                backend: Some(backend),
+            };
+            for (key, value) in stored {
+                state
+                    .memory
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+                state.persisted.insert(key, value);
+            }
+        }
+        state.file = VaultFile::Read;
+        state.deleted_while_unread.clear();
+        Ok(report)
+    }
+
+    fn decrypt_vault_file(&self, path: &Path) -> Result<Option<StoredSecrets>, VaultError> {
         let Some(raw) = read_file_no_symlink(path)? else {
-            return Ok(VaultLoadReport::empty());
+            return Ok(None);
         };
         let envelope: EncryptedVaultEnvelope = serde_json::from_slice(&raw)
             .map_err(|_| VaultError::InvalidEnvelope("vault file is not a valid JSON envelope"))?;
@@ -146,22 +207,14 @@ impl SecretVault {
         let plaintext = decrypt_envelope(&master_key, VAULT_FILE_AAD_CONTEXT, &envelope)?;
         let decoded: BTreeMap<String, String> = serde_json::from_slice(&plaintext)
             .map_err(|_| VaultError::InvalidEnvelope("decrypted vault payload is invalid JSON"))?;
-
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut count = 0usize;
-        for (k, v) in decoded {
-            if !is_valid_secret_key(&k) {
-                return Err(VaultError::InvalidSecretKey);
-            }
-            let z = Zeroizing::new(v);
-            guard.persisted.insert(k.clone(), z.clone());
-            guard.memory.insert(k, z);
-            count += 1;
+        let stored = decoded
+            .into_iter()
+            .map(|(key, value)| (key, Zeroizing::new(value)))
+            .collect::<BTreeMap<_, _>>();
+        if !stored.keys().all(|key| is_valid_secret_key(key)) {
+            return Err(VaultError::InvalidSecretKey);
         }
-        Ok(VaultLoadReport {
-            loaded_count: count,
-            backend: Some(backend),
-        })
+        Ok(Some((stored, backend)))
     }
 
     /// Stores a secret in memory and persists it encrypted only when `mode == PersistenceMode::Remember`.
@@ -181,6 +234,11 @@ impl SecretVault {
 
         let secret_val = Zeroizing::new(trimmed.to_string());
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(error) = self.require_vault_file_read(&mut guard)
+            && mode == PersistenceMode::Remember
+        {
+            return Err(error);
+        }
         guard.memory.insert(key.to_string(), secret_val.clone());
 
         match mode {
@@ -303,6 +361,7 @@ impl SecretVault {
             next.insert(key.to_owned(), value.clone());
             write_encrypted_map(path, &master, &next)?;
             guard.persisted = next;
+            guard.file = VaultFile::Read;
         } else if guard.persisted.contains_key(key) {
             return Err(VaultError::InvalidSecretKey);
         }
@@ -322,6 +381,9 @@ impl SecretVault {
             return Err(VaultError::InvalidSecretKey);
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.require_vault_file_read(&mut guard).is_err() {
+            guard.deleted_while_unread.insert(key.to_string());
+        }
         let removed_mem = guard.memory.remove(key).is_some();
         let Some(value) = guard.persisted.remove(key) else {
             return Ok(removed_mem);
