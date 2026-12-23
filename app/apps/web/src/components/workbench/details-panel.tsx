@@ -3,7 +3,6 @@ import {
   isSideChatSession,
   type Session,
   type SessionChecks,
-  type SessionStatus,
   type StartedBy,
 } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
@@ -31,19 +30,6 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
     </div>
   );
 }
-
-const STATUS_KEYS: Record<SessionStatus, MessageKey> = {
-  created: "details.status.created",
-  queued: "details.status.queued",
-  starting: "details.status.starting",
-  running: "details.status.running",
-  waiting: "details.status.waiting",
-  idle: "details.status.idle",
-  interrupted: "details.status.interrupted",
-  completed: "details.status.completed",
-  failed: "details.status.failed",
-  stopped: "details.status.stopped",
-};
 
 const STARTED_BY_KEYS: Record<StartedBy["kind"], MessageKey> = {
   user: "details.startedBy.user",
@@ -178,7 +164,7 @@ export function DetailsPanel({ session }: { session: Session }) {
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
     [],
   );
-  const statusText = t(STATUS_KEYS[session.status]);
+  const statusText = t(`details.status.${session.status}`);
 
   return (
     <div

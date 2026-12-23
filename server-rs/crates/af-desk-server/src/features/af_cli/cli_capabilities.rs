@@ -13,9 +13,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::capability::{AfCliCapabilitySummary, FeatureSupport};
-use crate::publish_credential::{
-    PublishCredentialHandle, strip_publish_credential_env_with_isolation,
-};
+use crate::publish_credential::strip_publish_credential_env_with_isolation;
 
 use super::cli::{default_xdg_af_state_root_if_locked_from, resolve_af_executable_with_env};
 
@@ -270,6 +268,7 @@ impl Drop for RefreshGuard {
 
 pub(crate) struct AfCliCapabilityProbe {
     data_dir: Option<PathBuf>,
+    publish_isolation: bool,
     runner: Arc<dyn AfProbeRunner>,
     cache: Mutex<HashMap<CacheKey, CacheEntry>>,
     last_primary_key: Mutex<Option<CacheKey>>,
@@ -299,6 +298,7 @@ impl AfCliCapabilityProbe {
     pub(crate) fn with_runner(data_dir: Option<PathBuf>, runner: Arc<dyn AfProbeRunner>) -> Self {
         Self {
             data_dir,
+            publish_isolation: false,
             runner,
             cache: Mutex::new(HashMap::new()),
             last_primary_key: Mutex::new(None),
@@ -309,6 +309,11 @@ impl AfCliCapabilityProbe {
             positive_ttl: POSITIVE_CACHE_TTL,
             negative_ttl: NEGATIVE_CACHE_TTL,
         }
+    }
+
+    pub(crate) fn with_publish_isolation(mut self, active: bool) -> Self {
+        self.publish_isolation = active;
+        self
     }
 
     #[cfg(test)]
@@ -373,8 +378,14 @@ impl AfCliCapabilityProbe {
         let probe = Arc::clone(self);
         tokio::spawn(async move {
             let _guard = guard;
-            if let Ok((exe_path, state_root)) =
-                super::cli::resolve_af_launch_for_probe(&data_dir, &data_dir, None, false).await
+            let isolation_active = probe.publish_isolation;
+            if let Ok((exe_path, state_root)) = super::cli::resolve_af_launch_for_probe(
+                &data_dir,
+                &data_dir,
+                None,
+                isolation_active,
+            )
+            .await
             {
                 let _ = probe
                     .probe_or_cached_with_launch(
@@ -382,11 +393,13 @@ impl AfCliCapabilityProbe {
                         &data_dir,
                         &exe_path,
                         state_root.as_deref(),
-                        false,
+                        isolation_active,
                     )
                     .await;
             } else {
-                let _ = probe.probe_or_cached(&data_dir, &data_dir, None).await;
+                let _ = probe
+                    .probe_or_cached(&data_dir, &data_dir, isolation_active)
+                    .await;
             }
         });
     }
@@ -395,7 +408,7 @@ impl AfCliCapabilityProbe {
         &self,
         home_dir: &Path,
         cwd: &Path,
-        publish_credential: Option<&PublishCredentialHandle>,
+        isolation_active: bool,
     ) -> AfCliCapabilities {
         let af_bin_env = std::env::var("AF_BIN").ok();
         let state_root_env = std::env::var("AGENT_FLOW_STATE_ROOT").ok();
@@ -415,7 +428,7 @@ impl AfCliCapabilityProbe {
             state_root_hint: None,
             af_bin_env: af_bin_env.as_deref(),
             state_root_env: effective_state_root_env.as_deref(),
-            isolation_active: publish_credential.is_some(),
+            isolation_active,
             force_refresh: false,
         })
         .await
@@ -1559,7 +1572,7 @@ mod tests {
                 Duration::from_millis(40),
             ),
         );
-        let initial = probe.probe_or_cached(&dir, &dir, None).await;
+        let initial = probe.probe_or_cached(&dir, &dir, false).await;
         assert_eq!(initial.effort_max, FeatureSupport::Supported);
         assert_eq!(caps_calls.load(Ordering::SeqCst), 1);
 

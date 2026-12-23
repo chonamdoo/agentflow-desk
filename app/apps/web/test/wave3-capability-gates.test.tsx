@@ -60,6 +60,7 @@ describe("Wave 3 capability gates", () => {
   it("disables QA browser creation when qa.headless_browser is unavailable", async () => {
     const base = makeClientWithCapabilities({
       "qa.headless_browser": { state: "unavailable", reason: "disabled" },
+      "qa.mobile_tooling": { state: "available" },
       "qa.ios_simulator_input": { state: "unavailable", reason: "disabled" },
     });
     const client = {
