@@ -223,6 +223,7 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
     public let createdAt: Date?
     public let isError: Bool
     public let genuiBlocksJson: String?
+    public var work: [SessionWorkRow] = []
 
     public init(
         id: String,

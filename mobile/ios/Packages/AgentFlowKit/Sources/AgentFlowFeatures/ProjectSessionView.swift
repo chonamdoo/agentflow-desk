@@ -399,8 +399,12 @@ public struct ProjectSessionView: View {
                     )
             }
         } else if message.isError {
+            if !message.work.isEmpty { SessionWorkCardView(rows: message.work) }
             RefusalNoticeBanner(title: "실행 오류", detail: message.content)
+        } else if message.content.isEmpty && !message.work.isEmpty {
+            SessionWorkCardView(rows: message.work)
         } else {
+            if !message.work.isEmpty { SessionWorkCardView(rows: message.work) }
             let coreBlocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
             let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(coreBlocks.map(\.fenceIndex)))
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
