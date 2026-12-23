@@ -399,14 +399,27 @@ for (const hasTouch of [false, true]) {
             input: { text: "First request" },
           });
           const { sessionId } = await start.json();
-          const beforeRejectedPatch = Snapshot.parse(await (await request("GET", "/snapshot")).json());
-          const rejectedPatch = await page.request.patch(`${server.url}/api/sessions/${sessionId}`, {
-            headers,
-            data: { role: "unknown", title: "Should Not Mutate" },
-          });
+          await expect
+            .poll(async () => {
+              const response = await request("GET", `/sessions/${sessionId}/snapshot`);
+              return SessionSnapshot.parse(await response.json()).session.status;
+            })
+            .toMatch(/^(idle|completed)$/);
+          const beforeRejectedPatch = Snapshot.parse(
+            await (await request("GET", "/snapshot")).json(),
+          );
+          const rejectedPatch = await page.request.patch(
+            `${server.url}/api/sessions/${sessionId}`,
+            {
+              headers,
+              data: { role: "unknown", title: "Should Not Mutate" },
+            },
+          );
           expect(rejectedPatch.status()).toBe(400);
           expect((await rejectedPatch.json()).error.code).toBe("invalid_session_role");
-          const afterRejectedPatch = Snapshot.parse(await (await request("GET", "/snapshot")).json());
+          const afterRejectedPatch = Snapshot.parse(
+            await (await request("GET", "/snapshot")).json(),
+          );
           expect(afterRejectedPatch.seq).toBe(beforeRejectedPatch.seq);
           expect(afterRejectedPatch.sessions.find((s) => s.id === sessionId)?.title).toBe(
             "C45 Primary Session",
