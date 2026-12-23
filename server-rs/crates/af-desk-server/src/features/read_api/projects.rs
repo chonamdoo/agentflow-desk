@@ -415,14 +415,9 @@ pub(super) fn read_slash_commands_for_context(
             }
         }
         for (dir, _) in crate::providers::feature_flags::project_skill_dirs() {
-            let linked_part = Path::new(dir)
-                .components()
-                .scan(root.to_path_buf(), |path, part| {
-                    path.push(part);
-                    Some(path.clone())
-                })
-                .any(|path| is_missing_or_symlink_dir(&path));
-            if !linked_part {
+            let under_linked_claude =
+                Path::new(dir).starts_with(".claude") && is_missing_or_symlink_dir(&claude_dir);
+            if !under_linked_claude && !is_missing_or_symlink_dir(&root.join(dir)) {
                 scan_skills_dir(
                     &root.join(dir),
                     crate::providers::feature_flags::sole_reader_of_project_skill_dir(dir),
@@ -791,6 +786,34 @@ fn one_line_truncated(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_agents_folder_is_still_listed_and_a_linked_claude_folder_is_not() {
+        let root = std::env::temp_dir().join(format!("af-linked-skills-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for (shared, name) in [
+            ("shared-agents", "from-agents"),
+            ("shared-claude", "from-claude"),
+        ] {
+            let dir = root.join(shared).join("skills").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: linked\n---\nbody\n"),
+            )
+            .unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("shared-agents"), repo.join(".agents")).unwrap();
+        std::os::unix::fs::symlink(root.join("shared-claude"), repo.join(".claude")).unwrap();
+        let names: Vec<String> = super::read_slash_commands_for_context(Some(&repo), None, false)
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(names, ["from-agents"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
