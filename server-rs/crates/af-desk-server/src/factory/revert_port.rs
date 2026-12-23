@@ -182,6 +182,10 @@ mod fakes {
                 .insert(sha.to_string(), (commit, files));
         }
 
+        pub fn drop_commit(&self, sha: &str) {
+            self.state().commits.remove(sha);
+        }
+
         pub fn set_tip(&self, branch: &str, sha: &str) {
             self.state()
                 .tips

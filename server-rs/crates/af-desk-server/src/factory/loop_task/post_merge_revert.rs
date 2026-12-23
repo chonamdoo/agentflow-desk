@@ -371,6 +371,7 @@ impl FactorySupervisor {
         ctx: &mut PassWorkCtx<'_>,
         failed: &mut bool,
         merge: Merge<'_>,
+        known: Option<PullRequest>,
     ) -> Result<MergeReading, String> {
         let reverts = self.ports.github.reverts();
         let (repo, pr) = (merge.repo, merge.pr);
@@ -380,9 +381,13 @@ impl FactorySupervisor {
                 .await?,
             ..MergeReading::default()
         };
-        reading.pull_request = self
-            .read_next(ctx, failed, reverts.pull_request(repo, pr))
-            .await?;
+        reading.pull_request = match known {
+            Some(pull_request) => Some(pull_request),
+            None => {
+                self.read_next(ctx, failed, reverts.pull_request(repo, pr))
+                    .await?
+            }
+        };
         reading.files = self
             .read_next(ctx, failed, reverts.pull_request_files(repo, pr))
             .await?;
@@ -417,7 +422,7 @@ impl FactorySupervisor {
         let failed_signals = record.outcome.failed_signals.as_slice();
         let reverts = self.ports.github.reverts();
 
-        let reading = self.read_merge(ctx, &mut false, merge).await?;
+        let reading = self.read_merge(ctx, &mut false, merge, None).await?;
         let previous_runs = match reading.first_parent() {
             Some(parent) if failed_signals.contains(&SignalSource::Ci) => {
                 let runs = self
@@ -532,12 +537,15 @@ impl FactorySupervisor {
         let reverts = self.ports.github.reverts();
         let repo = merge.repo;
         let mut failed = false;
-        let tip = match &seen.base {
-            Some((branch, _)) => {
+        let original = self
+            .read_next(ctx, &mut failed, reverts.pull_request(repo, merge.pr))
+            .await?;
+        let tip = match (&original, &seen.base) {
+            (Some(original), Some((branch, _))) if *branch == original.base_branch => {
                 self.read_next(ctx, &mut failed, reverts.branch_tip(repo, branch))
                     .await?
             }
-            None => None,
+            _ => None,
         };
         let Some(tip) = tip else {
             return Ok(Some(Comparison::UNREAD));
@@ -557,7 +565,7 @@ impl FactorySupervisor {
         let mut reading = MergeReading::default();
         let mut trees: BTreeMap<String, TreeListing> = BTreeMap::new();
         if seen.mergeable == PrMergeable::Mergeable {
-            reading = self.read_merge(ctx, &mut failed, merge).await?;
+            reading = self.read_merge(ctx, &mut failed, merge, original).await?;
             let shas = [
                 Some(merge.sha.to_string()),
                 reading.first_parent(),

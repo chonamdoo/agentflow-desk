@@ -234,8 +234,14 @@ async fn regression_revert_creates_one_draft_and_is_ready_only_after_the_exact_c
     let before = env.item(num).rev;
     env.pass().await;
     restart(&env).await;
-    let tip = RevertCall::BranchTip("main".to_string());
-    assert_eq!(env.gh.revert_data.calls(), vec![tip.clone(), tip]);
+    let unchanged = [
+        RevertCall::PullRequest(num),
+        RevertCall::BranchTip("main".to_string()),
+    ];
+    assert_eq!(
+        env.gh.revert_data.calls(),
+        [unchanged.clone(), unchanged].concat()
+    );
     assert_eq!(env.item(num).rev, before);
     assert_eq!(notice(&env, num).await, ready);
     assert_eq!(env.starts(), Vec::new());
@@ -251,7 +257,10 @@ async fn regression_revert_creates_one_draft_and_is_ready_only_after_the_exact_c
 
 type Spoil = fn(&BuildEnv, u64);
 
-const FALSE_CONDITIONS: [(HumanReason, Spoil); 11] = [
+const FALSE_CONDITIONS: [(HumanReason, Spoil); 12] = [
+    (HumanReason::PreviousNotGreen, |env, num| {
+        env.gh.revert_data.drop_commit(&merge_sha(num));
+    }),
     (HumanReason::PreviousNotGreen, |env, num| {
         env.gh
             .set_commit_runs(&env.repo, parent_sha(num), vec![run(1, "failure")]);
@@ -660,6 +669,33 @@ async fn regression_revert_ready_notice_is_taken_back_when_the_contents_change()
 }
 
 #[tokio::test]
+async fn regression_revert_aimed_at_another_branch_is_not_ready_until_it_is_aimed_back() {
+    let num = 1_202;
+    let env = linked_env("revert-other-branch", num).await;
+    env.pass().await;
+    assert_eq!(notice_kind(&env, num).await, "pr_review");
+
+    env.gh.revert_data.set_tip("release", &merge_sha(num));
+    let moved = PrSnapshot {
+        base: Some(("release".to_string(), merge_sha(num))),
+        ..revert_snapshot(num, PrState::Open)
+    };
+    set_revert(&env, moved);
+    env.pass().await;
+    assert_eq!(check(&env, num), Some(RevertCheck::Pending));
+    assert_eq!(notice_kind(&env, num).await, "message");
+    let before = env.item(num).rev;
+    env.pass().await;
+    assert_eq!(env.item(num).rev, before);
+
+    set_revert(&env, revert_snapshot(num, PrState::Open));
+    env.pass().await;
+    assert_eq!(check(&env, num), Some(RevertCheck::Exact));
+    assert_eq!(notice_kind(&env, num).await, "pr_review");
+    env.finish().await;
+}
+
+#[tokio::test]
 async fn regression_revert_does_not_read_a_cut_file_list_again_until_something_changes() {
     let num = 1_201;
     let env = linked_env("revert-cut-list", num).await;
@@ -675,7 +711,10 @@ async fn regression_revert_does_not_read_a_cut_file_list_again_until_something_c
     env.pass().await;
     assert_eq!(
         data.calls(),
-        vec![RevertCall::BranchTip("main".to_string())]
+        vec![
+            RevertCall::PullRequest(num),
+            RevertCall::BranchTip("main".to_string())
+        ]
     );
     assert_eq!(notice_kind(&env, num).await, "message");
     env.finish().await;
@@ -722,6 +761,10 @@ async fn regression_revert_is_followed_after_a_resume_and_after_the_watch_is_tur
     assert_eq!(loop_field(&env, "pausedReason"), Value::Null);
     assert_eq!(stage(&env, num), ItemStage::Watching);
     assert_eq!(check(&env, num), Some(RevertCheck::Exact));
+    let ready = notice(&env, num).await;
+    let body = ready["body"].as_str().expect("body");
+    assert!(!body.contains("멈춰 있어요"), "{body}");
+    assert!(body.contains("저절로 다시 시작하지 않아요"), "{body}");
     set_revert(&env, revert_snapshot(num, PrState::Merged));
     env.pass().await;
     assert_eq!(stage(&env, num), ItemStage::Reverted);

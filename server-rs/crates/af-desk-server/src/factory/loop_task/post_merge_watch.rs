@@ -136,7 +136,8 @@ pub(super) fn post_merge_notice_text(
     let mut lines = Vec::new();
     if let Some(revert) = &record.revert {
         lines.push(
-            "병합 뒤 실패해서 멈췄어요. 공장은 사람이 재개할 때까지 멈춰 있어요.".to_string(),
+            "병합 뒤 실패가 확인돼서 공장을 멈췄어요. 되돌리기 PR을 병합해도 공장은 저절로 다시 시작하지 않아요."
+                .to_string(),
         );
         lines.push(format!("되돌리기 PR #{}: {}", revert.number, revert.url));
         if record.human_reason.is_none() {
