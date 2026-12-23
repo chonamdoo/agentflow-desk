@@ -1,4 +1,6 @@
-import type { Session } from "@codeden/contracts";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { AssistantMessageItem, type Session } from "@codeden/contracts";
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionComposer } from "@/components/composer/composer";
@@ -115,7 +117,7 @@ describe("answer menu", () => {
     expect(quoteAnswer("가".repeat(5_000), "").length).toBeLessThan(2_010);
   });
 
-  it("asks on the side from that answer and keeps it out of the chat list", async () => {
+  it("asks on the side from that answer and lists it with the other chats", async () => {
     const { client, session } = await setup();
     const start = vi.spyOn(client, "startSideChat");
     renderWithClient(answer(session, "turn-1"), client, { withRouter: true });
@@ -128,9 +130,7 @@ describe("answer menu", () => {
     const opened = useLayoutStore.getState().sideChat?.sessionId as string;
     const listed = (await client.getSnapshot()).sessions;
     expect(listed.some((s) => s.id === opened)).toBe(true);
-    expect(activeSessions(listed, session.projectId as string).map((s) => s.id)).not.toContain(
-      opened,
-    );
+    expect(activeSessions(listed, session.projectId as string).map((s) => s.id)).toContain(opened);
   });
 
   it("opens the side chat that has no question yet instead of making another", async () => {
@@ -161,6 +161,94 @@ describe("answer menu", () => {
   });
 });
 
+const decisionAnswer = () => {
+  const fixture = JSON.parse(
+    readFileSync(
+      resolve(
+        import.meta.dirname,
+        "../../../../design/fixtures/decision-cards/core-a2ui/01-grounding-choice-list.json",
+      ),
+      "utf8",
+    ),
+  ) as { assistantText: string; expected: { genuiBlocks: Record<string, object>[] } };
+  const [first] = fixture.expected.genuiBlocks;
+  return AssistantMessageItem.parse({
+    id: "a1",
+    status: "completed",
+    kind: "assistant_message",
+    text: fixture.assistantText,
+    genuiBlocks: [{ ...first, blockId: "a1:0", a2ui: { surfaceId: "a1:0", ...first?.a2ui } }],
+  });
+};
+
+const slowSideChat = (client: CodeDenClient) => {
+  const gate = Promise.withResolvers<void>();
+  const create = client.startSideChat.bind(client);
+  const start = vi.spyOn(client, "startSideChat").mockImplementation(async (id, input) => {
+    await gate.promise;
+    return create(id, input);
+  });
+  return { start, answer: () => gate.resolve() };
+};
+
+describe("answer menu while things are slow or old", () => {
+  it("leaves the chat on screen alone when the side chat arrives late", async () => {
+    const { client, session } = await setup();
+    const { start, answer: arrive } = slowSideChat(client);
+    renderWithClient(answer(session, "turn-1"), client, { withRouter: true });
+    await openMenu("답변 더 보기");
+    fireEvent.click(await item("하던 일은 두고 잠깐 물어보기"));
+    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+    act(() => useLayoutStore.getState().setActiveRightSessionId("another"));
+    await act(async () => {
+      arrive();
+      await start.mock.results[0]?.value;
+    });
+    expect(useLayoutStore.getState().activeRightSessionId).toBe("another");
+    expect(useLayoutStore.getState().sideChat).toBeNull();
+  });
+
+  it("keeps both doors shut until the first request answers", async () => {
+    const { client, session } = await setup();
+    const { start, answer: arrive } = slowSideChat(client);
+    renderWithClient(answer(session, "turn-1"), client, { withRouter: true });
+    await openMenu("답변 더 보기");
+    fireEvent.click(await item("하던 일은 두고 잠깐 물어보기"));
+    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+    await openMenu("답변 더 보기");
+    expect((await item("하던 일은 두고 잠깐 물어보기")).getAttribute("aria-disabled")).toBe("true");
+    await act(async () => arrive());
+  });
+
+  it("does not quote into a composer that an earlier turn hides", async () => {
+    const { client, session } = await setup();
+    renderWithClient(answer(session, "turn-old"), client, { withRouter: true });
+    await openMenu("답변 더 보기");
+    const quote = await item(/이 답변으로 이어 묻기/);
+    expect(quote.getAttribute("aria-disabled")).toBe("true");
+    expect(quote.textContent).toContain("최신 대화로 돌아가면 쓸 수 있어요.");
+  });
+
+  it("quotes what is on screen, not the card source", async () => {
+    const { client, session } = await setup();
+    renderWithClient(
+      <AssistantMessage
+        item={decisionAnswer()}
+        streaming={false}
+        sessionId={session.id}
+        menuTurnId="turn-1"
+      />,
+      client,
+      { withRouter: true },
+    );
+    await openMenu("답변 더 보기");
+    fireEvent.click(await item(/이 답변으로 이어 묻기/));
+    const quoted = getDraft(useComposerStore.getState(), session.id).text;
+    expect(quoted).toContain("> ");
+    expect(quoted).not.toContain("a2ui");
+  });
+});
+
 describe("asking on the side from the input tools", () => {
   it.each([
     ["the AI has no read-only mode", false, ["turn-1"], "이 AI는 읽기만 하는 대화를 열 수 없어요."],
@@ -178,6 +266,35 @@ describe("asking on the side from the input tools", () => {
     expect(entry.getAttribute("aria-disabled")).toBe("true");
     fireEvent.click(entry);
     expect(start).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["registered and can only read", true, "false"],
+    ["registered and cannot only read", false, "true"],
+    ["not registered", undefined, "false"],
+  ] as const)("goes by the capability for an unknown AI that is %s", async (_name, can, closed) => {
+    const { client, session } = await setup();
+    const unknown = { ...session, provider: "acme" };
+    const base = await client.getSnapshot();
+    const [first] = base.runner.providers;
+    const added =
+      can === undefined || !first
+        ? []
+        : [{ ...first, id: "acme", capabilities: { ...first.capabilities, readOnly: can } }];
+    renderWithClient(
+      <SessionComposer session={unknown} running={false} />,
+      {
+        ...client,
+        getSnapshot: async () => ({
+          ...base,
+          runner: { ...base.runner, providers: [...base.runner.providers, ...added] },
+        }),
+      },
+      { withRouter: true },
+    );
+    await openMenu("입력 도구");
+    const entry = await item(/잠깐 물어보기/);
+    await waitFor(() => expect(entry.getAttribute("aria-disabled") ?? "false").toBe(closed));
   });
 
   it("stays hidden where the side panel can't show it", async () => {

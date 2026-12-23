@@ -18,6 +18,7 @@ import { useSessionActions } from "@/lib/session-actions";
 import { useSideChatEntry } from "@/lib/side-chat";
 import { useTellPm } from "@/lib/tell-pm";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { useTranscriptsStore } from "@/stores/transcripts";
 
 const QUOTE_LIMIT = 2_000;
 
@@ -32,10 +33,12 @@ export function AnswerMenu({
   sessionId,
   turnId,
   text,
+  shown,
 }: {
   sessionId: string;
   turnId?: string;
   text: string;
+  shown: string;
 }) {
   const { t } = useI18n();
   const session = useSession(sessionId);
@@ -64,6 +67,7 @@ export function AnswerMenu({
           session={session}
           turnId={turnId}
           text={text}
+          shown={shown}
           onQuote={() => {
             quoted.current = true;
           }}
@@ -77,11 +81,13 @@ function AnswerMenuItems({
   session,
   turnId,
   text,
+  shown,
   onQuote,
 }: {
   session: Session;
   turnId?: string;
   text: string;
+  shown: string;
   onQuote: () => void;
 }) {
   const { t } = useI18n();
@@ -91,9 +97,12 @@ function AnswerMenuItems({
   const delegable = pm.available && session.role === "agent" && !isSideChatSession(session);
   const projectArchived = useProjectArchived(session.projectId);
   const writable = !session.archivedAt && !projectArchived;
+  const composerOnScreen = useTranscriptsStore((s) =>
+    Boolean(turnId && s.byId[session.id]?.turns[turnId]),
+  );
   const quote = () => {
     const composer = useComposerStore.getState();
-    composer.setText(session.id, quoteAnswer(text, getDraft(composer, session.id).text));
+    composer.setText(session.id, quoteAnswer(shown, getDraft(composer, session.id).text));
     onQuote();
   };
   return (
@@ -101,15 +110,23 @@ function AnswerMenuItems({
       {writable && (
         <>
           <DropdownMenuLabel>{t("answer.continue")}</DropdownMenuLabel>
-          <DropdownMenuItem onSelect={quote}>
+          <DropdownMenuItem disabled={!composerOnScreen} onSelect={quote}>
             <TextQuote aria-hidden="true" />
-            {t("answer.quote")}
+            <span className="flex min-w-0 flex-col">
+              {t("answer.quote")}
+              {composerOnScreen ? null : (
+                <span className="text-2xs text-muted-foreground">
+                  {t("answer.quoteNeedsLatest")}
+                </span>
+              )}
+            </span>
           </DropdownMenuItem>
           {sideChat.available && (
             <SideChatMenuItem entry={sideChat} turnId={turnId} label="sideChat.askAside" />
           )}
           {delegable && (
             <DropdownMenuItem
+              disabled={pm.pending}
               onSelect={() => pm.tell({ kind: "task", about: session, answer: text })}
             >
               <ListPlus aria-hidden="true" />

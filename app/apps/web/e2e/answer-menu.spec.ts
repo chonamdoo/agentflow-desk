@@ -93,12 +93,14 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     expect(asked.forkedFrom.sessionId).toBe(session.id);
     expect(asked.forkedFrom.turnId).toBeTruthy();
     expect(asked.autonomy).toBe("read_only");
+    const beforeAside = readFileSync(join(bin, "calls"), "utf8").length;
     await side.getByRole("combobox", { name: "메시지" }).fill("마감일이 없으면?");
     await side.getByRole("button", { name: "전송", exact: true }).click();
     await expect(side.getByText("정원에서 신청한 사람 수를 빼요.", { exact: true })).toBeVisible();
     await page.screenshot({ path: info.outputPath("side-chat.png") });
-    const lastCall = readFileSync(join(bin, "calls"), "utf8").split("마감일이 없으면?")[0] ?? "";
-    expect(lastCall).toContain("남은 자리는 어떻게 계산해?");
+    const asideCall = readFileSync(join(bin, "calls"), "utf8").slice(beforeAside);
+    expect(asideCall).toContain("마감일이 없으면?");
+    expect(asideCall).toContain("남은 자리는 어떻게 계산해?");
     expect(await turnCount(session.id)).toBe(1);
     await expect(box).toHaveValue("> 정원에서 신청한 사람 수를 빼요.\n\n");
     await expect(side.getByRole("button", { name: "입력 도구" })).toHaveCount(0);
@@ -164,10 +166,22 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await page.getByRole("group").getByRole("menuitem").first().click();
     await expect(sideAnswer).toBeVisible();
     expect((await sideChats()).length).toBe(count);
-    await page.goto(`${server.url}/projects/${project.id}`);
-    await expect(page.getByText("남은 자리", { exact: false }).first()).toBeVisible();
-    await expect(page.getByText("마감일이 없으면?")).toHaveCount(0);
-    await expect(page.getByText("Side chat")).toHaveCount(0);
+    await page.goto(`${server.url}/projects/${project.id}?tab=work`);
+    const titles: string[] = (await sideChats()).map((s: { title: string }) => s.title);
+    expect(titles).toHaveLength(count);
+    for (const title of titles) {
+      await expect(page.getByRole("main").getByText(title).first()).toBeVisible();
+    }
+    await page.getByRole("button", { name: "최근 대화", exact: true }).first().click();
+    await expect(
+      page
+        .getByRole("dialog")
+        .getByText(titles[0] as string)
+        .first(),
+    ).toBeVisible();
+    await page.keyboard.press("Escape");
+    await page.getByRole("main").getByRole("button", { name: /^검색/ }).click();
+    await expect(page.getByRole("option", { name: titles[0] }).first()).toBeVisible();
   } finally {
     if (existsSync(join(bin, "calls")))
       appendFileSync(info.outputPath("calls.txt"), readFileSync(join(bin, "calls")));

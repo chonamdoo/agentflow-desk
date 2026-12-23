@@ -1,5 +1,5 @@
 import { isSideChatSession, type Session } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import { useIsMutating, useMutation } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { hasCompletedAssistantReply } from "@/components/composer/side-chat-command";
@@ -74,6 +74,11 @@ export function useSideChatClosedNote() {
   };
 }
 
+const isShowing = (sessionId: string) => (layout: ReturnType<typeof useLayoutStore.getState>) =>
+  layout.activeRightSessionId === sessionId ||
+  (layout.sideChat?.parentSessionId === sessionId &&
+    layout.sideChat.sessionId === layout.activeRightSessionId);
+
 export interface SideChatEntry {
   available: boolean;
   reason: string | null;
@@ -86,14 +91,16 @@ export function useSideChatEntry(session: Session): SideChatEntry {
   const { lang, t } = useI18n();
   const capable = isCapabilityAvailable(useCapabilities(), "sessions.side_chat");
   const projectArchived = useProjectArchived(session.projectId);
-  const onScreen = useLayoutStore((s) => s.activeRightSessionId === session.id);
+  const onScreen = useLayoutStore(isShowing(session.id));
   const openSideChat = useLayoutStore((s) => s.openSideChat);
   const reason = useSideChatBlock(session);
   const siblings = useSideChats(session.id);
+  const mutationKey = ["side-chat", session.id];
+  const pending = useIsMutating({ mutationKey }) > 0;
   const start = useMutation({
     networkMode: "always",
     retry: false,
-    mutationKey: ["side-chat", session.id],
+    mutationKey,
     mutationFn: async (turnId: string | undefined) => {
       if (isClientDisconnected()) throw createOfflineApiError(lang);
       const epoch = getComposerDraftAuthEpoch();
@@ -102,7 +109,8 @@ export function useSideChatEntry(session: Session): SideChatEntry {
       );
       const sessionId =
         unused?.id ?? (await client.startSideChat(session.id, turnId ? { turnId } : {})).sessionId;
-      if (epoch === getComposerDraftAuthEpoch()) openSideChat(session.id, sessionId);
+      if (epoch !== getComposerDraftAuthEpoch()) return;
+      if (isShowing(session.id)(useLayoutStore.getState())) openSideChat(session.id, sessionId);
     },
     onError: (error) =>
       toast.error(t("composer.sideChatStartError"), { description: error.message }),
@@ -111,7 +119,7 @@ export function useSideChatEntry(session: Session): SideChatEntry {
     available:
       capable && onScreen && !projectArchived && !session.archivedAt && !isSideChatSession(session),
     reason,
-    pending: start.isPending,
+    pending,
     start: (turnId?: string) => start.mutate(turnId),
   };
 }

@@ -1,7 +1,8 @@
 import type { Session } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import { useIsMutating, useMutation } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
+import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useClient } from "./api";
 import { useI18n } from "./i18n";
 import { createOfflineApiError, isClientDisconnected } from "./offline-guard";
@@ -40,9 +41,13 @@ export function useTellPm(session: Session) {
   const openPm = () => {
     if (projectId) void navigate({ to: "/projects/$projectId/pm", params: { projectId } });
   };
+  const mutationKey = ["tell-pm", session.id];
+  const pending = useIsMutating({ mutationKey }) > 0;
   const tell = useMutation({
     networkMode: "always",
     retry: false,
+    mutationKey,
+    onMutate: () => ({ epoch: getComposerDraftAuthEpoch() }),
     mutationFn: async ({ kind, about, answer }: TellPmInput) => {
       if (isClientDisconnected()) throw createOfflineApiError(lang);
       const lead = t(kind === "task" ? "tellPm.taskLead" : "tellPm.noteLead");
@@ -50,8 +55,8 @@ export function useTellPm(session: Session) {
       const text = `${lead}\n\n${source}\n\n${quoteText(answer)}`;
       return client.orchestration.send("pm", projectId, { text }, "queue");
     },
-    onSuccess: ({ status }, { kind }) => {
-      if (kind === "note") return;
+    onSuccess: ({ status }, { kind }, { epoch }) => {
+      if (kind === "note" || epoch !== getComposerDraftAuthEpoch()) return;
       toast.success(t("tellPm.taskSent"), {
         description: t(status === "queued" ? "tellPm.queued" : "tellPm.started"),
         action: { label: t("tellPm.open"), onClick: openPm },
@@ -61,10 +66,10 @@ export function useTellPm(session: Session) {
   });
   return {
     available: Boolean(projectId) && !projectArchived && !session.archivedAt,
-    pending: tell.isPending,
+    pending,
     toldAnswerId: tell.isSuccess ? tell.variables.answerId : undefined,
     tell: (input: TellPmInput) => {
-      if (!tell.isPending) tell.mutate(input);
+      if (!pending) tell.mutate(input);
     },
     openPm,
   };
