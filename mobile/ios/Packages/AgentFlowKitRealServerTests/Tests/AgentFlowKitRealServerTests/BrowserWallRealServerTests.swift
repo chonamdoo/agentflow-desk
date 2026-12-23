@@ -10,8 +10,8 @@ final class BrowserWallRealServerTests: XCTestCase {
             let phone = try await desk.pair(.standard).repository()
             let readonly = try await desk.pair(.readonly, shownAs: .standard).repository()
             let botId = try await desk.makeBot("wall-bot")
-            func state(_ runId: String) throws -> String { try desk.sql("SELECT state FROM bot_runs WHERE run_id = '\(runId)';") }
-            func waitingRun() async throws -> String {
+            @MainActor func state(_ runId: String) throws -> String { try desk.sql("SELECT state FROM bot_runs WHERE run_id = '\(runId)';") }
+            @MainActor func waitingRun() async throws -> String {
                 let made = try await desk.call("POST", "/api/bots/\(botId)/runs", ["prompt": "HOLD_TURN_MARKER"])
                 let runId = try XCTUnwrap(made["runId"] as? String)
                 try await desk.wait("실행 시작") { try state(runId) == "RUNNING" }
