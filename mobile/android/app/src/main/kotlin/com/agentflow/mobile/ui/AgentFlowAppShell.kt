@@ -469,6 +469,7 @@ fun AgentFlowAppShell(
     val allowEdit = MobileScope.isMobileOwner(actionScope)
     val openSession: (String, String) -> Unit = { id, title -> push(AppDestination.ProjectSession(id, title)) }
     var newChat by rememberSaveable { mutableStateOf(false) }
+    var overallChat by rememberSaveable { mutableStateOf(false) }
     var lastHost by remember { mutableStateOf(activeHost) }
     var lastAuthExpired by remember { mutableStateOf(false) }
     LaunchedEffect(activeHost, homeState.authExpired) {
@@ -484,7 +485,10 @@ fun AgentFlowAppShell(
             } else {
                 briefingViewModel.syncSession(false, null)
             }
-            if (hostIdentityChanged) newChat = false
+            if (hostIdentityChanged) {
+                newChat = false
+                overallChat = false
+            }
             backStack.followActiveHost(lastHost, activeHost)
             lastHost = activeHost
         }
@@ -528,15 +532,22 @@ fun AgentFlowAppShell(
             }
         }
     }
+    val newChatAccounts = if (allowEdit && accountFailoverState.allowConversationAccountSwitch) {
+        accountFailoverState.selectedNewChatAccounts
+    } else {
+        emptyMap()
+    }
     var switchingProject by remember { mutableStateOf(false) }
     val chatProjects = workspaceSnapshot?.projects.orEmpty()
     fun showChat(sessionId: String, projectName: String) {
         newChat = false
+        overallChat = false
         snackbarHostState.dismissTransientSuccessSnackbar()
         backStack.showChat(AppDestination.ProjectSession(sessionId, projectName))
     }
     fun startNewChat(projectId: String) {
         newChat = true
+        overallChat = false
         if (briefingViewModel.state.value.isSending) {
             selectTab(TopLevelTab.CHAT)
             return
@@ -544,6 +555,14 @@ fun AgentFlowAppShell(
         briefingViewModel.dismissProjectRequestCard()
         briefingViewModel.selectProjectTarget(projectId)
         activeHost?.let { workspace.rememberChat(it, projectId, null) }
+        selectTab(TopLevelTab.CHAT)
+    }
+    fun openOverallChat() {
+        if (briefingViewModel.state.value.isSending) return
+        newChat = false
+        overallChat = true
+        briefingViewModel.dismissProjectRequestCard()
+        briefingViewModel.selectProjectTarget(null)
         selectTab(TopLevelTab.CHAT)
     }
     fun openChat(start: ChatStart?): Boolean {
@@ -559,11 +578,11 @@ fun AgentFlowAppShell(
         activeHost != null && lastHost == activeHost && openChat(resolveChatStart(chatProjects, workspace.lastChat(activeHost)))
     fun selectChat() {
         if (backStack.isChatRoot()) return
-        if (newChat || !openLastChat()) selectTab(TopLevelTab.CHAT)
+        if (newChat || overallChat || !openLastChat()) selectTab(TopLevelTab.CHAT)
     }
     val atHomeRoot = backStack.singleOrNull() == AppDestination.Home
-    LaunchedEffect(atHomeRoot, chatProjects, newChat, briefingState.selectedProjectId, activeHost, lastHost) {
-        if (atHomeRoot && (!newChat || briefingViewModel.state.value.selectedProjectId == null)) openLastChat()
+    LaunchedEffect(atHomeRoot, chatProjects, newChat, overallChat, briefingState.selectedProjectId, activeHost, lastHost) {
+        if (atHomeRoot && !overallChat && (!newChat || briefingViewModel.state.value.selectedProjectId == null)) openLastChat()
     }
     LaunchedEffect(atHomeRoot, briefingState.projectRequestState) {
         val delivered = briefingState.projectRequestState as? HomeProjectRequestUiState.Delivered
@@ -581,9 +600,11 @@ fun AgentFlowAppShell(
             }?.projectId,
             onSelect = { id ->
                 switchingProject = false
-                openChat(resolveChatStart(chatProjects.filter { it.projectId == id }, null))
+                if (id == null) openOverallChat()
+                else openChat(resolveChatStart(chatProjects.filter { it.projectId == id }, null))
             },
             onDismiss = { switchingProject = false },
+            allSelected = false,
         )
     }
     val chatStatusPill = HomeBriefingHelpers.resolveTopStatusPill(
@@ -736,7 +757,7 @@ fun AgentFlowAppShell(
                             estopActive = snapshot?.estop?.active == true,
                             nowMs = nowMs,
                             onEdit = briefingViewModel::edit,
-                            onSend = { sid -> briefingViewModel.send(sid, activeProjects) },
+                            onSend = { sid -> briefingViewModel.send(sid, activeProjects, newChatAccounts) },
                             onRetry = {
                                 homeViewModel.refresh()
                                 briefingViewModel.refresh()
@@ -765,7 +786,7 @@ fun AgentFlowAppShell(
                             onReadMaterial = briefingViewModel::recentProjectMaterial,
                             onSelectModel = briefingViewModel::selectModel,
                             projects = activeProjects,
-                            onSelectProjectTarget = { id -> id?.let(::startNewChat) },
+                            onSelectProjectTarget = { id -> if (id == null) openOverallChat() else startNewChat(id) },
                             onConfirmProjectCandidate = briefingViewModel::confirmProjectCandidate,
                             onDismissProjectRequestCard = briefingViewModel::dismissProjectRequestCard,
                             onAddAttachment = briefingViewModel::addAttachment,
@@ -898,11 +919,7 @@ fun AgentFlowAppShell(
                             onModels = projectSessionViewModel::loadModels,
                             onBack = ::pop,
                             onAllWork = { push(AppDestination.Projects(ProjectStart.CHANGES)) },
-                            selectedNewChatAccounts = if (allowEdit && accountFailoverState.allowConversationAccountSwitch) {
-                                accountFailoverState.selectedNewChatAccounts
-                            } else {
-                                emptyMap()
-                            },
+                            selectedNewChatAccounts = newChatAccounts,
                             onAddProjectAf = afParityViewModel::addProjectAwait,
                         )
                     }
@@ -1122,6 +1139,7 @@ fun AgentFlowAppShell(
                             roomThreadViewModel.updateRoom(nextName, nextBotIds, nextMode)
                         },
                         onStopRoom = { roomThreadViewModel.stopRoom() },
+                        onStopBot = { botId -> roomThreadViewModel.stopRoom(botId = botId) },
                         onLoadOlderMessages = roomThreadViewModel::loadOlderMessages,
                         onRetry = roomThreadViewModel::refresh,
                         onBack = ::pop,
