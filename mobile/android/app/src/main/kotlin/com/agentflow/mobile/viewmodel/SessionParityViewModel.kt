@@ -212,9 +212,10 @@ class SessionParityViewModel @Inject constructor(
                         decidedHere -= approval.approvalId
                         _state.update { it.copy(approvalsError = err.message) }
                         val failure = err as? ParityFailureException
-                        if (failure?.isConflict == true || failure?.httpStatus in SETTLED_STATUSES) {
+                        val status = failure?.httpStatus
+                        if (failure?.isConflict == true || status in SETTLED_STATUSES) {
                             reloadToolApprovals(err.message, refused = approval)
-                        } else if (failure?.httpStatus == null || failure.httpStatus >= SERVER_ERROR) {
+                        } else if (status == null || status >= SERVER_ERROR) {
                             unconfirmedHere += approval.approvalId
                         }
                     }
