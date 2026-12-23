@@ -2982,6 +2982,16 @@ impl CleanupLab {
     }
 }
 
+fn folder_with_side_branch(lab: &CleanupLab) -> WorkFolder {
+    let folder = lab.folder("other-branch");
+    run_git_sync(&folder.path, &["checkout", "-b", "feat/side"]);
+    folder.commit("only on the side branch");
+    run_git_sync(&folder.path, &["checkout", &folder.branch]);
+    lab.answer("other-branch", "open", &json!([]));
+    lab.answer("other-branch", "all", &json!([]));
+    folder
+}
+
 fn work_folders_to_keep(lab: &CleanupLab) -> Vec<(WorkFolder, &'static str, &'static str)> {
     let no_pulls = json!([]);
 
@@ -2989,6 +2999,8 @@ fn work_folders_to_keep(lab: &CleanupLab) -> Vec<(WorkFolder, &'static str, &'st
     unpushed.commit("only here");
     lab.answer("unpushed", "open", &no_pulls);
     lab.answer("unpushed", "all", &no_pulls);
+
+    let other_branch = folder_with_side_branch(lab);
 
     let left_behind = lab.folder("left-behind");
     run_git_sync(&left_behind.path, &["checkout", "--detach"]);
@@ -3043,6 +3055,7 @@ fn work_folders_to_keep(lab: &CleanupLab) -> Vec<(WorkFolder, &'static str, &'st
 
     vec![
         (unpushed, "unsafe_worktree", "were not pushed"),
+        (other_branch, "unsafe_worktree", "were not pushed"),
         (left_behind, "unsafe_worktree", "its own HEAD history"),
         (open_pull, "unsafe_worktree", "acme/open-pull#7"),
         (other_name, "unsafe_worktree", "acme/other-name#7"),
@@ -3137,6 +3150,23 @@ async fn archive_keeps_unpublished_work_and_removes_published_work() {
 #[tokio::test]
 async fn archive_checks_published_work_for_a_provider_seen_for_the_first_time() {
     archive_checks_published_work("publish-first-seen", "first-seen").await;
+}
+
+#[tokio::test]
+async fn archive_keeps_unpushed_commits_left_on_another_branch() {
+    let lab = CleanupLab::new("publish-side", "claude");
+    let folder = folder_with_side_branch(&lab);
+    let server = lab.start_server().await;
+    let archive = format!("/api/sessions/{}/archive", folder.session_id);
+
+    let (_, kept) = http_req(server.port, Method::POST, &archive, None).await;
+    assert_eq!(kept["worktree"]["reason"], "unsafe_worktree", "{kept}");
+    assert!(folder.path.join("README.md").exists());
+
+    run_git_sync(&folder.repo, &["push", "origin", "feat/side"]);
+    let (_, removed) = http_req(server.port, Method::POST, &archive, None).await;
+    assert_eq!(removed["worktree"]["status"], "removed", "{removed}");
+    assert!(!folder.path.exists());
 }
 
 #[tokio::test]

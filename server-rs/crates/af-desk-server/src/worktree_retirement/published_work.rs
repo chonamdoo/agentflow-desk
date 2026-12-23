@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use af_desk_db::DeskDb;
 use af_desk_db::worktree_claims::{WorktreePublication, WorktreeRetirementClaim};
+use tokio::time::Instant;
 
 use super::{WorktreeRemovalOutcome, git_stdout, kept_while_git_runs, outcome_from_claim_error};
 use crate::factory::github_gh::{GhCli, PullRequestHead};
@@ -237,18 +238,24 @@ impl OwnWork {
             .filter(|base| head.branch.as_deref() != Some(*base))
             .map(ToString::to_string)
             .collect();
-        let local_branches: BTreeSet<String> = recorded
-            .branches
-            .iter()
-            .filter(|name| !base_branches.contains(*name))
-            .chain(&head.branch)
-            .cloned()
-            .collect();
         let mut visited = history.commits.clone();
         visited.insert(head.commit.clone());
         if let Some(start) = &history.created_from {
             visited.remove(start);
         }
+        let left_at_visited_commit = refs
+            .local
+            .iter()
+            .filter(|branch| visited.contains(&branch.commit))
+            .map(|branch| &branch.name);
+        let local_branches: BTreeSet<String> = recorded
+            .branches
+            .iter()
+            .chain(left_at_visited_commit)
+            .filter(|name| !base_branches.contains(*name))
+            .chain(&head.branch)
+            .cloned()
+            .collect();
         let own_refs = || {
             refs.local
                 .iter()
@@ -288,6 +295,7 @@ impl OwnWork {
         head_branches.extend(names(&pushed));
         let mut commits: BTreeSet<String> =
             own_refs().map(|branch| branch.commit.clone()).collect();
+        commits.extend(visited.iter().cloned());
         commits.insert(head.commit.clone());
         Self {
             commits,
@@ -343,10 +351,11 @@ async fn ended_pull_request_commits(
     Ok(commits)
 }
 
-async fn within_limit<T>(
+async fn before<T>(
+    deadline: Instant,
     lookup: impl Future<Output = Result<T, PortError>>,
 ) -> Result<T, WorktreeRemovalOutcome> {
-    match tokio::time::timeout(PULL_REQUEST_CHECK_LIMIT, lookup).await {
+    match tokio::time::timeout_at(deadline, lookup).await {
         Ok(Ok(found)) => Ok(found),
         Ok(Err(err)) => Err(unconfirmed(&format!("the pull request state ({err})"))),
         Err(_) => Err(unconfirmed(&format!(
@@ -354,6 +363,22 @@ async fn within_limit<T>(
             PULL_REQUEST_CHECK_LIMIT.as_secs()
         ))),
     }
+}
+
+async fn commits_without_a_ref(
+    worktree: &Path,
+    commits: &BTreeSet<String>,
+) -> Result<HashSet<String>, WorktreeRemovalOutcome> {
+    let mut found = HashSet::new();
+    let commits: Vec<&str> = commits.iter().map(String::as_str).collect();
+    for part in commits.chunks(COMMITS_PER_GIT_CALL) {
+        let mut args = vec!["rev-list", "--ignore-missing"];
+        args.extend(part);
+        args.extend(["--not", "--exclude=HEAD", "--all", "--"]);
+        let listed = git_text(worktree, &args, "which commits are on a branch").await?;
+        found.extend(lines(&listed).map(ToString::to_string));
+    }
+    Ok(found)
 }
 
 async fn has_unpushed_commits(
@@ -374,29 +399,32 @@ async fn has_unpushed_commits(
         .map(|commit| format!("^{commit}"))
         .chain(local_bases)
         .collect();
-    let mut args = vec!["rev-list", "--ignore-missing", "--max-count=1"];
-    args.extend(work.commits.iter().map(String::as_str));
-    args.extend(excluded.iter().map(String::as_str));
-    args.extend(["--not", "--remotes", "--"]);
-    let found = git_text(worktree, &args, "whether every commit was pushed").await?;
-    Ok(lines(&found).next().is_some())
+    let without_a_ref = commits_without_a_ref(worktree, &work.commits).await?;
+    let on_a_ref: Vec<&str> = work
+        .commits
+        .iter()
+        .filter(|commit| !without_a_ref.contains(*commit))
+        .map(String::as_str)
+        .collect();
+    for part in on_a_ref.chunks(COMMITS_PER_GIT_CALL) {
+        let mut args = vec!["rev-list", "--ignore-missing", "--max-count=1"];
+        args.extend(part);
+        args.extend(excluded.iter().map(String::as_str));
+        args.extend(["--not", "--remotes", "--"]);
+        let found = git_text(worktree, &args, "whether every commit was pushed").await?;
+        if lines(&found).next().is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn has_commits_only_in_history(
     worktree: &Path,
     history: &HeadHistory,
 ) -> Result<bool, WorktreeRemovalOutcome> {
-    let what = "whether every visited commit is still on a branch";
-    let visited: Vec<&str> = history.commits.iter().map(String::as_str).collect();
-    let mut unreachable: HashSet<String> = HashSet::new();
-    for commits in visited.chunks(COMMITS_PER_GIT_CALL) {
-        let mut args = vec!["rev-list", "--ignore-missing"];
-        args.extend(commits);
-        args.extend(["--not", "--exclude=HEAD", "--all", "--"]);
-        let found = git_text(worktree, &args, what).await?;
-        unreachable.extend(lines(&found).map(ToString::to_string));
-    }
-    if unreachable.is_empty() {
+    let without_a_ref = commits_without_a_ref(worktree, &history.commits).await?;
+    if without_a_ref.is_empty() {
         return Ok(false);
     }
     let branch_log = git_text(
@@ -409,13 +437,13 @@ async fn has_commits_only_in_history(
             "--branches",
             "--",
         ],
-        what,
+        "whether every visited commit is still on a branch",
     )
     .await?;
     let kept_by_branches: HashSet<&str> = lines(&branch_log).collect();
-    Ok(visited
-        .into_iter()
-        .any(|commit| unreachable.contains(commit) && !kept_by_branches.contains(commit)))
+    Ok(history.commits.iter().any(|commit| {
+        without_a_ref.contains(commit) && !kept_by_branches.contains(commit.as_str())
+    }))
 }
 
 pub(super) async fn ensure_published(
@@ -449,9 +477,13 @@ pub(super) async fn ensure_published(
     }
 
     let work = OwnWork::collect(&head, &history, &refs, &remotes, &recorded);
+    let deadline = Instant::now() + PULL_REQUEST_CHECK_LIMIT;
     if (work.may_have_pull_request || !linked.is_empty())
-        && let Some(pull) =
-            within_limit(open_pull_request(github, &remotes, &work, &linked)).await?
+        && let Some(pull) = before(
+            deadline,
+            open_pull_request(github, &remotes, &work, &linked),
+        )
+        .await?
     {
         return Err(unpublished(&format!(
             "Pull request {pull} is still open, so the worktree was kept"
@@ -464,7 +496,11 @@ pub(super) async fn ensure_published(
     }
     let has_remotes = !remotes.names.is_empty();
     if has_unpushed_commits(worktree, &work, has_remotes, &[]).await? {
-        let ended = within_limit(ended_pull_request_commits(github, &remotes, &work)).await?;
+        let ended = before(
+            deadline,
+            ended_pull_request_commits(github, &remotes, &work),
+        )
+        .await?;
         if ended.is_empty() || has_unpushed_commits(worktree, &work, has_remotes, &ended).await? {
             return Err(unpublished(
                 "The worktree has commits that were not pushed, so it was kept",
