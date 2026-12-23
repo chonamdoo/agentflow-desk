@@ -897,9 +897,6 @@ async fn dispatch_session_turn_action_locked(
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let interrupts_queued = action_interrupts_queued_turns(&action, &body);
 
-    if is_control {
-        env.state.bump_session_limit_retry_epoch(&sid);
-    }
     let stopped_a_turn = is_control && cancel_active_turn(env.state, &sid);
     if is_control && interrupts_queued {
         env.state.clear_queued_turn_wakes(&sid);
@@ -1312,10 +1309,6 @@ async fn dispatch_session_turn_action_locked(
     {
         env.state.rollback_active_account_turn_reservation(res);
     }
-    if !is_control {
-        env.state.bump_session_limit_retry_epoch(&sid);
-    }
-
     if val.get("duplicate").and_then(Value::as_bool) != Some(true) {
         if interrupts_queued {
             env.state.clear_queued_turn_wakes(&sid);
