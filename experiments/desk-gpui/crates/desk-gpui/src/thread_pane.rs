@@ -1994,6 +1994,7 @@ pub struct ThreadPane {
     working_last_user_item_id: Option<String>,
     working_last_prompt: Option<gpui::SharedString>,
     working_last_attachments: Vec<ComposerAttachment>,
+    waiting_sends: waiting_messages::WaitingSends,
     working_progress: ThreadTurnProgressTracker,
     pub(crate) awaiting_turn_confirmation: bool,
     pub(crate) working_was_active: bool,
@@ -2200,6 +2201,7 @@ impl ThreadPane {
             working_last_user_item_id: None,
             working_last_prompt: None,
             working_last_attachments: Vec::new(),
+            waiting_sends: waiting_messages::WaitingSends::default(),
             working_progress: ThreadTurnProgressTracker::default(),
             awaiting_turn_confirmation: false,
             working_was_active: false,
@@ -4252,8 +4254,13 @@ impl ThreadPane {
 
     fn release_working_attachments(&mut self) {
         let released = std::mem::take(&mut self.working_last_attachments);
-        for att in &released {
+        self.release_attachments(&released);
+    }
+
+    fn release_attachments(&mut self, released: &[ComposerAttachment]) {
+        for att in released {
             let referenced = self.pending_attachments.iter().any(|k| k.path == att.path)
+                || self.waiting_sends.holds(&att.path)
                 || self
                     .saved_inputs
                     .values()
@@ -4280,6 +4287,8 @@ impl ThreadPane {
         self.working_stopped_by_user = false;
         self.working_last_user_item_id = None;
         self.working_last_prompt = None;
+        let waiting = self.waiting_sends.clear();
+        self.release_attachments(&waiting);
         self.release_working_attachments();
         self.working_progress.reset();
         self.awaiting_turn_confirmation = false;
@@ -4451,9 +4460,7 @@ impl ThreadPane {
         self.working_progress.finish_turn();
         self.working_tick_gen = self.working_tick_gen.wrapping_add(1);
         self.working_tick_task = None;
-        if was_sending && !can_interrupt_session(&self.session_status) {
-            self.pending_stop_after_send = true;
-        }
+        self.pending_stop_after_send = was_sending;
         self.trigger_stop_or_interrupt(was_active);
         cx.notify();
     }
@@ -4488,7 +4495,10 @@ impl ThreadPane {
         if !echoes_local {
             self.working_last_prompt =
                 (!trimmed.is_empty()).then(|| gpui::SharedString::new(trimmed));
+            let passed = self.waiting_sends.skip_to(trimmed);
+            self.release_attachments(&passed);
             self.release_working_attachments();
+            self.working_last_attachments = self.waiting_sends.start(trimmed);
         }
     }
 
@@ -4627,6 +4637,9 @@ impl ThreadPane {
             })
             .flatten()
             .unwrap_or_default();
+        if failed {
+            self.waiting_sends.forget(id);
+        }
         let active = self.outbox.finish(id, result.err());
         if !failed && !completed_files.is_empty() {
             for att in &completed_files {
@@ -4634,7 +4647,8 @@ impl ThreadPane {
                     .working_last_attachments
                     .iter()
                     .chain(self.pending_attachments.iter())
-                    .any(|kept| kept.path == att.path);
+                    .any(|kept| kept.path == att.path)
+                    || self.waiting_sends.holds(&att.path);
                 if !still_referenced {
                     cleanup_clipboard_temp_attachment(&att.path);
                 }
@@ -4655,6 +4669,7 @@ impl ThreadPane {
         }
         if let Some(intent) = &active {
             if failed {
+                self.pending_stop_after_send = false;
                 detach_restored_files(&mut self.working_last_attachments, &intent.content.files);
                 if !self.answer_underway() {
                     self.reset_working_tracking();
@@ -4776,7 +4791,12 @@ impl ThreadPane {
                 );
             }
         }
-        let next_prompt_began = waiting_messages::next_prompt_began(&self.items, &items);
+        let next_prompt_began = was_same_session
+            && waiting_messages::next_prompt_began(
+                &self.items,
+                &items,
+                self.working_last_user_item_id.is_none(),
+            );
         self.displayed_session_id = Some(sid);
         self.items = items;
         if self.working_last_prompt.is_none()
@@ -5391,6 +5411,7 @@ impl ThreadPane {
     fn dispatch_send(&mut self, intent: Arc<SendIntent>, cx: &mut Context<Self>) {
         self.error_message = None;
         if self.answer_underway() {
+            self.waiting_sends.add(&intent);
             self.snap_to_bottom();
             (self.on_send)(intent);
             cx.notify();
@@ -7239,7 +7260,6 @@ impl Render for ThreadPane {
         let can_send = self.can_send();
         let has_draft =
             !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty();
-        let turn_active = self.is_turn_active();
         let lookup = is_workflow_lookup(self.composer.text())
             || parse_side_chat_draft(self.composer.text()).is_some()
             || (is_compact_draft(self.composer.text()) && self.session_id.is_some());
@@ -8182,7 +8202,8 @@ impl Render for ThreadPane {
                 });
             composer_card = composer_card.child(notices);
         }
-        root = root.when(turn_active && can_send && has_draft && !lookup, |section| {
+        let queues = self.answer_underway() && !self.sending();
+        root = root.when(queues && can_send && has_draft && !lookup, |section| {
             section.child(
                 div()
                     .px(px(space::S3_5U))

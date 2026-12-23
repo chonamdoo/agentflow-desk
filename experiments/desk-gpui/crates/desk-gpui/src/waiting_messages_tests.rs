@@ -124,8 +124,20 @@ fn the_next_answer_is_timed_from_when_its_message_was_picked_up() {
     let waiting = build_thread_items(&snapshot("claude", ("queued", "completed")));
     let picked_up = build_thread_items(&snapshot("claude", ("running", "completed")));
     let cancelled = build_thread_items(&snapshot("claude", ("interrupted", "cancelled")));
-    assert!(next_prompt_began(&waiting, &picked_up));
-    assert!(!next_prompt_began(&waiting, &waiting));
-    assert!(!next_prompt_began(&waiting, &cancelled));
-    assert!(!next_prompt_began(&picked_up, &picked_up));
+    for echo_due in [false, true] {
+        assert!(next_prompt_began(&waiting, &picked_up, echo_due));
+        assert!(!next_prompt_began(&waiting, &waiting, echo_due));
+        assert!(!next_prompt_began(&waiting, &cancelled, echo_due));
+        assert!(!next_prompt_began(&picked_up, &picked_up, echo_due));
+        assert!(!next_prompt_began(&[], &picked_up, echo_due));
+    }
+}
+
+#[test]
+fn the_next_answer_is_timed_even_if_its_message_was_never_seen_waiting() {
+    let picked_up = build_thread_items(&snapshot("codex", ("running", "completed")));
+    let before = picked_up[..picked_up.len() - 1].to_vec();
+    assert!(next_prompt_began(&before, &picked_up, false));
+    assert!(!next_prompt_began(&before, &picked_up, true));
+    assert!(!next_prompt_began(&picked_up[1..], &picked_up, false));
 }

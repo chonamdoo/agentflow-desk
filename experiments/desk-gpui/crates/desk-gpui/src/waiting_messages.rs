@@ -1,6 +1,12 @@
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::Arc;
+
 use desk_protocol::{Item, ItemRecord, ItemStatus, Turn, TurnStatus};
 
+use super::chat_send::SendIntent;
 use super::{ThreadItemView, ThreadRoleKind};
+use crate::composer::ComposerAttachment;
 
 pub const SENT_BADGE: &str = "나";
 const WAITING_BADGE: &str = "대기 중";
@@ -42,15 +48,87 @@ pub fn is_delivered_prompt(item: &ThreadItemView) -> bool {
         && item.badge != NOT_SENT_BADGE
 }
 
-pub fn next_prompt_began(before: &[ThreadItemView], after: &[ThreadItemView]) -> bool {
-    before
-        .iter()
-        .filter(|old| old.badge == WAITING_BADGE)
-        .any(|old| {
-            after
-                .iter()
-                .any(|new| new.id == old.id && is_delivered_prompt(new))
-        })
+pub fn next_prompt_began(
+    before: &[ThreadItemView],
+    after: &[ThreadItemView],
+    echo_due: bool,
+) -> bool {
+    let Some(latest) = after.iter().rfind(|item| is_delivered_prompt(item)) else {
+        return false;
+    };
+    match before.iter().find(|item| item.id == latest.id) {
+        Some(old) => old.badge == WAITING_BADGE,
+        None => !echo_due && before.iter().any(is_delivered_prompt),
+    }
+}
+
+#[derive(Default)]
+pub struct WaitingSends(VecDeque<Arc<SendIntent>>);
+
+impl WaitingSends {
+    pub fn add(&mut self, intent: &Arc<SendIntent>) {
+        self.0.push_back(Arc::clone(intent));
+    }
+
+    pub fn forget(&mut self, id: u64) {
+        self.0.retain(|intent| intent.id != id);
+    }
+
+    pub fn holds(&self, path: &Path) -> bool {
+        self.0
+            .iter()
+            .flat_map(|intent| &intent.content.files)
+            .any(|file| file.path == path)
+    }
+
+    pub fn skip_to(&mut self, prompt: &str) -> Vec<ComposerAttachment> {
+        let place = self
+            .0
+            .iter()
+            .position(|intent| intent.content.text.trim() == prompt.trim());
+        files(self.0.drain(..place.unwrap_or(0)))
+    }
+
+    pub fn start(&mut self, prompt: &str) -> Vec<ComposerAttachment> {
+        let started = self
+            .0
+            .pop_front_if(|intent| intent.content.text.trim() == prompt.trim());
+        files(started.into_iter())
+    }
+
+    pub fn clear(&mut self) -> Vec<ComposerAttachment> {
+        files(self.0.drain(..))
+    }
+}
+
+fn files(sends: impl Iterator<Item = Arc<SendIntent>>) -> Vec<ComposerAttachment> {
+    sends
+        .flat_map(|intent| intent.content.files.clone())
+        .collect()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl super::ThreadPane {
+    pub(crate) fn refused_sends(&self) -> Vec<(String, String)> {
+        self.outbox
+            .visible()
+            .filter_map(|entry| {
+                let failure = entry.failure.as_ref()?;
+                Some((
+                    entry.intent.content.text.to_string(),
+                    failure.reason().to_string(),
+                ))
+            })
+            .collect()
+    }
+
+    pub(crate) fn press_stop(&mut self, cx: &mut gpui::Context<Self>) {
+        self.stop_active_working_turn(cx);
+    }
+
+    pub(crate) fn press_retry(&mut self, cx: &mut gpui::Context<Self>) {
+        self.retry_last_working_prompt(cx);
+    }
 }
 
 #[cfg(test)]

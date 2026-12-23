@@ -1,3 +1,6 @@
+#[path = "waiting_messages_pane.rs"]
+mod waiting_messages_pane;
+
 use super::*;
 use crate::bots_pane::LayoutProbe;
 use crate::scenarios::state_journey_real_server::provision_mobile_token_named;
@@ -7,6 +10,7 @@ const LIMIT: Duration = Duration::from_secs(45);
 const SETTLE: Duration = Duration::from_millis(800);
 const WAITING: &str = "대기 중";
 const NOT_SENT: &str = "보내지 않음";
+const NO_PERMISSION: &str = "이 대화에 메시지를 보낼 권한이 없어요.";
 
 pub(super) struct Screen<'a> {
     pub(super) cx: &'a mut AsyncApp,
@@ -20,6 +24,17 @@ pub(super) struct Screen<'a> {
 }
 
 pub(super) async fn verify(mut screen: Screen<'_>) -> Result<(), String> {
+    let pane = waiting_messages_pane::verify(screen.cx);
+    if let Err(error) = &pane {
+        println!("waiting_messages_pane: FAILED {error}");
+    }
+    with_the_real_server(&mut screen).await?;
+    pane?;
+    println!("waiting_messages_journey: PASSED");
+    Ok(())
+}
+
+async fn with_the_real_server(screen: &mut Screen<'_>) -> Result<(), String> {
     let probe = LayoutProbe::default();
     let relay = Relay::start(screen.base_url)?;
     screen
@@ -31,14 +46,12 @@ pub(super) async fn verify(mut screen: Screen<'_>) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     screen.connect(&relay.url, HOST_TOKEN)?;
 
-    messages_arrive_in_order_and_once(&mut screen, &relay).await?;
-    a_failed_run_does_not_lose_the_next_message(&mut screen, &relay).await?;
-    reopening_keeps_the_waiting_message(&mut screen, &relay).await?;
-    stopping_keeps_the_text_and_says_it_was_not_sent(&mut screen, &relay).await?;
-    nothing_is_queued_while_disconnected(&mut screen, &relay).await?;
-    a_read_only_device_keeps_its_text(&mut screen, &relay, &probe).await?;
-    println!("waiting_messages_journey: PASSED");
-    Ok(())
+    messages_arrive_in_order_and_once(screen, &relay).await?;
+    a_failed_run_does_not_lose_the_next_message(screen, &relay).await?;
+    reopening_keeps_the_waiting_message(screen, &relay).await?;
+    stopping_keeps_the_text_and_says_it_was_not_sent(screen, &relay).await?;
+    nothing_is_queued_while_disconnected(screen, &relay).await?;
+    a_read_only_device_keeps_its_text(screen, &relay, &probe).await
 }
 
 async fn messages_arrive_in_order_and_once(
@@ -124,7 +137,12 @@ async fn stopping_keeps_the_text_and_says_it_was_not_sent(
     let sid = screen.start_run("stopped", "hold").await?;
     screen.enter("QUEUE:stopped:second:go").await?;
     screen.label("stopped:second", Some(WAITING)).await?;
-    screen.backend.interrupt_session(sid.clone());
+    screen
+        .app
+        .update(screen.cx, |app, cx| {
+            app.thread_pane.update(cx, |pane, cx| pane.press_stop(cx));
+        })
+        .map_err(|e| e.to_string())?;
     screen.label("stopped:second", Some(NOT_SENT)).await?;
     screen.release("stopped")?;
     screen.rest(SETTLE).await;
@@ -187,6 +205,12 @@ async fn a_read_only_device_keeps_its_text(
     )?;
     let sid = screen.start_run("readonly", "hold").await?;
     screen.connect(&relay.url, &token)?;
+    let connection = screen.backend.connection_generation();
+    screen
+        .until("the read-only connection is in use", |pane| {
+            pane.send_connection() == Some(connection)
+        })
+        .await?;
     screen.select(&sid).await?;
     screen
         .until("the conversation is ready", |pane| pane.can_send())
@@ -195,7 +219,8 @@ async fn a_read_only_device_keeps_its_text(
         .lock()
         .map_err(|e| e.to_string())?
         .remove("thread-recovery-row");
-    screen.press_enter("QUEUE:readonly:second:go")?;
+    let text = "QUEUE:readonly:second:go";
+    screen.press_enter(text)?;
     let (window, seen) = (screen.window, probe.clone());
     wait_for(screen.cx, "the refused message is shown", LIMIT, |cx| {
         draw_window(window, cx)?;
@@ -205,6 +230,20 @@ async fn a_read_only_device_keeps_its_text(
             .contains_key("thread-recovery-row"))
     })
     .await?;
+    let refused = screen
+        .app
+        .read_with(screen.cx, |app, cx| {
+            app.thread_pane.read(cx).refused_sends()
+        })
+        .map_err(|e| e.to_string())?;
+    ensure(
+        refused == [(text.to_string(), NO_PERMISSION.to_string())],
+        &format!("the text or the reason is missing: {refused:?}"),
+    )?;
+    ensure(
+        relay.posts(&messages(&sid)) == 2,
+        "the server was never asked, so the refusal proves nothing",
+    )?;
     screen.connect(&relay.url, HOST_TOKEN)?;
     screen.release("readonly")?;
     screen.settled(&sid, &["completed"]).await?;
