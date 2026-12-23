@@ -180,7 +180,9 @@ private actor FakeBotDashboardMemoryClient: BotDashboardMemoryClientProtocol {
     private(set) var revokedPageIds: [String] = []
     private(set) var writeCallCount = 0
     private(set) var sentDecisions: [[BotDashboardDecisionItem]] = []
+    private var onRead: (@Sendable () async -> Void)?
 
+    func setOnRead(_ next: (@Sendable () async -> Void)?) { onRead = next }
     func setDelay(_ nanos: UInt64) { delayNanos = nanos }
     func setMemoryDelay(_ nanos: UInt64) { memoryDelayNanos = nanos }
     func setDashboard(_ next: Result<BotDashboardSnapshot, Error>) { dashboardResult = next }
@@ -193,6 +195,7 @@ private actor FakeBotDashboardMemoryClient: BotDashboardMemoryClientProtocol {
 
     func fetchDashboard(botId: String) async throws -> BotDashboardSnapshot {
         if delayNanos > 0 { try await Task.sleep(nanoseconds: delayNanos) }
+        await onRead?()
         return try dashboardResult.get()
     }
 
@@ -402,7 +405,11 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
             (BotDashboardDecisionItem(itemId: "d1", title: "배포 여부", reason: "소유자 확인", status: .dismissed),
              "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요."),
             (BotDashboardDecisionItem(itemId: "d1", title: "배포 시각", reason: "소유자 확인"),
-             "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요.")
+             "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요."),
+            (BotDashboardDecisionItem(
+                itemId: "d1", title: "배포 여부", reason: "소유자 확인",
+                evidenceLinks: [BotDashboardEvidenceLink(kind: .botPage, targetId: "pg-1", label: "리포트", verified: true)]
+            ), "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요.")
         ]
         for (latest, message) in cases {
             let (vm, client) = await decisionScreen([shown])
@@ -416,6 +423,36 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
             let writes = await client.writeCallCount
             XCTAssertEqual(writes, 0)
         }
+    }
+
+    @MainActor
+    func testDecidingStopsWhenWritingIsTurnedOffWhileTheLatestListIsRead() async {
+        let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부")
+        let (vm, client) = await decisionScreen([shown])
+        await client.setOnRead { await vm.updateMutationEligibility(canMutate: false, mutationDisabledReason: "전체 정지 중이에요.") }
+
+        let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+        XCTAssertFalse(saved)
+        XCTAssertEqual(vm.mutationError, "전체 정지 중이에요.")
+        XCTAssertFalse(vm.isMutating)
+        let writes = await client.writeCallCount
+        XCTAssertEqual(writes, 0)
+    }
+
+    @MainActor
+    func testTwoItemsWithTheSameNumberAreNotChangedTogether() async {
+        let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부")
+        let unseen = BotDashboardDecisionItem(itemId: "d1", title: "못 본 항목")
+        let (vm, client) = await decisionScreen([shown])
+        await client.setDashboard(.success(decisionBoard([shown, unseen])))
+
+        let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+        XCTAssertFalse(saved)
+        XCTAssertEqual(vm.mutationError, "번호가 같은 항목이 둘 이상 있어 바꾸지 않았어요. 컴퓨터에서 확인해 주세요.")
+        let writes = await client.writeCallCount
+        XCTAssertEqual(writes, 0)
     }
 
     @MainActor

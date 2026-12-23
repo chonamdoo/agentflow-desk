@@ -38,6 +38,8 @@ final class BotDecisionRealServerTests: XCTestCase {
             let price = try XCTUnwrap(model.dashboard?.decisionItems.first { $0.title == "가격" })
             let refusedResult = await refused.updateDecisionStatus(item: price, to: .resolved, client: refusedClient)
             XCTAssertFalse(refusedResult)
+            XCTAssertEqual(refused.dashboard?.decisionItems.count, 2)
+            XCTAssertNotNil(refused.mutationError)
             let untouched = try await stored()
             XCTAssertEqual(untouched, ["가격 open", "날짜 open"])
 

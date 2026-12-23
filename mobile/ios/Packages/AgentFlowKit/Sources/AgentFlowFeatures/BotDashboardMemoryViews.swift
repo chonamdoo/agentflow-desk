@@ -620,9 +620,14 @@ public final class BotDashboardMemoryViewModel {
             guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
                 return false
             }
-            if let changed = Self.whyDecisionChanged(shown: item, latest: latest.decisionItems.first { $0.itemId == item.itemId }) {
+            if let changed = Self.whyDecisionChanged(shown: item, found: latest.decisionItems.filter { $0.itemId == item.itemId }) {
                 dashboard = latest
                 mutationError = changed
+                return false
+            }
+            guard canMutate else {
+                dashboard = latest
+                mutationError = mutationDisabledReason ?? "보기 전용 연결에서는 결정 항목을 변경할 수 없습니다."
                 return false
             }
             let updatedItems = latest.decisionItems.map { existing in
@@ -656,11 +661,12 @@ public final class BotDashboardMemoryViewModel {
     }
 
     private static func whyDecisionChanged(
-        shown: BotDashboardDecisionItem, latest: BotDashboardDecisionItem?
+        shown: BotDashboardDecisionItem, found: [BotDashboardDecisionItem]
     ) -> String? {
-        guard let latest else { return "그 사이 없어진 항목이에요. 목록을 새로 불러왔어요." }
+        guard let latest = found.first else { return "그 사이 없어진 항목이에요. 목록을 새로 불러왔어요." }
+        if found.count > 1 { return "번호가 같은 항목이 둘 이상 있어 바꾸지 않았어요. 컴퓨터에서 확인해 주세요." }
         if latest.status != shown.status { return "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요." }
-        if latest.title != shown.title || latest.reason != shown.reason {
+        if latest.title != shown.title || latest.reason != shown.reason || latest.evidenceLinks != shown.evidenceLinks {
             return "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요."
         }
         return nil
