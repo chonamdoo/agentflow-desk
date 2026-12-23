@@ -218,6 +218,7 @@ public struct ApprovalsListResponseDTO: Decodable, Sendable {
         public let descriptor: DescriptorDTO?
         public let summary: ApprovalSummaryDTO?
         public let sendPreview: OutboundSendPreviewDTO?
+        public let source: String?
         public let status: String?
         public let botId: String?
         public let botName: String?

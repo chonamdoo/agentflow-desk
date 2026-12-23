@@ -32,6 +32,7 @@ public enum ApprovalSource: String, Codable, Sendable, Equatable, Hashable {
     case botApproval = "bot_approval"
     case decisionInbox = "decision_inbox"
     case sessionTool = "session_tool"
+    case stoppedRun = "stopped_run"
 }
 
 public struct SessionToolBinding: Codable, Sendable, Equatable, Hashable {
@@ -253,6 +254,7 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
     }
 
     public var requiresBiometric: Bool {
+        if source == .stoppedRun { return false }
         if let sessionTool {
             return sessionTool.mayApprove && sessionTool.host.scope == .standard
         }
@@ -260,6 +262,7 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
     }
 
     public var orderedActionButtons: [ApprovalResolution] {
+        if source == .stoppedRun { return [.deny] }
         if source == .sessionTool {
             guard let sessionTool, sessionTool.host.scope == .standard else { return [] }
             return sessionTool.mayApprove ? [.deny, .approve] : [.deny]
