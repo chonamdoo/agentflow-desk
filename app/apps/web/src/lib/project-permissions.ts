@@ -4,6 +4,7 @@ import {
   type Session,
   type SessionStatus,
 } from "@codeden/contracts";
+import { isReadOnlyChat } from "@/lib/fork-origin";
 
 /** Statuses a session doesn't leave by itself: it has finished, failed or was stopped. */
 const ENDED: readonly SessionStatus[] = ["completed", "failed", "stopped"];
@@ -13,7 +14,7 @@ const ENDED: readonly SessionStatus[] = ["completed", "failed", "stopped"];
  * sessions start with (§11.2). A session's level is its own from the moment it is created:
  * changing the project's default (or the one in Settings) never reaches a session that exists,
  * so the project's settings name the ones that keep another level. Archived and ended sessions
- * are left out, as are the PM's (read-only by role).
+ * are left out, as are the PM's (read-only by role) and reviews and side chats (always read-only).
  */
 export function sessionsKeepingLevel(
   sessions: readonly Session[],
@@ -24,6 +25,7 @@ export function sessionsKeepingLevel(
     (s) =>
       s.projectId === projectId &&
       s.role === "agent" &&
+      !isReadOnlyChat(s) &&
       !s.archivedAt &&
       !ENDED.includes(s.status) &&
       s.autonomy !== level,

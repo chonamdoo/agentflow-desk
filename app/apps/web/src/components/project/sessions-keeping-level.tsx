@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
+import { isReadOnlyRefusal } from "@/lib/fork-origin";
 import { useI18n } from "@/lib/i18n";
 import {
   appliedNote,
@@ -61,7 +62,14 @@ function useApplyLevel(onFailed: (failed: Failures) => void) {
         changes.map((change) =>
           client.updateSession(change.session.id, { autonomy: change.to }).then(
             (updated) => ({ change, updated }),
-            (e: unknown) => ({ change, error: e instanceof Error ? e.message : String(e) }),
+            (e: unknown) => ({
+              change,
+              error: isReadOnlyRefusal(e)
+                ? t("composer.readOnlyChat")
+                : e instanceof Error
+                  ? e.message
+                  : String(e),
+            }),
           ),
         ),
       ),

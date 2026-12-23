@@ -123,6 +123,7 @@ export function AutonomyPicker({
   readOnlySupported = true,
   heading,
   disabled,
+  lockedReason,
 }: {
   value: AutonomyLevel;
   onChange: (v: AutonomyLevel) => void;
@@ -130,6 +131,7 @@ export function AutonomyPicker({
   readOnlySupported?: boolean;
   heading?: string;
   disabled?: boolean;
+  lockedReason?: string;
 }) {
   const { t } = useI18n();
   const a = AUTONOMY[value];
@@ -153,13 +155,16 @@ export function AutonomyPicker({
         <DropdownMenuLabel className="text-2xs">
           {heading ?? t("composer.sessionPermissions")}
         </DropdownMenuLabel>
+        {lockedReason && (
+          <p className="px-(--s2u) pb-(--s1u) text-2xs text-muted-foreground">{lockedReason}</p>
+        )}
         {AUTONOMY_LEVELS.map((level) => {
           const o = AUTONOMY[level];
           const unavailable = level === "read_only" && !readOnlySupported;
           return (
             <DropdownMenuItem
               key={level}
-              disabled={unavailable}
+              disabled={unavailable || (lockedReason !== undefined && level !== "read_only")}
               onSelect={() => onChange(level)}
               className="items-start py-1.5"
             >

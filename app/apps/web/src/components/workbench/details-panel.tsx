@@ -14,6 +14,7 @@ import { ContextWindow } from "@/components/composer/context-window";
 import { AutonomyBadge } from "@/components/thread/autonomy";
 import { AuthoritySummary } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
+import { shownAutonomy } from "@/lib/fork-origin";
 import { ago, duration } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSession, useSnapshotData } from "@/lib/queries";
@@ -187,7 +188,7 @@ export function DetailsPanel({ session }: { session: Session }) {
           {
             key: "autonomy",
             label: t("details.field.autonomy"),
-            value: <AutonomyBadge level={session.autonomy} />,
+            value: <AutonomyBadge level={shownAutonomy(session)} />,
           },
           ...(session.checks && session.checks.commands.length > 0
             ? [
@@ -239,7 +240,7 @@ export function DetailsPanel({ session }: { session: Session }) {
           </span>
         </Row>
         <Row label={t("details.field.autonomy")}>
-          <AutonomyBadge level={session.autonomy} />
+          <AutonomyBadge level={shownAutonomy(session)} />
         </Row>
         {session.checks && session.checks.commands.length > 0 && (
           <ChecksRow checks={session.checks} />

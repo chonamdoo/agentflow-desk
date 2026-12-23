@@ -436,6 +436,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.notReady": "제공자 준비 안 됨",
   "composer.permissions": "권한",
   "composer.sessionPermissions": "이 대화의 권한",
+  "composer.readOnlyChat": "읽기 전용 대화라 권한을 올릴 수 없어요.",
   "composer.level.read_only": "읽기 전용",
   "composer.level.supervised": "승인 후 실행",
   "composer.level.auto": "자동",
