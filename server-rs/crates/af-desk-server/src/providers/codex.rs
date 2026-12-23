@@ -269,6 +269,7 @@ impl ProviderAdapter for CodexAdapter {
             history_hide: true,
             hooks: false,
             skill_switches: true,
+            manual_compact: true,
         },
         skills: super::SkillSpec {
             project_dir: Some(".agents/skills"),

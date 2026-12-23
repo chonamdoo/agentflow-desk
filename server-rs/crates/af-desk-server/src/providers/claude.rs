@@ -1134,6 +1134,7 @@ impl ProviderAdapter for ClaudeAdapter {
             history_hide: false,
             hooks: true,
             skill_switches: true,
+            manual_compact: true,
         },
         skills: super::SkillSpec {
             project_dir: Some(".claude/skills"),

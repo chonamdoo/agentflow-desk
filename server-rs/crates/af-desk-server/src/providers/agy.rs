@@ -182,6 +182,7 @@ impl ProviderAdapter for AgyAdapter {
             history_hide: false,
             hooks: false,
             skill_switches: false,
+            manual_compact: false,
         },
         skills: super::SkillSpec {
             project_dir: Some(".agents/skills"),

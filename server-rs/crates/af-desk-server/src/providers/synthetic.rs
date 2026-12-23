@@ -113,6 +113,7 @@ impl ProviderAdapter for SyntheticAdapter {
             history_hide: false,
             hooks: false,
             skill_switches: false,
+            manual_compact: false,
         },
         skills: SkillSpec {
             project_dir: None,

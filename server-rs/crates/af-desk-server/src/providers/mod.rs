@@ -1268,6 +1268,7 @@ pub struct Capabilities {
     pub history_hide: bool,
     pub hooks: bool,
     pub skill_switches: bool,
+    pub manual_compact: bool,
 }
 
 /// Bot/room routing communication mechanism used by a provider.
