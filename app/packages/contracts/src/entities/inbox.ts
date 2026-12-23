@@ -40,6 +40,18 @@ export const InboxItemKind = z.enum([
 ]);
 export type InboxItemKind = z.infer<typeof InboxItemKind>;
 
+export const ReceivedInboxItemKind = z.union([
+  InboxItemKind,
+  z.string().brand<"UnknownInboxItemKind">(),
+]);
+export type ReceivedInboxItemKind = z.infer<typeof ReceivedInboxItemKind>;
+
+const KNOWN_KINDS: ReadonlySet<string> = new Set(InboxItemKind.options);
+
+export function isKnownInboxItemKind(kind: ReceivedInboxItemKind): kind is InboxItemKind {
+  return KNOWN_KINDS.has(kind);
+}
+
 export const InboxItemStatus = z.enum(["open", "resolved", "dismissed"]);
 export type InboxItemStatus = z.infer<typeof InboxItemStatus>;
 
@@ -50,14 +62,19 @@ export const InboxNotify = z.enum(["needs_you", "failure", "factory", "automatio
 );
 export type InboxNotify = z.infer<typeof InboxNotify>;
 
+const ReceivedInboxNotify = z.union([
+  InboxNotify,
+  z.string().transform((): InboxNotify => "needs_you"),
+]);
+
 /** One thing waiting on the user. Links to its session, issue and PR and is answerable in place. */
 export const InboxItem = z.object({
   id: Id,
-  kind: InboxItemKind,
+  kind: ReceivedInboxItemKind,
   status: InboxItemStatus,
   priority: z.enum(["low", "normal", "high"]).default("normal"),
   /** Which notification category it raises (items stored before it existed read as `needs_you`). */
-  notify: InboxNotify.default("needs_you"),
+  notify: ReceivedInboxNotify.default("needs_you"),
   title: z.string(),
   body: z.string().nullable(),
   projectId: Id.nullable(),
@@ -105,7 +122,7 @@ export const INBOX_ANSWER_KINDS: readonly InboxItemKind[] = [
   "conflict",
   "triage",
 ];
-const ANSWER_KINDS: ReadonlySet<InboxItemKind> = new Set(INBOX_ANSWER_KINDS);
+const ANSWER_KINDS: ReadonlySet<ReceivedInboxItemKind> = new Set(INBOX_ANSWER_KINDS);
 
 /** The `notify` of a high-priority item a person has to act on (see `inboxWaitsOnYou`). */
 export const INBOX_ACT_NOTIFY: readonly InboxNotify[] = ["needs_you", "failure"];
