@@ -5897,6 +5897,17 @@ impl AttachFixture {
         }
     }
 
+    async fn tick_until_start_is_called_again(&self, origin: &str) {
+        let attach = self.server().af_attach().expect("attach supervisor");
+        let seen = self.start_calls(origin).len();
+        let deadline = Instant::now() + WAIT_LIMIT;
+        while self.start_calls(origin).len() <= seen {
+            assert!(Instant::now() < deadline, "{origin} was not called again");
+            attach.tick_once().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     async fn tick_and_settle(&self) {
         let attach = self.server().af_attach().expect("attach supervisor");
         for _ in 0..3 {
@@ -6104,8 +6115,9 @@ async fn queued_start_keeps_waiting_after_busy_and_at_capacity() {
     fx.tick_and_settle().await;
     assert!(fx.start_calls("card:third").len() > 1);
 
-    fx.end_run("card:first");
     fx.af.knob("start_busy", "1");
+    fx.tick_until_start_is_called_again("card:third").await;
+    fx.end_run("card:first");
     let refused_calls = fx.start_calls("card:third").len();
     fx.tick_and_settle().await;
     assert!(fx.start_calls("card:third").len() > refused_calls);
