@@ -7,21 +7,6 @@ use crate::sessions::ArchiveSessionResponse;
 
 pub(crate) const STOP_WORK: &str = "stop";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkTaskControl {
-    Pause,
-    Resume,
-}
-
-impl WorkTaskControl {
-    const fn path_segment(self) -> &'static str {
-        match self {
-            Self::Pause => "pause",
-            Self::Resume => "resume",
-        }
-    }
-}
-
 pub fn work_not_stopped(err: &DeskError) -> Option<usize> {
     let DeskError::HttpStatus {
         status: 409,
@@ -74,13 +59,8 @@ impl DeskClient {
             .await
     }
 
-    pub async fn control_work_task(
-        &self,
-        session_id: &str,
-        task_id: &str,
-        control: WorkTaskControl,
-    ) -> Result<(), DeskError> {
-        let url = self.work_tasks_url(session_id, &[task_id, control.path_segment()])?;
+    pub async fn resume_work_task(&self, session_id: &str, task_id: &str) -> Result<(), DeskError> {
+        let url = self.work_tasks_url(session_id, &[task_id, "resume"])?;
         self.bots_send_json::<Value, Value>(Method::POST, url, Some(&serde_json::json!({})))
             .await
             .map(|_| ())

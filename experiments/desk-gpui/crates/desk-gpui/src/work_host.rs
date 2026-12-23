@@ -28,7 +28,7 @@ use crate::work_panel::{
 };
 use crate::work_request::{WorkRequestLoad, WorkRequestState, is_work_request_id};
 use crate::work_request_card::{WorkRequestAction, WorkRequestHandler, WorkRequestView};
-use crate::{CenterMode, DeskApp};
+use crate::{CenterMode, DeskApp, should_show_diff_after_load};
 
 #[derive(Default)]
 pub(crate) struct WorkHost {
@@ -84,16 +84,6 @@ pub(crate) fn epoch_ms_now() -> i64 {
         .map_or(0, |elapsed| elapsed.as_millis() as i64)
 }
 
-fn plan_card_needs_a_person(batch: &SwarmBatchPresentation) -> bool {
-    batch.is_proposed
-        || batch.unknown_count > 0
-        || !batch.bulk_retry_refs.is_empty()
-        || batch
-            .slices
-            .iter()
-            .any(|slice| !slice.linked_questions.is_empty())
-}
-
 impl DeskApp {
     pub(crate) fn work_tasks_enabled(&self) -> bool {
         pm_work_tasks_available(self.capabilities.as_ref())
@@ -101,7 +91,7 @@ impl DeskApp {
 
     fn in_pm_conversation(&self) -> bool {
         let Some(session) = self.active_session_id.as_ref() else {
-            return self.unsent_conversation_project().is_some();
+            return self.draft_belongs_to_a_project();
         };
         match self.work.owners.get(session) {
             Some(owner) => owner == session,
@@ -123,7 +113,7 @@ impl DeskApp {
         let viewed = self
             .active_session_id
             .as_ref()
-            .and_then(|session| self.work.owners.remove_entry(session));
+            .and_then(|session| Some((session.clone(), self.work_owner_of(session)?)));
         self.work.owners = viewed
             .into_iter()
             .chain(
@@ -155,6 +145,13 @@ impl DeskApp {
             .collect();
     }
 
+    fn work_owner_of(&self, session: &str) -> Option<String> {
+        self.work.owners.get(session).cloned().or_else(|| {
+            let board = self.work.board.board()?;
+            board.holds(session).then(|| board.session_id.clone())
+        })
+    }
+
     pub(crate) fn note_work_owner(
         &mut self,
         session: &str,
@@ -172,7 +169,7 @@ impl DeskApp {
             .active_session_id
             .as_ref()
             .filter(|_| self.work_tasks_enabled())
-            .and_then(|session| self.work.owners.get(session).cloned());
+            .and_then(|session| self.work_owner_of(session));
         let request = self.work.board.select(owner);
         self.request_work_board(request);
         self.sync_work_requests(cx);
@@ -219,6 +216,8 @@ impl DeskApp {
             && !self.right_panel.diff_open
             && self.has_started_work()
         {
+            self.diff_pane
+                .update(cx, |pane, cx| pane.set_tab(InspectorTab::Work, cx));
             self.right_panel.set_diff_open(true);
             self.hydrate_diff_if_needed(cx);
         }
@@ -392,6 +391,7 @@ impl DeskApp {
             }
         }
         self.refresh_work_board();
+        self.push_work_view(cx);
         cx.notify();
     }
 
@@ -420,11 +420,16 @@ impl DeskApp {
 
     pub(crate) fn resume_viewed_work(&mut self, cx: &mut Context<Self>) {
         let viewed = self.active_session_id.as_deref().and_then(|viewing| {
-            let board = self.work.board.board()?;
-            let task = board.task_for_session(viewing)?;
-            Some((board.session_id.clone(), task.id.clone()))
+            let task = self.work.board.board()?.task_for_session(viewing)?;
+            Some(task.id.clone())
         });
-        let Some((owner, task_id)) = viewed else {
+        if let Some(task_id) = viewed {
+            self.resume_work(task_id, cx);
+        }
+    }
+
+    pub(crate) fn resume_work(&mut self, task_id: String, cx: &mut Context<Self>) {
+        let Some(owner) = self.work.board.owner().map(str::to_string) else {
             return;
         };
         if self.work.resuming.as_ref() == Some(&task_id) {
@@ -433,20 +438,24 @@ impl DeskApp {
         self.work.resuming = Some(task_id.clone());
         self.work.resume_error = None;
         self.backend.resume_work_task(owner, task_id);
+        self.push_work_view(cx);
         cx.notify();
     }
 
-    pub(crate) fn auto_open_weight(&self, changed_files: usize) -> usize {
-        if self.work_tasks_enabled() {
-            usize::from(self.has_started_work())
-        } else {
-            changed_files
+    pub(crate) fn open_panel_after_load(&mut self, changed_files: usize, cx: &mut Context<Self>) {
+        let divided = self.has_started_work();
+        let weight = if divided { 1 } else { changed_files };
+        let open =
+            should_show_diff_after_load(self.bench_enabled, self.diff_manual_override, weight);
+        if open && !divided && !self.folded_work_list_visible(cx) {
+            self.unfold_to_changes(cx);
         }
+        self.right_panel.set_diff_open(open);
     }
 
     pub(crate) fn stays_on_work_board(&self, next_session: &str) -> bool {
         let owner = self.work.board.owner();
-        owner.is_some() && self.work.owners.get(next_session).map(String::as_str) == owner
+        owner.is_some() && self.work_owner_of(next_session).as_deref() == owner
     }
 
     pub(crate) fn push_work_view(&mut self, cx: &mut Context<Self>) {
@@ -462,6 +471,8 @@ impl DeskApp {
             unread: self.work.board.unread(),
             todo,
             error: self.work.board.error().map(str::to_string),
+            resuming: self.work.resuming.clone(),
+            resume_error: self.work.resume_error.clone(),
             now_ms: epoch_ms_now(),
             registry: Arc::new(self.provider_registry.clone()),
             run_prs: self.work.run_prs.clone(),
@@ -491,26 +502,33 @@ impl DeskApp {
                 self.diff_pane
                     .update(cx, |pane, cx| pane.set_tab(InspectorTab::Changes, cx));
                 self.right_panel.set_diff_open(true);
+                self.diff_manual_override = Some(true);
                 self.hydrate_diff_if_needed(cx);
                 cx.notify();
+            }
+            WorkPanelEvent::ResumeTask(task_id) => self.resume_work(task_id.clone(), cx),
+            WorkPanelEvent::OpenList => {
+                if self.work_panel_folded(cx) && !self.folded_work_list_visible(cx) {
+                    self.open_folded_work_list(cx);
+                }
             }
             WorkPanelEvent::MergePr(_) => {}
         }
     }
 
-    pub(crate) fn set_work_window(&mut self, width: f32, height: f32, cx: &mut Context<Self>) {
+    pub(crate) fn set_work_window(&mut self, width: f32, height: f32) {
         self.work.folded_list_height = height * work_panel_layout::FOLDED_LIST_SHARE;
         self.work.requests_height = (height - work_panel_layout::AROUND_REQUESTS_HEIGHT)
             .max(work_panel_layout::REQUESTS_MIN_HEIGHT);
         self.work.narrow =
             self.work_tasks_enabled() && width < work_panel_layout::SIDE_PANEL_MIN_WINDOW;
-        let narrow = self.work.narrow;
-        self.diff_pane
-            .update(cx, |pane, cx| pane.set_work_tab_hidden(narrow, cx));
     }
 
     pub(crate) fn work_panel_folded(&self, cx: &App) -> bool {
-        self.work.narrow && self.diff_pane.read(cx).active_tab == InspectorTab::Work
+        self.work.narrow
+            && self.center_mode == CenterMode::Project
+            && self.active_session_id.is_some()
+            && self.diff_pane.read(cx).active_tab == InspectorTab::Work
     }
 
     pub(crate) fn folded_work_list_visible(&self, cx: &App) -> bool {
@@ -518,9 +536,7 @@ impl DeskApp {
             && if self.shows_work_cards() {
                 self.work.folded_list_open
             } else {
-                self.center_mode == CenterMode::Project
-                    && self.active_session_id.is_some()
-                    && self.work.todo_opened_for == self.active_session_id
+                self.work.todo_opened_for == self.active_session_id
             }
     }
 
@@ -528,7 +544,7 @@ impl DeskApp {
         if !self.work_panel_folded(cx) {
             return false;
         }
-        if self.shows_work_cards() || self.folded_work_list_visible(cx) {
+        if self.folded_work_list_visible(cx) {
             self.open_folded_work_list(cx);
             return true;
         }
@@ -574,6 +590,8 @@ impl DeskApp {
             self.work.folded_list_open = !close;
         } else {
             self.work.todo_opened_for = self.active_session_id.clone().filter(|_| !close);
+            self.right_panel.set_diff_open(!close);
+            self.diff_manual_override = Some(!close);
         }
         cx.notify();
     }
@@ -603,7 +621,9 @@ impl DeskApp {
         if let Some(board) = self.work.board.board() {
             let in_pm_conversation =
                 self.active_session_id.as_deref() == Some(board.session_id.as_str());
-            batches.retain(|batch| in_pm_conversation && plan_card_needs_a_person(batch));
+            batches.retain(|batch| {
+                in_pm_conversation && (batch.needs_a_person() || !board.has_batch(&batch.batch_id))
+            });
         }
     }
 

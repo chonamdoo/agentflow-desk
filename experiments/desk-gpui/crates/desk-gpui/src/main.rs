@@ -6087,6 +6087,12 @@ impl DeskApp {
         self.unsent_conversation_project()
     }
 
+    fn draft_belongs_to_a_project(&self) -> bool {
+        self.draft_project_slot
+            .lock()
+            .is_ok_and(|project| project.is_some())
+    }
+
     fn unsent_conversation_project(&self) -> Option<String> {
         self.draft_project_slot
             .lock()
@@ -11794,6 +11800,9 @@ impl DeskApp {
                     .update(cx, |pane, cx| pane.apply_browser_update(id, *result, cx));
             }
             BackendMsg::ToggleDiffPane => {
+                if self.toggle_folded_work_list(cx) {
+                    return;
+                }
                 let next = self.right_panel.toggle_diff_pane();
                 self.diff_manual_override = Some(next);
                 if next {
@@ -11935,11 +11944,7 @@ impl DeskApp {
                             (cc, lc)
                         });
                         self.diff_file_count = changed_count;
-                        self.right_panel.set_diff_open(should_show_diff_after_load(
-                            self.bench_enabled,
-                            self.diff_manual_override,
-                            self.auto_open_weight(changed_count),
-                        ));
+                        self.open_panel_after_load(changed_count, cx);
                         if !self.diff_loaded_scheduled {
                             self.diff_loaded_scheduled = true;
                             self.pending_diff_loaded = Some((changed_count, line_count));
@@ -12015,11 +12020,7 @@ impl DeskApp {
                     cc
                 });
                 self.diff_file_count = changed_count;
-                self.right_panel.set_diff_open(should_show_diff_after_load(
-                    self.bench_enabled,
-                    self.diff_manual_override,
-                    self.auto_open_weight(changed_count),
-                ));
+                self.open_panel_after_load(changed_count, cx);
                 cx.notify();
             }
             BackendMsg::SelectBot(bot_id) => {
@@ -23951,7 +23952,7 @@ impl Render for DeskApp {
         let confirm_count = self.inbox_pane.read(cx).actionable_count();
         let viewport_width: f32 = window.viewport_size().width.into();
         let viewport_height: f32 = window.viewport_size().height.into();
-        self.set_work_window(viewport_width, viewport_height, cx);
+        self.set_work_window(viewport_width, viewport_height);
         self.settings_single_column =
             viewport_width <= dim::legacy::D720 || viewport_height <= dim::legacy::D540;
 

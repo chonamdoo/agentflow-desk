@@ -1673,6 +1673,20 @@ fn build_withheld_reason(batch: &SwarmBatchDetail) -> Option<String> {
     None
 }
 
+impl SwarmBatchPresentation {
+    pub fn needs_a_person(&self) -> bool {
+        self.is_proposed
+            || self.state == SwarmBatchState::Conflict
+            || self.completion_withheld_reason.is_some()
+            || self.unknown_count > 0
+            || !self.bulk_retry_refs.is_empty()
+            || self
+                .slices
+                .iter()
+                .any(|slice| !slice.linked_questions.is_empty())
+    }
+}
+
 fn build_batch_presentation_with_resolved(
     batch: &SwarmBatchDetail,
     linked_map: BTreeMap<String, Vec<LinkedSliceQuestion>>,
@@ -3363,6 +3377,7 @@ mod tests {
         assert_eq!(ready_pres.badge.label, "합칠 수 있음");
         assert_eq!(ready_pres.integration_label, "합칠 수 있음");
         assert!(ready_pres.completion_withheld_reason.is_none());
+        assert!(!ready_pres.needs_a_person());
         assert_eq!(ready_pres.excluded_cancelled_count, 1);
         assert!(ready_pres.selected_retry_refs.is_empty());
         assert!(ready_pres.slices[0].linked_questions.is_empty());
@@ -3409,6 +3424,7 @@ mod tests {
         assert_eq!(withheld_pres.badge.label, "합치기 전 확인");
         assert_eq!(withheld_pres.integration_label, "합치기 전 확인");
         assert!(withheld_pres.completion_withheld_reason.is_some());
+        assert!(withheld_pres.needs_a_person());
     }
 
     #[test]

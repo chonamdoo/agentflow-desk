@@ -35,7 +35,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(WorkPanel, SOURCES;
     "pr-open", Dense, pr_open, || sv(&["브랜치", "검사 4개 통과", "변경 보기", "병합하기"]), None;
     "finished", Dense, finished, || sv(&["모두 끝났어요", "끝난 작업 4"]), None;
     "empty", Empty, empty, || sv(&["나눈 작업이 없어요"]), None;
-    "stopped", Blocked, stopped, || sv(&["확인 필요", "멈춤", "실패", "agy · 전체 정지로 멈췄어요"]), None;
+    "stopped", Blocked, stopped, || sv(&["확인 필요", "멈춤", "실패", "agy · 전체 정지로 멈췄어요", "취소했어요", "이어서 하기", "전체 정지 중이에요. 전체 정지를 푼 뒤 눌러 주세요."]), None;
     "long-text", LongText, long_text, || sv(&[LONG_TITLE, LONG_BRANCH]), None;
 );
 
@@ -446,10 +446,22 @@ fn stopped(fx: &mut FixtureCx) -> GalleryView {
             task("dev", "dev", "신청 화면 고치기", "failed", "claude"),
             json!({"reason": "run_failed"}),
         ),
+        with(
+            task("banner", "ad", "안내 배너", "failed", "codex"),
+            json!({"reason": "cancelled"}),
+        ),
+        with(
+            task("publish", "ad", "예약 게시 준비", "paused", "someone-new"),
+            json!({"reason": "estop", "sessionId": null, "canPause": false, "canResume": true}),
+        ),
     ];
     panel(
         fx,
         WorkPanelView {
+            resume_error: Some((
+                "publish".into(),
+                "전체 정지 중이에요. 전체 정지를 푼 뒤 눌러 주세요.".into(),
+            )),
             error: Some("작업 목록을 새로 읽지 못했어요. 연결을 확인해 주세요.".into()),
             ..view(tasks, PM)
         },
