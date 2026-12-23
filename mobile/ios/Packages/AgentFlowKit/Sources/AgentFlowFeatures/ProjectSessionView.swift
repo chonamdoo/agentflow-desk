@@ -212,7 +212,7 @@ public struct ProjectSessionView: View {
                         message,
                         palette: palette,
                         canChoose: isLatest && canCompose && !choiceBlocked,
-                        draft: canCompose && choiceSession?.isArchived != true && !state.isSending ? state.composerText : nil
+                        draft: canCompose && choiceSession?.isArchived != true ? state.composerText : nil
                     )
                     questionCards(after: message.id, state: state, isConnected: !disconnected)
                 }
@@ -456,6 +456,7 @@ public struct ProjectSessionView: View {
                     }
                     .buttonStyle(SurfaceSecondaryButtonStyle())
                     .fixedSize(horizontal: true, vertical: false)
+                    .disabled(store.state.isSending)
                     .accessibilityIdentifier("message-return-" + message.id)
                 }
             }
