@@ -5820,12 +5820,21 @@ async fn scoped_phone_cannot_open_change_fill_or_remove_another_project() {
             .expect("sessions")
             .len()
     };
+    let work = [
+        ("proj-alpha", "Alpha work"),
+        ("proj-bravosecret", "Bravo Secret work"),
+    ];
+    for (project, title) in work {
+        db.upsert_factory_item(project, None, "done", title, &json!({"title": title}))
+            .expect("seed factory item");
+    }
     let before = stored_work(&fx);
     for token in STANDARD_PHONES {
         for foreign in ["proj-bravosecret", "pub-bravosecret"] {
             for (method, path, body) in [
                 ("GET", format!("/api/projects/{foreign}"), None),
                 ("GET", format!("/api/projects/{foreign}/files"), None),
+                ("GET", format!("/api/projects/{foreign}/factory"), None),
                 (
                     "PATCH",
                     format!("/api/projects/{foreign}"),
@@ -5866,6 +5875,17 @@ async fn scoped_phone_cannot_open_change_fill_or_remove_another_project() {
             let owner = fx.get(TEST_TOKEN, &path).await;
             assert_eq!(phone, owner, "{token} GET {path}");
         }
+        let path = format!("/api/projects/{project}/factory");
+        let (status, reply, raw) = fx.get(token, &path).await;
+        assert_eq!(status, StatusCode::OK, "{token} GET {path}: {raw}");
+        let titles: Vec<&Value> = reply["items"]
+            .as_array()
+            .expect("factory items")
+            .iter()
+            .map(|item| &item["item"]["title"])
+            .collect();
+        let expected = work.iter().find(|(id, _)| *id == stored).expect("work").1;
+        assert_eq!(titles, [expected], "{token} GET {path}: {raw}");
         let name = format!("{project} by {token}");
         let path = format!("/api/projects/{project}");
         let (status, _, raw) =
