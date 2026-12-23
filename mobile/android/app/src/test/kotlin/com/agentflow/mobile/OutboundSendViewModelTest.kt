@@ -58,6 +58,7 @@ class OutboundSendViewModelTest {
     private var approval: suspend (ApprovalDecision) -> Result<ApprovalOutcome> = { Result.success(outcome(it, accepted = true)) }
     private var send: suspend () -> OutboundSendResult = { OutboundSendResult.Sent() }
     private var now: Long? = null
+    private var approvedUnsent: Boolean? = true
 
     @Before
     fun setUp() = Dispatchers.setMain(mainDispatcher)
@@ -85,6 +86,11 @@ class OutboundSendViewModelTest {
             override suspend fun send(host: HostProfile, item: BotApprovalItem): OutboundSendResult {
                 calls += "send"
                 return this@OutboundSendViewModelTest.send()
+            }
+
+            override suspend fun isApprovedAndUnsent(host: HostProfile, item: BotApprovalItem): Boolean? {
+                calls += "reread"
+                return approvedUnsent
             }
         }
         val resolve = ResolveApprovalUseCase(approvals)
@@ -208,7 +214,96 @@ class OutboundSendViewModelTest {
         val vm = viewModel(item)
         vm.approve(item)
         runCurrent()
-        assertEquals(listOf("approve", "send"), calls)
+        assertEquals(listOf("approve", "reread", "send"), calls)
+        assertEquals(OutboundSendResult.Sent(), vm.card()?.result)
+    }
+
+    @Test
+    fun aRequestSomeoneElseRefusedIsNotTreatedAsApproved() = runTest(mainDispatcher) {
+        approval = { Result.success(outcome(it, accepted = false, code = "approval_not_pending")) }
+        approvedUnsent = false
+        val item = outboundSendItem()
+        val vm = viewModel(item)
+        vm.approve(item)
+        runCurrent()
+        assertEquals(listOf("approve", "reread"), calls)
+        assertNull(vm.card())
+        assertEquals("approval_not_pending", vm.state.value.lastOutcome?.errorCode)
+        assertEquals(InboxUiEffect.RefreshApprovals, vm.effects.first { it == InboxUiEffect.RefreshApprovals })
+    }
+
+    @Test
+    fun anApprovalThatCannotBeConfirmedIsNotSent() = runTest(mainDispatcher) {
+        approval = { Result.success(outcome(it, accepted = false, code = "approval_not_pending")) }
+        approvedUnsent = null
+        val item = outboundSendItem()
+        val vm = viewModel(item)
+        vm.approve(item)
+        runCurrent()
+        assertEquals(listOf("approve", "reread"), calls)
+        assertTrue(vm.card()?.result is OutboundSendResult.Refused)
+        assertEquals(false, vm.card()?.approved)
+    }
+
+    @Test
+    fun aRejectionAfterADroppedApprovalLeavesNoSendCard() = runTest(mainDispatcher) {
+        approval = { Result.failure(IOException("offline")) }
+        val item = outboundSendItem()
+        val vm = viewModel(item)
+        vm.approve(item)
+        runCurrent()
+        show(vm, item)
+        approval = { Result.success(outcome(it, accepted = true)) }
+        vm.dispatch(InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.REJECT))
+        runCurrent()
+        assertNull(vm.card())
+        show(vm)
+        assertNull(vm.card())
+    }
+
+    @Test
+    fun aRequestThatLeftTheListUnapprovedTakesItsCardWithIt() = runTest(mainDispatcher) {
+        approval = { Result.failure(IOException("offline")) }
+        val item = outboundSendItem()
+        val vm = viewModel(item)
+        vm.approve(item)
+        runCurrent()
+        show(vm, item)
+        assertTrue(vm.card() != null)
+        show(vm)
+        assertNull(vm.card())
+    }
+
+    @Test
+    fun sendingTheNewCardForgetsTheFailedOne() = runTest(mainDispatcher) {
+        send = { OutboundSendResult.NotSent("channel_not_found", "send-2") }
+        val item = outboundSendItem()
+        val vm = viewModel(item)
+        vm.approve(item)
+        runCurrent()
+        val next = outboundSendItem("send-2")
+        show(vm, next)
+        send = { OutboundSendResult.Sent() }
+        vm.approve(next)
+        runCurrent()
+        assertNull(vm.card())
+        assertEquals(OutboundSendResult.Sent(), vm.state.value.outboundSends["send-2"]?.result)
+    }
+
+    @Test
+    fun aRefusalWhileCheckingNeverSaysItWasNotSent() = runTest(mainDispatcher) {
+        send = { OutboundSendResult.Unanswered }
+        val item = outboundSendItem()
+        val vm = viewModel(item)
+        vm.approve(item)
+        runCurrent()
+        send = { OutboundSendResult.Refused("전체 봇 멈춤이 켜져 있어 보내지 않았습니다.") }
+        vm.dispatch(InboxUiIntent.CheckOutboundSend("send-1"))
+        runCurrent()
+        assertEquals(OutboundSendResult.Unanswered, vm.card()?.result)
+        send = { OutboundSendResult.Sent() }
+        vm.dispatch(InboxUiIntent.CheckOutboundSend("send-1"))
+        runCurrent()
         assertEquals(OutboundSendResult.Sent(), vm.card()?.result)
     }
 

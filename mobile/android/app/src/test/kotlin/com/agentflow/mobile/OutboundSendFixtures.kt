@@ -18,6 +18,9 @@ internal fun sendsNothing(approvals: ApprovalRepository) = ApproveOutboundSendUs
     object : OutboundSendRepository {
         override suspend fun send(host: HostProfile, item: BotApprovalItem): OutboundSendResult =
             error("Unexpected send of ${item.approvalId}")
+
+        override suspend fun isApprovedAndUnsent(host: HostProfile, item: BotApprovalItem): Boolean =
+            error("Unexpected read for ${item.approvalId}")
     },
 )
 
