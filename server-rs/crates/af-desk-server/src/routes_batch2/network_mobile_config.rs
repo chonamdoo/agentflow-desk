@@ -39,7 +39,9 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::ssh_attach::DeviceExchangeInput;
 use crate::static_web::resolve_environment_id;
 use crate::tailscale_serve::{DEFAULT_TAILSCALE_SERVE_PORT, write_json_atomic_durable};
-use af_protocol::policy::{ConfigWriteRoot, is_allowed_home_config_relative_path};
+use af_protocol::policy::{
+    ConfigWriteRoot, is_allowed_home_config_relative_path, usual_path_spelling,
+};
 
 pub async fn handle(
     method: &Method,
@@ -1451,6 +1453,14 @@ async fn resolve_optional_project_dir(
     }
 }
 
+pub(super) fn forbidden_config_message<'a>(base: &Path, forbidden_msg: &'a str) -> &'a str {
+    if usual_path_spelling(base).is_some() {
+        forbidden_msg
+    } else {
+        "이 프로젝트 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 프로젝트를 다시 추가해 주세요."
+    }
+}
+
 async fn resolve_agentflow_config_target(
     rel: &str,
     normalized_rel: String,
@@ -1471,6 +1481,15 @@ async fn resolve_agentflow_config_target(
     }
     let resolved_proj = resolve_optional_project_dir(project_id, ctx).await?;
     let (base_dir, target) = if let Some((_, proj_dir)) = resolved_proj {
+        if usual_path_spelling(&proj_dir).is_none() {
+            return Err(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden_file",
+                forbidden_config_message(&proj_dir, forbidden_msg),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         if is_symlink_path_flag(&proj_dir) {
             return Err(json_error_opts(
                 StatusCode::BAD_REQUEST,
@@ -1803,7 +1822,7 @@ async fn resolve_agent_config_file_target(
         return Err(json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
-            forbidden_msg,
+            forbidden_config_message(&base, forbidden_msg),
             ctx.csp_host,
             ctx.skip_csp,
         ));
