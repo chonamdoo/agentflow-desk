@@ -9,8 +9,9 @@ use af_desk_db::outbound_send_outcomes::{FailedOutboundSend, OutboundSendKey};
 use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::{
     ClaimOutboundSendInput, ConnectorRuntimePatch, ConnectorRuntimeRecord,
-    CreateOutboundSendApprovalInput, OutboundSendPreviewData, compute_outbound_send_payload_sha256,
-    default_transport_mode_for_kind, is_valid_connector_id, millis_to_iso_utc,
+    CreateOutboundSendApprovalInput, DbError, OutboundSendPreviewData,
+    compute_outbound_send_payload_sha256, default_transport_mode_for_kind, is_valid_connector_id,
+    millis_to_iso_utc,
 };
 use bytes::Bytes;
 use http::StatusCode;
@@ -23,12 +24,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use url::Url;
 
-use crate::approved_send;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch2::automations_github_qa::validate_ssrf_remote_image_url;
+use crate::routes_batch3::outbound_delivery::GATE_CLOSED;
 use crate::routes_batch3::{Batch3Context, messenger_rejection, outbound_delivery};
 use crate::routes_wave0::json_response_opts;
+use crate::send_execute;
 use crate::vault::{
     PersistenceMode, ServerVault, VaultWarning, Zeroizing, scrub_child_command_env,
 };
@@ -288,29 +290,32 @@ pub async fn build_connector_gate_state(
     }))
 }
 
+async fn closed_connector_gate(
+    ctx: &Batch3Context<'_>,
+) -> Result<Option<(&'static str, &'static str)>, DbError> {
+    if run_db(ctx.db, |db| db.is_estop_active()).await? {
+        return Ok(Some((
+            "estop_active",
+            "Global E-Stop is active; connector mutations and deliveries are blocked",
+        )));
+    }
+    if ctx.host_state.current_mode().as_str() != "normal" {
+        return Ok(Some((
+            "host_boot_hold",
+            "Host is in boot hold; connector mutations and deliveries are blocked",
+        )));
+    }
+    Ok(None)
+}
+
 pub async fn require_connector_gate_open(
     ctx: &Batch3Context<'_>,
 ) -> Result<(), Response<Full<Bytes>>> {
-    let b1 = ctx.as_batch1();
-    let estop = run_db(ctx.db, |db| db.is_estop_active())
-        .await
-        .map_err(|err| db_error_response(err, &b1))?;
-    if estop {
-        return Err(ctx.err(
-            StatusCode::CONFLICT,
-            "estop_active",
-            "Global E-Stop is active; connector mutations and deliveries are blocked",
-        ));
+    match closed_connector_gate(ctx).await {
+        Ok(None) => Ok(()),
+        Ok(Some((code, message))) => Err(ctx.err(StatusCode::CONFLICT, code, message)),
+        Err(err) => Err(db_error_response(err, &ctx.as_batch1())),
     }
-    let host_mode = ctx.host_state.current_mode().as_str();
-    if host_mode != "normal" {
-        return Err(ctx.err(
-            StatusCode::CONFLICT,
-            "host_boot_hold",
-            "Host is in boot hold; connector mutations and deliveries are blocked",
-        ));
-    }
-    Ok(())
 }
 
 fn is_forbidden_ip(ip: IpAddr) -> bool {
@@ -2773,7 +2778,7 @@ pub async fn handle_connector_send_execute(
         bot_id: bot_id.clone(),
         run_id: run_id.clone(),
     };
-    if let Some(resp) = approved_send::already_closed_response(ctx, send_key).await {
+    if let Some(resp) = send_execute::already_closed_response(ctx, send_key).await {
         return resp;
     }
 
@@ -2857,30 +2862,38 @@ pub async fn handle_connector_send_execute(
         reason_code: reason_code.to_string(),
         reason: reason.to_string(),
         nothing_was_sent,
-        request_again,
+        request_again: request_again && reason_code != GATE_CLOSED,
     };
 
-    if let Err(resp) = require_connector_gate_open(ctx).await {
-        let mut stopped = failed(
-            "gate_closed_before_dispatch",
-            "gate_closed_before_dispatch",
-            true,
-        );
-        stopped.request_again = false;
-        approved_send::record_failure(ctx, stopped).await;
-        return resp;
+    match closed_connector_gate(ctx).await {
+        Ok(None) => {}
+        Ok(Some((code, message))) => {
+            let delivery =
+                send_execute::record_failure(ctx, failed(GATE_CLOSED, message, true)).await;
+            return send_execute::failure_response(
+                ctx,
+                StatusCode::CONFLICT,
+                code,
+                message,
+                &delivery,
+            );
+        }
+        Err(err) => {
+            send_execute::record_failure(ctx, failed(GATE_CLOSED, GATE_CLOSED, true)).await;
+            return db_error_response(err, &b1);
+        }
     }
 
     let parsed_body = match outbound_delivery::deliver(&rec, &spec, &secrets, ctx).await {
         Ok(answer) => answer,
         Err(failure) => {
             let redacted = af_redact::redact_sensitive_text(&failure.message);
-            let delivery = approved_send::record_failure(
+            let delivery = send_execute::record_failure(
                 ctx,
                 failed(&failure.reason_code, &redacted, failure.nothing_was_sent),
             )
             .await;
-            return approved_send::failure_response(
+            return send_execute::failure_response(
                 ctx,
                 failure.status,
                 failure.code,

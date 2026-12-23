@@ -8,6 +8,9 @@ use crate::connectors::{
 };
 use crate::migrate::{DbError, DeskDb};
 use crate::write::{append_event_on_conn, now_millis, with_write_tx};
+use crate::write_bots::is_estop_on_conn;
+
+const CLOSED_BEFORE_SENDING: &str = "approval_closed";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,6 +75,14 @@ fn request_again_on_tx(
     tx: &Connection,
     failed: &OutboundSendApprovalRecord,
 ) -> Result<Option<String>, DbError> {
+    let bot_may_ask: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bots WHERE bot_id = ?1 AND state = 'active')",
+        [&failed.bot_id],
+        |r| r.get(0),
+    )?;
+    if !bot_may_ask || is_estop_on_conn(tx)? {
+        return Ok(None);
+    }
     let requested = create_outbound_send_approval_on_tx(
         tx,
         &CreateOutboundSendApprovalInput {
@@ -194,6 +205,15 @@ impl DeskDb {
         })
     }
 
+    pub fn started_outbound_send_delivery(
+        &self,
+        key: &OutboundSendKey,
+    ) -> Result<Option<OutboundSendDelivery>, DbError> {
+        Ok(self
+            .closed_outbound_send_delivery(key)?
+            .filter(|delivery| delivery.reason_code.as_deref() != Some(CLOSED_BEFORE_SENDING)))
+    }
+
     pub fn closed_outbound_send_delivery(
         &self,
         key: &OutboundSendKey,
@@ -216,7 +236,7 @@ impl DeskDb {
                     state: DeliveryState::NotSent,
                     effect_id: None,
                     delivered_at: None,
-                    reason_code: Some("approval_closed".to_string()),
+                    reason_code: Some(CLOSED_BEFORE_SENDING.to_string()),
                     reason: Some("The approval was closed before the message was sent".to_string()),
                     retry_approval_id: None,
                 })),

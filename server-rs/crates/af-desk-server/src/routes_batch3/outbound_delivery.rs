@@ -3,6 +3,7 @@ use std::time::Duration;
 use af_desk_db::ConnectorRuntimeRecord;
 use http::StatusCode;
 use serde_json::{Map, Value};
+use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::routes_batch3::channels_ops::is_pre_send_certain_failure;
 use crate::routes_batch3::connectors_runtime::{
@@ -11,7 +12,8 @@ use crate::routes_batch3::connectors_runtime::{
 };
 use crate::routes_batch3::{Batch3Context, messenger_rejection};
 
-const CONTAINER_CHECKS: u32 = 11;
+pub(super) const GATE_CLOSED: &str = "gate_closed_before_dispatch";
+const PREPARE_LIMIT: Duration = Duration::from_secs(20);
 const CONTAINER_CHECK_PAUSE: Duration = Duration::from_secs(3);
 
 pub(super) struct SendFailure {
@@ -70,6 +72,13 @@ async fn request_once(
             rejection.nothing_was_sent,
         )
     })?;
+    if matches!(kind, "slack" | "telegram") && body["ok"] != true {
+        return Err(SendFailure::new(
+            "upstream_unconfirmed",
+            &format!("{kind} did not confirm that the message was sent"),
+            false,
+        ));
+    }
     Ok(body)
 }
 
@@ -79,6 +88,7 @@ pub(super) async fn deliver(
     secrets: &Map<String, Value>,
     ctx: &Batch3Context<'_>,
 ) -> Result<Value, SendFailure> {
+    let deadline = Instant::now() + PREPARE_LIMIT;
     let answer = request_once(&rec.kind, spec, secrets, ctx).await;
     if rec.kind != "threads" {
         return answer;
@@ -91,10 +101,17 @@ pub(super) async fn deliver(
             true,
         )
     })?;
-    wait_until_ready(rec, spec, &container_id, secrets, ctx).await?;
+    let ready = wait_until_ready(rec, spec, &container_id, secrets, ctx);
+    timeout_at(deadline, ready).await.unwrap_or_else(|_| {
+        Err(SendFailure::new(
+            "threads_container_not_ready",
+            "threads did not finish preparing the post in time",
+            true,
+        ))
+    })?;
     if require_connector_gate_open(ctx).await.is_err() {
         return Err(SendFailure::new(
-            "gate_closed_before_dispatch",
+            GATE_CLOSED,
             "Sending was stopped before the post was published",
             true,
         ));
@@ -146,14 +163,11 @@ async fn wait_until_ready(
             .collect(),
         body: None,
     };
-    for attempt in 0..CONTAINER_CHECKS {
-        if attempt > 0 {
-            tokio::time::sleep(CONTAINER_CHECK_PAUSE).await;
-        }
+    loop {
         let container = match request_once(&rec.kind, &check, secrets, ctx).await {
             Ok(container) => container,
             Err(failure) if failure.nothing_was_sent => return Err(failure),
-            Err(_) => continue,
+            Err(_) => Value::Null,
         };
         match container["status"].as_str() {
             Some("FINISHED" | "PUBLISHED") => return Ok(()),
@@ -166,12 +180,7 @@ async fn wait_until_ready(
                         );
                 return Err(SendFailure::new("threads_container_failed", &reason, true));
             }
-            _ => {}
+            _ => sleep(CONTAINER_CHECK_PAUSE).await,
         }
     }
-    Err(SendFailure::new(
-        "threads_container_not_ready",
-        "threads did not finish preparing the post in time",
-        true,
-    ))
 }

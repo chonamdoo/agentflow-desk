@@ -1080,7 +1080,7 @@ pub fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         return true;
     }
     if !is_read
-        && !crate::approved_send::phone_may_send(method, path, scope)
+        && !crate::send_execute::phone_may_send(method, path, scope)
         && (matches_path_prefix(path, "/api/connectors")
             || matches_path_prefix(path, "/api/channels/connectors")
             || matches_path_prefix(path, "/api/channels/tickets")
