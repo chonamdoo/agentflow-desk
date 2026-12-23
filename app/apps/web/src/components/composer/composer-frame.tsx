@@ -279,7 +279,7 @@ export function ComposerSubmitButton({
       size="icon-sm"
       data-composer-submit=""
       className={cn(
-        "rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90",
+        "rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90 disabled:bg-[var(--s3)] disabled:text-[var(--fg4)] disabled:opacity-100",
         className,
       )}
       aria-label={label ?? t("role.send")}
