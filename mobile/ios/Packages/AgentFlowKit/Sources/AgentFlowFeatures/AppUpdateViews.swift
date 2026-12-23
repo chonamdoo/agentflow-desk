@@ -321,7 +321,7 @@ public struct AppUpdateCardView: View {
                     .accessibilityIdentifier("app-update-defer-button")
 
                     if state.isDeferredForAvailableVersion {
-                        Text("이번에 앱을 사용하는 동안 알림을 숨겼어요.")
+                        Text("이 버전의 알림을 숨겼어요. 더 새로운 버전이 나오면 다시 알려요.")
                             .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .regular))
                             .foregroundStyle(palette.fg2)
                             .frame(maxWidth: .infinity, alignment: .leading)
