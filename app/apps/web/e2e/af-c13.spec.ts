@@ -253,7 +253,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
       { project: "proj-c13", argv: ["--project", "proj-c13-other", "--all"] },
       { project: "proj-c13", argv: ["--project=proj-c13-other", "--all"] },
       { project: "proj-c13", run: "orphan-term", all: true },
-      { project: "proj-c13", argv: ["--all"] },
+      { project: "proj-c13", run: "orphan-term", argv: ["--all"] },
       { project: "proj-c13", run: "orphan-term", argv: ["--run", "other"] },
       { argv: ["--project", "proj-c13", "--project", "proj-c13-other", "--all"] },
       { project: "   ", all: true },

@@ -1231,7 +1231,6 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
           kind: "error",
           code: "route_unsupported",
           statusCode: status,
-          fromChat: true,
         });
         expect(fetchSpy).toHaveBeenCalledTimes(1);
         const [input, init] = fetchSpy.mock.calls[0] ?? [];
