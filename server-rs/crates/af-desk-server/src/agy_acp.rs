@@ -6531,6 +6531,7 @@ done
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
+            login_guard: Default::default(),
         };
 
         let _ = run_agy_acp_turn(
@@ -6547,6 +6548,7 @@ done
                 tool_approval: None,
                 sandbox_host: None,
                 clear_inherited_env: true,
+                auth_records: &AgyProvenanceUsageCache::default(),
             },
             |_| {},
         )
@@ -8682,6 +8684,7 @@ done
             cwd: dir.to_path_buf(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let result = crate::providers::drivers::run_turn_with_auth_records(
