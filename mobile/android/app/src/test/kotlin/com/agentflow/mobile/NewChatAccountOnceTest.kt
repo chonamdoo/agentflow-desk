@@ -202,10 +202,12 @@ class NewChatAccountOnceTest {
     fun theNewConversationNamesTheAiAndTheAccountItWillStartWith() = phone {
         val slices = settings.accountFailover.value.slices
         val picks = mapOf(AccountFailoverProvider.CLAUDE to "acc-1")
-        assertEquals("Claude · 하나", newChatStartLabel(projects[0], picks, slices))
-        assertEquals("Claude", newChatStartLabel(projects[0], emptyMap(), slices))
-        assertEquals("서버 기본 AI", newChatStartLabel(projects[1], emptyMap(), slices))
-        assertEquals("brand-new-local", newChatStartLabel(projects[2], picks, slices))
+        assertEquals("시작 AI: Claude · 하나", newChatStartLabel(projects[0], picks, slices))
+        assertEquals("시작 AI: Claude · 고른 계정", newChatStartLabel(projects[0], picks, emptyList()))
+        assertEquals("시작 AI: Claude · 기본 계정", newChatStartLabel(projects[0], emptyMap(), slices))
+        assertEquals("시작 AI: Claude · 하나", newChatStartLabel(projects[1], picks, slices))
+        assertEquals("시작 AI: 컴퓨터에 정한 기본 AI", newChatStartLabel(projects[1], emptyMap(), slices))
+        assertEquals("시작 AI: brand-new-local · 기본 계정", newChatStartLabel(projects[2], picks, slices))
         val opened = projects[0].copy(sessions = persistentListOf(ProjectSessionSummary("pm", "claude-project", "PM", "idle", role = "pm")))
         assertNull(newChatStartLabel(opened, picks, slices))
     }

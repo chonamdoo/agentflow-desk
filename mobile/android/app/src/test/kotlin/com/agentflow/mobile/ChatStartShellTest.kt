@@ -190,6 +190,7 @@ class ChatStartShellTest {
         awaitChat("Alpha", "Alpha 최근 대화")
         switchTo("Gamma")
         awaitChat("Gamma", "새 대화")
+        composeRule.onNodeWithText("시작 AI: 컴퓨터에 정한 기본 AI").assertIsDisplayed()
         assertEquals(LastChat("p-empty", null), prefs.lastChat("desk"))
         tab("프로젝트")
         composeRule.waitForIdle()

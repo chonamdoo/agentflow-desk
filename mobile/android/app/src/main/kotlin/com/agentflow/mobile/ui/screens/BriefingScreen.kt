@@ -482,6 +482,9 @@ fun BriefingScreen(
                 color = tokens.fg2,
             )
         }
+        if (isConnected && !hostOffline && writable) {
+            newChatStart?.let { NewChatStartLine(it) }
+        }
         UnifiedChatComposer(
             modifier = if (showStarters) {
                 Modifier
@@ -510,15 +513,13 @@ fun BriefingScreen(
             },
             leadingActionSlot = {
                 val model = selectedProject?.defaultModel?.trim()
-                val shown = newChatStart ?: model
-                if (isConnected && !hostOffline && !shown.isNullOrEmpty()) {
-                    val spoken = if (newChatStart == null) "프로젝트 기본 모델 $shown" else "새 대화 AI와 계정 $shown"
+                if (isConnected && !hostOffline && !model.isNullOrEmpty()) {
                     Text(
-                        text = shown,
-                        modifier = Modifier.weight(1f, fill = false).semantics { contentDescription = spoken },
+                        text = model,
+                        modifier = Modifier.weight(1f, fill = false).semantics { contentDescription = "프로젝트 기본 모델 $model" },
                         style = MaterialTheme.typography.labelLarge,
                         color = tokens.fg,
-                        maxLines = if (newChatStart == null) 1 else 3,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
