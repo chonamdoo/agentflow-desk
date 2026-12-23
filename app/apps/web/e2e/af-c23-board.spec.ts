@@ -739,7 +739,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
                 key: "card:c23-pr-open-live",
                 origin: "card:c23-pr-open-live",
                 title: "PR_OPEN while desired=live",
-                provider: "claude",
+                provider: "local-llm",
                 host: "0190a1b2-c3d4-7e5f-8a9b-0000000000aa",
                 request_id: "req-c23-3",
                 run: "run-c23-pr-open",
@@ -797,6 +797,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     await expect(prOpenCard.getByTestId("af-card-pr-link")).toBeVisible();
     const mergeButton = prOpenCard.getByTestId("af-action-merge");
     await expect(mergeButton).toBeVisible();
+    await expect(prOpenCard).toContainText("local-llm");
 
     const mergeCalls = () =>
       readExternalAfStubWriteCalls(server).filter((call) => call.argv[0] === "merge");
