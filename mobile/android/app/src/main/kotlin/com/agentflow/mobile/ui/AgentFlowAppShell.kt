@@ -93,6 +93,7 @@ import com.agentflow.mobile.ui.screens.SchedulesScreen
 import com.agentflow.mobile.ui.screens.ScopeScreen
 import com.agentflow.mobile.ui.screens.SettingsScreen
 import com.agentflow.mobile.ui.screens.SideChatUi
+import com.agentflow.mobile.ui.screens.sideChatBlockedReason
 import com.agentflow.mobile.ui.screens.StopHandoffScreen
 import com.agentflow.mobile.ui.screens.ThreadsScreen
 import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
@@ -1011,13 +1012,11 @@ fun AgentFlowAppShell(
                                 state = sideChatState,
                                 past = pastSideChats,
                                 entry = AskAside(
-                                    blockedReason = when {
-                                        snapshot?.sideChatAvailable == false ->
-                                            "이 컴퓨터의 AgentFlow는 따로 물어보기를 지원하지 않아요."
-                                        projectSessionState.session?.provider?.trim()?.lowercase() in snapshot?.providersWithoutReadOnly.orEmpty() ->
-                                            "이 대화의 AI는 읽기만 하게 할 수 없어서 따로 물어볼 수 없어요."
-                                        else -> null
-                                    },
+                                    blockedReason = sideChatBlockedReason(
+                                        snapshot?.sideChatAvailable,
+                                        projectSessionState.session?.provider,
+                                        snapshot?.providersWithoutReadOnly.orEmpty(),
+                                    ),
                                     onOpen = sideChatViewModel::open,
                                 ),
                                 onClose = sideChatViewModel::close,
