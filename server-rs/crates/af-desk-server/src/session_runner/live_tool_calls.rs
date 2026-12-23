@@ -264,6 +264,12 @@ fn redact_fields(fields: &Map<String, Value>) -> Map<String, Value> {
 
 fn tool_call_item(call: &NormalizedToolCall, cwd: &Path) -> Map<String, Value> {
     let running = !call.status.is_terminal();
+    let from_end = running || call.dropped_output_bytes > 0;
+    let limit = if running {
+        RUNNING_OUTPUT_CHARS
+    } else {
+        ENDED_OUTPUT_CHARS
+    };
     let shown_output = call.output.as_deref().map(|output| {
         if running {
             complete_lines(output)
@@ -271,7 +277,7 @@ fn tool_call_item(call: &NormalizedToolCall, cwd: &Path) -> Map<String, Value> {
             output
         }
     });
-    let window = shown_output.map(|output| redaction_window(output, running));
+    let window = shown_output.map(|output| redaction_window(output, from_end));
     let mut item = redact_fields(&raw_fields(call, cwd, window));
 
     let title = shorten(text_of(&item, "title"), TITLE_CHARS);
@@ -285,19 +291,26 @@ fn tool_call_item(call: &NormalizedToolCall, cwd: &Path) -> Map<String, Value> {
             "output".to_string(),
             output_preview(
                 &output,
-                running,
+                limit,
+                from_end,
                 window.len() < all.len() || call.dropped_output_bytes > 0,
                 all.len() + call.dropped_output_bytes,
             ),
         );
     }
+    let shown = item
+        .get("output")
+        .and_then(|output| output.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let reported = text_of(&item, "error").to_string();
     item.remove("error");
     if matches!(
         call.status,
         NormalizedItemStatus::Failed | NormalizedItemStatus::Declined
     ) {
-        let message = [reported.as_str(), output.as_str(), "Tool failed"]
+        let message = [reported.as_str(), shown.as_str(), "Tool failed"]
             .into_iter()
             .map(|text| shorten(text, ERROR_CHARS))
             .find(|text| !text.is_empty());
@@ -436,12 +449,12 @@ fn complete_lines(output: &str) -> &str {
     output.rfind('\n').map_or("", |end| &output[..=end])
 }
 
-fn redaction_window(output: &str, running: bool) -> &str {
+fn redaction_window(output: &str, from_end: bool) -> &str {
     if output.len() <= REDACTION_WINDOW_BYTES {
         return output;
     }
     let half = REDACTION_WINDOW_BYTES / 2;
-    if running {
+    if from_end {
         let start = output.ceil_char_boundary(output.len() - REDACTION_WINDOW_BYTES);
         let tail = &output[start..];
         return tail
@@ -455,15 +468,16 @@ fn redaction_window(output: &str, running: bool) -> &str {
         .map_or(head, |end| &head[..=end])
 }
 
-fn output_preview(redacted: &str, running: bool, already_cut: bool, total_bytes: usize) -> Value {
+fn output_preview(
+    redacted: &str,
+    limit: usize,
+    from_end: bool,
+    already_cut: bool,
+    total_bytes: usize,
+) -> Value {
     let chars = redacted.chars().count();
-    let limit = if running {
-        RUNNING_OUTPUT_CHARS
-    } else {
-        ENDED_OUTPUT_CHARS
-    };
     let truncated = already_cut || chars > limit;
-    let text: String = if running {
+    let text: String = if from_end {
         redacted.chars().skip(chars.saturating_sub(limit)).collect()
     } else if truncated {
         redacted
@@ -1060,6 +1074,72 @@ mod tests {
         let output = shown[0]["output"]["text"].as_str().expect("output");
         assert!(output.starts_with("before [REDACTED sha256:"), "{output}");
         assert!(output.ends_with("] after\n"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn an_output_whose_start_was_dropped_is_shown_from_its_end() {
+        let label = ["RSA PRIVATE", " KEY-----\n"].concat();
+        let body: String = (0..40)
+            .map(|line| format!("NOTAREALKEY{line:02}{}\n", "x".repeat(51)))
+            .collect();
+        let line = "0123456789 가\n";
+        let raw = [
+            line.repeat(40_000),
+            format!("-----BEGIN {label}{body}-----END {label}"),
+            line.repeat((512 * 1024 - body.len() / 2) / line.len()),
+        ]
+        .concat();
+        let tail: String = raw
+            .chars()
+            .skip(raw.chars().count() - ENDED_OUTPUT_CHARS)
+            .collect();
+        for (exit_code, status) in [(0, "completed"), (1, "failed")] {
+            let mut parser = LiveProgressParser::new(StreamDialect::CodexJsonl);
+            let item = |event: &str, more: Value| {
+                let mut item = json!({ "id": "1", "type": "command_execution", "command": "x" });
+                item["exit_code"] = more;
+                json!({ "type": event, "item": item })
+            };
+            let events: Vec<NormalizedProgressEvent> = [
+                item("item.started", Value::Null),
+                json!({
+                    "method": "item/commandExecution/outputDelta",
+                    "params": { "itemId": "1", "delta": raw },
+                }),
+                item("item.completed", json!(exit_code)),
+            ]
+            .iter()
+            .flat_map(|frame| parser.observe_value(frame))
+            .collect();
+            let Some(NormalizedProgressEvent::ToolCall(last)) = events.last() else {
+                panic!("expected a tool call: {status}");
+            };
+            let kept = last.output.as_deref().expect("kept output");
+            assert!(!kept.contains("-----BEGIN ") && kept.contains("NOTAREALKEY39"));
+
+            let fixture = Fixture::new("dropped");
+            let mut projector = fixture.projector();
+            fixture.apply(&mut projector, events).await;
+            let rows = fixture.rows();
+            assert_eq!(rows.len(), 1, "{status}");
+            let row = &rows[0].1;
+            assert_eq!(row["status"], status);
+            assert_eq!(row["output"]["text"], tail, "{status}");
+            assert_eq!(row["output"]["truncated"], true);
+            assert_eq!(row["output"]["totalBytes"], raw.len());
+            assert!(!row.to_string().contains("NOTAREALKEY"), "{status}");
+            let told: i64 = fixture
+                .db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT COUNT(*) FROM events WHERE instr(payload, 'NOTAREALKEY') > 0",
+                        [],
+                        |row| row.get(0),
+                    )?)
+                })
+                .expect("events");
+            assert_eq!(told, 0, "{status}");
+        }
     }
 
     #[tokio::test]

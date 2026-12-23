@@ -123,6 +123,7 @@ impl StreamToolCalls {
             }
             let cut = output[half..]
                 .find('\n')
+                .filter(|offset| *offset < MAX_KEPT_RUNNING_OUTPUT_BYTES / 4)
                 .map_or(half, |offset| half + offset + 1);
             output.drain(..cut);
             call.dropped_output_bytes += cut;
@@ -659,12 +660,25 @@ mod tests {
         let block = line.repeat(20_000);
         let calls = tool_calls(
             StreamDialect::CodexJsonl,
-            &[start, piece(&block), piece(&block), piece(&block), end],
+            &[
+                start.clone(),
+                piece(&block),
+                piece(&block),
+                piece(&block),
+                end.clone(),
+            ],
         );
         let last = calls.last().expect("ended call");
         let kept = last.output.as_deref().expect("kept output");
         assert!(kept.len() <= MAX_KEPT_RUNNING_OUTPUT_BYTES);
         assert!(kept.starts_with(line) && kept.ends_with(line));
         assert_eq!(kept.len() + last.dropped_output_bytes, block.len() * 3);
+
+        let wide = format!("{}\nlast\n", "z".repeat(1_100_000));
+        let calls = tool_calls(StreamDialect::CodexJsonl, &[start, piece(&wide), end]);
+        let last = calls.last().expect("ended call");
+        let kept = last.output.as_deref().expect("kept output");
+        assert!(kept.len() >= MAX_KEPT_RUNNING_OUTPUT_BYTES / 4);
+        assert_eq!(kept.len() + last.dropped_output_bytes, wide.len());
     }
 }
