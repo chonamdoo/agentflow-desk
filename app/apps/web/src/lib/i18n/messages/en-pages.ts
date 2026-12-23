@@ -1627,6 +1627,8 @@ export const enPages = {
   "thread.turn.filesChanged": "{count} files changed",
   "thread.turn.failed": "Turn failed",
   "thread.turn.compactFailed": "Compaction failed",
+  "thread.turn.unknownKind": "A kind of turn this app doesn't know",
+  "thread.item.unknown": "This app can't show this item yet",
   "status.subagent.in_progress": "Starting…",
   "status.subagent.completed": "Finished",
   "status.subagent.failed": "Failed",
