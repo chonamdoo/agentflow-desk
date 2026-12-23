@@ -343,6 +343,38 @@ private actor FakeCompactionRepository: SessionCompactionPolicyRepository {
     }
 }
 
+#if os(macOS)
+@MainActor
+private func decisionDashboardTexts(_ view: some View) -> [String] {
+    let setter = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+    let tree = "AXEnhancedUserInterface" as NSString
+    NSApplication.shared.perform(setter, with: NSNumber(value: true), with: tree)
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 390, height: 1600), styleMask: [.titled], backing: .buffered, defer: false
+    )
+    window.isReleasedWhenClosed = false
+    window.contentView = NSHostingView(rootView: view)
+    defer {
+        window.close()
+        NSApplication.shared.perform(setter, with: NSNumber(value: false), with: tree)
+    }
+    window.contentView?.layoutSubtreeIfNeeded()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    var texts: [String] = []
+    var queue: [Any] = [window]
+    while !queue.isEmpty {
+        let next = queue.removeFirst()
+        if let object = next as? NSObject {
+            texts += ["accessibilityLabel", "accessibilityValue"].compactMap { key in
+                object.responds(to: NSSelectorFromString(key)) ? object.value(forKey: key) as? String : nil
+            }
+        }
+        queue += (next as AnyObject).accessibilityChildren?() ?? []
+    }
+    return texts
+}
+#endif
+
 final class BotDashboardMemoryAndContextTests: XCTestCase {
     override func tearDown() {
         BotTestURLProtocol.reset()
@@ -523,6 +555,34 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
             XCTAssertEqual(vm.mutationError, BotDecisionConflict.notReadAgain, "\(failure)")
         }
     }
+
+    #if os(macOS)
+    @MainActor
+    func testBothConflictNoticesAreOnTheDashboardWithTheList() async {
+        let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부")
+        let added = BotDashboardDecisionItem(itemId: "d2", title: "그 순간 더해진 항목")
+        let cases: [(Result<BotDashboardSnapshot, Error>, String, String)] = [
+            (.success(decisionBoard([shown, added])),
+             "그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 보고 다시 눌러 주세요.", added.title),
+            (.failure(DomainError.networkFailure("offline")),
+             "그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 불러오지 못했으니 새로 고친 뒤 다시 눌러 주세요.", shown.title)
+        ]
+        for (next, notice, listed) in cases {
+            let (vm, client) = await decisionScreen([shown])
+            await client.refuseDecisions(decisionsConflict, then: next)
+            await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+            let texts = decisionDashboardTexts(BotDashboardSectionView(
+                botId: "bot-1", botName: "결정 봇", hostId: "desk", authContextKey: "desk:rw",
+                canMutate: true, mutationDisabledReason: nil, currentDraft: "", viewModel: vm, client: client,
+                onApplyDraft: { _ in }, onNavigateEvidence: { _ in }, onOpenWorkspaceTab: { _, _ in }
+            ))
+
+            XCTAssertTrue(texts.contains(notice), "\(texts)")
+            XCTAssertTrue(texts.contains(listed), "\(texts)")
+        }
+    }
+    #endif
 
     @MainActor
     func testDecidingKeepsItemsAddedWhileTheScreenWasOpen() async {
