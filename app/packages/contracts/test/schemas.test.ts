@@ -22,6 +22,7 @@ import {
   Item,
   inboxAttempts,
   isAgentEnvelope,
+  isKnownInboxItemKind,
   Project,
   ProviderStatus,
   Role,
@@ -432,7 +433,8 @@ describe("entities", () => {
   it("reads inbox items stored without a notify category as needs_you", () => {
     const { notify: _, ...stored } = sampleInboxItem;
     expect(InboxItem.parse(stored).notify).toBe("needs_you");
-    expect(InboxItem.safeParse({ ...sampleInboxItem, notify: "noise" }).success).toBe(false);
+    expect(InboxItem.parse({ ...sampleInboxItem, notify: "noise" }).notify).toBe("needs_you");
+    expect(InboxItem.safeParse({ ...sampleInboxItem, notify: 5 }).success).toBe(false);
   });
 
   it("counts a failed run's attempts, reading items stored without them as 1 (#275)", () => {
@@ -750,7 +752,7 @@ describe("af attach contracts", () => {
     ).toBe(false);
   });
 
-  it("accepts attach_stalled and rejects unknown inbox kinds", () => {
+  it("accepts attach_stalled and reads an item of an unknown kind without naming it known", () => {
     expect(InboxItemKind.parse("attach_stalled")).toBe("attach_stalled");
     expect(InboxItemKind.safeParse("attach_paused").success).toBe(false);
     const stalled = {
@@ -766,7 +768,10 @@ describe("af attach contracts", () => {
       items: [stalled],
       afInboxVersion: { serverId: "server-1", revision: 3 },
     });
-    expect(InboxItem.safeParse({ ...stalled, kind: "attach_paused" }).success).toBe(false);
+    const paused = InboxItem.parse({ ...stalled, kind: "attach_paused" });
+    expect(paused.kind).toBe("attach_paused");
+    expect(isKnownInboxItemKind(paused.kind)).toBe(false);
+    expect(InboxItem.safeParse({ ...stalled, kind: 5 }).success).toBe(false);
   });
 });
 

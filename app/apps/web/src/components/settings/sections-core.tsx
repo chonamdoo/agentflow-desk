@@ -1,6 +1,6 @@
 import type { Role, UiLanguage } from "@codeden/contracts";
 import { AlertTriangle, CheckCircle2, CircleMinus } from "lucide-react";
-import { type CSSProperties, useState } from "react";
+import type { CSSProperties } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { NumberField } from "@/components/common/number-field";
 import { PickerFooterChoice } from "@/components/composer/model-picker/footer";
@@ -22,7 +22,9 @@ import {
 } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { type ThemePreference, useThemeStore } from "@/stores/theme";
+import { useUiStore } from "@/stores/ui";
 import { AgentEnvironmentSettings } from "./agent-environment";
+import { CompactionSettings } from "./compaction-settings";
 import { CustomModelSettings } from "./custom-models";
 import { GeneralFeatureControls, ProviderFeatureControls } from "./feature-controls";
 import { HttpEndpointHostsSettings, ProviderSecretKeysSettings } from "./http-endpoint-settings";
@@ -59,79 +61,15 @@ function GlobalStopSettingRow() {
   );
 }
 
-function parseCompactionThresholdPercent(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) return null;
-  const value = Number(trimmed);
-  if (!Number.isSafeInteger(value) || value < 1 || value > 100) return null;
-  return value;
-}
-
-function GlobalCompactionSettingRow() {
-  const { settings, update } = useSettings();
-  const { lang } = useI18n();
-  const isKo = lang === "ko";
-  const current = settings.compaction?.autoCompactThresholdPercent ?? null;
-  const serverThreshold = current !== null ? String(current) : "50";
-  const [draftState, setDraftState] = useState<{ base: string; value: string }>({
-    base: serverThreshold,
-    value: serverThreshold,
-  });
-  const draft = draftState.base === serverThreshold ? draftState.value : serverThreshold;
-  const parsed = parseCompactionThresholdPercent(draft);
-  const valid = parsed !== null;
+function StopAllSettingRow() {
+  const { t } = useI18n();
+  const open = useUiStore((s) => s.setStopAllOpen);
   return (
-    <div data-testid="global-compaction-setting">
-      <SettingRow
-        label={isKo ? "자동 컨텍스트 압축" : "Auto-compact threshold"}
-        help={
-          current !== null
-            ? isKo
-              ? `컨텍스트가 ${current}%에 도달하면 자동 압축을 실행합니다. 세션별로 개별 덮어쓰기 또는 해제할 수 있습니다.`
-              : `Auto-compact sessions when context reaches ${current}%. Individual sessions can override or release.`
-            : isKo
-              ? "현재 프로바이더 기본 압축 정책에 위임 중입니다."
-              : "Currently delegated to each provider's default compaction policy."
-        }
-      >
-        <div className="flex flex-wrap items-center gap-(--s1_5u)">
-          <Input
-            type="number"
-            min={1}
-            max={100}
-            step={1}
-            aria-label={isKo ? "전역 자동 압축 임계값(%)" : "Global auto-compact threshold (%)"}
-            data-testid="global-compaction-input"
-            value={draft}
-            onChange={(e) => setDraftState({ base: serverThreshold, value: e.target.value })}
-            className="h-8 w-16 px-(--s2u) py-0 text-xs tabular-nums md:text-xs"
-          />
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            data-testid="global-compaction-apply"
-            disabled={!valid}
-            onClick={() => {
-              if (parsed === null) return;
-              update({ compaction: { autoCompactThresholdPercent: parsed } });
-            }}
-          >
-            {isKo ? "적용" : "Apply"}
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            data-testid="global-compaction-clear"
-            disabled={current === null}
-            onClick={() => update({ compaction: { autoCompactThresholdPercent: null } })}
-          >
-            {isKo ? "해제" : "Reset"}
-          </Button>
-        </div>
-      </SettingRow>
-    </div>
+    <SettingRow label={t("stopAll.title")} help={t("stopAll.help")}>
+      <Button type="button" variant="outline" size="xs" onClick={() => open(true)}>
+        {t("stopAll.open")}
+      </Button>
+    </SettingRow>
   );
 }
 
@@ -225,7 +163,7 @@ export function GeneralSettings() {
             onCheckedChange={(v) => update({ sessions: { autoRetry: v } })}
           />
         </SettingRow>
-        <GlobalCompactionSettingRow />
+        <CompactionSettings />
       </SettingsSection>
       <GeneralFeatureControls />
       <ResponseStyleSettingsSection />
@@ -242,6 +180,7 @@ export function GeneralSettings() {
           />
         </SettingRow>
         <GlobalStopSettingRow />
+        <StopAllSettingRow />
         <UpdateModeSetting />
       </SettingsSection>
       <SettingsSection
@@ -487,11 +426,12 @@ export function ProviderSettings({
 }
 
 export function AutonomySettings() {
+  const { t } = useI18n();
   const { settings, update } = useSettings();
   return (
     <SettingsSection
       title="Default permissions"
-      description="From Read-only to Full, mapped onto each provider's native enforcement. Override per project, per session and per automation."
+      description={`From ${t("composer.level.read_only")} to ${t("composer.level.full")}, mapped onto each provider's native enforcement. Override per project, per session and per automation.`}
     >
       <div
         className="grid gap-[var(--s3u)] p-[var(--s4u)] sm:grid-cols-2"
@@ -516,13 +456,15 @@ export function AutonomySettings() {
                   className={cn("ic size-[18px] shrink-0", active ? "text-[var(--ember)]" : a.tone)}
                   aria-hidden="true"
                 />
-                <span className="t-ui flex-1 font-semibold text-foreground">{a.label}</span>
+                <span className="t-ui flex-1 font-semibold text-foreground">
+                  {t(`composer.level.${level}`)}
+                </span>
                 {level === "auto" && (
                   <span className="chip t-3xs py-[var(--s0_5u)] px-[var(--s2u)]">recommended</span>
                 )}
               </span>
               <span className="t-2xs ink3 mt-[var(--s2u)] block leading-relaxed">
-                {a.description}
+                {t(`composer.levelHint.${level}`)}
               </span>
               <code className="t-3xs ink4 mono mt-[var(--s2u)] block">{level}</code>
             </Button>

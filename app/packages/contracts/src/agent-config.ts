@@ -199,6 +199,18 @@ export const AgentConfigDiff = z.object({
 });
 export type AgentConfigDiff = z.infer<typeof AgentConfigDiff>;
 
+export const AgentConfigCliDiffItem = AgentConfigDiff.extend({
+  root: z.string(),
+  path: z.string(),
+});
+export type AgentConfigCliDiffItem = z.infer<typeof AgentConfigCliDiffItem>;
+
+export const AgentConfigCliDiff = z.object({
+  changed: z.boolean(),
+  items: z.array(AgentConfigCliDiffItem),
+});
+export type AgentConfigCliDiff = z.infer<typeof AgentConfigCliDiff>;
+
 /** `POST /api/agent-config/diff`: preview writing `content` (body: `AgentConfigWriteRequest`). */
 export const AgentConfigDiffRequest = AgentConfigLocator.extend({
   content: z.string().max(2 * 1024 * 1024),

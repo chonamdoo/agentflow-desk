@@ -1,7 +1,8 @@
 import { CircleSlash, OctagonX } from "lucide-react";
 import { useMemo } from "react";
 import { useTurnCostText } from "@/components/usage/session-cost";
-import { duration, plural } from "@/lib/format";
+import { duration } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { checkRunOf } from "@/lib/transcript/checks";
 import type { TranscriptState, TurnState } from "@/lib/transcript/reducer";
 import type { TimelineRow as Row } from "@/lib/transcript/timeline";
@@ -50,11 +51,17 @@ function TurnFooter({
   sessionId: string;
 }) {
   const { turn } = row;
+  const { lang, t } = useI18n();
   const cost = useTurnCostText(sessionId, turn.id);
   const parts: string[] = [];
   if (row.durationMs !== null && row.durationMs > 0)
-    parts.push(`Worked for ${duration(row.durationMs)}`);
-  if (row.filesChanged > 0) parts.push(`${plural(row.filesChanged, "file")} changed`);
+    parts.push(t("thread.turn.worked", { duration: duration(row.durationMs, lang) }));
+  if (row.filesChanged > 0)
+    parts.push(
+      t(row.filesChanged === 1 ? "thread.turn.fileChanged" : "thread.turn.filesChanged", {
+        count: row.filesChanged,
+      }),
+    );
   if (cost) parts.push(cost);
   return (
     <div className="group relative flex items-center gap-3 py-1 text-3xs text-muted-foreground/70">
@@ -64,15 +71,15 @@ function TurnFooter({
       ) : turn.status === "failed" ? (
         <span className="flex items-center gap-1 text-status-failed">
           <OctagonX className="size-3" />
-          {turn.kind === "compact" ? "Compaction failed" : "Turn failed"}
+          {t(turn.kind === "compact" ? "thread.turn.compactFailed" : "thread.turn.failed")}
           {turn.error ? ` · ${turn.error.message}` : ""}
         </span>
       ) : turn.status === "interrupted" ? (
         <span className="flex items-center gap-1">
-          <CircleSlash className="size-3" /> Interrupted
+          <CircleSlash className="size-3" /> {t("details.status.interrupted")}
         </span>
       ) : (
-        <span>{parts.join(" · ") || "Done"}</span>
+        <span>{parts.join(" · ") || t("details.status.completed")}</span>
       )}
       <div className="h-px flex-1 bg-border/70" />
       <ForkFromHere sessionId={sessionId} row={row} />
