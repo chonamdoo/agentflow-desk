@@ -519,6 +519,7 @@ export const enPages = {
   "project.holdPaused": "Automation paused and locked.",
   "project.holdStopped": "Stop requested and automation locked.",
   "project.holdFailed": "Could not change the automation lock.",
+  "project.mergeUnconfirmed": "Could not confirm whether it was merged",
   "project.newSession": "New task",
   "project.settingsBtn": "Settings",
   "project.schedules": "Schedules",
