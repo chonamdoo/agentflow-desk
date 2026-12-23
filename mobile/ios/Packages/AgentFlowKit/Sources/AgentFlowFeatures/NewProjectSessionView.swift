@@ -1211,14 +1211,15 @@ public struct NewProjectSessionView: View {
                   projectId == startProjectId else {
                 return
             }
-            let resolvedAccountOverride: NewChatAccountOverride = {
-                guard connection.state.canEditWorkspace else { return NewChatAccountOverride() }
-                return NewChatAccountOverride.resolve(
+            var resolvedAccountOverride = NewChatAccountOverride()
+            if connection.state.canEditWorkspace {
+                guard let resolved = viewModel.accountOverride(
                     defaultProvider: projectsStore?.state.projects.first { $0.id == startProjectId }?.defaultProvider,
                     selected: selectedNewChatAccounts,
                     providers: providers
-                )
-            }()
+                ) else { return }
+                resolvedAccountOverride = resolved
+            }
             if let created = await viewModel.submitExplicitSend(
                 projectId: startProjectId,
                 hostId: startHostId,

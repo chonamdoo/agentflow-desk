@@ -54,6 +54,22 @@ public enum MobileCliUpdateSummaryResult: Sendable, Equatable {
 }
 
 extension WorkspaceClient {
+    private static func cliRowsMissing(
+        from reported: [ProviderCliUpdateStatusSummary],
+        providers: ProviderDirectory
+    ) -> [ProviderCliUpdateStatusSummary] {
+        let seen = Set(reported.compactMap { providers.id(for: $0.provider) })
+        return providers.entries.filter { !seen.contains($0.id) }.map { entry in
+            ProviderCliUpdateStatusSummary(
+                provider: entry.id.wire,
+                displayName: ProviderCliUpdateCopy.providerDisplayName(entry.id.wire, providers: providers),
+                installed: false,
+                checkStatus: .checkOnHost,
+                loadError: ProviderCliUpdateCopy.missingFromHostKo
+            )
+        }
+    }
+
     package func cachedCliUpdateSummary(
         providers: ProviderDirectory = ProviderDirectory()
     ) async -> MobileCliUpdateSummaryResult {
@@ -69,7 +85,7 @@ extension WorkspaceClient {
                     return .unsupportedCheckOnHost
                 }
                 let mapped = items.compactMap { $0.toDomain(providers: providers) }
-                return mapped.isEmpty ? .unsupportedCheckOnHost : .available(mapped)
+                return .available(mapped + Self.cliRowsMissing(from: mapped, providers: providers))
             }
         } catch {
             let message = (error as? DomainError)?.userFacingMessageKo ?? "CLI 업데이트 요약을 불러오지 못했습니다."

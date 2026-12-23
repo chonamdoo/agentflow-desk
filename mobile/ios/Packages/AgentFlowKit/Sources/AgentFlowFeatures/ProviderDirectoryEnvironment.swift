@@ -1,5 +1,6 @@
 import AgentFlowData
 import AgentFlowDomain
+import Observation
 import SwiftUI
 
 private struct ProviderDirectoryKey: EnvironmentKey { static let defaultValue = ProviderDirectory() }
@@ -11,28 +12,82 @@ extension EnvironmentValues {
     }
 }
 
-private struct ProviderDirectoryLoader: ViewModifier {
+struct ProviderDirectoryScope: Hashable {
+    let profile: String?
+    let host: URL?
+    let environment: String?
+    let generation: UInt64
+    let requiresRepair: Bool
+
+    init(_ state: ConnectionState) {
+        profile = state.activeProfile?.id
+        host = state.activeProfile?.baseURL
+        environment = state.activeProfile?.environmentId
+        generation = state.pairedGeneration
+        requiresRepair = state.requiresRepair
+    }
+}
+
+@MainActor
+@Observable
+final class ProviderDirectoryModel {
+    private var loaded = ProviderDirectory()
+    private var loadedScope: ProviderDirectoryScope?
+
+    func directory(for scope: ProviderDirectoryScope) -> ProviderDirectory {
+        loadedScope == scope ? loaded : ProviderDirectory()
+    }
+
+    func load(
+        _ connection: ConnectionStore,
+        isActive: Bool,
+        fetch: @MainActor () async throws -> ProviderDirectory,
+        pause: @MainActor () async throws -> Void = { try await Task.sleep(for: .seconds(20)) }
+    ) async {
+        guard isActive else { return }
+        let scope = ProviderDirectoryScope(connection.state)
+        let request = WorkspaceRequest(connection.state)
+        while !Task.isCancelled {
+            do {
+                let next = try await fetch()
+                guard request.accepts(connection) else { return }
+                loaded = next
+                loadedScope = scope
+                return
+            } catch {
+                guard request.accepts(connection, error: error) else { return }
+                if case DomainError.unauthorized = error { return }
+            }
+            do { try await pause() } catch { return }
+        }
+    }
+}
+
+private struct ProviderDirectoryModifier: ViewModifier {
     let connection: ConnectionStore
     @Environment(\.scenePhase) private var scenePhase
-    @State private var directory = ProviderDirectory()
-    @State private var loadedBoundary: String?
+    @State private var model = ProviderDirectoryModel()
+
+    private struct Request: Equatable {
+        let scope: ProviderDirectoryScope
+        let isActive: Bool
+        let isReady: Bool
+    }
 
     func body(content: Content) -> some View {
-        let boundary = "\(connection.state.activeProfile?.id ?? "none")|\(connection.state.pairedGeneration)"
+        let scope = ProviderDirectoryScope(connection.state)
+        let request = Request(scope: scope, isActive: scenePhase == .active, isReady: connection.state.workspace != nil)
         content
-            .environment(\.providerDirectory, loadedBoundary == boundary ? directory : ProviderDirectory())
-            .task(id: "\(boundary)|\(connection.state.workspace != nil)|\(scenePhase == .active)") {
-                guard let client = connection.state.workspace,
-                      let loaded = try? await client.providerDirectory(),
-                      !Task.isCancelled else { return }
-                directory = loaded
-                loadedBoundary = boundary
+            .environment(\.providerDirectory, model.directory(for: scope))
+            .task(id: request) {
+                guard let client = connection.state.workspace else { return }
+                await model.load(connection, isActive: request.isActive) { try await client.providerDirectory() }
             }
     }
 }
 
 extension View {
     func providerDirectory(from connection: ConnectionStore) -> some View {
-        modifier(ProviderDirectoryLoader(connection: connection))
+        modifier(ProviderDirectoryModifier(connection: connection))
     }
 }
