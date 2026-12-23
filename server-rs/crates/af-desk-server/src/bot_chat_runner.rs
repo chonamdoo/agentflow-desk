@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use af_desk_db::material_refs::{MaterialDelivery, MaterialRef};
 use af_desk_db::read_bots::{
     BotProviderPreference, BotSubagentSpec, REWRITE_AND_EXECUTE, SINGLE_PASS, SUBAGENT_MAX_SLOTS,
     SUBAGENT_MODE_AUTO, SUBAGENT_MODE_MANUAL, SUBAGENT_MODE_OFF,
@@ -28,6 +29,9 @@ use crate::agent_instructions::RepoInstructionFiles;
 use crate::agy_routing::{RoutingCall, RoutingToolset};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::power_gate::{BeforeDeliveryGate, PowerGateDeferReason};
+use crate::project_materials::{
+    TurnRecipient, prompt_with_material, recheck_material, withdraw_unused_start,
+};
 use crate::providers::claude::ingest_claude_value;
 use crate::providers::drivers::{
     JsonStreamIngestor, ProviderCli, StreamTerminal, StreamingUsageTracker, TurnHandles,
@@ -1584,6 +1588,7 @@ pub struct BotChatTurn {
     pub(crate) effort_override: Option<String>,
     pub(crate) attachment_context: Option<String>,
     pub(crate) attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
+    pub(crate) material: Option<MaterialDelivery>,
     pub(crate) file_sink: FileEvidenceSink,
     pub(crate) pinned_skill: Option<(String, String)>,
     pub(crate) pinned_skills: Vec<(String, String)>,
@@ -1647,6 +1652,7 @@ impl BotChatTurn {
             effort_override: self.effort_override.clone(),
             attachment_context: self.attachment_context.clone(),
             attachments: self.attachments.clone(),
+            material: self.material.clone(),
             file_sink: Arc::clone(&self.file_sink),
             pinned_skill: self.pinned_skill.clone(),
             pinned_skills: self.pinned_skills.clone(),
@@ -1799,6 +1805,10 @@ fn prepare_chat_turn(
     direct: Option<af_protocol::policy::ElevationGrant>,
     mut uploads: crate::chat_attachments::PendingUploads,
 ) -> Result<(Value, Option<BotChatTurn>), DbError> {
+    let material = match direct {
+        Some(_) => MaterialRef::from_payload(body)?.map(MaterialDelivery::for_request),
+        None => None,
+    };
     let mut bot = db.get_bot(bot_id)?;
     let canonical_id = bot["botId"].as_str().unwrap_or(bot_id).to_owned();
     db.ensure_bot_exec_host_local_ready(&canonical_id)?;
@@ -2070,6 +2080,7 @@ fn prepare_chat_turn(
         effort_override: None,
         attachment_context: None,
         attachments,
+        material,
         file_sink: FileEvidenceSink::default(),
         pinned_skill: None,
         pinned_skills: Vec::new(),
@@ -3973,6 +3984,7 @@ impl BotCliTurn {
             ));
         }
         let (thread_id, turn_id) = (pass.thread_id, pass.turn_id);
+        let material_started_before = cancel_ctx.material.is_some_and(MaterialDelivery::started);
         let roster = subagent_roster.filter(|slots| !slots.is_empty());
         let memory = if resume_requested || pass.pass_context == BotTurnContext::Subagent {
             None
@@ -3982,7 +3994,16 @@ impl BotCliTurn {
                 BoundDirectMemory::DirectLoaded(None) | BoundDirectMemory::Forbidden => None,
             }
         };
-        let effective_prompt = format_bot_turn_prompt(pass.prompt, &self.provider, roster, memory);
+        let user_prompt = prompt_with_material(
+            &cancel_ctx.runtime.db,
+            &cancel_ctx.runtime.data_dir,
+            pass.prompt,
+            cancel_ctx.material,
+            TurnRecipient::Bot(&self.bot_id),
+        )
+        .await
+        .map_err(|err| (err, snapshot_evidence(&evidence_sink)))?;
+        let effective_prompt = format_bot_turn_prompt(&user_prompt, &self.provider, roster, memory);
         let prefix_sha256 = compute_static_prefix_sha256(pass.instructions.as_deref());
         let mut account_env = ProviderAccountRuntimeEnv::default();
         if let Some(agy) = &self.agy_env {
@@ -4389,13 +4410,22 @@ impl BotCliTurn {
                 ));
             }
         }
-        if let Err(err) = check_bots_active(
+        let mut launch_ready = check_bots_active(
             cancel_ctx.runtime,
             cancel_ctx.estop_epoch,
             &cancel_ctx.targets,
         )
-        .await
-        {
+        .await;
+        if launch_ready.is_ok() {
+            launch_ready = recheck_material(
+                &cancel_ctx.runtime.db,
+                &cancel_ctx.runtime.data_dir,
+                cancel_ctx.material,
+                TurnRecipient::Bot(&self.bot_id),
+            )
+            .await;
+        }
+        if let Err(err) = launch_ready {
             if let Some(session) = readonly_mcp_session {
                 session.server.close_and_record_evidence(&evidence_sink);
             }
@@ -4561,6 +4591,15 @@ impl BotCliTurn {
         }
         if let Ok(mut guard) = self.pending_usage.lock() {
             *guard = None;
+        }
+        if !matches!(pass_outcome, BotPassOutcome::Finished(Ok(_))) {
+            withdraw_unused_start(
+                &cancel_ctx.runtime.db,
+                cancel_ctx.material,
+                material_started_before,
+                &evidence_sink,
+            )
+            .await;
         }
         match pass_outcome {
             BotPassOutcome::Cancelled => {
@@ -4732,6 +4771,7 @@ struct BotPassCancel<'a> {
     conversation_id: &'a str,
     estop_epoch: i64,
     targets: Vec<(String, Value)>,
+    material: Option<&'a MaterialDelivery>,
     cancel: Option<&'a mut oneshot::Receiver<()>>,
 }
 
@@ -4746,6 +4786,7 @@ impl<'a> BotPassCancel<'a> {
             conversation_id: &turn.conversation_id,
             estop_epoch: turn.estop_epoch,
             targets: vec![(turn.bot_id().to_owned(), turn.bot["policyEpoch"].clone())],
+            material: turn.material.as_ref(),
             cancel,
         }
     }
@@ -4924,6 +4965,7 @@ async fn run_delegated_bot_turn(
                     conversation_id: &host_turn.conversation_id,
                     estop_epoch: host_turn.estop_epoch,
                     targets,
+                    material: host_turn.material.as_ref(),
                     cancel,
                 },
                 BotPassParams {
@@ -4971,6 +5013,7 @@ async fn run_delegated_bot_turn(
                 conversation_id: &host_turn.conversation_id,
                 estop_epoch: host_turn.estop_epoch,
                 targets: targets.clone(),
+                material: host_turn.material.as_ref(),
                 cancel: cancel.as_deref_mut(),
             },
             BotPassParams {
@@ -5017,6 +5060,7 @@ async fn run_delegated_bot_turn(
                 conversation_id: &host_turn.conversation_id,
                 estop_epoch: host_turn.estop_epoch,
                 targets,
+                material: host_turn.material.as_ref(),
                 cancel,
             },
             BotPassParams {
@@ -8030,7 +8074,15 @@ async fn run_direct_api_turn(
     }));
 
     let tools = direct_api_tool_defs();
-    let mut messages = vec![DirectApiMessage::UserText(turn.prompt.clone())];
+    let user_text = prompt_with_material(
+        &runtime.db,
+        &runtime.data_dir,
+        &turn.prompt,
+        turn.material.as_ref(),
+        TurnRecipient::Bot(turn.bot_id()),
+    )
+    .await?;
+    let mut messages = vec![DirectApiMessage::UserText(user_text)];
     let mut turn_pin: Option<crate::direct_api::DirectApiTurnPin> = None;
     let mut seen_tool_call_ids = std::collections::HashSet::new();
     let mut total_tool_calls = 0usize;
@@ -8060,6 +8112,15 @@ async fn run_direct_api_turn(
             && let Some(reason) = revalidate_before_delivery(gate, cancel.as_deref_mut()).await?
         {
             return Ok(BotPassesOutcome::Deferred(reason));
+        }
+        if call_index == 0 {
+            recheck_material(
+                &runtime.db,
+                &runtime.data_dir,
+                turn.material.as_ref(),
+                TurnRecipient::Bot(turn.bot_id()),
+            )
+            .await?;
         }
         let call_ctx = DirectApiCallContext {
             bot_id: turn.bot_id().to_owned(),

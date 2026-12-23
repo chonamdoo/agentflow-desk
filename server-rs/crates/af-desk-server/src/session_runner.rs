@@ -39,6 +39,7 @@ use crate::bot_chat_runner::{
     resolve_mentioned_bot, should_reseed_bot_resume,
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::project_materials::{TurnMaterial, prepend_turn_references};
 use crate::prompt_compaction::{
     CompactionMessage, CompactionToolEvent, compact_structured_checkpoint,
     render_handoff_summary_block, render_handoff_summary_block_with_executor,
@@ -6475,6 +6476,7 @@ async fn run_session_bot_handoff(
     let handoff_attachment_context =
         crate::chat_attachments::format_attachments_prompt_block(&handoff_attachments);
     let (payload, bot_turn) = run_db(&runtime.db, move |db| {
+        let material = db.turn_material(&session_id, &turn_id)?;
         let selected = db.turn_subscription_model(&session_id, &turn_id)?;
         let turn_effort = db.turn_effort_patch(&session_id, &turn_id)?;
         let session_initiator = db
@@ -6502,6 +6504,7 @@ async fn run_session_bot_handoff(
         if let Some(turn) = &mut bot_turn {
             turn.attachments = handoff_attachments;
             turn.attachment_context = handoff_attachment_context;
+            turn.material = material;
             turn.elevation_grant = provenance.grant;
             turn.initiator_kind = session_initiator;
             if let Some(mut sel) = selected {
@@ -7337,6 +7340,7 @@ struct GatedSessionAttemptCtx<'a> {
     activity_sink: &'a crate::providers::drivers::ActivityLabelSink,
     tool_approval_ctx: &'a Option<crate::tool_approvals::TurnToolApprovalContext>,
     trace: &'a InvocationTrace,
+    material: Option<&'a TurnMaterial>,
 }
 
 enum GatedSessionAttemptOutcome {
@@ -7469,6 +7473,11 @@ async fn run_gated_session_turn_attempt(
     } else {
         None
     };
+    if let Some(material) = ctx.material
+        && let Err(err) = material.recheck(ctx.db, ctx.data_dir).await
+    {
+        return GatedSessionAttemptOutcome::Finished(Box::new(Err(err)));
+    }
     let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
     let mut acp_cancel_tx = Some(acp_cancel_tx);
     let handles = TurnHandles {
@@ -7554,6 +7563,11 @@ async fn run_gated_session_turn_attempt(
     let drain_report =
         drain_live_progress_consumer(live_progress_handle, &handled, LIVE_PROGRESS_DRAIN_TIMEOUT)
             .await;
+    let answered =
+        matches!(&outcome, GatedSessionAttemptOutcome::Finished(result) if result.is_ok());
+    if !answered && let Some(material) = ctx.material {
+        material.withdraw_unused_start(ctx.db, evidence_sink).await;
+    }
     match outcome {
         GatedSessionAttemptOutcome::Finished(boxed) => match *boxed {
             Ok(output) => {
@@ -9413,6 +9427,20 @@ pub fn spawn_session_turn_with_provenance(
                 return;
             }
         };
+        let turn_material = match TurnMaterial::load(&db, &data_dir, &session.id, &turn_id).await {
+            Ok(material) => material,
+            Err(err) => {
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    return;
+                }
+                fail_turn_and_notify(&db, &realtime, &turn, err.code, &err.message, None, None)
+                    .await;
+                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                return;
+            }
+        };
         let has_one_shot_quotes = initial_quote_block.is_some();
         if has_one_shot_quotes {
             if resume_decision.reseed_reason == Some(SessionReseedReason::IdleCacheExpired) {
@@ -9558,12 +9586,11 @@ pub fn spawn_session_turn_with_provenance(
             }
         }
         let mut base_unquoted_effective_prompt = effective_prompt.clone();
-        if let Some(ref quote_block) = initial_quote_block {
-            effective_prompt = crate::conversation_recall::prepend_one_shot_quote_block(
-                &effective_prompt,
-                quote_block,
-            );
-        }
+        effective_prompt = prepend_turn_references(
+            &effective_prompt,
+            initial_quote_block.as_deref(),
+            turn_material.as_ref(),
+        );
 
         let runtime_account_env = AccountRuntimeEnv {
             env: account_env,
@@ -9934,7 +9961,7 @@ pub fn spawn_session_turn_with_provenance(
             crate::approved_recall::prepend_approved_memory_block(
                 &effective_prompt,
                 &memory_block,
-                has_one_shot_quotes,
+                has_one_shot_quotes || turn_material.is_some(),
             )
         });
         let launched_transport = match launch_session_turn(
@@ -10027,6 +10054,7 @@ pub fn spawn_session_turn_with_provenance(
             activity_sink: &activity_sink,
             tool_approval_ctx: &tool_approval_ctx,
             trace: &trace,
+            material: turn_material.as_ref(),
         };
         let mut policy_stop_reason: Option<crate::policy_shadow::StopEnforceError> = None;
         let mut maybe_outcome = {
@@ -10234,15 +10262,14 @@ pub fn spawn_session_turn_with_provenance(
                     )
                     .await
                     {
-                        Ok(Some(quote_block)) => {
-                            effective_prompt =
-                                crate::conversation_recall::prepend_one_shot_quote_block(
-                                    &effective_prompt,
-                                    &quote_block,
-                                );
+                        Ok(quote_block) => {
+                            effective_prompt = prepend_turn_references(
+                                &effective_prompt,
+                                quote_block.as_deref(),
+                                turn_material.as_ref(),
+                            );
                             true
                         }
-                        Ok(None) => true,
                         Err(err) => {
                             maybe_outcome = Some(Err(CliTurnError::new(err.code, err.message)));
                             false
@@ -10385,15 +10412,12 @@ pub fn spawn_session_turn_with_provenance(
                     )
                     .await
                     {
-                        Ok(Some(quote_block)) => {
-                            effective_prompt =
-                                crate::conversation_recall::prepend_one_shot_quote_block(
-                                    &base_unquoted_effective_prompt,
-                                    &quote_block,
-                                );
-                        }
-                        Ok(None) => {
-                            effective_prompt = base_unquoted_effective_prompt.clone();
+                        Ok(quote_block) => {
+                            effective_prompt = prepend_turn_references(
+                                &base_unquoted_effective_prompt,
+                                quote_block.as_deref(),
+                                turn_material.as_ref(),
+                            );
                         }
                         Err(err) => {
                             maybe_outcome = Some(Err(CliTurnError::new(err.code, err.message)));
@@ -11648,10 +11672,12 @@ async fn maybe_schedule_usage_limit_auto_retry(
             if !is_eligible_for_usage_limit_retry(d, &sid_db, &tid_db)? {
                 return Ok(None);
             }
+            let delivery = d.turn_material(&sid_db, &tid_db)?;
+            let material = delivery.as_ref().map(|found| &found.material);
             let val = d.append_session_turn_message(
                 &sid_db,
                 "messages",
-                &json!({ "text": prompt_c }),
+                &json!({ "text": prompt_c, "materialRef": material }),
                 TurnOrigin::Host,
             )?;
             if val.get("duplicate").and_then(Value::as_bool) == Some(true) {
@@ -11659,6 +11685,11 @@ async fn maybe_schedule_usage_limit_auto_retry(
             }
             let thread_id = val["threadId"].as_str().unwrap_or(&sid_db).to_string();
             let turn_id = val["turnId"].as_str().unwrap_or_default().to_string();
+            if delivery.is_some_and(|found| found.started())
+                && let Some(next) = d.turn_material(&sid_db, &turn_id)?
+            {
+                d.set_material_started(&next, true)?;
+            }
             if blocked_by_provider_update {
                 d.fail_session_turn(
                     &sid_db,
@@ -12100,6 +12131,11 @@ async fn execute_session_failover_attempt(
             };
         }
     };
+    let failover_material =
+        match TurnMaterial::load(ctx.db, ctx.data_dir, &attempt_session.id, ctx.turn_id).await {
+            Ok(material) => material,
+            Err(err) => return FailoverAttemptOutcome::OtherError { err, files: None },
+        };
     let failover_reseed = reseed_context || failover_quote_block.is_some();
     let (work_items_block, backup_work_items_delivery) =
         crate::work_items::build_open_work_items_block(
@@ -12113,12 +12149,11 @@ async fn execute_session_failover_attempt(
         &prepared.effective_prompt,
         work_items_block.as_deref(),
     );
-    if let Some(ref quote_block) = failover_quote_block {
-        effective_prompt = crate::conversation_recall::prepend_one_shot_quote_block(
-            &effective_prompt,
-            quote_block,
-        );
-    }
+    effective_prompt = prepend_turn_references(
+        &effective_prompt,
+        failover_quote_block.as_deref(),
+        failover_material.as_ref(),
+    );
     let (handoff_context, handoff_floor_position) = resolve_handoff_context_for_session(
         ctx.db,
         ctx.state,
@@ -12319,6 +12354,14 @@ async fn execute_session_failover_attempt(
     } else {
         None
     };
+    if let Some(material) = &failover_material
+        && let Err(err) = material.recheck(ctx.db, ctx.data_dir).await
+    {
+        if let Some(m) = mcp {
+            m.close().await;
+        }
+        return FailoverAttemptOutcome::OtherError { err, files: None };
+    }
     let maybe_out = {
         let handles = TurnHandles {
             provider_label: ctx.provider.id(),
@@ -12407,6 +12450,13 @@ async fn execute_session_failover_attempt(
             other => other,
         }
     };
+    if !matches!(maybe_out, Some(Ok(_)))
+        && let Some(material) = &failover_material
+    {
+        material
+            .withdraw_unused_start(ctx.db, &backup_evidence_sink)
+            .await;
+    }
     drop(_lease);
     if let Some(m) = mcp {
         m.close().await;
