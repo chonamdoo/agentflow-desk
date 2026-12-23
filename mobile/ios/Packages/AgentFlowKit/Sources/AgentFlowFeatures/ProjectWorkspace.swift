@@ -57,10 +57,7 @@ struct ProjectWorkspace: View {
                 managing = false
             }
             if page == .overview {
-                HStack(spacing: AgentFlowSpace.u3) {
-                    pendingCount("열린 이슈")
-                    pendingCount("열린 PR")
-                }
+                ProjectOpenCounts(project: project, connection: connection, openList: { page = .tasks })
             }
             if page.tab == .overview {
                 Button {
@@ -165,20 +162,6 @@ struct ProjectWorkspace: View {
                 .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .sheet(isPresented: $editingEnvironment) { EnvironmentEditor(project: project, store: store, connection: connection) }
-    }
-
-    private func pendingCount(_ title: String) -> some View {
-        let palette = AgentFlowPalette.resolved(for: scheme)
-        return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            Text(title).font(AgentFlowFont.ui).foregroundStyle(palette.fg3)
-            Text("—").font(AgentFlowFont.display).foregroundStyle(palette.fg)
-        }
-        .padding(AgentFlowSpace.u4)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .agentFlowCard()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue("미확인")
     }
 
     @ViewBuilder private var projectActions: some View {
