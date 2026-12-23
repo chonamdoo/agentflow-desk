@@ -12,6 +12,7 @@ use tokio::time::Instant;
 
 use crate::config::HostMode;
 use crate::features::af_cli::attach_plan::{BoardSnapshot, parse_all_board_snapshot};
+use crate::orchestration::run_start::run_start_commits;
 use crate::orchestration::scope_runtime::{measure_run_path_conflicts, released_runs_in_project};
 use crate::routes_wave0::HostModeHandle;
 
@@ -25,6 +26,7 @@ struct LiveCard {
     card_key: String,
     request_id: Option<String>,
     worktree: PathBuf,
+    started_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +130,7 @@ fn cards_to_compare(board: &BoardSnapshot) -> BoardCards {
                         card_key: card.key.clone(),
                         request_id: card.request_id.clone(),
                         worktree: PathBuf::from(worktree),
+                        started_at: None,
                     },
                 ))
             })
@@ -145,13 +148,37 @@ fn cards_to_compare(board: &BoardSnapshot) -> BoardCards {
     out
 }
 
+async fn with_start_commits(data_dir: &Path, mut board: BoardCards) -> BoardCards {
+    let runs = board
+        .values()
+        .flat_map(|cards| {
+            cards
+                .by_run
+                .keys()
+                .map(|run| (cards.root.clone(), run.clone()))
+        })
+        .collect();
+    let started_at = run_start_commits(data_dir, runs).await;
+    for cards in board.values_mut() {
+        for (run, card) in &mut cards.by_run {
+            card.started_at = started_at.get(&(cards.root.clone(), run.clone())).cloned();
+        }
+    }
+    board
+}
+
 fn measure_project(cards: &ProjectCards, known: Option<&ProjectPairs>) -> ProjectPairs {
     let worktrees: BTreeMap<String, PathBuf> = cards
         .by_run
         .iter()
         .map(|(run, card)| (run.clone(), card.worktree.clone()))
         .collect();
-    let measured = measure_run_path_conflicts(&cards.root, &worktrees);
+    let started_at = cards
+        .by_run
+        .iter()
+        .filter_map(|(run, card)| Some((run.clone(), card.started_at.clone()?)))
+        .collect();
+    let measured = measure_run_path_conflicts(&cards.root, &worktrees, &started_at);
     let mut pairs: ProjectPairs = measured
         .conflicts
         .into_iter()
@@ -325,7 +352,11 @@ pub fn spawn_conflict_watch(
                 continue;
             }
             let target = Arc::clone(&inbox);
-            let measured = cards.clone();
+            let measured = tokio::select! {
+                measured = with_start_commits(&data_dir, cards.clone()) => measured,
+                _ = shutdown_rx.wait_for(|stop| *stop) => break,
+                _ = stop_rx.wait_for(|stop| *stop) => break,
+            };
             if tokio::task::spawn_blocking(move || target.refresh(&measured))
                 .await
                 .is_ok()
@@ -342,11 +373,12 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+    use crate::orchestration::run_start::fake_retro;
     use crate::routes_wave0::HostRuntimeState;
 
     const SHARED: &str = "src/shared.rs";
 
-    fn git(dir: &Path, args: &[&str]) {
+    fn git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
             .args(args)
             .current_dir(dir)
@@ -359,12 +391,14 @@ mod tests {
             "git {args:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
     struct Fixture {
         base: PathBuf,
         provider: String,
         runs: Vec<(String, String)>,
+        started_at: BTreeMap<String, String>,
     }
 
     impl Drop for Fixture {
@@ -381,6 +415,7 @@ mod tests {
                 base,
                 provider: "never-seen-cli".to_string(),
                 runs: Vec::new(),
+                started_at: BTreeMap::new(),
             };
             let repo = fx.repo();
             fs::create_dir_all(repo.join("src")).expect("mkdir repo");
@@ -413,13 +448,22 @@ mod tests {
                     "main",
                 ],
             );
+            self.add_run(run);
+        }
+
+        fn add_run(&mut self, run: &str) {
+            let base = git(
+                &self.worktree(run),
+                &["merge-base", "HEAD", "refs/heads/main"],
+            );
+            self.started_at.insert(run.to_string(), base);
             self.runs.push((run.to_string(), "WORKING".to_string()));
         }
 
         fn reuse_worktree(&mut self, run: &str, branch: &str) {
             let path = self.worktree(run).display().to_string();
             git(&self.repo(), &["worktree", "add", "-q", &path, branch]);
-            self.runs.push((run.to_string(), "WORKING".to_string()));
+            self.add_run(run);
         }
 
         fn repo(&self) -> PathBuf {
@@ -449,6 +493,16 @@ mod tests {
         }
 
         fn board_with(&self, other_projects: &[Value]) -> BoardCards {
+            let mut board = self.board_without_start_commits(other_projects);
+            for cards in board.values_mut() {
+                for (run, card) in &mut cards.by_run {
+                    card.started_at = self.started_at.get(run).cloned();
+                }
+            }
+            board
+        }
+
+        fn board_without_start_commits(&self, other_projects: &[Value]) -> BoardCards {
             let runs: Vec<Value> = self
                 .runs
                 .iter()
@@ -727,6 +781,43 @@ mod tests {
             inbox.refresh(&fx.board());
             assert_eq!(ids(&inbox), vec![id("run-a"), id("run-b")], "{broken:?}");
         }
+
+        git(&worktree, &["checkout", "-q", "--detach"]);
+        git(&worktree, &["branch", "int-run-a"]);
+        let head = git(&worktree, &["rev-parse", "HEAD"]);
+        let made_again =
+            fs::read_to_string(fx.repo().join(".git/logs/refs/heads/int-run-a")).expect("read log");
+        assert!(made_again.contains(&head), "{made_again}");
+        for board in [fx.board(), fx.board_without_start_commits(&[])] {
+            let inbox = ConflictInbox::new(watch::channel(0).0);
+            inbox.refresh(&board);
+            assert_eq!(ids(&inbox), vec![id("run-a"), id("run-b")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn start_commits_come_from_af_and_are_read_once_per_run() {
+        let mut fx = Fixture::new(&[]);
+        let repo = fx.repo();
+        git(&repo, &["branch", "old-feature"]);
+        fs::write(repo.join(SHARED), "pub fn moved_on() {}\n").expect("advance main");
+        git(&repo, &["commit", "-q", "-am", "main moves on"]);
+        git(&repo, &["checkout", "-q", "old-feature"]);
+        fx.start_run("run-a");
+        fx.start_run("run-b");
+        fake_retro::install(&fx.base);
+        let board = fx.board_without_start_commits(&[]);
+
+        let inbox = ConflictInbox::new(watch::channel(0).0);
+        inbox.refresh(&with_start_commits(&fx.base, board.clone()).await);
+        assert_eq!(ids(&inbox), vec![id("run-a"), id("run-b")]);
+
+        fake_retro::answer_base(&fx.base, &fx.started_at["run-a"]);
+        for _ in 0..2 {
+            inbox.refresh(&with_start_commits(&fx.base, board.clone()).await);
+            assert_eq!(ids(&inbox), Vec::<String>::new());
+        }
+        assert_eq!(fake_retro::calls(&fx.base).len(), 4);
     }
 
     #[test]
