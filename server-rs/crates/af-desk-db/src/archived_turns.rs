@@ -2,7 +2,7 @@ use rusqlite::{Connection, params};
 use serde_json::json;
 
 use crate::migrate::{DbError, DeskDb};
-use crate::write::{append_event_on_conn, now_iso};
+use crate::write::append_event_on_conn;
 use crate::write_sessions::finalize_aborted_subagents_on_conn;
 
 pub(crate) fn end_running_turns_on_conn(
@@ -48,20 +48,30 @@ pub(crate) fn end_running_turns_on_conn(
     Ok(ended.len())
 }
 
+pub(crate) fn open_role_session_ids_on_conn(
+    conn: &Connection,
+    role: &str,
+    project_id: Option<&str>,
+) -> Result<Vec<String>, DbError> {
+    let mut statement = conn.prepare(
+        "SELECT id FROM sessions WHERE role = ?1 \
+         AND ((?2 IS NULL AND project_id IS NULL) OR project_id = ?2) \
+         AND archived_at IS NULL \
+         ORDER BY updated_at DESC, created_at DESC",
+    )?;
+    let ids = statement
+        .query_map(params![role, project_id], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
 impl DeskDb {
-    pub fn end_archived_session_turns(&self, session_id: &str) -> Result<usize, DbError> {
-        let now = now_iso();
-        self.with_write_tx(|tx| {
-            let archived: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND archived_at IS NOT NULL)",
-                [session_id],
-                |row| row.get(0),
-            )?;
-            if !archived {
-                return Ok(0);
-            }
-            end_running_turns_on_conn(tx, session_id, &now)
-        })
+    pub fn open_role_session_ids(
+        &self,
+        role: &str,
+        project_id: Option<&str>,
+    ) -> Result<Vec<String>, DbError> {
+        self.with_conn(|conn| open_role_session_ids_on_conn(conn, role, project_id))
     }
 }
 
@@ -139,12 +149,13 @@ mod tests {
     }
 
     #[test]
-    fn start_fresh_reports_every_session_it_archived() {
+    fn start_fresh_ends_the_turns_of_every_session_it_archives() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
         let mut open = [
             answering_session(&db, "orchestrator"),
             answering_session(&db, "orchestrator"),
         ];
+        let other_role = answering_session(&db, "agent");
         let (fresh, _, mut archived) = db
             .ensure_role_session_with_archived(
                 "orchestrator",
@@ -159,20 +170,16 @@ mod tests {
         assert_eq!(archived, open);
 
         for session_id in &archived {
-            assert_eq!(db.end_archived_session_turns(session_id).expect("end"), 1);
-            assert_eq!(db.end_archived_session_turns(session_id).expect("end"), 0);
             assert_eq!(turn_statuses(&db, session_id), ["interrupted", "queued"]);
             assert_eq!(cancelled_events(&db, session_id).len(), 1);
         }
         assert!(turn_statuses(&db, &fresh.id).is_empty());
-    }
-
-    #[test]
-    fn an_open_session_keeps_its_running_turn() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
-        let session_id = answering_session(&db, "agent");
-        assert_eq!(db.end_archived_session_turns(&session_id).expect("end"), 0);
-        assert_eq!(turn_statuses(&db, &session_id), ["running", "queued"]);
-        assert!(cancelled_events(&db, &session_id).is_empty());
+        assert_eq!(
+            db.open_role_session_ids("orchestrator", None)
+                .expect("open role sessions"),
+            [fresh.id]
+        );
+        assert_eq!(turn_statuses(&db, &other_role), ["running", "queued"]);
+        assert!(cancelled_events(&db, &other_role).is_empty());
     }
 }

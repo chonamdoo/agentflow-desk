@@ -442,6 +442,53 @@ async fn refused_start_fresh_keeps_the_running_answer() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[tokio::test]
+async fn starting_fresh_archives_only_while_it_holds_the_session() {
+    let root = unique_temp_dir("fresh-lock");
+    let srv = spawn_test_server(&root, None).await;
+    let project_id = create_project(&srv, &root, "lock").await;
+    let id = role_providers(&root)[0].id();
+    let body = json!({ "provider": id });
+
+    for (role, path) in role_paths(&project_id) {
+        for is_client_gone in [false, true] {
+            let label = format!("{role}-{is_client_gone}");
+            let (sid, _) = start_fresh(&srv, &path, id).await;
+            let pids = answer_slowly(&srv, &root, &sid, &label).await;
+            let held = srv.hold_test_session_lock(&sid).await;
+            let mut request = Box::pin(post(&srv, &path, body.clone()));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), &mut request)
+                    .await
+                    .is_err(),
+                "{label}: archived without holding the session"
+            );
+            let snap = snapshot(&srv, &sid).await;
+            assert!(snap["session"]["archivedAt"].is_null(), "{label}");
+            assert_eq!(turn_statuses(&snap), ["running"], "{label}");
+            assert!(pids.iter().all(|pid| is_alive(pid)), "{label}");
+
+            if is_client_gone {
+                drop(request);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(held);
+            } else {
+                drop(held);
+                let (status, fresh) = request.await;
+                assert_eq!(status, StatusCode::OK, "{label}: {fresh}");
+                assert_eq!(fresh["archivedSessionId"], sid, "{label}");
+            }
+            wait_exited(&pids, &label).await;
+            let settled = wait_settled(&srv, &sid).await;
+            assert!(settled["session"]["archivedAt"].is_string(), "{label}");
+            assert_eq!(turn_statuses(&settled), ["interrupted"], "{label}");
+        }
+    }
+
+    drop(srv);
+    let _ = fs::remove_dir_all(&root);
+}
+
 fn seed_running_turn(db: &DeskDb, input: &Value, provider: &str) -> String {
     let (session, _) = db
         .create_session(input, UsageInitiatorKind::Unknown)

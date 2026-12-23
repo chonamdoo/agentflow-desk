@@ -5022,7 +5022,7 @@ async fn handle_orchestration(
         let orch_initiator = af_desk_db::UsageInitiatorKind::from_grant(
             crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
         );
-        let res = run_db(ctx.db, move |db| {
+        let start = move |db: &DeskDb| {
             ensure_role_session_with_enabled_provider(
                 db,
                 &data_dir,
@@ -5035,11 +5035,12 @@ async fn handle_orchestration(
                     initiator: orch_initiator,
                 },
             )
-        })
-        .await;
-        if let Ok((_, _, archived_ids)) = &res {
-            archived_turns::end_archived_role_sessions(ctx, archived_ids).await;
-        }
+        };
+        let res = if force_new {
+            archived_turns::start_fresh_role_session(ctx, "orchestrator", None, start).await
+        } else {
+            run_db(ctx.db, start).await
+        };
         if let Ok((_, seq, _)) = &res
             && *seq > 0
         {
@@ -5133,7 +5134,8 @@ async fn handle_orchestration(
             let pm_initiator = af_desk_db::UsageInitiatorKind::from_grant(
                 crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
             );
-            let res = run_db(ctx.db, move |db| {
+            let fresh_project_id = project_id.clone();
+            let start = move |db: &DeskDb| {
                 let _ = db.get_project(&project_id)?;
                 ensure_role_session_with_enabled_provider(
                     db,
@@ -5147,11 +5149,13 @@ async fn handle_orchestration(
                         initiator: pm_initiator,
                     },
                 )
-            })
-            .await;
-            if let Ok((_, _, archived_ids)) = &res {
-                archived_turns::end_archived_role_sessions(ctx, archived_ids).await;
-            }
+            };
+            let res = if force_new {
+                archived_turns::start_fresh_role_session(ctx, "pm", Some(fresh_project_id), start)
+                    .await
+            } else {
+                run_db(ctx.db, start).await
+            };
             if let Ok((_, seq, _)) = &res
                 && *seq > 0
             {

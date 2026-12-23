@@ -5430,22 +5430,18 @@ impl DeskDb {
                     )?;
                     return Ok((created, seq, Vec::new()));
                 }
-                let mut stmt = tx.prepare(
-                    "SELECT id FROM sessions WHERE role = ?1 \
-                     AND ((?2 IS NULL AND project_id IS NULL) OR project_id = ?2) \
-                     AND archived_at IS NULL \
-                     ORDER BY updated_at DESC, created_at DESC",
+                let stale_ids = crate::archived_turns::open_role_session_ids_on_conn(
+                    tx,
+                    &role_owned,
+                    pid_owned.as_deref(),
                 )?;
-                let stale_ids: Vec<String> = stmt
-                    .query_map(params![role_owned, pid_owned], |r| r.get(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                drop(stmt);
                 for sid in &stale_ids {
                     tx.execute(
                         "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?2), \
                          status = 'archived', updated_at = ?2 WHERE id = ?1",
                         params![sid, now],
                     )?;
+                    crate::archived_turns::end_running_turns_on_conn(tx, sid, &now)?;
                     let updated = get_session_on_conn(tx, sid)?;
                     let updated_val = serialize_session_record_value(&updated)?;
                     append_event_on_conn(
