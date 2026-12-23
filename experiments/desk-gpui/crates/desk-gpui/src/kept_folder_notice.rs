@@ -112,6 +112,16 @@ mod tests {
                 json!({"status":"kept_changes","reason":"a_later_reason","message":"a later sentence"}),
                 "a later sentence".to_string(),
             ),
+            (
+                json!({"status":"kept_changes","reason":"unsafe_worktree","message":"Pull request acme/demo#7 is still open, so the worktree was kept"}),
+                format!(
+                    "{PRESERVED_SAFE} Pull request acme/demo#7 is still open, so the worktree was kept"
+                ),
+            ),
+            (
+                json!({"status":"kept_changes","reason":"inspection_failed","message":"Could not confirm the pull request state (github CLI binary not found), so the worktree was kept"}),
+                "워크트리 안전 검사를 완료할 수 없어 폴더를 보존했습니다.".to_string(),
+            ),
             (json!({"status":"kept_changes"}), DIRTY.to_string()),
             (json!({"status":"skipped_external"}), EXTERNAL.to_string()),
         ];
