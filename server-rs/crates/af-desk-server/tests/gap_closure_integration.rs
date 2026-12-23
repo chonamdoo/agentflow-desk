@@ -1991,6 +1991,51 @@ async fn factory_digest_response_matches_the_shape_the_web_reads() {
         .expect("digest entry");
     assert_eq!(entry["status"], "resolved", "{inbox}");
 
+    for n in 0..10 {
+        let id = format!("fi-w{n}");
+        srv.state()
+            .db
+            .as_ref()
+            .expect("db")
+            .upsert_factory_item(
+                &project.id,
+                Some(&id),
+                "queued",
+                &id,
+                &json!({ "title": format!("새 대기 {n}") }),
+            )
+            .expect("seed newer item");
+    }
+    let (st, newer) = http_req(
+        port,
+        token,
+        Method::POST,
+        &digest_path,
+        Some(json!({ "day": "2026-12-23" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{newer}");
+    let (st, inbox) = http_req(port, token, Method::GET, "/api/inbox", None).await;
+    assert_eq!(st, StatusCode::OK, "{inbox}");
+    let body = inbox
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"] == digest_item.as_str()))
+        .and_then(|item| item["body"].as_str())
+        .expect("digest body");
+    assert!(body.contains("새 대기 9"), "{body}");
+    assert!(!body.contains("첫 대기 글"), "{body}");
+
+    let (st, blank) = http_req(
+        port,
+        token,
+        Method::POST,
+        &digest_path,
+        Some(json!({ "day": "   " })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{blank}");
+    assert_eq!(blank["day"], blank["digest"]["day"], "{blank}");
+
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&temp);
 }

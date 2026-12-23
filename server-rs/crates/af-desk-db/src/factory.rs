@@ -735,6 +735,7 @@ fn factory_digest_notice_body(digest: &Value) -> String {
         lines.extend(
             entries
                 .iter()
+                .rev()
                 .take(DIGEST_TITLES_PER_GROUP)
                 .filter_map(|entry| entry["title"].as_str())
                 .map(|title| format!("- {label}: {}", title.replace(['\r', '\n'], " "))),
@@ -758,7 +759,13 @@ fn factory_digest_merge_facts(
     let (mut pr, mut reverted) = (None, None);
     for raw in events {
         match serde_json::from_str::<ItemEvent>(&raw) {
-            Ok(ItemEvent::Published { pr: found }) if found.url.starts_with("https://") => {
+            Ok(ItemEvent::Published { pr: found })
+                if found.number > 0
+                    && found
+                        .url
+                        .strip_prefix("https://")
+                        .is_some_and(|rest| !rest.is_empty()) =>
+            {
                 pr = Some(json!({ "number": found.number, "url": found.url, "state": "merged" }));
             }
             Ok(ItemEvent::WatchingCompleted) => reverted = Some(false),
@@ -2686,7 +2693,7 @@ impl DeskDb {
         let day = body
             .get("day")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok())
             .map(ToString::to_string)
             .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
         let body_clone = body.clone();
@@ -2769,7 +2776,7 @@ impl DeskDb {
                 if let (Some(dst), Some(src)) = (digest_val.as_object_mut(), body_clone.as_object())
                 {
                     for (k, v) in src {
-                        if k != "id" && k != "projectId" {
+                        if k != "id" && k != "projectId" && k != "day" {
                             dst.insert(k.clone(), v.clone());
                         }
                     }
