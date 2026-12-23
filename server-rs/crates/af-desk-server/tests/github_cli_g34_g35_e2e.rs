@@ -18,6 +18,9 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
+#[path = "support/af_gc_run.rs"]
+mod af_gc_run;
+
 struct ChildGuard(Option<Child>);
 
 impl Drop for ChildGuard {
