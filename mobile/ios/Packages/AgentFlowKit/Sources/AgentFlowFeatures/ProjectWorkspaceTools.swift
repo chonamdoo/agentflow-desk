@@ -210,6 +210,8 @@ private struct ProjectSessionInspector: View {
                             Button("새로고침") { revision += 1 }
                                 .disabled(state.visible(for: request) == nil)
                         }
+                        SessionGitPanel(session: session, connection: connection, revision: revision) { revision += 1 }
+                            .id(SessionGitPanel.Identity(scope: request.scope, sessionID: session.id))
                     } else {
                         Text("이 프로젝트에 확인할 대화가 없습니다.")
                     }
