@@ -91,6 +91,7 @@ public struct RootView: View {
         #endif
         .environment(projectNotes)
         .providerDirectory(from: stores.connection)
+        .environment(\.searchHitHost, SearchHitHost(stores: stores))
         .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
             if previous != scope { router.reconcileProjects([]) }
             projectNotes.select(scope)

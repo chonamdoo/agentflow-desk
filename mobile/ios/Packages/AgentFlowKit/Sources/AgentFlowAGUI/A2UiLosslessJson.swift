@@ -56,20 +56,25 @@ struct A2UiLosslessJson {
         try sessionBlocks(in: data).sources
     }
 
-    static func sessionBlocks(in data: Data) throws -> (sources: [String?], envelope: Data) {
+    static func sessionBlocks(in data: Data) throws -> (sources: [String?], focusedSources: [String?], envelope: Data) {
         var reader = A2UiLosslessJson(Array(data))
         var sources: [String?]?
+        var focused: [String?]?
         var ranges: [Range<Int>] = []
         try reader.members { key, reader in
-            guard key == "items" else { return try reader.skip() }
-            guard sources == nil else { throw Malformed() }
-            var found: [String?] = []
-            try reader.elements { reader in
-                let item = try reader.itemBlocks()
-                found.append(item.source)
-                ranges.append(contentsOf: item.ranges)
+            switch key {
+            case "items":
+                guard sources == nil else { throw Malformed() }
+                sources = try reader.listedItemBlocks(&ranges)
+            case "focused":
+                try reader.members { key, reader in
+                    guard key == "items" else { return try reader.skip() }
+                    guard focused == nil else { throw Malformed() }
+                    focused = try reader.listedItemBlocks(&ranges)
+                }
+            default:
+                try reader.skip()
             }
-            sources = found
         }
         try reader.finish()
         var envelope = Data()
@@ -80,7 +85,17 @@ struct A2UiLosslessJson {
             copied = range.upperBound
         }
         envelope.append(contentsOf: reader.bytes[copied...])
-        return (sources ?? [], envelope)
+        return (sources ?? [], focused ?? [], envelope)
+    }
+
+    private mutating func listedItemBlocks(_ ranges: inout [Range<Int>]) throws -> [String?] {
+        var found: [String?] = []
+        try elements { reader in
+            let item = try reader.itemBlocks()
+            found.append(item.source)
+            ranges.append(contentsOf: item.ranges)
+        }
+        return found
     }
 
     private mutating func itemBlocks() throws -> (source: String?, ranges: [Range<Int>]) {
