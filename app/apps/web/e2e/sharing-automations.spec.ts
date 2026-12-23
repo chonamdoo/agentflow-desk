@@ -37,6 +37,18 @@ test.beforeEach(async ({ page }) => {
   await api(page, "POST", "/setup/complete", {});
 });
 
+let language: string | undefined;
+
+test.beforeEach(async ({ page }) => {
+  const settings = await api<{ appearance: { language: string } }>(page, "GET", "/settings");
+  language = settings.appearance.language;
+  await api(page, "PATCH", "/settings", { appearance: { language: "en" } });
+});
+
+test.afterEach(async ({ page }) => {
+  if (language) await api(page, "PATCH", "/settings", { appearance: { language } });
+});
+
 type ThemeMode = "system" | "dark" | "light";
 
 async function setTheme(page: Page, theme: "dark" | "light") {

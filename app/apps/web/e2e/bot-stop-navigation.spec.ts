@@ -2,13 +2,24 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
-import { startE2eServer } from "./support/server";
+import { LOST_CONNECTION, startProxiedServer } from "./support/proxied-server";
+
+const STOP_A = /^\/api\/bots\/bot-a\/conversations\/[^/]+\/stop$/;
+
+const acceptedStop = (pathname: string) => ({
+  status: 200,
+  json: {
+    ok: true,
+    botId: "bot-a",
+    conversationId: decodeURIComponent(pathname.split("/")[5] ?? ""),
+  },
+});
 
 test("stop lock survives navigating A -> B -> held 200 -> A and never escalates to bot-wide stop", async ({
   page,
 }) => {
   test.setTimeout(90_000);
-  const server = await startE2eServer({
+  const server = await startProxiedServer({
     env: (base, env) => {
       const script = join(base, "answer.mjs");
       writeFileSync(
@@ -81,18 +92,11 @@ send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-" + 
     const holdStopAck = Promise.withResolvers<void>();
     const stopARequestSeen = Promise.withResolvers<void>();
     let interceptedStopA = 0;
-    await page.route("**/api/bots/bot-a/conversations/*/stop", async (route) => {
+    server.onPageRequest(STOP_A, async ({ pathname }) => {
       interceptedStopA += 1;
-      const url = new URL(route.request().url());
-      const parts = url.pathname.split("/");
-      const convId = decodeURIComponent(parts[5] ?? "");
       stopARequestSeen.resolve();
       await holdStopAck.promise;
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({ ok: true, botId: "bot-a", conversationId: convId }),
-      });
+      return acceptedStop(pathname);
     });
 
     try {
@@ -204,7 +208,6 @@ send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-" + 
     } finally {
       holdStopAck.resolve();
       page.off("request", onRequest);
-      await page.unroute("**/api/bots/bot-a/conversations/*/stop");
     }
   } finally {
     await server.stop();
@@ -213,7 +216,7 @@ send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-" + 
 
 test("stop refusal/failure never escalates to bot-wide stop and allows retry", async ({ page }) => {
   test.setTimeout(90_000);
-  const server = await startE2eServer({
+  const server = await startProxiedServer({
     env: (base, env) => {
       const script = join(base, "answer.mjs");
       writeFileSync(
@@ -272,17 +275,11 @@ send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-" + 
     page.on("request", onRequest);
 
     let stopAttempts = 0;
-    await page.route("**/api/bots/bot-a/conversations/*/stop", async (route) => {
+    server.onPageRequest(STOP_A, () => {
       stopAttempts += 1;
-      if (stopAttempts === 1) {
-        await route.fulfill({
-          status: 403,
-          contentType: "application/json",
-          body: JSON.stringify({ error: "readonly_forbidden", message: "forbidden" }),
-        });
-        return;
-      }
-      await route.continue();
+      return stopAttempts === 1
+        ? { status: 403, json: { error: "readonly_forbidden", message: "forbidden" } }
+        : undefined;
     });
 
     try {
@@ -318,7 +315,6 @@ send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-" + 
       expect((await call("GET", "/bots/bot-a")).bot?.state).toBe("active");
     } finally {
       page.off("request", onRequest);
-      await page.unroute("**/api/bots/bot-a/conversations/*/stop");
     }
   } finally {
     await server.stop();
@@ -329,7 +325,7 @@ test("stop pressed during slow upload records intent, sends 1 POST after 201, an
   page,
 }) => {
   test.setTimeout(90_000);
-  const server = await startE2eServer({
+  const server = await startProxiedServer({
     env: (base, env) => {
       const script = join(base, "answer.mjs");
       writeFileSync(
@@ -406,12 +402,11 @@ send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-" + 
       }
     };
     page.on("request", onRequest);
-    await page.route("**/api/bots/bot-a/messages", async (route) => {
-      if (route.request().method() === "POST") {
-        uploadSeen.resolve();
-        await holdUpload.promise;
-      }
-      await route.continue();
+    server.onPageRequest("/api/bots/bot-a/messages", async ({ method }) => {
+      if (method !== "POST") return undefined;
+      uploadSeen.resolve();
+      await holdUpload.promise;
+      return undefined;
     });
 
     try {
@@ -443,7 +438,6 @@ send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-" + 
     } finally {
       holdUpload.resolve();
       page.off("request", onRequest);
-      await page.unroute("**/api/bots/bot-a/messages");
     }
   } finally {
     await server.stop();
@@ -454,7 +448,7 @@ test("socket drop and reconnect with same scope keeps stop lock and sends 1 POST
   page,
 }) => {
   test.setTimeout(90_000);
-  const server = await startE2eServer({
+  const server = await startProxiedServer({
     env: (base, env) => {
       const script = join(base, "answer.mjs");
       writeFileSync(
@@ -487,13 +481,8 @@ send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-STOP
     const lastRow = async () => (await call("GET", "/bots/bot-a/messages")).messages.at(-1);
 
     let wsCount = 0;
-    const latestWs: { current: { close(): Promise<void> } | null } = { current: null };
-    await page.routeWebSocket(/\/ws(\?|$)/, (clientWs) => {
-      wsCount += 1;
-      latestWs.current = clientWs;
-      const upstream = clientWs.connectToServer();
-      clientWs.onMessage((msg) => upstream.send(msg));
-      upstream.onMessage((msg) => clientWs.send(msg));
+    page.on("websocket", (socket) => {
+      if (new URL(socket.url()).pathname === "/ws") wsCount += 1;
     });
 
     await page.goto(server.launchUrl);
@@ -513,15 +502,9 @@ send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-STOP
     });
 
     let stopPosts = 0;
-    await page.route("**/api/bots/bot-a/conversations/*/stop", async (route) => {
+    const restoreStops = server.onPageRequest(STOP_A, ({ pathname }) => {
       stopPosts += 1;
-      const url = new URL(route.request().url());
-      const convId = decodeURIComponent(url.pathname.split("/")[5] ?? "");
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({ ok: true, botId: "bot-a", conversationId: convId }),
-      });
+      return acceptedStop(pathname);
     });
 
     try {
@@ -549,15 +532,13 @@ send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-STOP
       await expect(stopBtn).toBeDisabled();
 
       const beforeCloseCount = wsCount;
-      const activeWs = latestWs.current;
-      if (!activeWs) throw new Error("expected active websocket");
       const recheckAuth = page.waitForResponse(
         (res) => new URL(res.url()).pathname === "/api/auth/status",
       );
       const recheckMessages = page.waitForResponse(
         (res) => new URL(res.url()).pathname === "/api/bots/bot-a/messages",
       );
-      await activeWs.close();
+      expect(server.proxy.closeWebSockets()).toBeGreaterThan(0);
       await expect.poll(() => wsCount, { timeout: 15_000 }).toBeGreaterThan(beforeCloseCount);
       await Promise.all([recheckAuth, recheckMessages]);
 
@@ -572,7 +553,7 @@ send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-STOP
       await expect(progressCard).toHaveCount(0, { timeout: 10_000 });
       expect(stopPosts).toBe(1);
     } finally {
-      await page.unroute("**/api/bots/bot-a/conversations/*/stop");
+      restoreStops();
     }
   } finally {
     await server.stop();
@@ -583,7 +564,7 @@ test("stop intent during duplicate retry 200 is cleared so next message stays st
   page,
 }) => {
   test.setTimeout(90_000);
-  const server = await startE2eServer({
+  const server = await startProxiedServer({
     env: (base, env) => {
       const script = join(base, "answer.mjs");
       writeFileSync(
@@ -663,33 +644,22 @@ send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-" + 
     };
     page.on("request", onRequest);
 
-    let routeClosed = false;
-    await page.route("**/api/bots/bot-a/messages", async (route) => {
-      if (route.request().method() !== "POST") {
-        await route.continue();
-        return;
-      }
+    server.onPageRequest("/api/bots/bot-a/messages", async (ctx) => {
+      if (ctx.method !== "POST") return undefined;
       msgPostCount += 1;
-      const body = JSON.parse(route.request().postData() ?? "{}");
-      seenClientIds.push(String(body.clientMessageId ?? ""));
-      if (msgPostCount === 1) {
-        const forwarded = await route.fetch();
-        expect(forwarded.status()).toBe(201);
-        await route.abort("failed");
-        return;
+      const attempt = msgPostCount;
+      const { clientMessageId } = await ctx.readJson<{ clientMessageId?: string }>();
+      seenClientIds.push(String(clientMessageId ?? ""));
+      if (attempt === 1) {
+        expect((await ctx.forward()).status).toBe(201);
+        return LOST_CONNECTION;
       }
-      if (msgPostCount === 2) {
+      if (attempt === 2) {
         retrySeen.resolve();
         await holdRetry.promise;
-        if (routeClosed) return;
-        const forwarded = await route.fetch();
-        retryStatus = forwarded.status();
-        if (!routeClosed) {
-          await route.fulfill({ response: forwarded });
-        }
-        return;
+        retryStatus = (await ctx.forward()).status;
       }
-      await route.continue();
+      return undefined;
     });
 
     try {
@@ -771,10 +741,8 @@ send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-" + 
       await expect(progressCard).toHaveCount(0, { timeout: 10_000 });
       expect((await call("GET", "/bots/bot-a")).bot?.state).toBe("active");
     } finally {
-      routeClosed = true;
       holdRetry.resolve();
       page.off("request", onRequest);
-      await page.unroute("**/api/bots/bot-a/messages");
     }
   } finally {
     await server.stop();
