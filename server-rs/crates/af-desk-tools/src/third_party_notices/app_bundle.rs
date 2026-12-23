@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use self::license_texts::LicenseTexts;
+use self::license_texts::{LicenseTexts, Supplement};
 use super::{
     AGENTFLOW_NOTICE_HEADING, CollectOptions, NOTICES_TITLE, NOTICES_TITLE_RULE, NoticeRow,
     ToolRunner, UPSTREAM_NOTICE_HEADING, collect_cargo_rows, collect_npm_rows,
@@ -40,6 +40,7 @@ pub(super) struct BundleOptions {
     notice_files: Vec<PathBuf>,
     web_sources: Vec<PathBuf>,
     web_runtime_packages: Vec<String>,
+    license_supplement: Option<PathBuf>,
 }
 
 fn flag_value<'a>(
@@ -76,6 +77,7 @@ pub(super) fn split_args(args: &[String]) -> Result<(Option<BundleOptions>, Vec<
             "--own-assets" => options.own_assets.push(value()?.into()),
             "--notice-file" => options.notice_files.push(value()?.into()),
             "--web-source" => options.web_sources.push(value()?.into()),
+            "--license-supplement" => options.license_supplement = Some(value()?.into()),
             _ => rest.push(arg.clone()),
         }
     }
@@ -196,6 +198,10 @@ pub(super) fn collect(
     if has_cargo_parts && bundle.binaries.is_empty() {
         return Err("name every bundled program with --binary".to_string());
     }
+    let supplement = match &bundle.license_supplement {
+        Some(manifest) => Supplement::read(&resolve_path(cwd, manifest))?,
+        None => Supplement::default(),
+    };
     let mut collected = Collected {
         sections: vec![
             NOTICES_TITLE.to_string(),
@@ -205,7 +211,7 @@ pub(super) fn collect(
             String::new(),
         ],
         unknown: Vec::new(),
-        texts: LicenseTexts::default(),
+        texts: LicenseTexts::with_supplement(supplement),
     };
 
     let upstream = read_text(&app_root.join("LICENSE"), "upstream LICENSE")?;

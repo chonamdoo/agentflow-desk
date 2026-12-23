@@ -619,7 +619,7 @@ pub fn run_cli_with(
         Ok(None) => {
             let _ = writeln!(
                 stdout,
-                "Usage: af-desk-tools gen-third-party-notices [--app-root <dir>] [--agentflow-dir <dir>] [--out <file>] [--check]\nApp bundle: [--require-licenses] [--without-agentflow] [--without-web] [--cargo-manifest <Cargo.toml>]... [--dep-info <file.d>]... [--asset <path>]... [--own-assets <dir>]... [--notice-file <file>]... [--target <triple>] [--binary <name>]... [--web-source <dir>]... [--web-runtime-package <name>]..."
+                "Usage: af-desk-tools gen-third-party-notices [--app-root <dir>] [--agentflow-dir <dir>] [--out <file>] [--check]\nApp bundle: [--require-licenses] [--without-agentflow] [--without-web] [--cargo-manifest <Cargo.toml>]... [--dep-info <file.d>]... [--asset <path>]... [--own-assets <dir>]... [--notice-file <file>]... [--target <triple>] [--binary <name>]... [--web-source <dir>]... [--web-runtime-package <name>]... [--license-supplement <sources.json>]"
             );
             return 0;
         }

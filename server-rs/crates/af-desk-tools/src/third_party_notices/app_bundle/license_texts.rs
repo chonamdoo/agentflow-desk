@@ -3,7 +3,9 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{has_extension, push_section};
+use serde_json::Value;
+
+use super::{has_extension, push_section, read_text};
 
 const TEXT_NAME_PREFIXES: [&str; 5] = ["license", "licence", "copying", "unlicense", "notice"];
 const NOTICE_NAME_PREFIX: &str = "notice";
@@ -14,9 +16,33 @@ const NON_TEXT_EXTENSIONS: [&str; 18] = [
     "png", "jpg", "svg", "webp",
 ];
 const GROUP_RULE: &str = "----------";
+const SHORT_COMMIT_LENGTH: usize = 10;
+
+#[derive(Debug, Default)]
+pub(super) struct Supplement {
+    base: PathBuf,
+    entries: serde_json::Map<String, Value>,
+}
+
+impl Supplement {
+    pub(super) fn read(manifest: &Path) -> Result<Self, String> {
+        let entries =
+            serde_json::from_str(&read_text(manifest, "license supplement")?).map_err(|err| {
+                format!(
+                    "invalid license supplement JSON at {}: {err}",
+                    manifest.display()
+                )
+            })?;
+        Ok(Self {
+            base: manifest.parent().map(Path::to_path_buf).unwrap_or_default(),
+            entries,
+        })
+    }
+}
 
 #[derive(Debug, Default)]
 pub(super) struct LicenseTexts {
+    supplement: Supplement,
     users_by_text: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     without_text: BTreeSet<String>,
 }
@@ -29,6 +55,13 @@ struct TextFile {
 }
 
 impl LicenseTexts {
+    pub(super) fn with_supplement(supplement: Supplement) -> Self {
+        Self {
+            supplement,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn add(
         &mut self,
         part: &str,
@@ -68,15 +101,59 @@ impl LicenseTexts {
                 continue;
             }
             has_license_text |= file.of_the_part_itself;
-            self.users_by_text
-                .entry(text)
-                .or_default()
-                .entry(part.to_string())
-                .or_default()
-                .insert(file.label);
+            self.record(text, part, file.label);
         }
-        if !has_license_text {
-            self.without_text.insert(format!("- {part} ({license})"));
+        if has_license_text {
+            return Ok(());
+        }
+        match self.supplement.entries.get(part).cloned() {
+            Some(entry) => self.add_recorded(part, license, &entry),
+            None => {
+                self.without_text.insert(format!("- {part} ({license})"));
+                Ok(())
+            }
+        }
+    }
+
+    fn record(&mut self, text: String, part: &str, label: String) {
+        self.users_by_text
+            .entry(text)
+            .or_default()
+            .entry(part.to_string())
+            .or_default()
+            .insert(label);
+    }
+
+    fn add_recorded(&mut self, part: &str, license: &str, entry: &Value) -> Result<(), String> {
+        let incomplete = || format!("{part} (incomplete license supplement entry)");
+        let field = |value: &Value, name: &str| {
+            value
+                .get(name)
+                .and_then(Value::as_str)
+                .filter(|found| !found.is_empty())
+                .map(str::to_string)
+        };
+        let repository = field(entry, "repository").ok_or_else(incomplete)?;
+        let commit = field(entry, "commit").ok_or_else(incomplete)?;
+        let commit: String = commit.chars().take(SHORT_COMMIT_LENGTH).collect();
+        let files = entry
+            .get("files")
+            .and_then(Value::as_array)
+            .filter(|files| !files.is_empty())
+            .ok_or_else(incomplete)?;
+        for file in files {
+            let path = field(file, "path").ok_or_else(incomplete)?;
+            let stored = field(file, "text").ok_or_else(incomplete)?;
+            let text = read_normalized(&self.supplement.base.join(&stored))
+                .map_err(|err| format!("{part} (unreadable {stored}: {err})"))?;
+            if text.is_empty() {
+                return Err(format!("{part} (empty {stored})"));
+            }
+            self.record(text, part, format!("{path} from {repository} at {commit}"));
+        }
+        if let Some(gap) = field(entry, "gap") {
+            self.without_text
+                .insert(format!("- {part} ({license}): {gap}"));
         }
         Ok(())
     }

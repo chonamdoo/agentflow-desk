@@ -37,6 +37,7 @@ set -- \
   --cargo-manifest "$REPO_ROOT/experiments/desk-gpui/Cargo.toml" \
   --cargo-manifest "$REPO_ROOT/server-rs/Cargo.toml" \
   --notice-file "$REPO_ROOT/THIRD_PARTY_NOTICES.md" \
+  --license-supplement "$REPO_ROOT/experiments/desk-gpui/third-party-licenses/sources.json" \
   --own-assets "$REPO_ROOT/experiments/desk-gpui/assets" \
   --own-assets "$REPO_ROOT/design/ui/agentflow/icons" \
   --own-assets "$REPO_ROOT/design/ui/agentflow/assets/profiles" \
@@ -76,6 +77,17 @@ fi
 if [ ! -f "$RESOURCES_DIR/bin/af" ]; then
   set -- "$@" --without-agentflow
 fi
+
+RUST_DOC_DIR="$(cd "$REPO_ROOT" && rustc --print sysroot)/share/doc/rust"
+RUST_NOTICE_DIR="$RESOURCES_DIR/rust-standard-library"
+mkdir -p "$RUST_NOTICE_DIR"
+for notice in COPYRIGHT-library.html licenses/MIT.txt licenses/Apache-2.0.txt; do
+  if [ ! -s "$RUST_DOC_DIR/$notice" ]; then
+    echo "ERROR: unknown license, cannot bundle: Rust standard library ($RUST_DOC_DIR/$notice not found)" >&2
+    exit 1
+  fi
+  cp "$RUST_DOC_DIR/$notice" "$RUST_NOTICE_DIR/"
+done
 
 cp "$WEB_APP_ROOT/LICENSE" "$RESOURCES_DIR/LICENSE"
 "$TOOL" gen-third-party-notices "$@"
