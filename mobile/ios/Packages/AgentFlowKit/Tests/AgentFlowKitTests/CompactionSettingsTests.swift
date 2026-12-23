@@ -121,7 +121,7 @@ final class CompactionSettingsTests: XCTestCase {
         let saved = await model.apply(.auto(50), client(desk))
         XCTAssertFalse(saved)
         XCTAssertEqual(model.policy?.autoPercent, 75)
-        XCTAssertEqual(model.failure?.contains("표준 권한으로 다시 연결해 주세요."), true)
+        XCTAssertEqual(model.failure?.contains("승인·검토 권한으로 다시 연결해 주세요."), true)
     }
 
     func testTheEditorSavesAPresetOnceAndCloses() async throws {
