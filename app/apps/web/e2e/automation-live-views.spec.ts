@@ -66,6 +66,29 @@ test("an open automations page follows what another window creates, changes and 
     await otherWindow("PATCH", `/automations/${id}`, { name: "Weekly sweep" });
     await expect(list.getByText("Weekly sweep")).toBeVisible();
 
+    await list.getByText("Weekly sweep").click();
+    const editor = page.getByTestId("automation-editor");
+    const name = editor.getByLabel("Name");
+    const description = editor.getByLabel("Description");
+    await expect(name).toHaveValue("Weekly sweep");
+    await otherWindow("PATCH", `/automations/${id}`, { description: "From the phone" });
+    await expect(description).toHaveValue("From the phone");
+    await name.fill("My unsaved name");
+    await editor.locator(".cm-content").click();
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.type("My unsaved prompt");
+    const reread = page.waitForResponse(`${server.url}/api/automations/${id}?format=list`);
+    await otherWindow("PATCH", `/automations/${id}`, { description: "Changed again" });
+    expect((await (await reread).json()).automation.description).toBe("Changed again");
+    await expect(name).toHaveValue("My unsaved name");
+    await expect(editor.locator(".cm-content")).toHaveText("My unsaved prompt");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+    await otherWindow("PATCH", `/automations/${id}`, { name: "Weekly sweep", enabled: true });
+    await expect(name).toHaveValue("Weekly sweep");
+    await expect(editor.locator(".cm-content")).toHaveText("My unsaved prompt");
+    await page.goto(`${server.url}/projects/${project.id}/automations`);
+
     await page.getByRole("tab", { name: "Runs", exact: true }).click();
     const runs = page.getByTestId("run-row");
     await expect(page.getByText("No runs yet")).toBeVisible();

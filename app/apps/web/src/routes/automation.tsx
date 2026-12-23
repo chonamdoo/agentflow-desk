@@ -60,15 +60,19 @@ export function AutomationPage({
     setPrecheckError(null);
     setDraft(next);
   };
-  const savedAt = item?.automation.updatedAt;
-  const loadedVersionRef = useRef<string | null>(null);
+  const loadedRef = useRef<{ id: string; version: string; text: string } | null>(null);
   useEffect(() => {
     if (!item) return;
-    const versionKey = `${automationId}:${item.automation.updatedAt}`;
-    if (loadedVersionRef.current === versionKey) return;
-    loadedVersionRef.current = versionKey;
-    setDraft(draftFromAutomation(item.automation));
-  }, [item, automationId]);
+    const version = `${automationId}:${item.automation.updatedAt}`;
+    const loaded = loadedRef.current;
+    if (loaded?.version === version) return;
+    const unsaved =
+      loaded?.id === automationId && draft && serializeAutomationDraft(draft) !== loaded.text;
+    if (unsaved) return;
+    const next = draftFromAutomation(item.automation);
+    loadedRef.current = { id: automationId, version, text: serializeAutomationDraft(next) };
+    setDraft(next);
+  }, [item, automationId, draft]);
 
   const save = useMutation({
     mutationFn: async (d: AutomationDraft) => {
@@ -79,8 +83,9 @@ export function AutomationPage({
       });
       return client.automations.update(automationId, req);
     },
-    onSuccess: () => {
+    onSuccess: (_saved, sent) => {
       setPrecheckError(null);
+      if (loadedRef.current) loadedRef.current.text = serializeAutomationDraft(sent);
       toast.success("Automation saved");
       void queryClient.invalidateQueries({ queryKey: automationKeys.all });
     },
@@ -189,7 +194,7 @@ export function AutomationPage({
               disabled={readOnly}
               projectTimezone={tz}
               defaultAutonomy={defaultAutonomy}
-              docKey={`${a.id}:${savedAt}`}
+              docKey={a.id}
               defaultWorkKey={`automation:${a.templateId ?? "name"}`}
             />
             {save.isPending && (
