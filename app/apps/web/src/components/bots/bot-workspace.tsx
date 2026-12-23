@@ -20,6 +20,7 @@ import {
   type DragEvent,
   type FormEvent,
   type KeyboardEvent,
+  type MouseEvent,
   type ReactNode,
   useCallback,
   useContext,
@@ -30,6 +31,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import {
   ComposerForm,
@@ -47,7 +49,6 @@ import { MaterialDraftBanner } from "@/components/project-materials-panel";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Markdown } from "@/components/thread/markdown";
 import { WorkingCard, WorkingRoom, type WorkingRoomItem } from "@/components/thread/working-card";
-import { DsContextMenu } from "@/components/ui/context-menu";
 import {
   ActionSheetDialog,
   applyAtMention,
@@ -166,7 +167,8 @@ import {
 } from "./bot-design-tokens";
 import { BotForgottenMemory } from "./bot-forgotten-memory";
 import { BotMemoryPanel } from "./bot-memory-panel";
-import { BotMessageSearch } from "./bot-message-search";
+import { BotMessageMenu, type BotMessageMenuTarget, messageMenuPlace } from "./bot-message-menu";
+import { BotMessageSearch, type BotMessageSearchHandle } from "./bot-message-search";
 import { BotModelPicker } from "./bot-model-picker";
 import { BotDecisionCards, type FindBotMessage } from "./bot-original-message";
 import { resolveLocalizedPackCopy } from "./bot-pack-copy";
@@ -1388,6 +1390,8 @@ export function BotWorkspace({
   const roomFileInputRef = useRef<HTMLInputElement>(null);
   const roomReplyTriggerRef = useRef<HTMLButtonElement>(null);
   const botRunsListRef = useRef<HTMLDivElement>(null);
+  const messageSearchRef = useRef<BotMessageSearchHandle>(null);
+  const inspectorRef = useRef<HTMLElement>(null);
   const botRunFormRef = useRef<HTMLFormElement>(null);
   const botScrollStickRef = useRef(true);
   const selectionRafRef = useRef<number | null>(null);
@@ -1425,14 +1429,28 @@ export function BotWorkspace({
     controlledRoomId ?? null,
   );
   const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [msgContextMenu, setMsgContextMenu] = useState<{
-    messageId: string;
-    sender: string;
-    content: string;
-    x: number;
-    y: number;
-  } | null>(null);
+  const [msgContextMenu, setMsgContextMenu] = useState<BotMessageMenuTarget | null>(null);
+  const openMessageMenu = (
+    event: MouseEvent<HTMLElement>,
+    messageId: string,
+    sender: string,
+    content: string,
+  ) =>
+    setMsgContextMenu({
+      messageId,
+      sender,
+      content,
+      ...messageMenuPlace(event, botRunsListRef.current),
+    });
   const [inspectorTab, setInspectorTab] = useState<BotInspectorTab>("overview");
+  const toggleInspectorFromMenu = () => {
+    flushSync(() => setInspectorOpen(!inspectorOpen));
+    const panel = inspectorRef.current;
+    panel?.scrollIntoView({ block: "start" });
+    panel
+      ?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
+      ?.focus({ preventScroll: true });
+  };
   const [routinesDisclosureOpen, setRoutinesDisclosureOpen] = useState(false);
   const [workflowsDisclosureOpen, setWorkflowsDisclosureOpen] = useState(false);
   const [workflowOptions, setWorkflowOptions] = useState<readonly WorkflowDefinitionRecordWeb[]>(
@@ -3775,6 +3793,7 @@ export function BotWorkspace({
                   </div>
                 </div>
                 <BotMessageSearch
+                  ref={messageSearchRef}
                   key={JSON.stringify([activeBot.botId, activeBotConversationId])}
                   botId={activeBot.botId}
                   conversationId={activeBotConversationId}
@@ -4234,16 +4253,9 @@ export function BotWorkspace({
                             data-message-role="user"
                             data-message-owner={speaker.ownerId}
                             className="ds-card-enter flex flex-col items-end gap-[var(--s0_5u)] text-xs"
-                            onContextMenu={(event) => {
-                              event.preventDefault();
-                              setMsgContextMenu({
-                                messageId: msg.messageId,
-                                sender: speaker.label,
-                                content: msg.content,
-                                x: event.clientX,
-                                y: event.clientY,
-                              });
-                            }}
+                            onContextMenu={(event) =>
+                              openMessageMenu(event, msg.messageId, speaker.label, msg.content)
+                            }
                           >
                             <div className="flex items-center gap-[var(--s1_5u)] px-[var(--s1u)] t-3xs text-muted-foreground">
                               <span data-testid={`bot-chat-msg-speaker-${msg.messageId}`}>
@@ -4301,16 +4313,9 @@ export function BotWorkspace({
                             data-message-final={phaseMeta.isFinal ? "true" : "false"}
                             data-coding-run-complete="false"
                             className="flex items-start gap-[var(--s2u)] text-xs"
-                            onContextMenu={(event) => {
-                              event.preventDefault();
-                              setMsgContextMenu({
-                                messageId: msg.messageId,
-                                sender: speaker.label,
-                                content: cleanContent,
-                                x: event.clientX,
-                                y: event.clientY,
-                              });
-                            }}
+                            onContextMenu={(event) =>
+                              openMessageMenu(event, msg.messageId, speaker.label, cleanContent)
+                            }
                           >
                             <div
                               data-ctx-open={isCtxOpen ? "" : undefined}
@@ -4365,16 +4370,9 @@ export function BotWorkspace({
                           data-message-final={phaseMeta.isFinal ? "true" : "false"}
                           data-coding-run-complete="false"
                           className="flex items-start gap-2.5 text-xs"
-                          onContextMenu={(event) => {
-                            event.preventDefault();
-                            setMsgContextMenu({
-                              messageId: msg.messageId,
-                              sender: speaker.label,
-                              content: cleanContent,
-                              x: event.clientX,
-                              y: event.clientY,
-                            });
-                          }}
+                          onContextMenu={(event) =>
+                            openMessageMenu(event, msg.messageId, speaker.label, cleanContent)
+                          }
                         >
                           <BotCharacter
                             seed={speaker.avatarSeed ?? `${activeBot.botId}:${activeBot.name}`}
@@ -6484,6 +6482,7 @@ export function BotWorkspace({
 
       {inspectorOpen && activeBot ? (
         <section
+          ref={inspectorRef}
           aria-label="봇 설정"
           data-testid="bot-inspector"
           className="ds-drawer-enter flex min-w-0 flex-col gap-3 rounded-b-[15px] border-t border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-2)] lg:col-span-4 lg:rounded-bl-none lg:rounded-tr-[15px] lg:border-t-0 lg:border-l"
@@ -7264,34 +7263,12 @@ export function BotWorkspace({
         </section>
       ) : null}
       {msgContextMenu ? (
-        <DsContextMenu
-          open
-          x={msgContextMenu.x}
-          y={msgContextMenu.y}
-          header={{ title: msgContextMenu.sender, subtitle: msgContextMenu.messageId }}
-          entries={[
-            { kind: "group", label: "복사" },
-            {
-              kind: "item",
-              id: "copy-message",
-              label: "메시지 복사",
-              onSelect: () => {
-                void navigator.clipboard?.writeText(msgContextMenu.content);
-              },
-            },
-            ...(activeBot
-              ? [
-                  {
-                    kind: "item" as const,
-                    id: "copy-bot-id",
-                    label: "봇 ID 복사",
-                    onSelect: () => {
-                      void navigator.clipboard?.writeText(activeBot.botId);
-                    },
-                  },
-                ]
-              : []),
-          ]}
+        <BotMessageMenu
+          target={msgContextMenu}
+          botId={activeBot?.botId}
+          settingsOpen={inspectorOpen}
+          onFind={() => messageSearchRef.current?.open()}
+          onToggleSettings={toggleInspectorFromMenu}
           onClose={() => setMsgContextMenu(null)}
         />
       ) : null}
