@@ -1516,6 +1516,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         var results = dto.approvals.map { item in
             DtoMapper.mapApproval(item, card: cardByApprovalId[item.approvalId])
         }
+        results += DtoMapper.mapStoppedRuns(dto.cards)
         let openInbox: [InboxItemDTO]?
         do {
             openInbox = try await apiClient.get(
@@ -1557,6 +1558,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     ) async throws -> ApprovalOutcome {
         let (profile, token) = try await activeContext()
         switch approval.source {
+        case .stoppedRun:
+            return try await StoppedRunCancel.send(approval, decision: decision, api: apiClient, baseURL: profile.baseURL, token: token)
         case .sessionTool:
             guard decision != .approve || biometricAttested else { throw DomainError.biometricRequired }
             return try await submitToolDecision(approval, decision: decision, reason: Self.cleanedReason(denialReason))

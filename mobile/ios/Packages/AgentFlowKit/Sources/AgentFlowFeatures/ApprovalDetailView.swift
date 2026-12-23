@@ -41,7 +41,16 @@ public struct ApprovalDetailView: View {
         let actionable = state.acceptedMessages[approvalId] == nil ? current : nil
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                if let approval = current {
+                if let approval = current, approval.source == .stoppedRun {
+                    StoppedRunCard(
+                        approval: approval,
+                        phase: Self.phase(for: approval, state: state),
+                        refusal: state.refusals[approval.id],
+                        viewOnly: sessionScope == .readonly,
+                        english: english,
+                        cancel: { inbox.send(.decide(approvalId: approval.id, decision: .deny)) }
+                    )
+                } else if let approval = current {
                     content(approval, state: state, palette: palette)
                 } else if let message = state.settledMessage(for: approvalId) {
                     InlineNotice(tone: .done, icon: "checkmark", title: "접수됨", detail: message)
