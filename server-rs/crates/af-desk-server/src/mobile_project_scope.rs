@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use af_desk_db::{
@@ -1999,6 +1999,11 @@ pub(crate) fn filter_settings_value(
                 {
                     by_project.retain(|project_id, _| scope.allows(Some(project_id), aliases));
                 }
+                if key == "budgets"
+                    && let Value::Array(budgets) = child
+                {
+                    budgets.retain(|budget| scope.allows(row_project_id(budget), aliases));
+                }
                 filter_settings_value(aliases, scope, child);
             }
         }
@@ -2020,23 +2025,32 @@ pub(crate) fn keep_hidden_budgets(
     scope: &RecallProjectScope,
     stored: &Value,
     change: &mut Value,
-) {
+) -> Result<(), DbError> {
     if !scope.is_restricted() {
-        return;
+        return Ok(());
     }
     let Some(budgets) = change.get_mut("budgets").and_then(Value::as_array_mut) else {
-        return;
+        return Ok(());
     };
-    let sent: BTreeSet<&str> = budgets
-        .iter()
-        .filter_map(|budget| non_empty_pointer(budget, "/id"))
-        .collect();
     let mut hidden: Vec<Value> = stored["budgets"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|budget| row_project_id(budget).is_some_and(|id| !scope.allows(Some(id), aliases)))
+        .filter(|budget| !scope.allows(row_project_id(budget), aliases))
         .cloned()
+        .collect();
+    if budgets.iter().any(|budget| {
+        row_project_id(budget).is_none() && !hidden.iter().any(|kept| same_budget(kept, budget))
+    }) {
+        return Err(DbError::Forbidden {
+            code: "project_forbidden",
+            message: "모든 프로젝트 예산은 이 휴대폰에서 바꿀 수 없음".to_string(),
+        });
+    }
+    budgets.retain(|budget| row_project_id(budget).is_some());
+    let sent: BTreeSet<&str> = budgets
+        .iter()
+        .filter_map(|budget| non_empty_pointer(budget, "/id"))
         .collect();
     for budget in &mut hidden {
         if non_empty_pointer(budget, "/id").is_some_and(|id| sent.contains(id)) {
@@ -2044,6 +2058,23 @@ pub(crate) fn keep_hidden_budgets(
         }
     }
     budgets.extend(hidden);
+    Ok(())
+}
+
+fn same_budget(stored: &Value, sent: &Value) -> bool {
+    let fields = |budget: &Value| -> BTreeMap<String, Value> {
+        budget
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, value)| !value.is_null())
+            .map(|(key, value)| {
+                let number = value.as_f64().map(|number| json!(number));
+                (key.clone(), number.unwrap_or_else(|| value.clone()))
+            })
+            .collect()
+    };
+    fields(stored) == fields(sent)
 }
 
 fn non_empty_pointer<'a>(payload: &'a Value, pointer: &str) -> Option<&'a str> {

@@ -366,9 +366,9 @@ pub async fn handle(
             let mut report = db.usage_budgets_with_tz(Some(&data_dir), tz_offset)?;
             if scope.is_restricted() {
                 let aliases = super::registry::Registry::aliases(db)?;
-                report.budgets.retain(|entry| {
-                    scope.allows_or_projectless(entry["budget"]["projectId"].as_str(), &aliases)
-                });
+                report
+                    .budgets
+                    .retain(|entry| scope.allows(entry["budget"]["projectId"].as_str(), &aliases));
             }
             Ok(report)
         })

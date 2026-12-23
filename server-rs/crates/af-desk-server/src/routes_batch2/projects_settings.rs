@@ -600,7 +600,7 @@ pub async fn handle(
                     &write_scope,
                     &af_desk_db::read_settings_json(&data_dir_for_write)["usage"],
                     usage,
-                );
+                )?;
             }
             crate::personal_access::change_owner_settings(
                 db,

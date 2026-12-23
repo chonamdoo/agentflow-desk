@@ -670,10 +670,10 @@ pub async fn handle(
             let mut stored = af_desk_db::settings::read_usage_settings_json(ctx.data_dir);
             if body["budgets"].is_null() {
                 body["budgets"] = stored["budgets"].take();
-            } else {
-                crate::mobile_project_scope::keep_hidden_budgets(
-                    &aliases, &scope, &stored, &mut body,
-                );
+            } else if let Err(err) = crate::mobile_project_scope::keep_hidden_budgets(
+                &aliases, &scope, &stored, &mut body,
+            ) {
+                return Some(db_error_response(err, &b1));
             }
         }
         if let Err(err) = write_json_atomic(&ctx.data_dir.join("usage-settings.json"), &body) {
