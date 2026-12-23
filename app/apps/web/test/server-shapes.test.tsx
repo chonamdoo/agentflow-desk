@@ -13,7 +13,7 @@ import { sidebarBotStatus } from "@/components/shell/sidebar/sidebar-bots";
 import { createHttpUsageApi, loadProjectSpend } from "@/components/usage/api";
 import { ProjectSpendCard } from "@/components/usage/project-spend-card";
 import { createMockClient } from "@/lib/api/mock";
-import { onWorkflowLifecycleEvent, startRealtime } from "@/lib/realtime";
+import { onLiveEvent, onWorkflowLifecycleEvent, startRealtime } from "@/lib/realtime";
 import { renderWithClient } from "./utils";
 
 afterEach(() => {
@@ -172,7 +172,7 @@ describe("project spend", () => {
 });
 
 describe("events the server sends", () => {
-  it("passes on a created workflow run and refetches provider and approval views", async () => {
+  it("passes on created workflow runs and bot approvals and refetches provider views", async () => {
     const client = createMockClient();
     let send: (message: UiServerMessage) => void = () => {};
     const subscribe = vi.spyOn(client, "subscribe").mockImplementation((_seq, onMessage) => {
@@ -183,6 +183,8 @@ describe("events the server sends", () => {
     const invalidate = vi.spyOn(queryClient, "invalidateQueries");
     const runs: unknown[] = [];
     const off = onWorkflowLifecycleEvent((event) => runs.push(event));
+    const live: unknown[] = [];
+    const offLive = onLiveEvent((env) => live.push({ type: env.type, payload: env.payload }));
     const stop = startRealtime(client, queryClient);
     const emit = (seq: number, type: string, payload: object) =>
       send({
@@ -215,12 +217,19 @@ describe("events the server sends", () => {
         '["provider-accounts"]',
         '["usage","limits"]',
       ]);
-      invalidate.mockClear();
-      emit(3, "bot.approval.created", { botId: "bot-a", approvalId: "a" });
-      expect(keys()).toEqual(['["shell","sidebar-bots"]']);
+      const approval = { approvalId: "a", botId: "bot-a", runId: "r" };
+      emit(3, "bot.approval.created", { ...approval, actionId: "act" });
+      emit(4, "bot.approval.denied", approval);
+      emit(5, "bot.approval.consumed", { ...approval, actionId: "act", callId: "call" });
+      expect(live).toMatchObject([
+        { type: "bot.approval_created", payload: approval },
+        { type: "bot.approval_resolved", payload: { ...approval, status: "denied" } },
+        { type: "bot.approval_resolved", payload: { ...approval, status: "consumed" } },
+      ]);
     } finally {
       stop();
       off();
+      offLive();
     }
   });
 });

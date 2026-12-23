@@ -22,7 +22,6 @@ import {
   resetBotChatProgressStore,
 } from "@/components/bots/bot-chat-progress";
 import { isBotChatRowTerminal } from "@/components/bots/bot-chat-state";
-import { SIDEBAR_BOTS_QUERY_KEY } from "@/components/shell/sidebar/sidebar-bots";
 import { usageKeys } from "@/components/usage/api";
 import {
   sessionWorkItemsHistoryKey,
@@ -90,17 +89,8 @@ const WORKFLOW_LIFECYCLE_EVENTS = new Set<string>([
   "workflow.handoff.completed",
 ]);
 
-function staleAfter(type: unknown): readonly QueryKey[] | null {
-  switch (type) {
-    case "providers.updated":
-      return [snapshotKey, setupKey, providerAccountsKey, usageKeys.limits];
-    case "bot.approval.created":
-    case "bot.approval.consumed":
-    case "bot.approval.denied":
-      return [SIDEBAR_BOTS_QUERY_KEY];
-    default:
-      return null;
-  }
+function providerViews(): readonly QueryKey[] {
+  return [snapshotKey, setupKey, providerAccountsKey, usageKeys.limits];
 }
 
 const listeners = new Set<EnvelopeListener>();
@@ -528,10 +518,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       }
       return;
     }
-    const stale = staleAfter(raw.type);
-    if (stale) {
+    if (raw.type === "providers.updated") {
       if (typeof raw.seq === "number" && raw.seq > conn().seq) conn().setSeq(raw.seq);
-      for (const queryKey of stale) void queryClient.invalidateQueries({ queryKey });
+      for (const queryKey of providerViews()) void queryClient.invalidateQueries({ queryKey });
       return;
     }
     const parsed = EventEnvelopeSchema.safeParse(raw);
