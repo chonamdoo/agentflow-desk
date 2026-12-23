@@ -1899,9 +1899,20 @@ async fn pm_start_in_progress_holds_the_last_slot_and_an_ended_run_gives_it_back
         while fx.af_start_lines().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let result = fx.approve(&beta_path, beta_body).await;
+        let beta_approval = fx.approve(&beta_path, beta_body);
+        tokio::pin!(beta_approval);
+        let result = loop {
+            tokio::select! {
+                result = &mut beta_approval => break result,
+                () = tokio::time::sleep(Duration::from_millis(20)) => {
+                    if fx.af_start_lines().len() > 1 {
+                        let _ = fs::remove_file(fx.sub("hold-start"));
+                    }
+                }
+            }
+        };
         let starts = fx.af_start_lines().len();
-        fs::remove_file(fx.sub("hold-start")).expect("release the start");
+        let _ = fs::remove_file(fx.sub("hold-start"));
         (result, starts)
     };
     let (alpha_result, (beta_result, starts)) =
