@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
-use af_desk_db::DeskDb;
+use af_desk_db::{DeskDb, InboxItemRecord};
 use bytes::{Buf, Bytes};
 use futures_util::{FutureExt, StreamExt};
 use http::header::{
@@ -173,6 +173,7 @@ pub struct ServerState {
     pub skills_sync: Option<Arc<af_skills_sync::SkillsSync>>,
     pub af_attach: Option<Arc<AfAttachSupervisor>>,
     pub af_projector: Option<Arc<AfProjector>>,
+    pr_notices: watch::Sender<Vec<InboxItemRecord>>,
     pub(crate) af_cli_probe: Arc<AfCliCapabilityProbe>,
     pub factory_supervisor: Option<Arc<FactorySupervisor>>,
     pub power_gate: Arc<crate::power_gate::PowerGate>,
@@ -203,6 +204,7 @@ impl ServerState {
         Arc::new(AfAttachRead::new(
             self.af_attach.clone(),
             self.data_dir.clone(),
+            self.pr_notices.subscribe(),
         ))
     }
 
@@ -408,6 +410,7 @@ impl ServerState {
                 dir.clone(),
                 db,
                 Arc::clone(&self.batch4_state),
+                self.pr_notices.subscribe(),
                 self.shutdown_tx.subscribe(),
             );
         }
@@ -1098,6 +1101,7 @@ impl ServerState {
             skills_sync,
             af_attach: None,
             af_projector,
+            pr_notices: watch::Sender::new(Vec::new()),
             af_cli_probe,
             factory_supervisor: None,
             power_gate,
@@ -1119,9 +1123,13 @@ impl ServerState {
             projector.start();
         }
         if let (Some(projector), Some(dir)) = (&state.af_projector, &state.data_dir) {
-            let credential = state.publish_credential.clone();
             spawn_pr_observer(
-                PrObserver::new(dir.clone(), GhCli::new(), credential),
+                PrObserver::new(
+                    dir.clone(),
+                    GhCli::new(),
+                    state.publish_credential.clone(),
+                    state.pr_notices.clone(),
+                ),
                 Arc::clone(projector),
                 state.host_state.mode_handle(),
                 state.shutdown_tx.subscribe(),

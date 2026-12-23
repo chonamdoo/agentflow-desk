@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use af_desk_db::DeskDb;
+use af_desk_db::{DeskDb, InboxItemRecord};
 use af_desk_server::factory::github_gh::GhCli;
 use af_desk_server::factory::ports::RepoRef;
 use af_desk_server::features::af_cli::pr_observer::PrObserver;
@@ -16,6 +16,7 @@ use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 
 struct ChildGuard(Option<Child>);
 
@@ -90,6 +91,9 @@ fn spawn_test_server_with_env(
     .env("AFDESK_HOME", root)
     .env("AF_DESK_HOME", root)
     .env("HOME", &home_dir)
+    .env_remove("AF_BIN")
+    .env_remove("AGENT_FLOW_STATE_ROOT")
+    .env_remove("AFDESK_B_OFF")
     .envs(extra_env.iter().copied())
     .stdout(Stdio::piped())
     .stderr(Stdio::inherit());
@@ -1471,6 +1475,7 @@ async fn server_restart_marks_orphan_automation_runs_without_turns_failed_with_r
 }
 
 const DONE_SHA: &str = "1234567890abcdef1234567890abcdef12345678";
+const OTHER_SHA_WITH_429: &str = "a429f0deadbeef11112222333344445555666677";
 
 struct ObservedPrs {
     root: PathBuf,
@@ -1504,7 +1509,11 @@ case "$1 $2" in
   "api user") echo '{{"login":"octocat"}}' ;;
   "issue list") echo '[]' ;;
   "pr list") printf '['; cat "{dir}/github/104.json"; printf ']' ;;
-  "pr view") cat "{dir}/github/$3.json" ;;
+  "pr view")
+    [ -f "{dir}/slow" ] && sleep 3
+    [ -f "{dir}/github/$3.json" ] || {{ echo "HTTP 502: bad gateway" >&2; exit 1; }}
+    cat "{dir}/github/$3.json"
+    ;;
   "pr merge")
     sed 's/"state":"OPEN"/"state":"MERGED"/' "{dir}/github/$3.json" > "{dir}/github/next"
     mv "{dir}/github/next" "{dir}/github/$3.json"
@@ -1539,7 +1548,8 @@ case "$1" in
       : > "{dir}/recorded/$3"
       printf '{{"run":"%s","observed":true}}\n' "$3"
     else
-      echo "af: sha_mismatch: merged head is not the run.done sha" >&2
+      head=$(sed -n 's/.*"headRefOid":"\([0-9a-f]*\)".*/\1/p' "{dir}/github/$number.json")
+      echo "af: sha_mismatch: merged head \"$head\" does not match run.done sha $sha" >&2
       exit 2
     fi
     ;;
@@ -1642,11 +1652,26 @@ esac
     }
 
     fn observer(&self) -> PrObserver {
-        PrObserver::new(
+        self.observer_with_notices().0
+    }
+
+    fn observer_with_notices(&self) -> (PrObserver, watch::Receiver<Vec<InboxItemRecord>>) {
+        let (notices, shown) = watch::channel(Vec::new());
+        let observer = PrObserver::new(
             self.data_dir.clone(),
             GhCli::with_bin(self.gh.clone()),
             None,
-        )
+            notices,
+        );
+        (observer, shown)
+    }
+
+    fn notice_id(number: u64, suffix: &str) -> String {
+        format!("af:af-demo:c{number}:{}:{suffix}", Self::run_id(number))
+    }
+
+    fn close_card_as_merged(&self, number: u64) {
+        fs::write(self.root.join("recorded").join(Self::run_id(number)), "").expect("record merge");
     }
 
     fn reads(&self) -> usize {
@@ -1851,8 +1876,8 @@ async fn github_limit_makes_the_observer_wait_and_then_record_the_merge() {
     );
 
     fs::remove_file(fx.root.join("limited")).expect("limit off");
-    assert!(observer.run_round(599_999, &stop).await.read.is_empty());
-    let resumed = observer.run_round(600_000, &stop).await;
+    assert!(observer.run_round(590_000, &stop).await.read.is_empty());
+    let resumed = observer.run_round(610_000, &stop).await;
     assert_eq!(resumed.recorded.len(), 2, "{resumed:?}");
     assert!(observer.run_round(660_000, &stop).await.read.is_empty());
     let _ = fs::remove_dir_all(&fx.root);
@@ -1862,7 +1887,7 @@ async fn github_limit_makes_the_observer_wait_and_then_record_the_merge() {
 async fn unreadable_or_refused_pr_waits_longer_each_time_without_holding_the_others() {
     let fx = ObservedPrs::new("observed-refused");
     fx.board(&[(1, "claude"), (2, "codex"), (3, "agy")]);
-    fx.github(1, "MERGED", LIVE_HEAD_SHA);
+    fx.github(1, "MERGED", OTHER_SHA_WITH_429);
     fx.github(3, "MERGED", DONE_SHA);
     let (_stop_tx, stop) = tokio::sync::watch::channel(false);
     let mut observer = fx.observer();
@@ -1872,14 +1897,15 @@ async fn unreadable_or_refused_pr_waits_longer_each_time_without_holding_the_oth
     assert_eq!(first.held.len(), 2, "{first:?}");
     assert_eq!(first.held[0].0, ObservedPrs::run_id(1));
     assert!(first.held[0].1.contains("sha_mismatch"), "{first:?}");
+    assert!(first.held[0].1.contains(OTHER_SHA_WITH_429), "{first:?}");
 
     for (at_ms, expected) in [
-        (29_999, 0),
-        (30_000, 2),
-        (89_999, 0),
-        (90_000, 2),
-        (209_999, 0),
-        (210_000, 2),
+        (20_000, 0),
+        (40_000, 2),
+        (90_000, 0),
+        (110_000, 2),
+        (220_000, 0),
+        (240_000, 2),
     ] {
         let report = observer.run_round(at_ms, &stop).await;
         assert_eq!(report.read.len(), expected, "at {at_ms}");
@@ -1887,7 +1913,226 @@ async fn unreadable_or_refused_pr_waits_longer_each_time_without_holding_the_oth
     }
 
     fx.github(1, "MERGED", DONE_SHA);
-    let recovered = observer.run_round(450_000, &stop).await;
+    let recovered = observer.run_round(490_000, &stop).await;
     assert_eq!(recovered.recorded, [ObservedPrs::run_id(1)]);
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+fn notice_ids(shown: &watch::Receiver<Vec<InboxItemRecord>>) -> Vec<String> {
+    shown.borrow().iter().map(|item| item.id.clone()).collect()
+}
+
+#[tokio::test]
+async fn a_wait_after_a_slow_read_starts_when_the_read_ended() {
+    let fx = ObservedPrs::new("observed-slow");
+    fx.board(&[(1, "claude")]);
+    fs::write(fx.root.join("slow"), "").expect("slow on");
+    let (_stop_tx, stop) = watch::channel(false);
+    let mut observer = fx.observer();
+    assert_eq!(observer.run_round(0, &stop).await.held.len(), 1);
+    assert!(observer.run_round(31_000, &stop).await.read.is_empty());
+    assert_eq!(observer.run_round(60_000, &stop).await.read.len(), 1);
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+#[tokio::test]
+async fn unreadable_pr_is_shown_after_ten_minutes_until_it_is_read_again() {
+    let fx = ObservedPrs::new("observed-unreachable");
+    fx.board(&[(1, "claude"), (2, "never-seen-provider")]);
+    fx.github(2, "OPEN", DONE_SHA);
+    let (_stop_tx, stop) = watch::channel(false);
+    let (mut observer, shown) = fx.observer_with_notices();
+    for at_ms in [0, 590_000] {
+        observer.run_round(at_ms, &stop).await;
+        assert!(notice_ids(&shown).is_empty(), "at {at_ms}");
+    }
+    observer.run_round(620_000, &stop).await;
+    let id = ObservedPrs::notice_id(1, "pr_unreachable");
+    assert_eq!(notice_ids(&shown), [id]);
+    let item = shown.borrow()[0].clone();
+    assert!(item.title.contains("10분 넘게 못 읽었어요"), "{item:?}");
+    let body = item.body.clone().unwrap_or_default();
+    assert!(body.contains("HTTP 502: bad gateway"), "{body}");
+
+    let (mut restarted, shown_after_restart) = fx.observer_with_notices();
+    restarted.run_round(620_000, &stop).await;
+    assert!(notice_ids(&shown_after_restart).is_empty(), "counts again");
+    restarted.run_round(1_240_000, &stop).await;
+    assert_eq!(notice_ids(&shown_after_restart).len(), 1);
+
+    fx.github(1, "OPEN", DONE_SHA);
+    observer.run_round(1_240_000, &stop).await;
+    assert!(notice_ids(&shown).is_empty(), "the next read clears it");
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+#[tokio::test]
+async fn waiting_for_the_github_limit_does_not_count_as_unreadable() {
+    let fx = ObservedPrs::new("observed-limited-unread");
+    fx.board(&[(1, "claude")]);
+    let (_stop_tx, stop) = watch::channel(false);
+    let (mut observer, shown) = fx.observer_with_notices();
+    observer.run_round(0, &stop).await;
+    fs::write(fx.root.join("limited"), "").expect("limit on");
+    observer.run_round(60_000, &stop).await;
+    fs::remove_file(fx.root.join("limited")).expect("limit off");
+    for at_ms in [300_000, 700_000, 1_100_000] {
+        observer.run_round(at_ms, &stop).await;
+        assert!(notice_ids(&shown).is_empty(), "at {at_ms}");
+    }
+    observer.run_round(1_300_000, &stop).await;
+    assert_eq!(
+        notice_ids(&shown),
+        [ObservedPrs::notice_id(1, "pr_unreachable")]
+    );
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+#[tokio::test]
+async fn mismatch_stays_while_the_board_cannot_be_read_and_leaves_with_the_card() {
+    let fx = ObservedPrs::new("observed-mismatch");
+    let board = [(1, "claude"), (2, "codex")];
+    fx.board(&board);
+    fx.github(1, "MERGED", OTHER_SHA_WITH_429);
+    fx.github(2, "OPEN", DONE_SHA);
+    let (_stop_tx, stop) = watch::channel(false);
+    let id = ObservedPrs::notice_id(1, "merge_mismatch");
+    let (mut observer, shown) = fx.observer_with_notices();
+    observer.run_round(0, &stop).await;
+    assert_eq!(notice_ids(&shown), [id.clone()]);
+
+    let unreadable = json!({ "projects": [
+        { "id": "af-demo", "path": fx.repo, "error": "locked" }
+    ]});
+    fs::write(fx.root.join("board.json"), unreadable.to_string()).expect("unreadable board");
+    observer.run_round(60_000, &stop).await;
+    assert_eq!(notice_ids(&shown), [id]);
+
+    fx.board(&board);
+    fx.close_card_as_merged(1);
+    observer.run_round(120_000, &stop).await;
+    assert!(notice_ids(&shown).is_empty());
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+type InboxSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+async fn open_inbox_socket(port: u16, token: &str) -> InboxSocket {
+    let (st, ticket) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/auth/ws-ticket",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ticket}");
+    let ticket = ticket["ticket"].as_str().expect("ticket");
+    let url = format!("ws://127.0.0.1:{port}/ws?ticket={ticket}");
+    let (socket, _) = tokio_tungstenite::connect_async(url).await.expect("ws");
+    socket
+}
+
+fn inbox_item<'a>(items: &'a Value, id: &str) -> Option<&'a Value> {
+    items.as_array()?.iter().find(|item| item["id"] == id)
+}
+
+async fn wait_for_inbox_frame(socket: &mut InboxSocket, id: &str, shown: bool) {
+    use futures_util::StreamExt;
+    let wait = async {
+        loop {
+            let message = socket.next().await.expect("ws open").expect("ws message");
+            let tokio_tungstenite::tungstenite::Message::Text(text) = message else {
+                continue;
+            };
+            let frame: Value = serde_json::from_str(text.as_str()).expect("frame");
+            if frame["type"] == "inbox" && inbox_item(&frame["items"], id).is_some() == shown {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+        .await
+        .unwrap_or_else(|_| panic!("no inbox frame with {id} shown={shown}"));
+}
+
+#[tokio::test]
+async fn merged_commit_mismatch_reaches_the_inbox_and_returns_after_a_restart() {
+    let fx = ObservedPrs::new("observed-inbox");
+    fx.board(&[(105, "codex")]);
+    fx.github(105, "OPEN", DONE_SHA);
+    let token = "test-gh-token-0123456789abcdef0123456789";
+    let env = [("AFDESK_TEST_PR_OBSERVER_SECS", "1")];
+    let id = ObservedPrs::notice_id(105, "merge_mismatch");
+    let (port, _, server) = spawn_test_server_with_env(&fx.root, &fx.gh, token, &env);
+    let mut socket = open_inbox_socket(port, token).await;
+    wait_until("the open PR to be read", || fx.reads() > 0).await;
+    let (_, before) = http_req(port, token, Method::GET, "/api/inbox", None).await;
+    assert!(inbox_item(&before, &id).is_none(), "{before}");
+
+    fx.github(105, "MERGED", OTHER_SHA_WITH_429);
+    wait_for_inbox_frame(&mut socket, &id, true).await;
+    let (_, inbox) = http_req(port, token, Method::GET, "/api/inbox", None).await;
+    let item = inbox_item(&inbox, &id).expect("mismatch item");
+    let run = ObservedPrs::run_id(105);
+    let url = "https://github.com/acme/demo/pull/105";
+    for (field, expected) in [
+        ("kind", json!("run_failed")),
+        ("notify", json!("failure")),
+        ("priority", json!("high")),
+        ("status", json!("open")),
+        ("projectId", json!("af-demo")),
+        (
+            "title",
+            json!("병합된 커밋이 검사한 커밋과 달라요: PR #105"),
+        ),
+        (
+            "pr",
+            json!({ "number": 105, "url": url, "state": "merged" }),
+        ),
+    ] {
+        assert_eq!(item[field], expected, "{field}");
+    }
+    let af = &item["resolution"]["af"];
+    assert_eq!(af["cardKey"], "c105");
+    assert_eq!(af["run"], run.as_str());
+    assert_eq!(af["pr"], json!({ "number": 105, "url": url }));
+    let reason = af["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains(OTHER_SHA_WITH_429), "{reason}");
+    assert!(reason.contains(DONE_SHA), "{reason}");
+
+    let elsewhere = "/api/inbox?projectId=another-project";
+    let (_, other) = http_req(port, token, Method::GET, elsewhere, None).await;
+    assert!(inbox_item(&other, &id).is_none(), "{other}");
+    let (st, refused) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/inbox/{id}/resolve"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "af_inbox_read_only");
+    assert_eq!(board_run_state(port, token, 105).await, "PR_OPEN");
+    drop(socket);
+    drop(server);
+
+    let (port, _, server) = spawn_test_server_with_env(&fx.root, &fx.gh, token, &env);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (_, inbox) = http_req(port, token, Method::GET, "/api/inbox", None).await;
+        if inbox_item(&inbox, &id).is_some() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{inbox}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let mut socket = open_inbox_socket(port, token).await;
+    fx.close_card_as_merged(105);
+    wait_for_inbox_frame(&mut socket, &id, false).await;
+    let (_, after) = http_req(port, token, Method::GET, "/api/inbox", None).await;
+    assert!(inbox_item(&after, &id).is_none(), "{after}");
+    drop(server);
     let _ = fs::remove_dir_all(&fx.root);
 }
