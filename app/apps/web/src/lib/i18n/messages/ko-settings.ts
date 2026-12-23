@@ -48,6 +48,32 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.nav.codeReview": "코드 리뷰",
   "settings.nav.github": "GitHub",
   "settings.nav.voice": "음성",
+  "models.title": "모델 목록",
+  "models.desc":
+    "여기서 끈 모델은 선택 목록에서만 숨겨요. 이미 그 모델을 쓰는 대화와 예약은 그대로 써요.",
+  "models.shown": "{total}개 중 {shown}개 표시",
+  "models.none": "불러온 모델이 없어요. 다시 불러오기를 눌러 보세요.",
+  "models.show": "선택 목록에 {name} 보이기",
+  "models.refresh": "다시 불러오기",
+  "models.refreshNamed": "{name} 모델 다시 불러오기",
+  "models.refreshAll": "모든 모델 다시 불러오기",
+  "models.refreshing": "불러오는 중…",
+  "models.refreshed": "{name} 모델 목록을 다시 불러왔어요.",
+  "models.refreshFailed": "{name} 모델 목록을 다시 불러오지 못했어요",
+  "models.customTitle": "직접 추가한 모델",
+  "models.customDesc":
+    "목록에 아직 없는 모델을 ID로 추가해요. ID를 그대로 보내요. 없는 모델이면 답변이 오류로 끝나요. 생각하는 정도는 기본 모델을 따라요.",
+  "models.customCount": "{count}개 추가함",
+  "models.customNone": "추가한 모델이 없어요.",
+  "models.customId": "모델 ID",
+  "models.customIdFor": "{name} 모델 ID",
+  "models.customLabel": "보일 이름(선택)",
+  "models.customLabelFor": "{name} 모델의 보일 이름",
+  "models.customAdd": "추가",
+  "models.customRemove": "{name} 빼기",
+  "models.customNoId": "모델 ID를 입력하세요",
+  "models.customDuplicate": "{id}은(는) 이미 추가했어요",
+  "models.customListed": "{id}은(는) {name} 목록에 이미 있어요",
   "settings.providers.mediaModels": "이미지와 보조 모델",
   "settings.providers.mediaModelsHelp": "생성 및 요약에 사용할 모델",
   "settings.providers.modelSettings": "모델 설정",
@@ -111,7 +137,30 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     '직접 시작한 세션의 PR에서 체크 실패, 신뢰된 리뷰어의 수정 요청, 병합 충돌이 생기면 확인 탭에 항목을 만들고 "세션의 PR에 수정이 필요할 때" 이벤트로 설정한 자동화를 실행합니다. 커밋당 1회, PR당 최대 3회입니다. 세션에는 메시지를 직접 보내지 않습니다.',
   "settings.general.autoRetry": "일시적 실패 후 자동 재시도",
   "settings.general.autoRetryHelp":
-    "API 과부하나 연결 끊김으로 턴이 실패하면 20초, 90초, 5분 뒤에 자동으로 이어갑니다. 사용량 한도에 도달하면 초기화 후 이어갑니다. 모든 에이전트 세션에 적용됩니다.",
+    "API 과부하나 연결 끊김으로 턴이 실패하면 20초, 90초, 5분 뒤에 자동으로 이어갑니다. 사용 한도가 차면, AgentFlow를 켜 둔 동안 한도가 풀린 뒤 그때 대화에 정해진 계정으로 이어갑니다. 풀리는 시각을 모르거나 이미 멈춘 대화에는 적용되지 않습니다. 모든 에이전트 세션에 적용됩니다.",
+  "settings.compaction.threshold": "자동 압축 기준",
+  "settings.compaction.thresholdHelp": "문맥을 {percent}%까지 쓰면 자동으로 압축해요.",
+  "settings.compaction.thresholdDelegated": "지금은 프로바이더의 기본 압축 기준을 따라요.",
+  "settings.compaction.thresholdInput": "전역 자동 압축 임계값(%)",
+  "settings.compaction.apply": "적용",
+  "settings.compaction.reset": "해제",
+  "settings.compaction.idle": "쉬는 대화 미리 압축",
+  "settings.compaction.idleHelp":
+    "1시간 넘게 쉰 긴 대화에 다시 말하면 전체 대신 요약과 최근 대화만 보내요. AI가 읽어 둔 파일은 다시 읽어야 할 수 있어요. 지금은 1시간 캐시를 쓴 Claude 대화에만 적용돼요.",
+  "settings.compaction.idleMin": "압축할 대화",
+  "settings.compaction.idleMinHelp": "이보다 적게 찬 대화는 그대로 둬요.",
+  "settings.compaction.idleMinInput": "압축할 대화의 최소 사용량(40~90%)",
+  "settings.skills.title": "스킬",
+  "settings.skills.desc": "대화에 무엇을 저절로 넣을지 정해요. 다음 답변부터 적용돼요.",
+  "settings.skills.autoLoad": "맞는 스킬 자동으로 넣기",
+  "settings.skills.autoLoadHelp": "요청에 맞는 스킬을 골라 넣어요. 끄면 직접 부른 스킬만 써요.",
+  "settings.skills.pinnedNote": "봇에 고정한 스킬은 이 설정과 상관없이 써요.",
+  "settings.workflow.minApprovals": "필요한 승인",
+  "settings.workflow.minApprovalsCount": "{count}명",
+  "settings.workflow.minApprovalsHelp":
+    "서로 다른 리뷰어가 이만큼 승인해야 다음으로 가요. 리뷰어를 한 명만 두기로 한 프로젝트는 1명이에요.",
+  "settings.workflow.minApprovalsMany":
+    "서로 다른 회사의 리뷰어가 {count}명 있어야 해요. 같은 회사의 모델은 여러 개여도 한 명이에요. 부족하면 리뷰 단계에서 멈춰요.",
   "settings.general.backgroundTitle": "백그라운드 작업",
   "settings.general.automations": "자동화",
   "settings.general.automationsHelp":
@@ -136,15 +185,24 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.responseStyle.desc":
     "Claude · Codex · Antigravity에 공통 적용할 답변 말투를 선택합니다. 공통 지침(INSTRUCTIONS.md)과 함께 동작합니다.",
   "settings.responseStyle.presetLabel": "말투 프리셋",
+  "settings.responseStyle.inUse": "지금 이 말투를 쓰고 있어요.",
+  "settings.responseStyle.exampleLabel": "이렇게 답해요",
+  "settings.responseStyle.exampleHelp": "미리 적어 둔 예문이에요. 실제 답변은 조금씩 달라요.",
   "settings.responseStyle.preset.default.label": "쉬운 설명 · 간결체",
   "settings.responseStyle.preset.default.desc":
     "기본 · 쉬운 말(ELI5)과 간결한 문장(ASD-STE100)으로 답변합니다.",
+  "settings.responseStyle.preset.default.example":
+    "신청 화면에 모집 기간을 넣었어요. 검사 4개도 모두 통과했어요.",
   "settings.responseStyle.preset.concise.label": "실용 · 핵심형",
   "settings.responseStyle.preset.concise.desc":
     "결론·근거·다음 행동만 군더더기 없이 짧게 답변합니다.",
+  "settings.responseStyle.preset.concise.example":
+    "신청 화면에 모집 기간을 추가했습니다. 검사 4개를 통과했습니다.",
   "settings.responseStyle.preset.friendly.label": "친근 · 협업형",
   "settings.responseStyle.preset.friendly.desc":
     "부드럽고 협력적인 말투로 맥락과 선택지를 함께 안내합니다.",
+  "settings.responseStyle.preset.friendly.example":
+    "신청 화면 위쪽에 모집 기간을 넣었어요. 마감일이 지나면 신청 버튼을 끄고 이유를 보여 줘요. 검사 4개를 모두 통과했어요. 이어서 안내 글도 고칠까요?",
   "settings.responseStyle.preset.custom.label": "직접 입력",
   "settings.responseStyle.preset.custom.desc":
     "직접 적은 말투 규칙을 Claude · Codex · Antigravity에 공통 적용합니다.",
@@ -391,8 +449,12 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.voice.browserUnavailableBefore": "이 환경에서는 음성 인식을 사용할 수 없습니다.",
   "settings.voice.browserUnavailableAction": "로컬 (Whisper) 사용",
   "settings.voice.browserUnavailableAfter": "하거나 클라우드 엔진을 선택하세요.",
+  "settings.voice.browserUnavailableSetup":
+    "클라우드 엔진을 선택하세요. 로컬 (Whisper)은 준비가 필요하고, 고르면 준비 방법이 보여요.",
   "settings.voice.localHelp":
     "AgentFlow 서버를 통해 이 컴퓨터에서 Whisper를 실행하며 오디오가 외부로 전송되지 않습니다.",
+  "settings.voice.localSetup":
+    "아직 쓸 수 없어요. whisper-cli를 설치하고, 그 실행 파일의 위치와 SHA-256을 환경 변수 두 개로 알려 준 뒤 AgentFlow를 다시 켜 주세요. 변수 이름과 순서는 README의 ‘이 컴퓨터에서 음성을 글로 바꾸기’에 있어요.",
   "settings.voice.cloudHelp":
     "말을 잠시 멈출 때마다 AgentFlow 서버를 통해 구절을 변환하여 말하는 동안 텍스트가 표시됩니다.",
   "settings.voice.addKeyHelp": "이 엔진을 사용하려면 아래에 {provider} 키를 추가하세요.",
@@ -462,8 +524,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.allowOffHelp": "AgentFlow가 이 컴퓨터(127.0.0.1)에서만 응답합니다.",
   "settings.network.allowNeedPassword": "먼저 아래에서 비밀번호를 설정하세요.",
   "settings.network.password": "비밀번호",
-  "settings.network.passwordSetHelp":
-    "{ago}에 설정됨. 스마트폰·태블릿은 한 번만 로그인하면 됩니다.",
+  "settings.network.passwordSetHelp": "{ago} 설정됨. 스마트폰·태블릿은 한 번만 로그인하면 됩니다.",
   "settings.network.passwordUnsetHelp":
     "스마트폰·태블릿은 한 번만 로그인하면 됩니다. AgentFlow는 해시된 사본만 저장합니다.",
   "settings.network.addresses": "접속 주소",
@@ -518,7 +579,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.tsNotConnectedBadge": "연결 안 됨",
   "settings.network.tsPairDevice": "모바일 기기 페어링",
   "settings.network.tsPairDeviceHelp":
-    "2분 안에 AgentFlow Mobile에서 QR 코드를 스캔하세요. 각 코드는 한 번만 사용할 수 있습니다.",
+    "휴대폰의 AgentFlow Mobile에서 QR 코드를 읽으세요. 5분 동안 한 번만 쓸 수 있어요.",
   "settings.network.tsScopeAria": "페어링 접근 권한",
   "settings.network.tsScopeStandard": "표준 접근",
   "settings.network.tsScopeReadonly": "읽기 전용",
@@ -529,15 +590,45 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.tsCopyUriToast": "페어링 URI가 복사되었습니다",
   "settings.network.tsCopyMobileLink": "모바일 링크 복사",
   "settings.network.tsCopyMobileLinkToast": "모바일 딥링크가 복사되었습니다",
+  "settings.network.tsExpiresAt": "{time}까지 한 번만 쓸 수 있어요.",
+  "settings.network.tsExpired": "이 QR 코드는 이제 쓸 수 없어요.",
+  "settings.network.tsRenew": "새로 만들기",
+  "settings.network.tsRecheck": "다시 확인",
   "settings.network.tsHide": "숨기기",
   "settings.network.tsPairedDevices": "페어링된 모바일 기기 ({count})",
   "settings.network.tsNoPairedDevices": "페어링된 모바일 기기가 없습니다.",
   "settings.network.tsDeviceMeta": "Tailscale · 최근 접속 {seen} · 페어링 {paired}",
+  "settings.qaNodes.title": "기기 시험용 컴퓨터",
+  "settings.qaNodes.desc":
+    "휴대폰 앱 시험을 대신 돌리는 컴퓨터예요. 연결을 끊으면 새 시험을 맡기지 않아요. 다시 쓰려면 새 연결 명령을 만드세요.",
+  "settings.qaNodes.commandHelp":
+    "시험을 대신 돌릴 컴퓨터에서 실행할 명령을 만들어요. 그 컴퓨터에 qa-node와 app-qa 프로그램이 먼저 있어야 해요. 5분 동안 한 번만 쓸 수 있어요.",
+  "settings.qaNodes.projects": "시험을 맡길 프로젝트",
+  "settings.qaNodes.projectsHelp":
+    "고른 프로젝트의 시험만 맡겨요. 나중에 프로젝트를 더하려면 연결을 끊고 새 명령을 만드세요.",
+  "settings.qaNodes.projectsRequired": "프로젝트를 하나 이상 골라야 명령을 만들 수 있어요.",
+  "settings.qaNodes.projectsNone": "프로젝트가 없어요. 프로젝트를 먼저 추가하세요.",
+  "settings.qaNodes.othersAbove":
+    "위에 보이는 기기만 연결되어 있어요. 아래 단추를 누르면 모두 로그아웃돼요.",
+  "settings.qaNodes.makeCommand": "연결 명령 만들기",
+  "settings.qaNodes.commandToast": "연결 명령을 만들었어요. 5분 동안 쓸 수 있어요",
+  "settings.qaNodes.commandError": "연결 명령을 만들지 못했어요",
+  "settings.qaNodes.commandHeading": "시험용 컴퓨터에서 실행하고 켜 두세요",
+  "settings.qaNodes.commandExpired": "이 연결 명령은 이제 쓸 수 없어요.",
+  "settings.qaNodes.copyCommand": "명령 복사",
+  "settings.qaNodes.commandCopied": "연결 명령을 복사했어요",
+  "settings.qaNodes.count": "연결된 컴퓨터 {count}",
+  "settings.qaNodes.seen": "마지막 연결 {seen}",
+  "settings.qaNodes.disconnect": "연결 끊기",
+  "settings.qaNodes.disconnectNamed": "{name} 연결 끊기",
+  "settings.qaNodes.done": "{name} 연결을 끊었어요.",
+  "settings.qaNodes.error": "연결을 끊지 못했어요",
+  "settings.qaNodes.stillConnected": "컴퓨터가 아직 연결되어 있어요. 다시 시도해 주세요.",
   "settings.network.tsRevoke": "해제",
   "settings.network.tsOnToast": "Tailscale 모바일 페어링이 켜졌습니다",
   "settings.network.tsOffToast": "Tailscale 모바일 페어링이 꺼졌습니다",
   "settings.network.tsChangeError": "Tailscale 모바일 설정을 변경하지 못했습니다",
-  "settings.network.tsQrToast": "페어링 QR이 생성되었습니다 (2분간 유효)",
+  "settings.network.tsQrToast": "페어링 QR을 만들었어요. 5분 동안 쓸 수 있어요",
   "settings.network.tsQrError": "페어링 QR을 생성하지 못했습니다",
   "settings.network.tsState.disabled": "꺼짐",
   "settings.network.tsState.checking": "확인 중…",

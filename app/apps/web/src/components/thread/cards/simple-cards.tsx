@@ -34,6 +34,7 @@ import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { useSetupFixStore } from "@/stores/setup-fix";
 import { Markdown } from "../markdown";
+import { UsageLimitCard } from "./usage-limit-card";
 
 /** A proposed plan, clipped when long, with copy and expand. */
 export function PlanCard({ item }: { item: ItemOf<"plan"> }) {
@@ -390,6 +391,16 @@ export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
         item={item}
         sessionId={sessionId}
         retryTurnId={retryTurnId}
+      />
+    );
+  }
+  if (item.error.code === "usage_limit_reached") {
+    return (
+      <UsageLimitCard
+        item={item}
+        sessionId={sessionId}
+        latestTurnId={retryTurnId}
+        retry={{ pending: retry.isPending, run: handleRetry }}
       />
     );
   }

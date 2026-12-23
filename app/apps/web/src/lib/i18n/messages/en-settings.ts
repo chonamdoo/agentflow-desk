@@ -46,6 +46,32 @@ export const enSettings = {
   "settings.nav.codeReview": "Code review",
   "settings.nav.github": "GitHub",
   "settings.nav.voice": "Voice",
+  "models.title": "Models in the picker",
+  "models.desc":
+    "Models you turn off are only hidden from the picker. Chats and schedules that already use one keep it.",
+  "models.shown": "{shown} of {total} shown",
+  "models.none": "No models loaded. Refresh to ask again.",
+  "models.show": "Show {name} in the picker",
+  "models.refresh": "Refresh",
+  "models.refreshNamed": "Refresh {name}'s models",
+  "models.refreshAll": "Refresh every provider's models",
+  "models.refreshing": "Refreshing models…",
+  "models.refreshed": "Refreshed {name}'s models.",
+  "models.refreshFailed": "Couldn't refresh {name}'s models",
+  "models.customTitle": "Custom models",
+  "models.customDesc":
+    "Add the id of a model the list doesn't show yet. It is sent as is; if the provider doesn't know it, the turn fails with its error. Effort levels follow the default model.",
+  "models.customCount": "{count} custom",
+  "models.customNone": "None yet",
+  "models.customId": "Model id",
+  "models.customIdFor": "{name} custom model id",
+  "models.customLabel": "Label (optional)",
+  "models.customLabelFor": "{name} custom model label",
+  "models.customAdd": "Add",
+  "models.customRemove": "Remove {name}",
+  "models.customNoId": "Enter a model id",
+  "models.customDuplicate": "{id} is already a custom model",
+  "models.customListed": "{name} already lists {id}",
   "settings.providers.mediaModels": "Image and utility models",
   "settings.providers.mediaModelsHelp": "Models for image generation and summaries",
   "settings.providers.modelSettings": "Model settings",
@@ -108,7 +134,33 @@ export const enSettings = {
     'When checks fail, a trusted reviewer requests changes or a merge conflict appears on a pull request from a session you started, adds an inbox item and triggers automations set to "A session\'s pull request needs a fix". Once per commit, up to three times per pull request. The session itself gets no message.',
   "settings.general.autoRetry": "Retry after passing failures",
   "settings.general.autoRetryHelp":
-    "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets. Applies to every agent session.",
+    "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets, on the account the conversation uses at that time, as long as AgentFlow keeps running. Conversations that already stopped, or whose reset time is unknown, are not resumed. Applies to every agent session.",
+  "settings.compaction.threshold": "Auto-compact threshold",
+  "settings.compaction.thresholdHelp":
+    "Compacts automatically when the context reaches {percent}%.",
+  "settings.compaction.thresholdDelegated":
+    "Currently follows each provider's default compaction threshold.",
+  "settings.compaction.thresholdInput": "Global auto-compact threshold (%)",
+  "settings.compaction.apply": "Apply",
+  "settings.compaction.reset": "Reset",
+  "settings.compaction.idle": "Compact idle conversations early",
+  "settings.compaction.idleHelp":
+    "When you return to a long conversation after more than an hour, only a summary and the recent messages are sent instead of everything. The AI may need to read files again. Currently applies only to Claude conversations that used a one-hour cache.",
+  "settings.compaction.idleMin": "Conversations to compact",
+  "settings.compaction.idleMinHelp": "Conversations less full than this stay as they are.",
+  "settings.compaction.idleMinInput": "Minimum usage of conversations to compact (40–90%)",
+  "settings.skills.title": "Skills",
+  "settings.skills.desc": "Choose what is added to a chat by itself. Applies from the next answer.",
+  "settings.skills.autoLoad": "Add matching skills automatically",
+  "settings.skills.autoLoadHelp":
+    "Picks skills that fit your request. When off, only skills you call yourself are used.",
+  "settings.skills.pinnedNote": "Skills pinned to a bot are used regardless of this setting.",
+  "settings.workflow.minApprovals": "Required approvals",
+  "settings.workflow.minApprovalsCount": "{count} reviewers",
+  "settings.workflow.minApprovalsHelp":
+    "This many different reviewers must approve before moving on. A project set to a single reviewer needs one.",
+  "settings.workflow.minApprovalsMany":
+    "You need reviewers from {count} different providers. Several models from one provider count as one. With fewer, the review step stops.",
   "settings.general.backgroundTitle": "Background work",
   "settings.general.automations": "Automations",
   "settings.general.automationsHelp":
@@ -133,15 +185,24 @@ export const enSettings = {
   "settings.responseStyle.desc":
     "Choose the shared response tone applied across Claude · Codex · Antigravity alongside common instructions (INSTRUCTIONS.md).",
   "settings.responseStyle.presetLabel": "Style preset",
+  "settings.responseStyle.inUse": "This is the style in use.",
+  "settings.responseStyle.exampleLabel": "Sounds like this",
+  "settings.responseStyle.exampleHelp": "A written example. Real answers will vary.",
   "settings.responseStyle.preset.default.label": "Plain & concise",
   "settings.responseStyle.preset.default.desc":
     "Default · Explains clearly in plain language (ELI5) with short sentences (ASD-STE100).",
+  "settings.responseStyle.preset.default.example":
+    "The sign-up page now shows the application period. All 4 checks passed.",
   "settings.responseStyle.preset.concise.label": "Practical & brief",
   "settings.responseStyle.preset.concise.desc":
     "Answers briefly with only the conclusion, evidence, and next action.",
+  "settings.responseStyle.preset.concise.example":
+    "Added the application period to the sign-up page. 4 checks passed.",
   "settings.responseStyle.preset.friendly.label": "Friendly & collaborative",
   "settings.responseStyle.preset.friendly.desc":
     "Uses a warm, collaborative tone that explains context and options together.",
+  "settings.responseStyle.preset.friendly.example":
+    "The application period is now at the top of the sign-up page. After the deadline, the button turns off and says why. All 4 checks passed. Shall I update the notice next?",
   "settings.responseStyle.preset.custom.label": "Custom",
   "settings.responseStyle.preset.custom.desc":
     "Applies your custom tone rules across Claude · Codex · Antigravity.",
@@ -392,8 +453,12 @@ export const enSettings = {
   "settings.voice.browserUnavailableBefore": "Speech recognition isn't available here.",
   "settings.voice.browserUnavailableAction": "Use Local (Whisper)",
   "settings.voice.browserUnavailableAfter": ", which runs on this machine, or a cloud engine.",
+  "settings.voice.browserUnavailableSetup":
+    "Pick a cloud engine. Local (Whisper) needs setup first; select it to see how.",
   "settings.voice.localHelp":
     "Runs Whisper on this machine through the AgentFlow server; audio never leaves it.",
+  "settings.voice.localSetup":
+    "Not ready yet. Install whisper-cli, give its path and SHA-256 in two environment variables, then restart AgentFlow. The README section on local dictation has the names and steps.",
   "settings.voice.cloudHelp":
     "Transcribes each phrase through the AgentFlow server as you pause, so text appears while you speak.",
   "settings.voice.addKeyHelp": "Add the {provider} key below to use this engine.",
@@ -518,7 +583,7 @@ export const enSettings = {
   "settings.network.tsNotConnectedBadge": "Not connected",
   "settings.network.tsPairDevice": "Pair a mobile device",
   "settings.network.tsPairDeviceHelp":
-    "Scan the QR code in AgentFlow Mobile within 2 minutes. Each code can only be used once.",
+    "Scan the QR code in AgentFlow Mobile within 5 minutes. Each code can only be used once.",
   "settings.network.tsScopeAria": "Pairing access scope",
   "settings.network.tsScopeStandard": "Standard access",
   "settings.network.tsScopeReadonly": "Read-only",
@@ -529,15 +594,45 @@ export const enSettings = {
   "settings.network.tsCopyUriToast": "Pairing URI copied",
   "settings.network.tsCopyMobileLink": "Copy mobile link",
   "settings.network.tsCopyMobileLinkToast": "Mobile deep link copied",
+  "settings.network.tsExpiresAt": "Works once, until {time}.",
+  "settings.network.tsExpired": "This QR code no longer works.",
+  "settings.network.tsRenew": "Make a new one",
+  "settings.network.tsRecheck": "Check again",
   "settings.network.tsHide": "Hide",
   "settings.network.tsPairedDevices": "Paired mobile devices ({count})",
   "settings.network.tsNoPairedDevices": "No mobile devices paired.",
   "settings.network.tsDeviceMeta": "Tailscale · seen {seen} · paired {paired}",
+  "settings.qaNodes.title": "Device test computers",
+  "settings.qaNodes.desc":
+    "These computers run phone app tests for you. A disconnected computer gets no new tests. To use it again, make a new connect command.",
+  "settings.qaNodes.commandHelp":
+    "Makes a command to run on the computer that will do the testing. That computer needs the qa-node and app-qa programs first. It works once, for 5 minutes.",
+  "settings.qaNodes.projects": "Projects to test",
+  "settings.qaNodes.projectsHelp":
+    "It only gets tests for the projects you pick. To add one later, disconnect it and make a new command.",
+  "settings.qaNodes.projectsRequired": "Pick at least one project to make the command.",
+  "settings.qaNodes.projectsNone": "There are no projects yet. Add a project first.",
+  "settings.qaNodes.othersAbove":
+    "Only the devices shown above are connected. The button below signs all of them out.",
+  "settings.qaNodes.makeCommand": "Make a connect command",
+  "settings.qaNodes.commandToast": "Connect command made (valid for 5 minutes)",
+  "settings.qaNodes.commandError": "Could not make the connect command",
+  "settings.qaNodes.commandHeading": "Run this on the test computer and leave it running",
+  "settings.qaNodes.commandExpired": "This connect command no longer works.",
+  "settings.qaNodes.copyCommand": "Copy command",
+  "settings.qaNodes.commandCopied": "Connect command copied",
+  "settings.qaNodes.count": "Connected computers: {count}",
+  "settings.qaNodes.seen": "last connected {seen}",
+  "settings.qaNodes.disconnect": "Disconnect",
+  "settings.qaNodes.disconnectNamed": "Disconnect {name}",
+  "settings.qaNodes.done": "Disconnected {name}.",
+  "settings.qaNodes.error": "Not disconnected",
+  "settings.qaNodes.stillConnected": "The computer is still connected. Try again.",
   "settings.network.tsRevoke": "Revoke",
   "settings.network.tsOnToast": "Tailscale mobile pairing is on",
   "settings.network.tsOffToast": "Tailscale mobile pairing is off",
   "settings.network.tsChangeError": "Tailscale mobile not changed",
-  "settings.network.tsQrToast": "Pairing QR generated (valid for 2 minutes)",
+  "settings.network.tsQrToast": "Pairing QR generated (valid for 5 minutes)",
   "settings.network.tsQrError": "Could not generate pairing QR",
   "settings.network.tsState.disabled": "Off",
   "settings.network.tsState.checking": "Checking…",

@@ -1,4 +1,9 @@
-import type { AgentConfigProvider, AgentConfigScope, HookHandler } from "@codeden/contracts";
+import type {
+  AgentConfigProvider,
+  AgentConfigScope,
+  HookHandler,
+  SnapshotProviderDescriptor,
+} from "@codeden/contracts";
 
 export const SCOPE_LABELS: Record<AgentConfigScope, string> = {
   user: "User",
@@ -11,6 +16,14 @@ export const PROVIDER_LABELS: Record<AgentConfigProvider, string> = {
   codex: "Codex",
   agy: "AGY",
 };
+
+export function providerName(
+  providers: readonly SnapshotProviderDescriptor[],
+  id: string,
+  names: Readonly<Record<string, string>> = PROVIDER_LABELS,
+): string {
+  return names[id] ?? providers.find((p) => p.id === id)?.displayName ?? id;
+}
 
 export function hookSummary(h: HookHandler): string {
   const main = h.command ?? h.url ?? h.prompt;
