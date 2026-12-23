@@ -71,6 +71,17 @@ final class SessionArchiving {
 
     let action = WorkspaceAction()
     var prompt: Prompt?
+    var confirming = false
+    private(set) var reading: WorkspaceAction?
+    @ObservationIgnored private var returnsToConfirmation = false
+
+    var rereading: Bool { reading?.busy == true }
+
+    func promptDismissed() {
+        guard returnsToConfirmation else { return }
+        returnsToConfirmation = false
+        confirming = true
+    }
 
     func archive(
         _ session: ProjectSessionSummary,
@@ -80,6 +91,8 @@ final class SessionArchiving {
         success: @escaping @MainActor (_ outcome: SessionArchiveOutcome, _ tasksNote: String?) -> Void
     ) {
         let asked = prompt
+        reading = nil
+        returnsToConfirmation = false
         action.runResult(connection, operation: { client -> Step in
             if choice == nil, readsWorkTasks, let question = try await Self.question(about: session.id, client) {
                 return question
@@ -101,21 +114,27 @@ final class SessionArchiving {
         })
     }
 
-    func reread(
-        _ session: ProjectSessionSummary,
-        connection: ConnectionStore,
-        success: @escaping @MainActor (_ outcome: SessionArchiveOutcome, _ tasksNote: String?) -> Void
-    ) {
-        guard case .notStopped(let count, _)? = prompt?.question else {
-            archive(session, choice: nil, readsWorkTasks: true, connection: connection, success: success)
-            return
-        }
-        action.runResult(connection, operation: { client -> Step in
-            try await Self.notStopped(count, sessionId: session.id, client)
-        }, success: { [weak self] step in
-            if case .ask(let question, let failure) = step {
-                self?.prompt = Prompt(id: session.id, question: question, failure: failure)
+    func reread(_ session: ProjectSessionSummary, connection: ConnectionStore) {
+        guard !action.busy, !rereading, let question = prompt?.question else { return }
+        let read = WorkspaceAction()
+        reading = read
+        action.failure = nil
+        read.runResult(connection, operation: { client in
+            try await Self.unfinished(session.id, client)
+        }, success: { [weak self] found in
+            guard let self, self.reading === read, self.prompt != nil else { return }
+            self.reading = nil
+            if found.failure == nil, found.tasks.isEmpty {
+                self.returnsToConfirmation = true
+                self.prompt = nil
+                return
             }
+            let next: Prompt.Question = if case .notStopped(let count, _) = question {
+                .notStopped(count: count, tasks: found.tasks.filter { $0.status != .paused })
+            } else {
+                found.failure == nil ? .open(found.tasks) : .unread
+            }
+            self.prompt = Prompt(id: session.id, question: next, failure: found.failure)
         })
     }
 
@@ -151,6 +170,7 @@ struct ArchiveTasksSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     let prompt: SessionArchiving.Prompt
     let busy: Bool
+    var rereading = false
     let failure: String?
     let choose: (OpenTasksChoice) -> Void
     let reread: () -> Void
@@ -170,7 +190,7 @@ struct ArchiveTasksSheet: View {
                     .foregroundStyle(palette.fg2)
                 if let failure = prompt.failure {
                     WorkTasksUnavailable(failure: failure, reload: reread)
-                        .disabled(busy)
+                        .disabled(busy || rereading)
                 }
                 ForEach(prompt.tasks) { row($0, palette) }
                 if let failure { RefusalNoticeBanner(title: "보관하지 못했어요", detail: failure) }

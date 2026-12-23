@@ -288,7 +288,6 @@ struct SessionActions: View {
     @State private var archiving = SessionArchiving()
     @State private var title = ""
     @State private var renaming = false
-    @State private var confirming = false
     @State private var archiveNotice: String?
     @State private var archivedLocally = false
 
@@ -314,9 +313,9 @@ struct SessionActions: View {
                 if effectivelyArchived && session.isArchived {
                     Button("복원") { restore() }
                 } else if !effectivelyArchived {
-                    Button("보관") { confirming = true }
+                    Button("보관") { archiving.confirming = true }
                         .disabled(session.isActiveTurn)
-                        .alert("‘\(session.title)’ 대화를 보관할까요?", isPresented: $confirming) {
+                        .alert("‘\(session.title)’ 대화를 보관할까요?", isPresented: $archiving.confirming) {
                             Button("보관", role: .destructive) { archive(nil) }
                             Button("취소", role: .cancel) {}
                         } message: {
@@ -326,9 +325,9 @@ struct SessionActions: View {
             }
             .frame(minHeight: 44)
             .disabled(action.busy)
-            .sheet(item: $archiving.prompt) { prompt in
+            .sheet(item: $archiving.prompt, onDismiss: { archiving.promptDismissed() }) { prompt in
                 ArchiveTasksSheet(
-                    prompt: prompt, busy: action.busy, failure: action.failure,
+                    prompt: prompt, busy: action.busy, rereading: archiving.rereading, failure: action.failure,
                     choose: archive, reread: rereadTasks, close: { archiving.prompt = nil }
                 )
             }
@@ -357,10 +356,7 @@ struct SessionActions: View {
     }
 
     private func rereadTasks() {
-        archiving.reread(session, connection: connection) { outcome, tasksNote in
-            archivedLocally = true
-            finish(outcome, tasksNote: tasksNote)
-        }
+        archiving.reread(session, connection: connection)
     }
 
     private func finish(_ outcome: SessionArchiveOutcome, tasksNote: String?) {
