@@ -177,7 +177,7 @@ Within each, what waited longest goes first. **Reviews, fixes and rebases come b
 
 **The build queue's order:** a fix for a failing check on the default branch (and a revert) first, then the issues you and trusted authors filed, then the issues the scout filed. Within each, by priority, then oldest first. An item whose issue names files that an open factory pull request changes waits behind items that don't.
 
-**PRs open at most** (the open pull request, or work-in-progress, limit: 2 by default). With this many factory pull requests open, no new build starts and the scout files nothing; free agents go to reviews, fixes and rebases until one merges or closes. Builds that haven't opened their pull request yet count too. A fix for the default branch still starts. Pull requests of failed or escalated work, which wait for you, don't count.
+**PRs open at most** (the open pull request, or work-in-progress, limit: 2 by default). With this many factory pull requests open, no new build starts and the scout files nothing; free agents go to reviews, fixes and rebases until one merges or closes. Only work being verified or ready to merge counts. A build that is still running counts toward **Agents at once** instead. A fix for the default branch waits like any other build. Pull requests of failed or escalated work, which wait for you, don't count.
 
 **Auto-merges per day** (5) also limits builds: with auto-merge on, today's merges plus trusted work being built or verified stay under it.
 
@@ -258,7 +258,7 @@ The **Needs you** lane in the Factory view, and the header's **need you** count,
 
 Your **inbox** also gets: specs to approve, pull requests ready for you, escalations, a paused loop (except for the budget), a regression (and a revert that can't merge), and work that's **stuck**: still conflicting after its one rebuild, refused by GitHub three times, waiting on CI that can never run (GitHub Actions off, or no workflow), or at its **per-item spend cap**.
 
-**The factory handles by itself:** merge conflicts and rebases, pull requests behind the default branch, infrastructure failures, re-reviews after new commits, CI that never started, issues closed on GitHub, and changes that are too large (the PM's call).
+**The factory handles by itself:** merge conflicts and rebases, pull requests behind the default branch, infrastructure failures, re-reviews after new commits, CI that never started, and issues closed on GitHub.
 
 ## The two modes, side by side
 

@@ -311,6 +311,7 @@ function adaptFactoryItemResponse(raw: unknown): FactoryItemResponse {
   const data = isRecord(state.data) ? state.data : {};
   const previous = isRecord(data.previous) ? data.previous : {};
   const openPr = data.pr ?? previous.pr;
+  const run = data.run ?? previous.run;
   const pr = GitHubPrRef.safeParse(isRecord(openPr) ? { ...openPr, state: "open" } : null);
   const type = WorkType.safeParse(state.work_type);
   const spotCheck = SpotCheck.safeParse(state.spotCheck);
@@ -324,7 +325,7 @@ function adaptFactoryItemResponse(raw: unknown): FactoryItemResponse {
       acceptanceCriteria: [],
       type: type.success ? type.data : null,
       specApproval: adaptSpecApproval(state.specApproval, raw.updatedAt),
-      runId: typeof data.run === "string" ? data.run : null,
+      runId: typeof run === "string" ? run : null,
       spotCheck: spotCheck.success ? spotCheck.data : null,
       followUps: followUps.success ? followUps.data : [],
       pr: pr.success ? pr.data : null,

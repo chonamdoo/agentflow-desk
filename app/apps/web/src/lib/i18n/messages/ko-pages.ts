@@ -207,6 +207,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "차례가 되면 다시 승인을 물어요. 그때 계획 승인이 꺼져 있으면 바로 시작해요.",
   "factory.spec.startedWithout":
     "계획 승인이 꺼져 있어서 다시 묻지 않았어요. 요청한 내용은 전달되지 않은 채 에이전트가 시작했어요.",
+  "factory.spec.stoppedUnsent": "작업이 멈췄어요. 요청한 내용은 에이전트에게 전달되지 않았어요.",
   "factory.spec.changesPlaceholder": "무엇을 바꿔야 하나요?",
   "factory.spec.changesSaved":
     "요청은 저장됐어요. 아직 에이전트에게 자동으로 전달되지 않아요. 작업 상세에서 Retry를 누르면 다시 승인을 물어요. 그때 계획 승인이 꺼져 있으면 바로 시작해요.",
