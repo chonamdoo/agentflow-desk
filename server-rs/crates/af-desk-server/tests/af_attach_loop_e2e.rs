@@ -5805,19 +5805,22 @@ async fn tick_attach_running(attach: &Arc<AfAttachSupervisor>, run: &String) {
 
 impl AttachFixture {
     async fn start_card(&self, card: &str, provider: &str) {
-        self.request(
-            Method::POST,
-            "/api/af/start",
-            json!({
-                "project": self.af.state.display().to_string(),
-                "card": card,
-                "task": format!("work on {card}"),
-                "provider": provider,
-                "effort": "high",
-                "human": false,
-            }),
-        )
-        .await;
+        self.start_card_with(card, provider, json!({})).await;
+    }
+
+    async fn start_card_with(&self, card: &str, provider: &str, extra: Value) {
+        let mut body = json!({
+            "project": self.af.state.display().to_string(),
+            "card": card,
+            "task": format!("work on {card}"),
+            "provider": provider,
+            "effort": "high",
+            "human": false,
+        });
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            body[key] = value.clone();
+        }
+        self.request(Method::POST, "/api/af/start", body).await;
     }
 
     fn queued(&self) -> usize {
@@ -5925,9 +5928,9 @@ async fn full_fixture(tag: &str) -> AttachFixture {
 #[tokio::test]
 async fn queued_start_runs_in_order_with_its_own_choices_when_a_slot_frees() {
     let mut fx = full_fixture("queue-order").await;
-    for (card, provider) in [("third", "codex"), ("fourth", "claude")] {
-        fx.start_card(card, provider).await;
-    }
+    fx.start_card("third", "codex").await;
+    fx.start_card_with("fourth", "claude", json!({"model": "claude-fable-5-2"}))
+        .await;
     let unseen = fx.af.run(&[
         "start",
         "--request-id",
@@ -5962,6 +5965,10 @@ async fn queued_start_runs_in_order_with_its_own_choices_when_a_slot_frees() {
         let calls = fx.start_calls(next);
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert_eq!(calls[0], calls[1]);
+        assert_eq!(
+            calls[0].contains(&"worker=claude:claude-fable-5-2".to_string()),
+            next == "card:fourth"
+        );
         let (_, run) = fx.runs_by_origin().pop().expect("last run");
         assert_eq!(fx.af.run_file(&run, "provider"), provider);
     }
@@ -5988,10 +5995,17 @@ async fn queued_start_survives_a_restart_and_a_wiped_server_db() {
 #[tokio::test]
 async fn queued_start_leaves_cancelled_refused_and_foreign_requests_alone_until_that_changes() {
     let mut fx = full_fixture("queue-skip").await;
-    for card in ["cancelled", "refused", "elsewhere", "factory", "waiting"] {
+    for card in [
+        "cancelled",
+        "refused",
+        "elsewhere",
+        "factory",
+        "delegation",
+        "waiting",
+    ] {
         fx.start_card(card, "claude").await;
     }
-    assert_eq!(fx.queued(), 5);
+    assert_eq!(fx.queued(), 6);
     let blocked = [
         ("card:cancelled", "state", "cancelled", Some("queued")),
         ("card:refused", "refused", "dirty_leader", None),
@@ -6009,6 +6023,11 @@ async fn queued_start_leaves_cancelled_refused_and_foreign_requests_alone_until_
     });
     fs::write(fx.queued_request("card:factory").join("origin"), "issue:7")
         .expect("hand the request to the factory");
+    fs::write(
+        fx.queued_request("card:delegation").join("origin"),
+        "bot:step-1",
+    )
+    .expect("hand the request to a delegation");
     let before = fx.af.calls_of(("start", "")).len();
     fx.end_run("card:first");
     fx.end_run("card:second");

@@ -3,20 +3,24 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use af_desk_db::DeskDb;
-use af_desk_db::pm_swarm::SliceState;
+use af_desk_db::pm_swarm::{PmSwarmSlice, SliceState};
 use serde_json::Value;
 use tokio::sync::{Notify, watch};
 
-use super::cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
+use super::cli::{AfCallKind, AfInvokeOptions, AfInvokeResult, invoke_af_with_options};
+use super::delegation::parse_af_start_output;
 use crate::config::HostMode;
+use crate::factory::af_port::classify_start_result;
+use crate::factory::ports::StartOutcome as FactoryStartOutcome;
+use crate::orchestration::fleet_runtime::OrchestrationRuntime;
+use crate::orchestration::pm_runtime::admit_queued_slice;
 use crate::policy_shadow::{
     AfStartPolicyParams, enforce_af_start_policy, extract_explicit_flag_value,
-    extract_explicit_worker_model,
 };
 use crate::publish_credential::PublishCredentialHandle;
 use crate::routes_wave0::HostModeHandle;
 
-const FACTORY_ORIGIN_PREFIX: &str = "issue:";
+const SELF_MANAGED_ORIGIN_PREFIXES: [&str; 2] = ["issue:", "bot:"];
 
 static STARTS_IN_FLIGHT: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(Mutex::default);
 
@@ -90,6 +94,30 @@ fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|text| !text.is_empty())
 }
 
+fn recorded_providers(start_args: &[String]) -> Vec<Option<String>> {
+    let explicit = extract_explicit_flag_value(start_args, "--provider").map(str::to_string);
+    let mut providers = vec![explicit];
+    let mut args = start_args.iter();
+    while let Some(arg) = args.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (arg.as_str(), None),
+        };
+        if !matches!(flag, "--exec-arg" | "--model" | "--stage-model") {
+            continue;
+        }
+        let value = inline.or_else(|| args.next().map(String::as_str));
+        if flag == "--exec-arg" {
+            continue;
+        }
+        let model = value.map(|value| value.rsplit_once('=').map_or(value, |(_, model)| model));
+        if let Some((provider, _)) = model.and_then(|model| model.split_once(':')) {
+            providers.push(Some(provider.to_string()));
+        }
+    }
+    providers
+}
+
 fn is_full(board: &Value) -> bool {
     let capacity = &board["capacity"];
     match (
@@ -106,7 +134,11 @@ fn queued_start(request: &Value, host_id: &str) -> Option<QueuedStart> {
     if text(request, "state") != Some("queued")
         || text(request, "refused").is_some()
         || text(request, "host") != Some(host_id)
-        || origin.is_some_and(|origin| origin.starts_with(FACTORY_ORIGIN_PREFIX))
+        || origin.is_some_and(|origin| {
+            SELF_MANAGED_ORIGIN_PREFIXES
+                .iter()
+                .any(|prefix| origin.starts_with(prefix))
+        })
     {
         return None;
     }
@@ -124,7 +156,7 @@ fn queued_start(request: &Value, host_id: &str) -> Option<QueuedStart> {
     })
 }
 
-/// Picks the queued requests that this host may call again; the factory retries its own `issue:` requests.
+/// Picks the queued requests that this host may call again; the factory retries its own `issue:` requests and a delegation (`bot:`) already ended when its start was refused.
 pub fn plan_queued_starts(all_board: &str, host_id: &str) -> Vec<ProjectQueue> {
     let Ok(root) = serde_json::from_str::<Value>(all_board.trim()) else {
         return Vec::new();
@@ -155,29 +187,33 @@ pub fn plan_queued_starts(all_board: &str, host_id: &str) -> Vec<ProjectQueue> {
         .collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum StartOutcome {
-    Started,
+    Started(Option<String>),
+    Unclear,
     NextRound,
     Declined,
 }
 
-fn classify_outcome(code: Option<i32>, timed_out: bool, stdout: &str) -> StartOutcome {
-    if timed_out {
-        return StartOutcome::NextRound;
+fn classify_outcome(out: &AfInvokeResult) -> StartOutcome {
+    if out.timed_out {
+        return StartOutcome::Unclear;
     }
-    if code == Some(0) {
-        return StartOutcome::Started;
+    if out.code == Some(0) {
+        return StartOutcome::Started(
+            parse_af_start_output(&out.stdout).map(|start| start.af_run_id),
+        );
     }
-    let refused = stdout
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
-        .find_map(|line| text(&line, "refused").map(ToString::to_string));
-    match refused.as_deref() {
-        Some("at_capacity" | "busy" | "on_hold") => StartOutcome::NextRound,
-        _ if code != Some(2) => StartOutcome::NextRound,
-        _ => StartOutcome::Declined,
+    match classify_start_result(out, None) {
+        Ok(FactoryStartOutcome::Refused { .. }) if out.code == Some(2) => StartOutcome::Declined,
+        _ => StartOutcome::NextRound,
     }
+}
+
+enum StartPermission {
+    Blocked,
+    Open,
+    PmSlice(Box<PmSwarmSlice>),
 }
 
 /// Everything one pass over the queue needs, taken from the attach tick that read the board.
@@ -186,6 +222,7 @@ pub struct QueueRound {
     pub host_id: String,
     pub home_dir: PathBuf,
     pub db: Option<Arc<DeskDb>>,
+    pub orchestration: Option<OrchestrationRuntime>,
     pub host_mode: HostModeHandle,
     pub publish_credential: Option<Arc<PublishCredentialHandle>>,
     pub stops: [watch::Receiver<bool>; 2],
@@ -198,29 +235,49 @@ impl QueueRound {
             || self.stops.iter().any(|stop| *stop.borrow())
     }
 
-    async fn is_permitted(&self, project: &ProjectQueue, start: &QueuedStart) -> bool {
+    async fn permission(&self, project: &ProjectQueue, start: &QueuedStart) -> StartPermission {
         let Some(db) = self.db.clone() else {
-            return true;
+            return StartPermission::Open;
         };
         let home_dir = self.home_dir.clone();
         let host_mode = self.host_mode.current_mode();
         let path = project.path.clone();
         let start = start.clone();
         tokio::task::spawn_blocking(move || {
-            let policy = enforce_af_start_policy(AfStartPolicyParams {
-                db: &db,
-                data_dir: &home_dir,
-                host_mode,
-                scope_paused: false,
-                project_paused: false,
-                explicit_provider: extract_explicit_flag_value(&start.start_args, "--provider"),
-                explicit_model: extract_explicit_worker_model(&start.start_args).as_deref(),
-                write_target: Some(&path),
-            });
-            policy.is_ok() && pm_slice_is_current(&db, start.origin.as_deref())
+            let is_refused = recorded_providers(&start.start_args)
+                .iter()
+                .any(|provider| {
+                    enforce_af_start_policy(AfStartPolicyParams {
+                        db: &db,
+                        data_dir: &home_dir,
+                        host_mode,
+                        scope_paused: false,
+                        project_paused: false,
+                        explicit_provider: provider.as_deref(),
+                        explicit_model: None,
+                        write_target: Some(&path),
+                    })
+                    .is_err()
+                });
+            if is_refused {
+                return StartPermission::Blocked;
+            }
+            pm_slice_permission(&db, start.origin.as_deref())
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(StartPermission::Blocked)
+    }
+
+    async fn record_run(&self, slice_id: String, run_id: String) {
+        let Some(db) = self.db.clone() else {
+            return;
+        };
+        let recorded =
+            tokio::task::spawn_blocking(move || db.record_pm_swarm_slice_run(&slice_id, &run_id))
+                .await;
+        if let Ok(Err(err)) = recorded {
+            eprintln!("af_queue: the run of a PM slice was not recorded: {err}");
+        }
     }
 
     async fn call(&self, project: &ProjectQueue, start: &QueuedStart) -> StartOutcome {
@@ -238,7 +295,7 @@ impl QueueRound {
         })
         .await;
         match result {
-            Ok(out) => classify_outcome(out.code, out.timed_out, &out.stdout),
+            Ok(out) => classify_outcome(&out),
             Err(_) => StartOutcome::NextRound,
         }
     }
@@ -248,11 +305,36 @@ impl QueueRound {
             if self.is_stopping() || is_in_flight(&start.request_id) {
                 return;
             }
-            if !self.is_permitted(project, start).await {
-                continue;
-            }
+            let slice = match self.permission(project, start).await {
+                StartPermission::Blocked => continue,
+                StartPermission::Open => None,
+                StartPermission::PmSlice(slice) => {
+                    let (Some(rt), Some(db)) = (&self.orchestration, &self.db) else {
+                        continue;
+                    };
+                    let Some(slot) = admit_queued_slice(rt, db, &self.home_dir, &slice).await
+                    else {
+                        continue;
+                    };
+                    Some((slot, slice.slice_id))
+                }
+            };
             match self.call(project, start).await {
-                StartOutcome::Started => self.wake.notify_one(),
+                StartOutcome::Started(run_id) => {
+                    if let Some((slot, slice_id)) = slice {
+                        slot.settle(run_id.as_deref());
+                        if let Some(run_id) = run_id {
+                            self.record_run(slice_id, run_id).await;
+                        }
+                    }
+                    self.wake.notify_one();
+                }
+                StartOutcome::Unclear => {
+                    if let Some((slot, _)) = slice {
+                        slot.settle(None);
+                    }
+                    return;
+                }
                 StartOutcome::NextRound => return,
                 StartOutcome::Declined => {}
             }
@@ -260,17 +342,19 @@ impl QueueRound {
     }
 }
 
-fn pm_slice_is_current(db: &DeskDb, origin: Option<&str>) -> bool {
+fn pm_slice_permission(db: &DeskDb, origin: Option<&str>) -> StartPermission {
     let Some(slice_id) = origin.and_then(|origin| origin.strip_prefix("card:")) else {
-        return true;
+        return StartPermission::Open;
     };
     match db.get_pm_swarm_slice(slice_id) {
-        Ok(None) => true,
-        Ok(Some(slice)) => {
-            slice.state != SliceState::Withdrawn
-                && db.recheck_estop_epoch(slice.authorized_estop_epoch).is_ok()
+        Ok(None) => StartPermission::Open,
+        Ok(Some(slice))
+            if slice.state != SliceState::Withdrawn
+                && db.recheck_estop_epoch(slice.authorized_estop_epoch).is_ok() =>
+        {
+            StartPermission::PmSlice(Box::new(slice))
         }
-        Err(_) => false,
+        _ => StartPermission::Blocked,
     }
 }
 
@@ -296,6 +380,11 @@ impl QueueStarter {
             }
             drop(running);
         });
+    }
+
+    /// Waits until the pass that is running, if any, has ended.
+    pub async fn wait_until_idle(&self) {
+        drop(self.running.lock().await);
     }
 }
 
@@ -342,6 +431,7 @@ mod tests {
             request("other-host", &[("host", json!("host-2"))]),
             request("no-host", &[("host", Value::Null)]),
             request("factory", &[("origin", json!("issue:7"))]),
+            request("delegation", &[("origin", json!("bot:step-1"))]),
             request("no-args", &[("start_args", json!([]))]),
             request("bad-args", &[("start_args", json!(["task", 1]))]),
             request("a", &[("origin", json!(""))]),
@@ -396,24 +486,88 @@ mod tests {
     }
 
     #[test]
+    fn every_recorded_provider_is_checked_again_without_its_model() {
+        for (args, expected) in [
+            (vec!["the task"], vec![None]),
+            (
+                vec![
+                    "--provider",
+                    "claude",
+                    "--model",
+                    "worker=claude:any-model",
+                    "--managed",
+                    "a:b",
+                ],
+                vec![Some("claude"), Some("claude")],
+            ),
+            (
+                vec![
+                    "--stage-model",
+                    "plan=never-seen-provider:local-model",
+                    "--model=review=codex:any-model",
+                    "--provider=claude",
+                    "--exec-arg",
+                    "--model",
+                    "--exec-arg",
+                    "x:y",
+                    "task",
+                ],
+                vec![Some("claude"), Some("never-seen-provider"), Some("codex")],
+            ),
+        ] {
+            let args: Vec<String> = args.into_iter().map(String::from).collect();
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|provider: Option<&str>| provider.map(String::from))
+                .collect();
+            assert_eq!(recorded_providers(&args), expected);
+        }
+    }
+
+    #[test]
     fn capacity_busy_hold_and_unclear_ends_wait_for_the_next_round() {
-        use StartOutcome::{Declined, NextRound, Started};
-        for (code, timed_out, stdout, expected) in [
-            (Some(0), false, "{\"run\":\"r\"}", Started),
-            (Some(2), false, "{\"refused\":\"at_capacity\"}", NextRound),
-            (Some(2), false, "{\"refused\":\"on_hold\"}", NextRound),
-            (Some(3), false, "{\"refused\":\"busy\"}", NextRound),
-            (Some(3), false, "", NextRound),
-            (Some(1), false, "", NextRound),
-            (None, true, "", NextRound),
+        use StartOutcome::{Declined, NextRound, Started, Unclear};
+        let started = Started(Some("r".to_string()));
+        for (code, timed_out, stdout, stderr, expected) in [
+            (Some(0), false, "{\"run\":\"r\"}", "", started),
+            (Some(0), false, "", "", Started(None)),
+            (
+                Some(2),
+                false,
+                "{\"refused\":\"at_capacity\"}",
+                "",
+                NextRound,
+            ),
+            (Some(2), false, "{\"refused\":\"on_hold\"}", "", NextRound),
+            (
+                Some(2),
+                false,
+                "{\"requested\":\"q\",\"run\":\"r\"}",
+                "af: at_capacity: the repository is at capacity",
+                NextRound,
+            ),
+            (Some(2), false, "", "af: on_hold: held", NextRound),
+            (Some(3), false, "{\"refused\":\"busy\"}", "", NextRound),
+            (Some(3), false, "", "", NextRound),
+            (Some(1), false, "", "", NextRound),
+            (None, true, "", "", Unclear),
             (
                 Some(2),
                 false,
                 "note\n{\"refused\":\"conflict_state\"}",
+                "",
                 Declined,
             ),
+            (Some(2), false, "", "af: dirty_leader: dirty", Declined),
         ] {
-            assert_eq!(classify_outcome(code, timed_out, stdout), expected);
+            let out = AfInvokeResult {
+                code,
+                stdout: stdout.to_string(),
+                stderr: stderr.to_string(),
+                timed_out,
+                exe: "af".to_string(),
+            };
+            assert_eq!(classify_outcome(&out), expected, "{stdout} {stderr}");
         }
     }
 
