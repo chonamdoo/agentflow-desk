@@ -708,6 +708,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "이 브라우저는 음성 인식을 지원합니다. 입력창에서 {shortcut}을(를) 누르세요.",
   "setup.dictationUnsupported":
     "이 브라우저는 음성 인식을 지원하지 않습니다. 아래의 로컬 Whisper를 사용하거나 설정에서 클라우드 엔진을 선택하세요.",
+  "setup.dictationUnsupportedSetup":
+    "이 브라우저는 음성 인식을 지원하지 않습니다. 설정에서 클라우드 엔진을 선택하거나, 아래 안내대로 로컬 Whisper를 준비하세요.",
   "setup.available": "사용 가능",
   "setup.unavailable": "사용 불가",
   "setup.readAloudTitle": "최종 응답 소리 내어 읽기",

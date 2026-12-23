@@ -710,6 +710,8 @@ export const enPages = {
     "Your browser supports speech to text. Press {shortcut} in the composer.",
   "setup.dictationUnsupported":
     "This browser has no speech recognition. Use local Whisper below, or a cloud engine in Settings.",
+  "setup.dictationUnsupportedSetup":
+    "This browser has no speech recognition. Pick a cloud engine in Settings, or set up local Whisper as described below.",
   "setup.available": "Available",
   "setup.unavailable": "Unavailable",
   "setup.readAloudTitle": "Read final messages aloud",

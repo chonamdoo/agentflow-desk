@@ -59,6 +59,12 @@ export function useLocalSttActions() {
   };
 }
 
+export function localSttNeedsSetup(status: LocalSttStatus | undefined): boolean {
+  if (!status) return false;
+  const { state, totalBytes } = status.runtime;
+  return !status.supported || state === "failed" || (state === "missing" && totalBytes === 0);
+}
+
 const percent = (received: number, total: number) =>
   total > 0 ? Math.min(100, Math.floor((received / total) * 100)) : 0;
 

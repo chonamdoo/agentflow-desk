@@ -1,9 +1,11 @@
 import type { LocalSttStatus } from "@codeden/contracts";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { modelStatusText } from "@/components/settings/local-whisper";
 import { WhisperTest } from "@/components/settings/local-whisper-test";
+import { VoiceSettings } from "@/components/settings/sections-voice";
 import { LocalWhisperRows } from "@/components/settings/sections-voice-local";
+import { LocalWhisperCard } from "@/components/setup/local-whisper-card";
 import { createMockClient } from "@/lib/api/mock";
 import { createCloudStt } from "@/lib/voice/cloud-stt";
 import { renderWithClient } from "./utils";
@@ -155,5 +157,59 @@ describe("local Whisper settings", () => {
     renderWithClient(<WhisperTest language={null} />, client);
     fireEvent.click(screen.getByRole("button", { name: /Test/ }));
     expect(await screen.findByText(/isn't downloaded yet/)).toBeTruthy();
+  });
+
+  it("says what to prepare instead of recommending an engine that cannot run", async () => {
+    const base = status();
+    const local = (runtime: Partial<LocalSttStatus["runtime"]>, supported = true) => ({
+      ...base,
+      supported,
+      unsupportedReason: supported ? null : "No SHA-256 pinned whisper-cli runtime configured",
+      runtime: { ...base.runtime, ...runtime },
+    });
+    const notReady = [
+      local({ totalBytes: 0 }, false),
+      local({ totalBytes: 0 }),
+      local({ state: "failed", error: "SHA-256 mismatch" }),
+    ];
+    for (const current of notReady) {
+      const client = createMockClient();
+      client.voice.localStatus = async () => current;
+      renderWithClient(
+        <>
+          <VoiceSettings />
+          <LocalWhisperCard recommended />
+        </>,
+        client,
+      );
+      const browser = await screen.findByTestId("browser-stt-unavailable");
+      await waitFor(() => expect(browser.textContent).toContain("needs setup first"));
+      expect(within(browser).queryByRole("button")).toBeNull();
+      const card = screen.getByTestId("local-whisper-card");
+      expect(card.textContent).toMatch(/Install whisper-cli.*path and SHA-256.*README/);
+      expect(card.textContent).not.toContain("Recommended here");
+      await client.updateSettings({ voice: { dictation: { engine: "local" } } });
+      cleanup();
+      renderWithClient(<VoiceSettings />, client);
+      expect(await screen.findByText(/Install whisper-cli.*path and SHA-256.*README/)).toBeTruthy();
+      expect(screen.queryByText(/audio never leaves it/)).toBeNull();
+      cleanup();
+    }
+  });
+
+  it("still recommends local Whisper once it can run", async () => {
+    renderWithClient(
+      <>
+        <VoiceSettings />
+        <LocalWhisperCard recommended />
+      </>,
+      createMockClient(),
+    );
+    const browser = await screen.findByTestId("browser-stt-unavailable");
+    await waitFor(() =>
+      expect(screen.getByTestId("local-whisper-card").textContent).toContain("Recommended here"),
+    );
+    fireEvent.click(within(browser).getByRole("button", { name: "Use Local (Whisper)" }));
+    expect(await screen.findByText(/audio never leaves it/)).toBeTruthy();
   });
 });

@@ -1,5 +1,6 @@
 import { Cpu } from "lucide-react";
 import {
+  localSttNeedsSetup,
   useLocalStt,
   useLocalSttActions,
   WhisperModelSelect,
@@ -8,6 +9,7 @@ import {
 import { WhisperTest } from "@/components/settings/local-whisper-test";
 import { useSettings } from "@/components/settings/settings-ui";
 import { Switch } from "@/components/ui/switch";
+import { useI18n } from "@/lib/i18n";
 
 /**
  * First-run setup (§14): optional local Whisper for dictation. Turning it on picks the
@@ -16,6 +18,7 @@ import { Switch } from "@/components/ui/switch";
  */
 export function LocalWhisperCard({ recommended }: { recommended: boolean }) {
   const { settings, update } = useSettings();
+  const { t } = useI18n();
   const local = useLocalStt();
   const actions = useLocalSttActions();
   const dictation = settings.voice.dictation;
@@ -32,8 +35,8 @@ export function LocalWhisperCard({ recommended }: { recommended: boolean }) {
         <div className="min-w-0">
           <div className="t-ui font-medium text-foreground">Use local Whisper for dictation</div>
           <div className="t-2xs ink3 mt-0.5">
-            {!supported
-              ? (local.data?.unsupportedReason ?? "Not available on this machine.")
+            {localSttNeedsSetup(local.data)
+              ? t("settings.voice.localSetup")
               : recommended
                 ? "Recommended here: this browser has no speech recognition. Runs offline on this machine."
                 : "Optional. Private and offline: transcribes on this machine and works in any browser."}
