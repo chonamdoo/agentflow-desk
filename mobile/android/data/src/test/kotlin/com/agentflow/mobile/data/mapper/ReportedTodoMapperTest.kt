@@ -1,6 +1,7 @@
 package com.agentflow.mobile.data.mapper
 
 import com.agentflow.mobile.core.model.ReportedTodoStatus
+import com.agentflow.mobile.core.network.dto.ProjectDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.core.network.dto.SessionItemDto
@@ -39,6 +40,16 @@ class ReportedTodoMapperTest {
             assertEquals(provider, "todo:t2", mapped.itemId)
             assertEquals(provider, listOf("새 일"), mapped.todos.map { it.text })
         }
+    }
+
+    @Test
+    fun oneConversationFromANewOrLoginlessProviderDoesNotHideTheOthers() {
+        val providers = listOf("claude", "codex", "agy", "never-seen-provider", null)
+        val project = DeskMappers.mapRegisteredProjects(
+            projects = listOf(ProjectDto(id = "p", path = "/p", name = "독서 모임")),
+            sessions = providers.mapIndexed { index, provider -> SessionDto(id = "s$index", projectId = "p", provider = provider) },
+        ).single()
+        assertEquals(providers, project.sessions.map { it.provider })
     }
 
     @Test
