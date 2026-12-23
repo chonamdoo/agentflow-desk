@@ -246,6 +246,9 @@ fun ThreadsScreen(
         }
         if (authExpired) {
             item(key = "auth-expired", contentType = "empty") { ConnectionExpiredLine(onOpenPairing) }
+            item(key = "auth-expired-retry", contentType = "action") {
+                SecondaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth())
+            }
             return@ScreenList
         }
         if (errorMessage != null && bots.isEmpty() && rooms.isEmpty()) {

@@ -10,6 +10,7 @@ import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -18,6 +19,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ActionClass
@@ -35,22 +37,35 @@ import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.PersonalActionKind
+import com.agentflow.mobile.core.model.PersonalActionState
+import com.agentflow.mobile.core.model.PersonalActionSummaryModel
+import com.agentflow.mobile.core.model.PersonalAssistCapabilities
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.QaPlatform
+import com.agentflow.mobile.core.model.QaRequest
+import com.agentflow.mobile.core.model.QaRequestState
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.domain.mvi.BriefingUiState
 import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.domain.mvi.Loadable
+import com.agentflow.mobile.ui.actionScope
 import com.agentflow.mobile.ui.screens.ApprovalScreen
 import com.agentflow.mobile.ui.screens.BoardScreen
 import com.agentflow.mobile.ui.screens.BriefingScreen
 import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
 import com.agentflow.mobile.ui.screens.EvidenceListScreen
+import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.ui.screens.QaDetailScreen
+import com.agentflow.mobile.ui.screens.QaListScreen
 import com.agentflow.mobile.ui.screens.ThreadsScreen
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
+import com.agentflow.mobile.viewmodel.PersonalAssistantUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+import com.agentflow.mobile.viewmodel.QaAndHostUiState
 import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -59,7 +74,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
-private const val SENTENCE = "연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요."
+private const val SHORT = "연결이 만료됐어요. 다시 연결해 주세요."
+private const val DRAFT_LOST = "연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요."
 private const val ACTION = "다시 연결"
 private const val ICON_NAME = "연결 만료, 다시 연결"
 
@@ -71,6 +87,7 @@ class ConnectionExpiredNoticeTest {
 
     private var expired by mutableStateOf(true)
     private var reconnects = 0
+    private var retries = 0
 
     private val host = HostProfile(
         id = "first",
@@ -97,9 +114,11 @@ class ConnectionExpiredNoticeTest {
 
     private fun homeState() = HomeUiState(activeHost = host, snapshot = snapshot(), authExpired = expired)
 
-    private fun assertOneNotice() {
-        compose.onAllNodesWithText(SENTENCE).assertCountEquals(1)
-        compose.onNodeWithText(SENTENCE).assertIsDisplayed()
+    private fun assertOneNotice(sentence: String = SHORT) {
+        compose.onAllNodesWithText(sentence).assertCountEquals(1)
+        compose.onNodeWithText(sentence).assertIsDisplayed()
+        compose.onAllNodesWithText("지워졌어요", substring = true)
+            .assertCountEquals(if (sentence == DRAFT_LOST) 1 else 0)
         compose.onNodeWithContentDescription(ICON_NAME).assertIsDisplayed()
             .assertHeightIsAtLeast(48.dp)
         compose.onNodeWithText(ACTION).assertHeightIsAtLeast(48.dp)
@@ -109,7 +128,7 @@ class ConnectionExpiredNoticeTest {
     }
 
     private fun assertNoNotice() {
-        compose.onAllNodesWithText(SENTENCE).assertCountEquals(0)
+        compose.onAllNodesWithText("연결이 만료", substring = true).assertCountEquals(0)
         compose.onAllNodesWithContentDescription(ICON_NAME).assertCountEquals(0)
     }
 
@@ -143,7 +162,7 @@ class ConnectionExpiredNoticeTest {
             }
         }
 
-        assertOneNotice()
+        assertOneNotice(DRAFT_LOST)
         compose.onNodeWithTag("composer-input").assertIsEnabled()
         compose.onNodeWithTag("composer-primary-action").assertIsNotEnabled().assertHasNoClickAction()
         assertBothEntriesReconnect()
@@ -160,20 +179,23 @@ class ConnectionExpiredNoticeTest {
                 BoardScreen(
                     state = homeState(),
                     unreadCount = 0,
-                    estopActive = false,
+                    estopActive = true,
                     nowMs = 0L,
                     onSelectFilter = {},
                     onOpenSettings = {},
                     onOpenNotifications = {},
                     onOpenHalt = {},
                     onOpenCard = {},
-                    onRetry = {},
+                    onRetry = { retries++ },
                     onOpenPairing = { reconnects++ },
                 )
             }
         }
 
         assertOneNotice()
+        compose.onNodeWithText("정지 중").assertIsDisplayed()
+        compose.onNodeWithText("다시 시도").performClick()
+        compose.runOnIdle { assertEquals(1, retries) }
         assertBothEntriesReconnect()
 
         compose.runOnIdle { expired = false }
@@ -190,6 +212,7 @@ class ConnectionExpiredNoticeTest {
                     targets = emptyList(),
                     connected = true,
                     authExpired = expired,
+                    onRetry = { retries++ },
                     onOpenPairing = { reconnects++ },
                     onOpen = {},
                 )
@@ -197,6 +220,8 @@ class ConnectionExpiredNoticeTest {
         }
 
         assertOneNotice()
+        compose.onNodeWithText("다시 시도").performClick()
+        compose.runOnIdle { assertEquals(1, retries) }
         assertBothEntriesReconnect()
 
         compose.runOnIdle { expired = false }
@@ -213,15 +238,21 @@ class ConnectionExpiredNoticeTest {
                     connected = true,
                     authExpired = expired,
                     onOpenPairing = { reconnects++ },
+                    onRetry = { retries++ },
                     onOpenBot = {},
                 )
             }
         }
 
-        compose.onAllNodesWithText(SENTENCE).assertCountEquals(1)
+        compose.onAllNodesWithText(SHORT).assertCountEquals(1)
+        compose.onAllNodesWithText("지워졌어요", substring = true).assertCountEquals(0)
         compose.onAllNodesWithText("다시 연결이 필요합니다").assertCountEquals(0)
+        compose.onNodeWithText("다시 시도").performClick()
         compose.onNodeWithText(ACTION).assertHeightIsAtLeast(48.dp).performClick()
-        compose.runOnIdle { assertEquals(1, reconnects) }
+        compose.runOnIdle {
+            assertEquals(1, reconnects)
+            assertEquals(1, retries)
+        }
 
         compose.runOnIdle { expired = false }
         assertNoNotice()
@@ -268,9 +299,9 @@ class ConnectionExpiredNoticeTest {
                 expired = true
                 reconnects = 0
             }
-            assertOneNotice()
+            assertOneNotice(DRAFT_LOST)
             compose.onAllNodesWithTag("composer-primary-action").assertCountEquals(0)
-            compose.onAllNodesWithText("도구 승인 자리").assertCountEquals(0)
+            compose.onNodeWithText("도구 승인 자리").assertIsDisplayed()
             compose.onAllNodesWithText("대화를 불러오지 못했습니다").assertCountEquals(0)
             assertBothEntriesReconnect()
 
@@ -383,5 +414,166 @@ class ConnectionExpiredNoticeTest {
         assertNoNotice()
         compose.onNodeWithText("승인").assertIsDisplayed()
         compose.onNodeWithText("거절").assertIsDisplayed()
+    }
+
+    private val qaDraft = QaRequest(
+        requestId = "req-42",
+        projectId = "proj-1",
+        afRun = "run_91c4",
+        cardKey = "card:#142",
+        commitSha = "7c1e4d9",
+        suiteId = "af-mobile-smoke",
+        suiteVersion = "v4",
+        requiredPlatforms = listOf(QaPlatform.ANDROID),
+        payloadSha256 = "sha256-fixed",
+        state = QaRequestState.DRAFT,
+    )
+
+    @Test
+    fun expiredHomeOnlyGrantsReadOnlyScope() {
+        val standard = MobileScope.MOBILE_STANDARD.wire
+        assertEquals(MobileScope.MOBILE_READONLY.wire, homeState().actionScope(standard))
+        expired = false
+        assertEquals(standard, homeState().actionScope(standard))
+    }
+
+    @Test
+    fun personalAssistantKeepsItsContentAndBlocksApproveAndReject() {
+        val action = PersonalActionSummaryModel(
+            actionId = "act-1",
+            approvalId = "apr-1",
+            owner = "owner-1",
+            deviceScope = "any_owner_device",
+            botId = "bot-pa",
+            conversationId = "conv-1",
+            connectionId = "conn-1",
+            connectorId = "ext-1",
+            serviceKind = "gmail",
+            accountId = "alice@example.com",
+            actionKind = PersonalActionKind.MAIL_SEND,
+            rawState = "pending_approval",
+            effectiveState = PersonalActionState.resolve("pending_approval", null),
+            canonicalPayloadSha256 = "sha-1",
+            effectFingerprint = "fp-1",
+            effectId = "eff-1",
+            permissionVersion = 1L,
+            policyEpoch = 1L,
+            expiresAtEpochMs = 1_900_000_000_000L,
+            confirmRepeat = false,
+            targetRef = "bob@example.com",
+            previewSummary = "받는 사람: bob@example.com",
+            approvedAt = null,
+            approvedBy = null,
+            approvedDevice = null,
+            completedAt = null,
+            outcomeCode = null,
+            externalRef = null,
+            createdAt = 1_800_000_000_000L,
+            updatedAt = 1_800_000_000_000L,
+        )
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                PersonalAssistantScreen(
+                    state = PersonalAssistantUiState(
+                        connected = true,
+                        activeScope = MobileScope.MOBILE_STANDARD.wire,
+                        capabilities = PersonalAssistCapabilities(verified = true, action = true),
+                        actions = listOf(action),
+                    ),
+                    onRefresh = {},
+                    onCalendarPermissionResult = {},
+                    onToggleCalendar = {},
+                    onPrepareCalendarPreview = {},
+                    onPrepareContactPreview = { _, _ -> },
+                    onConfirmShareConsent = {},
+                    onCancelConsentPreview = {},
+                    onDenyDeviceQuery = {},
+                    onRequestBiometricForAction = {},
+                    onRejectAction = {},
+                    onExecuteAction = {},
+                    onReconcileAction = {},
+                    onWebHandoffSessionInputChange = {},
+                    onRefreshWebHandoffStatus = {},
+                    onBack = {},
+                    onReconnectExpired = if (expired) ({ reconnects++ }) else null,
+                )
+            }
+        }
+        val list = compose.onNodeWithTag("personal_assistant_screen")
+
+        assertOneNotice()
+        assertBothEntriesReconnect()
+        list.performScrollToNode(hasTestTag("personal_reject_action_act-1"))
+        compose.onNodeWithTag("personal_approve_action_act-1").assertIsNotEnabled()
+        compose.onNodeWithTag("personal_reject_action_act-1").assertIsNotEnabled()
+
+        compose.runOnIdle { expired = false }
+        assertNoNotice()
+        list.performScrollToNode(hasTestTag("personal_reject_action_act-1"))
+        compose.onNodeWithTag("personal_approve_action_act-1").assertIsEnabled()
+        compose.onNodeWithTag("personal_reject_action_act-1").assertIsEnabled()
+    }
+
+    @Test
+    fun qaListKeepsItsRequestsAndTheyStillOpen() {
+        val opened = mutableListOf<QaRequest>()
+        compose.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                QaListScreen(
+                    state = QaAndHostUiState(
+                        activeScope = MobileScope.MOBILE_STANDARD.wire,
+                        requests = Loadable.Loaded(listOf(qaDraft)),
+                    ),
+                    connected = true,
+                    onSelectFilter = {},
+                    onRefresh = {},
+                    onResumeHost = {},
+                    onOpenHostDetail = {},
+                    onOpenRequest = { opened += it },
+                    onBack = {},
+                    onReconnectExpired = if (expired) ({ reconnects++ }) else null,
+                )
+            }
+        }
+
+        assertOneNotice()
+        assertBothEntriesReconnect()
+        compose.onNodeWithText("card:#142").performClick()
+        compose.runOnIdle { assertEquals(listOf(qaDraft), opened) }
+
+        compose.runOnIdle { expired = false }
+        assertNoNotice()
+    }
+
+    @Test
+    fun qaDraftStaysVisibleButCannotBeApprovedOrDiscarded() {
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                QaDetailScreen(
+                    state = QaAndHostUiState(
+                        activeScope = MobileScope.MOBILE_STANDARD.wire,
+                        detail = Loadable.Loaded(qaDraft),
+                    ),
+                    onSelectAttempt = {},
+                    onApprove = {},
+                    onCancel = { _, _, _ -> },
+                    onRerun = { _, _ -> },
+                    onLoadArtifact = { _, _, _, _ -> },
+                    onRetry = {},
+                    onBack = {},
+                    onReconnectExpired = if (expired) ({ reconnects++ }) else null,
+                )
+            }
+        }
+
+        assertOneNotice()
+        assertBothEntriesReconnect()
+        compose.onNodeWithText("승인하고 실행").assertIsNotEnabled()
+        compose.onNodeWithText("초안 버리기").assertIsNotEnabled()
+
+        compose.runOnIdle { expired = false }
+        assertNoNotice()
+        compose.onNodeWithText("승인하고 실행").assertIsEnabled()
+        compose.onNodeWithText("초안 버리기").assertIsEnabled()
     }
 }

@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.core.designsystem.components.HeaderActionButton
 import com.agentflow.mobile.core.designsystem.components.MonoTag
@@ -106,7 +107,7 @@ fun BoardHeader(
             if (estopActive) {
                 HeaderActionButton(
                     icon = DsIcons.Stop,
-                    label = "정지 중".takeIf { onReconnectExpired == null },
+                    label = "정지 중",
                     contentDescription = "전체 봇 멈춤 열기",
                     onClick = onOpenHalt,
                     tint = tokens.fg,
@@ -165,6 +166,7 @@ fun BoardScreen(
         }
         if (state.authExpired) {
             item { ConnectionExpiredLine(onOpenPairing) }
+            item { SecondaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth()) }
         }
         item {
             HostModeBanner(

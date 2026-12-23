@@ -201,7 +201,7 @@ class StateJourneyUiContractTest {
                 }
             }
         }
-        composeRule.onNodeWithText("연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요.").assertIsDisplayed()
+        composeRule.onNodeWithText("연결이 만료됐어요. 다시 연결해 주세요.").assertIsDisplayed()
         composeRule.onNodeWithText("다시 연결").performClick()
         assertEquals(1, repairClicks)
 

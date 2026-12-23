@@ -221,7 +221,7 @@ class GenUiHydration1262RealServerE2eTest {
                     composeRule.onNodeWithTag("home-drawer-button").performClick()
                     waitForTag("home-drawer-heading", timeoutMs = 10_000L)
                     scrollToAndClick("봇 대화")
-                    waitForScrollableText("연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요.", timeoutMs = 15_000L)
+                    waitForScrollableText("연결이 만료됐어요. 다시 연결해 주세요.", timeoutMs = 15_000L)
                     waitForScrollableText("다시 연결", timeoutMs = 10_000L)
                 }
                 composeRule.onAllNodesWithText("보내기").assertCountEquals(0)

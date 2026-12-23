@@ -23,7 +23,11 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ConnectionExpiredNotice
 
 @Composable
-internal fun ConnectionExpiredLine(onReconnect: () -> Unit, modifier: Modifier = Modifier) {
+internal fun ConnectionExpiredLine(
+    onReconnect: () -> Unit,
+    modifier: Modifier = Modifier,
+    message: String = ConnectionExpiredNotice.MESSAGE_KO,
+) {
     val tokens = AgentFlowTokens.colors
     Row(
         modifier = modifier
@@ -39,7 +43,7 @@ internal fun ConnectionExpiredLine(onReconnect: () -> Unit, modifier: Modifier =
             modifier = Modifier.size(AgentFlowComponentSize.iconMd),
         )
         Text(
-            text = ConnectionExpiredNotice.MESSAGE_KO,
+            text = message,
             modifier = Modifier.weight(1f),
             style = MaterialTheme.typography.bodyMedium,
             color = tokens.fg2,

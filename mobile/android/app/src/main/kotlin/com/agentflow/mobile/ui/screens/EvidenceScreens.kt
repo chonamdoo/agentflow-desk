@@ -36,6 +36,7 @@ import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.MonoTag
@@ -141,6 +142,7 @@ fun EvidenceListScreen(
         }
         if (authExpired) {
             item { ConnectionExpiredLine(onOpenPairing) }
+            item { SecondaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth()) }
             return@ScreenList
         }
         if (errorMessage != null && targets.isEmpty() && projects.isEmpty()) {

@@ -8,6 +8,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.ConnectionExpiredNotice
 import com.agentflow.mobile.ui.screens.ConnectionExpiredScreen
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -34,11 +35,26 @@ class ConnectionExpiredScreenTest {
                 )
             }
         }
-        compose.onNodeWithText("연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요.").assertIsDisplayed()
+        compose.onNodeWithText("연결이 만료됐어요. 다시 연결해 주세요.").assertIsDisplayed()
         compose.onAllNodes(hasSetTextAction()).assertCountEquals(0)
         compose.onNodeWithText("다시 연결").performClick()
         compose.onNodeWithContentDescription("연결 만료, 다시 연결").performClick()
         compose.onNodeWithText("봇").performClick()
         compose.runOnIdle { assertEquals(listOf("reconnect", "reconnect", "back"), calls) }
+    }
+
+    @Test
+    fun conversationThatLostItsDraftSaysSo() {
+        compose.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                ConnectionExpiredScreen(
+                    onBack = {},
+                    onReconnect = {},
+                    message = ConnectionExpiredNotice.DRAFT_LOST_MESSAGE_KO,
+                )
+            }
+        }
+        compose.onNodeWithText("연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요.").assertIsDisplayed()
+        compose.onNodeWithText("연결이 만료됐어요. 다시 연결해 주세요.").assertDoesNotExist()
     }
 }

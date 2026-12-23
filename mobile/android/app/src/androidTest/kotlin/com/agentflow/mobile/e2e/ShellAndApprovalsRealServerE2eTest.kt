@@ -464,6 +464,7 @@ class ShellAndApprovalsRealServerE2eTest {
         "connected" to { hasAnyNodeWithText("연결됨") },
         "noReconnectNeeded" to { !hasAnyNodeWithText("연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요.") },
         "noRepairNeeded" to { !hasAnyNodeWithText("다시 연결") },
+        "noExpiryNotice" to { !hasAnyNodeWithText("연결이 만료됐어요. 다시 연결해 주세요.") },
         "hasCanonicalTitle" to { hasAnyNodeWithText("무엇을 도와드릴까요?") },
         "hasAuthExpiredReason" to { hasAnyNodeWithText("로그인 만료로 중단 · 이전 대화 열기") },
         "hasStarterPolish" to { hasAnyNodeWithText("글 다듬기") },

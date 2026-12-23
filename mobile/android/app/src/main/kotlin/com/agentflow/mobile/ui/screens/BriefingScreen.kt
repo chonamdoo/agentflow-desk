@@ -107,6 +107,7 @@ import com.agentflow.mobile.core.designsystem.components.AgentFlowStartCard
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowStartMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.ConnectionExpiredNotice
 import com.agentflow.mobile.core.model.BoardCard
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
@@ -497,6 +498,7 @@ fun BriefingScreen(
         if (connectionExpired) {
             ConnectionExpiredLine(
                 onReconnect = onOpenPairing,
+                message = ConnectionExpiredNotice.DRAFT_LOST_MESSAGE_KO,
                 modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1u),
             )
         }

@@ -111,7 +111,7 @@ internal fun resolveProjectSessionComposerLockReason(
 internal fun projectSessionLockNoticeText(reason: ProjectSessionComposerLockReason): String = when (reason) {
     ProjectSessionComposerLockReason.ESTOP -> "전체 정지 중에는 메시지를 보낼 수 없습니다."
     ProjectSessionComposerLockReason.HOST_MAINTENANCE -> "호스트 점검 중에는 메시지를 보낼 수 없습니다."
-    ProjectSessionComposerLockReason.AUTH_EXPIRED -> ConnectionExpiredNotice.MESSAGE_KO
+    ProjectSessionComposerLockReason.AUTH_EXPIRED -> ConnectionExpiredNotice.DRAFT_LOST_MESSAGE_KO
     ProjectSessionComposerLockReason.OFFLINE -> "오프라인 상태에서는 메시지를 보낼 수 없습니다. 연결 후 다시 시도해 주세요."
     ProjectSessionComposerLockReason.SYNCING -> "대화 상태를 확인하고 있습니다…"
     ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 메시지를 보낼 수 없습니다."
@@ -266,14 +266,18 @@ fun ProjectSessionScreen(
                 item(key = "session-work-items") {
                     SessionWorkItemsSection(
                         sessionId = state.sessionId,
-                        state = if (authExpired) state.workItems.copy(errorMessage = null) else state.workItems,
+                        state = if (authExpired && state.workItems.errorMessage == ConnectionExpiredNotice.MESSAGE_KO) {
+                            state.workItems.copy(errorMessage = null)
+                        } else {
+                            state.workItems
+                        },
                         canEdit = canSendRole && session?.isArchived != true,
                         lockReason = lockReason,
                         isArchived = session?.isArchived == true,
                         actions = workItemsActions,
                     )
                 }
-                if (toolApprovalsSlot != null && !authExpired) {
+                if (toolApprovalsSlot != null) {
                     item(key = "session-tool-approvals") {
                         toolApprovalsSlot()
                     }
@@ -455,6 +459,7 @@ fun ProjectSessionScreen(
         if (authExpired) {
             ConnectionExpiredLine(
                 onReconnect = onReconnect,
+                message = ConnectionExpiredNotice.DRAFT_LOST_MESSAGE_KO,
                 modifier = Modifier
                     .navigationBarsPadding()
                     .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),

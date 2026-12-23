@@ -681,7 +681,7 @@ class StateJourneyRealServerAvdTest {
             assertTrue("Relaunched app must render shell", waitForNode("홈", 20_000L))
             composeRule.openBotsFromDrawer()
             val revokedUiVisible = waitForCondition(20_000L) {
-                hasAnyNodeWithText("연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요.")
+                hasAnyNodeWithText("연결이 만료됐어요. 다시 연결해 주세요.")
             }
             val staleBotHidden = !hasAnyNodeWithText(args.botName)
             assertTrue(
