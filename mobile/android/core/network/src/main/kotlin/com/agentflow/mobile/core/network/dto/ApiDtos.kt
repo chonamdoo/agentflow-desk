@@ -96,8 +96,11 @@ data class BotsStatusDto(
     val estop: Boolean = false,
     val estopEpoch: Int = 0,
     val policyEpoch: Int = 1,
-    val guaranteeGrade: String? = null,
-)
+    @SerialName("guaranteeGrade")
+    val rawGuaranteeGrade: JsonElement? = null,
+) {
+    val guaranteeGrade: String? get() = (rawGuaranteeGrade as? JsonPrimitive)?.takeIf { it.isString }?.content
+}
 
 @Serializable
 data class ApprovalAmountDto(
