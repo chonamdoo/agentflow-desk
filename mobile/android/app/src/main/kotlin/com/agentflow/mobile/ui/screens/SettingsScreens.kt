@@ -249,7 +249,6 @@ fun SettingsScreen(
                     AnswerToneSettings(host, workspace, writable)
                     CompactionSettings(host, workspace, writable)
                 }
-                ReadAloudSettings(prefs, onReadAloud, onReadAloudScope)
                 if (host != null && writable && reachable) {
                     ReplyStyleSettings(host)
                 }
@@ -301,6 +300,13 @@ fun SettingsScreen(
                             }
                         },
                     )
+                    HorizontalDivider(color = tokens.line)
+                    SettingsRow(
+                        title = "음성 읽기",
+                        subtitle = "턴이 끝나면 마지막 메시지를 읽어 줍니다",
+                        trailing = { DsSwitch(prefs.readAloud, onReadAloud) },
+                    )
+                    ReadAloudScopeSetting(prefs, onReadAloudScope)
                     HorizontalDivider(color = tokens.line)
                     SettingsRow(
                         title = "조용한 시간",

@@ -23,6 +23,16 @@ class WorkTaskModelsTest {
     }
 
     @Test
+    fun onlyTasksThatCanStillRunAreUnfinished() {
+        listOf(WorkTaskStatus.WAITING, WorkTaskStatus.RUNNING, WorkTaskStatus.NEEDS_REVIEW, WorkTaskStatus.PAUSED)
+            .forEach { assertTrue(task(it).isUnfinished) }
+        assertTrue(task(WorkTaskStatus.FAILED, reason = "turn_failed").isUnfinished)
+        listOf(WorkTaskStatus.NOT_STARTED, WorkTaskStatus.DONE).forEach { assertFalse(task(it).isUnfinished) }
+        listOf("withdrawn", "run_failed", "start_failed", "cancelled")
+            .forEach { assertFalse(task(WorkTaskStatus.FAILED, reason = it).isUnfinished) }
+    }
+
+    @Test
     fun theStripNamesTheMostUrgentState() {
         assertEquals("확인 필요 1 · 작업 3개", board(WorkTaskStatus.RUNNING, WorkTaskStatus.NEEDS_REVIEW, WorkTaskStatus.PAUSED).stripLabel)
         assertEquals("작업 2개 진행 중", board(WorkTaskStatus.RUNNING, WorkTaskStatus.RUNNING, WorkTaskStatus.PAUSED).stripLabel)

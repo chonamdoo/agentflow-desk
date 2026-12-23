@@ -198,7 +198,6 @@ internal fun ProposedPlan(tasks: List<WorkTask>, plans: List<WorkPlan>) {
     val tokens = AgentFlowTokens.colors
     Column(Modifier.testTag("work-plan"), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
         SectionLabel("승인할 계획", Modifier.padding(vertical = AgentFlowSpacing.s2u))
-        NoticeBox("Mac에서 승인해 주세요", "휴대폰에서는 계획을 볼 수만 있어요.", tone = NoticeTone.INFO, emphasized = false)
         val readable = plans.map { it.batchId }.toSet()
         plans.forEach { plan -> plan.items.forEach { ProposedPlanItem(plan.batchId, it) } }
         tasks.filter { it.batchId !in readable }.forEach {

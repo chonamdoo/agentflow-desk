@@ -946,6 +946,7 @@ fun AgentFlowAppShell(
                             onAllWork = { push(AppDestination.Projects(ProjectStart.CHANGES)) },
                             selectedNewChatAccounts = newChatAccounts,
                             onAddProjectAf = afParityViewModel::addProjectAwait,
+                            loadWorkTasks = workTasksViewModel::readBoard,
                         )
                     }
                 }

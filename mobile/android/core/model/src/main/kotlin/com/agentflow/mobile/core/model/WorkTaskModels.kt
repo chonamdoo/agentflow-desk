@@ -81,6 +81,10 @@ data class WorkTask(
 ) {
     val startIsUnknown: Boolean get() = reason == START_UNKNOWN
 
+    val isUnfinished: Boolean
+        get() = status != WorkTaskStatus.DONE && status != WorkTaskStatus.NOT_STARTED &&
+            !(status == WorkTaskStatus.FAILED && reason in OVER_REASONS)
+
     val awaitsPlanApproval: Boolean get() = status == WorkTaskStatus.NOT_STARTED && reason == PLAN_NOT_APPROVED
 
     val progressLabel: String?
@@ -127,6 +131,7 @@ data class WorkTask(
     private companion object {
         const val PLAN_NOT_APPROVED = "plan_not_approved"
         const val START_UNKNOWN = "start_unknown"
+        val OVER_REASONS = setOf("withdrawn", "run_failed", "start_failed", "cancelled")
         val PLAIN_NOTE_STATUSES =
             setOf(WorkTaskStatus.NOT_STARTED, WorkTaskStatus.WAITING, WorkTaskStatus.RUNNING, WorkTaskStatus.DONE)
     }

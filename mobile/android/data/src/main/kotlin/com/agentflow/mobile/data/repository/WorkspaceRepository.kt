@@ -2,15 +2,13 @@ package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
-import com.agentflow.mobile.core.model.WORK_TASKS_ACTIVE_KO
+import com.agentflow.mobile.core.model.WORK_TASKS_NOT_STOPPED_KO
 import com.agentflow.mobile.core.network.api.WorkspaceApi
 import com.agentflow.mobile.core.network.di.NetworkModule
-import com.agentflow.mobile.core.network.dto.OpenWorkTasksDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.ChannelPairingsMapper
 import com.agentflow.mobile.data.mapper.DeskMappers
-import com.agentflow.mobile.data.mapper.WorkTaskMapper
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.CatalogTool
 import com.agentflow.mobile.domain.repository.InstalledTool
@@ -22,7 +20,8 @@ import com.agentflow.mobile.domain.repository.CompactionChange
 import com.agentflow.mobile.domain.repository.CompactionPolicy
 import com.agentflow.mobile.domain.repository.IdleCompaction
 import com.agentflow.mobile.domain.repository.ImageEngine
-import com.agentflow.mobile.domain.repository.OpenTasksException
+import com.agentflow.mobile.domain.repository.OpenTasksChoice
+import com.agentflow.mobile.domain.repository.TasksNotStoppedException
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
@@ -44,6 +43,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import retrofit2.Response
@@ -75,7 +75,7 @@ class WorkspaceRepository @Inject constructor(
                 sessionExpiry.expire(host)
             }
             Result.failure(error)
-        } catch (error: OpenTasksException) {
+        } catch (error: TasksNotStoppedException) {
             Result.failure(error)
         } catch (error: Rejected) {
             Result.failure(error)
@@ -93,13 +93,13 @@ class WorkspaceRepository @Inject constructor(
         return this
     }
 
-    private fun <T> Response<T>.refusingOpenTasks(): Response<T> {
+    private fun <T> Response<T>.refusingUnstoppedTasks(): Response<T> {
         if (code() != 409) return this
         val body = errorBody()?.string().orEmpty()
-        if (parseApiError(body)?.code != "work_tasks_active") return this
-        val refusal = refusalJson.decodeFromString<OpenWorkTasksDto>(body)
-        if (refusal.tasks.isEmpty()) throw Rejected(WORK_TASKS_ACTIVE_KO)
-        throw OpenTasksException(WorkTaskMapper.mapOpenTasks(refusal))
+        if (parseApiError(body)?.code != "work_tasks_not_stopped") return this
+        val openCount = (refusalJson.parseToJsonElement(body).jsonObject["openCount"] as? JsonPrimitive)?.intOrNull
+            ?: throw Rejected(WORK_TASKS_NOT_STOPPED_KO)
+        throw TasksNotStoppedException(openCount)
     }
 
     private fun <T> Response<T>.value(): T {
@@ -320,7 +320,8 @@ class WorkspaceRepository @Inject constructor(
                 val result = if (change.restore) {
                     api.restoreSession(binding, change.session).refusingReplacedFolder()
                 } else {
-                    api.archiveSession(binding, change.session, buildJsonObject { change.openTasks?.let { put("workTasks", it.wire) } }).refusingOpenTasks()
+                    api.archiveSession(binding, change.session, buildJsonObject { if (change.openTasks == OpenTasksChoice.STOP) put("workTasks", "stop") })
+                        .refusingUnstoppedTasks()
                 }
                 result.value().session.id
             }

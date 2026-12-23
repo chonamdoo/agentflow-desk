@@ -31,33 +31,57 @@ import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.WorkTask
+import com.agentflow.mobile.core.model.WorkTaskBoard
 import com.agentflow.mobile.domain.repository.OpenTasksChoice
 import com.agentflow.mobile.ui.components.SheetHeaderBar
 
 internal sealed interface ArchiveStep {
     @Immutable
-    data class Ask(val session: String, val tasks: List<WorkTask>, val stopFailed: Boolean) : ArchiveStep {
+    data class Ask(val session: String, val tasks: List<WorkTask>, val notStopped: Int? = null) : ArchiveStep {
+        val unread: Boolean get() = notStopped == null && tasks.isEmpty()
+
         val title: String
-            get() = if (stopFailed) "작업 ${tasks.size}개를 멈추지 못했어요" else "끝나지 않은 작업이 ${tasks.size}개 있어요"
+            get() = when {
+                notStopped != null -> "작업 ${notStopped}개를 멈추지 못했어요"
+                unread -> "작업 목록을 읽지 못했어요"
+                else -> "끝나지 않은 작업이 ${tasks.size}개 있어요"
+            }
 
         val body: String
             get() = when {
-                !stopFailed -> "작업을 어떻게 할지 골라 주세요."
-                tasks.all { it.startIsUnknown } -> "시작됐는지 확인하지 못한 작업이에요. 그래서 대화를 아직 보관하지 않았어요."
+                unread -> "끝나지 않은 작업이 있는지 알 수 없어요. 작업을 어떻게 할지 골라 주세요."
+                notStopped == null -> "작업을 어떻게 할지 골라 주세요."
+                tasks.isNotEmpty() && tasks.all { it.startIsUnknown } -> "시작됐는지 확인하지 못한 작업이에요. 그래서 대화를 아직 보관하지 않았어요."
                 else -> "멈췄는지 확인하지 못한 작업이에요. 그래서 대화를 아직 보관하지 않았어요."
             }
 
         fun finished(choice: OpenTasksChoice) = Done(
             when {
+                choice == OpenTasksChoice.STOP && unread -> "작업을 모두 멈췄어요. 바뀐 파일은 남아 있어요."
                 choice == OpenTasksChoice.STOP -> "작업 ${tasks.size}개를 모두 멈췄어요. 바뀐 파일은 남아 있어요."
-                stopFailed -> "확인하지 못한 작업 ${tasks.size}개는 그대로 뒀어요."
+                notStopped != null -> "확인하지 못한 작업 ${notStopped}개는 그대로 뒀어요."
+                unread -> "작업은 멈추지 않았어요. 확인할 일이 생기면 확인 화면에 나와요."
                 else -> "작업 ${tasks.size}개는 계속하고 있어요. 확인할 일이 생기면 확인 화면에 나와요."
             },
         )
     }
 
     data class Done(val note: String) : ArchiveStep
+}
+
+internal suspend fun openTasksOf(
+    available: Boolean,
+    sessions: List<ProjectSessionSummary>,
+    sessionId: String,
+    load: suspend (String) -> Result<WorkTaskBoard?>,
+): Result<List<WorkTask>> {
+    if (!available) return Result.success(emptyList())
+    val parent = sessions.find { it.sessionId == sessionId }?.takeIf { it.role != "pm" }?.parentSessionId
+    return load(parent ?: sessionId).map { board ->
+        board?.tasks.orEmpty().filter { it.isUnfinished && (parent == null || it.sessionId == sessionId) }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -94,13 +118,14 @@ internal fun ArchiveTasksSheet(
                     step.tasks.forEach { OpenTaskRow(it) }
                     error?.let { NoticeBox("보관하지 못했어요", it, tone = NoticeTone.WARN) }
                     val enabled = writable && !busy
+                    val asked = step.notStopped == null
                     PrimaryActionButton(
-                        label = if (!step.stopFailed) "작업은 계속하고 보관하기" else if (step.tasks.size == 1) "이 작업은 두고 보관하기" else "이 작업들은 두고 보관하기",
+                        label = if (asked) "작업은 계속하고 보관하기" else if (step.notStopped == 1) "이 작업은 두고 보관하기" else "이 작업들은 두고 보관하기",
                         onClick = { onChoose(step, OpenTasksChoice.KEEP) },
                         modifier = wide.testTag("archive-tasks-keep"),
                         enabled = enabled,
                     )
-                    if (!step.stopFailed) {
+                    if (asked) {
                         DangerActionButton(
                             label = "모두 멈추고 보관하기",
                             onClick = { onChoose(step, OpenTasksChoice.STOP) },

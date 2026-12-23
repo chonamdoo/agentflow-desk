@@ -15,7 +15,6 @@ import com.agentflow.mobile.core.model.WorkTaskRequest
 import com.agentflow.mobile.core.model.WorkTaskRequestType
 import com.agentflow.mobile.core.model.WorkTaskReview
 import com.agentflow.mobile.core.model.WorkTaskStatus
-import com.agentflow.mobile.core.network.dto.OpenWorkTasksDto
 import com.agentflow.mobile.core.network.dto.WorkPlanDto
 import com.agentflow.mobile.core.network.dto.WorkTaskAnswerDto
 import com.agentflow.mobile.core.network.dto.WorkTaskAnswerRequestDto
@@ -45,8 +44,6 @@ object WorkTaskMapper {
             projectId = dto.projectId,
         )
     }
-
-    fun mapOpenTasks(dto: OpenWorkTasksDto): List<WorkTask> = dto.tasks.map(::mapTask)
 
     fun mapDetail(dto: WorkTaskDetailDto, expectedTaskId: String): WorkTaskDetail {
         if (dto.task.id != expectedTaskId) {

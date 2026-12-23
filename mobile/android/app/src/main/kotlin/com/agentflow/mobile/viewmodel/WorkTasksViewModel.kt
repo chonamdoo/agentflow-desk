@@ -62,6 +62,8 @@ class WorkTasksViewModel @Inject constructor(
     private var detailKey: Pair<String, String?>? = null
     private var plansRevision: String? = null
 
+    suspend fun readBoard(host: HostProfile, sessionId: String): Result<WorkTaskBoard?> = repository.load(host, sessionId)
+
     fun bind(host: HostProfile?, pmSessionId: String?, viewingSessionId: String) {
         val next = if (host != null && pmSessionId != null) Binding(host, pmSessionId) else null
         this.viewingSessionId = viewingSessionId
