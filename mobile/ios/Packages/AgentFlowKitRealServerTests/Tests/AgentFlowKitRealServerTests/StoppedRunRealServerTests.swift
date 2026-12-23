@@ -113,13 +113,9 @@ final class StoppedRunRealServerTests: XCTestCase {
             let readonlyBoard = try await surface.fetchBoard()
             XCTAssertTrue(readonlyBoard.cards.contains { $0.origin == .approval(approvalId: id) })
 
-            var refused = false
-            do {
-                refused = try await cancel(shown, on: repository).refusalCode != nil
-            } catch {
-                refused = true
-            }
-            XCTAssertTrue(refused)
+            let denied = try await cancel(shown, on: repository)
+            XCTAssertEqual(denied.refusalCode, "forbidden", denied.message)
+            XCTAssertFalse(denied.acceptedByServer)
             XCTAssertEqual(try Self.sql(server, state), "NEEDS_YOU")
 
             _ = try await profiles.selectProfile(id: standard.id)

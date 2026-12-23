@@ -220,6 +220,7 @@ public struct ApprovalsListResponseDTO: Decodable, Sendable {
         public let runId: String?
         public let policyEpoch: Int?
         public let createdAt: FlexibleTimestamp?
+        public let botExplanation: String?
     }
 
     public let approvals: [ApprovalItemDTO]

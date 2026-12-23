@@ -47,6 +47,11 @@ struct StoppedRunCard: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("stopped-run-notice")
 
+            if !approval.botExplanation.isEmpty {
+                BotProseCard(agentName: approval.botName, text: approval.botExplanation)
+                    .accessibilityIdentifier("stopped-run-bot-prose")
+            }
+
             if let refusal {
                 RefusalNoticeBanner(
                     title: english ? "The request was not processed" : "요청이 처리되지 않았습니다",

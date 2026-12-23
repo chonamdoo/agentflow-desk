@@ -59,7 +59,7 @@ extension DtoMapper {
                 authorityTool: card.descriptor?.tool ?? "",
                 authorityTarget: runId,
                 payloadSha256: "",
-                botExplanation: "",
+                botExplanation: card.botExplanation ?? "",
                 reversible: true,
                 tainted: false,
                 policyEpoch: card.policyEpoch ?? 1,
@@ -86,12 +86,13 @@ enum StoppedRunCancel {
                 body: StoppedRunCancelDTO(botId: approval.botId, runId: approval.runId),
                 bearerToken: token
             )
+            let accepted = response.ok == true
             return ApprovalOutcome(
                 approvalId: approval.id,
                 decision: decision,
-                acceptedByServer: response.ok == true,
-                refusalCode: nil,
-                message: "접수했습니다. 다음 상태에서 반영됩니다."
+                acceptedByServer: accepted,
+                refusalCode: accepted ? nil : "not_accepted",
+                message: accepted ? "접수했습니다. 다음 상태에서 반영됩니다." : "요청한 일은 실행되지 않았습니다 (HTTP 200)"
             )
         } catch DomainError.serverRefused(let code, let message) {
             return ApprovalOutcome(
