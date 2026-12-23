@@ -38,6 +38,8 @@ private fun openAppStorePage(context: Context, packageName: String): Boolean =
             true
         } catch (_: ActivityNotFoundException) {
             false
+        } catch (_: SecurityException) {
+            false
         }
     }
 

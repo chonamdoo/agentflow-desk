@@ -1,7 +1,10 @@
 package com.agentflow.mobile
 
+import android.content.ContextWrapper
 import android.content.Intent
 import androidx.activity.ComponentActivity
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -162,6 +165,23 @@ class AppReleaseLaunchCheckTest {
 
         composeRule.onNodeWithTag("app-update-open-store-failed").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("app-update-open-store").assertExists()
+    }
+
+    @Test
+    fun aPhoneThatForbidsTheStoreSaysWhyInsteadOfClosing() {
+        val forbidding = object : ContextWrapper(context) {
+            override fun startActivity(intent: Intent?): Unit = throw SecurityException("blocked by policy")
+        }
+        composeRule.setContent {
+            CompositionLocalProvider(LocalContext provides forbidding) {
+                AgentFlowTheme {
+                    GooglePlayUpdateGuideSheetContent(AppReleaseChannel.GOOGLE_PLAY, "빌드 26", onClose = {})
+                }
+            }
+        }
+        composeRule.onNodeWithTag("app-update-open-store").performScrollTo().performClick()
+
+        composeRule.onNodeWithTag("app-update-open-store-failed").performScrollTo().assertIsDisplayed()
     }
 
     private fun showGuide() {
