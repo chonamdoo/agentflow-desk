@@ -620,7 +620,8 @@ pub async fn ensure_local_desk_running(
         .await;
     }
 
-    let rust_server_bin = resolve_rust_server_binary(explicit_entry)?;
+    let resolved = resolve_rust_server_binary(explicit_entry)?;
+    let rust_server_bin = fs::canonicalize(&resolved).unwrap_or(resolved);
     let migrations_dir = resolve_migrations_dir();
     let web_dir = resolve_web_dir();
     spawn_and_wait_for_server_with_ports(

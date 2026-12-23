@@ -371,15 +371,17 @@ impl World {
         self.apps_started += 1;
         let command_file = self.command_file();
         let log = fs::File::create(command_file.with_extension("log")).expect("app log");
+        let server_link = self.path("server-link");
+        if fs::symlink_metadata(&server_link).is_err() {
+            std::os::unix::fs::symlink(crate::test_server_bin::af_desk_server_bin(), &server_link)
+                .expect("link the server");
+        }
         let mut command = self.isolated(&std::env::current_exe().expect("test executable"));
         command
             .args(["--home", &self.home().display().to_string(), "--port", "0"])
             .args(extra)
             .env(COMMAND_FILE, &command_file)
-            .env(
-                "AFDESK_SERVER_BIN",
-                crate::test_server_bin::af_desk_server_bin(),
-            )
+            .env("AFDESK_SERVER_BIN", &server_link)
             .stdout(log.try_clone().expect("clone app log"))
             .stderr(log);
         self.app = Some(command.spawn().expect("start app"));
