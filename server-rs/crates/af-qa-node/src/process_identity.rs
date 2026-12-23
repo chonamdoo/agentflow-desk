@@ -51,16 +51,32 @@ pub fn is_safe_child_pgid(pgid: u32) -> bool {
 }
 
 #[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdentityFormat {
+    Current,
+    BeforeBootSessionId,
+}
+
+#[cfg(unix)]
 pub fn current_boot_id() -> Option<String> {
+    read_boot_id(IdentityFormat::Current)
+}
+
+#[cfg(unix)]
+fn read_boot_id(format: IdentityFormat) -> Option<String> {
     if let Ok(raw) = fs::read_to_string("/proc/sys/kernel/random/boot_id") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
     }
+    let boot_key = match format {
+        IdentityFormat::Current => "kern.bootsessionuuid",
+        IdentityFormat::BeforeBootSessionId => "kern.boottime",
+    };
     for sysctl_bin in ["/usr/sbin/sysctl", "/sbin/sysctl", "sysctl"] {
         if let Ok(out) = std::process::Command::new(sysctl_bin)
-            .args(["-n", "kern.bootsessionuuid"])
+            .args(["-n", boot_key])
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -83,6 +99,11 @@ pub fn current_boot_id() -> Option<String> {
 
 #[cfg(unix)]
 pub fn capture_leader_lstart(pgid: u32) -> Option<String> {
+    read_leader_lstart(pgid, IdentityFormat::Current)
+}
+
+#[cfg(unix)]
+fn read_leader_lstart(pgid: u32, format: IdentityFormat) -> Option<String> {
     if !is_safe_child_pgid(pgid) {
         return None;
     }
@@ -105,9 +126,12 @@ pub fn capture_leader_lstart(pgid: u32) -> Option<String> {
         if stat.is_empty() || stat.starts_with('Z') || stat.starts_with('z') {
             return None;
         }
-        let Ok(out) = std::process::Command::new(ps_bin)
+        let mut lstart_cmd = std::process::Command::new(ps_bin);
+        if format == IdentityFormat::Current {
+            lstart_cmd.env("TZ", "UTC");
+        }
+        let Ok(out) = lstart_cmd
             .args(["-p", pid_arg.as_str(), "-o", "lstart="])
-            .env("TZ", "UTC")
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -134,11 +158,34 @@ pub fn capture_leader_lstart(_pgid: u32) -> Option<String> {
 
 #[cfg(unix)]
 pub fn capture_process_identity(pgid: u32) -> Option<ProcessIdentity> {
+    read_process_identity(pgid, IdentityFormat::Current)
+}
+
+#[cfg(unix)]
+fn capture_identity_to_compare(expected: &ProcessIdentity) -> Option<ProcessIdentity> {
+    let live = capture_process_identity(expected.pgid)?;
+    if live == *expected {
+        return Some(live);
+    }
+    Some(
+        read_process_identity(expected.pgid, IdentityFormat::BeforeBootSessionId)
+            .filter(|earlier| earlier == expected)
+            .unwrap_or(live),
+    )
+}
+
+#[cfg(not(unix))]
+fn capture_identity_to_compare(_expected: &ProcessIdentity) -> Option<ProcessIdentity> {
+    None
+}
+
+#[cfg(unix)]
+fn read_process_identity(pgid: u32, format: IdentityFormat) -> Option<ProcessIdentity> {
     if !is_safe_child_pgid(pgid) {
         return None;
     }
-    let boot_id = current_boot_id()?;
-    let lstart = capture_leader_lstart(pgid)?;
+    let boot_id = read_boot_id(format)?;
+    let lstart = read_leader_lstart(pgid, format)?;
     let pid_arg = pgid.to_string();
     for ps_bin in ["/bin/ps", "/usr/bin/ps", "ps"] {
         let Ok(comm_out) = std::process::Command::new(ps_bin)
@@ -194,13 +241,7 @@ pub fn verify_process_identity(expected: &ProcessIdentity) -> bool {
     if !is_safe_child_pgid(expected.pgid) {
         return false;
     }
-    let Some(live) = capture_process_identity(expected.pgid) else {
-        return false;
-    };
-    live.pgid == expected.pgid
-        && live.boot_id == expected.boot_id
-        && live.lstart == expected.lstart
-        && live.exe == expected.exe
+    capture_identity_to_compare(expected).is_some_and(|live| live == *expected)
 }
 
 #[cfg(unix)]
@@ -292,7 +333,7 @@ fn is_process_group_gone_or_reused(identity: &ProcessIdentity) -> bool {
         return true;
     }
     matches!(
-        capture_process_identity(identity.pgid),
+        capture_identity_to_compare(identity),
         Some(live) if live != *identity
     )
 }
@@ -310,6 +351,7 @@ pub async fn reap_verified_process_group_async(
     }
     if let Some(ref boot_id) = current_boot_id()
         && boot_id != &identity.boot_id
+        && read_boot_id(IdentityFormat::BeforeBootSessionId).as_ref() != Some(&identity.boot_id)
     {
         return ReapOutcome::AlreadyGone;
     }
@@ -333,7 +375,7 @@ pub async fn reap_verified_process_group_async(
         tokio::time::sleep(PGID_POLL_INTERVAL.min(deadline - now)).await;
     }
     let reused_by_other = matches!(
-        capture_process_identity(pgid),
+        capture_identity_to_compare(identity),
         Some(live) if live != *identity
     );
     if reused_by_other {
@@ -477,4 +519,40 @@ pub async fn reap_restart_process_group_async(
     _grace: Duration,
 ) -> RestartReapOutcome {
     RestartReapOutcome::UnprovableAlive
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    #[tokio::test]
+    async fn a_record_written_before_the_boot_session_id_is_still_recognized() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("spawn");
+        let earlier = read_process_identity(child.id(), IdentityFormat::BeforeBootSessionId)
+            .expect("earlier record");
+        assert!(verify_process_identity(&earlier));
+
+        let other_boot = ProcessIdentity {
+            boot_id: "{ sec = 1, usec = 0 } Thu Jan  1 00:00:01 1970".to_string(),
+            ..earlier.clone()
+        };
+        assert!(!verify_process_identity(&other_boot));
+        assert_eq!(
+            reap_verified_process_group_async(&other_boot, Duration::from_millis(200)).await,
+            ReapOutcome::AlreadyGone
+        );
+        assert!(is_process_group_alive(earlier.pgid));
+
+        let reaper = std::thread::spawn(move || child.wait());
+        assert_eq!(
+            reap_verified_process_group_async(&earlier, Duration::from_secs(2)).await,
+            ReapOutcome::Reaped
+        );
+        reaper.join().expect("reaper").expect("wait");
+    }
 }
