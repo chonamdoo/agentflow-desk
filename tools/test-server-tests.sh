@@ -49,6 +49,7 @@ for entry in "${HELPER_BINS[@]}"; do
 done
 mkdir -p "$FAKE_REPO/tools" "$FAKE_BIN" "$TMP_DIR/target" "$TMP_DIR/scratch"
 cp "$RUNNER" "$FAKE_REPO/tools/server-tests.sh"
+cp "${SERVER_TEST_TIMES_UNDER_TEST:-$SCRIPT_DIR/server-test-times.sh}" "$FAKE_REPO/tools/server-test-times.sh"
 git init -q "$FAKE_REPO"
 git -C "$FAKE_REPO" config core.excludesFile /dev/null
 git -C "$FAKE_REPO" config core.hooksPath /dev/null
@@ -446,6 +447,7 @@ RUNNER_ENV=(env -u AFDESK_SERVER_BIN -u AF_DESK_SERVER_BIN
   -u AFDESK_DESK_SKILLS_BIN -u AFDESK_JOURNEY_RUNNER_BIN -u AFDESK_QA_NODE_BIN
   -u SERVER_TEST_THREADS_SERVER -u SERVER_TEST_THREADS_OTHER -u SERVER_TEST_THREADS_NESTED
   -u SERVER_TESTS_STOP_SECONDS -u AFDESK_TEST_BINARIES -u AFDESK_TEST_BINARIES_TREE
+  -u SERVER_TESTS_TIMES -u SERVER_TESTS_TIMES_FILE
   PATH="$FAKE_BIN:$PATH" FAKE_DIR="$FAKE_DIR" CARGO_TARGET_DIR="$TMP_DIR/target" TMPDIR="$TMP_DIR/scratch")
 
 runner() {
@@ -1358,6 +1360,74 @@ af-protocol lib one::extra_test [features: extra]' ] || fail "feature tests miss
   done
   has "$CALLS" "nextest run server "
   has "$CALLS" "nextest run other "
+
+  CASE="a run records its times and reports them"
+  reset_fixtures
+  history="$FAKE_REPO/.git/af-server-test-times.tsv"
+  rm -f "$history"
+  run_ok "${run[@]}" run
+  has "$OUT" "==> 단계별 시간(초)"
+  has "$OUT" "==> 가장 긴 시험 10개(초)"
+  has "$OUT" "지난 기록이 없어 비교하지 않습니다"
+  lacks "$OUT" "경고: 전체"
+  [ "$(wc -l < "$history" | tr -d ' ')" = 1 ] || fail "a successful run is not recorded"
+  IFS="$(printf '\t')" read -r key total stages < "$history"
+  case " $stages " in
+    *" server="*) ;;
+    *) fail "stage times are not recorded: $stages" ;;
+  esac
+
+  CASE="a run slower than earlier ones warns and still passes"
+  reset_fixtures
+  printf '%s\t0\tserver=0\n' "$key" > "$history"
+  run_ok FAKE_SLOW=run-server "${run[@]}" run
+  has "$OUT" "경고: 전체"
+  has "$OUT" "가장 늘어난 단계: server"
+
+  CASE="a failed run is not recorded"
+  reset_fixtures
+  printf '%s\t0\tserver=0\n' "$key" > "$history"
+  run_blocked FAKE_FAIL_BUILD_GROUP=other "${run[@]}" run
+  has "$OUT" "==> 단계별 시간(초)"
+  lacks "$OUT" "경고: 전체"
+  [ "$(wc -l < "$history" | tr -d ' ')" = 1 ] || fail "a failed run was recorded"
+
+  CASE="time report can be switched off"
+  reset_fixtures
+  rm -f "$history"
+  run_ok SERVER_TESTS_TIMES=off "${run[@]}" run
+  lacks "$OUT" "==> 단계별 시간(초)"
+  [ ! -e "$history" ] || fail "switched off report still records"
+
+  CASE="only recent runs with the same settings are compared"
+  reset_fixtures
+  report="$TMP_DIR/report"
+  rm -rf "$report"
+  mkdir -p "$report/server"
+  for seconds in 1 2 3 4 5 6 7 8 9 10 11 100; do
+    echo "    <testcase name=\"test_$seconds\" classname=\"suite\" timestamp=\"t\" time=\"$seconds.5\">"
+  done > "$report/server/junit.xml"
+  printf 'server 40\n' > "$report/stages"
+  timed=("${RUNNER_ENV[@]}" SERVER_TESTS_TIMES_FILE="$report/history" "$SHELL_BIN" "$FAKE_REPO/tools/server-test-times.sh" 0)
+  "${timed[@]}" 1 12/6/1 "$report/stages" "$report" > "$OUT" 2>&1 || fail "report failed"
+  key="$(cut -f1 "$report/history")"
+  {
+    printf 'other settings\t1\tserver=1\n'
+    for total in 5000 100 100 100 100 100; do
+      printf '%s\t%s\tserver=40\n' "$key" "$total"
+    done
+  } > "$report/history"
+  cp "$report/history" "$report/seed"
+  "${timed[@]}" 115 12/6/1 "$report/stages" "$report" > "$OUT" 2>&1 || fail "report failed"
+  lacks "$OUT" "경고: 전체"
+  cp "$report/seed" "$report/history"
+  "${timed[@]}" 116 12/6/1 "$report/stages" "$report" > "$OUT" 2>&1 || fail "warning changed the exit code"
+  has "$OUT" "경고: 전체 116초가 이 컴퓨터의 지난 중앙값 100초"
+  [ "$(grep -c '  suite test_' "$OUT")" = 10 ] || fail "not the ten longest tests"
+  [ "$(grep -m1 '  suite test_' "$OUT" | awk '{ print $NF }')" = test_100 ] || fail "longest test is not first"
+  if grep -qE '  suite test_(1|2)$' "$OUT"; then
+    fail "a shorter test is listed"
+  fi
 
   echo "ok: $SHELL_BIN"
 done

@@ -667,6 +667,7 @@ finish_job() {
   [ "$rc" = 0 ] || state=fail
   printf -v "STATE_$job" '%s' "$state"
   echo "==> [+${SECONDS}s] $job 끝: 종료값 $rc, $((SECONDS - ${!began}))초"
+  echo "$job $((SECONDS - ${!began}))" >> "$WORK_DIR/times"
   cat "$WORK_DIR/$job.log"
   echo "<== $job 출력 끝"
   kill -0 -- "-${!group}" 2>/dev/null || printf -v "$group" '%s' ""
@@ -774,6 +775,8 @@ run_all() {
     index=$((index + 1))
   done
   echo "==> [+${SECONDS}s] 모두 끝: 종료값 $status"
+  "$BASH" tools/server-test-times.sh "$status" "$SECONDS" "$SERVER_THREADS/$OTHER_THREADS/$NESTED_THREADS" \
+    "$WORK_DIR/times" "$report" || echo "경고: 시간 요약을 만들지 못했습니다." >&2
   return "$status"
 }
 
