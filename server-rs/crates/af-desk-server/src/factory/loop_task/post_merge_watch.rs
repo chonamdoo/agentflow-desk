@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
@@ -6,10 +5,10 @@ use af_desk_db::DbError;
 use af_desk_db::factory::FactoryItemStateRow;
 use af_desk_db::post_merge_watch::PostMergeFailure;
 use af_factory_core::{
-    Deployment, FactoryLimits, HumanReason, InboxKind, InboxPriority, ItemEvent, ItemState,
-    PauseReason, PostMergeRecord, PrRef, RevertCheck, SignalReading, SignalReadings, SignalSource,
-    SignalVerdict, StageData, Timestamp, WatchOutcome, WatchResult, decide_watch, desired_inbox,
-    judge_ci, judge_deployments, newest_deployment, next as next_factory_item_state,
+    FactoryLimits, HEALTH_MIN_INTERVAL_SECONDS, HumanReason, InboxKind, InboxPriority, ItemEvent,
+    ItemState, PauseReason, PostMergeRecord, PrRef, RevertCheck, SignalReading, SignalReadings,
+    SignalSource, SignalVerdict, StageData, Timestamp, WatchOutcome, WatchResult, decide_watch,
+    desired_inbox, judge_ci, judge_deployments, next as next_factory_item_state,
 };
 
 use super::{
@@ -23,7 +22,7 @@ use crate::factory::ports::{InboxNotice, PortError, RepoRef};
 use crate::mcp_schema_compat::is_class_b_off;
 use crate::routes_batch1::run_db;
 
-pub const UNSHIP_TRIGGER: &str = "Remove the polling in factory/loop_task/post_merge_watch.rs (read_signals, check_health and their calls to GithubPort::commit_runs, DeploymentPort and HealthPort), factory/health_port.rs and the factory.regression_watch capability gate when the af core reports post-merge CI, deployment and health results as events. Keep the state transitions, the pause, the inbox notice, the manual resume, the conditions and the single draft in factory/loop_task/post_merge_revert.rs, and the observation of a revert pull request that already exists. Behavior after removal must equal AFDESK_B_OFF=1: no new watch starts, a running watch closes as unknown without reading, no revert pull request is created, an existing one is still observed, and a confirmed failure stays paused until a person resumes the factory.";
+pub const UNSHIP_TRIGGER: &str = "Remove the polling in factory/loop_task/post_merge_watch.rs (read_signals, check_health and ask_health, with their calls to GithubPort::commit_runs and HealthPort), factory/health_port.rs, the health_port and health_answers fields of FactorySupervisor and the factory.regression_watch capability gate when the af core reports post-merge CI, deployment and health results as events. Keep the state transitions, the pause, the inbox notice, the manual resume, the conditions and the single draft in factory/loop_task/post_merge_revert.rs, its read_deployments with factory/deployment_port.rs and factory/github_gh/deployments.rs, the healthUrl check factory::health_address, and the observation of a revert pull request that already exists. Behavior after removal must equal AFDESK_B_OFF=1: no new watch starts, a running watch closes as unknown without reading, no revert pull request is created, an existing one is still observed, and a confirmed failure stays paused until a person resumes the factory.";
 
 const BUILT_STATE: State = State::Unavailable(Reason::Disabled);
 pub(super) const CI_RUN_LIMIT: usize = 100;
@@ -59,6 +58,19 @@ pub(super) fn belongs_to_repository(item: &ItemState, pr: Option<&PrRef>, repo: 
         Some(item.issue.repo.clone())
     };
     slug.is_some_and(|slug| slug.eq_ignore_ascii_case(&repo.slug()))
+}
+
+fn watched_repo<'a>(
+    gh_repo: &GhRepoState<'a>,
+    item: &ItemState,
+    record: &PostMergeRecord,
+) -> Option<&'a RepoRef> {
+    match *gh_repo {
+        GhRepoState::Ready(repo) if belongs_to_repository(item, record.pr.as_ref(), repo) => {
+            Some(repo)
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn notice_pr(record: &PostMergeRecord) -> Option<(u64, &str, &'static str)> {
@@ -251,7 +263,7 @@ impl FactorySupervisor {
                 continue;
             };
             if record.outcome.result == WatchResult::Watching {
-                if let Some(checked) = self.check_health(ctx, &record).await? {
+                if let Some(checked) = self.check_health(ctx, &row.state, &record).await? {
                     if let Some(report) = self.mid_pass_stop(ctx).await? {
                         return Ok(Some(report));
                     }
@@ -312,64 +324,59 @@ impl FactorySupervisor {
         Ok(read)
     }
 
-    pub(super) async fn read_deployments(
-        &self,
-        ctx: &mut PassWorkCtx<'_>,
-        repo: &RepoRef,
-        sha: &str,
-        environments: &[String],
-    ) -> Result<Option<Vec<Deployment>>, String> {
-        if environments.is_empty() {
-            return Ok(None);
-        }
-        let port = self.ports.github.deployments();
-        let listed = self.read_github(ctx, port.deployments(repo, sha)).await?;
-        let Ok(mut deployments) = listed else {
-            return Ok(None);
-        };
-        let newest: BTreeSet<u64> = environments
-            .iter()
-            .filter_map(|environment| newest_deployment(environment, &deployments))
-            .map(|deployment| deployment.id)
-            .collect();
-        for deployment in &mut deployments {
-            if newest.contains(&deployment.id) {
-                let statuses = port.deployment_statuses(repo, deployment.id);
-                deployment.statuses = self.read_github(ctx, statuses).await?.ok();
-            }
-        }
-        Ok(Some(deployments))
-    }
-
     async fn check_health(
         &self,
         ctx: &mut PassWorkCtx<'_>,
+        item: &ItemState,
         record: &PostMergeRecord,
     ) -> Result<Option<ItemEvent>, String> {
-        let at = self.clock_now();
+        let now = self.clock_now();
         let due = record
             .health
             .as_ref()
-            .is_none_or(|health| health.is_due(at));
-        let Some(url) = ctx
-            .limits
-            .post_merge_watch
-            .health_url
-            .as_ref()
-            .filter(|_| due && self.watches_after_merge(ctx.limits))
-        else {
+            .is_none_or(|health| health.is_due(now));
+        let limits = ctx.limits;
+        let Some(url) = limits.post_merge_watch.health_url.as_ref().filter(|_| {
+            due && self.watches_after_merge(limits)
+                && watched_repo(&ctx.gh_repo, item, record).is_some()
+        }) else {
             return Ok(None);
         };
+        let (status, at) = self.ask_health(ctx, url, now).await?;
+        Ok((at >= record.since).then(|| ItemEvent::HealthChecked {
+            url: url.clone(),
+            status,
+            at,
+        }))
+    }
+
+    async fn ask_health(
+        &self,
+        ctx: &mut PassWorkCtx<'_>,
+        url: &str,
+        now: Timestamp,
+    ) -> Result<(Option<u16>, Timestamp), String> {
+        let last = self
+            .health_answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(url)
+            .copied();
+        if let Some((at, status)) = last
+            && (0..HEALTH_MIN_INTERVAL_SECONDS).contains(&now.saturating_sub(at))
+        {
+            return Ok((status, at));
+        }
         let port = self.health_port();
         let answer = self.await_cancellable(ctx.entry, port.status(url)).await?;
         let status = answer
             .map_err(|message| record_error(ctx.last_error, message))
             .ok();
-        Ok(Some(ItemEvent::HealthChecked {
-            url: url.clone(),
-            status,
-            at,
-        }))
+        self.health_answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(url.to_string(), (now, status));
+        Ok((status, now))
     }
 
     async fn read_signals(
@@ -386,11 +393,11 @@ impl FactorySupervisor {
             });
         }
         let read_at = Some(ctx.now);
-        let watch = &ctx.limits.post_merge_watch;
-        let (runs, deployments) = match ctx.gh_repo {
-            GhRepoState::Ready(repo)
-                if belongs_to_repository(&row.state, record.pr.as_ref(), repo) =>
-            {
+        let limits = ctx.limits;
+        let watch = &limits.post_merge_watch;
+        let repo = watched_repo(&ctx.gh_repo, &row.state, record);
+        let (runs, deployments) = match repo {
+            Some(repo) => {
                 let runs = self.ports.github.commit_runs(repo, merge_sha, CI_RUN_LIMIT);
                 let runs = self.read_github(ctx, runs).await?.ok();
                 let deployments = self
@@ -398,7 +405,7 @@ impl FactorySupervisor {
                     .await?;
                 (runs, deployments)
             }
-            _ => (None, None),
+            None => (None, None),
         };
         let readings = SignalReadings {
             ci: SignalReading {
@@ -409,12 +416,16 @@ impl FactorySupervisor {
                 verdict: judge_deployments(&watch.environments, deployments.as_deref()),
                 read_at,
             }),
-            health: watch.health_url.as_ref().map(|url| {
-                record
+            health: watch.health_url.as_ref().map(|url| match repo {
+                Some(_) => record
                     .health
                     .as_ref()
                     .filter(|health| health.url == *url)
-                    .map_or(NEVER_READ, |health| health.reading(record.until))
+                    .map_or(NEVER_READ, |health| health.reading(record.until)),
+                None => SignalReading {
+                    verdict: SignalVerdict::Unknown,
+                    read_at,
+                },
             }),
         };
         Ok(decide_watch(&readings, record.until))

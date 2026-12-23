@@ -255,6 +255,60 @@ async fn regression_deploy_health_is_asked_at_most_once_a_minute() {
 }
 
 #[tokio::test]
+async fn regression_deploy_health_asks_one_address_once_for_all_watching_items() {
+    let num = 2_117;
+    let (env, health) = health_env("deploy-shared", limits(&[], Some(SHOP))).await;
+    health.set_answer(Some(503));
+    merge_with_green_ci(&env, num).await;
+    merge_with_green_ci(&env, num + 1).await;
+    env.clock.advance(60);
+    health.clear_calls();
+    env.pass().await;
+    assert_eq!(health.calls(), vec![SHOP]);
+    for (item, failures) in [(num, 2), (num + 1, 1)] {
+        let saved = record(&env, item).health.expect("health");
+        assert_eq!(
+            (saved.consecutive_failures, saved.last_checked_at),
+            (failures, Some(START + 60)),
+            "{item}"
+        );
+    }
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn regression_deploy_health_stops_when_the_project_moves_to_another_repository() {
+    let num = 2_119;
+    let (env, health) = health_env("deploy-moved", limits(&[], Some(SHOP))).await;
+    health.set_answer(Some(503));
+    merge_with_green_ci(&env, num).await;
+    env.pass().await;
+    assert_eq!(health.calls().len(), 1);
+    env.post_ok(
+        &format!("/api/projects/{}/disconnect-github", env.pid),
+        json!({}),
+    )
+    .await;
+    fs::write(
+        env.root.join("repo/.git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/acme/other.git\n",
+    )
+    .expect("new origin");
+    for _ in 0..3 {
+        env.clock.advance(60);
+        env.pass().await;
+        assert_eq!(result(&env, num), WatchResult::Watching);
+    }
+    assert_eq!(health.calls().len(), 1);
+    env.clock.advance(DEFAULT_WATCH_SECONDS);
+    env.pass().await;
+    assert_eq!(result(&env, num), WatchResult::Unknown);
+    assert_eq!(stage(&env, num), ItemStage::Merged);
+    assert_eq!(loop_field(&env, "pausedReason"), Value::Null);
+    env.finish().await;
+}
+
+#[tokio::test]
 async fn regression_deploy_health_passes_only_when_every_answer_was_good_to_the_deadline() {
     for (num, middle, expected) in [
         (2_109, Some(204), WatchResult::Passed),
@@ -394,6 +448,7 @@ async fn regression_deploy_behaves_the_same_for_every_provider() {
         env.db()
             .update_project(&env.pid, &json!({ "defaultProvider": provider }))
             .expect("provider");
+        env.clock.advance(60);
         merge_with_green_ci(&env, num).await;
         set_production(&env, &merge_sha(num), num, "failure");
         let already = env.gh.deployment_data.calls().len();

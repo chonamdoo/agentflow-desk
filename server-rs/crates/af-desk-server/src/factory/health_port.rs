@@ -6,7 +6,8 @@ use std::time::Duration;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use url::{Host, Url};
 
-use crate::agy_routing::{is_forbidden_lookup_ip, validate_readonly_web_url};
+use crate::agy_routing::is_forbidden_lookup_ip;
+use crate::factory::health_address;
 use crate::factory::ports::PortFuture;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -24,15 +25,6 @@ impl HealthPort for HttpsHealth {
                 .await
                 .unwrap_or_else(|_| Err("health check timed out".to_string()))
         })
-    }
-}
-
-pub(crate) fn health_address(raw: &str) -> Result<Url, String> {
-    let url = validate_readonly_web_url(raw)?;
-    if url.scheme() == "https" {
-        Ok(url)
-    } else {
-        Err("Only https URLs are allowed".to_string())
     }
 }
 
@@ -165,35 +157,6 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-
-    #[test]
-    fn only_a_public_https_address_can_be_registered() {
-        for address in [
-            "https://shop.example.com/health",
-            "https://shop.example.com:8443/health?full=1",
-            "https://93.184.215.14/health",
-        ] {
-            assert!(health_address(address).is_ok(), "{address}");
-        }
-        for address in [
-            "",
-            "shop.example.com/health",
-            "http://shop.example.com/health",
-            "https://user:secret@shop.example.com/health",
-            "https://localhost/health",
-            "https://shop.local/health",
-            "https://shop.tail1234.ts.net/health",
-            "https://127.0.0.1/health",
-            "https://10.0.0.5/health",
-            "https://169.254.169.254/latest/meta-data",
-            "https://100.64.0.1/health",
-            "https://[::1]/health",
-            "https://[fd00::1]/health",
-            "https://[::ffff:192.168.0.1]/health",
-        ] {
-            assert!(health_address(address).is_err(), "{address}");
-        }
-    }
 
     #[tokio::test]
     async fn every_check_finds_the_host_again_and_refuses_a_private_answer() {
