@@ -9,7 +9,7 @@ use crate::theme::ThemePalette;
 pub const PM_WORK_TASKS_CAPABILITY: &str = "sessions.pm_work_tasks";
 pub const WORK_TASK_PURPOSE: &str = "work_task";
 const WORK_TASKS_SCHEMA: &str = "desk-work-tasks/1";
-const PM_ROLE: &str = "pm";
+pub const PM_ROLE: &str = "pm";
 
 pub fn pm_work_tasks_available(caps: Option<&Capabilities>) -> bool {
     caps.and_then(|caps| caps.items.get(PM_WORK_TASKS_CAPABILITY))

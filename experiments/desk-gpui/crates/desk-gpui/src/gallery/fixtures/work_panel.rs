@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use super::{gallery_entries, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::selectable_text::ChatTextSelection;
+use crate::swarm_details::{SwarmDetails, SwarmIdGroup};
 use crate::theme::{ThemePalette, space};
 use crate::todo_list::TodoList;
 use crate::work_board::WorkBoard;
@@ -18,7 +19,7 @@ use crate::work_request::{WorkAnswer, WorkRequestState};
 use crate::work_request_card::WorkRequestView;
 
 const SOURCES: &[&str] = &["work_panel.rs", "todo_list.rs"];
-const CHAT_SOURCES: &[&str] = &["work_panel.rs", "work_host.rs"];
+const CHAT_SOURCES: &[&str] = &["work_panel.rs", "work_host.rs", "swarm_details.rs"];
 const REQUEST_SOURCES: &[&str] = &["work_request_card.rs"];
 const NOW_MS: i64 = 1_798_002_360_000;
 const PM: &str = "pm-1";
@@ -39,6 +40,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(WorkPanel, SOURCES;
 pub const CHAT_ENTRIES: &[GalleryEntry] = gallery_entries!(WorkChatCards, CHAT_SOURCES;
     "typical", Typical, chat_cards, || sv(&["작업 4개", "확인 필요 1 · 진행 중 2 · 대기 1", "PM 대화로 돌아가기 · 새 답 2"]), None;
     "stopped", Blocked, chat_stopped, || sv(&["멈춤", "이어서 하기"]), None;
+    "plan-details", Dense, plan_details, || sv(&["자세히 접기", "계획 ID", "작업 ID", "실행 ID", "복사"]), None;
     "long-text", LongText, chat_long_text, || sv(&[LONG_TITLE]), None;
 );
 
@@ -335,6 +337,42 @@ fn chat_stopped(fx: &mut FixtureCx) -> GalleryView {
 
 fn chat_long_text(fx: &mut FixtureCx) -> GalleryView {
     cards(fx, vec![long_task()], Some(true), 0)
+}
+
+fn plan_details(fx: &mut FixtureCx) -> GalleryView {
+    let palette = ThemePalette::for_mode(fx.theme);
+    Box::new(move || {
+        let group = |title: Option<&str>, ids: &[(&'static str, &str)]| SwarmIdGroup {
+            title: title.map(str::to_string),
+            ids: ids
+                .iter()
+                .map(|(label, id)| (*label, id.to_string()))
+                .collect(),
+        };
+        div()
+            .w_full()
+            .p(px(space::S4U))
+            .child(SwarmDetails {
+                key: "gallery-swarm-details".into(),
+                groups: vec![
+                    group(None, &[("계획 ID", "0198f0a2-6b1e-7c44-9d55-6f0b8a2e4c10")]),
+                    group(
+                        Some("신청 화면 고치기"),
+                        &[
+                            ("작업 ID", "0198f0a2-6b1e-7c44-9d55-6f0b8a2e4c11"),
+                            ("실행 ID", "run-0198f0a2-6b1e-7c44-9d55-6f0b8a2e4c12"),
+                        ],
+                    ),
+                    group(
+                        Some(LONG_TITLE),
+                        &[("작업 ID", "0198f0a2-6b1e-7c44-9d55-6f0b8a2e4c13")],
+                    ),
+                ],
+                starts_open: true,
+                palette,
+            })
+            .into_any_element()
+    })
 }
 
 const POSTER_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='360' height='240'><rect width='360' height='240' fill='#f4e3c1'/><circle cx='280' cy='60' r='34' fill='#d9703f'/><rect x='32' y='150' width='180' height='14' fill='#5a4632'/><rect x='32' y='176' width='120' height='10' fill='#8a7660'/></svg>";

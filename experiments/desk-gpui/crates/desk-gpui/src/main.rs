@@ -83,6 +83,7 @@ pub(crate) mod surface_state;
 pub mod swarm_batches;
 #[cfg(not(feature = "test-support"))]
 pub(crate) mod swarm_batches;
+mod swarm_details;
 #[cfg(feature = "test-support")]
 pub mod swarm_view;
 #[cfg(not(feature = "test-support"))]
@@ -6063,6 +6064,10 @@ impl DeskApp {
         if !self.new_task_draft_mode {
             return None;
         }
+        self.unsent_conversation_project()
+    }
+
+    fn unsent_conversation_project(&self) -> Option<String> {
         self.draft_project_slot
             .lock()
             .expect("draft_project")
@@ -8151,20 +8156,15 @@ impl DeskApp {
         });
     }
 
-    fn refresh_thread_slash_commands(&mut self, _cx: &mut Context<Self>) {
+    fn refresh_thread_slash_commands(&mut self, cx: &mut Context<Self>) {
+        self.sync_split_command(cx);
         if let Some(sid) = self.active_session_id.clone() {
             let key = format!("session:{sid}");
             if self.slash_commands_scope_key.as_deref() != Some(key.as_str()) {
                 self.slash_commands_scope_key = Some(key.clone());
                 self.backend.load_session_slash_commands(key, sid);
             }
-        } else if let Some(pid) = self
-            .draft_project_slot
-            .lock()
-            .expect("draft_project")
-            .clone()
-            .or_else(|| self.active_project_id.clone())
-        {
+        } else if let Some(pid) = self.unsent_conversation_project() {
             let provider = self
                 .project_defaults
                 .get(&pid)

@@ -23,9 +23,8 @@ use crate::scenarios::session_question_answer_real_server_journey::{
     start_isolated_server, wait_for,
 };
 use crate::theme::work_panel_layout::SIDE_PANEL_MIN_WINDOW;
-use crate::thread_pane::slash_commands::{
-    SPLIT_NEEDS_TASK_KO, SPLIT_PM_ONLY_KO, SPLIT_TURNED_OFF_KO,
-};
+use crate::thread_pane::can_interrupt_session;
+use crate::thread_pane::slash_commands::SPLIT_NEEDS_TASK_KO;
 use crate::work_panel::WorkPanelEvent;
 use crate::work_request::{WorkAnswer, WorkRequestBody};
 use crate::work_request_card::WorkRequestAction;
@@ -37,6 +36,8 @@ const MODEL: &str = "claude-sonnet-4-6";
 const POSTER: &str = "모집 포스터 시안 2장";
 const COPY: &str = "모집 문구";
 const POST: &str = "모집 글 올리기";
+const APP_SWARM: &str = "PM에게 일을 나눈 계획을 부탁해요. 승인하면 시작해요";
+const PROVIDER_SWARM: &str = "프로바이더가 가진 나누기";
 
 const FAKE_CLAUDE: &str = r##"#!__PY__
 import json, os, sys, time, urllib.request
@@ -359,6 +360,7 @@ struct World<'a> {
     provider: &'a Provider,
     pm: String,
     plain: String,
+    helper: String,
 }
 
 fn create_world<'a>(base_url: &'a str, provider: &'a Provider) -> World<'a> {
@@ -372,6 +374,13 @@ fn create_world<'a>(base_url: &'a str, provider: &'a Provider) -> World<'a> {
     let workspace = provider.root.join("workspace");
     std::fs::create_dir_all(workspace.join("src")).expect("mkdir workspace");
     std::fs::write(workspace.join("src/a.rs"), "fn a() {}\n").expect("seed workspace");
+    let commands = workspace.join(".claude/commands");
+    std::fs::create_dir_all(&commands).expect("mkdir provider commands");
+    std::fs::write(
+        commands.join("swarm.md"),
+        format!("---\ndescription: {PROVIDER_SWARM}\n---\n\n$ARGUMENTS\n"),
+    )
+    .expect("write the provider command");
     for args in [
         &["init", "-q", "-b", "main"][..],
         &["config", "user.name", "work-panel"],
@@ -403,13 +412,13 @@ fn create_world<'a>(base_url: &'a str, provider: &'a Provider) -> World<'a> {
         &format!("/api/orchestration/projects/{project}/pm"),
         Some(json!({"provider": "claude"})),
     );
-    let conversation = |title: &str| {
+    let conversation = |role: &str, title: &str| {
         let created = server.ok(
             "POST",
             "/api/sessions",
             Some(json!({
                 "projectId": project, "provider": "claude", "model": MODEL,
-                "autonomy": "supervised", "role": "pm", "title": title
+                "autonomy": "supervised", "role": role, "title": title
             })),
         );
         let id = created["sessionId"]
@@ -424,11 +433,13 @@ fn create_world<'a>(base_url: &'a str, provider: &'a Provider) -> World<'a> {
         );
         id
     };
-    let pm = conversation("봄 모집");
-    let plain = conversation("나누지 않은 대화");
+    let pm = conversation("pm", "봄 모집");
+    let plain = conversation("pm", "나누지 않은 대화");
+    let helper = conversation("agent", "PM이 아닌 대화");
     World {
         pm,
         plain,
+        helper,
         server,
         provider,
     }
@@ -523,6 +534,69 @@ impl Stage<'_> {
                 pane.error_message.clone()
             })
         })
+    }
+
+    fn swarm_commands(&mut self) -> Result<Vec<String>, String> {
+        self.update(|app, cx| {
+            app.thread_pane.update(cx, |pane, _| {
+                pane.composer.clear();
+                pane.composer.replace_text_in_range(None, "/swarm");
+                let listed = pane.active_slash_popup();
+                pane.composer.clear();
+                listed
+                    .into_iter()
+                    .flat_map(|(_, items, _)| items)
+                    .map(|item| item.description)
+                    .collect()
+            })
+        })
+    }
+
+    async fn lists_only(&mut self, wanted: &str) -> Result<(), String> {
+        let started = Instant::now();
+        loop {
+            let listed = self.swarm_commands()?;
+            if listed == [wanted] {
+                return Ok(());
+            }
+            if started.elapsed() > WAIT {
+                return Err(format!("/swarm must be {wanted:?} only: {listed:?}"));
+            }
+            self.cx
+                .background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+        }
+    }
+
+    async fn sends_as_typed(
+        &mut self,
+        world: &World<'_>,
+        session: &str,
+        draft: &str,
+    ) -> Result<(), String> {
+        let refused = self.send_draft(draft).await?;
+        check(
+            refused.is_none(),
+            &format!("{draft} must be sent: {refused:?}"),
+        )?;
+        self.until_real("the provider got the typed command", || {
+            world.provider.turns().iter().any(|turn| {
+                turn["said"]
+                    .as_str()
+                    .is_some_and(|said| said.contains(draft))
+            })
+        })
+        .await?;
+        self.until_real("the finished answer", || {
+            let status = world.server.session(session)["status"].to_string();
+            !can_interrupt_session(status.trim_matches('"'))
+        })
+        .await?;
+        self.until("the finished answer on screen", |app, cx| {
+            !can_interrupt_session(&app.thread_pane.read(cx).session_status)
+        })
+        .await
     }
 
     async fn until_real(
@@ -794,6 +868,7 @@ async fn nothing_shows_while_the_server_flag_is_off(
         .until("sessions from the real server", |app, _| {
             app.sessions_meta.contains_key(&world.pm)
                 && app.sessions_meta.contains_key(&world.plain)
+                && app.sessions_meta.contains_key(&world.helper)
                 && app.picker_catalog_loaded
                 && app
                     .picker_providers
@@ -815,11 +890,10 @@ async fn nothing_shows_while_the_server_flag_is_off(
         "the panel must stay hidden while the flag is off",
     )?;
     stage.shows(&[], &["inspector-tab-work", "work-brief-bar", "work-panel"])?;
-    let reason = stage.send_draft("/swarm 봄 모집 준비").await?;
-    check(
-        reason.as_deref() == Some(SPLIT_TURNED_OFF_KO),
-        &format!("a turned off feature must say so: {reason:?}"),
-    )
+    stage.lists_only(PROVIDER_SWARM).await?;
+    stage
+        .sends_as_typed(world, &world.pm, "/swarm 여름 모집 준비")
+        .await
 }
 
 async fn the_flag_turns_the_feature_on(
@@ -845,7 +919,23 @@ async fn the_flag_turns_the_feature_on(
     check(
         stage.read(|app, cx| !app.right_panel_visible(cx))?,
         "an undivided conversation must not open the panel by itself",
-    )
+    )?;
+    stage.lists_only(APP_SWARM).await
+}
+
+async fn other_conversations_keep_the_provider_command(
+    stage: &mut Stage<'_>,
+    world: &World<'_>,
+) -> Result<(), String> {
+    stage.open(&world.helper).await?;
+    stage.lists_only(PROVIDER_SWARM).await?;
+    stage
+        .sends_as_typed(world, &world.helper, "/swarm 가을 모집 준비")
+        .await?;
+    let project = stage.read(|app, _| app.active_project_id.clone())?;
+    check(project.is_some(), "the conversation belongs to a project")?;
+    stage.update(|app, cx| app.begin_new_project_task(project, None, cx))?;
+    stage.lists_only(APP_SWARM).await
 }
 
 async fn a_plan_is_asked_and_approved(
@@ -882,7 +972,15 @@ async fn a_plan_is_asked_and_approved(
         stage.read(|app, cx| !app.right_panel_visible(cx))?,
         "a plan nobody approved must not open the panel",
     )?;
+    stage.shows(&["swarm-details-toggle"], &["swarm-details-copy-"])?;
     stage.capture("1-plan")?;
+    #[cfg(feature = "gallery-observe")]
+    {
+        stage.press("swarm-details-toggle", |_, _| {})?;
+        stage.shows(&["swarm-details-copy-", "계획 ID", "작업 ID"], &[])?;
+        stage.capture("1-plan-details")?;
+        stage.press("swarm-details-toggle", |_, _| {})?;
+    }
     let (batch, sha) = stage
         .read(|app, _| proposed(app))?
         .ok_or("the plan disappeared")?;
@@ -951,10 +1049,10 @@ async fn a_result_is_chosen(stage: &mut Stage<'_>, world: &World<'_>) -> Result<
         &["session-question-card"],
     )?;
     stage.capture("3-result-in-the-task-conversation")?;
-    let refused = stage.send_draft("/swarm 다른 일").await?;
+    let listed = stage.swarm_commands()?;
     check(
-        refused.as_deref() == Some(SPLIT_PM_ONLY_KO),
-        &format!("a task conversation cannot split work: {refused:?}"),
+        !listed.iter().any(|listed| listed == APP_SWARM),
+        &format!("a task conversation cannot split work: {listed:?}"),
     )?;
 
     let pick = || WorkRequestAction::Answer(WorkAnswer::Pick("option-2".to_string()));
@@ -1006,7 +1104,30 @@ async fn a_pm_answer_is_counted_while_away(
     stage.viewing(&world.pm).await?;
     stage
         .until("the PM answer read", |app, _| app.unread_pm_answers() == 0)
-        .await
+        .await?;
+    a_changed_file_is_counted_beside_the_work_list(stage, world).await
+}
+
+async fn a_changed_file_is_counted_beside_the_work_list(
+    stage: &mut Stage<'_>,
+    world: &World<'_>,
+) -> Result<(), String> {
+    let changed = |app: &DeskApp, cx: &gpui::App| app.diff_pane.read(cx).changed_files().len();
+    let before = stage.read(changed)?;
+    let file = world.provider.root.join("workspace/src/apply.rs");
+    std::fs::write(&file, "fn apply() {}\n").map_err(|err| err.to_string())?;
+    let pm = world.pm.clone();
+    stage.update(|app, cx| app.refresh_active_workspace_inspector(&pm, cx))?;
+    stage
+        .until("the changed file", |app, cx| changed(app, cx) == before + 1)
+        .await?;
+    check(
+        stage.read(|app, cx| app.diff_pane.read(cx).active_tab == InspectorTab::Work)?,
+        "the work list stays open",
+    )?;
+    stage.shows(&["inspector-tab-work", "inspector-changed-count"], &[])?;
+    stage.capture("4-changed-files")?;
+    std::fs::remove_file(&file).map_err(|err| err.to_string())
 }
 
 async fn a_result_is_sent_back_and_then_approved(
@@ -1208,6 +1329,8 @@ async fn run_journey(
     nothing_shows_while_the_server_flag_is_off(stage, world).await?;
     println!("work_panel_journey: flag off PASSED");
     the_flag_turns_the_feature_on(stage, world, backend).await?;
+    other_conversations_keep_the_provider_command(stage, world).await?;
+    println!("work_panel_journey: provider command outside the PM conversation PASSED");
     a_plan_is_asked_and_approved(stage, world).await?;
     println!("work_panel_journey: plan and approve PASSED");
     a_result_is_chosen(stage, world).await?;
@@ -1243,7 +1366,9 @@ pub fn run() {
     let provider = Provider::install(&journey.root);
     seed_settings(&journey.root.join("data"), &journey.root.join("bin/claude"));
     let base_url = start_isolated_server(&journey, HOST_TOKEN, true);
-    let World { pm, plain, .. } = create_world(&base_url, &provider);
+    let World {
+        pm, plain, helper, ..
+    } = create_world(&base_url, &provider);
 
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -1318,6 +1443,7 @@ pub fn run() {
                     provider: &provider,
                     pm,
                     plain,
+                    helper,
                 };
                 let outcome = run_journey(&mut stage, &backend, &world).await;
                 journey_in_app.cleanup();

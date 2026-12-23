@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use desk_protocol::types::{CapabilityState, CapabilityUnavailableReason, Snapshot};
+use desk_protocol::types::Snapshot;
 use gpui::{
     App, Context, Div, FocusHandle, InteractiveElement, ParentElement, Stateful,
     StatefulInteractiveElement, Styled, Window, div, px, rgba,
@@ -13,14 +13,10 @@ use crate::diff_pane::InspectorTab;
 use crate::selectable_text::SharedChatTextSelection;
 use crate::swarm_batches::SwarmBatchPresentation;
 use crate::theme::{ThemePalette, radius, space, work_panel_layout};
-use crate::thread_pane::slash_commands::{
-    SPLIT_NOT_SUPPORTED_KO, SPLIT_PM_ONLY_KO, SPLIT_TURNED_OFF_KO,
-};
 use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
 use crate::todo_list::TodoList;
 use crate::work_board::{
-    PM_WORK_TASKS_CAPABILITY, WorkBoardRequest, WorkBoardState, board_owner,
-    pm_work_tasks_available,
+    PM_ROLE, WorkBoardRequest, WorkBoardState, board_owner, pm_work_tasks_available,
 };
 use crate::work_panel::{
     WorkAction, WorkHeaderActions, WorkPanelEvent, WorkPanelView, render_brief_bar,
@@ -75,23 +71,23 @@ impl DeskApp {
         pm_work_tasks_available(self.capabilities.as_ref())
     }
 
-    fn split_disabled_reason(&self) -> Option<&'static str> {
-        let state = self
-            .capabilities
-            .as_ref()
-            .and_then(|caps| caps.items.get(PM_WORK_TASKS_CAPABILITY));
-        let in_other_session = self
-            .active_session_id
-            .as_ref()
-            .is_some_and(|session| self.work.owners.get(session) != Some(session));
-        match state {
-            Some(CapabilityState::Available) if in_other_session => Some(SPLIT_PM_ONLY_KO),
-            Some(CapabilityState::Available) => None,
-            Some(CapabilityState::Unavailable {
-                reason: CapabilityUnavailableReason::Disabled,
-            }) => Some(SPLIT_TURNED_OFF_KO),
-            _ => Some(SPLIT_NOT_SUPPORTED_KO),
+    fn in_pm_conversation(&self) -> bool {
+        let Some(session) = self.active_session_id.as_ref() else {
+            return self.unsent_conversation_project().is_some();
+        };
+        match self.work.owners.get(session) {
+            Some(owner) => owner == session,
+            None => self
+                .sessions_meta
+                .get(session)
+                .is_some_and(|meta| meta.role == PM_ROLE),
         }
+    }
+
+    pub(crate) fn sync_split_command(&mut self, cx: &mut Context<Self>) {
+        let offered = self.work_tasks_enabled() && self.in_pm_conversation();
+        self.thread_pane
+            .update(cx, |pane, cx| pane.set_split_offered(offered, cx));
     }
 
     pub(crate) fn index_work_sessions(&mut self, snapshot: &Snapshot) {
@@ -416,11 +412,9 @@ impl DeskApp {
                 .as_ref()
                 .is_some_and(|board| board.task_for_session(&view.viewing).is_some())
         });
-        let split_disabled_reason = self.split_disabled_reason();
-        self.thread_pane.update(cx, |pane, cx| {
-            pane.set_in_work_session(in_work_session, cx);
-            pane.set_split_disabled_reason(split_disabled_reason, cx);
-        });
+        self.thread_pane
+            .update(cx, |pane, cx| pane.set_in_work_session(in_work_session, cx));
+        self.sync_split_command(cx);
         self.diff_pane
             .update(cx, |pane, cx| pane.set_work_view(view, cx));
     }

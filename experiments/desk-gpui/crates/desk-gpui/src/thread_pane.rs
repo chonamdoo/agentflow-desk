@@ -2045,7 +2045,7 @@ pub struct ThreadPane {
     pub work_items_layout_probe: Option<ChildLayoutProbe>,
     suppress_empty_placeholder: bool,
     in_work_session: bool,
-    split_disabled_reason: Option<&'static str>,
+    split_offered: bool,
     pub(crate) send_held_by_modal: bool,
 }
 
@@ -2248,18 +2248,14 @@ impl ThreadPane {
             work_items_layout_probe: None,
             suppress_empty_placeholder: false,
             in_work_session: false,
-            split_disabled_reason: Some(slash_commands::SPLIT_NOT_SUPPORTED_KO),
+            split_offered: false,
             send_held_by_modal: false,
         }
     }
 
-    pub fn set_split_disabled_reason(
-        &mut self,
-        reason: Option<&'static str>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.split_disabled_reason != reason {
-            self.split_disabled_reason = reason;
+    pub fn set_split_offered(&mut self, offered: bool, cx: &mut Context<Self>) {
+        if self.split_offered != offered {
+            self.split_offered = offered;
             cx.notify();
         }
     }
@@ -3623,7 +3619,7 @@ impl ThreadPane {
             self.side_chat_disabled_reason(),
             compact_disabled,
             self.session_id.is_some(),
-            self.split_disabled_reason,
+            self.split_offered,
         );
         let active_ix = if items.is_empty() {
             0
@@ -5326,16 +5322,15 @@ impl ThreadPane {
         if can_interrupt_session(&self.session_status) || !self.can_send() {
             return;
         }
-        if let Some(task) = parse_split_draft(self.composer.text()) {
-            let request = split_request(task);
-            let blocked = self
-                .split_disabled_reason
-                .or_else(|| task.is_empty().then_some(SPLIT_NEEDS_TASK_KO));
-            if let Some(reason) = blocked {
-                self.error_message = Some(reason.to_string());
+        if self.split_offered
+            && let Some(task) = parse_split_draft(self.composer.text())
+        {
+            if task.is_empty() {
+                self.error_message = Some(SPLIT_NEEDS_TASK_KO.to_string());
                 cx.notify();
                 return;
             }
+            let request = split_request(task);
             self.composer.clear();
             self.composer.replace_text_in_range(None, &request);
             self.reset_slash_nav();
@@ -14522,7 +14517,7 @@ mod tests {
             Some(slash_commands::SIDE_CHAT_NEEDS_REPLY_REASON_KO),
             None,
             false,
-            None,
+            false,
         );
         assert!(
             home_items
@@ -14554,7 +14549,7 @@ mod tests {
             None,
             Some(slash_commands::COMPACT_RUNNING_REASON_KO),
             true,
-            None,
+            false,
         );
         assert!(
             running_session_items
@@ -14577,7 +14572,7 @@ mod tests {
             Some(slash_commands::SIDE_CHAT_NESTED_REASON_KO),
             None,
             true,
-            None,
+            false,
         );
         assert_eq!(
             nested_items

@@ -2277,6 +2277,35 @@ mod tests {
     }
 
     #[test]
+    fn every_id_of_a_plan_stays_readable_in_its_details() {
+        let mut detail = sample_three_slice_active_batch();
+        detail.slices[2].af_run_id = None;
+        let batch = present_single_batch("p1", detail, &[]);
+        let groups = crate::swarm_details::swarm_id_groups(&batch);
+        let ids: Vec<Vec<(&str, &str)>> = groups
+            .iter()
+            .map(|group| {
+                let ids = group.ids.iter();
+                ids.map(|(label, id)| (*label, id.as_str())).collect()
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                vec![("계획 ID", "plan-3")],
+                vec![("작업 ID", "sl-1"), ("실행 ID", "run-auth")],
+                vec![("작업 ID", "sl-2"), ("실행 ID", "run-api")],
+                vec![("작업 ID", "sl-3")],
+            ]
+        );
+        assert_eq!(groups[0].title, None);
+        assert_eq!(
+            groups[1].title.as_deref(),
+            Some(batch.slices[0].title.as_str())
+        );
+    }
+
+    #[test]
     fn discards_stale_project_response_and_prevents_cross_project_leak() {
         let mut state = SwarmBatchesState::default();
         let (p1, g1, e1) = state
