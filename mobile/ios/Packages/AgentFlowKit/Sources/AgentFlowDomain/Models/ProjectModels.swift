@@ -743,6 +743,7 @@ public struct OrchestratorMessage: Identifiable, Codable, Sendable, Equatable, H
     public let timestamp: Date
     public let isError: Bool
     public let genuiBlocksJson: String?
+    public let delivery: MessageDelivery
 
     public init(
         id: String,
@@ -754,7 +755,8 @@ public struct OrchestratorMessage: Identifiable, Codable, Sendable, Equatable, H
         attachments: [SessionMessageAttachment] = [],
         timestamp: Date,
         isError: Bool = false,
-        genuiBlocksJson: String? = nil
+        genuiBlocksJson: String? = nil,
+        delivery: MessageDelivery = .sent
     ) {
         self.id = id
         self.turnId = turnId
@@ -766,6 +768,7 @@ public struct OrchestratorMessage: Identifiable, Codable, Sendable, Equatable, H
         self.timestamp = timestamp
         self.isError = isError
         self.genuiBlocksJson = genuiBlocksJson
+        self.delivery = delivery
     }
 }
 

@@ -603,7 +603,9 @@ public struct BriefingView: View {
 
             ForEach(Array(orchestratorState.messages.enumerated()), id: \.element.id) { offset, message in
                 let isLatestAssistant = offset == lastAssistantOffset
-                    && !orchestratorState.messages[(offset + 1)...].contains { $0.role == .user }
+                    && !orchestratorState.messages[(offset + 1)...].contains {
+                        $0.role == .user && $0.delivery != .queued && $0.delivery != .held
+                    }
                 Group {
                     if message.isError {
                         RefusalNoticeBanner(title: "실행 오류", detail: message.text)

@@ -2012,7 +2012,7 @@ extension DtoMapper {
             }
         let queuedTurnIds = Set((dto.turns ?? []).filter { $0.status?.lowercased() == "queued" }.compactMap(\.id))
         let isWaiting = { (entry: SessionItemDTO) in entry.turnId.map(queuedTurnIds.contains) ?? false }
-        let waiting: MessageDelivery = session.isActiveTurn ? .queued : .held
+        let waiting: MessageDelivery = session.isActiveTurn && !session.isArchived ? .queued : .held
         let orderedItems = sortedItems.filter { !isWaiting($0) } + sortedItems.filter(isWaiting)
         let messages = orderedItems.compactMap { mapSessionItem($0, waiting: isWaiting($0) ? waiting : nil) }
         let reportedTodoLists = sortedItems.compactMap(mapSessionTodoList)

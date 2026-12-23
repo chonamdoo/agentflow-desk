@@ -6,6 +6,43 @@ import Factory
 import SwiftUI
 import XCTest
 
+private struct HeldRecallClient: ConversationRecallClientProtocol {
+    let released: AsyncStream<Void>
+
+    func loadCapabilities() async throws -> ConversationRecallCapabilities {
+        for await _ in released {}
+        throw URLError(.networkConnectionLost)
+    }
+
+    func searchOwnerTranscripts(
+        query: String,
+        projectId: String?,
+        sessionId: String?,
+        role: String?,
+        includeArchived: Bool,
+        limit: Int,
+        cursor: String?
+    ) async throws -> OwnerTranscriptSearchResponse { throw URLError(.unsupportedURL) }
+
+    func fetchItemSource(sessionId: String, itemId: String) async throws -> OwnerItemSource {
+        throw URLError(.unsupportedURL)
+    }
+
+    func listMemories(projectId: String?, excludeMemoryIds: [String]) async throws -> RecallMemoryListResponse {
+        throw URLError(.unsupportedURL)
+    }
+
+    func getMemory(memoryId: String) async throws -> RecallMemoryResponse { throw URLError(.unsupportedURL) }
+
+    func approveMemory(_ request: ApproveRecallMemoryRequest) async throws -> ApproveRecallMemoryResponse {
+        throw URLError(.unsupportedURL)
+    }
+
+    func revokeMemory(memoryId: String) async throws -> RevokeRecallMemoryResponse { throw URLError(.unsupportedURL) }
+
+    func listAudit(limit: Int) async throws -> RecallAuditListResponse { throw URLError(.unsupportedURL) }
+}
+
 @MainActor
 final class UnsentMessageTests: XCTestCase {
     private let route = "GET /api/sessions/s-pm"
@@ -56,6 +93,19 @@ final class UnsentMessageTests: XCTestCase {
         }
     }
 
+    private func archived(_ json: String) -> String {
+        json.replacingOccurrences(of: #""role":"pm""#, with: #""role":"pm","archivedAt":"2026-12-23T00:00:00Z""#)
+    }
+
+    func testAnArchivedConversationThatStillReadsAsRunningDoesNotPromiseAnAnswer() throws {
+        for status in ["queued", "running"] {
+            let json = archived(conversation(session: status, turn: "queued"))
+            let left = try XCTUnwrap(detail(json).messages.last)
+            XCTAssertEqual(left.delivery, .held, status)
+            XCTAssertEqual(left.unsentNotice, "아직 보내지 않았어요", status)
+        }
+    }
+
     func testADroppedMessageReturnsOnlyItsTypedText() throws {
         let json = conversation(session: "idle", turn: "interrupted", item: "cancelled", attachments: #"[{"name":"a.png"}]"#)
         let dropped = try XCTUnwrap(detail(json).messages.first { $0.id == "two" })
@@ -76,11 +126,19 @@ final class UnsentMessageTests: XCTestCase {
         }
     }
 
-    private func open(_ desk: ScreenActionDesk, _ store: ProjectSessionStore, scope: MobileScope) -> HostedScreen {
+    private func open(
+        _ desk: ScreenActionDesk,
+        _ store: ProjectSessionStore,
+        scope: MobileScope,
+        estopActive: Bool = false,
+        hostMode: HostMode? = nil,
+        recallClient: (any ConversationRecallClientProtocol)? = nil
+    ) -> HostedScreen {
         HostedScreen(
             ProjectSessionView(
                 sessionId: "s-pm", projectName: "독서 모임", initialTitle: "대화", store: store,
-                realtimeClient: nil, sessionScope: scope, hostId: "desk"
+                realtimeClient: nil, sessionScope: scope, estopActive: estopActive, hostMode: hostMode,
+                hostId: "desk", recallClient: recallClient
             ),
             width: 320
         )
@@ -122,6 +180,82 @@ final class UnsentMessageTests: XCTestCase {
         XCTAssertFalse(screen.isEnabled("message-return-two"))
         desk.server.release(held)
         await waitForScreen("다시 누를 수 있음") { screen.settle(); return screen.isEnabled("message-return-two") }
+    }
+
+    func testTheReturnButtonWaitsWhileAQuoteIsBeingChecked() async throws {
+        let desk = try await ScreenActionDesk()
+        desk.server.reply(route, conversation(session: "idle", turn: "interrupted", item: "cancelled"))
+        let store = AppStores.makeProjectSessionStore(projectRepo: desk.repository)
+        let (released, release) = AsyncStream.makeStream(of: Void.self)
+        let screen = open(desk, store, scope: .standard, recallClient: HeldRecallClient(released: released))
+        defer { screen.close() }
+        await waitForScreen("보내지 않은 말") { screen.settle(); return screen.isEnabled("message-return-two") }
+        store.send(.attachQuote(AttachedQuoteDraft(
+            ref: QuoteRef(sessionId: "s-pm", itemId: "one", contentRevision: 1, contentSha256: "a"),
+            previewText: "첫 말", speakerOrigin: "user", projectId: "p", visibilityScope: "project",
+            createdAt: "2026-12-23T00:00:00Z", hostId: "desk"
+        )))
+        store.send(.updateComposer("새 말"))
+        XCTAssertTrue(screen.press("project-composer-send"))
+        await waitForScreen("인용 확인 중") { screen.settle(); return !screen.isEnabled("message-return-two") }
+        XCTAssertNotNil(screen.element("message-return-two"))
+        XCTAssertFalse(screen.press("message-return-two"))
+        XCTAssertEqual(store.state.composerText, "새 말")
+        release.finish()
+        await waitForScreen("확인이 끝남") { screen.settle(); return screen.isEnabled("message-return-two") }
+    }
+
+    func testTheReturnButtonStaysButCannotBePressedWhereNothingCanBeSent() async throws {
+        let dropped = conversation(session: "idle", turn: "interrupted", item: "cancelled")
+        let cases: [(name: String, json: String, halted: Bool, mode: HostMode?)] = [
+            ("전체 정지", dropped, true, nil),
+            ("점검", dropped, false, .quarantine),
+            ("인수", dropped, false, .adopting),
+            ("보관", archived(dropped), false, nil)
+        ]
+        for (name, json, halted, mode) in cases {
+            let desk = try await ScreenActionDesk()
+            desk.server.reply(route, json)
+            let store = AppStores.makeProjectSessionStore(projectRepo: desk.repository)
+            let screen = open(desk, store, scope: .standard, estopActive: halted, hostMode: mode)
+            defer { screen.close() }
+            await waitForScreen(name) { screen.settle(); return screen.element("message-return-two") != nil }
+            XCTAssertFalse(screen.isEnabled("message-return-two"), name)
+            XCTAssertFalse(screen.press("message-return-two"), name)
+            XCTAssertEqual(store.state.composerText, "", name)
+        }
+    }
+
+    private func home(secondTurn: String, secondPosition: Int) throws -> ProjectSessionDetail {
+        try detail("""
+        {"session":{"id":"s-home","status":"idle","role":"orchestrator"},
+         "turns":[{"id":"t1","status":"completed"},{"id":"t2","status":"\(secondTurn)"}],
+         "items":[
+         {"sessionId":"s-home","turnId":"t1","position":1,"item":{"id":"one","kind":"user_message","input":{"text":"첫 말"}}},
+         {"sessionId":"s-home","turnId":"t2","position":\(secondPosition),"item":{"id":"two","kind":"user_message","input":{"text":"둘째 말"}}},
+         {"sessionId":"s-home","turnId":"t1","position":3,"item":{"id":"answer","kind":"assistant_message","text":"골라 주세요",
+          "genuiBlocks":[{"blockId":"answer:0","fenceIndex":0,"block":{"kind":"choice_list","title":"고르기","content":{"options":[{"id":"a","title":"A"}]}}}]}}]}
+        """)
+    }
+
+    func testAMessageStillWaitingLeavesTheLatestChoicesOpenOnTheHomeConversation() async throws {
+        let desk = try await ScreenActionDesk()
+        let board = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { _, _ in }
+        let orchestrator = OrchestratorStore(initialState: OrchestratorState(), reducer: OrchestratorReducer()) { _, _ in }
+        let connection = ConnectionStore(
+            initialState: ConnectionState(profiles: [desk.profile], activeProfileId: desk.profile.id),
+            reducer: ConnectionReducer()
+        ) { _, _ in }
+        let screen = HostedScreen(BriefingView(board: board, orchestrator: orchestrator, connection: connection))
+        defer { screen.close() }
+        func load(_ detail: ProjectSessionDetail) {
+            orchestrator.send(.sessionLoaded(detail, generation: orchestrator.state.loadGeneration))
+        }
+        load(try home(secondTurn: "queued", secondPosition: 2))
+        XCTAssertEqual(orchestrator.state.messages.map(\.id), ["one", "answer", "two"])
+        await waitForScreen("열린 선택지") { screen.settle(); return screen.element("choice-submit") != nil }
+        load(try home(secondTurn: "completed", secondPosition: 4))
+        await waitForScreen("지난 선택지") { screen.settle(); return screen.element("choice-submit") == nil }
     }
 
     func testAReadonlyPhoneSeesTheNoticeWithoutTheButton() async throws {
