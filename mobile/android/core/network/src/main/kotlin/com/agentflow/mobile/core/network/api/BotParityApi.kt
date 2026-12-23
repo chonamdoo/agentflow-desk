@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.network.dto.DashboardConfirmReceiptDto
 import com.agentflow.mobile.core.network.dto.DashboardConfirmRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardDecisionsRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardDecisionsResponseDto
+import com.agentflow.mobile.core.network.dto.DashboardMetricsResponseDto
 import com.agentflow.mobile.core.network.dto.DashboardPreviewRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardPreviewResponseDto
 import com.agentflow.mobile.core.network.dto.DashboardResponseDto
@@ -130,6 +131,13 @@ interface BotParityApi {
         @Path("id") id: String,
         @Body request: DashboardDecisionsRequestDto,
     ): Response<DashboardDecisionsResponseDto>
+
+    @POST("/api/bots/{id}/dashboard/metrics")
+    suspend fun recordDashboardMetrics(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+        @Body request: JsonObject,
+    ): Response<DashboardMetricsResponseDto>
 
     @GET("/api/bots/{id}/memory")
     suspend fun memory(

@@ -55,8 +55,10 @@ import javax.inject.Singleton
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import retrofit2.Response
@@ -430,6 +432,34 @@ class BotParityRepositoryImpl @Inject constructor(
         val rawItems = body.decisionItems
             ?: throw ParityFailureException("invalid_response", "응답에 decisionItems가 없습니다.")
         BotDashboardDecisionList(rawItems.map(AndroidParityMappers::mapDecision), body.decisionsVersion)
+    }
+
+    override suspend fun addWatchedNumber(
+        host: HostProfile,
+        botId: String,
+        metricId: String,
+        label: String,
+    ): Result<Unit> = guard.execute(host, write = true) { binding ->
+        val cleanBot = requireCleanId(botId, "봇")
+        val cleanMetric = requireCleanId(metricId, "숫자")
+        val request = buildJsonObject {
+            put(
+                "metrics",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("metricId", JsonPrimitive(cleanMetric))
+                            put("label", JsonPrimitive(label.trim()))
+                            put("updatedAt", JsonNull)
+                        },
+                    )
+                },
+            )
+        }
+        val body = guard.unwrap(api.recordDashboardMetrics(binding, cleanBot, request), "지켜볼 숫자를 추가하지 못했습니다")
+        if (body.botId != cleanBot || body.metrics.orEmpty().none { it.metricId == cleanMetric }) {
+            throw ParityFailureException("metric_add_unconfirmed", "숫자를 추가했는지 확인할 수 없습니다. 다시 눌러 주세요.")
+        }
     }
 
     override suspend fun loadMemory(

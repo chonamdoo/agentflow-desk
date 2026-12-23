@@ -35,7 +35,6 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotDashboardDecisionItem
-import com.agentflow.mobile.core.model.BotDashboardMetric
 import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotDashboardStateKind
 import com.agentflow.mobile.core.model.BotMemoryDraft
@@ -43,7 +42,6 @@ import com.agentflow.mobile.core.model.BotMemoryNote
 import com.agentflow.mobile.core.model.BotPageBlock
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.viewmodel.BotParityUiState
-import java.math.BigDecimal
 
 private enum class BotParityTab(val label: String) {
     DASHBOARD("대시보드"),
@@ -68,6 +66,9 @@ fun BotParitySection(
     onToggleChecklistItem: (String, Boolean, String?) -> Unit,
     onSelectChecklistBlock: (String) -> Unit = {},
     onConfirmDecision: (String) -> Unit = {},
+    estopActive: Boolean = false,
+    onEditNumberDraft: (String?) -> Unit = {},
+    onAddWatchedNumber: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var selectedTab by rememberSaveable(state.botId) { mutableStateOf(BotParityTab.DASHBOARD) }
@@ -102,7 +103,14 @@ fun BotParitySection(
             NoticeBox("알림", msg, emphasized = false)
         }
         when (selectedTab) {
-            BotParityTab.DASHBOARD -> BotDashboardCard(state, onConfirmDashboard, onConfirmDecision)
+            BotParityTab.DASHBOARD -> BotDashboardCard(
+                state,
+                estopActive,
+                onConfirmDashboard,
+                onConfirmDecision,
+                onEditNumberDraft,
+                onAddWatchedNumber,
+            )
             BotParityTab.MEMORY -> BotMemoryCard(state, onEditMemoryDraft, onApproveMemory, onForgetMemory)
             BotParityTab.PAGES -> BotPagesCard(state, onOpenPage, onRevokePage)
             BotParityTab.TONE -> BotToneCard(state)
@@ -254,8 +262,11 @@ private fun BotPagesCard(
 @Composable
 private fun BotDashboardCard(
     state: BotParityUiState,
+    estopActive: Boolean,
     onConfirmDashboard: (String) -> Unit,
     onConfirmDecision: (String) -> Unit,
+    onEditNumberDraft: (String?) -> Unit,
+    onAddWatchedNumber: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
     DsCard(Modifier.testTag("bot-dashboard-card")) {
@@ -277,21 +288,35 @@ private fun BotDashboardCard(
                 )
             }
             is BotDashboardSnapshot.Active -> {
+                val blockedReason = when {
+                    !state.writable -> "보기 전용 연결이라 바꿀 수 없어요."
+                    estopActive -> "전체 정지 중에는 바꿀 수 없어요."
+                    else -> null
+                }
                 StatusPill(dash.state.label, StatusTone.IDLE)
+                blockedReason?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = tokens.fg2)
+                }
                 if (dash.stale) {
                     Text("오래된 값이 있어요.", style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
                 }
                 if (dash.goal.isNotBlank()) KeyValueRow("목표", dash.goal)
                 KeyValueRow("기다리는 승인", "${dash.pendingApprovalsCount}건")
-                dash.metrics.forEach { metric ->
-                    KeyValueRow(metric.label, metric.displayValue)
-                }
+                BotWatchedNumbers(
+                    metrics = dash.metrics,
+                    blockedReason = blockedReason,
+                    busy = state.mutatingDashboard,
+                    draft = state.numberDraft,
+                    error = state.numberError,
+                    onEditDraft = onEditNumberDraft,
+                    onAdd = onAddWatchedNumber,
+                )
                 val preview = dash.preview
-                if (dash.state == BotDashboardStateKind.PREVIEW && preview != null && state.writable) {
+                if (dash.state == BotDashboardStateKind.PREVIEW && preview != null) {
                     PrimaryActionButton(
                         label = if (state.mutatingDashboard) "확정 중" else "대시보드 확정",
                         onClick = { onConfirmDashboard(preview.previewSha256) },
-                        enabled = !state.mutatingDashboard,
+                        enabled = !state.mutatingDashboard && blockedReason == null,
                         modifier = Modifier.fillMaxWidth().testTag("bot-dashboard-confirm"),
                     )
                 }
@@ -300,8 +325,7 @@ private fun BotDashboardCard(
                     dash.decisionItems.forEach { item ->
                         BotDecisionRow(
                             item = item,
-                            canConfirm = state.writable,
-                            busy = state.mutatingDashboard,
+                            enabled = !state.mutatingDashboard && blockedReason == null,
                             onConfirm = { onConfirmDecision(item.itemId) },
                         )
                     }
@@ -319,18 +343,10 @@ private val BotDashboardStateKind.label: String
         BotDashboardStateKind.DELETED -> "삭제됨"
     }
 
-private val BotDashboardMetric.displayValue: String
-    get() {
-        val known = value?.takeIf { valueState == "known" && it.isFinite() } ?: return "미확인"
-        val number = if (known == 0.0) "0" else BigDecimal.valueOf(known).stripTrailingZeros().toPlainString()
-        return "$number $unit".trim()
-    }
-
 @Composable
 private fun BotDecisionRow(
     item: BotDashboardDecisionItem,
-    canConfirm: Boolean,
-    busy: Boolean,
+    enabled: Boolean,
     onConfirm: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -349,13 +365,12 @@ private fun BotDecisionRow(
             item.status == "resolved" -> StatusPill("확정", StatusTone.DONE)
             item.status == "dismissed" -> StatusPill("닫음", StatusTone.IDLE)
             item.status != "open" -> StatusPill("상태를 알 수 없음", StatusTone.IDLE)
-            canConfirm -> SecondaryActionButton(
+            else -> SecondaryActionButton(
                 label = "확정하기",
                 onClick = onConfirm,
-                enabled = !busy,
+                enabled = enabled,
                 modifier = Modifier.testTag("bot-decision-confirm-${item.itemId}"),
             )
-            else -> StatusPill("정하기 전", StatusTone.NEEDS)
         }
     }
 }

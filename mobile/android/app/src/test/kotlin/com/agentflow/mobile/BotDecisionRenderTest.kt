@@ -110,10 +110,12 @@ class BotDecisionRenderTest {
     }
 
     @Test
-    fun readOnlyConnectionShowsStatusWithoutAButton() {
+    fun readOnlyConnectionKeepsTheButtonAndSaysWhy() {
         show(writable = false)
-        compose.onAllNodesWithText("확정하기").assertCountEquals(0)
-        compose.onNodeWithText("정하기 전").assertExists()
+        compose.onAllNodesWithText("확정하기").assertCountEquals(1)
+        compose.onNodeWithTag("bot-decision-confirm-a").assertIsNotEnabled()
+        compose.onNodeWithText("보기 전용 연결이라 바꿀 수 없어요.").assertExists()
+        assertEquals(emptyList<String>(), confirmed)
     }
 
     @Test
@@ -128,6 +130,6 @@ class BotDecisionRenderTest {
         compose.onNodeWithText("42 명").assertExists()
         compose.onNodeWithText("0 명").assertExists()
         compose.onNodeWithText("1.5 명").assertExists()
-        compose.onNodeWithText("미확인").assertExists()
+        compose.onNodeWithText("정해지지 않음").assertExists()
     }
 }

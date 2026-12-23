@@ -367,6 +367,9 @@ fun AgentFlowAppShell(
     LaunchedEffect(botLiveViewModel) {
         botLiveViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
     }
+    LaunchedEffect(botParityViewModel) {
+        botParityViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
+    }
     LaunchedEffect(sessionRecoveryViewModel) {
         sessionRecoveryViewModel.messages.collect {
             snackbarHostState.showAgentFlowSnackbar(it)
@@ -1401,6 +1404,9 @@ fun AgentFlowAppShell(
                                     onRevokePage = botParityViewModel::revokePage,
                                     onConfirmDashboard = { sha -> botParityViewModel.confirmDashboard(sha) },
                                     onConfirmDecision = botParityViewModel::confirmDecision,
+                                    estopActive = snapshot?.estop?.active == true,
+                                    onEditNumberDraft = botParityViewModel::editNumberDraft,
+                                    onAddWatchedNumber = botParityViewModel::addWatchedNumber,
                                     onEditMemoryDraft = botParityViewModel::editMemoryDraft,
                                     onSaveMemoryDraft = botParityViewModel::saveMemoryDraft,
                                     onApproveMemory = botParityViewModel::approveMemoryProposal,

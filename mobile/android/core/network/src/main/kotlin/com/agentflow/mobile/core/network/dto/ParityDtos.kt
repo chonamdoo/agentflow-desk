@@ -150,6 +150,12 @@ data class DashboardMetricDto(
 )
 
 @Serializable
+data class DashboardMetricsResponseDto(
+    val botId: String? = null,
+    val metrics: List<DashboardMetricDto>? = null,
+)
+
+@Serializable
 data class DashboardDecisionDto(
     val itemId: String? = null,
     val title: String? = null,

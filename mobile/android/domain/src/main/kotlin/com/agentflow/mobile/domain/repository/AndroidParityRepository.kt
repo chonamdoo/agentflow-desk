@@ -67,6 +67,7 @@ interface BotParityRepository {
         items: List<BotDashboardDecisionDraft>,
         expectedVersion: String? = null,
     ): Result<BotDashboardDecisionList>
+    suspend fun addWatchedNumber(host: HostProfile, botId: String, metricId: String, label: String): Result<Unit>
     suspend fun loadMemory(host: HostProfile, botId: String, includeInactive: Boolean): Result<List<BotMemoryNote>>
     suspend fun createMemory(host: HostProfile, botId: String, draft: BotMemoryDraft): Result<BotMemoryReceipt>
     suspend fun updateMemory(host: HostProfile, botId: String, noteId: String, draft: BotMemoryDraft): Result<BotMemoryReceipt>

@@ -9,6 +9,7 @@ import com.agentflow.mobile.core.model.BotDashboardDecisionItem
 import com.agentflow.mobile.core.model.BotDashboardDecisionList
 import com.agentflow.mobile.core.model.BotDashboardEvidence
 import com.agentflow.mobile.core.model.BotDashboardFreshness
+import com.agentflow.mobile.core.model.BotDashboardMetric
 import com.agentflow.mobile.core.model.BotDashboardLayout
 import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
 import com.agentflow.mobile.core.model.BotDashboardSnapshot
@@ -33,6 +34,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -107,6 +109,8 @@ class BotParityViewModelTest {
             items: List<BotDashboardDecisionDraft>,
             expectedVersion: String?,
         ): Result<BotDashboardDecisionList> = error("unused")
+        override suspend fun addWatchedNumber(host: HostProfile, botId: String, metricId: String, label: String): Result<Unit> =
+            error("unused")
         override suspend fun loadMemory(host: HostProfile, botId: String, includeInactive: Boolean): Result<List<BotMemoryNote>> =
             Result.success(emptyList())
         override suspend fun createMemory(host: HostProfile, botId: String, draft: BotMemoryDraft): Result<BotMemoryReceipt> =
@@ -350,6 +354,127 @@ class BotParityViewModelTest {
         assertEquals(2, ids.size)
         assertNotNull(ids[0])
         assertEquals(ids[0], ids[1])
+    }
+
+    private class NumberRepo : FakeBotParityRepo() {
+        val added = mutableListOf<Triple<String, String, String>>()
+        var failure: Throwable? = null
+        var slowWrite: CompletableDeferred<Unit>? = null
+        var slowRead: CompletableDeferred<Unit>? = null
+
+        override suspend fun addWatchedNumber(host: HostProfile, botId: String, metricId: String, label: String): Result<Unit> {
+            added += Triple(botId, metricId, label)
+            slowWrite?.await()
+            return failure?.let { Result.failure(it) } ?: Result.success(Unit)
+        }
+
+        override suspend fun loadDashboard(host: HostProfile, botId: String): Result<BotDashboardSnapshot> {
+            slowRead?.let {
+                slowRead = null
+                it.await()
+            }
+            return super.loadDashboard(host, botId).map { snapshot ->
+                (snapshot as BotDashboardSnapshot.Active).copy(
+                    metrics = added.filter { it.first == botId }.distinctBy { it.second }.map { (_, id, label) ->
+                        BotDashboardMetric(id, label, null, "unknown", false, "", null, 60L, null, BotDashboardFreshness.UNKNOWN, false)
+                    },
+                )
+            }
+        }
+    }
+
+    private fun shownNumbers(vm: BotParityViewModel) =
+        (vm.state.value.dashboard as BotDashboardSnapshot.Active).metrics.map { it.label }
+
+    @Test
+    fun addingAWatchedNumberTwiceSendsOneRequest() = runTest {
+        val repo = NumberRepo()
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+
+        vm.editNumberDraft("  이번 달 신청자 수 ")
+        vm.addWatchedNumber()
+        vm.addWatchedNumber()
+        advanceUntilIdle()
+
+        assertEquals(listOf("b1" to "이번 달 신청자 수"), repo.added.map { it.first to it.third })
+        assertNull(vm.state.value.numberDraft)
+        assertEquals(listOf("이번 달 신청자 수"), shownNumbers(vm))
+        assertEquals("지켜볼 숫자를 추가했어요.", vm.messages.first())
+        assertFalse(vm.state.value.mutatingDashboard)
+    }
+
+    @Test
+    fun aFailedAddKeepsTheWordsAndRetriesTheSameNumber() = runTest {
+        val repo = NumberRepo().apply { failure = ParityFailureException("network_error", "연결이 끊겼습니다. 다시 불러오세요.") }
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+
+        vm.editNumberDraft("신청자")
+        vm.addWatchedNumber()
+        advanceUntilIdle()
+        assertEquals("신청자", vm.state.value.numberDraft)
+        assertEquals("연결이 끊겼습니다. 다시 불러오세요.", vm.state.value.numberError)
+
+        repo.failure = null
+        vm.addWatchedNumber()
+        advanceUntilIdle()
+        assertEquals(2, repo.added.size)
+        assertEquals(repo.added[0].second, repo.added[1].second)
+        assertNull(vm.state.value.numberDraft)
+
+        vm.editNumberDraft("신청자")
+        vm.addWatchedNumber()
+        advanceUntilIdle()
+        assertTrue(repo.added[2].second != repo.added[1].second)
+    }
+
+    @Test
+    fun aLateAddAnswerDoesNotChangeAnotherBotsScreen() = runTest {
+        val repo = NumberRepo().apply { slowWrite = CompletableDeferred() }
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        vm.editNumberDraft("신청자")
+        vm.addWatchedNumber()
+        advanceUntilIdle()
+
+        val read = CompletableDeferred<Unit>()
+        repo.slowRead = read
+        vm.bind(hostA, "b2")
+        advanceUntilIdle()
+        vm.editNumberDraft("문의")
+        requireNotNull(repo.slowWrite).complete(Unit)
+        advanceUntilIdle()
+        read.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals("b2", (vm.state.value.dashboard as BotDashboardSnapshot.Active).botId)
+        assertEquals("문의", vm.state.value.numberDraft)
+        assertNull(vm.state.value.numberError)
+        assertTrue(shownNumbers(vm).isEmpty())
+        assertFalse(vm.state.value.mutatingDashboard)
+    }
+
+    @Test
+    fun anEmptyOrReadOnlyNumberSendsNothing() = runTest {
+        val repo = NumberRepo()
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        vm.editNumberDraft("   ")
+        vm.addWatchedNumber()
+        advanceUntilIdle()
+        assertEquals("지켜볼 숫자를 써 주세요.", vm.state.value.numberError)
+
+        vm.bind(hostA.copy(scope = MobileScope.MOBILE_READONLY.wire), "b1")
+        advanceUntilIdle()
+        vm.editNumberDraft("신청자")
+        vm.addWatchedNumber()
+        advanceUntilIdle()
+        assertTrue(repo.added.isEmpty())
     }
 
     private fun decision(id: String, status: String = "open", links: List<BotDashboardEvidence> = emptyList()) =

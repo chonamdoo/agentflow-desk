@@ -27,11 +27,16 @@ import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+private const val WATCHED_NUMBER_LABEL_LIMIT = 120
 
 @Immutable
 data class BotParityUiState(
@@ -49,6 +54,8 @@ data class BotParityUiState(
     val dashboardError: String? = null,
     val dashboardRevoked: Boolean = false,
     val mutatingDashboard: Boolean = false,
+    val numberDraft: String? = null,
+    val numberError: String? = null,
     val memoryNotes: ImmutableList<BotMemoryNote> = persistentListOf(),
     val memoryDraft: BotMemoryDraft? = null,
     val memoryError: String? = null,
@@ -80,6 +87,9 @@ class BotParityViewModel @Inject constructor(
     private var checklistLoadJob: Job? = null
     private var pendingConfirmPreviewSha: String? = null
     private var pendingConfirmRequestId: String? = null
+    private var pendingNumber: Pair<String, String>? = null
+    private val messageChannel = Channel<String>(Channel.BUFFERED)
+    val messages: Flow<String> = messageChannel.receiveAsFlow()
 
     fun bind(host: HostProfile?, botId: String?, checklistBlockId: String? = null) {
         val cleanBot = botId?.trim()?.takeIf { it.isNotEmpty() }
@@ -98,6 +108,7 @@ class BotParityViewModel @Inject constructor(
         checklistLoadJob?.cancel()
         pendingConfirmPreviewSha = null
         pendingConfirmRequestId = null
+        pendingNumber = null
         boundHost = host
         boundBotId = cleanBot
         val writable = host != null && ParityPermissionPolicy.isWritable(host.scope)
@@ -120,6 +131,7 @@ class BotParityViewModel @Inject constructor(
         checklistLoadJob?.cancel()
         pendingConfirmPreviewSha = null
         pendingConfirmRequestId = null
+        pendingNumber = null
         boundHost = null
         boundBotId = null
         _state.value = BotParityUiState()
@@ -427,6 +439,60 @@ class BotParityViewModel @Inject constructor(
                 }
             }
         }
+    }
+
+    fun editNumberDraft(text: String?) {
+        _state.update { it.copy(numberDraft = text?.take(WATCHED_NUMBER_LABEL_LIMIT), numberError = null) }
+    }
+
+    fun addWatchedNumber() {
+        val host = boundHost ?: return
+        val botId = boundBotId ?: return
+        if (!_state.value.writable || _state.value.mutatingDashboard) return
+        val label = _state.value.numberDraft?.trim() ?: return
+        if (label.isEmpty()) {
+            _state.update { it.copy(numberError = "지켜볼 숫자를 써 주세요.") }
+            return
+        }
+        val metricId = pendingNumber?.takeIf { it.first == label }?.second
+            ?: "n${System.currentTimeMillis()}-${UUID.randomUUID()}"
+        pendingNumber = label to metricId
+        val expectedBinding = bindingGeneration
+        dashboardEdits++
+        _state.update { it.copy(mutatingDashboard = true, numberError = null, dashboardError = null) }
+        viewModelScope.launch {
+            try {
+                repository.addWatchedNumber(host, botId, metricId, label).getOrElse { err ->
+                    showNumberFailure(expectedBinding, host, botId, err)
+                    return@launch
+                }
+                if (!isCurrentBinding(expectedBinding, host, botId)) return@launch
+                pendingNumber = null
+                _state.update { it.copy(numberDraft = null) }
+                messageChannel.trySend("지켜볼 숫자를 추가했어요.")
+                val latest = repository.loadDashboard(host, botId).getOrElse { err ->
+                    showDashboardFailure(expectedBinding, host, botId, err)
+                    return@launch
+                }
+                if (isCurrentBinding(expectedBinding, host, botId)) {
+                    _state.update { it.copy(dashboard = latest) }
+                }
+            } finally {
+                if (isCurrentBinding(expectedBinding, host, botId)) {
+                    dashboardEdits++
+                    _state.update { it.copy(mutatingDashboard = false) }
+                }
+            }
+        }
+    }
+
+    private fun showNumberFailure(expectedBinding: Long, host: HostProfile, botId: String, err: Throwable) {
+        if (!isCurrentBinding(expectedBinding, host, botId)) return
+        if ((err as? ParityFailureException)?.isGone == true || _state.value.numberDraft == null) {
+            showDashboardFailure(expectedBinding, host, botId, err)
+            return
+        }
+        _state.update { it.copy(numberError = err.message) }
     }
 
     fun confirmDecision(itemId: String) {

@@ -536,4 +536,28 @@ class AndroidParityRepositoriesTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun addingAWatchedNumberSendsNoInventedValueOrTime() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val readonly = Harness(server, scope = MobileScope.MOBILE_READONLY.wire)
+            assertTrue(readonly.botRepo.addWatchedNumber(readonly.host, "b1", "n1", "신청자").isFailure)
+            assertEquals(0, server.requestCount)
+
+            val h = Harness(server)
+            server.enqueue(MockResponse().setBody("""{"botId":"b1","metrics":[{"metricId":"n1","label":"신청자","value":null,"valueState":"unknown","isZero":false,"unit":"","updatedAt":null,"staleAfterSec":3600}],"freshness":"unknown","stale":false}"""))
+            assertTrue(h.botRepo.addWatchedNumber(h.host, "b1", "n1", " 신청자 ").isSuccess)
+            val request = server.takeRequest()
+            assertEquals("POST /api/bots/b1/dashboard/metrics", "${request.method} ${request.path}")
+            assertEquals("""{"metrics":[{"metricId":"n1","label":"신청자","updatedAt":null}]}""", request.body.readUtf8())
+
+            server.enqueue(MockResponse().setBody("""{"botId":"b1","metrics":[]}"""))
+            val missing = h.botRepo.addWatchedNumber(h.host, "b1", "n1", "신청자").exceptionOrNull()
+            assertEquals("metric_add_unconfirmed", (missing as ParityFailureException).code)
+        } finally {
+            server.shutdown()
+        }
+    }
 }
