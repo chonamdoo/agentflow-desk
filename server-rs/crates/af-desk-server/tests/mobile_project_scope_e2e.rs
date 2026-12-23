@@ -6309,14 +6309,30 @@ async fn scoped_phone_shared_writes_reach_only_allowed_projects() {
     };
     let before = bravo_work();
 
+    let untimed = |mut reply: Value| {
+        for project in reply["projects"].as_array_mut().into_iter().flatten() {
+            project["updatedAt"] = Value::Null;
+        }
+        reply
+    };
+
     for (index, token) in STANDARD_PHONES.into_iter().enumerate() {
         let ids = json!({"projectIds": ["proj-alpha", "proj-bravosecret"]});
-        let (status, _, raw) =
+        let (status, reply, raw) =
             send_json(fx.port, token, "PUT", "/api/projects/order", Some(&ids)).await;
         assert_eq!(status, StatusCode::OK, "{token}: {raw}");
         fx.assert_no_foreign_data(&format!("{token} order"), &raw);
         assert_eq!(order("proj-bravosecret"), Some(0), "{token}");
         assert_eq!(order("proj-alpha"), Some(0), "{token}");
+        let hidden = untimed(reply);
+        for other in ["pub-bravosecret", "proj-missing-2616"] {
+            let ids = json!({"projectIds": ["proj-alpha", other]});
+            let (status, reply, raw) =
+                send_json(fx.port, token, "PUT", "/api/projects/order", Some(&ids)).await;
+            assert_eq!(status, StatusCode::OK, "{token} {other}: {raw}");
+            assert_eq!(untimed(reply), hidden, "{token} {other}: {raw}");
+            assert_eq!(order("proj-bravosecret"), Some(0), "{token} {other}");
+        }
 
         let path = "/api/automations/reload";
         let (status, _, raw) = send_json(fx.port, token, "POST", path, Some(&json!({}))).await;
