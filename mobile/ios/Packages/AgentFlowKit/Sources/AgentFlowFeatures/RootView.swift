@@ -420,6 +420,9 @@ public struct RootView: View {
             qaPendingCount: stores.qa.state.awaitingApprovalCount,
             estopActive: stores.halt.state.estop.active,
             unreadCount: stores.notifications.state.unreadCount,
+            notifications: stores.notifications.state.items,
+            approvals: stores.inbox.state.approvals,
+            onRefreshRequests: { stores.reloadConversationRequests() },
             onOpen: open,
             onOpenSession: { session, project in router.openConversation(session, in: project) },
             onAttachMaterialToHome: stores.halt.state.estop.active ? nil : { project, draft in
