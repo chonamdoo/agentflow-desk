@@ -202,6 +202,17 @@ public final class AppRouter {
         self[keyPath: selectedPath][index] = route
     }
 
+    func follow(from expected: AppRoute, to route: AppRoute) {
+        guard self[keyPath: selectedPath].last == expected else { return }
+        push(route)
+    }
+
+    func followFromChat(_ sessionId: String, to route: AppRoute) {
+        guard selectedTab == .home, homePath.isEmpty,
+              case .session(_, let opened, _, _) = chat, opened == sessionId else { return }
+        push(route)
+    }
+
     func pop() {
         guard !self[keyPath: selectedPath].isEmpty else { return }
         self[keyPath: selectedPath].removeLast()

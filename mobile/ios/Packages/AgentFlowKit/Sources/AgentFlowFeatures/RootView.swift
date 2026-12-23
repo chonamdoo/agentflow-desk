@@ -311,7 +311,7 @@ public struct RootView: View {
         stores.projects.state.projects.flatMap(\.sessions).first { $0.id == sessionId }
     }
 
-    private func sessionView(projectId: String, sessionId: String, projectName: String, title: String) -> some View {
+    private func sessionView(projectId: String, sessionId: String, projectName: String, title: String) -> ProjectSessionView {
         let connection = stores.connection.state
         return ProjectSessionView(
             sessionId: sessionId,
@@ -341,6 +341,16 @@ public struct RootView: View {
         case .session(let projectId, let sessionId, let projectName, let title):
             let titles = conversationTitles(sessionId, projectName: projectName, fallback: title)
             sessionView(projectId: projectId, sessionId: sessionId, projectName: projectName, title: title)
+                .followingMovedSession { movedId in
+                    stores.projects.send(.load)
+                    router.followFromChat(
+                        sessionId,
+                        to: .projectSession(
+                            projectId: projectId, sessionId: movedId,
+                            projectName: projectName, initialTitle: title
+                        )
+                    )
+                }
                 .id(sessionId)
                 .safeAreaInset(edge: .top, spacing: 0) {
                     chatHeader(title: titles.title, subtitle: titles.subtitle, canSwitch: true)
@@ -815,6 +825,16 @@ public struct RootView: View {
         case .projectSession(let projectId, let sessionId, let projectName, let initialTitle):
             let titles = conversationTitles(sessionId, projectName: projectName, fallback: initialTitle)
             sessionView(projectId: projectId, sessionId: sessionId, projectName: projectName, title: initialTitle)
+                .followingMovedSession { movedId in
+                    stores.projects.send(.load)
+                    router.follow(
+                        from: route,
+                        to: .projectSession(
+                            projectId: projectId, sessionId: movedId,
+                            projectName: projectName, initialTitle: initialTitle
+                        )
+                    )
+                }
                 .toolbar {
                     ToolbarItem(placement: .principal) {
                         ConversationTitle(
