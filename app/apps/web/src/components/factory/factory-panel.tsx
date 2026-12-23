@@ -1,4 +1,10 @@
-import { type Project, spendTodayTokens, spendTodayUsd } from "@codeden/contracts";
+import {
+  type FactoryLimits,
+  NO_SIZE_LIMIT,
+  type Project,
+  spendTodayTokens,
+  spendTodayUsd,
+} from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation } from "@tanstack/react-router";
 import { AlertTriangle, Factory, FileText, Newspaper, Play, SlidersHorizontal } from "lucide-react";
@@ -87,6 +93,16 @@ function LoopState({ state, stopped }: { state: keyof typeof LOOP_LABEL; stopped
  * The software / dark factory panel (§10.1, experimental): the live pipeline diagram, the
  * agent pool and budget, merge checks, recent results and the issues ignored for their author.
  */
+function sizeText({ maxReviewableLines, maxReviewableFiles }: FactoryLimits): string {
+  const parts = [
+    maxReviewableLines === NO_SIZE_LIMIT
+      ? null
+      : `${maxReviewableLines.toLocaleString()} changed lines`,
+    maxReviewableFiles === NO_SIZE_LIMIT ? null : `${maxReviewableFiles.toLocaleString()} files`,
+  ].filter(Boolean);
+  return parts.length > 0 ? `up to ${parts.join(" and ")}` : "no size limit";
+}
+
 export function FactoryPanel({ project }: { project: Project }) {
   const { t } = useI18n();
   const projectId = project.id;
@@ -328,10 +344,7 @@ export function FactoryPanel({ project }: { project: Project }) {
           · auto-merge {f.limits.autoMerge ? "on" : "off"} · protected:{" "}
           {f.limits.protectedPaths.join(", ") || "from the vision"} · deploys{" "}
           {f.limits.allowDeploys ? "allowed" : "off"} · CI{" "}
-          {f.tuning.requireCi ? "required" : "optional"} ·{" "}
-          {f.tuning.maxChangedLines !== null
-            ? `up to ${f.tuning.maxChangedLines.toLocaleString()} changed lines`
-            : "no size limit"}
+          {f.tuning.requireCi ? "required" : "optional"} · {sizeText(f.limits)}
           {/* As of the panel's last refresh: on factory events, every 30 s while work is in
               flight, every 5 min while idle (`useFactoryStatus`). */}
           {f.lastTickAt && ` · last check ${ago(f.lastTickAt)}`}
