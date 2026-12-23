@@ -39,12 +39,14 @@ pub(crate) fn answer_block(
         Err(err) => return Err(err),
     };
     if let Some(rejection) = turn_gate(db, bot, Some(&provider))?.rejection {
-        let code = rejection
-            .capability()
-            .map_or_else(|| rejection.code(), |capability| capability.id());
-        return Ok(Some(
-            json!({ "code": code, "message": rejection.message() }),
-        ));
+        return Ok(Some(match rejection.capability() {
+            Some(capability) => json!({
+                "code": "read_only_unsupported",
+                "capability": capability.id(),
+                "message": "읽기 전용으로 실행하지 못하는 프로바이더라 이 봇의 대화에 답할 수 없습니다. 다른 프로바이더를 고르세요.",
+            }),
+            None => json!({ "code": rejection.code(), "message": rejection.message() }),
+        }));
     }
     let settings = db.data_dir().map(af_desk_db::read_settings_json);
     Ok(settings

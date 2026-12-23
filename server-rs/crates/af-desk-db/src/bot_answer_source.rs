@@ -179,8 +179,8 @@ fn selection_from_binding(binding: &AttachedBinding) -> Result<BotAnswerSelectio
         return Err(DbError::Conflict {
             code: BINDING_CANNOT_ANSWER,
             message: format!(
-                "연결 '{binding_id}'의 '{harness}'에는 대화에 답하는 기능이 없습니다. \
-                 봇 모델을 고르거나 다른 연결을 쓰세요."
+                "바인딩 '{binding_id}'의 '{harness}'에는 대화에 답하는 기능이 없습니다. \
+                 봇 모델을 고르거나 다른 바인딩을 쓰세요."
             ),
         });
     };
@@ -188,7 +188,7 @@ fn selection_from_binding(binding: &AttachedBinding) -> Result<BotAnswerSelectio
         return Err(DbError::Conflict {
             code: BINDING_CANNOT_ANSWER,
             message: format!(
-                "연결 '{binding_id}'의 보관함 키로는 {}의 대화에 답할 수 없습니다. \
+                "바인딩 '{binding_id}'의 보관함 키로는 {}의 대화에 답할 수 없습니다. \
                  키를 등록한 계정을 연결하거나 다른 인증 방식을 고르세요.",
                 provider.display_name
             ),
@@ -200,7 +200,7 @@ fn selection_from_binding(binding: &AttachedBinding) -> Result<BotAnswerSelectio
         return Err(DbError::Conflict {
             code: BINDING_CANNOT_ANSWER,
             message: format!(
-                "연결 '{binding_id}'에 다른 프로바이더({owner})의 계정이 붙어 있어 {}의 대화에 답할 수 없습니다. \
+                "바인딩 '{binding_id}'에 다른 프로바이더({owner})의 계정이 붙어 있어 {}의 대화에 답할 수 없습니다. \
                  같은 프로바이더의 계정을 고르세요.",
                 provider.display_name
             ),

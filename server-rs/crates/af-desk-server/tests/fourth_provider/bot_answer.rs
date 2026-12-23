@@ -222,7 +222,7 @@ async fn a_preview_names_the_change_and_the_reason_a_bot_could_not_answer_withou
     let created = create_bot(port, json!({"writeMode": "read_only"})).await;
 
     for (provider, blocked) in [
-        (SupportedProvider::Agy, json!("providers.agy_read_only")),
+        (SupportedProvider::Agy, json!("read_only_unsupported")),
         (SupportedProvider::Synthetic, Value::Null),
     ] {
         let told = expect(
