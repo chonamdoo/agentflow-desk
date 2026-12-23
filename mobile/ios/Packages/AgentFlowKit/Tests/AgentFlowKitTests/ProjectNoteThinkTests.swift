@@ -225,6 +225,22 @@ final class ProjectNoteThinkTests: XCTestCase {
         XCTAssertTrue(screen.shows("연결 상태를 확인하세요."))
     }
 
+    func testSavingOrErasingWhileThePhoneMustPairAgainSaysTheMemoWasNotKept() async throws {
+        let phone = try await phone()
+        phone.notes.thinking.workspace = { $0.state.workspace }
+        phone.connection.send(.sessionUnauthorized)
+        let scope = DirectoryScope(phone.connection.state)
+        phone.notes.select(scope)
+        let saved = phone.notes.editor(for: "atlas", in: scope)
+        let erased = phone.notes.editor(for: "other", in: scope)
+
+        phone.notes.thinking.keep("아이디어", from: saved, notes: phone.notes, connection: phone.connection)
+        phone.notes.thinking.erase(from: erased, notes: phone.notes, connection: phone.connection)
+
+        XCTAssertEqual(phone.notes.thinking.failure(saved), "메모를 이 기기에 저장하지 못했어요.")
+        XCTAssertEqual(phone.notes.thinking.failure(erased), "메모를 이 기기에 저장하지 못했어요.")
+    }
+
     func testAnAnswerThatArrivesAfterClosingTheMemoOpensNothingUnlessItWasReopened() async throws {
         for reopened in [false, true] {
             let phone = try await phone()
