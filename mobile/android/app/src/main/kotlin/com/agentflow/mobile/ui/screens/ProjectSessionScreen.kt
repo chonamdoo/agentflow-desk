@@ -147,6 +147,7 @@ fun ProjectSessionScreen(
     parityState: SessionParityUiState = SessionParityUiState(),
     onAnswerQuestion: ((requestId: String, answers: Map<String, List<String>>) -> Unit)? = null,
     onReturnToDraft: ((messageId: String) -> Unit)? = null,
+    queuedTurns: QueuedTurnUi? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -339,6 +340,8 @@ fun ProjectSessionScreen(
                 }
             }
             val lastSentId = state.messages.lastSent?.messageId
+            val queuedBlockedReason = lockReason?.let(::projectSessionLockNoticeText)
+                ?: "보관한 대화에서는 보내거나 지울 수 없어요. 보관을 풀어 주세요.".takeIf { session?.isArchived == true }
             items(state.messages.size, key = { state.messages[it].messageId }) { index ->
                 val userQuestion = state.messages[index].userQuestion
                 if (userQuestion != null) {
@@ -363,6 +366,7 @@ fun ProjectSessionScreen(
                     state.messages[index],
                     onChoiceSubmit = if (canSendRole && state.messages[index].messageId == lastSentId && state.canSubmitChoice) onChoiceSelected else null,
                     onReturnToDraft = onReturnToDraft?.takeIf { canSendRole && !state.isSending && state.messages[index].canReturnToDraft },
+                    queuedActions = queuedTurns?.let { queuedTurnActions(state.messages[index], it, queuedBlockedReason, state.isSending) },
                 )
             }
             if (state.isSending) {
@@ -607,6 +611,7 @@ internal fun SessionMessageRow(
     message: ProjectSessionMessage,
     onChoiceSubmit: ((String) -> Unit)?,
     onReturnToDraft: ((messageId: String) -> Unit)? = null,
+    queuedActions: (@Composable () -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     when {
@@ -645,6 +650,7 @@ internal fun SessionMessageRow(
                         modifier = Modifier.testTag("message-unsent-${message.messageId}"),
                     )
                 }
+                queuedActions?.invoke()
                 if (onReturnToDraft != null) {
                     SecondaryActionButton(
                         label = "입력창에 넣기",

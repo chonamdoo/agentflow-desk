@@ -78,6 +78,7 @@ import com.agentflow.mobile.ui.screens.PairingActions
 import com.agentflow.mobile.ui.screens.PairingScreen
 import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.ui.screens.actionsUi
 import com.agentflow.mobile.ui.screens.QaDetailScreen
 import com.agentflow.mobile.ui.screens.QaListScreen
 import com.agentflow.mobile.ui.screens.ReferenceScreen
@@ -118,6 +119,7 @@ import com.agentflow.mobile.ui.screens.SessionCompactAction
 import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
+import com.agentflow.mobile.viewmodel.QueuedTurnViewModel
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import com.agentflow.mobile.viewmodel.SchedulesViewModel
@@ -172,6 +174,7 @@ fun AgentFlowAppShell(
     val botParityViewModel: BotParityViewModel = hiltViewModel()
     val sessionParityViewModel: SessionParityViewModel = hiltViewModel()
     val afParityViewModel: AfParityViewModel = hiltViewModel()
+    val queuedTurnViewModel: QueuedTurnViewModel = hiltViewModel()
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
 
@@ -849,6 +852,7 @@ fun AgentFlowAppShell(
                     }
                     ProjectSessionScreen(
                         onReturnToDraft = projectSessionViewModel::returnToDraft,
+                        queuedTurns = queuedTurnViewModel.actionsUi(homeState.activeHost, key.sessionId, projectSessionViewModel::refresh),
                         state = projectSessionState,
                         scope = if (allowEdit && sessionSynced) actionScope else MobileScope.MOBILE_READONLY.wire,
                         estopActive = snapshot?.estop?.active == true,

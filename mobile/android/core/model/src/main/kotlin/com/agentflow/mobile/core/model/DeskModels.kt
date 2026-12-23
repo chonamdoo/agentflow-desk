@@ -918,6 +918,7 @@ data class ProjectSessionMessage(
     val delivery: MessageDelivery = MessageDelivery.SENT,
     val typedText: String = "",
     val hasAttachments: Boolean = false,
+    val queueId: String? = null,
 ) {
     val displayContent: String
         get() = InlineA2UiFences.strip(content, renderedFenceIndices)

@@ -1187,6 +1187,7 @@ object DeskMappers {
                     },
                     typedText = text.trim(),
                     hasAttachments = !(attachments as? JsonArray).isNullOrEmpty(),
+                    queueId = entry.turnId.takeIf { it.isNotBlank() }?.let { "turn-$it" },
                 )
             }
             "assistant_message", "agent_message" -> {
