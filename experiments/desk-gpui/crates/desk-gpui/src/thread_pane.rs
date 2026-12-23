@@ -3,7 +3,7 @@ pub mod chat_send;
 #[path = "dictation.rs"]
 mod dictation;
 #[path = "login_again.rs"]
-mod login_again;
+pub(crate) mod login_again;
 #[path = "send_recovery.rs"]
 mod send_recovery;
 #[path = "slash_commands.rs"]

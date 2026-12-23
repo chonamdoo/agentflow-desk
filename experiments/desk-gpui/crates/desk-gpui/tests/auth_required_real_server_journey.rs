@@ -732,6 +732,7 @@ fn describe_session_meta(
 }
 
 struct JourneyEnv {
+    data_dir: PathBuf,
     backend_ctrl: Arc<BackendController>,
     ui_tx: async_channel::Sender<BackendMsg>,
     rt: Arc<tokio::runtime::Runtime>,
@@ -748,6 +749,7 @@ async fn run_connected_journey(
     env: JourneyEnv,
 ) -> Result<(), String> {
     let JourneyEnv {
+        data_dir,
         backend_ctrl,
         ui_tx,
         rt,
@@ -1899,6 +1901,19 @@ async fn run_connected_journey(
         |cx| describe_login_card(&app, cx),
     )
     .await?;
+    let shown_when_switched_off = app
+        .update(cx, |a, cx| {
+            a.provider_accounts_state.is_b_off = true;
+            a.sync_session_login(cx);
+            let shown = a.thread_pane.read(cx).current_login_again().is_some();
+            a.provider_accounts_state.is_b_off = false;
+            a.sync_session_login(cx);
+            shown
+        })
+        .map_err(|e| format!("switch the login card off: {e}"))?;
+    if shown_when_switched_off {
+        return Err("the login card must be gone while the add-on is switched off".to_string());
+    }
     app.update(cx, |a, cx| {
         a.thread_pane.update(cx, |pane, cx| {
             pane.set_composer_prefill("half written reply", cx);
@@ -1909,15 +1924,55 @@ async fn run_connected_journey(
     .map_err(|e| format!("press the login button: {e}"))?;
     wait_for(
         cx,
-        "the button opens settings for the login",
+        "the button opens the model settings with the login command",
         Duration::from_secs(10),
         |cx| {
-            app.read_with(cx, |a, _| a.center_mode == crate::CenterMode::Settings)
-                .unwrap_or(false)
+            app.read_with(cx, |a, _| {
+                a.center_mode == crate::CenterMode::Settings
+                    && a.settings_page
+                        == crate::SettingsPage::Native(crate::settings_pane::SettingsTab::Models)
+                    && a.provider_accounts_state.login_command.is_some()
+            })
+            .unwrap_or(false)
         },
         |cx| describe_login_card(&app, cx),
     )
     .await?;
+    let claude_a_login = data_dir
+        .join("profiles")
+        .join(&claude_a_id)
+        .join("authenticated");
+    fs::remove_file(&claude_a_login).map_err(|e| format!("sign claude A out: {e}"))?;
+    let probed_before = hit_count(&claude_profile_hits);
+    if !backend_ctrl.probe_provider_account(gen_id, claude_a_id.clone()) {
+        return Err("probe_provider_account while still signed out returned false".to_string());
+    }
+    wait_for(
+        cx,
+        "a check that still finds no login keeps the card expired",
+        Duration::from_secs(12),
+        |cx| {
+            hit_count(&claude_profile_hits) > probed_before
+                && app
+                    .read_with(cx, |a, cx| {
+                        a.provider_accounts_state.probing_account_id.is_none()
+                            && a.pending_account_reauth_recheck.is_none()
+                            && a.provider_accounts_state.accounts.iter().any(|entry| {
+                                entry.account.id == claude_a_id
+                                    && entry.status.auth_state != AccountAuthState::Ready
+                            })
+                            && a.thread_pane
+                                .read(cx)
+                                .current_login_again()
+                                .is_some_and(|view| !view.signed_in)
+                    })
+                    .unwrap_or(false)
+        },
+        |cx| describe_login_card(&app, cx),
+    )
+    .await?;
+    fs::write(&claude_a_login, "claude-a@example.com\n")
+        .map_err(|e| format!("sign claude A in: {e}"))?;
     if !backend_ctrl.probe_provider_account(gen_id, claude_a_id.clone()) {
         return Err("probe_provider_account after signing in again returned false".to_string());
     }
@@ -2154,6 +2209,7 @@ pub fn run() {
             let rt_flow = Arc::clone(&rt);
             let client_flow = client.clone();
             let stages_flow = stages_app.clone();
+            let data_dir_flow = data_dir.clone();
 
             cx.spawn(async move |cx: &mut AsyncApp| {
                 let _drop_guard = JourneyDropGuard {
@@ -2165,6 +2221,7 @@ pub fn run() {
                     cx,
                     app_entity,
                     JourneyEnv {
+                        data_dir: data_dir_flow,
                         backend_ctrl: backend_flow,
                         ui_tx,
                         rt: rt_flow,
