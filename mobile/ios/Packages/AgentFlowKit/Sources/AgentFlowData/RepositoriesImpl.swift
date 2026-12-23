@@ -1501,21 +1501,17 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     func fetchPendingApprovals(in context: HostRequestContext) async throws -> [ApprovalRequest] {
-        let dto: ApprovalsListResponseDTO = try await apiClient.get(
+        let answer = try await apiClient.getData(
             baseURL: context.profile.baseURL,
             path: "/api/bots/approvals",
             queryItems: [URLQueryItem(name: "status", value: "pending")],
             bearerToken: context.token,
+            accept: "application/json",
             classifyApprovalRead: true
         )
+        let dto = try apiClient.decode(ApprovalsListResponseDTO.self, from: answer.data)
         try await profileStore.verifyContextActive(context)
-        let cardByApprovalId: [String: ApprovalsListResponseDTO.NeedsYouCardDTO] =
-            (dto.cards ?? []).reduce(into: [:]) { acc, card in
-                acc[card.approvalId] = card
-            }
-        var results = dto.approvals.map { item in
-            DtoMapper.mapApproval(item, card: cardByApprovalId[item.approvalId])
-        }
+        var results = OutboundSendMapper.approvals(dto, body: answer.data)
         let openInbox: [InboxItemDTO]?
         do {
             openInbox = try await apiClient.get(

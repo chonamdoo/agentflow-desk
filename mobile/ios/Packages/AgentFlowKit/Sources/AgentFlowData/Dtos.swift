@@ -214,6 +214,18 @@ public struct ApprovalsListResponseDTO: Decodable, Sendable {
         public let descriptor: DescriptorDTO?
         public let summary: ApprovalSummaryDTO?
         public let sendPreview: OutboundSendPreviewDTO?
+        public let status: String?
+        public let botId: String?
+        public let botName: String?
+        public let runId: String?
+        public let actionId: String?
+        public let actionClass: String?
+        public let payloadSha256: String?
+        public let reversible: Bool?
+        public let tainted: Bool?
+        public let policyEpoch: Int?
+        public let createdAt: FlexibleTimestamp?
+        public let expiresAt: FlexibleTimestamp?
     }
 
     public let approvals: [ApprovalItemDTO]
@@ -716,7 +728,9 @@ enum DtoMapper {
 
     static func mapApproval(
         _ dto: ApprovalsListResponseDTO.ApprovalItemDTO,
-        card: ApprovalsListResponseDTO.NeedsYouCardDTO? = nil
+        card: ApprovalsListResponseDTO.NeedsYouCardDTO? = nil,
+        previewWire: String? = nil,
+        awaitingSend: Bool = false
     ) -> ApprovalRequest {
         let createdAt = dto.createdAt?.date ?? Date()
         let expiresAt = dto.expiresAt?.date ?? createdAt.addingTimeInterval(300)
@@ -741,11 +755,12 @@ enum DtoMapper {
             createdAt: createdAt,
             expiresAt: expiresAt,
             summary: mapSummary(dto.summary ?? card?.summary),
-            sendPreview: (dto.sendPreview ?? card?.sendPreview).map(mapSendPreview)
+            sendPreview: (dto.sendPreview ?? card?.sendPreview).map { mapSendPreview($0, wireJson: previewWire) },
+            awaitingSend: awaitingSend
         )
     }
 
-    static func mapSendPreview(_ dto: OutboundSendPreviewDTO) -> OutboundSendPreview {
+    static func mapSendPreview(_ dto: OutboundSendPreviewDTO, wireJson: String? = nil) -> OutboundSendPreview {
         OutboundSendPreview(
             connectorId: dto.connectorId,
             kind: dto.kind,
@@ -756,7 +771,8 @@ enum DtoMapper {
             attachmentCount: dto.attachmentCount ?? (dto.attachmentSha256s?.count ?? 0),
             attachmentSha256s: dto.attachmentSha256s ?? [],
             threadId: dto.threadId,
-            payloadSha256: dto.payloadSha256
+            payloadSha256: dto.payloadSha256,
+            wireJson: wireJson
         )
     }
 
