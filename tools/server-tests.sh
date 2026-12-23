@@ -53,7 +53,7 @@ case "$TARGET_DIR" in
 esac
 PLAIN_TARGET_DIR="$TARGET_DIR/plain"
 NESTED_TARGET_DIR="$TARGET_DIR/nested"
-JOBS=(prepare plain server_build server other_build other nested)
+JOBS=(prepare plain server_build server_warm other_build other_warm server other nested)
 for job in "${JOBS[@]}"; do
   printf -v "STATE_$job" '%s' pending
   printf -v "GROUP_$job" '%s' ""
@@ -526,6 +526,17 @@ build_group() {
   [ -s "$built" ] || { echo "FAIL: nextest 묶음 $group 의 시험 실행 파일 목록이 비었습니다." >&2; return 1; }
 }
 
+warm_group() {
+  cargo nextest list --cargo-metadata "$WORK_DIR/cargo.json" \
+    --binaries-metadata "$WORK_DIR/$1.binaries.json" -E "$2" \
+    --message-format oneline --color never > /dev/null \
+    || { echo "FAIL: nextest 묶음 $1 의 시험 실행 파일을 미리 실행하지 못했습니다." >&2; return 1; }
+}
+
+run_once() {
+  "$1" --help > /dev/null 2>&1 < /dev/null || true
+}
+
 test_group() {
   local group="$1" built="$2" threads="$3" rc=0 report="$TARGET_DIR/nextest"
   cargo nextest run --cargo-metadata "$WORK_DIR/cargo.json" \
@@ -547,10 +558,15 @@ job_prepare() {
 job_plain() {
   build_bin "$SERVER_PKG" "$SERVER_PKG" --target-dir "$PLAIN_TARGET_DIR" \
     || { echo "FAIL: 기능 없는 $SERVER_PKG 실행 파일을 준비하지 못했습니다." >&2; return 1; }
+  run_once "$WORK_DIR/$SERVER_PKG"
 }
 
 job_server_build() {
   build_group server
+}
+
+job_server_warm() {
+  warm_group server "$(group_expr server)"
 }
 
 job_server() {
@@ -559,6 +575,18 @@ job_server() {
 
 job_other_build() {
   build_group other
+}
+
+job_other_warm() {
+  local index=0
+  local -a args=()
+  warm_group other "($OTHER_EXPR)"
+  while [ "$index" -lt "${#FEATURE_PKGS[@]}" ]; do
+    read -r -a args <<< "${FEATURE_FLAGS[$index]}"
+    CARGO_TARGET_DIR="$NESTED_TARGET_DIR" cargo test --locked --manifest-path "$MANIFEST" \
+      -p "${FEATURE_PKGS[$index]}" "${args[@]}" -- --list > /dev/null
+    index=$((index + 1))
+  done
 }
 
 job_other() {
@@ -614,6 +642,14 @@ job_nested() {
   return "$rc"
 }
 
+first_runs_done() {
+  local job state
+  for job in plain server_warm other_warm; do
+    state="STATE_$job"
+    case "${!state}" in pending | running) return 1 ;; esac
+  done
+}
+
 job_gate() {
   GATE=wait
   case "$1" in
@@ -621,9 +657,21 @@ job_gate() {
     server_build)
       case "$STATE_prepare" in ok) GATE=start ;; esac
       ;;
-    server)
+    server_warm)
       case "$STATE_server_build" in
         ok) GATE=start ;;
+        fail | skipped) GATE=skip ;;
+      esac
+      ;;
+    other_warm)
+      case "$STATE_other_build" in
+        ok) GATE=start ;;
+        fail | skipped) GATE=skip ;;
+      esac
+      ;;
+    server)
+      case "$STATE_server_build" in
+        ok) if first_runs_done; then GATE=start; fi ;;
         fail | skipped) GATE=skip ;;
       esac
       ;;
@@ -632,7 +680,7 @@ job_gate() {
       ;;
     other | nested)
       case "$STATE_other_build" in
-        ok) case "$STATE_plain" in ok | fail | given) GATE=start ;; esac ;;
+        ok) if first_runs_done; then GATE=start; fi ;;
         fail | skipped) GATE=skip ;;
       esac
       ;;
