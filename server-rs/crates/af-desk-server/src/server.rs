@@ -460,6 +460,13 @@ impl ServerState {
                         config.migrations_dir.as_deref(),
                     )?;
                 }
+                if matches!(config.host_mode, HostMode::Normal | HostMode::BootHold)
+                    && config.legacy_upstream.is_none()
+                    && let Err(err) =
+                        af_desk_db::ProjectionWriter::for_data_dir(dir).recover_interrupted_write()
+                {
+                    eprintln!("Projection database recovery warning: {err}");
+                }
                 if config.host_mode == HostMode::Normal
                     && config.legacy_upstream.is_none()
                     && db_path.is_file()
