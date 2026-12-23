@@ -331,6 +331,21 @@ fn session_action() -> Value {
 }
 
 async fn rename_keeps_everything(screen: &Screen<'_>, cx: &mut AsyncApp) {
+    let registered: Vec<String> = screen
+        .runtime
+        .block_on(screen.client.get_snapshot())
+        .expect("read registered providers")
+        .providers
+        .into_iter()
+        .map(|provider| provider.id)
+        .collect();
+    assert!(!registered.is_empty(), "the server listed no providers");
+    println!("automation_edit_journey: registered providers {registered:?}");
+    let sessions = registered.into_iter().map(|provider| {
+        let mut action = session_action();
+        action["provider"] = json!(provider);
+        (cron_trigger(), action)
+    });
     for (trigger, action) in [
         (
             json!({
@@ -357,7 +372,10 @@ async fn rename_keeps_everything(screen: &Screen<'_>, cx: &mut AsyncApp) {
             json!({ "type": "trigger-not-known-yet", "path": "/hook" }),
             json!({ "type": "action-not-known-yet", "steps": [1, 2] }),
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(sessions)
+    {
         let seeded = screen.seed(trigger, action);
         screen.open(cx, &seeded.id).await;
         screen.retype(cx, AutoField::Name, "before", "after");
