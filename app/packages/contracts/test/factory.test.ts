@@ -46,3 +46,17 @@ describe("autonomy modes and dark factory (§10.1)", () => {
     expect(Settings.parse({}).factory.killSwitch).toBe(false);
   });
 });
+
+it("reads limits whose saved carried-over value is not a whole number the web can hold", () => {
+  for (const value of [null, 9007199254740992, -1, "60"]) {
+    const limits = FactoryLimits.parse({
+      intakeBatchLimit: value,
+      ciGraceSeconds: value,
+      mainCiWatchSeconds: value,
+    });
+    expect(limits.intakeBatchLimit).toBeUndefined();
+    expect(limits.ciGraceSeconds).toBeUndefined();
+    expect(limits.mainCiWatchSeconds).toBeUndefined();
+    expect(limits.maxMergesPerDay).toBe(5);
+  }
+});

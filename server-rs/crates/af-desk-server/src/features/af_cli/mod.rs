@@ -14,5 +14,6 @@ pub mod projector;
 pub mod review;
 pub mod review_policy_bridge;
 pub mod start_model;
+pub mod start_task;
 pub mod tamper_verdict_gate;
 pub(crate) mod worker_autonomy;

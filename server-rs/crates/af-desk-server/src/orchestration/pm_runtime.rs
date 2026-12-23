@@ -13,10 +13,13 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::fair_limits::{
-    GateDenyReason, LiveRunSlot, ProjectCapacitySnapshot, ProjectHealth, WaitingKind,
+    GateDenyReason, LiveRunSlot, ProjectCapacitySnapshot, ProjectHealth, QueuedAdmission,
+    StartPermit, WaitingKind,
 };
-use super::fleet_projector::ProjectSyncHealth;
-use super::fleet_runtime::{AdmissionVerdict, OrchestrationRuntime, admit_pm_slice};
+use super::fleet_projector::{ProjectBoardSnapshot, ProjectSnapshotFetcher, ProjectSyncHealth};
+use super::fleet_runtime::{
+    AdmissionVerdict, AfBoardFetcher, OrchestrationRuntime, admit_pm_slice, reserve_pm_start,
+};
 use super::pm_mcp::{
     PmAdmission, PmAdmissionVerdict, PmDigestQuery, PmMcpBackend, PmMcpHandle, PmMcpTurn,
     PmMessage, PmMessageReceipt, PmMessageTarget, PmPlanCheck, PmPlanSlice, PmSliceVerdict,
@@ -132,21 +135,69 @@ pub fn capacity_snapshots_from_fleet(
                     .snapshot
                     .iter()
                     .flat_map(|board| board.live_run_refs.iter())
-                    .map(|run| LiveRunSlot {
-                        run_id: run.run_id.clone(),
-                        request_id: None,
-                        provider: providers
-                            .and_then(|runs| runs.get(&run.run_id))
-                            .cloned()
-                            .unwrap_or_else(|| UNATTRIBUTED_PROVIDER.to_string()),
-                        attached: true,
-                        waiting: capacity_waiting(run.waiting),
+                    .map(|run| {
+                        let waiting = capacity_waiting(run.waiting);
+                        LiveRunSlot {
+                            run_id: run.run_id.clone(),
+                            request_id: run.request_id.clone(),
+                            provider: providers
+                                .and_then(|runs| runs.get(&run.run_id))
+                                .cloned()
+                                .unwrap_or_else(|| UNATTRIBUTED_PROVIDER.to_string()),
+                            attached: waiting.occupies_capacity(),
+                            waiting,
+                        }
                     })
                     .collect();
                 snapshot
             })
             .collect()
     })
+}
+
+fn is_host_wide_full(verdict: &AdmissionVerdict) -> bool {
+    matches!(
+        verdict,
+        AdmissionVerdict::Denied(
+            GateDenyReason::GlobalCapacityFull { .. } | GateDenyReason::ProviderCapacityFull { .. }
+        )
+    )
+}
+
+async fn release_ended_starts(
+    rt: &OrchestrationRuntime,
+    fetcher: &impl ProjectSnapshotFetcher,
+    timeout: Duration,
+) -> bool {
+    let starts = rt
+        .fair
+        .with_scheduler(|scheduler| scheduler.settled_starts());
+    let projects: BTreeSet<&str> = starts.iter().map(|s| s.project_id.as_str()).collect();
+    let boards: BTreeMap<&str, ProjectBoardSnapshot> =
+        futures_util::future::join_all(projects.into_iter().map(|project_id| async move {
+            let read = fetcher.fetch_project_snapshot(project_id.to_string());
+            let board = tokio::time::timeout(timeout, read).await.ok()?.ok()?;
+            Some((project_id, board))
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut released = false;
+    for start in &starts {
+        let is_live = boards.get(start.project_id.as_str()).is_some_and(|board| {
+            board.live_run_refs.iter().any(|run| {
+                start.is_run(&run.run_id, run.request_id.as_deref())
+                    && capacity_waiting(run.waiting).occupies_capacity()
+            })
+        });
+        if !is_live {
+            rt.fair
+                .with_scheduler(|scheduler| scheduler.release_reservation(&start.request_id));
+            released = true;
+        }
+    }
+    released
 }
 
 fn deny_reason_text(reason: &GateDenyReason) -> String {
@@ -1956,15 +2007,15 @@ impl DeskPmBackend {
         slice: &PmSwarmSlice,
         task: &str,
     ) -> Result<PmSwarmSlice, PmToolError> {
-        match self
-            .admit(PmAdmission {
+        let (verdict, _permit) = self
+            .admit_start(PmAdmission {
                 project_id: slice.project_id.clone(),
                 request_id: slice.request_id.clone(),
                 provider: slice.pinned_provider.clone(),
                 model: slice.pinned_model.clone(),
             })
-            .await
-        {
+            .await;
+        match verdict {
             PmAdmissionVerdict::Admitted => {}
             PmAdmissionVerdict::Deferred { reason } => {
                 return Err(PmToolError::new("admission_deferred", reason));
@@ -2105,6 +2156,14 @@ impl DeskPmBackend {
                 },
             );
         });
+        let rt = self.state.orchestration();
+        rt.fair.with_scheduler(|scheduler| {
+            scheduler.link_start(&slice.request_id, af_request_id_for_slice(slice));
+        });
+        let settle = |run_id: Option<&str>| {
+            rt.fair
+                .with_scheduler(|scheduler| scheduler.settle_start(&slice.request_id, run_id));
+        };
         let out = invoke_af_with_options(AfInvokeOptions {
             home_dir: &self.data_dir,
             cwd: &cwd,
@@ -2119,6 +2178,7 @@ impl DeskPmBackend {
         .await
         .map_err(|err| PmToolError::new(err.code, err.message))?;
         if out.timed_out {
+            settle(None);
             return Err(PmToolError::new(
                 "af_start_timeout",
                 "af start did not finish in time",
@@ -2136,15 +2196,39 @@ impl DeskPmBackend {
             ));
         }
         let Some(meta) = parse_af_start_output(&out.stdout) else {
+            settle(None);
             return Err(PmToolError::new(
                 "af_run_id_missing",
                 "af start reported no run id",
             ));
         };
+        settle(Some(&meta.af_run_id));
         self.state.notify_af_start(Some(&cwd), Some(&host_id));
         Ok(PmStartedRun {
             run_id: meta.af_run_id,
         })
+    }
+
+    async fn tracked_slice_runs(
+        &self,
+        project_id: &str,
+    ) -> BTreeMap<String, BTreeMap<String, String>> {
+        let tracked: Vec<String> = self
+            .state
+            .orchestration()
+            .fleet
+            .with_projector(|projector| {
+                projector.register_project(project_id.to_string(), Instant::now());
+                projector.projects().keys().cloned().collect()
+            });
+        let mut submitted = BTreeMap::new();
+        for project_id in tracked {
+            let lookup = project_id.clone();
+            if let Ok(slices) = run_db(&self.db, move |db| db.list_pm_swarm_slices(&lookup)).await {
+                submitted.insert(project_id, submitted_slice_runs(&slices));
+            }
+        }
+        submitted
     }
 
     async fn deliver_message(&self, message: PmMessage) -> Result<PmMessageReceipt, PmToolError> {
@@ -2314,19 +2398,7 @@ impl PmMcpBackend for DeskPmBackend {
     fn admit(&self, request: PmAdmission) -> BoxBackendFuture<'_, PmAdmissionVerdict> {
         Box::pin(async move {
             let rt = self.state.orchestration();
-            let tracked: Vec<String> = rt.fleet.with_projector(|projector| {
-                projector.register_project(request.project_id.clone(), Instant::now());
-                projector.projects().keys().cloned().collect()
-            });
-            let mut submitted = BTreeMap::new();
-            for project_id in tracked {
-                let lookup = project_id.clone();
-                if let Ok(slices) =
-                    run_db(&self.db, move |db| db.list_pm_swarm_slices(&lookup)).await
-                {
-                    submitted.insert(project_id, submitted_slice_runs(&slices));
-                }
-            }
+            let submitted = self.tracked_slice_runs(&request.project_id).await;
             let snapshots = capacity_snapshots_from_fleet(rt, &submitted);
             admission_to_pm(admit_pm_slice(
                 rt,
@@ -2334,6 +2406,36 @@ impl PmMcpBackend for DeskPmBackend {
                 &request.project_id,
                 &request.provider,
             ))
+        })
+    }
+
+    fn admit_start(
+        &self,
+        request: PmAdmission,
+    ) -> BoxBackendFuture<'_, (PmAdmissionVerdict, Option<StartPermit>)> {
+        Box::pin(async move {
+            let rt = self.state.orchestration();
+            let mut submitted = self.tracked_slice_runs(&request.project_id).await;
+            let start = QueuedAdmission {
+                request_id: request.request_id,
+                provider: request.provider,
+            };
+            let reserve = |submitted: &BTreeMap<String, BTreeMap<String, String>>| {
+                reserve_pm_start(rt, &request.project_id, &start, || {
+                    capacity_snapshots_from_fleet(rt, submitted)
+                })
+            };
+            let (mut verdict, mut permit) = reserve(&submitted);
+            if is_host_wide_full(&verdict) {
+                let timeout = rt.fleet.with_projector(|p| p.config().project_timeout);
+                let fetcher =
+                    AfBoardFetcher::new(Arc::clone(&self.db), self.data_dir.clone(), timeout);
+                if release_ended_starts(rt, &fetcher, timeout).await {
+                    submitted = self.tracked_slice_runs(&request.project_id).await;
+                    (verdict, permit) = reserve(&submitted);
+                }
+            }
+            (admission_to_pm(verdict), permit)
         })
     }
 
@@ -2748,7 +2850,7 @@ impl RoleScopeExec {
 mod tests {
     use super::super::fair_limits::FairLimitsConfig;
     use super::super::fleet_projector::{
-        FleetProjectorConfig, ProjectBoardSnapshot, ProjectPollResult,
+        FleetProjectorConfig, ProjectFetchError, ProjectPollResult,
     };
     use super::super::wake_coalesce::WakeCoalesceConfig;
     use super::*;
@@ -2900,6 +3002,7 @@ mod tests {
         runs.iter()
             .map(|run| LiveRunRef {
                 run_id: (*run).to_string(),
+                request_id: None,
                 waiting: af_factory_core::WaitingKind::None,
             })
             .collect()
@@ -2976,6 +3079,292 @@ mod tests {
                 .all(|run| run.provider == UNATTRIBUTED_PROVIDER)
         );
         assert!(admit_pm_slice(&on, &unmatched, "p1", "claude").is_allowed());
+    }
+
+    const OTHER: &str = "another-provider";
+
+    fn every_provider() -> Vec<String> {
+        SupportedProvider::ALL
+            .iter()
+            .map(|provider| provider.id().to_string())
+            .chain(["never-seen-provider".to_string()])
+            .collect()
+    }
+
+    fn board(project_id: &str, runs: &[(&str, &str)]) -> ProjectBoardSnapshot {
+        ProjectBoardSnapshot {
+            project_id: project_id.to_string(),
+            live_runs: runs.len(),
+            queued_runs: 0,
+            live_run_refs: runs
+                .iter()
+                .map(|(run, request)| LiveRunRef {
+                    run_id: (*run).to_string(),
+                    request_id: Some((*request).to_string()),
+                    waiting: af_factory_core::WaitingKind::None,
+                })
+                .collect(),
+            exceptions: Vec::new(),
+        }
+    }
+
+    fn poll(rt: &OrchestrationRuntime, project_id: &str, runs: &[(&str, &str)]) {
+        rt.fleet.with_projector(|p| {
+            p.register_project(project_id.to_string(), Instant::now());
+            p.apply_poll_result(
+                project_id,
+                ProjectPollResult::Ok(board(project_id, runs)),
+                Instant::now(),
+            );
+        });
+    }
+
+    struct FixedBoard(Option<ProjectBoardSnapshot>);
+
+    impl ProjectSnapshotFetcher for FixedBoard {
+        fn fetch_project_snapshot<'a>(
+            &'a self,
+            _project_id: String,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<ProjectBoardSnapshot, ProjectFetchError>> + Send + 'a>,
+        > {
+            let board = self.0.clone();
+            Box::pin(async move {
+                board.ok_or_else(|| ProjectFetchError::CommandFailed("unreadable".to_string()))
+            })
+        }
+    }
+
+    fn ended_start(rt: &OrchestrationRuntime) {
+        let (_, permit) = start(rt, "p1", "q1", OTHER);
+        rt.fair
+            .with_scheduler(|scheduler| scheduler.settle_start("q1", Some("r-1")));
+        drop(permit);
+    }
+
+    fn start(
+        rt: &OrchestrationRuntime,
+        project_id: &str,
+        request_id: &str,
+        provider: &str,
+    ) -> (AdmissionVerdict, Option<StartPermit>) {
+        let request = QueuedAdmission {
+            request_id: request_id.to_string(),
+            provider: provider.to_string(),
+        };
+        reserve_pm_start(rt, project_id, &request, || {
+            capacity_snapshots_from_fleet(rt, &BTreeMap::new())
+        })
+    }
+
+    fn capped_runtime(global: usize, provider: usize, project: usize) -> OrchestrationRuntime {
+        let rt = OrchestrationRuntime::new(
+            FairLimitsConfig {
+                max_global_live_runs: global,
+                default_provider_cap: provider,
+                default_project_max_live_runs: project,
+                ..FairLimitsConfig::default()
+            },
+            WakeCoalesceConfig::default(),
+            FleetProjectorConfig::default(),
+        );
+        poll(&rt, "p1", &[]);
+        poll(&rt, "p2", &[]);
+        rt
+    }
+
+    #[test]
+    fn runs_waiting_for_a_person_backoff_or_ci_leave_their_slot() {
+        use af_factory_core::WaitingKind as Board;
+        for (waiting, allowed) in [
+            (Board::Human, true),
+            (Board::ProviderBackoff, true),
+            (Board::Ci, true),
+            (Board::Controller, false),
+            (Board::None, false),
+        ] {
+            let rt = capped_runtime(1, 0, 0);
+            rt.fleet.with_projector(|p| {
+                p.apply_poll_result(
+                    "p1",
+                    ProjectPollResult::Ok(ProjectBoardSnapshot {
+                        project_id: "p1".to_string(),
+                        live_runs: 1,
+                        queued_runs: 0,
+                        live_run_refs: vec![LiveRunRef {
+                            run_id: "r-1".to_string(),
+                            request_id: None,
+                            waiting,
+                        }],
+                        exceptions: Vec::new(),
+                    }),
+                    Instant::now(),
+                );
+            });
+            assert_eq!(start(&rt, "p2", "q", OTHER).0.is_allowed(), allowed);
+        }
+    }
+
+    #[test]
+    fn unfinished_starts_count_toward_the_global_and_provider_caps_only() {
+        for provider in every_provider() {
+            let rt = capped_runtime(2, 0, 1);
+            let (first, _first) = start(&rt, "p1", "q1", &provider);
+            let (second, _second) = start(&rt, "p1", "q2", &provider);
+            assert!(first.is_allowed());
+            assert!(second.is_allowed(), "af enforces the project cap itself");
+            assert_eq!(
+                start(&rt, "p2", "q3", OTHER).0,
+                AdmissionVerdict::Denied(GateDenyReason::GlobalCapacityFull { used: 2, cap: 2 })
+            );
+
+            let rt = capped_runtime(0, 1, 0);
+            let (first, _first) = start(&rt, "p1", "q1", &provider);
+            assert!(first.is_allowed());
+            assert_eq!(
+                start(&rt, "p2", "q2", &provider).0,
+                AdmissionVerdict::Denied(GateDenyReason::ProviderCapacityFull {
+                    provider: provider.clone(),
+                    used: 1,
+                    cap: 1
+                })
+            );
+            assert!(start(&rt, "p2", "q3", OTHER).0.is_allowed());
+        }
+    }
+
+    #[test]
+    fn default_limits_give_every_provider_the_same_slots_without_quota_or_price_data() {
+        for provider in every_provider() {
+            let rt = OrchestrationRuntime::new(
+                FairLimitsConfig::default(),
+                WakeCoalesceConfig::default(),
+                FleetProjectorConfig::default(),
+            );
+            poll(&rt, "p1", &[("r-provider-unknown", "q-provider-unknown")]);
+            let started: Vec<_> = (1..=6)
+                .map(|n| start(&rt, "p1", &format!("q{n}"), &provider))
+                .collect();
+            assert!(started.iter().all(|(verdict, _)| verdict.is_allowed()));
+            assert_eq!(
+                start(&rt, "p1", "q7", &provider).0,
+                AdmissionVerdict::Denied(GateDenyReason::ProviderCapacityFull {
+                    provider: provider.clone(),
+                    used: 6,
+                    cap: 6
+                })
+            );
+            let (eighth, _eighth) = start(&rt, "p1", "q8", OTHER);
+            assert!(eighth.is_allowed());
+            assert_eq!(
+                start(&rt, "p1", "q9", OTHER).0,
+                AdmissionVerdict::Denied(GateDenyReason::GlobalCapacityFull { used: 8, cap: 8 })
+            );
+        }
+    }
+
+    #[test]
+    fn failed_start_returns_its_slot_only_after_every_holder_of_the_request_is_gone() {
+        let rt = capped_runtime(1, 0, 0);
+        let (first, permit) = start(&rt, "p1", "q1", OTHER);
+        assert!(first.is_allowed());
+        let (repeated, repeated_permit) = start(&rt, "p1", "q1", OTHER);
+        assert!(repeated.is_allowed());
+        assert!(!start(&rt, "p2", "q2", OTHER).0.is_allowed());
+        drop(permit);
+        assert!(!start(&rt, "p2", "q2", OTHER).0.is_allowed());
+        drop(repeated_permit);
+        assert!(start(&rt, "p2", "q2", OTHER).0.is_allowed());
+    }
+
+    #[tokio::test]
+    async fn ended_start_holds_its_slot_only_while_the_board_confirms_its_run() {
+        for (read, blocked) in [
+            (Some(board("p1", &[("r-1", "q1")])), true),
+            (Some(board("p1", &[("r-9", "q9")])), false),
+            (None, false),
+        ] {
+            let rt = capped_runtime(1, 0, 0);
+            ended_start(&rt);
+            assert!(!start(&rt, "p2", "q2", OTHER).0.is_allowed());
+            let released =
+                release_ended_starts(&rt, &FixedBoard(read), Duration::from_secs(1)).await;
+            assert_eq!(released, !blocked);
+            assert_eq!(start(&rt, "p2", "q2", OTHER).0.is_allowed(), !blocked);
+        }
+    }
+
+    #[test]
+    fn ended_start_shown_on_the_board_follows_the_board_from_then_on() {
+        let rt = capped_runtime(1, 0, 0);
+        ended_start(&rt);
+        poll(&rt, "p1", &[("r-1", "q1")]);
+        assert!(!start(&rt, "p2", "q2", OTHER).0.is_allowed());
+        poll(&rt, "p1", &[]);
+        assert!(start(&rt, "p2", "q2", OTHER).0.is_allowed());
+    }
+
+    #[test]
+    fn ended_start_keeps_its_provider_while_the_board_cannot_name_one() {
+        for provider in every_provider() {
+            let rt = capped_runtime(2, 1, 0);
+            let (_, permit) = start(&rt, "p1", "q1", &provider);
+            rt.fair
+                .with_scheduler(|scheduler| scheduler.settle_start("q1", None));
+            drop(permit);
+            poll(&rt, "p1", &[("r-1", "q1")]);
+            for _ in 0..2 {
+                assert_eq!(
+                    start(&rt, "p2", "q2", &provider).0,
+                    AdmissionVerdict::Denied(GateDenyReason::ProviderCapacityFull {
+                        provider: provider.clone(),
+                        used: 1,
+                        cap: 1
+                    })
+                );
+            }
+            assert!(start(&rt, "p2", "q3", OTHER).0.is_allowed());
+            poll(&rt, "p1", &[]);
+            assert!(start(&rt, "p2", "q2", &provider).0.is_allowed());
+        }
+    }
+
+    #[test]
+    fn start_already_shown_on_the_board_is_counted_once_under_its_provider() {
+        let rt = capped_runtime(2, 0, 0);
+        let (_, _permit) = start(&rt, "p1", "q1", OTHER);
+        rt.fair
+            .with_scheduler(|scheduler| scheduler.link_start("q1", "af-request"));
+        poll(&rt, "p1", &[("r-1", "af-request")]);
+        assert!(start(&rt, "p2", "q2", OTHER).0.is_allowed());
+
+        let rt = capped_runtime(0, 1, 0);
+        let (_, _permit) = start(&rt, "p1", "q1", OTHER);
+        poll(&rt, "p1", &[("r-1", "q1")]);
+        assert!(!start(&rt, "p2", "q2", OTHER).0.is_allowed());
+    }
+
+    #[test]
+    fn class_b_off_records_no_start() {
+        let off = runtime_with(&[(OTHER, 1)], true, &[]);
+        let (first, first_permit) = start(&off, "p1", "q1", OTHER);
+        let (second, second_permit) = start(&off, "p1", "q2", OTHER);
+        assert!(first.is_allowed() && second.is_allowed());
+        assert!(first_permit.is_none() && second_permit.is_none());
+    }
+
+    #[test]
+    fn unreadable_other_project_never_blocks_a_start_but_the_target_does() {
+        let rt = capped_runtime(8, 6, 2);
+        rt.fleet.with_projector(|p| {
+            p.register_project("never-read".to_string(), Instant::now());
+            p.apply_poll_result("p2", ProjectPollResult::TimedOut, Instant::now());
+        });
+        assert!(start(&rt, "p1", "q1", OTHER).0.is_allowed());
+        assert_eq!(
+            start(&rt, "p2", "q2", OTHER).0,
+            AdmissionVerdict::Denied(GateDenyReason::ProjectDegraded)
+        );
     }
 
     fn slice(state: SliceState, run: Option<&str>, provider: &str) -> PmSwarmSlice {

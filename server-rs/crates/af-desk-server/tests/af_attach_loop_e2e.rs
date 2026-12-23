@@ -5735,5 +5735,73 @@ async fn attach_suppressed_by_estop_and_kill_switch() {
     let _ = fs::remove_dir_all(&root_marker);
 }
 
+#[tokio::test]
+async fn person_started_runs_attach_at_once_whatever_else_is_running_or_unreadable() {
+    const HOLD_UNTIL_GO: &str = "while [ ! -f go ]; do sleep 0.02; done; rm -f go";
+    let mut fx = AttachFixture::start_with(
+        "no-attach-cap",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        HOLD_UNTIL_GO,
+        HOLD_UNTIL_GO,
+    )
+    .await;
+    fx.af.knob("turns_to_done", "100");
+    fx.af.knob("unreadable_project", "broken");
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    let start = |card: String, provider: &str| {
+        let args: &[&str] = match provider {
+            "codex" => &["-a", "never", "-s", "workspace-write"],
+            _ => &["--permission-mode", "auto"],
+        };
+        fx.start_fake_run(&card, Some(FAKE_HOST_ID), provider, args)
+    };
+    let set_waiting = |run: &str, kind: &str| {
+        fs::write(
+            fx.af.state.join("runs").join(run).join("waiting_kind"),
+            kind,
+        )
+        .expect("write waiting kind");
+    };
+    let mut runs: Vec<String> = (1..=7)
+        .map(|n| start(format!("card:same-{n}"), "claude"))
+        .collect();
+    runs.extend((1..=2).map(|n| start(format!("card:other-{n}"), "codex")));
+    for run in &runs {
+        tick_attach_running(&attach, run).await;
+    }
+    assert_eq!(attach.attach_status().active_runs.len(), 9);
+
+    let asked = runs.first().expect("first run");
+    set_waiting(asked, "human");
+    fs::write(fx.af.worktree(asked).join("go"), "").expect("end the worker");
+    wait_until_async("the asking worker exits", || {
+        !attach.attach_status().active_runs.contains(asked)
+    })
+    .await;
+    assert!(attach.tick_once().await.attached_runs.is_empty());
+    start("card:tenth".to_string(), "claude");
+    assert_eq!(attach.tick_once().await.attached_runs.len(), 1);
+
+    set_waiting(asked, "");
+    tick_attach_running(&attach, asked).await;
+    assert_eq!(attach.attach_status().active_runs.len(), 10);
+    let (st, state) = fx.request(Method::GET, "/api/af/state", Value::Null).await;
+    assert_eq!(st, StatusCode::OK, "{state}");
+    assert_eq!(state["attach"]["blocked"], json!([]));
+    fx.shutdown_server().await;
+}
+
+async fn tick_attach_running(attach: &Arc<AfAttachSupervisor>, run: &String) {
+    if attach.attach_status().active_runs.contains(run) {
+        return;
+    }
+    let report = attach.tick_once().await;
+    assert!(
+        attach.attach_status().active_runs.contains(run),
+        "{run} was not attached: {report:?}"
+    );
+}
+
 #[path = "support/worker_autonomy_cap.rs"]
 mod worker_autonomy_cap;
