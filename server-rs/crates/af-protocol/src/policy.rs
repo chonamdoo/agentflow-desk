@@ -110,18 +110,18 @@ pub fn normalize_lexical_path(path: &Path) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn is_shared_with_data_volume(parts: &[Component<'_>]) -> bool {
+fn is_shared_with_data_volume(root: &Path, data_volume: &Path, parts: &[Component<'_>]) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let id = |root: &str, end: usize| {
-        let path: PathBuf = Path::new(root)
+    let id = |base: &Path, end: usize| {
+        let path: PathBuf = base
             .components()
             .chain(parts[..end].iter().copied())
             .collect();
         let meta = fs::symlink_metadata(path).ok()?;
-        Some((meta.dev(), meta.ino()))
+        (!meta.file_type().is_symlink()).then(|| (meta.dev(), meta.ino()))
     };
     (1..=parts.len())
-        .map_while(|end| Some(id("/", end)? == id("/System/Volumes/Data", end)?))
+        .map_while(|end| Some(id(root, end)? == id(data_volume, end)?))
         .any(|shared| shared)
 }
 
@@ -151,7 +151,11 @@ pub fn usual_path_spelling(path: &Path) -> Option<PathBuf> {
             2
         } else if starts_with(&["System", "Volumes", "Data"])
             && !rest.contains(&Component::ParentDir)
-            && is_shared_with_data_volume(&rest[3..])
+            && is_shared_with_data_volume(
+                Path::new("/"),
+                Path::new("/System/Volumes/Data"),
+                &rest[3..],
+            )
         {
             3
         } else {
@@ -543,5 +547,20 @@ mod tests {
             resolved_home_dir: Some("/policy-test-root/home"),
             protected_login_dirs: &login_dirs,
         }));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_root_link_into_the_data_volume_is_not_a_shared_folder() {
+        let base = std::env::temp_dir().join(format!("af-data-volume-link-{}", std::process::id()));
+        let (root, data) = (base.join("root"), base.join("data"));
+        fs::create_dir_all(&root).expect("create root");
+        fs::create_dir_all(data.join("work/repo")).expect("create data folder");
+        std::os::unix::fs::symlink(data.join("work"), root.join("work")).expect("symlink");
+        let parts: Vec<Component<'_>> = Path::new("work/repo").components().collect();
+        let linked = is_shared_with_data_volume(&root, &data, &parts);
+        let same = is_shared_with_data_volume(&data, &data, &parts);
+        let _ = fs::remove_dir_all(&base);
+        assert_eq!((linked, same), (false, true));
     }
 }

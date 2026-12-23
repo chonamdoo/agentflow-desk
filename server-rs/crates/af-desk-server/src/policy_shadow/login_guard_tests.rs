@@ -188,7 +188,7 @@ async fn probe_config_api(port: u16, repo: &Path) {
     }
 }
 
-async fn start_session_status(port: u16, cwd: &Path) -> (StatusCode, Value) {
+async fn start_session(port: u16, cwd: &Path) -> (StatusCode, Value) {
     let (status, body) = call(
         port,
         Method::POST,
@@ -201,10 +201,47 @@ async fn start_session_status(port: u16, cwd: &Path) -> (StatusCode, Value) {
         })),
     )
     .await;
-    let code = serde_json::from_str::<Value>(&body)
-        .map(|value| value["error"]["code"].clone())
+    let error = serde_json::from_str::<Value>(&body)
+        .map(|value| value["error"].clone())
         .unwrap_or_default();
-    (status, code)
+    (status, error)
+}
+
+#[cfg(target_os = "macos")]
+async fn probe_hidden_folder(port: u16, repo: &Path) {
+    let hidden = spelled_by_inode(repo);
+    let (status, error) = start_session(port, &hidden).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    assert_eq!(error["code"], "protected_path");
+    assert_eq!(
+        error["message"],
+        super::stop_deny_message(af_protocol::policy::PolicyDenyReason::ProtectedPath)
+    );
+    let (status, project) = call(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "id": "hidden", "name": "hidden", "path": hidden })),
+    )
+    .await;
+    assert!(status.is_success(), "{project}");
+    let (status, written) = call(
+        port,
+        Method::PUT,
+        "/api/agent-config/file",
+        Some(json!({
+            "root": "project",
+            "projectId": "hidden",
+            "path": "notes.md",
+            "content": "hidden"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{written}");
+    assert!(
+        written.contains("forbidden_file") && written.contains("실제 위치를 확인할 수 없어요"),
+        "{written}"
+    );
 }
 
 async fn probe_spelled_folders(port: u16, home: &Path, root: &Path) {
@@ -214,9 +251,10 @@ async fn probe_spelled_folders(port: u16, home: &Path, root: &Path) {
     for rel in [".claude", ".codex", ".synthetic"] {
         fs::create_dir_all(home.join(rel)).expect("mkdir login dir");
         for cwd in every_spelling(&home.join(rel)) {
+            let (status, error) = start_session(port, &cwd).await;
             assert_eq!(
-                start_session_status(port, &cwd).await,
-                (StatusCode::FORBIDDEN, json!("protected_path")),
+                (status, &error["code"]),
+                (StatusCode::FORBIDDEN, &json!("protected_path")),
                 "{}",
                 cwd.display()
             );
@@ -324,6 +362,8 @@ async fn probe_running_server(root: &Path) {
 
     probe_config_api(port, &repo).await;
     probe_spelled_folders(port, &home, root).await;
+    #[cfg(target_os = "macos")]
+    probe_hidden_folder(port, &repo).await;
     server.shutdown().await;
 }
 
@@ -807,6 +847,48 @@ fn every_spelling_of_a_folder_gets_the_same_verdict() {
             }
         }
     });
+}
+
+#[test]
+fn links_to_plain_folders_stay_open() {
+    with_plain_home(|root| {
+        let home = root.join("home");
+        let home_name = home.to_str().expect("utf-8 home");
+        let links = root.join("links");
+        fs::create_dir_all(&links).expect("mkdir links");
+        let mut target = home.join("repo");
+        for name in ["first", "second", "third"] {
+            let link = links.join(name);
+            std::os::unix::fs::symlink(&target, &link).expect("symlink");
+            for spelled in every_spelling(&link) {
+                for inner in ["notes.md", "missing/notes.md"] {
+                    let path = spelled.join(inner);
+                    assert!(
+                        !blocked_by_every_guard(&path, root, home_name),
+                        "{}",
+                        path.display()
+                    );
+                }
+            }
+            target = link;
+        }
+        std::os::unix::fs::symlink(root.join("unplugged/repo"), links.join("gone"))
+            .expect("symlink");
+        assert!(!blocked_by_every_guard(
+            &links.join("gone/notes.md"),
+            root,
+            home_name
+        ));
+    });
+}
+
+#[test]
+fn protected_folder_message_names_no_provider_folder() {
+    let message = super::stop_deny_message(af_protocol::policy::PolicyDenyReason::ProtectedPath);
+    for dir in registered_descriptors().flat_map(ProviderDescriptor::private_home_dirs) {
+        assert!(!message.contains(dir), "{dir}: {message}");
+    }
+    assert!(message.contains("실제 위치") && message.contains("다시 골라"));
 }
 
 #[test]
