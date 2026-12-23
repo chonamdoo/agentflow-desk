@@ -1,6 +1,7 @@
 use super::FactoryIncidentsPane;
 use desk_protocol::ops_studios::IncidentActionResponse;
 use desk_protocol::{DeskClient, DeskError};
+use gpui::Context;
 use serde_json::{Map, Value, json};
 
 pub(crate) const INPUT_HINT: &str =
@@ -10,7 +11,8 @@ const LINK_INPUT: &str =
     "연결할 이슈를 소유자/저장소#번호로 적거나 GitHub 풀 리퀘스트 주소를 적어 주세요.";
 const MERGE_INPUT: &str = "이 초안에 합칠 다른 초안의 ID를 적어 주세요.";
 const REASSIGN_INPUT: &str = "담당할 저장소를 desk, core, both 가운데 하나로 적어 주세요.";
-const TRACKING_INPUT: &str = "이 초안을 맡을 담당자를 적어 주세요.";
+const TRACKING_INPUT: &str = "이 초안을 맡을 담당자를 80자 안으로 적어 주세요.";
+const ASSIGNEE_MAX_CHARS: usize = 80;
 const REOPEN_INPUT: &str = "다시 일어난 커밋을 7~64자리 16진수로 적어 주세요.";
 const APPROVE_INPUT: &str = "승인할 저장소를 소유자/저장소로 적거나 입력 칸을 비워 주세요.";
 const NOT_APPROVED: &str = "승인한 기록이 없어 게시하지 않았어요. 먼저 승인해 주세요.";
@@ -36,7 +38,9 @@ pub(crate) fn typed_value(
         "merge" => "sourceId",
         "reassign" if matches!(typed, "desk" | "core" | "both") => "ownerRepo",
         "reassign" => return Err(REASSIGN_INPUT),
-        "tracking" if typed.is_empty() => return Err(TRACKING_INPUT),
+        "tracking" if typed.is_empty() || typed.chars().count() > ASSIGNEE_MAX_CHARS => {
+            return Err(TRACKING_INPUT);
+        }
         "tracking" => "assignedBy",
         "publish" => return Ok(None),
         _ if typed.is_empty() => return Ok(None),
@@ -47,8 +51,13 @@ pub(crate) fn typed_value(
     Ok(Some((field, typed.to_string())))
 }
 
-pub(crate) fn sends_summary(action: &str) -> bool {
-    !matches!(action, "approve" | "publish")
+fn reassigned_after_approval(draft: &Value) -> bool {
+    let last = |action: &str| {
+        draft["history"]
+            .as_array()
+            .and_then(|history| history.iter().rposition(|entry| entry["action"] == action))
+    };
+    last("reassign") > last("approve")
 }
 
 pub(crate) async fn send(
@@ -66,7 +75,7 @@ pub(crate) async fn send(
             .await
             .map_err(|err| err.to_string());
     };
-    client
+    let before = client
         .get_incident_draft(&id)
         .await
         .map_err(|err| refusal("", &err))?;
@@ -82,6 +91,9 @@ pub(crate) async fn send(
     }
     if action == "publish" {
         let approval = approved.as_ref().ok_or(NOT_APPROVED)?;
+        if reassigned_after_approval(&before) {
+            return Err(APPROVE_AGAIN.to_string());
+        }
         body.insert("approvalId".to_string(), json!(approval.approval_id));
         body.insert("targetRepo".to_string(), json!(approval.target_repo));
         body.insert("action".to_string(), json!(approval.action));
@@ -213,6 +225,16 @@ pub(crate) fn saved_captions(draft: &Value) -> Vec<String> {
 }
 
 impl FactoryIncidentsPane {
+    pub(super) fn refresh_draft_detail(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_incident_id.clone() else {
+            return;
+        };
+        let same = self.draft_detail_id.as_ref() == Some(&id);
+        let shown = self.selected_draft_detail.take().filter(|_| same);
+        self.load_incident_draft_detail(id, cx);
+        self.selected_draft_detail = shown;
+    }
+
     pub(super) fn shown_saved_values(&self) -> Vec<String> {
         self.selected_draft_detail
             .as_ref()

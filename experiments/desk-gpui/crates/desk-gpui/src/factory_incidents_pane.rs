@@ -1675,6 +1675,7 @@ pub struct FactoryIncidentsPane {
     draft_detail_loading: bool,
     draft_detail_error: Option<String>,
     draft_detail_gen: u64,
+    incident_action_gen: u64,
     confirm_delete_lesson_id: Option<String>,
     lesson_deleting: bool,
     lesson_delete_gen: u64,
@@ -1766,6 +1767,7 @@ impl FactoryIncidentsPane {
             draft_detail_loading: false,
             draft_detail_error: None,
             draft_detail_gen: 0,
+            incident_action_gen: 0,
             confirm_delete_lesson_id: None,
             lesson_deleting: false,
             lesson_delete_gen: 0,
@@ -1929,6 +1931,7 @@ impl FactoryIncidentsPane {
             self.lesson_deleting = false;
             self.lesson_delete_gen = self.lesson_delete_gen.wrapping_add(1);
             self.clear_draft_detail();
+            self.incident_action_gen = self.incident_action_gen.wrapping_add(1);
             self.daily_budget_dirty = false;
             self.clear_spot_check_note();
             self.spot_check_notice = None;
@@ -1972,6 +1975,7 @@ impl FactoryIncidentsPane {
             self.lesson_deleting = false;
             self.lesson_delete_gen = self.lesson_delete_gen.wrapping_add(1);
             self.clear_draft_detail();
+            self.incident_action_gen = self.incident_action_gen.wrapping_add(1);
             self.daily_budget_dirty = false;
             self.clear_spot_check_note();
             self.spot_check_notice = None;
@@ -2461,6 +2465,7 @@ impl FactoryIncidentsPane {
                                 pane.selected_incident_id = merged.into_iter().next().map(|r| r.id);
                             }
                             pane.incidents_store = Some(store);
+                            pane.refresh_draft_detail(cx);
                         }
                         Err(err) => pane.record_error(&err.to_string(), cx),
                     }
@@ -3229,6 +3234,7 @@ impl FactoryIncidentsPane {
             return;
         }
         let Some(client) = self.client.clone() else {
+            self.record_error("Desk 서버에 연결되지 않았습니다.", cx);
             return;
         };
         let summary = self.incident_summary.text().trim().to_string();
@@ -3250,7 +3256,7 @@ impl FactoryIncidentsPane {
             payload.insert("id".to_string(), Value::String(id.clone()));
             payload.insert("draftId".to_string(), Value::String(id));
         }
-        if !summary.is_empty() && incident_action::sends_summary(action) {
+        if action == "report" {
             payload.insert("summary".to_string(), Value::String(summary));
         }
         if let Some(pid) = self.active_project_id.as_deref() {
@@ -3258,6 +3264,8 @@ impl FactoryIncidentsPane {
         }
         self.busy = true;
         self.error_message = None;
+        self.incident_action_gen = self.incident_action_gen.wrapping_add(1);
+        let asked = self.incident_action_gen;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = incident_action::send(&client, action, payload, typed).await;
@@ -3266,6 +3274,9 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    if pane.incident_action_gen != asked {
+                        return;
+                    }
                     pane.busy = false;
                     match res {
                         Ok(ack) => {

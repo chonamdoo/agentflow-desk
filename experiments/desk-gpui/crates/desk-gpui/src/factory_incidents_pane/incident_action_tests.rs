@@ -1,4 +1,4 @@
-use super::{saved_captions, sends_summary, typed_value};
+use super::{reassigned_after_approval, saved_captions, typed_value};
 use serde_json::json;
 
 #[test]
@@ -47,10 +47,30 @@ fn a_button_without_its_value_sends_nothing() {
 }
 
 #[test]
-fn an_approval_does_not_change_the_words_it_approves() {
-    assert!(!sends_summary("approve"));
-    assert!(!sends_summary("publish"));
-    assert!(sends_summary("report"));
+fn an_assignee_the_server_would_cut_is_not_sent() {
+    assert!(typed_value("tracking", &"가".repeat(80), "this-draft").is_ok());
+    assert!(typed_value("tracking", &"가".repeat(81), "this-draft").is_err());
+}
+
+#[test]
+fn a_new_owner_after_the_approval_needs_a_new_approval() {
+    for (actions, again) in [
+        (vec!["report", "approve"], false),
+        (vec!["reassign", "approve"], false),
+        (vec!["approve", "reassign"], true),
+        (vec!["approve", "reassign", "approve"], false),
+        (vec![], false),
+    ] {
+        let history: Vec<_> = actions
+            .iter()
+            .map(|action| json!({ "action": action }))
+            .collect();
+        assert_eq!(
+            reassigned_after_approval(&json!({ "history": history })),
+            again,
+            "{actions:?}"
+        );
+    }
 }
 
 #[test]

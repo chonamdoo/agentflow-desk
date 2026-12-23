@@ -4,9 +4,11 @@ use crate::factory_incidents_pane::{FactoryIncidentsPane, FactoryIncidentsTab};
 type Pane = gpui::WindowHandle<FactoryIncidentsPane>;
 
 const DESK_REPO: &str = "chonamdoo/agentflow-desk";
+const KEPT_SUMMARY: &str = "연결이 끊긴 뒤 답이 오지 않음";
+const UNREPORTED: &str = "아직 등록하지 않은 다른 장애";
 
 pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskClient) {
-    let kept = report(client, "연결이 끊긴 뒤 답이 오지 않음").await;
+    let kept = report(client, KEPT_SUMMARY).await;
     let other = report(client, "답이 두 번 보임").await;
     pane.update(cx, |pane, _, cx| {
         pane.set_tab(FactoryIncidentsTab::Incidents, cx);
@@ -103,13 +105,41 @@ pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskCli
     })
     .await;
 
+    assert_eq!(draft(client, &kept).await["summary"], KEPT_SUMMARY);
+    client
+        .post_incident_action(
+            "tracking",
+            &json!({ "id": kept, "draftId": kept, "assigned": true, "assignedBy": "지민" }),
+        )
+        .await
+        .expect("change the assignee elsewhere");
+    pane.update(cx, |pane, _, cx| pane.reload(cx))
+        .expect("press reload");
+    wait_for_ui(cx, "the new assignee after a reload", |cx| {
+        pane.read_with(cx, |pane, _| {
+            pane.saved_values_on_the_card()
+                .contains(&"담당자: 지민".to_string())
+        })
+        .unwrap()
+    })
+    .await;
+
     publish_with_approval(cx, pane, client, &kept).await;
+    assert_eq!(draft(client, &kept).await["summary"], KEPT_SUMMARY);
 
     let before = draft(client, &kept).await;
     pane.update(cx, |pane, _, cx| {
         pane.set_context(None, Some("proj-nav-1".into()), None, None, cx);
+        clear(pane, cx);
         pane.type_incident("", "acme/app#99");
         pane.submit_incident_action("link", Some(kept.clone()), cx);
+        let reason = pane.error_banner().map(|error| error.message.clone());
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("연결되지 않았습니다")),
+            "{reason:?}"
+        );
     })
     .expect("press without a connection");
     cx.background_executor()
@@ -122,7 +152,7 @@ pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskCli
 async fn publish_with_approval(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskClient, id: &str) {
     pane.update(cx, |pane, _, cx| {
         clear(pane, cx);
-        pane.type_incident("아직 등록하지 않은 다른 장애", "");
+        pane.type_incident(UNREPORTED, "");
         pane.submit_incident_action("approve", Some(id.to_string()), cx);
         pane.submit_incident_action("approve", Some(id.to_string()), cx);
     })
@@ -136,7 +166,7 @@ async fn publish_with_approval(cx: &mut gpui::AsyncApp, pane: Pane, client: &Des
         .filter(|entry| entry["action"] == "approve")
         .count();
     assert_eq!(approvals, 1, "one press must approve once");
-    assert_eq!(approved["summary"], "연결이 끊긴 뒤 답이 오지 않음");
+    assert_eq!(approved["summary"], KEPT_SUMMARY);
 
     refused(cx, pane, "publish", id, "", "꺼져").await;
     client
@@ -154,6 +184,11 @@ async fn publish_with_approval(cx: &mut gpui::AsyncApp, pane: Pane, client: &Des
         .expect("the approval is kept");
     assert_eq!(approval.target_repo, DESK_REPO);
     assert!(!approval.used);
+    saved(cx, pane, "reassign", id, "core").await;
+    refused(cx, pane, "publish", id, "", "다시 승인").await;
+    saved(cx, pane, "reassign", id, "desk").await;
+    saved(cx, pane, "approve", id, "").await;
+    refused(cx, pane, "publish", id, "", "연결이 아직 없어").await;
     saved(cx, pane, "link", id, "acme/app#13").await;
     refused(cx, pane, "publish", id, "", "다시 승인").await;
 }
@@ -199,7 +234,7 @@ async fn press(
 ) -> Result<String, String> {
     pane.update(cx, |pane, _, cx| {
         clear(pane, cx);
-        pane.type_incident("", typed);
+        pane.type_incident(UNREPORTED, typed);
         pane.submit_incident_action(action, Some(id.to_string()), cx);
     })
     .expect("press the button");
