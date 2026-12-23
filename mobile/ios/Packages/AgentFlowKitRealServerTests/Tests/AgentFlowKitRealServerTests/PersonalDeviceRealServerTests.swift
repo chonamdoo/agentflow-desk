@@ -87,8 +87,18 @@ final class PersonalDeviceRealServerTests: XCTestCase {
         return (status, obj)
     }
 
+    private struct Desk: Sendable {
+        let baseURL: URL
+        let token: String
+
+        init(_ server: RealAfDeskServerHandle) {
+            baseURL = server.baseURL
+            token = server.token
+        }
+    }
+
     private static func pairDevice(
-        server: RealAfDeskServerHandle,
+        server: Desk,
         scope: String,
         name: String
     ) async throws -> (token: String, sessionId: String) {
@@ -146,12 +156,12 @@ final class PersonalDeviceRealServerTests: XCTestCase {
             XCTAssertLessThan(setupStatus, 300)
 
             let (stdToken, stdDeviceId) = try await Self.pairDevice(
-                server: server,
+                server: Desk(server),
                 scope: "mobile:standard",
                 name: "iOS Standard Device A"
             )
             let (roToken, _) = try await Self.pairDevice(
-                server: server,
+                server: Desk(server),
                 scope: "mobile:readonly",
                 name: "iOS ReadOnly Device"
             )
@@ -471,7 +481,7 @@ final class PersonalDeviceRealServerTests: XCTestCase {
             migrationsDir: repoRootFromTestFile().appendingPathComponent("server-rs/crates/af-desk-db/migrations", isDirectory: true)
         )
         do {
-            try await followQuestions(on: server)
+            try await followQuestions(on: Desk(server))
             await server.stop()
         } catch {
             await server.stop()
@@ -480,7 +490,7 @@ final class PersonalDeviceRealServerTests: XCTestCase {
     }
 
     @MainActor
-    private func followQuestions(on server: RealAfDeskServerHandle) async throws {
+    private func followQuestions(on server: Desk) async throws {
         let connections = server.baseURL.appendingPathComponent("/api/personal-connections")
         let ownerToken = server.token
         let (setupStatus, _) = try await Self.requestJSON(
