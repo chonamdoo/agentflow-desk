@@ -133,8 +133,11 @@ async fn check_planned_workflows_reach_the_start(provider: &str) {
 
     let shown = proposed_slices(&fx, &seeded).await;
     let own = listed_workflow(&fx, &seeded, AD_FLOW).await;
-    assert_eq!(own["sha256"], af_redact::sha256_hex(b"id: ad-copy\n"));
-    assert_eq!(own["disposition"], "pr");
+    let read_by_the_screens: Value = serde_json::from_str(include_str!(
+        "../../../../../design/fixtures/pm-plan-workflow.json"
+    ))
+    .expect("shared fixture");
+    assert_eq!(own, read_by_the_screens);
     assert_eq!(shown[0]["composition"], own);
     assert_eq!(
         shown[1]["composition"],

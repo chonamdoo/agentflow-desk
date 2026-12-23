@@ -11,6 +11,7 @@ import {
   MergePrResponse,
   Notice,
   Overview,
+  PlannedWorkflow,
   ProjectStatus,
   ProposedSwarmBatches,
   RemoveSessionWorktreeRequest,
@@ -75,6 +76,7 @@ const SwarmBatchStateSchema = z.enum([
 
 const SwarmBatchSliceDetailSchema = z.object({
   ref: z.string(),
+  composition: PlannedWorkflow.nullable().optional(),
   sliceId: z.string(),
   attemptCount: z.number().int().nonnegative(),
   state: z.string(),

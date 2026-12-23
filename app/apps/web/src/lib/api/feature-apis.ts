@@ -57,6 +57,7 @@ import type {
   MergePrResponse,
   Notice,
   Overview,
+  PlannedWorkflow,
   ProjectStatus,
   ProposedSwarmBatches,
   RoleMessageResponse,
@@ -294,6 +295,7 @@ export type SwarmBatchSliceStatus =
 
 export interface SwarmBatchSliceDetail {
   ref: string;
+  composition?: PlannedWorkflow | null;
   sliceId: string;
   attemptCount: number;
   state: string;

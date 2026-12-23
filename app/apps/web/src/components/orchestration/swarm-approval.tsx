@@ -20,6 +20,7 @@ import {
   swarmBatchesQueryKey,
 } from "@/lib/swarm-batch-events";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
+import { PlanWorkflow, planRefusalToast } from "./plan-workflow";
 
 const VISIBLE_BATCH_STATES = new Set<SwarmBatchState>([
   "proposed",
@@ -172,11 +173,10 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
     },
     onSuccess: (result, { action }) => {
       if (result.dispatchError) {
-        toast.error(result.dispatchError.message, {
-          description: t("role.swarmStarted", {
-            count: result.slices.filter((s) => s.afRunId).length,
-          }),
+        const started = t("role.swarmStarted", {
+          count: result.slices.filter((s) => s.afRunId).length,
         });
+        toast.error(...planRefusalToast(result.dispatchError, t, started));
         return;
       }
       if (action === "reject") toast.success(t("role.swarmRejected"));
@@ -186,7 +186,7 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
         );
       }
     },
-    onError: (error) => toast.error(error.message),
+    onError: (error) => toast.error(...planRefusalToast(error, t)),
     onSettled: (_data, _error, { scopeProjectId, batchId }) => settleBatch(scopeProjectId, batchId),
   });
 
@@ -214,12 +214,12 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
         unknown: result.unknown.length,
       });
       if (result.dispatchError) {
-        toast.error(result.dispatchError.message, { description: summary });
+        toast.error(...planRefusalToast(result.dispatchError, t, summary));
         return;
       }
       toast.success(summary);
     },
-    onError: (error) => toast.error(error.message),
+    onError: (error) => toast.error(...planRefusalToast(error, t)),
     onSettled: (_data, _error, { scopeProjectId, batchId }) => settleBatch(scopeProjectId, batchId),
   });
 
@@ -402,6 +402,7 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
                     <p className="whitespace-pre-wrap">
                       {slice.task ?? t("role.swarmMissingTask")}
                     </p>
+                    <PlanWorkflow sliceRef={slice.ref} workflow={slice.composition} />
                     <div className="font-mono text-xs text-fg3">{slice.ownedPaths.join(", ")}</div>
                     <code className="font-mono text-xs">{slice.acceptanceCommand}</code>
 

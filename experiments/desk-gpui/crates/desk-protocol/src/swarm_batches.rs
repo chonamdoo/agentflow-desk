@@ -141,6 +141,15 @@ impl SwarmBatchDecisionAction {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedWorkflow {
+    pub selector: String,
+    pub label: String,
+    #[serde(default)]
+    pub disposition: Option<String>,
+    pub sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SwarmBatchSliceDetail {
@@ -170,6 +179,8 @@ pub struct SwarmBatchSliceDetail {
     pub model_observation_status: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
+    #[serde(default)]
+    pub composition: Option<PlannedWorkflow>,
     #[serde(default)]
     pub af_run_id: Option<String>,
     #[serde(default)]

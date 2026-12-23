@@ -30917,6 +30917,7 @@ mod tests {
                 observed_model: None,
                 model_observation_status: None,
                 effort: Some("medium".to_string()),
+                composition: None,
                 af_run_id: Some(run_id.to_string()),
                 board_provider: None,
                 board_card_state: None,
