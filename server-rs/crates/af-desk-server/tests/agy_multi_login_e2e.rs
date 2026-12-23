@@ -1192,3 +1192,473 @@ async fn real_server_agy_accounts_preserve_isolation_across_restart_and_disconne
 
     server2.shutdown();
 }
+
+struct LoginFixture {
+    root: TempDirGuard,
+    data_dir: PathBuf,
+    bin_dir: PathBuf,
+    fake_home: PathBuf,
+    project_dir: PathBuf,
+}
+
+impl LoginFixture {
+    fn new(label: &str) -> Self {
+        let root = unique_temp_dir(label);
+        let fixture = Self {
+            data_dir: root.0.join("data"),
+            bin_dir: root.0.join("bin"),
+            fake_home: root.0.join("home"),
+            project_dir: root.0.join("project"),
+            root,
+        };
+        for dir in [
+            &fixture.data_dir,
+            &fixture.bin_dir,
+            &fixture.fake_home,
+            &fixture.project_dir,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fixture.set_logged_in(true);
+        fixture.set_identity(None);
+        write_executable(
+            &fixture.bin_dir.join("agy"),
+            &LOGIN_FAKE_AGY.replace("__DIR__", &fixture.root.0.display().to_string()),
+        );
+        fixture
+    }
+
+    fn set_logged_in(&self, logged_in: bool) {
+        self.set_login_state(if logged_in { "in" } else { "out" });
+    }
+
+    fn set_login_state(&self, state: &str) {
+        fs::write(self.root.0.join("login"), format!("{state}\n")).unwrap();
+    }
+
+    fn set_identity(&self, subject: Option<&str>) {
+        let meta = subject.map_or_else(
+            || json!({}),
+            |subject| {
+                json!({ "antigravity": { "account": {
+                    "subject": subject,
+                    "organization": "org-one"
+                } } })
+            },
+        );
+        fs::write(self.root.0.join("meta"), format!("{meta}\n")).unwrap();
+    }
+
+    fn start(&self) -> (u16, ChildGuard) {
+        spawn_isolated_server(&self.root.0, &self.data_dir, &self.bin_dir, &self.fake_home)
+    }
+
+    fn take_session_calls(&self) -> Vec<String> {
+        let log = self.root.0.join("calls");
+        let calls = fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        fs::write(&log, "").unwrap();
+        calls
+    }
+
+    async fn create_project(&self, port: u16) -> String {
+        let (status, body) = http_req(
+            port,
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "login", "path": self.project_dir.display().to_string() })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body["project"]["id"].as_str().unwrap().to_string()
+    }
+
+    async fn open_chat(&self, port: u16, project_id: &str) -> String {
+        let (status, body) = http_req(
+            port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "agy",
+                "role": "agent",
+                "text": "first question",
+                "cwd": self.project_dir.display().to_string()
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = body["sessionId"].as_str().unwrap().to_string();
+        wait_for_last_turn(port, &id, 1).await;
+        id
+    }
+}
+
+const LOGIN_FAKE_AGY: &str = r#"#!/bin/sh
+DIR='__DIR__'
+[ "$1" = "acp" ] || exit 0
+read -r login < "$DIR/login"
+read -r meta < "$DIR/meta"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | /usr/bin/sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"_meta":%s,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"close":{}}}}}\n' "$id" "$meta" ;;
+    *'"method":"session/new"'*|*'"method":"session/resume"'*|*'"method":"session/load"'*)
+      if [ "$login" = "out" ]; then
+        printf '%s\n' "auth-failed" >> "$DIR/calls"
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$id"
+        continue
+      fi
+      if [ "$login" = "broken" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"internal failure"}}\n' "$id"
+        continue
+      fi
+      case "$line" in
+        *'"method":"session/new"'*)
+          count=0
+          [ -f "$DIR/count" ] && read -r count < "$DIR/count"
+          count=$((count + 1))
+          printf '%s\n' "$count" > "$DIR/count"
+          sid="conv-$count"
+          printf 'new %s\n' "$sid" >> "$DIR/calls" ;;
+        *)
+          sid=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+          printf 'resume %s\n' "$sid" >> "$DIR/calls" ;;
+      esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$sid" ;;
+    *'"method":"session/prompt"'*)
+      case "$line" in
+        *'[Previous Conversation Handoff]'*) printf 'handoff\n' >> "$DIR/calls" ;;
+      esac
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answer"}}}}\n' "$sid"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+    *'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0 ;;
+    *)
+      [ -n "$id" ] && printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+  esac
+done
+"#;
+
+async fn wait_for_last_turn(port: u16, session_id: &str, turns: usize) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (status, snapshot) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{session_id}/snapshot"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{snapshot}");
+        let settled = snapshot["turns"].as_array().is_some_and(|all| {
+            all.len() == turns
+                && all.iter().all(|turn| {
+                    !matches!(
+                        turn["status"].as_str(),
+                        Some("running" | "starting" | "queued")
+                    )
+                })
+        });
+        if settled && !matches!(snapshot["session"]["status"].as_str(), Some("running")) {
+            return snapshot;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "turn {turns} did not settle: {snapshot}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+async fn send_chat(port: u16, session_id: &str, text: &str, turns: usize) -> Value {
+    let (status, body) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{session_id}/messages"),
+        Some(json!({ "text": text })),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    wait_for_last_turn(port, session_id, turns).await
+}
+
+#[tokio::test]
+async fn real_server_login_failure_never_resumes_a_chat_without_a_confirmed_identity() {
+    for (before, after) in [(None, None), (Some("acct-alpha"), Some("acct-beta"))] {
+        let fixture = LoginFixture::new("login");
+        fixture.set_identity(before);
+        let (port, mut server) = fixture.start();
+        let project = fixture.create_project(port).await;
+        let failing = fixture.open_chat(port, &project).await;
+        let waiting = fixture.open_chat(port, &project).await;
+        let control = fixture.open_chat(port, &project).await;
+        server.shutdown();
+
+        let (port, mut server) = fixture.start();
+        fixture.take_session_calls();
+        send_chat(port, &control, "before login failure", 2).await;
+        assert_eq!(fixture.take_session_calls(), ["resume conv-3"]);
+
+        fixture.set_logged_in(false);
+        let snapshot = send_chat(port, &failing, "logged out", 2).await;
+        assert_eq!(snapshot["turns"][1]["status"], "failed");
+        assert_eq!(snapshot["turns"][1]["error"]["code"], "auth_required");
+        fixture.set_logged_in(true);
+        fixture.set_identity(after);
+        fixture.take_session_calls();
+
+        for (chat, turns, fresh) in [(&failing, 3, "conv-4"), (&waiting, 2, "conv-5")] {
+            send_chat(port, chat, "after login", turns).await;
+            assert_eq!(
+                fixture.take_session_calls(),
+                [format!("new {fresh}"), "handoff".to_string()]
+            );
+            send_chat(port, chat, "next question", turns + 1).await;
+            assert_eq!(fixture.take_session_calls(), [format!("resume {fresh}")]);
+        }
+
+        let tracked = send_chat(port, &control, "after login", 3).await;
+        if before.is_some() {
+            assert_eq!(tracked["turns"][2]["status"], "failed");
+            assert_eq!(
+                tracked["turns"][2]["error"]["code"],
+                "account_identity_unverified"
+            );
+            assert_eq!(fixture.take_session_calls(), ["new conv-6"]);
+            let retried = send_chat(port, &control, "same chat again", 4).await;
+            assert_ne!(retried["turns"][3]["status"], "failed", "{retried}");
+            assert_eq!(fixture.take_session_calls(), ["new conv-7"]);
+            send_chat(port, &control, "next question", 5).await;
+            assert_eq!(fixture.take_session_calls(), ["resume conv-7"]);
+            fixture.set_logged_in(false);
+            send_chat(port, &control, "logged out again", 6).await;
+            fixture.set_logged_in(true);
+            fixture.take_session_calls();
+            let renewed = send_chat(port, &control, "after second login", 7).await;
+            assert_ne!(renewed["turns"][6]["status"], "failed", "{renewed}");
+            assert_eq!(fixture.take_session_calls(), ["new conv-8"]);
+        } else {
+            assert_eq!(fixture.take_session_calls(), ["new conv-6", "handoff"]);
+        }
+        server.shutdown();
+    }
+}
+
+async fn send_bot_message(port: u16, text: &str, answers: usize) -> Value {
+    let (status, body) = http_req(
+        port,
+        Method::POST,
+        "/api/bots/login-bot/messages",
+        Some(json!({ "content": text, "clientMessageId": format!("login-bot-{answers}") })),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (status, thread) =
+            http_req(port, Method::GET, "/api/bots/login-bot/messages", None).await;
+        assert_eq!(status, StatusCode::OK, "{thread}");
+        let settled: Vec<&Value> = thread["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|message| {
+                message["role"] == "assistant"
+                    && matches!(message["phase"].as_str(), Some("done" | "failed"))
+            })
+            .collect();
+        if settled.len() == answers {
+            return settled[answers - 1].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "bot answer {answers} did not settle: {thread}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+#[test]
+fn chat_finished_under_an_older_login_still_awaits_an_identity_check() {
+    let records = AgyProvenanceUsageCache::default();
+    let tracker = records.acp_sessions();
+    let binding = |auth_generation| AgyAcpConnectionBinding {
+        account_id: AGY_HOST_SHARED_CACHE_KEY.to_string(),
+        auth_generation,
+        profile_fingerprint: "profile".to_string(),
+        identity: Some(AgyAccountIdentity {
+            subject: "acct-alpha".to_string(),
+            organization: None,
+            source: AgyIdentitySource::AcpSession,
+        }),
+    };
+    let current = records.bump_generation(AGY_HOST_SHARED_CACHE_KEY);
+    tracker.record_connected("chat", binding(current - 1), Some("conv".to_string()));
+    assert!(tracker.awaits_identity_check("chat", &binding(current)));
+
+    tracker.record_connected("chat", binding(current), Some("conv".to_string()));
+    assert!(!tracker.awaits_identity_check("chat", &binding(current)));
+
+    tracker.block_history("chat");
+    tracker.record_connected("chat", binding(current), Some("conv".to_string()));
+    assert!(tracker.is_history_blocked("chat"));
+}
+
+#[tokio::test]
+async fn real_server_checks_identity_again_after_an_interrupted_attempt() {
+    for (after, same_identity) in [("acct-beta", false), ("acct-alpha", true)] {
+        let fixture = LoginFixture::new("login-interrupted");
+        fixture.set_identity(Some("acct-alpha"));
+        let (port, mut server) = fixture.start();
+        let project = fixture.create_project(port).await;
+        let chat = fixture.open_chat(port, &project).await;
+        fixture.set_logged_in(false);
+        let expired = send_chat(port, &chat, "logged out", 2).await;
+        assert_eq!(expired["turns"][1]["error"]["code"], "auth_required");
+        fixture.set_identity(Some(after));
+        fixture.set_login_state("broken");
+        let broken = send_chat(port, &chat, "interrupted", 3).await;
+        assert_eq!(broken["turns"][2]["status"], "failed");
+        fixture.set_logged_in(true);
+        fixture.take_session_calls();
+
+        let checked = send_chat(port, &chat, "after login", 4).await;
+        if same_identity {
+            assert_ne!(checked["turns"][3]["status"], "failed", "{checked}");
+            assert_eq!(fixture.take_session_calls(), ["new conv-2", "handoff"]);
+        } else {
+            assert_eq!(
+                checked["turns"][3]["error"]["code"],
+                "account_identity_unverified"
+            );
+            assert_eq!(fixture.take_session_calls(), ["new conv-2"]);
+            send_chat(port, &chat, "same chat again", 5).await;
+            assert_eq!(fixture.take_session_calls(), ["new conv-3"]);
+        }
+        server.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn real_server_login_failure_restarts_a_bot_chat_with_its_history() {
+    for (before, after, continues) in [
+        (None, None, true),
+        (Some("acct-alpha"), Some("acct-alpha"), true),
+        (Some("acct-alpha"), Some("acct-beta"), false),
+    ] {
+        let fixture = LoginFixture::new("login-bot");
+        fixture.set_identity(before);
+        let (port, mut server) = fixture.start();
+        let (status, body) = http_req(
+            port,
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "login-bot",
+                "slug": "login-bot",
+                "displayName": "Login Bot",
+                "role": "assistant",
+                "instructionsMd": "answer briefly",
+                "executionMode": "single_pass",
+                "writeMode": "workspace_write",
+                "agentHarness": "agy"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let answer = send_bot_message(port, "first question", 1).await;
+        assert_eq!(answer["phase"], "done", "{answer}");
+        assert_eq!(fixture.take_session_calls(), ["new conv-1"]);
+
+        let project = fixture.create_project(port).await;
+        let failing = fixture.open_chat(port, &project).await;
+        fixture.set_logged_in(false);
+        send_chat(port, &failing, "logged out", 2).await;
+        fixture.set_logged_in(true);
+        fixture.set_identity(after);
+        fixture.take_session_calls();
+
+        let answer = send_bot_message(port, "after login", 2).await;
+        let calls = fixture.take_session_calls();
+        if continues {
+            assert_eq!(answer["phase"], "done", "{answer}");
+            assert_eq!(calls, ["new conv-3", "new conv-4", "handoff"]);
+            send_bot_message(port, "next question", 3).await;
+            assert_eq!(fixture.take_session_calls(), ["resume conv-4"]);
+        } else {
+            assert_eq!(answer["phase"], "failed", "{answer}");
+            assert_eq!(calls, ["new conv-3"]);
+        }
+        server.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn expired_login_seen_by_usage_probe_blocks_resume_in_the_same_auth_records() {
+    let root = unique_temp_dir("usage-expired");
+    let data_dir = root.0.join("data");
+    let home_dir = root.0.join("home");
+    let bin_dir = root.0.join("bin");
+    for dir in [&data_dir, &home_dir, &bin_dir] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    write_executable(
+        &bin_dir.join("agy"),
+        "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then\n\
+  echo 'agy 1.6.1'\n\
+  exit 0\n\
+fi\n\
+echo 'Error: Please sign in to view account usage.' >&2\n\
+exit 1\n",
+    );
+    let bin_path = bin_dir.display().to_string();
+    let binding = AgyAcpConnectionBinding {
+        account_id: AGY_HOST_SHARED_CACHE_KEY.to_string(),
+        auth_generation: 0,
+        profile_fingerprint: "fp-host".to_string(),
+        identity: None,
+    };
+    let expired = AgyProvenanceUsageCache::default();
+    let other = AgyProvenanceUsageCache::default();
+    for records in [&expired, &other] {
+        assert!(records.acp_sessions().record_connected(
+            "chat-1",
+            binding.clone(),
+            Some("conv-1".to_string())
+        ));
+    }
+    let report = probe_agy_usage_with_provenance(
+        &expired,
+        &AgyUsageProvenanceRequest {
+            data_dir: &data_dir,
+            home: &home_dir,
+            env_path: Some(&bin_path),
+            account: None,
+            auth_generation: 0,
+            options: AgyUsageProbeOptions::production(),
+            cache_policy: AgyProvenanceCachePolicy::production(),
+        },
+    )
+    .await;
+    assert_eq!(report.failure_kind, Some(AgyUsageFailureKind::AuthExpired));
+    assert_eq!(expired.current_generation(AGY_HOST_SHARED_CACHE_KEY), 1);
+    for chat in ["chat-1", "chat-not-seen-yet"] {
+        assert!(
+            expired
+                .acp_sessions()
+                .is_session_invalidated(chat, AGY_HOST_SHARED_CACHE_KEY)
+        );
+        assert!(
+            !other
+                .acp_sessions()
+                .is_session_invalidated(chat, AGY_HOST_SHARED_CACHE_KEY)
+        );
+    }
+}
