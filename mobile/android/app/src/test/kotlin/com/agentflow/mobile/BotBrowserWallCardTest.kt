@@ -3,8 +3,8 @@ package com.agentflow.mobile
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -70,14 +70,21 @@ class BotBrowserWallCardTest {
     @Test
     fun aNewWallThatArrivedOffScreenIsNotShownAsPostponed() {
         var shown by mutableStateOf(wall)
-        val screen = StateRestorationTester(compose)
-        screen.setContent { Card(MobileScope.MOBILE_STANDARD, shown) }
+        var onScreen by mutableStateOf(true)
+        compose.setContent {
+            val holder = rememberSaveableStateHolder()
+            if (onScreen) holder.SaveableStateProvider("card") { Card(MobileScope.MOBILE_STANDARD, shown) }
+        }
         compose.onNodeWithText("나중에").performClick()
-        screen.emulateSavedInstanceStateRestore()
+        compose.runOnIdle { onScreen = false }
+        compose.runOnIdle { onScreen = true }
         compose.onNodeWithTag("bot-browser-wall-postponed").assertExists()
 
-        shown = wall.copy(runId = "run-2")
-        screen.emulateSavedInstanceStateRestore()
+        compose.runOnIdle { onScreen = false }
+        compose.runOnIdle {
+            shown = wall.copy(runId = "run-2")
+            onScreen = true
+        }
         compose.onNodeWithTag("bot-browser-wall-postponed").assertDoesNotExist()
         compose.onNodeWithText("작업 끝내기").performClick()
         assertEquals(listOf<Pair<String, String?>>("finish" to "run-2"), sent)
