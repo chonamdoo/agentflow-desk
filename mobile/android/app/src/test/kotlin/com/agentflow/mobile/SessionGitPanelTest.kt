@@ -472,4 +472,40 @@ class SessionGitPanelTest {
         }
         tag("git-merge").assertIsEnabled()
     }
+
+    @Test
+    @Config(qualifiers = "w320dp-h1400dp-xhdpi")
+    fun theNarrowestPhoneWithLargeTextWrapsButtonLabelsBetweenWords() {
+        show(fontScale = 2f)
+        listOf("작업 브랜치에 푸시", "main에 바로 푸시", "바뀐 파일 3개 보기").forEach { assertWholeWords(it) }
+        listOf("git-push", "git-push-base", "git-pull-files").forEach { tag(it).assertHeightIsAtLeast(48.dp) }
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h1400dp-xhdpi")
+    fun theNarrowestPhoneWithLargeTextKeepsValuesWhole() {
+        show(fontScale = 2f)
+        listOf("abc1234", "4개 모두 통과", "3개 · +38 −12").forEach { value ->
+            val layout = layoutOf(value)
+            assertEquals(value, 1, layout.lineCount)
+            assertFalse(value, layout.hasVisualOverflow)
+        }
+    }
+
+    private fun layoutOf(text: String): TextLayoutResult {
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText(text, useUnmergedTree = true).performScrollTo()
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        return layouts.single()
+    }
+
+    private fun assertWholeWords(label: String) {
+        val layout = layoutOf(label)
+        assertFalse(label, layout.hasVisualOverflow)
+        repeat(layout.lineCount) { line ->
+            assertFalse(label, layout.isLineEllipsized(line))
+            val end = layout.getLineEnd(line)
+            assertTrue(label, end == label.length || label[end - 1] == ' ')
+        }
+    }
 }

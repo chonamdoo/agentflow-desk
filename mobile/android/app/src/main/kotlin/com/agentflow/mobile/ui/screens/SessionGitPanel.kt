@@ -127,7 +127,13 @@ private fun Reason(text: String?) {
 
 @Composable
 private fun Unavailable(label: String, tag: String, reason: String) {
-    PrimaryActionButton(label = label, onClick = {}, modifier = Modifier.fillMaxWidth().testTag(tag), enabled = false)
+    PrimaryActionButton(
+        label = label,
+        onClick = {},
+        modifier = Modifier.fillMaxWidth().testTag(tag),
+        enabled = false,
+        wrapLabel = true,
+    )
     Reason(reason)
 }
 
@@ -310,10 +316,14 @@ private fun PushCard(
     val enabled = blocked == null && state.canPush
     DsCard {
         Text("푸시", style = MaterialTheme.typography.titleMedium)
-        KeyValueRow("보낼 브랜치", branch ?: "없음")
-        KeyValueRow("받는 곳", if (branch == null) "없음" else listOfNotNull(branch, base).distinct().joinToString(" 또는 ") { "origin/$it" })
-        KeyValueRow("보낼 커밋", if (record.ahead > 0) "${record.ahead}개" else "앞선 커밋 없음")
-        KeyValueRow("커밋 안 한 파일", "${record.files.size}개")
+        KeyValueRow("보낼 브랜치", branch ?: "없음", wrapValue = true)
+        KeyValueRow(
+            "받는 곳",
+            if (branch == null) "없음" else listOfNotNull(branch, base).distinct().joinToString(" 또는 ") { "origin/$it" },
+            wrapValue = true,
+        )
+        KeyValueRow("보낼 커밋", if (record.ahead > 0) "${record.ahead}개" else "앞선 커밋 없음", wrapValue = true)
+        KeyValueRow("커밋 안 한 파일", "${record.files.size}개", wrapValue = true)
         if (record.ahead == 0) Reason("한 번도 올리지 않은 브랜치는 보낼 커밋 수가 보이지 않아요.")
         if (record.files.isNotEmpty()) Reason("커밋하지 않은 파일은 푸시되지 않아요.")
         PrimaryActionButton(
@@ -325,6 +335,7 @@ private fun PushCard(
             onClick = { branch?.let(onPush) },
             modifier = Modifier.fillMaxWidth().testTag("git-push"),
             enabled = enabled,
+            wrapLabel = true,
         )
         if (branch == null || branch != base) {
             SecondaryActionButton(
@@ -332,6 +343,7 @@ private fun PushCard(
                 onClick = { base?.let(onPush) },
                 modifier = Modifier.fillMaxWidth().testTag("git-push-base"),
                 enabled = enabled && base != null,
+                wrapLabel = true,
             )
         }
         Reason(
@@ -371,13 +383,16 @@ private fun PullContent(linked: SessionPull, state: GitWorkState, blocked: Strin
         StatusPill(pullStateLabel(pull, block), pullStateTone(pull, block))
         Text(pull.title, style = MaterialTheme.typography.titleMedium)
         PathText("PR #${pull.number} · ${pull.headBranch} → ${pull.baseBranch}")
-        KeyValueRow("검사", checksLabel(pull))
-        KeyValueRow("리뷰", reviewLabel(pull))
-        if (pull.linkedIssues.isNotEmpty()) KeyValueRow("닫는 이슈", pull.linkedIssues.joinToString { "#$it" })
-        pull.headSha?.let { KeyValueRow("마지막 커밋", it.take(7)) }
+        KeyValueRow("검사", checksLabel(pull), wrapValue = true)
+        KeyValueRow("리뷰", reviewLabel(pull), wrapValue = true)
+        if (pull.linkedIssues.isNotEmpty()) {
+            KeyValueRow("닫는 이슈", pull.linkedIssues.joinToString { "#$it" }, wrapValue = true)
+        }
+        pull.headSha?.let { KeyValueRow("마지막 커밋", it.take(7), wrapValue = true) }
         KeyValueRow(
             "바뀐 파일",
             if (pull.changedFiles > 0) "${pull.changedFiles}개 · +${pull.additions} −${pull.deletions}" else "GitHub에서 읽지 못했어요",
+            wrapValue = true,
         )
         PrimaryActionButton(
             label = if (state.running == GitStep.MERGE) "병합 중" else "병합하기",
@@ -397,6 +412,7 @@ private fun PullContent(linked: SessionPull, state: GitWorkState, blocked: Strin
                 label = if (open) "변경 접기" else "바뀐 파일 ${pull.changedFiles}개 보기",
                 onClick = { open = !open },
                 modifier = Modifier.fillMaxWidth().testTag("git-pull-files"),
+                wrapLabel = true,
             )
         }
         if (open) {
