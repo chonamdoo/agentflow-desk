@@ -113,6 +113,39 @@ class ProjectSessionSubagentViewModelAndUiTest {
     }
 
     @Test
+    fun repeatedDisconnectsCountAsOneBreakSoAnswersFinishedMeanwhileAreStillNew() = runTest(testDispatcher) {
+        val repo = object : TestProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
+                ProjectSessionDetail(
+                    session = ProjectSessionSummary(sessionId = sessionId, projectId = "proj-1", title = "대화", status = "running"),
+                ),
+            )
+            override suspend fun sendMessage(sessionId: String, text: String, selection: com.agentflow.mobile.core.model.ChatModelOption?) =
+                Result.success("queued")
+        }
+        val rt = FakeRealtimeRepo()
+        val vm = ProjectSessionViewModel(
+            repository = repo,
+            realtimeRepository = rt,
+            hostRepository = FakeHostRepo(MobileScope.MOBILE_STANDARD.wire),
+        )
+        vm.openSession("sess-1", "proj")
+        runCurrent()
+        val opened = vm.state.value.historyEpoch
+
+        val seen = List(3) {
+            rt.events.emit(DeskRealtimeEvent.Disconnected("ws_failure", 1_000L))
+            runCurrent()
+            vm.refresh()
+            runCurrent()
+            vm.state.value.historyEpoch
+        }
+
+        assertEquals(List(3) { opened + 1 }, seen)
+        vm.closeSession("sess-1")
+    }
+
+    @Test
     fun viewModelClearsControlIdsOnDisconnectAndStopsOnlyTargetChild() = runTest(testDispatcher) {
         val child1 = SubagentItem(
             itemId = "sub-1",
