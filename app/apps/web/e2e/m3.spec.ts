@@ -335,6 +335,40 @@ if (process.argv.includes("acp")) {
   return bin;
 }
 
+async function backgroundRecordsDone(baseUrl: string, ticket: string, sessionId: string) {
+  const waiting = new Set(["claude models", "codex models", "first request"]);
+  const socket = new globalThis.WebSocket(
+    `${baseUrl.replace(/^http/, "ws")}/ws?ticket=${encodeURIComponent(ticket)}`,
+  );
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`events never arrived: ${[...waiting].join(", ")}`)),
+        20_000,
+      );
+      socket.onerror = () => reject(new Error("events socket failed"));
+      socket.onopen = () => socket.send(JSON.stringify({ type: "subscribe", fromSeq: 0 }));
+      socket.onmessage = ({ data }) => {
+        const message = JSON.parse(String(data));
+        if (message.type !== "events") return;
+        for (const event of message.events) {
+          if (event.type === "providers.updated") {
+            waiting.delete(`${event.payload.provider} models`);
+          }
+          if (event.type === "provider.model_telemetry" && event.sessionId === sessionId) {
+            waiting.delete("first request");
+          }
+        }
+        if (waiting.size === 0) resolve();
+      };
+    });
+  } finally {
+    clearTimeout(timer);
+    socket.close();
+  }
+}
+
 for (const hasTouch of [false, true]) {
   test.describe(`C45 ${hasTouch ? "touch" : "wide"}`, () => {
     test.use({
@@ -399,29 +433,25 @@ for (const hasTouch of [false, true]) {
             input: { text: "First request" },
           });
           const { sessionId } = await start.json();
-          await expect
-            .poll(async () => {
-              const response = await request("GET", `/sessions/${sessionId}/snapshot`);
-              return SessionSnapshot.parse(await response.json()).session.status;
-            })
-            .toMatch(/^(idle|completed)$/);
-          let afterRejectedPatch = Snapshot.parse(await (await request("GET", "/snapshot")).json());
-          await expect(async () => {
-            const beforeRejectedPatch = Snapshot.parse(
-              await (await request("GET", "/snapshot")).json(),
-            );
-            const rejectedPatch = await page.request.patch(
-              `${server.url}/api/sessions/${sessionId}`,
-              {
-                headers,
-                data: { role: "unknown", title: "Should Not Mutate" },
-              },
-            );
-            expect(rejectedPatch.status()).toBe(400);
-            expect((await rejectedPatch.json()).error.code).toBe("invalid_session_role");
-            afterRejectedPatch = Snapshot.parse(await (await request("GET", "/snapshot")).json());
-            expect(afterRejectedPatch.seq).toBe(beforeRejectedPatch.seq);
-          }).toPass({ timeout: 10_000 });
+          await request("GET", "/snapshot");
+          const { ticket } = await (await request("POST", "/auth/ws-ticket", {})).json();
+          await backgroundRecordsDone(server.url, ticket, sessionId);
+          const beforeRejectedPatch = Snapshot.parse(
+            await (await request("GET", "/snapshot")).json(),
+          );
+          const rejectedPatch = await page.request.patch(
+            `${server.url}/api/sessions/${sessionId}`,
+            {
+              headers,
+              data: { role: "unknown", title: "Should Not Mutate" },
+            },
+          );
+          expect(rejectedPatch.status()).toBe(400);
+          expect((await rejectedPatch.json()).error.code).toBe("invalid_session_role");
+          const afterRejectedPatch = Snapshot.parse(
+            await (await request("GET", "/snapshot")).json(),
+          );
+          expect(afterRejectedPatch.seq).toBe(beforeRejectedPatch.seq);
           expect(afterRejectedPatch.sessions.find((s) => s.id === sessionId)?.title).toBe(
             "C45 Primary Session",
           );
