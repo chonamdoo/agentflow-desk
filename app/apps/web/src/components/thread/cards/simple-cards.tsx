@@ -121,13 +121,13 @@ export function TodoCard({ item }: { item: ItemOf<"todo_list"> }) {
   );
 }
 
-/** Typed notices render as slim, quiet rows. */
 function unknownKindOf({ data }: ItemOf<"notice">) {
   return data && typeof data === "object" && "kind" in data && typeof data.kind === "string"
     ? data.kind
     : null;
 }
 
+/** Typed notices render as slim, quiet rows. */
 export function NoticeCard({ item }: { item: ItemOf<"notice"> }) {
   const { t } = useI18n();
   const unknown = item.code === UNKNOWN_ITEM_NOTICE ? unknownKindOf(item) : null;
