@@ -32,7 +32,7 @@ export const enSettings = {
   "settings.cap.recommended": "recommended",
   "settings.risky.label": "Risky actions",
   "settings.risky.help":
-    "Only Supervised asks first. Some tools do not ask there and only read. Auto and Full do not ask, even for force pushes or deleting branches.",
+    "Only Supervised asks first. A provider that cannot ask does not edit files instead. Auto and Full do not ask, even for force pushes or deleting branches.",
   "settings.risky.value": "Asks only in Supervised",
   "settings.cap.openTitle": "Open sessions",
   "settings.cap.differs": "Open sessions that differ from the limit: {count}",

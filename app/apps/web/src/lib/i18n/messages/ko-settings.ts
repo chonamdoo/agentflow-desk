@@ -31,7 +31,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.cap.recommended": "추천",
   "settings.risky.label": "위험한 작업",
   "settings.risky.help":
-    "승인 후 실행만 먼저 물어요. 도구에 따라서는 묻지 않고 읽기만 해요. 자동과 전체 허용은 강제 푸시나 브랜치 삭제도 묻지 않아요.",
+    "승인 후 실행만 먼저 물어요. 묻는 기능이 없는 프로바이더는 묻는 대신 파일을 고치지 않아요. 자동과 전체 허용은 강제 푸시나 브랜치 삭제도 묻지 않아요.",
   "settings.risky.value": "승인 후 실행에서만 물어요",
   "settings.cap.openTitle": "열려 있는 대화",
   "settings.cap.differs": "대화 {count}개의 권한이 상한과 달라요",

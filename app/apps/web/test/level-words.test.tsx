@@ -38,10 +38,10 @@ it("says the same about each level in settings and in the composer", async () =>
 
 it("does not say Auto asks, because no level above Supervised does", () => {
   expect(koPages["composer.levelHint.auto"]).toBe(
-    "묻지 않고 스스로 진행해요. 무엇을 막는지는 도구마다 달라요.",
+    "묻지 않고 스스로 진행해요. 무엇을 막는지는 프로바이더마다 달라요.",
   );
   expect(enPages["composer.levelHint.auto"]).toBe(
-    "Works on its own without asking. What it blocks depends on the tool.",
+    "Works on its own without asking. What it blocks depends on the provider.",
   );
 });
 
