@@ -254,6 +254,65 @@ impl SecretVault {
         }
     }
 
+    pub fn is_persisted(&self, key: &str) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.persisted.contains_key(key)
+    }
+
+    pub fn update_persisted(&self, key: &str, value: &str) -> Result<(), VaultError> {
+        if !is_valid_secret_key(key) {
+            return Err(VaultError::InvalidSecretKey);
+        }
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(VaultError::EmptySecretValue);
+        }
+        let path = self
+            .vault_path
+            .as_ref()
+            .ok_or_else(|| VaultError::ProtectedStorageUnavailable("Missing directory".into()))?;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.persisted.contains_key(key) {
+            return Err(VaultError::InvalidSecretKey);
+        }
+        let (master_key, _) = self.resolver.load_existing()?;
+        let value = Zeroizing::new(trimmed.to_string());
+        let mut next = guard.persisted.clone();
+        next.insert(key.to_string(), value.clone());
+        write_encrypted_map(path, &master_key, &next)?;
+        guard.persisted = next;
+        guard.memory.insert(key.to_string(), value);
+        Ok(())
+    }
+
+    pub fn replace_in_memory(&self, key: &str, value: &str) -> Result<(), VaultError> {
+        if !is_valid_secret_key(key) {
+            return Err(VaultError::InvalidSecretKey);
+        }
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(VaultError::EmptySecretValue);
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .memory
+            .insert(key.to_string(), Zeroizing::new(trimmed.to_string()));
+        Ok(())
+    }
+
+    pub fn forget_persisted(&self, key: &str) -> Result<(), VaultError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = guard.persisted.clone();
+        if next.remove(key).is_none() {
+            return Ok(());
+        }
+        if let Some(ref path) = self.vault_path {
+            self.flush_persisted_map(path, &next)?;
+        }
+        guard.persisted = next;
+        Ok(())
+    }
+
     pub fn replace_protected(
         &self,
         key: &str,
