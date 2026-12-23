@@ -552,6 +552,7 @@ data class DeskSnapshot(
     val orchestratorSessionId: String?,
     val hostMode: HostMode = HostMode.NORMAL,
     val projects: List<RegisteredProject> = emptyList(),
+    val thinkSessions: List<ThinkSessionRow> = emptyList(),
     val approvalFeedState: ApprovalFeedState = ApprovalFeedState.Loaded(approvals),
     val parallelReviewAvailable: Boolean = false,
     val projectMaterialsAvailable: Boolean = false,

@@ -56,6 +56,56 @@ class WorkspaceRecordsTest {
         assertEquals(1, folder.root.listFiles()?.size)
     }
 
+    private fun reopened() = WorkspaceNotes(folder.root, { it.reversed() }, { it.reversed() })
+
+    @Test
+    fun aMemoSurvivesARestartAndAnErasedMemoStaysEmpty() = runBlocking {
+        val slot = noteSlot(host, "atlas")
+        notes.access(slot, "draft", "") {}
+        assertEquals("draft", reopened().access(slot, null, null) {})
+
+        reopened().access(slot, "", "draft") {}
+        assertTrue(runCatching { notes.access(slot, "late", "draft") {} }.exceptionOrNull() is IOException)
+        assertEquals("", reopened().access(slot, null, null) {})
+    }
+
+    @Test
+    fun anUnreadableMemoIsReportedAndNeverOverwritten() = runBlocking {
+        val slot = noteSlot(host, "atlas")
+        notes.access(slot, "draft", "") {}
+        val file = folder.root.resolve(slot)
+        file.writeText("damaged")
+
+        assertTrue(runCatching { notes.access(slot, null, null) {} }.exceptionOrNull() is IOException)
+        listOf("new", "").forEach { text ->
+            assertTrue(runCatching { notes.access(slot, text, "") {} }.exceptionOrNull() is IOException)
+        }
+        assertEquals("damaged", file.readText())
+    }
+
+    @Test
+    fun aViewOnlyPhoneWritesOnlyItsOwnMemoAndSendsNothing() = runBlocking {
+        MockWebServer().use { server ->
+            val viewer = host.copy(baseUrl = server.url("/").toString().trimEnd('/'), scope = "mobile:readonly")
+            hosts.activeProfile.value = viewer
+            val registry = ActiveHostRegistry().apply { update(viewer.baseUrl, null, viewer.id, viewer.pairedAtEpochMs) }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideWorkspaceApi(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            val workspace = WorkspaceRepository(hosts, registry, api, SessionExpiry()) { notes }
+
+            assertEquals(ProjectRecord.Note("x"), workspace.record(viewer, "p", ProjectQuery.Note("x", "")).getOrThrow())
+            assertEquals(ProjectRecord.Note(""), workspace.record(viewer, "p", ProjectQuery.Note("", "x")).getOrThrow())
+            listOf(
+                WorkspaceEdit.Pin("p", true),
+                WorkspaceEdit.Name("p", "새 이름"),
+                WorkspaceEdit.Vision("p", "목표"),
+                WorkspaceEdit.Rename("s", "새 제목"),
+                WorkspaceEdit.Archive("s", false),
+            ).forEach { change -> assertTrue(workspace.edit(viewer, change).isFailure) }
+            assertEquals(0, server.requestCount)
+        }
+    }
+
     @Test
     fun onlyTheSelectedSessionCanSupplyGitAndCommandEvents() = runBlocking {
         MockWebServer().use { server ->
@@ -87,7 +137,7 @@ class WorkspaceRecordsTest {
             assertFalse(commands.toString().contains("private"))
             val viewer = current.copy(scope = "mobile:readonly")
             hosts.activeProfile.value = viewer
-            assertTrue(workspace.record(viewer, "p", ProjectQuery.Note("x", "")).isFailure)
+            assertEquals(ProjectRecord.Note("x"), workspace.record(viewer, "p", ProjectQuery.Note("x", "")).getOrThrow())
             registry.update(current.baseUrl, null, current.id, current.pairedAtEpochMs + 1)
             assertTrue(workspace.record(viewer, "p", git).isFailure)
             assertEquals(4, server.requestCount)

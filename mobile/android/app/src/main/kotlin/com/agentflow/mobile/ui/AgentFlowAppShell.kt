@@ -156,6 +156,7 @@ import com.agentflow.mobile.viewmodel.SideChatViewModel
 import com.agentflow.mobile.viewmodel.UsageViewModel
 import com.agentflow.mobile.viewmodel.GitWorkViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
+import com.agentflow.mobile.viewmodel.ThinkMemoViewModel
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.delay
 
@@ -186,6 +187,7 @@ fun AgentFlowAppShell(
     val notificationsViewModel: NotificationsViewModel = hiltViewModel()
     val evidenceViewModel: EvidenceViewModel = hiltViewModel()
     val briefingViewModel: BriefingViewModel = hiltViewModel()
+    val thinkMemoViewModel: ThinkMemoViewModel = hiltViewModel()
     val usageViewModel: UsageViewModel = hiltViewModel()
     val incidentsViewModel: IncidentsViewModel = hiltViewModel()
     val settingsViewModel: SettingsViewModel = hiltViewModel()
@@ -977,6 +979,7 @@ fun AgentFlowAppShell(
                             },
                             onSession = openSession,
                             onEvidence = { push(AppDestination.EvidenceDetail(it)) },
+                            think = thinkMemoViewModel,
                             onModels = projectSessionViewModel::loadModels,
                             onBack = ::pop,
                             onAllWork = { push(AppDestination.Projects(ProjectStart.CHANGES)) },

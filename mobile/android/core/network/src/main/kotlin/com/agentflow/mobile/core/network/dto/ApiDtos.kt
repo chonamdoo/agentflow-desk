@@ -301,6 +301,7 @@ data class SessionDto(
     val purpose: String? = null,
     val status: String = "idle",
     val role: String? = null,
+    val sessionMode: String? = null,
     val provider: String? = null,
     val model: String? = null,
     val archivedAt: String? = null,
