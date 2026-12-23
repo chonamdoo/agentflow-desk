@@ -5,6 +5,24 @@
 import SwiftUI
 import XCTest
 
+@MainActor @Observable
+private final class MemoSwitch {
+    var isShown = true
+}
+
+private struct SwitchedMemo: View {
+    let memo: MemoSwitch
+    let scratchpad: ProjectScratchpad
+
+    var body: some View {
+        if memo.isShown {
+            scratchpad
+        } else {
+            Text("닫힘")
+        }
+    }
+}
+
 @MainActor
 final class ProjectNoteThinkTests: XCTestCase {
     let create = "POST /api/sessions"
@@ -155,9 +173,9 @@ final class ProjectNoteThinkTests: XCTestCase {
 
     func testAFailedStartKeepsTheMemoAfterARestart() async throws {
         for reply in [
-            (500, #"{"error":{"code":"provider_unavailable","message":"지금은 시작할 수 없습니다"}}"#),
-            (200, #"{"status":"blocked","sessionId":"think-1"}"#),
-            (0, "")
+            (500, #"{"error":{"code":"provider_unavailable","message":"지금은 시작할 수 없습니다"}}"#, "지금은 시작할 수 없습니다"),
+            (200, #"{"status":"blocked","sessionId":"think-1"}"#, "서버가 대화를 시작하지 않았어요."),
+            (0, "", "생각 세션을 시작할 수 없습니다.")
         ] {
             let phone = try await phone()
             phone.desk.server.reply(create, status: reply.0, reply.1)
@@ -166,7 +184,9 @@ final class ProjectNoteThinkTests: XCTestCase {
             await failed(phone)
 
             XCTAssertEqual(opened, [])
-            XCTAssertEqual(phone.notes.thinking.failure(phone.editor)?.hasPrefix("생각 세션을 시작할 수 없습니다."), true)
+            let failure = try XCTUnwrap(phone.notes.thinking.failure(phone.editor))
+            XCTAssertTrue(failure.hasPrefix("생각 세션을 시작할 수 없습니다."), failure)
+            XCTAssertTrue(failure.contains(reply.2), failure)
             XCTAssertEqual(phone.note, "남아야 하는 메모 \(reply.0)")
             let kept = await restarted(phone)
             XCTAssertEqual(kept, "남아야 하는 메모 \(reply.0)")
@@ -183,12 +203,56 @@ final class ProjectNoteThinkTests: XCTestCase {
         defer { screen.close() }
         XCTAssertNotNil(screen.element("project-note-think"))
         XCTAssertFalse(screen.isEnabled("project-note-think"))
-        XCTAssertNotNil(screen.element("project-note-think-reason"))
+        XCTAssertTrue(screen.shows("보기 전용 기기에서는 생각 정리를 시작할 수 없어요."))
 
         start("아이디어", on: phone) { _ in XCTFail("보기 전용에서 대화를 열면 안 됩니다") }
         await failed(phone)
         XCTAssertEqual(phone.desk.server.requests(create), [])
         XCTAssertEqual(phone.note, "아이디어")
+    }
+
+    func testAPhoneThatMustPairAgainKeepsTheButtonAndSaysWhy() async throws {
+        let phone = try await phone()
+        phone.connection.send(.sessionUnauthorized)
+        let screen = HostedScreen(
+            ProjectNoteThinkButton(
+                text: "아이디어", editor: phone.editor, notes: phone.notes, connection: phone.connection, opened: { _ in }
+            )
+        )
+        defer { screen.close() }
+        XCTAssertNotNil(screen.element("project-note-think"))
+        XCTAssertFalse(screen.isEnabled("project-note-think"))
+        XCTAssertTrue(screen.shows("연결 상태를 확인하세요."))
+    }
+
+    func testAnAnswerThatArrivesAfterClosingTheMemoOpensNothingUnlessItWasReopened() async throws {
+        for reopened in [false, true] {
+            let phone = try await phone()
+            phone.desk.server.hold(held)
+            let memo = MemoSwitch()
+            var opened: [String] = []
+            var effects: [ProjectsEffect] = []
+            let screen = HostedScreen(SwitchedMemo(memo: memo, scratchpad: sheet(
+                "아이디어", on: phone, projects: projects { effects.append($0) }, opened: { opened.append($0) }
+            )))
+            defer { screen.close() }
+            XCTAssertTrue(screen.press("project-note-think"))
+            await waitForScreen("요청이 서버에 닿음") { phone.desk.server.waiting(self.held) == 1 }
+            memo.isShown = false
+            screen.settle()
+            XCTAssertNil(screen.element("project-note-think"))
+            if reopened {
+                memo.isShown = true
+                screen.settle()
+                XCTAssertNotNil(screen.element("project-note-think"))
+            }
+            phone.desk.server.release(held)
+            await waitForScreen("시작이 끝남") { !effects.isEmpty && !phone.notes.thinking.isSending(phone.editor) }
+
+            XCTAssertEqual(opened, reopened ? ["think-1"] : [])
+            XCTAssertEqual(effects, [.fetchProjects])
+            XCTAssertEqual(phone.note, "")
+        }
     }
 
     func testPressingTheButtonStartsAndOpensTheConversation() async throws {
