@@ -17,7 +17,6 @@ import type {
   DiffResult,
   DiffScope,
   DisconnectGithubResponse,
-  DismissInboxResponse,
   ExecutionBackendsResponse,
   ExecutionDecision,
   FeatureStatusResponse,
@@ -60,7 +59,6 @@ import type {
   ResolveConflictResponse,
   RestoreFilesRequest,
   RestoreFilesResponse,
-  RestoreInboxResponse,
   ReviewSessionRequest,
   ReviewSessionResponse,
   RevokeRecallMemoryResponse,
@@ -198,6 +196,17 @@ export interface SetBotRouteStepInput {
 export interface SetBotRouteStepsBody {
   readonly routineKey?: string;
   readonly steps: readonly SetBotRouteStepInput[];
+}
+
+export interface InboxDismissResult {
+  dismissed: number;
+  ids: string[];
+  kept: number;
+}
+
+export interface InboxRestoreResult {
+  restored: number;
+  ids: string[];
 }
 
 /**
@@ -368,13 +377,8 @@ export interface CodeDenClient extends AfCompositionsApi {
    * one more attempt); resolves with the resolved item when it starts.
    */
   retryInbox(itemId: string): Promise<InboxItem>;
-  /**
-   * Dismiss several items in one request. Items that wait on the user (`inboxWaitsOnYou`) and
-   * ids that aren't open are skipped; the answer lists the ones dismissed, for Undo.
-   */
-  dismissInbox(itemIds: string[]): Promise<DismissInboxResponse>;
-  /** Undo a bulk dismiss: reopen those of `itemIds` it closed that are still dismissed. */
-  restoreInbox(itemIds: string[]): Promise<RestoreInboxResponse>;
+  dismissInbox(itemIds: string[]): Promise<InboxDismissResult>;
+  restoreInbox(itemIds: string[]): Promise<InboxRestoreResult>;
 
   // Projects, automations (§10), factory.
   createProject(input: CreateProjectRequest): Promise<CreateProjectResponse>;

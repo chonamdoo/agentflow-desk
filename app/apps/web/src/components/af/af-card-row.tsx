@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { formatAttachBlockedReason } from "./af-attach";
 import { AfCardActions, type ExecuteAf } from "./af-card-actions";
@@ -197,6 +198,7 @@ export function AfCardRow({
     : (card.cleanup?.pending ?? []);
   const abort = resolvePinnedAbortTarget(projectId, card);
   const isAborting = effectiveState === "ABORTING";
+  const { lang, t } = useI18n();
   const [localAbortingSince, setLocalAbortingSince] = useState<number | null>(null);
   const [abortingSlow, setAbortingSlow] = useState(false);
 
@@ -421,7 +423,12 @@ export function AfCardRow({
           )}
         >
           <AlertTriangle className="size-3.5 shrink-0" />
-          <span>{formatAttachBlockedReason(attachBlocked)}</span>
+          <div className="min-w-0">
+            <p>{formatAttachBlockedReason(attachBlocked, lang)}</p>
+            {attachBlocked.code === "needs_interactive_session" && (
+              <p data-testid="af-card-attach-next">{t("af.attach.needsPersonNext")}</p>
+            )}
+          </div>
         </div>
       )}
 

@@ -191,6 +191,11 @@ function readStartReceipt(result: AfOperationResult) {
  * Real client: fetch + WebSocket against the CodeDen server's `/api`, `/ws` and `/ws/pty`.
  * Request and response shapes come from `@codeden/contracts`; responses are validated.
  */
+function withoutSkipped(ids: readonly string[], skipped: readonly string[]): string[] {
+  const left = new Set(skipped);
+  return ids.filter((id) => !left.has(id));
+}
+
 export function createHttpClient(origin: string, opts: HttpClientOptions = {}): CodeDenClient {
   let socket: RealtimeSocket | undefined;
   const http = createFetcher(origin, {
@@ -434,8 +439,20 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       post(`/inbox/${enc(id)}/resolve`, resolution, (v) => InboxItem.parse(v)),
     retryInbox: (id) =>
       post(`/inbox/${enc(id)}/retry`, undefined, (v) => RetryInboxResponse.parse(v).item),
-    dismissInbox: (ids) => post("/inbox/dismiss", { ids }, (v) => DismissInboxResponse.parse(v)),
-    restoreInbox: (ids) => post("/inbox/restore", { ids }, (v) => RestoreInboxResponse.parse(v)),
+    dismissInbox: (ids) =>
+      post("/inbox/dismiss", { ids }, (v) => {
+        const { updated, skippedAfIds } = DismissInboxResponse.parse(v);
+        return {
+          dismissed: updated,
+          ids: updated > 0 ? withoutSkipped(ids, skippedAfIds) : [],
+          kept: skippedAfIds.length,
+        };
+      }),
+    restoreInbox: (ids) =>
+      post("/inbox/restore", { ids }, (v) => {
+        const { updated, skippedAfIds } = RestoreInboxResponse.parse(v);
+        return { restored: updated, ids: updated > 0 ? withoutSkipped(ids, skippedAfIds) : [] };
+      }),
 
     createProject: (input) => post("/projects", input, (v) => CreateProjectResponse.parse(v)),
     cloneProject: (input) => post("/projects/clone", input, (v) => CloneProjectResponse.parse(v)),

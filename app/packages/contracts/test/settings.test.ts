@@ -134,6 +134,22 @@ describe("speechExcerpt", () => {
   });
 });
 
+describe("Settings.skills", () => {
+  it("keeps the saved switch and stays unset when nothing was saved", () => {
+    expect(defaultSettings().skills).toBeUndefined();
+    const off = Settings.parse({ skills: { autoLoad: false } });
+    expect(off.skills?.autoLoad).toBe(false);
+    expect(Settings.parse(JSON.parse(JSON.stringify(off)))).toEqual(off);
+  });
+
+  it("still loads the other settings when the stored switch is not a boolean", () => {
+    const odd = Settings.parse({ skills: { autoLoad: "no" }, sessions: { autoRetry: false } });
+    expect(odd.skills?.autoLoad).toBeUndefined();
+    expect(odd.sessions.autoRetry).toBe(false);
+    expect(Settings.parse({ skills: "off" }).skills).toBeUndefined();
+  });
+});
+
 describe("Settings.sessions", () => {
   it("turns PR feedback on by default, so settings files from before it existed still load", () => {
     expect(defaultSettings().sessions).toEqual({ prFeedback: true, autoRetry: true });

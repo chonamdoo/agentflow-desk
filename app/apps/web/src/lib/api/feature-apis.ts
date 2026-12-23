@@ -55,7 +55,7 @@ import type {
   McpServerWriteResponse,
   MergePrRequest,
   MergePrResponse,
-  ProjectStatus,
+  ProjectStatusResponse,
   RoleMessageResponse,
   SecretsStatus,
   Session,
@@ -408,7 +408,7 @@ export interface OrchestrationApi {
     projectId: string | null,
     sessionId: string,
   ): Promise<StartFreshRoleResponse>;
-  projectStatus(projectId: string): Promise<ProjectStatus>;
+  projectStatus(projectId: string): Promise<ProjectStatusResponse>;
 }
 
 export type GithubState = GithubListQuery["state"];

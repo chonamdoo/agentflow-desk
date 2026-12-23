@@ -14,8 +14,9 @@ import {
   PersonalAssistNoticeEnvelope as PersonalAssistNoticeEnvelopeSchema,
   type RawEventEnvelope,
   type Snapshot,
+  TurnProgressEnvelope as TurnProgressEnvelopeSchema,
 } from "@codeden/contracts";
-import type { QueryClient } from "@tanstack/react-query";
+import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import {
   recordBotChatProgress,
   recordBotChatTerminal,
@@ -31,6 +32,7 @@ import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { purgePersistedComposerDrafts } from "@/stores/composer";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
+import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import type { CodeDenClient } from "./api/client";
 import { ApiRequestError, normalizeConnectionId } from "./api/http";
@@ -51,6 +53,7 @@ import {
   settlePersonalAssistCapabilityRefetch,
   withoutPersonalReplyStyleCapability,
 } from "./personal-assist-authority";
+import { setupKey } from "./queries";
 import {
   advanceSnapshotEpoch,
   applyLiveInbox,
@@ -66,6 +69,7 @@ import {
   refreshActiveSwarmBatches,
 } from "./swarm-batch-events";
 import { invalidatePendingToolApprovals, sessionToolApprovalsKey } from "./tool-approvals";
+import { recordTurnProgress, resetTurnProgress } from "./turn-progress";
 import { updatesKey } from "./updates";
 
 type EnvelopeListener = (env: EventEnvelope) => void;
@@ -75,15 +79,22 @@ type BotChatProgressListener = (event: BotChatProgressEvent) => void;
 type WorkflowLifecycleListener = (event: {
   readonly type: string;
   readonly workflowRunId?: string;
+  readonly botId?: string;
 }) => void;
 const GITHUB_EVENTS = new Set<string>(GITHUB_EVENT_TYPES);
 const WORKFLOW_LIFECYCLE_EVENTS = new Set<string>([
+  "workflow.run.created",
   "workflow.delegation.verified",
   "workflow.run.needs_you",
   "workflow.run.failed",
   "workflow.run.cancelled",
   "workflow.handoff.completed",
 ]);
+
+function providerViews(): readonly QueryKey[] {
+  return [snapshotKey, setupKey, providerAccountsKey, usageKeys.limits];
+}
+
 const listeners = new Set<EnvelopeListener>();
 const botListeners = new Set<BotEventListener>();
 const botChatMessageListeners = new Set<BotChatMessageListener>();
@@ -233,6 +244,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   let projectionPending = false;
   let projectionRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let projectionRetryDelay = 500;
+  const limitedTurns = new Map<string, string>();
 
   const identity = client.draftIdentity;
   let identityRequest: AbortController | undefined;
@@ -446,6 +458,11 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       }
       return;
     }
+    const turnProgress = TurnProgressEnvelopeSchema.safeParse(raw);
+    if (turnProgress.success) {
+      recordTurnProgress(turnProgress.data.payload.sessionId, turnProgress.data.payload.turnId);
+      return;
+    }
     const botChatProgress = BotChatProgressEnvelopeSchema.safeParse(raw);
     if (botChatProgress.success) {
       const event: BotChatProgressEvent = {
@@ -500,8 +517,17 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       const workflowRunId =
         typeof payload?.workflowRunId === "string" ? payload.workflowRunId : undefined;
       for (const listener of workflowLifecycleListeners) {
-        listener({ type: raw.type, workflowRunId });
+        listener({
+          type: raw.type,
+          workflowRunId,
+          botId: typeof payload?.botId === "string" ? payload.botId : undefined,
+        });
       }
+      return;
+    }
+    if (raw.type === "providers.updated") {
+      if (typeof raw.seq === "number" && raw.seq > conn().seq) conn().setSeq(raw.seq);
+      for (const queryKey of providerViews()) void queryClient.invalidateQueries({ queryKey });
       return;
     }
     const parsed = EventEnvelopeSchema.safeParse(raw);
@@ -519,6 +545,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     }
     if (isAgentEnvelope(env)) {
       useTranscriptsStore.getState().apply(env.sessionId, env.payload, env.seq, env.ts);
+      if (env.payload.type === "turn.failed" && env.payload.error.code === "usage_limit_reached") {
+        limitedTurns.set(env.sessionId, env.payload.turnId);
+      }
       if (env.payload.type === "session.updated" && env.payload.commands !== undefined) {
         void queryClient.invalidateQueries({ queryKey: ["commands", env.sessionId] });
       }
@@ -552,7 +581,16 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         void queryClient.invalidateQueries({ queryKey: ["settings", "feature-status"] });
         void queryClient.invalidateQueries({ queryKey: ["lsp-status"] });
       }
-      if (env.type === "provider.failover") {
+      if (env.type === "provider.limit_reached") {
+        const known = queryClient.getQueryData<Snapshot>(snapshotKey);
+        const session = known?.sessions.find((s) => s.id === env.payload.sessionId);
+        useSessionLimitsStore.getState().record(env.payload, {
+          autoRetry: known?.settings.sessions.autoRetry ?? false,
+          turnId: limitedTurns.get(env.payload.sessionId),
+          sessionAccountId: session && (session.accountId ?? null),
+        });
+      }
+      if (env.type === "provider.failover" || env.type === "provider.limit_reached") {
         void queryClient.invalidateQueries({ queryKey: providerAccountsKey });
         void queryClient.invalidateQueries({ queryKey: usageKeys.limits });
       }
@@ -605,6 +643,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   };
 
   const recoverRestart = async () => {
+    useSessionLimitsStore.getState().clear();
     const epoch = getComposerDraftAuthEpoch();
     const read = snapshotReadGuard(queryClient);
     const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
@@ -832,5 +871,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     unsubscribe?.();
     clearLiveControls();
     resetBotChatProgressStore();
+    resetTurnProgress();
+    useSessionLimitsStore.getState().clear();
   };
 }

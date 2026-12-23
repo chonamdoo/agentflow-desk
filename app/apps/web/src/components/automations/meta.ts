@@ -4,7 +4,6 @@ import type {
   AutomationRun,
   AutomationRunStatus,
   AutomationTrigger,
-  OverlapPolicy,
   UiLanguage,
 } from "@codeden/contracts";
 import type { DsStatusTone } from "@/components/ui/badge";
@@ -27,70 +26,76 @@ export const EVENT_LABEL: Record<AutomationEventName, string> = {
   "issue.commented": "Someone comments on an issue",
 };
 
+const EVENT_WHEN_KO: Record<AutomationEventName, string> = {
+  "session.finished": "세션이 작업을 마쳤을 때",
+  "session.failed": "세션이 실패했을 때",
+  "session.needs_input": "세션이 내 답을 기다릴 때",
+  "session.pr_feedback": "세션의 PR에 수정이 필요할 때",
+  "pr.opened": "PR이 열렸을 때",
+  "pr.merged": "PR이 병합됐을 때",
+  "pr.checks_failed": "PR 검사가 실패했을 때",
+  "pr.review_requested": "PR 리뷰를 요청받았을 때",
+  "issue.opened": "이슈가 열렸을 때",
+  "issue.labeled": "이슈에 라벨이 붙었을 때",
+  "issue.commented": "이슈에 댓글이 달렸을 때",
+};
+
 /** A `{{placeholder}}` the prompt can use, with what it becomes. */
 export interface Placeholder {
   token: string;
   label: string;
 }
 
-const ALWAYS: Placeholder[] = [
-  { token: "{{project.name}}", label: "Project name" },
-  { token: "{{date}}", label: "Today's date" },
-  { token: "{{time}}", label: "Time of the run" },
+type PlaceholderText = Placeholder & { ko: string };
+
+const ALWAYS: PlaceholderText[] = [
+  { token: "{{project.name}}", label: "Project name", ko: "프로젝트 이름" },
+  { token: "{{date}}", label: "Today's date", ko: "오늘 날짜" },
+  { token: "{{time}}", label: "Time of the run", ko: "실행 시각" },
 ];
-const ISSUE: Placeholder[] = [
-  { token: "{{issue.number}}", label: "Issue number" },
-  { token: "{{issue.title}}", label: "Issue title" },
-  { token: "{{issue.url}}", label: "Issue link" },
-  { token: "{{issue.author}}", label: "Issue author" },
-  { token: "{{issue.labels}}", label: "Issue labels" },
-  { token: "{{issue.body}}", label: "Issue text" },
+const ISSUE: PlaceholderText[] = [
+  { token: "{{issue.number}}", label: "Issue number", ko: "이슈 번호" },
+  { token: "{{issue.title}}", label: "Issue title", ko: "이슈 제목" },
+  { token: "{{issue.url}}", label: "Issue link", ko: "이슈 링크" },
+  { token: "{{issue.author}}", label: "Issue author", ko: "이슈 작성자" },
+  { token: "{{issue.labels}}", label: "Issue labels", ko: "이슈 라벨" },
+  { token: "{{issue.body}}", label: "Issue text", ko: "이슈 본문" },
 ];
-const COMMENT: Placeholder[] = [
-  { token: "{{comment.author}}", label: "Comment author" },
-  { token: "{{comment.body}}", label: "Comment text" },
-  { token: "{{comment.url}}", label: "Comment link" },
+const COMMENT: PlaceholderText[] = [
+  { token: "{{comment.author}}", label: "Comment author", ko: "댓글 작성자" },
+  { token: "{{comment.body}}", label: "Comment text", ko: "댓글 본문" },
+  { token: "{{comment.url}}", label: "Comment link", ko: "댓글 링크" },
 ];
-const PR: Placeholder[] = [
-  { token: "{{pr.number}}", label: "PR number" },
-  { token: "{{pr.title}}", label: "PR title" },
-  { token: "{{pr.url}}", label: "PR link" },
-  { token: "{{pr.branch}}", label: "PR branch" },
-  { token: "{{pr.base}}", label: "PR base branch" },
-  { token: "{{pr.failedChecks}}", label: "Failed checks" },
-  { token: "{{pr.reviewers}}", label: "Requested reviewers" },
+const PR: PlaceholderText[] = [
+  { token: "{{pr.number}}", label: "PR number", ko: "PR 번호" },
+  { token: "{{pr.title}}", label: "PR title", ko: "PR 제목" },
+  { token: "{{pr.url}}", label: "PR link", ko: "PR 링크" },
+  { token: "{{pr.branch}}", label: "PR branch", ko: "PR 브랜치" },
+  { token: "{{pr.base}}", label: "PR base branch", ko: "PR 대상 브랜치" },
+  { token: "{{pr.failedChecks}}", label: "Failed checks", ko: "실패한 검사" },
+  { token: "{{pr.reviewers}}", label: "Requested reviewers", ko: "요청받은 리뷰어" },
 ];
-const SESSION: Placeholder[] = [
-  { token: "{{session.id}}", label: "Session id" },
-  { token: "{{session.purpose}}", label: "Session purpose" },
-  { token: "{{session.workKey}}", label: "Session work key" },
-  { token: "{{session.summary}}", label: "Session summary" },
-  { token: "{{session.outcome}}", label: "Session outcome" },
+const SESSION: PlaceholderText[] = [
+  { token: "{{session.id}}", label: "Session id", ko: "세션 ID" },
+  { token: "{{session.purpose}}", label: "Session purpose", ko: "세션 목적" },
+  { token: "{{session.workKey}}", label: "Session work key", ko: "세션 작업 키" },
+  { token: "{{session.summary}}", label: "Session summary", ko: "세션 요약" },
+  { token: "{{session.outcome}}", label: "Session outcome", ko: "세션 결과" },
 ];
 
-const PR_FEEDBACK: Placeholder[] = [
-  { token: "{{category}}", label: "What needs a fix" },
-  { token: "{{url}}", label: "PR link" },
-  { token: "{{prNumber}}", label: "PR number" },
-  { token: "{{headSha}}", label: "Checked commit" },
-  { token: "{{sessionId}}", label: "Session id" },
-];
-
-const PR_FEEDBACK_KO: Placeholder[] = [
-  { token: "{{category}}", label: "수정이 필요한 항목" },
-  { token: "{{url}}", label: "PR 링크" },
-  { token: "{{prNumber}}", label: "PR 번호" },
-  { token: "{{headSha}}", label: "검사한 커밋" },
-  { token: "{{sessionId}}", label: "세션 ID" },
+const PR_FEEDBACK: PlaceholderText[] = [
+  { token: "{{category}}", label: "What needs a fix", ko: "수정이 필요한 항목" },
+  { token: "{{url}}", label: "PR link", ko: "PR 링크" },
+  { token: "{{prNumber}}", label: "PR number", ko: "PR 번호" },
+  { token: "{{headSha}}", label: "Checked commit", ko: "검사한 커밋" },
+  { token: "{{sessionId}}", label: "Session id", ko: "세션 ID" },
 ];
 
 export function describeEventOption(
   event: AutomationEventName,
   lang: UiLanguage = useLocaleStore.getState().language,
 ): string {
-  if (lang === "ko" && event === "session.pr_feedback") {
-    return "세션의 PR에 수정이 필요할 때";
-  }
+  if (lang === "ko") return EVENT_WHEN_KO[event];
   const label = EVENT_LABEL[event];
   return `When ${label.charAt(0).toLowerCase()}${label.slice(1)}`;
 }
@@ -100,18 +105,19 @@ export function placeholdersFor(
   t: AutomationTrigger,
   lang: UiLanguage = useLocaleStore.getState().language,
 ): { group: string; items: Placeholder[] }[] {
-  const groups = [{ group: "Always", items: ALWAYS }];
+  const ko = lang === "ko";
+  const group = (en: string, korean: string, items: PlaceholderText[]) => ({
+    group: ko ? korean : en,
+    items: items.map((p) => ({ token: p.token, label: ko ? p.ko : p.label })),
+  });
+  const groups = [group("Always", "항상", ALWAYS)];
   if (t.type !== "event") return groups;
-  if (t.event.startsWith("issue.")) groups.push({ group: "Issue", items: ISSUE });
-  if (t.event === "issue.commented") groups.push({ group: "Comment", items: COMMENT });
-  if (t.event.startsWith("pr.")) groups.push({ group: "Pull request", items: PR });
-  if (t.event === "session.pr_feedback")
-    groups.push(
-      lang === "ko"
-        ? { group: "PR 피드백", items: PR_FEEDBACK_KO }
-        : { group: "Pull request feedback", items: PR_FEEDBACK },
-    );
-  else if (t.event.startsWith("session.")) groups.push({ group: "Session", items: SESSION });
+  if (t.event.startsWith("issue.")) groups.push(group("Issue", "이슈", ISSUE));
+  if (t.event === "issue.commented") groups.push(group("Comment", "댓글", COMMENT));
+  if (t.event.startsWith("pr.")) groups.push(group("Pull request", "PR", PR));
+  if (t.event === "session.pr_feedback") {
+    groups.push(group("Pull request feedback", "PR 피드백", PR_FEEDBACK));
+  } else if (t.event.startsWith("session.")) groups.push(group("Session", "세션", SESSION));
   return groups;
 }
 
@@ -120,33 +126,13 @@ export function describeTrigger(
   t: AutomationTrigger,
   lang: UiLanguage = useLocaleStore.getState().language,
 ): string {
-  if (t.type === "manual") return "Only when you run it";
+  if (t.type === "manual") return lang === "ko" ? "직접 실행할 때만" : "Only when you run it";
   if (t.type === "event") {
-    if (lang === "ko" && t.event === "session.pr_feedback") {
-      return "세션의 PR에 수정이 필요할 때";
-    }
+    if (lang === "ko") return EVENT_WHEN_KO[t.event];
     return `When ${EVENT_LABEL[t.event].toLowerCase()}`;
   }
-  return describeCron(t.expression);
+  return describeCron(t.expression, lang);
 }
-
-export const ACTION_LABEL: Record<Automation["action"]["type"], string> = {
-  start_session: "Start an agent session",
-  message_pm: "Message the PM",
-  triage: "Triage the issue",
-};
-
-export const OVERLAP_LABEL: Record<OverlapPolicy, string> = {
-  "skip-if-running": "Skip if running",
-  queue: "Queue behind",
-  "run-anyway": "Run anyway",
-};
-
-export const OVERLAP_HELP: Record<OverlapPolicy, string> = {
-  "skip-if-running": "A trigger while matching work runs is recorded as skipped and the PM told.",
-  queue: "The new run waits and starts when the running work finishes.",
-  "run-anyway": "Starts alongside the running work.",
-};
 
 export const SOURCE_LABEL: Record<Automation["source"], string> = {
   builtin: "Built in",
