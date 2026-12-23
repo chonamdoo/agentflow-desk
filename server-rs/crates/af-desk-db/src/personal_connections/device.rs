@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::Value;
 
 pub const QUERY_KIND_CALENDAR_BUSY: &str = "calendar_busy";
 pub const QUERY_KIND_CONTACT_SELECTED: &str = "contact_selected";
