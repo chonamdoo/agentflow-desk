@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::rusqlite::{Connection, params};
+use af_desk_db::write::sha256_lower_hex;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::ServerState;
 use bytes::Bytes;
@@ -44,6 +45,18 @@ async fn send_request(
     path_and_query: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    let (status, raw) = send_as(port, TEST_TOKEN, method, path_and_query, body).await;
+    let json: Value = serde_json::from_str(&raw).expect("parse json response");
+    (status, json)
+}
+
+async fn send_as(
+    port: u16,
+    token: &str,
+    method: Method,
+    path_and_query: &str,
+    body: Option<Value>,
+) -> (StatusCode, String) {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect");
@@ -61,7 +74,7 @@ async fn send_request(
         .method(method)
         .uri(path_and_query)
         .header("host", format!("127.0.0.1:{port}"))
-        .header("authorization", format!("Bearer {TEST_TOKEN}"));
+        .header("authorization", format!("Bearer {token}"));
     if !payload.is_empty() {
         builder = builder.header("content-type", "application/json");
     }
@@ -76,8 +89,7 @@ async fn send_request(
         .await
         .expect("collect body")
         .to_bytes();
-    let json: Value = serde_json::from_slice(&raw).expect("parse json response");
-    (status, json)
+    (status, String::from_utf8_lossy(&raw).into_owned())
 }
 
 fn insert_session(
@@ -669,4 +681,336 @@ async fn usage_breakdown_isolates_shared_task_and_cross_project_runs_and_reads_s
     srv_task.abort();
     state.release_lock();
     let _ = fs::remove_dir_all(&root);
+}
+
+const ALPHA_TOKENS: i64 = 114_000;
+const BRAVO_TOKENS: i64 = 7_000;
+const DAY: &str = "from=2026-12-10&to=2026-12-10";
+const PHONES: [(&str, &str); 2] = [
+    ("cds_2651_public", "pub-alpha"),
+    ("cds_2651_stored", "stored-alpha"),
+];
+
+struct TwoProjects {
+    port: u16,
+    root: PathBuf,
+    state: Arc<ServerState>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl TwoProjects {
+    async fn start(label: &str, alpha_public: &str) -> Self {
+        let root = temp_dir(label);
+        let data_dir = root.join("data");
+        let lock_dir = root.join("lock");
+        let alpha_dir = root.join("repo-alpha");
+        let bravo_dir = root.join("repo-bravo");
+        for dir in [&data_dir, &lock_dir, &alpha_dir, &bravo_dir] {
+            fs::create_dir_all(dir).expect("mkdir");
+        }
+        fs::write(
+            data_dir.join("usage-settings.json"),
+            r#"{"prices":[],"budgets":[],"rateLimitWarnPercent":85,"timezone":"UTC"}"#,
+        )
+        .expect("write usage settings");
+        let projection =
+            Connection::open(data_dir.join("projection.db")).expect("open projection.db");
+        projection
+            .execute_batch(
+                "CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT, kit_json TEXT);
+                 CREATE TABLE runs (project TEXT, run TEXT, origin TEXT, card_state TEXT, desired TEXT, row_json TEXT, PRIMARY KEY (project, run));
+                 CREATE TABLE cards (project TEXT, key TEXT, origin TEXT, title TEXT, provider TEXT, host TEXT, request_id TEXT, run TEXT, card_state TEXT, exec_args_json TEXT, PRIMARY KEY (project, key));
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);",
+            )
+            .expect("create projection.db");
+        for (id, dir) in [(alpha_public, &alpha_dir), ("pub-bravo", &bravo_dir)] {
+            projection
+                .execute(
+                    "INSERT INTO projects (id, path, kit_json) VALUES (?1, ?2, NULL)",
+                    params![id, dir.display().to_string()],
+                )
+                .expect("register project");
+        }
+        drop(projection);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let devices: Vec<Value> = PHONES
+            .iter()
+            .map(|(token, project)| {
+                json!({
+                    "id": format!("dev-{token}"),
+                    "tokenHash": sha256_lower_hex(token.as_bytes()),
+                    "label": format!("Phone {token}"),
+                    "scope": "mobile:standard",
+                    "boundHost": format!("127.0.0.1:{port}"),
+                    "expiresAt": "2099-01-01T00:00:00Z",
+                    "projectIds": [project]
+                })
+            })
+            .collect();
+        fs::write(
+            data_dir.join("remote-access.json"),
+            json!({ "devices": devices }).to_string(),
+        )
+        .expect("write remote-access");
+        let cfg = Config {
+            host: "127.0.0.1".to_string(),
+            port,
+            token: TEST_TOKEN.to_string(),
+            version: "0.9.0-2651".to_string(),
+            host_mode: HostMode::Normal,
+            attach_port: None,
+            headless_host: true,
+            instance_id: format!("inst-2651-{label}"),
+            legacy_upstream: None,
+            shadow_log: None,
+            allowed_origins: Vec::new(),
+            resume_cmd: None,
+            lock_home: lock_dir,
+            data_dir: Some(data_dir),
+            web_dir: None,
+            migrations_dir: Some(migrations_dir()),
+        };
+        let state = Arc::new(
+            ServerState::from_config(cfg, port, None)
+                .await
+                .expect("from_config"),
+        );
+        state
+            .db
+            .as_ref()
+            .expect("db")
+            .with_conn(|conn| {
+                for (id, name, dir) in [
+                    ("stored-alpha", "Alpha", &alpha_dir),
+                    ("stored-bravo", "Bravo", &bravo_dir),
+                ] {
+                    conn.execute(
+                        "INSERT INTO projects (id, kind, name, slug, path, is_git_repo, created_at, updated_at)
+                         VALUES (?1, 'local', ?2, ?1, ?3, 1, '2026-12-10T08:00:00Z', '2026-12-10T08:00:00Z')",
+                        params![id, name, dir.display().to_string()],
+                    )?;
+                }
+                for (session_id, project_id, provider, model, input_tokens) in [
+                    ("s-alpha", "stored-alpha", "codex", "gpt-5.4", 110_000),
+                    (
+                        "s-alpha-local",
+                        "stored-alpha",
+                        "never-seen-provider",
+                        "local-model",
+                        4_000,
+                    ),
+                    ("s-bravo", "stored-bravo", "codex", "gpt-5.4", BRAVO_TOKENS),
+                ] {
+                    insert_session(conn, session_id, project_id, "done", None, None);
+                    insert_usage_turn(
+                        conn,
+                        &TurnSeed {
+                            session_id,
+                            turn_id: "t-1",
+                            project_id,
+                            provider,
+                            model,
+                            input_tokens,
+                            output_tokens: 0,
+                            ts: "2026-12-10T10:00:00Z",
+                        },
+                    );
+                }
+                Ok(())
+            })
+            .expect("seed desk db");
+        let signals = af_desk_server::server::ShutdownSignals::register().expect("signals");
+        let srv_state = Arc::clone(&state);
+        let server = tokio::spawn(async move {
+            let _ = af_desk_server::server::serve_with_signals(listener, srv_state, signals).await;
+        });
+        Self {
+            port,
+            root,
+            state,
+            server,
+        }
+    }
+
+    async fn report(&self, token: &str, filter: &str) -> Value {
+        let path = format!("/api/usage/report?{DAY}{filter}");
+        let (status, raw) = send_as(self.port, token, Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {raw}");
+        serde_json::from_str(&raw).expect("parse report")
+    }
+
+    async fn reads(&self, token: &str, project: &str) -> Vec<(String, StatusCode, String)> {
+        let mut answers = Vec::new();
+        for (method, path, body) in [
+            (Method::GET, format!("/api/usage/projects/{project}"), None),
+            (
+                Method::GET,
+                format!("/api/usage/report?{DAY}&projectId={project}"),
+                None,
+            ),
+            (
+                Method::GET,
+                format!("/api/usage/breakdown?{DAY}&groupBy=project&projectId={project}"),
+                None,
+            ),
+            (
+                Method::POST,
+                "/api/usage/breakdown".to_string(),
+                Some(json!({
+                    "groupBy": "project",
+                    "from": "2026-12-10",
+                    "to": "2026-12-10",
+                    "projectId": project
+                })),
+            ),
+            (
+                Method::GET,
+                format!("/api/usage/export.csv?{DAY}&projectId={project}"),
+                None,
+            ),
+        ] {
+            let context = format!("{token} {method} {path} {project}");
+            let (status, raw) = send_as(self.port, token, method, &path, body).await;
+            answers.push((context, status, raw));
+        }
+        answers
+    }
+
+    fn stop(self) {
+        self.server.abort();
+        self.state.release_lock();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn tokens_in(raw: &str) -> i64 {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(answer) => answer["totals"]["totalTokens"].as_i64().unwrap_or(0),
+        Err(_) => raw
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split(',').nth(7)?.parse::<i64>().ok())
+            .sum(),
+    }
+}
+
+fn texts<'a>(rows: &'a Value, field: &str) -> Vec<&'a str> {
+    let mut found: Vec<&str> = rows
+        .as_array()
+        .expect("rows")
+        .iter()
+        .filter_map(|row| row[field].as_str())
+        .collect();
+    found.sort_unstable();
+    found
+}
+
+#[tokio::test]
+async fn usage_of_one_project_is_the_same_by_its_registered_and_its_stored_id() {
+    let fx = TwoProjects::start("one-project", "pub-alpha").await;
+    for token in [TEST_TOKEN, PHONES[0].0, PHONES[1].0] {
+        for project in ["pub-alpha", "stored-alpha"] {
+            for (context, status, raw) in fx.reads(token, project).await {
+                assert_eq!(status, StatusCode::OK, "{context}: {raw}");
+                assert_eq!(tokens_in(&raw), ALPHA_TOKENS, "{context}: {raw}");
+                if let Ok(answer) = serde_json::from_str::<Value>(&raw) {
+                    assert_eq!(answer["totals"]["unpricedTurns"], 1, "{context}: {raw}");
+                }
+                assert!(!raw.contains("bravo"), "{context}: {raw}");
+            }
+        }
+    }
+    fx.stop();
+}
+
+#[tokio::test]
+async fn a_phone_limited_to_one_project_reads_no_usage_of_another_by_either_id() {
+    let fx = TwoProjects::start("limited-phone", "pub-alpha").await;
+    for project in ["pub-bravo", "stored-bravo"] {
+        for (context, status, raw) in fx.reads(TEST_TOKEN, project).await {
+            assert_eq!(status, StatusCode::OK, "{context}: {raw}");
+            assert_eq!(tokens_in(&raw), BRAVO_TOKENS, "{context}: {raw}");
+        }
+        for (token, _) in PHONES {
+            let expected_statuses = [
+                StatusCode::NOT_FOUND,
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::NOT_FOUND,
+                StatusCode::OK,
+            ];
+            let answers = fx.reads(token, project).await;
+            assert_eq!(answers.len(), expected_statuses.len());
+            for ((context, status, raw), expected) in answers.into_iter().zip(expected_statuses) {
+                assert_eq!(status, expected, "{context}: {raw}");
+                assert_eq!(tokens_in(&raw), 0, "{context}: {raw}");
+                assert!(
+                    !raw.replace(project, "").to_lowercase().contains("bravo"),
+                    "{context}: {raw}"
+                );
+            }
+        }
+    }
+    for (token, _) in PHONES {
+        let report = fx.report(token, "").await;
+        assert_eq!(report["totals"]["totalTokens"], ALPHA_TOKENS, "{report}");
+        assert_eq!(texts(&report["byProject"], "key"), ["pub-alpha"]);
+        assert!(!report.to_string().to_lowercase().contains("bravo"));
+    }
+    fx.stop();
+}
+
+#[tokio::test]
+async fn a_usage_report_names_each_project_by_its_registered_id() {
+    let fx = TwoProjects::start("report-ids", "pub-alpha").await;
+    let report = fx.report(TEST_TOKEN, "").await;
+    let registered = ["pub-alpha", "pub-bravo"];
+    assert_eq!(texts(&report["byProject"], "key"), registered, "{report}");
+    assert_eq!(texts(&report["byProject"], "label"), ["Alpha", "Bravo"]);
+    assert_eq!(texts(&report["series"]["project"], "key"), registered);
+    assert_eq!(
+        texts(&report["topSessions"], "projectId"),
+        ["pub-alpha", "pub-alpha", "pub-bravo"]
+    );
+    for bucket in report["byProject"].as_array().expect("byProject") {
+        let key = bucket["key"].as_str().expect("key");
+        let picked = fx.report(TEST_TOKEN, &format!("&projectId={key}")).await;
+        assert_eq!(picked["totals"], bucket["totals"], "{key}: {picked}");
+        assert_eq!(picked["query"]["projectId"], key, "{picked}");
+    }
+    let (status, breakdown) = send_request(
+        fx.port,
+        Method::GET,
+        &format!("/api/usage/breakdown?{DAY}&groupBy=project"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{breakdown}");
+    assert_eq!(texts(&breakdown["buckets"], "key"), registered);
+    fx.stop();
+}
+
+#[tokio::test]
+async fn an_ambiguous_registration_keeps_the_whole_report_and_refuses_one_project() {
+    let fx = TwoProjects::start("ambiguous", "stored-bravo").await;
+    let report = fx.report(TEST_TOKEN, "").await;
+    assert_eq!(
+        report["totals"]["totalTokens"],
+        ALPHA_TOKENS + BRAVO_TOKENS,
+        "{report}"
+    );
+    assert_eq!(
+        texts(&report["byProject"], "key"),
+        ["stored-alpha", "stored-bravo"],
+        "{report}"
+    );
+    for (context, status, raw) in fx.reads(TEST_TOKEN, "stored-bravo").await {
+        assert_eq!(status, StatusCode::CONFLICT, "{context}: {raw}");
+        assert!(raw.contains("ambiguous_project"), "{context}: {raw}");
+    }
+    fx.stop();
 }
