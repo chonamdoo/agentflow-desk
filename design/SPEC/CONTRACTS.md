@@ -722,6 +722,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **개인 OAuth 복귀(#2031).** 로컬 설치 소유자가 개인 연결 로그인을 시작한 동안에만 별도 `127.0.0.1:0` 수신기를 연다. 서버가 정한 포트와 경로에 도착한 GET에서 정확한 Host, 단 하나의 상태값과 코드, 유효 기한을 확인한다. Host와 상태값을 모두 확인한 오류·취소, 기한 만료, 첫 유효 응답 뒤에만 닫는다. 잘못된 오류·취소는 거절하고 계속 기다린다. 쿠키, 설치 토큰, API, 정적 파일은 제공하지 않는다. 코드를 화면·로그·URL 재전송에 남기지 않는다. 기존 Desk 리스너와 원격 세션에는 인증 예외를 추가하지 않는다. 복귀 수신만으로 계정을 연결하지 않는다.
 - **개인 계정(#1999).** §26.10의 기기 조회는 연결된 소유자와 `mobile:standard`의 명시적 동의 범위로 제한한다. 이 절의 기존 거절 경로와 설치 토큰 경계를 유지한다. 모바일과 원격 브라우저에는 인증 화면의 제어권을 넘기지 않는다.
 - **일반 세션 워크트리 수동 삭제(#2324).** `GET /api/sessions/:id/worktree-removal`과 `POST /api/sessions/:id/worktree-removal`은 소유자(`desktop_owner` 또는 `ssh_attach`, §49.5)만 호출할 수 있다. 모바일·봇·세션 주체는 `403 owner_required`로 거절한다.
+- `/ws/pty`는 모바일 세션(`mobile:standard`·`mobile:readonly`, 프로젝트 제한 여부와 무관)이 열 수 없다. 서버는 연결을 올리기 전에 `403 forbidden`으로 거절하고 셸을 시작하지 않는다. 소유자 연결과 SSH 연결의 권한은 바꾸지 않는다.
 
 - **웹 UI 기동별 `<secret>.localhost:<port>` 호스트 격리 (`local`).** TCP 리스너는 `127.0.0.1:<port>` 바인딩을 유지하되, 서버는 기동마다 CSPRNG로 추측 불가능한 `<secret>.localhost` 서브도메인(`AuthConfig::ui_host`, 준비 JSON의 `uiHost`/`uiUrl`)을 생성하고 와일드카드 `*.localhost`가 아닌 해당 기동의 `<secret>.localhost:<port>`만 `Host`·`Origin` 허용 목록에 추가한다. 호스트 전용 `codeden_token_<port>` 쿠키(`Path=/; HttpOnly; SameSite=Strict`, `Domain=` 미지정)는 요청 `Host`가 활성 `<secret>.localhost:<port>`일 때만 발급·수락한다. 브라우저가 `127.0.0.1:<port>`·`localhost:<port>`·`[::1]:<port>`로 유효한 `/?token=<설치 토큰>`에 진입하면 쿠키를 발급하지 않고 `http://<secret>.localhost:<port>/...`로 `302 Found` 리다이렉트하며, `127.0.0.1`·`localhost`·`[::1]`에서 제시된 `codeden_token_<port>` 쿠키는 무시·거절(`401`)해 같은 호스트의 다른 로컬 포트(`127.0.0.1:<other_port>`)로 쿠키가 새지 않게 막는다. UI·로컬 HTTP 응답에는 `Referrer-Policy: no-referrer`를 붙여 교차 출처 링크로 `<secret>`이 `Referer`에 새지 않게 한다. `Authorization: Bearer` 클라이언트(GPUI·모바일·CLI·MCP)와 `ssh-attach`(`codeden_attach_<port>`)는 그대로 유지된다.
 
@@ -1203,7 +1204,7 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
 ```
 
 - **`cards[]`.** origin마다 가장 최근 요청으로 §8을 계산한 것에, **origin 없이 시작한 run**(터미널에서 `af start`만 친 것)을 `key: "run:<run>"`, `origin: null`로 더한다. 터미널에서 시작한 일도 앱에 카드로 보인다(§7.5의 P2).
-- **`actions[]`.** 기준 코드가 이미 계산하는 다음 명령(`af:af-cli/src/project.rs`의 `next_command`와 승인 명령)과 열린 결정·spec 항목에서 만든다. `argv`는 **그대로 `af`에 넘기면 되는** 인자다(`--worktree` 포함). 앱의 승인·결정·spec 버튼은 이 `argv`를 그대로 부르고, 사람은 터미널에서 그대로 친다(§7.5의 P6). 범위 안에서 부른 `af status --board`에는 빈 배열이다(워커는 승인 토큰을 받지 못한다, §5.3). 서버(`POST /api/af/act`)는 실행 직전 신뢰된 최신 보드의 `actions[]`에서 프로젝트·run·동작(`op`·`index`·`action_key`)·선택지(`choice`/`choice_key` 또는 `input: "text"`의 `text`)·소유자 권한을 재검증하고, 유일하게 일치한 원본 `argv`만 허용된 고정 `af`로 `AF_HUMAN_SURFACE=1`(`human: true`)을 붙여 실행한다. 임의 사용자 입력 명령·`body.argv` 전달·셸 호출·미지원 `af act` 합성은 금지한다. 불일치·철회·모호·비허용 선택지 형식(예: `--if-unanswered` 없는 선택지)·stale 상태에서는 `403`/`409`로 거절하며 CLI 호출은 `0`건이어야 한다.
+- **`actions[]`.** 기준 코드가 이미 계산하는 다음 명령(`af:af-cli/src/project.rs`의 `next_command`와 승인 명령)과 열린 결정·spec 항목에서 만든다. `argv`는 **그대로 `af`에 넘기면 되는** 인자다(`--worktree` 포함). 앱의 승인·결정·spec 버튼은 이 `argv`를 그대로 부르고, 사람은 터미널에서 그대로 친다(§7.5의 P6). 범위 안에서 부른 `af status --board`에는 빈 배열이다(워커는 승인 토큰을 받지 못한다, §5.3). 서버(`POST /api/af/act`)는 실행 직전 신뢰된 최신 보드의 `actions[]`에서 프로젝트·run·동작(`op`·`index`·`action_key`)·선택지(`choice`/`choice_key` 또는 `input: "text"`의 `text`)·권한을 재검증하고, 유일하게 일치한 원본 `argv`만 허용된 고정 `af`로 `AF_HUMAN_SURFACE=1`(`human: true`)을 붙여 실행한다. 임의 사용자 입력 명령·`body.argv` 전달·셸 호출·미지원 `af act` 합성은 금지한다. 소유자 연결과 표준 휴대폰(`mobile:standard`)이 부를 수 있다. 프로젝트가 제한된 휴대폰은 허용된 프로젝트에만 답한다. 보기 전용 휴대폰(`mobile:readonly`)과 다른 연결은 `403`으로 거절한다. 불일치·철회·모호·비허용 선택지 형식(예: `--if-unanswered` 없는 선택지)·stale 상태에서는 `403`/`409`로 거절하며 CLI 호출은 `0`건이어야 한다.
 - **`review`(`afdesk/6`).** 전부 그 run의 원장과, 원장의 `bundle.pinned`가 `digest`로 고정한 프로필 사본(§4.5)에서 계산한다. 체크아웃의 설정 파일이나 호스트의 구독 판정에서 읽지 않는다. 화면의 "이 run에 쓰인 리뷰어"는 이 필드만 읽는다.
   - `floor`: genesis에 고정된 `review_floor`(없으면 `"cross_provider"`, §15.2). `required`: 필요한 승인 수(§15.2). `max_parallel`: 고정된 프로필 사본의 `review.max_parallel`(없으면 1).
   - `slots`: 가장 최근에 채택된 리뷰의 슬롯을 슬롯 번호 순으로. `reviewer`·`verdict`·`seq`는 `evidence.review`에서, `model_requested`·`model_observed`·`effort`는 같은 슬롯의 `cost.call{kind: reviewer}`에서 온다. 채택된 리뷰가 없으면 빈 배열이다.
@@ -4228,6 +4229,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
+
+### 2026-12-23 · #2715 휴대폰에서도 `af` 승인·결정에 답하기
+
+`§19`의 `POST /api/af/act`를 표준 휴대폰(`mobile:standard`)에도 열었다. 프로젝트가 제한된 휴대폰은 허용된 프로젝트에만 답한다. 실행 직전의 보드 대조, `body.argv` 금지, 보기 전용 거절은 그대로다. 소유자가 2026-12-23에 정했다: "병렬도 왜 맥에서만 승인야 폰 사용자는?"
 
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
 

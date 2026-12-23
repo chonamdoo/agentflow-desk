@@ -345,6 +345,20 @@ test("every refused bot action locks the page with a Korean reason", async ({
           await expect(page.getByTestId("routine-save-btn")).toHaveCount(0);
         },
       ],
+      [
+        "POST /api/schedules/parse",
+        async () => {
+          await page.getByTestId("routine-create-btn").click();
+          await page.getByTestId("routine-say-input").fill("매일 9시 점검");
+          await page.getByTestId("routine-say-fill").click();
+        },
+        async () => {
+          await expect(page.getByTestId("routine-say-error")).toHaveText(CHANGE_REASON);
+          await expect(page.getByTestId("routine-say-input")).toBeDisabled();
+          await page.getByRole("button", { name: "취소", exact: true }).click();
+          await expect(page.getByTestId("routine-save-btn")).toHaveCount(0);
+        },
+      ],
     ];
     for (const [expected, act, closeForm] of actions) {
       await device.open("idle");
