@@ -212,13 +212,21 @@
 | Web (공급자 계정·CLI 탭) | `testid:provider-tab-accounts`, `testid:provider-tab-cli-updates`, `testid:accounts-project-select`, `testid:change-project-default-account-btn`, `testid:connection-troubleshoot-btn`, `testid:mobile-account-switch-toggle`, `testid:detail-set-project-default-btn`, `testid:detail-rename-alias-btn`, `testid:rename-alias-save-btn`, `testid:detail-individual-logout-btn`, `testid:detail-disconnect-account-btn`, `testid:confirm-impact-action-btn` | `/settings/providers` 로컬 소유자 세션 (`provider-accounts.tsx`) | `testid:provider-tab-accounts`와 `testid:provider-tab-cli-updates`로 계정·CLI 업데이트 탭을 전환한다. 프로젝트 선택(`testid:accounts-project-select`) 후 `testid:change-project-default-account-btn` 또는 계정 상세의 `testid:detail-set-project-default-btn`으로 기본 계정을 지정하고, `testid:connection-troubleshoot-btn`과 `testid:mobile-account-switch-toggle`로 연결 점검 및 모바일 전환 허용을 조작한다. 상세 패널에서 `testid:detail-rename-alias-btn`→`testid:rename-alias-save-btn`으로 별칭을 저장하고, `testid:detail-individual-logout-btn`·`testid:detail-disconnect-account-btn` 클릭 시 영향 확인창의 `testid:confirm-impact-action-btn`으로 실행을 확정한다. |
 | Web (호스트 재연결 확인) | `testid:host-reconnect-recheck-btn` | 인증 만료·호스트 미연결 화면 (`unauthorized.tsx`) | `testid:host-reconnect-recheck-btn` 클릭 시 현재 호스트 연결과 인증 상태를 다시 조회한다. |
 
-### 6.4 휴대폰에 한 번만 물어보기 (Device Query, #2849)
+### 6.4 페어링 기기 조회 지원 확인 (Device Query Discovery, #2371)
+
+설정 연결 화면(`/settings/connections`)에서 페어링된 `mobile:standard` 기기·봇 ID·대화 ID별 조회 지원 종류와 현재 허용·사용 가능 종류를 읽기 전용으로 확인하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web | `testid:device-discovery-select`, `testid:device-discovery-bot-id`, `testid:device-discovery-conversation-id`, `testid:device-discovery-check`, `testid:device-discovery-result`, `testid:device-discovery-supported`, `testid:device-discovery-allowed`, `testid:device-discovery-available`, `testid:device-discovery-error` | 로컬 소유자 세션(`!remote`), `personal_assist.device_query` 활성, `mobile:standard` 페어링 기기 1대 이상, 기기 로그아웃 요청 미진행 (`device-query-support.tsx`) | `testid:device-discovery-select`로 기기를 선택하고 `testid:device-discovery-bot-id`·`testid:device-discovery-conversation-id`를 입력한다(세 값 중 하나라도 비거나 조회 중이면 `testid:device-discovery-check` 비활성). 입력값을 바꾸면 이전 결과·오류를 즉시 비우고 이전 요청 응답을 버린다. `testid:device-discovery-check` 클릭 시 `POST /api/personal-connections/device/discovery` 조회 결과를 `testid:device-discovery-result`(온라인/오프라인·기기 ID, `testid:device-discovery-supported`, `testid:device-discovery-allowed`, `testid:device-discovery-available`)에 표시하고 실패 시 `testid:device-discovery-error`(`role="alert"`)를 표시한다. |
+
+### 6.5 휴대폰에 한 번만 물어보기 (Device Query, #2849)
 
 채널 화면(`/channels`)의 연결 관리 탭에서 페어링된 `mobile:standard` 휴대폰에 오늘과 내일의 바쁜 시간 또는 고른 연락처 한 건을 한 번 묻는 여정입니다.
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
-| Web | `testid:device-ask`, `testid:device-ask-phone`, `testid:device-ask-bot`, `testid:device-ask-prepare` | 로컬 소유자 세션(`!remote`). 휴대폰이 없으면 연결 화면으로 가는 단추만 보인다 (`device-ask.tsx`) | 휴대폰과 봇을 고르고 질문마다 `켜기`를 누르면 `PUT /api/personal-connections/device-permission`으로 저장한다. 휴대폰이 준비되기 전에는 `testid:device-ask-prepare` 안내만 보이고 `물어보기`는 보이지 않는다. 준비되면 `물어보기`가 `POST /api/personal-connections/device/query`를 한 번 보낸다. 답은 화면에만 보이고 휴대폰·봇을 바꾸거나 `지우기`를 누르면 사라진다. 거절·시간 초과·꺼짐은 서로 다른 글로 보인다. |
+| Web | `testid:device-ask`, `testid:device-ask-phone`, `testid:device-ask-bot`, `testid:device-ask-prepare` | 로컬 소유자 세션(`!remote`). 서버가 `personal_assist.device_query` 표지를 알려 줄 때만 보인다. 표지가 꺼져 있으면 질문마다 `켜기`만 보이고 조회 경로를 부르지 않는다. 휴대폰이 없으면 연결 화면으로 가는 단추만 보인다 (`device-ask.tsx`) | 휴대폰과 봇을 고르고 질문마다 `켜기`를 누르면 `PUT /api/personal-connections/device-permission`으로 저장한다. 휴대폰이 준비되기 전에는 `testid:device-ask-prepare` 안내만 보이고 `물어보기`는 보이지 않는다. 준비되면 `물어보기`가 `POST /api/personal-connections/device/query`를 한 번 보낸다. 답은 화면에만 보이고 휴대폰·봇을 바꾸거나 `지우기`를 누르면 사라진다. 거절·시간 초과·꺼짐은 서로 다른 글로 보인다. |
 
 ---
 
@@ -426,7 +434,7 @@
 | 작업판 취소 요청 배너 | `testid:af-request-banner-retry`, `testid:af-request-banner-reread` | 배너 제목이 "이번 요청 거절됨" 또는 "접수 여부 미확인"일 때만 표시. 연결 끊김, 같은 대상 취소 처리 중, 변경 잠금이면 비활성 | "같은 대상으로 다시 누르기"는 같은 대상에 취소를 다시 보내고 배너가 "요청 중"으로 바뀐다. "보드 다시 읽기"는 토스트 없이 작업판 스냅샷을 다시 읽는다. |
 | 작업판 보장 한계 안내 | `testid:af-best-effort-dismiss` | 보장 한계 환경에서 시작 요청이 처음 받아들여졌거나 취소 요청이 종료 코드 0·4를 받았을 때만 표시 | 닫기 버튼을 누른다. 안내가 사라진다. |
 | 작업판 카드 PR 만들기 | `testid:af-action-publish` | 실행 완료 확인, 상태 READY_TO_MERGE. 변경 잠금이나 처리 중이면 비활성 | "PR 만들기"를 누른다. "PR 작성을 요청했습니다." 토스트가 뜬다. |
-| 작업판 카드 머지 | `testid:af-action-merge` | 실행 완료 확인, 상태 PR_OPEN, PR 미머지, 커밋 값 있음. 변경 잠금이나 처리 중이면 비활성 | "머지"를 누른다. 기대 커밋 값과 함께 요청이 나가고 "머지를 요청했습니다." 토스트가 뜬다. |
+| 작업판 카드 머지 | `testid:af-action-merge` | 실행 완료 확인, 상태 PR_OPEN, PR 미머지, 커밋 값 있음. 변경 잠금이나 처리 중이면 비활성 | "머지"를 누른다. 기대 커밋 값과 함께 요청이 나가고 "머지를 요청했습니다." 토스트가 뜬다. 병합 결과를 확인하지 못하면(종료 코드 4) "병합됐는지 확인하지 못했어요" 토스트가 뜬다. |
 | 작업판 카드 PR 표시 | `testid:af-card-pr-link` | 실행 완료 확인, 상태 PR_OPEN 또는 MERGED, PR 정보 있음 | 누르지 않고 표시만 확인한다. "PR" 또는 "PR 머지됨"과 커밋 앞 7자리가 보인다. 주소가 http나 https로 시작할 때만 새 탭 링크다. |
 | 작업판 카드 정리 다시 하기 | `testid:af-action-reconcile` | 실행 번호 있음, 또는 요청 번호와 정리 대기 항목 있음. 변경 잠금이나 처리 중이면 비활성 | "정리 다시 하기"를 누른다. 실행이 있으면 정리 요청, 없으면 요청 번호로 취소 요청이 나가고 "정리 다시 하기를 요청했습니다." 토스트가 뜬다. |
 | 작업판 카드 여기에 연결 | `testid:af-action-claim` | 출처가 카드 출처. 변경 잠금이나 처리 중이면 비활성 | "여기에 연결"을 누른다. "작업을 이 호스트에 연결했습니다." 토스트가 뜬다. |
@@ -440,7 +448,7 @@
 | 앱 상단 미등록 저장소 배너 | `testid:af-unregistered-scope-register` | 미등록 저장소에 살아 있는 범위가 있을 때 배너 표시. 경로 있는 항목에만 표시, 그 경로 등록 중 비활성 | 테스트용 경로의 "등록"을 누른다. "저장소가 등록되었습니다." 또는 "저장소 등록 실패" 토스트가 뜬다. |
 | 이슈 시작 창 모델·권한 | `testid:issue-start-model`, `testid:issue-start-permission` | 모델 목록은 쓸 수 있는 프로바이더가 있을 때만, 없으면 "No provider ready" 글자. 고른 프로바이더가 읽기 전용을 지원하지 않으면 권한 목록에서 읽기 전용 제외 | 모델과 권한을 고른다. 고른 값이 목록에 보인다. |
 | 이슈 시작 창 시작 | `testid:issue-start-confirm` | 충돌 카드 표시, 프로바이더 없음, 요청 중이면 비활성 | "Start session"을 누른다. 요청 중 "Starting…"으로 바뀐다. 세션 번호를 받으면 창이 닫히고 세션 화면으로 이동, 건너뜀이면 창만 닫힘, 충돌이면 충돌 카드, 실패면 "Couldn't start the session" 토스트가 보인다. |
-| 사이드바 대화 삭제 | `testid:confirm-task-delete-btn` | 테스트 대화 줄 휴지통으로 "대화 삭제" 창 열림. 삭제 처리 중 "삭제"와 "취소" 비활성, 창 닫기 불가 | 창 문구를 확인하고 "삭제"를 누른다. 매니저 대화는 기록 비움 문구와 "새 대화가 시작되었습니다", 그 밖은 대화만 삭제 문구와 "대화가 삭제되었습니다" 토스트가 뜨고 창이 닫힌다. 진행 중 대화나 대기 요청이면 "대화를 새로 시작할 수 없습니다", 그 밖 실패는 "대화를 삭제하지 못했습니다" 토스트가 뜬다. |
+| 사이드바 대화 보관 | `testid:confirm-task-delete-btn` | 테스트 대화 줄 보관함 아이콘으로 "대화 보관" 창 열림. 보관 처리 중 "보관하기"와 "취소" 비활성, 창 닫기 불가 | 창 문구를 확인하고 "보관하기"를 누른다. "대화를 보관했어요" 토스트가 뜨고 창이 닫힌다. 토스트의 "보관함 열기"를 누르면 프로젝트의 보관됨 목록이 열리고 `Unarchive`로 되돌릴 수 있다. 실패하면 "대화를 보관하지 못했어요" 토스트가 뜬다. |
 | 봇 검사 패널 내장 브라우저 | `testid:settings-browser-read-toggle`, `testid:settings-browser-interact-toggle` | 테스트 봇 선택. 전체 봇 멈춤, 보기 전용, 시작 확인 중, 그 봇 권한 저장 중이면 비활성. "페이지 조작 (매번 확인)"은 "내장 브라우저"가 꺼져 있으면 비활성 | 토글을 누른다. 켜짐과 꺼짐이 바로 바뀌고, "내장 브라우저"를 끄면 페이지 조작도 꺼진다. 저장이 거부되면 원래 표시로 돌아가고 오류 문구가 보인다. |
 | 작업 보드 패널 바닥 (컴포넌트 단독) | `testid:work-board-load-more` | 컴포넌트 단독 렌더링에서만 확인 가능. 제품 화면에는 `onLoadMore`를 넘기는 호출처가 없어 실제 앱 조작으로 도달할 수 없음. `nextCursor`와 `onLoadMore`가 모두 주어질 때만 표시. 비활성 조건 없음 | "Show more"를 누른다. `onLoadMore` 처리기가 `nextCursor` 값으로 호출된다. |
 | 설정 AgentFlow 상태 뿌리 | `testid:af-state-root` | 읽기 전용 표시 칸 | 입력하지 않고 값만 확인한다. 상태 뿌리나 호스트 상태 뿌리 경로가 보이고, 둘 다 없으면 "설정되지 않음"이 보인다. |
@@ -529,7 +537,7 @@
 | 브라우저 화면 캡처 | `testid:bot-browser-screenshot-trigger`, `testid:bot-browser-screenshot-lightbox`, `testid:bot-browser-lightbox-close-btn` | 테스트 페이지 캡처가 있는 봇 대화 | 캡처 이미지를 누른다. 크게 보기 창이 열린다. 창은 표시 영역이라 누르지 않는다. "닫기"나 창 안 Escape 키로 닫힌다. |
 | 브라우저 조작 승인 | `testid:bot-browser-approve-btn` | 테스트 페이지 클릭·입력 승인 카드 | "승인"을 누른다. 카드 식별 정보가 모두 있을 때만 승인 요청을 보낸다. 카드는 바로 사라지지 않는다. 전체 봇 멈춤·시작 확인 중·처리 중이면 비활성이다. |
 | 브라우저 거절과 보류 | `testid:bot-browser-reject-btn`, `testid:bot-browser-later-btn` | 테스트 페이지 클릭·입력 승인 카드 | "거절"을 누른다. 카드가 바로 사라지고, 카드 식별 정보가 모두 있을 때만 거절 요청을 보낸다. "나중에"는 요청 없이 카드만 숨긴다. 처리 중이면 둘 다 비활성이다. |
-| 보안 확인 멈춤 | `testid:bot-browser-wall-finish-btn`, `testid:bot-browser-wall-later-btn` | 테스트 페이지 보안 확인·로그인 화면으로 멈춘 카드 | "작업 끝내기"는 끝내기, "나중에"는 중단을 요청한다. 성공하면 카드가 사라지고 작업 공간을 다시 불러온다. 실패하면 카드가 남고 설정 탭 내장 브라우저 영역에 오류가 나온다. 처리 중이면 비활성이다. |
+| 보안 확인 멈춤 | `testid:bot-browser-wall-finish-btn`, `testid:bot-browser-wall-abort-btn`, `testid:bot-browser-wall-later-btn`, `testid:bot-browser-wall-later-note` | 테스트 페이지 보안 확인·로그인 화면으로 멈춘 카드 | "작업 끝내기"는 끝내기, "그만두기"는 중단을 요청한다. 성공하면 카드가 사라지고 작업 공간을 다시 불러온다. 실패하면 카드가 남고 카드 안에 오류가 나온다. "나중에"는 요청 없이 카드를 한 줄로 접고, 그 줄을 누르면 다시 펼친다. 새로 고쳐도 봇이 기다리는 동안 카드가 다시 나온다. 처리 중이면 단추가 비활성이다. |
 | 그룹 대화 보내기 | `testid:room-composer-input`, `testid:room-composer-submit-btn` | 테스트 봇만 있는 격리 그룹 대화, 연결됨 | 테스트 문장을 넣고 Shift 없이 Enter를 누른다. 메시지를 보낸다. 한글 조합 중 Enter는 보내지 않는다. 실패하면 입력창 아래 오류가 나온다. 글·첨부 없음, 연결 끊김, 전체 봇 멈춤, 보기 전용, 방 중단·보관이면 보내기가 비활성이다. 예산·반복 멈춤 방은 다른 버튼이 대신 나온다. |
 | 그룹 대화 입력 잠김 | `testid:room-composer-form` | 전송 중, 재시도 대기, 전체 봇 멈춤, 보기 전용 연결 중 하나 | 폼 위로 테스트 파일을 끌어 놓는다. 놓기가 막히고 입력창이 비활성이다. 폼은 묶음 영역이라 직접 누르지 않는다. |
 | 그룹 대화 멈추기 | `testid:room-composer-stop-btn` | 봇이 답하는 중, 입력창·첨부 비어 있음 | 보내기 자리의 멈춤 버튼을 누른다. 현재 대화 차례를 멈추는 요청을 보낸다. 보기 전용 연결이면 비활성이다. |
@@ -580,6 +588,8 @@
 | 설정 "네트워크 접근" 섹션 | `testid:network-password-input` | 이 컴퓨터에서 연 설정. 원격 기기에서는 칸 없음 | 시험 값을 넣는다. 규칙에 어긋나면 아래 문구가 붉은 경고로 바뀌고 제출 버튼이 비활성이 된다. 비밀번호가 이미 있으면 변경 시 모든 휴대폰과 태블릿이 로그아웃된다는 안내가 보인다. |
 | 설정 "네트워크 접근" 섹션 | `testid:network-toggle` | 이 컴퓨터, 비밀번호 설정됨. 원격 기기, 비밀번호 없음, 전환 요청 중이면 비활성 | "네트워크 접근 허용"을 켜거나 끈다. 결과가 알림으로 뜬다. 켜면 다른 기기 접속 허용을 요청하므로 확인 뒤 다시 끈다. |
 | 설정 모바일 페어링 섹션 | `testid:tailscale-copy-uri`, `testid:tailscale-copy-deeplink` | 이 컴퓨터, 서버 기능 켜짐, 모바일 인그레스 스위치 켬, "페어링 QR 생성"으로 카드 표시. 모바일 링크 복사는 앱 링크가 있을 때만 | "URI 복사"나 "모바일 링크 복사"를 누른다. 클립보드에 넣고 성공 알림을 띄운다. 실패하면 실패 알림이 뜬다. 복사한 값은 공유하지 않는다. |
+| 설정 모바일 페어링 섹션 | `testid:tailscale-recheck` | 이 컴퓨터, 서버 기능 켜짐. 확인하는 동안 비활성 | "다시 확인"을 누른다. Tailscale 상태와 VPN 상태를 다시 읽어 화면을 바꾼다. |
+| 설정 모바일 페어링 섹션 | `testid:tailscale-pairing-expired` | 서버가 준 `expiresAt`이 지남 | QR과 주소가 사라지고 "이 QR 코드는 이제 쓸 수 없어요."가 보인다. "새로 만들기"를 누르면 새 QR이 나온다. |
 | 설정 모바일 페어링 섹션 | `testid:tailscale-dismiss-pairing` | 페어링 카드 표시 | "숨기기"를 누른다. 페어링 카드가 사라진다. 인그레스 스위치를 꺼도 카드가 사라진다. |
 | 설정 "HTTP 엔드포인트 허용 호스트" 섹션 | `testid:http-endpoint-host-input`, `testid:http-endpoint-host-add` | 저장 중이면 "추가" 비활성 | 틀린 형식이나 이미 있는 호스트로 "추가"를 누르면 오류 문구가 뜬다. 칸을 고치면 사라진다. 시험용 호스트를 추가하면 저장을 요청한다. 성공하면 칸이 비고 호스트 칩이 생긴다. |
 | 설정 "연결 계정" 섹션, 계정 관리 행 | `testid:add-provider-account-btn` | 연결 계정 섹션 열림 | "계정 추가"를 누른다. "계정 추가" 창이 열리고 "서비스" 선택 칸이 보인다. 실제 계정 로그인은 진행하지 않는다. |
@@ -601,7 +611,7 @@
 | 상태 바 확인 링크 | `testid:statusbar-needs-you` | 상태 바 표시 중이면 항상 있다. | "확인 N"을 누른다. 받은편지함으로 이동한다. 개수가 0이면 흐린 색이다. |
 | 상태 바 전체 작업 멈춤 메뉴 | `testid:statusbar-stop-trigger` | 범위는 등록된 모든 저장소의 자동 작업이다. 요청 처리 중에는 버튼이 비활성이다. | 오른쪽 끝 일시정지 아이콘을 누른다. 실행과 잠금이 없으면 "Nothing running to stop" 안내만 있다. 실행 중이면 "Pause new work only"와 "Stop active runs too"가 있다. 잠금 중이면 "Resume all work"가 있고, 멈춤 잠금이면 "Stop active runs too"도 있다. 자동 작업 상태가 없으면 세션 수 안내만 있다. "Stop active runs too"는 확인 창을 먼저 띄우고 "닫기"는 요청하지 않는다. |
 | 호스트 연결 다시 확인 | `testid:host-disconnect-retry` | "연결 끊김 — 시각 기준" 배너가 보일 때만 나온다. | "다시 확인"을 누른다. 확인이 끝날 때까지 아이콘이 돌고 버튼이 비활성이다. |
-| 호스트 재개 | `testid:host-mode-resume-button` | 재부팅 뒤 멈춤 배너에서 서버가 재개 가능을 알릴 때만 나온다. 재개 전에는 새 작업과 자동 실행이 막힌다. 격리 배너와 복원 볼륨 배너에는 버튼이 없다. 연결이 끊기면 비활성이다. | "재개"를 누른다. 요청 중에는 "재개 요청 중…"과 비활성이다. 성공하면 "호스트 재개를 요청했습니다. 서버가 일반 모드로 다시 시작됩니다." 알림이 뜬다. 배너는 서버가 일반 모드를 알린 뒤 사라진다. 실패하면 "호스트 재개 실패" 알림이 뜬다. |
+| 호스트 재개 | `testid:host-mode-resume-button` | 컴퓨터를 다시 켠 뒤 멈춘 알림에서 서버가 재개 가능을 알릴 때만 나온다. 재개 전에는 새 작업과 자동 실행이 막힌다. 읽기만 되는 알림과 데이터를 확인하는 알림에는 버튼이 없다. 연결이 끊기면 비활성이다. | "다시 시작"을 누른다. 요청 중에는 "다시 시작하는 중…"과 비활성이다. 성공하면 "다시 시작을 요청했어요."로 시작하는 알림이 뜬다. 멈춘 알림은 서버가 일반 모드를 알린 뒤 사라진다. 실패하면 멈춘 알림 안에 까닭이 나오고 버튼은 남는다. "멈춘 채로 두기"를 누르면 한 줄로 줄고, 버튼은 그대로 보인다. "펼치기"로 되돌린다. |
 | 팩토리 마무리 후 중지 | `testid:kill-switch-drain` | 팩토리 패널이나 팩토리 뷰 머리글이다. 범위는 이 프로젝트 팩토리다. "Kill switch" 메뉴는 중지 설정이 꺼져 있고 마무리 중이 아닐 때만 나온다. | "Kill switch"에서 "Finish current work, then stop"을 고른다. "Finish current work, then stop?" 창과 시간 제한 선택(기본 "No time limit")이 뜬다. "Cancel"은 요청 없이 닫는다. |
 | 팩토리 즉시 중지 | `testid:kill-switch-now` | "Kill switch" 메뉴가 보일 때다. 마무리 중에는 메뉴 대신 별도 "Stop now" 버튼이 있다. | "Stop now"를 고른다. "Stop this factory now?" 창이 뜬다. "Cancel"은 요청 없이 닫는다. 중지 설정이 켜지면 "Kill switch"와 "Resume" 없이 "Release kill switch"만 남는다. |
 | 팩토리 마무리 재개 | `testid:factory-drain-resume` | 마무리가 진행 중일 때만 나온다. 팩토리 뷰 머리글의 루프 일시정지용 "Resume"은 마무리 중에 숨는다. | "Resume"을 누른다. 확인 창 없이 바로 요청한다. 루프가 일시정지면 루프 재개를, 아니면 마무리 취소를 요청한다. 요청 중에는 비활성이다. 성공 알림은 "Factory resumed"나 "Project stop setting is off"다. |

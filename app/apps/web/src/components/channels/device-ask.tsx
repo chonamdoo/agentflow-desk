@@ -1,4 +1,5 @@
 import {
+  capabilityState,
   DEVICE_QUERY_MAX_TIMEOUT_MS,
   type DeviceDiscoveryResponse,
   type DeviceQueryKind,
@@ -21,9 +22,13 @@ import {
 } from "@/components/ui/select";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { busyLabel, deviceCalendarScope } from "./device-ask-time";
 import { loadBots, loadConversationId } from "./personal-api";
+
+const CAPABILITY = "personal_assist.device_query";
+const SNAPSHOT_KEY = ["snapshot"] as const;
 
 type Target = { deviceId: string; botId: string; conversationId: string };
 
@@ -68,6 +73,7 @@ function askRequest(kind: DeviceQueryKind, target: Target): DeviceQueryRequest {
 
 export function DeviceAsk() {
   const client = useClient();
+  const capabilities = useCapabilities();
   const { t } = useI18n();
   const [deviceChoice, setDeviceChoice] = useState("");
   const [botChoice, setBotChoice] = useState("");
@@ -93,7 +99,9 @@ export function DeviceAsk() {
     retry: false,
   });
 
-  if (!local) return null;
+  const capability = capabilityState(capabilities, CAPABILITY);
+  if (!local || (capability.state === "unavailable" && capability.reason === "not_built"))
+    return null;
   const failed = bots.isError || conversation.isError;
   return (
     <section
@@ -206,26 +214,33 @@ function Questions({ target }: { target: Target }) {
   const client = useClient();
   const queryClient = useQueryClient();
   const { t } = useI18n();
+  const open = isCapabilityAvailable(useCapabilities(), CAPABILITY);
   const key = ["personal-connections", "device-ask", "ready", target] as const;
   const ready = useQuery({
     queryKey: key,
     queryFn: async ({ signal }): Promise<DeviceDiscoveryResponse | null> => {
       try {
-        return await client.discoverDeviceQueries(target, signal);
+        return await client.network.discoverDeviceQueries(target, signal);
       } catch (error) {
-        if (NOT_ALLOWED_CODES.has(errorCode(error))) return null;
-        throw error;
+        if (!NOT_ALLOWED_CODES.has(errorCode(error))) throw error;
+        void queryClient.invalidateQueries({ queryKey: SNAPSHOT_KEY });
+        return null;
       }
     },
+    enabled: open,
     refetchInterval: 5_000,
     gcTime: 0,
     retry: false,
   });
-  const refresh = () => queryClient.invalidateQueries({ queryKey: key });
+  const refresh = async () => {
+    await queryClient.invalidateQueries({ queryKey: SNAPSHOT_KEY });
+    await queryClient.invalidateQueries({ queryKey: key });
+  };
 
-  if (ready.isError) return <Retry onRetry={() => void ready.refetch()} />;
-  if (ready.data === undefined) return null;
-  const preparing = ready.data !== null && !ready.data.online;
+  if (open && ready.isError) return <Retry onRetry={() => void ready.refetch()} />;
+  if (open && ready.data === undefined) return null;
+  const found = open ? (ready.data ?? null) : null;
+  const preparing = found !== null && !found.online;
   return (
     <>
       {preparing && (
@@ -242,7 +257,7 @@ function Questions({ target }: { target: Target }) {
             label={t(item.label)}
             help={t(item.help)}
             target={target}
-            ready={ready.data ?? null}
+            ready={found}
             refresh={refresh}
           />
         ))}
@@ -285,7 +300,7 @@ function Question({
   };
   const permission = useMutation({
     mutationFn: (allow: boolean) =>
-      client.setDeviceQueryPermission({ ...target, queryKind: kind, allow }),
+      client.network.setDeviceQueryPermission({ ...target, queryKind: kind, allow }),
     onMutate: clear,
     onError: () => setFailure("channels.deviceAsk.permissionFailed"),
     onSettled: refresh,
@@ -300,7 +315,7 @@ function Question({
     ticket.current = next;
     setWaiting(true);
     try {
-      const data = await client.askDevice(askRequest(kind, target), next.signal);
+      const data = await client.network.askDevice(askRequest(kind, target), next.signal);
       if (ticket.current === next) setAnswer(data);
     } catch (error) {
       if (ticket.current === next)

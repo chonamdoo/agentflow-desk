@@ -259,7 +259,7 @@ describe("ChannelsPage Web UI", () => {
 
     vi.stubGlobal("fetch", fetchMock);
 
-    renderWithClient(<ChannelsPage />, undefined, { withRouter: true });
+    renderWithClient(<ChannelsPage />);
 
     expect(await screen.findByTestId("connector-card-telegram")).toBeTruthy();
     expect(screen.getByTestId("connector-card-slack")).toBeTruthy();
@@ -447,7 +447,7 @@ describe("ChannelsPage Web UI", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    renderWithClient(<ChannelsPage />, undefined, { withRouter: true });
+    renderWithClient(<ChannelsPage />);
 
     expect(await screen.findByTestId("connector-card-telegram")).toBeTruthy();
     expect(screen.getByTestId("connector-status-telegram").textContent).toContain("Not configured");
@@ -529,7 +529,7 @@ describe("ChannelsPage Web UI", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    renderWithClient(<ChannelsPage />, undefined, { withRouter: true });
+    renderWithClient(<ChannelsPage />);
 
     expect(await screen.findByTestId("connector-card-slack")).toBeTruthy();
 

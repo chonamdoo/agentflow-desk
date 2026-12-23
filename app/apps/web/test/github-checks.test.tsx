@@ -11,6 +11,7 @@ import {
   summaryLabel,
   summaryState,
 } from "@/lib/github-checks";
+import { t } from "@/lib/i18n";
 
 describe("checkState", () => {
   it("maps every unfinished check-run and commit status", () => {
@@ -56,7 +57,7 @@ describe("checkState", () => {
     expect(checkLabel("completed", "cancelled")).toBe("Cancelled");
     expect(checkLabel("completed", "timed_out")).toBe("Timed out");
     expect(checkLabel("completed", "action_required")).toBe("Action required");
-    for (const info of Object.values(CHECK_STATES)) expect(info.label).not.toMatch(/_/);
+    for (const info of Object.values(CHECK_STATES)) expect(t(info.label)).not.toMatch(/_/);
   });
 });
 

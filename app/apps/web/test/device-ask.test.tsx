@@ -1,5 +1,10 @@
-import type { DeviceDiscoveryResponse, NetworkStatus } from "@codeden/contracts";
-import { DeviceQueryRequestSchema } from "@codeden/contracts";
+import type {
+  CapabilityState,
+  DeviceDiscoveryResponse,
+  NetworkStatus,
+  Snapshot,
+} from "@codeden/contracts";
+import { CAPABILITIES_SCHEMA, DeviceQueryRequestSchema } from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DeviceAsk } from "@/components/channels/device-ask";
@@ -47,13 +52,28 @@ function discovery(over: Partial<DeviceDiscoveryResponse> = {}): DeviceDiscovery
   };
 }
 
-function show(status: NetworkStatus, methods: Record<string, unknown> = {}) {
+const FLAG = "personal_assist.device_query";
+const OPEN: CapabilityState = { state: "available" };
+const CLOSED: CapabilityState = { state: "unavailable", reason: "disabled" };
+
+function show(
+  status: NetworkStatus,
+  methods: Record<string, unknown> = {},
+  flag: () => CapabilityState = () => OPEN,
+) {
   const base = createMockClient();
   const client = {
     ...base,
-    network: { ...base.network, status: async () => status },
-    discoverDeviceQueries: vi.fn(async () => discovery()),
-    ...methods,
+    getSnapshot: async () => ({
+      ...(await base.getSnapshot()),
+      capabilities: { schema: CAPABILITIES_SCHEMA, items: { [FLAG]: flag() } },
+    }),
+    network: {
+      ...base.network,
+      status: async () => status,
+      discoverDeviceQueries: vi.fn(async () => discovery()),
+      ...methods,
+    },
   };
   return renderWithClient(<DeviceAsk />, client, { withRouter: true });
 }
@@ -96,15 +116,14 @@ describe("asking a phone once", () => {
 
   it("turns a question on first and hides Ask until the phone is ready", async () => {
     let allowed = false;
-    const discoverDeviceQueries = vi.fn(async () => {
-      if (!allowed) throw new ApiRequestError(503, "capability_unavailable", "off");
-      return discovery({
+    const discoverDeviceQueries = vi.fn(async () =>
+      discovery({
         online: false,
         supportedKinds: [],
         availableKinds: [],
         allowedKinds: ["calendar_busy"],
-      });
-    });
+      }),
+    );
     const setDeviceQueryPermission = vi.fn(async () => {
       allowed = true;
       return {
@@ -114,9 +133,14 @@ describe("asking a phone once", () => {
         permissionVersion: 1,
       };
     });
-    show(network(), { discoverDeviceQueries, setDeviceQueryPermission });
+    show(network(), { discoverDeviceQueries, setDeviceQueryPermission }, () =>
+      allowed ? OPEN : CLOSED,
+    );
 
     const calendar = await row("calendar_busy");
+    expect(button(calendar, "Ask")).toBeNull();
+    expect(button(await row("contact_selected"), "Turn on")).not.toBeNull();
+    expect(discoverDeviceQueries).not.toHaveBeenCalled();
     expect(screen.queryByTestId("device-ask-prepare")).toBeNull();
     fireEvent.click(button(calendar, "Turn on") as HTMLElement);
     await screen.findByTestId("device-ask-prepare");
@@ -130,6 +154,47 @@ describe("asking a phone once", () => {
     expect(button(calendar, "Ask")).toBeNull();
     expect(button(calendar, "Turn off")).not.toBeNull();
     expect(button(await row("contact_selected"), "Turn on")).not.toBeNull();
+  });
+
+  it("is not shown when the server does not know this feature", async () => {
+    const status = vi.fn(async () => network());
+    const view = show(network(), { status }, () => ({ state: "unavailable", reason: "not_built" }));
+    await waitFor(() => expect(status).toHaveBeenCalled());
+    await waitFor(() => expect(view.queryClient.getQueryData(["snapshot"])).toBeTruthy());
+    expect(screen.queryByTestId("device-ask")).toBeNull();
+  });
+
+  it("stops asking for the state and drops the answer once the server closes the feature", async () => {
+    let open = true;
+    const discoverDeviceQueries = vi.fn(async () => {
+      if (!open) throw new ApiRequestError(503, "capability_unavailable", "off");
+      return discovery();
+    });
+    const askDevice = async (input: Record<string, unknown>) => ({
+      ...input,
+      status: "accepted",
+      permissionVersion: 1,
+      observedAt: "2026-12-23T00:00:00Z",
+      result: { timeZone: "Asia/Seoul", busy: [] },
+    });
+    const view = show(network(), { discoverDeviceQueries, askDevice }, () =>
+      open ? OPEN : CLOSED,
+    );
+    const calendar = await row("calendar_busy");
+    fireEvent.click(button(calendar, "Ask") as HTMLElement);
+    await within(calendar).findByText("No busy times today or tomorrow.");
+    open = false;
+    await view.queryClient.invalidateQueries({ queryKey: ["personal-connections"] });
+    await waitFor(() => expect(button(calendar, "Turn on")).not.toBeNull());
+    expect(screen.queryByTestId("device-ask-answer-calendar_busy")).toBeNull();
+    await waitFor(() =>
+      expect(view.queryClient.getQueryData<Snapshot>(["snapshot"])?.capabilities?.items[FLAG]).toEqual(
+        CLOSED,
+      ),
+    );
+    const calls = discoverDeviceQueries.mock.calls.length;
+    await view.queryClient.invalidateQueries({ queryKey: ["personal-connections"] });
+    expect(discoverDeviceQueries.mock.calls.length).toBe(calls);
   });
 
   it("tells a missing phone permission apart from a phone that is not ready", async () => {

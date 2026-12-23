@@ -6,11 +6,6 @@ import {
   type AfAttachRetryResponse,
   type AfState,
   DEFAULT_UI_REFLECT_DEADLINE_MS,
-  DeviceDiscoveryRequestSchema,
-  DeviceDiscoveryResponseSchema,
-  DevicePermissionRequestSchema,
-  DevicePermissionResponseSchema,
-  DeviceQueryRequestSchema,
   FeatureStatusResponseSchema,
   type MessageSender,
   Settings,
@@ -704,31 +699,6 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
         },
         claudeSubscriptionVerificationRequired: true,
       });
-    },
-    async discoverDeviceQueries(input) {
-      const parsed = DeviceDiscoveryRequestSchema.parse(input);
-      return DeviceDiscoveryResponseSchema.parse({
-        schema: 1,
-        deviceId: parsed.deviceId,
-        online: false,
-        supportedKinds: [],
-        allowedKinds: [],
-        availableKinds: [],
-        presenceExpiresInMs: 0,
-      });
-    },
-    async setDeviceQueryPermission(input) {
-      const parsed = DevicePermissionRequestSchema.parse(input);
-      return DevicePermissionResponseSchema.parse({
-        allowed: parsed.allow,
-        deviceId: parsed.deviceId,
-        queryKind: parsed.queryKind,
-        permissionVersion: 1,
-      });
-    },
-    async askDevice(input) {
-      DeviceQueryRequestSchema.parse(input);
-      throw new ApiRequestError(503, "source_unavailable", "Selected device is offline");
     },
     async retryAfAttach(input) {
       const parsed = AfAttachRetryRequest.parse(input);

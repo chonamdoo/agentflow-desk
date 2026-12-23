@@ -4,6 +4,7 @@ import type {
   FeatureSettingReason,
   FeatureStatusResponse,
   LspServerDiscovery,
+  NetworkStatus,
 } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
@@ -12,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CodeIntelPanel } from "@/components/lsp/code-intel-panel";
 import { LspInstallCard } from "@/components/lsp/install-card";
 import { resolveLspServerAvailability } from "@/components/lsp/lsp-api";
+import { DeviceQuerySupport } from "@/components/settings/device-query-support";
 import {
   formatFeatureReason,
   GeneralFeatureControls,
@@ -526,13 +528,172 @@ describe("Owner opt-in feature controls (#2371)", () => {
     expect(status.lspDirectDownload.source).toBe("settings");
     expect(status.claudeSubscriptionVerificationRequired).toBe(true);
 
-    const discovery = await http.discoverDeviceQueries({
+    const discovery = await http.network.discoverDeviceQueries({
       deviceId: "dev-1",
       botId: "bot-1",
       conversationId: "conv-1",
     });
     expect(discovery.online).toBe(true);
     expect(discovery.availableKinds).toEqual(["calendar_busy"]);
+  });
+
+  it("wires DeviceQuerySupport read-only discovery with capability gating and scope-change discard", async () => {
+    const base = makeClient({
+      capabilities: {
+        "personal_assist.device_query": { state: "available" },
+      },
+    });
+    const discoverDeviceQueries = vi.fn(async () => ({
+      schema: 1 as const,
+      deviceId: "dev-std-1",
+      online: true,
+      supportedKinds: ["calendar_busy" as const, "contact_selected" as const],
+      allowedKinds: ["calendar_busy" as const],
+      availableKinds: ["calendar_busy" as const],
+      presenceExpiresInMs: 30000,
+    }));
+    const client = { ...base, network: { ...base.network, discoverDeviceQueries } };
+    const status: NetworkStatus = {
+      enabled: true,
+      passwordSet: true,
+      passwordSetAt: "2026-12-22T00:00:00.000Z",
+      listening: "loopback",
+      port: 4318,
+      addresses: [],
+      candidates: [],
+      remote: false,
+      devices: [
+        {
+          id: "dev-std-1",
+          label: "Owner Phone",
+          address: null,
+          platform: "ios",
+          scope: "mobile:standard",
+          createdAt: "2026-12-22T00:00:00.000Z",
+          lastSeenAt: "2026-12-22T00:00:00.000Z",
+          expiresAt: "2026-12-23T00:00:00.000Z",
+          current: false,
+        },
+      ],
+    };
+
+    renderWithClient(<DeviceQuerySupport status={status} />, client);
+
+    const botInput = await screen.findByTestId("device-discovery-bot-id");
+    const convInput = screen.getByTestId("device-discovery-conversation-id");
+    const checkBtn = screen.getByTestId("device-discovery-check") as HTMLButtonElement;
+    expect(checkBtn.disabled).toBe(true);
+
+    fireEvent.change(botInput, { target: { value: "bot-1" } });
+    fireEvent.change(convInput, { target: { value: "conv-1" } });
+    expect(checkBtn.disabled).toBe(false);
+    expect(discoverDeviceQueries).not.toHaveBeenCalled();
+
+    fireEvent.click(checkBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId("device-discovery-available").textContent).toBe("calendar_busy");
+      expect(screen.getByTestId("device-discovery-supported").textContent).toBe(
+        "calendar_busy, contact_selected",
+      );
+    });
+
+    fireEvent.change(convInput, { target: { value: "conv-2" } });
+    expect(screen.queryByTestId("device-discovery-result")).toBeNull();
+  });
+
+  it("hides DeviceQuerySupport when personal_assist.device_query is unavailable and clears loading on mid-request scope change", async () => {
+    const status: NetworkStatus = {
+      enabled: true,
+      passwordSet: true,
+      passwordSetAt: "2026-12-22T00:00:00.000Z",
+      listening: "loopback",
+      port: 4318,
+      addresses: [],
+      candidates: [],
+      remote: false,
+      devices: [
+        {
+          id: "dev-std-1",
+          label: "Owner Phone",
+          address: null,
+          platform: "ios",
+          scope: "mobile:standard",
+          createdAt: "2026-12-22T00:00:00.000Z",
+          lastSeenAt: "2026-12-22T00:00:00.000Z",
+          expiresAt: "2026-12-23T00:00:00.000Z",
+          current: false,
+        },
+      ],
+    };
+
+    const disabledClient = makeClient({
+      capabilities: {
+        "personal_assist.device_query": { state: "unavailable", reason: "disabled" },
+      },
+    });
+    const hiddenView = renderWithClient(<DeviceQuerySupport status={status} />, disabledClient);
+    await waitFor(() => {
+      expect(disabledClient.getSnapshot).toHaveBeenCalled();
+    });
+    expect(screen.queryByTestId("settings-device-query-support")).toBeNull();
+    hiddenView.unmount();
+
+    let resolveFirst: ((value: unknown) => void) | null = null;
+    const firstPromise = new Promise((resolve) => {
+      resolveFirst = resolve;
+    });
+    const discoverDeviceQueries = vi
+      .fn()
+      .mockImplementationOnce(() => firstPromise)
+      .mockResolvedValueOnce({
+        schema: 1 as const,
+        deviceId: "dev-std-1",
+        online: true,
+        supportedKinds: ["contact_selected" as const],
+        allowedKinds: ["contact_selected" as const],
+        availableKinds: ["contact_selected" as const],
+        presenceExpiresInMs: 15000,
+      });
+    const enabledBase = makeClient({
+      capabilities: {
+        "personal_assist.device_query": { state: "available" },
+      },
+    });
+    const enabledClient = {
+      ...enabledBase,
+      network: { ...enabledBase.network, discoverDeviceQueries },
+    };
+
+    renderWithClient(<DeviceQuerySupport status={status} />, enabledClient);
+    const botInput = await screen.findByTestId("device-discovery-bot-id");
+    const convInput = screen.getByTestId("device-discovery-conversation-id");
+    const checkBtn = screen.getByTestId("device-discovery-check") as HTMLButtonElement;
+
+    fireEvent.change(botInput, { target: { value: "bot-1" } });
+    fireEvent.change(convInput, { target: { value: "conv-1" } });
+    fireEvent.click(checkBtn);
+    await waitFor(() => expect(checkBtn.disabled).toBe(true));
+
+    fireEvent.change(convInput, { target: { value: "conv-2" } });
+    expect(checkBtn.disabled).toBe(false);
+
+    await act(async () => {
+      resolveFirst?.({
+        schema: 1,
+        deviceId: "dev-std-1",
+        online: true,
+        supportedKinds: ["calendar_busy"],
+        allowedKinds: ["calendar_busy"],
+        availableKinds: ["calendar_busy"],
+        presenceExpiresInMs: 30000,
+      });
+    });
+    expect(screen.queryByTestId("device-discovery-result")).toBeNull();
+
+    fireEvent.click(checkBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId("device-discovery-available").textContent).toBe("contact_selected");
+    });
   });
 
   it("fails closed on older server LSP responses, hides raw unsupported_platform code, and renders LspInstallCard strictly by installMode", () => {

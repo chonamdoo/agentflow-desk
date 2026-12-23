@@ -91,6 +91,11 @@ test("asks a paired phone once and keeps the answer on this screen only", async 
     writeMode: "read_only",
   });
 
+  const asked: string[] = [];
+  page.on("request", (request) => {
+    const { pathname } = new URL(request.url());
+    if (pathname.startsWith("/api/personal-connections/device/")) asked.push(pathname);
+  });
   const empty = await openAsk(page);
   await expect(empty.getByRole("link", { name: "휴대폰 연결하기" })).toBeVisible();
 
@@ -107,6 +112,9 @@ test("asks a paired phone once and keeps the answer on this screen only", async 
   const ask = await openAsk(page);
   const calendar = page.getByTestId("device-ask-calendar_busy");
   const contact = page.getByTestId("device-ask-contact_selected");
+  await expect(contact.getByRole("button", { name: "켜기" })).toBeVisible();
+  await expect(ask.getByRole("button", { name: "물어보기" })).toHaveCount(0);
+  expect(asked).toEqual([]);
   await calendar.getByRole("button", { name: "켜기" }).click();
   await expect(page.getByTestId("device-ask-prepare")).toBeVisible();
   await expect(calendar.getByRole("button", { name: "물어보기" })).toHaveCount(0);
@@ -153,9 +161,15 @@ test("asks a paired phone once and keeps the answer on this screen only", async 
     expect(left.requests).toHaveLength(0);
   }).toPass({ timeout: 10_000 });
 
+  await page.goto(`${server.url}/settings/network`);
+  await expect(page.getByTestId("device-discovery-check")).toBeVisible();
   await openAsk(page);
   await expect(calendar.getByRole("button", { name: "물어보기" })).toBeVisible();
   await expect(answer).toHaveCount(0);
   await calendar.getByRole("button", { name: "끄기" }).click();
   await expect(calendar.getByRole("button", { name: "켜기" })).toBeVisible();
+  await contact.getByRole("button", { name: "끄기" }).click();
+  await expect(contact.getByRole("button", { name: "켜기" })).toBeVisible();
+  await expect(page.getByTestId("device-ask-prepare")).toHaveCount(0);
+  await expect(ask.getByRole("button", { name: "물어보기" })).toHaveCount(0);
 });
