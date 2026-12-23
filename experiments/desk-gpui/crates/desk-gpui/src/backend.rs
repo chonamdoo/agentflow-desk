@@ -906,7 +906,7 @@ pub enum BackendMsg {
     BotBrowserWallAnswered {
         bot_id: String,
         run_id: Option<String>,
-        result: Result<(), String>,
+        result: Result<(), BrowserWallRefusal>,
     },
     BotsBusy(bool),
     BotsError(Option<String>),
@@ -8125,7 +8125,7 @@ impl BackendController {
             let _ = tx.try_send(BackendMsg::BotBrowserWallAnswered {
                 bot_id,
                 run_id,
-                result: Err(WALL_DISCONNECTED_KO.to_string()),
+                result: Err(BrowserWallRefusal::retryable(WALL_DISCONNECTED_KO)),
             });
             return;
         };
@@ -8137,7 +8137,7 @@ impl BackendController {
                 .resolve_bot_browser_wall(&bot_id, &action, run_id.as_deref())
                 .await
                 .map(|_| ())
-                .map_err(|err| browser_wall_error_ko(&err).to_string());
+                .map_err(|err| browser_wall_refusal(&err));
             let answered = result.is_ok();
             let _ = tx
                 .send(BackendMsg::BotBrowserWallAnswered {
@@ -11949,16 +11949,44 @@ fn format_archive_session_error(err: &DeskError) -> String {
 
 const WALL_DISCONNECTED_KO: &str = "서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.";
 
-fn browser_wall_error_ko(err: &DeskError) -> &'static str {
-    if err.api_error_code().as_deref() == Some("run_state_not_waiting_human_wall") {
-        return "이미 끝났거나 취소한 일이에요.";
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserWallRefusal {
+    pub reason: String,
+    pub run_over: bool,
+}
+
+impl BrowserWallRefusal {
+    pub fn retryable(reason: &str) -> Self {
+        Self {
+            reason: reason.to_string(),
+            run_over: false,
+        }
     }
-    match err {
+
+    pub fn run_over(reason: &str) -> Self {
+        Self {
+            reason: reason.to_string(),
+            run_over: true,
+        }
+    }
+}
+
+fn browser_wall_refusal(err: &DeskError) -> BrowserWallRefusal {
+    match err.api_error_code().as_deref() {
+        Some("run_state_not_waiting_human_wall") => {
+            return BrowserWallRefusal::run_over("이미 끝났거나 취소한 일이에요.");
+        }
+        Some("bot_run_not_found") => {
+            return BrowserWallRefusal::run_over("서버에 이 일이 남아 있지 않아요.");
+        }
+        _ => {}
+    }
+    BrowserWallRefusal::retryable(match err {
         DeskError::Transport(_) | DeskError::SessionRevoked => WALL_DISCONNECTED_KO,
         _ if err.is_read_only_device() => "이 연결은 보기만 할 수 있어서 서버가 거절했어요.",
         _ if err.is_forbidden() => "이 연결에는 이 일을 바꿀 권한이 없어서 서버가 거절했어요.",
         _ => "서버가 요청을 처리하지 못했어요. 잠시 뒤 다시 눌러 주세요.",
-    }
+    })
 }
 
 /// Maps automation/schedule API errors (including `invalid_datetime`) to plain Korean validation copy.

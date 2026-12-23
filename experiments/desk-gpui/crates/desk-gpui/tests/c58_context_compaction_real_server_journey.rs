@@ -529,6 +529,13 @@ fn seed_wall_run(data_dir: &Path, bot_id: &str, run_id: &str) {
     );
 }
 
+fn stop_wall_run(data_dir: &Path, run_id: &str) {
+    desk_db(
+        data_dir,
+        &format!("UPDATE bot_runs SET state = 'ESTOPPED' WHERE run_id = '{run_id}'"),
+    );
+}
+
 fn bot_run_state(data_dir: &Path, run_id: &str) -> String {
     desk_db(
         data_dir,
@@ -1147,17 +1154,16 @@ pub fn run() {
                         })
                         .expect("read browser wall card")
                 };
+                let wall_event = |run_id: &str| desk_protocol::BotBrowserWallEvent {
+                    bot_id: bot_a.clone(),
+                    run_id: Some(run_id.to_string()),
+                    wall_kind: "sign_in".to_string(),
+                    site_etld1: "example.com".to_string(),
+                    ..Default::default()
+                };
                 let show_wall = |run_id: &str| {
                     ui_tx
-                        .try_send(BackendMsg::BotBrowserWall(
-                            desk_protocol::BotBrowserWallEvent {
-                                bot_id: bot_a.clone(),
-                                run_id: Some(run_id.to_string()),
-                                wall_kind: "sign_in".to_string(),
-                                site_etld1: "example.com".to_string(),
-                                ..Default::default()
-                            },
-                        ))
+                        .try_send(BackendMsg::BotBrowserWall(wall_event(run_id)))
                         .expect("show browser wall");
                 };
                 seed_wall_run(&data_dir_for_app, &bot_a, "run-wall");
@@ -1230,12 +1236,16 @@ pub fn run() {
                 )
                 .await;
 
-                show_wall("run-wall");
-                wait_for(cx, "stale browser wall card", Duration::from_secs(15), |cx| {
-                    wall_card(cx).0
-                })
-                .await;
-                answer_wall(BrowserWallAnswer::Abort, cx);
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.apply_browser_wall(wall_event("run-wall"), cx);
+                            pane.answer_browser_wall(&bot_a, BrowserWallAnswer::Abort, cx);
+                            pane.answer_browser_wall(&bot_a, BrowserWallAnswer::Abort, cx);
+                        });
+                    })
+                    .expect("answer a wall whose run is already over");
+                assert!(wall_card(cx).0);
                 wait_for(
                     cx,
                     "rejected quit keeps the card and says why",
@@ -1255,6 +1265,40 @@ pub fn run() {
                     Some("그만두지 못했어요. 이미 끝났거나 취소한 일이에요.")
                 );
                 eprintln!("C58_STEP2A_WALL_REJECTED_QUIT_KEEPS_CARD_VERIFIED");
+                assert!(wall_card(cx).1.run_over);
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.close_finished_browser_wall(&bot_a, cx);
+                        });
+                    })
+                    .expect("close the finished browser wall");
+                assert!(!wall_card(cx).0);
+                assert_eq!(usage_requests.times(&wall_requests).len(), 2);
+                eprintln!("C58_STEP2A_WALL_OVER_CLOSES_WITHOUT_ASKING_VERIFIED");
+
+                seed_wall_run(&data_dir_for_app, &bot_a, "run-wall-stopped");
+                show_wall("run-wall-stopped");
+                wait_for(cx, "wall before the stop", Duration::from_secs(15), |cx| {
+                    wall_card(cx).0
+                })
+                .await;
+                backend.refresh_bots();
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                assert!(wall_card(cx).0, "a waiting run keeps its wall");
+                stop_wall_run(&data_dir_for_app, "run-wall-stopped");
+                backend.refresh_bots();
+                wait_for(
+                    cx,
+                    "wall removed after its run was stopped",
+                    Duration::from_secs(15),
+                    |cx| !wall_card(cx).0,
+                )
+                .await;
+                assert_eq!(usage_requests.times(&wall_requests).len(), 2);
+                eprintln!("C58_STEP2A_WALL_STOPPED_ELSEWHERE_GOES_AWAY_VERIFIED");
 
                 seed_wall_run(&data_dir_for_app, &bot_a, "run-wall-done");
                 show_wall("run-wall-done");

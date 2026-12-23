@@ -9,6 +9,7 @@ use gpui::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb,
 };
 
+use crate::backend::BrowserWallRefusal;
 use crate::bots_pane::{
     BotChatMessageView, BotListItemView, BotMessagesPageUpdate, BotsPane, BotsPaneCallbacks,
     BrowserWallAnswer, WRITE_SCOPE_NOTICE_REPO_TREE, WRITE_SCOPE_NOTICE_UNAVAILABLE,
@@ -124,7 +125,9 @@ pub const ENTRIES: &[GalleryEntry] = &[
                 pane.settle_browser_wall(
                     BOT_ID,
                     Some(WALL_RUN_ID),
-                    Err("서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.".to_string()),
+                    Err(BrowserWallRefusal::retryable(
+                        "서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.",
+                    )),
                     cx,
                 );
             })
@@ -138,6 +141,40 @@ pub const ENTRIES: &[GalleryEntry] = &[
                 "id:bots-browser-wall-finish",
                 "id:bots-browser-wall-abort",
                 "그만두지 못했어요. 서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.",
+                "!id:bots-browser-wall-close",
+            ])
+        }),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
+        state: "browser-wall-over",
+        class: StateClass::Blocked,
+        build: |fx| {
+            browser_wall(fx, |pane, cx| {
+                pane.answer_browser_wall(BOT_ID, BrowserWallAnswer::Abort, cx);
+                pane.settle_browser_wall(
+                    BOT_ID,
+                    Some(WALL_RUN_ID),
+                    Err(BrowserWallRefusal::run_over(
+                        "이미 끝났거나 취소한 일이에요.",
+                    )),
+                    cx,
+                );
+            })
+        },
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: &["bots_pane.rs"],
+        expect: Some(|| {
+            super::sv(&[
+                "id:bots-browser-wall-error",
+                "id:bots-browser-wall-close",
+                "닫기",
+                "그만두지 못했어요. 이미 끝났거나 취소한 일이에요.",
+                "!id:bots-browser-wall-finish",
+                "!id:bots-browser-wall-later",
+                "!id:bots-browser-wall-abort",
             ])
         }),
         min_nodes: None,
