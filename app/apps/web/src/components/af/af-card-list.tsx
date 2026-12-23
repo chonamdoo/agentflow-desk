@@ -599,14 +599,17 @@ export function AfCardList({
         }
         return result.code === 0;
       } catch (err) {
-        const description = err instanceof Error ? err.message : String(err);
+        const reason = err instanceof Error ? err.message : String(err);
+        const startReason =
+          op === "start" && err instanceof ApiRequestError ? explainStartRefusal(err.stdout) : null;
+        const description = startReason ?? reason;
         if (err instanceof ApiRequestError && err.status === 403) {
           setReadOnlyDenied(true);
         }
         if (op === "start") {
           if (err instanceof ApiRequestError) {
             setStartRefusal({
-              message: description,
+              message: reason,
               status: err.status,
               code: err.code,
               exitCode: err.exitCode,
@@ -615,12 +618,10 @@ export function AfCardList({
               diagnostic: err.diagnostic,
             });
           } else {
-            setStartRefusal({ message: description });
+            setStartRefusal({ message: reason });
           }
         }
-        const startReason =
-          op === "start" && err instanceof ApiRequestError ? explainStartRefusal(err.stdout) : null;
-        toast.error("조작 실패", { description: startReason ?? description });
+        toast.error("조작 실패", { description });
         return false;
       } finally {
         setPending((current) => {
