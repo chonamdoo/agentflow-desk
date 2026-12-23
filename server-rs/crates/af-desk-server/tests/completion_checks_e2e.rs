@@ -100,7 +100,7 @@ fn unique_temp_dir(label: &str) -> TempDirGuard {
 fn init_git_repo(dir: &Path) {
     fs::create_dir_all(dir).expect("repo dir");
     let run = |args: &[&str]| {
-        let status = Command::new("git")
+        let status = af_desk_server::git_env::git_std_command()
             .args(args)
             .current_dir(dir)
             .status()
