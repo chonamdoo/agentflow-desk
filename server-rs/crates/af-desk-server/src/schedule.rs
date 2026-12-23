@@ -4307,7 +4307,16 @@ pub async fn run_worktree_cleanup_tick(
                     removed += 1;
                     progressed = true;
                 }
-                Ok(_) | Err(_) => {
+                kept => {
+                    let log_line = match kept {
+                        Ok(result) => result.unfinished_log_line(&sid_done),
+                        Err(err) => Some(format!(
+                            "worktree cleanup: session {sid_done} stopped before it finished: {err}"
+                        )),
+                    };
+                    if let Some(line) = log_line {
+                        eprintln!("{line}");
+                    }
                     let sid_check = sid_done.clone();
                     let completed = run_db(db, move |d| {
                         let done = d.complete_pending_worktree_retirement(
