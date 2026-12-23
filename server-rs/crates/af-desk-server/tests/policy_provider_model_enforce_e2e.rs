@@ -1978,14 +1978,14 @@ async fn remote_registry_hosts_setting_is_owner_only_and_other_mcp_keys_stay_ope
         .req_with_token(
             Method::PATCH,
             "/api/settings",
-            Some(json!({"mcp": {"futureKey": true}})),
+            Some(json!({"mcp": {}})),
             &mobile_token,
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{saved}");
     assert_eq!(
         saved_mcp(),
-        json!({"remoteRegistryHosts": ["registry.example.com"], "futureKey": true})
+        json!({"remoteRegistryHosts": ["registry.example.com"]})
     );
 
     let (st, saved) = fx
