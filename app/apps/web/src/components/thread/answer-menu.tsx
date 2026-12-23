@@ -1,7 +1,7 @@
 import { isSideChatSession, type Session } from "@codeden/contracts";
 import { Braces, Copy, Ellipsis, FileText, Hash, ListPlus, TextQuote } from "lucide-react";
 import { useRef } from "react";
-import { SideChatMenuItem } from "@/components/composer/side-chat-item";
+import { PastSideChats, SideChatMenuItem } from "@/components/composer/side-chat-item";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -126,6 +126,9 @@ function AnswerMenuItems({
           </DropdownMenuItem>
           {sideChat.available && (
             <SideChatMenuItem entry={sideChat} turnId={turnId} label="sideChat.askAside" />
+          )}
+          {(session.role === "pm" || session.role === "orchestrator") && (
+            <PastSideChats parentId={session.id} />
           )}
           {delegable && (
             <DropdownMenuItem

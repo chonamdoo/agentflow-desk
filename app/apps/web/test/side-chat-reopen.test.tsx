@@ -49,7 +49,7 @@ it("lists the side chats of this chat and opens the chosen one without starting 
     </DropdownMenu>,
     client,
   );
-  await screen.findByText("잠깐 물어본 대화 다시 열기");
+  await screen.findByText("물어본 대화");
   const items = screen.getAllByRole("menuitem");
   expect(items).toHaveLength(1);
   fireEvent.click(items[0] as HTMLElement);

@@ -33,7 +33,9 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
             {session && <StatusDot status={session.status} />}
-            <span className="truncate text-[length:var(--t-ui)] font-medium">{titleOf(session)}</span>
+            <span className="truncate text-[length:var(--t-ui)] font-medium">
+              {titleOf(session)}
+            </span>
           </div>
           <div className="flex items-center gap-1.5 text-3xs text-muted-foreground">
             <Lock className="size-2.5" />

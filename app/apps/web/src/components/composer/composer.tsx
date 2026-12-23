@@ -46,7 +46,7 @@ import { ComposerSubmitButton } from "./composer-frame";
 import { useAccountRecovery } from "./session-account";
 import { SessionOptions } from "./session-options";
 import { parseSideChatDraft } from "./side-chat-command";
-import { PastSideChats, SideChatMenuItem } from "./side-chat-item";
+import { SideChatMenuItem } from "./side-chat-item";
 import { clearSubmittedDraft } from "./submitted-draft";
 import { SuggestionMenu, suggestionOptionId, suggestionStatus } from "./suggestion-menu";
 import { useComposerSuggestions } from "./use-composer-suggestions";
@@ -725,10 +725,7 @@ export function SessionComposer({
           session.role !== "pm" &&
           allowSideChat !== false &&
           sideChatEntry.available ? (
-            <>
-              <SideChatMenuItem entry={sideChatEntry} label="sideChat.ask" />
-              <PastSideChats parentId={session.id} />
-            </>
+            <SideChatMenuItem entry={sideChatEntry} label="sideChat.ask" />
           ) : undefined
         }
         pinnedBanner={

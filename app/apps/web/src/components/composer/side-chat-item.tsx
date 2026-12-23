@@ -1,11 +1,12 @@
 import { MessageSquareText } from "lucide-react";
+import { useCallback, useState } from "react";
 import {
   DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
-import { agoLocalized } from "@/lib/format";
+import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { type SideChatEntry, useSideChats, useSideChatTitle } from "@/lib/side-chat";
 import { useLayoutStore } from "@/stores/layout";
@@ -36,25 +37,43 @@ export function SideChatMenuItem({
   );
 }
 
+const RECENT = 5;
+
 export function PastSideChats({ parentId }: { parentId: string }) {
   const { t, lang } = useI18n();
   const titleOf = useSideChatTitle("sideChat.untitled");
   const chats = useSideChats(parentId);
   const openSideChat = useLayoutStore((s) => s.openSideChat);
+  const [all, setAll] = useState(false);
+  const focusOnShow = useCallback((node: HTMLDivElement | null) => node?.focus(), []);
   if (chats.length === 0) return null;
   return (
     <>
       <DropdownMenuSeparator />
-      <DropdownMenuGroup className="max-h-48 overflow-y-auto">
+      <DropdownMenuGroup>
         <DropdownMenuLabel>{t("sideChat.reopenPast")}</DropdownMenuLabel>
-        {chats.map((chat) => (
-          <DropdownMenuItem key={chat.id} onSelect={() => openSideChat(parentId, chat.id)}>
+        {(all ? chats : chats.slice(0, RECENT)).map((chat, index) => (
+          <DropdownMenuItem
+            key={chat.id}
+            ref={all && index === RECENT ? focusOnShow : undefined}
+            onSelect={() => openSideChat(parentId, chat.id)}
+          >
             <span className="min-w-0 flex-1 truncate">{titleOf(chat)}</span>
             <span className="shrink-0 text-2xs text-muted-foreground">
-              {agoLocalized(chat.updatedAt, lang)}
+              {ago(chat.updatedAt, lang)}
             </span>
           </DropdownMenuItem>
         ))}
+        {!all && chats.length > RECENT ? (
+          <DropdownMenuItem
+            onSelect={(event) => {
+              event.preventDefault();
+              setAll(true);
+            }}
+          >
+            {t("sideChat.showAll")}
+          </DropdownMenuItem>
+        ) : null}
       </DropdownMenuGroup>
     </>
   );
