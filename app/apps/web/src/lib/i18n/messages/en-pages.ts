@@ -878,6 +878,41 @@ export const enPages = {
   "authRetry.sent": "Request sent again.",
   "authRetry.retry": "Retry only this request",
   "authRetry.changed": "Could not verify the original request. Check the conversation.",
+  "limit.title": "{account} reached its usage limit",
+  "limit.plainTitle": "Usage limit reached",
+  "limit.windowTitle": "{account} reached its {window} limit",
+  "limit.outlook.resumes":
+    "Available again {when}. Keep AgentFlow running and this conversation usually continues after the limit resets. If it does not, send your message again.",
+  "limit.outlook.manual":
+    "Available again {when}. Send your message again after that. Turning the setting on now does not resume a conversation that already stopped.",
+  "limit.outlook.unsure":
+    "Available again {when}. If the conversation does not continue then, send your message again.",
+  "limit.outlook.passed":
+    "The reset time has passed. If the conversation does not continue, send your message again.",
+  "limit.outlook.unknown": "The reset time is unknown. Send your message again later.",
+  "limit.outlook.other":
+    "This may be the limit of an account a bot uses, so the reset time is unknown. Send your message again later.",
+  "limit.otherAccount":
+    "To continue now, start a new conversation with another account. This conversation is not carried over and stays here.",
+  "limit.pick": "Account for the new conversation",
+  "limit.noQuota": "No limit information",
+  "limit.start": "Start a new conversation",
+  "limit.retry": "Try again",
+  "limit.settings": "Limit settings",
+  "limit.started": "Started a new conversation with another account",
+  "limit.startedHint":
+    "The earlier conversation was not carried over. It is still there, and changed files are in the same folder.",
+  "limit.startError": "Couldn't start a new conversation",
+  "limit.otherAccountHere":
+    "To continue now, switch this conversation to another account. It continues here. Send the stopped request again after you switch.",
+  "limit.pickHere": "Account for this conversation",
+  "limit.switch": "Switch to this account",
+  "limit.switched": "Switched the account for this conversation",
+  "limit.switchedOutlook": "This conversation now uses {account}. Send the stopped request again.",
+  "limit.switchedResumes":
+    "This conversation now uses {account}. Send the stopped request again to continue now. Otherwise it usually continues on the new account after the limit resets.",
+  "limit.unconfirmed": "Couldn't confirm the account. Check it again above the message box.",
+  "limit.switchError": "Couldn't switch the account",
   "setup.fix.upgrade": "Upgrade",
   "setup.fix.configure": "Set up",
   "setup.details": "Troubleshooting details",

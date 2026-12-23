@@ -32,6 +32,7 @@ import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { purgePersistedComposerDrafts } from "@/stores/composer";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
+import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { recordAfSnapshotCards } from "./af-diagnostics";
 import type { CodeDenClient } from "./api/client";
@@ -244,6 +245,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   let projectionPending = false;
   let projectionRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let projectionRetryDelay = 500;
+  const limitedTurns = new Map<string, string>();
 
   const identity = client.draftIdentity;
   let identityRequest: AbortController | undefined;
@@ -545,6 +547,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     }
     if (isAgentEnvelope(env)) {
       useTranscriptsStore.getState().apply(env.sessionId, env.payload, env.seq, env.ts);
+      if (env.payload.type === "turn.failed" && env.payload.error.code === "usage_limit_reached") {
+        limitedTurns.set(env.sessionId, env.payload.turnId);
+      }
       if (env.payload.type === "session.updated" && env.payload.commands !== undefined) {
         void queryClient.invalidateQueries({ queryKey: ["commands", env.sessionId] });
       }
@@ -578,7 +583,16 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         void queryClient.invalidateQueries({ queryKey: ["settings", "feature-status"] });
         void queryClient.invalidateQueries({ queryKey: ["lsp-status"] });
       }
-      if (env.type === "provider.failover") {
+      if (env.type === "provider.limit_reached") {
+        const known = queryClient.getQueryData<Snapshot>(snapshotKey);
+        const session = known?.sessions.find((s) => s.id === env.payload.sessionId);
+        useSessionLimitsStore.getState().record(env.payload, {
+          autoRetry: known?.settings.sessions.autoRetry ?? false,
+          turnId: limitedTurns.get(env.payload.sessionId),
+          sessionAccountId: session && (session.accountId ?? null),
+        });
+      }
+      if (env.type === "provider.failover" || env.type === "provider.limit_reached") {
         void queryClient.invalidateQueries({ queryKey: providerAccountsKey });
         void queryClient.invalidateQueries({ queryKey: usageKeys.limits });
       }
@@ -632,6 +646,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   };
 
   const recoverRestart = async () => {
+    useSessionLimitsStore.getState().clear();
     const epoch = getComposerDraftAuthEpoch();
     const read = snapshotReadGuard(queryClient);
     const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
@@ -861,5 +876,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     clearLiveControls();
     resetBotChatProgressStore();
     resetTurnProgress();
+    useSessionLimitsStore.getState().clear();
   };
 }

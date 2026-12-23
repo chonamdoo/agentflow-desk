@@ -134,7 +134,7 @@ export const enSettings = {
     'When checks fail, a trusted reviewer requests changes or a merge conflict appears on a pull request from a session you started, adds an inbox item and triggers automations set to "A session\'s pull request needs a fix". Once per commit, up to three times per pull request. The session itself gets no message.',
   "settings.general.autoRetry": "Retry after passing failures",
   "settings.general.autoRetryHelp":
-    "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets. Applies to every agent session.",
+    "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets, on the account the conversation uses at that time, as long as AgentFlow keeps running. Conversations that already stopped, or whose reset time is unknown, are not resumed. Applies to every agent session.",
   "settings.compaction.threshold": "Auto-compact threshold",
   "settings.compaction.thresholdHelp":
     "Compacts automatically when the context reaches {percent}%.",
