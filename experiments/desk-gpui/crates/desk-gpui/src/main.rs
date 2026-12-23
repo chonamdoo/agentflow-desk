@@ -7934,7 +7934,8 @@ impl DeskApp {
                 )
             }
             (None, Some(provider)) => (
-                self.provider_reauth_info(&provider).0 || self.setup_unready_for_provider(&provider),
+                self.provider_reauth_info(&provider).0
+                    || self.setup_unready_for_provider(&provider),
                 self.setup_lists_provider(&provider),
             ),
             (None, None) => return,
