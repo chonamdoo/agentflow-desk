@@ -134,11 +134,11 @@ try {
   }));
   assert.deepEqual(errors, []);
   const total = key => counts.reduce((sum, part) => sum + part[key], 0);
-  assert.equal(total("base"), 2168);
+  assert.equal(total("base"), 2176);
   assert.equal(total("setup"), 78);
   assert.equal(total("flow"), 24);
   const count = total("base") + total("setup") + total("flow");
-  assert.equal(count, 2270);
+  assert.equal(count, 2278);
   console.log(count, "light and dark gallery routes passed");
 } finally {
   await browser.close();
