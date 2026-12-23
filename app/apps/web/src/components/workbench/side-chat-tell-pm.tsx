@@ -20,7 +20,7 @@ export function SideChatTellPm({
   );
   const answer = lastFinishedAnswer(transcript);
   if (!pm.available || loading || !answer) return null;
-  if (pm.toldAnswerId === answer.id) {
+  if (pm.hasTold(answer.id)) {
     return (
       <Button variant="ghost" size="sm" onClick={pm.openPm}>
         <Check aria-hidden="true" />
@@ -33,6 +33,7 @@ export function SideChatTellPm({
       variant="outline"
       size="sm"
       pending={pm.pending}
+      disabled={pm.pending}
       onClick={() =>
         pm.tell({
           kind: "note",

@@ -1,5 +1,6 @@
 import type { Session } from "@codeden/contracts";
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AssistantMessage } from "@/components/thread/messages";
 import { SideChatTellPm } from "@/components/workbench/side-chat-tell-pm";
@@ -80,6 +81,26 @@ const showMenu = async (client: CodeDenClient, session: Session, text = "첫 줄
   await screen.findByRole("menuitem", { name: "대화 번호" });
 };
 
+const asideOf = (session: Session) =>
+  ({
+    ...session,
+    id: "s-side",
+    title: "Side chat",
+    forkedFrom: { sessionId: session.id, checkpoint: null, kind: "side_chat" },
+  }) as Session;
+
+function Aside({ session, answers }: { session: Session; answers: TranscriptState }) {
+  const [shown, setShown] = useState(true);
+  return (
+    <>
+      <button type="button" onClick={() => setShown((was) => !was)}>
+        switch tab
+      </button>
+      {shown && <SideChatTellPm session={session} transcript={answers} />}
+    </>
+  );
+}
+
 beforeEach(() => act(() => useLocaleStore.getState().setLanguage("ko")));
 afterEach(() => {
   cleanup();
@@ -146,18 +167,25 @@ describe("handing an answer to the PM", () => {
     );
   });
 
-  it("does not offer the PM chat to someone who signed in after the request was made", async () => {
-    const { client, session, send } = await setup();
-    const sent = Promise.withResolvers<{ sessionId: string; status: "sent" }>();
-    send.mockReturnValue(sent.promise);
-    await showMenu(client, session);
-    fireEvent.click(screen.getByRole("menuitem", { name: "새 작업으로 맡기기" }));
-    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
-    act(() => useComposerDraftAuthEpoch.setState((epoch) => epoch + 1));
-    await act(async () => sent.resolve({ sessionId: "s-pm", status: "sent" }));
-    await act(async () => {});
-    expect(toast.success).not.toHaveBeenCalled();
-  });
+  it.each(["sent", "failed"] as const)(
+    "says nothing to someone who signed in after a request that %s",
+    async (end) => {
+      const { client, session, send } = await setup();
+      const sent = Promise.withResolvers<{ sessionId: string; status: "sent" }>();
+      send.mockReturnValue(sent.promise);
+      await showMenu(client, session);
+      fireEvent.click(screen.getByRole("menuitem", { name: "새 작업으로 맡기기" }));
+      await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+      act(() => useComposerDraftAuthEpoch.setState((epoch) => epoch + 1));
+      await act(async () => {
+        if (end === "sent") sent.resolve({ sessionId: "s-pm", status: "sent" });
+        else sent.reject(new Error("refused"));
+      });
+      await act(async () => {});
+      expect(toast.success).not.toHaveBeenCalled();
+      expect(toast.error).not.toHaveBeenCalled();
+    },
+  );
 
   it("sends nothing while disconnected", async () => {
     const { client, session, send } = await setup();
@@ -195,14 +223,48 @@ describe("telling the PM what a side chat found", () => {
     ).toEqual({ id: "i1", text: "둘" });
   });
 
+  it("sends once when the button is pressed twice in a row", async () => {
+    const { client, session, send } = await setup();
+    send.mockReturnValue(Promise.withResolvers<{ sessionId: string; status: "sent" }>().promise);
+    renderWithClient(
+      <Aside session={asideOf(session)} answers={transcript([["하나", "completed"]])} />,
+      client,
+      { withRouter: true },
+    );
+    const button = await screen.findByRole("button", { name: "PM 대화에 알려 주기" });
+    act(() => {
+      button.click();
+      button.click();
+    });
+    await waitFor(() => expect(send).toHaveBeenCalled());
+    expect(send).toHaveBeenCalledTimes(1);
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("still knows what it told after the panel was closed while sending", async () => {
+    const { client, session, send } = await setup();
+    const sent = Promise.withResolvers<{ sessionId: string; status: "sent" }>();
+    send.mockReturnValue(sent.promise);
+    renderWithClient(
+      <Aside session={asideOf(session)} answers={transcript([["하나", "completed"]])} />,
+      client,
+      { withRouter: true },
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "PM 대화에 알려 주기" }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: "switch tab" }));
+    await act(async () => sent.resolve({ sessionId: "s-pm", status: "sent" }));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+    expect(toast.success.mock.calls[0]?.[0]).toBe("PM에게 알려 줬어요");
+    expect(toast.success.mock.calls[0]?.[1].action.label).toBe("PM 대화 열기");
+    fireEvent.click(screen.getByRole("button", { name: "switch tab" }));
+    expect(await screen.findByRole("button", { name: /PM에게 알려 줬어요/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "PM 대화에 알려 주기" })).toBeNull();
+  });
+
   it("names the chat it was asked from and does not offer the same answer twice", async () => {
     const { client, session, send } = await setup();
-    const side = {
-      ...session,
-      id: "s-side",
-      title: "Side chat",
-      forkedFrom: { sessionId: session.id, checkpoint: null, kind: "side_chat" },
-    } as Session;
+    const side = asideOf(session);
     renderWithClient(
       <SideChatTellPm session={side} transcript={transcript([["하나", "completed"]])} />,
       client,
