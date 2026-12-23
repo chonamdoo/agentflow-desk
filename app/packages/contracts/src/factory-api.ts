@@ -228,6 +228,7 @@ export const FactoryItem = z.object({
    * null when the spec needed none (approval off, a dark factory, or not a feature).
    */
   specApproval: SpecApproval.nullable().default(null),
+  runId: z.string().nullish(),
   issue: GitHubIssueRef.nullable(),
   pr: GitHubPrRef.nullable(),
   builderSessionId: Id.nullable(),
