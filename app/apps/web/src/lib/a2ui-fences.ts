@@ -1,6 +1,5 @@
-export interface A2UiFence {
+interface A2UiFence {
   readonly index: number;
-  readonly json: string;
   readonly startLine: number;
   readonly endLine: number;
 }
@@ -85,7 +84,6 @@ function scanA2UiFences(lines: readonly string[]): A2UiFence[] {
   let open: FenceOpen | null = null;
   let target = false;
   let startLine = 0;
-  let body: string[] = [];
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
     const line = lines[lineIndex] ?? "";
     const trimmed = trimStartWhitespace(line);
@@ -95,7 +93,6 @@ function scanA2UiFences(lines: readonly string[]): A2UiFence[] {
         open = next;
         target = isTargetInfo(next.info);
         startLine = lineIndex;
-        body = [];
       }
       continue;
     }
@@ -103,35 +100,21 @@ function scanA2UiFences(lines: readonly string[]): A2UiFence[] {
       if (target) {
         fences.push({
           index: fences.length,
-          json: body.join("\n"),
           startLine,
           endLine: lineIndex,
         });
       }
       open = null;
-      body = [];
-      continue;
     }
-    body.push(line);
   }
   if (open && target) {
     fences.push({
       index: fences.length,
-      json: body.join("\n"),
       startLine,
       endLine: lines.length - 1,
     });
   }
   return fences;
-}
-
-export function extractA2UiFences(text: string): {
-  readonly fences: readonly A2UiFence[];
-  readonly textWithoutTargetFences: string;
-} {
-  const lines = splitTextLines(text);
-  const fences = scanA2UiFences(lines);
-  return { fences, textWithoutTargetFences: removeFenceLines(lines, fences, () => true) };
 }
 
 function removeFenceLines(

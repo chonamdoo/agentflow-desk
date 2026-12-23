@@ -55,6 +55,7 @@ import { ArchivedSessionsList, SessionsList } from "@/components/project/lists";
 import { NowNext } from "@/components/project/now-next";
 import { ProjectExecution } from "@/components/project/project-execution";
 import { ProjectSettings } from "@/components/project/project-settings";
+import { SelfImprovementSection } from "@/components/project/self-improvement";
 import { useHostControlLocks } from "@/components/shell/host-mode-banner";
 import { ProjectTitleMenu } from "@/components/shell/project-title-menu";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
@@ -844,6 +845,7 @@ export function ProjectPage({
             </div>
             <ProjectSettings project={project} />
             <ProjectExecution project={project} />
+            <SelfImprovementSection projectId={project.id} />
             <section id="automations">
               <div className="mb-2 flex items-center gap-2">
                 <SectionLabel>{t("project.schedules")}</SectionLabel>

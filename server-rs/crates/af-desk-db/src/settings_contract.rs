@@ -25,12 +25,6 @@ const UTILITY_MODEL_JOB_KEYS: &[&str] = &[
 const FAILOVER_SCOPE_KEYS: &[&str] = &["bots", "sessions"];
 const OBSOLETE_FAILOVER_SCOPE_KEYS: &[&str] = &["roles", "afPreStart"];
 const NOTIFICATION_CATEGORY_KEYS: &[&str] = &["needs_you", "failure", "factory", "automation"];
-const AF_PROGRESS_KEYS: &[&str] = &[
-    "providerBackoffDeadlineMs",
-    "ciDeadlineMs",
-    "workerTurnDeadlineMs",
-    "maxRetries",
-];
 const DESKTOP_BOOL_KEYS: &[&str] = &["launchAtLogin", "closeToTray", "keepAwake", "nativeBrowser"];
 
 pub(crate) fn invalid_patch(message: impl Into<String>) -> DbError {
@@ -788,18 +782,6 @@ fn validate_af_contract(val: &Value, allow_map_null_deletes: bool) -> Result<(),
             ));
         }
     }
-    if let Some(progress) = obj.get("progress") {
-        let p = require_object(progress, "af.progress")?;
-        for key in AF_PROGRESS_KEYS {
-            if let Some(v) = p.get(*key)
-                && !is_valid_js_nonneg_int(v)
-            {
-                return Err(invalid_patch(format!(
-                    "af.progress.{key} must be a non-negative integer"
-                )));
-            }
-        }
-    }
     if let Some(workflows) = obj.get("workflowDefaults") {
         for (key, entry) in require_object(workflows, "af.workflowDefaults")? {
             if allow_map_null_deletes && entry.is_null() {
@@ -1511,12 +1493,52 @@ fn sanitize_voice(root: &mut Map<String, Value>) {
     }
 }
 
-fn sanitize_image_generation(root: &mut Map<String, Value>) {
-    let Some(ig) = root.get_mut("imageGeneration") else {
+const IMAGE_QUALITY_CHOSEN: &str = "qualityChosen";
+
+pub(crate) fn mark_chosen_image_quality(settings: &mut Value, patch: &Value) {
+    let Some(picked) = patch.get("imageGeneration") else {
         return;
     };
+    let Some(saved) = settings.get_mut("imageGeneration") else {
+        return;
+    };
+    mark_image_quality_scope(saved, picked);
+    if let Some(projects) = picked.get("projects").and_then(Value::as_object) {
+        for (id, entry) in projects {
+            if let Some(scope) = saved.get_mut("projects").and_then(|all| all.get_mut(id)) {
+                mark_image_quality_scope(scope, entry);
+            }
+        }
+    }
+}
+
+fn mark_image_quality_scope(saved: &mut Value, picked: &Value) {
+    let Some(quality) = picked.get("quality").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(saved) = saved.as_object_mut() else {
+        return;
+    };
+    if quality == "auto" {
+        saved.insert(IMAGE_QUALITY_CHOSEN.to_string(), Value::Bool(true));
+    } else {
+        saved.remove(IMAGE_QUALITY_CHOSEN);
+    }
+}
+
+fn read_unchosen_auto_as_low(scope: &mut Map<String, Value>) {
+    let chosen = scope.remove(IMAGE_QUALITY_CHOSEN) == Some(Value::Bool(true));
+    if !chosen && scope.get("quality").and_then(Value::as_str) == Some("auto") {
+        scope.insert("quality".to_string(), json!("low"));
+    }
+}
+
+fn sanitize_image_generation(root: &mut Map<String, Value>) {
+    let ig = root.entry("imageGeneration").or_insert_with(|| json!({}));
+    if !ig.is_object() {
+        *ig = json!({});
+    }
     let Some(obj) = ig.as_object_mut() else {
-        root.remove("imageGeneration");
         return;
     };
     if let Some(engine) = obj.get("engine")
@@ -1532,6 +1554,8 @@ fn sanitize_image_generation(root: &mut Map<String, Value>) {
     {
         obj.remove("quality");
     }
+    read_unchosen_auto_as_low(obj);
+    obj.entry("quality").or_insert_with(|| json!("low"));
     if let Some(cap) = obj.get("dailyCap")
         && !is_valid_js_nonneg_int(cap)
     {
@@ -1556,6 +1580,7 @@ fn sanitize_image_generation(root: &mut Map<String, Value>) {
                 {
                     p_obj.remove("quality");
                 }
+                read_unchosen_auto_as_low(p_obj);
                 if let Some(cap) = p_obj.get("dailyCap")
                     && !is_valid_js_nonneg_int(cap)
                 {
@@ -1625,19 +1650,6 @@ fn sanitize_af_sections(root: &mut Map<String, Value>) {
     let Some(obj) = af.as_object_mut() else {
         return;
     };
-    if let Some(progress) = obj.get_mut("progress") {
-        if let Some(p_obj) = progress.as_object_mut() {
-            for key in AF_PROGRESS_KEYS {
-                if let Some(v) = p_obj.get(*key)
-                    && !is_valid_js_nonneg_int(v)
-                {
-                    p_obj.remove(*key);
-                }
-            }
-        } else {
-            obj.remove("progress");
-        }
-    }
     if let Some(workflows) = obj.get_mut("workflowDefaults") {
         if let Some(wf_map) = workflows.as_object_mut() {
             wf_map.retain(|_, entry| {

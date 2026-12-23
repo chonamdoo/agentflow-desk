@@ -1,16 +1,11 @@
 import {
   AfAttachRetryRequest,
   AfAttachRetryResponse,
-  AfCompareDiagnosticsResponse,
-  AfDiagnosticsStateResponse,
-  AfDiagnosticsToggle,
   AfOperationResult,
   AfStartReceipt,
-  type AfState,
   ApproveRecallMemoryRequest,
   ApproveRecallMemoryResponse,
   ArchivedSessionsPage,
-  BotResultChecklistResponse,
   CloneProjectResponse,
   CompactSessionResponse,
   CreateProjectResponse,
@@ -33,7 +28,6 @@ import {
   InboxItem,
   OwnerItemSource,
   OwnerTranscriptSearchResponse,
-  PatchBotResultChecklistItemRequest,
   Project,
   ProjectChecksResponse,
   ProjectMaterialPreviewResponse,
@@ -87,6 +81,7 @@ import {
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { httpAutomationsApi } from "./automations-api";
+import { httpBotBackupsApi } from "./bot-backups-api";
 import type { BotRouteStepRecord, CodeDenClient, SendMode } from "./client";
 import { httpDecisionMetricsApi } from "./decision-metrics-api";
 import { httpDiagnosticsApi } from "./diagnostics-api";
@@ -109,6 +104,7 @@ import { providerBindingRequestBody } from "./provider-binding-body";
 import { httpQaApi } from "./qa-api";
 import { httpQueueApi } from "./queue-api";
 import { RealtimeSocket } from "./realtime-socket";
+import { httpSelfImprovementApi } from "./self-improvement-api";
 import { httpStudiosApi } from "./studios-api";
 import { openTerminalSocket } from "./terminal-channel";
 import type { MentionCandidate } from "./types";
@@ -413,19 +409,6 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
           RevokeRecallMemoryResponse.parse(v),
         ),
     },
-    botResultChecklists: {
-      get: (botId, blockId) =>
-        get(`/bots/${enc(botId)}/result-checklists/${enc(blockId)}`, (v) =>
-          BotResultChecklistResponse.parse(v),
-        ),
-      patchItem: (botId, blockId, itemId, body) =>
-        call(
-          "PATCH",
-          `/bots/${enc(botId)}/result-checklists/${enc(blockId)}/items/${enc(itemId)}`,
-          PatchBotResultChecklistItemRequest.parse(body),
-          (v) => BotResultChecklistResponse.parse(v),
-        ),
-    },
     async stopSession(id) {
       const response = await http.raw("POST", `/sessions/${enc(id)}/stop`);
       return response.status === 202 ? "pending" : undefined;
@@ -655,19 +638,12 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     getHealth: () => get("/health", HealthResponse.parse),
     getHostStatus: () => get("/host/status", HostStatusResponse.parse),
     resumeHost: () => post("/host/resume", {}, HostResumeResponse.parse),
-    getAfState: () => get("/af/state", (v) => v as AfState),
-    getAfDiagnostics: () => get("/af/diagnostics", AfDiagnosticsStateResponse.parse),
-    compareAfDiagnostics: (input) =>
-      post("/af/diagnostics/compare", input, AfCompareDiagnosticsResponse.parse),
-    reportAfRender: async (input) => {
-      await post("/af/diagnostics/render", input, (v) => v);
-    },
-    toggleAfDiagnostics: (enabled) =>
-      post("/af/diagnostics/toggle", { enabled }, AfDiagnosticsToggle.parse),
     incidents: httpIncidentsApi(http),
     qa: httpQaApi(http, origin),
     studios: httpStudiosApi(http),
     decisionMetrics: httpDecisionMetricsApi(http),
+    botBackups: httpBotBackupsApi(http),
+    selfImprovement: httpSelfImprovementApi(http),
     diagnostics: httpDiagnosticsApi(
       http,
       origin,
