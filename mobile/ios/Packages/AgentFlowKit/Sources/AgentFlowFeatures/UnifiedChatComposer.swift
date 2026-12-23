@@ -287,6 +287,7 @@ struct UnifiedChatComposer: View {
     let modelConfig: UnifiedComposerModelConfig?
     let replyTargetConfig: UnifiedComposerReplyTargetConfig?
     let projectModel: String?
+    let footerDevice: String?
     let footerLabel: String?
     let footerStyle: ComposerFooterStyle
     let cursorEndRequestToken: Int
@@ -320,6 +321,7 @@ struct UnifiedChatComposer: View {
         modelConfig: UnifiedComposerModelConfig? = nil,
         replyTargetConfig: UnifiedComposerReplyTargetConfig? = nil,
         projectModel: String? = nil,
+        footerDevice: String? = nil,
         footerLabel: String? = nil,
         footerStyle: ComposerFooterStyle = .workspace,
         cursorEndRequestToken: Int = 0,
@@ -352,6 +354,7 @@ struct UnifiedChatComposer: View {
         self.modelConfig = modelConfig
         self.replyTargetConfig = replyTargetConfig
         self.projectModel = projectModel
+        self.footerDevice = footerDevice
         self.footerLabel = footerLabel
         self.footerStyle = footerStyle
         self.cursorEndRequestToken = cursorEndRequestToken
@@ -551,8 +554,10 @@ struct UnifiedChatComposer: View {
                     ComposerVoiceToolbar(
                         finishing: voiceController.isFinishing || voiceController.pendingSend != nil,
                         running: isRunning || isStopping,
+                        stopping: isStopping,
                         onCancel: { voiceController.stopListening() },
-                        onFinish: { send in voiceController.finishDictation(send: send && !isRunning && !isStopping) }
+                        onFinish: { send in voiceController.finishDictation(send: send && !isRunning && !isStopping) },
+                        onStop: onStop
                     )
                     .frame(minHeight: rowHeight)
                 } else {
@@ -608,7 +613,17 @@ struct UnifiedChatComposer: View {
             .accessibilityIdentifier("composer-container")
 
             if let cleanFooter = footerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanFooter.isEmpty {
+                let device = footerDevice?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 HStack(spacing: AgentFlowSpace.u1) {
+                    if !device.isEmpty {
+                        Image(systemName: "laptopcomputer")
+                            .accessibilityHidden(true)
+                        Text(device)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text("·")
+                            .accessibilityHidden(true)
+                    }
                     Image(systemName: footerStyle.systemImage)
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg4)
@@ -626,7 +641,7 @@ struct UnifiedChatComposer: View {
                 .foregroundStyle(palette.fg3)
                 .padding(.horizontal, AgentFlowSpace.u2)
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel(footerStyle.accessibilityLabel(for: cleanFooter))
+                .accessibilityLabel(footerStyle.accessibilityLabel(for: device.isEmpty ? cleanFooter : "\(device) · \(cleanFooter)"))
                 .accessibilityIdentifier(footerStyle.accessibilityIdentifier)
             }
         }

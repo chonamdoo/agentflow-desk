@@ -54,12 +54,14 @@ public extension DsGlyph {
         .stroke("M12 2.6v2.4M12 19v2.4M2.6 12h2.4M19 12h2.4M5.4 5.4l1.7 1.7M16.9 16.9l1.7 1.7M18.6 5.4l-1.7 1.7M7.1 16.9l-1.7 1.7")
     ])
 
-    static let tabChat = DsGlyph([
-        .stroke("M6.2 4.4h11.6a2.4 2.4 0 0 1 2.4 2.4v7.8a2.4 2.4 0 0 1-2.4 2.4h-6.6L6.8 20.4V17h-.6a2.4 2.4 0 0 1-2.4-2.4V6.8a2.4 2.4 0 0 1 2.4-2.4z")
+    static let tabHome = DsGlyph([
+        .stroke("M3.6 10.6L12 3.8l8.4 6.8"),
+        .stroke("M5.8 9.6v9.2a1.6 1.6 0 0 0 1.6 1.6h9.2a1.6 1.6 0 0 0 1.6-1.6V9.6"),
+        .stroke("M9.8 20.4v-5.6a1.2 1.2 0 0 1 1.2-1.2h2a1.2 1.2 0 0 1 1.2 1.2v5.6")
     ])
     static let tabConfirmations = DsGlyph([
-        .stroke("M12 3.2 20 6.2v5.8c0 4.6-3.2 7.8-8 9-4.8-1.2-8-4.4-8-9V6.2z"),
-        .stroke("M8.8 12.2l2.2 2.2 4.4-4.6")
+        .stroke("M4.2 5.2a2 2 0 0 1 2-2h11.6a2 2 0 0 1 2 2v13.6a2 2 0 0 1-2 2H6.2a2 2 0 0 1-2-2z"),
+        .stroke("M8.2 12.2l2.6 2.6 5.2-5.4")
     ])
     static let tabProjects = DsGlyph([
         .stroke("M3.6 6.4a2 2 0 0 1 2-2h4.2l2 2.2h6.6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5.6a2 2 0 0 1-2-2z"),
@@ -70,6 +72,9 @@ public extension DsGlyph {
         .stroke("M8.4 4.6a2.3 2.3 0 0 1 2.1-1.4h8.4a2.3 2.3 0 0 1 2.3 2.3v5.2a2.3 2.3 0 0 1-1.5 2.2")
     ])
 
+    static let workingStop = DsGlyph([
+        .fill("M5.4 7a1.6 1.6 0 0 1 1.6-1.6h10a1.6 1.6 0 0 1 1.6 1.6v10a1.6 1.6 0 0 1-1.6 1.6H7A1.6 1.6 0 0 1 5.4 17Z")
+    ])
     static let workingCheck = DsGlyph([
         .stroke("M4.8 12.6 10 17.8 19.2 6.8")
     ])
@@ -147,7 +152,7 @@ public extension WaitingKind {
 public extension AppTab {
     var glyph: DsGlyph {
         switch self {
-        case .home: return .tabChat
+        case .home: return .tabHome
         case .confirmations: return .tabConfirmations
         case .projects: return .tabProjects
         case .bots: return .tabBots

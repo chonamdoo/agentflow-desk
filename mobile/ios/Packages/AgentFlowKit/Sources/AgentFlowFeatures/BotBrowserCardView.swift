@@ -19,7 +19,7 @@ public struct BotBrowserCardView: View {
     private let onResolveWall: ((_ action: String, _ runId: String?) -> Void)?
 
     @State private var stepsExpanded = false
-    @State private var wallPostponed = false
+    @State private var wallDismissedLater = false
     @State private var screenshotData: Data?
     @State private var screenshotError: String?
     @State private var isPreviewSheetPresented = false
@@ -80,12 +80,8 @@ public struct BotBrowserCardView: View {
                     screenshotSection(artifactId: artifactId, palette: palette)
                 }
 
-                if let wall = activity.wallAlert {
-                    if wallPostponed {
-                        postponedWall(wall, palette: palette)
-                    } else {
-                        wallBanner(wall, palette: palette)
-                    }
+                if let wall = activity.wallAlert, !wallDismissedLater {
+                    wallBanner(wall, palette: palette)
                 }
 
                 if !activity.steps.isEmpty {
@@ -142,7 +138,6 @@ public struct BotBrowserCardView: View {
             )
             .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.xl, color: palette.hl))
             .overlay(cardShape.strokeBorder(palette.fg.opacity(0.20), lineWidth: AgentFlowBorder.hairline))
-            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("bot-browser-authority-card")
 
             // Untrusted web extract separation (.bot-prose: 4% fg tint + dashed 22% fg border + mono + r-lg=12)
@@ -170,7 +165,7 @@ public struct BotBrowserCardView: View {
         }
         .onChange(of: activity.wallAlert) { _, nextWall in
             if nextWall != nil {
-                wallPostponed = false
+                wallDismissedLater = false
             }
         }
         .sheet(isPresented: $isPreviewSheetPresented) {
@@ -235,33 +230,6 @@ public struct BotBrowserCardView: View {
         }
     }
 
-    private func postponedWall(_ wall: BotBrowserWallAlert, palette: AgentFlowPalette) -> some View {
-        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-        return Button {
-            wallPostponed = false
-        } label: {
-            HStack(spacing: AgentFlowSpace.u2) {
-                Text("나중에 하기로 했어요 · \(wall.wallKind.labelKo)")
-                    .font(AgentFlowFont.xxs.weight(.semibold))
-                    .foregroundStyle(palette.fg)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
-                    .foregroundStyle(palette.fg2)
-                    .accessibilityHidden(true)
-            }
-            .padding(.horizontal, AgentFlowSpace.u3)
-            .padding(.vertical, AgentFlowSpace.u2)
-            .frame(minHeight: 44)
-            .background(shape.fill(palette.s1))
-            .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-            .contentShape(shape)
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint("다시 펴기")
-        .accessibilityIdentifier("bot-browser-wall-postponed")
-    }
-
     private func wallBanner(_ wall: BotBrowserWallAlert, palette: AgentFlowPalette) -> some View {
         let wallShape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
         return HStack(spacing: 0) {
@@ -289,23 +257,23 @@ public struct BotBrowserCardView: View {
                     .foregroundStyle(palette.fg3)
                     .lineLimit(2)
                     .truncationMode(.middle)
-                Text(BotBrowserWallAlert.guideKo)
+                Text(wall.message)
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg2)
                     .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: AgentFlowSpace.u2) {
                     Button {
-                        onResolveWall?("abort", wall.runId)
+                        onResolveWall?("finish", wall.runId)
                     } label: {
-                        Text("그만두기").frame(maxWidth: .infinity)
+                        Text("작업 끝내기").frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .buttonStyle(AchromaticPrimaryButtonStyle())
                     .disabled(!canResolveWall || onResolveWall == nil)
-                    .accessibilityIdentifier("bot-browser-wall-abort")
+                    .accessibilityIdentifier("bot-browser-wall-finish")
 
                     Button {
-                        wallPostponed = true
+                        wallDismissedLater = true
                     } label: {
                         Text("나중에").frame(maxWidth: .infinity)
                     }
@@ -319,7 +287,6 @@ public struct BotBrowserCardView: View {
         .background(wallShape.fill(palette.ember.opacity(0.10)))
         .clipShape(wallShape)
         .overlay(wallShape.strokeBorder(palette.ember.opacity(0.45), lineWidth: AgentFlowBorder.hairline))
-        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("bot-browser-wall-banner")
     }
 

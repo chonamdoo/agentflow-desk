@@ -360,7 +360,6 @@ public struct InboxItemDTO: Decodable, Sendable {
     public let projectId: String?
     public let sessionId: String?
     public let requestId: String?
-    public let notify: String?
     public let createdAt: FlexibleTimestamp?
 }
 
