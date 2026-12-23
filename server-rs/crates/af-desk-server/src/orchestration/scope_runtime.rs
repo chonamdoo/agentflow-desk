@@ -13,10 +13,10 @@ use crate::routes_batch1::run_db;
 use crate::swarm_scope_core::{
     ActiveLease, ActiveRunScopeSnapshot, CandidateSliceScope, DEFAULT_FROZEN_PATHS,
     DEFAULT_STERILE_GIT_TIMEOUT, PlanSliceScopeVerdict, RuntimeConflict, ScopeDrift,
-    detect_worktree_dirty_paths_with_timeout, evaluate_runtime_overlaps, find_protected_root_hit,
-    list_tracked_files_at_oid_with_timeout, normalize_scope_pattern, plan_slices_scope_check,
-    resolve_fork_point_with_timeout, resolve_frozen_paths_for_tree, resolve_head_oid_with_timeout,
-    resolve_run_fork_points_with_timeout,
+    WorktreeDirtyPaths, detect_worktree_dirty_paths_with_timeout, evaluate_runtime_overlaps,
+    find_protected_root_hit, list_tracked_files_at_oid_with_timeout, normalize_scope_pattern,
+    plan_slices_scope_check, resolve_frozen_paths_for_tree, resolve_head_oid_with_timeout,
+    resolve_origin_default_oid_with_timeout, resolve_run_fork_points_with_timeout,
 };
 
 const AF_BOARD_TIMEOUT: Duration = Duration::from_secs(20);
@@ -268,47 +268,59 @@ fn read_tracked_tree(
     }
 }
 
-fn scan_worktree_dirty(worktree: &Path, project_head: &str) -> Result<Vec<String>, String> {
-    if !worktree.is_dir() {
-        return Err("worktree_missing".to_string());
-    }
-    let fork = resolve_fork_point_with_timeout(worktree, project_head, DEFAULT_STERILE_GIT_TIMEOUT)
-        .map_err(|err| err.to_string())?;
-    let dirty =
-        detect_worktree_dirty_paths_with_timeout(worktree, &fork, DEFAULT_STERILE_GIT_TIMEOUT)
-            .map_err(|err| err.to_string())?;
-    Ok(dirty.without_harness_runtime_paths().all_paths)
-}
-
 fn is_os_metadata_file(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     OS_METADATA_FILES.contains(&name)
 }
 
-fn scan_run_changes(
+fn changed_from_every_fork(
+    seen: WorktreeDirtyPaths,
+    next: WorktreeDirtyPaths,
+) -> WorktreeDirtyPaths {
+    let committed: Vec<String> = seen
+        .committed
+        .into_iter()
+        .filter(|path| next.committed.contains(path))
+        .collect();
+    let uncommitted: BTreeSet<String> = seen
+        .uncommitted
+        .into_iter()
+        .chain(next.uncommitted)
+        .collect();
+    let all_paths: BTreeSet<String> = committed.iter().chain(&uncommitted).cloned().collect();
+    WorktreeDirtyPaths {
+        committed,
+        uncommitted: uncommitted.into_iter().collect(),
+        all_paths: all_paths.into_iter().collect(),
+    }
+}
+
+pub(super) fn scan_run_changes(
     worktree: &Path,
     run_id: &str,
     project_head: &str,
-) -> Result<BTreeSet<String>, String> {
+    merged_from: Option<&str>,
+) -> Result<WorktreeDirtyPaths, String> {
+    if !worktree.is_dir() {
+        return Err("worktree_missing".to_string());
+    }
     let forks = resolve_run_fork_points_with_timeout(
         worktree,
         run_id,
         project_head,
+        merged_from,
         DEFAULT_STERILE_GIT_TIMEOUT,
     )
     .map_err(|err| err.to_string())?;
-    let mut changed: Option<BTreeSet<String>> = None;
+    let mut changed: Option<WorktreeDirtyPaths> = None;
     for fork in &forks {
-        let paths: BTreeSet<String> =
+        let next =
             detect_worktree_dirty_paths_with_timeout(worktree, fork, DEFAULT_STERILE_GIT_TIMEOUT)
                 .map_err(|err| err.to_string())?
-                .without_harness_runtime_paths()
-                .all_paths
-                .into_iter()
-                .collect();
+                .without_harness_runtime_paths();
         changed = Some(match changed {
-            Some(seen) => seen.intersection(&paths).cloned().collect(),
-            None => paths,
+            Some(seen) => changed_from_every_fork(seen, next),
+            None => next,
         });
     }
     changed.ok_or_else(|| "fork_point_unavailable".to_string())
@@ -331,15 +343,20 @@ pub fn measure_run_path_conflicts(
             unmeasured: worktrees.keys().cloned().collect(),
         };
     };
+    let origin_default =
+        resolve_origin_default_oid_with_timeout(project_root, DEFAULT_STERILE_GIT_TIMEOUT)
+            .ok()
+            .flatten();
     let mut runs = Vec::with_capacity(worktrees.len());
     let mut unmeasured = BTreeSet::new();
     for (run_id, worktree) in worktrees.iter().filter(|(_, path)| path.is_dir()) {
-        match scan_run_changes(worktree, run_id, &project_head) {
+        match scan_run_changes(worktree, run_id, &project_head, origin_default.as_deref()) {
             Ok(paths) => runs.push(ActiveRunScopeSnapshot {
                 run_id: run_id.clone(),
                 slice_id: None,
                 declared_owned_paths: None,
                 dirty_paths: paths
+                    .all_paths
                     .into_iter()
                     .filter(|path| {
                         find_protected_root_hit(path).is_none() && !is_os_metadata_file(path)
@@ -370,8 +387,8 @@ fn measure_scope(project_root: &Path, entries: Vec<ScopeEntry>) -> ScopeMeasurem
             degraded.insert(format!("declared_scope_unparseable:{}", entry.slice_id));
         }
         let dirty_paths = match (&entry.worktree, &project_head) {
-            (Some(worktree), Some(head)) => match scan_worktree_dirty(worktree, head) {
-                Ok(paths) => paths,
+            (Some(worktree), Some(head)) => match scan_run_changes(worktree, &label, head, None) {
+                Ok(dirty) => dirty.all_paths,
                 Err(err) => {
                     degraded.insert(format!("worktree_scan_failed:{label}:{err}"));
                     Vec::new()
@@ -672,6 +689,7 @@ pub async fn plan_slices_scope_check_for_project_at_oid(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::orchestration::pm_runtime::diff_summary_lines;
     use crate::swarm_scope_core::ScopeDriftKind;
     use af_desk_db::{NewPmSwarmSlice, SliceMode, SliceProvenance};
     use std::fs;
@@ -1112,6 +1130,177 @@ mod tests {
         let held = measure().await.expect("measure").status;
         assert!(held.completion_withheld);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn board_with_run(run: &str, worktree: &Path, provider: &str) -> BoardSnapshot {
+        BoardSnapshot {
+            projects: vec![BoardProject {
+                id: "p1".to_string(),
+                runs: vec![crate::features::af_cli::attach_plan::BoardRun {
+                    run: run.to_string(),
+                    desired: Some("live".to_string()),
+                    card_state: Some("WORKING".to_string()),
+                    worktree: Some(worktree.display().to_string()),
+                    provider: Some(provider.to_string()),
+                    ..crate::features::af_cli::attach_plan::BoardRun::default()
+                }],
+                ..BoardProject::default()
+            }],
+        }
+    }
+
+    async fn measure_run_a(
+        repo: &TempRepo,
+        worktree: &Path,
+        provider: &str,
+    ) -> ProjectBoardScopeMeasurement {
+        let db = test_db();
+        add_slice(&db, "sa", "[\"crates/a/**\"]", "submitted", Some("run-a"));
+        compute_project_scope_status_for_board(
+            &db,
+            "p1",
+            &repo.main_dir,
+            Some(&board_with_run("run-a", worktree, provider)),
+            &BTreeSet::new(),
+        )
+        .await
+        .expect("measure")
+    }
+
+    fn run_started_while_the_project_is_on_an_older_branch() -> (TempRepo, PathBuf) {
+        let mut repo = TempRepo::init();
+        git(&repo.main_dir, &["branch", "old-feature"]);
+        fs::write(
+            repo.main_dir.join("crates/b/src/lib.rs"),
+            "pub fn moved_on() {}\n",
+        )
+        .expect("advance main");
+        git(&repo.main_dir, &["commit", "-q", "-am", "main moves on"]);
+        repo.base_oid = git(&repo.main_dir, &["rev-parse", "HEAD"]);
+        git(&repo.main_dir, &["checkout", "-q", "old-feature"]);
+        let worktree = repo.add_worktree("int-run-a");
+        (repo, worktree)
+    }
+
+    fn reattach(repo: &TempRepo, worktree: &Path, branch: &str) {
+        let path = worktree.to_str().expect("worktree path");
+        git(&repo.main_dir, &["worktree", "remove", "--force", path]);
+        git(&repo.main_dir, &["worktree", "add", "-q", path, branch]);
+    }
+
+    async fn assert_b_is_reported(repo: &TempRepo, worktree: &Path, case: &str) {
+        let path = "crates/b/src/lib.rs";
+        let measured = measure_run_a(repo, worktree, "never-seen-cli").await;
+        assert!(
+            measured.status.scope_drift.iter().any(|d| d.path == path),
+            "{case}: {:?}",
+            measured.status
+        );
+        assert!(measured.status.completion_withheld, "{case}");
+        assert!(
+            live_dirty_leases(&measured.dirty_by_run)
+                .iter()
+                .any(|lease| lease.patterns.iter().any(|p| p == path)),
+            "{case}"
+        );
+        let summary = diff_summary_lines(&repo.main_dir, worktree, "run-a").expect("summary");
+        assert!(
+            summary.iter().any(|line| line.ends_with(path)),
+            "{case}: {summary:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_project_folder_on_an_older_branch_does_not_blame_a_run_for_older_commits() {
+        let (repo, worktree) = run_started_while_the_project_is_on_an_older_branch();
+        for provider in af_desk_db::settings::KNOWN_PROVIDER_IDS
+            .iter()
+            .chain(&["never-seen-cli"])
+        {
+            let measured = measure_run_a(&repo, &worktree, provider).await;
+            assert!(
+                measured.status.scope_drift.is_empty(),
+                "{provider}: {:?}",
+                measured.status
+            );
+            assert!(!measured.status.completion_withheld, "{provider}");
+            assert!(
+                live_dirty_leases(&measured.dirty_by_run).is_empty(),
+                "{provider}"
+            );
+        }
+        assert_eq!(
+            diff_summary_lines(&repo.main_dir, &worktree, "run-a")
+                .expect("summary")
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_real_edit_outside_the_owned_paths_is_still_reported() {
+        let (repo, worktree) = run_started_while_the_project_is_on_an_older_branch();
+        let outside = worktree.join("crates/b/src/lib.rs");
+        fs::write(&outside, "pub fn trespass() {}\n").expect("edit outside");
+        assert_b_is_reported(&repo, &worktree, "uncommitted").await;
+
+        git(&worktree, &["commit", "-q", "-am", "outside"]);
+        assert_b_is_reported(&repo, &worktree, "committed").await;
+
+        reattach(&repo, &worktree, "int-run-a");
+        assert_b_is_reported(&repo, &worktree, "on a re-attached worktree").await;
+
+        git(&worktree, &["checkout", "-q", "-b", "branch-of-the-worker"]);
+        assert_b_is_reported(&repo, &worktree, "on a new branch").await;
+
+        let head = git(&worktree, &["rev-parse", "HEAD"]);
+        git(
+            &repo.main_dir,
+            &["update-ref", "refs/remotes/origin/main", &head],
+        );
+        git(
+            &repo.main_dir,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        assert_b_is_reported(&repo, &worktree, "on the remote").await;
+
+        git(
+            &worktree,
+            &["branch", "-m", "int-run-a", "renamed-by-the-worker"],
+        );
+        assert_b_is_reported(&repo, &worktree, "run branch renamed").await;
+        git(
+            &worktree,
+            &["branch", "-m", "renamed-by-the-worker", "int-run-a"],
+        );
+
+        let entries = git(&worktree, &["reflog", "show", "--format=%H", "int-run-a"])
+            .lines()
+            .count();
+        let oldest = format!("int-run-a@{{{}}}", entries - 1);
+        git(&worktree, &["reflog", "delete", &oldest]);
+        assert_b_is_reported(&repo, &worktree, "oldest history removed").await;
+
+        git(&worktree, &["reflog", "expire", "--expire=now", "--all"]);
+        assert_b_is_reported(&repo, &worktree, "history removed").await;
+    }
+
+    #[tokio::test]
+    async fn commits_already_on_a_reused_worktree_are_still_reported() {
+        let repo = TempRepo::init();
+        let worktree = repo.add_worktree("feature-a");
+        fs::write(
+            worktree.join("crates/b/src/lib.rs"),
+            "pub fn feature() {}\n",
+        )
+        .expect("edit feature");
+        git(&worktree, &["commit", "-q", "-am", "feature work"]);
+        reattach(&repo, &worktree, "feature-a");
+        assert_b_is_reported(&repo, &worktree, "reused").await;
     }
 
     #[test]

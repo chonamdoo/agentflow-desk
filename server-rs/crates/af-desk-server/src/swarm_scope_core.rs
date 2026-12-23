@@ -1191,26 +1191,33 @@ fn run_branch_created_at(
     Ok(first.as_deref().and_then(created_oid_of_first_log_line))
 }
 
-pub fn resolve_run_fork_points_with_timeout(
-    worktree: &Path,
-    run_id: &str,
-    project_head: &str,
+pub fn resolve_origin_default_oid_with_timeout(
+    repo: &Path,
     timeout: Duration,
-) -> Result<Vec<String>, ScopeGitError> {
-    let created_at = run_branch_created_at(worktree, run_id, timeout)?;
-    let remote_default = optional_git_lines(
-        worktree,
+) -> Result<Option<String>, ScopeGitError> {
+    Ok(optional_git_lines(
+        repo,
         "rev-parse",
         &["--verify", "--quiet", "refs/remotes/origin/HEAD^{commit}"],
         timeout,
     )?
-    .pop();
+    .pop())
+}
+
+pub fn resolve_run_fork_points_with_timeout(
+    worktree: &Path,
+    run_id: &str,
+    project_head: &str,
+    merged_from: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<String>, ScopeGitError> {
+    let created_at = run_branch_created_at(worktree, run_id, timeout)?;
     let mut forks = BTreeSet::new();
-    for reference in [created_at, Some(project_head.to_string()), remote_default]
+    for reference in [created_at.as_deref(), Some(project_head), merged_from]
         .into_iter()
         .flatten()
     {
-        let oid = validate_base_oid(&reference)?;
+        let oid = validate_base_oid(reference)?;
         forks.extend(optional_git_lines(
             worktree,
             "merge-base",
