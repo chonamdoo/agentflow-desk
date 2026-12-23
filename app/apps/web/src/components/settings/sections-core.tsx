@@ -487,6 +487,7 @@ export function ProviderSettings({
 }
 
 export function AutonomySettings() {
+  const { t } = useI18n();
   const { settings, update } = useSettings();
   return (
     <SettingsSection
@@ -516,13 +517,15 @@ export function AutonomySettings() {
                   className={cn("ic size-[18px] shrink-0", active ? "text-[var(--ember)]" : a.tone)}
                   aria-hidden="true"
                 />
-                <span className="t-ui flex-1 font-semibold text-foreground">{a.label}</span>
+                <span className="t-ui flex-1 font-semibold text-foreground">
+                  {t(`composer.level.${level}`)}
+                </span>
                 {level === "auto" && (
                   <span className="chip t-3xs py-[var(--s0_5u)] px-[var(--s2u)]">recommended</span>
                 )}
               </span>
               <span className="t-2xs ink3 mt-[var(--s2u)] block leading-relaxed">
-                {a.description}
+                {t(`composer.levelHint.${level}`)}
               </span>
               <code className="t-3xs ink4 mono mt-[var(--s2u)] block">{level}</code>
             </Button>
