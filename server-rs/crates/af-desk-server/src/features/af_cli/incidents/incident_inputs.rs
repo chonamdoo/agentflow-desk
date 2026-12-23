@@ -16,7 +16,7 @@ const TRACKING_BLOCKS: [&str; 8] = [
     "postMergeReplay",
 ];
 
-const TRACKING_FIELDS: [&str; 7] = [
+const FLAT_REPRODUCTION_FIELDS: [&str; 7] = [
     "reproKey",
     "minimalInput",
     "failedSha",
@@ -24,13 +24,6 @@ const TRACKING_FIELDS: [&str; 7] = [
     "platform",
     "provider",
     "reproPlanId",
-];
-
-const STORED_WHEN_BLANK: [&str; 4] = [
-    "condition",
-    "normalControlNote",
-    "minimalInput",
-    "minimal_input",
 ];
 
 pub(super) fn check_action(action: &str, body: &Value) -> Result<(), IncidentHttpError> {
@@ -61,19 +54,15 @@ pub(super) fn check_tracking(body: &Value) -> Result<(), IncidentHttpError> {
     let changes = body.get("assigned").is_some_and(Value::is_boolean)
         || ["coreTrack", "deskTrack"]
             .iter()
-            .any(|key| body.get(*key).is_some())
+            .any(|key| body.get(*key).is_some_and(changes_track))
         || flat_fields_apply
-            && TRACKING_FIELDS
-                .iter()
-                .any(|key| body.get(*key).is_some_and(|value| is_change(key, value)))
-        || TRACKING_BLOCKS.iter().any(|name| {
-            body.get(*name)
-                .and_then(Value::as_object)
-                .is_some_and(|fields| {
-                    fields.iter().any(|(key, value)| {
-                        is_change(key, value) || *name == "independentReview" && key == "reviewer"
-                    })
-                })
+            && FLAT_REPRODUCTION_FIELDS.iter().any(|key| {
+                body.get(*key)
+                    .is_some_and(|value| stores("reproduction", key, value))
+            })
+        || TRACKING_BLOCKS.iter().any(|block| {
+            body.get(*block)
+                .is_some_and(|fields| changes_block(block, fields))
         });
     refuse((!changes).then_some("tracking needs at least one value to change"))
 }
@@ -114,8 +103,71 @@ fn named_owner(body: &Value) -> Option<&str> {
         .or_else(|| super::non_empty_json_str(body.get("owner_repo")))
 }
 
-fn is_change(key: &str, value: &Value) -> bool {
-    !value.is_null()
-        && (STORED_WHEN_BLANK.contains(&key)
-            || value.as_str().is_none_or(|text| !text.trim().is_empty()))
+fn changes_track(track: &Value) -> bool {
+    track.is_null()
+        || track.as_object().is_some_and(|fields| {
+            fields.iter().any(|(key, value)| match key.as_str() {
+                "issueRef" => value.is_null() || is_text(value),
+                "pullRequest" | "rollout" => changes_block(key, value),
+                _ => false,
+            })
+        })
+}
+
+fn changes_block(block: &str, fields: &Value) -> bool {
+    fields
+        .as_object()
+        .is_some_and(|fields| fields.iter().any(|(key, value)| stores(block, key, value)))
+}
+
+fn is_text(value: &Value) -> bool {
+    super::non_empty_json_str(Some(value)).is_some()
+}
+
+fn stores(block: &str, key: &str, value: &Value) -> bool {
+    match block {
+        "reproduction" => match key {
+            "reproKey" | "repro_key" | "failedSha" | "failed_sha" | "baseSha" | "base_sha"
+            | "expectedEffect" | "expected_effect" | "baseFailedTest" | "base_failed_test"
+            | "platform" | "provider" | "reproPlanId" | "repro_plan_id" | "status" => {
+                is_text(value)
+            }
+            "condition" => value.is_string(),
+            "minimalInput" | "minimal_input" | "crossScreenReplay" | "cross_screen_replay" => {
+                !value.is_null()
+            }
+            "sideEffectCount" | "side_effect_count" => value.is_u64(),
+            "reproExecuted" => value.as_bool() == Some(true),
+            _ => false,
+        },
+        "fixVerification" => match key {
+            "fixSha" | "reproKey" => is_text(value),
+            "sameTestPassed" | "normalControlPassed" => value.is_boolean(),
+            "normalControlNote" => value.is_string(),
+            _ => false,
+        },
+        "pullRequest" => match key {
+            "url" | "author" | "headSha" | "mergeSha" => is_text(value),
+            "creationApprovedByHuman" | "merged" => value.is_boolean(),
+            _ => false,
+        },
+        "issueReference" => key == "issueRef" && is_text(value),
+        "issueClosure" => key == "closed" && value.is_boolean(),
+        "rollout" => match key {
+            "buildVersion" | "buildSha256" | "kitVersion" | "kitSha256" | "deskVersion"
+            | "deskSha256" | "sampleId" | "observedBuildRef" => is_text(value),
+            "deployed"
+            | "provenanceVerified"
+            | "contractPremiseObserved"
+            | "normalResultConfirmed" => value.is_boolean(),
+            _ => false,
+        },
+        "independentReview" => match key {
+            "reviewer" | "reviewedSha" => value.is_null() || value.is_string(),
+            "verdict" => is_text(value),
+            _ => false,
+        },
+        "postMergeReplay" => key == "mainSha" && is_text(value),
+        _ => false,
+    }
 }
