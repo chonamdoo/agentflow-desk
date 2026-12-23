@@ -6,6 +6,7 @@ import {
   AfReviewMutationResponse,
   AfReviewStatusResponse,
   AfSaveCompositionResponse,
+  AgentConfigCliDiff,
   AgentConfigDeleteResponse,
   AgentConfigDiff,
   AgentConfigFileContent,
@@ -152,6 +153,7 @@ export function httpAgentConfigApi(http: Fetcher): AgentConfigApi {
       get(`/agent-config/skills${qs({ projectId })}`, (v) => AgentSkillListResponse.parse(v)),
     loaded: (id) =>
       get(`/sessions/${enc(id)}/agent-config/loaded`, (v) => LoadedAgentConfig.parse(v)),
+    cliDiff: () => get("/agent-config/diff", (v) => AgentConfigCliDiff.parse(v)),
     syncCli: (req) => {
       const validated = AgentConfigSyncCliRequestSchema.parse(req ?? {});
       return post("/agent-config/sync-cli", validated, (v) =>

@@ -1334,3 +1334,76 @@ fn agy_usage_probe_report_separates_limiting_and_earliest_resets_and_keeps_ident
         chrono::DateTime::parse_from_rfc3339(&reset_5h).ok()
     );
 }
+
+fn write_session_total_cli(path: &Path, version: &str, restores_totals: bool) {
+    let restores_totals = if restores_totals { "yes" } else { "no" };
+    let script = format!(
+        r#"#!/bin/sh
+total_file="$(dirname "$0")/session-total-cents"
+case "$*" in
+  *--output-format\ stream-json*)
+    spent=0
+    case "$*" in
+      *--resume\ cli-total-1*)
+        if [ "{restores_totals}" = yes ]; then spent=$(cat "$total_file"); fi ;;
+    esac
+    total=$((spent + 10))
+    if [ "$spent" -gt 0 ] || [ ! -f "$total_file" ]; then printf '%s' "$total" > "$total_file"; fi
+    cost=$(printf '0.%02d' "$total")
+    printf '%s\n' '{{"type":"system","subtype":"init","session_id":"cli-total-1","model":"claude-sonnet-5-5","claude_code_version":"{version}"}}'
+    printf '%s\n' "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"cli-total-1\",\"result\":\"ok\",\"total_cost_usd\":$cost,\"usage\":{{\"input_tokens\":1000,\"output_tokens\":10}}}}"
+    ;;
+esac
+"#
+    );
+    fs::write(path, script).expect("write session total cli");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod session total cli");
+}
+
+#[tokio::test]
+async fn resumed_session_cost_is_counted_once_for_new_and_old_cli_versions() {
+    for (version, restores_totals) in [("2.1.277", true), ("2.1.276", false)] {
+        let fx = Fixture::start("2026-12-01T00:00:00Z").await;
+        let cli = fx.root.join("session-total-cli.sh");
+        write_session_total_cli(&cli, version, restores_totals);
+        fx.server.set_test_provider_bin(Some(cli));
+        let repo_dir = fx.root.join("repo");
+        fs::create_dir_all(&repo_dir).expect("repo dir");
+
+        let (status, session) = fx
+            .request(
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "provider": "claude",
+                    "model": "claude-sonnet-5-5",
+                    "input": { "text": "first" },
+                    "cwd": repo_dir.display().to_string()
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{session}");
+        let sid = session["sessionId"].as_str().expect("sid").to_string();
+        fx.wait_session_idle(&sid, 1).await;
+        for (text, turns) in [("second", 2), ("third", 3)] {
+            let (status, sent) = fx
+                .request(
+                    Method::POST,
+                    &format!("/api/sessions/{sid}/messages"),
+                    Some(json!({ "text": text })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{sent}");
+            fx.wait_session_idle(&sid, turns).await;
+        }
+
+        let (status, usage) = fx
+            .request(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{usage}");
+        assert_eq!(usage["totals"]["inputTokens"], 3000, "{version} {usage}");
+        let cost = usage["totals"]["costUsd"].as_f64().expect("costUsd");
+        assert!((cost - 0.30).abs() < 1e-9, "{version} {usage}");
+        fx.finish().await;
+    }
+}

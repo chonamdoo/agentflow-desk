@@ -206,6 +206,7 @@ export class RealtimeSocket {
         if (sub) {
           for (const e of msg.events) {
             if (
+              e.type !== "agent.turn.progress" &&
               e.type !== "bot.chat.progress" &&
               e.type !== "personal_assist.capability_changed" &&
               e.type !== "personal_assist.access_revoked" &&
