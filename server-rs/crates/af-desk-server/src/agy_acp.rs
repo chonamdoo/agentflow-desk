@@ -25,6 +25,7 @@ use crate::agy_routing::{
 use crate::chat_attachments::{
     MAX_SINGLE_ATTACHMENT_BYTES, SavedChatAttachment, collect_attachment_parent_dirs, encode_base64,
 };
+use crate::providers::acp_todos::AcpTodoReader;
 use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
 use crate::providers::{
     ExternalMcpAttachment, ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment,
@@ -165,6 +166,7 @@ pub(crate) struct AcpTurnRequest<'a, 'g> {
     pub(crate) cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     pub(crate) launch_gate: Option<&'g crate::providers::drivers::LaunchGate<'g>>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
+    pub(crate) live_progress: Option<crate::providers::drivers::LiveProgressStreamConfig>,
     pub(crate) sandbox_host:
         Option<&'a crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext>,
     pub(crate) clear_inherited_env: bool,
@@ -1988,6 +1990,7 @@ struct TurnState<F> {
     tool_events: Vec<Value>,
     file_sink: Option<FileEvidenceSink>,
     evidence_sink: Option<TurnExecutionEvidenceSink>,
+    todo_reader: Option<AcpTodoReader>,
     seen_tool_calls: HashSet<String>,
     tool_event_index_by_id: HashMap<String, usize>,
     usage: CliUsageSnapshot,
@@ -2046,6 +2049,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             tool_events: Vec::new(),
             file_sink: None,
             evidence_sink: None,
+            todo_reader: None,
             seen_tool_calls: HashSet::new(),
             tool_event_index_by_id: HashMap::new(),
             usage: CliUsageSnapshot::default(),
@@ -2601,6 +2605,13 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         };
         if is_replay_notification(params, update) {
             return;
+        }
+        if self.capture_updates
+            && !self.cancelling
+            && !self.loading_history
+            && let Some(todos) = &mut self.todo_reader
+        {
+            todos.observe(update);
         }
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("current_mode_update" | "config_option_update") => {
@@ -4090,6 +4101,7 @@ async fn run_agy_acp_turn_with_identity_guard(
             launch_gate: None,
             cancel_rx: None,
             tool_approval: None,
+            live_progress: None,
             sandbox_host: host_ctx.as_ref(),
             clear_inherited_env: false,
         },
@@ -4125,6 +4137,7 @@ pub async fn run_agy_pm_turn_with_sandbox_config(
             launch_gate: None,
             cancel_rx: None,
             tool_approval: None,
+            live_progress: None,
             sandbox_host: None,
             clear_inherited_env: false,
         },
@@ -4160,6 +4173,7 @@ pub async fn run_agy_pm_turn_with_default_sandbox_and_host(
             launch_gate: None,
             cancel_rx: None,
             tool_approval: None,
+            live_progress: None,
             sandbox_host: host,
             clear_inherited_env,
         },
@@ -4721,6 +4735,9 @@ where
     state.has_web_url = request.plan.web_url;
     state.file_sink = request.file_sink;
     state.evidence_sink = request.evidence_sink;
+    state.todo_reader = request
+        .live_progress
+        .map(|live| AcpTodoReader::new(live.tx));
     state.routing = routing_server.as_ref().map(RoutingAttachment::new);
     state.readonly_mcp = request.plan.readonly_mcp.as_deref().cloned();
     if let Some(ro) = &mut state.readonly_mcp {
@@ -5815,6 +5832,56 @@ mod tests {
     }
 
     #[test]
+    fn to_do_signals_count_only_in_the_live_turn_of_this_session() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = TurnState::new(
+            ToolProfile::WriteWorker,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(1),
+            |_| {},
+        );
+        state.session_id = Some("s-todo".to_string());
+        state.todo_reader = Some(AcpTodoReader::new(tx));
+        let plan = |session: &str, text: &str, replay: bool| {
+            json!({
+                "sessionId": session,
+                "_meta": { "isReplay": replay },
+                "update": {
+                    "sessionUpdate": "plan",
+                    "entries": [{ "content": text, "status": "pending" }]
+                }
+            })
+        };
+
+        state.handle_notification("session/update", &plan("s-todo", "before prompt", false));
+        state.capture_updates = true;
+        state.loading_history = true;
+        state.handle_notification("session/update", &plan("s-todo", "old history", false));
+        state.loading_history = false;
+        state.handle_notification("session/update", &plan("s-todo", "replayed", true));
+        state.handle_notification("session/update", &plan("s-other", "other session", false));
+        assert!(rx.try_recv().is_err());
+
+        state.handle_notification("session/update", &plan("s-todo", "live", false));
+        let event = rx.try_recv().expect("live to-do list");
+        assert!(matches!(
+            event,
+            crate::providers::live_progress::NormalizedProgressEvent::TodoList { todos, .. }
+                if todos.len() == 1 && todos[0].to_wire_json()["text"] == "live"
+        ));
+        assert!(rx.try_recv().is_err());
+
+        state.cancelling = true;
+        state.handle_notification("session/update", &plan("s-todo", "after cancel", false));
+        assert!(rx.try_recv().is_err());
+        state.cancelling = false;
+
+        state.todo_reader = None;
+        state.handle_notification("session/update", &plan("s-todo", "no listener", false));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn effective_model_falls_back_to_config_options_current_value() {
         let setup = json!({
             "configOptions": [
@@ -6394,6 +6461,7 @@ done
                 launch_gate: None,
                 cancel_rx: Some(cancel_rx),
                 tool_approval: None,
+                live_progress: None,
                 sandbox_host: None,
                 clear_inherited_env: false,
             },
@@ -6479,6 +6547,7 @@ done
                 launch_gate: None,
                 cancel_rx: None,
                 tool_approval: None,
+                live_progress: None,
                 sandbox_host: Some(&host),
                 clear_inherited_env: false,
             },
@@ -8301,6 +8370,7 @@ done
                 launch_gate: None,
                 cancel_rx: None,
                 tool_approval: None,
+                live_progress: None,
                 sandbox_host: None,
                 clear_inherited_env: false,
             },
@@ -10781,6 +10851,7 @@ done
                     launch_gate: None,
                     cancel_rx: None,
                     tool_approval: None,
+                    live_progress: None,
                     sandbox_host: None,
                     clear_inherited_env: false,
                 },
