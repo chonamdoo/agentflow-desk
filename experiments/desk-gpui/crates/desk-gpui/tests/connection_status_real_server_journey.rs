@@ -224,6 +224,13 @@ async fn lost_connection(screen: &mut Screen<'_>, journey: &Journey) -> Result<(
     if shown.band.is_none() {
         return Err("the red band is missing".to_string());
     }
+    let started_new_work = screen
+        .app
+        .update(screen.cx, |app, cx| {
+            app.begin_new_project_task(None, None, cx)
+        })
+        .map_err(|err| err.to_string())?;
+    same("new work while disconnected", started_new_work, false)?;
     let stopped = screen.with_app(|app| std::mem::replace(&mut app.bots_estop, true))?;
     let during_stop = screen.shown()?.header;
     screen.with_app(|app| app.bots_estop = stopped)?;
@@ -254,7 +261,17 @@ async fn back_online(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), S
     screen
         .wait_for("the app to come back", |app, _| !app.reconnecting())
         .await?;
-    same("the screen", screen.shown()?, connected())
+    same("the screen", screen.shown()?, connected())?;
+    let stale = screen.with_app(|app| app.server_error.clone())?;
+    same("the message from the lost connection", stale, None)?;
+    screen.with_app(|app| app.server_error = Some("another failure".to_string()))?;
+    let beside_another_failure = screen.shown()?;
+    screen.with_app(|app| app.server_error = None)?;
+    same(
+        "a failure that is not the connection",
+        beside_another_failure,
+        connected(),
+    )
 }
 
 async fn plain_words(screen: &mut Screen<'_>) -> Result<(), String> {
