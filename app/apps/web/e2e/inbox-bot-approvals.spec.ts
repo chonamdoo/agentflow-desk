@@ -146,8 +146,8 @@ test("a run stopped by a move can only be cancelled", async ({ page }, info) => 
     await page.goto(server.launchUrl);
     const cards = page.getByTestId("inbox-bot-approvals").getByRole("article");
     for (const [language, label, notice] of [
-      ["en", "Cancel run", "This run stopped when it was moved to another computer."],
-      ["ko", "실행 취소", "다른 컴퓨터로 옮기면서 멈춘 실행이에요."],
+      ["en", "Cancel run", "This run stopped during a computer move or a backup restore."],
+      ["ko", "실행 취소", "컴퓨터를 옮기거나 백업을 복원하면서 멈춘 실행이에요."],
     ] as const) {
       for (const theme of ["dark", "light"]) {
         await api("PATCH", "/settings", { appearance: { language, theme } });
@@ -184,7 +184,7 @@ test("a run stopped by a move can only be cancelled", async ({ page }, info) => 
     expect(card.approvalId).toBe(recorded.approvalId);
     await page.goto(`${server.url}/inbox`);
     await expect(cards).toHaveCount(1);
-    await expect(cards).toContainText("다른 컴퓨터로 옮기면서 멈춘 실행이에요.");
+    await expect(cards).toContainText("컴퓨터를 옮기거나 백업을 복원하면서 멈춘 실행이에요.");
     await expect(cards.getByRole("radio")).toHaveCount(0);
     await expect(cards.getByRole("button")).toHaveText(["실행 취소"]);
     await cards.getByRole("button", { name: "실행 취소", exact: true }).click();

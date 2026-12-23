@@ -11,7 +11,7 @@ export const enPages = {
     "Only {name} will pause. Other bots and schedule settings will stay unchanged.",
   "bots.pauseAction": "Pause",
   "bots.stoppedRun":
-    "This run stopped when it was moved to another computer. To continue, ask the bot again.",
+    "This run stopped during a computer move or a backup restore. To continue, ask the bot again.",
   "bots.cancelStoppedRun": "Cancel run",
   "bots.group.settings": "Group settings",
   "bots.group.about": "Choose who is in {name} and how they talk.",

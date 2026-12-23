@@ -92,8 +92,8 @@ function recordRequests() {
 }
 
 it.each([
-  ["ko", "실행 취소", /다른 컴퓨터로 옮기면서 멈춘 실행이에요/],
-  ["en", "Cancel run", /stopped when it was moved to another computer/],
+  ["ko", "실행 취소", /컴퓨터를 옮기거나 백업을 복원하면서 멈춘 실행이에요/],
+  ["en", "Cancel run", /stopped during a computer move or a backup restore/],
 ] as const)("offers only cancel for a stopped run (%s)", async (language, label, notice) => {
   useLocaleStore.setState({ language });
   const sent = recordRequests();

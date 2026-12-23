@@ -2823,9 +2823,9 @@ pub fn explain_bot_approval_reason_ko(card: &BotApprovalCard) -> String {
 
 pub fn stopped_run_notice(english: bool) -> &'static str {
     if english {
-        "This run stopped when it was moved to another computer. To continue, ask the bot again."
+        "This run stopped during a computer move or a backup restore. To continue, ask the bot again."
     } else {
-        "다른 컴퓨터로 옮기면서 멈춘 실행이에요. 이어서 하려면 봇에게 다시 시켜 주세요."
+        "컴퓨터를 옮기거나 백업을 복원하면서 멈춘 실행이에요. 이어서 하려면 봇에게 다시 시켜 주세요."
     }
 }
 
