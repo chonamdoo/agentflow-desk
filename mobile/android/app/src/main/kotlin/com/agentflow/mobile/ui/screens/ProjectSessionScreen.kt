@@ -29,6 +29,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import com.agentflow.mobile.core.model.ConnectionExpiredNotice
+import com.agentflow.mobile.ui.components.ConnectionExpiredButton
+import com.agentflow.mobile.ui.components.ConnectionExpiredLine
 import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -108,7 +111,7 @@ internal fun resolveProjectSessionComposerLockReason(
 internal fun projectSessionLockNoticeText(reason: ProjectSessionComposerLockReason): String = when (reason) {
     ProjectSessionComposerLockReason.ESTOP -> "전체 정지 중에는 메시지를 보낼 수 없습니다."
     ProjectSessionComposerLockReason.HOST_MAINTENANCE -> "호스트 점검 중에는 메시지를 보낼 수 없습니다."
-    ProjectSessionComposerLockReason.AUTH_EXPIRED -> "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요."
+    ProjectSessionComposerLockReason.AUTH_EXPIRED -> ConnectionExpiredNotice.MESSAGE_KO
     ProjectSessionComposerLockReason.OFFLINE -> "오프라인 상태에서는 메시지를 보낼 수 없습니다. 연결 후 다시 시도해 주세요."
     ProjectSessionComposerLockReason.SYNCING -> "대화 상태를 확인하고 있습니다…"
     ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 메시지를 보낼 수 없습니다."
@@ -123,6 +126,7 @@ fun ProjectSessionScreen(
     authExpired: Boolean = false,
     isOffline: Boolean = false,
     sessionSynced: Boolean = true,
+    onReconnect: () -> Unit = {},
     onEditInput: (String) -> Unit,
     onAddAttachment: (ChatAttachmentDraft) -> Unit = {},
     onRemoveAttachment: (String) -> Unit = {},
@@ -223,7 +227,15 @@ fun ProjectSessionScreen(
             modifier = Modifier.weight(1f),
         ) {
             item {
-                BackHeader(onBack = onBack, label = "프로젝트")
+                BackHeader(
+                    onBack = onBack,
+                    label = "프로젝트",
+                    trailing = if (authExpired) {
+                        { ConnectionExpiredButton(onReconnect) }
+                    } else {
+                        null
+                    },
+                )
             }
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
@@ -254,14 +266,14 @@ fun ProjectSessionScreen(
                 item(key = "session-work-items") {
                     SessionWorkItemsSection(
                         sessionId = state.sessionId,
-                        state = state.workItems,
+                        state = if (authExpired) state.workItems.copy(errorMessage = null) else state.workItems,
                         canEdit = canSendRole && session?.isArchived != true,
                         lockReason = lockReason,
                         isArchived = session?.isArchived == true,
                         actions = workItemsActions,
                     )
                 }
-                if (toolApprovalsSlot != null) {
+                if (toolApprovalsSlot != null && !authExpired) {
                     item(key = "session-tool-approvals") {
                         toolApprovalsSlot()
                     }
@@ -279,7 +291,7 @@ fun ProjectSessionScreen(
                     )
                 }
             }
-            if (state.errorMessage != null) {
+            if (state.errorMessage != null && !authExpired) {
                 item {
                     NoticeBox(
                         title = "대화를 불러오지 못했습니다",
@@ -440,7 +452,14 @@ fun ProjectSessionScreen(
                 }
             }
         }
-        if (lockReason != null) {
+        if (authExpired) {
+            ConnectionExpiredLine(
+                onReconnect = onReconnect,
+                modifier = Modifier
+                    .navigationBarsPadding()
+                    .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+            )
+        } else if (lockReason != null) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()

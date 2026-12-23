@@ -1,0 +1,387 @@
+package com.agentflow.mobile
+
+import androidx.compose.material3.Text
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHasNoClickAction
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.ActionClass
+import com.agentflow.mobile.core.model.ActionDescriptor
+import com.agentflow.mobile.core.model.AfActionRef
+import com.agentflow.mobile.core.model.ApprovalFeedState
+import com.agentflow.mobile.core.model.ApprovalScreenReadState
+import com.agentflow.mobile.core.model.BoardCard
+import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.EstopState
+import com.agentflow.mobile.core.model.EvidenceDetail
+import com.agentflow.mobile.core.model.EvidenceTarget
+import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.model.WaitingKind
+import com.agentflow.mobile.domain.mvi.BriefingUiState
+import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.mvi.InboxUiState
+import com.agentflow.mobile.domain.mvi.Loadable
+import com.agentflow.mobile.ui.screens.ApprovalScreen
+import com.agentflow.mobile.ui.screens.BoardScreen
+import com.agentflow.mobile.ui.screens.BriefingScreen
+import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
+import com.agentflow.mobile.ui.screens.EvidenceListScreen
+import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.ui.screens.ThreadsScreen
+import com.agentflow.mobile.viewmodel.EvidenceViewModel
+import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+import kotlinx.collections.immutable.persistentListOf
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+private const val SENTENCE = "연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요."
+private const val ACTION = "다시 연결"
+private const val ICON_NAME = "연결 만료, 다시 연결"
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w360dp-h1600dp-xhdpi")
+class ConnectionExpiredNoticeTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private var expired by mutableStateOf(true)
+    private var reconnects = 0
+
+    private val host = HostProfile(
+        id = "first",
+        displayName = "Studio Mac",
+        baseUrl = "http://127.0.0.1:19129",
+        transportKind = TailscaleTransportKind.LAN_FALLBACK,
+    )
+
+    private val card = BoardCard("card-1", "저장된 작업", "", CardState.BLOCKED, WaitingKind.CI, runId = "run")
+
+    private fun snapshot() = DeskSnapshot(
+        serverVersion = "0.8.0",
+        generatedAt = "2026-12-24T00:00:00Z",
+        estop = EstopState(active = false),
+        bots = emptyList(),
+        approvals = emptyList(),
+        rooms = emptyList(),
+        boardCards = listOf(card),
+        notifications = emptyList(),
+        evidence = emptyList(),
+        orchestratorSessionId = "session",
+        approvalFeedState = ApprovalFeedState.Loaded(emptyList()),
+    )
+
+    private fun homeState() = HomeUiState(activeHost = host, snapshot = snapshot(), authExpired = expired)
+
+    private fun assertOneNotice() {
+        compose.onAllNodesWithText(SENTENCE).assertCountEquals(1)
+        compose.onNodeWithText(SENTENCE).assertIsDisplayed()
+        compose.onNodeWithContentDescription(ICON_NAME).assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+        compose.onNodeWithText(ACTION).assertHeightIsAtLeast(48.dp)
+        compose.onAllNodesWithText("다시 연결이 필요합니다").assertCountEquals(0)
+        compose.onAllNodesWithText("기기 다시 연결").assertCountEquals(0)
+        compose.onAllNodesWithText("재연결 필요").assertCountEquals(0)
+    }
+
+    private fun assertNoNotice() {
+        compose.onAllNodesWithText(SENTENCE).assertCountEquals(0)
+        compose.onAllNodesWithContentDescription(ICON_NAME).assertCountEquals(0)
+    }
+
+    private fun assertBothEntriesReconnect() {
+        compose.onNodeWithText(ACTION).performClick()
+        compose.onNodeWithContentDescription(ICON_NAME).performClick()
+        compose.runOnIdle { assertEquals(2, reconnects) }
+    }
+
+    @Test
+    fun homeShowsOneLineAndBlocksSendWithoutLockingInput() {
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                BriefingScreen(
+                    home = homeState(),
+                    state = BriefingUiState(sessionId = "session", input = "보낼 글"),
+                    unreadCount = 0,
+                    pendingConfirmCount = 0,
+                    estopActive = false,
+                    nowMs = 0L,
+                    activeScope = MobileScope.MOBILE_STANDARD.wire,
+                    onEdit = {},
+                    onSend = {},
+                    onRetry = {},
+                    onOpenSettings = {},
+                    onOpenNotifications = {},
+                    onOpenHalt = {},
+                    onOpenPairing = { reconnects++ },
+                    onOpenApprovals = {},
+                )
+            }
+        }
+
+        assertOneNotice()
+        compose.onNodeWithTag("composer-input").assertIsEnabled()
+        compose.onNodeWithTag("composer-primary-action").assertIsNotEnabled().assertHasNoClickAction()
+        assertBothEntriesReconnect()
+
+        compose.runOnIdle { expired = false }
+        assertNoNotice()
+        compose.onNodeWithTag("composer-primary-action").assertIsEnabled()
+    }
+
+    @Test
+    fun boardShowsOneLineAtTopInsteadOfTheCard() {
+        compose.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                BoardScreen(
+                    state = homeState(),
+                    unreadCount = 0,
+                    estopActive = false,
+                    nowMs = 0L,
+                    onSelectFilter = {},
+                    onOpenSettings = {},
+                    onOpenNotifications = {},
+                    onOpenHalt = {},
+                    onOpenCard = {},
+                    onRetry = {},
+                    onOpenPairing = { reconnects++ },
+                )
+            }
+        }
+
+        assertOneNotice()
+        assertBothEntriesReconnect()
+
+        compose.runOnIdle { expired = false }
+        assertNoNotice()
+        compose.onNodeWithText("저장된 작업").assertIsDisplayed()
+    }
+
+    @Test
+    fun projectListShowsOneLineAtTopInsteadOfTheCard() {
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                EvidenceListScreen(
+                    title = "프로젝트",
+                    targets = emptyList(),
+                    connected = true,
+                    authExpired = expired,
+                    onOpenPairing = { reconnects++ },
+                    onOpen = {},
+                )
+            }
+        }
+
+        assertOneNotice()
+        assertBothEntriesReconnect()
+
+        compose.runOnIdle { expired = false }
+        assertNoNotice()
+    }
+
+    @Test
+    fun threadsListShowsOneLineAtTopInsteadOfTheCard() {
+        compose.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                ThreadsScreen(
+                    bots = persistentListOf(),
+                    rooms = persistentListOf(),
+                    connected = true,
+                    authExpired = expired,
+                    onOpenPairing = { reconnects++ },
+                    onOpenBot = {},
+                )
+            }
+        }
+
+        compose.onAllNodesWithText(SENTENCE).assertCountEquals(1)
+        compose.onAllNodesWithText("다시 연결이 필요합니다").assertCountEquals(0)
+        compose.onNodeWithText(ACTION).assertHeightIsAtLeast(48.dp).performClick()
+        compose.runOnIdle { assertEquals(1, reconnects) }
+
+        compose.runOnIdle { expired = false }
+        assertNoNotice()
+    }
+
+    @Test
+    fun projectSessionBehavesTheSameForAnyProvider() {
+        var provider by mutableStateOf("fake-alpha")
+        compose.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                ProjectSessionScreen(
+                    state = ProjectSessionUiState(
+                        sessionId = "sess-1",
+                        projectName = "AgentFlow",
+                        session = ProjectSessionSummary(
+                            sessionId = "sess-1",
+                            projectId = "proj-1",
+                            title = "만료 대화",
+                            status = "idle",
+                            provider = provider,
+                        ),
+                        inputText = "보낼 글",
+                        errorMessage = if (expired) "session_revoked" else null,
+                    ),
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    authExpired = expired,
+                    onReconnect = { reconnects++ },
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                    toolApprovalsSlot = { Text("도구 승인 자리") },
+                )
+            }
+        }
+
+        listOf("fake-alpha", "fake-beta").forEach { name ->
+            compose.runOnIdle {
+                provider = name
+                expired = true
+                reconnects = 0
+            }
+            assertOneNotice()
+            compose.onAllNodesWithTag("composer-primary-action").assertCountEquals(0)
+            compose.onAllNodesWithText("도구 승인 자리").assertCountEquals(0)
+            compose.onAllNodesWithText("대화를 불러오지 못했습니다").assertCountEquals(0)
+            assertBothEntriesReconnect()
+
+            compose.runOnIdle { expired = false }
+            assertNoNotice()
+            compose.onNodeWithTag("composer-primary-action").assertIsEnabled()
+            compose.onNodeWithText("도구 승인 자리").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun evidenceActionCannotBePressedWhileExpired() {
+        val action = AfActionRef(index = 0, op = "approve", label = "변경 승인")
+        val target = EvidenceTarget(
+            runId = "run-1",
+            projectId = "proj-1",
+            title = "만료 변경",
+            cardState = CardState.NEEDS_YOU,
+            sessionId = null,
+            headSha = "abc1234",
+            actions = listOf(action),
+        )
+        val acted = mutableListOf<AfActionRef>()
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                EvidenceDetailScreen(
+                    target = target,
+                    unlocked = true,
+                    state = EvidenceViewModel.State(
+                        detail = Loadable.Loaded(
+                            EvidenceDetail(
+                                target = target,
+                                files = emptyList(),
+                                diffUnavailableReason = null,
+                                visual = emptyList(),
+                                runDone = null,
+                            ),
+                        ),
+                        unlockedRunId = "run-1",
+                    ),
+                    onUnlock = {},
+                    onSetMode = {},
+                    onAct = { acted += it },
+                    onLoadImage = {},
+                    onRetry = {},
+                    onBack = {},
+                    onReconnectExpired = if (expired) ({ reconnects++ }) else null,
+                )
+            }
+        }
+
+        assertOneNotice()
+        compose.onNodeWithText("변경 승인").assertIsNotEnabled().performClick()
+        compose.runOnIdle { assertEquals(emptyList<AfActionRef>(), acted) }
+        assertBothEntriesReconnect()
+
+        compose.runOnIdle { expired = false }
+        assertNoNotice()
+        compose.onNodeWithText("변경 승인").assertIsEnabled()
+    }
+
+    @Test
+    fun approvalHasNoApproveOrRejectWhileExpired() {
+        val approval = BotApprovalItem(
+            approvalId = "apr-1",
+            botId = "bot-1",
+            botDisplayName = "Release Bot",
+            runId = "run-1",
+            actionId = "message.send",
+            descriptor = ActionDescriptor(
+                toolName = "message.send",
+                actionClass = ActionClass.SEND,
+                target = "C_TEST",
+                payloadSha256 = "a".repeat(64),
+                policyEpoch = 1,
+                reversible = false,
+                tainted = false,
+            ),
+            botProseNote = "변경 요약을 보냅니다.",
+            createdAtEpochMs = 0L,
+            expiresAtEpochMs = 900_000L,
+            cardId = "apr:apr-1",
+        )
+        compose.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                ApprovalScreen(
+                    item = approval,
+                    inbox = InboxUiState(
+                        readState = if (expired) {
+                            ApprovalScreenReadState.AuthExpired
+                        } else {
+                            ApprovalScreenReadState.Authoritative
+                        },
+                    ),
+                    nowMs = 1_000L,
+                    dispatch = {},
+                    onBack = {},
+                    onReconnect = { reconnects++ },
+                )
+            }
+        }
+
+        assertOneNotice()
+        compose.onAllNodesWithText("승인").assertCountEquals(0)
+        compose.onAllNodesWithText("거절").assertCountEquals(0)
+        compose.onAllNodesWithText("인증이 만료되었습니다. 호스트에 다시 연결하세요.").assertCountEquals(0)
+        assertBothEntriesReconnect()
+
+        compose.runOnIdle { expired = false }
+        assertNoNotice()
+        compose.onNodeWithText("승인").assertIsDisplayed()
+        compose.onNodeWithText("거절").assertIsDisplayed()
+    }
+}

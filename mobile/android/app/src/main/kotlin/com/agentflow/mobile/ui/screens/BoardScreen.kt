@@ -51,6 +51,8 @@ import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.domain.mvi.formatUserFacingUnreachableBody
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.AgentFlowTopBar
+import com.agentflow.mobile.ui.components.ConnectionExpiredButton
+import com.agentflow.mobile.ui.components.ConnectionExpiredLine
 import com.agentflow.mobile.ui.components.OpenBotsButton
 import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ScreenList
@@ -64,6 +66,7 @@ fun BoardHeader(
     onOpenHalt: () -> Unit,
     modifier: Modifier = Modifier,
     title: String = "확인",
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     AgentFlowTopBar(
@@ -103,13 +106,16 @@ fun BoardHeader(
             if (estopActive) {
                 HeaderActionButton(
                     icon = DsIcons.Stop,
-                    label = "정지 중",
+                    label = "정지 중".takeIf { onReconnectExpired == null },
                     contentDescription = "전체 봇 멈춤 열기",
                     onClick = onOpenHalt,
                     tint = tokens.fg,
                     container = tokens.failed,
                     border = tokens.failed.copy(alpha = 0.42f),
                 )
+            }
+            if (onReconnectExpired != null) {
+                ConnectionExpiredButton(onReconnectExpired)
             }
         },
     )
@@ -154,7 +160,11 @@ fun BoardScreen(
                 onOpenNotifications = onOpenNotifications,
                 onOpenHalt = onOpenHalt,
                 title = if (countsAvailable && view != null) "확인 ${view.titleCount}" else "확인",
+                onReconnectExpired = onOpenPairing.takeIf { state.authExpired },
             )
+        }
+        if (state.authExpired) {
+            item { ConnectionExpiredLine(onOpenPairing) }
         }
         item {
             HostModeBanner(
@@ -186,19 +196,7 @@ fun BoardScreen(
             return@ScreenList
         }
 
-        if (state.authExpired) {
-            item {
-                EmptyStateCard(
-                    title = "다시 연결이 필요합니다",
-                    body = state.errorMessage ?: "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
-                    actionLabel = "기기 다시 연결",
-                    onAction = onOpenPairing,
-                    secondaryActionLabel = "다시 시도",
-                    onSecondaryAction = onRetry,
-                )
-            }
-            return@ScreenList
-        }
+        if (state.authExpired) return@ScreenList
 
         if (state.errorMessage != null && snapshot == null) {
             item {

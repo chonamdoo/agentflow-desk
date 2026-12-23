@@ -298,7 +298,7 @@ object HomeBriefingHelpers {
         }
         return when (contentState) {
             HomeContentState.Unpaired -> HomeStatusPill("기기 연결하기", StatusTone.IDLE, HomeStatusPillAction.OPEN_PAIRING)
-            is HomeContentState.AuthExpired -> HomeStatusPill("기기 다시 연결", StatusTone.NEEDS, HomeStatusPillAction.OPEN_PAIRING)
+            is HomeContentState.AuthExpired -> null
             is HomeContentState.Unreachable -> HomeStatusPill("연결 다시 시도", StatusTone.FAILED, HomeStatusPillAction.RETRY)
             HomeContentState.Loading -> null
             is HomeContentState.Loaded -> when {

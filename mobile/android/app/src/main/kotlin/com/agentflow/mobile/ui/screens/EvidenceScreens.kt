@@ -73,6 +73,8 @@ import com.agentflow.mobile.domain.mvi.ActionButtonState
 import com.agentflow.mobile.domain.mvi.DiffMode
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.ui.BiometricAuthGate
+import com.agentflow.mobile.ui.components.ConnectionExpiredButton
+import com.agentflow.mobile.ui.components.ConnectionExpiredLine
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import kotlinx.collections.immutable.ImmutableList
@@ -120,7 +122,12 @@ fun EvidenceListScreen(
     }
 
     ScreenList(modifier = modifier) {
-        item { ScreenTitle(title, subtitle = "등록된 프로젝트와 대화 · 작업 결과를 봅니다.") }
+        item {
+            Row(verticalAlignment = Alignment.Top) {
+                ScreenTitle(title, Modifier.weight(1f), subtitle = "등록된 프로젝트와 대화 · 작업 결과를 봅니다.")
+                if (connected && authExpired) ConnectionExpiredButton(onOpenPairing)
+            }
+        }
         if (!connected) {
             item {
                 EmptyStateCard(
@@ -133,16 +140,7 @@ fun EvidenceListScreen(
             return@ScreenList
         }
         if (authExpired) {
-            item {
-                EmptyStateCard(
-                    title = "다시 연결이 필요합니다",
-                    body = errorMessage ?: "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
-                    actionLabel = "기기 다시 연결",
-                    onAction = onOpenPairing,
-                    secondaryActionLabel = "다시 시도",
-                    onSecondaryAction = onRetry,
-                )
-            }
+            item { ConnectionExpiredLine(onOpenPairing) }
             return@ScreenList
         }
         if (errorMessage != null && targets.isEmpty() && projects.isEmpty()) {
@@ -291,10 +289,24 @@ fun EvidenceDetailScreen(
     onRetry: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     ScreenList(modifier = modifier) {
-        item { BackHeader(onBack = onBack, label = "프로젝트") }
+        item {
+            BackHeader(
+                onBack = onBack,
+                label = "프로젝트",
+                trailing = if (onReconnectExpired != null) {
+                    { ConnectionExpiredButton(onReconnectExpired) }
+                } else {
+                    null
+                },
+            )
+        }
+        if (onReconnectExpired != null) {
+            item { ConnectionExpiredLine(onReconnectExpired) }
+        }
         if (target == null) {
             item { NoticeBox("이 작업은 더 이상 목록에 없습니다", "최신 상태에서 다시 확인하세요.") }
             return@ScreenList
@@ -335,7 +347,7 @@ fun EvidenceDetailScreen(
                 item { NoticeBox("작업 증거를 불러오지 못했습니다", detail.message, tone = NoticeTone.DANGER) }
                 item { PrimaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth()) }
             }
-            is Loadable.Loaded -> evidenceBody(detail.value, state, onSetMode, onAct, onLoadImage)
+            is Loadable.Loaded -> evidenceBody(detail.value, state, onSetMode, onAct, onLoadImage, onReconnectExpired == null)
         }
     }
 }
@@ -346,6 +358,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
     onSetMode: (DiffMode) -> Unit,
     onAct: (AfActionRef) -> Unit,
     onLoadImage: (VisualEvidence) -> Unit,
+    connectionLive: Boolean,
 ) {
     item {
         Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
@@ -423,12 +436,16 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
                 else -> ButtonPhase.IDLE
             }
             Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                PhasedActionButton(
-                    label = action.label,
-                    phase = phase,
-                    onClick = { onAct(action) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                if (connectionLive) {
+                    PhasedActionButton(
+                        label = action.label,
+                        phase = phase,
+                        onClick = { onAct(action) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    PrimaryActionButton(action.label, {}, Modifier.fillMaxWidth(), enabled = false)
+                }
                 (state.action as? ActionButtonState.Refused)?.let {
                     StatusPill(it.detail, StatusTone.REFUSAL)
                 }

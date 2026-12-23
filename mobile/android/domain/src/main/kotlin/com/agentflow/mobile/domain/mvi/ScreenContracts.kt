@@ -7,6 +7,7 @@ import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ConnectionExpiredNotice
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.HomeProjectRequestUiState
@@ -139,7 +140,7 @@ sealed interface HomeContentState {
             if (home.authExpired) {
                 return AuthExpired(
                     home.errorMessage?.takeIf { it.isNotBlank() }
-                        ?: "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
+                        ?: ConnectionExpiredNotice.MESSAGE_KO,
                 )
             }
             val snapshot = home.snapshot

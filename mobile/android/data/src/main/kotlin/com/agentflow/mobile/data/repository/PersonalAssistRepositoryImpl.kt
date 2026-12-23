@@ -1,6 +1,7 @@
 package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.BusyInterval
+import com.agentflow.mobile.core.model.ConnectionExpiredNotice
 import com.agentflow.mobile.core.model.DevicePresenceState
 import com.agentflow.mobile.core.model.DeviceRespondOutcome
 import com.agentflow.mobile.core.model.HostMode
@@ -118,7 +119,7 @@ class PersonalAssistRepositoryImpl @Inject constructor(
             if (!isStillBound(bound)) return PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
             if (snapshotResp.code() == 401) {
                 expiry.expire(bound.profile)
-                return PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
+                return PersonalAssistResult.Forbidden("unauthorized", ConnectionExpiredNotice.MESSAGE_KO)
             }
             if (!snapshotResp.isSuccessful) {
                 return mapErrorResponse(snapshotResp)
@@ -186,7 +187,7 @@ class PersonalAssistRepositoryImpl @Inject constructor(
             if (!isStillBound(bound)) return PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
             if (response.code() == 401) {
                 expiry.expire(bound.profile)
-                return PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
+                return PersonalAssistResult.Forbidden("unauthorized", ConnectionExpiredNotice.MESSAGE_KO)
             }
             if (!response.isSuccessful) return mapErrorResponse(response)
             val body = response.body()
@@ -213,7 +214,7 @@ class PersonalAssistRepositoryImpl @Inject constructor(
             if (!isStillBound(bound)) return PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
             if (response.code() == 401) {
                 expiry.expire(bound.profile)
-                return PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
+                return PersonalAssistResult.Forbidden("unauthorized", ConnectionExpiredNotice.MESSAGE_KO)
             }
             if (!response.isSuccessful) return mapErrorResponse(response)
             val body = response.body()
@@ -291,7 +292,7 @@ class PersonalAssistRepositoryImpl @Inject constructor(
             if (!isStillBound(bound)) return PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
             if (response.code() == 401) {
                 expiry.expire(bound.profile)
-                return PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
+                return PersonalAssistResult.Forbidden("unauthorized", ConnectionExpiredNotice.MESSAGE_KO)
             }
             if (!response.isSuccessful) return mapErrorResponse(response)
             val body = response.body()
@@ -318,7 +319,7 @@ class PersonalAssistRepositoryImpl @Inject constructor(
             if (!isStillBound(bound)) return PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
             if (response.code() == 401) {
                 expiry.expire(bound.profile)
-                return PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
+                return PersonalAssistResult.Forbidden("unauthorized", ConnectionExpiredNotice.MESSAGE_KO)
             }
             if (!response.isSuccessful) return mapErrorResponse(response)
             val body = response.body()
@@ -339,7 +340,7 @@ class PersonalAssistRepositoryImpl @Inject constructor(
             if (!isStillBound(bound)) return PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
             if (response.code() == 401) {
                 expiry.expire(bound.profile)
-                return PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
+                return PersonalAssistResult.Forbidden("unauthorized", ConnectionExpiredNotice.MESSAGE_KO)
             }
             if (!response.isSuccessful) return mapErrorResponse(response)
             val body = response.body()
@@ -364,7 +365,7 @@ class PersonalAssistRepositoryImpl @Inject constructor(
             if (!isStillBound(bound)) return PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
             if (overviewResp.code() == 401) {
                 expiry.expire(bound.profile)
-                return PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
+                return PersonalAssistResult.Forbidden("unauthorized", ConnectionExpiredNotice.MESSAGE_KO)
             }
             if (!overviewResp.isSuccessful) return mapErrorResponse(overviewResp)
             val snapBody = overviewResp.body()
@@ -387,7 +388,7 @@ class PersonalAssistRepositoryImpl @Inject constructor(
             if (!isStillBound(bound)) return PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
             if (statusResp.code() == 401) {
                 expiry.expire(bound.profile)
-                return PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
+                return PersonalAssistResult.Forbidden("unauthorized", ConnectionExpiredNotice.MESSAGE_KO)
             }
             if (!statusResp.isSuccessful) return mapErrorResponse(statusResp)
             val estopActive = statusResp.body()?.estop == true
@@ -399,7 +400,7 @@ class PersonalAssistRepositoryImpl @Inject constructor(
             if (!isStillBound(bound)) return PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
             if (freshResp.code() == 401) {
                 expiry.expire(bound.profile)
-                return PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
+                return PersonalAssistResult.Forbidden("unauthorized", ConnectionExpiredNotice.MESSAGE_KO)
             }
             if (!freshResp.isSuccessful) return mapErrorResponse(freshResp)
             val fresh = freshResp.body()?.action?.let(::mapAction)
@@ -432,7 +433,7 @@ class PersonalAssistRepositoryImpl @Inject constructor(
             if (!isStillBound(bound)) return PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
             if (approveResp.code() == 401) {
                 expiry.expire(bound.profile)
-                return PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
+                return PersonalAssistResult.Forbidden("unauthorized", ConnectionExpiredNotice.MESSAGE_KO)
             }
             if (!approveResp.isSuccessful) {
                 val mapped = mapErrorResponse(approveResp)
@@ -472,7 +473,7 @@ class PersonalAssistRepositoryImpl @Inject constructor(
             if (!isStillBound(bound)) return PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
             if (response.code() == 401) {
                 expiry.expire(bound.profile)
-                return PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
+                return PersonalAssistResult.Forbidden("unauthorized", ConnectionExpiredNotice.MESSAGE_KO)
             }
             if (!response.isSuccessful) {
                 val mapped = mapErrorResponse(response)
@@ -569,7 +570,7 @@ class PersonalAssistRepositoryImpl @Inject constructor(
         if (!isStillBound(bound)) return PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
         if (response.code() != 401) return null
         expiry.expire(bound.profile)
-        return PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
+        return PersonalAssistResult.Forbidden("unauthorized", ConnectionExpiredNotice.MESSAGE_KO)
     }
 
     private fun mapActionOutcome(
@@ -600,7 +601,7 @@ class PersonalAssistRepositoryImpl @Inject constructor(
             if (!isStillBound(bound)) return PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
             if (response.code() == 401) {
                 expiry.expire(bound.profile)
-                return PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
+                return PersonalAssistResult.Forbidden("unauthorized", ConnectionExpiredNotice.MESSAGE_KO)
             }
             if (response.code() == 403) {
                 return PersonalAssistResult.OwnerHostRequired(PersonalAccessPolicy.OWNER_HOST_HANDOFF_GUIDANCE)

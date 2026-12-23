@@ -62,10 +62,10 @@ import com.agentflow.mobile.ui.screens.BoardScreen
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.BriefingScreen
+import com.agentflow.mobile.ui.screens.ConnectionExpiredScreen
 import com.agentflow.mobile.ui.screens.CreateRoomSheet
 import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
 import com.agentflow.mobile.ui.screens.EvidenceListScreen
-import com.agentflow.mobile.ui.screens.ExpiredBotThreadScreen
 import com.agentflow.mobile.ui.screens.FailoverToastBanner
 import com.agentflow.mobile.ui.screens.GlobalHaltScreen
 import com.agentflow.mobile.ui.screens.HealthStudioScreen
@@ -698,10 +698,11 @@ fun AgentFlowAppShell(
                         key(activeHost.id) {
                             TranscriptSearchScreen(activeHost, snapshot.projects, workspace, ::pop, openSession)
                         }
+                    } else if (homeState.authExpired) {
+                        ConnectionExpiredScreen(onBack = ::pop, onReconnect = { push(AppDestination.Pairing) })
                     } else {
                         androidx.compose.foundation.layout.Column {
                             TextButton(::pop) { Text("뒤로") }
-                            if (homeState.authExpired) homeState.errorMessage?.let { Text(it) }
                             if (!realtimeConnected) TextButton({ push(AppDestination.Pairing) }) { Text("기기 연결") }
                             else TextButton(homeViewModel::refresh) { Text("목록 새로 고침") }
                         }
@@ -855,6 +856,7 @@ fun AgentFlowAppShell(
                         authExpired = homeState.authExpired,
                         isOffline = sessionOffline,
                         sessionSynced = sessionSynced,
+                        onReconnect = { push(AppDestination.Pairing) },
                         onEditInput = projectSessionViewModel::editInput,
                         onAddAttachment = projectSessionViewModel::addAttachment,
                         onRemoveAttachment = projectSessionViewModel::removeAttachment,
@@ -967,10 +969,13 @@ fun AgentFlowAppShell(
                     val installedBots = remember(snapshot?.bots) {
                         snapshot?.bots.orEmpty().toImmutableList()
                     }
-                    if (activeHost == null || homeState.authExpired) {
+                    if (homeState.authExpired) {
+                        ConnectionExpiredScreen(onBack = ::pop, onReconnect = { push(AppDestination.Pairing) })
+                        return@entry
+                    }
+                    if (activeHost == null) {
                         androidx.compose.foundation.layout.Column {
                             TextButton(::pop) { Text("뒤로") }
-                            if (homeState.authExpired) Text("세션이 만료되었습니다")
                             TextButton({ push(AppDestination.Pairing) }) { Text("기기 다시 연결") }
                         }
                         return@entry
@@ -1101,6 +1106,10 @@ fun AgentFlowAppShell(
                     )
                 }
                 entry<AppDestination.PersonalAssistant> {
+                    if (homeState.authExpired) {
+                        ConnectionExpiredScreen(onBack = ::pop, onReconnect = { push(AppDestination.Pairing) })
+                        return@entry
+                    }
                     LaunchedEffect(connected, homeState.activeHost?.id) {
                         if (connected && homeState.activeHost != null) {
                             personalAssistantViewModel.refreshAll()
@@ -1197,6 +1206,7 @@ fun AgentFlowAppShell(
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         readStateOverride = resolveApprovalDetailReadState(inboxState.readState, homeState),
                         onRetry = homeViewModel::refresh,
+                        onReconnect = { push(AppDestination.Pairing) },
                     )
                 }
                 entry<AppDestination.EvidenceDetail> { key ->
@@ -1217,11 +1227,16 @@ fun AgentFlowAppShell(
                         onLoadImage = evidenceViewModel::loadImage,
                         onRetry = { target?.let(evidenceViewModel::load) },
                         onBack = ::pop,
+                        onReconnectExpired = if (homeState.authExpired) {
+                            { push(AppDestination.Pairing) }
+                        } else {
+                            null
+                        },
                     )
                 }
                 entry<AppDestination.BotThread> { key ->
                     if (homeState.authExpired) {
-                        ExpiredBotThreadScreen(onBack = ::pop, onReconnect = { push(AppDestination.Pairing) })
+                        ConnectionExpiredScreen(onBack = ::pop, onReconnect = { push(AppDestination.Pairing) }, backLabel = "봇")
                         return@entry
                     }
                     val bot = snapshot?.bots?.firstOrNull { it.botId == key.botId }
@@ -1491,6 +1506,10 @@ fun AgentFlowAppShell(
                     IncidentsScreen(incidentsState, incidentsViewModel::load, ::pop, onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Incidents))
                 }
                 entry<AppDestination.QaList> {
+                    if (homeState.authExpired) {
+                        ConnectionExpiredScreen(onBack = ::pop, onReconnect = { push(AppDestination.Pairing) })
+                        return@entry
+                    }
                     LaunchedEffect(connected) {
                         if (connected) qaViewModel.loadRequests()
                     }
@@ -1510,6 +1529,10 @@ fun AgentFlowAppShell(
                     )
                 }
                 entry<AppDestination.QaDetail> { key ->
+                    if (homeState.authExpired) {
+                        ConnectionExpiredScreen(onBack = ::pop, onReconnect = { push(AppDestination.Pairing) })
+                        return@entry
+                    }
                     LaunchedEffect(key.requestId, key.attempt) {
                         qaViewModel.openDetail(
                             afRun = key.afRun,

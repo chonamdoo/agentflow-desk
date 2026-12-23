@@ -681,9 +681,7 @@ class StateJourneyRealServerAvdTest {
             assertTrue("Relaunched app must render shell", waitForNode("홈", 20_000L))
             composeRule.openBotsFromDrawer()
             val revokedUiVisible = waitForCondition(20_000L) {
-                hasAnyNodeWithText("다시 연결이 필요합니다") ||
-                    hasSubstringNode("기기 인증이 만료됐거나 해제됐습니다") ||
-                    hasAnyNodeWithText("기기 다시 연결")
+                hasAnyNodeWithText("연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요.")
             }
             val staleBotHidden = !hasAnyNodeWithText(args.botName)
             assertTrue(
@@ -697,9 +695,9 @@ class StateJourneyRealServerAvdTest {
             )
             composeRule.closeBotList()
             assertTrue(
-                "C49_REVOKED_CREDENTIAL_ACCEPTED: Home status pill must show 재연결 필요 after revocation",
+                "C49_REVOKED_CREDENTIAL_ACCEPTED: Home must show the expiry sentence after revocation",
                 waitForCondition(15_000L) {
-                    hasAnyNodeWithText("재연결 필요") || hasAnyNodeWithText("기기 다시 연결")
+                    hasAnyNodeWithText("연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요.")
                 },
             )
             Log.i("StateJourney893", "stage=t3_c50_c49_pass")

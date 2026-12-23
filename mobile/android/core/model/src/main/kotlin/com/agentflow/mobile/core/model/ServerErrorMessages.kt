@@ -10,8 +10,8 @@ private const val SETTLED_KO = "이미 처리된 요청입니다. 새로 고쳐 
 
 private val SERVER_ERROR_REASONS_KO = mapOf(
     "forbidden" to "이 기기의 권한으로는 할 수 없습니다. 컴퓨터에서 권한을 확인해 주세요.",
-    "unauthorized" to "기기 인증이 만료되었습니다. 기기를 다시 연결해 주세요.",
-    "session_revoked" to "기기 인증이 만료되었습니다. 기기를 다시 연결해 주세요.",
+    "unauthorized" to ConnectionExpiredNotice.MESSAGE_KO,
+    "session_revoked" to ConnectionExpiredNotice.MESSAGE_KO,
     "project_forbidden" to "이 프로젝트에 접근할 권한이 없습니다.",
     "mobile_readonly" to READ_ONLY_CONNECTION_KO,
     "mobile_scope_denied" to READ_ONLY_CONNECTION_KO,

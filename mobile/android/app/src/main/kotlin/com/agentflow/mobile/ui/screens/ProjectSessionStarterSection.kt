@@ -51,6 +51,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowOpacity
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.ConnectionExpiredNotice
 import com.agentflow.mobile.core.model.StarterIssueConflictKind
 import com.agentflow.mobile.core.model.StarterIssueForbiddenKind
 import com.agentflow.mobile.core.model.StarterIssueItem
@@ -225,7 +226,7 @@ internal object ProjectSessionStarterCopy {
         StarterIssueRevalidationStatus.UNSUPPORTED ->
             "연결된 서버가 이슈 재검증을 지원하지 않아 전송을 멈췄어요. 이슈 연결을 해제하면 일반 메시지로 보낼 수 있어요."
         StarterIssueRevalidationStatus.UNAUTHORIZED ->
-            "기기 인증이 만료돼 전송을 멈췄어요. 다시 연결한 뒤 초안을 이어서 보낼 수 있어요."
+            ConnectionExpiredNotice.MESSAGE_KO
         StarterIssueRevalidationStatus.FORBIDDEN -> when (forbiddenKind) {
             StarterIssueForbiddenKind.READONLY_SCOPE ->
                 "보기만 권한에서는 이슈 질문 전송을 시작할 수 없어요. 초안은 그대로 유지했어요."
@@ -391,18 +392,7 @@ private fun StarterIssuesBlock(
 ) {
     val tokens = AgentFlowTokens.colors
     when {
-        authExpired -> {
-            NoticeBox(
-                title = ProjectSessionStarterCopy.ISSUES_HEADING,
-                body = ProjectSessionStarterCopy.listStatusNotice(
-                    status = StarterIssuesStatus.UNAUTHORIZED,
-                    forbiddenKind = null,
-                    conflictKind = null,
-                ).first,
-                tone = NoticeTone.WARN,
-                modifier = Modifier.testTag("starter_issues_auth_locked"),
-            )
-        }
+        authExpired -> Unit
         isOffline -> {
             NoticeBox(
                 title = ProjectSessionStarterCopy.ISSUES_HEADING,
