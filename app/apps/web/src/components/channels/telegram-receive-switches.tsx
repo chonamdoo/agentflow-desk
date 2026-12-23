@@ -26,7 +26,7 @@ function receiveBadge({ autoReceive, pollingActive }: SwitchableConnector) {
   if (typeof pollingActive !== "boolean") return null;
   return pollingActive
     ? ({ tone: "done", icon: "check", label: "channels.receive.on" } as const)
-    : ({ tone: "idle", icon: "queued", label: "channels.receive.notYet" } as const);
+    : ({ tone: "idle", icon: "queued", label: "channels.receive.notNow" } as const);
 }
 
 export function TelegramReceiveSwitches({
@@ -81,6 +81,11 @@ export function TelegramReceiveSwitches({
                   {t(badge.label)}
                 </Badge>
               ) : null}
+              {connector.lastError ? (
+                <p role="status" className="t-2xs min-w-0 text-fg3 [overflow-wrap:anywhere]">
+                  {t("channels.receive.lastError", { reason: connector.lastError })}
+                </p>
+              ) : null}
               {rows.length > 1 && detail ? (
                 <span className="t-2xs min-w-0 text-fg3 [overflow-wrap:anywhere]">{detail}</span>
               ) : null}
@@ -99,11 +104,6 @@ export function TelegramReceiveSwitches({
                 />
               </SettingRow>
             </div>
-            {connector.lastError ? (
-              <p role="status" className="t-2xs text-fg3 [overflow-wrap:anywhere]">
-                {t("channels.receive.lastError", { reason: connector.lastError })}
-              </p>
-            ) : null}
             {failure?.id === connector.id ? (
               <p role="alert" className="t-2xs text-[var(--failed)] [overflow-wrap:anywhere]">
                 {t("channels.receive.failed", { reason: failure.reason })}

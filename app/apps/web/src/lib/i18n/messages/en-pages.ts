@@ -430,7 +430,7 @@ export const enPages = {
   "channels.pairing.dismissCode": "Dismiss",
   "channels.receive.on": "Receiving",
   "channels.receive.off": "Send only",
-  "channels.receive.notYet": "Not receiving yet",
+  "channels.receive.notNow": "Not receiving right now",
   "channels.receive.lastError": "Last error: {reason}",
   "channels.receive.label": "Receive messages",
   "channels.receive.offHelp": "It's off. Only what the bot sends goes out.",

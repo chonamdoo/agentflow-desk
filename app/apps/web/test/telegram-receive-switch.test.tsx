@@ -69,7 +69,7 @@ function serve(
             : {
                 ...item,
                 autoReceive,
-                ...("pollingActive" in item ? { pollingActive: autoReceive } : {}),
+                ...(typeof item.pollingActive === "boolean" ? { pollingActive: autoReceive } : {}),
               },
         );
         return jsonResponse({ connector: {} });
@@ -141,24 +141,29 @@ describe("Telegram receive switch", () => {
     expect(view.queryByText("It's off. Only what the bot sends goes out.")).toBeNull();
   });
 
-  it("does not say receiving while the server says it is not polling", async () => {
-    serve([connector("tg-main", { pollingActive: false })]);
+  it("says it is not receiving right now, without an error colour, when polling is false", async () => {
+    serve([connector("tg-main", { pollingActive: false, lastError: "getUpdates 401" })]);
     renderPage();
     const view = await row("tg-main");
     expect(view.getByRole("switch").getAttribute("aria-checked")).toBe("true");
-    expect(view.getByText("Not receiving yet")).toBeTruthy();
+    const badge = view.getByText("Not receiving right now").closest("[data-slot=badge]");
+    expect(badge?.getAttribute("data-tone")).toBe("idle");
+    expect(badge?.parentElement?.textContent).toContain("Last error: getUpdates 401");
     expect(view.queryByText("Receiving")).toBeNull();
   });
 
-  it("shows only the switch and the last error when the server does not say", async () => {
-    const { puts } = serve([connector("tg-main", { lastError: "getUpdates 401" })]);
+  it.each([
+    ["absent", {}],
+    ["null", { pollingActive: null }],
+  ])("shows only the switch and the last error when polling is %s", async (_, value) => {
+    const { puts } = serve([connector("tg-main", { lastError: "getUpdates 401", ...value })]);
     renderPage();
     const view = await row("tg-main");
     const toggle = view.getByRole("switch");
     expect(toggle.getAttribute("aria-checked")).toBe("true");
     expect(view.getByText("Last error: getUpdates 401")).toBeTruthy();
     expect(view.queryByText("Receiving")).toBeNull();
-    expect(view.queryByText("Not receiving yet")).toBeNull();
+    expect(view.queryByText("Not receiving right now")).toBeNull();
 
     fireEvent.click(toggle);
     await waitFor(() => expect(view.getByText("Send only")).toBeTruthy());
@@ -177,7 +182,7 @@ describe("Telegram receive switch", () => {
     renderPage();
     expect((await row("tg-team")).getByText("Receiving")).toBeTruthy();
     const home = await row("tg-home");
-    expect(home.getByText("Not receiving yet")).toBeTruthy();
+    expect(home.getByText("Not receiving right now")).toBeTruthy();
     expect(home.queryByText(/^Last error/)).toBeNull();
   });
 
