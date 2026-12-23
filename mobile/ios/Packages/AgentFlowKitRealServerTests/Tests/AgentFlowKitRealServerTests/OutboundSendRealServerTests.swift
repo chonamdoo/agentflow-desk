@@ -255,7 +255,7 @@ final class OutboundSendRealServerTests: XCTestCase {
                 return XCTFail("\(String(describing: phone.store.state.outboundSends[id])) \(phone.store.state.refusals)")
             }
             let status = try phone.status(id)
-            XCTAssertEqual(status.notice.title, "보냈는지 확인할 수 없어요")
+            XCTAssertEqual(status.notice.title, "보냈는지 확인하지 못했어요")
             XCTAssertFalse(status.offersSend || status.offersCheck || status.retryApprovalId != nil)
             phone.store.send(.decide(approvalId: id, decision: .approve))
             phone.store.send(.checkSend(approvalId: id))
