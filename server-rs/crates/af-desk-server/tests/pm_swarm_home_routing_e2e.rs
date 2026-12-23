@@ -3,6 +3,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -715,14 +716,25 @@ async fn compact_sends_the_queued_role_turn_with_its_wake() {
     let h = Harness::start("compact-drain").await;
     let pm_sid = queue_behind_slow_role_turn(&h).await;
     let first = h.wait_for_call(1).await;
-    let (st, out) = h
-        .req(
-            Method::POST,
-            &format!("/api/sessions/{pm_sid}/compact"),
-            Some(json!({})),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{out}");
+    let lock = h.server.state().batch3_state.session_lock(&pm_sid);
+    let held = lock.lock().await;
+    let others = Arc::strong_count(&lock);
+    let path = format!("/api/sessions/{pm_sid}/compact");
+    let compact = || h.req(Method::POST, &path, Some(json!({})));
+    let (once, again, ()) = tokio::join!(
+        compact(),
+        async {
+            wait_in_line(&lock, others + 1).await;
+            compact().await
+        },
+        async {
+            wait_in_line(&lock, others + 2).await;
+            drop(held);
+        },
+    );
+    for (st, out) in [once, again] {
+        assert_eq!(st, StatusCode::OK, "{out}");
+    }
     let detail = h.wait_idle(&pm_sid, 2).await;
     let statuses: Vec<&str> = detail["turns"]
         .as_array()
@@ -911,6 +923,16 @@ enum Halt {
     HttpEstop,
     McpEstop,
     Interrupt,
+}
+
+async fn wait_in_line(lock: &Arc<tokio::sync::Mutex<()>>, holders: usize) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while Arc::strong_count(lock) < holders {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a request waits for the session");
 }
 
 fn parked_wakes(h: &Harness, session_id: &str) -> usize {

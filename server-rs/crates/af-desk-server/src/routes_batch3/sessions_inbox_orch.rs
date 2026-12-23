@@ -839,8 +839,8 @@ async fn dispatch_session_turn_action_locked(
 
     if is_control {
         env.state.bump_session_limit_retry_epoch(&sid);
-        cancel_active_turn(env.state, &sid);
     }
+    let stopped_a_turn = is_control && cancel_active_turn(env.state, &sid);
     if is_control && interrupts_queued {
         env.state.clear_queued_turn_wakes(&sid);
     }
@@ -1294,7 +1294,7 @@ async fn dispatch_session_turn_action_locked(
             }
         }
         sync_db_events_and_notify(env.db, env.realtime).await;
-        if action == "compact" && val.get("turnId").is_some_and(Value::is_string) {
+        if action == "compact" && stopped_a_turn {
             crate::session_runner::drain_next_queued_turn(
                 env.db,
                 env.state,

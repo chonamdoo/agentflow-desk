@@ -35,7 +35,7 @@ class SessionCompactConfirmationTest {
             }
         }
         compose.onNodeWithTag("project-session-compact-button").performClick()
-        compose.onNodeWithText("줄 선 말은 압축한 뒤 차례로 보냅니다.", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("실행 중이었다면 줄 선 말을 압축한 뒤 차례로 보냅니다.", substring = true).assertIsDisplayed()
         compose.onNodeWithText("취소").performClick()
         compose.runOnIdle { assertEquals(0, compactions) }
 

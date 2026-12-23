@@ -609,8 +609,9 @@ export type SendMessageResponse = z.infer<typeof SendMessageResponse>;
 /**
  * `POST /api/sessions/:id/compact` ("Compact now"): the next turn starts from a handoff of the
  * conversation. A running turn is interrupted and the waiting messages then go out in order.
- * Messages waiting in a resting session stay as they are. `status` is the session's status after
- * the compaction: `queued` while messages wait. 409 `session_archived` for an archived session.
+ * Messages waiting in a resting session stay as they are. `status` is `queued` when the session
+ * wasn't `idle` before and messages still wait, else `idle`. 409 `session_archived` for an
+ * archived session.
  */
 export const CompactSessionResponse = z.object({ status: z.enum(["idle", "queued"]) });
 export type CompactSessionResponse = z.infer<typeof CompactSessionResponse>;
