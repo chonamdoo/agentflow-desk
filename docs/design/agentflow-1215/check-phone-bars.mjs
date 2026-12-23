@@ -31,21 +31,41 @@ async function rows(page) {
 const same = (a, b) => a.every((value, i) => Math.abs(value - b[i]) < 2);
 const joined = ([bar, top, bottom, end]) => same(bar, top) && same(bottom, end);
 
+async function match(page, name) {
+  let colors;
+  const until = Date.now() + 8000;
+  do colors = await rows(page); while (!joined(colors) && Date.now() < until);
+  if (!joined(colors)) wrong.push([name, colors.join(" | ")].join(" "));
+}
+
+async function popups(page, name) {
+  const frame = page.frameLocator("#viewport iframe").first().frameLocator("#product");
+  const layer = frame.locator(".overlay");
+  for (const [act, role] of [["accept", "alertdialog"], ["reject", "alertdialog"], ["more", "dialog"]]) {
+    await frame.locator(`[data-act=${act}]`).click();
+    assert.equal(await layer.locator(".sheet").getAttribute("role"), role, `${name} ${act}`);
+    await match(page, `${name} ${act}`);
+    await layer.click({ position: { x: 6, y: 60 } });
+    assert.equal(await layer.isVisible(), role === "alertdialog", `${name} ${act} outside tap`);
+    if (role === "alertdialog") await layer.locator(".cancel").click();
+    assert.equal(await layer.isVisible(), false, `${name} ${act} closed`);
+    await match(page, `${name} ${act} closed`);
+  }
+}
+
 try {
   await Promise.all([0, 1, 2].map(async () => {
     const page = await browser.newPage({ offline: true, viewport: { width: 1100, height: 1100 }, reducedMotion: "reduce" });
     for (let job = jobs.shift(); job; job = jobs.shift()) {
       const [device, id, mode] = job;
       await preview(page, device, mode, id, false);
-      let colors;
-      const until = Date.now() + 8000;
-      do colors = await rows(page); while (!joined(colors) && Date.now() < until);
-      if (!joined(colors)) wrong.push([device, id, mode, colors.join(" | ")].join(" "));
+      await match(page, [device, id, mode].join(" "));
+      if (id === "approve-normal") await popups(page, [device, id, mode].join(" "));
     }
     await page.close();
   }));
   assert.deepEqual(wrong, []);
-  console.log(total, "phone bars match the page in light and dark");
+  console.log(total, "phone bars match the page and approval popups close in light and dark");
 } finally {
   await browser.close();
 }
