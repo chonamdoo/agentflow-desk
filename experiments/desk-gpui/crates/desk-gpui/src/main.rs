@@ -20,6 +20,7 @@ pub(crate) mod cloud_targets;
 pub(crate) mod composer;
 pub(crate) mod composer_usage;
 pub(crate) mod connect_wizard_modal;
+mod connection_status;
 pub(crate) mod connections_pane;
 pub(crate) mod diff_pane;
 pub(crate) mod evidence_decision_card;
@@ -161,6 +162,7 @@ use crate::cloud_targets::{
 };
 use crate::composer::ComposerBuffer;
 use crate::connect_wizard_modal::{ConnectWizardCallbacks, ConnectWizardModal, WizardPaste};
+use crate::connection_status::{HeaderStatus, clock_now};
 use crate::connections_pane::{ConnectionsPane, ConnectionsPaneCallbacks};
 use crate::diff_pane::{
     DiffFilterPaste, DiffPane, DiffPaneCallbacks, DiffScopeChoice, InspectorTab, format_badge_count,
@@ -4868,7 +4870,7 @@ impl DeskApp {
                     .unwrap_or_else(|| "원격 서버에 붙지 못했습니다".to_string()),
             );
         } else {
-            surface_state.on_heartbeat_ok(current_hms());
+            surface_state.on_heartbeat_ok(clock_now());
         }
         if let Some(mode) = initial_host_mode {
             surface_state.set_host_mode(mode, initial_connection_mode.is_remote(), None);
@@ -9083,7 +9085,7 @@ impl DeskApp {
                 let is_remote = connection_mode.is_remote();
                 self.connection_mode = connection_mode;
                 self.apply_verified_draft_scope(generation, false, cx);
-                self.surface_state.on_heartbeat_ok(current_hms());
+                self.surface_state.on_heartbeat_ok(clock_now());
                 self.sync_factory_stop(cx);
                 if let Some(mode) = initial_host_mode {
                     self.surface_state.set_host_mode(mode, is_remote, None);
@@ -9245,7 +9247,7 @@ impl DeskApp {
                         .update(cx, |pane, cx| pane.personal_capability_changed(cx));
                     self.backend.refresh_snapshot();
                 }
-                self.surface_state.on_heartbeat_ok(current_hms());
+                self.surface_state.on_heartbeat_ok(clock_now());
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = true;
                     cx.notify();
@@ -9286,7 +9288,7 @@ impl DeskApp {
                             &self.backend,
                         );
                         let was_disconnected = !self.surface_state.connection.connected;
-                        self.surface_state.on_heartbeat_ok(current_hms());
+                        self.surface_state.on_heartbeat_ok(clock_now());
                         self.sync_factory_stop(cx);
                         self.factory_stop
                             .update(cx, |control, cx| control.refresh(cx));
@@ -17722,6 +17724,25 @@ impl DeskApp {
         cx.notify();
     }
 
+    fn reconnecting(&self) -> bool {
+        self.server_error.is_some() || !self.surface_state.connection.connected
+    }
+
+    fn can_interrupt_open_session(&self, cx: &App) -> bool {
+        let pane = self.thread_pane.read(cx);
+        matches!(self.center_mode, CenterMode::Home | CenterMode::Project)
+            && pane.controls_ready()
+            && can_interrupt_session(&pane.session_status)
+    }
+
+    fn header_status(&self, cx: &App) -> HeaderStatus {
+        HeaderStatus::of(
+            self.bots_estop,
+            self.reconnecting(),
+            self.can_interrupt_open_session(cx) || self.total_working_count() > 0,
+        )
+    }
+
     fn render_top_header(
         &self,
         viewport_width: f32,
@@ -17748,21 +17769,7 @@ impl DeskApp {
         let show_diff_btn = in_workspace || self.center_mode == CenterMode::WorkspaceEmpty;
         let (action_bg, action_fg) = primary_action_style(palette, true);
 
-        let (thread_ready, thread_status) = {
-            let pane = self.thread_pane.read(cx);
-            (pane.controls_ready(), pane.session_status.clone())
-        };
-        let show_interrupt =
-            (in_home || in_project) && thread_ready && can_interrupt_session(&thread_status);
-        let (status_glyph, status_label, status_tone) = if self.bots_estop {
-            ("⊘", "전체 정지", StatusTone::Failed)
-        } else if self.server_error.is_some() {
-            ("●", "다시 연결 중…", StatusTone::Needs)
-        } else if show_interrupt || self.total_working_count() > 0 {
-            ("●", "실행 중", StatusTone::Running)
-        } else {
-            ("●", "준비됨", StatusTone::Done)
-        };
+        let (status_glyph, status_label, status_tone) = self.header_status(cx).spec();
 
         let rail_width = self.workspace_rail_width(viewport_width);
         let sidebar_open = rail_width > 0.;
@@ -18991,7 +18998,10 @@ impl DeskApp {
         Some(project_home_starters::ResumeSessionHint {
             session_id: picked.id.clone(),
             title,
-            subtitle: format!("{project_label} · {}", picked.status),
+            subtitle: format!(
+                "{project_label} · {}",
+                task_pane::session_status_label(&picked.status)
+            ),
         })
     }
 
@@ -19024,7 +19034,10 @@ impl DeskApp {
         Some(project_home_starters::ResumeSessionHint {
             session_id: picked.id.clone(),
             title,
-            subtitle: format!("문제 상태 · {}", picked.status),
+            subtitle: format!(
+                "문제 상태 · {}",
+                task_pane::session_status_label(&picked.status)
+            ),
         })
     }
 
@@ -22612,7 +22625,7 @@ impl DeskApp {
         meters: Vec<StatusBarQuotaMeter>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let has_error = self.server_error.is_some() || !self.surface_state.connection.connected;
+        let has_error = self.reconnecting();
         let dot_color = if self.bots_estop || self.surface_state.show_quarantine_banner() {
             rgb(palette.failed)
         } else if has_error || self.surface_state.show_boot_hold_banner() {
@@ -23139,7 +23152,7 @@ fn resolve_context_label(
 
 fn status_bar_connection_copy(has_error: bool) -> &'static str {
     if has_error {
-        "다시 연결 중…"
+        connection_status::RECONNECTING
     } else {
         ""
     }
@@ -24631,17 +24644,6 @@ fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-fn current_hms() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() % 86_400)
-        .unwrap_or(0);
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    format!("{h:02}:{m:02}:{s:02}")
 }
 
 pub fn run() -> Result<()> {

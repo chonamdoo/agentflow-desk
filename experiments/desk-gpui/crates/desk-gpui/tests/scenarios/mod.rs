@@ -32,6 +32,9 @@ pub mod code_review_settings_real_server_journey;
 #[path = "../composer_real_server_journey.rs"]
 pub mod composer_real_server_journey;
 #[cfg(unix)]
+#[path = "../connection_status_real_server_journey.rs"]
+pub mod connection_status_real_server_journey;
+#[cfg(unix)]
 #[path = "../ds3_spacing_real_server_journey.rs"]
 pub mod ds3_spacing_real_server_journey;
 #[cfg(unix)]
