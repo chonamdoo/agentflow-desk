@@ -1237,6 +1237,7 @@ impl BackendMsg {
         matches!(
             self,
             Self::ThreadLoaded { .. }
+                | Self::HostResumeResult(_)
                 | Self::SubagentStopFailed(_)
                 | Self::BotsLoaded { .. }
                 | Self::BotDeleted { .. }
@@ -9378,13 +9379,13 @@ impl BackendController {
     }
 
     pub fn resume_host(&self) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::HostResumeResult(Err(
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::HostResumeResult(Err(
                 HOST_RESUME_NO_ANSWER.to_string()
             )));
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
                 .resume_host()
@@ -18369,6 +18370,47 @@ Idle: 2
         for name in &producers[2..] {
             assert!(fresh.contains(name));
         }
+    }
+
+    #[test]
+    fn a_restart_answer_from_the_previous_server_never_reaches_the_next_one() {
+        let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+        let (ui_tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&runtime), ui_tx);
+        let accepted = || {
+            BackendMsg::HostResumeResult(Ok(HostResumeResponse {
+                ok: true,
+                mode: HostMode::Normal,
+                restarting: true,
+            }))
+        };
+        let (_, old_tx) = backend.scoped_client();
+        assert!(old_tx.try_send(accepted()).is_ok());
+        backend.resume_host();
+
+        let client =
+            DeskClient::new(DeskConfig::new("http://127.0.0.1:9", "test-token").unwrap()).unwrap();
+        install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+        let current = backend.connection_generation();
+        let waiting: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(waiting.len(), 2);
+        assert!(
+            waiting
+                .into_iter()
+                .all(|msg| msg.for_connection(current).is_none())
+        );
+        assert!(old_tx.try_send(accepted()).is_ok());
+        assert!(rx.try_recv().is_err());
+
+        backend.resume_host();
+        let answer = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), rx.recv()).await })
+            .expect("an answer about the current server")
+            .expect("open channel");
+        assert!(matches!(
+            answer.for_connection(current),
+            Some(BackendMsg::HostResumeResult(Err(_)))
+        ));
     }
 
     #[test]

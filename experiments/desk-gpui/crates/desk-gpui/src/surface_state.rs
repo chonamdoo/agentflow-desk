@@ -572,6 +572,13 @@ impl SurfaceState {
         }
     }
 
+    pub fn forget_host_restart(&mut self) {
+        self.host_mode.resume_in_flight = false;
+        self.host_mode.resume_error = None;
+        self.host_mode.folded = false;
+        self.host_mode.restarting = false;
+    }
+
     pub fn host_restart_accepted(&mut self, mode: HostMode) {
         self.set_host_mode(mode, self.host_mode.headless_host, None);
         self.host_mode.restarting = true;
@@ -1052,6 +1059,27 @@ mod tests {
         s.set_snapshot_host_mode(HostMode::Normal, true);
         s.set_snapshot_host_mode(HostMode::BootHold, true);
         assert_eq!(s.host_mode.mode, HostMode::BootHold);
+    }
+
+    #[test]
+    fn another_server_does_not_inherit_the_restart_of_the_one_before_it() {
+        let mut s = SurfaceState::default();
+        s.set_host_mode(HostMode::BootHold, true, None);
+        s.host_mode.resume_in_flight = true;
+        s.host_mode.resume_error = Some("the first server refused".to_string());
+        s.host_mode.folded = true;
+
+        s.forget_host_restart();
+        s.set_host_mode(HostMode::BootHold, true, None);
+        assert!(s.host_mode.can_resume && !s.host_mode.resume_in_flight);
+        assert_eq!(s.host_mode.resume_error, None);
+        assert!(!s.host_mode.folded);
+
+        s.host_restart_accepted(HostMode::Normal);
+        s.forget_host_restart();
+        s.set_snapshot_host_mode(HostMode::BootHold, true);
+        assert_eq!(s.host_mode.mode, HostMode::BootHold);
+        assert!(!s.can_start_work());
     }
 
     #[test]

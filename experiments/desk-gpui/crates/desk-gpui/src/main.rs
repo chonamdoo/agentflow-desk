@@ -8859,6 +8859,7 @@ impl DeskApp {
                 .reset_for_connection_epoch(generation);
             self.host_status_revision_guard
                 .reset_for_connection_epoch(generation);
+            self.surface_state.forget_host_restart();
             self.status_bar_session_usage_cache.clear();
             self.status_bar_last_session_usage_fetch = None;
             self.active_session_usage_sync.clear();

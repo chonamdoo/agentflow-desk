@@ -395,7 +395,9 @@ async fn check_host_note(
     cx: &mut gpui::AsyncApp,
     url: &str,
     resume_ready: &Path,
+    resume_held: &Path,
     resume_log: &Path,
+    allow_connecting: impl Fn(),
 ) {
     let wait = Duration::from_secs(5);
     let runtime = app_entity
@@ -455,6 +457,63 @@ async fn check_host_note(
         Some(HostMode::BootHold)
     );
 
+    fs::write(resume_held, "").expect("keep the start waiting");
+    app_entity
+        .update(cx, |app, cx| {
+            app.resume_host(cx);
+            app.fold_host_note(true, cx);
+        })
+        .expect("ask and keep it waiting");
+    let deadline = Instant::now() + wait;
+    while asked() < 2 {
+        assert!(Instant::now() < deadline, "the server was not asked again");
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+    allow_connecting();
+    let before = app_entity
+        .update(cx, |app, cx| {
+            let connection = app.backend.connection_generation();
+            app.trigger_remote_attach_retry(cx);
+            connection
+        })
+        .expect("connect again before the answer");
+    let untouched = |app: &DeskApp| {
+        let host = &app.surface_state.host_mode;
+        held(app) && host.resume_error.is_none() && !host.folded && !host.restarting
+    };
+    wait_for_progress_predicate(
+        app_entity,
+        win,
+        cx,
+        Duration::from_secs(10),
+        "a note without the answer of the connection before it",
+        |app| {
+            app.backend.connection_generation() > before
+                && app.is_connected_health()
+                && app.remote_attach_progress().is_none()
+                && untouched(app)
+        },
+    )
+    .await;
+    fs::remove_file(resume_held).expect("let the old start end");
+    let settled = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < settled {
+        app_entity
+            .read_with(cx, |app, _| {
+                assert!(
+                    untouched(app),
+                    "a late answer changed the new connection: {:?}",
+                    app.surface_state.host_mode
+                )
+            })
+            .expect("read the new connection");
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+
     fs::write(resume_ready, "").expect("allow the start");
     app_entity
         .update(cx, |app, cx| app.resume_host(cx))
@@ -499,10 +558,12 @@ pub fn run() {
     let tmp_guard = Arc::new(Mutex::new(Some(TempDirGuard(root.clone()))));
 
     let resume_ready = root.join("resume-ready");
+    let resume_held = root.join("resume-held");
     let resume_log = root.join("resume-log");
     let resume_cmd = format!(
-        "echo asked >> '{}'; test -f '{}' || {{ echo 'not allowed yet' >&2; exit 1; }}; echo normal > '{}'",
+        "echo asked >> '{}'; while test -f '{}'; do sleep 0.05; done; test -f '{}' || {{ echo 'not allowed yet' >&2; exit 1; }}; echo normal > '{}'",
         resume_log.display(),
+        resume_held.display(),
         resume_ready.display(),
         host_mode_file.display()
     );
@@ -934,18 +995,21 @@ pub fn run() {
                 )
                 .await;
 
-                let (issue_status, issue_body) = runtime_test.block_on(http_post_json(
-                    main_port,
-                    "/api/auth/device/issue",
-                    TOKEN,
-                    &json!({ "deviceLabel": "gpui-real-e2e" }),
-                ));
-                assert_eq!(issue_status, 200, "device issue failed: {issue_body}");
-                fs::write(
-                    &issue_file_test,
-                    serde_json::to_string(&issue_body).expect("encode issued json"),
-                )
-                .expect("write valid issue json");
+                let allow_connecting = || {
+                    let (issue_status, issue_body) = runtime_test.block_on(http_post_json(
+                        main_port,
+                        "/api/auth/device/issue",
+                        TOKEN,
+                        &json!({ "deviceLabel": "gpui-real-e2e" }),
+                    ));
+                    assert_eq!(issue_status, 200, "device issue failed: {issue_body}");
+                    fs::write(
+                        &issue_file_test,
+                        serde_json::to_string(&issue_body).expect("encode issued json"),
+                    )
+                    .expect("write valid issue json");
+                };
+                allow_connecting();
 
                 cx.update(|cx| {
                     win_handle
@@ -981,7 +1045,9 @@ pub fn run() {
                     cx,
                     &attach_url_test,
                     &resume_ready,
+                    &resume_held,
                     &resume_log,
+                    allow_connecting,
                 )
                 .await;
                 let mut held = server_guard_test
