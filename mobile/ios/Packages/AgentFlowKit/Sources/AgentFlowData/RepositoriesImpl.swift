@@ -2221,7 +2221,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         _ projectId: String,
         account: NewChatAccount?,
         profile: RemoteHostProfile,
-        token: String
+        token: String?
     ) async throws -> ProjectSessionSummary {
         let response: OrchestratorSessionResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
