@@ -147,14 +147,13 @@ public struct CreateRoomSheetView: View {
                                                 .foregroundStyle(palette.fg3)
                                         }
                                         Spacer(minLength: 0)
-                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                            .font(.system(size: AgentFlowLegacyTypeSize.v18, weight: .semibold))
-                                            .foregroundStyle(palette.selectionMark(selected: isSelected))
+                                        SurfaceCheckbox(isOn: isSelected)
                                     }
                                     .padding(AgentFlowSpace.u3)
                                     .agentFlowCard(borderColor: isSelected ? palette.action : nil)
                                 }
                                 .buttonStyle(TactileCardButtonStyle())
+                                .accessibilityAddTraits(isSelected ? .isSelected : [])
                                 .accessibilityIdentifier("create-room-bot-\(bot.id)")
                             }
                         }
@@ -299,9 +298,7 @@ public struct EditRoomMembersSheetView: View {
                                             .foregroundStyle(palette.fg3)
                                     }
                                     Spacer(minLength: 0)
-                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                        .font(.system(size: AgentFlowLegacyTypeSize.v18, weight: .semibold))
-                                        .foregroundStyle(palette.selectionMark(selected: isSelected))
+                                    SurfaceCheckbox(isOn: isSelected)
                                 }
                                 .padding(AgentFlowSpace.u3)
                                 .frame(maxWidth: .infinity, minHeight: AgentFlowLayout.controlMinHeight)
