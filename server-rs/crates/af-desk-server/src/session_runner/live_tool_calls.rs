@@ -1302,11 +1302,12 @@ mod tests {
         .flat_map(|frame| parser.observe_value(frame))
         .collect();
         fixture.apply(&mut projector, events).await;
-        let threads: Vec<(String, Value)> = fixture
+        let mut threads: Vec<(String, Value)> = fixture
             .rows()
             .into_iter()
             .map(|(thread, item)| (thread, item["title"].clone()))
             .collect();
+        threads.sort_by_key(|(_, title)| title.to_string());
         assert_eq!(
             threads,
             [
