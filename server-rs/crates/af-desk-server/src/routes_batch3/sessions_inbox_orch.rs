@@ -1892,11 +1892,28 @@ fn swarm_batch_decision_denial(
     }
 }
 
-fn authorize_swarm_batch_decision(
+async fn authorize_swarm_batch_decision(
     ctx: &Batch3Context<'_>,
+    project: &str,
     owner_message: &'static str,
     require_normal_host_mode: bool,
 ) -> Option<Response<Full<Bytes>>> {
+    if ctx.actor == crate::routes_batch2::SCOPE_MOBILE_STANDARD {
+        let mut id = project.to_string();
+        let found = run_db(ctx.db, move |db| {
+            Registry::aliases(db)?.storage_id(&mut id);
+            db.get_project(&id)
+        })
+        .await;
+        match found {
+            Ok(_) => {}
+            Err(DbError::NotFound { code, .. }) => {
+                let message = format!("No project {project}");
+                return Some(ctx.err(StatusCode::NOT_FOUND, code, &message));
+            }
+            Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
+        }
+    }
     let mode = ctx.host_state.current_mode();
     let (status, code, message) =
         swarm_batch_decision_denial(ctx.actor, mode, owner_message, require_normal_host_mode)?;
@@ -2017,8 +2034,13 @@ pub async fn handle(
         && let ["", "projects", project, "swarm", "batches", batch] =
             path.split('/').collect::<Vec<_>>().as_slice()
     {
-        if let Some(resp) =
-            authorize_swarm_batch_decision(ctx, "Only a human owner can revise a batch", true)
+        if let Some(resp) = authorize_swarm_batch_decision(
+            ctx,
+            project,
+            "Only a human owner can revise a batch",
+            true,
+        )
+        .await
         {
             return Some(resp);
         }
@@ -2170,8 +2192,13 @@ pub async fn handle(
         && let ["", "projects", project, "swarm", "batches", batch, "retry"] =
             path.split('/').collect::<Vec<_>>().as_slice()
     {
-        if let Some(resp) =
-            authorize_swarm_batch_decision(ctx, "Only a human owner can retry a batch", true)
+        if let Some(resp) = authorize_swarm_batch_decision(
+            ctx,
+            project,
+            "Only a human owner can retry a batch",
+            true,
+        )
+        .await
         {
             return Some(resp);
         }
@@ -2246,8 +2273,13 @@ pub async fn handle(
         ] = path.split('/').collect::<Vec<_>>().as_slice()
     {
         let approve = *action == "approve";
-        if let Some(resp) =
-            authorize_swarm_batch_decision(ctx, "Only a human owner can decide a batch", approve)
+        if let Some(resp) = authorize_swarm_batch_decision(
+            ctx,
+            project,
+            "Only a human owner can decide a batch",
+            approve,
+        )
+        .await
         {
             return Some(resp);
         }

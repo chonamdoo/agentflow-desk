@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::git_env::command_std_without_git_env;
+use af_desk_server::providers::SupportedProvider;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -558,6 +559,35 @@ async fn phones_start_the_workflow_they_picked_in_allowed_projects() {
                 );
             }
         }
+    }
+    let providers = SupportedProvider::ALL
+        .iter()
+        .map(|provider| {
+            let capabilities = &provider.descriptor().capabilities;
+            (provider.id(), capabilities.af_coding_delegation)
+        })
+        .chain([("first-seen-model", false)]);
+    for (provider, delegates) in providers {
+        let mut answers = Vec::new();
+        for caller in [owner(), restricted.clone()] {
+            let before = starts().len();
+            let body = json!({
+                "project": "proj-a",
+                "task": "t",
+                "composition": flows[0],
+                "provider": provider,
+            });
+            let (status, response) = h.af(&caller, "start", body).await;
+            let started = starts().split_off(before);
+            assert_eq!(
+                status == StatusCode::OK,
+                delegates,
+                "{provider}: {response}"
+            );
+            assert_eq!(started.len(), usize::from(delegates), "{provider}");
+            answers.push((status, response["error"]["code"].clone()));
+        }
+        assert_eq!(answers[0], answers[1], "{provider}");
     }
     let before = starts();
     let readonly = h.phone("mobile:readonly", None).await;

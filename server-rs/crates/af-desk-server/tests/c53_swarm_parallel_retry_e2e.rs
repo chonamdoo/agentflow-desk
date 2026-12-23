@@ -8,6 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use af_desk_db::DeskDb;
+use af_desk_server::providers::SupportedProvider;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http::{Method, Request, StatusCode};
@@ -3239,6 +3240,70 @@ async fn a_standard_phone_decides_plans_only_in_the_projects_it_may_use() {
 }
 
 #[tokio::test]
+async fn a_phone_gets_the_owners_answer_for_every_provider_in_a_plan() {
+    let fx = Fx::start("plan-providers").await;
+    let seeded = fx.seed().await;
+    let phone = fx.phone("mobile:standard", &[&seeded.project_id]).await;
+    let slices = |provider: &str| {
+        json!([
+            slice_spec("a", "src/a.rs", provider, "sample-model", "First"),
+            slice_spec("b", "src/b.rs", provider, "sample-model", "Second"),
+        ])
+    };
+    let providers: Vec<(&str, bool)> = SupportedProvider::ALL
+        .iter()
+        .map(|provider| {
+            let capabilities = &provider.descriptor().capabilities;
+            (provider.id(), capabilities.af_coding_delegation)
+        })
+        .chain([("first-seen-model", false)])
+        .collect();
+    assert!(providers.iter().any(|(_, delegates)| *delegates));
+    let first = json!([
+        slice_spec("a", "src/a.rs", "claude", "claude-sonnet-4-5", "First"),
+        slice_spec("b", "src/b.rs", "codex", "gpt-5-codex", "Second"),
+    ]);
+    let plan = ok_plan_data(&fx.run_plan_slices(&seeded, first).await);
+    let plan_id = plan["plan_id"].as_str().unwrap();
+    let path = format!(
+        "/api/projects/{}/swarm/batches/{plan_id}",
+        seeded.project_id
+    );
+    let mut sha = plan["plan_sha"].clone();
+    for (provider, delegates) in &providers {
+        for token in [TEST_TOKEN, phone.as_str()] {
+            let body = json!({ "planSha": sha, "slices": slices(provider) });
+            let (st, reply) = fx
+                .api_with_token(Method::PATCH, &path, Some(body), token)
+                .await
+                .unwrap();
+            if *delegates {
+                assert_eq!(st, StatusCode::OK, "{provider}: {reply}");
+                assert_eq!(reply["slices"][0]["provider"], *provider, "{reply}");
+                sha = reply["planSha"].clone();
+            } else {
+                assert_eq!(st, StatusCode::BAD_REQUEST, "{provider}: {reply}");
+                let code = &reply["error"]["code"];
+                assert_eq!(code, "unsupported_af_coding_provider", "{provider}");
+            }
+            let stored = fx.db().get_pm_plan(plan_id).unwrap().unwrap();
+            assert_eq!(json!(stored.plan_sha), sha, "{provider}");
+        }
+    }
+    let (st, rejected) = fx
+        .api_with_token(
+            Method::POST,
+            &format!("{path}/reject"),
+            Some(json!({ "planSha": sha })),
+            &phone,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, StatusCode::OK, "{rejected}");
+    assert!(fx.af_start_lines().is_empty());
+}
+
+#[tokio::test]
 async fn a_revision_keeps_the_effort_the_caller_did_not_send() {
     let fx = Fx::start("revise-effort").await;
     let seeded = fx.seed().await;
@@ -3255,6 +3320,8 @@ async fn a_revision_keeps_the_effort_the_caller_did_not_send() {
         slice_with_task("Edited", slice_ref, model, effort)
     };
     let model = "claude-sonnet-4-5";
+    let mut on_another_provider = slice("a", model, None);
+    on_another_provider["provider"] = json!("codex");
     let plan = ok_plan_data(
         &fx.run_plan_slices(
             &seeded,
@@ -3288,7 +3355,12 @@ async fn a_revision_keeps_the_effort_the_caller_did_not_send() {
             json!([null, null]),
         ),
         (
-            slice("a", model, None),
+            slice("a", model, Some(json!("high"))),
+            slice("b", model, Some(json!("low"))),
+            json!(["high", "low"]),
+        ),
+        (
+            on_another_provider,
             slice("c", model, None),
             json!([null, null]),
         ),
