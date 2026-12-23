@@ -12,6 +12,7 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use crate::approved_recall::{RecallProjectScope, recall_scope_for_request};
 use crate::artifact_security::{safe_inline_content_type, with_sandboxed_artifact_headers};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
@@ -813,7 +814,7 @@ const MAX_GIT_STATUS_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 const GIT_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn is_sensitive_untracked_git_status_path(rel_path: &str) -> bool {
-    if af_protocol::policy::is_forbidden_config_filename(rel_path)
+    if crate::policy_shadow::is_forbidden_config_filename(rel_path)
         || af_policy::is_protected_write_target(rel_path, &[])
     {
         return true;
@@ -822,14 +823,13 @@ fn is_sensitive_untracked_git_status_path(rel_path: &str) -> bool {
         if seg.is_empty() {
             continue;
         }
-        if af_protocol::policy::is_forbidden_config_filename(seg) {
+        if crate::policy_shadow::is_forbidden_config_filename(seg) {
             return true;
         }
         let lower = seg.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            ".ssh" | ".gnupg" | ".aws" | ".git" | ".agent-flow" | ".claude" | ".codex" | ".gemini"
-        ) {
+        if matches!(lower.as_str(), ".ssh" | ".gnupg" | ".aws")
+            || crate::swarm_scope_core::PROTECTED_ROOT_DIRS.contains(&lower.as_str())
+        {
             return true;
         }
     }
@@ -2125,7 +2125,11 @@ fn verify_qa_artifacts_on_disk(
     Ok(())
 }
 
-async fn fetch_qa_evidence(ctx: &Batch3Context<'_>, route_id: &str) -> Result<Value, DbError> {
+async fn fetch_qa_evidence(
+    ctx: &Batch3Context<'_>,
+    scope: RecallProjectScope,
+    route_id: &str,
+) -> Result<Value, DbError> {
     let requested = route_id.to_string();
     run_db(ctx.db, move |db| {
         let stored_id = if is_legacy_evidence_alias(&requested) {
@@ -2133,7 +2137,13 @@ async fn fetch_qa_evidence(ctx: &Batch3Context<'_>, route_id: &str) -> Result<Va
         } else {
             None
         };
-        db.get_qa_evidence(stored_id.as_deref().unwrap_or(&requested))
+        let project_visible = scope.project_filter(db)?;
+        db.get_qa_evidence(stored_id.as_deref().unwrap_or(&requested))?
+            .filter(|record| record["projectId"].as_str().is_some_and(project_visible))
+            .ok_or_else(|| DbError::NotFound {
+                code: "evidence_not_found",
+                message: format!("QA evidence not found: {requested}"),
+            })
     })
     .await
 }
@@ -2207,6 +2217,11 @@ async fn handle_harness_qa_evidence(
         });
     }
 
+    let scope = match recall_scope_for_request(ctx) {
+        Ok(scope) => scope,
+        Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+    };
+
     if path == "/qa-evidence" {
         if *method == Method::GET {
             let query = match parse_qa_evidence_list_query(ctx.raw_query) {
@@ -2219,7 +2234,12 @@ async fn handle_harness_qa_evidence(
             let rid = query.run_id.clone().map(SegmentId::into_string);
             let lyr = query.layer.as_ref().map(wire_name);
             let res = run_db(ctx.db, move |db| {
-                db.list_qa_evidence(pid.as_deref(), rid.as_deref(), lyr.as_deref())
+                db.list_qa_evidence(
+                    pid.as_deref(),
+                    rid.as_deref(),
+                    lyr.as_deref(),
+                    scope.project_filter(db)?,
+                )
             })
             .await;
             return Some(match res {
@@ -2307,7 +2327,7 @@ async fn handle_harness_qa_evidence(
                     "Invalid artifactId",
                 ));
             }
-            let record = match fetch_qa_evidence(ctx, evidence_id).await {
+            let record = match fetch_qa_evidence(ctx, scope, evidence_id).await {
                 Ok(r) => r,
                 Err(err) => return Some(db_error_response(err, &b1)),
             };
@@ -2413,7 +2433,7 @@ async fn handle_harness_qa_evidence(
                     "Invalid evidenceId",
                 ));
             }
-            return Some(match fetch_qa_evidence(ctx, rest).await {
+            return Some(match fetch_qa_evidence(ctx, scope, rest).await {
                 Ok(record) => {
                     let typed = read_stored_qa_evidence(&record, &QaEvidenceListQuery::default());
                     json_response_opts(StatusCode::OK, &typed, ctx.csp_host, ctx.skip_csp)
@@ -2423,6 +2443,37 @@ async fn handle_harness_qa_evidence(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod sensitive_untracked_path_tests {
+    use super::is_sensitive_untracked_git_status_path;
+    use crate::providers::registered_descriptors;
+
+    #[test]
+    fn every_provider_settings_dir_is_hidden_and_lookalikes_stay_visible() {
+        for descriptor in registered_descriptors() {
+            for name in descriptor.credential_file_names() {
+                assert!(is_sensitive_untracked_git_status_path(name), "{name}");
+                assert!(!is_sensitive_untracked_git_status_path(&format!(
+                    "src/{name}.md"
+                )));
+            }
+            for dir in descriptor.settings_dirs() {
+                for hidden in [
+                    format!("{dir}/notes.md"),
+                    format!("sub/{}/notes.md", dir.to_ascii_uppercase()),
+                ] {
+                    assert!(is_sensitive_untracked_git_status_path(&hidden), "{hidden}");
+                }
+                let visible = format!("src/{}/notes.md", dir.trim_start_matches('.'));
+                assert!(
+                    !is_sensitive_untracked_git_status_path(&visible),
+                    "{visible}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

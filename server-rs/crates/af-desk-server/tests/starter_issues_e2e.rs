@@ -662,6 +662,7 @@ async fn starter_issues_e2e_minimal_response_filtering_ranking_and_zero_side_eff
             feedback: None,
             rounds: 1,
         }),
+        post_merge: None,
         data: StageData::Queued {
             request_id: "req-44".to_string(),
             resume_required: false,

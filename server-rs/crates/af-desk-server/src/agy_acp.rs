@@ -15,7 +15,7 @@ use tokio::process::Command;
 use crate::agy_account::{
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV, AgyAccountIdentity, AgyAcpConnectionBinding,
     AgyIdentityBlockReason, AgyIdentitySource, AgyProfileKind, REVIEW_APP_DATA_DIR,
-    REVIEW_HOME_DIR, canonical_agy_account_scope_key, compute_agy_profile_fingerprint,
+    REVIEW_HOME_DIR, acp_account_scope_key, compute_agy_profile_fingerprint,
     global_agy_acp_session_tracker,
 };
 use crate::agy_routing::{
@@ -136,6 +136,7 @@ const RPC_ERROR_REASON_KEYS: [&str; 7] = [
 /// One agy turn executed over ACP: the prompt, optional resume target, and session settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpTurnPlan {
+    pub provider: SupportedProvider,
     pub prompt: String,
     pub fallback_prompt: Option<String>,
     pub resume_session_id: Option<String>,
@@ -4433,7 +4434,11 @@ where
     .await
 }
 
-fn binding_from_acp_command(command: &Command, profile: Option<&Path>) -> AgyAcpConnectionBinding {
+fn binding_from_acp_command(
+    command: &Command,
+    profile: Option<&Path>,
+    provider: SupportedProvider,
+) -> AgyAcpConnectionBinding {
     let env_value = |key: &str| {
         command
             .as_std()
@@ -4457,7 +4462,7 @@ fn binding_from_acp_command(command: &Command, profile: Option<&Path>) -> AgyAcp
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
         .unwrap_or("default:agy");
-    let account_id = canonical_agy_account_scope_key(profile_kind, raw_account_id);
+    let account_id = acp_account_scope_key(provider, profile_kind, raw_account_id);
     let auth_generation = crate::providers::agy::current_agy_auth_generation(&account_id);
     let profile_fingerprint = compute_agy_profile_fingerprint(profile_kind, &agy_home, force_file);
     AgyAcpConnectionBinding {
@@ -4490,7 +4495,8 @@ where
     };
     let profile = crate::agy_account::isolated_home(&command)
         .map_err(|err| CliTurnError::new(crate::providers::CAPABILITY_UNAVAILABLE_CODE, err))?;
-    let mut connection_binding = binding_from_acp_command(&command, profile.as_deref());
+    let mut connection_binding =
+        binding_from_acp_command(&command, profile.as_deref(), request.plan.provider);
     let abs_cwd = absolute_cwd(request.cwd);
     let cwd = abs_cwd.display().to_string();
     let tracker = global_agy_acp_session_tracker();
@@ -4612,6 +4618,10 @@ where
                 crate::agent_instructions::READONLY_STAGED_SKILLS_DIR_NAME.to_string(),
             ),
             allowed_loopback_ports,
+            denied_home_dirs: crate::providers::private_home_dirs_of_other_providers(
+                SupportedProvider::Agy,
+            )
+            .collect(),
         };
         let (wrapped, session) =
             crate::providers::agy_sandbox_profile::prepare_agy_pm_sandbox_command(
@@ -4912,6 +4922,7 @@ mod tests {
 
     fn plan(profile: ToolProfile) -> AcpTurnPlan {
         AcpTurnPlan {
+            provider: SupportedProvider::Agy,
             prompt: "hello".to_string(),
             fallback_prompt: None,
             resume_session_id: None,
@@ -5605,6 +5616,7 @@ mod tests {
         );
         let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(30));
         let turn_plan = AcpTurnPlan {
+            provider: SupportedProvider::Agy,
             prompt: "후속 질문".to_string(),
             fallback_prompt: Some(
                 "[Previous Conversation Handoff]\nUser: 처음\n\n[User Message]\n후속 질문"

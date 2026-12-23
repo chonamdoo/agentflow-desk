@@ -439,4 +439,38 @@ class AndroidParityRepositoriesTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun questionAnswerPostsOnceForAnOwnerAndNeverFromReadonly() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val answers = mapOf("q0" to listOf("q0_o1"))
+            val readonly = Harness(server, scope = MobileScope.MOBILE_READONLY.wire)
+            val denied = readonly.sessionRepo.respondToQuestion(readonly.host, "s1", "r1", answers).exceptionOrNull()
+            assertEquals("readonly_forbidden", (denied as ParityFailureException).code)
+            assertEquals(0, server.requestCount)
+
+            val h = Harness(server)
+            server.enqueue(MockResponse().setBody("""{"ok":true,"seq":3,"sessionId":"s1","requestId":"r1","status":"answered"}"""))
+            assertTrue(h.sessionRepo.respondToQuestion(h.host, "s1", "r1", answers).isSuccess)
+            val request = server.takeRequest()
+            assertEquals("POST /api/sessions/s1/respond", "${request.method} ${request.path}")
+            assertEquals(
+                """{"requestId":"r1","response":{"kind":"answer","answers":{"q0":["q0_o1"]}}}""",
+                request.body.readUtf8(),
+            )
+
+            server.enqueue(MockResponse().setBody("""{"ok":true,"requestId":"other"}"""))
+            val mismatch = h.sessionRepo.respondToQuestion(h.host, "s1", "r1", answers).exceptionOrNull()
+            assertEquals("invalid_response", (mismatch as ParityFailureException).code)
+
+            server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":{"code":"turn_not_active","message":"끝난 턴입니다"}}"""))
+            val settled = h.sessionRepo.respondToQuestion(h.host, "s1", "r1", answers).exceptionOrNull() as ParityFailureException
+            assertEquals(409, settled.httpStatus)
+            assertEquals("끝난 턴입니다", settled.message)
+        } finally {
+            server.shutdown()
+        }
+    }
 }

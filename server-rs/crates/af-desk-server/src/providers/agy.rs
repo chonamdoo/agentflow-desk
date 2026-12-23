@@ -43,10 +43,11 @@ use crate::providers::drivers::{
 use crate::providers::{
     AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, CliUpdateSpec,
     DiscoveryContext, ExternalMcpAttachment, InstallHint, InstructionChannel, InstructionPolicy,
-    IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy,
-    PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
-    QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout,
-    SupportedProvider, TurnLauncher, TurnRequest, TurnSpec, TurnTransport, UsageMode,
+    IsolationScope, LoginStoreSpec, LoginVerification, ModelDiscoverer, ModelPolicy,
+    ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
+    ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec,
+    StartupTimeout, SupportedProvider, TurnLauncher, TurnOutput, TurnRequest, TurnSpec,
+    TurnTransport, VisualDecisionSupport,
 };
 use crate::publish_credential::{
     is_publish_credential_isolation_active_in_env, is_stripped_publish_credential_env_key,
@@ -60,6 +61,7 @@ use crate::setup_status::{
     elapsed_ms, find_executable, fix_cmd, locate_provider_binary, parse_version,
 };
 use crate::turn_files::FileEvidence;
+use af_protocol::providers::{ProviderId, ProviderRegistration};
 
 const SANDBOX_ARG: &str = "--sandbox";
 const MAX_PROBE_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
@@ -91,13 +93,15 @@ pub struct AcpPermission {
 /// Adapter implementation for the `agy` (Antigravity ACP) provider.
 pub struct AgyAdapter;
 
+const REGISTRATION: &ProviderRegistration = ProviderId::Agy.registration();
+
 impl ProviderAdapter for AgyAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::SandboxedStdio;
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
-        id: "agy",
-        aliases: &["antigravity"],
+        id: REGISTRATION.id,
+        aliases: REGISTRATION.aliases,
         binary_name: "agy",
-        display_name: "Antigravity",
+        display_name: REGISTRATION.display_name,
         setup: SetupSpec {
             label: "Antigravity (agy)",
             subtitle: "Antigravity 구독 CLI",
@@ -118,14 +122,21 @@ impl ProviderAdapter for AgyAdapter {
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::ManualOnly,
             reasoning_effort: AGY_ACP_MODEL_DISCOVERY_ENABLED,
+            visual_decision: VisualDecisionSupport::ListedModels,
         },
         quota_refresh: QuotaRefreshPolicy::ManualOnly,
+        limit_scope: REGISTRATION.limit_scope,
+        min_usage_interval_secs: crate::account_auth_runtime::AGY_USAGE_MIN_INTERVAL_SECS,
         cli_sync: Some(CliSyncSpec {
             user_dir: ".gemini",
             file_name: "GEMINI.md",
             project_legacy_file: None,
         }),
         config_root: None,
+        login_store: Some(LoginStoreSpec {
+            home_dirs: &[".gemini", ".gemini/antigravity-cli", ".config/agy", ".agy"],
+            files: &["oauth_creds.json"],
+        }),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::AgyHome,
             subscription_env_removals: &[
@@ -145,6 +156,7 @@ impl ProviderAdapter for AgyAdapter {
         },
         turn: TurnSpec {
             startup_timeout: StartupTimeout::Standard,
+            output: TurnOutput::AcpEvents,
         },
         capabilities: Capabilities {
             room_routing: BotRouting::DeskMcpTools,
@@ -160,13 +172,20 @@ impl ProviderAdapter for AgyAdapter {
                     unavailable_message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE,
                 },
             ),
-            usage_mode: UsageMode::DeduplicatedAcpSession,
+            usage_mode: REGISTRATION.usage_mode,
+            usage_tokens: REGISTRATION.usage_tokens,
             live_todo_stream: crate::providers::StructuredProgressSupport::Unsupported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Unsupported,
+            live_tool_approval: true,
+            interactive_question: false,
+            subagent_stop: false,
+            history_hide: false,
+            hooks: false,
+            skill_switches: false,
         },
         unrecorded_worker: false,
         cli_update: CliUpdateSpec {
-            managed_local_cli: true,
+            managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: false,
             opt_in_auto_update: false,
             update_argv: &["update"],
@@ -234,6 +253,7 @@ impl TurnLauncher for AgyAdapter {
         let fallback_prompt_with_attachments =
             append_attachments_prompt_block(request.prompt, available_handoff, request.attachments);
         let plan = AcpTurnPlan {
+            provider: SupportedProvider::Agy,
             prompt: frame_prompt(
                 &prompt_with_attachments,
                 prefixed_role_prompt,

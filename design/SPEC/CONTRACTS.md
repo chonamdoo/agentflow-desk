@@ -722,6 +722,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **개인 OAuth 복귀(#2031).** 로컬 설치 소유자가 개인 연결 로그인을 시작한 동안에만 별도 `127.0.0.1:0` 수신기를 연다. 서버가 정한 포트와 경로에 도착한 GET에서 정확한 Host, 단 하나의 상태값과 코드, 유효 기한을 확인한다. Host와 상태값을 모두 확인한 오류·취소, 기한 만료, 첫 유효 응답 뒤에만 닫는다. 잘못된 오류·취소는 거절하고 계속 기다린다. 쿠키, 설치 토큰, API, 정적 파일은 제공하지 않는다. 코드를 화면·로그·URL 재전송에 남기지 않는다. 기존 Desk 리스너와 원격 세션에는 인증 예외를 추가하지 않는다. 복귀 수신만으로 계정을 연결하지 않는다.
 - **개인 계정(#1999).** §26.10의 기기 조회는 연결된 소유자와 `mobile:standard`의 명시적 동의 범위로 제한한다. 이 절의 기존 거절 경로와 설치 토큰 경계를 유지한다. 모바일과 원격 브라우저에는 인증 화면의 제어권을 넘기지 않는다.
 - **일반 세션 워크트리 수동 삭제(#2324).** `GET /api/sessions/:id/worktree-removal`과 `POST /api/sessions/:id/worktree-removal`은 소유자(`desktop_owner` 또는 `ssh_attach`, §49.5)만 호출할 수 있다. 모바일·봇·세션 주체는 `403 owner_required`로 거절한다.
+- `/ws/pty`는 모바일 세션(`mobile:standard`·`mobile:readonly`, 프로젝트 제한 여부와 무관)이 열 수 없다. 서버는 연결을 올리기 전에 `403 forbidden`으로 거절하고 셸을 시작하지 않는다. 소유자 연결과 SSH 연결의 권한은 바꾸지 않는다.
 
 - **웹 UI 기동별 `<secret>.localhost:<port>` 호스트 격리 (`local`).** TCP 리스너는 `127.0.0.1:<port>` 바인딩을 유지하되, 서버는 기동마다 CSPRNG로 추측 불가능한 `<secret>.localhost` 서브도메인(`AuthConfig::ui_host`, 준비 JSON의 `uiHost`/`uiUrl`)을 생성하고 와일드카드 `*.localhost`가 아닌 해당 기동의 `<secret>.localhost:<port>`만 `Host`·`Origin` 허용 목록에 추가한다. 호스트 전용 `codeden_token_<port>` 쿠키(`Path=/; HttpOnly; SameSite=Strict`, `Domain=` 미지정)는 요청 `Host`가 활성 `<secret>.localhost:<port>`일 때만 발급·수락한다. 브라우저가 `127.0.0.1:<port>`·`localhost:<port>`·`[::1]:<port>`로 유효한 `/?token=<설치 토큰>`에 진입하면 쿠키를 발급하지 않고 `http://<secret>.localhost:<port>/...`로 `302 Found` 리다이렉트하며, `127.0.0.1`·`localhost`·`[::1]`에서 제시된 `codeden_token_<port>` 쿠키는 무시·거절(`401`)해 같은 호스트의 다른 로컬 포트(`127.0.0.1:<other_port>`)로 쿠키가 새지 않게 막는다. UI·로컬 HTTP 응답에는 `Referrer-Policy: no-referrer`를 붙여 교차 출처 링크로 `<secret>`이 `Referer`에 새지 않게 한다. `Authorization: Bearer` 클라이언트(GPUI·모바일·CLI·MCP)와 `ssh-attach`(`codeden_attach_<port>`)는 그대로 유지된다.
 
@@ -1317,6 +1318,199 @@ gates:
 - **되돌리기.** 기계 층을 옛 판으로 되돌리려면 `current`와 `tools.lock.json`을 옛 판으로 돌린다. **전제**: `af doctor --all`에서 kit의 단계가 옛 판이 아는 것보다 높은 저장소가 없다(옛 판은 그 저장소의 원장을 읽지 못한다; `afdesk/5` 커스텀 조합 run이 있는 저장소를 `afdesk/4` 이하로 내리려 할 때도 동일하게 적용된다). 있으면 되돌리기 전에 그 저장소의 run을 끝내고 kit를 내린다(`af install --project <id>`를 옛 판으로 부른다. 끝나지 않은 run이 있으면 78). 이 전제를 어긴 채 되돌린 경우에도 그 저장소의 `af abort`는 된다(읽지 못하는 원장은 끝 표지의 길, §14).
 - 갱신은 사람이 시작한다. 자동으로 내려받아 바꾸지 않는다. 데스크톱은 새 판이 있다는 것만 알린다.
 
+### 23.1 Desk 서버의 판 배치와 자동 복귀 (`#2575`, 상위 `#2564`)
+
+> **승인됨(2026-12-22). 구현 전이다.** 소유자가 `#2599`의 초안과 결정 6가지를 승인했다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2575#issuecomment-7946845525), `#2575#issuecomment-7946845525`). ① 이 절과 §38의 5번을 정식 계약으로 한다. ② DB를 바꾼 판을 확정한 뒤에는 옛 백업으로 되돌리지 않는다. ③ 서버가 멈춘 동안 모바일 알림이 오지 않는 것을 받아들인다. ④ GCP에 배포할 때마다 IAP SSH 방화벽 규칙을 잠깐 열고 끝나면 닫는다. ⑤ DB 구조가 같으면 `#2574`의 거절 기능이 없는 옛 판으로도 자동 복귀한다. ⑥ `deploy`는 `main`에서 만든 더 새 판만 받는다. 선행 `#2574`(모르는 DB 거절)는 PR `#2603`으로 병합됐다. `#2576`(호스트 명령), `#2577`(배포 결과 API), `#2578`(배포 결과 화면)은 아직 구현 전이다. 구현될 때까지 §38의 수동 배포가 그대로 적용된다.
+
+위의 배치는 `af`의 것이다. 이 절은 **Linux VM의 Desk 서버**(`af-desk-server`)만 다룬다. Mac 앱과 모바일 앱, `af` 자체의 판 교체는 다루지 않는다. 모델을 부르지 않으므로 어느 프로바이더를 써도 결과가 같다. 배포 코드는 프로바이더와 모델 이름을 읽지 않는다.
+
+**용어.** *고른 판*은 `current` 링크가 가리키는 판, *새 판*은 이번에 올리는 판이다. *돌아갈 판*은 기록의 `fallback.release`이고, *복귀*는 돌아갈 판을 다시 고르는 것이다. *확정*은 고른 판이 정상으로 답한다고 인정하는 것이다(§23.1.5). *멈춤*(`halted`)은 서버를 띄우지 않고 사람을 기다리는 상태다.
+
+#### 23.1.1 지금 설치 방법 (2026-12-22 코드로 확인)
+
+| 대상 | 사실 | 근거 |
+|---|---|---|
+| GCP VM | `cloud-host.sh up`이 소스를 VM에 올려 빌드하고 `af`, `af-desk-server`, `af-desk-host`를 `/usr/local/bin`에 덮어쓴다. 이전 판이 남지 않는다 | `deploy/vm/gcp/cloud-host.sh:536` |
+| 마이그레이션 | `provision.sh`가 `/usr/local/drizzle`로 복사한다. 옛 파일을 지우지 않는다 | `deploy/vm/provision.sh:186` |
+| AWS VM | 설치 스크립트가 없다. 예행연습에서는 사람이 빌드해 넣었다 | `docs/evidence/135/ev3-aws-seoul-ubuntu2404.md:199` |
+| 이미 등록된 VM | `up`을 다시 불러도 상태만 확인하고 끝난다. 갱신 경로가 없다 | `deploy/vm/gcp/cloud-host.sh:393` |
+
+`[미확인]` 지금 켜져 있는 VM이 있는지, 그 VM에 어떤 파일이 있는지는 저장소에서 알 수 없다. `#2576`이 첫 전환 전에 그 VM에서 확인한다.
+
+#### 23.1.2 배치
+
+| 경로 | 내용 | 권한 |
+|---|---|---|
+| `/opt/afdesk/releases/<version>-<묶음 SHA-256 앞 8자>/` | `af-desk-server`, `af-desk-host`, `drizzle/`, `release.json` | `root:root`, 쓰기는 root만 |
+| `/opt/afdesk/current` | 고른 판을 가리키는 링크 | root |
+| `/usr/local/bin/af-desk-server`, `/usr/local/bin/af-desk-host` | `/opt/afdesk/current/` 아래 같은 이름을 가리키는 링크 | root |
+| `/var/lib/afdesk/deploy/record.json` | 배포 기록. 비밀값과 경로를 넣지 않는다 | `0644` |
+| `/var/lib/afdesk/deploy/server-hold` | 있으면 서버를 띄우지 않는다 | `0644` |
+| `/data/deploy-backups/<배포 id>.db` | 배포 전 DB 백업. §26.4 (가) 재해 복구 사본처럼 비밀이 든 파일로 다룬다 | `afdesk:afdesk`, 폴더 `0700`, 파일 `0600`. SHA-256은 root가 쓰는 배포 기록에 둔다 |
+
+- `release.json`은 `schema`, `version`, `gitSha`, `target`(CPU 종류), `migrations`(이름과 SHA-256), `files`(파일별 SHA-256), `buildNumber`를 가진다. `hostctl`은 해시를 파일에서 다시 계산해 비교한다. `buildNumber`는 `git rev-list --count --first-parent <gitSha>` 값이고 묶음은 `main`의 커밋에서만 만든다. VM에는 git 이력이 없어 이 값은 다시 계산하지 못한다. 실수를 막는 값이고 보안 경계가 아니다.
+- 서버와 `af-desk-host`는 항상 같은 판이다. `af-desk-host host restore`와 `host adopt`도 DB를 열기 때문이다. `server-hold`는 이 두 명령을 막지 않는다. 두 명령은 이미 `desk.server.lock`으로 서버와 겹치지 않고(`server-rs/crates/af-desk-server/src/host_adopt.rs:411`), `hostctl`은 판을 고르기 직전에 DB를 다시 잰다.
+- `afdesk-server.service`는 `/opt/afdesk/current/af-desk-server`를 실행하고 `--migrations-dir /opt/afdesk/current/drizzle`을 넘긴다. 넘기지 않으면 서버가 작업 폴더의 `drizzle/`을 먼저 찾는다. 유닛에 `ConditionPathExists=!/var/lib/afdesk/deploy/server-hold`를 더한다.
+- `server-hold`는 서버만 막는다. `/run/afdesk/start-ok`는 그대로 두므로 `afdesk-root.service`와 `afdesk-reconcile-all.timer`는 계속 돈다.
+- 판 디렉터리는 자동으로 지우지 않는다. 배포가 확정되면 기록이 가리키지 않는 백업을 지운다.
+- **첫 전환.** `current`가 없으면 `deploy`는 `layout_not_initialized`로 거절한다. `provision.sh`가 지금의 두 실행 파일과 `/usr/local/drizzle`을 첫 판으로 옮긴다. 서버를 멈추고 진행 중인 run이 0건일 때만 한다. `cloud-host.sh`도 `/usr/local/bin`에 직접 쓰지 않고 이 배치로 설치하게 바꾼다. 첫 판의 커밋을 모르면 `gitSha`는 `null`, `buildNumber`는 `0`이다. 이때 첫 `deploy`는 `release_not_newer`로 걸러지지 않으므로 사람이 더 새 판인지 확인한다. 유닛 교체는 `deploy/vm/README.md`의 유닛 갱신 규칙을 따른다.
+
+#### 23.1.3 명령과 권한
+
+| 명령 | 하는 일 |
+|---|---|
+| `afdesk-hostctl deploy --release <묶음 파일> --sha256 <값>` | 새 판을 올린다 |
+| `afdesk-hostctl rollback` | 돌아갈 판을 고른다. DB 구조가 같을 때만 된다 |
+| `afdesk-hostctl rollback --restore-db` | 멈춤 상태에서 백업을 복원하고 돌아갈 판을 고른다 |
+| `afdesk-hostctl deploy-recover` | 끊긴 배포를 정리한다. 여러 번 불러도 결과가 같다 |
+| `afdesk-hostctl status [--json]` | 기존 필드에 `deploy`를 더한다 |
+
+- 앞의 네 명령은 **root 관리자만** 실행한다. `/etc/sudoers.d/afdesk-hostctl`에 넣지 않는다. 에이전트가 `afdesk`로 돌기 때문에, 넣으면 에이전트가 서버를 바꿀 수 있다.
+- **root는 DB와 `af`를 직접 열지 않는다.** `af status`, 백업(`VACUUM INTO`), 구조 지문, `host restore`는 `afdesk` 사용자로 실행한다. `HOME=/home/afdesk`, `XDG_RUNTIME_DIR=/run/user/<uid>`를 넘기고 DB 위치는 `/home/afdesk/.agentflow-desk`로 고정한다. root로 실행하면 `af`가 다른 원장(`/root/.local/state/agent-flow`)을 읽어 run을 0건으로 보고, root가 만든 DB·`-wal`·`-shm`을 서버가 열지 못한다.
+- 배포는 systemd 시스템 유닛으로 돈다. SSH가 끊겨도 계속된다. 그 프로세스가 비정상으로 끝나면 유닛이 `deploy-recover`를 부른다.
+- 부팅 가드와 `adopt-commit`은 **모드에 `boot-hold` 쓰기 → `deploy-recover` → `start-ok` 쓰기** 순서로 부른다(지금 두 쓰기는 `deploy/vm/afdesk-hostctl:276`과 `:393`에서 붙어 있다). 순서가 바뀌면 복구하지 않은 판이 뜬다. 부팅 가드 때는 `start-ok`도 user systemd도 없으므로 서버가 없다. 그래서 `MainPID`를 묻지 않고, 고른 판은 `start-ok` 뒤에 systemd가 띄운다.
+- 배포, 복귀, 복구, `resume`, `provision.sh`는 같은 `flock` 하나를 잡는다. 못 잡으면 `deploy_in_progress`로 거절한다. `resume`은 기록의 `phase`가 `settled`나 `halted`가 아닐 때도 `deploy_in_progress`로 거절한다. `hostctl`이 죽으면 잠금은 풀리지만 배포는 끝나지 않았기 때문이다. 기록 파일이 없으면 배포한 적이 없는 것이므로 `resume`과 복구는 지금처럼 동작한다.
+- 종료 코드: `0` 요청한 판을 골랐다(`deploy`의 확정, 사람이 부른 `rollback`의 성공), `1` 거절 또는 취소, `2` 사용법 오류, `3` 새 판이 실패해 자동 복귀, `4` 멈춤.
+- GCP VM에서 root로 들어가는 길은 `cloud-host.sh up`이 설치하는 동안만 여는 IAP 방화벽 규칙뿐이다(`deploy/vm/gcp/cloud-host.sh:36`). `#2576`은 이 규칙을 열고 닫으며 `deploy`를 부르는 하위 명령을 `cloud-host.sh`에 더한다.
+
+#### 23.1.4 상태와 전이
+
+기록은 임시 파일 → `fsync` → `rename` → 폴더 `fsync` 순서로 쓴다. **기록을 먼저 쓰고, 링크를 바꾸고, `server-hold`를 지우고, 마지막에 유닛을 띄운다.** 끝을 적는 기록(`settled`, `halted`)만 이 동작을 모두 마친 뒤에 쓴다. 서버는 `server-hold`가 없을 때만 뜬다.
+
+| `phase` | 뜻 | 이때 끊기면(프로세스 종료, 재부팅) |
+|---|---|---|
+| `prepared` | 묶음을 검사하고 풀었다. 고른 판이 돈다 | 취소 |
+| `stopping` | `server-hold`를 만들고 서버를 멈춘다. 멈춘 뒤 run 0건을 다시 확인한다. `rollback`은 여기서 시작하고, DB 복원과 지문 비교도 여기서 한다 | 취소 |
+| `backed_up` | DB 백업을 확인했다 | 취소 |
+| `starting` | 새 판을 고른다고 기록했다. **이 기록 뒤에만 새 판이 뜬다** | 실패로 본다. §23.1.6 |
+| `returning` | 돌아갈 판을 고른다고 기록했다. **이 기록 뒤에만 돌아갈 판이 뜬다** | 돌아갈 판 선택을 이어서 끝낸다 |
+| `settled` | 끝났다. `server-hold`가 없다 | 그대로 |
+| `halted` | 멈췄다. `server-hold`가 있다 | 그대로. 재부팅해도 서버는 뜨지 않는다 |
+
+- `deploy`는 `prepared → stopping → backed_up → starting`으로 간다. `rollback`은 어디서 부르든 `stopping → returning`이다. 실패한 `returning`은 언제나 멈춤이다.
+- 끝난 배포의 `result`는 `confirmed`(새 판을 골랐다), `rolled_back`(돌아갈 판을 골랐다), `cancelled`(고른 판을 바꾸지 않았다) 중 하나다. `rolled_back`은 `kind`가 `deploy`면 자동 복귀, 아니면 사람이 되돌린 것이다. `halted`는 `result`가 `null`이고 `reason`이 있다.
+- **취소**는 링크를 바꾸지 않고 시작 전 상태로 돌아가는 것이다. `settled`에서 시작했으면 `server-hold`를 지우고 고른 판을 띄운 뒤 §23.1.5의 확정 조건으로 확인한다. 확인하지 못하면 `verified: false`로 끝낸다. 멈춤에서 시작했으면 **다시 멈춤이다.**
+- `server-hold`를 지워도 systemd는 멈춘 유닛을 스스로 띄우지 않는다. `hostctl`이 `reset-failed` 뒤에 `start`를 부른다. `reset-failed`가 없으면 새 판이 짧은 시간에 여러 번 죽었을 때 systemd가 돌아갈 판의 시작도 거절할 수 있다.
+- **멈춤에서 시작한 `returning`은 `server-hold`를 지우기 전에 모드를 `boot-hold`로 바꾼다.** 실패한 판이 이미 밖으로 메시지를 보냈거나 DB를 복원했을 수 있으므로 사람이 확인하고 `resume`한다.
+- `boot-hold`에서는 `/readyz`가 `503`이라 확정하지 않는다. 재부팅 뒤에도 모드는 `boot-hold`다. 돌아갈 판을 고르고 `rolled_back`, `verified: false`로 끝낸다.
+- 기록을 읽을 수 없으면 `halted`(`record_unreadable`)다. `settled`가 아닌 기록의 `dataVolumeSerial`이 지금 볼륨과 다르면 `halted`(`data_volume_changed`)다. 두 경우 모두 기록의 `fallback`이 지금 DB의 것이 아닐 수 있으므로 비운다. 그래서 `rollback`은 거절하고 `deploy`만 받는다.
+- `quarantine`과 `adopting`에서는 복구하지 않고 기록과 `server-hold`를 그대로 둔다.
+
+기록 필드: `schema`(1), `deployId`, `kind`(`deploy` \| `rollback` \| `restore_db`), `startedFrom`(`settled` \| `halted`), `phase`, `result`, `reason`, `verified`, `target`, `fallback`, `dataVolumeSerial`, `startedAt`, `updatedAt`. 고른 판은 링크가 말하므로 기록에 따로 두지 않는다.
+
+**`fallback`은 `{release, fingerprint, backup}` 한 묶음이다.** 같은 순간에 잰다. 복귀, `rollback`, 복원은 모두 이 묶음만 읽는다. **`backup`이 있으면 앞 배포가 아직 끝나지 않은 것이다.** 위의 두 `halted`를 빼면 바뀌는 때는 둘뿐이다.
+
+1. **`starting`을 기록할 때.** `backup`이 비어 있으면 고른 판, 멈춘 뒤 잰 지문, 방금 만든 백업으로 새로 쓴다. 남아 있으면 그대로 둔다. 지금 DB는 실패한 판이 바꾼 것일 수 있다.
+2. **확정이나 `returning`을 기록할 때.** `backup`을 비운다. 고른 판이 그 뒤에 쓴 데이터를 옛 백업으로 덮지 않는다.
+
+예: v1에서 v2를 확정하고 v3이 실패하면 `fallback.release`는 v2다. v2로 복귀한 뒤에는 고른 판과 같아서 v1로 `rollback`할 수 없다(`no_previous_release`). 더 옛 문제는 고친 판을 올려 푼다.
+
+#### 23.1.5 시작 조건과 확정
+
+**시작 조건.** 하나라도 아니면 아무것도 바꾸지 않고 거절한다.
+
+| 조건 | 거절 코드 |
+|---|---|
+| `current`와 첫 판이 있다 | `layout_not_initialized` |
+| 묶음의 SHA-256, 파일별 SHA-256, CPU 종류가 맞다. 묶음 안에 링크와 `..` 경로가 없다. 같은 묶음이 이미 있으면 그대로 쓴다 | `release_invalid` |
+| 호스트 모드가 `normal`이다. 멈춤에서 부른 `rollback`은 `boot-hold`도 된다 | `host_mode_not_normal` |
+| `deploy`: 새 판의 `buildNumber`가 고른 판보다 크다. 멈춤에서는 같은 판도 된다. 옛 판으로 가는 길은 지문을 비교하는 `rollback`뿐이다 | `release_not_newer` |
+| `rollback`: `fallback`이 있고 고른 판과 다르다. 멈춤에서는 같아도 된다 | `no_previous_release` |
+| `rollback --restore-db`: `fallback.backup`이 있다. 확정했거나 복귀한 뒤에는 비어 있다 | `restore_not_allowed` |
+| 끝나지 않은 배포가 없다 | `deploy_in_progress` |
+| `af status --all --board`에서 진행 중인 run이 0건이다. 읽지 못하면 0건으로 보지 않는다 | `active_runs` |
+| `deploy`: DB에 적용된 마이그레이션을 새 판이 모두 안다. 판정은 `#2574`와 똑같고 아래에 적는다. 서버를 멈추기 전에 먼저 거르는 확인이다 | `unknown_migration` |
+| 백업을 둘 공간이 DB 크기의 2배보다 크다 | `insufficient_space` |
+
+- **`unknown_migration`의 판정은 `#2574`와 똑같다.** 서버가 여는 DB를 배포 명령이 거절하지 않고, 서버가 거절하는 DB를 배포 명령이 통과시키지 않는다. 판정 함수는 `unknown_migrations`(`server-rs/crates/af-desk-db/src/migrate.rs:323`) 하나를 함께 쓴다. 서버는 `reject_unknown_migrations`(`server-rs/crates/af-desk-db/src/migrate.rs:279`)를 거쳐 이 함수를 부른다. 새 권한이나 자동 동작은 없다.
+  - 이름이 새 판의 목록에 있으면 아는 것이다. 폐기된 마이그레이션 6개(`RETIRED_MIGRATIONS`, `server-rs/crates/af-desk-db/src/migrate.rs:18-25`)도 아는 것으로 본다.
+  - 이름이 없는 옛 줄(`name IS NULL`)은 세지 않는다.
+  - 이름이 바뀐 마이그레이션은 해시로 찾되 하나씩만 짝지운다. 이미 이름으로 맞은 마이그레이션의 해시는 다시 쓰지 않는다.
+- 확인과 멈춤 사이에 run이 시작될 수 있다. 그래서 서버를 멈춘 뒤 다시 세고, 0건이 아니면 취소한다.
+- 세션과 봇의 진행 중인 턴은 배포를 막지 않는다. 일반 재시작과 같이 끊기고 기존 부팅 복구가 정리한다. `hostctl`은 시작 전에 이 사실을 출력한다.
+- 서버가 멈췄다는 것은 유닛의 `MainPID`가 0, `<home>/desk.server.lock`의 소유 프로세스가 없음, 포트 4317·4327을 듣는 프로세스가 없음을 모두 뜻한다. **증명하지 못하면** `starting`을 기록하기 전에는 취소하고, 기록한 뒤에는 `server-hold`를 둔 채 멈춘다(`stop_failed`).
+
+**확정.** 판을 띄운 뒤 120초 안에 아래가 **연속 3회** 참이면 확정한다. 5초 간격으로 묻고 응답은 3초까지 기다린다.
+
+1. `/readyz`가 `200`이고 `ready`가 `true`다.
+2. `version`이 고른 판의 `release.json`과 같다.
+3. 유닛의 `MainPID`가 살아 있고, 실행 파일이 고른 판 디렉터리의 것이고, 4317을 듣는 프로세스가 그 PID다.
+4. 세 번 모두 PID와 `instanceId`가 같다. 바뀌면 0부터 다시 센다.
+
+`version`만으로는 부족하다. 값이 상수(`server-rs/crates/af-desk-server/src/config.rs:15`)라 다른 빌드도 같은 번호를 낸다. 서버가 멈춘 사이에 다른 프로세스가 포트를 잡고 대신 답할 수도 있다.
+
+#### 23.1.6 실패와 복귀
+
+새 판이 확정되지 못하면 `server-hold`를 만들고, 서버를 멈추고, 멈춘 것을 §23.1.5의 세 가지로 확인한 **뒤에** DB를 `fallback.fingerprint`와 비교한다.
+
+| 새 판과 돌아갈 판의 마이그레이션 목록 | DB 구조 지문 | 처리 |
+|---|---|---|
+| 같다 | 같다 | 돌아갈 판으로 **자동 복귀** |
+| 같다 | 다르다 | 멈춤(`db_changed`) |
+| 다르다 | 같거나 다르다 | 멈춤(`migration_present`) |
+
+- **구조 지문**은 `sqlite_master`의 `type`, `name`, `tbl_name`, `sql`(`sqlite_`로 시작하는 이름 제외), `PRAGMA user_version`, `__drizzle_migrations`의 이름과 해시를 정렬해 만든 SHA-256이다. 언제나 서버를 멈춘 뒤에 잰다.
+- 목록만 비교하면 부족하다. 서버는 마이그레이션 없이도 표와 열을 만든다(`server-rs/crates/af-desk-db/src/migrate.rs:357`의 `finish_schema`).
+- **알려진 한계.** 세 표는 기동할 때가 아니라 처음 쓸 때 생긴다: `conversation_recall_audit`(`server-rs/crates/af-desk-db/src/conversation_recall.rs:729`), `runner_stream_checkpoints`·`runner_stream_digests`(`server-rs/crates/af-desk-db/src/write_realtime.rs:229`). 새 판에서 처음 쓰이면 지문이 달라져 자동 복귀 대신 멈춘다. 안전한 쪽으로 틀린다. 비교에 예외를 두지 않는다. `#2576` 전에 세 표를 `finish_schema`에서 만들게 옮기면 없어진다.
+- 자동 복귀는 배포 하나에 **한 번**이다. 돌아간 판도 120초 안에 확정되지 않으면 멈춘다(`return_failed`). 그래서 두 판을 오가지 않는다.
+- 자동으로 DB를 복원하지 않는다.
+- 확정한 뒤 생긴 문제는 자동으로 되돌리지 않는다. 사람이 `rollback`을 실행한다. 지문이 다르면 취소(`db_changed`)한다. 확정한 뒤의 복원은 거절한다. 그동안 쌓인 데이터를 잃기 때문이다. 이때는 고친 판을 올리거나 `deploy/vm/RESTORE-DRILL.md`를 따른다.
+
+**멈춤에서 사람이 고를 수 있는 것**
+
+| 선택 | 조건 | 결과 |
+|---|---|---|
+| `deploy`로 고친 판을 올린다 | §23.1.5 | 성공하면 확정. 실패하면 위의 표를 다시 따른다 |
+| `rollback` | 지문이 `fallback.fingerprint`와 같다. 다르면 다시 멈춤이다 | 돌아갈 판. `boot-hold`로 뜬다 |
+| `rollback --restore-db` | `fallback.backup`이 있다 | 돌아갈 판. `boot-hold`로 뜬다. 백업 뒤에 쓴 데이터는 사라진다 |
+
+**복원 순서.** `server-hold`는 처음부터 끝까지 둔다.
+
+1. 서버가 멈춘 것을 확인하고, 백업의 SHA-256을 기록과 비교한다.
+2. 모드를 `boot-hold`로 바꾼다.
+3. **돌아갈 판의** `af-desk-host host restore --backup <백업 경로>`를 부른다. `AFDESK_MIGRATIONS_DIR=<돌아갈 판>/drizzle`을 넘긴다. 이 명령은 복원할 DB에 마이그레이션을 적용하므로(`server-rs/crates/af-desk-db/src/storage_maintenance.rs:1193`) 새 판의 것을 쓰면 안 된다.
+4. 지문을 `fallback.fingerprint`와 다시 비교한다. 다르면 다시 멈춤(`restore_mismatch`)이다.
+5. `returning`을 기록하고 돌아갈 판을 고른다. 그 뒤는 `rollback`과 같다.
+
+- 5번 전에 끊기면 멈춤으로 돌아가고 `backup`이 남아 있다. 같은 명령을 다시 부르면 된다.
+- DB만 바뀐 채 끊긴 뒤 사람이 `resume`해도, 돌아갈 판은 다시 `boot-hold`로 뜬다. 고친 판의 `deploy`는 `normal`이 필요하므로 사람이 `resume`한 뒤에만 복원한 DB를 연다. 이 `deploy`는 막지 않는다. 막으면 `restore_mismatch`에서 나갈 길이 없다.
+- 복원은 §26.4의 정화를 그대로 적용한다: `estop` 유지, `estop_epoch` 상향, 미결 승인 무효, 루틴 일시정지, 잊은 기억의 철회 유지.
+- `[미확인]` 돌아갈 판의 `host restore`가 새 구조의 DB에서 철회 기억을 읽는지, 복원한 DB의 지문이 백업 때와 같은지는 `#2576`이 시험한다. 실패하면 멈춤을 유지한다.
+
+**개발 규칙.** 앞 판이 읽지 못하는 데이터를 쓰는 변경은 구조가 그대로여도 마이그레이션을 하나 넣는다. 지문은 값의 형식이 바뀐 것을 알 수 없다.
+
+#### 23.1.7 알림
+
+서버가 멈춘 동안에는 INBOX와 모바일 알림을 보낼 수 없다. 배포를 시작한 사람에게 명령의 종료 코드와 오류 출력, `afdesk-hostctl status`, 시스템 로그로 알린다. 서버가 다시 뜨면 §38의 배포 결과로 보인다. 서버 밖에서 보내는 알림은 이 계약에 없다.
+
+#### 23.1.8 대안
+
+| 대안 | 장점 | 단점 | 판정 |
+|---|---|---|---|
+| **A. 판 디렉터리와 링크, `hostctl`이 감시** | 죽은 서버와 무관하게 되돌린다. §23의 `af` 배치와 같은 모양이다 | 서버가 멈추는 시간이 있다 | 채택 |
+| B. 실행 파일을 덮어쓰고 `.bak`을 둔다 | 바꿀 것이 적다 | 마이그레이션 파일과 `af-desk-host`가 다른 판으로 섞인다 | 제외 |
+| C. 두 판을 함께 띄우고 요청을 넘긴다 | 멈추는 시간이 짧다 | 두 프로세스가 한 SQLite와 `desk.server.lock`을 쓴다. "두 판이 동시에 뜸"이다 | 제외 |
+| D. 실패하면 DB까지 자동 복원 | 마이그레이션이 있어도 자동이다 | 데이터를 사람 확인 없이 잃는다. 소유자 결정(`#2564` 2번)과 어긋난다 | 제외 |
+
+#### 23.1.9 모델과 부류
+
+모델은 `design/model/src/bin/server_release_model.rs`다. 판 네 개로 사람의 조작 3번까지(3,577,970상태, 9,104,080전이)와 재부팅 2번까지(803,569상태, 2,050,206전이)를 따로 탐색한다. 둘 다 반례 0, 순환 0이다. 도달 가능성 23/23, 변이 36/36이다. 변이와 성질의 전체 표는 `design/model/README.md`에 있다.
+
+| `#2575`의 반례 | 성질 | 끄면 반례가 나오는 장치 |
+|---|---|---|
+| 옛 판이 새 DB를 엶 | `D1`, `M1` | 멈춘 뒤의 지문 비교, `fallback`을 한 묶음으로 바꾸는 규칙, `release_not_newer`, 복원한 뒤의 `returning` 기록 |
+| 두 판이 동시에 뜸 | `P1`, `S1` | 멈춤 확인, `stop_failed`, `server-hold` |
+| 복귀 반복 | `R1` | 실패한 `returning`은 멈춤 |
+
+모델 밖: `fsync`와 `rename`의 내구성, systemd의 조건 검사, 지문 계산, 처음 쓸 때 생기는 표, 값 형식만 바뀐 데이터, 묶음 검사와 `buildNumber`의 정확성, `unknown_migration`, 복원 뒤의 재비교. `#2576`이 시험한다.
+
+| 대상 | 부류 |
+|---|---|
+| 판 배치, 기록과 전이, DB 비교, `server-hold`, 확정의 프로세스 확인 | Class A |
+| 120초, 5초, 3초, 3회 | Class B. 값을 바꿔도 전이표는 같다 |
+
+배포 도구가 같은 전이와 DB 비교를 제공하면 `hostctl`의 배포 명령을 지운다. 이때 판 배치와 `#2574`의 DB 거절은 남긴다.
+
 ## 24. 소소한 동사와 시험 훅 (M1 이후에 더하는 것)
 
 | 동사 | 뜻 | 단위 |
@@ -1510,7 +1704,7 @@ gates:
     - `normal`: 결속 일치 + 이번 부팅에서 사람이 재개함(`afdesk-hostctl resume`이 `boot-hold`에서만 `normal`로 바꾸고 서버가 응답 뒤 스스로 종료해 `Restart=always`로 `normal` 기동 경로를 처음부터 탄다).
     - `quarantine`: 결속 불일치·읽기 실패·`dataVolumeSerial` 비어 있음(`/data` **읽기 전용**, 서버·러너·타이머 미기동, `tailscale serve reset`). 모드 파일이 없거나 읽지 못하면 서버는 뜨지 않는다.
     - `adopting`: `codeden host adopt` 진행 중 미완료(`/data` rw, 서버·러너·타이머 미기동, 재실행 멱등).
-  - **`boot-hold`의 기동 경로(기본은 "막음").** 조회와 사람의 조작에 필요한 경로(`extensionHost.init()`, `af.start()`, `createAfInboxBridge({observePr: false})`, 업데이트 방송 구독, `af.prepareHost()`/Serve 정리/`listen`, 서버 lock 쓰기, `startHomeRunner` 붙기)만 켠다. 대기 세션 시작(`lifecycle.start()`), `afRuntime.start()`, 봇 부팅 복구·미디어 복구·드라이버, `orchestration`, `github` 동기화, `redetector`, `usage`, `automations`, `factory`(§7.7 공장 루프 기동·pass 문지기 및 `factory/{tick,scout,admit,resume}`·자율 모드 상향 `409 host_boot_hold`), `worktreeCleanup`, `unwatchedApprovals`, `generatedImages`, `prFeedback`, `autoRetry`, `checksLoop`, `inboxSettler`, `searchBackfill`, `setup.status`, `sandboxes.reattach`, **QA 배정**은 모두 막는다. 새 일을 시작하는 조작(세션 시작, 화면의 run 시작)은 `409`(`host_boot_hold`)로 거절하고, 조회·취소·보류·일시정지·QA 승인·재개는 허용한다.
+  - **`boot-hold`의 기동 경로(기본은 "막음").** 조회와 사람의 조작에 필요한 경로(`extensionHost.init()`, `af.start()`, `createAfInboxBridge({observePr: false})`, 업데이트 방송 구독, `af.prepareHost()`/Serve 정리/`listen`, 서버 lock 쓰기, `startHomeRunner` 붙기, 그리고 `GET /api/snapshot` 기능 표지 응답용 읽기 전용 `af` 프로브 `af state-root`·`af --version`·`af capabilities --json` 및 구버전 `af` 폴백 시 읽기 전용 도움말 조회 `af --help`·`af review set --help`·`af start --help` — 모두 상태 무변경)만 켠다. 대기 세션 시작(`lifecycle.start()`), `afRuntime.start()`, 봇 부팅 복구·미디어 복구·드라이버, `orchestration`, `github` 동기화, `redetector`, `usage`, `automations`, `factory`(§7.7 공장 루프 기동·pass 문지기 및 `factory/{tick,scout,admit,resume}`·자율 모드 상향 `409 host_boot_hold`), `worktreeCleanup`, `unwatchedApprovals`, `generatedImages`, `prFeedback`, `autoRetry`, `checksLoop`, `inboxSettler`, `searchBackfill`, `setup.status`, `sandboxes.reattach`, **QA 배정**은 모두 막는다. 새 일을 시작하는 조작(세션 시작, 화면의 run 시작)은 `409`(`host_boot_hold`)로 거절하고, 조회·취소·보류·일시정지·QA 승인·재개는 허용한다.
   - **`codeden host adopt` 정화.** 원본 인스턴스 종료와 원본 GitHub 자격·Tailscale 노드 폐기 확인(`--original-retired`) → `/data` rw + `adopting` → 사람이 `af hold --global --pause` 실행 → `codeden host adopt --commit`이 `af status --all --board`의 `global.hold == {mode: "pause", drained: true}`를 확인한 뒤 `<home>/desk.server.lock` 배타 잠금과 동일 파일시스템 스테이징 원자 교체로 위 5항목 정화에 더해 다음을 실행한다: **(6) 끝나지 않은 QA 작업 → `unknown`, 미결 QA 승인 `void`, QA 임대 회수, (7) 설치 토큰과 러너 lock 재발급 및 데스크톱·폰·QA 노드 세션 전부 삭제.** 완료 후 새 결속을 쓰고 모드를 `boot-hold`로 둔다(중간 실패·`ENOSPC` 시 `adopting` 유지, 운영 DB 무변경).
 
 ### 26.5 Opaque Fill 및 샌드박스 격리 경계 (`F-09`, `F-17`, `M-12`, `M-13`)
@@ -2007,6 +2201,33 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **고객 프로젝트 완료 검사 표지 (`#2525`, `ADR-0038`, §51.8, `NotBuilt == 0` 래칫 준수).** `sessions.completion_checks`(`CapabilityId::SessionsCompletionChecks`)를 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 정적 라우트 게이트는 `GET`/`PUT /api/projects/*/completion-checks`다(`DELETE /api/projects/*/completion-checks`는 표지가 `disabled`일 때도 소유자가 기존 승인을 철회할 수 있도록 게이트 예외다). `#2526` 서버 구현과 네 앱(`#2547`–`#2550`) 결과 표시 검증이 끝날 때까지 `disabled`를 유지한다. `capabilities.schema`는 `1`을 유지한다.
 - **배포 뒤 감시 표지 (`#2566`, §52.5, `NotBuilt == 0` 래칫 준수).** `factory.regression_watch`(`CapabilityId::FactoryRegressionWatch`)를 `#2568`이 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. 새 라우트가 없으므로 정적 라우트 게이트는 없다. `limits`를 저장하는 두 경로의 핸들러가 `postMergeWatch.enabled: true`일 때만 이 표지를 본다. 여는 조건은 §52.5를 따른다. `capabilities.schema`는 `1`을 유지한다.
 
+### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].models[]`, ADR-0013 §2.2)
+
+서버는 프로바이더 차이를 아래 필드로 보낸다. 클라이언트는 프로바이더 이름이나 모델 이름으로 이 차이를 판단하지 않는다. 필드는 추가만 하며 `capabilities.schema`는 `1`을 유지한다.
+
+| 위치 | 필드 | 값 | 뜻 |
+|---|---|---|---|
+| `providers[]` | `limitScope` | `account`, `account_and_model` | 한도 창이 계정 전체만 막는지, 일부 모델만 막는 창도 있는지 |
+| `providers[]` | `usageMode` | `per_turn_delta`, `cumulative_thread`, `deduplicated_acp_session` | 턴 사용량 보고가 이번 턴 값인지, 대화 누적값인지, ACP 세션에서 중복을 뺀 값인지 |
+| `providers[]` | `usageTokens.inputIncludesCacheWrites` | 불리언 | 입력 토큰에 캐시 쓰기 토큰이 이미 들어 있는지 |
+| `providers[]` | `usageTokens.reasoningOutsideOutput` | 불리언 | 추론 토큰이 출력 토큰에 들어 있지 않아 따로 더해야 하는지 |
+| `providers[]` | `minUsageIntervalSecs` | 초(정수) | 같은 계정의 사용량을 다시 조회하기까지 기다릴 최소 시간 |
+| `providers[].capabilities` | `interactiveQuestion` | 불리언 | 실행 중 사용자에게 질문하고 답을 받는지 |
+| `providers[].capabilities` | `subagentStop` | 불리언 | 하위 에이전트 하나만 멈출 수 있는지. 설치된 CLI 판에 따라 실행 때 더 좁아질 수 있다 |
+| `providers[].capabilities` | `historyHide` | 불리언 | CLI가 가진 대화 기록을 숨길 수 있는지 |
+| `providers[].capabilities` | `hooks` | 불리언 | 훅 설정을 읽어 보여줄 수 있는지 |
+| `providers[].capabilities` | `skillSwitches` | 불리언 | 스킬을 하나씩 켜고 끌 수 있는지 |
+| `providers[].capabilities` | `visualDecision` | `every_model`, `listed_models`, `unsupported` | 화면을 보고 다음 동작을 고를 수 있는 모델의 범위 |
+| `runner.providers[].models[]` | `contextWindow` | 토큰 수(정수) | 모델의 문맥 크기. CLI가 보고한 값이 서버 표보다 우선한다 |
+| `runner.providers[].models[]` | `family` | 문자열 | 모델 계열. 프로바이더와 무관하다 |
+| `runner.providers[].models[]` | `visualDecision` | 불리언 | 이 프로바이더에서 이 모델이 화면 판단을 할 수 있는지 |
+
+- **모르는 값.** 서버가 문맥 크기나 계열을 모르면 필드를 생략한다. `null`이나 추측값을 보내지 않는다. 클라이언트는 필드가 없거나 값을 모르면 그 기능이 없는 것으로 보고, 이름으로 되짚어 추측하지 않는다.
+- **예전 앱.** 예전 앱은 모르는 필드를 무시한다. 앱이 모르는 `id`의 프로바이더는 서버가 보낸 `displayName`으로 보여준다.
+- **소비처 교체 전 (`#2590`, `#2591`).** `#2587`은 이 필드들의 이름·뜻·스냅샷 송출만 고정한다. 사용량·한도 소비처 교체는 `#2590`, 실행·기록 숨김(`historyHide`)·훅·스킬 등 서버 소비처 교체와 기능 이름 거절 문구 통일은 `#2591`이 맡는다.
+- **한도 창의 모델 범위.** 모델 하나에만 걸리는 한도 창은 `modelScope`(모델 이름에 들어 있는 낱말, 예: `opus`)로 표시한다. 계정 전체 창이면 필드를 생략한다. 이 필드의 이름과 뜻만 여기서 정한다. 사용량 응답에 싣는 일은 `#2590`이 맡는다.
+- **거절.** 설명자가 없다고 한 기능을 요청받으면 서버는 그 기능의 이름을 담아 거절한다. 다른 프로바이더나 다른 모델로 조용히 바꾸지 않는다. 기존 라우트(예: `historyHide`)의 거절 문구 통일은 소비처 교체 전이며 `#2591`이 맡는다.
+
 ---
 
 ## 29. 로컬 음성 엔진(STT/TTS)과 음성 요약 (`G-55`)
@@ -2078,7 +2299,8 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ### 30.4 프로바이더 끄기와 모델 해석 (`P3`, `P4`, `P5`, `P11`–`P13`)
 
 - **끄기의 키.** 경유 프로바이더(실제로 띄우는 런타임 id, 직접 API 런타임은 그 하네스 id)다. 꺼진 경유 프로바이더로 가는 요청은 `provider_disabled`로 거부한다. 같은 계열 모델을 다른 런타임으로 경유하는 조합은 별개의 쌍이며 따로 끈다.
-- **허용 목록.** 키는 (경유 프로바이더, 모델, 계정)이고 소유자만 바꾼다. 목록 안에서는 실행 주체가 자유롭게 고른다. 목록 밖의 요청은 `model_not_allowed`로 거부한다. 허용 목록의 `default` 항목은 CLI 자체 기본 모델에 맡기는 기본 모델이다(실행 시 모델 인자를 강제로 붙이지 않으며, `default` 실행의 비용은 관측 전까지 `null`로 추측 가격을 넣지 않고 요청 모델과 관측 모델을 §26.7대로 따로 기록한다). 요청에 모델이 없거나 `default`이면 소유자가 그 경유 프로바이더에 정해 둔 `providers.defaultModels` 값으로, 그것이 없으면 `default` 항목으로 허용 목록을 판정한다. 목록의 초깃값은 `providers.allowlist` 키가 없을 때 한 번만 산출·저장하며, 켜져 있는 경유 프로바이더 × (`default` ∪ 설정된 고정 모델(세션·봇·자동화·계정 `defaultModel`·`providers.defaultModels`) ∪ 기존 출처 카탈로그(모델 탐색 캐시·`models.custom`·가격표)) × (`default` ∪ 등록 계정) 조합으로 구성한다. 소유자가 켜져 있는 프로바이더에 새 계정을 추가하면 그 계정의 기본 조합(`default` ∪ 계정 `defaultModel` ∪ 기존 출처 카탈로그·`providers.defaultModels`, 계정 `defaultModel`은 `default` 계정 조합 포함)을 허용 목록에 함께 추가한다. 소유자가 꺼져 있던 프로바이더를 켤 때(`PATCH /api/providers/:id` `enabled: true` 또는 `PATCH /api/settings`에서 `providers.disabled` 제거·같은 요청에 `providers.allowlist`를 명시한 경우 제외) 그 프로바이더의 기본 조합(`default` ∪ 설정된 고정 모델 ∪ 기존 출처 카탈로그 × (`default` ∪ 등록 계정))을 허용 목록에 자동 추가하고, 소유자가 `PATCH /api/provider-accounts/:id`로 켜져 있는 프로바이더 계정의 `defaultModel`을 바꿀 때 변경된 `defaultModel`의 (`default` ∪ 해당 계정) 조합을 허용 목록에 자동 추가한다(이미 켜져 있던 프로바이더의 무변경 `enabled: true`와 꺼져 있는 프로바이더의 계정 추가·수정은 편입하지 않는다). 비소유자(모바일 `mobile:standard`·`mobile:readonly`의 계정 추가·수정·`defaultModel` 변경은 `#1982`로 §7.6·§26.7에서 `403 forbidden` 사전 차단되며, 프로바이더 켜기 등 비소유자 허용 경로가 남아 있더라도)가 프로바이더를 켜거나 계정을 변경할 때는 허용 목록을 자동 편입하지 않는다(`#668` `m-c`, `#725` D1=A). 이후 소유자가 프로바이더를 다시 켜면 그 시점에 저장된 고정 모델과 등록 계정으로 기본 조합을 산출한다. 소유자 전용 쓰기 범위는 `providers.allowlist`, `providers.defaultModels`, `providers.httpEndpointHosts`(§26.6 `P22`), `providers.cliAutoUpdate`(§32), `settings.mobile.allowConversationAccountSwitch`(§26.7), 프로젝트 기본 계정(`projects.defaultAccounts`, §26.7), 비객체 `providers`(삭제 우회)에 적용한다. `disabled`·`PATCH /api/providers/:id`는 기존 접근 권한을 유지한다. 구형 `providers.accountFailover`(`autoSwitchOnLimit`·`backupAccountIds`·`autoDowngradeModelOnLimit`)와 `providers.autoSwitchOnLimit`은 읽기·구형 쓰기 호환을 위해 기존 접근 권한을 유지하되, 서버가 실행 권한을 항상 실효 `false`로 고정한다(`#649`, `#1982`, §26.7).
+- **허용 목록.** 키는 (경유 프로바이더, 모델, 계정)이고 소유자만 바꾼다. 목록 안에서는 실행 주체가 자유롭게 고른다. 목록 밖의 요청은 `model_not_allowed`로 거부한다. 허용 목록의 `default` 항목은 CLI 자체 기본 모델에 맡기는 기본 모델이다(실행 시 모델 인자를 강제로 붙이지 않으며, `default` 실행의 비용은 관측 전까지 `null`로 추측 가격을 넣지 않고 요청 모델과 관측 모델을 §26.7대로 따로 기록한다). 요청에 모델이 없거나 `default`이면 소유자가 그 경유 프로바이더에 정해 둔 `providers.defaultModels` 값으로, 그것이 없으면 `default` 항목으로 허용 목록을 판정한다. 목록의 초깃값은 `providers.allowlist` 키가 없을 때 한 번만 산출·저장하며(이미 목록이 있는 설치에 새로 등록된 프로바이더는 아래 "새 프로바이더의 한 번 채움"을 따른다), 켜져 있는 경유 프로바이더 × (`default` ∪ 설정된 고정 모델(세션·봇·자동화·계정 `defaultModel`·`providers.defaultModels`) ∪ 기존 출처 카탈로그(모델 탐색 캐시·`models.custom`·가격표)) × (`default` ∪ 등록 계정) 조합으로 구성한다. 소유자가 켜져 있는 프로바이더에 새 계정을 추가하면 그 계정의 기본 조합(`default` ∪ 계정 `defaultModel` ∪ 기존 출처 카탈로그·`providers.defaultModels`, 계정 `defaultModel`은 `default` 계정 조합 포함)을 허용 목록에 함께 추가한다. 소유자가 꺼져 있던 프로바이더를 켤 때(`PATCH /api/providers/:id` `enabled: true` 또는 `PATCH /api/settings`에서 `providers.disabled` 제거·같은 요청에 `providers.allowlist`를 명시한 경우 제외) 그 프로바이더의 기본 조합(`default` ∪ 설정된 고정 모델 ∪ 기존 출처 카탈로그 × (`default` ∪ 등록 계정))을 허용 목록에 자동 추가하고, 소유자가 `PATCH /api/provider-accounts/:id`로 켜져 있는 프로바이더 계정의 `defaultModel`을 바꿀 때 변경된 `defaultModel`의 (`default` ∪ 해당 계정) 조합을 허용 목록에 자동 추가한다(이미 켜져 있던 프로바이더의 무변경 `enabled: true`와 꺼져 있는 프로바이더의 계정 추가·수정은 편입하지 않는다). 비소유자(모바일 `mobile:standard`·`mobile:readonly`의 계정 추가·수정·`defaultModel` 변경은 `#1982`로 §7.6·§26.7에서 `403 forbidden` 사전 차단되며, 프로바이더 켜기 등 비소유자 허용 경로가 남아 있더라도)가 프로바이더를 켜거나 계정을 변경할 때는 허용 목록을 자동 편입하지 않는다(`#668` `m-c`, `#725` D1=A). 이후 소유자가 프로바이더를 다시 켜면 그 시점에 저장된 고정 모델과 등록 계정으로 기본 조합을 산출한다. 소유자 전용 쓰기 범위는 `providers.allowlist`, `providers.defaultModels`, `providers.httpEndpointHosts`(§26.6 `P22`), `providers.cliAutoUpdate`(§32), `settings.mobile.allowConversationAccountSwitch`(§26.7), 프로젝트 기본 계정(`projects.defaultAccounts`, §26.7), 비객체 `providers`(삭제 우회)에 적용한다. `disabled`·`PATCH /api/providers/:id`는 기존 접근 권한을 유지한다. 구형 `providers.accountFailover`(`autoSwitchOnLimit`·`backupAccountIds`·`autoDowngradeModelOnLimit`)와 `providers.autoSwitchOnLimit`은 읽기·구형 쓰기 호환을 위해 기존 접근 권한을 유지하되, 서버가 실행 권한을 항상 실효 `false`로 고정한다(`#649`, `#1982`, §26.7).
+- **새 프로바이더의 한 번 채움 (`#2587`).** 서버는 기동할 때 클라이언트 연결을 받기 전에, 등록된 프로바이더 가운데 채움 기록에 없는 것의 기본 조합을 허용 목록에 한 번만 추가한다. 채움 기록은 DB `desk_flags`의 `provider_allowlist_seeded`(정규 ID 배열)이며 설정 API로 바꿀 수 없다. (1) 기록이 있는 프로바이더는 다시 채우지 않는다. 소유자가 목록에서 뺀 프로바이더는 재기동해도 돌아오지 않는다. (2) 허용 목록은 있고 기록이 없는 예전 설치는 `claude`, `codex`, `agy`, `cursor`를 이미 채운 것으로 본다. (3) 꺼져 있는 프로바이더는 목록에 넣지 않고 기록만 한다. 소유자가 켜면 위 켜기 규칙이 기본 조합을 넣는다. (4) 목록이 상한(`PROVIDER_ALLOWLIST_MAX_ENTRIES`)에 차서 하나도 넣지 못했으면 기록하지 않고 다음 기동에 다시 시도한다.
 - **직접 API 런타임의 예외 (`P11`–`P13`).** 직접 API 런타임(§26.6)에는 위 `default` 규칙과 자동 편입을 적용하지 않는다. (1) 요청에 모델이 없거나 `default`이면 `providers.defaultModels`나 `default` 항목으로 대신 판정하지 않고 `direct_model_required`로 거부한다. 소유자가 허용 목록에 명시한 (런타임, 모델, 계정) 항목의 명시 모델로만 실행한다. (2) 직접 API 항목은 허용 목록에 자동 편입하지 않는다. 프로바이더 켜기, 계정 추가, 계정 `defaultModel` 변경, 초깃값 산출, 경유 프로바이더 사이 fair-share 시드·절단(`PROVIDER_ALLOWLIST_MAX_ENTRIES`)이 직접 API 항목을 만들거나 채우지 않으며, 소유자가 `providers.allowlist`에 명시한 항목만 유효하다. (3) 한도·인증·일시 오류 뒤에도 예비 계정, 다른 계정, 다른 런타임(설치형 포함)으로 바꿔 실행하지 않는다. 쓸 수 없으면 `account_unavailable`로 닫는다. 설치형 런타임에는 이 예외가 없으며 위 규칙이 그대로다(`P17`).
 - **대체 금지.** 요청한 (경유 프로바이더, 모델)을 다른 것으로 바꿔 실행하지 않는다. 프로바이더가 꺼져 있을 때, 한도·인증 오류 뒤, 프로바이더가 요청 모델을 거부한 뒤에도 같다. 실패로 닫고 사유를 남긴다. §26.7의 교차 제공자 새 작업 잔량 추천(`GET /api/usage/limits?headroom=new_task`)은 읽기 전용 참고이며 기존 세션·요청된 제공자·모델을 바꾸거나 `409 account_selection_required`를 우회하지 않고, 추천 적용 세션(`startMeta.headroomSelectionConfirmed = true`)은 한도·인증 오류 뒤 자동 재시도와 대체 재전송을 차단한다(`#2408`).
 - **예비 계정 (구독 자동 전환 폐기, `#1982`).** §26.7 개정(`#1982`)에 따라 구독 로그인 프로바이더의 한도·인증 오류 뒤 다른 구독 계정으로의 자동 전환·순환은 전면 금지한다. 구형 `settings.providers.accountFailover` 또는 `settings.providers.autoSwitchOnLimit`이 `true`로 남아 있어도 예비 계정으로 자동 전환하지 않고 즉시 중단하며, 허용 목록 판정도 요청된 단일 (경유 프로바이더, 모델, 계정)에만 적용한다. 사용자가 수동으로 새 대화의 계정을 고른 경우에만 그 계정의 (경유 프로바이더, 모델, 계정) 허용 목록과 권한을 다시 판정한다.
@@ -2588,6 +2810,24 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
      - `(제품, 플랫폼, 채널, 현재 빌드 버전)`이 모두 일치하는 공식 배포 정보만 비교한다. 비-SemVer(`"dev"`, `"unknown"`, 빈 값)·피드 미설정·출처 불명·오프라인·채널 불일치·기기별 미배포 시 `updateAvailable = false`이며 "최신 버전" 또는 "설치 가능"으로 표시하지 않는다.
      - `error != null`이면 직전 캐시가 있어도 오류 상태를 우선 표시하고 설치/적용 버튼을 숨긴다. 진행 중 중복 요청은 차단하고 늦은 응답은 시퀀스/요청 ID로 버린다.
      - 상태 표시는 미확인(조회 전/미설정) · 조회 실패/오프라인 · 스토어 단계적 미배포 · 설치 완료(재기동·재로딩 뒤 실행 중 버전 재확인 후에만)를 구분한다. "나중에"는 현재 실행 세션의 해당 버전에만 숨기며 설정에서 즉시 해제할 수 있어야 한다.
+5. **Desk 서버의 배포 결과 (`#2575`, 2026-12-22 소유자 승인. 구현 전: `#2577`·`#2578`).**
+   - 배포와 복귀는 §23.1의 호스트 명령으로만 한다. `app.self_update`는 계속 `disabled`이고 `POST /api/updates/{install,restart,rollback}`은 계속 `503`이다. `canRollback`도 `false`를 유지한다. 웹에 설치와 되돌리기 버튼을 만들지 않는다.
+   - 결과는 새 읽기 전용 경로 `GET /api/updates/deployment`가 준다. 결정 1의 `GET /api/updates` 21개 키는 바꾸지 않는다. 소유자 세션만 읽는다. 모바일과 `qa:node` 토큰은 `403 forbidden`이다.
+   - 표지 `updates.server_deployment`로 이 경로를 닫는다(§28의 정적 라우트 게이트). `#2577`이 기본 `disabled`(`503 capability_unavailable`)로 등록하고, `#2578`이 실제 VM의 기록부터 화면까지 이어진 것을 확인한 뒤 연다. 그 전에는 화면에서 숨긴다.
+   - 응답은 `{ "state", "kind", "currentRelease", "previousRelease", "targetRelease", "reason", "verified", "finishedAt" }`이다. 호스트 경로, 볼륨 일련번호, 구조 지문, 백업 정보는 넣지 않는다.
+
+   | `state` | 배포 기록 | 화면의 뜻 |
+   |---|---|---|
+   | `confirmed` | `settled`, `confirmed` | 성공 |
+   | `rolled_back` | `settled`, `rolled_back` | `kind`가 `deploy`면 "자동으로 되돌림", 아니면 "사람이 되돌림". `verified`가 `false`면 "동작 확인 전"을 함께 보인다 |
+   | `cancelled` | `settled`, `cancelled` | 바꾸지 않고 끝남. `verified`는 위와 같다 |
+   | `needs_human` | `halted` | 사람 확인 필요. 서버가 멈춰 있어 보통은 보이지 않는다 |
+   | `in_progress` | 그 밖의 `phase` | 배포 중 |
+   | `unknown` | 기록이 없거나, 깨졌거나, `schema`를 모르거나, 실행 중인 판과 맞지 않음 | 알 수 없음. 성공으로 보이지 않는다 |
+
+   - `currentRelease`는 실행 중인 파일의 경로가 `/opt/afdesk/releases/<판>/af-desk-server`일 때만 `<판>`이고, 아니면 `null`이다. 다른 폴더 이름을 내보내지 않는다.
+   - `phase`가 `settled`인데 `currentRelease`가 `/opt/afdesk/current`가 가리키는 판과 다르면 `unknown`이다. 진행 중에는 두 값이 잠시 다를 수 있으므로 비교하지 않는다.
+   - `previousRelease`는 `fallback.release`다. 비어 있거나 `currentRelease`와 같으면 `null`이다. `finishedAt`은 `settled`와 `halted`에서 기록의 `updatedAt`이고, 그 밖에는 `null`이다.
 
 ---
 
@@ -3737,7 +3977,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ## 52. 배포 뒤 문제 감지와 되돌리기: 고객 프로젝트 (`#2564`, `#2566`)
 
-> **승인됨(2026-12-22).** 소유자가 커밋 `27a4fde10`의 §52를 승인했다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2566#issuecomment-7940914031)). 승인한 것은 이 절의 계약과 새 GitHub 쓰기 하나다. 공장 루프는 `gh pr revert <번호> --draft`로 되돌리기 PR 초안을 만들 수 있다. 병합과 초안 해제는 사람이 한다. 문구를 다듬는 것은 이 승인 안에 있다. **권한, 자동 동작, 사람이 결정하는 범위가 달라지면 다시 승인을 받는다.** `#2567` 이후의 구현은 이 계약이 `main`에 병합된 뒤 시작한다. 승인 뒤에 더한 판정 규칙은 모르는 것을 "확인 못 함"이나 사람 확인으로 두는 쪽만 골랐다. 권한과 자동 동작은 늘지 않고 사람이 정하는 것은 줄지 않는다. 근거, 대안 비교, 뒤로 미룬 제안은 [설계 노트](notes/post-deploy-rollback.md)에 있다. Desk 서버 자체의 복귀는 `#2575`에서 정한다.
+> **승인됨(2026-12-22).** 소유자가 커밋 `27a4fde10`의 §52를 승인했다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2566#issuecomment-7940914031)). 승인한 것은 이 절의 계약과 새 GitHub 쓰기 하나다. 공장 루프는 `gh pr revert <번호> --draft`로 되돌리기 PR 초안을 만들 수 있다. 병합과 초안 해제는 사람이 한다. 문구를 다듬는 것은 이 승인 안에 있다. **권한, 자동 동작, 사람이 결정하는 범위가 달라지면 다시 승인을 받는다.** `#2567` 이후의 구현은 이 계약이 `main`에 병합된 뒤 시작한다. 승인 뒤에 더한 판정 규칙은 모르는 것을 "확인 못 함"이나 사람 확인으로 두는 쪽만 골랐다. 권한과 자동 동작은 늘지 않고 사람이 정하는 것은 줄지 않는다. 근거, 대안 비교, 뒤로 미룬 제안은 [설계 노트](notes/post-deploy-rollback.md)에 있다. Desk 서버 자체의 복귀는 2026-12-22에 승인된 §23.1과 §38의 5번을 따른다(`#2575`).
 
 ### 52.1 범위와 원칙
 
@@ -3814,14 +4054,14 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 - **`previous_not_green`.** 직전 커밋은 병합 커밋의 첫 번째 부모다. 실패한 신호가 모두 그 커밋에서 §52.2의 통과여야 한다. 직전 커밋의 `health`는 읽을 방법이 없다. 그래서 `health`가 실패하면 PR을 만들지 않고 사람이 확인한다.
 - **`later_merge`.** 기본 브랜치의 끝이 병합 커밋과 같아야 참이다. 직접 push로 커밋이 더해져도 거짓이다.
-- **바뀐 파일.** 원래 PR의 파일 목록에서 새 이름과 옛 이름을 모두 본다. 읽은 파일 수가 PR의 `changedFiles`와 다르면 다 읽지 못한 것이다.
+- **바뀐 파일.** 원래 PR의 파일 목록에서 새 이름과 옛 이름을 모두 본다. 읽은 파일 수가 PR의 `changedFiles`와 다르거나, 이름이 바뀐 파일의 옛 이름을 읽지 못했으면 다 읽지 못한 것이다.
 - **`migration_changed`.** 아래 중 하나면 거짓이다. 대소문자는 구분하지 않는다.
   1. 바뀐 경로의 폴더 이름에 `migrations`, `migration`, `migrate`, `alembic`, `changelog`, `changelogs`, `flyway`, `liquibase` 중 하나가 있다. 또는 파일이 `.sql`이나 `.prisma`로 끝나거나 이름이 `schema.rb`다.
   2. 바뀐 경로가 프로젝트가 적은 `migrationPaths`(§52.5)에 맞는다. 경로 규칙은 `protectedPaths`와 같다.
   3. 배치를 모른다. `migrationPaths`가 `null`이고, 병합 커밋의 전체 파일에 1에 맞는 경로가 하나도 없거나 전체 파일을 다 읽지 못한 경우다. DB가 없는 프로젝트는 소유자가 `[]`를 저장해 "없음"을 알린다.
 - **`protected_path`.** 바뀐 경로를 병합 전 게이트와 같은 보호 경로 규칙(`build_protected_path_policy_with_vision`)으로 본다.
 - **`is_revert`.** 아래 중 하나면 거짓이다. 대소문자는 구분하지 않는다. PR 본문에 `<!-- afdesk-revert:`가 있다. PR 제목이 `revert`로 시작한다. PR 본문에 `Reverts #<번호>`나 `Reverts <owner>/<repo>#<번호>`가 있다. 병합 커밋이나 PR 커밋의 글에 `This reverts commit <SHA>`가 있다.
-- **`multi_commit_rebase`.** 병합 커밋의 부모가 2개이거나 PR 커밋이 1개면 참이다. 부모가 1개이고 PR 커밋이 2개 이상이면, 병합 커밋 하나의 변경 파일(이름, 더한 줄 수, 지운 줄 수)이 PR 전체와 같을 때만 스쿼시로 보고 참이다.
+- **`multi_commit_rebase`.** 병합 커밋 하나가 PR 전체라는 증거가 있을 때만 참이다. 부모가 1개이고 PR 커밋이 1개면 참이다. 그 밖에는 먼저 PR 커밋의 글을 모두 읽었고, 병합 커밋의 제목(글의 첫 줄)이 비어 있지 않고, 그 제목이 어느 PR 커밋의 제목과도 달라야 한다. rebase 병합은 커밋 글을 그대로 옮기므로 제목이 같으면 스쿼시인지 알 수 없다. 이때 부모가 2개면 참이다. 부모가 1개면 병합 커밋의 변경 파일이 개수와 파일마다의 이름, 옛 이름, 더한 줄 수, 지운 줄 수까지 PR 전체와 같을 때만 스쿼시로 보고 참이다.
 
 만드는 순서는 아래와 같다.
 
@@ -3831,7 +4071,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 4. PR이 정확한 역인지 비교한다. 기본 브랜치 끝에 병합의 역을 적용한 트리와 PR head의 트리가 같아야 `exact`다. PR head나 기본 브랜치가 바뀌면 다시 비교한다. 비교한 두 SHA를 함께 저장한다. PR을 만든 뒤 기본 브랜치에 커밋이 더해지면 관계없는 변경이어도 `different`가 된다.
    - **읽는 방법.** 병합 커밋, 그 첫 번째 부모, 기본 브랜치 끝, PR head의 파일 목록(경로, 모드, 객체 id)을 `gh api`의 읽기로 얻는다. `git fetch`는 쓰지 않고 프로젝트의 `.git`에 아무것도 쓰지 않는다.
    - **계산.** 병합이 바꾸지 않은 경로는 기본 브랜치 끝의 값이어야 한다. 병합이 바꾼 경로는 기본 브랜치 끝이 병합 커밋과 같을 때 첫 번째 부모의 값이어야 한다. 병합이 바꾼 경로를 뒤의 커밋이 또 바꿨으면 계산하지 않고 `pending`이다.
-   - **순서.** PR의 `mergeable`이 `CONFLICTING`이면 `conflict`다. 다음으로 하나라도 읽지 못했거나 목록이 잘렸거나(`truncated`) 계산하지 못하면 `pending`이다. 그다음 모든 경로가 같으면 `exact`, 아니면 `different`다.
+   - **순서.** PR의 `mergeable`이 `CONFLICTING`이면 `conflict`다. 다음으로 하나라도 읽지 못했거나, 목록이 잘렸거나(`truncated`), 계산하지 못하거나, 병합 커밋 하나가 PR 전체라는 증거(`multi_commit_rebase`의 판정)가 없으면 `pending`이다. 그다음 모든 경로가 같으면 `exact`, 아니면 `different`다.
 5. `exact`일 때만 INBOX에 "되돌리기 준비됨"(`pr_review`)을 올린다. 그 밖의 `different`, `conflict`, `pending`은 사람 확인(`message`)이다. `exact`였다가 바뀌거나 PR이 닫히면 "되돌리기 준비됨"을 그 pass에서 사람 확인으로 바꾼다. INBOX는 지금처럼 항목마다 한 줄이고, 비교 결과가 바뀌면 그 줄을 바꾼다. 항목이 끝나면 닫는다.
 6. 병합과 초안 해제는 사람이 한다. 사람이 PR을 닫으면 `revert_closed`다. 항목이 끝나기 전에 다시 열면 같은 PR을 이어 본다. 닫힌 PR 대신 새 PR을 만들지 않는다.
 
@@ -4018,9 +4258,21 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ## 변경 기록
 
+### 2026-12-22 · #2587 (#2586) 프로바이더 설명자 필드와 새 프로바이더의 한 번 채움
+
+클라이언트와 서버가 프로바이더 이름으로 차이를 판단하던 문제를 막는다. §28.1에 스냅샷의 새 필드 이름과 뜻을 정했다. 기존 필드와 `capabilities.schema`(`1`)는 바꾸지 않는다. §30.4에 새로 등록된 프로바이더를 허용 목록에 한 번만 넣는 규칙을 추가했다. 이전 규칙은 `providers.allowlist`가 이미 있는 설치에 새 프로바이더를 넣지 않아, 새 프로바이더가 `409 model_not_allowed`에 갇혔다. 적용 대상은 `af-policy`(등록부), `af-desk-db`(`settings.rs`, `write.rs`), `af-desk-server`(`providers/`, `model_discovery.rs`)다. 이 필드를 쓰도록 소비처를 바꾸는 일은 `#2586`의 다른 패키지가 맡는다.
+
+### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
+
+`§52.4`의 `multi_commit_rebase`에 병합 커밋의 제목, 파일의 옛 이름, 파일 수를 더하고, 비교도 같은 증거가 없으면 `pending`으로 두게 했다. 이름이 바뀐 파일의 옛 이름을 읽지 못하면 파일을 다 읽지 못한 것으로 본다. 파일 이름과 줄 수만 보면 rebase 병합의 마지막 커밋이 PR 전체처럼 보일 수 있기 때문이다. 되돌리기 PR을 만들지 않고 사람이 확인하는 경우만 늘어난다. 권한과 자동 동작은 늘지 않는다.
+
 ### 2026-12-22 · #2566 배포 뒤 문제 감지와 되돌리기 계약
 
 `§52`를 추가했다. 공장 루프가 병합 뒤 신호를 보고, 실패하면 멈추고, 모델 없이 `gh pr revert`로 되돌리기 PR 초안을 만든다. Claude, Codex, agy, 앞으로 추가되는 프로바이더에서 같게 동작하도록 판정 입력에서 프로바이더를 뺐다. §7.7의 닫힌 `af` 동사 집합은 바꾸지 않았고, GitHub 접근 문장에 새 쓰기 예외 하나를 적었다. 소유자가 2026-12-22에 커밋 `27a4fde10`의 §52와 `gh pr revert --draft` 쓰기를 승인했다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2566#issuecomment-7940914031)). 그 뒤에는 시험으로 판정할 수 있게 규칙을 채웠다: 신호별 통과와 실패, 마이그레이션 경로, 비교에 쓰는 읽기, 조건 6개의 판정법. 모르는 것은 "확인 못 함"이나 사람 확인으로 둔다. 권한과 자동 동작은 늘지 않는다. `limits` 저장 경로에 소유자 검사가 없다는 사실과 `#2568`이 더할 검사를 적고, `§28`에 `factory.regression_watch`를 적었다. 권한, 자동 동작, 사람이 결정하는 범위를 바꾸려면 다시 승인을 받는다. 모델은 `post_merge_watch_model`(615,624상태, 4,020,264전이에서 반례 0, 순환 0, 도달 27/27, 변이 44/44)이다.
+
+### 2026-12-22 · #2575 (#2564) Desk 서버의 판 배치와 자동 복귀 계약
+
+§23.1을 새로 쓰고 §38에 5번을 더했다. **소유자가 2026-12-22에 `#2599`의 초안과 결정 6가지를 승인했다**([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2575#issuecomment-7946845525), `#2575#issuecomment-7946845525`. 6가지는 §23.1 머리에 있다). **구현 전이고 제품 코드는 0줄이다.** 선행 `#2574`는 PR `#2603`으로 병합됐고 `#2576`, `#2577`, `#2578`은 구현 전이다. 판 디렉터리와 `current` 링크, `server-hold`, 배포 기록의 전이, 확정 조건(120초 안에 같은 프로세스가 연속 3회), DB 구조가 같을 때만 하는 한 번의 자동 복귀, 멈춤에서 사람이 고를 수 있는 것, 배포 결과의 읽기 전용 응답(표지 `updates.server_deployment`, 기본 `disabled`)을 정했다. `app.self_update`는 `disabled`를 유지한다. 1라운드 리뷰(`#2599`)를 반영해 돌아갈 판·구조 지문·백업을 `fallback` 한 묶음으로 합치고 `rollback`의 경로를 하나로 줄였다. 더 옛 판의 `deploy` 거절, 멈춤을 증명하지 못했을 때의 처리, 복원 순서(`boot-hold` 먼저), 부팅 때의 복구 순서, `afdesk` 사용자로 실행할 명령을 정했다. 2라운드 리뷰를 반영해 확정할 때도 백업을 비우고, 멈춤에서 시작한 복귀는 항상 `boot-hold`로 띄우고, 끝나지 않은 배포 중의 `resume`을 거절했다. 형식 모델 `design/model/src/bin/server_release_model.rs`(`design/model/server_release_output.txt`): 3,577,970상태·9,104,080전이와 803,569상태·2,050,206전이·반례 0·순환 0·도달 가능성 23/23·변이 36/36. 영향 이슈는 `#2574`, `#2576`, `#2577`, `#2578`이다.
 
 ### 2026-12-22 · #2421 (#2358) 직접 API 바인딩 저장의 키·단가 검사와 정책 조회의 단가 부재 응답
 

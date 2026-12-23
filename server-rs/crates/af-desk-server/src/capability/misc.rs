@@ -429,7 +429,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::SettingsUtilityModel,
         routes: &[],
-        state: disabled,
+        state: available,
     },
     Row {
         capability: Capability::AfUnverifiedStartModels,

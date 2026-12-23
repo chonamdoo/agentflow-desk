@@ -757,18 +757,8 @@ pub fn resolve_session_cwd_from_project(
 /// Normalizes a session provider ID or alias (`claude-code` -> `claude`, `antigravity` -> `agy`) when valid.
 pub fn normalize_session_provider_id(raw: &str) -> Option<String> {
     let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return None;
-    }
-    let normalized = match normalize_provider_id(&lower) {
-        "antigravity" => "agy",
-        other => other,
-    };
-    if is_known_provider_id(normalized) || normalized == "agy" {
-        Some(normalized.to_string())
-    } else {
-        None
-    }
+    let normalized = normalize_provider_id(&lower);
+    is_known_provider_id(normalized).then(|| normalized.to_string())
 }
 
 fn patch_optional_nullable_text(
@@ -2885,7 +2875,7 @@ impl DeskDb {
                 }
                 tx.execute(
                     "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?3), \
-                     status = ?4, updated_at = ?5, \
+                     status = ?4, updated_at = CASE WHEN ?6 = 1 THEN ?5 ELSE updated_at END, \
                      worktree_retire_state = CASE WHEN ?6 = 0 AND worktree_retire_state = 'pending' THEN 'idle' ELSE worktree_retire_state END \
                      WHERE id = ?1",
                     params![sid, archived_val, ended_val, status, now, i64::from(archived)],

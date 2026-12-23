@@ -9,6 +9,7 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PendingDeviceQueryRequest
 import com.agentflow.mobile.core.model.PersonalAccessPolicy
 import com.agentflow.mobile.core.model.PersonalActionKind
+import com.agentflow.mobile.core.model.PersonalActionReasons
 import com.agentflow.mobile.core.model.PersonalActionState
 import com.agentflow.mobile.core.model.PersonalActionSummaryModel
 import com.agentflow.mobile.core.model.PersonalAssistCapabilities
@@ -20,6 +21,7 @@ import com.agentflow.mobile.core.model.PersonalQueryKind
 import com.agentflow.mobile.core.model.PersonalWebHandoffState
 import com.agentflow.mobile.core.model.PersonalWebHandoffStatusModel
 import com.agentflow.mobile.core.model.SelectedContactShare
+import com.agentflow.mobile.core.model.serverErrorMessageKo
 import com.agentflow.mobile.core.network.api.PersonalAssistApi
 import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
 import com.agentflow.mobile.core.network.dto.DevicePresenceRequestDto
@@ -27,6 +29,8 @@ import com.agentflow.mobile.core.network.dto.DeviceRespondRequestDto
 import com.agentflow.mobile.core.network.dto.ExternalConnectorStatusDto
 import com.agentflow.mobile.core.network.dto.PendingDeviceQueryDto
 import com.agentflow.mobile.core.network.dto.PersonalActionBoundDecisionRequestDto
+import com.agentflow.mobile.core.network.dto.PersonalActionExecuteResponseDto
+import com.agentflow.mobile.core.network.dto.PersonalActionReconcileRequestDto
 import com.agentflow.mobile.core.network.dto.PersonalActionRejectRequestDto
 import com.agentflow.mobile.core.network.dto.PersonalActionSummaryDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
@@ -64,6 +68,8 @@ class PersonalAssistRepositoryImpl @Inject constructor(
 
     override fun onHostInvalidated(listener: () -> Unit): () -> Unit =
         registry.addInvalidationListener(listener)
+
+    private val outcomeJson = Json { ignoreUnknownKeys = true }
 
     private data class BoundHost(
         val profile: HostProfile,
@@ -494,11 +500,29 @@ class PersonalAssistRepositoryImpl @Inject constructor(
     override suspend fun executePersonalAction(
         action: PersonalActionSummaryModel,
     ): PersonalAssistResult<PersonalActionSummaryModel> {
-        val bound = resolveBoundHost() ?: return PersonalAssistResult.Offline("연결된 호스트가 없습니다.")
-        requireOwnerScope(bound)?.let { return it }
         val approvalId = action.approvalId?.takeIf { it.isNotBlank() }
             ?: return PersonalAssistResult.InvalidPayload("실행할 승인 식별자가 없습니다.")
-        return try {
+        return runPersonalActionOperation { bound ->
+            val freshResp = api.getPersonalAction(action.actionId, bound.binding)
+            interruptedResult(freshResp, bound)?.let { return@runPersonalActionOperation it }
+            if (!freshResp.isSuccessful) return@runPersonalActionOperation mapErrorResponse(freshResp)
+            val fresh = freshResp.body()?.action?.let(::mapAction)
+                ?: return@runPersonalActionOperation PersonalAssistResult.Failure("실행 직전 상태를 확인하지 못했습니다.")
+            if (!fresh.isExecutable(System.currentTimeMillis())) {
+                return@runPersonalActionOperation PersonalAssistResult.AlreadyDecided(
+                    message = "실행할 수 있는 상태가 아니어서 실행하지 않았습니다 (${fresh.effectiveState.labelKo}).",
+                    latestAction = fresh,
+                )
+            }
+            if (fresh.approvalId != approvalId ||
+                fresh.canonicalPayloadSha256 != action.canonicalPayloadSha256 ||
+                fresh.permissionVersion != action.permissionVersion ||
+                fresh.effectId != action.effectId
+            ) {
+                return@runPersonalActionOperation PersonalAssistResult.PermissionChanged(
+                    "승인한 내용이 바뀌어 실행하지 않았습니다. 다시 확인해 주세요.",
+                )
+            }
             val response = api.executePersonalAction(
                 actionId = action.actionId,
                 request = PersonalActionBoundDecisionRequestDto(
@@ -509,22 +533,59 @@ class PersonalAssistRepositoryImpl @Inject constructor(
                 ),
                 binding = bound.binding,
             )
-            if (!isStillBound(bound)) return PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
-            if (response.code() == 401) {
-                expiry.expire(bound.profile)
-                return PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
-            }
-            val bodyAction = response.body()?.action
-            if (bodyAction != null) {
-                return PersonalAssistResult.Success(mapAction(bodyAction))
-            }
-            if (!response.isSuccessful) return mapErrorResponse(response)
-            PersonalAssistResult.Failure("실행 결과를 확인하지 못했습니다.")
+            interruptedResult(response, bound) ?: mapActionOutcome(response)
+        }
+    }
+
+    override suspend fun reconcilePersonalAction(
+        actionId: String,
+    ): PersonalAssistResult<PersonalActionSummaryModel> = runPersonalActionOperation { bound ->
+        val response = api.reconcilePersonalAction(
+            actionId = actionId,
+            request = PersonalActionReconcileRequestDto(),
+            binding = bound.binding,
+        )
+        interruptedResult(response, bound) ?: mapActionOutcome(response)
+    }
+
+    private suspend fun runPersonalActionOperation(
+        call: suspend (BoundHost) -> PersonalAssistResult<PersonalActionSummaryModel>,
+    ): PersonalAssistResult<PersonalActionSummaryModel> {
+        val bound = resolveBoundHost() ?: return PersonalAssistResult.Offline("연결된 호스트가 없습니다.")
+        requireOwnerScope(bound)?.let { return it }
+        return try {
+            call(bound)
         } catch (_: IOException) {
             PersonalAssistResult.Offline("호스트에 연결할 수 없습니다.")
         } catch (_: SerializationException) {
             PersonalAssistResult.Failure("서버 응답 형식을 해석할 수 없습니다.")
         }
+    }
+
+    private suspend fun interruptedResult(
+        response: Response<*>,
+        bound: BoundHost,
+    ): PersonalAssistResult<Nothing>? {
+        if (!isStillBound(bound)) return PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
+        if (response.code() != 401) return null
+        expiry.expire(bound.profile)
+        return PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
+    }
+
+    private fun mapActionOutcome(
+        response: Response<PersonalActionExecuteResponseDto>,
+    ): PersonalAssistResult<PersonalActionSummaryModel> {
+        if (response.isSuccessful) {
+            return response.body()?.action?.let { PersonalAssistResult.Success(mapAction(it)) }
+                ?: PersonalAssistResult.Failure("작업 결과를 확인하지 못했습니다.")
+        }
+        val rawBody = response.errorBody()?.string().orEmpty()
+        val action = try {
+            outcomeJson.decodeFromString<PersonalActionExecuteResponseDto>(rawBody).action
+        } catch (_: SerializationException) {
+            null
+        }
+        return action?.let { PersonalAssistResult.Success(mapAction(it)) } ?: mapErrorResponse(response, rawBody)
     }
 
     override suspend fun fetchWebHandoffSessionStatus(
@@ -753,21 +814,25 @@ class PersonalAssistRepositoryImpl @Inject constructor(
         null
     }
 
-    private fun mapErrorResponse(response: Response<*>): PersonalAssistResult<Nothing> {
-        val rawBody = runCatching { response.errorBody()?.string() }.getOrNull().orEmpty()
+    private fun mapErrorResponse(
+        response: Response<*>,
+        rawBody: String = runCatching { response.errorBody()?.string() }.getOrNull().orEmpty(),
+    ): PersonalAssistResult<Nothing> {
         val errorObj = runCatching {
             Json.parseToJsonElement(rawBody).jsonObject["error"]?.jsonObject
         }.getOrNull()
         val code = errorObj?.get("code")?.jsonPrimitive?.contentOrNull.orEmpty()
         val capability = errorObj?.get("capability")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val refusalReason = PersonalActionReasons.refusalKo(code)
         return when {
             response.code() == 403 && code == "owner_required" ->
                 PersonalAssistResult.OwnerHostRequired(PersonalAccessPolicy.OWNER_HOST_HANDOFF_GUIDANCE)
             response.code() == 403 ->
                 PersonalAssistResult.Forbidden(
                     code = code.ifBlank { "forbidden" },
-                    message = "권한이 없어 요청이 거부되었습니다.",
+                    message = refusalReason ?: "권한이 없어 요청이 거부되었습니다.",
                 )
+            refusalReason != null -> PersonalAssistResult.Failure(refusalReason)
             response.code() == 409 && (
                 code == "approval_already_decided" ||
                     code == "approval_not_pending" ||
@@ -791,7 +856,7 @@ class PersonalAssistRepositoryImpl @Inject constructor(
                 ) ->
                 PersonalAssistResult.Forbidden(
                     code = code,
-                    message = "호스트 안전 잠금 상태($code)에서는 승인할 수 없습니다.",
+                    message = serverErrorMessageKo(code, code).orEmpty(),
                 )
             response.code() == 410 || code == "request_expired" ->
                 PersonalAssistResult.Expired("요청 시간이 만료되었습니다.")
@@ -805,7 +870,9 @@ class PersonalAssistRepositoryImpl @Inject constructor(
             response.code() == 503 ->
                 PersonalAssistResult.Offline("서버 또는 기기 연결을 사용할 수 없습니다.")
             else ->
-                PersonalAssistResult.Failure("요청을 처리하지 못했습니다 (HTTP ${response.code()}).")
+                PersonalAssistResult.Failure(
+                    "요청을 처리하지 못했습니다 (HTTP ${response.code()}${code.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()}).",
+                )
         }
     }
 }

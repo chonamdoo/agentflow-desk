@@ -39,7 +39,7 @@ use crate::bot_chat_runner::{
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::prompt_compaction::{
     CompactionMessage, CompactionToolEvent, compact_structured_checkpoint,
-    render_handoff_summary_block,
+    render_handoff_summary_block, render_handoff_summary_block_with_executor,
 };
 use crate::providers::agy::{extract_agy_usage_snapshot, parse_agy_captured_output};
 use crate::providers::drivers::{
@@ -1339,11 +1339,18 @@ fn extract_file_evidence_tool_events(item: &Value) -> Vec<CompactionToolEvent> {
     out
 }
 
-pub(crate) fn build_structured_reseed_handoff_context(
+struct StructuredReseedParts {
+    rendered_summary: String,
+    recent_handoff: Option<String>,
+    dedup_key: String,
+}
+
+fn build_structured_reseed_parts(
     items: &[Value],
     turns: &[Value],
     exclude_turn_id: &str,
-) -> Option<String> {
+    session_id: &str,
+) -> Option<StructuredReseedParts> {
     let mut prior_messages = prior_conversation_messages(items, turns, exclude_turn_id, true);
     prior_messages.sort_unstable_by_key(|message| message.0);
 
@@ -1408,7 +1415,11 @@ pub(crate) fn build_structured_reseed_handoff_context(
     );
 
     if crate::mcp_schema_compat::is_class_b_off() {
-        return recent_handoff;
+        return Some(StructuredReseedParts {
+            rendered_summary: String::new(),
+            recent_handoff,
+            dedup_key: String::new(),
+        });
     }
 
     let mut compaction_messages: Vec<CompactionMessage> = prior_messages
@@ -1440,9 +1451,27 @@ pub(crate) fn build_structured_reseed_handoff_context(
         SESSION_RESEED_SUMMARY_MAX_BYTES,
     );
     let rendered_summary = checkpoint.render_bounded(SESSION_RESEED_SUMMARY_MAX_BYTES);
-    let summary_block = (!rendered_summary.trim().is_empty())
-        .then(|| render_handoff_summary_block(&[], &rendered_summary));
-    match (summary_block, recent_handoff) {
+    let dedup_key = format!(
+        "handoff:reseed:{session_id}:{exclude_turn_id}:{}",
+        crate::utility_model::digest_hex(&rendered_summary)
+    );
+    Some(StructuredReseedParts {
+        rendered_summary,
+        recent_handoff,
+        dedup_key,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn build_structured_reseed_handoff_context(
+    items: &[Value],
+    turns: &[Value],
+    exclude_turn_id: &str,
+) -> Option<String> {
+    let parts = build_structured_reseed_parts(items, turns, exclude_turn_id, "local")?;
+    let summary_block = (!parts.rendered_summary.trim().is_empty())
+        .then(|| render_handoff_summary_block(&[], &parts.rendered_summary));
+    match (summary_block, parts.recent_handoff) {
         (Some(summary), Some(recent)) => Some(format!("{summary}\n\n{recent}")),
         (Some(summary), None) => Some(summary),
         (None, recent) => recent,
@@ -2134,20 +2163,11 @@ pub(crate) fn extract_codex_item_tool_event(item: &Value, out: &mut Vec<Value>) 
 
 /// Extracts assistant message text, optional resume token, and structured activity events from provider stdout.
 pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
-    match SupportedProvider::from_id(provider) {
-        Ok(SupportedProvider::Claude) => drivers::parse_captured_output_for_dialect(
-            StreamDialect::ClaudeStreamJson,
-            stdout,
-            false,
-            None,
-        ),
-        Ok(SupportedProvider::Codex) => drivers::parse_captured_output_for_dialect(
-            StreamDialect::CodexJsonl,
-            stdout,
-            false,
-            None,
-        ),
-        Ok(SupportedProvider::Agy) => parse_agy_captured_output(stdout, false, None),
+    match SupportedProvider::from_id(provider).map(SupportedProvider::stream_dialect) {
+        Ok(Some(dialect)) => {
+            drivers::parse_captured_output_for_dialect(dialect, stdout, false, None)
+        }
+        Ok(None) => parse_agy_captured_output(stdout, false, None),
         Err(_) => ParsedCliOutput {
             text: stdout.trim().to_string(),
             resume_token: None,
@@ -2461,14 +2481,9 @@ pub(crate) fn collect_rate_limits_from_value(val: &Value, out: &mut Vec<CliRateL
 }
 
 pub fn extract_cli_usage_snapshot(provider: &str, stdout: &str) -> Option<CliUsageSnapshot> {
-    match SupportedProvider::from_id(provider) {
-        Ok(SupportedProvider::Claude) => {
-            drivers::extract_usage_for_dialect(StreamDialect::ClaudeStreamJson, stdout)
-        }
-        Ok(SupportedProvider::Codex) => {
-            drivers::extract_usage_for_dialect(StreamDialect::CodexJsonl, stdout)
-        }
-        Ok(SupportedProvider::Agy) => extract_agy_usage_snapshot(stdout),
+    match SupportedProvider::from_id(provider).map(SupportedProvider::stream_dialect) {
+        Ok(Some(dialect)) => drivers::extract_usage_for_dialect(dialect, stdout),
+        Ok(None) => extract_agy_usage_snapshot(stdout),
         Err(_) => None,
     }
 }
@@ -2653,9 +2668,10 @@ fn provider_switch_alternatives(provider: &str) -> String {
         .join(", ")
 }
 
-fn provider_login_hint(provider: &str) -> &'static str {
-    SupportedProvider::from_id(provider)
-        .map_or("CLI 로그인", |p| p.descriptor().setup.login_command)
+fn provider_login_hint(provider: &str) -> Option<&'static str> {
+    SupportedProvider::from_id(provider).map_or(Some("CLI 로그인"), |p| {
+        p.descriptor().setup.sign_in_command()
+    })
 }
 
 pub(crate) fn format_usage_limit_message(provider: &str, human_reason: &str) -> String {
@@ -2668,7 +2684,11 @@ pub(crate) fn format_usage_limit_message(provider: &str, human_reason: &str) -> 
 
 pub(crate) fn format_auth_required_message(provider: &str, human_reason: &str) -> String {
     let label = provider_display_label(provider);
-    let login_hint = provider_login_hint(provider);
+    let Some(login_hint) = provider_login_hint(provider) else {
+        return format!(
+            "{label} 인증이 필요합니다: {human_reason}\n이 프로바이더는 로그인 명령이 없습니다. 모델 서버의 인증 설정을 확인한 뒤 다시 시도해주세요."
+        );
+    };
     format!(
         "{label} 인증이 필요합니다: {human_reason}\n터미널에서 `{login_hint}` 실행 또는 설정에서 로그인한 뒤 다시 시도해주세요."
     )
@@ -5381,6 +5401,8 @@ async fn resolve_session_resume_decision(
 
 async fn resolve_handoff_context_for_session(
     db: &Arc<DeskDb>,
+    state: &Arc<Batch3State>,
+    data_dir: &Path,
     session: &SessionRecord,
     turn_id: &str,
     structured_reseed: bool,
@@ -5391,9 +5413,15 @@ async fn resolve_handoff_context_for_session(
     if session.resume_token.is_some() && !official.descriptor().instructions.handoff_on_resume {
         return Ok((None, 0));
     }
-    let (context, floor) =
-        load_session_handoff_context_with_floor(db, &session.id, turn_id, structured_reseed)
-            .await?;
+    let (context, floor) = load_session_handoff_context_with_floor_and_runtime(
+        db,
+        Some((state, data_dir)),
+        &session.id,
+        turn_id,
+        structured_reseed,
+        true,
+    )
+    .await?;
     if context.is_none()
         && session.resume_token.is_none()
         && let Some(forked) = session.forked_from.as_ref()
@@ -5454,8 +5482,9 @@ async fn load_session_handoff_context(
     structured_reseed: bool,
     include_attachment_paths: bool,
 ) -> Result<Option<String>, DbError> {
-    let (context, _) = load_session_handoff_context_with_floor_and_paths(
+    let (context, _) = load_session_handoff_context_with_floor_and_runtime(
         db,
+        None,
         session_id,
         turn_id,
         structured_reseed,
@@ -5465,58 +5494,81 @@ async fn load_session_handoff_context(
     Ok(context)
 }
 
-async fn load_session_handoff_context_with_floor(
+async fn load_session_handoff_context_with_floor_and_runtime(
     db: &Arc<DeskDb>,
-    session_id: &str,
-    turn_id: &str,
-    structured_reseed: bool,
-) -> Result<(Option<String>, i64), DbError> {
-    load_session_handoff_context_with_floor_and_paths(
-        db,
-        session_id,
-        turn_id,
-        structured_reseed,
-        true,
-    )
-    .await
-}
-
-async fn load_session_handoff_context_with_floor_and_paths(
-    db: &Arc<DeskDb>,
+    runtime: Option<(&Arc<Batch3State>, &Path)>,
     session_id: &str,
     turn_id: &str,
     structured_reseed: bool,
     include_attachment_paths: bool,
 ) -> Result<(Option<String>, i64), DbError> {
-    let session_id = session_id.to_string();
+    let session_id_owned = session_id.to_string();
     let exclude_turn_id = turn_id.to_string();
-    run_db(db, move |d| {
+    let (reseed_parts, plain_context, covered_floor) = run_db(db, move |d| {
         let turns: Vec<_> = d
-            .list_turns(&session_id)?
+            .list_turns(&session_id_owned)?
             .into_iter()
             .map(|turn| json!({ "id": turn.id, "status": turn.status, "error": turn.error }))
             .collect();
         let all_items: Vec<_> = d
-            .list_items(&session_id)?
+            .list_items(&session_id_owned)?
             .into_iter()
             .map(|record| {
                 json!({"turnId": record.turn_id, "position": record.position, "item": record.item})
             })
             .collect();
         let covered_floor = prior_covered_max_position(&all_items, &turns, &exclude_turn_id);
-        let context = if structured_reseed {
-            build_structured_reseed_handoff_context(&all_items, &turns, &exclude_turn_id)
+        if structured_reseed {
+            let parts = build_structured_reseed_parts(
+                &all_items,
+                &turns,
+                &exclude_turn_id,
+                &session_id_owned,
+            );
+            Ok((parts, None, covered_floor))
         } else {
-            build_conversation_handoff_context_with_paths(
+            let context = build_conversation_handoff_context_with_paths(
                 &all_items,
                 &turns,
                 &exclude_turn_id,
                 include_attachment_paths,
-            )
-        };
-        Ok((context, covered_floor))
+            );
+            Ok((None, context, covered_floor))
+        }
     })
-    .await
+    .await?;
+    let Some(parts) = reseed_parts else {
+        return Ok((plain_context, covered_floor));
+    };
+    let summary_block = if parts.rendered_summary.trim().is_empty() {
+        None
+    } else if let Some((state, data_dir)) = runtime {
+        let settings = read_settings_json(data_dir);
+        let exec = crate::utility_model::make_utility_executor(
+            Arc::clone(db),
+            Arc::clone(state),
+            data_dir.to_path_buf(),
+        );
+        Some(
+            render_handoff_summary_block_with_executor(
+                &[],
+                &parts.rendered_summary,
+                &settings,
+                &parts.dedup_key,
+                Some(&exec),
+                Some(crate::utility_model::global_handoff_dedup()),
+            )
+            .await,
+        )
+    } else {
+        Some(render_handoff_summary_block(&[], &parts.rendered_summary))
+    };
+    let context = match (summary_block, parts.recent_handoff) {
+        (Some(summary), Some(recent)) => Some(format!("{summary}\n\n{recent}")),
+        (Some(summary), None) => Some(summary),
+        (None, recent) => recent,
+    };
+    Ok((context, covered_floor))
 }
 
 async fn load_resumed_session_unseen_activity(
@@ -5677,14 +5729,10 @@ pub(crate) fn capture_test_cli_stream(
     stdout: &str,
 ) -> (ParsedCliOutput, Option<Value>) {
     let sink = FileEvidenceSink::default();
-    let mut tracker = match SupportedProvider::from_id(provider) {
-        Ok(SupportedProvider::Claude) => {
-            drivers::StreamingUsageTracker::new(StreamDialect::ClaudeStreamJson, None)
-        }
-        Ok(SupportedProvider::Codex) => {
-            drivers::StreamingUsageTracker::new(StreamDialect::CodexJsonl, None)
-        }
-        Ok(SupportedProvider::Agy) => crate::providers::agy::new_agy_usage_tracker(None),
+    let dialect = SupportedProvider::from_id(provider).map(SupportedProvider::stream_dialect);
+    let mut tracker = match dialect {
+        Ok(Some(dialect)) => drivers::StreamingUsageTracker::new(dialect, None),
+        Ok(None) => crate::providers::agy::new_agy_usage_tracker(None),
         Err(_) => {
             return (
                 ParsedCliOutput {
@@ -5702,22 +5750,14 @@ pub(crate) fn capture_test_cli_stream(
     }
     tracker.finish();
     let files = std::mem::take(&mut *sink.lock().unwrap()).finish(false);
-    let parsed = match SupportedProvider::from_id(provider) {
-        Ok(SupportedProvider::Claude) => drivers::parse_captured_output_for_dialect(
-            StreamDialect::ClaudeStreamJson,
+    let parsed = match dialect {
+        Ok(Some(dialect)) => drivers::parse_captured_output_for_dialect(
+            dialect,
             stdout,
             false,
             Some(files.is_some()),
         ),
-        Ok(SupportedProvider::Codex) => drivers::parse_captured_output_for_dialect(
-            StreamDialect::CodexJsonl,
-            stdout,
-            false,
-            Some(files.is_some()),
-        ),
-        Ok(SupportedProvider::Agy) => {
-            parse_agy_captured_output(stdout, false, Some(files.is_some()))
-        }
+        Ok(None) => parse_agy_captured_output(stdout, false, Some(files.is_some())),
         Err(_) => unreachable!(),
     };
     (parsed, files)
@@ -6381,7 +6421,8 @@ async fn route_session_bot_mention(
     }
     match result {
         Ok((text, files)) => {
-            let _ = complete_turn_and_notify(
+            let reply_preview: String = text.chars().take(512).collect();
+            let (committed, identity_matches) = complete_turn_and_notify(
                 &runtime.db,
                 &runtime.realtime,
                 turn,
@@ -6391,6 +6432,21 @@ async fn route_session_bot_mention(
                 handoff_blocks,
             )
             .await;
+            if committed && identity_matches {
+                let settings = read_settings_json(&runtime.data_dir);
+                crate::utility_model::spawn_post_turn_utility_jobs(
+                    crate::automation_engine::AutomationRuntime {
+                        db: Arc::clone(&runtime.db),
+                        state: Arc::clone(&runtime.state),
+                        realtime: Arc::clone(&runtime.realtime),
+                        data_dir: runtime.data_dir.clone(),
+                    },
+                    turn.session,
+                    turn.turn_id,
+                    &reply_preview,
+                    settings,
+                );
+            }
         }
         Err(error) if error.code == "turn_cancelled" => {}
         Err(error) => {
@@ -9096,6 +9152,8 @@ pub fn spawn_session_turn_with_provenance(
         let (mut handoff_context, handoff_floor_position) =
             match resolve_handoff_context_for_session(
                 &db,
+                &state,
+                &data_dir,
                 &session,
                 &turn_id,
                 resume_decision.use_structured_handoff,
@@ -9822,10 +9880,16 @@ pub fn spawn_session_turn_with_provenance(
                         }
                     };
                 if reseed_quote_ready {
-                    let (reseed_handoff, reseed_floor) =
-                        resolve_handoff_context_for_session(&db, &reseed_session, &turn_id, true)
-                            .await
-                            .unwrap_or((None, 0));
+                    let (reseed_handoff, reseed_floor) = resolve_handoff_context_for_session(
+                        &db,
+                        &state,
+                        &data_dir,
+                        &reseed_session,
+                        &turn_id,
+                        true,
+                    )
+                    .await
+                    .unwrap_or((None, 0));
                     handoff_context = reseed_handoff;
                     anchor_seen_turn_ids = vec![turn_id.clone()];
                     anchor_floor_position = reseed_floor;
@@ -10655,6 +10719,7 @@ pub fn spawn_session_turn_with_provenance(
                         )
                         .await;
                     } else {
+                        let reply_preview: String = output.parsed.text.chars().take(512).collect();
                         let (committed, identity_matches) = complete_turn_and_notify(
                             &db,
                             &realtime,
@@ -10666,6 +10731,27 @@ pub fn spawn_session_turn_with_provenance(
                         )
                         .await;
                         if committed && identity_matches {
+                            let utility_settings = read_settings_json(&data_dir);
+                            crate::utility_model::spawn_post_turn_utility_jobs(
+                                crate::automation_engine::AutomationRuntime {
+                                    db: Arc::clone(&db),
+                                    state: Arc::clone(&state),
+                                    realtime: Arc::clone(&realtime),
+                                    data_dir: data_dir.clone(),
+                                },
+                                &session,
+                                &turn_id,
+                                &reply_preview,
+                                utility_settings,
+                            );
+                            crate::session_pr_feedback::spawn_post_turn_pr_ownership_reconcile(
+                                Arc::clone(&db),
+                                Arc::clone(&state),
+                                data_dir.clone(),
+                                session.id.clone(),
+                                session.project_id.clone(),
+                                session.worktree_path.clone(),
+                            );
                             crate::routes_batch3::derived_sessions::capture_git_checkpoint_for_turn(
                             &db,
                             &realtime,
@@ -11297,10 +11383,7 @@ fn is_transient_retryable_turn_error(err: &CliTurnError) -> bool {
 const PUBLIC_PROJECT_ID_LOOKUP_TIMEOUT: Duration = Duration::from_millis(500);
 
 const fn provider_supports_live_tool_approval(provider: SupportedProvider) -> bool {
-    match provider {
-        SupportedProvider::Claude | SupportedProvider::Agy => true,
-        SupportedProvider::Codex => false,
-    }
+    provider.descriptor().capabilities.live_tool_approval
 }
 
 const fn is_live_tool_approval_enabled(
@@ -11667,10 +11750,16 @@ async fn execute_session_failover_attempt(
             quote_block,
         );
     }
-    let (handoff_context, handoff_floor_position) =
-        resolve_handoff_context_for_session(ctx.db, &attempt_session, ctx.turn_id, failover_reseed)
-            .await
-            .unwrap_or((None, 0));
+    let (handoff_context, handoff_floor_position) = resolve_handoff_context_for_session(
+        ctx.db,
+        ctx.state,
+        ctx.data_dir,
+        &attempt_session,
+        ctx.turn_id,
+        failover_reseed,
+    )
+    .await
+    .unwrap_or((None, 0));
     let runtime_account_env = AccountRuntimeEnv {
         env: account_env,
         env_remove: account_env_remove,
@@ -17914,6 +18003,152 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             ),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn structured_reseed_uses_async_utility_handoff_summary_and_falls_back() {
+        struct FixedExec(&'static str);
+        impl crate::utility_model::UtilityModelExecutor for FixedExec {
+            fn execute<'a>(
+                &'a self,
+                _provider: &'a str,
+                _model: Option<&'a str>,
+                _request: &'a crate::utility_model::UtilityModelRequest,
+            ) -> crate::utility_model::UtilityModelFuture<'a> {
+                let text = self.0.to_string();
+                Box::pin(async move { Ok(text) })
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("af-reseed-util-{}-{nanos}", std::process::id()));
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).expect("mkdir data");
+        std::fs::write(
+            data_dir.join("settings.json"),
+            serde_json::to_string(&json!({
+                "providers": { "allowlist": [{ "provider": "claude", "model": "haiku-4.5" }] },
+                "utilityModel": {
+                    "provider": "claude",
+                    "model": "haiku-4.5",
+                    "jobs": { "handoffSummaries": true }
+                }
+            }))
+            .expect("settings"),
+        )
+        .expect("write settings");
+        let db =
+            super::Arc::new(super::DeskDb::open(&data_dir.join("desk.db"), None).expect("open db"));
+        let (sess, _) = db
+            .create_session(
+                &json!({
+                    "title": "Reseed test",
+                    "provider": "claude",
+                    "startedBy": { "kind": "user" }
+                }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("create session");
+        let mut prior_turn_id = String::new();
+        for idx in 0..8 {
+            let t = db
+                .append_session_turn_with_model(
+                    &sess.id,
+                    "message",
+                    &json!({ "text": format!("prior message {idx} {}", "detail ".repeat(40)), "clientMessageId": format!("cm-{idx}") }),
+                    None,
+                    &af_desk_db::write_sessions::TurnEffortPatch::default(),
+                    af_desk_db::write_sessions::TurnOrigin::Host,
+                )
+                .expect("append turn");
+            let tid = t["turnId"].as_str().expect("turnId").to_string();
+            db.with_write_tx(|tx| {
+                tx.execute(
+                    "UPDATE turns SET status = 'completed' WHERE session_id = ?1 AND id = ?2",
+                    [sess.id.as_str(), tid.as_str()],
+                )?;
+                Ok(())
+            })
+            .expect("complete turn");
+            prior_turn_id = tid;
+        }
+        let next_turn = db
+            .append_session_turn_with_model(
+                &sess.id,
+                "message",
+                &json!({ "text": "next turn", "clientMessageId": "cm-next" }),
+                None,
+                &af_desk_db::write_sessions::TurnEffortPatch::default(),
+                af_desk_db::write_sessions::TurnOrigin::Host,
+            )
+            .expect("next turn");
+        let next_tid = next_turn["turnId"].as_str().expect("turnId");
+        let _ = prior_turn_id;
+
+        let state = super::Arc::new(super::Batch3State::default());
+        *state.test_utility_executor.lock().expect("lock") =
+            Some(super::Arc::new(FixedExec("UTILITY_RESEED_SUMMARY_OK")));
+        let (ctx_enabled, _) = super::resolve_handoff_context_for_session(
+            &db, &state, &data_dir, &sess, next_tid, true,
+        )
+        .await
+        .expect("reseed enabled");
+        let text_enabled = ctx_enabled.expect("non-empty reseed context");
+        assert!(
+            text_enabled.contains("UTILITY_RESEED_SUMMARY_OK"),
+            "expected utility summary in {text_enabled}"
+        );
+
+        std::fs::write(
+            data_dir.join("settings.json"),
+            serde_json::to_string(&json!({
+                "utilityModel": {
+                    "provider": "claude",
+                    "model": "haiku-4.5",
+                    "jobs": { "handoffSummaries": false }
+                }
+            }))
+            .expect("settings"),
+        )
+        .expect("write disabled settings");
+        let (ctx_disabled, _) = super::resolve_handoff_context_for_session(
+            &db, &state, &data_dir, &sess, next_tid, true,
+        )
+        .await
+        .expect("reseed disabled");
+        let text_disabled = ctx_disabled.expect("non-empty fallback context");
+        assert!(
+            !text_disabled.contains("UTILITY_RESEED_SUMMARY_OK"),
+            "disabled job must fall back: {text_disabled}"
+        );
+        assert!(
+            text_disabled.contains("[Conversation Summary]"),
+            "fallback must keep summary block: {text_disabled}"
+        );
+        std::fs::write(
+            data_dir.join("settings.json"),
+            json!({ "utilityModel": { "provider": "auto" } }).to_string(),
+        )
+        .expect("write auto settings");
+        let (ctx_auto, _) = super::resolve_handoff_context_for_session(
+            &db, &state, &data_dir, &sess, next_tid, true,
+        )
+        .await
+        .expect("reseed auto");
+        let summary_chars = text_disabled
+            .split("\n\n[")
+            .next()
+            .map(|block| block.chars().count())
+            .unwrap_or(0);
+        assert!(
+            summary_chars > 512,
+            "the fixture must be longer than one utility answer: {summary_chars}"
+        );
+        assert_eq!(ctx_auto, Some(text_disabled));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -366,6 +366,11 @@ impl ServerState {
             self.shutdown_tx.subscribe(),
         );
         supervisor.set_attach_supervisor(self.af_attach.clone());
+        supervisor.set_utility_executor(Some(crate::utility_model::make_utility_executor(
+            Arc::clone(db),
+            Arc::clone(&self.batch3_state),
+            dir.clone(),
+        )));
         supervisor.spawn();
         self.batch3_state
             .set_factory_supervisor(Some(Arc::clone(&supervisor)));
@@ -448,6 +453,12 @@ impl ServerState {
         let (db, data_dir) = match config.data_dir.as_ref() {
             Some(dir) => {
                 let db_path = dir.join("agentflow.db");
+                if db_path.is_file() {
+                    af_desk_db::migrate::refuse_unknown_migrations(
+                        &db_path,
+                        config.migrations_dir.as_deref(),
+                    )?;
+                }
                 if config.host_mode == HostMode::Normal
                     && config.legacy_upstream.is_none()
                     && db_path.is_file()
@@ -478,6 +489,9 @@ impl ServerState {
                 }
                 let migrations_dir = config.migrations_dir.clone();
                 let mut opened = DeskDb::open(&db_path, migrations_dir.as_deref())?;
+                opened.set_protected_login_dirs(
+                    crate::policy_shadow::collect_protected_login_dirs_with_home,
+                );
                 if config.legacy_upstream.is_none() {
                     opened.start_personal_drafts();
                     opened.recover_pm_swarm_slices_on_restart()?;
@@ -489,6 +503,7 @@ impl ServerState {
                     let _ =
                         crate::room_runner::reconcile_all_unknown_room_queue_launches(&opened, dir);
                     let _ = opened.reconcile_orphaned_bot_routine_runs_on_boot()?;
+                    let _ = af_desk_db::AutomationGuardAdmissionStore::reconcile_orphaned_automation_runs_on_boot(&opened)?;
                     let _ = af_desk_db::DirectApiCallLedger::reconcile_direct_api_calls_on_boot(
                         &opened,
                     )?;
@@ -964,6 +979,18 @@ impl ServerState {
                         shutdown_tx.subscribe(),
                     );
                 }
+                if config.host_mode == HostMode::Normal
+                    && config.legacy_upstream.is_none()
+                    && std::env::var("AFDESK_DISABLE_PR_FEEDBACK_POLL").as_deref() != Ok("1")
+                {
+                    crate::session_pr_feedback::spawn_session_pr_feedback_poller(
+                        Arc::clone(sched_db),
+                        Arc::clone(&batch3_state),
+                        Arc::clone(&batch4_state),
+                        dir.clone(),
+                        shutdown_tx.subscribe(),
+                    );
+                }
             }
             if config.host_mode == HostMode::Normal
                 && let Some(fleet_db) = &db
@@ -1044,7 +1071,10 @@ impl ServerState {
         } else {
             None
         };
-        let af_cli_probe = Arc::new(AfCliCapabilityProbe::new(data_dir.clone()));
+        let af_cli_probe = Arc::new(
+            AfCliCapabilityProbe::new(data_dir.clone())
+                .with_publish_isolation(publish_credential.is_some()),
+        );
         Ok(Self {
             config,
             auth,
@@ -1599,6 +1629,49 @@ impl RunningServer {
             .test_provider_exec_env
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = env;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_utility_model_outcome(
+        &self,
+        outcome: Option<Result<String, &'static str>>,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        struct TestUtilityExec {
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            outcome: Result<String, &'static str>,
+        }
+        impl crate::utility_model::UtilityModelExecutor for TestUtilityExec {
+            fn execute<'a>(
+                &'a self,
+                _provider: &'a str,
+                _model: Option<&'a str>,
+                _request: &'a crate::utility_model::UtilityModelRequest,
+            ) -> crate::utility_model::UtilityModelFuture<'a> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let res = match &self.outcome {
+                    Ok(text) => Ok(text.clone()),
+                    Err("timeout") => Err(crate::utility_model::UtilityModelError::Timeout),
+                    Err(code) => Err(crate::utility_model::UtilityModelError::Failed(
+                        (*code).to_string(),
+                    )),
+                };
+                Box::pin(async move { res })
+            }
+        }
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let exec = outcome.map(|o| {
+            Arc::new(TestUtilityExec {
+                calls: Arc::clone(&calls),
+                outcome: o,
+            }) as Arc<dyn crate::utility_model::UtilityModelExecutor>
+        });
+        *self
+            .state
+            .batch3_state
+            .test_utility_executor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = exec;
+        calls
     }
 
     #[cfg(any(test, feature = "test-support"))]

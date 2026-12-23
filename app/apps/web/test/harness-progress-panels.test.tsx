@@ -407,4 +407,83 @@ describe("HarnessProgressPanel & QaEvidencePanel", () => {
     expect(screen.queryByTestId("qa-evidence-card-qa-android-1")).toBeNull();
     expect(screen.getByTestId("qa-evidence-card-qa-static-1")).toBeTruthy();
   });
+
+  it("never styles or labels an observation as an approval", () => {
+    render(<QaEvidencePanel records={makeQaRecords()} />);
+
+    const verdict = screen.getByTestId("qa-verdict-qa-android-1");
+    expect(verdict.textContent).toBe("관찰 기록됨 · 승인 아님");
+    expect(screen.getByText("반출 허용으로 제출됨")).toBeTruthy();
+    expect(screen.getByTestId("qa-evidence-panel").innerHTML).not.toContain("status-done");
+  });
+
+  it("shows the manual check target apart from the submitted build", () => {
+    const [base] = makeQaRecords();
+    if (!base) throw new Error("missing sample record");
+    const manual = (
+      evidenceId: string,
+      targetBuildSha: string | null,
+      targetBuildArtifactSha256: string | null,
+    ): QaEvidenceRecord => ({
+      ...base,
+      evidenceId,
+      layer: "manual_verification",
+      device: null,
+      artifacts: [],
+      manualVerification: {
+        checkKind: "in_app_account_deletion",
+        checkedAt: TS,
+        targetBuildSha,
+        targetBuildArtifactSha256,
+        declarationVersion: null,
+        deviceAlias: null,
+        webUrl: null,
+        verifiedByHuman: true,
+        summary: "Checked another build",
+      },
+    });
+    render(
+      <QaEvidencePanel
+        records={[
+          ...makeQaRecords(),
+          manual("qa-manual-1", "c".repeat(40), null),
+          manual("qa-manual-2", null, "d".repeat(64)),
+        ]}
+      />,
+    );
+
+    expect(screen.getByTestId("qa-evidence-card-qa-manual-1").textContent).toContain(
+      `제출된 소스 커밋: ${SHA40.slice(0, 12)}`,
+    );
+    const first = screen.getByTestId("qa-manual-target-qa-manual-1");
+    expect(first.textContent).toContain(`커밋 ${"c".repeat(12)} · 산출물 없음`);
+    expect(first.textContent).toContain("제출 빌드가 확인됐다는 뜻이 아닙니다");
+    expect(screen.getByTestId("qa-manual-target-qa-manual-2").textContent).toContain(
+      `커밋 없음 · 산출물 ${"d".repeat(12)}`,
+    );
+    expect(screen.queryByTestId("qa-manual-target-qa-android-1")).toBeNull();
+  });
+
+  it("separates an empty layer from an empty list and says when older rows are cut off", () => {
+    const view = render(<QaEvidencePanel records={makeQaRecords()} />);
+    fireEvent.click(screen.getByTestId("qa-layer-filter-store_decision"));
+    expect(screen.getByText("이 계층에 등록된 자료가 없습니다.")).toBeTruthy();
+    expect(screen.queryByTestId("qa-evidence-limit-notice")).toBeNull();
+    view.unmount();
+
+    const [base] = makeQaRecords();
+    if (!base) throw new Error("missing sample record");
+    const records = Array.from({ length: 500 }, (_, index) => ({
+      ...base,
+      evidenceId: `qa-many-${index}`,
+      artifacts: [],
+    }));
+    const below = render(<QaEvidencePanel records={records.slice(1)} />);
+    expect(screen.queryByTestId("qa-evidence-limit-notice")).toBeNull();
+    below.unmount();
+    render(<QaEvidencePanel records={records} />);
+    expect(screen.getByTestId("qa-evidence-limit-notice").textContent).toContain(
+      "더 오래된 자료는 이 목록에 없습니다",
+    );
+  });
 });

@@ -912,6 +912,13 @@ fn contains_sensitive_pattern(raw: &str) -> bool {
     HARD_DENY_SENSITIVE_PATTERNS
         .iter()
         .any(|pat| lower.contains(pat))
+        || crate::providers::registered_descriptors().any(|descriptor| {
+            let login_files = descriptor.login_store.map_or(&[][..], |spec| spec.files);
+            descriptor
+                .credential_files()
+                .chain(login_files.iter().map(|file| (*file).to_string()))
+                .any(|file| lower.contains(&file.to_ascii_lowercase()))
+        })
 }
 
 fn path_has_parent_traversal(raw: &str) -> bool {
@@ -1861,6 +1868,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hard_deny_blocks_every_provider_credential_file_only() {
+        let mut denied = 0;
+        for descriptor in crate::providers::registered_descriptors() {
+            for file in descriptor.credential_files() {
+                for input in [
+                    json!({"file_path": format!("/home/dev/{file}")}),
+                    json!({"command": format!("cat ~/{file}")}),
+                ] {
+                    assert!(
+                        check_tool_hard_deny("Bash", &input, None).is_some(),
+                        "{input}"
+                    );
+                }
+                denied += 1;
+            }
+            for dir in descriptor.settings_dirs() {
+                let input = json!({"command": format!("ls ~/{dir}/skills")});
+                assert!(
+                    check_tool_hard_deny("Bash", &input, None).is_none(),
+                    "{input}"
+                );
+            }
+        }
+        assert_ne!(denied, 0);
+        let isolated = json!({"command": "cat /data/agy-gated/account-1/review/oauth_creds.json"});
+        assert!(check_tool_hard_deny("Bash", &isolated, None).is_some());
+    }
+
+    #[test]
     fn hard_deny_blocks_sensitive_paths_and_traversal_before_ask() {
         assert!(
             check_tool_hard_deny("Read", &json!({"file_path": "~/.ssh/id_rsa"}), None).is_some()
@@ -2186,7 +2222,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_user_question_waiter_drop_by_turn_expiry_attributes_cancelled_not_user_denied() {
+    async fn request_user_question_waiter_drop_by_turn_expiry_attributes_cancelled_not_user_denied()
+    {
         let db = Arc::new(
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
                 .expect("open memory db"),
