@@ -120,6 +120,21 @@ class CompletionCheckMapperTest {
     }
 
     @Test
+    fun anUnknownOriginBreaksNothingAndKeepsTheMessage() {
+        for (origin in listOf("\"a_new_origin\"", "\"\"", "null", "7", "true", "{}", "[]")) {
+            val message = """{"id":"u-2","kind":"user_message","status":"completed",
+                "input":{"text":"이어서 해 줘","attachments":[],"origin":$origin}}"""
+            val loaded = detail(listOf(row(1, "t-2", message), row(2, "t-2", answer("a-2", "했어요"))))
+            assertEquals(origin, listOf("u-2", "a-2"), loaded.messages.map { it.messageId })
+            assertTrue(origin, loaded.automaticReturns.isEmpty())
+
+            val automatic = detail(listOf(row(1, "t-2", message)), listOf(turn("t-2", "completion_check")))
+            assertTrue(origin, automatic.messages.isEmpty())
+            assertEquals(origin, listOf("u-2"), automatic.automaticReturns.map { it.id })
+        }
+    }
+
+    @Test
     fun theSameIdReplacesTheEarlierValue() {
         val detail = detail(listOf(row(1, "t-1", check("check_running")), row(2, "t-1", check("retry_running"))))
         assertEquals(listOf("retry_running"), detail.completionChecks.map { it.state })
