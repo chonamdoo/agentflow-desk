@@ -200,6 +200,7 @@ mod tests {
         let public = IpAddr::V4(Ipv4Addr::new(93, 184, 215, 14));
         let private = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
         assert_eq!(public_ip(&[public]), Ok(public));
+        assert!(public_ip(&[public, private]).is_err());
         let lookups = Cell::new(0);
         for found in [vec![private], vec![public, private], Vec::new()] {
             let answer = check("https://shop.example.com/health", |name, port| {
