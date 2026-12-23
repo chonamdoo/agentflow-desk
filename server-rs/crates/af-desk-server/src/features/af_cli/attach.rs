@@ -31,6 +31,7 @@ use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, AfSupervisedSpawn, desk_host_id, invoke_af_with_options,
     resolve_locked_provider_executable_for_cwd, scope_exec_argv, spawn_af_supervised,
 };
+use crate::features::af_cli::conflict_inbox::{ConflictInbox, spawn_conflict_watch};
 use crate::features::af_cli::queue_start::{QueueRound, QueueStarter};
 use crate::orchestration::fleet_runtime::OrchestrationRuntime;
 use crate::providers::{
@@ -237,6 +238,7 @@ struct AttachInner {
     pending_wake_cwd: Option<PathBuf>,
     pending_wake_host_id: Option<String>,
     loop_handle: Option<JoinHandle<()>>,
+    conflict_watch_handle: Option<JoinHandle<()>>,
 }
 
 struct StderrTailBuffer {
@@ -865,6 +867,7 @@ pub struct AfAttachSupervisor {
     config: AfAttachConfig,
     limits: Mutex<AttachLimits>,
     changes: watch::Sender<u64>,
+    conflicts: Arc<ConflictInbox>,
     wake: Arc<Notify>,
     tick_lock: tokio::sync::Mutex<()>,
     queue: QueueStarter,
@@ -919,6 +922,7 @@ impl AfAttachSupervisor {
             local_stop_tx,
             config,
             limits,
+            conflicts: Arc::new(ConflictInbox::new(changes.clone())),
             changes,
             wake: Arc::new(Notify::new()),
             tick_lock: tokio::sync::Mutex::new(()),
@@ -1256,7 +1260,18 @@ impl AfAttachSupervisor {
         out
     }
 
+    pub fn conflicts(&self) -> &ConflictInbox {
+        &self.conflicts
+    }
+
     pub fn spawn_loop(self: &Arc<Self>) {
+        let conflict_watch = spawn_conflict_watch(
+            Arc::clone(&self.conflicts),
+            self.home_dir.clone(),
+            self.host_mode.clone(),
+            self.shutdown_rx.clone(),
+            self.local_stop_tx.subscribe(),
+        );
         let supervisor = Arc::clone(self);
         let mut shutdown_rx = self.shutdown_rx.clone();
         let mut local_stop_rx = self.local_stop_tx.subscribe();
@@ -1291,6 +1306,7 @@ impl AfAttachSupervisor {
         });
         if let Ok(mut guard) = self.inner.lock() {
             guard.loop_handle = Some(handle);
+            guard.conflict_watch_handle = Some(conflict_watch);
         }
     }
 
@@ -1973,12 +1989,12 @@ impl AfAttachSupervisor {
             watchers.push(entry.watcher);
         }
 
-        let loop_handle = self
+        let (loop_handle, conflict_watch_handle) = self
             .inner
             .lock()
-            .ok()
-            .and_then(|mut guard| guard.loop_handle.take());
-        if let Some(handle) = loop_handle {
+            .map(|mut guard| (guard.loop_handle.take(), guard.conflict_watch_handle.take()))
+            .unwrap_or_default();
+        for handle in [loop_handle, conflict_watch_handle].into_iter().flatten() {
             let _ = tokio::time::timeout_at(deadline, handle).await;
         }
 
