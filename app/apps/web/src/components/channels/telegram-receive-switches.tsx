@@ -7,6 +7,7 @@ import {
   configureChannelConnector,
   type ExternalConnectorStatus,
   MESSENGER_PROVIDER_LABELS,
+  type MessengerAdapterStatus,
 } from "./channels-api";
 
 type SwitchableConnector = ExternalConnectorStatus & { readonly autoReceive: boolean };
@@ -19,11 +20,23 @@ function hasReceiveSwitch(connector: ExternalConnectorStatus): connector is Swit
   );
 }
 
+function receiveBadge(autoReceive: boolean, pollingActive: boolean | undefined) {
+  if (!autoReceive) {
+    return { tone: "idle", icon: "idle", label: "channels.receive.off" } as const;
+  }
+  if (pollingActive === undefined) return null;
+  return pollingActive
+    ? ({ tone: "done", icon: "check", label: "channels.receive.on" } as const)
+    : ({ tone: "idle", icon: "queued", label: "channels.receive.notYet" } as const);
+}
+
 export function TelegramReceiveSwitches({
   connectors,
+  adapters,
   onReload,
 }: {
   readonly connectors: readonly ExternalConnectorStatus[];
+  readonly adapters: readonly MessengerAdapterStatus[];
   readonly onReload: () => Promise<void>;
 }) {
   const { t } = useI18n();
@@ -55,6 +68,10 @@ export function TelegramReceiveSwitches({
         const name = rows.length > 1 ? connector.label : channel;
         const shared = rows.filter((other) => other.label === connector.label).length > 1;
         const detail = connector.accountLabel || (shared ? connector.id : null);
+        const badge = receiveBadge(
+          connector.autoReceive,
+          adapters.find((adapter) => adapter.connectorId === connector.id)?.pollingActive,
+        );
         return (
           <div
             key={connector.id}
@@ -65,12 +82,11 @@ export function TelegramReceiveSwitches({
               <h2 className="t-ui min-w-0 font-semibold text-fg [overflow-wrap:anywhere]">
                 {name}
               </h2>
-              <Badge
-                tone={connector.autoReceive ? "done" : "idle"}
-                icon={connector.autoReceive ? "check" : "idle"}
-              >
-                {t(connector.autoReceive ? "channels.receive.on" : "channels.receive.off")}
-              </Badge>
+              {badge ? (
+                <Badge tone={badge.tone} icon={badge.icon}>
+                  {t(badge.label)}
+                </Badge>
+              ) : null}
               {rows.length > 1 && detail ? (
                 <span className="t-2xs min-w-0 text-fg3 [overflow-wrap:anywhere]">{detail}</span>
               ) : null}

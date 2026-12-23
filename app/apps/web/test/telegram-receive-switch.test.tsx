@@ -1,6 +1,9 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ExternalConnectorStatus } from "@/components/channels/channels-api";
+import type {
+  ExternalConnectorStatus,
+  MessengerAdapterStatus,
+} from "@/components/channels/channels-api";
 import { ChannelsPage } from "@/routes/channels";
 import { renderWithClient } from "./utils";
 
@@ -29,6 +32,26 @@ function connector(
   };
 }
 
+function adapter(connectorId: string, pollingActive: boolean): MessengerAdapterStatus {
+  return {
+    provider: "telegram",
+    connectorId,
+    configured: true,
+    enabled: true,
+    mode: "polling",
+    webhookPath: "/api/channels/connectors/telegram/webhook",
+    signatureAlgorithm: "hmac-sha256",
+    signatureHeader: "x-agentflow-signature",
+    signatureVerified: false,
+    hasCredentials: true,
+    credentialFingerprint: "sha256:99887766",
+    lastInboundAt: null,
+    lastOutboundAt: null,
+    lastError: null,
+    pollingActive,
+  };
+}
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -43,7 +66,13 @@ interface PutCall {
 
 function serve(
   initial: ExternalConnectorStatus[],
-  refusal?: { readonly status: number; readonly code: string; readonly message: string },
+  {
+    refusal,
+    polling,
+  }: {
+    readonly refusal?: { readonly status: number; readonly code: string; readonly message: string };
+    readonly polling?: boolean;
+  } = {},
 ) {
   let connectors = initial;
   const puts: PutCall[] = [];
@@ -68,7 +97,13 @@ function serve(
         return jsonResponse({ connector: {} });
       }
       if (url.endsWith("/api/channels/connectors")) {
-        return jsonResponse({ connectors: [], recentEvents: [] });
+        const reported = connectors.find((item) => item.kind === "telegram");
+        return jsonResponse({
+          connectors: reported
+            ? [adapter(reported.id, polling ?? reported.autoReceive === true)]
+            : [],
+          recentEvents: [],
+        });
       }
       if (url.endsWith("/api/channels/pairings")) {
         return jsonResponse({ pairings: [], pending: [] });
@@ -128,9 +163,29 @@ describe("Telegram receive switch", () => {
 
     fireEvent.click(toggle);
 
-    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+    await waitFor(() => expect(view.getByText("Receiving")).toBeTruthy());
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
     expect(puts[0]?.body).toEqual({ connectorId: "tg-main", config: { autoReceive: true } });
     expect(view.queryByText("It's off. Only what the bot sends goes out.")).toBeNull();
+  });
+
+  it("does not say receiving while the server says it is not polling", async () => {
+    serve([connector("tg-main")], { polling: false });
+    renderPage();
+    const view = await row("tg-main");
+    expect(view.getByRole("switch").getAttribute("aria-checked")).toBe("true");
+    expect(view.getByText("Not receiving yet")).toBeTruthy();
+    expect(view.queryByText("Receiving")).toBeNull();
+  });
+
+  it("claims no state for a connection the server does not report polling for", async () => {
+    serve([connector("tg-team"), connector("tg-home")]);
+    renderPage();
+    expect((await row("tg-team")).getByText("Receiving")).toBeTruthy();
+    const home = await row("tg-home");
+    expect(home.getByRole("switch").getAttribute("aria-checked")).toBe("true");
+    expect(home.queryByText("Receiving")).toBeNull();
+    expect(home.queryByText("Not receiving yet")).toBeNull();
   });
 
   it("gives each connection its own row and changes only the one that was pressed", async () => {
@@ -162,9 +217,9 @@ describe("Telegram receive switch", () => {
   it("shows no switch when the server sends null or nothing", async () => {
     const absent = connector("tg-old");
     delete (absent as { autoReceive?: boolean | null }).autoReceive;
-    serve([absent, connector("sl", { kind: "slack", autoReceive: null })]);
+    serve([absent, connector("gm", { kind: "gmail", autoReceive: null })]);
     renderPage();
-    await screen.findByTestId("unified-disconnect-btn-slack");
+    await screen.findByTestId("unified-disconnect-btn-gmail");
     expect(screen.queryByTestId("telegram-receive-section")).toBeNull();
     expect(screen.queryByRole("switch")).toBeNull();
   });
@@ -183,7 +238,7 @@ describe("Telegram receive switch", () => {
     { status: 409, code: "estop_active", message: "Global E-Stop is active" },
     { status: 400, code: "invalid_auto_receive", message: "config.autoReceive must be a boolean" },
   ])("says why a $status refusal failed and keeps the switch as it was", async (refusal) => {
-    const { puts } = serve([connector("tg-main")], refusal);
+    const { puts } = serve([connector("tg-main")], { refusal });
     renderPage();
     const view = await row("tg-main");
 
