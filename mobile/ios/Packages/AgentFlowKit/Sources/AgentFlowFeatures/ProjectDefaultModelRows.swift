@@ -2,6 +2,44 @@ import AgentFlowData
 import AgentFlowDesignSystem
 import SwiftUI
 
+struct ProjectDefaultModelSource: Equatable {
+    let request: WorkspaceRequest
+    let projectID: String
+    let conversation: String?
+}
+
+struct ProjectDefaultModelForm {
+    private var source: ProjectDefaultModelSource?
+    private(set) var catalog: ProjectModelCatalog?
+    private(set) var loading = true
+    var choice: ProjectModelCatalog.Choice?
+    var effort: String?
+    var reset = false
+
+    mutating func begin(_ next: ProjectDefaultModelSource) {
+        if let source, source.request != next.request || source.projectID != next.projectID {
+            catalog = nil
+            choice = nil
+            effort = nil
+            reset = false
+        }
+        source = next
+        loading = true
+    }
+
+    mutating func finish(_ loaded: ProjectModelCatalog?, for request: ProjectDefaultModelSource) {
+        guard source == request else { return }
+        catalog = loaded
+        choice = loaded?.keeping(choice)
+        if choice == nil { effort = nil }
+        loading = false
+    }
+
+    func canSave(for current: ProjectDefaultModelSource) -> Bool {
+        source == current && (reset || (!loading && choice != nil))
+    }
+}
+
 struct ProjectDefaultModelRows: View {
     let catalog: ProjectModelCatalog?
     @Binding var choice: ProjectModelCatalog.Choice?

@@ -95,7 +95,7 @@ final class ProjectDefaultModelRealServerTests: XCTestCase {
 
             _ = try await profileStore.selectProfile(id: phones[0].id)
             let client = repo.workspace(for: phones[0])
-            let catalog = try await client.projectModelCatalog()
+            let catalog = try await client.projectModelCatalog(conversation: nil)
             let chosen = try XCTUnwrap(catalog.choices.first { $0.model == "claude-opus-4-6" }, "catalog: \(catalog)")
             XCTAssertFalse(catalog.gaps.isEmpty)
             XCTAssertFalse(catalog.gaps.contains { $0.id == chosen.provider })
@@ -113,7 +113,7 @@ final class ProjectDefaultModelRealServerTests: XCTestCase {
                 ["defaultProvider": "local-llm", "defaultModel": "qwen", "defaultEffort": NSNull()], token: server.token
             )
             XCTAssertEqual(patched, 200)
-            let unlisted = try await client.projectModelCatalog()
+            let unlisted = try await client.projectModelCatalog(conversation: nil)
             XCTAssertFalse(unlisted.choices.contains { $0.provider == "local-llm" })
             let kept = try await repo.fetchProjectsWithCapabilities().projects
             XCTAssertEqual(kept.first { $0.id == projectId }?.defaultModel, "qwen")

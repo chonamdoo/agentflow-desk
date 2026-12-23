@@ -8,6 +8,7 @@ struct ProjectOpenCountsRequest: Equatable {
     let projectID: String
     let hasRepository: Bool
     let active: Bool
+    var refresh = 0
 }
 
 struct ProjectOpenCountsState {
@@ -52,6 +53,7 @@ struct ProjectOpenCounts: View {
     let project: ProjectSummary
     let connection: ConnectionStore
     let openList: () -> Void
+    var refresh = 0
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var state = ProjectOpenCountsState()
@@ -61,7 +63,8 @@ struct ProjectOpenCounts: View {
             scope: DirectoryScope(connection.state),
             projectID: project.id,
             hasRepository: project.githubRepository != nil,
-            active: connection.state.health?.ok != false
+            active: connection.state.health?.ok != false,
+            refresh: refresh
         )
         let layout = typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(spacing: AgentFlowSpace.u3))
@@ -94,12 +97,16 @@ struct ProjectOpenCounts: View {
 
     private func card(_ kind: ProjectOpenKind, _ count: ProjectOpenCount) -> some View {
         let palette = AgentFlowPalette.resolved(for: scheme)
+        let age = count.age(now: Date())
         return Button(action: openList) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 Text(kind.title).font(AgentFlowFont.ui).foregroundStyle(palette.fg3)
                 Text(count.valueText).font(AgentFlowFont.display).foregroundStyle(palette.fg)
                 if let note = count.noteText {
                     Text(note).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                }
+                if let age {
+                    Text(age).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                 }
             }
             .multilineTextAlignment(.leading)
@@ -110,7 +117,7 @@ struct ProjectOpenCounts: View {
         }
         .buttonStyle(TactileCardButtonStyle())
         .accessibilityLabel(kind.title)
-        .accessibilityValue(count.spokenText)
+        .accessibilityValue([count.spokenText, age].compactMap { $0 }.joined(separator: ", "))
         .accessibilityHint("이슈 · PR 화면 열기")
         .accessibilityIdentifier("project-open-\(kind.rawValue)")
     }

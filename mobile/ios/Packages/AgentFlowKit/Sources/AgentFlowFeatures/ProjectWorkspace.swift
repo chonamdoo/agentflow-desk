@@ -38,6 +38,7 @@ struct ProjectWorkspace: View {
     var onAttachMaterialToHome: ((ProjectSummary, AttachedMaterialDraft) -> Void)? = nil
     let onNewSession: ((ProjectSummary) -> Void)?
     @Binding var page: ProjectPage
+    var refresh = 0
     @State private var action = WorkspaceAction()
     @State private var managing = false
     @State private var name = ""
@@ -55,7 +56,7 @@ struct ProjectWorkspace: View {
                 managing = false
             }
             if page == .overview {
-                ProjectOpenCounts(project: project, connection: connection, openList: { page = .tasks })
+                ProjectOpenCounts(project: project, connection: connection, openList: { page = .tasks }, refresh: refresh)
             }
             if page.tab == .overview {
                 Button {
@@ -431,12 +432,14 @@ private struct EnvironmentEditor: View {
     let project: ProjectSummary
     let store: ProjectsStore
     let connection: ConnectionStore
-    @State private var catalog: ProjectModelCatalog?
-    @State private var model: ProjectModelCatalog.Choice?
-    @State private var effort: String?
+    @State private var form = ProjectDefaultModelForm()
     @State private var action = WorkspaceAction()
-    @State private var loading = true
-    @State private var reset = false
+
+    private var source: ProjectDefaultModelSource {
+        ProjectDefaultModelSource(
+            request: WorkspaceRequest(connection.state), projectID: project.id, conversation: project.sessions.first?.id
+        )
+    }
 
     var body: some View {
         NavigationStack {
@@ -444,10 +447,10 @@ private struct EnvironmentEditor: View {
                 Section("새 세션 기본값") {
                     Text(project.name)
                     Text("현재: \(project.defaultProvider ?? "기본 제공자") · \(project.defaultModel ?? "기본 모델")")
-                    Toggle("작업 공간 기본값 사용", isOn: $reset)
-                    if !reset {
-                        if loading { ProgressView() }
-                        else { ProjectDefaultModelRows(catalog: catalog, choice: $model, effort: $effort) }
+                    Toggle("작업 공간 기본값 사용", isOn: $form.reset)
+                    if !form.reset {
+                        if form.loading { ProgressView() }
+                        else { ProjectDefaultModelRows(catalog: form.catalog, choice: $form.choice, effort: $form.effort) }
                     }
                 }
                 if let failure = action.failure { RefusalNoticeBanner(title: "환경 설정을 확인하세요", detail: failure) }
@@ -459,24 +462,25 @@ private struct EnvironmentEditor: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("저장") {
                         let id = project.id
-                        let choice = reset ? nil : model
-                        let change = WorkspaceClient.ProjectChange.defaults(provider: choice?.provider, model: choice?.model, effort: reset ? nil : effort)
+                        let choice = form.reset ? nil : form.choice
+                        let change = WorkspaceClient.ProjectChange.defaults(provider: choice?.provider, model: choice?.model, effort: form.reset ? nil : form.effort)
                         action.run(connection) { try await $0.update(id, change: change) } success: { store.send(.load); dismiss() }
-                    }.disabled(!connection.state.canEditWorkspace || action.busy || (!reset && model == nil))
+                    }.disabled(!connection.state.canEditWorkspace || action.busy || !form.canSave(for: source))
                 }
             }
             .interactiveDismissDisabled(action.busy)
-            .task(id: WorkspaceRequest(connection.state)) {
-                let request = WorkspaceRequest(connection.state)
-                defer { if request.accepts(connection) { loading = false } }
-                guard let client = connection.state.workspace else { return }
+            .task(id: source) {
+                let reading = source
+                form.begin(reading)
+                action.failure = nil
+                guard let client = connection.state.workspace else { return form.finish(nil, for: reading) }
                 do {
-                    let loaded = try await client.projectModelCatalog()
-                    guard request.accepts(connection) else { return }
-                    catalog = loaded
-                    model = loaded.keeping(model)
+                    let loaded = try await client.projectModelCatalog(conversation: reading.conversation)
+                    guard reading.request.accepts(connection) else { return }
+                    form.finish(loaded, for: reading)
                 } catch {
-                    guard request.accepts(connection, error: error) else { return }
+                    guard reading.request.accepts(connection, error: error) else { return }
+                    form.finish(nil, for: reading)
                     action.failure = (error as? DomainError)?.userFacingMessageKo ?? "모델을 불러올 수 없습니다."
                 }
             }
