@@ -93,6 +93,10 @@ public struct ProjectSessionView: View {
         workTaskBoard?.tasks.first { $0.sessionId == sessionId }
     }
 
+    private var resumeBlockedReason: String? {
+        WorkTaskList.resumeBlockedReason(sessionScope: sessionScope, estopActive: estopActive, hostMode: hostMode)
+    }
+
     private var workTasksKey: String {
         "\(workTasks?.contextKey ?? "-")|\(pmSessionId ?? "-")|\(openedSession != nil)|\(scenePhase == .active)"
     }
@@ -142,7 +146,7 @@ public struct ProjectSessionView: View {
                 if state.sessionId == sessionId, state.isUnavailable {
                     ConversationUnavailableNotice { store.send(.forceRefresh) }
                 } else if let workTasks, let workTaskBoard, let assignedTask {
-                    AssignedWorkTask(ui: workTasks, board: workTaskBoard, task: assignedTask, canWrite: canCompose,
+                    AssignedWorkTask(ui: workTasks, board: workTaskBoard, task: assignedTask, resumeBlockedReason: resumeBlockedReason,
                                      blockedReason: questionBlockedReason(state, isConnected: isConnected),
                                      onSettled: { store.send(.forceRefresh) }) {
                         questionCard($0, state: state, isConnected: isConnected, expires: false)
@@ -309,7 +313,7 @@ public struct ProjectSessionView: View {
             VStack(spacing: 0) {
                 if let workTasks, let workTaskBoard {
                     if workTaskBoard.isShown {
-                        WorkTasksStrip(ui: workTasks, board: workTaskBoard, currentSessionId: sessionId, canWrite: canCompose)
+                        WorkTasksStrip(ui: workTasks, board: workTaskBoard, currentSessionId: sessionId, resumeBlockedReason: resumeBlockedReason)
                     }
                 } else if let workTasks, let pmSessionId, workTasks.model.binding == workTasks.binding(pmSessionId: pmSessionId) {
                     WorkTasksUnavailable(model: workTasks.model)

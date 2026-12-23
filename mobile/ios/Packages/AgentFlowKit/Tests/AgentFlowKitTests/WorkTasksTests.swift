@@ -400,7 +400,7 @@ final class WorkTasksTests: XCTestCase {
         XCTAssertEqual(model.plans.map(\.batchId), ["b-1"])
         XCTAssertEqual(model.plans.first?.items.last?.note, "결과를 승인하면 완료 · 모집 문구 뒤에 시작")
         let screen = HostedScreen(
-            WorkTaskList(ui: ui, board: try XCTUnwrap(model.board), currentSessionId: "s-pm", canWrite: true, close: {}), width: 320
+            WorkTaskList(ui: ui, board: try XCTUnwrap(model.board), currentSessionId: "s-pm", resumeBlockedReason: nil, close: {}), width: 320
         )
         defer { screen.close() }
         XCTAssertFalse(screen.identifiers().contains("work-plan-goal-copy"))
@@ -418,7 +418,7 @@ final class WorkTasksTests: XCTestCase {
         model.bind(ui.binding(pmSessionId: "s-pm"), repository: ui.repository, viewing: "s-pm")
         await waitForScreen("계획 요청") { model.board != nil && desk.server.requests(plans).count == 1 }
         let screen = HostedScreen(
-            WorkTaskList(ui: ui, board: try XCTUnwrap(model.board), currentSessionId: "s-pm", canWrite: true, close: {}), width: 320
+            WorkTaskList(ui: ui, board: try XCTUnwrap(model.board), currentSessionId: "s-pm", resumeBlockedReason: nil, close: {}), width: 320
         )
         defer { screen.close() }
         XCTAssertTrue(screen.identifiers().contains("work-plan-title-t-1"))
@@ -482,19 +482,22 @@ final class WorkTasksTests: XCTestCase {
         let ui = ui(desk, model, openTask: { opened.append("\($0.id) \($1)") })
         model.bind(ui.binding(pmSessionId: "s-pm"), repository: ui.repository, viewing: "s-pm")
         await waitForScreen("목록") { model.board != nil }
-        func listScreen(canWrite: Bool) throws -> HostedScreen {
+        func listScreen(blocked: String?) throws -> HostedScreen {
             HostedScreen(
                 WorkTaskList(
-                    ui: ui, board: try XCTUnwrap(model.board), currentSessionId: "s-pm", canWrite: canWrite, close: { closed += 1 }
+                    ui: ui, board: try XCTUnwrap(model.board), currentSessionId: "s-pm", resumeBlockedReason: blocked, close: { closed += 1 }
                 ),
                 width: 320
             )
         }
-        let readonly = try listScreen(canWrite: false)
-        XCTAssertNil(readonly.element("work-task-resume-t-dev"))
+        let readonly = try listScreen(blocked: "보기 전용으로 연결된 기기에서는 이어서 할 수 없습니다.")
+        XCTAssertNotNil(readonly.element("work-task-resume-t-dev"))
+        XCTAssertNotNil(readonly.element("work-task-resume-t-dev-reason"))
+        XCTAssertFalse(readonly.press("work-task-resume-t-dev"))
+        XCTAssertTrue(desk.server.requests(resume).isEmpty)
         readonly.close()
 
-        let screen = try listScreen(canWrite: true)
+        let screen = try listScreen(blocked: nil)
         defer { screen.close() }
         XCTAssertTrue(screen.press("work-task-t-copy"))
         XCTAssertEqual(opened, ["t-copy s-copy"])
@@ -508,6 +511,17 @@ final class WorkTasksTests: XCTestCase {
         XCTAssertFalse(screen.press("work-task-resume-t-dev"))
         await waitForScreen("다시 시작한 작업") { model.board?.tasks[2].status == .running }
         XCTAssertEqual(desk.server.requests(resume).count, 1)
+    }
+
+    func testTheReasonForNotResumingMatchesItsCause() {
+        func reason(_ scope: MobileScope?, stopped: Bool = false, mode: HostMode? = nil) -> String? {
+            WorkTaskList.resumeBlockedReason(sessionScope: scope, estopActive: stopped, hostMode: mode)
+        }
+        XCTAssertNil(reason(.standard))
+        XCTAssertEqual(reason(.readonly), "보기 전용으로 연결된 기기에서는 이어서 할 수 없습니다.")
+        XCTAssertEqual(reason(.standard, stopped: true), "전체 정지 중에는 이어서 할 수 없습니다.")
+        XCTAssertEqual(reason(.standard, mode: .quarantine), "호스트 점검 중에는 이어서 할 수 없습니다.")
+        XCTAssertEqual(reason(.standard, mode: .adopting), "호스트 점검 중에는 이어서 할 수 없습니다.")
     }
 
     func testResumingATaskThatAlreadyEndedSaysSoAndReadsTheListAgain() async throws {
@@ -713,7 +727,7 @@ final class WorkTasksTests: XCTestCase {
         let ui = try XCTUnwrap(RootView(router: router, stores: stores).workTasks(projectId: "p", projectName: "독서 모임"))
         let list = HostedScreen(
             WorkTaskList(
-                ui: ui, board: try XCTUnwrap(stores.workTasks.board), currentSessionId: "s-pm", canWrite: true, close: {}
+                ui: ui, board: try XCTUnwrap(stores.workTasks.board), currentSessionId: "s-pm", resumeBlockedReason: nil, close: {}
             ),
             width: 320
         )

@@ -265,7 +265,7 @@ struct WorkTasksStrip: View {
     let ui: WorkTasksUi
     let board: WorkTaskBoard
     let currentSessionId: String
-    let canWrite: Bool
+    let resumeBlockedReason: String?
     @State private var isOpen = false
 
     var body: some View {
@@ -299,7 +299,8 @@ struct WorkTasksStrip: View {
             NavigationStack {
                 ScrollView {
                     WorkTaskList(
-                        ui: ui, board: board, currentSessionId: currentSessionId, canWrite: canWrite, close: { isOpen = false }
+                        ui: ui, board: board, currentSessionId: currentSessionId, resumeBlockedReason: resumeBlockedReason,
+                        close: { isOpen = false }
                     )
                     .padding(.horizontal, AgentFlowSpace.u4)
                     .padding(.vertical, AgentFlowSpace.u3)
@@ -326,9 +327,16 @@ struct WorkTaskList: View {
     let ui: WorkTasksUi
     let board: WorkTaskBoard
     let currentSessionId: String
-    let canWrite: Bool
+    let resumeBlockedReason: String?
     let close: () -> Void
     @State private var doneToggled = false
+
+    static func resumeBlockedReason(sessionScope: MobileScope?, estopActive: Bool, hostMode: HostMode?) -> String? {
+        if estopActive { return "전체 정지 중에는 이어서 할 수 없습니다." }
+        if hostMode == .quarantine || hostMode == .adopting { return "호스트 점검 중에는 이어서 할 수 없습니다." }
+        if sessionScope == .readonly { return "보기 전용으로 연결된 기기에서는 이어서 할 수 없습니다." }
+        return nil
+    }
 
     private var showsDone: Bool { board.active.isEmpty != doneToggled }
 
@@ -382,9 +390,10 @@ struct WorkTaskList: View {
                 open: task.sessionId.map { sessionId in { close(); ui.openTask(task, sessionId) } }
             )
             .accessibilityIdentifier("work-task-\(task.id)")
-            if task.canResume && canWrite {
-                WorkTaskResumeButton(model: ui.model, task: task)
-                    .accessibilityIdentifier("work-task-resume-\(task.id)")
+            if task.canResume {
+                WorkTaskResumeButton(
+                    model: ui.model, task: task, blockedReason: resumeBlockedReason, identifier: "work-task-resume-\(task.id)"
+                )
             }
         }
     }
@@ -393,11 +402,24 @@ struct WorkTaskList: View {
 private struct WorkTaskResumeButton: View {
     let model: WorkTasksModel
     let task: WorkTask
+    let blockedReason: String?
+    let identifier: String
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        Button(model.resumingTaskId == task.id ? "시작하는 중" : "이어서") { model.resume(task) }
-            .buttonStyle(SurfaceSecondaryButtonStyle())
-            .disabled(model.resumingTaskId != nil)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+            Button(model.resumingTaskId == task.id ? "시작하는 중" : "이어서") { model.resume(task) }
+                .buttonStyle(SurfaceSecondaryButtonStyle())
+                .disabled(model.resumingTaskId != nil || blockedReason != nil)
+                .accessibilityIdentifier(identifier)
+            if let blockedReason {
+                Text(blockedReason)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(AgentFlowPalette.resolved(for: colorScheme).fg2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("\(identifier)-reason")
+            }
+        }
     }
 }
 
@@ -457,7 +479,7 @@ struct AssignedWorkTask<Question: View>: View {
     let ui: WorkTasksUi
     let board: WorkTaskBoard
     let task: WorkTask
-    let canWrite: Bool
+    let resumeBlockedReason: String?
     let blockedReason: String?
     let onSettled: @MainActor () -> Void
     @ViewBuilder let question: (SessionUserQuestion) -> Question
@@ -485,9 +507,10 @@ struct AssignedWorkTask<Question: View>: View {
                 Text(task.note)
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg2)
-                if task.canResume && canWrite {
-                    WorkTaskResumeButton(model: ui.model, task: task)
-                        .accessibilityIdentifier("assigned-work-task-resume")
+                if task.canResume {
+                    WorkTaskResumeButton(
+                        model: ui.model, task: task, blockedReason: resumeBlockedReason, identifier: "assigned-work-task-resume"
+                    )
                 }
                 if let message = ui.model.errorMessage {
                     InlineNotice(title: "작업을 확인해 주세요", detail: message)
