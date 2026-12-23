@@ -596,7 +596,7 @@ fn press_and_release(
 }
 
 #[cfg(feature = "gallery-observe")]
-fn click_node(cx: &mut gpui::AsyncApp, window: AnyWindowHandle, id: &str) {
+pub(crate) fn click_node(cx: &mut gpui::AsyncApp, window: AnyWindowHandle, id: &str) {
     let position = visible_center(&observe_frame(cx, window), id);
     window
         .update(cx, |_, win, cx| {

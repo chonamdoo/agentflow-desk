@@ -1902,6 +1902,36 @@ pub(crate) fn render_toolbar_icon_button(
         ))
 }
 
+pub(crate) const LIMIT_SWITCH_REASON: &str = "구독 계정은 저절로 바꾸지 않아요. 한도가 차면 작업을 멈춰요. 이어서 하려면 계정이나 모델을 직접 골라 주세요.";
+
+pub(crate) fn render_limit_switch(
+    id: &'static str,
+    label: &'static str,
+    palette: &ThemePalette,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px(px(space::S2U))
+        .py(px(space::S0_5U))
+        .rounded(px(radius::SM))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .text_size(px(type_scale::XS2))
+        .text_color(rgb(palette.fg4))
+        .whitespace_nowrap()
+        .child(label)
+}
+
+pub(crate) fn render_limit_switch_reason(palette: &ThemePalette) -> Div {
+    div()
+        .w_full()
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .text_color(rgb(palette.fg3))
+        .child(LIMIT_SWITCH_REASON)
+}
+
 pub(crate) fn render_settings_detail_row(
     title: impl Into<SharedString>,
     hint: impl Into<SharedString>,
