@@ -126,19 +126,7 @@ export function isDirectApiHarness(harness: string): boolean {
   return DIRECT_API_HARNESSES.has(harness);
 }
 
-export const HarnessIdSchema = z.enum([
-  "claude-code",
-  "codex",
-  "agy",
-  "gemini",
-  "grok",
-  "ollama",
-  "lmstudio",
-  "acp",
-  "openai-compat",
-  "http-media",
-  ...DIRECT_API_HARNESS_IDS,
-]);
+export const HarnessIdSchema = z.string().regex(PROVIDER_ADAPTER_ID_RE);
 export type HarnessId = z.infer<typeof HarnessIdSchema>;
 
 export const ProviderAuthModeSchema = z.enum(["host_cli_login", "vault_ref", "none"]);
