@@ -1,6 +1,11 @@
-use af_desk_db::{AfRunUsageRow, AfTaskUsageRow, DbError, TokenCountsSummary, UsageBucket};
+use std::collections::HashMap;
+use std::path::Path;
+
+use af_desk_db::budget_periods::BudgetPeriods;
+use af_desk_db::settings::read_usage_settings_json;
+use af_desk_db::{AfRunUsageRow, AfTaskUsageRow, DbError, DeskDb, TokenCountsSummary, UsageBucket};
 use bytes::Bytes;
-use chrono::{Duration, FixedOffset, Utc};
+use chrono::{DateTime, Duration, FixedOffset, Utc};
 use http::StatusCode;
 use http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http_body_util::Full;
@@ -378,9 +383,18 @@ pub async fn handle(
             Err(err) => return Some(db_error_response(err, ctx)),
         };
         let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
+        let asked = q
+            .get("tzOffsetMinutes")
+            .is_some_and(|raw| !raw.trim().is_empty());
         let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            let mut report = db.usage_budgets_with_tz(Some(&data_dir), tz_offset)?;
+            let storage_ids = budget_storage_ids(db, &data_dir)?;
+            let mut report = if asked {
+                db.usage_budgets_with_tz(Some(&data_dir), tz_offset, &storage_ids)?
+            } else {
+                let periods = budget_periods_in(&data_dir, Utc::now())?;
+                db.usage_budgets_in(Some(&data_dir), &periods, &storage_ids)?
+            };
             if scope.is_restricted() {
                 let aliases = super::registry::Registry::aliases(db)?;
                 report.budgets.retain(|entry| {
@@ -661,6 +675,34 @@ fn af_task_bucket_json(row: &AfTaskUsageRow) -> Value {
             "cacheHitRate": row.cache_hit_rate,
         },
     })
+}
+
+pub(crate) fn budget_storage_ids(
+    db: &DeskDb,
+    data_dir: &Path,
+) -> Result<HashMap<String, String>, DbError> {
+    let settings = read_usage_settings_json(data_dir);
+    let names_a_project = settings["budgets"].as_array().is_some_and(|budgets| {
+        budgets.iter().any(|budget| {
+            budget["projectId"]
+                .as_str()
+                .is_some_and(|id| !id.trim().is_empty())
+        })
+    });
+    if !names_a_project {
+        return Ok(HashMap::new());
+    }
+    Ok(super::registry::Registry::aliases(db)?
+        .storage_ids()
+        .clone())
+}
+
+pub(crate) fn budget_periods_in(
+    data_dir: &Path,
+    now: DateTime<Utc>,
+) -> Result<BudgetPeriods, DbError> {
+    let settings = read_usage_settings_json(data_dir);
+    crate::schedule::budget_periods(settings.get("timezone").and_then(Value::as_str), now)
 }
 
 pub(crate) fn parse_tz_offset_query(
