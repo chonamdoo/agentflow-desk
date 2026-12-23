@@ -82,9 +82,13 @@ public struct PairingFlowView: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("닫기") {
+                    Button {
                         connection.send(.cancelPendingPairing)
                         onClose()
+                    } label: {
+                        Text("닫기")
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                 }
             }
@@ -385,7 +389,7 @@ public struct PairingFlowView: View {
                 detail: "이 환경에서는 보안 칩과 Face ID를 사용할 수 없습니다. 생체 인증 없이 연결을 완료할 수 있으며, 고위험 승인은 실제 기기나 데스크톱에서 확인해야 합니다."
             )
         }
-        if let error = state.errorMessage {
+        if let error = state.biometricRegistrationError {
             RefusalNoticeBanner(title: "권한 등록을 완료하지 못했습니다", detail: error)
         }
         permissionCard(

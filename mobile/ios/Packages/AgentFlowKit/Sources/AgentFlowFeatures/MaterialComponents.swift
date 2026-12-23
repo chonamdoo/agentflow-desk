@@ -10,6 +10,8 @@ struct AttachedMaterialBar: View {
     let onSwitchTarget: (() -> Void)?
     let onUnlink: () -> Void
 
+    static let deliveryLimitNotice = "자료 내용은 아직 모델에 전달되지 않습니다. 필요한 부분은 메시지에 적어 주세요."
+
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
@@ -31,6 +33,7 @@ struct AttachedMaterialBar: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
+                .padding(.vertical, AgentFlowSpace.u1_5)
                 Spacer(minLength: AgentFlowSpace.u1)
                 Button(action: onUnlink) {
                     Image(systemName: "xmark")
@@ -52,6 +55,12 @@ struct AttachedMaterialBar: View {
                     lineWidth: AgentFlowBorder.hairline
                 )
             )
+
+            Text(Self.deliveryLimitNotice)
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg2)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("attached-material-delivery-limit")
 
             if let refusal {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
