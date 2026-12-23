@@ -3670,18 +3670,17 @@ mod tests {
         for provider in providers {
             for kind in ["review", "side_chat", "fork", "handoff"] {
                 for saved in levels {
-                    let (chat, _) = db
-                        .create_session(
-                            &json!({
-                                "provider": provider,
-                                "role": "agent",
-                                "cwd": "/tmp",
-                                "autonomy": saved,
-                                "forkedFrom": { "sessionId": "source", "kind": kind },
-                            }),
-                            af_desk_db::UsageInitiatorKind::Unknown,
-                        )
-                        .expect("create session");
+                    let chat = create_stored_session(
+                        &db,
+                        &json!({
+                            "provider": provider,
+                            "role": "agent",
+                            "cwd": "/tmp",
+                            "autonomy": saved,
+                            "forkedFrom": { "sessionId": "source", "kind": kind },
+                        }),
+                    );
+                    assert_eq!(chat.provider, provider);
                     assert_eq!(chat.autonomy, saved);
                     for requested in levels {
                         assert_eq!(
