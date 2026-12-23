@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::providers::SupportedProvider;
 use af_desk_server::schedule::{
     RoutineSchedulerState, collect_due_routine_slots, evaluate_bot_routine_dry_run_at,
 };
@@ -821,4 +822,102 @@ async fn n03_r2_boot_reconcile_voids_approvals_trigger_pause_quiet_hours_deep_dr
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn routine_failure_notice_reaches_the_inbox_once_after_three_real_failures() {
+    for provider in SupportedProvider::ALL {
+        let root = temp_dir("failure-notice");
+        let fake_cli = root.join("fake-provider.sh");
+        write_fake_cli(
+            &fake_cli,
+            "#!/bin/sh\necho 'provider is broken' >&2\nexit 7\n",
+        );
+        let server = spawn_test_server(&root, Some(fake_cli)).await;
+        let port = server.port();
+        let (status, bot) = send_request(
+            port,
+            "POST",
+            "/api/bots",
+            Some(&json!({
+                "slug": "failure-notice-bot",
+                "displayName": "점검 봇",
+                "agentHarness": provider.id()
+            })),
+        )
+        .await;
+        assert!(status.is_success(), "{bot}");
+        let bot_id = bot
+            .pointer("/bot/botId")
+            .or_else(|| bot.get("botId"))
+            .and_then(Value::as_str)
+            .expect("botId")
+            .to_string();
+        let (status, routine) = send_request(
+            port,
+            "POST",
+            &format!("/api/bots/{bot_id}/routines"),
+            Some(&json!({
+                "routineId": "watch",
+                "title": "아침 점검",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "timezone": "UTC",
+                "paused": false,
+                "promptMd": "점검"
+            })),
+        )
+        .await;
+        assert!(status.is_success(), "{routine}");
+
+        for (finished, expected) in [(1, 0), (2, 0), (3, 1), (4, 1)] {
+            let (status, run) = send_request(
+                port,
+                "POST",
+                &format!("/api/bots/{bot_id}/routines/watch/run"),
+                Some(&json!({})),
+            )
+            .await;
+            assert!(status.is_success(), "{run}");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let (_, runs) =
+                    send_request(port, "GET", &format!("/api/bots/{bot_id}/runs"), None).await;
+                let failed = runs["runs"].as_array().map_or(0, |runs| {
+                    runs.iter().filter(|r| r["state"] == "FAILED").count()
+                });
+                if failed == finished {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "{finished}: {runs}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let (status, inbox) = send_request(port, "GET", "/api/inbox", None).await;
+            assert_eq!(status, StatusCode::OK, "{inbox}");
+            let items = inbox
+                .get("items")
+                .unwrap_or(&inbox)
+                .as_array()
+                .expect("inbox items");
+            let notices: Vec<_> = items
+                .iter()
+                .filter(|item| item["kind"] == "run_failed")
+                .collect();
+            assert_eq!(
+                notices.len(),
+                expected,
+                "after {finished} failures: {inbox}"
+            );
+            if let Some(notice) = notices.first() {
+                assert_eq!(notice["status"], "open");
+                assert_eq!(
+                    notice["title"],
+                    "반복 작업이 3번 연달아 실패했어요: 아침 점검"
+                );
+            }
+        }
+
+        server.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
 }
