@@ -57,6 +57,9 @@ pub mod genui_thread_g57_real_server;
 #[path = "../global_search_real_server_journey.rs"]
 pub mod global_search_real_server_journey;
 #[cfg(unix)]
+#[path = "../keep_work_on_close_real_server_journey.rs"]
+pub mod keep_work_on_close_real_server_journey;
+#[cfg(unix)]
 #[path = "../last_conversation_real_server_journey.rs"]
 pub mod last_conversation_real_server_journey;
 #[cfg(unix)]
