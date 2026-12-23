@@ -23,7 +23,7 @@ pub(crate) fn notify_on_conn(
         .query_row(
             "SELECT rowid FROM bot_runs \
              WHERE run_id = (SELECT value FROM desk_flags WHERE key = ?1)",
-            [start_over_key(routine_id)],
+            [start_over_key(bot_id, routine_id)],
             |r| r.get::<_, i64>(0),
         )
         .optional()?
@@ -99,13 +99,18 @@ pub(crate) fn start_over_on_conn(
          SELECT ?1, run_id, ?2 FROM bot_runs WHERE bot_id = ?3 AND routine_id = ?4 \
          ORDER BY rowid DESC LIMIT 1 \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-        params![start_over_key(routine_id), now_millis(), bot_id, routine_id],
+        params![
+            start_over_key(bot_id, routine_id),
+            now_millis(),
+            bot_id,
+            routine_id
+        ],
     )?;
     Ok(())
 }
 
-fn start_over_key(routine_id: &str) -> String {
-    format!("routine_failures_after:{routine_id}")
+fn start_over_key(bot_id: &str, routine_id: &str) -> String {
+    format!("routine_failures_after:{}", json!([bot_id, routine_id]))
 }
 
 #[cfg(test)]
@@ -291,6 +296,44 @@ mod tests {
         let found = notices(&db);
         assert_eq!(found.len(), 1);
         assert!(found[0].title.ends_with("아침 점검"), "{}", found[0].title);
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn keeps_the_count_when_another_bot_deletes_the_same_routine_id() {
+        let (dir, db) = open_temp_db();
+        let first = create_bot(&db, "첫째 봇", "local-llm");
+        let second = create_bot(&db, "둘째 봇", "local-llm");
+        for bot_id in [&first, &second] {
+            db.upsert_bot_watch_cursor(&json!({ "botId": bot_id }))
+                .expect("create watch");
+        }
+        end_run(&db, &first, "default", "FAILED");
+        end_run(&db, &first, "default", "FAILED");
+        end_run(&db, &second, "default", "FAILED");
+        db.delete_bot_routine(&second, "default")
+            .expect("delete the other bot's routine");
+        assert!(notices(&db).is_empty());
+
+        end_run(&db, &first, "default", "FAILED");
+        let found = notices(&db);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].resolution,
+            Some(json!({ "routine": { "botId": first, "routineId": "default" } }))
+        );
+
+        db.upsert_bot_watch_cursor(&json!({ "botId": second }))
+            .expect("create the other bot's watch again");
+        end_run(&db, &second, "default", "FAILED");
+        db.delete_bot_routine(&second, "default")
+            .expect("delete the other bot's routine again");
+        for _ in 0..3 {
+            end_run(&db, &first, "default", "FAILED");
+        }
+        assert_eq!(notices(&db).len(), 1);
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup temp dir");
