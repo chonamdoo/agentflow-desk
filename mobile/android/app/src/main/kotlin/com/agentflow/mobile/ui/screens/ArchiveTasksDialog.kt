@@ -88,7 +88,7 @@ internal suspend fun openTasksOf(
 @Composable
 internal fun ArchiveTasksSheet(
     step: ArchiveStep,
-    writable: Boolean,
+    blockedReason: String?,
     busy: Boolean,
     error: String?,
     onChoose: (ArchiveStep.Ask, OpenTasksChoice) -> Unit,
@@ -117,7 +117,8 @@ internal fun ArchiveTasksSheet(
                     Text(step.body)
                     step.tasks.forEach { OpenTaskRow(it) }
                     error?.let { NoticeBox("보관하지 못했어요", it, tone = NoticeTone.WARN) }
-                    val enabled = writable && !busy
+                    blockedReason?.let { NoticeBox("지금은 보관할 수 없어요", it, tone = NoticeTone.WARN) }
+                    val enabled = blockedReason == null && !busy
                     val asked = step.notStopped == null
                     PrimaryActionButton(
                         label = if (asked) "작업은 계속하고 보관하기" else if (step.notStopped == 1) "이 작업은 두고 보관하기" else "이 작업들은 두고 보관하기",

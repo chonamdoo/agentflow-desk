@@ -34,6 +34,17 @@ class TaskSessionListingTest {
     }
 
     @Test
+    fun everyProviderIsListedTheSameWay() {
+        listOf("claude", "codex", "agy", "local-llm").forEach { provider ->
+            assertEquals(
+                provider,
+                setOf("s-pm", "s-side"),
+                listed(pm.copy(provider = provider), side.copy(provider = provider), task.copy(provider = provider)),
+            )
+        }
+    }
+
+    @Test
     fun aTaskConversationCanStillBeFoundBySearch() {
         assertEquals(setOf("s-pm", "s-side", "s-copy"), projects.single().allSessions.map { it.sessionId }.toSet())
     }

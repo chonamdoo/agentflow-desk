@@ -414,7 +414,11 @@ internal fun WorkspaceScreen(
     if (step != null) {
         ArchiveTasksSheet(
             step = step,
-            writable = writable,
+            blockedReason = when {
+                writable -> null
+                !online -> "연결이 끊겨 보관할 수 없어요."
+                else -> "이 기기는 보기만 할 수 있어요. 보관하려면 승인·검토 권한으로 다시 연결해 주세요."
+            },
             busy = busy,
             error = error,
             onChoose = { ask, choice -> apply(WorkspaceEdit.Archive(ask.session, restore = false, openTasks = choice)) },

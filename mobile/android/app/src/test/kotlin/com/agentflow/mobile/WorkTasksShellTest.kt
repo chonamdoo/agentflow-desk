@@ -253,6 +253,11 @@ class WorkTasksShellTest {
     fun pair() {
         SoftwareAndroidKeyStore.key.set(null)
         Security.addProvider(SoftwareAndroidKeyStore)
+        pairAs(MobileScope.MOBILE_STANDARD)
+        DevicePrefs(RuntimeEnvironment.getApplication()).setLastChat("desk", LastChat("p", "s-pm"))
+    }
+
+    private fun pairAs(scope: MobileScope) {
         runBlocking {
             store.saveProfiles(
                 listOf(
@@ -261,7 +266,7 @@ class WorkTasksShellTest {
                         displayName = "desk",
                         baseUrl = server.url("/").toString().trimEnd('/'),
                         transportKind = TailscaleTransportKind.LAN_FALLBACK,
-                        scope = MobileScope.MOBILE_STANDARD.wire,
+                        scope = scope.wire,
                         isActive = true,
                         pairedAtEpochMs = 1L,
                     ),
@@ -269,7 +274,6 @@ class WorkTasksShellTest {
             )
             store.saveToken("desk", "token")
         }
-        DevicePrefs(RuntimeEnvironment.getApplication()).setLastChat("desk", LastChat("p", "s-pm"))
     }
 
     @After
@@ -307,6 +311,17 @@ class WorkTasksShellTest {
         composeRule.waitForIdle()
         assertTrue(composeRule.onAllNodesWithTag("work-tasks-strip").fetchSemanticsNodes().isEmpty())
         assertTrue(requests.none { "work-tasks" in it })
+    }
+
+    @Test
+    fun aReadOnlyPhoneKeepsTheResumeButtonAndSaysWhy() {
+        pairAs(MobileScope.MOBILE_READONLY)
+        launch()
+        openList("확인 필요 2")
+        composeRule.onNodeWithTag("work-task-resume-t-dev").performScrollTo().assertIsNotEnabled()
+        composeRule.onNode(hasText("보기만 권한", substring = true) and hasAnyAncestor(hasTestTag("work-tasks-resume-locked")), useUnmergedTree = true)
+            .assertExists()
+        assertTrue(requests.none { it.endsWith("/resume") })
     }
 
     @Test

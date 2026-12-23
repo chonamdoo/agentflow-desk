@@ -183,7 +183,7 @@ internal fun ProjectSessionScreen(
         isArchived = session?.isArchived == true,
     )
     val canSendRole = lockReason == null
-    val canManageTasks = canSendRole || lockReason == ProjectSessionComposerLockReason.ARCHIVED
+    val taskLockReason = lockReason?.takeIf { it != ProjectSessionComposerLockReason.ARCHIVED }?.let(::projectSessionLockNoticeText)
     val assignedTask = workTasks?.taskFor(state.sessionId)
     val isTurnActive = !state.isSending &&
         (session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank())
@@ -511,7 +511,7 @@ internal fun ProjectSessionScreen(
                 }
             }
         }
-        if (workTasks != null) WorkTasksStrip(workTasks, state.sessionId, canWrite = canManageTasks)
+        if (workTasks != null) WorkTasksStrip(workTasks, state.sessionId, lockedReason = taskLockReason)
         if (lockReason != null) {
             Column(
                 modifier = Modifier

@@ -80,7 +80,7 @@ private fun StatusDot(tone: StatusTone) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun WorkTasksStrip(ui: WorkTasksUi, currentSessionId: String, canWrite: Boolean, modifier: Modifier = Modifier) {
+internal fun WorkTasksStrip(ui: WorkTasksUi, currentSessionId: String, lockedReason: String?, modifier: Modifier = Modifier) {
     val board = ui.state.board
     if (board == null) {
         WorkTasksUnavailable(ui, modifier)
@@ -127,7 +127,7 @@ internal fun WorkTasksStrip(ui: WorkTasksUi, currentSessionId: String, canWrite:
                     .testTag("work-tasks-sheet"),
             ) {
                 SheetHeaderBar(title = "작업", onClose = close)
-                WorkTaskList(ui, board, currentSessionId, canWrite, close)
+                WorkTaskList(ui, board, currentSessionId, lockedReason, close)
             }
         }
     }
@@ -156,7 +156,7 @@ private fun WorkTasksUnavailable(ui: WorkTasksUi, modifier: Modifier) {
 }
 
 @Composable
-private fun WorkTaskList(ui: WorkTasksUi, board: WorkTaskBoard, currentSessionId: String, canWrite: Boolean, close: () -> Unit) {
+private fun WorkTaskList(ui: WorkTasksUi, board: WorkTaskBoard, currentSessionId: String, lockedReason: String?, close: () -> Unit) {
     val tokens = AgentFlowTokens.colors
     var showDone by rememberSaveable(board.sessionId) { mutableStateOf(board.active.isEmpty()) }
     val row: @Composable (WorkTask) -> Unit = { task ->
@@ -169,16 +169,25 @@ private fun WorkTaskList(ui: WorkTasksUi, board: WorkTaskBoard, currentSessionId
             onClick = task.sessionId?.let { { close(); ui.onOpenTask(task) } },
             modifier = Modifier.testTag("work-task-${task.id}"),
         )
-        if (task.canResume && canWrite) {
+        if (task.canResume) {
             TextButton(
                 onClick = { ui.onResume(task) },
-                enabled = ui.state.resumingTaskId == null,
+                enabled = lockedReason == null && ui.state.resumingTaskId == null,
                 modifier = Modifier.testTag("work-task-resume-${task.id}"),
             ) { Text(if (ui.state.resumingTaskId == task.id) "시작하는 중" else "이어서") }
         }
     }
     Text(board.summary, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
     ui.state.error?.let { NoticeBox("작업을 확인해 주세요", it, tone = NoticeTone.WARN) }
+    if (lockedReason != null && board.tasks.any { it.canResume }) {
+        NoticeBox(
+            "지금은 이어서 할 수 없어요",
+            lockedReason,
+            Modifier.testTag("work-tasks-resume-locked"),
+            tone = NoticeTone.WARN,
+            emphasized = false,
+        )
+    }
     WorkTaskRow(
         title = "PM 대화",
         note = if (ui.state.unreadPmAnswers > 0) "새 답 ${ui.state.unreadPmAnswers}개가 있어요" else "일을 나누고 결과를 모아요",
@@ -255,13 +264,14 @@ internal fun AssignedWorkTask(
                 StatusPill(task.status.label, task.status.tone)
             }
             Text(task.note, style = MaterialTheme.typography.bodySmall, color = tokens.fg2)
-            if (task.canResume && canWrite) {
+            if (task.canResume) {
                 SecondaryActionButton(
                     label = if (ui.state.resumingTaskId == task.id) "시작하는 중" else "이어서",
                     onClick = { ui.onResume(task) },
-                    enabled = ui.state.resumingTaskId == null,
+                    enabled = canWrite && ui.state.resumingTaskId == null,
                     modifier = Modifier.testTag("assigned-work-task-resume"),
                 )
+                if (!canWrite) disabledReason?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = tokens.fg2) }
             }
             ui.state.error?.let { NoticeBox("작업을 확인해 주세요", it, tone = NoticeTone.WARN) }
         }
