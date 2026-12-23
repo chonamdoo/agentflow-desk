@@ -156,8 +156,24 @@ fn t1_credential_io_each_vector_is_individually_detected() {
         ("closure-local-use-fs", S, "pub fn f(h: &std::path::Path) {\n    let _c = || {\n        use std::fs as fmod;\n        fmod::read_to_string(h.join(\".gemini/oauth_creds.json\"))\n    };\n}\n", 4, "file read/copy/rename/open"),
         ("static-lazylock-fs-read", S, "static CREDS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {\n    std::fs::read_to_string(std::path::Path::new(\".gemini/oauth_creds.json\")).unwrap()\n});\n", 2, "file read/copy/rename/open"),
         ("fs-helper-method-taint", S, "pub struct Helper;\nimpl Helper {\n    fn agy_dir(&self, h: &std::path::Path) -> std::path::PathBuf { h.join(\".gemini\") }\n    pub fn f(&self, h: &std::path::Path) { let _ = std::fs::read_to_string(self.agy_dir(h).join(\"oauth_creds.json\")); }\n}\n", 4, "file read/copy/rename/open"),
+        ("login-store-read", S, "pub fn f(d: &D) { if let Some(s) = d.login_store { let _ = std::fs::read_to_string(s.home_dirs[0]); } }\n", 1, "file read/copy/rename/open"),
+        ("login-store-copy", S, "impl G {\n    pub fn f(&self) { for n in &self.login_store_names { let _ = std::fs::copy(n, \"/x\"); } }\n}\n", 2, "file read/copy/rename/open"),
+        ("login-store-rename", S, "impl G {\n    pub fn f(&self) { let _ = std::fs::rename(&self.login_store_names[0], \"/x\"); }\n}\n", 2, "file read/copy/rename/open"),
+        ("login-store-open", S, "pub fn f(d: &D) { if let Some(s) = d.login_store { let _ = std::fs::File::open(s.home_dirs[0]); } }\n", 1, "file read/copy/rename/open"),
+        ("login-store-destructured", S, "pub fn f(d: D) {\n    let D { login_store, .. } = d;\n    let _ = std::fs::read(login_store.unwrap().home_dirs[0]);\n}\n", 3, "file read/copy/rename/open"),
+        ("login-store-path-helper", S, "impl G {\n    fn first(&self) -> &str { &self.login_store_names[0] }\n}\npub fn f(g: &G) { let _ = std::fs::read(g.first()); }\n", 4, "file read/copy/rename/open"),
     ];
     assert_cases("agy-no-credential-io", CRED_SH, "fs", cases);
+    assert_clean(
+        "login-store-location",
+        "agy-no-credential-io",
+        CRED_SH,
+        "fs",
+        &[(
+            S,
+            "impl G {\n    pub fn f(&self) -> Vec<std::path::PathBuf> {\n        self.login_store_names\n            .iter()\n            .filter_map(|n| af_protocol::policy::resolve_path_for_policy_strict(std::path::Path::new(n)))\n            .collect()\n    }\n}\n",
+        )],
+    );
     assert_clean(
         "fs-allowlisted-probe",
         "agy-no-credential-io",
