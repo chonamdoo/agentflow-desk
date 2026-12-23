@@ -515,7 +515,7 @@ describe("AfWorkflowDialog and entry points", () => {
     });
   });
 
-  it("renders minimum approvals as a read-only fixed 2 display on review stages without adjustable controls", async () => {
+  it("offers only 2 or 3 required approvals on review stages and keeps the file at 2 until one is picked", async () => {
     const customItem = {
       id: "team-flow",
       selector: ".agent-flow/compositions/team-flow.yaml",
@@ -542,13 +542,9 @@ describe("AfWorkflowDialog and entry points", () => {
 
     const reviewRow = await screen.findByTestId("af-workflow-stage-review");
     fireEvent.click(within(reviewRow).getByRole("button", { name: /코드 리뷰/ }));
-    const display = screen.getByTestId("af-inspector-min-approvals");
-    expect(display.tagName).not.toBe("INPUT");
-    expect(display.tagName).not.toBe("SELECT");
-    expect(display.tagName).not.toBe("TEXTAREA");
-    expect(display.tagName).not.toBe("BUTTON");
-    expect(display.querySelector("input, button, select, textarea")).toBeNull();
-    expect(display.textContent?.trim()).toBe("2");
+    const approvals = screen.getByTestId<HTMLSelectElement>("af-inspector-min-approvals");
+    expect(approvals.value).toBe("2");
+    expect([...approvals.options].map((option) => option.value)).toEqual(["2", "3"]);
     expect(screen.queryByTestId("af-stage-approvals-dec")).toBeNull();
     expect(screen.queryByTestId("af-stage-approvals-inc")).toBeNull();
 
@@ -556,9 +552,16 @@ describe("AfWorkflowDialog and entry points", () => {
     expect(screen.getByTestId<HTMLTextAreaElement>("af-workflow-yaml-textarea").value).toContain(
       "min_approvals: 2",
     );
+
+    fireEvent.click(screen.getByTestId("af-workflow-tab-stages"));
+    fireEvent.change(screen.getByTestId("af-inspector-min-approvals"), { target: { value: "3" } });
+    fireEvent.click(screen.getByTestId("af-workflow-tab-yaml"));
+    const edited = screen.getByTestId<HTMLTextAreaElement>("af-workflow-yaml-textarea").value;
+    expect(edited).toContain("min_approvals: 3");
+    expect(edited).not.toContain("min_approvals: 2");
   });
 
-  it("displays stored min_approvals: 3 read-only and sends identical text on check and save without lowering it", async () => {
+  it("shows stored min_approvals: 3 and sends identical text on check and save without lowering it", async () => {
     const threeYaml = CUSTOM_YAML.replace("min_approvals: 2", "min_approvals: 3");
     const customItem = {
       id: "team-flow",
@@ -597,13 +600,9 @@ describe("AfWorkflowDialog and entry points", () => {
 
     const reviewRow = await screen.findByTestId("af-workflow-stage-review");
     fireEvent.click(within(reviewRow).getByRole("button", { name: /코드 리뷰/ }));
-    const display = screen.getByTestId("af-inspector-min-approvals");
-    expect(display.tagName).not.toBe("INPUT");
-    expect(display.tagName).not.toBe("SELECT");
-    expect(display.tagName).not.toBe("TEXTAREA");
-    expect(display.tagName).not.toBe("BUTTON");
-    expect(display.querySelector("input, button, select, textarea")).toBeNull();
-    expect(display.textContent?.trim()).toBe("3");
+    const approvals = screen.getByTestId<HTMLSelectElement>("af-inspector-min-approvals");
+    expect(approvals.value).toBe("3");
+    expect([...approvals.options].map((option) => option.value)).toEqual(["2", "3"]);
 
     fireEvent.click(screen.getByTestId("af-workflow-check"));
     await waitFor(() => expect(checkSpy).toHaveBeenCalledTimes(1));
@@ -617,7 +616,7 @@ describe("AfWorkflowDialog and entry points", () => {
     expect(savedYaml).toBe(checkedYaml);
   });
 
-  it("displays 2 when min_approvals is absent, preserves block-style document byte-for-byte across check and save, and writes min_approvals: 2 for newly added review nodes", async () => {
+  it("shows 2 when min_approvals is absent, preserves block-style document byte-for-byte across check and save, and writes min_approvals: 2 for newly added review nodes", async () => {
     const blockStyleYaml = [
       "# header comment to preserve",
       "id: team-flow",
@@ -697,10 +696,7 @@ describe("AfWorkflowDialog and entry points", () => {
 
     const reviewRow = await screen.findByTestId("af-workflow-stage-review");
     fireEvent.click(within(reviewRow).getByRole("button", { name: /코드 리뷰/ }));
-    const display = screen.getByTestId("af-inspector-min-approvals");
-    expect(display.tagName).not.toBe("INPUT");
-    expect(display.querySelector("input, button, select, textarea")).toBeNull();
-    expect(display.textContent?.trim()).toBe("2");
+    expect(screen.getByTestId<HTMLSelectElement>("af-inspector-min-approvals").value).toBe("2");
 
     fireEvent.click(screen.getByTestId("af-workflow-tab-yaml"));
     const textarea = screen.getByTestId<HTMLTextAreaElement>("af-workflow-yaml-textarea");
