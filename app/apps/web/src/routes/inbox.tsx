@@ -232,7 +232,7 @@ function InboxInspector({
   onSelectNext: () => void;
 }) {
   const project = useProject(item?.projectId);
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const kindCounts = new Map<InboxItem["kind"], number>();
   for (const entry of openItems) {
     kindCounts.set(entry.kind, (kindCounts.get(entry.kind) ?? 0) + 1);
@@ -265,7 +265,7 @@ function InboxInspector({
           },
           { key: "status", label: t("inbox.kvStatus"), value: item.status },
           { key: "priority", label: t("inbox.kvPriority"), value: item.priority },
-          { key: "created", label: t("inbox.kvOpened"), value: ago(item.createdAt) },
+          { key: "created", label: t("inbox.kvOpened"), value: ago(item.createdAt, lang) },
           ...(spec.known
             ? [
                 { key: "opens", label: t("inbox.kvOpensOn"), value: spec.opensOn },

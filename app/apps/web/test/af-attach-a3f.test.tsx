@@ -484,7 +484,7 @@ describe("A3f board card attach blocked reason line", () => {
       Date.parse("2026-12-06T01:05:00.000Z"),
     );
     expect(formatted).toContain("3회");
-    expect(formatted).toContain("in 5 min");
+    expect(formatted).toContain("5분 뒤");
     expect(formatted).not.toContain("2026-12-06T01:10:00.000Z");
   });
 

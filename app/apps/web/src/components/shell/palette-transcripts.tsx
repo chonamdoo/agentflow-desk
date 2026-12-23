@@ -43,7 +43,7 @@ function HitRow({
   // An older archived session isn't in the snapshot: it is fetched by id.
   const session = useSession(hit.sessionId);
   const project = useProject(session?.projectId);
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const role = session ? roleBadge(session.role) : null;
   return (
     <CommandItem
@@ -65,7 +65,7 @@ function HitRow({
         {session?.archivedAt && <Badge>{t("palette.archived")}</Badge>}
         <span className="flex-1" />
         <span className="shrink-0 text-3xs text-muted-foreground tabular-nums">
-          {ageShort(hit.createdAt)}
+          {ageShort(hit.createdAt, lang)}
         </span>
       </div>
       <div className="flex min-w-0 gap-1.5 pl-6.5 text-xs text-muted-foreground">
