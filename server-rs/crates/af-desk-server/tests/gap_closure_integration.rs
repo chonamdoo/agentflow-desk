@@ -2024,6 +2024,7 @@ async fn factory_digest_response_matches_the_shape_the_web_reads() {
         .expect("digest body");
     assert!(body.contains("새 대기 9"), "{body}");
     assert!(!body.contains("첫 대기 글"), "{body}");
+    assert!(body.contains("- 대기: 외 2건"), "{body}");
 
     let (st, blank) = http_req(
         port,
@@ -2035,6 +2036,18 @@ async fn factory_digest_response_matches_the_shape_the_web_reads() {
     .await;
     assert_eq!(st, StatusCode::CREATED, "{blank}");
     assert_eq!(blank["day"], blank["digest"]["day"], "{blank}");
+
+    let (st, short) = http_req(
+        port,
+        token,
+        Method::POST,
+        &digest_path,
+        Some(json!({ "day": "2026-1-5" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{short}");
+    assert_eq!(short["day"], "2026-01-05", "{short}");
+    assert_eq!(short["digest"]["day"], "2026-01-05", "{short}");
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&temp);
