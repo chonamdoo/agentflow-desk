@@ -73,6 +73,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyTypeScale
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.ConnectionExpiredNotice
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.PrimaryUiLabels
@@ -142,6 +143,7 @@ fun PairingScreen(
     installedAppVersion: String? = null,
     availableAppVersion: String? = null,
     onOpenAppUpdates: (() -> Unit)? = null,
+    sessionExpired: Boolean = false,
 ) {
     val pending = state.pendingPairingConfirmation
     val clockMs by rememberPairingClock(state.pairingStep, nowMs)
@@ -150,7 +152,9 @@ fun PairingScreen(
     }
     val camera = rememberPairingCamera()
     if (state.pairingStep == PairingStep.ENTRY) {
-        PairingEntryScreen(state, actions, camera, modifier, installedAppVersion, availableAppVersion, onOpenAppUpdates)
+        PairingEntryScreen(
+            state, actions, camera, modifier, installedAppVersion, availableAppVersion, onOpenAppUpdates, sessionExpired,
+        )
         return
     }
     if (state.pairingStep == PairingStep.HOST_CONFIRM) {
@@ -255,12 +259,19 @@ internal fun PairingEntryScreen(
     installedAppVersion: String? = null,
     availableAppVersion: String? = null,
     onOpenAppUpdates: (() -> Unit)? = null,
+    sessionExpired: Boolean = false,
 ) {
     var manual by rememberSaveable { mutableStateOf(false) }
     val denied = camera.access == PairingCameraAccess.RETRY || camera.access == PairingCameraAccess.SETTINGS
     val tokens = AgentFlowTokens.colors
     fun LazyListScope.connectionInfo() {
-        state.statusMessage?.let { item { NoticeBox("연결했습니다", it, icon = DsIcons.CheckCircle) } }
+        if (!sessionExpired) {
+            state.statusMessage?.let { item { NoticeBox("연결했습니다", it, icon = DsIcons.CheckCircle) } }
+        } else if (state.errorMessage == null) {
+            item {
+                NoticeBox(ConnectionExpiredNotice.TITLE_KO, ConnectionExpiredNotice.BODY_KO, tone = NoticeTone.WARN)
+            }
+        }
         state.errorMessage?.let { item { NoticeBox("연결할 수 없습니다", it, tone = NoticeTone.DANGER) } }
     }
     fun LazyListScope.updates() {

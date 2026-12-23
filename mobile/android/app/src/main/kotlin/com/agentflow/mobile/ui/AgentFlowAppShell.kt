@@ -1618,6 +1618,7 @@ fun AgentFlowAppShell(
                         devices = devicesState,
                         nowMs = nowMs,
                         state = connectionState,
+                        sessionExpired = homeState.authExpired,
                         installedAppVersion = appReleaseUpdateState.installedBuild.versionName,
                         availableAppVersion = appReleaseUpdateState.availableRelease?.versionName,
                         onOpenAppUpdates = { push(AppDestination.AppUpdates) },

@@ -35,6 +35,7 @@ import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PersonalActionKind
@@ -48,6 +49,9 @@ import com.agentflow.mobile.core.model.QaRequestState
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.domain.mvi.BriefingUiState
+import com.agentflow.mobile.domain.mvi.ConnectionReducer
+import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
+import com.agentflow.mobile.domain.mvi.ConnectionUiState
 import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.domain.mvi.Loadable
@@ -57,6 +61,10 @@ import com.agentflow.mobile.ui.screens.BoardScreen
 import com.agentflow.mobile.ui.screens.BriefingScreen
 import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
 import com.agentflow.mobile.ui.screens.EvidenceListScreen
+import com.agentflow.mobile.ui.screens.PairingActions
+import com.agentflow.mobile.ui.screens.PairingCamera
+import com.agentflow.mobile.ui.screens.PairingCameraAccess
+import com.agentflow.mobile.ui.screens.PairingEntryScreen
 import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.QaDetailScreen
@@ -575,5 +583,70 @@ class ConnectionExpiredNoticeTest {
         assertNoNotice()
         compose.onNodeWithText("승인하고 실행").assertIsEnabled()
         compose.onNodeWithText("초안 버리기").assertIsEnabled()
+    }
+
+    @Test
+    fun reconnectScreenSaysExpiredInsteadOfTheConnectedCard() {
+        showReconnect(probedState())
+
+        compose.onAllNodesWithText("연결이 만료됐어요").assertCountEquals(1)
+        compose.onAllNodesWithText("다시 연결해 주세요.").assertCountEquals(1)
+        compose.onAllNodesWithText("연결했습니다").assertCountEquals(0)
+
+        expired = false
+
+        compose.onAllNodesWithText("연결이 만료됐어요").assertCountEquals(0)
+        compose.onAllNodesWithText("연결했습니다").assertCountEquals(1)
+    }
+
+    @Test
+    fun reconnectScreenKeepsTheErrorTitleForAWrongAddress() {
+        val failed = ConnectionReducer.reduce(
+            probedState(),
+            ConnectionUiIntent.OperationFailed("연결 정보를 확인해 주세요"),
+        ).state
+
+        showReconnect(failed)
+
+        compose.onAllNodesWithText("연결할 수 없습니다").assertCountEquals(1)
+        compose.onAllNodesWithText("연결 정보를 확인해 주세요").assertCountEquals(1)
+        compose.onAllNodesWithText("연결이 만료됐어요").assertCountEquals(0)
+    }
+
+    private fun probedState() = ConnectionReducer.reduce(
+        ConnectionUiState(),
+        ConnectionUiIntent.ProbeCompleted(HostProbeResult(reachable = true, latencyMs = 12)),
+    ).state
+
+    private fun showReconnect(state: ConnectionUiState) {
+        val actions = PairingActions(
+            onUpdateInput = {},
+            onStage = {},
+            onConfirmQrSummary = {},
+            onCodesMatch = {},
+            onCodesDiffer = {},
+            onConnect = {},
+            onFinishPermissions = {},
+            onRestart = {},
+            onRetry = {},
+            onUpdateManualName = {},
+            onUpdateManualHost = {},
+            onUpdateManualToken = {},
+            onSubmitManual = {},
+            onClose = {},
+            onLoadDevices = {},
+            onRevokeCurrentDevice = {},
+            onRegisterBiometric = {},
+        )
+        compose.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                PairingEntryScreen(
+                    state = state,
+                    actions = actions,
+                    camera = PairingCamera(PairingCameraAccess.FIRST_REQUEST, false, {}, {}),
+                    sessionExpired = expired,
+                )
+            }
+        }
     }
 }
