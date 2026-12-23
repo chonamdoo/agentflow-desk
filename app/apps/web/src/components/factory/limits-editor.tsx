@@ -33,7 +33,6 @@ export type TuningDraft = AgentsDraft &
     | "watchTimeoutMin"
     | "maxOpenPrs"
     | "learnFromReviews"
-    | "specApproval"
     | "spotCheckPercent"
   >;
 
@@ -48,7 +47,6 @@ export function tuningDraft(t: FactoryTuning): TuningDraft {
     maxFixAttempts: t.maxFixAttempts,
     watchTimeoutMin: t.watchTimeoutMin,
     learnFromReviews: t.learnFromReviews,
-    specApproval: t.specApproval,
     spotCheckPercent: t.spotCheckPercent,
     minBacklog: t.minBacklog,
     discoveryIntervalMin: t.discoveryIntervalMin,
@@ -164,20 +162,19 @@ export function LimitsEditor({
           onChange={(spotCheckPercent) => onTuningChange({ ...tuning, spotCheckPercent })}
         />
       )}
-      {!dark && tuning && onTuningChange && (
+      {!dark && (
         <div className="flex items-start gap-2.5 text-xs">
           <Switch
-            checked={tuning.specApproval}
+            checked={limits.specApproval}
             aria-label="Approve specs before building"
-            onCheckedChange={(specApproval) => onTuningChange({ ...tuning, specApproval })}
+            onCheckedChange={(specApproval) => onChange({ ...limits, specApproval })}
             className="mt-0.5"
           />
           <span>
             Approve specs before building
             <span className="block text-3xs text-muted-foreground">
-              A feature stops after Analyze until you approve its spec or ask for changes, so a
-              misunderstood request costs a short spec instead of a build and a review. Off: the
-              agent builds its spec at once. A dark factory never waits, so it skips this.
+              New work waits until you approve it, so a misunderstood request doesn't turn into a
+              build. Off: the agent starts at once.
             </span>
           </span>
         </div>
