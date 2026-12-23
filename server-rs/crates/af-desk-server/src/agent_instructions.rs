@@ -3741,13 +3741,9 @@ fn discover_loaded_mcp_entries(
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             if !remaining.is_empty() {
-                let fallback_provider = match SupportedProvider::from_id(norm_provider) {
-                    Ok(p) => p.id(),
-                    Err(_) => SupportedProvider::Claude.id(),
-                };
                 push_mcp_map_entries(
                     &remaining,
-                    fallback_provider,
+                    norm_provider,
                     "user",
                     &file_str,
                     None,

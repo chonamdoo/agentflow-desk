@@ -2890,6 +2890,7 @@ impl DeskDb {
                 && let Ok(val) = serde_json::from_str::<Value>(&raw)
             {
                 let mut entry_user_names = HashSet::new();
+                let mut listed_specs = HashSet::new();
                 if let Some(entries) = val.get("entries").and_then(Value::as_array) {
                     let user_only: Vec<Value> = entries
                         .iter()
@@ -2902,6 +2903,9 @@ impl DeskDb {
                                 .unwrap_or("claude");
                             let spec = item.get("spec").and_then(Value::as_object)?;
                             entry_user_names.insert(name.to_string());
+                            if !listed_specs.insert((name, item.get("spec")?.to_string())) {
+                                return None;
+                            }
                             let mut flat = spec.clone();
                             flat.insert(
                                 "id".to_string(),

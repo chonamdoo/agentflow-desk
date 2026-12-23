@@ -2236,6 +2236,49 @@ fn normalize_mcp_doc_root(old_val: &Value) -> Value {
     next_val
 }
 
+fn stored_mcp_slot_identity(slot: &Value) -> (String, String, Option<String>, String) {
+    mcp_entry_identity(
+        slot.get("provider").and_then(Value::as_str).unwrap_or(""),
+        slot.get("scope").and_then(Value::as_str).unwrap_or(""),
+        slot.get("projectId").and_then(Value::as_str),
+        slot.get("name").and_then(Value::as_str).unwrap_or(""),
+    )
+}
+
+fn edit_stored_mcp_entries(
+    old_val: &Value,
+    key: &(String, String, Option<String>, String),
+    edit: impl FnOnce(&mut Vec<Value>),
+) -> Value {
+    let mut next_val = normalize_mcp_doc_root(old_val);
+    let (provider, scope, _, name) = key;
+    let shared = next_val
+        .get_mut("servers")
+        .and_then(Value::as_object_mut)
+        .filter(|_| scope == "user")
+        .and_then(|servers| servers.remove(name));
+    if let Some(entries) = next_val.get_mut("entries").and_then(Value::as_array_mut) {
+        edit(entries);
+        if let Some(spec) = shared.filter(Value::is_object) {
+            for other in SupportedProvider::ALL.map(SupportedProvider::id) {
+                let slot = mcp_entry_identity(other, scope, None, name);
+                if other != provider && !entries.iter().any(|e| stored_mcp_slot_identity(e) == slot)
+                {
+                    entries.push(json!({
+                        "provider": other,
+                        "scope": scope,
+                        "name": name,
+                        "spec": spec,
+                        "file": STORED_MCP_FILE_NAME,
+                        "projectId": Value::Null,
+                    }));
+                }
+            }
+        }
+    }
+    next_val
+}
+
 fn apply_scoped_mcp_upsert(
     old_val: &Value,
     body: &Value,
@@ -2274,8 +2317,6 @@ fn apply_scoped_mcp_upsert(
         return Err("Field `projectId` is required for local and project scopes".to_string());
     }
     let key = mcp_entry_identity(provider, scope, raw_pid, name);
-    let mut next_val = normalize_mcp_doc_root(old_val);
-    let mut next_entries = read_all_stored_mcp_entries(&next_val);
     let new_entry = json!({
         "provider": key.0,
         "scope": key.1,
@@ -2284,27 +2325,15 @@ fn apply_scoped_mcp_upsert(
         "file": STORED_MCP_FILE_NAME,
         "projectId": key.2,
     });
-    let mut replaced = false;
-    for slot in &mut next_entries {
-        let slot_key = mcp_entry_identity(
-            slot.get("provider").and_then(Value::as_str).unwrap_or(""),
-            slot.get("scope").and_then(Value::as_str).unwrap_or(""),
-            slot.get("projectId").and_then(Value::as_str),
-            slot.get("name").and_then(Value::as_str).unwrap_or(""),
-        );
-        if slot_key == key {
-            *slot = new_entry.clone();
-            replaced = true;
-            break;
+    let next_val = edit_stored_mcp_entries(old_val, &key, |entries| {
+        match entries
+            .iter_mut()
+            .find(|slot| stored_mcp_slot_identity(slot) == key)
+        {
+            Some(slot) => *slot = new_entry,
+            None => entries.push(new_entry),
         }
-    }
-    if !replaced {
-        next_entries.push(new_entry);
-    }
-    if let Some(root_obj) = next_val.as_object_mut() {
-        root_obj.insert("entries".to_string(), Value::Array(next_entries));
-        root_obj.insert("servers".to_string(), json!({}));
-    }
+    });
     Ok((next_val, key.2))
 }
 
@@ -2322,24 +2351,9 @@ fn apply_scoped_mcp_remove(
         return Err("Field `projectId` is required for local and project scopes".to_string());
     }
     let key = mcp_entry_identity(provider, scope, clean_pid, name);
-    let mut next_val = normalize_mcp_doc_root(old_val);
-    let next_entries: Vec<Value> = read_all_stored_mcp_entries(&next_val)
-        .into_iter()
-        .filter(|slot| {
-            let slot_key = mcp_entry_identity(
-                slot.get("provider").and_then(Value::as_str).unwrap_or(""),
-                slot.get("scope").and_then(Value::as_str).unwrap_or(""),
-                slot.get("projectId").and_then(Value::as_str),
-                slot.get("name").and_then(Value::as_str).unwrap_or(""),
-            );
-            slot_key != key
-        })
-        .collect();
-    if let Some(root_obj) = next_val.as_object_mut() {
-        root_obj.insert("entries".to_string(), Value::Array(next_entries));
-        root_obj.insert("servers".to_string(), json!({}));
-    }
-    Ok(next_val)
+    Ok(edit_stored_mcp_entries(old_val, &key, |entries| {
+        entries.retain(|slot| stored_mcp_slot_identity(slot) != key);
+    }))
 }
 
 fn read_stored_mcp_json(store_path: &Path) -> Result<(bool, Value), ConfigRouteError> {
@@ -2404,6 +2418,18 @@ fn build_mcp_diff_candidate(old_val: &Value, body: &Value) -> Result<Value, Stri
             "Expected `servers` object or non-empty `name` in MCP diff request".to_string(),
         );
     };
+    let Some(spec) = body_obj.get("spec").filter(|spec| !spec.is_null()) else {
+        return apply_scoped_mcp_remove(
+            old_val,
+            SupportedProvider::Claude.id(),
+            "user",
+            None,
+            name,
+        );
+    };
+    if !spec.is_object() {
+        return Err("Field `spec` must be a JSON object".to_string());
+    }
     let mut next_val = old_val.clone();
     if !next_val.is_object() {
         next_val = json!({ "servers": {} });
@@ -2418,17 +2444,7 @@ fn build_mcp_diff_candidate(old_val: &Value, body: &Value) -> Result<Value, Stri
         .get_mut("servers")
         .and_then(Value::as_object_mut)
         .ok_or_else(|| "MCP servers map must be an object".to_string())?;
-    match body_obj.get("spec") {
-        Some(spec) if !spec.is_null() => {
-            if !spec.is_object() {
-                return Err("Field `spec` must be a JSON object".to_string());
-            }
-            servers_map.insert(name.to_string(), spec.clone());
-        }
-        _ => {
-            servers_map.remove(name);
-        }
-    }
+    servers_map.insert(name.to_string(), spec.clone());
     Ok(next_val)
 }
 
