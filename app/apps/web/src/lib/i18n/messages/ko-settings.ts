@@ -136,15 +136,24 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.responseStyle.desc":
     "Claude · Codex · Antigravity에 공통 적용할 답변 말투를 선택합니다. 공통 지침(INSTRUCTIONS.md)과 함께 동작합니다.",
   "settings.responseStyle.presetLabel": "말투 프리셋",
+  "settings.responseStyle.inUse": "지금 이 말투를 쓰고 있어요.",
+  "settings.responseStyle.exampleLabel": "이렇게 답해요",
+  "settings.responseStyle.exampleHelp": "미리 적어 둔 예문이에요. 실제 답변은 조금씩 달라요.",
   "settings.responseStyle.preset.default.label": "쉬운 설명 · 간결체",
   "settings.responseStyle.preset.default.desc":
     "기본 · 쉬운 말(ELI5)과 간결한 문장(ASD-STE100)으로 답변합니다.",
+  "settings.responseStyle.preset.default.example":
+    "신청 화면에 모집 기간을 넣었어요. 검사 4개도 모두 통과했어요.",
   "settings.responseStyle.preset.concise.label": "실용 · 핵심형",
   "settings.responseStyle.preset.concise.desc":
     "결론·근거·다음 행동만 군더더기 없이 짧게 답변합니다.",
+  "settings.responseStyle.preset.concise.example":
+    "신청 화면에 모집 기간을 추가했습니다. 검사 4개를 통과했습니다.",
   "settings.responseStyle.preset.friendly.label": "친근 · 협업형",
   "settings.responseStyle.preset.friendly.desc":
     "부드럽고 협력적인 말투로 맥락과 선택지를 함께 안내합니다.",
+  "settings.responseStyle.preset.friendly.example":
+    "신청 화면 위쪽에 모집 기간을 넣었어요. 마감일이 지나면 신청 버튼을 끄고 이유를 보여 줘요. 검사 4개를 모두 통과했어요. 이어서 안내 글도 고칠까요?",
   "settings.responseStyle.preset.custom.label": "직접 입력",
   "settings.responseStyle.preset.custom.desc":
     "직접 적은 말투 규칙을 Claude · Codex · Antigravity에 공통 적용합니다.",
