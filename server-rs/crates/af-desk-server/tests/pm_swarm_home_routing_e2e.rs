@@ -745,6 +745,70 @@ async fn start_fresh_drops_the_wake_parked_for_the_archived_pm_session() {
 }
 
 #[tokio::test]
+async fn unarchived_pm_session_does_not_take_over_project_messages() {
+    let h = Harness::start("unarchive-routing").await;
+    let (alpha, _) = h.project("Alpha").await;
+    let old_sid = pm_session(&h, &alpha).await;
+    let (st, sent) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{old_sid}/messages"),
+            Some(json!({ "text": "first conversation" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    h.wait_idle(&old_sid, 1).await;
+
+    let (st, fresh) = h
+        .req(
+            Method::POST,
+            &format!("/api/orchestration/projects/{alpha}/pm/start-fresh"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{fresh}");
+    assert_eq!(fresh["archivedSessionId"], old_sid);
+    let new_sid = h.role_sessions().await["pms"][&alpha]
+        .as_str()
+        .expect("fresh pm session")
+        .to_string();
+    assert_ne!(new_sid, old_sid);
+    let (st, sent) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{new_sid}/messages"),
+            Some(json!({ "text": "second conversation" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    h.wait_idle(&new_sid, 1).await;
+
+    let (st, unarchived) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{old_sid}/unarchive"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{unarchived}");
+    assert_eq!(h.role_sessions().await["pms"][&alpha], new_sid);
+
+    let (st, delivered) = h
+        .req(
+            Method::POST,
+            &format!("/api/orchestration/projects/{alpha}/pm/messages"),
+            Some(json!({ "content": "status?" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{delivered}");
+    assert_eq!(delivered["sessionId"], new_sid, "{delivered}");
+    h.wait_idle(&new_sid, 2).await;
+    let old = h.wait_idle(&old_sid, 1).await;
+    assert_eq!(old["turns"].as_array().map(Vec::len), Some(1), "{old}");
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn messages_when_busy_interrupt_drops_parked_wakes() {
     let h = Harness::start("when-busy-interrupt-wake").await;
     let (alpha, _) = h.project("Alpha").await;

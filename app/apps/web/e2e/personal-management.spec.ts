@@ -18,6 +18,8 @@ test("personal management uses a local owner and rechecks authorizations", async
       "server-rs/Cargo.toml",
       "-p",
       "af-desk-server",
+      "--features",
+      "test-support",
       "--example",
       "personal_journey",
     ],

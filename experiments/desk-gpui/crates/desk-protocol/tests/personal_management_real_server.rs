@@ -38,6 +38,8 @@ async fn mac_personal_management_real_server_journey() {
             "server-rs/Cargo.toml",
             "-p",
             "af-desk-server",
+            "--features",
+            "test-support",
             "--example",
             "personal_journey",
         ])

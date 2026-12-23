@@ -89,7 +89,6 @@ dependencies = [
  "af-adr-lint",
  "af-arch-lint",
  "af-desk-db",
- "af-desk-server",
  "af-factory-core",
  "af-journey-runner",
  "af-policy",
@@ -100,6 +99,7 @@ dependencies = [
  "af-skills-mcp",
  "af-skills-sync",
  "af-tamper-verdict",
+ "af-test-support-guard",
  "af-vault",
  "bytes",
  "chrono",
@@ -317,6 +317,10 @@ dependencies = [
  "thiserror",
  "url",
 ]
+
+[[package]]
+name = "af-test-support-guard"
+version = "0.1.0"
 
 [[package]]
 name = "af-vault"

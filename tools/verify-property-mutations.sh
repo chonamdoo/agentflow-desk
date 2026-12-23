@@ -56,7 +56,11 @@ killed=0
 survived=0
 
 run_case() {
-    cargo test --offline --locked --manifest-path "$manifest" -p "$package" --test "$test_target" -- "$test_name" --exact --nocapture
+    case $package in
+        af-desk-server) set -- --features test-support ;;
+        *) set -- ;;
+    esac
+    cargo test --offline --locked --manifest-path "$manifest" -p "$package" "$@" --test "$test_target" -- "$test_name" --exact --nocapture
 }
 
 mutation() {
