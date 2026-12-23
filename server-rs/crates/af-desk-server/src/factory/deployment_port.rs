@@ -14,6 +14,12 @@ pub trait DeploymentPort: Send + Sync {
         repo: &'a RepoRef,
         deployment: u64,
     ) -> PortFuture<'a, Result<Vec<DeploymentStatus>, PortError>>;
+
+    fn environment_has_deployment<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        environment: &'a str,
+    ) -> PortFuture<'a, Result<bool, PortError>>;
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -30,12 +36,14 @@ mod fakes {
     pub enum DeploymentCall {
         List(String),
         Statuses(u64),
+        Environment(String),
     }
 
     #[derive(Default)]
     struct FakeState {
         deployments: BTreeMap<String, Vec<Deployment>>,
         list_error: Option<PortError>,
+        environment_error: Option<PortError>,
         calls: Vec<DeploymentCall>,
     }
 
@@ -57,6 +65,10 @@ mod fakes {
 
         pub fn set_list_error(&self, err: Option<PortError>) {
             self.state().list_error = err;
+        }
+
+        pub fn set_environment_error(&self, err: Option<PortError>) {
+            self.state().environment_error = err;
         }
 
         pub fn calls(&self) -> Vec<DeploymentCall> {
@@ -101,6 +113,27 @@ mod fakes {
                     .find(|listed| listed.id == deployment)
                     .and_then(|listed| listed.statuses.clone())
                     .ok_or_else(|| PortError::NotFound("deployment statuses".to_string()))
+            })
+        }
+
+        fn environment_has_deployment<'a>(
+            &'a self,
+            _repo: &'a RepoRef,
+            environment: &'a str,
+        ) -> PortFuture<'a, Result<bool, PortError>> {
+            Box::pin(async move {
+                let mut state = self.state();
+                state
+                    .calls
+                    .push(DeploymentCall::Environment(environment.to_string()));
+                if let Some(err) = &state.environment_error {
+                    return Err(err.clone());
+                }
+                Ok(state
+                    .deployments
+                    .values()
+                    .flatten()
+                    .any(|listed| listed.environment.eq_ignore_ascii_case(environment)))
             })
         }
     }

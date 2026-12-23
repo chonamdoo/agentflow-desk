@@ -3,6 +3,7 @@ use serde_json::Value;
 
 use super::revert::{checked_sha, text, unreadable};
 use super::{GhCli, parse_timestamp_value};
+use crate::auth::encode_uri_component;
 use crate::factory::deployment_port::DeploymentPort;
 use crate::factory::ports::{PortError, PortFuture, RepoRef};
 
@@ -58,6 +59,25 @@ impl DeploymentPort for GhCli {
             let path = format!("repos/{}/deployments/{deployment}/statuses", repo.slug());
             let rows = self.api_rows(&path, "deployment status list").await?;
             rows.iter().map(deployment_status).collect()
+        })
+    }
+
+    fn environment_has_deployment<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        environment: &'a str,
+    ) -> PortFuture<'a, Result<bool, PortError>> {
+        Box::pin(async move {
+            repo.validate()?;
+            let path = format!(
+                "repos/{}/deployments?environment={}&per_page=1",
+                repo.slug(),
+                encode_uri_component(environment)
+            );
+            let raw = self.run_gh_json(&["api", &path], "deployment list").await?;
+            raw.as_array()
+                .map(|rows| !rows.is_empty())
+                .ok_or_else(|| unreadable("deployment list"))
         })
     }
 }

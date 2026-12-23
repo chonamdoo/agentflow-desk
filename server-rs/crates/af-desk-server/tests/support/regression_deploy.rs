@@ -8,7 +8,9 @@ use super::*;
 use af_desk_server::factory::deployment_port::DeploymentCall;
 use af_desk_server::factory::health_port::FakeHealth;
 use af_desk_server::providers::SupportedProvider;
-use af_factory_core::{Deployment, DeploymentStatus, HumanReason, SignalSource, WatchResult};
+use af_factory_core::{
+    Deployment, DeploymentStatus, HumanReason, SignalSource, WatchResult, commit_has_no_deployment,
+};
 
 const SHOP: &str = "https://shop.example.com/health";
 const OTHER_SHOP: &str = "https://status.example.com/ready";
@@ -399,6 +401,199 @@ async fn regression_deploy_reads_only_what_is_set_and_turned_on() {
     assert_eq!(env.gh.deployment_data.calls(), Vec::new());
     assert_eq!(health.calls(), Vec::<String>::new());
     env.finish().await;
+}
+
+#[tokio::test]
+async fn regression_deploy_says_when_the_named_environments_have_no_deployment_record() {
+    let num = 2_122;
+    let env = watching_env("deploy-no-record", limits(&["production"], None)).await;
+    merge_with_green_ci(&env, num).await;
+    env.pass().await;
+    assert_eq!(result(&env, num), WatchResult::Watching);
+    let shown = listed_post_merge(&env, num).await;
+    assert_eq!(shown["deploymentRecord"], Value::Null);
+    env.clock.advance(DEFAULT_WATCH_SECONDS);
+    env.pass().await;
+    assert_eq!(result(&env, num), WatchResult::Unknown);
+    let shown = listed_post_merge(&env, num).await;
+    assert_eq!(shown["deploymentRecord"], json!("none"));
+    assert_eq!(drafts(&env), Vec::new());
+    assert_eq!(loop_field(&env, "pausedReason"), Value::Null);
+
+    merge_with_green_ci(&env, num + 1).await;
+    env.gh
+        .deployment_data
+        .set_list_error(Some(PortError::TimedOut("gh api".into())));
+    env.pass().await;
+    env.clock.advance(DEFAULT_WATCH_SECONDS);
+    env.pass().await;
+    assert_eq!(result(&env, num + 1), WatchResult::Unknown);
+    let shown = listed_post_merge(&env, num + 1).await;
+    assert_eq!(shown["deploymentRecord"], Value::Null);
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn regression_deploy_health_still_fails_when_there_is_no_deployment_record() {
+    let num = 2_124;
+    let both = limits(&["production"], Some(SHOP));
+    let (env, health) = health_env("deploy-no-record-health", both).await;
+    revertable(&env, num);
+    merge_with_green_ci(&env, num).await;
+    health.set_answer(Some(503));
+    for _ in 0..3 {
+        env.pass().await;
+        env.clock.advance(60);
+    }
+    assert_eq!(result(&env, num), WatchResult::Failed);
+    let shown = listed_post_merge(&env, num).await;
+    assert_eq!(shown["source"], json!("health"));
+    assert_eq!(shown["deploymentRecord"], json!("none"));
+    env.pass().await;
+    assert_eq!(reason(&env, num), Some(HumanReason::PreviousNotGreen));
+    assert_eq!(drafts(&env), Vec::new());
+    env.finish().await;
+}
+
+async fn record_at_deadline(env: &BuildEnv, num: u64) -> Value {
+    env.pass().await;
+    env.clock.advance(DEFAULT_WATCH_SECONDS);
+    env.pass().await;
+    assert_eq!(result(env, num), WatchResult::Unknown);
+    assert_eq!(drafts(env), Vec::new());
+    assert_eq!(loop_field(env, "pausedReason"), Value::Null);
+    listed_post_merge(env, num).await["deploymentRecord"].clone()
+}
+
+#[tokio::test]
+async fn regression_deploy_record_is_none_when_only_other_environments_have_one() {
+    let num = 2_126;
+    let env = watching_env("deploy-record-elsewhere", limits(&["production"], None)).await;
+    merge_with_green_ci(&env, num).await;
+    env.gh.deployment_data.set(
+        &merge_sha(num),
+        vec![deployment(1, "preview", &["success"])],
+    );
+    env.gh.deployment_data.set(
+        &merge_sha(num + 1),
+        vec![deployment(2, "staging", &["success"])],
+    );
+    assert_eq!(record_at_deadline(&env, num).await, json!("none"));
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn regression_deploy_record_is_unknown_when_only_another_commit_has_one() {
+    let num = 2_128;
+    let env = watching_env("deploy-record-other-commit", limits(&["production"], None)).await;
+    merge_with_green_ci(&env, num).await;
+    set_production(&env, &merge_sha(num + 1), 3, "success");
+    assert_eq!(record_at_deadline(&env, num).await, Value::Null);
+    assert!(
+        env.gh
+            .deployment_data
+            .calls()
+            .contains(&DeploymentCall::Environment("production".to_string()))
+    );
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn regression_deploy_record_is_unknown_when_a_list_cannot_be_read() {
+    let num = 2_130;
+    let env = watching_env("deploy-record-unread", limits(&["production"], None)).await;
+    let failed = |message: &str| PortError::CommandFailed {
+        code: Some(1),
+        message: message.to_string(),
+    };
+    let errors = [
+        failed("HTTP 403: Resource not accessible by integration"),
+        failed("error connecting to api.github.com"),
+    ];
+    let cases = errors
+        .iter()
+        .flat_map(|error| [(Some(error), None), (None, Some(error))]);
+    for (num, (commit_list, environment_list)) in (num..).zip(cases) {
+        merge_with_green_ci(&env, num).await;
+        env.gh.deployment_data.set_list_error(commit_list.cloned());
+        env.gh
+            .deployment_data
+            .set_environment_error(environment_list.cloned());
+        assert_eq!(
+            record_at_deadline(&env, num).await,
+            Value::Null,
+            "{commit_list:?} {environment_list:?}"
+        );
+        env.pass().await;
+        assert_eq!(stage(&env, num), ItemStage::Merged);
+    }
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn regression_deploy_gh_never_takes_a_partly_read_list_for_an_empty_one() {
+    let sha = "1".repeat(40);
+    let cut = "2".repeat(40);
+    let row = |id: u64, commit: &str, environment: &str| {
+        json!({
+            "id": id,
+            "sha": commit,
+            "environment": environment,
+            "created_at": "2025-12-05T00:00:00Z"
+        })
+    };
+    let preview_page = |commit: &str| -> Value {
+        (1..=100)
+            .map(|id| row(id, commit, "preview"))
+            .collect::<Vec<Value>>()
+            .into()
+    };
+    let list = |commit: &str, page: u8| {
+        format!("api repos/acme/demo/deployments?sha={commit}&per_page=100&page={page}")
+    };
+    let filtered = |environment: &str| {
+        format!("api repos/acme/demo/deployments?environment={environment}&per_page=1")
+    };
+    let fake = FakeGh::new(
+        "deploy-gh-record",
+        &[
+            (&list(&sha, 1), preview_page(&sha)),
+            (&list(&sha, 2), json!([row(101, &sha, "production")])),
+            (&list(&cut, 1), preview_page(&cut)),
+            (
+                &filtered("production"),
+                json!([row(101, &sha, "production")]),
+            ),
+            (&filtered("qa%20%26%20eu"), json!([])),
+            (&filtered("broken"), json!({ "message": "Not Found" })),
+        ],
+    );
+    let port: &dyn DeploymentPort = &fake.gh;
+    let repo = &fake.repo;
+    let named = vec!["production".to_string()];
+    let listed = port.deployments(repo, &sha).await.expect("both pages");
+    assert!(commit_has_no_deployment(&named, Some(&listed[..100])));
+    assert!(!commit_has_no_deployment(&named, Some(&listed)));
+    assert!(port.deployments(repo, &cut).await.is_err());
+    let named_has = port.environment_has_deployment(repo, "production").await;
+    assert!(named_has.expect("record"));
+    let spaced_has = port.environment_has_deployment(repo, "qa & eu").await;
+    assert!(!spaced_has.expect("no record"));
+    assert!(
+        port.environment_has_deployment(repo, "broken")
+            .await
+            .is_err()
+    );
+    assert!(
+        port.environment_has_deployment(repo, "unlisted")
+            .await
+            .is_err()
+    );
+    assert!(
+        fake.log()
+            .lines()
+            .all(|line| line.starts_with("[api][repos/"))
+    );
 }
 
 async fn read_settings(env: &BuildEnv) -> Value {

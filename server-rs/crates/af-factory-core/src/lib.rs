@@ -43,8 +43,8 @@ pub use regression::{
     PostMergeRecord, PreviousPath, PullRequestFacts, REVERT_LOOKUP_LIMIT, RevertCheck,
     RevertComparison, RevertCreation, RevertFacts, RevertPrRecord, SignalReading, SignalReadings,
     SignalSource, SignalVerdict, TreeFile, TreeListing, WatchOutcome, WatchResult, WorkflowRun,
-    check_revert_conditions, compare_revert, decide_watch, judge_ci, judge_deployments,
-    newest_deployment,
+    check_revert_conditions, commit_has_no_deployment, compare_revert, decide_watch, judge_ci,
+    judge_deployments, newest_deployment,
 };
 pub use state::{
     GateReport, HeldPreviousStage, HeldReason, IssueRef, ItemStage, ItemState, LocalDay, PrRef,

@@ -8,8 +8,9 @@ use af_desk_db::post_merge_watch::PostMergeFailure;
 use af_factory_core::{
     FactoryLimits, HEALTH_MIN_INTERVAL_SECONDS, HumanReason, InboxKind, InboxPriority, ItemEvent,
     ItemState, PauseReason, PostMergeRecord, PrRef, RevertCheck, SignalReading, SignalReadings,
-    SignalSource, SignalVerdict, StageData, Timestamp, WatchOutcome, WatchResult, decide_watch,
-    desired_inbox, judge_ci, judge_deployments, next as next_factory_item_state,
+    SignalSource, SignalVerdict, StageData, Timestamp, WatchOutcome, WatchResult,
+    commit_has_no_deployment, decide_watch, desired_inbox, judge_ci, judge_deployments,
+    next as next_factory_item_state,
 };
 
 use super::{
@@ -425,6 +426,7 @@ impl FactorySupervisor {
             return Ok(WatchOutcome {
                 result: WatchResult::Unknown,
                 failed_signals: Vec::new(),
+                no_deployment_record: false,
             });
         }
         let read_at = Some(ctx.now);
@@ -463,7 +465,18 @@ impl FactorySupervisor {
                 },
             }),
         };
-        Ok(decide_watch(&readings, record.until))
+        let mut outcome = decide_watch(&readings, record.until);
+        outcome.no_deployment_record = match repo {
+            Some(repo)
+                if outcome.result != WatchResult::Watching
+                    && commit_has_no_deployment(&watch.environments, deployments.as_deref()) =>
+            {
+                self.environments_have_no_deployment(ctx, repo, &watch.environments)
+                    .await?
+            }
+            _ => false,
+        };
+        Ok(outcome)
     }
 
     async fn confirm_failure(

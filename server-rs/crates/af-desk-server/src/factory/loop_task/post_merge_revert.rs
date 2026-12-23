@@ -186,6 +186,22 @@ impl FactorySupervisor {
         Ok(Some(deployments))
     }
 
+    pub(super) async fn environments_have_no_deployment(
+        &self,
+        ctx: &mut PassWorkCtx<'_>,
+        repo: &RepoRef,
+        environments: &[String],
+    ) -> Result<bool, String> {
+        let port = self.ports.github.deployments();
+        for environment in environments {
+            let found = port.environment_has_deployment(repo, environment);
+            if !matches!(self.read_github(ctx, found).await?, Ok(false)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) async fn advance_failed_watch(
         &self,
         ctx: &mut PassWorkCtx<'_>,
