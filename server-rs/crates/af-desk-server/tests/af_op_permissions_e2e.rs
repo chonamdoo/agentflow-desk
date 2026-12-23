@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::git_env::command_std_without_git_env;
+use af_desk_server::providers::SupportedProvider;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -658,6 +659,42 @@ async fn a_dash_leading_task_reaches_af_as_text() {
                 let log = fs::read_to_string(&h.log).expect("af log");
                 assert!(log.contains(&format!("[{sent}]\n")), "{op} {task}: {log}");
                 assert!(!log.contains(&format!("[{task}]")) || task == sent, "{log}");
+            }
+        }
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_dash_leading_task_is_the_same_text_for_every_provider() {
+    let h = Harness::start("dash-task-provider").await;
+    let phone = h.phone("mobile:standard", None).await;
+    let registered = SupportedProvider::ALL.map(|provider| {
+        let refusal = (!provider.descriptor().capabilities.af_coding_delegation)
+            .then_some("unsupported_af_coding_provider");
+        (Some(provider.id()), refusal)
+    });
+    let unseen = [(None, None), (Some("local-llm"), Some("invalid_provider"))];
+    for (provider, refusal) in registered.into_iter().chain(unseen) {
+        for caller in [owner(), phone.clone()] {
+            let _ = fs::remove_file(&h.log);
+            let mut body =
+                json!({ "project": "proj-a", "request_id": REQUEST_ID, "task": "- fix login" });
+            if let Some(provider) = provider {
+                body["provider"] = json!(provider);
+            }
+            let (status, response) = h.af(&caller, "start", body).await;
+            let log = fs::read_to_string(&h.log).unwrap_or_default();
+            if let Some(code) = refusal {
+                assert!(status.is_client_error(), "{provider:?}: {response}");
+                assert_eq!(response["error"]["code"], code, "{provider:?}: {response}");
+                assert!(!log.contains("[start]"), "{provider:?}: {log}");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{provider:?}: {response}");
+                assert!(
+                    log.contains("[할 일:\n- fix login]\n"),
+                    "{provider:?}: {log}"
+                );
             }
         }
     }
