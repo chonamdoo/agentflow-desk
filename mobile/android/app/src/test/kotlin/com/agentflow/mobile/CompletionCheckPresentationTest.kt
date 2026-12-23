@@ -164,6 +164,28 @@ class CompletionCheckPresentationTest {
     }
 
     @Test
+    fun anAmountStillBeingReadIsNotCalledUnknown() {
+        fun check(id: String, returned: Int?, vararg turns: String) = CompletionCheck(
+            id,
+            state = "reported",
+            status = "passed",
+            returnedCount = returned,
+            autoTurnIds = turns.toList().toImmutableList(),
+        )
+        fun shown(usage: CompletionCheckUsage?, vararg checks: CompletionCheck) =
+            persistentListOf(*checks).withUsage(usage, isLoading = true)
+                .map { completionCheckPresentation(it).cost.last().let { row -> row.note to row.value } }
+        val loading = null to "불러오는 중…"
+        val unknown = "이 대화의 합계만 알 수 있어요." to "모름"
+        val one = check("cc_1", 1, "t-2")
+        assertEquals(listOf(null to "없음", loading), shown(null, check("cc_0", 0), one))
+        assertEquals(listOf(loading), shown(CompletionCheckUsage(2, 0, 18_400), one))
+        assertEquals(listOf(loading), shown(CompletionCheckUsage(1), one))
+        assertEquals(listOf(null to "토큰 9,100"), shown(CompletionCheckUsage(1, 0, 9_100), one))
+        assertEquals(listOf(unknown, unknown), shown(null, one, check("cc_2", 1, "t-3")))
+    }
+
+    @Test
     fun aTurnWithoutUnattendedWritesIsNotShownAsAnError() {
         val limited = reported("failed", "retry_unavailable", stopDetail = "unattended_write_unavailable")
         assertEquals("검사 실패", limited.title)

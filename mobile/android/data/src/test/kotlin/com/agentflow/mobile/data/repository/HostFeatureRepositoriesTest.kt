@@ -153,6 +153,29 @@ class HostFeatureRepositoriesTest {
     }
 
     @Test
+    fun aConversationWithAutomaticTurnsIsReadWithoutWaitingForItsUsage() = runTest {
+        MockWebServer().use { server ->
+            val hosts = FakeHostRepository()
+            val host = requireNotNull(hosts.activeProfile.value).copy(baseUrl = server.url("/").toString().trimEnd('/'))
+            hosts.activeProfile.value = host
+            val registry = ActiveHostRegistry().apply { update(host.baseUrl, "test-token", host.id, host.pairedAtEpochMs) }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"session":{"id":"s-1","projectId":"proj-1","title":"대화","status":"idle","provider":"local-llm"},
+                        "turns":[],"items":[{"sessionId":"s-1","turnId":"t-1","position":1,"item":{"id":"cc_1","kind":"completion_check",
+                        "state":"reported","status":"passed","returnedCount":1,"autoTurnIds":["t-2"]}}]}""",
+                ),
+            )
+            val detail = ProjectSessionRepositoryImpl(hosts, api).loadSession("s-1").getOrThrow()
+            assertEquals(listOf("t-2"), detail.completionChecks.single().autoTurnIds)
+            assertEquals(1, server.requestCount)
+            assertEquals("/api/sessions/s-1", server.takeRequest().path)
+        }
+    }
+
+    @Test
     fun contextUsageRejectsChangedEndpointWithSameHostAndSessionIds() = runTest {
         MockWebServer().use { first ->
             MockWebServer().use { second ->
