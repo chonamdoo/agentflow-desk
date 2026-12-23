@@ -76,7 +76,7 @@ fn write_turnless_claude_stub(home: &Path) -> PathBuf {
     claude_bin
 }
 
-fn write_project_add_af_stub(home: &Path) -> PathBuf {
+pub(crate) fn write_project_add_af_stub(home: &Path) -> PathBuf {
     let bin_dir = home.join("bin");
     std::fs::create_dir_all(&bin_dir).expect("create stub bin dir");
     let af_bin = bin_dir.join("af");

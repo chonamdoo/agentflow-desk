@@ -495,7 +495,7 @@ fn pair_device(
     (device_id, device_token, bound_base)
 }
 
-fn wait_server_session_idle(base_url: &str, token: &str, sid: &str, min_turns: usize) {
+pub(crate) fn wait_server_session_idle(base_url: &str, token: &str, sid: &str, min_turns: usize) {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(15) {
         let (st, snap) = http_json(

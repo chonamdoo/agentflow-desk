@@ -5809,8 +5809,7 @@ impl DeskApp {
                 .focus_handle
                 .focus(window),
             CenterMode::StudiosThink => app.studios_think_pane.read(cx).focus_handle.focus(window),
-            CenterMode::WorkspaceEmpty => app.add_project_entry.empty_screen.focus(window),
-            CenterMode::Settings | CenterMode::Setup => {}
+            CenterMode::Settings | CenterMode::WorkspaceEmpty | CenterMode::Setup => {}
         }
         cx.on_focus_lost(window, Self::hold_focus_on_empty_screen)
             .detach();
@@ -19421,7 +19420,8 @@ impl DeskApp {
                     });
                 })),
             },
-        );
+        )
+        .on_key_down(cx.listener(Self::tab_from_target_bar));
 
         let confirm_tx = self.backend.ui_tx.clone();
         let dismiss_tx = self.backend.ui_tx.clone();
@@ -20163,7 +20163,8 @@ impl DeskApp {
                             on_apply_suggestion: None,
                             on_dismiss_suggestion: None,
                         },
-                    );
+                    )
+                    .on_key_down(cx.listener(Self::tab_from_target_bar));
                     if show_project_starters {
                         let active_target = self.current_draft_target_key(cx);
                         let problem_hint =
