@@ -27,6 +27,7 @@ use crate::chat_attachments::{
 use crate::providers::acp_todos::AcpTodoReader;
 use crate::providers::agy_usage_probe::AgyProvenanceUsageCache;
 use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
+use crate::providers::login_dirs::LoginDirs;
 use crate::providers::{
     ExternalMcpAttachment, ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment,
     SkillMcpAttachment, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
@@ -74,7 +75,6 @@ const SESSION_CLOSE_GRACE: Duration = Duration::from_secs(2);
 const CHILD_EXIT_GRACE: Duration = Duration::from_secs(2);
 const STDERR_COLLECT_GRACE: Duration = Duration::from_millis(500);
 const REVIEW_SETTINGS_FILE: &str = "settings.json";
-const REVIEW_SETTINGS_JSON: &str = "{\"toolPermission\":\"request-review\"}";
 const GEMINI_DIR_FLAG: &str = "--gemini-dir";
 const APP_DATA_DIR_FLAG: &str = "--app-data-dir";
 const PLAN_MODE_ID: &str = "plan";
@@ -1301,6 +1301,52 @@ fn extract_acp_tool_call_paths(tool_call: &Value) -> Vec<PathBuf> {
     out
 }
 
+fn collect_acp_path_words(val: &Value, out: &mut Vec<PathBuf>) {
+    match val {
+        Value::String(text) => out.extend(
+            text.split(|c: char| c.is_whitespace() || "'\"`;|&()<>=,".contains(c))
+                .filter(|word| word.contains('/'))
+                .map(PathBuf::from),
+        ),
+        Value::Array(items) => {
+            for item in items {
+                collect_acp_path_words(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                if !is_acp_non_path_content_key(key) {
+                    collect_acp_path_words(item, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expand_home_prefix(path: &Path, home: Option<&Path>) -> PathBuf {
+    home.and_then(|home| {
+        ["~", "$HOME", "${HOME}"]
+            .into_iter()
+            .find_map(|prefix| path.strip_prefix(prefix).ok())
+            .map(|rest| home.join(rest))
+    })
+    .unwrap_or_else(|| path.to_path_buf())
+}
+
+fn names_closed_login_dir(
+    login_dirs: &LoginDirs,
+    tool_call: &Value,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> bool {
+    let mut targets = extract_acp_tool_call_paths(tool_call);
+    collect_acp_path_words(&tool_call["rawInput"], &mut targets);
+    targets
+        .iter()
+        .any(|target| login_dirs.blocks(&cwd.join(expand_home_prefix(target, home))))
+}
+
 pub fn permission_outcome_for_policy_with_context(
     profile: ToolProfile,
     policy: TurnPermissionPolicy,
@@ -1957,6 +2003,7 @@ struct TurnState<F> {
     permission_policy: TurnPermissionPolicy,
     cwd: Option<PathBuf>,
     readable_dirs: Vec<PathBuf>,
+    login_dirs: Option<LoginDirs>,
     has_attachments: bool,
     has_web_url: bool,
     routing: Option<RoutingAttachment>,
@@ -2016,6 +2063,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             permission_policy: default_policy_for_profile(tool_profile),
             cwd: None,
             readable_dirs: Vec::new(),
+            login_dirs: None,
             has_attachments: false,
             has_web_url: false,
             routing: None,
@@ -2280,6 +2328,19 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             .is_some_and(|ext| ext.matches_readonly_tool(server, tool))
     }
 
+    fn touches_closed_login_dir(&self, params: &Value) -> bool {
+        let Some(login_dirs) = &self.login_dirs else {
+            return false;
+        };
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        names_closed_login_dir(
+            login_dirs,
+            params.get("toolCall").unwrap_or(&Value::Null),
+            self.cwd.as_deref().unwrap_or(Path::new("/")),
+            home.as_deref(),
+        )
+    }
+
     fn is_readable_dir_read_permission(&self, params: &Value) -> bool {
         if self.tool_profile == ToolProfile::NoTools
             || self.permission_policy == TurnPermissionPolicy::UnattendedReject
@@ -2481,6 +2542,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             self.last_permission_denied_by_user = false;
         }
         if supervised_request
+            && !self.touches_closed_login_dir(params)
             && !self.is_routing_permission(params)
             && !self.is_role_or_brief_mcp_permission(params)
             && !self.is_session_work_items_mcp_permission(params)
@@ -2560,6 +2622,8 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     } else {
                         select_permission(params, &REJECT_ONCE_ONLY)
                     }
+                } else if self.touches_closed_login_dir(params) {
+                    select_permission(params, &REJECT_ONCE_ONLY)
                 } else if self.is_routing_permission(params)
                     || self.is_role_or_brief_mcp_permission(params)
                     || self.is_session_work_items_mcp_permission(params)
@@ -4352,6 +4416,32 @@ fn needs_server_review_home(policy: TurnPermissionPolicy) -> bool {
     )
 }
 
+fn review_login_dirs(data_dir: &Path, profile: Option<&Path>) -> LoginDirs {
+    let dirs = LoginDirs::for_data_dir(data_dir);
+    match profile {
+        Some(profile) => {
+            let dirs = dirs.with_own(profile);
+            match crate::agy_account::isolated_acp_home(profile) {
+                Some(home) => dirs.with_own(&home),
+                None => dirs,
+            }
+        }
+        None => dirs.with_own(&data_dir.join(REVIEW_HOME_DIR).join(REVIEW_APP_DATA_DIR)),
+    }
+}
+
+fn review_settings(login_dirs: &LoginDirs) -> Value {
+    let denied: Vec<String> = login_dirs
+        .closed()
+        .iter()
+        .map(|dir| format!("read_file({})", dir.display()))
+        .collect();
+    json!({
+        "toolPermission": "request-review",
+        "permissions": { "deny": denied },
+    })
+}
+
 fn prepare_review_home(data_dir: &Path, profile: Option<&Path>) -> std::io::Result<PathBuf> {
     if !data_dir.is_absolute() {
         return Err(std::io::Error::new(
@@ -4392,8 +4482,11 @@ fn prepare_review_home(data_dir: &Path, profile: Option<&Path>) -> std::io::Resu
         "{REVIEW_SETTINGS_FILE}.{}.tmp",
         uuid::Uuid::new_v4()
     ));
-    let written = std::fs::write(&staged, REVIEW_SETTINGS_JSON)
-        .and_then(|()| std::fs::rename(&staged, app_dir.join(REVIEW_SETTINGS_FILE)));
+    let written = std::fs::write(
+        &staged,
+        review_settings(&review_login_dirs(data_dir, profile)).to_string(),
+    )
+    .and_then(|()| std::fs::rename(&staged, app_dir.join(REVIEW_SETTINGS_FILE)));
     if let Err(err) = written {
         let _ = std::fs::remove_file(&staged);
         return Err(err);
@@ -4771,6 +4864,11 @@ where
         }
     }
     state.readable_dirs = readable_dirs;
+    state.login_dirs = request
+        .sandbox_host
+        .and_then(|host| host.data_dir.as_deref())
+        .filter(|_| needs_server_review_home(request.plan.permission_policy))
+        .map(|data_dir| review_login_dirs(data_dir, profile.as_deref()));
     state.has_attachments = !request.plan.attachments.is_empty()
         && !matches!(request.plan.routing, Some(RoutingToolset::Boxing));
     state.has_web_url = request.plan.web_url;
@@ -6644,7 +6742,21 @@ done
                 .expect("review settings"),
             )
             .expect("settings json");
-            assert_eq!(settings, json!({ "toolPermission": "request-review" }));
+            let data_root = std::fs::canonicalize(&data_dir).expect("canonical data dir");
+            assert_eq!(
+                settings,
+                json!({
+                    "toolPermission": "request-review",
+                    "permissions": { "deny": [
+                        format!("read_file({})", data_root.join("vault").display()),
+                        format!("read_file({})", data_root.join("secrets.json").display()),
+                        format!("read_file({})", data_root.join("vault.enc.json").display()),
+                        format!("read_file({})", data_root.join("direct-api-keys.vault").display()),
+                        format!("read_file({})", data_root.join("profiles").display()),
+                        format!("read_file({})", data_root.join("synthetic-gated").display()),
+                    ] },
+                })
+            );
             std::fs::remove_dir_all(dir).expect("cleanup");
             std::fs::remove_dir_all(data_dir).expect("cleanup data");
         }
@@ -8552,6 +8664,7 @@ done
                     args: Vec::new(),
                     env: BTreeMap::new(),
                     env_remove: Vec::new(),
+                    login_guard: Default::default(),
                 },
                 plan: Box::new(turn_plan),
             },
@@ -11222,6 +11335,44 @@ done
         );
 
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn closed_login_dirs_are_recognized_in_commands_and_home_paths() {
+        let home = std::env::temp_dir().join(format!("af-acp-closed-{}", uuid::Uuid::new_v4()));
+        let data = home.join(".agentflow-desk");
+        let cwd = home.join("project");
+        for dir in ["vault", "profiles/acc-a", "profiles/acc-b", "clones/repo"] {
+            std::fs::create_dir_all(data.join(dir)).expect("mkdir");
+        }
+        std::fs::create_dir_all(&cwd).expect("mkdir");
+        let dirs = LoginDirs::for_data_dir(&data).with_own(&data.join("profiles/acc-a"));
+        let root = data.display().to_string();
+        let command = |text: String| json!({ "rawInput": { "command": text } });
+        let named = |call: &Value| names_closed_login_dir(&dirs, call, &cwd, Some(&home));
+        for closed in [
+            command(format!("cat {root}/vault/key")),
+            command(format!("ls {root}/profiles")),
+            command(format!("cat '{root}/profiles/acc-b/login' | wc -c")),
+            command(format!("cat {root}/profiles/*/login")),
+            command("cat ~/.agentflow-desk/vault/key".to_string()),
+            command("cd /tmp\ncat $HOME/.agentflow-desk/secrets.json".to_string()),
+            command("wc <${HOME}/.agentflow-desk/vault/key".to_string()),
+            command("cat ../.agentflow-desk/vault/key".to_string()),
+            json!({ "rawInput": { "path": "~/.agentflow-desk/vault/key" } }),
+            json!({ "locations": [{ "path": "~/.agentflow-desk/profiles/acc-b/login" }] }),
+        ] {
+            assert!(named(&closed), "{closed}");
+        }
+        for open in [
+            command(format!("cat {root}/profiles/acc-a/notes; ls ~/project")),
+            command(format!("ls {root}/clones/repo")),
+            command("sed s/vault/profiles/ src/main.rs > out/vault/key".to_string()),
+            json!({ "rawInput": { "path": "notes.md", "content": format!("{root}/vault/key") } }),
+        ] {
+            assert!(!named(&open), "{open}");
+        }
+        std::fs::remove_dir_all(home).expect("cleanup temp dir");
     }
 
     #[tokio::test]
