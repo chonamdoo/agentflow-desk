@@ -88,7 +88,7 @@ class AttachStopReasonScreenTest {
             state = EvidenceViewModel.State(),
             onUnlock = {},
             onSetMode = {},
-            onAct = {},
+            onAct = { _, _ -> },
             onLoadImage = {},
             onRetry = {},
             onBack = {},

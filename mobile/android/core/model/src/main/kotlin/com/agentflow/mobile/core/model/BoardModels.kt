@@ -305,13 +305,6 @@ data class EvidenceTarget(
     val stopReason: AttachStopReason? = null,
 )
 
-/** An action the ledger offers on a run. The client never builds argv; the server derives it from the projection. */
-data class AfActionRef(
-    val index: Int,
-    val op: String,
-    val label: String,
-)
-
 data class VisualEvidence(
     val evidenceId: String,
     val artifactId: String,
