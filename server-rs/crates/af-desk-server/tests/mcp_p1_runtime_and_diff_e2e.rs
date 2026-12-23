@@ -1251,3 +1251,97 @@ async fn remote_catalog_rejects_malformed_stdio_and_preserves_prior_cache() {
     srv_task.abort();
     srv.shutdown();
 }
+
+#[tokio::test]
+async fn remote_registry_hosts_setting_limits_refresh_and_redirects_are_never_followed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let srv = TestServer::start("registry-hosts").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind registry");
+    let port = listener.local_addr().expect("addr").port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&hits);
+    let registry = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/next.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+        }
+    });
+    let refresh = json!({ "url": format!("http://127.0.0.1:{port}/catalog.json") });
+    let path = "/api/mcp-marketplace/refresh-remote";
+
+    let (st, moved) = srv.send(Method::POST, path, Some(refresh.clone())).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{moved}");
+    assert_eq!(moved["error"]["code"], "remote_catalog_fetch_failed");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let limit = |hosts: Value| json!({ "mcp": { "remoteRegistryHosts": hosts } });
+    let (st, saved) = srv
+        .send(
+            Method::PATCH,
+            "/api/settings",
+            Some(limit(json!(["registry.example.com"]))),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    let (st, refused) = srv.send(Method::POST, path, Some(refresh.clone())).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"]["code"], "remote_registry_host_not_allowed");
+    let message = refused["error"]["message"].as_str().expect("message");
+    assert!(message.contains("127.0.0.1"), "{message}");
+    assert!(message.contains("registry.example.com"), "{message}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let (st, saved) = srv
+        .send(Method::PATCH, "/api/settings", Some(limit(json!([]))))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    let (st, open) = srv.send(Method::POST, path, Some(refresh.clone())).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{open}");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    let file = srv.data_dir.join("settings.json");
+    let mut settings: Value =
+        serde_json::from_slice(&fs::read(&file).expect("read settings")).expect("settings json");
+    settings["mcp"] = json!({ "remoteRegistryHosts": ["*.example.com"] });
+    fs::write(&file, settings.to_string()).expect("write settings");
+    let (st, broken) = srv.send(Method::POST, path, Some(refresh.clone())).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{broken}");
+    assert_eq!(broken["error"]["code"], "remote_registry_hosts_unreadable");
+    let message = broken["error"]["message"].as_str().expect("message");
+    assert!(message.contains("could not be read"), "{message}");
+    assert!(message.contains("mcp.remoteRegistryHosts"), "{message}");
+    assert!(message.contains("Save the list again"), "{message}");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    let (st, repaired) = srv
+        .send(
+            Method::PATCH,
+            "/api/settings",
+            Some(limit(json!(["registry.example.com"]))),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{repaired}");
+    let (st, refused) = srv.send(Method::POST, path, Some(refresh.clone())).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{refused}");
+
+    fs::write(&file, "{").expect("break settings");
+    let (st, broken) = srv.send(Method::POST, path, Some(refresh)).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{broken}");
+    assert_eq!(broken["error"]["code"], "remote_registry_hosts_unreadable");
+    let message = broken["error"]["message"].as_str().expect("message");
+    assert!(message.contains("settings.json"), "{message}");
+    assert!(!message.contains("Save the list again"), "{message}");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    registry.abort();
+    srv.shutdown();
+}
