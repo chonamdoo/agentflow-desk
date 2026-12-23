@@ -732,6 +732,31 @@ async fn a_dash_leading_task_is_the_same_text_for_every_provider() {
 }
 
 #[tokio::test]
+async fn a_run_not_on_the_board_yet_only_runs_inside_the_allowed_project() {
+    let h = Harness::start("new-run").await;
+    let restricted = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;
+    for op in ["pause", "resume", "publish", "decide", "retro"] {
+        let body = json!({ "project": "proj-a", "run": UNKNOWN_RUN_ID });
+        let (status, response) = h.af(&restricted, op, body).await;
+        assert_eq!(status, StatusCode::OK, "{op}: {response}");
+        assert_eq!(
+            h.calls().last(),
+            Some(&h.call(true, &h.repo_a, &[op, "--run", UNKNOWN_RUN_ID]))
+        );
+        let before = h.calls();
+        for body in [
+            json!({ "run": UNKNOWN_RUN_ID }),
+            json!({ "project": "proj-b", "run": UNKNOWN_RUN_ID }),
+        ] {
+            let response = h.af(&restricted, op, body).await;
+            assert_refused(op, &response, StatusCode::FORBIDDEN, "project_forbidden");
+        }
+        assert_eq!(h.calls(), before);
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn class_b_off_refuses_a_dash_leading_task_and_starts_the_rest() {
     if std::env::var("AFDESK_B_OFF").as_deref() != Ok("1") {
         let rerun = command_std_without_git_env(std::env::current_exe().expect("test binary"))
@@ -798,6 +823,11 @@ async fn only_restricted_phones_keep_start_files_inside_the_project() {
         "link-to-b/missing.md".to_string(),
         "link-to-b/new/missing.md".to_string(),
         "dangling.md".to_string(),
+        "dangling.md/".to_string(),
+        "dangling.md/.".to_string(),
+        "linked.md/".to_string(),
+        "linked.md/.".to_string(),
+        "linked.md/missing.md".to_string(),
         "linked.md".to_string(),
     ];
     let mut wrong = Vec::new();

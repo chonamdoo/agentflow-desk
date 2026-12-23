@@ -1,4 +1,4 @@
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -204,7 +204,7 @@ async fn check_phone(
 }
 
 fn stays_inside(root: &Path, file: &str) -> bool {
-    let target = root.join(file);
+    let target: PathBuf = root.join(file).components().collect();
     if let Ok(real) = target.canonicalize() {
         return real.starts_with(root);
     }
