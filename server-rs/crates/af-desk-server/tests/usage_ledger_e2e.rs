@@ -1567,6 +1567,51 @@ async fn a_budget_saved_from_the_phone_settings_alerts_without_another_turn() {
 }
 
 #[tokio::test]
+async fn a_changed_limit_alerts_once_more_and_the_same_limit_does_not() {
+    let reset = (Utc::now() + chrono::Duration::hours(4))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let fx = Fixture::start(&reset).await;
+    let save = async |limit: f64| {
+        let mut row = budget("month", None, "monthly");
+        row["limitUsd"] = json!(limit);
+        let settings = json!({ "timezone": "UTC", "prices": [], "budgets": [row] });
+        let (status, saved) = fx
+            .request(Method::PUT, "/api/usage/settings", Some(settings))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+    };
+    save(0.1).await;
+    spend_one_turn(&fx).await;
+    let first = wait_budget_alerts(&fx, 1).await;
+    assert_eq!(first.len(), 1, "{first:?}");
+    let first_id = first[0]["id"].as_str().expect("id");
+    assert!(first_id.ends_with(":exceeded@0.1"), "{first_id}");
+
+    save(0.12).await;
+    let second = open_budget_alerts(&fx).await;
+    assert_eq!(second.len(), 1, "{second:?}");
+    let second_id = second[0]["id"].as_str().expect("id");
+    assert!(second_id.ends_with(":exceeded@0.12"), "{second_id}");
+    save(0.12).await;
+    assert_eq!(open_budget_alerts(&fx).await, second, "the same limit");
+
+    let (status, dismissed) = fx
+        .request(
+            Method::POST,
+            "/api/inbox/dismiss",
+            Some(json!({ "ids": [second_id] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{dismissed}");
+    for limit in [0.12, 0.1] {
+        save(limit).await;
+        let open = open_budget_alerts(&fx).await;
+        assert!(open.is_empty(), "{limit} was already announced: {open:?}");
+    }
+    fx.finish().await;
+}
+
+#[tokio::test]
 async fn a_budget_for_all_projects_survives_an_ambiguous_project_registration() {
     let reset = (Utc::now() + chrono::Duration::hours(4))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
