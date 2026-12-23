@@ -383,7 +383,7 @@ final class WorkTasksTests: XCTestCase {
         XCTAssertEqual(answers, [.approve, .deny(nil)])
     }
 
-    func testAProposedPlanCanBeReadButOnlyApprovedOnTheMac() async throws {
+    func testAProposedPlanCanBeReadButNotApprovedOnThePhone() async throws {
         let desk = try await ScreenActionDesk()
         desk.server.reply(list, plannedJSON())
         desk.server.reply(plans, #"""

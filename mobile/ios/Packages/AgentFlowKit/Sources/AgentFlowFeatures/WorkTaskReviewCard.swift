@@ -232,7 +232,7 @@ struct ProposedPlan: View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
             SectionHeading(text: "승인할 계획")
                 .padding(.vertical, AgentFlowSpace.u2)
-            InlineNotice(icon: "desktopcomputer", title: "Mac에서 승인해 주세요", detail: "휴대폰에서는 계획을 볼 수만 있어요.")
+            InlineNotice(icon: "lock", title: "계획은 읽기만 할 수 있어요", detail: "서버가 휴대폰의 계획 승인을 받지 않아요.")
             ForEach(plans) { plan in
                 ForEach(plan.items) { item in row(item, key: "\(plan.batchId)/\(item.ref)", palette) }
             }

@@ -244,7 +244,7 @@ struct WorkTasksUnavailable: View {
     var body: some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             if model.isRefused {
-                InlineNotice(title: "작업을 볼 수 없어요", detail: "이 휴대폰에는 이 프로젝트의 작업을 볼 권한이 없어요. Mac에서 확인해 주세요.")
+                InlineNotice(title: "작업을 볼 수 없어요", detail: "이 휴대폰에는 이 프로젝트의 작업을 볼 권한이 없어요.")
                     .accessibilityElement(children: .combine)
                     .accessibilityIdentifier("work-tasks-refused")
             } else if let message = model.errorMessage {
@@ -543,8 +543,8 @@ struct AssignedWorkTask<Question: View>: View {
             )
             .id(request.id)
         } else {
-            InlineNotice(title: request.title, detail: "내용을 보고 정해야 해요. Mac의 작업 패널에서 확인해 주세요.")
-                .accessibilityIdentifier("work-task-review-on-mac")
+            InlineNotice(title: request.title, detail: "내용을 보고 정해야 해요. 휴대폰에서는 이 내용을 보여 줄 수 없어요.")
+                .accessibilityIdentifier("work-task-review-unshown")
         }
     }
 }
