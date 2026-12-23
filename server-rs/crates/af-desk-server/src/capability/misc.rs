@@ -3,8 +3,7 @@ use crate::providers::agy_sandbox_profile::{AgyPmSandboxSupport, AgyPmSandboxUns
 
 use super::{
     Capability, ProbeCtx, Reason, Row, State, Verb, automations_power_gate, available, disabled,
-    missing_dependency, oncall_repro, qa_headless_browser, qa_ios_simulator_input,
-    qa_mobile_tooling, route,
+    oncall_repro, qa_headless_browser, qa_ios_simulator_input, qa_mobile_tooling, route,
 };
 
 pub fn agy_pm_sandbox_capability_state_for(support: AgyPmSandboxSupport) -> State {
@@ -434,7 +433,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::AfGcRun,
         routes: &[route(Verb::Post, "/api/af/gc")],
-        state: missing_dependency,
+        state: af_gc_run_state,
     },
     Row {
         capability: Capability::AfIncidentPublish,
@@ -614,6 +613,13 @@ fn providers_multi_account_login_state(probe: &ProbeCtx<'_>) -> State {
 
 fn providers_cli_auto_update_state(probe: &ProbeCtx<'_>) -> State {
     probe.cli_auto_update_state()
+}
+
+fn af_gc_run_state(probe: &ProbeCtx<'_>) -> State {
+    match probe.af_cli_capabilities() {
+        Some(caps) if caps.gc_run.to_capability_state() == State::Available => State::Available,
+        _ => State::Unavailable(Reason::MissingDependency),
+    }
 }
 
 fn af_stage_models_state(probe: &ProbeCtx<'_>) -> State {
