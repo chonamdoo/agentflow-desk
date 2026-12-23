@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use af_desk_db::idle_compaction::{
     IDLE_COMPACTION_REASON, IdleCompactionPolicy, IdleCompactionQuery, IdleCompactionStatus,
-    IdleCompactionVerdict as Verdict, ONE_HOUR_CACHE_LIFETIME_MS, read_idle_compaction_policy,
+    IdleCompactionVerdict as Verdict, ONE_HOUR_CACHE_LIFETIME_MS,
+    defer_idle_summary_to_account_change, read_idle_compaction_policy,
     read_idle_compaction_policy_from_settings,
 };
 use af_desk_db::migrate::{DbError, DeskDb};
@@ -245,6 +246,45 @@ fn unknown_lifetime_usage_or_window_never_compacts() {
 }
 
 #[test]
+fn every_provider_is_judged_by_recorded_facts_and_never_by_its_name() {
+    for provider in [
+        "claude",
+        "codex",
+        "agy",
+        "cursor",
+        "grok",
+        "unseen-local-llm",
+    ] {
+        let verdict = |context_tokens, cache_write_1h, window| {
+            let db = seed(Seed {
+                provider,
+                context_tokens,
+                cache_write_5m: 0,
+                cache_write_1h,
+            });
+            status_at(&db, ONE_HOUR_CACHE_LIFETIME_MS, window).verdict
+        };
+        assert_eq!(
+            [
+                verdict(100_000, 4_000, Some(WINDOW)),
+                verdict(99_999, 4_000, Some(WINDOW)),
+                verdict(100_000, 0, Some(WINDOW)),
+                verdict(0, 4_000, Some(WINDOW)),
+                verdict(100_000, 4_000, None),
+            ],
+            [
+                Verdict::Ready,
+                Verdict::BelowMinUsage,
+                Verdict::CacheLifetimeUnknown,
+                Verdict::UsageUnknown,
+                Verdict::UsageUnknown,
+            ],
+            "{provider}"
+        );
+    }
+}
+
+#[test]
 fn running_turns_block_but_the_current_and_queued_turns_do_not() {
     for (status, expected) in [
         ("running", Verdict::TurnActive),
@@ -396,18 +436,81 @@ fn af_bound_delegated_and_tokenless_sessions_are_excluded() {
 fn summary_defers_to_the_usage_threshold_and_reports_the_blocker() {
     let db = seed(Seed::default());
     let ready = status_at(&db, ONE_HOUR_CACHE_LIFETIME_MS, Some(WINDOW));
-    let idle_only = ready.into_summary(Some(false), 3);
+    let idle_only = ready.into_summary(Some(100_001), 3);
     assert_eq!(idle_only.owner, "user");
     assert_eq!(idle_only.source, "user_idle_setting");
     assert_eq!(idle_only.would_trigger, Some(true));
     assert_eq!(idle_only.blocked_reason, None);
     assert_eq!(idle_only.idle_compact_count, 3);
-    let both = ready.into_summary(Some(true), 3);
+    assert_eq!(ready.into_summary(None, 3), idle_only);
+    assert_eq!(ready.into_summary(Some(0), 3), idle_only);
+    let both = ready.into_summary(Some(100_000), 3);
     assert_eq!(both.would_trigger, Some(false));
     assert_eq!(both.blocked_reason.as_deref(), Some("threshold_applies"));
     let alive = status_at(&db, 1, Some(WINDOW)).into_summary(None, 0);
     assert_eq!(alive.would_trigger, Some(false));
     assert_eq!(alive.blocked_reason.as_deref(), Some("cache_alive"));
+}
+
+#[test]
+fn account_change_replaces_every_reason_except_a_missing_session() {
+    let db = seed(Seed::default());
+    let summary = |idle_ms, window| status_at(&db, idle_ms, window).into_summary(None, 0);
+    let expired = ONE_HOUR_CACHE_LIFETIME_MS;
+    for (idle_ms, window) in [(expired, Some(WINDOW)), (1, Some(WINDOW)), (expired, None)] {
+        let mut same_account = summary(idle_ms, window);
+        defer_idle_summary_to_account_change(&mut same_account, || Ok(false)).expect("same");
+        assert_eq!(same_account, summary(idle_ms, window));
+        let mut changed = summary(idle_ms, window);
+        defer_idle_summary_to_account_change(&mut changed, || Ok(true)).expect("changed");
+        assert_eq!(changed.would_trigger, Some(false));
+        assert_eq!(changed.blocked_reason.as_deref(), Some("account_changed"));
+    }
+    exec(
+        &db,
+        "UPDATE sessions SET resume_token = NULL WHERE id = ?1",
+        &[SID],
+    );
+    let mut missing = summary(expired, Some(WINDOW));
+    defer_idle_summary_to_account_change(&mut missing, || panic!("must not look up accounts"))
+        .expect("missing");
+    assert_eq!(missing.blocked_reason.as_deref(), Some("no_resume_session"));
+}
+
+#[test]
+fn only_the_last_turn_that_chose_the_host_login_counts_as_host_login() {
+    let db = seed(Seed::default());
+    let chose = || db.last_turn_chose_host_login(SID).expect("last choice");
+    assert!(!chose(), "a turn without a stored message");
+    exec(
+        &db,
+        "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+         VALUES (?1, 'm-1', 'root', ?2, 1, 'user_message', 'completed', '{}', ?3, ?3)",
+        &[SID, LAST_TURN, LAST_ACTIVITY],
+    );
+    let choice = |account: Value, subscription_only: bool| {
+        json!({ "subscriptionModel": {
+            "provider": "claude",
+            "model": "claude-sonnet-4-6",
+            "accountId": account,
+            "subscriptionOnly": subscription_only
+        } })
+    };
+    for (data, expected) in [
+        (json!({ "text": "no choice" }), false),
+        (choice(json!("acc-1"), true), false),
+        (choice(Value::Null, false), false),
+        (choice(Value::Null, true), true),
+    ] {
+        exec(
+            &db,
+            "UPDATE items SET data = ?1 WHERE id = 'm-1'",
+            &[&data.to_string()],
+        );
+        assert_eq!(chose(), expected, "{data}");
+    }
+    insert_turn(&db, SID, NEXT_TURN, "completed", Some(&at(60_000)));
+    assert!(!chose(), "a later turn without a choice");
 }
 
 #[test]

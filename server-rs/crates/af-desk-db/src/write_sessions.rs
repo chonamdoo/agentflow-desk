@@ -1000,7 +1000,7 @@ impl ChatTurnModel {
     }
 }
 
-fn turn_model_on_conn(
+pub(crate) fn turn_model_on_conn(
     conn: &Connection,
     session_id: &str,
     turn_id: &str,
@@ -2894,7 +2894,7 @@ impl DeskDb {
                 }
                 tx.execute(
                     "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?3), \
-                     status = ?4, updated_at = ?5, \
+                     status = ?4, updated_at = CASE WHEN ?6 = 1 THEN ?5 ELSE updated_at END, \
                      worktree_retire_state = CASE WHEN ?6 = 0 AND worktree_retire_state = 'pending' THEN 'idle' ELSE worktree_retire_state END \
                      WHERE id = ?1",
                     params![sid, archived_val, ended_val, status, now, i64::from(archived)],

@@ -10,7 +10,7 @@ use crate::session_tool_approvals::{TOOL_APPROVAL_STATUS_APPROVED, TOOL_APPROVAL
 use crate::settings::{
     SessionAutoCompactOverride, parse_session_auto_compact_override, read_settings_json,
 };
-use crate::write_sessions::read_session_compaction_counts_on_conn;
+use crate::write_sessions::{read_session_compaction_counts_on_conn, turn_model_on_conn};
 use crate::write_usage::{normalize_ledger_provider, parse_rfc3339_millis};
 
 pub const IDLE_COMPACTION_REASON: &str = "desk_idle_cache_expired";
@@ -126,6 +126,7 @@ pub enum IdleCompactionVerdict {
     Ready,
     ThresholdApplies,
     NoResumeSession,
+    AccountChanged,
     AfBound,
     ProviderDelegated,
     TurnActive,
@@ -152,6 +153,7 @@ impl IdleCompactionVerdict {
             Self::Ready => None,
             Self::ThresholdApplies => Some("threshold_applies"),
             Self::NoResumeSession => Some("no_resume_session"),
+            Self::AccountChanged => Some("account_changed"),
             Self::AfBound => Some("af_bound"),
             Self::ProviderDelegated => Some("provider_delegated"),
             Self::TurnActive => Some("turn_active"),
@@ -187,12 +189,14 @@ pub struct IdleCompactionStatus {
 impl IdleCompactionStatus {
     pub fn into_summary(
         self,
-        threshold_would_trigger: Option<bool>,
+        threshold_tokens: Option<i64>,
         idle_compact_count: u64,
     ) -> SessionIdleCompactionSummary {
-        let verdict = if self.verdict == IdleCompactionVerdict::Ready
-            && threshold_would_trigger == Some(true)
-        {
+        let threshold_applies = threshold_tokens
+            .filter(|&limit| limit > 0)
+            .zip(self.used_tokens)
+            .is_some_and(|(limit, used)| used >= limit);
+        let verdict = if self.verdict == IdleCompactionVerdict::Ready && threshold_applies {
             IdleCompactionVerdict::ThresholdApplies
         } else {
             self.verdict
@@ -208,6 +212,20 @@ impl IdleCompactionStatus {
             idle_compact_count,
         }
     }
+}
+
+pub fn defer_idle_summary_to_account_change(
+    idle: &mut SessionIdleCompactionSummary,
+    account_changes: impl FnOnce() -> Result<bool, DbError>,
+) -> Result<(), DbError> {
+    let no_session = IdleCompactionVerdict::NoResumeSession.blocked_reason();
+    if idle.blocked_reason.as_deref() == no_session || !account_changes()? {
+        return Ok(());
+    }
+    let verdict = IdleCompactionVerdict::AccountChanged;
+    idle.would_trigger = verdict.would_trigger();
+    idle.blocked_reason = verdict.blocked_reason().map(ToString::to_string);
+    Ok(())
 }
 
 struct SessionGate {
@@ -490,6 +508,17 @@ fn has_usage_since_last_compaction(
 }
 
 impl DeskDb {
+    pub fn last_turn_chose_host_login(&self, session_id: &str) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            let sid = session_id.trim();
+            let Some(turn) = load_prior_turn(conn, sid, None)? else {
+                return Ok(false);
+            };
+            Ok(turn_model_on_conn(conn, sid, &turn.id)?
+                .is_some_and(|chosen| chosen.subscription_only && chosen.account_id.is_none()))
+        })
+    }
+
     pub fn evaluate_idle_compaction(
         &self,
         policy: IdleCompactionPolicy,

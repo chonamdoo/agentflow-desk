@@ -722,6 +722,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **개인 OAuth 복귀(#2031).** 로컬 설치 소유자가 개인 연결 로그인을 시작한 동안에만 별도 `127.0.0.1:0` 수신기를 연다. 서버가 정한 포트와 경로에 도착한 GET에서 정확한 Host, 단 하나의 상태값과 코드, 유효 기한을 확인한다. Host와 상태값을 모두 확인한 오류·취소, 기한 만료, 첫 유효 응답 뒤에만 닫는다. 잘못된 오류·취소는 거절하고 계속 기다린다. 쿠키, 설치 토큰, API, 정적 파일은 제공하지 않는다. 코드를 화면·로그·URL 재전송에 남기지 않는다. 기존 Desk 리스너와 원격 세션에는 인증 예외를 추가하지 않는다. 복귀 수신만으로 계정을 연결하지 않는다.
 - **개인 계정(#1999).** §26.10의 기기 조회는 연결된 소유자와 `mobile:standard`의 명시적 동의 범위로 제한한다. 이 절의 기존 거절 경로와 설치 토큰 경계를 유지한다. 모바일과 원격 브라우저에는 인증 화면의 제어권을 넘기지 않는다.
 - **일반 세션 워크트리 수동 삭제(#2324).** `GET /api/sessions/:id/worktree-removal`과 `POST /api/sessions/:id/worktree-removal`은 소유자(`desktop_owner` 또는 `ssh_attach`, §49.5)만 호출할 수 있다. 모바일·봇·세션 주체는 `403 owner_required`로 거절한다.
+- `/ws/pty`는 모바일 세션(`mobile:standard`·`mobile:readonly`, 프로젝트 제한 여부와 무관)이 열 수 없다. 서버는 연결을 올리기 전에 `403 forbidden`으로 거절하고 셸을 시작하지 않는다. 소유자 연결과 SSH 연결의 권한은 바꾸지 않는다.
 
 - **웹 UI 기동별 `<secret>.localhost:<port>` 호스트 격리 (`local`).** TCP 리스너는 `127.0.0.1:<port>` 바인딩을 유지하되, 서버는 기동마다 CSPRNG로 추측 불가능한 `<secret>.localhost` 서브도메인(`AuthConfig::ui_host`, 준비 JSON의 `uiHost`/`uiUrl`)을 생성하고 와일드카드 `*.localhost`가 아닌 해당 기동의 `<secret>.localhost:<port>`만 `Host`·`Origin` 허용 목록에 추가한다. 호스트 전용 `codeden_token_<port>` 쿠키(`Path=/; HttpOnly; SameSite=Strict`, `Domain=` 미지정)는 요청 `Host`가 활성 `<secret>.localhost:<port>`일 때만 발급·수락한다. 브라우저가 `127.0.0.1:<port>`·`localhost:<port>`·`[::1]:<port>`로 유효한 `/?token=<설치 토큰>`에 진입하면 쿠키를 발급하지 않고 `http://<secret>.localhost:<port>/...`로 `302 Found` 리다이렉트하며, `127.0.0.1`·`localhost`·`[::1]`에서 제시된 `codeden_token_<port>` 쿠키는 무시·거절(`401`)해 같은 호스트의 다른 로컬 포트(`127.0.0.1:<other_port>`)로 쿠키가 새지 않게 막는다. UI·로컬 HTTP 응답에는 `Referrer-Policy: no-referrer`를 붙여 교차 출처 링크로 `<secret>`이 `Referer`에 새지 않게 한다. `Authorization: Bearer` 클라이언트(GPUI·모바일·CLI·MCP)와 `ssh-attach`(`codeden_attach_<port>`)는 그대로 유지된다.
 
@@ -1703,7 +1704,7 @@ gates:
     - `normal`: 결속 일치 + 이번 부팅에서 사람이 재개함(`afdesk-hostctl resume`이 `boot-hold`에서만 `normal`로 바꾸고 서버가 응답 뒤 스스로 종료해 `Restart=always`로 `normal` 기동 경로를 처음부터 탄다).
     - `quarantine`: 결속 불일치·읽기 실패·`dataVolumeSerial` 비어 있음(`/data` **읽기 전용**, 서버·러너·타이머 미기동, `tailscale serve reset`). 모드 파일이 없거나 읽지 못하면 서버는 뜨지 않는다.
     - `adopting`: `codeden host adopt` 진행 중 미완료(`/data` rw, 서버·러너·타이머 미기동, 재실행 멱등).
-  - **`boot-hold`의 기동 경로(기본은 "막음").** 조회와 사람의 조작에 필요한 경로(`extensionHost.init()`, `af.start()`, `createAfInboxBridge({observePr: false})`, 업데이트 방송 구독, `af.prepareHost()`/Serve 정리/`listen`, 서버 lock 쓰기, `startHomeRunner` 붙기)만 켠다. 대기 세션 시작(`lifecycle.start()`), `afRuntime.start()`, 봇 부팅 복구·미디어 복구·드라이버, `orchestration`, `github` 동기화, `redetector`, `usage`, `automations`, `factory`(§7.7 공장 루프 기동·pass 문지기 및 `factory/{tick,scout,admit,resume}`·자율 모드 상향 `409 host_boot_hold`), `worktreeCleanup`, `unwatchedApprovals`, `generatedImages`, `prFeedback`, `autoRetry`, `checksLoop`, `inboxSettler`, `searchBackfill`, `setup.status`, `sandboxes.reattach`, **QA 배정**은 모두 막는다. 새 일을 시작하는 조작(세션 시작, 화면의 run 시작)은 `409`(`host_boot_hold`)로 거절하고, 조회·취소·보류·일시정지·QA 승인·재개는 허용한다.
+  - **`boot-hold`의 기동 경로(기본은 "막음").** 조회와 사람의 조작에 필요한 경로(`extensionHost.init()`, `af.start()`, `createAfInboxBridge({observePr: false})`, 업데이트 방송 구독, `af.prepareHost()`/Serve 정리/`listen`, 서버 lock 쓰기, `startHomeRunner` 붙기, 그리고 `GET /api/snapshot` 기능 표지 응답용 읽기 전용 `af` 프로브 `af state-root`·`af --version`·`af capabilities --json` 및 구버전 `af` 폴백 시 읽기 전용 도움말 조회 `af --help`·`af review set --help`·`af start --help` — 모두 상태 무변경)만 켠다. 대기 세션 시작(`lifecycle.start()`), `afRuntime.start()`, 봇 부팅 복구·미디어 복구·드라이버, `orchestration`, `github` 동기화, `redetector`, `usage`, `automations`, `factory`(§7.7 공장 루프 기동·pass 문지기 및 `factory/{tick,scout,admit,resume}`·자율 모드 상향 `409 host_boot_hold`), `worktreeCleanup`, `unwatchedApprovals`, `generatedImages`, `prFeedback`, `autoRetry`, `checksLoop`, `inboxSettler`, `searchBackfill`, `setup.status`, `sandboxes.reattach`, **QA 배정**은 모두 막는다. 새 일을 시작하는 조작(세션 시작, 화면의 run 시작)은 `409`(`host_boot_hold`)로 거절하고, 조회·취소·보류·일시정지·QA 승인·재개는 허용한다.
   - **`codeden host adopt` 정화.** 원본 인스턴스 종료와 원본 GitHub 자격·Tailscale 노드 폐기 확인(`--original-retired`) → `/data` rw + `adopting` → 사람이 `af hold --global --pause` 실행 → `codeden host adopt --commit`이 `af status --all --board`의 `global.hold == {mode: "pause", drained: true}`를 확인한 뒤 `<home>/desk.server.lock` 배타 잠금과 동일 파일시스템 스테이징 원자 교체로 위 5항목 정화에 더해 다음을 실행한다: **(6) 끝나지 않은 QA 작업 → `unknown`, 미결 QA 승인 `void`, QA 임대 회수, (7) 설치 토큰과 러너 lock 재발급 및 데스크톱·폰·QA 노드 세션 전부 삭제.** 완료 후 새 결속을 쓰고 모드를 `boot-hold`로 둔다(중간 실패·`ENOSPC` 시 `adopting` 유지, 운영 DB 무변경).
 
 ### 26.5 Opaque Fill 및 샌드박스 격리 경계 (`F-09`, `F-17`, `M-12`, `M-13`)
@@ -3380,9 +3381,9 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - `GET /api/usage/sessions/bot:{botId}?conversationId={convId}`는 사용량 원장과 압축 횟수를 모두 해당 `(botId, convId)`로 한정하고 `scope: "conversation"`, `conversationId: convId`를 반환한다. 다른 봇이 소유한 `conversationId`는 `404 conversation_not_found`로 거절한다.
 - `conversationId`를 생략한 `GET /api/usage/sessions/bot:{botId}`는 기존 봇 총 사용량 집계를 유지하되, `contextUsage.compaction`은 해당 봇의 최근 비보관 대화(없으면 기본 `conv-{botId}`)에 범위 지정해 `scope: "conversation"`과 `conversationId`를 함께 반환한다.
 
-### 48.4 쉬는 대화 미리 압축 (초안, 소유자 문구 승인 전)
+### 48.4 쉬는 대화 미리 압축
 
-> **초안이다.** 소유자는 2026-12-22에 기능 도입을 결정했다. 이 절의 문구는 승인 전이다. 근거와 남은 위험은 [`ADR-0022` §6](../../docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md)에 있다.
+> **승인됨(2026-12-23).** 소유자가 2026-12-22에 기능 도입을 결정했고 2026-12-23에 이 절의 문구를 승인했다. 조건은 다음과 같다. 기본은 꺼짐이다. 1시간 캐시를 기록한 Claude 세션에서만 실행한다. 절약 효과는 아직 재지 않았다. `ADR-0022` `R1-C`의 재개 조건 ②와 ④가 채워지지 않은 채로 예외 승인했다. 근거와 남은 위험은 [`ADR-0022` §6](../../docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md)에 있다.
 
 **설정.** `GET`·`PATCH /api/settings`의 `compaction`에 두 필드를 둔다. 기존 `compaction.autoCompactThresholdPercent`는 바뀌지 않는다.
 
@@ -3411,8 +3412,10 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 | `minUsedPercent` / `minUsedTokens` | 적용 비율 / 창 기준 계산 토큰(창을 모르면 `null`) |
 | `cacheLifetimeMs` | 직전 턴이 기록한 캐시 수명(모르면 `null`) |
 | `wouldTrigger` | 지금 메시지를 보내면 실행하는지. 사용량이나 수명을 모르면 `null` |
-| `blockedReason` | 실행하지 않는 이유: `threshold_applies`, `no_resume_session`, `af_bound`, `provider_delegated`, `turn_active`, `child_session_active`, `approval_pending`, `prior_turn_unsettled`, `usage_unknown`, `below_min_usage`, `cache_lifetime_unknown`, `cache_alive`. 실행하면 `null` |
+| `blockedReason` | 실행하지 않는 이유: `threshold_applies`, `no_resume_session`, `account_changed`, `af_bound`, `provider_delegated`, `turn_active`, `child_session_active`, `approval_pending`, `prior_turn_unsettled`, `usage_unknown`, `below_min_usage`, `cache_lifetime_unknown`, `cache_alive`. 실행하면 `null` |
 | `idleCompactCount` | 이 이유로 실행한 횟수. `deskCompactCount`에 포함된 수이며 따로 더하지 않는다 |
+
+`account_changed`: 대화에 쓸 계정이 바뀌어 다음 메시지에서 계정 변경 재시드를 먼저 한다. 유휴 압축으로 실행하거나 세지 않는다. 실제 턴과 같은 판정을 쓰고, 실제 턴이 계정 변경으로 재시드할 때만 이 값을 낸다. 이때 `no_resume_session`을 뺀 다른 이유보다 먼저다.
 
 한 번 실행하면 `deskCompactCount`와 `idleCompactCount`를 각각 1 늘린다. 재시드로 줄어든 토큰을 제공자 압축으로 다시 세지 않는다. 사용량 임계값도 넘었으면 임계값 압축으로만 센다.
 
@@ -4265,9 +4268,9 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ## 변경 기록
 
-### 2026-12-22 · 쉬는 대화 미리 압축 계약 초안 (`ADR-0022` §6)
+### 2026-12-23 · 쉬는 대화 미리 압축 계약 (`ADR-0022` §6)
 
-`§48.4`를 초안으로 더했다. 오래 쉰 긴 세션에 다음 메시지가 오면 식은 캐시를 다시 쓰지 않고 Desk가 재시드한다. 설정 두 개와 `contextUsage.compaction.idle` 응답을 정했다. 기본은 꺼짐이다. 소유자는 2026-12-22에 도입을 결정했고 이 문구는 승인 전이다. `ADR-0022` `R1-C`의 재개 조건 ②와 ④는 채우지 못해 소유자 결정으로 예외로 적었다. 서버만 구현했고 Mac·웹·모바일 화면은 없다. 영향 범위는 `af-protocol`, `af-desk-db`, `af-desk-server`, `app/packages/contracts`다.
+`§48.4`를 더했다. 오래 쉰 긴 세션에 다음 메시지가 오면 식은 캐시를 다시 쓰지 않고 Desk가 재시드한다. 설정 두 개와 `contextUsage.compaction.idle` 응답을 정했다. 기본은 꺼짐이고, 1시간 캐시를 기록한 Claude 세션에서만 실행한다. 절약 효과는 아직 재지 않았다. 소유자는 2026-12-22에 도입을 결정했고 2026-12-23에 문구를 승인했다. `ADR-0022` `R1-C`의 재개 조건 ②와 ④가 채워지지 않은 채로 예외 승인했다. 서버만 구현했고 Mac·웹·모바일 화면은 없다. 영향 범위는 `af-protocol`, `af-desk-db`, `af-desk-server`, `app/packages/contracts`다.
 
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
 

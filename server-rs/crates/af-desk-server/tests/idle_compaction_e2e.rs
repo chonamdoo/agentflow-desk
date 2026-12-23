@@ -8,6 +8,7 @@ use std::process::{Child, Stdio};
 use std::time::Duration;
 
 use af_desk_db::rusqlite::{Connection, params};
+use af_desk_server::providers::SupportedProvider;
 use bytes::Bytes;
 use chrono::{DateTime, SecondsFormat, Utc};
 use http::{Method, Request, StatusCode};
@@ -19,6 +20,7 @@ use tokio::net::TcpStream;
 const TOKEN: &str = "idle-compaction-e2e-install-token-0123456789abcdef";
 const MINUTE_MS: i64 = 60_000;
 const HANDOFF_MARKER: &str = "[Previous Conversation Handoff]";
+const UNSEEN_PROVIDER: &str = "unseen-local-llm";
 
 const FAKE_CLI: &str = r#"#!/bin/sh
 set -eu
@@ -68,6 +70,15 @@ printf '{"type":"assistant","message":{"id":"msg-%s","model":"claude-sonnet-4-6"
 printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s","result":"reply-%s","usage":%s}\n' "$session" "$count" "$usage"
 "#;
 
+const FAKE_MODEL_CLI: &str = r#"#!/bin/sh
+if [ "$1" = "auth" ]; then
+  echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}'
+  exit 0
+fi
+read -r request
+echo '{"type":"control_response","response":{"subtype":"success","request_id":"req_1","response":{"models":[{"value":"claude-sonnet-4-6","displayName":"Sonnet"}]}}}'
+"#;
+
 struct Desk {
     child: Child,
     port: u16,
@@ -96,6 +107,7 @@ fn launch(root: &Path, class_b_off: bool) -> (Child, u16) {
     .env("PATH", "/usr/bin:/bin")
     .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
     .env("AFDESK_TEST_PROVIDER_BIN", root.join("provider.sh"))
+    .env("AFDESK_TEST_DISCOVERY_BIN_CLAUDE", root.join("models.sh"))
     .env_remove("CLAUDE_CONFIG_DIR")
     .env_remove("AF_B_OFF")
     .env_remove("AFDESK_B_OFF");
@@ -152,14 +164,15 @@ impl Desk {
             &FAKE_CLI.replace("__ROOT__", &root.display().to_string()),
             0o755,
         );
+        write_mode("models.sh", FAKE_MODEL_CLI, 0o755);
         let (child, port) = launch(&root, class_b_off);
         Self { child, port, root }
     }
 
-    fn restart(&mut self) {
+    fn restart(&mut self, class_b_off: bool) {
         let _ = self.child.kill();
         self.child.wait().expect("reap server");
-        (self.child, self.port) = launch(&self.root, false);
+        (self.child, self.port) = launch(&self.root, class_b_off);
     }
 
     fn finish(self) {
@@ -212,6 +225,20 @@ impl Desk {
             Method::PATCH,
             "/api/settings",
             Some(json!({ "compaction": section })),
+        )
+        .await;
+    }
+
+    async fn add_account(&self, id: &str) {
+        self.ok(
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": id,
+                "providerKind": "claude",
+                "label": id,
+                "authMode": "subscription_cli"
+            })),
         )
         .await;
     }
@@ -271,6 +298,24 @@ impl Desk {
         .await;
     }
 
+    async fn say_with_host_login(&self, sid: &str, text: &str, turns: usize) -> String {
+        self.ok(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({
+                "text": format!("NOW:{text}"),
+                "modelSelection": {
+                    "accountId": "host:claude",
+                    "provider": "claude",
+                    "model": "claude-sonnet-4-6"
+                }
+            })),
+        )
+        .await;
+        self.wait_settled(sid, turns).await;
+        self.calls().last().expect("provider call").clone()
+    }
+
     async fn wait_settled(&self, sid: &str, turns: usize) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
@@ -302,6 +347,21 @@ impl Desk {
         self.post(sid, text).await;
         self.wait_settled(sid, turns).await;
         self.calls().last().expect("provider call").clone()
+    }
+
+    async fn reported_and_done(&self, sid: &str) -> Value {
+        let reported = self.compaction(sid).await["idle"].clone();
+        let calls = self.calls().len();
+        let next = self.say(sid, "tokens-20000 next", 2).await;
+        assert_eq!(self.calls().len(), calls + 1, "the next turn must run");
+        assert!(!next.contains("--resume"), "{next}");
+        let done = self.compaction(sid).await;
+        json!([
+            reported["wouldTrigger"],
+            reported["blockedReason"],
+            done["idle"]["idleCompactCount"],
+            done["deskCompactCount"]
+        ])
     }
 
     async fn compaction(&self, sid: &str) -> Value {
@@ -432,7 +492,7 @@ async fn idle_setting_saves_compacts_once_and_the_next_turn_continues_the_new_se
     assert!(third.contains("--resume cl-idle-2"), "{third}");
     assert_counts(&desk.compaction(&sid).await, 1, 1, 0, 1);
 
-    desk.restart();
+    desk.restart(false);
     let reloaded = desk.ok(Method::GET, "/api/settings", None).await;
     assert_eq!(reloaded["compaction"], saved["compaction"]);
     assert_counts(&desk.compaction(&sid).await, 1, 1, 0, 1);
@@ -473,6 +533,43 @@ async fn idle_setting_off_and_class_b_off_keep_the_session_and_the_response_shap
         assert_eq!(stored, 0, "{label}");
         desk.finish();
     }
+}
+
+#[tokio::test]
+async fn class_b_off_after_use_stops_only_idle_compaction_and_keeps_the_data() {
+    let mut desk = Desk::start("switched-off", false);
+    desk.set_compaction(json!({ "idleCompactEnabled": true, "idleCompactMinUsedPercent": 45 }))
+        .await;
+    let sid = desk.new_session().await;
+    desk.say(&sid, "tokens-120000 first", 1).await;
+    desk.age(&sid, 61 * MINUTE_MS);
+    let compacted = desk.say(&sid, "tokens-120000 second", 2).await;
+    assert!(!compacted.contains("--resume"), "{compacted}");
+    let used = desk.compaction(&sid).await;
+    assert_eq!(used["idle"]["idleCompactCount"], 1, "{used}");
+    desk.age(&sid, 61 * MINUTE_MS);
+
+    desk.restart(true);
+    let off = desk.compaction(&sid).await;
+    assert!(off.get("idle").is_none(), "{off}");
+    assert_eq!(off["deskCompactCount"], used["deskCompactCount"], "{off}");
+    let kept = desk.say(&sid, "tokens-120000 third", 3).await;
+    assert!(kept.contains("--resume cl-idle-2"), "{kept}");
+    assert!(!kept.contains(HANDOFF_MARKER), "{kept}");
+    desk.set_compaction(json!({ "autoCompactThresholdPercent": 55 }))
+        .await;
+    let over_threshold = desk.say(&sid, "tokens-20000 fourth", 4).await;
+    assert!(!over_threshold.contains("--resume"), "{over_threshold}");
+    assert!(over_threshold.contains(HANDOFF_MARKER), "{over_threshold}");
+
+    desk.restart(false);
+    let settings = desk.ok(Method::GET, "/api/settings", None).await;
+    let section = &settings["compaction"];
+    assert_eq!(section["idleCompactEnabled"], true, "{section}");
+    assert_eq!(section["idleCompactMinUsedPercent"], 45, "{section}");
+    let back = desk.compaction(&sid).await;
+    assert_eq!(back["idle"]["idleCompactCount"], 1, "{back}");
+    desk.finish();
 }
 
 #[tokio::test]
@@ -705,6 +802,195 @@ async fn compacted_turn_resends_summary_open_work_and_skills_that_a_kept_turn_om
     assert_eq!(
         desk.compaction(&sid).await["idle"]["blockedReason"],
         "prior_turn_unsettled"
+    );
+    desk.finish();
+}
+
+#[tokio::test]
+async fn account_change_is_not_reported_as_idle_compaction() {
+    let desk = Desk::start("account", false);
+    desk.set_compaction(json!({ "idleCompactEnabled": true }))
+        .await;
+    let marked = desk.new_session().await;
+    let switched = desk.new_session().await;
+    let over_threshold = desk.new_session().await;
+    desk.add_account("acc-first").await;
+    for sid in [&marked, &switched, &over_threshold] {
+        desk.say(sid, "tokens-120000 long", 1).await;
+        desk.age(sid, 61 * MINUTE_MS);
+        let idle = desk.compaction(sid).await["idle"].clone();
+        assert_eq!(idle["wouldTrigger"], true, "same account: {idle}");
+    }
+    desk.conn()
+        .execute(
+            "INSERT INTO desk_flags (key, value, updated_at)
+             VALUES (?1, '1', '2026-12-22T00:00:00Z')",
+            [format!("session_account_reseed:{marked}")],
+        )
+        .expect("account reseed mark");
+    let marked_row = desk.reported_and_done(&marked).await;
+    desk.add_account("acc-second").await;
+    desk.ok(Method::DELETE, "/api/provider-accounts/acc-first", None)
+        .await;
+    let switched_row = desk.reported_and_done(&switched).await;
+    desk.set_compaction(json!({ "autoCompactThresholdPercent": 55 }))
+        .await;
+    let over_threshold_row = desk.reported_and_done(&over_threshold).await;
+    assert_eq!(
+        [marked_row, switched_row, over_threshold_row],
+        [
+            json!([false, "account_changed", 0, 0]),
+            json!([false, "account_changed", 0, 0]),
+            json!([false, "threshold_applies", 0, 1]),
+        ]
+    );
+    desk.finish();
+}
+
+#[tokio::test]
+async fn host_login_choice_is_not_reported_as_an_account_change() {
+    let desk = Desk::start("host-login", false);
+    desk.set_compaction(json!({ "idleCompactEnabled": true }))
+        .await;
+    let sid = desk.new_session().await;
+    desk.add_account("acc-active").await;
+    desk.say_with_host_login(&sid, "tokens-120000 long", 1)
+        .await;
+    desk.age(&sid, 61 * MINUTE_MS);
+    let reported = desk.compaction(&sid).await["idle"].clone();
+    let next = desk.say_with_host_login(&sid, "tokens-20000 next", 2).await;
+    assert!(!next.contains("--resume"), "{next}");
+    let done = desk.compaction(&sid).await["idle"]["idleCompactCount"].clone();
+    assert_eq!(
+        json!([reported["wouldTrigger"], reported["blockedReason"], done]),
+        json!([true, null, 1])
+    );
+    desk.finish();
+}
+
+#[tokio::test]
+async fn date_range_does_not_change_the_idle_report() {
+    let desk = Desk::start("range", false);
+    desk.set_compaction(json!({ "idleCompactEnabled": true }))
+        .await;
+    let sid = desk.new_session().await;
+    desk.say(&sid, "tokens-120000 long", 1).await;
+    desk.age(&sid, 3 * 24 * 60 * MINUTE_MS);
+    let today = Utc::now().format("%Y-%m-%d");
+    let ranged = format!("/api/usage/sessions/{sid}?from={today}&to={today}");
+    let mut rows = Vec::new();
+    for (model, threshold) in [
+        ("claude-sonnet-4-6", Value::Null),
+        ("claude-sonnet-4-6", json!(55)),
+        ("default", Value::Null),
+        ("default", json!(55)),
+    ] {
+        desk.conn()
+            .execute(
+                "UPDATE sessions SET model = ?1 WHERE id = ?2",
+                params![model, sid],
+            )
+            .expect("session model");
+        desk.set_compaction(json!({ "autoCompactThresholdPercent": threshold }))
+            .await;
+        let whole = desk.compaction(&sid).await["idle"].clone();
+        let summary = desk.ok(Method::GET, &ranged, None).await;
+        assert_eq!(summary["turns"], 0, "{summary}");
+        let part = summary["contextUsage"]["compaction"]["idle"].clone();
+        rows.push(json!([model, whole["blockedReason"], part == whole, part]));
+    }
+    let expected = |model: &str, reason: Value| json!([model, reason, true]);
+    let seen: Vec<Value> = rows
+        .iter()
+        .map(|row| json!([row[0], row[1], row[2]]))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            expected("claude-sonnet-4-6", Value::Null),
+            expected("claude-sonnet-4-6", json!("threshold_applies")),
+            expected("default", Value::Null),
+            expected("default", json!("threshold_applies")),
+        ],
+        "{rows:?}"
+    );
+    desk.finish();
+}
+
+#[tokio::test]
+async fn every_registered_and_unseen_provider_gets_the_same_idle_report() {
+    let desk = Desk::start("providers", false);
+    desk.set_compaction(json!({ "idleCompactEnabled": true }))
+        .await;
+    let registered = SupportedProvider::ALL.map(|provider| provider.descriptor().id);
+    for provider in registered.into_iter().chain([UNSEEN_PROVIDER]) {
+        let sid = desk.new_session().await;
+        desk.say(&sid, "tokens-120000 first", 1).await;
+        desk.age(&sid, 61 * MINUTE_MS);
+        let conn = desk.conn();
+        conn.execute(
+            "UPDATE sessions SET provider = ?1 WHERE id = ?2",
+            params![provider, sid],
+        )
+        .expect("move session");
+        conn.execute(
+            "UPDATE usage_ledger SET provider = ?1 WHERE session_id = ?2",
+            params![provider, sid],
+        )
+        .expect("move usage");
+        for (cache_write_1h, context_tokens, expected) in [
+            (1_000, 120_000, json!([true, null, 3_600_000])),
+            (0, 120_000, json!([null, "cache_lifetime_unknown", null])),
+            (0, 0, json!([null, "usage_unknown", null])),
+        ] {
+            conn.execute(
+                "UPDATE usage_ledger SET cache_write_1h_tokens = ?1, last_context_tokens = ?2
+                 WHERE session_id = ?3",
+                params![cache_write_1h, context_tokens, sid],
+            )
+            .expect("record facts");
+            let idle = desk.compaction(&sid).await["idle"].clone();
+            assert_eq!(
+                json!([
+                    idle["wouldTrigger"],
+                    idle["blockedReason"],
+                    idle["cacheLifetimeMs"]
+                ]),
+                expected,
+                "{provider}: {idle}"
+            );
+        }
+    }
+    desk.finish();
+}
+
+#[tokio::test]
+async fn message_to_an_unseen_provider_is_not_run_by_another_provider_or_compacted() {
+    let desk = Desk::start("unseen", false);
+    desk.set_compaction(json!({ "idleCompactEnabled": true }))
+        .await;
+    let sid = desk.new_session().await;
+    desk.say(&sid, "tokens-120000 first", 1).await;
+    desk.age(&sid, 61 * MINUTE_MS);
+    for sql in [
+        "UPDATE sessions SET provider = ?1 WHERE id = ?2",
+        "UPDATE usage_ledger SET provider = ?1 WHERE session_id = ?2",
+    ] {
+        desk.conn()
+            .execute(sql, params![UNSEEN_PROVIDER, sid])
+            .expect("move to the unseen provider");
+    }
+    let calls = desk.calls();
+    let path = format!("/api/sessions/{sid}/messages");
+    let (status, answer) = desk
+        .call(Method::POST, &path, Some(json!({ "text": "NOW:next" })))
+        .await;
+    desk.wait_settled(&sid, 1).await;
+    assert_eq!(desk.calls(), calls, "{status} {answer}");
+    assert_eq!(
+        desk.compaction(&sid).await["idle"]["idleCompactCount"],
+        0,
+        "{status} {answer}"
     );
     desk.finish();
 }

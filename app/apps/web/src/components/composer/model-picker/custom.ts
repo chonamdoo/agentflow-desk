@@ -1,4 +1,5 @@
 import type { CustomModel, ModelInfo, ProviderInfo } from "@codeden/contracts";
+import { t } from "@/lib/i18n";
 import { resolveModel } from "./logic";
 
 /** Custom model ids by provider id (`settings.models.custom`). */
@@ -79,10 +80,10 @@ export function addCustomModel(
 ): { list: CustomModel[] } | { error: string } {
   const id = entry.id.trim();
   const label = entry.label?.trim();
-  if (!id) return { error: "Enter a model id" };
-  if (list.some((m) => m.id === id)) return { error: `${id} is already a custom model` };
+  if (!id) return { error: t("models.customNoId") };
+  if (list.some((m) => m.id === id)) return { error: t("models.customDuplicate", { id }) };
   if (provider.models.some((m) => m.id === id)) {
-    return { error: `${provider.displayName} already lists ${id}` };
+    return { error: t("models.customListed", { name: provider.displayName, id }) };
   }
   return { list: [...list, { id, ...(label ? { label } : {}) }] };
 }
