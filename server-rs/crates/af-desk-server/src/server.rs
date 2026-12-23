@@ -399,6 +399,7 @@ impl ServerState {
             self.shutdown_tx.subscribe(),
             attach_cfg,
             self.db.clone(),
+            Some(self.batch3_state.orchestration().clone()),
         );
         supervisor.spawn_loop();
         if let Some(db) = self.db.clone() {
