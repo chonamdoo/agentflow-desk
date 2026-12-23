@@ -143,7 +143,7 @@ fi
     await projectTitle.click();
     await expect(
       page.getByTestId("project-title-menu-list").locator('[data-current="true"]'),
-    ).toHaveAttribute("href", `/projects/${projectId}/new`);
+    ).toHaveAttribute("href", `/projects/${projectId}`);
     await page.keyboard.press("Escape");
     await page.goto(`${server.url}/`, { waitUntil: "domcontentloaded" });
 
