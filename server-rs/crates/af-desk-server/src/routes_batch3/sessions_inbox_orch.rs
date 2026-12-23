@@ -1353,19 +1353,33 @@ fn find_last_user_prompt(
     db: &DeskDb,
     session_id: &str,
     data_dir: &Path,
-) -> (String, Vec<SavedChatAttachment>) {
-    if let Ok(items) = db.list_items(session_id) {
-        for rec in items.iter().rev() {
-            if rec.item.get("kind").and_then(Value::as_str) != Some("user_message") {
-                continue;
-            }
+) -> (
+    String,
+    Vec<SavedChatAttachment>,
+    crate::policy_shadow::TurnProvenance,
+) {
+    if let Ok(mut messages) = db.list_items(session_id) {
+        messages.retain(|rec| rec.item.get("kind").and_then(Value::as_str) == Some("user_message"));
+        let received_last = messages.iter().map(|rec| &rec.created_at).max();
+        for rec in messages.iter().rev() {
             let attachments = rehydrate_saved_attachments_from_body(&rec.item, data_dir, Some(db));
             if let Some(prompt) = extract_prompt_text(&rec.item) {
-                return (prompt, attachments);
+                let sender = crate::policy_shadow::message_sender_db(
+                    db,
+                    session_id,
+                    &rec.turn_id,
+                    received_last == Some(&rec.created_at),
+                );
+                return (prompt, attachments, sender);
             }
         }
     }
-    ("Continue the previous task.".to_string(), Vec::new())
+    (
+        "Continue the previous task.".to_string(),
+        Vec::new(),
+        crate::policy_shadow::get_last_turn_provenance_db(db, session_id)
+            .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -3312,14 +3326,16 @@ pub async fn handle(
                     let raw = crate::session_runner::resolve_raw_session_autonomy_on_db(
                         db, &settings, &current,
                     );
+                    let (last_prompt, last_attachments, last_sender) =
+                        find_last_user_prompt(db, &sid_c, &data_dir_for_rec);
                     let preview_stored_prov = if let Some((_, ref q_tid, _, _)) =
                         db.next_queued_session_turn_with_attachments(&sid_c)?
                     {
                         crate::policy_shadow::peek_queued_turn_provenance_db(db, &sid_c, q_tid)
+                            .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest)
                     } else {
-                        crate::policy_shadow::get_last_turn_provenance_db(db, &sid_c)
-                    }
-                    .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
+                        last_sender
+                    };
                     let preview_eff_prov = crate::policy_shadow::narrow_turn_provenance(
                         preview_stored_prov,
                         rec_provenance,
@@ -3394,16 +3410,11 @@ pub async fn handle(
                         return Ok((val, None));
                     }
                     if val.get("alreadyQueued").and_then(Value::as_bool) == Some(false) {
-                        let stored_last =
-                            crate::policy_shadow::get_last_turn_provenance_db(db, &sid_c)
-                                .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
                         let eff_prov = crate::policy_shadow::narrow_turn_provenance(
-                            stored_last,
+                            last_sender,
                             rec_provenance,
                         );
                         let session = db.get_session(&sid_c)?;
-                        let (prompt, attachments) =
-                            find_last_user_prompt(db, &sid_c, &data_dir_for_rec);
                         let thread_id = val
                             .get("threadId")
                             .and_then(Value::as_str)
@@ -3417,7 +3428,14 @@ pub async fn handle(
                             .to_string();
                         Ok((
                             val,
-                            Some((session, thread_id, turn_id, prompt, attachments, eff_prov)),
+                            Some((
+                                session,
+                                thread_id,
+                                turn_id,
+                                last_prompt,
+                                last_attachments,
+                                eff_prov,
+                            )),
                         ))
                     } else if let Some((thread_id, turn_id, prompt, raw_attachments)) =
                         db.next_queued_session_turn_with_attachments(&sid_c)?

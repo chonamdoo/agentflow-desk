@@ -1,7 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use af_desk_db::write_sessions::queued_owner_turn_id;
 use af_desk_db::{DbError, DeskDb, SessionRecord};
 use af_protocol::policy::ElevationGrant;
 use bytes::Bytes;
@@ -191,22 +190,8 @@ pub(super) async fn send_now(
             session.project_id.as_deref(),
         )?;
         let queued = db.list_queued_messages(&sid_db)?;
-        let last_sender = queued
-            .iter()
-            .filter_map(|message| queued_owner_turn_id(&message.id))
-            .rfind(|waiting| *waiting != tid_db)
-            .map_or(provenance, |waiting| {
-                crate::policy_shadow::peek_queued_turn_provenance_db(db, &sid_db, waiting)
-                    .unwrap_or_else(TurnProvenance::narrowest)
-            });
-        let (thread_id, turn_id, prompt, files) = db.put_queued_owner_turn_first(
-            &sid_db,
-            &tid_db,
-            (
-                &crate::policy_shadow::last_turn_provenance_key(&sid_db),
-                &last_sender.encode(),
-            ),
-        )?;
+        let (thread_id, turn_id, prompt, files) =
+            db.put_queued_owner_turn_first(&sid_db, &tid_db)?;
         crate::policy_shadow::take_queued_turn_provenance_db(db, &sid_db, &tid_db);
         let attachments = rehydrate_saved_attachments(&files, &data_dir, Some(db));
         let (sent, waiting): (Vec<_>, Vec<_>) =
