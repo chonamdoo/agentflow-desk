@@ -53,6 +53,7 @@ export function ChecksBadge({
   withCount?: boolean;
   className?: string;
 }) {
+  useI18n();
   const state = summaryState(checks);
   const label = summaryLabel(checks);
   return (

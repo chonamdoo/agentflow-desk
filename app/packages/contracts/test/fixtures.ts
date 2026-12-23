@@ -209,6 +209,7 @@ export const sampleProject: Project = {
     protectedPaths: ["src/auth/**"],
     allowDeploys: false,
     autoMerge: false,
+    specApproval: false,
     mergePolicy: "fast",
     trustedAuthors: [],
   },

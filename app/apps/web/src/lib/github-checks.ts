@@ -115,11 +115,11 @@ export function summaryState(summary: GithubChecksSummary): CheckState | null {
 
 /** One-line description of a PR's checks for tooltips and screen readers. */
 export function summaryLabel(summary: GithubChecksSummary): string {
-  if (summary.state === "none" || summary.total === 0) return "No checks";
+  if (summary.state === "none" || summary.total === 0) return t("status.githubCheck.none");
   const b = checksBreakdown(summary.checks);
-  const parts = [`${summary.passed}/${summary.total} checks passed`];
-  if (summary.failed) parts.push(`${summary.failed} failed`);
-  if (b.running) parts.push(`${b.running} running`);
-  if (b.queued) parts.push(`${b.queued} queued`);
+  const parts = [t("status.checks.passed", { passed: summary.passed, total: summary.total })];
+  if (summary.failed) parts.push(t("status.checks.failed", { count: summary.failed }));
+  if (b.running) parts.push(t("status.checks.running", { count: b.running }));
+  if (b.queued) parts.push(t("status.checks.queued", { count: b.queued }));
   return parts.join(", ");
 }

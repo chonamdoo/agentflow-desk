@@ -118,7 +118,7 @@ export function IssueDetailsView({
         <div className="flex flex-wrap items-center gap-2 text-2xs text-[var(--fg3)]">
           <span className="badge" style={{ "--tone": stateTone } as CSSProperties}>
             <StateIcon className="size-3 shrink-0" />
-            <span className="capitalize">{detail.state}</span>
+            <span>{t(detail.state === "open" ? "status.issue.open" : "status.issue.closed")}</span>
           </span>
           <span className="font-mono text-3xs">{detail.author ?? "unassigned"}</span>
           <span className="font-mono text-3xs tabular-nums">

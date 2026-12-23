@@ -83,7 +83,7 @@ export function AutomationRow({
               data-tone="idle"
               style={{ "--tone": "var(--idle)" } as CSSProperties}
             >
-              Paused
+              {t("status.afRun.paused")}
             </span>
           )}
           {state?.enabledOverride != null && (
