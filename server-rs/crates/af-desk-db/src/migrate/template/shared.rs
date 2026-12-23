@@ -125,13 +125,13 @@ mod tests {
             .collect()
     }
 
-    fn pages(image: &Image) -> Result<Vec<u8>, DbError> {
+    fn pages(image: &Arc<Image>) -> Result<Vec<u8>, DbError> {
         let conn = image.source()?;
         let data = conn.serialize("main")?;
         Ok(data.to_vec())
     }
 
-    fn contents(image: &Image) -> Result<Vec<(String, Option<String>)>, DbError> {
+    fn contents(image: &Arc<Image>) -> Result<Vec<(String, Option<String>)>, DbError> {
         let conn = image.source()?;
         let mut statement = conn.prepare(
             "SELECT name, sql FROM sqlite_schema
