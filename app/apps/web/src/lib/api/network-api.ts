@@ -427,6 +427,7 @@ export function mockNetworkApi(): NetworkApi {
           scope,
           host,
           expiresAt,
+          ...(scope === "qa:node" ? { nodeId: `qa-node-${pairSeq}` } : {}),
         };
       },
     },
