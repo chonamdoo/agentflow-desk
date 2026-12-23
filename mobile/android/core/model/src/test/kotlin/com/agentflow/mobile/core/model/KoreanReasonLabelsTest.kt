@@ -76,4 +76,12 @@ class KoreanReasonLabelsTest {
         assertNull(PersonalActionReasons.outcomeKo(null))
         assertFalse(PersonalActionReasons.refusalKo("source_unavailable").orEmpty().contains("다시"))
     }
+
+    @Test
+    fun aRefusedLinkPathSaysWhyInKorean() {
+        assertEquals(
+            "보안을 위해 심볼릭 링크 경로는 허용되지 않습니다.",
+            serverErrorMessageKo("symlink_rejected", "Refusing symlink in vision path: VISION.md"),
+        )
+    }
 }
