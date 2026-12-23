@@ -171,12 +171,10 @@ class ProjectSessionViewModelTest {
     }
 
     @Test
-    fun aConversationThisPhoneMayNoLongerSeeIsForgottenUntilItCanBeReadAgain() = runTest(testDispatcher) {
+    fun aConversationThisPhoneMayNoLongerSeeKeepsWhatWasReadAndTheDraft() = runTest(testDispatcher) {
         var visible = true
-        var loads = 0
         val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
-                loads += 1
                 if (!visible) return Result.failure(ConversationUnavailableException())
                 return Result.success(
                     ProjectSessionDetail(
@@ -197,18 +195,17 @@ class ProjectSessionViewModelTest {
         advanceTimeBy(5_001L)
         runCurrent()
         assertTrue(vm.state.value.isUnavailable)
-        assertTrue(vm.state.value.messages.isEmpty())
-        assertNull(vm.state.value.session)
-        assertEquals("", vm.state.value.projectName)
-        val stopped = loads
-        advanceTimeBy(60_000L)
-        assertEquals(stopped, loads)
+        assertEquals("저장된 내용", vm.state.value.messages.single().content)
+        assertEquals("비공개 계획", vm.state.value.session?.title)
+        assertEquals("쓰던 글", vm.state.value.inputText)
+        assertNull(vm.state.value.errorMessage)
 
         visible = true
         vm.refresh()
         runCurrent()
         assertFalse(vm.state.value.isUnavailable)
         assertEquals("저장된 내용", vm.state.value.messages.single().content)
+        assertEquals("쓰던 글", vm.state.value.inputText)
         vm.closeSession("s-1")
         runCurrent()
     }

@@ -530,6 +530,7 @@ fun BriefingScreen(
                         composerFocus.requestFocus()
                     }
                 }
+                MobileActionRow("프로젝트에서 시작", DsIcons.TabProjects) { dismiss(); onOpenProjects() }
                 MobileActionRow("확인함 열기", DsIcons.TabApprovals, hint = effectivePendingConfirmCount.takeIf { it > 0 }?.toString()) {
                     dismiss()
                     onOpenApprovals()
@@ -635,6 +636,8 @@ fun BriefingScreen(
                     }
                 },
                 onDismiss = { showStarterProjectPicker = false },
+                allProjectsLabel = ALL_PROJECTS_CHAT,
+                allProjectsDetail = ALL_PROJECTS_CHAT_DETAIL,
             )
         }
     }
@@ -747,9 +750,10 @@ private fun HomeTopChrome(
             !canSwitchProject -> "AgentFlow"
             selected != null -> selected.name
             selectedProjectId != null -> "프로젝트 다시 선택"
-            else -> "프로젝트 선택"
+            else -> ALL_PROJECTS_CHAT
         },
         subtitle = when {
+            canSwitchProject && selectedProjectId == null -> ALL_PROJECTS_CHAT_DETAIL
             selected == null -> null
             selected.activeProjectSessions().any { it.role == "pm" } -> "담당 PM에게 요청"
             else -> "새 대화"
