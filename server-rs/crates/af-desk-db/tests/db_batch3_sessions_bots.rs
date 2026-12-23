@@ -420,7 +420,7 @@ fn newest_created_pm_chat_receives_project_words() {
             af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("start fresh");
-    assert_eq!(archived_primary, Some(new));
+    assert_eq!(archived_primary.into_iter().next(), Some(new));
 }
 
 #[test]
