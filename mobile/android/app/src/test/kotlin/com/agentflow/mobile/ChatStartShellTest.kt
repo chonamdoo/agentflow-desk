@@ -8,6 +8,7 @@ import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -250,7 +251,22 @@ class ChatStartShellTest {
         awaitUnavailable()
         refusal = null
         composeRule.onNodeWithText("다시 확인").performClick()
+        composeRule.waitUntil(30_000) {
+            composeRule.waitForIdle()
+            composeRule.onAllNodesWithTag("conversation-unavailable").fetchSemanticsNodes().isEmpty()
+        }
         awaitChat("Alpha", "Alpha 첫 대화")
+    }
+
+    @Test
+    fun aRevokedPhoneIsAskedToReconnect() {
+        refusal = 403 to "token_revoked"
+        launch(LastChat("p-alpha", "s-old"))
+        composeRule.waitUntil(30_000) {
+            composeRule.waitForIdle()
+            composeRule.onAllNodes(hasText("기기를 다시 연결해 주세요", substring = true)).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("conversation-unavailable").assertDoesNotExist()
     }
 
     @Test
