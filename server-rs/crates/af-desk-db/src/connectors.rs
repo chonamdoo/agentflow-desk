@@ -564,6 +564,17 @@ pub(crate) fn create_outbound_send_approval_on_tx(
     append_event_on_conn(
         tx,
         None,
+        "bot.approval.created",
+        &json!({
+            "approvalId": approval_id,
+            "botId": input.bot_id,
+            "runId": input.run_id,
+            "actionId": action_id,
+        }),
+    )?;
+    append_event_on_conn(
+        tx,
+        None,
         "connector.send_requested",
         &json!({
             "approvalId": approval_id,
