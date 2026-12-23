@@ -655,6 +655,12 @@ if (command === "review") {
   });
 } else if (command === "start") {
   start(readBoard());
+} else if (command === "reconcile" && args.includes("--all") && flag("--timeout")) {
+  const waiting = readBoard().projects.some((project) =>
+    project.board.runs.some((run) => run.desired === "aborted" && run.cleanup.pending.length > 0),
+  );
+  output({ ok: true });
+  process.exitCode = waiting ? 4 : 0;
 } else if (command === "reconcile" && args.includes("--all")) {
   const board = readBoard();
   const projectFilter = flag("--project");
