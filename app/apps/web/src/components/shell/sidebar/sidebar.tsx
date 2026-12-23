@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
+import { useAnsweringBotIds } from "@/components/bots/bot-chat-progress";
 import { useBotPauseConfirmation } from "@/components/bots/bot-pause-dialog";
 import type { BotApiSummaryRow } from "@/components/bots/bots-api";
 import { SectionLabel } from "@/components/common/bits";
@@ -35,68 +36,45 @@ import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import { NavRow, rowBase } from "./nav-row";
 import { SortableProjectGroup } from "./project-list";
-import { LIVE_BOTS, SIDEBAR_BOTS_QUERY_KEY, useConfirmCount, useSidebarBots } from "./sidebar-bots";
+import {
+  LIVE_BOTS,
+  SIDEBAR_BOTS_QUERY_KEY,
+  sidebarBotStatus,
+  useConfirmCount,
+  useSidebarBots,
+} from "./sidebar-bots";
 import { SidebarFooter, SidebarHistory } from "./sidebar-footer";
 import { SidebarUpdateNotice } from "./sidebar-update-notice";
 import { SubscriptionStrip } from "./subscription-strip";
 import { SidebarBrand, SidebarFilter, WorkspaceLinks } from "./workspace-links";
 
-function sidebarBotCharacterState(state: string): BotCharacterState {
-  const normalized = state.toLowerCase();
-  if (
-    normalized === "running" ||
-    normalized === "executing" ||
-    normalized === "thinking" ||
-    normalized === "browsing" ||
-    normalized === "delegating"
-  ) {
-    return "WORKING";
-  }
-  if (
-    normalized === "needs_you" ||
-    normalized === "waiting_approval" ||
-    normalized === "waiting_human_wall" ||
-    normalized === "waiting"
-  ) {
-    return "NEEDS_YOU";
-  }
-  if (normalized === "estopped") return "ESTOPPED";
-  if (normalized === "blocked") return "BLOCKED";
-  if (normalized === "paused") return "PAUSED";
-  return "IDLE";
-}
+const BOT_CHARACTER: Record<ReturnType<typeof sidebarBotStatus>, BotCharacterState> = {
+  working: "WORKING",
+  needs: "NEEDS_YOU",
+  paused: "PAUSED",
+  stopped: "ESTOPPED",
+  idle: "IDLE",
+};
 
 function botRowStatusPill(
-  state: string,
+  status: ReturnType<typeof sidebarBotStatus>,
   t: ReturnType<typeof useI18n>["t"],
 ): { text: string; className: string } | null {
-  const normalized = state.toLowerCase();
-  if (
-    normalized === "running" ||
-    normalized === "executing" ||
-    normalized === "thinking" ||
-    normalized === "browsing" ||
-    normalized === "delegating"
-  ) {
+  if (status === "working") {
     return {
       text: `● ${t("nav.botStatusWorking")}`,
       className:
         "bg-[color-mix(in_oklch,var(--running,var(--status-running))_15%,transparent)] text-[var(--running,var(--status-running))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--running,var(--status-running))_30%,transparent)]",
     };
   }
-  if (
-    normalized === "needs_you" ||
-    normalized === "waiting_approval" ||
-    normalized === "waiting_human_wall" ||
-    normalized === "waiting"
-  ) {
+  if (status === "needs") {
     return {
       text: `⚠ ${t("nav.botStatusNeeds")}`,
       className:
         "bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_15%,transparent)] text-[var(--needs,var(--status-waiting))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--needs,var(--status-waiting))_30%,transparent)]",
     };
   }
-  if (normalized === "paused" || normalized === "estopped") {
+  if (status === "paused" || status === "stopped") {
     return {
       text: `⏸ ${t("nav.botStatusPaused")}`,
       className:
@@ -227,12 +205,13 @@ export function Sidebar({
     : allProjects;
   const { pinned, others } = fixedOrder ? { pinned: [], others: projects } : splitPinned(projects);
   const bots = botsQuery.data?.bots ?? [];
-  const approvalBotIds = new Set(botsQuery.data?.approvalBotIds);
   const { requestPause, pauseDialog } = useBotPauseConfirmation(
     (id) => bots.find((bot) => bot.botId === id && bot.state !== "paused")?.displayName,
     (id) => void patchSidebarBot(id, { state: "paused" }),
   );
   const rooms = botsQuery.data?.rooms ?? [];
+  const waitingBotIds = botsQuery.data?.waitingBotIds ?? [];
+  const answering = useAnsweringBotIds();
   const compact = others.length > 5 && !term;
   const folded = compact && !showProjects;
   const selectedSession = sessionId
@@ -401,11 +380,8 @@ export function Sidebar({
             {!botsCollapsed &&
               (bots.length > 0 ? (
                 bots.map((bot) => {
-                  const state =
-                    bot.state === "active" && approvalBotIds.has(bot.botId)
-                      ? "needs_you"
-                      : bot.state;
-                  const pill = botRowStatusPill(state, t);
+                  const status = sidebarBotStatus(bot, rooms, waitingBotIds, answering);
+                  const pill = botRowStatusPill(status, t);
                   const isCtxOpen = botCtxMenu?.bot.botId === bot.botId;
                   return (
                     <NavRow
@@ -420,7 +396,7 @@ export function Sidebar({
                     >
                       <BotCharacter
                         seed={bot.avatarSeed ?? `${bot.botId}:${bot.displayName}`}
-                        state={sidebarBotCharacterState(state)}
+                        state={BOT_CHARACTER[status]}
                         size={18}
                         ground="var(--sunk, var(--sidebar))"
                       />
@@ -475,7 +451,7 @@ export function Sidebar({
               (rooms.length > 0 ? (
                 rooms.map((room) => {
                   const roomPill =
-                    room.activeChainStatus === "running" ? botRowStatusPill("running", t) : null;
+                    room.activeChainStatus === "running" ? botRowStatusPill("working", t) : null;
                   return (
                     <NavRow
                       key={room.roomId}

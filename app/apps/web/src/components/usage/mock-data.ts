@@ -134,12 +134,6 @@ export function mockReport(q: UsageQuery): UsageReport {
     },
     averages: { perSessionUsd: 2.1, perMergedPrUsd: 6.8, mergedPrs: 11 },
     billing: { claude: "subscription", codex: "subscription" },
-    byDay: dayList.map((day, i) => ({ key: day, label: day, totals: totals(daily(day, i)) })),
-    byModel: bySeries.model.map(({ key, label, costUsd }) => ({
-      key,
-      label,
-      totals: totals(costUsd),
-    })),
     byInitiatorKind: [],
   };
 }

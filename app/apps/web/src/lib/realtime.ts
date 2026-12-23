@@ -13,21 +13,15 @@ import {
   isAgentEnvelope,
   PersonalAssistNoticeEnvelope as PersonalAssistNoticeEnvelopeSchema,
   type RawEventEnvelope,
-  RoomProgressEnvelope as RoomProgressEnvelopeSchema,
   type Snapshot,
 } from "@codeden/contracts";
-import type { QueryClient } from "@tanstack/react-query";
+import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import {
   recordBotChatProgress,
   recordBotChatTerminal,
   resetBotChatProgressStore,
 } from "@/components/bots/bot-chat-progress";
 import { isBotChatRowTerminal } from "@/components/bots/bot-chat-state";
-import {
-  clearRoomProgress,
-  recordRoomProgress,
-  resetRoomProgressStore,
-} from "@/components/bots/room-progress";
 import { usageKeys } from "@/components/usage/api";
 import {
   sessionWorkItemsHistoryKey,
@@ -58,6 +52,7 @@ import {
   settlePersonalAssistCapabilityRefetch,
   withoutPersonalReplyStyleCapability,
 } from "./personal-assist-authority";
+import { setupKey } from "./queries";
 import {
   advanceSnapshotEpoch,
   applyLiveInbox,
@@ -85,24 +80,19 @@ type WorkflowLifecycleListener = (event: {
   readonly botId?: string;
 }) => void;
 const GITHUB_EVENTS = new Set<string>(GITHUB_EVENT_TYPES);
-const ROOM_CHAIN_END_EVENTS = new Set<string>([
-  "room.completed",
-  "room.chain_completed",
-  "room.chain_cancelled",
-  "room.halted",
-  "room.halted_loop",
-  "room.halted_budget",
-  "room.policy_stopped",
-]);
 const WORKFLOW_LIFECYCLE_EVENTS = new Set<string>([
   "workflow.run.created",
-  "workflow.run.completed",
   "workflow.delegation.verified",
   "workflow.run.needs_you",
   "workflow.run.failed",
   "workflow.run.cancelled",
   "workflow.handoff.completed",
 ]);
+
+function providerViews(): readonly QueryKey[] {
+  return [snapshotKey, setupKey, providerAccountsKey, usageKeys.limits];
+}
+
 const listeners = new Set<EnvelopeListener>();
 const botListeners = new Set<BotEventListener>();
 const botChatMessageListeners = new Set<BotChatMessageListener>();
@@ -437,7 +427,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     if (reconnected && !stopped) {
       useTranscriptsStore.getState().clearSubagentControls();
       resetBotChatProgressStore();
-      resetRoomProgressStore();
       void verifyDrafts();
       const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
       refreshPersonalAssistCapability(refetchEpoch);
@@ -476,28 +465,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       };
       recordBotChatProgress(event);
       for (const listener of botChatProgressListeners) listener(event);
-      return;
-    }
-    const roomProgress = RoomProgressEnvelopeSchema.safeParse(raw);
-    if (roomProgress.success) {
-      recordRoomProgress(roomProgress.data);
-      return;
-    }
-    if (raw.type === "room.message" || ROOM_CHAIN_END_EVENTS.has(raw.type)) {
-      const { roomId, message } = (raw.payload ?? {}) as {
-        roomId?: unknown;
-        message?: { authorRef?: unknown };
-      };
-      if (typeof roomId === "string") {
-        if (raw.type !== "room.message") clearRoomProgress(roomId);
-        else if (typeof message?.authorRef === "string")
-          clearRoomProgress(roomId, message.authorRef);
-      }
-    }
-    if (raw.type === "providers.updated") {
-      if (raw.seq > conn().seq) conn().setSeq(raw.seq);
-      void queryClient.invalidateQueries({ queryKey: snapshotKey });
-      void queryClient.invalidateQueries({ queryKey: providerAccountsKey });
       return;
     }
     const botChatMessage = BotChatMessageEnvelopeSchema.safeParse(raw);
@@ -542,10 +509,18 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           : undefined;
       const workflowRunId =
         typeof payload?.workflowRunId === "string" ? payload.workflowRunId : undefined;
-      const botId = typeof payload?.botId === "string" ? payload.botId : undefined;
       for (const listener of workflowLifecycleListeners) {
-        listener({ type: raw.type, workflowRunId, botId });
+        listener({
+          type: raw.type,
+          workflowRunId,
+          botId: typeof payload?.botId === "string" ? payload.botId : undefined,
+        });
       }
+      return;
+    }
+    if (raw.type === "providers.updated") {
+      if (typeof raw.seq === "number" && raw.seq > conn().seq) conn().setSeq(raw.seq);
+      for (const queryKey of providerViews()) void queryClient.invalidateQueries({ queryKey });
       return;
     }
     const parsed = EventEnvelopeSchema.safeParse(raw);
@@ -816,7 +791,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         case "resync":
           useTranscriptsStore.getState().clearSubagentControls();
           resetBotChatProgressStore();
-          resetRoomProgressStore();
           if (msg.reason === "server_restarted") {
             blockPersonalAssistCapability();
             if (!restartInProgress) {
@@ -879,6 +853,5 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     unsubscribe?.();
     clearLiveControls();
     resetBotChatProgressStore();
-    resetRoomProgressStore();
   };
 }

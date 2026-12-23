@@ -1,4 +1,6 @@
 import {
+  type BillingMode,
+  type BudgetStatus,
   BudgetsResponse,
   RateLimitsResponse,
   SessionUsage,
@@ -9,17 +11,15 @@ import {
   UsageReport,
   type UsageSettings,
   UsageSettingsResponse,
+  type UsageTotals,
 } from "@codeden/contracts";
 import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { serverOrigin, useClient } from "@/lib/api";
 import { createFetcher } from "@/lib/api/http";
 import { providerUsageLimitsKey } from "@/lib/api/provider-accounts-api";
 import { setupKey } from "@/lib/queries";
-import { localToday } from "./format";
+import { localToday, localTzOffsetMinutes, shiftDay } from "./format";
 import { mockUsageApi } from "./mock-data";
-import { projectSpend, projectSpendRange } from "./project-spend";
-
-const tzOffsetMinutes = () => -new Date().getTimezoneOffset();
 
 /** The `/api/usage` endpoints (§12.6). */
 export interface UsageApi {
@@ -118,10 +118,7 @@ export function createHttpUsageApi(origin: string): UsageApi {
         RateLimitsResponse.parse(normalizeRateLimitsResponse(v)),
       );
     },
-    budgets: () =>
-      http.get(`/usage/budgets?tzOffsetMinutes=${tzOffsetMinutes()}`, (v) =>
-        BudgetsResponse.parse(v),
-      ),
+    budgets: () => http.get("/usage/budgets", (v) => BudgetsResponse.parse(v)),
     settings: () => http.get("/usage/settings", (v) => UsageSettingsResponse.parse(v)),
     saveSettings: (settings) =>
       http.call("PUT", "/usage/settings", settings, (v) => UsageSettingsResponse.parse(v)),
@@ -147,6 +144,7 @@ export const usageKeys = {
     const conv = conversationId?.trim();
     return conv ? (["usage", "session", id, conv] as const) : (["usage", "session", id] as const);
   },
+  project: (id: string) => ["usage", "project", id] as const,
   limits: providerUsageLimitsKey,
   budgets: ["usage", "budgets"] as const,
   settings: ["usage", "settings"] as const,
@@ -195,18 +193,52 @@ export function useSessionUsage(sessionId: string | undefined, conversationId?: 
   });
 }
 
+interface ProjectSpend {
+  readonly today: UsageTotals;
+  readonly week: UsageTotals;
+  readonly month: UsageTotals;
+  readonly days: readonly { readonly day: string; readonly costUsd: number }[];
+  readonly topModel: string | null;
+  readonly budgets: readonly BudgetStatus[];
+  readonly billing: Record<string, BillingMode>;
+}
+
+export async function loadProjectSpend(
+  api: Pick<UsageApi, "report" | "budgets">,
+  projectId: string,
+): Promise<ProjectSpend> {
+  const to = localToday();
+  const tzOffsetMinutes = localTzOffsetMinutes();
+  const since = (from: string) => api.report({ from, to, projectId, tzOffsetMinutes });
+  const [today, week, month, chart, { budgets }] = await Promise.all([
+    since(to),
+    since(shiftDay(to, -6)),
+    since(`${to.slice(0, 8)}01`),
+    since(shiftDay(to, -13)),
+    api.budgets(),
+  ]);
+  const [top] = (month.series.model ?? []).toSorted(
+    (a, b) => b.costUsd - a.costUsd || b.tokens - a.tokens,
+  );
+  return {
+    today: today.totals,
+    week: week.totals,
+    month: month.totals,
+    days: chart.days.map((day, i) => ({
+      day,
+      costUsd: (chart.series.provider ?? []).reduce((sum, s) => sum + (s.dailyCostUsd[i] ?? 0), 0),
+    })),
+    topModel: top?.label ?? null,
+    budgets: budgets.filter((b) => b.budget.projectId === projectId && b.budget.enabled),
+    billing: month.billing,
+  };
+}
+
 export function useProjectSpend(projectId: string) {
   const api = useUsageApi();
-  const today = localToday();
-  const query: UsageQuery = {
-    ...projectSpendRange(today),
-    projectId,
-    tzOffsetMinutes: tzOffsetMinutes(),
-  };
   return useQuery({
-    queryKey: usageKeys.report(query),
-    queryFn: () => api.report(query),
-    select: (report) => ({ ...projectSpend(report, today), billing: report.billing }),
+    queryKey: usageKeys.project(projectId),
+    queryFn: () => loadProjectSpend(api, projectId),
     staleTime: 30_000,
   });
 }

@@ -214,13 +214,6 @@ export const AutomationSpend = z.object({
 });
 export type AutomationSpend = z.infer<typeof AutomationSpend>;
 
-export const UsageBucket = z.object({
-  key: z.string(),
-  label: z.string(),
-  totals: UsageTotals,
-});
-export type UsageBucket = z.infer<typeof UsageBucket>;
-
 export const UsageInitiatorKind = z.enum([
   "owner",
   "owner_routine",
@@ -263,8 +256,6 @@ export const UsageReport = z.object({
   }),
   /** How each provider in the range is billed, for the "API-equivalent" label. */
   billing: z.record(ProviderId, BillingMode),
-  byDay: z.array(UsageBucket).default([]),
-  byModel: z.array(UsageBucket).default([]),
   byInitiatorKind: z.array(UsageInitiatorBucket).default([]),
 });
 export type UsageReport = z.infer<typeof UsageReport>;

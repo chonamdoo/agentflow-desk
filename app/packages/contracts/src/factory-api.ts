@@ -528,40 +528,25 @@ export const FactoryLoop = z.object({
 });
 export type FactoryLoop = z.infer<typeof FactoryLoop>;
 
+/** The daily digest (inbox item + notice to the orchestrator). */
 export const FactoryDigest = z.object({
   id: Id,
   projectId: Id,
   day: z.string(),
   shipped: z.array(
-    z.object({
-      itemId: Id,
-      title: z.string(),
-      pr: GitHubPrRef.nullable().optional(),
-      reverted: z.boolean().optional(),
-    }),
+    z.object({ itemId: Id, title: z.string(), pr: GitHubPrRef.nullable(), reverted: z.boolean() }),
   ),
   rejected: z.array(
-    z.object({
-      itemId: Id,
-      title: z.string(),
-      stage: FactoryItemStage,
-      reason: z.string().optional(),
-    }),
+    z.object({ itemId: Id, title: z.string(), stage: FactoryItemStage, reason: z.string() }),
   ),
-  spend: z
-    .object({
-      usd: z.number().nonnegative(),
-      tokens: z.int().nonnegative(),
-      budgetUsd: z.number().nullable(),
-      budgetTokens: z.int().nullable(),
-    })
-    .optional(),
+  spend: z.object({
+    usd: z.number().nonnegative(),
+    tokens: z.int().nonnegative(),
+    budgetUsd: z.number().nullable(),
+    budgetTokens: z.int().nullable(),
+  }),
   waiting: z.array(
-    z.object({
-      title: z.string(),
-      inboxItemId: Id.nullable().optional(),
-      itemId: Id.nullable(),
-    }),
+    z.object({ title: z.string(), inboxItemId: Id.nullable(), itemId: Id.nullable() }),
   ),
   /** Judgement calls factory agents made on their own during the day (dark factory). */
   decisions: z
@@ -593,8 +578,21 @@ export const FactoryDigest = z.object({
 });
 export type FactoryDigest = z.infer<typeof FactoryDigest>;
 
-export const FactoryDigestResponse = z.object({ digest: FactoryDigest });
-export type FactoryDigestResponse = z.infer<typeof FactoryDigestResponse>;
+const FactoryDigestEntry = z.object({ itemId: Id, title: z.string() });
+
+export const FactoryDigestSummary = z.object({
+  id: Id,
+  projectId: Id,
+  day: z.string(),
+  shipped: z.array(FactoryDigestEntry),
+  rejected: z.array(FactoryDigestEntry),
+  waiting: z.array(FactoryDigestEntry),
+  text: z.string(),
+  createdAt: Timestamp,
+});
+export type FactoryDigestSummary = z.infer<typeof FactoryDigestSummary>;
+
+export const FactoryDigestCreated = z.object({ digest: FactoryDigestSummary });
 
 /**
  * `factory_record_decision` (§10.1): in a dark factory nobody is watching, so a factory agent
@@ -1025,7 +1023,7 @@ export const FactoryStatus = z.object({
   lessons: z.array(FactoryLesson).default([]),
   /** Spot-checks of automatic merges: the share in force, the figures and the lists. */
   spotChecks: FactorySpotChecks.prefault({}),
-  lastDigest: FactoryDigest.nullable(),
+  lastDigest: FactoryDigestSummary.nullable(),
   /**
    * When the loop last ticked (the panel's "last check"), changed or not. After a server
    * restart, the last tick that changed the loop until the first tick runs.
