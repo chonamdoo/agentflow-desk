@@ -6,9 +6,9 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use desk_protocol::{DeskClient, DeskConfig, DeskError};
+use desk_protocol::{DeskClient, DeskConfig, DeskError, PtyClient, PtyEvent};
 use serde_json::{Value, json};
 
 const LIVE_HEAD_SHA: &str = "deadbeefcafebabe1234567890abcdef12345678";
@@ -263,4 +263,45 @@ async fn desk_client_merge_github_pr_with_sha_canonical_id_roundtrip() {
     assert!(merged.merged);
     assert_eq!(merged.sha.as_deref(), Some(MERGE_COMMIT_SHA));
     assert_eq!(merged.pr.as_ref().map(|p| p.state.as_str()), Some("merged"));
+}
+
+#[tokio::test]
+async fn mac_owner_opens_a_working_terminal_on_a_real_server() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!(
+        "af-desk-proto-pty-e2e-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).expect("mkdir root");
+    let _temp_guard = TempDirGuard(root.clone());
+    let fake_gh = write_fake_gh(&root);
+    let token = "desk-proto-pty-e2e-token-0123456789abcdef";
+    let (base_url, _server_guard) = start_real_desk_server(&root, &fake_gh, token);
+    let client = DeskClient::new(DeskConfig::new(&base_url, token).expect("DeskConfig"))
+        .expect("DeskClient");
+
+    let (terminal, mut events) = PtyClient::open_new(&client, None, 80, 24)
+        .await
+        .expect("owner terminal must open");
+    assert!(terminal.info().pid > 0);
+    terminal
+        .send_input("printf 'MAC_PTY_%s\\n' \"$((3+4))\"\n")
+        .expect("terminal input");
+
+    let mut output = String::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !output.contains("MAC_PTY_7") {
+            match events.recv().await.expect("terminal closed") {
+                PtyEvent::Output { data, .. } => output.push_str(&data),
+                PtyEvent::Error { message } => panic!("terminal error: {message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no shell output: {output:?}"));
+    terminal.kill().expect("close terminal");
 }

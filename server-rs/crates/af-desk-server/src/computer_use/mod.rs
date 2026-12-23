@@ -840,11 +840,13 @@ impl ComputerUseManager {
                     let aid = raw_aid.to_string();
                     let bid_for_cas = canonical_bot_id.clone();
                     let sha_for_cas = payload_sha256.clone();
+                    let class_for_cas = decision.effective_class.as_str().to_string();
                     let expected_epoch = policy_ctx.policy_epoch;
                     let cas_res = run_db(db, move |d| {
                         d.consume_approved_bot_approval_once(
                             &bid_for_cas,
                             &aid,
+                            &class_for_cas,
                             &sha_for_cas,
                             expected_epoch,
                             "local-human",
