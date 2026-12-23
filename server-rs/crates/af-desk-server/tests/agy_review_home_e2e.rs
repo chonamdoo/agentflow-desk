@@ -499,9 +499,16 @@ async fn supervised_agy_turn_runs_in_server_review_home_and_asks_owner_before_wr
             .expect("server-written review settings"),
     )
     .expect("settings json");
+    let data_root = fs::canonicalize(&fx.data_dir).expect("canonical data");
     assert_eq!(
         review_settings,
-        json!({ "toolPermission": "request-review" })
+        json!({
+            "toolPermission": "request-review",
+            "permissions": { "deny": [
+                format!("read_file({})", data_root.join("vault").display()),
+                format!("read_file({})", data_root.join("profiles").display()),
+            ] },
+        })
     );
     assert_eq!(stage.user_settings(), USER_SETTINGS);
     assert!(
@@ -604,6 +611,7 @@ async fn isolated_accounts_use_their_own_login_in_auto_and_supervised_turns() {
     let stage = Stage::new("isolated");
     let fx = Fixture::start("isolated user's $HOME", stage.fake_agy.clone()).await;
     let mut all_roots = std::collections::BTreeSet::new();
+    let mut last_home = PathBuf::new();
     for id in ["isolated-a", "isolated-b"] {
         let (st, account) = send_json(
             fx.port,
@@ -664,6 +672,7 @@ async fn isolated_accounts_use_their_own_login_in_auto_and_supervised_turns() {
             .canonicalize()
             .unwrap();
         assert!(all_roots.insert(expected.clone()));
+        last_home.clone_from(&expected);
         for mode in ["supervised", "auto", "supervised"] {
             let sid = fx.create_account_session(mode, Some(id)).await;
             fx.send_message(&sid, "write one file").await;
@@ -719,7 +728,72 @@ async fn isolated_accounts_use_their_own_login_in_auto_and_supervised_turns() {
             }
         }
     }
+    let homes: Vec<PathBuf> = all_roots.into_iter().collect();
+    let data_root = fx.data_dir.canonicalize().unwrap();
+    let settings: Value = serde_json::from_str(
+        &fs::read_to_string(last_home.join("review").join("settings.json")).unwrap(),
+    )
+    .unwrap();
+    let denied = settings["permissions"]["deny"].as_array().unwrap();
+    let rule = |dir: &Path| json!(format!("read_file({})", dir.display()));
+    for home in &homes {
+        assert_eq!(
+            denied.contains(&rule(home)),
+            *home != last_home,
+            "{settings}"
+        );
+    }
+    assert!(denied.contains(&rule(&data_root.join("vault"))));
+    assert!(denied.contains(&rule(&data_root.join("profiles/isolated-a"))));
+    assert!(!denied.contains(&rule(&data_root.join("profiles/isolated-b"))));
+    assert!(!denied.contains(&rule(&data_root.join("profiles"))));
     assert_eq!(stage.user_settings(), USER_SETTINGS);
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage.root);
+}
+
+#[tokio::test]
+async fn supervised_agy_refuses_a_closed_login_dir_without_asking_and_still_asks_elsewhere() {
+    let stage = Stage::new("closed-dir");
+    let fx = Fixture::start("closed-dir", stage.fake_agy.clone()).await;
+    let vault = fx.data_dir.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    let target_dir = stage.marker.parent().unwrap();
+    fs::remove_dir(target_dir).unwrap();
+    std::os::unix::fs::symlink(&vault, target_dir).unwrap();
+
+    let sid = fx.create_session("supervised").await;
+    fx.send_message(&sid, "write one file").await;
+    let snap = fx.wait_turns_done(&sid, 1).await;
+    assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+    let (status, approvals) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/sessions/{sid}/tool-approvals"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{approvals}");
+    assert_eq!(approvals["approvals"], json!([]), "{approvals}");
+    let replies = |stage: &Stage| -> Vec<Value> {
+        stage
+            .rpcs()
+            .into_iter()
+            .filter(|entry| entry["method"] == "permission_reply")
+            .map(|entry| entry["optionId"].clone())
+            .collect()
+    };
+    assert_eq!(replies(&stage), [json!("opt-reject-once")]);
+    assert!(!vault.join("written.txt").exists());
+
+    fs::remove_file(target_dir).unwrap();
+    fs::create_dir(target_dir).unwrap();
+    fx.send_message(&sid, "write one file again").await;
+    fx.deny_pending_write(&sid).await;
+    let snap = fx.wait_turns_done(&sid, 2).await;
+    assert_eq!(snap["turns"][1]["status"], "completed", "{snap}");
+    assert_eq!(replies(&stage).len(), 2);
+
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage.root);
 }

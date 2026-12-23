@@ -304,6 +304,7 @@ if [ "${{1:-}}" = "auth" ] && [ "${{2:-}}" = "logout" ]; then
   echo "Logged out"
   exit 0
 fi
+printf '%s\n' "$@" > "$CFG/turn_argv"
 echo "$CFG|KEY=${{ANTHROPIC_API_KEY:-UNSET}}|BEDROCK=${{CLAUDE_CODE_USE_BEDROCK:-UNSET}}|OAUTH=${{CLAUDE_CODE_OAUTH_TOKEN:-UNSET}}" >> "{turn_counter}"
 if [ -f "$CFG/turn_delay" ]; then
   /bin/sleep 0.25
@@ -621,6 +622,37 @@ async fn claude_multi_account_a_b_restart_concurrent_and_individual_logout() {
     assert!(turn_log.contains("KEY=UNSET|BEDROCK=UNSET|OAUTH=UNSET"));
     assert!(!turn_log.contains("shell-canary-billing-key"));
     assert!(!turn_log.contains("shell-canary-oauth"));
+    let vault = fs::canonicalize(&data_dir)
+        .expect("canonical data")
+        .join("vault");
+    for (own, other) in [(&dir_a, &dir_b), (&dir_b, &dir_a)] {
+        let argv = fs::read_to_string(own.join("turn_argv")).expect("turn argv");
+        let settings = argv
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|value| value.get("sandbox").is_some())
+            .expect("settings json");
+        let own = fs::canonicalize(own).expect("canonical own");
+        let other = fs::canonicalize(other).expect("canonical other");
+        let denied = &settings["permissions"]["deny"].to_string();
+        for closed in [&vault, &other] {
+            assert!(
+                denied.contains(&format!("Read(/{}/**)", closed.display())),
+                "{settings}"
+            );
+        }
+        assert!(
+            !denied.contains(&format!("Read(/{}/**)", own.display())),
+            "{settings}"
+        );
+        assert!(
+            settings["sandbox"]["filesystem"]["allowRead"]
+                .as_array()
+                .expect("allowRead")
+                .contains(&json!(own.display().to_string())),
+            "{settings}"
+        );
+    }
 
     server.shutdown();
 
