@@ -1150,12 +1150,15 @@ export function createMockProviderAccountsApi(): ProviderAccountsApi {
   };
 }
 
-export function useProviderAccountsList(opts: { enabled?: boolean } = {}) {
+export function useProviderAccountsList(
+  opts: { enabled?: boolean; refetchOnMount?: "always" } = {},
+) {
   const client = useClient();
   return useQuery({
     queryKey: providerAccountsKey,
     queryFn: () => client.providerAccounts.list(),
     enabled: opts.enabled ?? true,
+    refetchOnMount: opts.refetchOnMount,
     staleTime: 30_000,
     retry: false,
   });

@@ -4,6 +4,7 @@ import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SessionComposer } from "@/components/composer/composer";
 import { ErrorCard } from "@/components/thread/cards/simple-cards";
+import type { CodeDenClient } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { getDraft, useComposerStore } from "@/stores/composer";
@@ -23,7 +24,33 @@ async function chat(provider: string) {
     (s) => s.role === "agent" && s.projectId && !s.archivedAt && !s.forkedFrom,
   );
   if (!found) throw new Error("no agent session");
-  return { client, session: { ...found, provider, accountId: "gone", status: "idle" as const } };
+  const session = { ...found, provider, accountId: "gone", status: "idle" as const };
+  const snapshot = await client.getSnapshot();
+  client.getSnapshot = vi.fn(async () => ({
+    ...snapshot,
+    sessions: snapshot.sessions.map((s) => (s.id === session.id ? session : s)),
+  }));
+  await accounts(client, provider, [true]);
+  return { client, session };
+}
+
+async function accounts(client: CodeDenClient, provider: string, enabled: boolean[]) {
+  const listed = await client.providerAccounts.list();
+  const [first] = listed.accounts;
+  if (!first) throw new Error("no mock account");
+  client.providerAccounts.list = vi.fn(async () => ({
+    ...listed,
+    accounts: enabled.map((on, index) => ({
+      ...first,
+      account: {
+        ...first.account,
+        id: `account-${index}`,
+        providerKind: provider as typeof first.account.providerKind,
+        enabled: on,
+        archivedAt: null,
+      },
+    })),
+  }));
 }
 
 function Swappable({ session }: { session: Session }) {
@@ -109,4 +136,31 @@ it("drops the help once the chat uses another account", async () => {
   await screen.findByRole("alert");
   fireEvent.click(screen.getByRole("button", { name: "swap" }));
   await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+});
+
+it.each([
+  ["claude", []],
+  ["claude", [false]],
+  ["acme", [false, false]],
+])("offers to add or turn on an account when a %s chat has %j on", async (provider, enabled) => {
+  const { client, session } = await chat(provider);
+  await accounts(client, provider, enabled);
+  client.sendMessage = vi.fn(async () => {
+    throw new ApiRequestError(409, "account_unavailable", "server words");
+  });
+  act(() => useComposerStore.getState().setText(session.id, "이어서 해 줘"));
+  renderWithClient(<SessionComposer session={session} running={false} />, client, {
+    withRouter: true,
+  });
+  fireEvent.click(await screen.findByRole("button", { name: /^(Send|전송)$/ }));
+
+  for (const name of ["계정 추가", "꺼 둔 계정 보기"])
+    expect((await screen.findByRole("link", { name })).getAttribute("href")).toBe(
+      "/settings/providers",
+    );
+  expect(screen.getByRole("alert").textContent).toContain("지금 켜진 계정이 없어요");
+  expect(screen.queryByRole("button", { name: "계정 고르기" })).toBeNull();
+  await waitFor(() =>
+    expect(getDraft(useComposerStore.getState(), session.id).text).toBe("이어서 해 줘"),
+  );
 });
