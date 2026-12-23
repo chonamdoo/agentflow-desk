@@ -3694,6 +3694,11 @@ async fn handle_http_request(
             &[],
             auth_parts.proxy_only,
         )
+        && !crate::mobile_project_guard::is_project_scoped(
+            &parts,
+            &auth_parts.actor,
+            &state.batch2_state,
+        )
         && (parts.headers.contains_key(CONTENT_LENGTH) || body.is_end_stream())
     {
         let (drained_body, finished) =
@@ -4213,17 +4218,32 @@ async fn dispatch_authenticated(
             handler_bearer: bearer_token(&args.parts),
             db: state.db.as_ref(),
             b2: &state.batch2_state,
+            starts_held: is_boot_hold_blocked(
+                state,
+                &args.parts.method,
+                &args.decoded_path,
+                &args.body_bytes,
+                args.proxy_only,
+            ),
             csp_host: args.csp_host.as_deref(),
             skip_csp: args.skip_csp,
         })
         .await;
     match authorized {
         Ok(authorized) => {
+            let missing = authorized
+                .missing_answer(args.csp_host.as_deref(), args.skip_csp)
+                .map(|answer| attach_cookie(answer, args.set_cookie.clone()));
             let response = crate::mobile_project_guard::with_request_scope(
                 authorized.scope.clone(),
                 Box::pin(dispatch_in_request_scope(args, state)),
             )
             .await?;
+            let is_refused =
+                response.status().is_client_error() || response.status().is_server_error();
+            if let Some(missing) = missing.filter(|_| is_refused) {
+                return Ok(finalize_local_response(missing, false));
+            }
             if !authorized.strip_foreign_items {
                 return Ok(response);
             }

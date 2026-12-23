@@ -21,7 +21,9 @@ use crate::mobile_project_scope::{
     Binding, ForeignOwners, MobileReadScopePolicy, bot_binding, classify_mobile_read_route,
     project_binding, room_binding, session_binding,
 };
-use crate::mobile_project_writes::{Refusal, foreign_write_refusal};
+use crate::mobile_project_writes::{
+    Refusal, WriteCheck, foreign_write_refusal, is_fixed_path_word,
+};
 use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_batch2::{Batch2State, VerifiedMobileSession};
 use crate::routes_batch3::Batch3Context;
@@ -70,6 +72,7 @@ pub(crate) struct GuardedRequest<'a> {
     pub handler_bearer: Option<&'a str>,
     pub db: Option<&'a Arc<DeskDb>>,
     pub b2: &'a Batch2State,
+    pub starts_held: bool,
     pub csp_host: Option<&'a str>,
     pub skip_csp: bool,
 }
@@ -90,6 +93,25 @@ impl GuardedRequest<'_> {
 pub(crate) struct Authorized {
     pub scope: RecallProjectScope,
     pub strip_foreign_items: bool,
+    missing: Option<Refusal>,
+}
+
+impl Authorized {
+    pub(crate) fn missing_answer(
+        &self,
+        csp_host: Option<&str>,
+        skip_csp: bool,
+    ) -> Option<Response<Full<Bytes>>> {
+        self.missing.as_ref().map(|refusal| {
+            json_error_opts(
+                refusal.status,
+                refusal.code,
+                &refusal.message,
+                csp_host,
+                skip_csp,
+            )
+        })
+    }
 }
 
 fn pass(
@@ -99,7 +121,16 @@ fn pass(
     Ok(Authorized {
         scope,
         strip_foreign_items,
+        missing: None,
     })
+}
+
+pub(crate) fn is_project_scoped(parts: &Parts, actor: &str, b2: &Batch2State) -> bool {
+    let presented = crate::auth::presented_bearer(parts);
+    mobile_session_scope(actor, presented.as_deref(), |token| {
+        b2.verify_cds_token(token)
+    })
+    .is_ok_and(|scope| scope.is_restricted())
 }
 
 pub(crate) async fn authorize(
@@ -137,9 +168,9 @@ pub(crate) async fn authorize(
                 .to_string(),
         }));
     }
-    let authorized = authorize_resource(&req, scope, policy, is_read).await?;
-    if !is_read {
-        refuse_foreign_write(&req, &authorized.scope).await?;
+    let mut authorized = authorize_resource(&req, scope, policy, is_read).await?;
+    if !is_read && let Some(missing) = refuse_foreign_write(&req, &authorized.scope).await? {
+        authorized.missing = Some(missing);
     }
     Ok(authorized)
 }
@@ -147,22 +178,23 @@ pub(crate) async fn authorize(
 async fn refuse_foreign_write(
     req: &GuardedRequest<'_>,
     scope: &RecallProjectScope,
-) -> Result<(), Box<Response<Full<Bytes>>>> {
+) -> Result<Option<Refusal>, Box<Response<Full<Bytes>>>> {
     let Some(db) = req.db else {
-        return Ok(());
+        return Ok(None);
     };
+    let starts_held = req.starts_held;
     let (scope, path, body) = (scope.clone(), req.path.to_string(), req.body.clone());
     let query = json!(parse_query_map(req.parts.uri.query()));
-    let refusal = run_db(db, move |db| {
-        foreign_write_refusal(db, &scope, &path, query, &body)
+    let check = run_db(db, move |db| {
+        foreign_write_refusal(db, &scope, &path, query, &body, starts_held)
     })
     .await;
-    let refusal = match refusal {
-        Ok(None) => return Ok(()),
-        Ok(Some(refusal)) => refusal,
-        Err(_) => scope_unknown(),
-    };
-    Err(req.deny(&refusal))
+    match check {
+        Ok(WriteCheck::Allowed) => Ok(None),
+        Ok(WriteCheck::Missing(refusal)) => Ok(Some(refusal)),
+        Ok(WriteCheck::Refused(refusal)) => Err(req.deny(&refusal)),
+        Err(_) => Err(req.deny(&scope_unknown())),
+    }
 }
 
 fn scope_unknown() -> Refusal {
@@ -188,6 +220,7 @@ async fn authorize_resource(
     };
     let is_shared = matches!(resource, BoundResource::Bot(_) | BoundResource::Room(_));
     let quote_gated = is_quote_gated_path(req.path, is_read);
+    let answers_missing = !is_fixed_path_word(resource.id()) && !is_session_git_path(req.path);
     let refusal = if quote_gated {
         Refusal {
             status: StatusCode::FORBIDDEN,
@@ -214,7 +247,11 @@ async fn authorize_resource(
     match binding {
         Ok(Binding::Visible) => pass(scope, is_shared),
         Ok(Binding::Projectless) => pass(scope, true),
-        Ok(Binding::Missing) if !is_read && !quote_gated => pass(scope, false),
+        Ok(Binding::Missing) if !is_read && !quote_gated => Ok(Authorized {
+            scope,
+            strip_foreign_items: false,
+            missing: answers_missing.then_some(refusal),
+        }),
         Ok(_) => Err(req.deny(&refusal)),
         Err(_) => Err(req.deny(&scope_unknown())),
     }
@@ -326,6 +363,11 @@ impl BoundResource {
         }
     }
 
+    fn id(&self) -> &str {
+        let (Self::Project(id) | Self::Session(id) | Self::Bot(id) | Self::Room(id)) = self;
+        id
+    }
+
     pub(crate) fn not_found(&self) -> Refusal {
         let (code, message) = match self {
             Self::Project(id) => ("project_not_found", format!("No project {id}")),
@@ -342,19 +384,13 @@ impl BoundResource {
         aliases: &Registry,
         scope: &RecallProjectScope,
     ) -> Result<Binding, DbError> {
-        let (Self::Project(raw) | Self::Session(raw) | Self::Bot(raw) | Self::Room(raw)) = self;
+        let raw = self.id();
         let decoded = try_decode_uri_component(raw);
         let first = self.binding_of(db, aliases, scope, raw)?;
         if decoded == *raw {
             return Ok(first);
         }
-        let second = self.binding_of(db, aliases, scope, &decoded)?;
-        Ok(match (first, second) {
-            (Binding::Foreign, _) | (_, Binding::Foreign) => Binding::Foreign,
-            (Binding::Visible, _) | (_, Binding::Visible) => Binding::Visible,
-            (Binding::Projectless, _) | (_, Binding::Projectless) => Binding::Projectless,
-            _ => Binding::Missing,
-        })
+        Ok(first.or(self.binding_of(db, aliases, scope, &decoded)?))
     }
 
     fn binding_of(

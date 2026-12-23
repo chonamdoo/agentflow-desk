@@ -1625,6 +1625,21 @@ impl Binding {
         matches!(self, Self::Visible | Self::Projectless)
     }
 
+    pub(crate) fn of_item(in_scope: Option<bool>) -> Self {
+        match in_scope {
+            Some(true) => Self::Visible,
+            Some(false) => Self::Foreign,
+            None => Self::Missing,
+        }
+    }
+
+    pub(crate) fn or(self, other: Self) -> Self {
+        [Self::Foreign, Self::Visible, Self::Projectless]
+            .into_iter()
+            .find(|kind| [self, other].contains(kind))
+            .unwrap_or(Self::Missing)
+    }
+
     fn of_owners(
         owners: impl IntoIterator<Item = Self>,
         aliases: &Registry,

@@ -39,6 +39,50 @@ impl Refusal {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WriteCheck {
+    Allowed,
+    Missing(Refusal),
+    Refused(Refusal),
+}
+
+const FIXED_PATH_WORDS: [&str; 30] = [
+    "backups",
+    "board",
+    "clone",
+    "config-schema",
+    "create-options",
+    "draft",
+    "estop",
+    "events",
+    "export",
+    "health-summary",
+    "hill-climb-runs",
+    "hosts",
+    "import",
+    "library",
+    "order",
+    "packs",
+    "power-gate",
+    "precheck",
+    "propose",
+    "provider-bindings",
+    "reload",
+    "report",
+    "resumable",
+    "role-packs",
+    "status",
+    "templates",
+    "tickets",
+    "triage",
+    "upcoming",
+    "watches",
+];
+
+pub(crate) fn is_fixed_path_word(id: &str) -> bool {
+    FIXED_PATH_WORDS.contains(&id)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Item {
     Automation,
@@ -170,43 +214,49 @@ struct WriteScope<'a> {
     db: &'a DeskDb,
     aliases: &'a Registry,
     scope: &'a RecallProjectScope,
+    starts_held: bool,
 }
 
 impl WriteScope<'_> {
-    fn hides_bot(&self, bot_id: Option<String>) -> Result<bool, DbError> {
-        match bot_id {
-            Some(bot_id) => Ok(!bot_in_scope(self.db, self.aliases, self.scope, &bot_id)?),
-            None => Ok(false),
-        }
+    fn hides(&self, binding: Binding) -> bool {
+        binding == Binding::Foreign || (self.starts_held && binding == Binding::Missing)
     }
 
-    fn hides_item(&self, item: Item, id: &str) -> Result<bool, DbError> {
+    fn bot_item(&self, bot_id: Option<String>) -> Result<Binding, DbError> {
+        let in_scope = bot_id
+            .map(|bot_id| bot_in_scope(self.db, self.aliases, self.scope, &bot_id))
+            .transpose()?;
+        Ok(Binding::of_item(in_scope))
+    }
+
+    fn item_binding(&self, item: Item, id: &str) -> Result<Binding, DbError> {
         let (db, aliases, scope) = (self.db, self.aliases, self.scope);
-        match item {
-            Item::Automation => Ok(automation_binding(db, aliases, scope, id)? == Binding::Foreign),
-            Item::AutomationRun => {
-                Ok(automation_run_binding(db, aliases, scope, id)? == Binding::Foreign)
-            }
-            Item::BotOwned(kind) => self.hides_bot(db.owning_bot_id(kind, id)?),
-            Item::InboxItem => match found(db.get_inbox_item(id))? {
-                Some(row) => Ok(!inbox_item_in_scope(db, aliases, scope, &row)?),
-                None => Ok(false),
-            },
+        let in_scope = match item {
+            Item::Automation => return automation_binding(db, aliases, scope, id),
+            Item::AutomationRun => return automation_run_binding(db, aliases, scope, id),
+            Item::BotOwned(kind) => return self.bot_item(db.owning_bot_id(kind, id)?),
             Item::Ticket => {
-                self.hides_bot(db.load_bot_action_ticket(id)?.map(|ticket| ticket.bot_id))
+                let ticket = db.load_bot_action_ticket(id)?;
+                return self.bot_item(ticket.map(|ticket| ticket.bot_id));
             }
-            Item::ToolApproval => match db.get_session_tool_approval(id)? {
-                Some(row) => Ok(!session_in_scope(db, aliases, scope, &row.session_id)?),
-                None => Ok(false),
-            },
-        }
+            Item::InboxItem => found(db.get_inbox_item(id))?
+                .map(|row| inbox_item_in_scope(db, aliases, scope, &row))
+                .transpose()?,
+            Item::ToolApproval => db
+                .get_session_tool_approval(id)?
+                .map(|row| session_in_scope(db, aliases, scope, &row.session_id))
+                .transpose()?,
+        };
+        Ok(Binding::of_item(in_scope))
     }
 
-    fn item_refusal(&self, named: NamedItem) -> Result<Option<Refusal>, DbError> {
+    fn named_binding(&self, named: &NamedItem) -> Result<Binding, DbError> {
+        let raw = self.item_binding(named.item, &named.id)?;
         let decoded = try_decode_uri_component(&named.id);
-        let hidden = self.hides_item(named.item, &named.id)?
-            || (decoded != named.id && self.hides_item(named.item, &decoded)?);
-        Ok(hidden.then_some(named.refusal))
+        if decoded == named.id {
+            return Ok(raw);
+        }
+        Ok(raw.or(self.item_binding(named.item, &decoded)?))
     }
 
     fn shared_automation_refusal(
@@ -239,7 +289,7 @@ impl WriteScope<'_> {
 
     fn owner_refusal(&self, resource: &BoundResource) -> Result<Option<Refusal>, DbError> {
         let binding = resource.binding(self.db, self.aliases, self.scope)?;
-        Ok((binding == Binding::Foreign).then(|| resource.not_found()))
+        Ok(self.hides(binding).then(|| resource.not_found()))
     }
 
     fn folder_is_foreign(&self, folder: &str) -> Result<bool, DbError> {
@@ -264,7 +314,7 @@ impl WriteScope<'_> {
                 let refused = if exact_project {
                     !self.scope.allows(Some(id), self.aliases)
                 } else {
-                    project_binding(self.db, self.aliases, self.scope, id)? == Binding::Foreign
+                    self.hides(project_binding(self.db, self.aliases, self.scope, id)?)
                 };
                 return Ok(refused.then(|| BoundResource::Project(owned).not_found()));
             }
@@ -339,34 +389,45 @@ pub(crate) fn foreign_write_refusal(
     path: &str,
     query: Value,
     body: &[u8],
-) -> Result<Option<Refusal>, DbError> {
+    starts_held: bool,
+) -> Result<WriteCheck, DbError> {
     if handler_checks_named_owners(path) {
-        return Ok(None);
+        return Ok(WriteCheck::Allowed);
     }
     let aliases = Registry::aliases(db)?;
     let writes = WriteScope {
         db,
         aliases: &aliases,
         scope,
+        starts_held,
     };
     let body = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
-    for named in NamedItem::from_path(path)
-        .into_iter()
-        .chain(NamedItem::from_body(path, &body))
-    {
-        if let Some(refusal) = writes.item_refusal(named)? {
-            return Ok(Some(refusal));
+    let mut check = WriteCheck::Allowed;
+    if let Some(named) = NamedItem::from_path(path) {
+        check = match writes.named_binding(&named)? {
+            Binding::Foreign => return Ok(WriteCheck::Refused(named.refusal)),
+            Binding::Missing if !is_fixed_path_word(&named.id) => {
+                WriteCheck::Missing(named.refusal)
+            }
+            _ => check,
+        };
+    }
+    for named in NamedItem::from_body(path, &body) {
+        let binding = writes.named_binding(&named)?;
+        let may_be_new = named.item == Item::BotOwned(BotOwned::Watch);
+        if binding == Binding::Foreign || (!may_be_new && writes.hides(binding)) {
+            return Ok(WriteCheck::Refused(named.refusal));
         }
     }
     if let Some(refusal) = writes.shared_automation_refusal(path, &body)? {
-        return Ok(Some(refusal));
+        return Ok(WriteCheck::Refused(refusal));
     }
     for named in [&query, &body] {
         if let Some(refusal) = writes.body_refusal(named, true)? {
-            return Ok(Some(refusal));
+            return Ok(WriteCheck::Refused(refusal));
         }
     }
-    Ok(None)
+    Ok(check)
 }
 
 #[cfg(test)]
