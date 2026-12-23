@@ -198,6 +198,18 @@ final class ReadAloudScreenTests: XCTestCase {
         XCTAssertEqual(voice.driver.spoken, ["새 답이에요."])
     }
 
+    func testALongAnswerIsReadToTheEndAndVoiceInputStopsTheRest() async throws {
+        let voice = try makeVoice()
+        let opened = try await open(voice, items: before)
+        defer { opened.screen.close() }
+        let long = String(repeating: "이어지는 설명이에요. ", count: 100) + "마지막 문장이에요."
+        await ask(opened, then: before + [asked(10, "다음 지시"), answered(11, long)], lastId: "a11")
+        XCTAssertEqual(voice.driver.spoken, [long])
+        XCTAssertTrue(voice.driver.isSpeaking)
+        voice.reader.setRecordingActive(true)
+        XCTAssertFalse(voice.driver.isSpeaking)
+    }
+
     func testQuietHoursReadNothing() async throws {
         let voice = try makeVoice(quiet: true)
         let opened = try await open(voice, items: before)

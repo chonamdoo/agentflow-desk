@@ -62,9 +62,6 @@ public struct FinishedAnswers: Sendable, Equatable {
 }
 
 public enum ReadAloudText {
-    public static let maxCharacters = 220
-    public static let maxSentences = 2
-
     private static let spokenAs: [(pattern: String, spoken: String)] = [
         (#"```[\s\S]*?```"#, " "),
         (#"~~~[\s\S]*?~~~"#, " "),
@@ -85,24 +82,8 @@ public enum ReadAloudText {
     ]
 
     public static func spoken(_ markdown: String) -> String {
-        let plain = spokenAs.reduce(markdown) { text, rule in
+        spokenAs.reduce(markdown) { text, rule in
             text.replacingOccurrences(of: rule.pattern, with: rule.spoken, options: .regularExpression)
         }.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard plain.count > maxCharacters else { return plain }
-        let sentences = plain
-            .replacingOccurrences(of: #"(?<=[.!?])\s+"#, with: "\n", options: .regularExpression)
-            .split(separator: "\n")
-        var spoken = ""
-        for sentence in sentences.prefix(maxSentences) {
-            let next = spoken.isEmpty ? String(sentence) : "\(spoken) \(sentence)"
-            if next.count > maxCharacters { break }
-            spoken = next
-        }
-        if !spoken.isEmpty { return spoken }
-        let cut = String(plain.prefix(maxCharacters))
-        if let space = cut.lastIndex(of: " "), cut.distance(from: cut.startIndex, to: space) > maxCharacters / 2 {
-            return String(cut[..<space])
-        }
-        return cut
     }
 }
