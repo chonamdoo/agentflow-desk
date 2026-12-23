@@ -233,6 +233,7 @@ impl Rig {
                 title: QUESTION,
                 body: QUESTION,
                 questions: &[json!({ "id": "q1", "question": QUESTION, "options": ["a", "b"] })],
+                provider_asks_questions: |_| true,
             })
             .expect("question");
         self.publish().await;
