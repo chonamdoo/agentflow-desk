@@ -3436,6 +3436,113 @@ async fn scoped_phone_delete_leaves_a_foreign_project_and_its_ledgers_untouched(
     fx.stop().await;
 }
 
+fn folder_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .expect("read folder")
+        .map(|entry| {
+            entry
+                .expect("folder entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn only_an_unrestricted_connection_can_make_a_new_project() {
+    let fx = start_scope_fixture("new-project").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let source = fx.root.join("clone-source");
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&source)
+        .status()
+        .expect("run git init");
+    assert!(status.success());
+    let clones = fx.root.join("clones");
+    fs::create_dir_all(&clones).expect("mkdir clones");
+    let rows = || {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT (SELECT count(*) FROM projects), \
+                 (SELECT count(*) FROM events WHERE type LIKE 'project.%')",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?)
+        })
+        .expect("count projects")
+    };
+    let clone_body = |name: &str| {
+        json!({
+            "url": format!("file://{}", source.display()),
+            "parentDir": clones.join(name).to_string_lossy(),
+        })
+    };
+    let before = rows();
+
+    for (token, scope, projects) in restricted_phones() {
+        let context = format!("{scope} {projects:?}");
+        let (_, add, _) = send_json(
+            fx.port,
+            token,
+            "POST",
+            "/api/af/project-add",
+            Some(&json!({ "path": source.to_string_lossy() })),
+        )
+        .await;
+        let code = if scope == "mobile:standard" {
+            "project_add_restricted"
+        } else {
+            "forbidden"
+        };
+        assert_eq!(add["error"]["code"], code, "{context}: {add}");
+        for (path, body) in [
+            ("/api/projects/clone", clone_body("refused")),
+            ("/api/projects", json!({ "path": source.to_string_lossy() })),
+            (
+                "/api/projects",
+                json!({ "path": fx.root.join("work-bravo").to_string_lossy() }),
+            ),
+        ] {
+            let (status, answer, raw) = send_json(fx.port, token, "POST", path, Some(&body)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{context} {path}: {raw}");
+            assert_eq!(answer["error"], add["error"], "{context} {path}");
+            fx.assert_no_foreign_data(&format!("{context} {path}"), &raw);
+        }
+    }
+    assert_eq!(rows(), before);
+    assert_eq!(folder_names(&clones), Vec::<String>::new());
+    assert_eq!(folder_names(&source), [".git"]);
+
+    for (name, token) in [("phone", UNRESTRICTED_PHONE), ("owner", TEST_TOKEN)] {
+        let (status, cloned, raw) = send_json(
+            fx.port,
+            token,
+            "POST",
+            "/api/projects/clone",
+            Some(&clone_body(name)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{name}: {raw}");
+        let (status, made, raw) = send_json(
+            fx.port,
+            token,
+            "POST",
+            "/api/projects",
+            Some(&json!({ "path": cloned["path"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{name}: {raw}");
+        assert_eq!(made["created"], true, "{name}: {raw}");
+    }
+    assert_eq!(rows().0, before.0 + 2);
+    assert_eq!(folder_names(&clones), ["owner", "phone"]);
+    fx.stop().await;
+}
+
 const SEED_NOW: &str = "2026-12-22T00:00:00Z";
 const FLOOD: usize = 600;
 
