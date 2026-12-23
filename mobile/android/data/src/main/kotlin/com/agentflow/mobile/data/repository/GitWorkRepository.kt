@@ -7,6 +7,7 @@ import com.agentflow.mobile.core.model.serverErrorMessageKo
 import com.agentflow.mobile.core.network.api.GitCommitRequestDto
 import com.agentflow.mobile.core.network.api.GitPushRequestDto
 import com.agentflow.mobile.core.network.api.GitWorkApi
+import com.agentflow.mobile.core.network.api.GithubSyncRequestDto
 import com.agentflow.mobile.core.network.api.MergePullRequestDto
 import com.agentflow.mobile.core.network.api.PullRequestDto
 import com.agentflow.mobile.core.network.dto.ApiErrorEnvelopeDto
@@ -21,6 +22,7 @@ import com.agentflow.mobile.domain.repository.PullFile
 import com.agentflow.mobile.domain.repository.PullRequest
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.SessionPull
+import com.agentflow.mobile.domain.repository.SubfolderCommitException
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import java.io.IOException
 import javax.inject.Inject
@@ -30,6 +32,7 @@ import retrofit2.Response
 
 private const val MAX_CAUSE_LENGTH = 4_000
 private const val MERGE_METHOD = "squash"
+private const val REPOSITORY_ROOT_MARKER = ".git"
 private const val UNCERTAIN_WRITE = "결과를 확인하지 못했어요. 이미 처리됐을 수 있으니 새로 고친 내용을 먼저 확인해 주세요."
 
 private val gitErrorJson = Json { ignoreUnknownKeys = true }
@@ -54,11 +57,19 @@ private val GIT_REASONS = mapOf(
     "gh_unauthenticated" to "컴퓨터의 GitHub 로그인이 풀렸어요. 컴퓨터에서 다시 로그인해 주세요.",
 )
 
-private const val PATHS_NOT_FOUND =
-    "고른 파일을 찾지 못했어요. 저장소의 하위 폴더에서 시작한 대화는 파일을 모두 골라야 커밋할 수 있어요."
+private const val PATHS_NOT_FOUND = "고른 파일을 찾지 못했어요. 새로 고친 목록을 보고 다시 골라 주세요."
+
+private fun gitError(rawBody: String?) =
+    runCatching { gitErrorJson.decodeFromString<ApiErrorEnvelopeDto>(rawBody.orEmpty()).error }.getOrNull()
+
+private fun missesRepositoryRoot(rawBody: String?): Boolean {
+    val error = gitError(rawBody)
+    return error?.code == "git_commit_failed" &&
+        "pathspec '$REPOSITORY_ROOT_MARKER' did not match any files" in error.message.orEmpty()
+}
 
 internal fun gitRefusal(status: Int, rawBody: String?): String {
-    val error = runCatching { gitErrorJson.decodeFromString<ApiErrorEnvelopeDto>(rawBody.orEmpty()).error }.getOrNull()
+    val error = gitError(rawBody)
     val headline = PATHS_NOT_FOUND.takeIf { error?.code == "git_commit_failed" && "did not match any files" in error.message.orEmpty() }
         ?: GIT_REASONS[error?.code]
         ?: serverErrorMessageKo(error?.code, error?.message)
@@ -114,6 +125,8 @@ class GitWorkRepository @Inject constructor(
             Result.failure(error)
         } catch (error: Refused) {
             Result.failure(error)
+        } catch (error: SubfolderCommitException) {
+            Result.failure(error)
         } catch (_: SerializationException) {
             Result.failure(Refused(if (write) UNCERTAIN_WRITE else "서버 응답을 읽지 못했어요. 새로 고쳐 주세요."))
         } catch (_: IOException) {
@@ -125,6 +138,7 @@ class GitWorkRepository @Inject constructor(
         if (isSuccessful) return body() ?: throw SerializationException("empty response")
         val rawBody = errorBody()?.string()
         if (code() == 401) throw UnauthorizedSessionException()
+        if (missesRepositoryRoot(rawBody)) throw SubfolderCommitException()
         throw Refused(gitRefusal(code(), rawBody))
     }
 
@@ -136,17 +150,22 @@ class GitWorkRepository @Inject constructor(
 
     override suspend fun pull(host: HostProfile, session: String) = request(host, write = false) { binding ->
         val github = api.github(binding, session).value()
-        val linked = github.pr
-        if (linked != null) {
-            SessionPull(api.pull(binding, linked.id).value().toPullRequest(), null)
-        } else {
-            SessionPull(null, github.connection.message?.takeUnless { github.connection.connected })
-        }
+        val connection = github.connection
+        SessionPull(
+            pull = github.pr?.let { api.pull(binding, it.id).value().toPullRequest() },
+            notice = connection.message?.takeUnless { connection.connected },
+            connected = connection.connected,
+        )
     }
 
-    override suspend fun commit(host: HostProfile, session: String, message: String, paths: List<String>?) =
+    override suspend fun sync(host: HostProfile, project: String): Result<Unit> = request(host, write = true) { binding ->
+        if (!api.sync(binding, project, GithubSyncRequestDto()).value().ok) throw Refused("GitHub에서 PR을 새로 읽지 못했어요.")
+    }
+
+    override suspend fun commit(host: HostProfile, session: String, message: String, paths: List<String>) =
         request(host, write = true) { binding ->
-            val body = GitCommitRequestDto(message, paths, stageAll = if (paths == null) null else false)
+            val named = if (paths.isEmpty()) null else listOf(REPOSITORY_ROOT_MARKER) + paths
+            val body = GitCommitRequestDto(message, named, stageAll = false)
             api.commit(binding, session, body).value().sha
         }
 

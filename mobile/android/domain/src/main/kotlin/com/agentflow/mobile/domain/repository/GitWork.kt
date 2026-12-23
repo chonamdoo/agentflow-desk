@@ -13,9 +13,13 @@ data class GitChange(val status: String, val path: String) {
     val isStaged: Boolean
         get() = !isConflicted && status.isNotEmpty() && status[0] !in " ?"
 
-    val isStagedRemoval: Boolean
-        get() = status == "D "
+    val isPartlyStaged: Boolean
+        get() = isStaged && status.getOrElse(1) { ' ' } != ' '
 }
+
+class SubfolderCommitException : Exception(
+    "저장소의 하위 폴더에서 시작한 대화라 고른 파일을 정확히 가리킬 수 없어요. 아무것도 커밋하지 않았어요. 컴퓨터에서 커밋해 주세요.",
+)
 
 fun ProjectRecord.Git.checkedOutBranch(): String? = branch?.takeUnless { it.isBlank() || it == DETACHED_HEAD }
 
@@ -51,16 +55,25 @@ data class PullRequest(
         mergeable == "conflicting" -> "$baseBranch 브랜치와 충돌이 있어요. 충돌을 먼저 풀어 주세요."
         checks.state == "failure" -> "실패한 검사가 있어요. 검사를 고친 뒤 병합해 주세요."
         checks.state == "pending" -> "검사가 아직 끝나지 않았어요. 끝난 뒤 새로 고쳐 주세요."
+        headSha.isNullOrBlank() -> "PR의 마지막 커밋을 확인하지 못해 병합할 수 없어요."
         else -> null
     }
 }
 
-data class SessionPull(val pull: PullRequest?, val notice: String?)
+data class SessionPull(val pull: PullRequest?, val notice: String?, val connected: Boolean = notice == null) {
+    fun mergeBlock(): String? = when {
+        pull == null -> "병합할 PR이 없어요."
+        pull.mergeBlock() != null -> pull.mergeBlock()
+        connected -> null
+        else -> notice ?: "컴퓨터의 GitHub 연결을 확인해 주세요."
+    }
+}
 
 interface GitWork {
     suspend fun diff(host: HostProfile, session: String): Result<List<RunDiffFile>>
     suspend fun pull(host: HostProfile, session: String): Result<SessionPull>
-    suspend fun commit(host: HostProfile, session: String, message: String, paths: List<String>?): Result<String>
+    suspend fun sync(host: HostProfile, project: String): Result<Unit>
+    suspend fun commit(host: HostProfile, session: String, message: String, paths: List<String>): Result<String>
     suspend fun push(host: HostProfile, session: String, branch: String, target: String): Result<GitPushed>
     suspend fun merge(host: HostProfile, pull: PullRequest): Result<Boolean>
 }

@@ -18,7 +18,7 @@ import retrofit2.http.Path
 import retrofit2.http.Tag
 
 @Serializable
-data class GitCommitRequestDto(val message: String, val paths: List<String>? = null, val stageAll: Boolean? = null)
+data class GitCommitRequestDto(val message: String, val paths: List<String>?, val stageAll: Boolean)
 
 @Serializable
 data class GitCommitResponseDto(val sha: String = "")
@@ -71,6 +71,12 @@ data class GithubConnectionDto(val connected: Boolean = false, val message: Stri
 data class SessionGithubDto(val connection: GithubConnectionDto = GithubConnectionDto(), val pr: PullRequestDto? = null)
 
 @Serializable
+class GithubSyncRequestDto
+
+@Serializable
+data class GithubSyncResponseDto(val ok: Boolean = false)
+
+@Serializable
 data class MergePullRequestDto(val method: String, val sha: String? = null)
 
 @Serializable
@@ -85,6 +91,9 @@ interface GitWorkApi {
 
     @POST("/api/sessions/{id}/git/push")
     suspend fun push(@Tag host: HostBinding, @Path("id") session: String, @Body body: GitPushRequestDto): Response<GitPushResponseDto>
+
+    @POST("/api/projects/{id}/github/sync")
+    suspend fun sync(@Tag host: HostBinding, @Path("id") project: String, @Body body: GithubSyncRequestDto): Response<GithubSyncResponseDto>
 
     @GET("/api/sessions/{id}/github")
     suspend fun github(@Tag host: HostBinding, @Path("id") session: String): Response<SessionGithubDto>

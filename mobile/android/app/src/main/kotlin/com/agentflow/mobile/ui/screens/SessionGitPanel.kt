@@ -79,7 +79,7 @@ internal fun SessionGitPanel(work: SessionGitWork, writable: Boolean, online: Bo
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text("Git 상태", modifier = Modifier.weight(1f))
-            TextButton(work::refresh, enabled = online && state.running == null && state.loading.isEmpty()) { Text("새로 고침") }
+            TextButton({ work.refresh(syncPulls = writable) }, enabled = online && state.running == null && state.loading.isEmpty()) { Text("새로 고침") }
         }
         if (online && !writable) NoticeBox("보기만 할 수 있어요", READ_ONLY_NOTICE)
         when (val status = state.status) {
@@ -99,6 +99,9 @@ internal fun SessionGitPanel(work: SessionGitWork, writable: Boolean, online: Bo
                 PushCard(record, state, blocked, defaultBranch, work::push)
                 Outcome(state, GitStep.PUSH)
             }
+        }
+        state.syncNotice?.let {
+            NoticeBox("새 PR을 확인하지 못했어요", it, Modifier.testTag("git-sync-notice"), emphasized = false)
         }
         PullCard(state, blocked, online, work::merge)
         Outcome(state, GitStep.MERGE)
@@ -216,7 +219,7 @@ private fun CommitCard(record: ProjectRecord.Git, state: GitWorkState, blocked: 
         if (record.files.isEmpty() && !record.truncated) Text("변경한 파일이 없습니다")
         if (record.truncated) {
             Text("서버에서 일부 변경만 받았습니다.")
-            if (included.size == record.files.size) Reason("모두 고른 채로 커밋하면 목록에 없는 변경도 함께 커밋돼요.")
+            Reason("보이는 파일만 골라 커밋할 수 있어요. 이미 담긴 파일은 여기 안 보여도 함께 커밋돼요.")
         }
         record.files.take(visible).forEach { change ->
             CommitFile(change, state.includes(change), editable && !change.isStaged, counts[change.path]) { work.toggle(change) }
@@ -243,6 +246,7 @@ private fun CommitCard(record: ProjectRecord.Git, state: GitWorkState, blocked: 
                 blocked != null -> blocked
                 state.running != null || GitPart.STATUS in state.loading -> null
                 included.isEmpty() -> "커밋할 파일이 없어요."
+                state.cannotNameFiles -> "하위 폴더에서 시작한 대화라 이미 담긴 파일만 커밋할 수 있어요."
                 included.any { it.isConflicted } -> "충돌이 남은 파일도 그대로 커밋돼요. 충돌을 풀었는지 먼저 확인해 주세요."
                 state.message.isBlank() -> "무엇을 바꿨는지 써 주세요."
                 else -> "${record.checkedOutBranch() ?: "브랜치가 없는 상태"}에 파일 ${included.size}개를 커밋해요."
@@ -286,7 +290,11 @@ private fun changeLabel(change: GitChange): String {
         'R' in change.status -> "이름을 바꾼 파일"
         else -> "바뀐 파일"
     }
-    return if (change.isStaged) "$label · 이미 담겨 있어 함께 커밋돼요" else label
+    return when {
+        change.isPartlyStaged -> "$label · 담은 부분만 커밋돼요. 담지 않은 변경은 남아요."
+        change.isStaged -> "$label · 이미 담겨 있어 함께 커밋돼요"
+        else -> label
+    }
 }
 
 @Composable
@@ -358,7 +366,7 @@ private fun PullContent(linked: SessionPull, state: GitWorkState, blocked: Strin
     }
     var open by rememberSaveable(pull.id) { mutableStateOf(false) }
     var visible by rememberSaveable(pull.id) { mutableIntStateOf(FILES_PER_PAGE) }
-    val block = pull.mergeBlock()
+    val block = linked.mergeBlock()
     DsCard {
         StatusPill(pullStateLabel(pull, block), pullStateTone(pull, block))
         Text(pull.title, style = MaterialTheme.typography.titleMedium)

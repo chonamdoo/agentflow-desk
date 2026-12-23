@@ -10,6 +10,7 @@ import com.agentflow.mobile.domain.repository.GitWork
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.SessionPull
+import com.agentflow.mobile.domain.repository.SubfolderCommitException
 import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.checkedOutBranch
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -39,6 +40,8 @@ internal data class GitWorkState(
     val message: String = "",
     val running: GitStep? = null,
     val outcome: GitOutcome? = null,
+    val syncNotice: String? = null,
+    val subfolder: Boolean = false,
 ) {
     val changes: List<GitChange>
         get() = (status as? Loadable.Loaded)?.value?.files.orEmpty()
@@ -48,16 +51,22 @@ internal data class GitWorkState(
     val included: List<GitChange>
         get() = changes.filter(::includes)
 
+    val pathsToAdd: List<String>
+        get() = included.filterNot { it.isStaged }.map { it.path }
+
+    val cannotNameFiles: Boolean
+        get() = subfolder && pathsToAdd.isNotEmpty()
+
     val canCommit: Boolean
-        get() = running == null && GitPart.STATUS !in loading && included.isNotEmpty() && message.isNotBlank()
+        get() = running == null && GitPart.STATUS !in loading && included.isNotEmpty() && message.isNotBlank() && !cannotNameFiles
 
     val canPush: Boolean
         get() = running == null && GitPart.STATUS !in loading && (status as? Loadable.Loaded)?.value?.checkedOutBranch() != null
 
     val canMerge: Boolean
         get() {
-            val pull = (pull as? Loadable.Loaded)?.value?.pull ?: return false
-            return running == null && GitPart.PULL !in loading && pull.mergeBlock() == null
+            val linked = (pull as? Loadable.Loaded)?.value ?: return false
+            return running == null && GitPart.PULL !in loading && linked.mergeBlock() == null
         }
 }
 
@@ -65,6 +74,7 @@ internal class SessionGitWork(
     private val scope: CoroutineScope,
     private val git: GitWork,
     private val host: HostProfile,
+    private val project: String,
     private val session: String,
     private val readStatus: suspend () -> Result<ProjectRecord>,
 ) {
@@ -73,13 +83,17 @@ internal class SessionGitWork(
     private val jobs = mutableMapOf<GitPart, Job>()
 
     fun open() {
-        if (mutable.value.running == null) load(GitPart.entries.toSet() - mutable.value.loading)
+        open(syncPulls = false)
     }
 
-    fun refresh() {
+    fun refresh(syncPulls: Boolean) {
         if (mutable.value.running != null) return
-        mutable.update { it.copy(outcome = null) }
-        open()
+        mutable.update { it.copy(outcome = null, syncNotice = null) }
+        open(syncPulls)
+    }
+
+    private fun open(syncPulls: Boolean) {
+        if (mutable.value.running == null) load(GitPart.entries.toSet() - mutable.value.loading, syncPulls)
     }
 
     fun write(text: String) {
@@ -98,19 +112,17 @@ internal class SessionGitWork(
         val status = (current.status as? Loadable.Loaded)?.value
         if (!current.canCommit || status == null) return
         val included = current.included
-        val everything = included.size == status.files.size
-        val paths = if (everything) null else included.filterNot { it.isStagedRemoval }.map { it.path }
-        val count = if (everything && status.truncated) "모든 변경" else "파일 ${included.size}개"
         perform(GitStep.COMMIT, setOf(GitPart.STATUS, GitPart.DIFF), "커밋하지 못했어요") {
-            val stale = if (everything) whyListIsStale(status) else null
+            val stale = whyListIsStale(status)
             val sent = if (stale != null) {
                 Result.failure(IllegalStateException(stale))
             } else {
-                git.commit(host, session, current.message.trim(), paths)
+                git.commit(host, session, current.message.trim(), current.pathsToAdd)
             }
+            if (sent.exceptionOrNull() is SubfolderCommitException) mutable.update { it.copy(subfolder = true) }
             sent.map { sha ->
                 mutable.update { it.copy(message = "") }
-                "커밋했어요" to listOf(sha.take(SHORT_SHA_LENGTH), count).filter { it.isNotBlank() }.joinToString(" · ")
+                "커밋했어요" to listOf(sha.take(SHORT_SHA_LENGTH), "파일 ${included.size}개").filter { it.isNotBlank() }.joinToString(" · ")
             }
         }
     }
@@ -140,8 +152,14 @@ internal class SessionGitWork(
         val pull = (current.pull as? Loadable.Loaded)?.value?.pull
         if (!current.canMerge || pull == null) return
         perform(GitStep.MERGE, setOf(GitPart.STATUS, GitPart.PULL), "병합하지 못했어요") {
-            git.merge(host, pull).mapCatching { merged ->
-                check(merged) { "GitHub이 PR #${pull.number}의 병합을 끝내지 않았어요." }
+            git.pull(host, session).mapCatching { latest ->
+                val fresh = latest.pull
+                check(
+                    fresh != null && fresh.id == pull.id && fresh.headSha == pull.headSha &&
+                        fresh.baseBranch == pull.baseBranch && fresh.state == pull.state,
+                ) { "그사이 PR이 바뀌어 병합하지 않았어요. 새로 읽은 내용을 보고 다시 눌러 주세요." }
+                latest.mergeBlock()?.let { error(it) }
+                check(git.merge(host, fresh).getOrThrow()) { "GitHub이 PR #${pull.number}의 병합을 끝내지 않았어요." }
                 "병합했어요" to "PR #${pull.number}의 변경을 ${pull.baseBranch}에 병합했어요."
             }
         }
@@ -164,15 +182,15 @@ internal class SessionGitWork(
         }
     }
 
-    private fun load(parts: Set<GitPart>) {
+    private fun load(parts: Set<GitPart>, syncPulls: Boolean = false) {
         mutable.update { it.copy(loading = it.loading + parts) }
         parts.forEach { part ->
             jobs.remove(part)?.cancel()
-            jobs[part] = scope.launch { read(part) }
+            jobs[part] = scope.launch { read(part, syncPulls) }
         }
     }
 
-    private suspend fun read(part: GitPart) {
+    private suspend fun read(part: GitPart, syncPulls: Boolean) {
         when (part) {
             GitPart.STATUS -> {
                 val status = readStatus()
@@ -185,6 +203,10 @@ internal class SessionGitWork(
                 mutable.update { it.copy(diff = diff, loading = it.loading - part) }
             }
             GitPart.PULL -> {
+                if (syncPulls) {
+                    val refused = git.sync(host, project).exceptionOrNull()
+                    mutable.update { it.copy(syncNotice = refused?.let { why -> why.message ?: "GitHub에서 PR을 새로 읽지 못했어요." }) }
+                }
                 val pull = git.pull(host, session).loadable("PR을 읽지 못했어요.")
                 mutable.update { it.copy(pull = pull, loading = it.loading - part) }
             }
@@ -209,7 +231,7 @@ class GitWorkViewModel @Inject constructor(
     internal fun of(host: HostProfile, project: String, session: String): SessionGitWork {
         works.keys.removeAll { it.host != host }
         return works.getOrPut(Target(host, project, session)) {
-            SessionGitWork(viewModelScope, git, host, session) {
+            SessionGitWork(viewModelScope, git, host, project, session) {
                 workspace.record(host, project, ProjectQuery.Session(session, git = true))
             }
         }
