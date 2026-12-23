@@ -114,6 +114,10 @@ MERGED_NAMES=" "
 OTHER_PKGS=()
 OTHER_EXPR=""
 NESTED_EXPR=""
+FEATURE_PKGS=()
+FEATURE_FLAGS=()
+FEATURE_FILTERS=()
+FEATURE_NAMES=()
 
 checked_name() {
   [[ "$1" =~ $NAME_PATTERN ]] || die "SSOT 플래그 값이 잘못됐습니다: '$1'"
@@ -195,7 +199,7 @@ load_merged() {
 
 add_line() {
   local pkg="$1" spec="$2"
-  local -a flags=() cargo_flags=() kinds=() filters=() tests=() merged=()
+  local -a flags=() cargo_flags=() kinds=() filters=() tests=() merged=() separate=() extra=()
   local i=0 flag after_dashes=0 has_feature=0 expr selected pattern
   checked_name "$pkg"
   case "$spec" in
@@ -223,7 +227,7 @@ add_line() {
             case "$MERGED_NAMES" in
               *" ${flags[$i]} "*) merged+=("${flags[$i]}") ;;
               *)
-                add_server_target "${flags[$i]}"
+                separate+=("${flags[$i]}")
                 kinds+=("(kind(test) & binary(=${flags[$i]}))")
                 ;;
             esac
@@ -233,9 +237,12 @@ add_line() {
           ;;
         --features)
           i=$((i + 1))
-          [ "$pkg" = "$SERVER_PKG" ] && [ "${flags[$i]:-}" = "$SERVER_FEATURE" ] \
-            || die "모르는 기능 조합: $pkg --features ${flags[$i]:-}"
-          has_feature=1
+          checked_name "${flags[$i]:-}"
+          if [ "$pkg" = "$SERVER_PKG" ] && [ "${flags[$i]}" = "$SERVER_FEATURE" ]; then
+            has_feature=1
+          else
+            extra+=("${flags[$i]}")
+          fi
           cargo_flags+=("$flag" "${flags[$i]}")
           ;;
         --) after_dashes=1 ;;
@@ -247,6 +254,19 @@ add_line() {
 
   [ "$pkg" != "$SERVER_PKG" ] || [ "$((${#kinds[@]} + ${#merged[@]}))" -gt 0 ] \
     || die "$SERVER_PKG 줄에 --lib, --bins, --bin, --test 가 없습니다."
+  [ "$pkg" != "$SERVER_PKG" ] || [ "$has_feature" -eq 1 ] \
+    || die "$SERVER_PKG 줄에 --features $SERVER_FEATURE 가 없습니다."
+
+  if [ "${#extra[@]}" -gt 0 ]; then
+    FEATURE_PKGS+=("$pkg")
+    FEATURE_FLAGS+=("${cargo_flags[*]}")
+    FEATURE_FILTERS+=("${filters[*]-}")
+    FEATURE_NAMES+=("$(IFS=,; echo "${extra[*]}")")
+    return 0
+  fi
+  for selected in ${separate[@]+"${separate[@]}"}; do
+    add_server_target "$selected"
+  done
 
   expr="package(=$pkg)"
   if [ "${#merged[@]}" -eq 0 ]; then
@@ -267,7 +287,6 @@ add_line() {
   LINE_FILTERS+=("${filters[*]-}")
 
   if [ "$pkg" = "$SERVER_PKG" ]; then
-    [ "$has_feature" -eq 1 ] || die "$SERVER_PKG 줄에 --features $SERVER_FEATURE 가 없습니다."
     SERVER_PKGS=(-p "$pkg")
     SERVER_EXPR="${SERVER_EXPR:+$SERVER_EXPR | }($expr)"
   else
@@ -344,10 +363,10 @@ nextest_names() {
 }
 
 cargo_names() {
-  local index="$1" pkg="${LINE_PKGS[$1]}" raw="$WORK_DIR/cargo.out" map="$WORK_DIR/cargo.map"
+  local pkg="$1" raw="$WORK_DIR/cargo.out" map="$WORK_DIR/cargo.map"
   local -a flags=() filters=()
-  [ -z "${LINE_CARGO_FLAGS[$index]}" ] || read -r -a flags <<< "${LINE_CARGO_FLAGS[$index]}"
-  [ -z "${LINE_FILTERS[$index]}" ] || read -r -a filters <<< "${LINE_FILTERS[$index]}"
+  [ -z "$2" ] || read -r -a flags <<< "$2"
+  [ -z "$3" ] || read -r -a filters <<< "$3"
 
   if ! CARGO_TERM_COLOR=never CARGO_TERM_QUIET=false cargo test --locked \
     --manifest-path "$MANIFEST" -p "$pkg" ${flags[@]+"${flags[@]}"} \
@@ -388,6 +407,24 @@ cargo_names() {
   ' "$map" "$raw" || die "cargo 시험 목록을 읽지 못했습니다 ($pkg)."
 }
 
+list_feature_line() {
+  local index="$1" raw="$WORK_DIR/feature.list"
+  local -x CARGO_TARGET_DIR="$NESTED_TARGET_DIR"
+  cargo_names "${FEATURE_PKGS[$index]}" "${FEATURE_FLAGS[$index]}" "${FEATURE_FILTERS[$index]}" > "$raw"
+  [ -s "$raw" ] \
+    || die "기능 줄이 고른 시험이 0건입니다: -p ${FEATURE_PKGS[$index]} ${FEATURE_FLAGS[$index]}"
+  sed "s/\$/ [features: ${FEATURE_NAMES[$index]}]/" "$raw" >> "$WORK_DIR/feature.names"
+}
+
+collect_features() {
+  local index=0
+  : > "$WORK_DIR/feature.names"
+  while [ "$index" -lt "${#FEATURE_PKGS[@]}" ]; do
+    list_feature_line "$index"
+    index=$((index + 1))
+  done
+}
+
 collect_nextest() {
   local group
   : > "$WORK_DIR/nextest.raw"
@@ -407,7 +444,8 @@ verify_sets() {
   fi
   : > "$WORK_DIR/cargo.raw"
   while [ "$index" -lt "${#LINE_PKGS[@]}" ]; do
-    cargo_names "$index" >> "$WORK_DIR/cargo.raw"
+    cargo_names "${LINE_PKGS[$index]}" "${LINE_CARGO_FLAGS[$index]}" "${LINE_FILTERS[$index]}" \
+      >> "$WORK_DIR/cargo.raw"
     index=$((index + 1))
   done
   LC_ALL=C sort -u "$WORK_DIR/cargo.raw" > "$WORK_DIR/cargo.names"
@@ -431,7 +469,9 @@ verify_sets() {
     die "cargo test 와 nextest 가 고른 시험 집합이 다릅니다."
   fi
   extra_count="$(wc -l < "$WORK_DIR/extra.names" | tr -d ' ')"
+  collect_features
   sed 's/^/추가 시험 (nextest 만): /' "$WORK_DIR/extra.names"
+  sed 's/^/기능 시험 (cargo test 로 따로): /' "$WORK_DIR/feature.names"
   echo "OK: 고른 시험 집합이 같습니다 (cargo $((server_count + other_count))건, 추가 ${extra_count}건)."
 }
 
@@ -526,14 +566,52 @@ job_other() {
   test_group other other "$OTHER_THREADS"
 }
 
+run_feature_line() {
+  local index="$1" pkg="${FEATURE_PKGS[$1]}" out="$WORK_DIR/feature.out" rc=0 ran
+  local -a args=() filters=()
+  read -r -a args <<< "${FEATURE_FLAGS[$index]}"
+  if [ -n "${FEATURE_FILTERS[$index]}" ]; then
+    read -r -a filters <<< "${FEATURE_FILTERS[$index]}"
+    args+=(-- "${filters[@]}")
+  fi
+  echo "==> 기능 줄: cargo test -p $pkg ${args[*]}"
+  CARGO_TERM_COLOR=never CARGO_TERM_QUIET=false CARGO_TARGET_DIR="$NESTED_TARGET_DIR" \
+    cargo test --no-fail-fast --locked --manifest-path "$MANIFEST" -p "$pkg" "${args[@]}" \
+    > "$out" 2>&1 || rc=$?
+  cat "$out"
+  ran="$(awk '
+    /^test result: / { for (i = 2; i <= NF; i++) if ($i == "passed;" || $i == "failed;") total += $(i - 1) }
+    END { print total + 0 }
+  ' "$out")" || return 1
+  if [ "$rc" -ne 0 ]; then
+    echo "FAIL: 기능 줄 종료값 $rc: -p $pkg ${args[*]}" >&2
+    return 1
+  fi
+  if [ "$ran" -eq 0 ]; then
+    echo "FAIL: 기능 줄이 실행한 시험이 0건입니다: -p $pkg ${args[*]}" >&2
+    return 1
+  fi
+}
+
 job_nested() {
-  local lists="$WORK_DIR/other.binaries.json"
+  local lists="$WORK_DIR/other.binaries.json" rc index=0
   [ "$STATE_server_build" != ok ] || lists="$WORK_DIR/server.binaries.json:$lists"
-  export AFDESK_TEST_BINARIES="$lists"
-  export AFDESK_TEST_BINARIES_TREE="$TREE_HASH"
-  use_plain_server_bin
-  export CARGO_TARGET_DIR="$NESTED_TARGET_DIR"
-  test_group nested other "$NESTED_THREADS"
+  set +e
+  (
+    set -e
+    export AFDESK_TEST_BINARIES="$lists"
+    export AFDESK_TEST_BINARIES_TREE="$TREE_HASH"
+    use_plain_server_bin
+    export CARGO_TARGET_DIR="$NESTED_TARGET_DIR"
+    test_group nested other "$NESTED_THREADS"
+  )
+  rc=$?
+  set -e
+  while [ "$index" -lt "${#FEATURE_PKGS[@]}" ]; do
+    run_feature_line "$index" || rc=1
+    index=$((index + 1))
+  done
+  return "$rc"
 }
 
 job_gate() {
@@ -641,7 +719,7 @@ work_tree_hash() (
 )
 
 run_all() {
-  local job state busy group status=0 report="$TARGET_DIR/nextest"
+  local job state busy group status=0 report="$TARGET_DIR/nextest" index=0
   resolve_threads
   unset AFDESK_TEST_BINARIES AFDESK_TEST_BINARIES_TREE
   TREE_HASH="$(work_tree_hash)" && [[ "$TREE_HASH" =~ $HASH_PATTERN ]] \
@@ -690,6 +768,10 @@ run_all() {
         ;;
     esac
   done
+  while [ "$STATE_nested" = skipped ] && [ "$index" -lt "${#FEATURE_PKGS[@]}" ]; do
+    echo "FAIL: 기능 줄을 돌리지 못했습니다: -p ${FEATURE_PKGS[$index]} ${FEATURE_FLAGS[$index]}" >&2
+    index=$((index + 1))
+  done
   echo "==> [+${SECONDS}s] 모두 끝: 종료값 $status"
   return "$status"
 }
@@ -701,7 +783,8 @@ case "$COMMAND" in
   run) run_all ;;
   list)
     collect_nextest
-    cat "$WORK_DIR/nextest.names"
+    collect_features
+    cat "$WORK_DIR/nextest.names" "$WORK_DIR/feature.names"
     ;;
   verify) verify_sets ;;
 esac
