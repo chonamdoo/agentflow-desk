@@ -113,7 +113,7 @@ internal fun WorkspaceScreen(
     var target by remember { mutableStateOf<ProjectSessionSummary?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var nameNotice by remember(host.id) { mutableStateOf<String?>(null) }
+    var nameNotice by rememberSaveable(host.id) { mutableStateOf<String?>(null) }
     var revision by remember { mutableStateOf(0) }
     val coroutine = rememberCoroutineScope()
     val project = snapshot.projects.find { it.projectId == selected }

@@ -1,9 +1,11 @@
 package com.agentflow.mobile
 
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -66,10 +68,10 @@ class ProjectAddNameTest {
     private var selected by mutableStateOf<String?>(null)
     private var serverProjects: Result<Map<String, String>> = Result.success(mapOf("old" to "책방"))
 
-    private fun add(returnedId: String, name: String) {
+    private fun add(returnedId: String, name: String, restoration: StateRestorationTester? = null) {
         val host = HostProfile(id = "h", displayName = "컴퓨터", baseUrl = "http://127.0.0.1:1", transportKind = TailscaleTransportKind.LAN_FALLBACK)
         val workspace = WorkspaceViewModel(edits, DevicePrefs(RuntimeEnvironment.getApplication()))
-        compose.setContent {
+        val content: @Composable () -> Unit = {
             AgentFlowTheme {
                 WorkspaceScreen(
                     host = host,
@@ -94,6 +96,7 @@ class ProjectAddNameTest {
                 )
             }
         }
+        if (restoration == null) compose.setContent(content) else restoration.setContent(content)
         compose.onNodeWithText("필터 및 작업").performClick()
         compose.onNodeWithText("프로젝트 추가").performClick()
         compose.onNodeWithText("프로젝트 이름").performTextInput(name)
@@ -121,6 +124,17 @@ class ProjectAddNameTest {
         assertEquals("new", selected)
         compose.onNodeWithText("프로젝트는 추가했습니다", substring = true).assertIsDisplayed()
         compose.onNodeWithText("이 기기에는 권한이 없습니다.", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun theUnsavedNameNoticeSurvivesTheScreenBeingCreatedAgain() {
+        edits.renameResult = Result.failure(IllegalStateException("이 기기에는 권한이 없습니다."))
+        val restoration = StateRestorationTester(compose)
+        add("new", "광고 문구", restoration)
+
+        restoration.emulateSavedInstanceStateRestore()
+
+        compose.onNodeWithText("프로젝트는 추가했습니다", substring = true).assertIsDisplayed()
     }
 
     @Test

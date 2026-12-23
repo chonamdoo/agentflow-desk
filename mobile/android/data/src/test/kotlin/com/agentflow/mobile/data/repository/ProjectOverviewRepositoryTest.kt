@@ -111,6 +111,17 @@ class ProjectOverviewRepositoryTest {
     }
 
     @Test
+    fun botsOfEveryProviderAreListedTheSameWay() = runTest {
+        val providers = listOf("claude", "codex", "agy", "local-llm")
+        val rows = providers.joinToString(",") {
+            """{"botId":"$it","displayName":"$it","state":"active","projectId":"p1","provider":"$it"}"""
+        }
+        answer("""{"bots":[$rows]}""")
+
+        assertEquals(providers.map { ProjectBot(it, it, null, "active") }, repository.bots(host, "p1").getOrThrow())
+    }
+
+    @Test
     fun onlyThisProjectsBotsAreListedWhateverTheirProvider() = runTest {
         answer(
             """{"bots":[
