@@ -1482,6 +1482,7 @@ impl DeskPmBackend {
         expected_plan_sha: String,
         base_oid_override: Option<String>,
         mut slices: Vec<PmPlanSlice>,
+        effort_not_sent: BTreeSet<String>,
     ) -> Result<serde_json::Value, PmToolError> {
         if slices.len() < 2 || slices.len() > 16 {
             return Err(PmToolError::new(
@@ -1608,6 +1609,19 @@ impl DeskPmBackend {
         }
         let existing_body: StoredPlanBody = serde_json::from_str(&existing.body_json)
             .map_err(|_| PmToolError::new("invalid_plan", "Stored plan is invalid"))?;
+        for slice in &mut slices {
+            if effort_not_sent.contains(&slice.slice_ref) {
+                slice.effort = existing_body
+                    .slices
+                    .iter()
+                    .find(|stored| {
+                        stored.slice_ref == slice.slice_ref
+                            && stored.provider == slice.provider
+                            && stored.model == slice.model
+                    })
+                    .and_then(|stored| stored.effort.clone());
+            }
+        }
         let base_oid = match base_oid_override {
             Some(raw) => {
                 let trimmed = raw.trim().to_string();
