@@ -50,6 +50,7 @@ use crate::features::read_api::registry::Registry;
 use crate::routes_batch1::run_db;
 use crate::routes_wave0::HostModeHandle;
 
+mod post_merge_revert;
 pub mod post_merge_watch;
 
 pub const FACTORY_WORKER_GH_UNAUTHENTICATED_REASON: &str = "gh_unauthenticated";
@@ -3121,6 +3122,7 @@ impl FactorySupervisor {
                             .flatten()
                             .is_some();
                         if !already_open
+                            && !row.state.has_failed_after_merge()
                             && !matches!(notice.kind, InboxKind::LoopPaused { .. })
                             && let Some(detail_text) = notice.detail.as_deref()
                             && detail_text.chars().count() > 200
@@ -4175,17 +4177,16 @@ fn build_inbox_notice(
     kind: InboxKind,
     priority: InboxPriority,
 ) -> InboxNotice {
-    let merged_pr = item
-        .post_merge
-        .as_ref()
-        .and_then(|record| record.pr.as_ref());
     let pr = item
         .attached_pr()
-        .map(|pr| (pr, "open"))
-        .or(merged_pr.map(|pr| (pr, "merged")))
-        .map(|(pr, state)| InboxPrRef {
-            number: pr.number,
-            url: pr.url.clone(),
+        .map(|pr| (pr.number, pr.url.as_str(), "open"))
+        .or(item
+            .post_merge
+            .as_ref()
+            .and_then(post_merge_watch::notice_pr))
+        .map(|(number, url, state)| InboxPrRef {
+            number,
+            url: url.to_string(),
             state: state.to_string(),
             title: Some(format!("#{} {}", item.issue.number, item.issue.title)),
         });
@@ -4199,11 +4200,21 @@ fn build_inbox_notice(
         },
         _ => None,
     };
+    let failed_watch = item
+        .post_merge
+        .as_ref()
+        .filter(|_| item.has_failed_after_merge());
     let (title, detail) = match kind {
-        InboxKind::ReadyToMerge => (
-            format!("병합 대기: #{} {}", item.issue.number, item.issue.title),
-            pr_detail,
-        ),
+        InboxKind::ReadyToMerge => match failed_watch {
+            Some(record) => {
+                let (title, detail) = post_merge_watch::post_merge_notice_text(item, record);
+                (title, Some(detail))
+            }
+            None => (
+                format!("병합 대기: #{} {}", item.issue.number, item.issue.title),
+                pr_detail,
+            ),
+        },
         InboxKind::Held { reason } => {
             let reason_label = match reason {
                 HeldReason::ProtectedPath => "보호 경로 수정",
@@ -4840,6 +4851,7 @@ mod tests {
         AfCallRecord, BoardRunDesired, BoardRunEntry, BoardSnapshot, DoneSha, FakeAf, FakeClock,
         FakeGithub, FakeInbox, GithubCall, PrMergeable,
     };
+    use crate::factory::revert_port::RevertPort;
     use crate::routes_wave0::HostRuntimeState;
 
     const MERGE_SHA: &str = "cccccccccccccccccccccccccccccccccccccccc";
@@ -5917,6 +5929,10 @@ mod tests {
         ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>> {
             self.inner.commit_runs(repo, sha, limit)
         }
+
+        fn reverts(&self) -> &dyn RevertPort {
+            self.inner.reverts()
+        }
     }
 
     #[tokio::test]
@@ -6391,6 +6407,10 @@ mod tests {
             _limit: usize,
         ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>> {
             Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn reverts(&self) -> &dyn RevertPort {
+            unreachable!("this test watches no merge")
         }
     }
 

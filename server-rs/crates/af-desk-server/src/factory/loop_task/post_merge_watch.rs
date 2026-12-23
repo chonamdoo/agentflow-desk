@@ -5,8 +5,9 @@ use af_desk_db::factory::FactoryItemStateRow;
 use af_desk_db::post_merge_watch::PostMergeFailure;
 use af_factory_core::{
     FactoryLimits, HumanReason, InboxKind, InboxPriority, ItemEvent, ItemState, PauseReason,
-    PostMergeRecord, PrRef, SignalReading, SignalReadings, SignalSource, SignalVerdict, StageData,
-    Timestamp, WatchOutcome, WatchResult, decide_watch, judge_ci,
+    PostMergeRecord, PrRef, RevertCheck, SignalReading, SignalReadings, SignalSource,
+    SignalVerdict, StageData, Timestamp, WatchOutcome, WatchResult, decide_watch, desired_inbox,
+    judge_ci, next as next_factory_item_state,
 };
 
 use super::{
@@ -19,10 +20,10 @@ use crate::factory::ports::{InboxNotice, PortError, RepoRef};
 use crate::mcp_schema_compat::is_class_b_off;
 use crate::routes_batch1::run_db;
 
-pub const UNSHIP_TRIGGER: &str = "Remove the polling in factory/loop_task/post_merge_watch.rs (read_signals and its call to GithubPort::commit_runs) and the factory.regression_watch capability gate when the af core reports post-merge CI, deployment and health results as events. Keep the state transitions, the pause, the inbox notice and the manual resume in af-factory-core and af-desk-db. Behavior after removal must equal AFDESK_B_OFF=1: no new watch starts, a running watch closes as unknown without reading, and a confirmed failure stays paused until a person resumes the factory.";
+pub const UNSHIP_TRIGGER: &str = "Remove the polling in factory/loop_task/post_merge_watch.rs (read_signals and its call to GithubPort::commit_runs), the draft creation in factory/loop_task/post_merge_revert.rs (start_revert and RevertPort::create_draft_revert) and the factory.regression_watch capability gate when the af core reports post-merge CI, deployment and health results as events and opens the revert draft itself. Keep the state transitions, the pause, the inbox notice, the manual resume and the observation of revert pull requests that already exist. Behavior after removal must equal AFDESK_B_OFF=1: no new watch starts, a running watch closes as unknown without reading, no revert pull request is created, and a confirmed failure stays paused until a person resumes the factory.";
 
 const BUILT_STATE: State = State::Unavailable(Reason::Disabled);
-const CI_RUN_LIMIT: usize = 100;
+pub(super) const CI_RUN_LIMIT: usize = 100;
 const LATEST_DEADLINE: Timestamp = 253_402_300_799;
 
 fn state_for(built: State, class_b_off: bool) -> State {
@@ -42,7 +43,7 @@ fn watch_deadline(since: Timestamp, limits: &FactoryLimits) -> Timestamp {
     since.saturating_add(seconds).min(LATEST_DEADLINE)
 }
 
-fn belongs_to_repository(item: &ItemState, pr: Option<&PrRef>, repo: &RepoRef) -> bool {
+pub(super) fn belongs_to_repository(item: &ItemState, pr: Option<&PrRef>, repo: &RepoRef) -> bool {
     let slug = if item.issue.repo == "local" {
         pr.and_then(|pr| pr.url.split_once("/pull/"))
             .and_then(|(url, _)| parse_github_remote_url(url))
@@ -53,20 +54,101 @@ fn belongs_to_repository(item: &ItemState, pr: Option<&PrRef>, repo: &RepoRef) -
     slug.is_some_and(|slug| slug.eq_ignore_ascii_case(&repo.slug()))
 }
 
+pub(super) fn notice_pr(record: &PostMergeRecord) -> Option<(u64, &str, &'static str)> {
+    let state = if record.human_reason == Some(HumanReason::RevertClosed) {
+        "closed"
+    } else {
+        "open"
+    };
+    record
+        .revert
+        .as_ref()
+        .map(|revert| (revert.number, revert.url.as_str(), state))
+        .or(record
+            .pr
+            .as_ref()
+            .map(|pr| (pr.number, pr.url.as_str(), "merged")))
+}
+
+fn human_reason_text(reason: HumanReason) -> &'static str {
+    match reason {
+        HumanReason::RepoChanged => {
+            "프로젝트의 GitHub 저장소가 바뀌어서 이 병합은 더 확인하지 않아요."
+        }
+        HumanReason::PreviousNotGreen => {
+            "되돌리기 PR을 만들지 않았어요. 이 병합 바로 전 커밋이 통과였는지 확인되지 않았어요."
+        }
+        HumanReason::LaterMerge => {
+            "되돌리기 PR을 만들지 않았어요. 이 병합 뒤에 다른 커밋이 들어왔거나, 없다고 확인하지 못했어요."
+        }
+        HumanReason::MigrationChanged => {
+            "되돌리기 PR을 만들지 않았어요. DB 마이그레이션을 바꿨거나, 안 바꿨다고 확인하지 못했어요."
+        }
+        HumanReason::ProtectedPath => {
+            "되돌리기 PR을 만들지 않았어요. 보호 경로를 바꿨거나, 안 바꿨다고 확인하지 못했어요."
+        }
+        HumanReason::IsRevert => {
+            "되돌리기 PR을 만들지 않았어요. 이 병합이 이미 되돌리기이거나, 아니라고 확인하지 못했어요."
+        }
+        HumanReason::MultiCommitRebase => {
+            "되돌리기 PR을 만들지 않았어요. 여러 커밋을 옮긴 rebase 병합일 수 있어요."
+        }
+        HumanReason::GhUnavailable => {
+            "되돌리기 PR을 만들지 못했어요. GitHub CLI(gh)가 없거나 되돌리기 명령을 지원하지 않아요."
+        }
+        HumanReason::GhPermission => {
+            "되돌리기 PR을 만들지 못했어요. gh 로그인과 저장소 쓰기 권한을 확인하세요."
+        }
+        HumanReason::Conflict => "되돌리기 PR을 만들지 못했어요. 되돌리면 충돌이 나요.",
+        HumanReason::CreateFailed => {
+            "되돌리기 PR이 만들어졌는지 확인하지 못했어요. GitHub에서 직접 확인하세요."
+        }
+        HumanReason::RevertClosed => "되돌리기 PR이 닫혔어요. 다시 열면 이어서 확인해요.",
+    }
+}
+
+fn revert_check_text(check: RevertCheck) -> &'static str {
+    match check {
+        RevertCheck::Exact => {
+            "이 병합을 그대로 되돌리는 내용이에요. 확인한 뒤 초안을 풀고 병합하세요."
+        }
+        RevertCheck::Pending => {
+            "이 병합만 되돌리는지 아직 확인하지 못했어요. 병합하기 전에 직접 비교하세요."
+        }
+        RevertCheck::Different => {
+            "이 병합만 되돌리는 내용과 달라요. 병합하기 전에 직접 비교하세요."
+        }
+        RevertCheck::Conflict => "기본 브랜치와 충돌해요. 병합하기 전에 직접 고치세요.",
+    }
+}
+
 pub(super) fn post_merge_notice_text(
     item: &ItemState,
     record: &PostMergeRecord,
 ) -> (String, String) {
     let label = match record.outcome.source() {
+        _ if record.is_revert_ready() => "되돌리기 준비됨",
         Some(SignalSource::Deployment) => "배포 실패",
         Some(SignalSource::Health) => "서비스 응답 오류",
         Some(SignalSource::Ci) | None => "병합 뒤 CI 실패",
     };
     let title = format!("{label}: #{} {}", item.issue.number, item.issue.title);
-    let mut lines =
-        vec!["새 작업을 시작하지 않고 멈췄어요. 원인을 확인한 뒤 공장을 재개하세요.".to_string()];
-    if record.human_reason == Some(HumanReason::RepoChanged) {
-        lines.push("프로젝트의 GitHub 저장소가 바뀌어서 이 병합은 더 확인하지 않아요.".to_string());
+    let mut lines = Vec::new();
+    if let Some(revert) = &record.revert {
+        lines.push(
+            "병합 뒤 실패해서 멈췄어요. 공장은 사람이 재개할 때까지 멈춰 있어요.".to_string(),
+        );
+        lines.push(format!("되돌리기 PR #{}: {}", revert.number, revert.url));
+        if record.human_reason.is_none() {
+            lines.push(revert_check_text(revert.check).to_string());
+        }
+    } else {
+        lines.push(
+            "새 작업을 시작하지 않고 멈췄어요. 원인을 확인한 뒤 공장을 재개하세요.".to_string(),
+        );
+    }
+    if let Some(reason) = record.human_reason {
+        lines.push(human_reason_text(reason).to_string());
     }
     if let StageData::Watching { merge_sha, .. } = &item.data {
         lines.push(format!("병합 커밋: {merge_sha}"));
@@ -87,7 +169,7 @@ impl FactorySupervisor {
         self.post_merge_watch_open.store(open, Ordering::Release);
     }
 
-    fn watches_after_merge(&self, limits: &FactoryLimits) -> bool {
+    pub(super) fn watches_after_merge(&self, limits: &FactoryLimits) -> bool {
         limits.post_merge_watch.enabled && self.post_merge_watch_unavailable().is_none()
     }
 
@@ -162,19 +244,36 @@ impl FactorySupervisor {
                     };
                     self.apply_row_event(ctx, row, decided).await?;
                 }
-            } else if record.outcome.result != WatchResult::Failed
-                || record.resumed_after_failure(ctx.resume.seq)
-            {
+            } else if record.outcome.result != WatchResult::Failed {
                 self.apply_row_event(ctx, row, ItemEvent::WatchingCompleted)
                     .await?;
-            } else if record.human_reason.is_none()
-                && !matches!(ctx.gh_repo, GhRepoState::Ready(repo)
-                    if belongs_to_repository(&row.state, record.pr.as_ref(), repo))
+            } else if let Some(report) = self
+                .advance_failed_watch(ctx, row, record, &merge_sha)
+                .await?
             {
-                self.record_repo_changed(ctx, row, record).await?;
+                return Ok(Some(report));
             }
         }
         Ok(None)
+    }
+
+    pub(super) async fn read_github<T>(
+        &self,
+        ctx: &mut PassWorkCtx<'_>,
+        call: impl Future<Output = Result<T, PortError>> + Send,
+    ) -> Result<Result<T, PortError>, String> {
+        ctx.progress.gh_calls_attempted = true;
+        let read = self.await_cancellable(ctx.entry, call).await?;
+        if let Err(err) = &read {
+            if matches!(
+                err,
+                PortError::GhUnauthenticated(..) | PortError::GhNotFound
+            ) {
+                self.clear_viewer_login_cache();
+            }
+            record_error(ctx.last_error, err.to_string());
+        }
+        Ok(read)
     }
 
     async fn read_signals(
@@ -199,21 +298,8 @@ impl FactorySupervisor {
             GhRepoState::Ready(repo)
                 if belongs_to_repository(&row.state, record.pr.as_ref(), repo) =>
             {
-                ctx.progress.gh_calls_attempted = true;
-                let read = self
-                    .await_cancellable(
-                        ctx.entry,
-                        self.ports.github.commit_runs(repo, merge_sha, CI_RUN_LIMIT),
-                    )
-                    .await?;
-                if matches!(
-                    read,
-                    Err(PortError::GhUnauthenticated(..) | PortError::GhNotFound)
-                ) {
-                    self.clear_viewer_login_cache();
-                }
-                read.map_err(|err| record_error(ctx.last_error, err.to_string()))
-                    .ok()
+                let runs = self.ports.github.commit_runs(repo, merge_sha, CI_RUN_LIMIT);
+                self.read_github(ctx, runs).await?.ok()
             }
             _ => None,
         };
@@ -240,7 +326,11 @@ impl FactorySupervisor {
             outcome: outcome.clone(),
             ..record
         };
-        let notice = regression_notice(row, failed);
+        let item = ItemState {
+            post_merge: Some(failed),
+            ..row.state.clone()
+        };
+        let notice = watch_notice(row, &item);
         let (rev, at) = (row.rev, ctx.now_rfc3339.to_string());
         let saved = run_db(&self.db, move |db| {
             with_inbox_input(&notice, |input| {
@@ -266,22 +356,20 @@ impl FactorySupervisor {
         Ok(())
     }
 
-    async fn record_repo_changed(
+    pub(super) async fn save_watch_event(
         &self,
         ctx: &PassWorkCtx<'_>,
         row: &mut FactoryItemStateRow,
-        record: PostMergeRecord,
+        event: ItemEvent,
     ) -> Result<(), String> {
-        let reason = HumanReason::RepoChanged;
-        let flagged = PostMergeRecord {
-            human_reason: Some(reason),
-            ..record
+        let Ok(next) = next_factory_item_state(&row.state, event.clone()) else {
+            return Ok(());
         };
-        let notice = regression_notice(row, flagged);
+        let notice = watch_notice(row, &next);
         let (rev, at) = (row.rev, ctx.now_rfc3339.to_string());
         let saved = run_db(&self.db, move |db| {
             with_inbox_input(&notice, |input| {
-                db.record_post_merge_human_reason(rev, reason, input, &at)
+                db.record_post_merge_event(rev, &event, input, &at)
             })
         })
         .await;
@@ -293,20 +381,14 @@ impl FactorySupervisor {
     }
 }
 
-fn regression_notice(row: &FactoryItemStateRow, record: PostMergeRecord) -> InboxNotice {
-    let item = ItemState {
-        post_merge: Some(record),
-        ..row.state.clone()
-    };
-    build_inbox_notice(
-        &row.project_id,
-        &item,
-        &row.id,
+fn watch_notice(row: &FactoryItemStateRow, item: &ItemState) -> InboxNotice {
+    let (kind, priority) = desired_inbox(item).unwrap_or((
         InboxKind::LoopPaused {
             reason: PauseReason::Regression,
         },
         InboxPriority::High,
-    )
+    ));
+    build_inbox_notice(&row.project_id, item, &row.id, kind, priority)
 }
 
 pub(super) fn skip_stale<T>(result: Result<T, DbError>) -> Result<Option<T>, String> {

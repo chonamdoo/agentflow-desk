@@ -14,6 +14,8 @@ use chrono::{Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::factory::revert_port::RevertPort;
+
 pub type PortFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -677,6 +679,8 @@ pub trait GithubPort: Send + Sync {
         sha: &'a str,
         limit: usize,
     ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>>;
+
+    fn reverts(&self) -> &dyn RevertPort;
 }
 
 pub trait AfPort: Send + Sync {
@@ -805,6 +809,7 @@ mod fakes {
         InboxNotice, InboxPort, IssueSnapshot, PortError, PortFuture, PrSnapshot, ProjectRef,
         PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest, local_date_start_timestamp,
     };
+    use crate::factory::revert_port::{FakeReverts, RevertPort};
 
     #[derive(Debug, Clone)]
     struct FakeClockState {
@@ -941,6 +946,7 @@ mod fakes {
 
     pub struct FakeGithub {
         state: Mutex<FakeGithubState>,
+        pub revert_data: FakeReverts,
     }
 
     impl FakeGithub {
@@ -957,6 +963,7 @@ mod fakes {
                     commit_runs_error: None,
                     calls: Vec::new(),
                 }),
+                revert_data: FakeReverts::default(),
             }
         }
 
@@ -1174,6 +1181,10 @@ mod fakes {
                     .cloned()
                     .unwrap_or_default())
             })
+        }
+
+        fn reverts(&self) -> &dyn RevertPort {
+            &self.revert_data
         }
     }
 

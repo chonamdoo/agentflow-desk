@@ -23,6 +23,7 @@ use af_desk_server::factory::ports::{
     GithubPort, InboxPort, IssueSnapshot, IssueState, PortError, PortFuture, PrMergeable,
     PrSnapshot, PrState, PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest,
 };
+use af_desk_server::factory::revert_port::RevertPort;
 use af_desk_server::routes_wave0::HostRuntimeState;
 use af_desk_server::server::{
     RunningServer, spawn_server, spawn_server_with_factory_ports,
@@ -2313,6 +2314,8 @@ async fn get_inbox(env: &BuildEnv, status: &str) -> Vec<Value> {
     body.as_array().expect("inbox items").clone()
 }
 
+#[path = "support/regression_revert.rs"]
+mod regression_revert;
 #[path = "support/regression_watch.rs"]
 mod regression_watch;
 #[path = "support/spot_check_cli.rs"]
@@ -3242,6 +3245,10 @@ impl GithubPort for EstopDuringGithubRead {
     ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>> {
         self.stop_if_armed();
         self.inner.commit_runs(repo, sha, limit)
+    }
+
+    fn reverts(&self) -> &dyn RevertPort {
+        self.inner.reverts()
     }
 }
 
