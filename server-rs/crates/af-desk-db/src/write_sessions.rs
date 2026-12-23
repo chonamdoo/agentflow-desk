@@ -3731,6 +3731,10 @@ impl DeskDb {
                 if !exclude_memory_ids.is_empty() {
                     item_json["excludeMemoryIds"] = serde_json::to_value(&exclude_memory_ids)?;
                 }
+                if let Some(material) = crate::material_refs::MaterialRef::from_payload(&payload)? {
+                    item_json[crate::material_refs::MATERIAL_REF_KEY] =
+                        serde_json::to_value(&material)?;
+                }
                 if let Some(selected) = selection {
                     item_json["subscriptionModel"] = serde_json::to_value(selected)?;
                     if !should_queue {

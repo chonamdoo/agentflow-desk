@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::history_paging::{CHAIN_SUMMARY_MAX_BYTES, ChainPassReserveOutcome};
+use af_desk_db::material_refs::MaterialRef;
 use af_desk_db::rooms::reply::ReplyAttempt;
 use af_desk_db::rooms::{
     MAX_VISITS_PER_BOT, PIPELINE_MAX_HOPS, RoomActionProposalInsert, RoomBotTurnCommit,
@@ -33,6 +34,7 @@ use crate::decision_evidence::{
     ROOM_MCP_PROPOSAL_EVIDENCE_GUIDANCE, ROOM_RESPONSE_DECISION_EVIDENCE_SENTENCE,
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::project_materials::{TurnRecipient, prompt_with_material, recheck_material};
 use crate::providers::drivers::{ProviderCli, TurnHandles, run_turn};
 use crate::providers::{
     AccountRuntimeEnv, BotTurnContext, BotWriteMode, EffectiveInstructions, IsolationScope,
@@ -1583,6 +1585,7 @@ struct RoomCliRunParams<'a> {
     estop_epoch: i64,
     readonly_mcp_budget: &'a crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
     attachments: &'a [SavedChatAttachment],
+    material: Option<&'a MaterialRef>,
     extra_readable_dirs: &'a [PathBuf],
     cwd_kind: crate::workspace_isolation::BotCwdKind,
     elevation_grant: af_protocol::policy::ElevationGrant,
@@ -2158,6 +2161,25 @@ async fn run_room_cli_pass(
             0,
         ));
     }
+    let user_prompt = match prompt_with_material(
+        &params.runtime.db,
+        &params.runtime.data_dir,
+        params.prompt,
+        params.material,
+        TurnRecipient::Bot(params.bot_id),
+    )
+    .await
+    {
+        Ok(prompt) => prompt,
+        Err(err) => {
+            return TurnExecutionResult::Failed(BotTurnFailure::new(
+                err,
+                Some(params.provider.id().to_string()),
+                params.model.map(ToString::to_string),
+                0,
+            ));
+        }
+    };
     let staged_ro_attachments = if effective_permission.policy()
         == crate::session_runner::TurnPermissionPolicy::BotWorkspaceWrite
         && (!params.attachments.is_empty() || !params.extra_readable_dirs.is_empty())
@@ -2225,7 +2247,7 @@ async fn run_room_cli_pass(
         Some(params.provider.skill_transport()),
         effective_permission,
         params.turn_context,
-        (params.prompt, params.skill_request),
+        (user_prompt.as_str(), params.skill_request),
     )
     .await;
     let external_mcp_session = crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
@@ -2528,6 +2550,24 @@ async fn run_room_cli_pass(
             ));
         }
     };
+    if let Err(err) = recheck_material(
+        &params.runtime.db,
+        &params.runtime.data_dir,
+        params.material,
+        TurnRecipient::Bot(params.bot_id),
+    )
+    .await
+    {
+        if let Some(mcp_session) = readonly_mcp_session {
+            mcp_session.server.close();
+        }
+        return TurnExecutionResult::Failed(BotTurnFailure::new(
+            err,
+            Some(provider_id.to_string()),
+            params.model.map(ToString::to_string),
+            0,
+        ));
+    }
     let launch =
         |mut cmd: tokio::process::Command| -> crate::providers::drivers::LaunchGateFuture<'_> {
             Box::pin(async move {
@@ -2886,6 +2926,7 @@ struct RoomBotExecParams<'a> {
     estop_epoch: i64,
     suppress_bot_deep_drill: bool,
     attachments: &'a [SavedChatAttachment],
+    material: Option<&'a MaterialRef>,
     elevation_grant: af_protocol::policy::ElevationGrant,
     initiator_kind: UsageInitiatorKind,
 }
@@ -2912,6 +2953,7 @@ async fn execute_single_room_bot_cli(
         estop_epoch,
         suppress_bot_deep_drill,
         attachments,
+        material,
         elevation_grant,
         initiator_kind,
     } = *exec;
@@ -3175,6 +3217,7 @@ async fn execute_single_room_bot_cli(
                     estop_epoch,
                     readonly_mcp_budget: &readonly_mcp_budget,
                     attachments,
+                    material,
                     extra_readable_dirs: &extra_readable_dirs,
                     cwd_kind: room_cwd_kind,
                     elevation_grant,
@@ -3235,6 +3278,7 @@ async fn execute_single_room_bot_cli(
                 estop_epoch,
                 readonly_mcp_budget: &readonly_mcp_budget,
                 attachments,
+                material,
                 extra_readable_dirs: &extra_readable_dirs,
                 cwd_kind: room_cwd_kind,
                 elevation_grant: af_protocol::policy::ElevationGrant::Absent,
@@ -3329,6 +3373,7 @@ async fn execute_single_room_bot_cli(
                 estop_epoch,
                 readonly_mcp_budget: &readonly_mcp_budget,
                 attachments,
+                material,
                 extra_readable_dirs: &extra_readable_dirs,
                 cwd_kind: room_cwd_kind,
                 elevation_grant: af_protocol::policy::ElevationGrant::Absent,
@@ -3631,6 +3676,7 @@ struct RoomDeepDrillEntryParams<'a> {
     run_id: &'a str,
     bot: &'a Value,
     raw_prompt: &'a str,
+    material: Option<&'a MaterialRef>,
     effective_max_hops: usize,
     estop_epoch: i64,
     elevation_grant: af_protocol::policy::ElevationGrant,
@@ -3869,6 +3915,7 @@ async fn run_room_deep_drill_entry_pass1(
             estop_epoch,
             readonly_mcp_budget: &readonly_mcp_budget,
             attachments: &[],
+            material: params.material,
             extra_readable_dirs: &extra_readable_dirs,
             cwd_kind: room_cwd_kind,
             elevation_grant: af_protocol::policy::ElevationGrant::Absent,
@@ -3965,6 +4012,7 @@ async fn execute_room_chain(
     let mut trigger_message_id = req.trigger_message_id.clone();
     let mut loaded_message_id: Option<String> = None;
     let mut attachments = Vec::new();
+    let mut material: Option<MaterialRef> = None;
 
     let (mut active_members, mut active_bots, mut bots_by_id) =
         load_active_member_bots(runtime, &initial_snapshot.members).await;
@@ -4162,6 +4210,31 @@ async fn execute_room_chain(
                 }
             }
         };
+        let entry_material = match trigger_message_id.clone() {
+            Some(message_id) => {
+                let rid = req.room_id.clone();
+                let loaded = run_db(&runtime.db, move |db| {
+                    db.room_message_material_ref(&rid, &message_id)
+                })
+                .await;
+                let Ok(material) = loaded else {
+                    entry_pass_guard.settle_now(0).await;
+                    halt_room_with_guard(
+                        runtime,
+                        &req.room_id,
+                        json!({
+                            "reason": "room_attachment_unavailable",
+                            "expectedChainId": expected_chain_id,
+                            "turnSeq": entry_snapshot.turn_seq,
+                        }),
+                    )
+                    .await;
+                    return;
+                };
+                material
+            }
+            None => None,
+        };
         match run_room_deep_drill_entry_pass1(
             &RoomDeepDrillEntryParams {
                 runtime,
@@ -4169,6 +4242,7 @@ async fn execute_room_chain(
                 run_id,
                 bot: entry_bot,
                 raw_prompt: &initial_task_prompt,
+                material: entry_material.as_ref(),
                 effective_max_hops,
                 estop_epoch,
                 elevation_grant: active_elevation_grant,
@@ -4419,10 +4493,11 @@ async fn execute_room_chain(
                         &rid,
                         &message_id,
                     )?;
-                    Ok((message_id, files))
+                    let material = db.room_message_material_ref(&rid, &message_id)?;
+                    Ok((message_id, files, material))
                 })
                 .await;
-                let Ok((message_id, files)) = files else {
+                let Ok((message_id, files, owner_material)) = files else {
                     halt_room_with_guard(
                         runtime,
                         &req.room_id,
@@ -4437,10 +4512,12 @@ async fn execute_room_chain(
                 };
                 loaded_message_id = Some(message_id);
                 attachments = files;
+                material = owner_material;
             }
         } else {
             loaded_message_id = None;
             attachments.clear();
+            material = None;
         }
 
         let pre_turn_max_seq = snapshot
@@ -4572,6 +4649,7 @@ async fn execute_room_chain(
                 estop_epoch,
                 suppress_bot_deep_drill,
                 attachments: &attachments,
+                material: material.as_ref(),
                 elevation_grant: active_elevation_grant,
                 initiator_kind: active_initiator_kind,
             },
@@ -5908,6 +5986,7 @@ mod tests {
             estop_epoch: 0,
             readonly_mcp_budget: &budget,
             attachments: &[],
+            material: None,
             extra_readable_dirs: &[],
             cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
             elevation_grant: af_protocol::policy::ElevationGrant::Owner,
@@ -6027,6 +6106,7 @@ mod tests {
                 estop_epoch: 0,
                 readonly_mcp_budget: &budget,
                 attachments: &[],
+                material: None,
                 extra_readable_dirs: &[],
                 cwd_kind,
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
@@ -6225,6 +6305,7 @@ mod tests {
             estop_epoch: 0,
             readonly_mcp_budget: &budget,
             attachments: &[],
+            material: None,
             extra_readable_dirs: &[],
             cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
             elevation_grant: af_protocol::policy::ElevationGrant::Owner,
@@ -8082,6 +8163,7 @@ mod tests {
                 estop_epoch: 0,
                 suppress_bot_deep_drill: true,
                 attachments: &[],
+                material: None,
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
                 initiator_kind: UsageInitiatorKind::Owner,
             },
@@ -8135,6 +8217,7 @@ mod tests {
                 estop_epoch: 0,
                 suppress_bot_deep_drill: true,
                 attachments: &[],
+                material: None,
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
                 initiator_kind: UsageInitiatorKind::Owner,
             },
@@ -8189,6 +8272,7 @@ mod tests {
                 estop_epoch: 0,
                 suppress_bot_deep_drill: true,
                 attachments: &[],
+                material: None,
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
                 initiator_kind: UsageInitiatorKind::Owner,
             },

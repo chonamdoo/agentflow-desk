@@ -1654,11 +1654,35 @@ enum HomeRequestPlan {
     Card(Value),
 }
 
+async fn accept_home_material(
+    ctx: &Batch3Context<'_>,
+    b1: &crate::routes_batch1::Batch1Context<'_>,
+    body: &mut Value,
+    target_project_id: Option<&str>,
+    project_name: Option<&str>,
+) -> Result<(), Box<Response<Full<Bytes>>>> {
+    let verified = crate::project_materials::verify_material_ref_for_send(
+        &ctx.as_material_guard(),
+        body,
+        crate::project_materials::MaterialSendTarget::HomeProjectRequest {
+            target_project_id,
+            project_name,
+        },
+    )
+    .await?;
+    match verified {
+        Some(verified) => verified
+            .apply(body)
+            .map_err(|err| Box::new(db_error_response(err, b1))),
+        None => Ok(()),
+    }
+}
+
 async fn handle_home_project_request(
     ctx: &Batch3Context<'_>,
     b1: &crate::routes_batch1::Batch1Context<'_>,
 ) -> Response<Full<Bytes>> {
-    let body = match ctx.parse_json_or_empty() {
+    let mut body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -1679,14 +1703,12 @@ async fn handle_home_project_request(
             "targetProjectId or projectName is required",
         );
     }
-    let guard_ctx = ctx.as_material_guard();
-    if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
-        &guard_ctx,
-        &body,
-        crate::project_materials::MaterialSendTarget::HomeProjectRequest {
-            target_project_id: target_project_id.as_deref(),
-            project_name: project_name.as_deref(),
-        },
+    if let Err(resp) = accept_home_material(
+        ctx,
+        b1,
+        &mut body,
+        target_project_id.as_deref(),
+        project_name.as_deref(),
     )
     .await
     {
@@ -1768,7 +1790,7 @@ async fn handle_home_project_confirm(
     b1: &crate::routes_batch1::Batch1Context<'_>,
     binding_id: String,
 ) -> Response<Full<Bytes>> {
-    let body = match ctx.parse_json_or_empty() {
+    let mut body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -1787,6 +1809,9 @@ async fn handle_home_project_confirm(
             "targetProjectId is required",
         );
     };
+    if let Err(resp) = accept_home_material(ctx, b1, &mut body, Some(&project_id), None).await {
+        return *resp;
+    }
     let target_epoch = body_str(&body, "targetEpoch").map(str::to_string);
     let sha = raw_sha256.clone();
     let host_mode_confirm = ctx.host_state.current_mode();
@@ -2315,7 +2340,7 @@ pub async fn handle(
         } else {
             None
         };
-        let (body, force) = if let Some(id) = resolution_id {
+        let (mut body, force) = if let Some(id) = resolution_id {
             let id = id.to_owned();
             let actor = ctx.actor.to_owned();
             match run_db(ctx.db, move |db| conflicts::decide(db, &id, &actor, body)).await {
@@ -2349,14 +2374,28 @@ pub async fn handle(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
+        let verified_material = match crate::project_materials::verify_material_ref_for_send(
             &guard_ctx,
             &body,
             crate::project_materials::MaterialSendTarget::SessionCreate { target_project_id },
         )
         .await
         {
-            return Some(*resp);
+            Ok(verified) => verified,
+            Err(resp) => return Some(*resp),
+        };
+        let has_initial_attachments = body
+            .get("input")
+            .and_then(|v| v.get("attachments"))
+            .or_else(|| body.get("attachments"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let has_initial_turn = extract_prompt_text(&body).is_some() || has_initial_attachments;
+        if has_initial_turn
+            && let Some(verified) = verified_material
+            && let Err(err) = verified.apply(&mut body)
+        {
+            return Some(db_error_response(err, &b1));
         }
         if body
             .get("id")
@@ -2371,13 +2410,6 @@ pub async fn handle(
         }
         let data_dir = ctx.data_dir.to_path_buf();
         let mut body_create = body.clone();
-        let has_initial_attachments = body
-            .get("input")
-            .and_then(|v| v.get("attachments"))
-            .or_else(|| body.get("attachments"))
-            .and_then(Value::as_array)
-            .is_some_and(|arr| !arr.is_empty());
-        let has_initial_turn = extract_prompt_text(&body).is_some() || has_initial_attachments;
         let host_mode_create = ctx.host_state.current_mode();
         let create_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
         let is_conflict_resolution = resolution_id.is_some();
@@ -3497,29 +3529,33 @@ pub async fn handle(
                     Ok(scope) => scope,
                     Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
                 };
-                let body = match ctx.parse_json_or_empty() {
+                let mut body = match ctx.parse_json_or_empty() {
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
-                if action == "messages" {
-                    let guard_ctx = ctx.as_material_guard();
-                    let body_project_id = body
-                        .get("projectId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
-                        &guard_ctx,
-                        &body,
-                        crate::project_materials::MaterialSendTarget::SessionMessage {
-                            session_id: &sid,
-                            body_project_id,
-                        },
-                    )
-                    .await
-                    {
-                        return Some(*resp);
+                let guard_ctx = ctx.as_material_guard();
+                let body_project_id = body
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match crate::project_materials::verify_material_ref_for_send(
+                    &guard_ctx,
+                    &body,
+                    crate::project_materials::MaterialSendTarget::SessionMessage {
+                        session_id: &sid,
+                        body_project_id,
+                    },
+                )
+                .await
+                {
+                    Ok(Some(verified)) => {
+                        if let Err(err) = verified.apply(&mut body) {
+                            return Some(db_error_response(err, &b1));
+                        }
                     }
+                    Ok(None) => {}
+                    Err(resp) => return Some(*resp),
                 }
                 return Some(
                     match dispatch_session_turn_action(

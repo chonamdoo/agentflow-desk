@@ -3241,7 +3241,7 @@ async fn handle_rooms_route(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
+            let verified_material = match crate::project_materials::verify_material_ref_for_send(
                 &guard_ctx,
                 &body,
                 crate::project_materials::MaterialSendTarget::RoomMessage {
@@ -3254,13 +3254,19 @@ async fn handle_rooms_route(
             )
             .await
             {
-                return Some(*resp);
-            }
+                Ok(verified) => verified,
+                Err(resp) => return Some(*resp),
+            };
             let key =
                 match af_desk_db::rooms::RoomSendKey::from_request(&sender.principal, &mut body) {
                     Ok(key) => key,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
+            if let Some(verified) = verified_material
+                && let Err(err) = verified.apply(&mut body)
+            {
+                return Some(db_error_response(err, &b1));
+            }
             let should_spawn = sender.owner && is_owner_room_message(&body);
             let source = match sender.normalize(&mut body) {
                 Ok(source) => source,
@@ -6021,7 +6027,7 @@ async fn handle_bot_subroute(
             });
         }
         if *method == Method::POST {
-            let raw_body = match ctx.parse_json() {
+            let mut raw_body = match ctx.parse_json() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
@@ -6044,7 +6050,7 @@ async fn handle_bot_subroute(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
+            match crate::project_materials::verify_material_ref_for_send(
                 &guard_ctx,
                 &raw_body,
                 crate::project_materials::MaterialSendTarget::BotMessage {
@@ -6054,7 +6060,13 @@ async fn handle_bot_subroute(
             )
             .await
             {
-                return Some(*resp);
+                Ok(Some(verified)) => {
+                    if let Err(err) = verified.apply(&mut raw_body) {
+                        return Some(db_error_response(err, &b1));
+                    }
+                }
+                Ok(None) => {}
+                Err(resp) => return Some(*resp),
             }
             let data_dir_for_att = ctx.data_dir.to_path_buf();
             let bid_lookup = bot_id.clone();

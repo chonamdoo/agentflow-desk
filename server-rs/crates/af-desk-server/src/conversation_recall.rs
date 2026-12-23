@@ -847,7 +847,7 @@ pub async fn maybe_reject_room_quote_promotion(
     ))
 }
 
-fn escape_xml_text(raw: &str) -> String {
+pub(crate) fn escape_xml_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -860,7 +860,7 @@ fn escape_xml_text(raw: &str) -> String {
     out
 }
 
-fn escape_xml_attr(raw: &str) -> String {
+pub(crate) fn escape_xml_attr(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use af_desk_db::material_refs::MaterialRef;
 use af_desk_db::{DbError, DeskDb};
 use af_protocol::policy::{
     STANDARD_PROVIDER_HOME_ENV_VARS, collect_protected_login_dirs_from_env, fold_path_case,
@@ -25,9 +26,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::chat_attachments::MAX_SINGLE_ATTACHMENT_BYTES;
+use crate::features::read_api::registry::Registry;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch2::{Batch2Context, Batch2State, SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
+
+mod turn_input;
+
+pub use turn_input::VerifiedMaterial;
+pub(crate) use turn_input::{
+    TurnMaterial, TurnRecipient, prepend_turn_references, prompt_with_material, recheck_material,
+};
 
 pub const DEFAULT_MATERIALS_LIMIT: usize = 20;
 pub const MAX_MATERIALS_LIMIT: usize = 50;
@@ -302,6 +312,7 @@ struct ReadMaterialSnapshot {
     truncated: bool,
     preview_available: bool,
     content: Option<String>,
+    binary: Option<Vec<u8>>,
 }
 
 struct ProtectedScope {
@@ -706,6 +717,20 @@ fn read_safe_material_from_pinned_root_with_hook<F>(
     canon_root: &Path,
     scope: &ProtectedScope,
     rel_posix: &str,
+    on_step: F,
+) -> Result<ReadMaterialSnapshot, MaterialFsError>
+where
+    F: FnMut(&str),
+{
+    read_pinned_material(root_handle, canon_root, scope, rel_posix, 0, on_step)
+}
+
+fn read_pinned_material<F>(
+    root_handle: &PinnedDirHandle,
+    canon_root: &Path,
+    scope: &ProtectedScope,
+    rel_posix: &str,
+    keep_binary_bytes: usize,
     mut on_step: F,
 ) -> Result<ReadMaterialSnapshot, MaterialFsError>
 where
@@ -752,6 +777,7 @@ where
 
     let mut hasher = Sha256::new();
     let mut preview_buf = Vec::with_capacity(MAX_PREVIEW_BYTES.min(size_bytes as usize));
+    let mut kept = Vec::new();
     let mut chunk = [0u8; 16_384];
     let mut total_read: u64 = 0;
     loop {
@@ -770,6 +796,9 @@ where
             let take = (MAX_PREVIEW_BYTES - preview_buf.len()).min(n);
             preview_buf.extend_from_slice(&chunk[..take]);
         }
+        if total_read <= keep_binary_bytes as u64 {
+            kept.extend_from_slice(&chunk[..n]);
+        }
     }
 
     let sha256 = format_sha256_lower_hex(&hasher.finalize());
@@ -781,6 +810,8 @@ where
         .map(|t| sanitize_plain_text(t, MAX_EXCERPT_CHARS))
         .unwrap_or_default();
     let preview_available = preview_text.is_some();
+    let binary = (!preview_available && total_read > 0 && total_read <= keep_binary_bytes as u64)
+        .then_some(kept);
     let truncated = match preview_text.as_ref() {
         Some(text) => total_read > text.len() as u64,
         None => total_read > MAX_PREVIEW_BYTES as u64,
@@ -798,6 +829,7 @@ where
         truncated,
         preview_available,
         content: preview_text,
+        binary,
     })
 }
 
@@ -806,15 +838,25 @@ fn read_safe_material_file(
     scope: &ProtectedScope,
     rel_posix: &str,
 ) -> Result<ReadMaterialSnapshot, MaterialFsError> {
+    read_safe_material_keeping_binary(project_root, scope, rel_posix, 0)
+}
+
+fn read_safe_material_keeping_binary(
+    project_root: &Path,
+    scope: &ProtectedScope,
+    rel_posix: &str,
+    keep_binary_bytes: usize,
+) -> Result<ReadMaterialSnapshot, MaterialFsError> {
     if validate_rel_posix_path(rel_posix).is_none() || is_forbidden_material_rel_path(rel_posix) {
         return Err(MaterialFsError::PermissionDenied);
     }
     let (root_handle, canon_root) = pin_project_root(project_root, scope)?;
-    read_safe_material_from_pinned_root_with_hook(
+    read_pinned_material(
         &root_handle,
         &canon_root,
         scope,
         rel_posix,
+        keep_binary_bytes,
         |_| {},
     )
 }
@@ -1702,15 +1744,15 @@ pub async fn verify_material_ref_for_send(
     ctx: &MaterialGuardContext<'_>,
     body: &Value,
     target: MaterialSendTarget<'_>,
-) -> Result<(), Box<Response<Full<Bytes>>>> {
+) -> Result<Option<VerifiedMaterial>, Box<Response<Full<Bytes>>>> {
     if body.get("materialRef").is_none_or(Value::is_null) {
-        return Ok(());
+        return Ok(None);
     }
     if let Some(resp) = material_ref_guard_capability_rejection(ctx) {
         return Err(Box::new(resp));
     }
     let Some(material_ref) = parse_material_ref(body, ctx)? else {
-        return Ok(());
+        return Ok(None);
     };
 
     if ctx.actor == SCOPE_MOBILE_READONLY {
@@ -1786,16 +1828,18 @@ pub async fn verify_material_ref_for_send(
     }
 
     let pid_lookup = material_ref.project_id.clone();
-    let project_path = match run_db(ctx.db, move |db| {
+    let (project_path, stored_project_id) = match run_db(ctx.db, move |db| {
         let project = db.get_project(&pid_lookup)?;
         if project.archived_at.is_some() {
             return Ok(None);
         }
-        Ok(Some(PathBuf::from(project.path)))
+        let mut stored = pid_lookup;
+        Registry::aliases(db)?.storage_id(&mut stored);
+        Ok(Some((PathBuf::from(project.path), stored)))
     })
     .await
     {
-        Ok(Some(path)) => path,
+        Ok(Some(found)) => found,
         Ok(None) | Err(DbError::NotFound { .. }) => {
             return Err(Box::new(json_error_opts(
                 StatusCode::GONE,
@@ -1820,7 +1864,12 @@ pub async fn verify_material_ref_for_send(
     let rel_for_fs = rel_posix.clone();
     let read_res = tokio::task::spawn_blocking(move || {
         let scope = ProtectedScope::for_data_dir(&data_dir);
-        read_safe_material_file(&project_path, &scope, &rel_for_fs)
+        read_safe_material_keeping_binary(
+            &project_path,
+            &scope,
+            &rel_for_fs,
+            MAX_SINGLE_ATTACHMENT_BYTES,
+        )
     })
     .await;
 
@@ -1908,7 +1957,15 @@ pub async fn verify_material_ref_for_send(
         )));
     }
 
-    Ok(())
+    Ok(Some(VerifiedMaterial::new(
+        MaterialRef {
+            id: material_ref.id,
+            project_id: stored_project_id,
+            sha256: material_ref.sha256,
+            kind: material_ref.kind,
+        },
+        &live,
+    )))
 }
 
 enum OwnedSendTarget {
