@@ -2,6 +2,7 @@
 
 pub(crate) mod add_account_modal;
 pub(crate) mod add_bot_modal;
+mod add_project_entry;
 pub(crate) mod add_project_modal;
 pub(crate) mod agent_config_pane;
 pub mod app_updates;
@@ -2513,6 +2514,7 @@ pub struct DeskApp {
     add_project_modal: Entity<AddProjectModal>,
     show_add_project_modal: bool,
     pending_add_project_focus: bool,
+    add_project_entry: add_project_entry::AddProjectEntry,
     routine_modal: Entity<RoutineModal>,
     show_routine_modal: bool,
     pending_routine_focus: bool,
@@ -5526,6 +5528,7 @@ impl DeskApp {
             add_project_modal,
             show_add_project_modal: false,
             pending_add_project_focus: false,
+            add_project_entry: add_project_entry::AddProjectEntry::new(cx),
             routine_modal,
             show_routine_modal: false,
             pending_routine_focus: false,
@@ -5806,8 +5809,11 @@ impl DeskApp {
                 .focus_handle
                 .focus(window),
             CenterMode::StudiosThink => app.studios_think_pane.read(cx).focus_handle.focus(window),
-            CenterMode::Settings | CenterMode::WorkspaceEmpty | CenterMode::Setup => {}
+            CenterMode::WorkspaceEmpty => app.add_project_entry.empty_screen.focus(window),
+            CenterMode::Settings | CenterMode::Setup => {}
         }
+        cx.on_focus_lost(window, Self::hold_focus_on_empty_screen)
+            .detach();
 
         cx.spawn(async move |this, cx| {
             while let Ok(msg) = ui_rx.recv().await {
@@ -15020,7 +15026,9 @@ impl DeskApp {
                     m.set_busy(false, cx);
                     m.set_error(None, cx);
                 });
-                self.schedule_workspace_focus();
+                if self.add_project_entry.return_to.is_none() {
+                    self.schedule_workspace_focus();
+                }
                 cx.notify();
             }
             BackendMsg::AddProjectResult(res) => match res {
@@ -15037,6 +15045,7 @@ impl DeskApp {
                         m.reset(cx);
                     });
                     if let Some(pid) = maybe_pid {
+                        self.add_project_entry.return_to = None;
                         if let Some(prefill_text) = starter_prefill {
                             self.pending_project_draft_prefill = Some((pid.clone(), prefill_text));
                         }
@@ -19586,6 +19595,7 @@ impl DeskApp {
         render_workspace_empty_surface(
             state,
             palette,
+            &self.add_project_entry.empty_button,
             Some(Arc::new(move |_, _| {
                 let _ = ui_tx.try_send(BackendMsg::OpenAddProjectModal);
             })),
@@ -19595,6 +19605,7 @@ impl DeskApp {
                 });
             })),
         )
+        .track_focus(&self.add_project_entry.empty_screen)
     }
 
     fn select_session(&mut self, sid: String, cx: &mut Context<Self>) {
@@ -23357,6 +23368,7 @@ type WorkspaceAction = Arc<dyn Fn(&mut Window, &mut App)>;
 pub(crate) fn render_workspace_empty_surface(
     state: WorkspaceEmptyState,
     palette: &'static ThemePalette,
+    add_project_focus: &FocusHandle,
     on_add_project: Option<WorkspaceAction>,
     on_new_task: Option<WorkspaceAction>,
 ) -> gpui::Div {
@@ -23372,34 +23384,37 @@ pub(crate) fn render_workspace_empty_surface(
         .justify_center()
         .gap(px(space::S2_5U))
         .child(
-            div()
-                .id("empty-workspace-add-project-btn")
-                .flex()
-                .items_center()
-                .gap(px(space::legacy::PX7))
-                .px(px(space::S3_5U))
-                .py(px(space::S2U))
-                .rounded(px(radius::MD))
-                .bg(rgb(palette.s1))
-                .hover(|s| s.bg(rgb(palette.s2)))
-                .border_1()
-                .border_color(rgba(palette.line2))
-                .text_size(px(type_scale::UI))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(palette.fg))
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .on_click(move |_, window, cx| {
+            add_project_entry::add_project_button(
+                div().id("empty-workspace-add-project-btn"),
+                add_project_focus,
+                palette,
+                move |window, cx| {
                     if let Some(cb) = &on_add_project {
                         cb(window, cx);
                     }
-                })
-                .child(icon_svg(
-                    IconName::Folder,
-                    crate::theme::workspace_empty::BUTTON_ICON_PX,
-                    Hsla::from(rgb(palette.fg2)),
-                ))
-                .child("프로젝트 추가"),
+                },
+            )
+            .flex()
+            .items_center()
+            .gap(px(space::legacy::PX7))
+            .px(px(space::S3_5U))
+            .py(px(space::S2U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s1))
+            .hover(|s| s.bg(rgb(palette.s2)))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .text_size(px(type_scale::UI))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(palette.fg))
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .child(icon_svg(
+                IconName::Folder,
+                crate::theme::workspace_empty::BUTTON_ICON_PX,
+                Hsla::from(rgb(palette.fg2)),
+            ))
+            .child("프로젝트 추가"),
         );
 
     if has_projects {
@@ -23685,10 +23700,7 @@ impl Render for DeskApp {
             self.pending_add_bot_focus = false;
             self.add_bot_modal.read(cx).focus_handle.focus(window);
         }
-        if self.pending_add_project_focus {
-            self.pending_add_project_focus = false;
-            self.add_project_modal.read(cx).focus(window);
-        }
+        self.settle_add_project_focus(window, cx);
         if self.pending_mcp_install_focus {
             self.pending_mcp_install_focus = false;
             self.mcp_install_modal.read(cx).focus_handle.focus(window);
@@ -24107,6 +24119,7 @@ impl Render for DeskApp {
                         && !this.thread_question_dock_visible()
                         && !this.inbox_detail_question_card_visible(cx)
                         && !this.subscription_focus.rail_focused(window)
+                        && !this.tab_reaches_add_project(window, cx)
                     {
                         return;
                     }
