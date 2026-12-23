@@ -4,6 +4,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
@@ -98,5 +99,18 @@ class BotDecisionServerTest : WiringServerCase() {
         assertEquals(listOf("가격" to "resolved", "날짜" to "open", "장소" to "open"), after.map { it.title to it.status })
         assertEquals(listOf(link), after[1].evidenceLinks)
         compose.onNodeWithTag(confirm).assertDoesNotExist()
+
+        save(
+            BotDashboardDecisionDraft("dec-1", "가격", "회의", "open"),
+            BotDashboardDecisionDraft("dec-1", "날짜", "회의", "open"),
+        )
+        ownerVm.refreshAll()
+        await {
+            val shown = (ownerVm.state.value.dashboard as? BotDashboardSnapshot.Active)?.decisionItems.orEmpty()
+            !ownerVm.state.value.loading && shown.map { it.itemId } == listOf("dec-1", "dec-1")
+        }
+        compose.onAllNodesWithTag("bot-decision-confirm-dec-1")[1].performClick()
+        await { stored().any { it.status == "resolved" } && !ownerVm.state.value.mutatingDashboard }
+        assertEquals(listOf("가격" to "open", "날짜" to "resolved"), stored().map { it.title to it.status })
     }
 }

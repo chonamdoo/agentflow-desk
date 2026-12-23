@@ -408,7 +408,7 @@ class BotParityViewModelTest {
         advanceUntilIdle()
         repo.stored = listOf(decision("a", links = listOf(link)), decision("b"), decision("c", "dismissed"))
 
-        vm.confirmDecision("a")
+        vm.confirmDecision(shownDecisions(vm).single())
         advanceUntilIdle()
 
         val sent = repo.writes.single()
@@ -427,7 +427,7 @@ class BotParityViewModelTest {
         advanceUntilIdle()
         repo.stored = listOf(decision("b"))
 
-        vm.confirmDecision("a")
+        vm.confirmDecision(shownDecisions(vm).single())
         advanceUntilIdle()
 
         assertTrue(repo.writes.isEmpty())
@@ -444,7 +444,7 @@ class BotParityViewModelTest {
             advanceUntilIdle()
             repo.stored = listOf(decision("a", status))
 
-            vm.confirmDecision("a")
+            vm.confirmDecision(shownDecisions(vm).single())
             advanceUntilIdle()
 
             assertTrue(repo.writes.isEmpty())
@@ -461,13 +461,13 @@ class BotParityViewModelTest {
         advanceUntilIdle()
         repo.stored = listOf(decision("a").copy(title = "환불"))
 
-        vm.confirmDecision("a")
+        vm.confirmDecision(shownDecisions(vm).single())
         advanceUntilIdle()
         assertTrue(repo.writes.isEmpty())
         assertEquals("환불", shownDecisions(vm).single().title)
         assertEquals("그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요.", vm.state.value.dashboardError)
 
-        vm.confirmDecision("a")
+        vm.confirmDecision(shownDecisions(vm).single())
         advanceUntilIdle()
         assertEquals("resolved", shownDecisions(vm).single().status)
     }
@@ -480,7 +480,7 @@ class BotParityViewModelTest {
         advanceUntilIdle()
         repo.stored = listOf(decision("a", links = listOf(BotDashboardEvidence("bot_message", "m1", "message", true))))
 
-        vm.confirmDecision("a")
+        vm.confirmDecision(shownDecisions(vm).single())
         advanceUntilIdle()
 
         assertTrue(repo.writes.isEmpty())
@@ -488,21 +488,89 @@ class BotParityViewModelTest {
     }
 
     @Test
-    fun twoItemsWithTheSameNumberAreNotChangedTogether() = runTest {
-        val repo = DecisionRepo(listOf(decision("a")))
+    fun onlyTheShownItemIsChangedWhenAnotherHasTheSameNumber() = runTest {
+        val link = BotDashboardEvidence("bot_message", "m1", "message", true)
+        val shown = decision("a", links = listOf(link))
+        val others = listOf(
+            shown.copy(title = "못 본 항목"),
+            shown.copy(reason = "다른 이유"),
+            shown.copy(evidenceLinks = emptyList()),
+            shown.copy(status = "dismissed"),
+        )
+        others.forEach { other ->
+            listOf(listOf(shown, other), listOf(other, shown)).forEach { latest ->
+                val repo = DecisionRepo(listOf(shown))
+                val vm = BotParityViewModel(repo)
+                vm.bind(hostA, "b1")
+                advanceUntilIdle()
+                repo.stored = latest
+
+                vm.confirmDecision(shownDecisions(vm).single())
+                advanceUntilIdle()
+
+                assertNull(vm.state.value.dashboardError)
+                assertEquals(1, repo.writes.size)
+                val done = shown.copy(status = "resolved")
+                assertEquals(latest.map { (if (it == shown) done else it).copy(updatedAt = 2L) }, repo.stored)
+            }
+        }
+    }
+
+    @Test
+    fun theSecondOfTwoItemsWithTheSameNumberIsTheOnlyOneChanged() = runTest {
+        val repo = DecisionRepo(listOf(decision("a"), decision("a").copy(title = "둘째 항목")))
         val vm = BotParityViewModel(repo)
         vm.bind(hostA, "b1")
         advanceUntilIdle()
-        repo.stored = listOf(decision("a"), decision("a").copy(title = "못 본 항목"))
 
-        vm.confirmDecision("a")
+        vm.confirmDecision(shownDecisions(vm)[1])
+        advanceUntilIdle()
+
+        assertNull(vm.state.value.dashboardError)
+        assertEquals(1, repo.writes.size)
+        assertEquals(listOf("title-a" to "open", "둘째 항목" to "resolved"), repo.stored.map { it.title to it.status })
+        assertEquals(repo.stored, shownDecisions(vm))
+    }
+
+    @Test
+    fun itemsThatLookExactlyTheSameAreNotChangedAndSayWhatToDo() = runTest {
+        val repo = DecisionRepo(listOf(decision("a"), decision("a").copy(updatedAt = 5L)))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+
+        vm.confirmDecision(shownDecisions(vm)[1])
         advanceUntilIdle()
 
         assertTrue(repo.writes.isEmpty())
+        assertEquals(2, shownDecisions(vm).size)
         assertEquals(
-            "번호가 같은 항목이 둘 이상 있어 바꾸지 않았어요. 컴퓨터에서 확인해 주세요.",
+            "내용까지 똑같은 항목이 둘 이상이라 어느 것인지 알 수 없어 바꾸지 않았어요. 컴퓨터에서 제목을 다르게 적어 새로 더하면 그 항목은 정할 수 있어요.",
             vm.state.value.dashboardError,
         )
+    }
+
+    @Test
+    fun aChangedItemIsNotMistakenForAnotherWithTheSameNumber() = runTest {
+        val shown = decision("a")
+        val other = decision("a").copy(title = "다른 항목")
+        listOf(
+            shown.copy(status = "resolved") to "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요.",
+            shown.copy(title = "환불") to "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요.",
+        ).forEach { (latest, message) ->
+            val repo = DecisionRepo(listOf(shown, other))
+            val vm = BotParityViewModel(repo)
+            vm.bind(hostA, "b1")
+            advanceUntilIdle()
+            repo.stored = listOf(latest, other)
+
+            vm.confirmDecision(shownDecisions(vm).first())
+            advanceUntilIdle()
+
+            assertTrue(repo.writes.isEmpty())
+            assertEquals(listOf(latest, other), shownDecisions(vm))
+            assertEquals(message, vm.state.value.dashboardError)
+        }
     }
 
     @Test
@@ -518,7 +586,7 @@ class BotParityViewModelTest {
             advanceUntilIdle()
             repo.writeFailure = failure?.let { ParityFailureException("owner_confirmation_required", it, httpStatus = 403) }
 
-            vm.confirmDecision("a")
+            vm.confirmDecision(shownDecisions(vm).single())
             advanceUntilIdle()
             slow.complete(Unit)
             advanceUntilIdle()
@@ -541,7 +609,7 @@ class BotParityViewModelTest {
         advanceUntilIdle()
         repo.writeFailure = ParityFailureException("owner_confirmation_required", "owner only", httpStatus = 403)
 
-        vm.confirmDecision("a")
+        vm.confirmDecision(shownDecisions(vm).single())
         advanceUntilIdle()
         slow.complete(Unit)
         advanceUntilIdle()
@@ -559,7 +627,7 @@ class BotParityViewModelTest {
         advanceUntilIdle()
         val write = CompletableDeferred<Unit>()
         repo.slowWrite = write
-        vm.confirmDecision("a")
+        vm.confirmDecision(shownDecisions(vm).single())
         advanceUntilIdle()
         val read = CompletableDeferred<Unit>()
         repo.slowRead = read
@@ -582,7 +650,7 @@ class BotParityViewModelTest {
         advanceUntilIdle()
         repo.loadFailure = IllegalArgumentException("offline")
 
-        vm.confirmDecision("a")
+        vm.confirmDecision(shownDecisions(vm).single())
         advanceUntilIdle()
 
         assertTrue(repo.writes.isEmpty())
@@ -599,7 +667,7 @@ class BotParityViewModelTest {
         vm.bind(hostA, "b1")
         advanceUntilIdle()
 
-        vm.confirmDecision("a")
+        vm.confirmDecision(shownDecisions(vm).single())
         advanceUntilIdle()
 
         assertEquals(1, repo.writes.size)
@@ -615,7 +683,7 @@ class BotParityViewModelTest {
         vm.bind(hostA.copy(scope = MobileScope.MOBILE_READONLY.wire), "b1")
         advanceUntilIdle()
 
-        vm.confirmDecision("a")
+        vm.confirmDecision(shownDecisions(vm).single())
         advanceUntilIdle()
 
         assertTrue(repo.writes.isEmpty())
