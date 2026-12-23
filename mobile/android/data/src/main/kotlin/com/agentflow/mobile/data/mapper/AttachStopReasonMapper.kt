@@ -37,12 +37,12 @@ object AttachStopReasonMapper {
     }
 
     private fun nextStep(code: String?): String = when (code) {
-        "no_scope" -> "컴퓨터에서 초기화하고 새로 시작해 주세요."
-        "unsupported" -> "컴퓨터에서 직접 이어 가거나 다른 프로바이더로 새로 시작해 주세요."
-        "needs_interactive_session" -> "컴퓨터에서 직접 이어 가거나 프로젝트의 실행 권한 설정을 확인해 주세요."
+        "no_scope" -> "컴퓨터에서 이 작업의 실행 범위를 초기화한 뒤 새로 시작해 주세요."
+        "unsupported" -> "컴퓨터에서 이 작업을 직접 이어 하거나, 다른 프로바이더로 새로 시작해 주세요."
+        "needs_interactive_session" -> "컴퓨터에서 이 작업을 직접 이어 하거나, 프로젝트 권한과 권한 상한 설정을 확인해 주세요."
         "provider_not_locked" -> "컴퓨터에서 이 프로바이더의 설치 상태와 잠금 목록을 확인해 주세요."
-        "backed_off" -> "컴퓨터가 잠시 뒤 다시 시도합니다. 계속되면 컴퓨터에서 확인해 주세요."
-        "stalled" -> "컴퓨터에서 작업 내용을 확인한 뒤 다시 연결해 주세요."
+        "backed_off" -> "기다리면 자동으로 다시 시도합니다. 계속되면 컴퓨터에서 이 작업을 확인해 주세요."
+        "stalled" -> "컴퓨터에서 이 작업을 확인한 뒤 '다시 붙이기'를 눌러 주세요."
         else -> "컴퓨터에서 이 작업의 상태를 확인해 주세요."
     }
 

@@ -40,7 +40,7 @@ class AttachStopReasonScreenTest {
 
     private val reason = AttachStopReason(
         summary = "비대화형 권한 방식이 없어 대화형 세션이 필요합니다.",
-        nextStep = "컴퓨터에서 직접 이어 가거나 프로젝트의 실행 권한 설정을 확인해 주세요.",
+        nextStep = "컴퓨터에서 이 작업을 직접 이어 하거나, 프로젝트 권한과 권한 상한 설정을 확인해 주세요.",
     )
     private val why = "멈춘 까닭: ${reason.summary}"
     private val next = "다음에 할 일: ${reason.nextStep}"
