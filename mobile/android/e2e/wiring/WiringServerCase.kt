@@ -14,6 +14,7 @@ import com.agentflow.mobile.data.repository.BotBrowserRepositoryImpl
 import com.agentflow.mobile.data.repository.BotParityRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
+import com.agentflow.mobile.data.repository.FileRestoreRepository
 import com.agentflow.mobile.data.repository.PersonalAssistRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
 import com.agentflow.mobile.data.repository.RoomOutbox
@@ -71,6 +72,7 @@ abstract class WiringServerCase {
         val browser = BotBrowserRepositoryImpl(hosts, api)
         val parity = SessionParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
         val personal = PersonalAssistRepositoryImpl(hosts, registry, expiry, NetworkModule.providePersonalAssistApi(retrofit))
+        val restores = FileRestoreRepository(hosts, registry, NetworkModule.provideFileRestoreApi(retrofit), expiry)
         val rooms = RoomRepositoryImpl(
             hosts,
             api,
