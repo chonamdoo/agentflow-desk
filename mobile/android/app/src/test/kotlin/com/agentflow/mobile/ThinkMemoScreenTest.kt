@@ -55,12 +55,14 @@ class ThinkMemoScreenTest {
     private class Notes : Workspace {
         var stored = ""
         var writing: CompletableDeferred<Unit>? = null
+        var refusal: String? = null
 
         private fun <T> unused(): Result<T> = Result.failure(IllegalStateException("unused"))
         override suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord> {
             val change = query as ProjectQuery.Note
             change.text?.let {
                 writing?.await()
+                refusal?.let { reason -> return Result.failure(IllegalStateException(reason)) }
                 if (stored != change.expected) return Result.failure(IllegalStateException("메모가 바뀌었습니다."))
                 stored = it
             }
@@ -315,6 +317,65 @@ class ThinkMemoScreenTest {
         startButton().assertIsNotEnabled()
         compose.onNodeWithTag("project-note-erase").assertIsNotEnabled()
         assertEquals("", notes.stored)
+    }
+
+    private fun showWithAnEarlierConversation(scope: MobileScope = MobileScope.MOBILE_STANDARD) {
+        recent = listOf(ThinkSessionRow("s2", "다음 분기 생각", System.currentTimeMillis()))
+        show(scope)
+    }
+
+    private fun pressEarlierConversation() {
+        compose.onNodeWithText("다음 분기 생각").performScrollTo().performClick()
+        compose.waitForIdle()
+    }
+
+    @Test
+    fun openingAnEarlierConversationSavesTheDraftFirstEvenOnAViewOnlyPhone() {
+        showWithAnEarlierConversation(MobileScope.MOBILE_READONLY)
+        write("저장 전 글")
+
+        pressEarlierConversation()
+
+        assertEquals("저장 전 글", notes.stored)
+        assertEquals(listOf("s2"), opened)
+        assertEquals(emptyList<String>(), starts.sent)
+    }
+
+    @Test
+    fun aDraftThatCannotBeSavedStaysWithTheReasonAndTheNextPressOpens() {
+        showWithAnEarlierConversation()
+        write("저장 전 글")
+        notes.refusal = "저장할 공간이 없습니다."
+
+        pressEarlierConversation()
+
+        assertEquals(emptyList<String>(), opened)
+        assertEquals("", notes.stored)
+        compose.onNodeWithText("저장 전 글").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("저장할 공간이 없습니다.").performScrollTo().assertIsDisplayed()
+
+        pressEarlierConversation()
+        assertEquals(listOf("s2"), opened)
+        openMemo()
+        compose.onNodeWithText("저장 전 글").performScrollTo().assertIsDisplayed()
+        assertEquals("", notes.stored)
+    }
+
+    @Test
+    fun openingAnEarlierConversationRightAfterErasingDoesNotSaveTheErasedWords() {
+        notes.stored = "저장한 글"
+        val editor = loadedEditor()
+        editor.edit("고친 글")
+        val writing = CompletableDeferred<Unit>()
+        notes.writing = writing
+        editor.erase()
+        editor.leave { opened += "s2" }
+        assertEquals(emptyList<String>(), opened)
+        writing.complete(Unit)
+
+        assertEquals(listOf("s2"), opened)
+        assertEquals("", notes.stored)
+        assertEquals("", editor.state.value.text)
     }
 
     @Test

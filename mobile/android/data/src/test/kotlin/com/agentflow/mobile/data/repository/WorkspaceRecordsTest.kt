@@ -8,6 +8,7 @@ import com.agentflow.mobile.domain.repository.CommandEvent
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import java.io.IOException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonObject
@@ -76,6 +77,29 @@ class WorkspaceRecordsTest {
             assertTrue(runCatching { notes.access(slot, text, "") {} }.exceptionOrNull() is IOException)
         }
         assertEquals("damaged", file.readText())
+    }
+
+    @Test
+    fun aViewOnlyPhoneWritesOnlyItsOwnMemoAndSendsNothing() = runBlocking {
+        MockWebServer().use { server ->
+            val viewer = host.copy(baseUrl = server.url("/").toString().trimEnd('/'), scope = "mobile:readonly")
+            hosts.activeProfile.value = viewer
+            val registry = ActiveHostRegistry().apply { update(viewer.baseUrl, null, viewer.id, viewer.pairedAtEpochMs) }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideWorkspaceApi(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            val workspace = WorkspaceRepository(hosts, registry, api, SessionExpiry()) { notes }
+
+            assertEquals(ProjectRecord.Note("x"), workspace.record(viewer, "p", ProjectQuery.Note("x", "")).getOrThrow())
+            assertEquals(ProjectRecord.Note(""), workspace.record(viewer, "p", ProjectQuery.Note("", "x")).getOrThrow())
+            listOf(
+                WorkspaceEdit.Pin("p", true),
+                WorkspaceEdit.Name("p", "새 이름"),
+                WorkspaceEdit.Vision("p", "목표"),
+                WorkspaceEdit.Rename("s", "새 제목"),
+                WorkspaceEdit.Archive("s", false),
+            ).forEach { change -> assertTrue(workspace.edit(viewer, change).isFailure) }
+            assertEquals(0, server.requestCount)
+        }
     }
 
     @Test
