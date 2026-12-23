@@ -885,6 +885,8 @@ export const enPages = {
   "authRetry.account": "Check the sign-in status of the account linked to this conversation.",
   "authRetry.expired": "Your {provider} sign-in expired",
   "authRetry.hint": "Sign in again to continue. Your draft will stay here.",
+  "authRetry.noLogin":
+    "{provider} has no sign-in command here. Check its own settings, then send your message again.",
   "authRetry.details": "Error details",
   "authRetry.login": "Sign in again",
   "authRetry.ready": "Signed in again",
