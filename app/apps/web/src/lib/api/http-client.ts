@@ -590,6 +590,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         "hold-global",
         "reconcile",
         "close",
+        "merge",
       ].includes(op);
       if (res.code !== 0 && !(res.code === 4 && reportsPartial)) {
         const detail = (res.stderr || res.stdout).trim();
