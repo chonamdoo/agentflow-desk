@@ -161,6 +161,14 @@ if [ -n "${{AFDESK_TOKEN:-}}" ] || [ -n "${{AFDESK_VAULT_KEY:-}}" ]; then
 fi
 echo "$@" >> "{}"
 case "$1 $2" in
+  "api repos/acme/demo/pulls/7")
+    printf '{{"changed_files":4,"head":{{"sha":"{sha}"}}}}\n'
+    exit 0
+    ;;
+  "api repos/acme/demo/pulls/7/files?per_page=100&page=1")
+    printf '[{{"filename":"src/lib.rs","status":"modified","additions":1,"deletions":1,"patch":"@@ -1 +1 @@\\n-old\\n+new"}},{{"filename":"new.txt","status":"added","additions":1,"deletions":0,"patch":"@@ -0,0 +1 @@\\n+hi"}},{{"filename":"moved.rs","previous_filename":"old.rs","status":"renamed","additions":0,"deletions":0}},{{"filename":"gone.txt","status":"removed","additions":0,"deletions":1,"patch":"@@ -1 +0,0 @@\\n-bye"}}]\n'
+    exit 0
+    ;;
   "api user")
     printf '{{"login":"octocat","name":"The Octocat","avatar_url":"https://avatars.githubusercontent.com/u/1","html_url":"https://github.com/octocat"}}\n'
     exit 0
@@ -461,6 +469,34 @@ exit 1
     assert_eq!(pr_view["mergeState"], "clean");
     assert_eq!(pr_view["files"][0]["path"], "src/lib.rs");
     assert_eq!(pr_view["linkedIssues"], json!([]));
+
+    let (st, diff) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/prs/{}:7/diff", proj.id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{diff}");
+    assert_eq!(diff["headSha"], LIVE_HEAD_SHA);
+    assert_eq!(diff["changedFiles"], 4);
+    assert_eq!(
+        diff["files"],
+        json!([
+            { "path": "src/lib.rs", "status": "modified", "additions": 1, "deletions": 1,
+              "patch": "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n" },
+            { "path": "new.txt", "status": "added", "additions": 1, "deletions": 0,
+              "patch": "diff --git a/new.txt b/new.txt\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+hi\n" },
+            { "path": "moved.rs", "previousPath": "old.rs", "status": "renamed", "additions": 0,
+              "deletions": 0, "patch": null },
+            { "path": "gone.txt", "status": "removed", "additions": 0, "deletions": 1,
+              "patch": "diff --git a/gone.txt b/gone.txt\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n" }
+        ])
+    );
+
+    let (st, missing) = http_req(port, token, Method::GET, "/api/prs/999/diff", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{missing}");
 
     let (st, canonical_pr_view) = http_req(
         port,
