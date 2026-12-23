@@ -6329,7 +6329,7 @@ mod tests {
     #[test]
     fn default_model_without_reported_cost_is_unpriced_and_zero_estimated() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        for (idx, provider) in ["claude", "codex", "agy", "gemini"].iter().enumerate() {
+        for (idx, provider) in ProviderId::ALL.iter().map(|p| p.id()).enumerate() {
             let details = resolve_turn_cost_details(
                 &TurnCostInput {
                     provider,
@@ -6353,7 +6353,7 @@ mod tests {
                 turn_id: format!("t-{idx}"),
                 thread_id: format!("th-{idx}"),
                 project_id: None,
-                provider: (*provider).to_string(),
+                provider: provider.to_string(),
                 account_id: None,
                 model: "default".to_string(),
                 role: "agent".to_string(),
@@ -6432,14 +6432,10 @@ mod tests {
     #[test]
     fn unpriced_default_and_unknown_model_turns_have_null_cost_and_count_once() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        let cases = [
-            ("claude", "default"),
-            ("codex", "default"),
-            ("agy", "default"),
-            ("codex", "mystery-model-9"),
-            ("claude", "mystery-model-9"),
-            ("agy", "mystery-model-9"),
-        ];
+        let cases: Vec<(&str, &str)> = ["default", "mystery-model-9"]
+            .into_iter()
+            .flat_map(|model| ProviderId::ALL.iter().map(move |p| (p.id(), model)))
+            .collect();
         for (idx, (provider, model)) in cases.iter().enumerate() {
             let sid = format!("s-unpriced-{idx}");
             let tid = format!("t-unpriced-{idx}");

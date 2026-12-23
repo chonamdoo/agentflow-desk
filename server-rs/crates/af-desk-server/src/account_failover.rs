@@ -7,7 +7,9 @@ use af_desk_db::{
     DbError, DeskDb, RateLimitWindowRecord, RateLimitWriteScope, RecordRateLimitWindowInput,
     SessionRecord,
 };
-use af_protocol::providers::{window_covers_model, window_model_scope};
+use af_protocol::providers::{
+    provider_window_model_scope, window_covers_model, window_model_scope,
+};
 use chrono::DateTime;
 use serde_json::{Map, Value, json};
 
@@ -236,8 +238,8 @@ pub fn clear_account_rate_limit(
     set_account_rate_limit(db, provider, account_id, auth_generation, None, false, None);
 }
 
-pub fn is_account_wide_window_id(window_id: &str) -> bool {
-    window_model_scope(window_id).is_none()
+pub fn is_account_wide_window_id(provider: &str, window_id: &str) -> bool {
+    provider_window_model_scope(provider, window_id).is_none()
 }
 
 fn is_limited_window_status(status: &str) -> bool {
@@ -254,7 +256,7 @@ pub fn classify_usage_limit_scope(
     rate_limits: &[(&str, &str)],
 ) -> RateLimitScope {
     if rate_limits.iter().any(|(win_id, status)| {
-        is_account_wide_window_id(win_id) && is_limited_window_status(status)
+        is_account_wide_window_id(provider, win_id) && is_limited_window_status(status)
     }) {
         return RateLimitScope::AccountWide;
     }
@@ -397,7 +399,7 @@ pub fn is_account_wide_rate_limited(
     now_ms: i64,
 ) -> bool {
     has_matching_limited_window(windows, provider, account_id, now_ms, |w| {
-        is_account_wide_window_id(&w.window_id)
+        is_account_wide_window_id(provider, &w.window_id)
     })
 }
 
@@ -422,7 +424,7 @@ fn active_model_limit_resets_at(
     now_ms: i64,
 ) -> Option<String> {
     active_limit_resets_at_filtered(windows, provider, account_id, now_ms, |w| {
-        is_account_wide_window_id(&w.window_id) || blocks(&w.window_id)
+        is_account_wide_window_id(provider, &w.window_id) || blocks(&w.window_id)
     })
 }
 
@@ -2279,20 +2281,31 @@ mod tests {
             .map(|p| p.id());
         for provider in ids.chain(["newcli"]) {
             assert_eq!(
+                classify(provider, "alpha-large", &["model:alpha-large"]),
+                per_model("model:alpha-large"),
+                "{provider}"
+            );
+            assert_eq!(
                 classify(provider, "alpha-large", &["model:alpha"]),
-                per_model("model:alpha"),
-                "{provider}"
-            );
-            assert_eq!(
-                classify(provider, "beta-large", &["model:alpha"]),
                 RateLimitScope::AccountWide,
                 "{provider}"
             );
             assert_eq!(
-                classify(provider, "alpha-large", &["model:alpha", "weekly"]),
+                classify(provider, "alpha-large", &["model:alpha-large", "weekly"]),
                 RateLimitScope::AccountWide,
                 "{provider}"
             );
+            if provider != "claude" {
+                assert!(
+                    is_account_wide_window_id(provider, "seven_day_haiku"),
+                    "{provider}"
+                );
+                assert_eq!(
+                    classify(provider, "alpha-large", &["model:alpha-large", "5h-opus"]),
+                    RateLimitScope::AccountWide,
+                    "{provider}"
+                );
+            }
         }
         for provider in af_protocol::providers::ProviderId::ALL {
             let registration = provider.registration();
@@ -2303,7 +2316,7 @@ mod tests {
             };
             for window in windows {
                 for id in window.window_ids {
-                    assert!(!is_account_wide_window_id(id), "{id}");
+                    assert!(!is_account_wide_window_id(registration.id, id), "{id}");
                     assert_eq!(
                         classify(registration.id, window.model_scope, &[id]),
                         per_model(id),
@@ -2320,6 +2333,6 @@ mod tests {
             classify("claude", "claude-opus-5-5", &["seven_day_haiku"]),
             RateLimitScope::AccountWide
         );
-        assert!(is_account_wide_window_id("seven_day_oauth_apps"));
+        assert!(is_account_wide_window_id("claude", "seven_day_oauth_apps"));
     }
 }

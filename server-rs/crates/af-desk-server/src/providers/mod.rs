@@ -2992,7 +2992,10 @@ pub(crate) mod tests {
             }
             for window in ["weekly", "5h", "weekly-opus", "weekly-sonnet"] {
                 if descriptor.limit_scope.model_scope(window).is_some() {
-                    assert!(!crate::account_failover::is_account_wide_window_id(window));
+                    assert!(!crate::account_failover::is_account_wide_window_id(
+                        provider.id(),
+                        window
+                    ));
                 }
             }
             for model in ["gemini-4-neon", "claude-opus-4-6", "never-seen"] {

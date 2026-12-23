@@ -1508,6 +1508,7 @@ mod tests {
         ));
         assert!(is_model_scoped_window_id("seven_day_opus"));
         assert!(is_model_scoped_window_id("SEVEN_DAY_SONNET"));
+        assert!(is_model_scoped_window_id("seven_day_haiku"));
         assert!(is_model_scoped_window_id("model:foo"));
         assert!(!is_model_scoped_window_id("weekly"));
     }

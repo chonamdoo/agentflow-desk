@@ -340,18 +340,36 @@ pub fn window_model_scope(window_id: &str) -> Option<&str> {
     })
 }
 
-/// Returns `true` when a limit on `window_id` blocks `model` on this provider.
-pub fn window_covers_model(provider: &str, window_id: &str, model: &str) -> bool {
-    let scope = explicit_model_window(window_id).or_else(|| {
+/// Returns the model this provider limits `window_id` to, or `None` when it blocks the whole account.
+pub fn provider_window_model_scope<'a>(provider: &str, window_id: &'a str) -> Option<&'a str> {
+    explicit_model_window(window_id).or_else(|| {
         ProviderId::resolve(provider)?
             .registration()
             .limit_scope
             .model_scope(window_id)
-    });
-    scope.is_some_and(|scope| {
-        model
-            .to_ascii_lowercase()
-            .contains(&scope.to_ascii_lowercase())
+    })
+}
+
+fn is_model_family_keyword(scope: &str) -> bool {
+    ProviderId::ALL.iter().any(|provider| {
+        let LimitScope::AccountAndModel(windows) = provider.registration().limit_scope else {
+            return false;
+        };
+        windows
+            .iter()
+            .any(|window| window.model_scope.eq_ignore_ascii_case(scope))
+    })
+}
+
+/// Returns `true` when a limit on `window_id` blocks `model` on this provider.
+pub fn window_covers_model(provider: &str, window_id: &str, model: &str) -> bool {
+    let model = model.trim();
+    provider_window_model_scope(provider, window_id).is_some_and(|scope| {
+        model.eq_ignore_ascii_case(scope)
+            || (is_model_family_keyword(scope)
+                && model
+                    .to_ascii_lowercase()
+                    .contains(&scope.to_ascii_lowercase()))
     })
 }
 
@@ -737,7 +755,23 @@ mod tests {
         assert_eq!(window_model_scope("model:"), None);
         assert_eq!(window_model_scope("seven_day_oauth_apps"), None);
         assert_eq!(window_model_scope("한도"), None);
-        assert!(window_covers_model("newcli", "model:Alpha", "alpha-large"));
+        assert!(window_covers_model("newcli", "model:Alpha", "alpha"));
+        assert!(!window_covers_model("newcli", "model:alpha", "alpha-large"));
+        assert!(!window_covers_model("codex", "model:gpt-5", "gpt-5.4-mini"));
+        assert!(window_covers_model(
+            "newcli",
+            "model:opus",
+            "claude-opus-5-5"
+        ));
+        assert_eq!(provider_window_model_scope("newcli", "5h-opus"), None);
+        assert_eq!(
+            provider_window_model_scope("codex", "seven_day_haiku"),
+            None
+        );
+        assert_eq!(
+            provider_window_model_scope("claude", "seven_day_haiku"),
+            Some("haiku")
+        );
         assert_eq!(usage_token_overlap("newcli"), UsageTokenOverlap::NONE);
         assert!(usage_token_overlap("gemini").reasoning_outside_output);
     }
