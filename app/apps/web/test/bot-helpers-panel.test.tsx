@@ -56,7 +56,12 @@ async function openPanel(
   {
     extra = [],
     disabled = [],
-  }: { extra?: readonly { id: string; authState?: string }[]; disabled?: string[] } = {},
+    providers,
+  }: {
+    extra?: readonly { id: string; authState?: string }[];
+    disabled?: string[];
+    providers?: Snapshot["providers"];
+  } = {},
 ) {
   const base = createMockClient();
   const snapshot = await base.getSnapshot();
@@ -66,10 +71,11 @@ async function openPanel(
       ...snapshot.settings,
       providers: { ...snapshot.settings.providers, disabled },
     },
-    providers: [
+    providers: providers ?? [
       { id: "alpha", capabilities: { autoFallback: true } },
       { id: "beta", capabilities: { autoFallback: true } },
       { id: "gamma", capabilities: { autoFallback: false } },
+      { id: "acme" },
     ],
   };
   const account = (id: string, providerKind: string, on: boolean) => ({
@@ -233,6 +239,28 @@ describe("bot helpers", () => {
       .map((item) => item.textContent);
   };
 
+  it("warns about no provider while the server's provider list is empty", async () => {
+    serveBot({ ...SAVED, subAgents: [{ harness: "unrunnable", accountId: "u1" }] });
+    await openPanel([true, true], false, {
+      extra: [keyed("u1", { providerKind: "unrunnable", defaultModel: "u-1" })],
+      providers: [],
+    });
+    const list = await screen.findByTestId("bot-helpers-list");
+    expect(within(list).queryByText(/cannot be checked here|off or removed/)).toBeNull();
+    expect((await optionNames()).some((name) => name?.startsWith("Studio"))).toBe(true);
+  });
+
+  it("does not offer a provider the server cannot run, and says it cannot check the saved helper", async () => {
+    serveBot({ ...SAVED, subAgents: [{ harness: "unrunnable", accountId: "u1" }] });
+    await openPanel([true, true], false, {
+      extra: [keyed("u1", { providerKind: "unrunnable", defaultModel: "u-1" })],
+    });
+    const list = await screen.findByTestId("bot-helpers-list");
+    expect(within(list).getAllByText(/cannot be checked here/)).toHaveLength(1);
+    expect(within(list).queryByText(/off or removed/)).toBeNull();
+    expect((await optionNames()).filter((name) => name?.startsWith("Studio"))).toEqual([]);
+  });
+
   it.each([
     ["an API key", "api_key"],
     ["no login", "local_none"],
@@ -276,10 +304,14 @@ describe("bot helpers", () => {
   });
 
   it.each([
-    ["whose key is gone", { authState: "missing_key" }],
-    ["that is off", { enabled: false }],
-    ["that only answers through a direct API", { providerKind: "openai-responses" }],
-  ])("does not offer an account %s", async (_, over) => {
+    ["whose key is gone", { authState: "missing_key" }, /off or removed/],
+    ["that is off", { enabled: false }, /off or removed/],
+    [
+      "that only answers through a direct API",
+      { providerKind: "openai-responses" },
+      /cannot be checked here/,
+    ],
+  ])("does not offer an account %s", async (_, over, note) => {
     const account = keyed("one", over);
     serveBot(
       { ...SAVED, subAgents: [{ harness: account.providerKind, accountId: "one", model: "m" }] },
@@ -288,7 +320,7 @@ describe("bot helpers", () => {
       NO_MODELS,
     );
     await openPanel([true, true], false, { extra: [account] });
-    expect(await screen.findByText(/off or removed/)).toBeTruthy();
+    expect(await screen.findByText(note)).toBeTruthy();
     expect(await optionNames()).toEqual([]);
   });
 

@@ -3,7 +3,6 @@ import type {
   ProviderAccountWithStatus,
   SnapshotProviderDescriptor,
 } from "@codeden/contracts";
-import { isDirectApiHarness } from "@codeden/contracts/bots";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import { useState } from "react";
@@ -43,29 +42,30 @@ function canonicalId(descriptors: readonly SnapshotProviderDescriptor[], provide
   return descriptorOf(descriptors, provider)?.id ?? provider;
 }
 
-function isLive({ account, status }: ProviderAccountWithStatus) {
-  return (
-    account.enabled &&
-    account.archivedAt === null &&
-    status.authState !== "missing_key" &&
-    !isDirectApiHarness(account.providerKind)
-  );
+function runnable(descriptors: readonly SnapshotProviderDescriptor[], provider: string) {
+  return descriptors.length === 0 || descriptorOf(descriptors, provider) !== undefined;
 }
 
-function hasLiveAccount(
+function isLive({ account, status }: ProviderAccountWithStatus) {
+  return account.enabled && account.archivedAt === null && status.authState !== "missing_key";
+}
+
+function accountState(
   spec: HelperSpec,
   accounts: readonly ProviderAccountWithStatus[],
   descriptors: readonly SnapshotProviderDescriptor[],
   disabled: readonly string[],
-) {
+): "live" | "gone" | "unverified" {
   const provider = canonicalId(descriptors, spec.harness);
-  if (disabled.includes(provider)) return false;
+  if (disabled.includes(provider)) return "gone";
   const own = accounts.filter(
     ({ account }) => canonicalId(descriptors, account.providerKind) === provider,
   );
-  return spec.accountId
+  const live = spec.accountId
     ? own.some((entry) => entry.account.id === spec.accountId && isLive(entry))
     : own.length === 0 || own.some(isLive);
+  if (!live) return "gone";
+  return runnable(descriptors, provider) ? "live" : "unverified";
 }
 
 function modelsByAccount(
@@ -84,7 +84,12 @@ function modelsByAccount(
   const added = accounts.flatMap((entry) => {
     const { account } = entry;
     const provider = providerOf(account.providerKind);
-    if (account.authMode === "subscription_cli" || !isLive(entry) || disabled.includes(provider))
+    if (
+      account.authMode === "subscription_cli" ||
+      !isLive(entry) ||
+      disabled.includes(provider) ||
+      !runnable(descriptors, provider)
+    )
       return [];
     const known = models
       .filter((option) => providerOf(option.provider) === provider)
@@ -182,16 +187,17 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
   const { config, corrupt } = helpers.data;
   const slots = config.subAgents.map((spec, at) => ({ id: `helper-${at}`, at, spec }));
   const registered = accounts.data.accounts;
-  const noteOf = (spec: HelperSpec) =>
-    [
+  const stateNote = { live: null, gone: "accountGone", unverified: "providerUnverified" } as const;
+  const noteOf = (spec: HelperSpec) => {
+    const note = stateNote[accountState(spec, registered, descriptors, disabled)];
+    return [
       registered.find(({ account }) => account.id === spec.accountId)?.account.label,
       spec.role,
-      hasLiveAccount(spec, registered, descriptors, disabled)
-        ? null
-        : t("bots.helpers.accountGone"),
+      note ? t(`bots.helpers.${note}`) : null,
     ]
       .filter(Boolean)
       .join(" · ");
+  };
   const arrange = (models: readonly BrowserDecisionModel[]) =>
     modelsByAccount(
       models,
@@ -369,7 +375,8 @@ function AutoNote({
     (entry) => isLive(entry) && splits(entry.account.providerKind),
   ).length;
   const chosen = config.subAgents.filter(
-    (spec) => splits(spec.harness) && hasLiveAccount(spec, accounts, descriptors, disabled),
+    (spec) =>
+      splits(spec.harness) && accountState(spec, accounts, descriptors, disabled) === "live",
   ).length;
   return (
     <p data-testid="bot-helpers-auto-note" className="text-muted-foreground">
