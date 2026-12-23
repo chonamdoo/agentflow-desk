@@ -1,5 +1,9 @@
+server-rs/crates/af-desk-server/tests/af_attach_loop_e2e.rs 예정: 대기 서버 묶음(server-e)이 자기 실행 파일을 --exact 로 다시 부르게 함
+server-rs/crates/af-desk-server/tests/af_op_permissions_e2e.rs 예정: 대기 서버 묶음(server-b·server-cd·server-e)이 자기 실행 파일을 --exact 로 다시 부르게 함
 server-rs/crates/af-desk-server/tests/agent_config_unified_api.rs 자기 실행 파일을 --exact 로 다시 부름
 server-rs/crates/af-desk-server/tests/agy_pm_sandbox_e2e.rs 자기 실행 파일을 --exact 로 다시 부름
+server-rs/crates/af-desk-server/tests/bot_dashboard_n01_e2e.rs 예정: 대기 서버 묶음(server-cd·server-e)이 더하는 하위 파일이 crate:: 경로로 자기 항목을 부름
+server-rs/crates/af-desk-server/tests/combo_e2e_matrix.rs 예정: 대기 서버 묶음(server-cd·server-e)이 더하는 하위 파일이 crate:: 경로로 자기 항목을 부름
 server-rs/crates/af-desk-server/tests/derived_sessions_e2e.rs 자기 실행 파일을 --exact 로 다시 부름
 server-rs/crates/af-desk-server/tests/git_dir_isolation.rs 자기 실행 파일을 --exact 로 다시 부름
 server-rs/crates/af-desk-server/tests/lsp_manager_ls2_e2e.rs 자기 실행 파일을 --exact 로 다시 부름

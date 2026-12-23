@@ -279,6 +279,21 @@ fn stale_binary_list_lines_are_findings() {
 }
 
 #[test]
+fn a_planned_self_exec_line_is_kept_until_the_file_is_merged() {
+    let planned = TempRepo::new();
+    planned.server("tests/solo.rs", PLAIN);
+    planned.write(
+        SERVER_TEST_BINARIES_LIST,
+        &format!("{CRATE}/tests/gated.rs feature\n{CRATE}/tests/solo.rs 예정: exact\n"),
+    );
+    assert_eq!(planned.findings().len(), 0);
+
+    planned.append(SUITE, "#[path = \"../solo.rs\"]\nmod solo;\n");
+    let finding = planned.only_finding();
+    assert!(finding.message.contains("이미"), "{}", finding.message);
+}
+
+#[test]
 fn a_merged_file_or_helper_that_executes_itself_again_is_a_finding() {
     let merged = TempRepo::new();
     merged.server("tests/alpha.rs", SELF_EXEC);

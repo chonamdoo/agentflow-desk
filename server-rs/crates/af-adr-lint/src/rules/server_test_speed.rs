@@ -30,6 +30,7 @@ const SUITE: &str = "server-rs/crates/af-desk-server/tests/suite/all.rs";
 const RUNNER: &str = "tools/server-tests.sh";
 const SELF_EXEC_FLAG: &str = "\"--exact\"";
 const SELF_EXEC_REASON: &str = "자기 실행 파일을 --exact 로 다시 부름";
+const SELF_EXEC_PLANNED: &str = "예정:";
 
 fn violation(path: &str, line: usize, message: String) -> Violation {
     Violation {
@@ -258,6 +259,16 @@ fn self_exec_line(repo_root: &Path, path: &str) -> Option<usize> {
     Some(index + 1)
 }
 
+fn planned_self_exec(repo_root: &Path) -> BTreeSet<String> {
+    fs::read_to_string(repo_root.join(SERVER_TEST_BINARIES_LIST))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(_, reason)| reason.starts_with(SELF_EXEC_PLANNED))
+        .map(|(path, _)| path.to_string())
+        .collect()
+}
+
 fn check_test_binaries(repo_root: &Path, violations: &mut Vec<Violation>) {
     let list = SERVER_TEST_BINARIES_LIST;
     let Some(listed) = read_list(repo_root, list, violations) else {
@@ -298,14 +309,17 @@ fn check_test_binaries(repo_root: &Path, violations: &mut Vec<Violation>) {
         violations.push(violation(path, self_exec.unwrap_or(1), message));
     }
 
+    let planned = planned_self_exec(repo_root);
     for (path, line) in &listed {
         let why = match targets.get(path) {
             None => "이 시험 파일이 없습니다".to_string(),
             Some(_) if merged.contains_key(path) => format!("이미 `{SUITE}`에 합쳐져 있습니다"),
-            Some(false) if self_exec_line(repo_root, path).is_none() => format!(
-                "따로 둘 이유(--exact 재호출, required-features)가 없습니다. {}\n그리고 목록 줄을 지웁니다",
-                merge_advice(path, &suite)
-            ),
+            Some(false) if !planned.contains(path) && self_exec_line(repo_root, path).is_none() => {
+                format!(
+                    "따로 둘 이유(--exact 재호출, required-features)가 없습니다. {}\n그리고 목록 줄을 지웁니다",
+                    merge_advice(path, &suite)
+                )
+            }
             Some(_) => continue,
         };
         violations.push(violation(
