@@ -268,8 +268,10 @@ public struct SchedulesView: View {
 
     private func upcomingRow(_ item: ScheduleUpcomingItem, palette: AgentFlowPalette) -> some View {
         let isRunning = item.isRunning
-        let formattedDate = Date(timeIntervalSince1970: Double(item.scheduledAtMs) / 1000.0)
-            .formatted(date: .abbreviated, time: .shortened)
+        let formattedDate = UserFacingCopy.formatDateTimeKo(
+            Date(timeIntervalSince1970: Double(item.scheduledAtMs) / 1000.0),
+            dateStyle: .abbreviated
+        )
         let timeStr = isRunning ? "\(item.botName) · 실행 중" : "\(item.botName) · \(formattedDate)"
         return HStack(spacing: AgentFlowSpace.u3) {
             VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
@@ -407,7 +409,7 @@ public struct SchedulesView: View {
                             .foregroundStyle(palette.fg3)
                     }
                     if let nextRun = routine.nextRunDate {
-                        Text("다음 실행: \(nextRun.formatted(date: .abbreviated, time: .shortened))")
+                        Text("다음 실행: \(UserFacingCopy.formatDateTimeKo(nextRun, dateStyle: .abbreviated))")
                             .font(AgentFlowFont.monoXxs)
                             .foregroundStyle(palette.fg3)
                     }
@@ -472,7 +474,7 @@ public struct SchedulesView: View {
             errorMessage = nil
         } catch {
             guard !Task.isCancelled, requested.loadKey == calendarWindow.loadKey else { return }
-            errorMessage = error.localizedDescription
+            errorMessage = UserFacingCopy.errorMessageKo(error)
         }
     }
 
@@ -490,7 +492,7 @@ public struct SchedulesView: View {
             }
             errorMessage = nil
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = UserFacingCopy.errorMessageKo(error)
         }
     }
 
@@ -530,7 +532,7 @@ public struct SchedulesView: View {
             errorMessage = nil
             await reload()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = UserFacingCopy.errorMessageKo(error)
         }
     }
 
@@ -544,7 +546,7 @@ public struct SchedulesView: View {
             errorMessage = nil
             await reload()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = UserFacingCopy.errorMessageKo(error)
         }
     }
 
@@ -558,7 +560,7 @@ public struct SchedulesView: View {
             errorMessage = nil
             await reload()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = UserFacingCopy.errorMessageKo(error)
         }
     }
 
@@ -587,7 +589,7 @@ public struct SchedulesView: View {
             errorMessage = nil
             await reload()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = UserFacingCopy.errorMessageKo(error)
         }
     }
 }
@@ -762,7 +764,7 @@ public struct RoutineEditorSheetView: View {
                             do {
                                 try await onSave(selectedBotId, spec)
                             } catch {
-                                saveError = error.localizedDescription
+                                saveError = UserFacingCopy.errorMessageKo(error)
                             }
                         }
                     }

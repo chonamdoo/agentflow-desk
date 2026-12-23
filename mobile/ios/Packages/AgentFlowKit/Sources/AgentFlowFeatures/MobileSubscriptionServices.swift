@@ -210,10 +210,10 @@ private struct SubscriptionRail: View {
                 LabeledContent("한도 기준", value: periodLabel)
             }
             if let reset = service.reset, reset > now {
-                LabeledContent("초기화", value: reset.formatted(date: .abbreviated, time: .shortened))
+                LabeledContent("초기화", value: UserFacingCopy.formatDateTimeKo(reset, dateStyle: .abbreviated))
             }
             if let observed = service.observed {
-                LabeledContent("확인 시각", value: observed.formatted(date: .abbreviated, time: .shortened))
+                LabeledContent("확인 시각", value: UserFacingCopy.formatDateTimeKo(observed, dateStyle: .abbreviated))
             }
         }
     }

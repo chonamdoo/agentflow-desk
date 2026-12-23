@@ -68,6 +68,29 @@ public struct ProjectSessionView: View {
     @State private var workItemsRefreshToken: UInt64 = 0
     @State private var showRecallSearch = false
     @State private var isVerifyingQuotes = false
+    @State private var choosingMaterial = false
+
+    private var sessionProjectId: String? {
+        projectId ?? (store.state.session ?? cachedSession)?.projectId
+    }
+
+    private var materialAccess: ComposerMaterialAccess? {
+        guard let projectsStore, let connectionStore, sessionProjectId?.isEmpty == false else { return nil }
+        return ComposerMaterialAccess(
+            projects: projectsStore,
+            connection: connectionStore.state,
+            estopActive: estopActive,
+            onAttach: { store.send(.attachMaterial($0)) }
+        )
+    }
+
+    private var openMaterialPicker: (() -> Void)? {
+        guard canCompose, materialAccess?.canAttach == true else { return nil }
+        return {
+            composerFocused = false
+            choosingMaterial = true
+        }
+    }
 
     private var openedSession: ProjectSessionSummary? {
         (store.state.sessionId == sessionId ? store.state.session : nil) ?? cachedSession
@@ -107,7 +130,7 @@ public struct ProjectSessionView: View {
                             CardStateBadge(state: linkedCardState)
                         }
                         if let provider = session?.provider {
-                            KindTag(provider)
+                            KindTag(ComposerModelFormatters.providerDisplayName(provider))
                         }
                         if let model = session?.model {
                             KindTag(model)
@@ -177,7 +200,7 @@ public struct ProjectSessionView: View {
                     ProgressView()
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, AgentFlowSpace.u6)
-                } else if state.messages.isEmpty && state.errorMessage == nil {
+                } else if state.messages.isEmpty && state.userQuestions.isEmpty && state.errorMessage == nil {
                     EmptyStateCard(
                         title: "아직 대화 내용이 없습니다",
                         detail: isArchived
@@ -188,9 +211,15 @@ public struct ProjectSessionView: View {
 
                 let choiceSession = state.session ?? cachedSession
                 let choiceTurnInFlight = state.isTurnInFlight || (state.session == nil && cachedSession?.isActiveTurn == true)
-                let disconnected = connectionStore.map { $0.state.activeProfile == nil || $0.state.requiresRepair } ?? false
+                let connectionOffline = connectionStore.map {
+                    $0.state.activeProfile == nil
+                        || $0.state.requiresRepair
+                        || ($0.state.health == nil && !$0.state.isCheckingHealth && $0.state.errorMessage != nil)
+                } ?? false
+                let disconnected = connectionOffline || state.isOffline
                 let choiceBlocked = disconnected || sessionScope == nil || choiceSession?.isArchived == true || choiceTurnInFlight || state.isSending || state.isAwaitingReply
                 let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
+                questionCards(after: nil, state: state, isConnected: !disconnected)
                 ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
                     let isLatest = offset == lastAssistantOffset && !state.messages[(offset + 1)...].contains { $0.role == .user }
                     messageCard(
@@ -198,6 +227,7 @@ public struct ProjectSessionView: View {
                         palette: palette,
                         canChoose: isLatest && canCompose && !choiceBlocked
                     )
+                    questionCards(after: message.id, state: state, isConnected: !disconnected)
                 }
 
                 let isTurnInFlight = state.isTurnInFlight
@@ -223,9 +253,11 @@ public struct ProjectSessionView: View {
                         let start = state.turnStartedAt ?? fallbackStart ?? context.date
                         let secs = max(0, Int(context.date.timeIntervalSince(start)))
                         let elapsed = secs < 60 ? "\(secs)초" : "\(secs / 60)분 \(secs % 60)초"
-                        let baseLabel = state.liveProgressLabel?.isEmpty == false
-                            ? state.liveProgressLabel!
-                            : "응답을 생성하고 있습니다…"
+                        let baseLabel = state.userQuestions.contains(where: state.acceptsQuestionInput)
+                            ? "답을 기다리고 있습니다…"
+                            : state.liveProgressLabel?.isEmpty == false
+                                ? state.liveProgressLabel!
+                                : "응답을 생성하고 있습니다…"
                         HStack(spacing: AgentFlowSpace.u2) {
                             ProgressView()
                             Text(secs > 0 ? "\(baseLabel) · \(elapsed)" : baseLabel)
@@ -388,6 +420,24 @@ public struct ProjectSessionView: View {
         }
     }
 
+    private func questionCards(after messageId: String?, state: ProjectSessionState, isConnected: Bool) -> some View {
+        ForEach(state.userQuestions.filter { $0.precedingMessageId == messageId }) { item in
+            SessionQuestionCard(
+                item: item,
+                draft: state.questionDrafts[item.requestId] ?? SessionQuestionDraft(),
+                phase: state.questionPhases[item.requestId],
+                blockedReason: SessionQuestionCard.blockedReason(
+                    sessionScope: sessionScope,
+                    isConnected: isConnected,
+                    estopActive: estopActive,
+                    hostMode: hostMode,
+                    isArchived: state.session?.isArchived == true
+                ),
+                send: { store.send($0) }
+            )
+        }
+    }
+
     @ViewBuilder
     private func messageCard(_ message: ProjectSessionMessage, palette: AgentFlowPalette, canChoose: Bool) -> some View {
         if message.role == .user {
@@ -503,7 +553,7 @@ public struct ProjectSessionView: View {
                     AttachedMaterialBar(
                         material: attachedMaterial,
                         refusal: state.materialSendRefusal,
-                        onRefreshMaterial: nil,
+                        onRefreshMaterial: openMaterialPicker,
                         onSwitchTarget: nil,
                         onUnlink: { store.send(.clearAttachedMaterial) }
                     )
@@ -541,6 +591,8 @@ public struct ProjectSessionView: View {
                     onStop: (canCompose && !state.isInterrupting) ? { store.send(.interruptSession) } : nil,
                     isFocused: $composerFocused,
                     directoryTarget: .session(sessionId),
+                    quickActions: ComposerMaterialAccess.quickActions(for: materialAccess, canCompose: canCompose),
+                    onQuickAction: { _ in openMaterialPicker?() },
                     onRecallQuote: canOpenRecallSearch ? { showRecallSearch = true } : nil,
                     attachments: Binding(
                         get: { store.state.attachments },
@@ -570,7 +622,7 @@ public struct ProjectSessionView: View {
                             return
                         }
                         let activeClient = recallClient ?? connectionStore?.state.workspace?.conversationRecallClient()
-                        let resolvedProjectId = projectId ?? (state.session ?? cachedSession)?.projectId
+                        let resolvedProjectId = sessionProjectId
                         let isConnected = (hostId != nil) && (connectionStore?.state.requiresRepair != true)
                         let requiresRepair = connectionStore?.state.requiresRepair ?? false
                         let quotesToVerify = state.attachedQuotes
@@ -605,6 +657,11 @@ public struct ProjectSessionView: View {
                             }
                         }
                     }
+                )
+                .composerMaterialPicker(
+                    isPresented: $choosingMaterial,
+                    access: materialAccess,
+                    projectId: sessionProjectId
                 )
             }
         }
@@ -651,7 +708,7 @@ public struct SessionProgressObservationCard: View {
                             .accessibilityIdentifier("session-reported-todo-progress")
                         }
                     }
-                    Text("에이전트가 보고한 계획 목록이며 실제 하위 작업 수명·run.done 판정과 별개입니다.")
+                    Text("에이전트가 보고한 계획 목록이며 실제 하위 작업 진행이나 서버의 완료 판정과는 별개입니다.")
                         .font(AgentFlowFont.xxxs)
                         .foregroundStyle(palette.fg3)
                         .fixedSize(horizontal: false, vertical: true)

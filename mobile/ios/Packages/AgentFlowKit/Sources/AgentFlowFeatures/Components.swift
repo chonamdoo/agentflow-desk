@@ -100,6 +100,7 @@ struct NavRowLabel: View {
                 .foregroundStyle(palette.fg4)
         }
         .padding(.horizontal, AgentFlowSpace.u3)
+        .padding(.vertical, AgentFlowSpace.u2)
         .frame(minHeight: 52)
         .contentShape(Rectangle())
     }

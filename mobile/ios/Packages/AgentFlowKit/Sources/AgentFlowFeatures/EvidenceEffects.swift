@@ -4,9 +4,13 @@ import Foundation
 @MainActor
 func makeEvidenceStore(
     repository: any EvidenceRepository,
+    currentHost: (@MainActor () -> String?)? = nil,
+    message: @escaping @MainActor (Error) -> String = { $0.localizedDescription },
     pullRequests: @escaping @MainActor () -> [RunPullRequest]
 ) -> EvidenceStore {
-    EvidenceStore(initialState: EvidenceState(), reducer: EvidenceReducer()) { effect, dispatch in
+    EvidenceStore(initialState: EvidenceState(), reducer: EvidenceReducer()) { effect, send in
+        let dispatch: @MainActor (EvidenceIntent) -> Void
+        if let currentHost { dispatch = HostScope(currentHost).limit(send) } else { dispatch = send }
         Task {
             switch effect {
             case .fetchEvidence(let project, let run, let state, let title, let generation, let delaySeconds):
@@ -17,7 +21,7 @@ func makeEvidenceStore(
                     )
                     dispatch(.loaded(evidence, generation: generation))
                 } catch {
-                    dispatch(.loadFailed(error.localizedDescription, generation: generation))
+                    dispatch(.loadFailed(message(error), generation: generation))
                 }
             case .runAction(let project, let run, let action, let answer):
                 do {
@@ -25,7 +29,7 @@ func makeEvidenceStore(
                     dispatch(.performed(run: run, result))
                 } catch {
                     dispatch(.performFailed(
-                        run: run, message: error.localizedDescription, awaitsChange: RunActionGate.awaitsChange(after: error)
+                        run: run, message: message(error), awaitsChange: RunActionGate.awaitsChange(after: error)
                     ))
                 }
             }
