@@ -1229,7 +1229,9 @@ public final class AppStores {
                             homeMessageId: input.homeMessageId,
                             requestId: input.requestId ?? UUID().uuidString,
                             whenBusy: input.whenBusy,
-                            materialRef: input.materialRef
+                            materialRef: input.materialRef,
+                            attachments: input.attachments,
+                            account: input.account
                         )
                         let result = try await projectRepo.sendHomeProjectRequest(requestInput)
                         let resolvedName: String = switch result {

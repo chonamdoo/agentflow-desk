@@ -10,7 +10,7 @@ final class HomeShellUiTests: XCTestCase {
     func testProjectTitleFollowsProjectSelectionAndLostAccessWithoutDroppingDraft() {
         let reducer = OrchestratorReducer()
         let home = OrchestratorState()
-        XCTAssertEqual(HomeStartCopy.projectTitle(home), "프로젝트 선택")
+        XCTAssertEqual(HomeStartCopy.projectTitle(home), "전체 프로젝트")
         for name in ["atlas-web", "atlas-api", String(repeating: "긴 프로젝트 이름 ", count: 12) + "서울"] {
             let pick = OrchestratorIntent.selectProjectTarget(id: "p", name: name)
             let selected = reducer.reduce(state: home, intent: pick).state

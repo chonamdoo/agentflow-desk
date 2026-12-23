@@ -73,7 +73,7 @@ final class AppUpdateAndComposerTests: XCTestCase {
             let items = HomeComposerStateHelper.quickActions(isConnected: connected)
             let primary = items.filter(\.isComposerShortcut)
             let secondary = items.filter { !$0.isComposerShortcut }
-            XCTAssertEqual(primary.map(\.id), connected ? ["home-tool-bots"] : ["pair-device"])
+            XCTAssertEqual(primary.map(\.id), connected ? ["home-tool-bots", "home-tool-choose-project"] : ["pair-device"])
             XCTAssertEqual((primary + secondary).map(\.id).sorted(), items.map(\.id).sorted())
             XCTAssertTrue(secondary.contains { $0.destination == .openProjects })
         }

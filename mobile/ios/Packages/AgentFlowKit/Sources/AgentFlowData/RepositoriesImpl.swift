@@ -2159,7 +2159,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 요청을 보낼 수 없습니다.")
         }
-        guard !input.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard !input.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !input.attachments.isEmpty else {
             throw DomainError.invalidInput("메시지를 입력하세요.")
         }
         let targetProjectId = input.targetProjectId?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2168,6 +2168,17 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         let cleanProjectName = (projectName?.isEmpty == false) ? projectName : nil
         guard cleanTargetProjectId != nil || cleanProjectName != nil else {
             throw DomainError.invalidInput("대상 프로젝트를 선택하세요.")
+        }
+        if let cleanTargetProjectId, !input.attachments.isEmpty || input.account != nil {
+            let session = try await openProjectPM(cleanTargetProjectId, account: input.account, profile: profile, token: token)
+            _ = try await sendSessionMessage(
+                sessionId: session.id,
+                text: input.content,
+                model: nil,
+                attachments: input.attachments,
+                materialRef: input.materialRef
+            )
+            return .delivered(bindingId: "", homeMessageId: "", projectId: cleanTargetProjectId, sessionId: session.id)
         }
         let dto: HomeProjectRequestResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
@@ -2185,6 +2196,29 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             bearerToken: token
         )
         return try Self.decodeHomeProjectRequestResult(dto)
+    }
+
+    private struct OpenProjectPMBody: Encodable, Sendable {
+        let provider: String?
+        let accountId: String?
+    }
+
+    private func openProjectPM(
+        _ projectId: String,
+        account: NewChatAccount?,
+        profile: RemoteHostProfile,
+        token: String
+    ) async throws -> ProjectSessionSummary {
+        let response: OrchestratorSessionResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/orchestration/projects/\(try encodedSegment(projectId, field: "projectId"))/pm",
+            body: OpenProjectPMBody(provider: account?.provider, accountId: account?.accountId),
+            bearerToken: token
+        )
+        guard let session = response.session, session.projectId == projectId, session.role == "pm" else {
+            throw DomainError.invalidInput("열린 대화가 고른 프로젝트와 달라요. 새로고침한 뒤 다시 보내 주세요.")
+        }
+        return DtoMapper.mapProjectSession(session)
     }
 
     public func confirmHomeProjectRequest(
