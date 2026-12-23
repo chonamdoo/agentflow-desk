@@ -414,6 +414,8 @@ public struct RootView: View {
             estopActive: stores.halt.state.estop.active,
             unreadCount: stores.notifications.state.unreadCount,
             notifications: stores.notifications.state.items,
+            approvals: stores.inbox.state.approvals,
+            onRefreshRequests: { stores.reloadConversationRequests() },
             onOpen: open,
             onOpenSession: { session, project in
                 router.push(
