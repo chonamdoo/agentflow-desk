@@ -9240,6 +9240,7 @@ impl DeskApp {
             }
             BackendMsg::HeartbeatAck => {
                 if !self.surface_state.connection.connected {
+                    self.server_error = None;
                     self.sync_factory_stop(cx);
                     self.factory_stop
                         .update(cx, |control, cx| control.refresh(cx));
@@ -9288,6 +9289,9 @@ impl DeskApp {
                             &self.backend,
                         );
                         let was_disconnected = !self.surface_state.connection.connected;
+                        if was_disconnected {
+                            self.server_error = None;
+                        }
                         self.surface_state.on_heartbeat_ok(clock_now());
                         self.sync_factory_stop(cx);
                         self.factory_stop
@@ -17725,7 +17729,7 @@ impl DeskApp {
     }
 
     fn reconnecting(&self) -> bool {
-        self.server_error.is_some() || !self.surface_state.connection.connected
+        !self.surface_state.connection.connected
     }
 
     fn can_interrupt_open_session(&self, cx: &App) -> bool {
