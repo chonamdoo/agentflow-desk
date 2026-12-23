@@ -371,6 +371,9 @@ pub fn personal_error_label_ko(code: &str) -> &'static str {
         "invalid_input" => "별칭은 제어 문자를 제외하고 40자까지 쓸 수 있습니다.",
         "invalid_oauth_input" => "로그인 설정을 확인하세요.",
         "personal_read_denied" => "이 대화의 작업 허용을 확인하세요.",
+        "protected_storage_unavailable" => {
+            "열쇠 보관함에 저장하거나 읽지 못했어요. 보관함이 잠겼으면 풀고 다시 시도해 주세요."
+        }
         "revocation_unconfirmed" => "해제 결과를 확인할 수 없습니다. 목록을 다시 확인하세요.",
         "source_unavailable" => "서비스에 연결하지 못했습니다. 잠시 뒤 다시 시도하세요.",
         _ => "상태를 확인하지 못했습니다. 새로고침 후 다시 시도하세요.",
@@ -830,6 +833,32 @@ impl DeskClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shown_for(code: &str) -> &'static str {
+        let refused = DeskError::HttpStatus {
+            status: 503,
+            message: format!(
+                r#"{{"error":{{"code":"{code}","message":"Personal account request failed"}}}}"#
+            ),
+        };
+        personal_error_label_ko(&personal_error_reason(&refused))
+    }
+
+    #[test]
+    fn a_storage_refusal_says_why_and_what_to_do() {
+        assert_eq!(
+            shown_for("protected_storage_unavailable"),
+            "열쇠 보관함에 저장하거나 읽지 못했어요. 보관함이 잠겼으면 풀고 다시 시도해 주세요."
+        );
+    }
+
+    #[test]
+    fn a_refusal_the_app_does_not_know_keeps_the_general_message() {
+        assert_eq!(
+            shown_for("a_code_from_a_newer_server"),
+            "상태를 확인하지 못했습니다. 새로고침 후 다시 시도하세요."
+        );
+    }
 
     #[test]
     fn alias_validation_matches_server_rules() {
