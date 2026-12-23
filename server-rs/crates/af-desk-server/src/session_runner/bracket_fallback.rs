@@ -46,7 +46,10 @@ fn reads_clean_without_openers(text: &str) -> bool {
     let without_openers = text
         .replace(['{', '['], "(")
         .replace("(REDACTED sha256:", MARKER_OPENING);
-    RedactedText::redact(&without_openers).as_str() == without_openers
+    let quotes_apart = without_openers.replace('"', "\n");
+    [without_openers.as_str(), quotes_apart.as_str()]
+        .into_iter()
+        .all(|view| RedactedText::redact(view).as_str() == view)
 }
 
 fn nests_too_deep(text: &str) -> bool {
