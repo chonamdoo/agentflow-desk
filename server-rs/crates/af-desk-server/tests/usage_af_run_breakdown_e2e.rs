@@ -995,6 +995,62 @@ async fn a_usage_report_names_each_project_by_its_registered_id() {
 }
 
 #[tokio::test]
+async fn each_day_of_one_project_is_the_same_by_its_registered_and_its_stored_id() {
+    let fx = TwoProjects::start("report-days", "pub-alpha").await;
+    let db = fx.state.db.as_ref().expect("db");
+    db.with_conn(|conn| {
+        for (session_id, project_id, day, input_tokens) in [
+            ("s-alpha", "stored-alpha", "2026-12-12", 500),
+            ("s-bravo", "stored-bravo", "2026-12-11", 900),
+            ("s-bravo", "stored-bravo", "2026-12-12", 900),
+        ] {
+            insert_usage_turn(
+                conn,
+                &TurnSeed {
+                    session_id,
+                    turn_id: day,
+                    project_id,
+                    provider: "never-seen-provider",
+                    model: "local-model",
+                    input_tokens,
+                    output_tokens: 0,
+                    ts: &format!("{day}T10:00:00Z"),
+                },
+            );
+        }
+        Ok(())
+    })
+    .expect("seed days");
+    let expected = [
+        ("2026-12-10".to_string(), ALPHA_TOKENS),
+        ("2026-12-12".to_string(), 500),
+    ];
+    for token in [TEST_TOKEN, PHONES[0].0, PHONES[1].0] {
+        for project in ["pub-alpha", "stored-alpha"] {
+            let path =
+                format!("/api/usage/report?from=2026-12-01&to=2026-12-14&projectId={project}");
+            let (status, raw) = send_as(fx.port, token, Method::GET, &path, None).await;
+            assert_eq!(status, StatusCode::OK, "{token} {project}: {raw}");
+            let report: Value = serde_json::from_str(&raw).expect("parse report");
+            let mut days: Vec<(String, i64)> = report["byDay"]
+                .as_array()
+                .expect("byDay")
+                .iter()
+                .map(|day| {
+                    (
+                        day["key"].as_str().expect("key").to_string(),
+                        day["totals"]["totalTokens"].as_i64().expect("totalTokens"),
+                    )
+                })
+                .collect();
+            days.sort();
+            assert_eq!(days, expected, "{token} {project}: {raw}");
+        }
+    }
+    fx.stop();
+}
+
+#[tokio::test]
 async fn an_ambiguous_registration_keeps_the_whole_report_and_refuses_one_project() {
     let fx = TwoProjects::start("ambiguous", "stored-bravo").await;
     let report = fx.report(TEST_TOKEN, "").await;
