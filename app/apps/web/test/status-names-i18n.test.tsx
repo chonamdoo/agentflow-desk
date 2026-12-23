@@ -10,12 +10,13 @@ import {
 import { act, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { RUN_STATUS, SKIP_REASON } from "@/components/automations/meta";
+import { ChecksBadge } from "@/components/github/github-bits";
 import { NowNext } from "@/components/project/now-next";
 import { SubagentCard } from "@/components/thread/cards/subagent-card";
 import { TimelineRowView } from "@/components/thread/timeline-row";
 import { AfRunBreakdownCard } from "@/components/usage/af-run-breakdown";
 import { mockBreakdown } from "@/components/usage/mock-data";
-import { CHECK_STATES } from "@/lib/github-checks";
+import { CHECK_STATES, summaryLabel } from "@/lib/github-checks";
 import { MESSAGES } from "@/lib/i18n";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
@@ -109,8 +110,36 @@ describe("status names on a Korean screen", () => {
       const card = await screen.findByTestId("now-card");
       expect(within(card).getByText("task:1")).toBeTruthy();
       expect(card.textContent?.replace("task:1", "")).not.toMatch(ENGLISH);
+      expect(card.textContent).not.toContain("`");
     },
   );
+
+  it("sums up a pull request's checks in Korean", () => {
+    const check = (name: string, status: string, conclusion: string | null) => ({
+      name,
+      status,
+      conclusion,
+      url: null,
+    });
+    const mixed = {
+      state: "failure" as const,
+      total: 4,
+      passed: 1,
+      failed: 1,
+      pending: 2,
+      checks: [
+        check("a", "completed", "success"),
+        check("b", "completed", "failure"),
+        check("c", "in_progress", null),
+        check("d", "queued", null),
+      ],
+    };
+    const { container } = renderWithClient(<ChecksBadge checks={mixed} withCount={false} />);
+    const text = "검사 4개 중 1개 통과, 1개 실패, 1개 실행 중, 1개 대기 중";
+    expect(container.querySelector("[data-checks]")?.getAttribute("title")).toBe(text);
+    expect(screen.getByRole("img", { name: text })).toBeTruthy();
+    expect(summaryLabel({ ...mixed, state: "none", total: 0, checks: [] })).toBe("검사 없음");
+  });
 
   it.each([
     ["live", "실행 중"],
