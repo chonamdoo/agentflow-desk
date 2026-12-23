@@ -372,6 +372,7 @@ public final class PersonalDeviceStore {
         let token = gate.begin()
         overviewSeq &+= 1
         let mySeq = overviewSeq
+        let presenceAtStart = presenceSeq
         activeOverviewCount += 1
         isLoading = true
         errorBanner = nil
@@ -387,8 +388,7 @@ public final class PersonalDeviceStore {
             guard gate.isCurrent(token), overviewSeq == mySeq else { return }
             capabilities = payload.capabilities
             connections = payload.connections
-            pendingQueries = answerable(payload.pendingQueries)
-            endedQueries = []
+            if presenceSeq == presenceAtStart { showOpenQueries(payload.pendingQueries) }
             actions = payload.actions
             webHandoffStatus = payload.webHandoffStatus
             deviceId = payload.deviceId
@@ -442,17 +442,34 @@ public final class PersonalDeviceStore {
     public func followPendingQueries(
         pause: @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(3)) }
     ) async {
-        while !Task.isCancelled, isReceivingQueries {
-            if presenceSentAt.map({ now().timeIntervalSince($0) >= 30 }) ?? true, presenceChanges == 0 {
-                let renewal = Task { await self.renewPresence() }
-                presenceRenewal = renewal
-                await renewal.value
-                presenceRenewal = nil
+        while !Task.isCancelled, isPresenceOnline, boundary.isStandardVerified, scenePhase != .background {
+            if isReceivingQueries, presenceSentAt.map({ now().timeIntervalSince($0) >= 30 }) ?? true, presenceChanges == 0 {
+                await renewPresenceOnce()
             }
-            guard !Task.isCancelled, isReceivingQueries else { return }
-            await readPendingQueries()
+            guard !Task.isCancelled, isPresenceOnline else { return }
+            if isReceivingQueries { await readPendingQueries() }
             do { try await pause() } catch { return }
         }
+    }
+
+    func expirePendingQueries() async {
+        while !Task.isCancelled, !pendingQueries.isEmpty {
+            if !isSubmittingQuery { showOpenQueries(pendingQueries) }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+        }
+    }
+
+    private func renewPresenceOnce() async {
+        if let running = presenceRenewal {
+            await running.value
+            return
+        }
+        let renewal = Task {
+            await self.renewPresence()
+            self.presenceRenewal = nil
+        }
+        presenceRenewal = renewal
+        await renewal.value
     }
 
     private func renewPresence() async {
@@ -475,12 +492,14 @@ public final class PersonalDeviceStore {
     private func readPendingQueries() async {
         let token = gate.begin()
         let mySeq = overviewSeq
+        let presenceAtStart = presenceSeq
         do {
             let requests = try await runTracked { [client] in try await client.fetchPendingQueries().requests }
-            guard gate.isCurrent(token), overviewSeq == mySeq, !isSubmittingQuery else { return }
+            guard gate.isCurrent(token), overviewSeq == mySeq, presenceSeq == presenceAtStart,
+                  isPresenceOnline, !isSubmittingQuery else { return }
             showOpenQueries(requests)
         } catch {
-            guard gate.isCurrent(token), overviewSeq == mySeq else { return }
+            guard gate.isCurrent(token), overviewSeq == mySeq, presenceSeq == presenceAtStart else { return }
             stopReceivingIfRefused(error)
             if !isSubmittingQuery { showOpenQueries(pendingQueries) }
         }
@@ -505,12 +524,13 @@ public final class PersonalDeviceStore {
     private func showOpenQueries(_ requests: [PersonalDevicePendingRequest]) {
         let open = answerable(requests)
         let openIds = Set(open.map(\.requestId))
+        let shownIds = Set(pendingQueries.map(\.requestId))
         let ended = pendingQueries.filter { !openIds.contains($0.requestId) }
         let endedIds = Set(ended.map(\.requestId))
         if open != pendingQueries { pendingQueries = open }
         if !ended.isEmpty {
             endedQueries = ended
-        } else if !open.isEmpty, !endedQueries.isEmpty {
+        } else if !endedQueries.isEmpty, open.contains(where: { !shownIds.contains($0.requestId) }) {
             endedQueries = []
         }
         if let preview = activeConsentPreview, endedIds.contains(preview.request.requestId) { activeConsentPreview = nil }
