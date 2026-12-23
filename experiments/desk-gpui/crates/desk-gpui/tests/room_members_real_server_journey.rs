@@ -1,4 +1,8 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,16 +18,134 @@ use crate::backend::{BackendController, ConnectionMode};
 use crate::bench::BenchTracker;
 use crate::cli::Args;
 use crate::icons::DeskAssets;
-use crate::scenarios::session_question_answer_real_server_journey::{
-    HOST_TOKEN, Journey, draw_window, http_json, make_temp_dir, seed_settings,
-    start_isolated_server, wait_for,
-};
 use crate::{DeskApp, build_app_keybindings, platform_titlebar_options};
 
+const HOST_TOKEN: &str = "room-members-journey-token-0123456789abcdef";
 const WAIT: Duration = Duration::from_secs(20);
 
-fn ok(base_url: &str, method: &str, path: &str, body: Value) -> Value {
-    let (status, reply) = http_json(base_url, method, path, HOST_TOKEN, Some(&body));
+struct Journey {
+    root: PathBuf,
+    server: Mutex<Option<Child>>,
+}
+
+impl Journey {
+    fn start() -> (Arc<Self>, String) {
+        let root = std::env::temp_dir().join(format!("af-room-members-{}", std::process::id()));
+        for folder in ["data", "lock", "bin", "state"] {
+            std::fs::create_dir_all(root.join(folder)).expect("create the test folders");
+        }
+        let claude = root.join("bin/claude");
+        std::fs::write(&claude, "#!/bin/sh\necho '2.1.300 (Claude Code)'\n").expect("write claude");
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod claude");
+        std::fs::write(
+            root.join("data/settings.json"),
+            json!({"setupCompleted": true, "setup": {"completed": true}}).to_string(),
+        )
+        .expect("write settings.json");
+        let mut child = Command::new(crate::test_server_bin::af_desk_server_bin())
+            .args(["--host", "127.0.0.1", "--port", "0", "--data-dir"])
+            .arg(root.join("data"))
+            .arg("--lock-home")
+            .arg(root.join("lock"))
+            .arg("--migrations-dir")
+            .arg(crate::test_server_bin::migrations_dir())
+            .env("AFDESK_TOKEN", HOST_TOKEN)
+            .env("AFDESK_HOME", root.join("data"))
+            .env("AF_DESK_HOME", root.join("data"))
+            .env("HOME", root.join("lock"))
+            .env_remove("AF_BIN")
+            .env_remove("AGY_HOME")
+            .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+            .env("AFDESK_TEST_DISCOVERY_BIN_CLAUDE", &claude)
+            .env("AFDESK_TEST_DISCOVERY_BIN_CODEX", root.join("absent"))
+            .env("AFDESK_TEST_DISCOVERY_BIN_AGY", root.join("absent"))
+            .env("AGENT_FLOW_STATE_ROOT", root.join("state"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn af-desk-server");
+        let mut lines = BufReader::new(child.stdout.take().expect("server stdout"));
+        let journey = Arc::new(Self {
+            root,
+            server: Mutex::new(Some(child)),
+        });
+        let mut line = String::new();
+        lines.read_line(&mut line).expect("read the ready line");
+        let ready: Value = serde_json::from_str(line.trim()).expect("ready line");
+        assert_eq!(ready["ready"], json!(true), "{ready}");
+        std::thread::spawn(move || std::io::copy(&mut lines, &mut std::io::sink()));
+        (journey, format!("127.0.0.1:{}", ready["port"]))
+    }
+
+    fn cleanup(&self) {
+        let server = self.server.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(mut child) = server {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Drop for Journey {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+fn http_json(address: &str, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
+    let payload = body.map(Value::to_string).unwrap_or_default();
+    let mut stream = TcpStream::connect(address).expect("connect to the server");
+    stream
+        .set_read_timeout(Some(WAIT))
+        .expect("set the timeout");
+    write!(
+        stream,
+        "{method} {path} HTTP/1.0\r\nHost: {address}\r\nAuthorization: Bearer {HOST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    )
+    .expect("send the request");
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).expect("read the reply");
+    let (head, body) = reply.split_once("\r\n\r\n").expect("split the reply");
+    let status = head.split_whitespace().nth(1).expect("status");
+    (
+        status.parse().expect("status number"),
+        serde_json::from_str(body).unwrap_or(Value::Null),
+    )
+}
+
+async fn wait_for(
+    cx: &mut AsyncApp,
+    label: &str,
+    timeout: Duration,
+    mut done: impl FnMut(&mut AsyncApp) -> Result<bool, String>,
+) -> Result<(), String> {
+    let started = Instant::now();
+    while !done(cx)? {
+        if started.elapsed() >= timeout {
+            return Err(format!("timed out waiting for {label}"));
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+    Ok(())
+}
+
+fn draw_window(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> {
+    window
+        .update(cx, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear();
+        })
+        .map_err(|err| format!("draw window: {err}"))
+}
+
+fn ok(address: &str, method: &str, path: &str, body: Value) -> Value {
+    let (status, reply) = http_json(address, method, path, Some(&body));
     assert!(
         matches!(status, 200 | 201),
         "{method} {path}: {status} {reply}"
@@ -32,13 +154,13 @@ fn ok(base_url: &str, method: &str, path: &str, body: Value) -> Value {
 }
 
 struct Room {
-    base_url: String,
+    address: String,
     id: String,
     bots: [String; 3],
 }
 
 impl Room {
-    fn create(base_url: String) -> Self {
+    fn create(address: String) -> Self {
         let bots = [
             ("first", "claude"),
             ("second", "a-new-provider"),
@@ -49,7 +171,7 @@ impl Room {
                 "slug": slug, "displayName": slug, "kind": "specialist", "role": "review",
                 "autonomyLevel": 1, "agentHarness": provider,
             });
-            let reply = ok(&base_url, "POST", "/api/bots", body);
+            let reply = ok(&address, "POST", "/api/bots", body);
             let bot = reply.get("bot").unwrap_or(&reply);
             bot["botId"].as_str().expect("botId").to_string()
         });
@@ -57,28 +179,26 @@ impl Room {
             "name": "봄밤 모임", "mode": "pipeline",
             "coordinatorBotId": bots[0], "memberBotIds": bots,
         });
-        let reply = ok(&base_url, "POST", "/api/rooms", body);
+        let reply = ok(&address, "POST", "/api/rooms", body);
         let room = reply.get("room").unwrap_or(&reply);
         let id = room["roomId"].as_str().expect("roomId").to_string();
-        Self { base_url, id, bots }
+        Self { address, id, bots }
     }
 
     fn change(&self, body: Value) -> (u16, Value) {
         http_json(
-            &self.base_url,
+            &self.address,
             "PATCH",
             &format!("/api/rooms/{}", self.id),
-            HOST_TOKEN,
             Some(&body),
         )
     }
 
     fn saved(&self) -> (Vec<String>, String) {
         let (status, reply) = http_json(
-            &self.base_url,
+            &self.address,
             "GET",
             &format!("/api/rooms/{}", self.id),
-            HOST_TOKEN,
             None,
         );
         assert_eq!(status, 200, "{reply}");
@@ -169,18 +289,90 @@ fn same<T: PartialEq + std::fmt::Debug>(label: &str, left: T, right: T) -> Resul
     }
 }
 
+fn ids(members: &[&str]) -> Vec<String> {
+    members.iter().map(ToString::to_string).collect()
+}
+
+async fn reorder(editor: &mut Editor<'_>, room: &Room, known: &RoomSummary) -> Result<(), String> {
+    let [first, second, third] = room.bots.each_ref().map(String::as_str);
+    editor.save(known, &[third, first, second])?;
+    same(
+        "the save",
+        editor.settled("reorder").await?,
+        (None, String::new()),
+    )?;
+    same(
+        "the saved group",
+        room.saved(),
+        (ids(&[third, first, second]), first.to_string()),
+    )
+}
+
+async fn remove_first(
+    editor: &mut Editor<'_>,
+    room: &Room,
+    known: &RoomSummary,
+) -> Result<(), String> {
+    let [_, second, third] = room.bots.each_ref().map(String::as_str);
+    editor.save(known, &[second, third])?;
+    same(
+        "the save",
+        editor.settled("remove the first bot").await?,
+        (None, String::new()),
+    )?;
+    same(
+        "the saved group",
+        room.saved(),
+        (ids(&[second, third]), second.to_string()),
+    )
+}
+
+async fn refused_save(
+    editor: &mut Editor<'_>,
+    room: &Room,
+    known: &RoomSummary,
+) -> Result<(), String> {
+    let [_, second, third] = room.bots.each_ref().map(String::as_str);
+    let mut before = known.clone();
+    before.coordinator_bot_id = Some(second.to_string());
+    let (status, reply) =
+        room.change(json!({"memberBotIds": [second, third], "coordinatorBotId": third}));
+    same("another client moves the lead", status, 200).map_err(|err| format!("{err} {reply}"))?;
+    editor.save(&before, &[second])?;
+    let (chosen, reason) = editor.settled("refused save").await?;
+    same("the chosen list", chosen, Some(ids(&[second])))?;
+    same(
+        "the reason",
+        reason.as_str(),
+        "그룹을 이끄는 봇이 그사이 바뀌었어요. 다시 저장해 주세요.",
+    )?;
+    same(
+        "the group after a refusal",
+        room.saved(),
+        (ids(&[second, third]), third.to_string()),
+    )?;
+    let after = editor.room_with_coordinator(&room.id, third).await?;
+    editor.save(&after, &[second])?;
+    same(
+        "saving again",
+        editor.settled("save again").await?,
+        (None, String::new()),
+    )?;
+    same(
+        "the group after saving again",
+        room.saved(),
+        (ids(&[second]), second.to_string()),
+    )
+}
+
 async fn run_journey(editor: &mut Editor<'_>, room: &Room) -> Result<(), String> {
     let [first, second, third] = room.bots.each_ref().map(String::as_str);
-    let ids = |members: &[&str]| members.iter().map(ToString::to_string).collect::<Vec<_>>();
-
     let (status, reply) = room.change(json!({"memberBotIds": [second, third]}));
     same(
         "a roster without its coordinator",
         (status, reply["error"]["code"].as_str()),
         (400, Some("room_coordinator_not_member")),
     )?;
-    println!("room_members: server refuses a roster without its coordinator PASSED");
-
     let known = editor.room_with_coordinator(&room.id, first).await?;
     let id = room.id.clone();
     editor
@@ -190,69 +382,35 @@ async fn run_journey(editor: &mut Editor<'_>, room: &Room) -> Result<(), String>
                 .update(cx, |pane, cx| pane.select_room(Some(id), cx));
         })
         .map_err(|err| err.to_string())?;
-    editor.save(&known, &[third, first, second])?;
-    same(
-        "reorder",
-        editor.settled("reorder").await?,
-        (None, String::new()),
-    )?;
-    same(
-        "reorder keeps the coordinator",
-        room.saved(),
-        (ids(&[third, first, second]), first.to_string()),
-    )?;
-    println!("room_members: reorder keeps the coordinator PASSED");
-
-    editor.save(&known, &[second, third])?;
-    same(
-        "remove the first bot",
-        editor.settled("remove the first bot").await?,
-        (None, String::new()),
-    )?;
-    same(
-        "the next bot leads",
-        room.saved(),
-        (ids(&[second, third]), second.to_string()),
-    )?;
-    println!("room_members: removing the first bot PASSED");
-
-    let before = editor.room_with_coordinator(&room.id, second).await?;
-    let (status, reply) = room.change(json!({"coordinatorBotId": third}));
-    same("another client moves the lead", status, 200).map_err(|err| format!("{err} {reply}"))?;
-    editor.save(&before, &[second])?;
-    let (chosen, reason) = editor.settled("refused save").await?;
-    same("the chosen list stays", chosen, Some(ids(&[second])))?;
-    same(
-        "the reason",
-        reason.as_str(),
-        "그룹을 이끄는 봇이 그사이 바뀌었어요. 다시 저장해 주세요.",
-    )?;
-    same(
-        "nothing was saved",
-        room.saved(),
-        (ids(&[second, third]), third.to_string()),
-    )?;
-    let after = editor.room_with_coordinator(&room.id, third).await?;
-    editor.save(&after, &[second])?;
-    same(
-        "save again",
-        editor.settled("save again").await?,
-        (None, String::new()),
-    )?;
-    same(
-        "the second save",
-        room.saved(),
-        (ids(&[second]), second.to_string()),
-    )?;
-    println!("room_members: refused save keeps the list and can be saved again PASSED");
-    Ok(())
+    let outcomes = [
+        (
+            "the leading bot after a new order",
+            reorder(editor, room, &known).await,
+        ),
+        (
+            "removing the first bot of a group",
+            remove_first(editor, room, &known).await,
+        ),
+        (
+            "the chosen bots after a refused save",
+            refused_save(editor, room, &known).await,
+        ),
+    ];
+    let mut lost = 0;
+    for (what, outcome) in outcomes {
+        match outcome {
+            Ok(()) => println!("KEPT {what}"),
+            Err(reason) => {
+                println!("LOST {what}\n  {reason}");
+                lost += 1;
+            }
+        }
+    }
+    same("lost", lost, 0)
 }
 
 pub fn run() {
-    let journey = Arc::new(Journey {
-        root: make_temp_dir("af-room-members-journey"),
-        server: Mutex::new(None),
-    });
+    let (journey, address) = Journey::start();
     let panic_journey = Arc::clone(&journey);
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -261,14 +419,8 @@ pub fn run() {
         std::process::exit(1);
     }));
 
-    let claude = journey.root.join("bin/claude");
-    std::fs::create_dir_all(journey.root.join("bin")).expect("mkdir bin");
-    std::fs::write(&claude, "#!/bin/sh\necho '2.1.300 (Claude Code)'\n").expect("write claude");
-    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod claude");
-    seed_settings(&journey.root.join("data"), &claude);
-    let base_url = start_isolated_server(&journey, HOST_TOKEN);
-    let room = Room::create(base_url.clone());
+    let base_url = format!("http://{address}");
+    let room = Room::create(address);
 
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
