@@ -7,3 +7,7 @@ final-status-level = "slow"
 
 [profile.default.junit]
 path = "junit.xml"
+
+[[profile.default.overrides]]
+filter = 'binary_id(=af-arch-lint::rust_module_graph_adapter) | binary_id(=af-arch-lint::secret_prefix_ssot_matrix) | binary_id(=af-journey-runner::journey_l1_core)'
+priority = 100
