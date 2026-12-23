@@ -212,9 +212,9 @@ final class SearchJumpTests: XCTestCase {
         desk.server.reply(window, snapshot(latest(), hasMore: true))
         desk.server.reply("POST /api/sessions/s/messages", #"{"status":"sent"}"#)
         let workspace = desk.repository.workspace(for: desk.profile)
-        let store = AppStores.makeProjectSessionStore(projectRepo: desk.repository) {
+        let store = AppStores.makeProjectSessionStore(projectRepo: desk.repository, fetchDetail: {
             try await workspace.sessionWindow(sessionId: $0, itemId: "m-112").detail
-        }
+        })
         store.send(.open(sessionId: "s", projectName: "소식지", cachedSession: nil))
         await waitForScreen("대화") { store.state.messages.count == 20 }
         let answered = (103...120).map { item("m-\($0)", $0) }
