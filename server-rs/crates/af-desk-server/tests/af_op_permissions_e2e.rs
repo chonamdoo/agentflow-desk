@@ -21,6 +21,8 @@ const FORWARD_HOST: &str = "127.0.0.1:54327";
 const FORWARD_ORIGIN: &str = "http://127.0.0.1:54327";
 const RUN_ID: &str = "019a1b2c-3d4e-7f80-9123-456789abcdef";
 const OTHER_RUN_ID: &str = "019a1b2c-3d4e-7f80-9123-456789abcdf0";
+const APPROVAL_RUN_ID: &str = "019a1b2c-3d4e-7f80-9123-456789abcdf2";
+const OTHER_APPROVAL_RUN_ID: &str = "019a1b2c-3d4e-7f80-9123-456789abcdf3";
 const UNKNOWN_RUN_ID: &str = "019a1b2c-3d4e-7f80-9123-456789abcdf1";
 const REQUEST_ID: &str = "5b3c1d2e-8f9a-4b0c-9d1e-2f3a4b5c6d7e";
 const HOST_ID: &str = "11111111-1111-4111-8111-111111111111";
@@ -84,13 +86,37 @@ impl Harness {
             assert!(init.success());
         }
         symlink(&repo_b, repo_a.join("link-to-b")).expect("symlink to repo b");
-        let runs = |run: &str| json!([{ "run": run, "desired": "done", "card_state": "DONE" }]);
+        let work = |run: &str, waiting: &str| {
+            json!({
+                "cards": [{
+                    "key": "card-approval",
+                    "origin": "card:card-approval",
+                    "title": "approval",
+                    "run": waiting,
+                    "card_state": "NEEDS_YOU",
+                }],
+                "runs": [
+                    { "run": run, "desired": "done", "card_state": "DONE" },
+                    {
+                        "run": waiting,
+                        "desired": "live",
+                        "card_state": "NEEDS_YOU",
+                        "actions": [{
+                            "op": "approve",
+                            "label": "approve",
+                            "approval_id": "tok",
+                            "argv": ["continue", "--run", waiting, "--approve", "tok"],
+                        }],
+                    },
+                ],
+            })
+        };
         let board = json!({
             "schema": "af-board/1",
             "state_root": root.join("state"),
             "projects": [
-                { "id": "proj-a", "path": repo_a, "board": { "cards": [], "runs": runs(RUN_ID) } },
-                { "id": "proj-b", "path": repo_b, "board": { "cards": [], "runs": runs(OTHER_RUN_ID) } },
+                { "id": "proj-a", "path": repo_a, "board": work(RUN_ID, APPROVAL_RUN_ID) },
+                { "id": "proj-b", "path": repo_b, "board": work(OTHER_RUN_ID, OTHER_APPROVAL_RUN_ID) },
                 { "id": "proj-c", "path": repo_c, "board": { "cards": [], "runs": [] } },
             ]
         });
@@ -261,6 +287,19 @@ impl Harness {
         )
     }
 
+    async fn approval(&self, caller: &Caller, project: &str) -> Value {
+        let (status, inbox) = self.send(caller, Method::GET, "/api/inbox", None).await;
+        assert_eq!(status, StatusCode::OK, "{inbox}");
+        let id = format!("af:{project}:card-approval:approval:0");
+        let items = inbox.as_array().expect("inbox items");
+        let item = items
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap_or_else(|| panic!("{id} missing: {inbox}"));
+        assert_eq!(item["resolution"]["af"]["endpoint"], "/api/af/act");
+        item["resolution"]["af"]["body"].clone()
+    }
+
     async fn ssh_owner(&self) -> Caller {
         let (status, issued) = self
             .send(
@@ -400,18 +439,16 @@ fn project_requests(project: &Value) -> Vec<(&'static str, Value)> {
 }
 
 fn owner_only_requests() -> Vec<(&'static str, Value)> {
-    vec![
-        (
-            "act",
-            json!({ "project": "proj-a", "run": RUN_ID, "op": "approve", "action_key": "k" }),
-        ),
-        ("future-op", json!({ "project": "proj-a", "run": RUN_ID })),
-    ]
+    vec![("future-op", json!({ "project": "proj-a", "run": RUN_ID }))]
 }
 
 fn every_request() -> Vec<(&'static str, Value)> {
     let mut requests = project_requests(&json!("proj-a"));
     requests.push(("hold-global", json!({ "mode": "clear" })));
+    requests.push((
+        "act",
+        json!({ "project": "proj-a", "run": RUN_ID, "op": "approve", "action_key": "k" }),
+    ));
     requests.extend(owner_only_requests());
     requests
 }
@@ -673,6 +710,67 @@ async fn unrestricted_phones_keep_folder_targets() {
 }
 
 #[tokio::test]
+async fn phones_answer_approvals_in_allowed_projects() {
+    for name in ["owner", "phone", "restricted phone"] {
+        let h = Harness::start("act").await;
+        let caller = match name {
+            "owner" => owner(),
+            "phone" => h.phone("mobile:standard", None).await,
+            _ => h.phone("mobile:standard", Some(json!(["proj-a"]))).await,
+        };
+        let body = h.approval(&caller, "proj-a").await;
+        let (status, response) = h.af(&caller, "act", body).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {response}");
+        assert_eq!(
+            h.calls(),
+            vec![h.call(
+                true,
+                &h.repo_a,
+                &["continue", "--run", APPROVAL_RUN_ID, "--approve", "tok"]
+            )],
+            "{name}"
+        );
+        h.stop().await;
+    }
+
+    let h = Harness::start("act-refused").await;
+    let allowed = h.approval(&owner(), "proj-a").await;
+    let other = h.approval(&owner(), "proj-b").await;
+    let restricted = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;
+    let mut other_run = allowed.clone();
+    other_run["run"] = json!(OTHER_APPROVAL_RUN_ID);
+    let mut alias = other.clone();
+    alias["project"] = json!(h.alias_b);
+    let mut path = other.clone();
+    path["project"] = json!(h.repo_b);
+    let mut unnamed = other.clone();
+    unnamed["project"] = Value::Null;
+    for body in [other, other_run, alias, path, unnamed] {
+        let response = h.af(&restricted, "act", body.clone()).await;
+        assert_refused(
+            &body.to_string(),
+            &response,
+            StatusCode::FORBIDDEN,
+            "project_forbidden",
+        );
+    }
+    let readonly = h.phone("mobile:readonly", None).await;
+    let (status, response) = h.af(&readonly, "act", allowed.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
+    let mut stale = allowed;
+    stale["action_key"] = json!("stale");
+    let response = h.af(&restricted, "act", stale).await;
+    assert_refused(
+        "stale",
+        &response,
+        StatusCode::CONFLICT,
+        "action_unavailable",
+    );
+    assert_eq!(h.calls(), Vec::<String>::new());
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn phones_cannot_run_owner_only_or_newly_added_af_ops() {
     let h = Harness::start("owner-only").await;
     for phone in [
@@ -816,14 +914,14 @@ async fn body_argv_never_reaches_af() {
     let restricted = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;
     let readonly = h.phone("mobile:readonly", None).await;
     let mut requests = every_request();
-    requests.retain(|(op, _)| !matches!(*op, "act" | "future-op"));
+    requests.retain(|(op, _)| *op != "future-op");
     requests.extend([
         ("board", json!({ "project": "proj-a" })),
         ("cost", json!({ "project": "proj-a", "run": RUN_ID })),
         ("doctor", json!({ "project": "proj-a" })),
         ("project-add", json!({ "path": h.repo_b })),
     ]);
-    assert_eq!(requests.len(), 23);
+    assert_eq!(requests.len(), 24);
     for (op, body) in requests {
         for argv in [
             json!(["--timeout", "5", "--end-workers", "--rearm"]),

@@ -1345,15 +1345,6 @@ fn resolve_validated_act_command(
 }
 
 async fn handle_af_act(ctx: &Batch2Context<'_>, body: &Value) -> Response<Full<Bytes>> {
-    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
-        return json_error_opts(
-            StatusCode::FORBIDDEN,
-            "owner_approval_required",
-            "Only an owner session may execute board approval, decision, or spec actions.",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
     if body.get("argv").is_some() {
         return json_error_opts(
             StatusCode::BAD_REQUEST,

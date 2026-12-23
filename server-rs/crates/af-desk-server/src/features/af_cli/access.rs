@@ -48,7 +48,7 @@ fn phone_access(actor: &str, method: &Method, route: &str) -> Option<PhoneAccess
         }
         (
             "POST",
-            "abort-run" | "approve" | "close" | "decide" | "merge" | "pause" | "publish"
+            "abort-run" | "act" | "approve" | "close" | "decide" | "merge" | "pause" | "publish"
             | "reconcile" | "resume" | "retro" | "unhold",
         ) => Some(PhoneAccess::ChangeRun),
         ("POST", "attach/retry" | "compositions/check" | "start") => {
@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn unlisted_routes_and_methods_are_denied_by_default() {
         for (method, route) in [
-            (Method::POST, "act"),
+            (Method::POST, "act/"),
             (Method::POST, "future-op"),
             (Method::POST, ""),
             (Method::POST, "project-add/"),
