@@ -1,7 +1,6 @@
 package com.agentflow.mobile
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -38,7 +37,6 @@ import com.agentflow.mobile.domain.repository.ReviewConfigOverview
 import com.agentflow.mobile.domain.repository.ReviewConfigRepository
 import com.agentflow.mobile.domain.repository.ReviewProjectOption
 import com.agentflow.mobile.domain.repository.ReviewSaveOutcome
-import com.agentflow.mobile.ui.components.LocalProviderDirectory
 import com.agentflow.mobile.ui.screens.CodeReviewSettingsRoute
 import com.agentflow.mobile.ui.screens.CodeReviewSettingsScreen
 import com.agentflow.mobile.ui.screens.SettingsArea
@@ -163,9 +161,7 @@ class CodeReviewSettingsScreenTest {
         composeRule.setContent {
             AgentFlowTheme {
                 val state by vm.state.collectAsState()
-                CompositionLocalProvider(LocalProviderDirectory provides testProviders) {
-                    CodeReviewSettingsScreen(state, vm, connected = true, onBack = {}, onOpenPairing = {})
-                }
+                CodeReviewSettingsScreen(state, vm, connected = true, onBack = {}, onOpenPairing = {})
             }
         }
         composeRule.waitForIdle()
