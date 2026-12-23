@@ -143,6 +143,15 @@ async function call(page: Page, method: string, path: string, data?: object) {
   return res.json();
 }
 
+async function allow(page: Page, entries: { provider: string; model: string }[]) {
+  const current = (await call(page, "GET", "/settings")).providers?.allowlist ?? [];
+  await call(page, "PATCH", "/settings", {
+    providers: {
+      allowlist: [...current, ...entries.map((entry) => ({ account: "default", ...entry }))],
+    },
+  });
+}
+
 const savedHelpers = async (page: Page, botId: string) =>
   (await call(page, "GET", `/bots/${botId}`)).bot.subagentConfig;
 
@@ -292,16 +301,11 @@ test("every helper the menu offers is saved and gets work", async ({ page }) => 
   await call(page, "POST", "/setup/complete", {});
   await call(page, "GET", "/setup/status?refresh=1");
   await call(page, "POST", "/providers/claude/refresh-models", {});
-  await call(page, "PATCH", "/settings", {
-    appearance: { language: "ko" },
-    providers: {
-      allowlist: [discoveredModel, HELPER_MODEL].map((model) => ({
-        provider: "claude",
-        account: "default",
-        model,
-      })),
-    },
-  });
+  await call(page, "PATCH", "/settings", { appearance: { language: "ko" } });
+  await allow(
+    page,
+    [discoveredModel, HELPER_MODEL].map((model) => ({ provider: "claude", model })),
+  );
   await call(page, "PUT", "/secrets/offered_key", { value: "not-a-real-key" });
   for (const [id, providerKind, label] of [
     ["offered-codex", "codex", "코덱스 키"],
@@ -361,6 +365,7 @@ test("a saved helper the menu cannot list still gets work and is not called gone
   await page.goto(server.launchUrl);
   await call(page, "POST", "/setup/complete", {});
   await call(page, "PATCH", "/settings", { appearance: { language: "ko" } });
+  await allow(page, [{ provider: "cursor", model: "composer-e2e" }]);
   const botId = await createBot(page, "saved-bot", "Saved Bot");
   const saved = { harness: "cursor", accountId: null, model: "composer-e2e", effort: null };
   await call(page, "PATCH", `/bots/${botId}`, {
