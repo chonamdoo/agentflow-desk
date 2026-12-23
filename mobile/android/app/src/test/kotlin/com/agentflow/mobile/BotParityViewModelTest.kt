@@ -359,10 +359,20 @@ class BotParityViewModelTest {
         var loadFailure: Throwable? = null
         var writeFailure: Throwable? = null
         var slowRead: CompletableDeferred<Unit>? = null
+        var slowTone: CompletableDeferred<Unit>? = null
+        var slowWrite: CompletableDeferred<Unit>? = null
         val writes = mutableListOf<List<BotDashboardDecisionDraft>>()
         val versions = mutableListOf<String?>()
         var version: String? = null
         var savedElsewhere: (() -> Unit)? = null
+
+        override suspend fun loadTone(host: HostProfile, botId: String): Result<BotToneSnapshot> {
+            slowTone?.let {
+                slowTone = null
+                it.await()
+            }
+            return super.loadTone(host, botId)
+        }
 
         override suspend fun loadDashboard(host: HostProfile, botId: String): Result<BotDashboardSnapshot> {
             loadFailure?.let { return Result.failure(it) }
@@ -384,6 +394,10 @@ class BotParityViewModelTest {
         ): Result<BotDashboardDecisionList> {
             writes += items
             versions += expectedVersion
+            slowWrite?.let {
+                slowWrite = null
+                it.await()
+            }
             savedElsewhere?.let {
                 savedElsewhere = null
                 it()
@@ -575,6 +589,51 @@ class BotParityViewModelTest {
         )
         assertEquals("open", shownDecisions(vm).single().status)
         assertFalse(vm.state.value.mutatingDashboard)
+    }
+
+    @Test
+    fun aRefreshStillReadingToneDoesNotHideALaterConfirmationFailure() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        val slow = CompletableDeferred<Unit>()
+        repo.slowTone = slow
+        vm.refreshAll()
+        advanceUntilIdle()
+        repo.writeFailure = ParityFailureException("owner_confirmation_required", "owner only", httpStatus = 403)
+
+        vm.confirmDecision("a")
+        advanceUntilIdle()
+        slow.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals("owner only", vm.state.value.dashboardError)
+        assertEquals("open", shownDecisions(vm).single().status)
+        assertFalse(vm.state.value.loading)
+    }
+
+    @Test
+    fun aConfirmationOfThePreviousBotDoesNotDropTheNextDashboard() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        val write = CompletableDeferred<Unit>()
+        repo.slowWrite = write
+        vm.confirmDecision("a")
+        advanceUntilIdle()
+        val read = CompletableDeferred<Unit>()
+        repo.slowRead = read
+        vm.bind(hostA, "b2")
+        advanceUntilIdle()
+
+        write.complete(Unit)
+        advanceUntilIdle()
+        read.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals("b2", (vm.state.value.dashboard as? BotDashboardSnapshot.Active)?.botId)
     }
 
     @Test

@@ -146,6 +146,7 @@ class BotParityViewModel @Inject constructor(
         val botId = boundBotId ?: return
         val expectedBinding = bindingGeneration
         val expectedLoad = ++loadGeneration
+        val editsBefore = dashboardEdits
         loadJob?.cancel()
         val checklistBlockId = _state.value.checklistBlockId
         _state.update {
@@ -177,7 +178,6 @@ class BotParityViewModel @Inject constructor(
                     _state.update { it.copy(pagesError = err.message) }
                 }
 
-                val editsBefore = dashboardEdits
                 val dashRes = repository.loadDashboard(host, botId)
                 if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
                 if (dashboardEdits == editsBefore) dashRes.onSuccess { dash ->
@@ -483,8 +483,8 @@ class BotParityViewModel @Inject constructor(
                     }
                 }
             } finally {
-                dashboardEdits++
                 if (isCurrentBinding(expectedBinding, host, botId)) {
+                    dashboardEdits++
                     _state.update { it.copy(mutatingDashboard = false) }
                 }
             }
