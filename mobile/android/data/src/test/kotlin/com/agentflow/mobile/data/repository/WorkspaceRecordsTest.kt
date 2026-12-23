@@ -1,14 +1,18 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.WORK_TASKS_NOT_STOPPED_KO
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.domain.repository.CommandEvent
 import com.agentflow.mobile.domain.repository.GitChange
+import com.agentflow.mobile.domain.repository.OpenTasksChoice
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.repository.TasksNotStoppedException
+import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import java.io.IOException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonObject
@@ -87,6 +91,34 @@ class WorkspaceRecordsTest {
             registry.update(current.baseUrl, null, current.id, current.pairedAtEpochMs + 1)
             assertTrue(workspace.record(viewer, "p", git).isFailure)
             assertEquals(4, server.requestCount)
+        }
+    }
+
+    @Test
+    fun archivingSendsStopOnlyWhenChosenAndReportsTasksThatWouldNotStop() = runBlocking {
+        MockWebServer().use { server ->
+            val current = host.copy(baseUrl = server.url("/").toString().trimEnd('/'))
+            hosts.activeProfile.value = current
+            val registry = ActiveHostRegistry().apply { update(current.baseUrl, null, current.id, current.pairedAtEpochMs) }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideWorkspaceApi(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            val workspace = WorkspaceRepository(hosts, registry, api, SessionExpiry()) { notes }
+            suspend fun refusal(body: String, choice: OpenTasksChoice? = null): Throwable? {
+                server.enqueue(MockResponse().setResponseCode(409).setBody(body))
+                return workspace.edit(current, WorkspaceEdit.Archive("s", false, choice)).exceptionOrNull()
+            }
+            fun conflict(code: String, extra: String = "") = """{"error":{"code":"$code","message":"no"}$extra}"""
+            val twoLeft = conflict("work_tasks_not_stopped", ""","openCount":2""")
+            val left = refusal(twoLeft, OpenTasksChoice.STOP) as TasksNotStoppedException
+            assertEquals(2, left.openCount)
+            assertEquals("""{"workTasks":"stop"}""", server.takeRequest().body.readUtf8())
+            refusal(twoLeft, OpenTasksChoice.KEEP)
+            assertEquals("{}", server.takeRequest().body.readUtf8())
+            refusal(twoLeft)
+            assertEquals("{}", server.takeRequest().body.readUtf8())
+            assertEquals(WORK_TASKS_NOT_STOPPED_KO, refusal(conflict("work_tasks_not_stopped"))?.message)
+            assertEquals("항목이 바뀌었습니다. 목록을 새로 고치세요.", refusal(conflict("turn_running"))?.message)
+            assertEquals("항목이 바뀌었습니다. 목록을 새로 고치세요.", refusal("<html>")?.message)
         }
     }
 

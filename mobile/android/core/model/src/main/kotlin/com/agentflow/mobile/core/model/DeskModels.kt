@@ -556,6 +556,7 @@ data class DeskSnapshot(
     val providers: ProviderDirectory = ProviderDirectory(),
     val sideChatAvailable: Boolean = false,
     val providersWithoutReadOnly: Set<String> = emptySet(),
+    val workTasksAvailable: Boolean = false,
     val toolApprovalWaits: List<ToolApprovalWait> = emptyList(),
 ) {
     val isApprovalFeedAuthoritative: Boolean
@@ -860,6 +861,7 @@ data class ProjectSessionSummary(
     val afRun: String? = null,
     val linkedCardState: CardState? = null,
     val sideChatOf: String? = null,
+    val parentSessionId: String? = null,
 ) {
     val isActiveTurn: Boolean
         get() = isActiveTurnStatus(status)
@@ -909,7 +911,10 @@ data class RegisteredProject(
     val autonomy: String? = null,
     val githubConnected: Boolean = false,
     val sideChats: ImmutableList<ProjectSessionSummary> = persistentListOf(),
-)
+    val taskSessions: ImmutableList<ProjectSessionSummary> = persistentListOf(),
+) {
+    val allSessions: List<ProjectSessionSummary> get() = sessions + taskSessions
+}
 
 enum class MessageDelivery { SENT, QUEUED, HELD, DROPPED }
 

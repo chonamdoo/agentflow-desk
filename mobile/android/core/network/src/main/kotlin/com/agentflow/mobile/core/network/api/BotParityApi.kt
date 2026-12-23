@@ -33,6 +33,10 @@ import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.dto.ToneResponseDto
 import com.agentflow.mobile.core.network.dto.ToolDecisionRequestDto
 import com.agentflow.mobile.core.network.dto.ToolDecisionResponseDto
+import com.agentflow.mobile.core.network.dto.WorkPlansResponseDto
+import com.agentflow.mobile.core.network.dto.WorkTaskAnswerRequestDto
+import com.agentflow.mobile.core.network.dto.WorkTaskDetailDto
+import com.agentflow.mobile.core.network.dto.WorkTasksResponseDto
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import kotlinx.serialization.json.JsonObject
 import retrofit2.Response
@@ -206,6 +210,40 @@ interface BotParityApi {
         @Path("sessionId") sessionId: String,
         @Body request: SessionQuestionResponseRequestDto,
     ): Response<SessionQuestionReceiptDto>
+
+    @GET("/api/sessions/{sessionId}/work-tasks")
+    suspend fun workTasks(
+        @Tag host: HostBinding,
+        @Path("sessionId") sessionId: String,
+    ): Response<WorkTasksResponseDto>
+
+    @GET("/api/sessions/{sessionId}/work-tasks/{taskId}")
+    suspend fun workTask(
+        @Tag host: HostBinding,
+        @Path("sessionId") sessionId: String,
+        @Path("taskId") taskId: String,
+    ): Response<WorkTaskDetailDto>
+
+    @POST("/api/sessions/{sessionId}/respond")
+    suspend fun answerWorkTask(
+        @Tag host: HostBinding,
+        @Path("sessionId") sessionId: String,
+        @Body request: WorkTaskAnswerRequestDto,
+    ): Response<SessionQuestionReceiptDto>
+
+    @GET("/api/projects/{projectId}/swarm/batches?state=proposed")
+    suspend fun proposedWorkPlans(
+        @Tag host: HostBinding,
+        @Path("projectId") projectId: String,
+    ): Response<WorkPlansResponseDto>
+
+    @POST("/api/sessions/{sessionId}/work-tasks/{taskId}/resume")
+    suspend fun resumeWorkTask(
+        @Tag host: HostBinding,
+        @Path("sessionId") sessionId: String,
+        @Path("taskId") taskId: String,
+        @Body request: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<JsonObject>
 
     @GET("/api/af/review/status")
     suspend fun reviewStatus(

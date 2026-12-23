@@ -1,5 +1,6 @@
 package com.agentflow.mobile.notification
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -13,6 +14,7 @@ import com.agentflow.mobile.MainActivity
 import com.agentflow.mobile.R
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.NotificationDeepLinkParser
+import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.NotificationProjection
 import com.agentflow.mobile.push.approvalAlertWording
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -35,36 +37,19 @@ class ApprovalNotifier @Inject constructor(
         deviceId: String? = null,
     ): Boolean {
         val posted = context.postNotificationIfPermitted(item.approvalId.hashCode()) {
-            ensureChannel()
-            val intent = buildApprovalIntent(
-                context = context,
-                item = item,
-                hostId = hostId,
-                environmentId = environmentId,
-                deviceId = deviceId,
+            ensureApprovalChannel()
+            build(
+                channelId = CHANNEL_ID,
+                requestCode = item.approvalId.hashCode(),
+                title = NotificationProjection.pushBody(item.botDisplayName, item.descriptor.actionClass.kindLabelKo),
+                intent = buildApprovalIntent(
+                    context = context,
+                    item = item,
+                    hostId = hostId,
+                    environmentId = environmentId,
+                    deviceId = deviceId,
+                ),
             )
-            val open = PendingIntent.getActivity(
-                context,
-                item.approvalId.hashCode(),
-                intent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            )
-            val publicVersion = NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_stat_agentflow)
-                .setContentTitle("AgentFlow · 확인 필요")
-                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .build()
-            NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_stat_agentflow)
-                .setContentTitle(NotificationProjection.pushBody(item.botDisplayName, item.descriptor.actionClass.kindLabelKo))
-                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setPublicVersion(publicVersion)
-                .setAutoCancel(true)
-                .setContentIntent(open)
-                .build()
         }
         if (posted) {
             deferredApprovalIds.remove(item.approvalId)
@@ -72,6 +57,58 @@ class ApprovalNotifier @Inject constructor(
             deferredApprovalIds.add(item.approvalId)
         }
         return posted
+    }
+
+    fun postWorkRequest(
+        request: NotificationEntry,
+        hostId: String? = null,
+        environmentId: String? = null,
+        deviceId: String? = null,
+    ): Boolean {
+        val sessionId = request.sessionId ?: return false
+        return context.postNotificationIfPermitted(request.id.hashCode()) {
+            ensureChannel(WORK_REQUEST_CHANNEL_ID, "나눈 작업 알림", "나눈 작업이 승인이나 답변을 기다릴 때 보냅니다.")
+            val uri = NotificationDeepLinkParser.toSessionUri(
+                sessionId = sessionId,
+                hostId = hostId,
+                environmentId = environmentId,
+                deviceId = deviceId,
+                deliveryId = "work:${request.id}",
+                fromLockScreen = true,
+            )
+            build(
+                channelId = WORK_REQUEST_CHANNEL_ID,
+                requestCode = request.id.hashCode(),
+                title = NotificationProjection.workRequestBody(request.isApproval),
+                intent = Intent(Intent.ACTION_VIEW, Uri.parse(uri), context, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            )
+        }
+    }
+
+    private fun build(channelId: String, requestCode: Int, title: String, intent: Intent): Notification {
+        val open = PendingIntent.getActivity(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val publicVersion = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(R.drawable.ic_stat_agentflow)
+            .setContentTitle("AgentFlow · 확인 필요")
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .build()
+        return NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(R.drawable.ic_stat_agentflow)
+            .setContentTitle(title)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion)
+            .setAutoCancel(true)
+            .setContentIntent(open)
+            .build()
     }
 
     fun reconcileAfterPermissionGrant(
@@ -107,15 +144,19 @@ class ApprovalNotifier @Inject constructor(
 
     fun refreshChannelWording() {
         val manager = context.getSystemService(NotificationManager::class.java)
-        if (manager.getNotificationChannel(CHANNEL_ID) != null) ensureChannel()
+        if (manager.getNotificationChannel(CHANNEL_ID) != null) ensureApprovalChannel()
     }
 
-    private fun ensureChannel() {
+    private fun ensureApprovalChannel() {
+        ensureChannel(CHANNEL_ID, "승인 알림", "${approvalAlertWording()}.")
+    }
+
+    private fun ensureChannel(id: String, name: String, about: String) {
         if (Build.VERSION.SDK_INT >= 26) {
             val manager = context.getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "승인 알림", NotificationManager.IMPORTANCE_HIGH).apply {
-                    description = "${approvalAlertWording()}."
+                NotificationChannel(id, name, NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = about
                     lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
                 },
             )
@@ -124,6 +165,7 @@ class ApprovalNotifier @Inject constructor(
 
     companion object {
         const val CHANNEL_ID = "agentflow_approvals"
+        const val WORK_REQUEST_CHANNEL_ID = "agentflow_work_requests"
 
         fun buildApprovalIntent(
             context: Context,

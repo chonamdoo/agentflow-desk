@@ -23,7 +23,9 @@ internal fun resolveChatStart(projects: List<RegisteredProject>, last: LastChat?
     val lastProject = projects.firstOrNull { it.projectId == last?.projectId }
     val all = projects.flatMap { project -> project.activeProjectSessions().map { ChatStart(project, it) } }
     val sessions = all.filter { it.project.projectId == lastProject?.projectId }.ifEmpty { all }
-    return sessions.firstOrNull { it.session?.sessionId == last?.sessionId }
-        ?: sessions.filter { it.session?.sideChatOf == null }.maxByOrNull { it.session?.updatedAtEpochMs ?: 0L }
+    val scope = lastProject?.let(::listOf) ?: projects
+    val tasks = scope.flatMap { project -> project.taskSessions.map { ChatStart(project, it) } }
+    return (sessions + tasks).firstOrNull { it.session?.sessionId == last?.sessionId }
+        ?: sessions.filter { it.session?.sideChatOf == null && it.session?.parentSessionId == null }.maxByOrNull { it.session?.updatedAtEpochMs ?: 0L }
         ?: (lastProject ?: projects.firstOrNull())?.let { ChatStart(it, null) }
 }

@@ -127,6 +127,16 @@ internal fun MutableList<NavKey>.showChat(chat: AppDestination.ProjectSession) {
     add(chat)
 }
 
+internal fun MutableList<NavKey>.openWorkTask(task: AppDestination.ProjectSession, pmSessionId: String) {
+    val current = lastOrNull() as? AppDestination.ProjectSession
+    if (current == null || current.sessionId == pmSessionId) add(task) else this[lastIndex] = task
+}
+
+internal fun MutableList<NavKey>.returnToPm(pm: AppDestination.ProjectSession) {
+    val opened = indexOfLast { it is AppDestination.ProjectSession && it.sessionId == pm.sessionId }
+    if (opened < 0) this[lastIndex] = pm else while (lastIndex > opened) removeAt(lastIndex)
+}
+
 internal fun MutableList<NavKey>.dispatchShell(action: ShellAction) {
     ensureShellRoot()
     when (action) {

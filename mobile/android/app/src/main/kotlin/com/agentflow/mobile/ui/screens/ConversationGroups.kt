@@ -58,9 +58,13 @@ internal fun conversationGroups(
     query: String = "",
     approvals: List<ToolApprovalWait> = emptyList(),
 ): Map<ConversationGroup, List<ConversationRow>> {
+    val tasks = projects.flatMap { it.taskSessions }
+    val parents = tasks.associate { it.sessionId to it.parentSessionId }
+    val waiting = tasks.filter { it.statusTone == StatusTone.NEEDS }.mapNotNullTo(mutableSetOf()) { it.parentSessionId }
+    fun row(sessionId: String?) = parents[sessionId] ?: sessionId
     val asked = notifications.filter { it.needsYou }.map { Triple(it.sessionId, it.title, it.createdAtEpochMs) }
     val tools = approvals.map { Triple(it.sessionId, it.title, it.createdAtEpochMs) }
-    val requests = (asked + tools).sortedByDescending { it.third }.distinctBy { it.first }.associate { it.first to it.second }
+    val requests = (asked + tools).sortedByDescending { it.third }.distinctBy { row(it.first) }.associate { row(it.first) to it.second }
     val term = query.trim()
     return projects.flatMap { project -> project.activeProjectSessions().map { project to it } }
         .filter { (project, session) -> project.name.contains(term, true) || session.title.contains(term, true) }
@@ -69,7 +73,7 @@ internal fun conversationGroups(
             val request = requests[session.sessionId]
             when {
                 request != null -> ConversationGroup.NEEDS_YOU to ConversationRow(project, session, request)
-                session.statusTone == StatusTone.NEEDS ->
+                session.statusTone == StatusTone.NEEDS || session.sessionId in waiting ->
                     ConversationGroup.NEEDS_YOU to ConversationRow(project, session, ConversationGroup.NEEDS_YOU.label)
                 session.isActiveTurn -> ConversationGroup.RUNNING to ConversationRow(project, session, session.statusLabelKo)
                 else -> null

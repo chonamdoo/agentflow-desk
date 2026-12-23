@@ -2,7 +2,9 @@ package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.WORK_TASKS_NOT_STOPPED_KO
 import com.agentflow.mobile.core.network.api.WorkspaceApi
+import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.ChannelPairingsMapper
@@ -19,6 +21,8 @@ import com.agentflow.mobile.domain.repository.CompactionChange
 import com.agentflow.mobile.domain.repository.CompactionPolicy
 import com.agentflow.mobile.domain.repository.IdleCompaction
 import com.agentflow.mobile.domain.repository.ImageEngine
+import com.agentflow.mobile.domain.repository.OpenTasksChoice
+import com.agentflow.mobile.domain.repository.TasksNotStoppedException
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
@@ -40,6 +44,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import retrofit2.Response
@@ -51,6 +56,8 @@ class WorkspaceRepository @Inject constructor(
     private val sessionExpiry: SessionExpiry,
     private val notes: Lazy<WorkspaceNotes>,
 ) : Workspace {
+    private val refusalJson = NetworkModule.provideJson()
+
     private class Rejected(message: String) : Exception(message)
 
     private suspend fun <T> request(
@@ -74,6 +81,8 @@ class WorkspaceRepository @Inject constructor(
                 sessionExpiry.expire(host)
             }
             Result.failure(error)
+        } catch (error: TasksNotStoppedException) {
+            Result.failure(error)
         } catch (error: Rejected) {
             Result.failure(error)
         } catch (_: SerializationException) {
@@ -88,6 +97,15 @@ class WorkspaceRepository @Inject constructor(
         val refusal = parseApiError(errorBody()?.string().orEmpty())
         if (refusal?.code == "worktree_identity_mismatch") throw Rejected("작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요.")
         throw Rejected(refusal?.message?.takeIf { it.isNotBlank() } ?: "항목이 바뀌었습니다. 목록을 새로 고치세요.")
+    }
+
+    private fun <T> Response<T>.refusingUnstoppedTasks(): Response<T> {
+        if (code() != 409) return this
+        val body = errorBody()?.string().orEmpty()
+        if (parseApiError(body)?.code != "work_tasks_not_stopped") return this
+        val openCount = (refusalJson.parseToJsonElement(body).jsonObject["openCount"] as? JsonPrimitive)?.intOrNull
+            ?: throw Rejected(WORK_TASKS_NOT_STOPPED_KO)
+        throw TasksNotStoppedException(openCount)
     }
 
     private fun <T> Response<T>.value(recheck: String = RECHECK_LIST): T {
@@ -320,7 +338,8 @@ class WorkspaceRepository @Inject constructor(
                 val result = if (change.restore) {
                     api.restoreSession(binding, change.session).explainingRestoreRefusal()
                 } else {
-                    api.archiveSession(binding, change.session)
+                    api.archiveSession(binding, change.session, buildJsonObject { if (change.openTasks == OpenTasksChoice.STOP) put("workTasks", "stop") })
+                        .refusingUnstoppedTasks()
                 }
                 result.value().session.id
             }

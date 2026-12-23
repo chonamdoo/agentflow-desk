@@ -53,6 +53,7 @@ fun SessionQuestionCard(
     errorMessage: String?,
     onAnswer: (Map<String, List<String>>) -> Unit,
     modifier: Modifier = Modifier,
+    expires: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     val requestId = userQuestion.requestId
@@ -123,11 +124,13 @@ fun SessionQuestionCard(
         }
         when {
             answerable -> {
-                Text(
-                    "제한 시간 안에 답하지 않으면 거절로 처리됩니다.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = tokens.fg3,
-                )
+                if (expires) {
+                    Text(
+                        "제한 시간 안에 답하지 않으면 거절로 처리됩니다.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.fg3,
+                    )
+                }
                 disabledReason?.let {
                     NoticeBox("지금은 답할 수 없습니다", it, tone = NoticeTone.WARN, emphasized = false)
                 }

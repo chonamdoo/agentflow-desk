@@ -56,6 +56,9 @@ import com.agentflow.mobile.core.model.PermissionLevel
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.WorkTaskBoard
+import com.agentflow.mobile.core.model.WorkTaskStatus
+import com.agentflow.mobile.domain.repository.TasksNotStoppedException
 import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
@@ -107,6 +110,7 @@ internal fun WorkspaceScreen(
     accountSlices: List<ProviderFailoverSlice> = emptyList(),
     holdNewChatAccounts: () -> (String?) -> Unit = { {} },
     onAddProjectAf: (suspend (String) -> Result<String>)? = null,
+    loadWorkTasks: suspend (HostProfile, String) -> Result<WorkTaskBoard?> = { _, _ -> Result.success(null) },
     waits: (String) -> Boolean = { false },
 ) {
     val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
@@ -120,6 +124,7 @@ internal fun WorkspaceScreen(
     var target by remember { mutableStateOf<ProjectSessionSummary?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var archiveStep by remember(host.id) { mutableStateOf<ArchiveStep?>(null) }
     var revision by remember { mutableStateOf(0) }
     var kept by remember(host.id, selected) { mutableStateOf<String?>(null) }
     var restored by remember(host.id) { mutableStateOf<ProjectSessionSummary?>(null) }
@@ -135,9 +140,13 @@ internal fun WorkspaceScreen(
     fun show(next: ProjectForm?, session: ProjectSessionSummary? = null) {
         target = session
         form = next
+        archiveStep = null
         error = null
         restored = null
     }
+    suspend fun openTasks(session: String) = openTasksOf(
+        snapshot.workTasksAvailable, snapshot.projects.flatMap { it.allSessions }, session,
+    ) { loadWorkTasks(host, it) }
     fun apply(change: WorkspaceEdit, restoring: ProjectSessionSummary? = null) {
         if (busy || !writable) return
         busy = true
@@ -147,12 +156,21 @@ internal fun WorkspaceScreen(
         val accountUsed = holdNewChatAccounts()
         coroutine.launch {
             try {
+                if (change is WorkspaceEdit.Archive && !change.restore && change.openTasks == null) {
+                    val found = openTasks(change.session).getOrNull()
+                    if (found == null || found.isNotEmpty()) {
+                        show(null)
+                        archiveStep = ArchiveStep.Ask(change.session, found.orEmpty())
+                        return@launch
+                    }
+                }
                 val result = if (change is WorkspaceEdit.Add && onAddProjectAf != null) {
                     onAddProjectAf(change.path)
                 } else {
                     workspace.apply(host, change) { kept = it.folder?.let(::keptFolderNotice) }
                 }
                 result.onSuccess { id ->
+                    val asked = archiveStep as? ArchiveStep.Ask
                     show(null)
                     restored = restoring
                     revision++
@@ -163,9 +181,17 @@ internal fun WorkspaceScreen(
                             accountUsed(change.provider)
                             onSession(id, project?.name.orEmpty())
                         }
+                        is WorkspaceEdit.Archive -> archiveStep = change.openTasks?.let { asked?.finished(it) }
                         else -> Unit
                     }
-                }.onFailure { error = it.message }
+                }.onFailure {
+                    if (it is TasksNotStoppedException && change is WorkspaceEdit.Archive) {
+                        val left = openTasks(change.session).getOrNull().orEmpty().filter { task -> task.status != WorkTaskStatus.PAUSED }
+                        archiveStep = ArchiveStep.Ask(change.session, left, notStopped = it.openCount)
+                    } else {
+                        error = it.message
+                    }
+                }
             } finally {
                 busy = false
             }
@@ -423,7 +449,26 @@ internal fun WorkspaceScreen(
             }
         }
     }
-    form?.let { current ->
+    val step = archiveStep
+    if (step != null) {
+        ArchiveTasksSheet(
+            step = step,
+            blockedReason = when {
+                writable -> null
+                !online -> "연결이 끊겨 보관할 수 없어요."
+                else -> "이 기기는 보기만 할 수 있어요. 보관하려면 승인·검토 권한으로 다시 연결해 주세요."
+            },
+            busy = busy,
+            error = error,
+            onChoose = { ask, choice -> apply(WorkspaceEdit.Archive(ask.session, restore = false, openTasks = choice)) },
+            onOpenArchive = {
+                show(null)
+                tab = ProjectTab.ARCHIVE
+                managing = true
+            },
+            onClose = { show(null) },
+        )
+    } else form?.let { current ->
         if (current == ProjectForm.ADD || project != null) {
             ProjectEditor(
                 current,
@@ -523,7 +568,7 @@ internal fun TranscriptSearchScreen(
     val sessions = remember(projects, projectId) {
         buildMap {
             projects.forEach { p ->
-                if (projectId == null || p.projectId == projectId) p.sessions.forEach { put(it.sessionId, p.name to it) }
+                if (projectId == null || p.projectId == projectId) p.allSessions.forEach { put(it.sessionId, p.name to it) }
             }
         }
     }

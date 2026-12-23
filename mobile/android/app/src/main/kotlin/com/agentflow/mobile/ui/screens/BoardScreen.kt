@@ -316,7 +316,7 @@ fun BoardScreen(
 @Composable
 private fun BoardCardRow(card: BoardCard, nowMs: Long, onClick: () -> Unit) {
     val tokens = AgentFlowTokens.colors
-    val clickable = card.approvalId != null || card.runId != null
+    val clickable = card.approvalId != null || card.runId != null || card.sessionId != null
     DsCard(onClick = if (clickable) onClick else null) {
         Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u), verticalAlignment = Alignment.Top) {
             BotAvatar(

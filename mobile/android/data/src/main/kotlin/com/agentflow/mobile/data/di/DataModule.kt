@@ -7,9 +7,11 @@ import com.agentflow.mobile.data.repository.ApprovalRepositoryImpl
 import com.agentflow.mobile.data.repository.BotParityRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionParityRepositoryImpl
 import com.agentflow.mobile.data.repository.SideChatRepositoryImpl
+import com.agentflow.mobile.data.repository.WorkTaskRepositoryImpl
 import com.agentflow.mobile.domain.repository.AfParityRepository
 import com.agentflow.mobile.domain.repository.BotParityRepository
 import com.agentflow.mobile.domain.repository.SessionParityRepository
+import com.agentflow.mobile.domain.repository.WorkTaskRepository
 import com.agentflow.mobile.data.repository.EvidenceRepositoryImpl
 import com.agentflow.mobile.data.repository.IncidentRepositoryImpl
 import com.agentflow.mobile.data.repository.PersonalAssistRepositoryImpl
@@ -257,6 +259,10 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindSideChatRepository(impl: SideChatRepositoryImpl): SideChatRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindWorkTaskRepository(impl: WorkTaskRepositoryImpl): WorkTaskRepository
 
     @Binds
     @Singleton

@@ -1,5 +1,6 @@
 package com.agentflow.mobile.core.model
 
+const val WORK_TASKS_NOT_STOPPED_KO = "멈추지 못한 작업이 있어서 보관하지 않았어요."
 private const val READ_ONLY_CONNECTION_KO = "보기만 권한으로 연결된 기기에서는 할 수 없습니다. 컴퓨터에서 권한을 확인해 주세요."
 private const val ESTOP_KO = "전체 봇 멈춤이 켜져 있어 할 수 없습니다. 멈춤을 해제한 뒤 다시 시도해 주세요."
 private const val HOST_HOLD_KO = "컴퓨터가 재개 대기 상태라 지금은 할 수 없습니다. 컴퓨터에서 재개한 뒤 다시 시도해 주세요."
@@ -44,6 +45,9 @@ private val SERVER_ERROR_REASONS_KO = mapOf(
     "not_found" to NOT_FOUND_KO,
     "request_not_found" to "이 질문을 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요.",
     "request_already_settled" to "이미 처리된 질문입니다. 새로 고쳐 최신 상태를 확인해 주세요.",
+    "task_already_done" to "이미 끝난 작업이에요.",
+    "work_task_not_running" to "지금은 이어서 할 수 없는 작업이에요.",
+    "work_tasks_not_stopped" to WORK_TASKS_NOT_STOPPED_KO,
     "turn_not_active" to "대화가 이미 끝나 보내지 않았습니다. 새로 고쳐 최신 상태를 확인해 주세요.",
     "turn_running" to "이미 답변을 만드는 중입니다. 끝난 뒤 다시 시도해 주세요.",
     "turn_timeout" to "정해진 시간 안에 끝나지 않아 멈췄습니다.",

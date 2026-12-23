@@ -75,6 +75,7 @@ import java.io.IOException
 import com.agentflow.mobile.core.model.HomeProjectRequestResult
 import com.agentflow.mobile.core.model.HomeProjectRequestUiState
 import com.agentflow.mobile.core.model.IncidentOverview
+import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.RegisteredProject
@@ -245,6 +246,15 @@ class HomeViewModel internal constructor(
                     deviceId = deviceIdentityStore.deviceIdFor(activeHost?.id),
                 )
             }
+            alertNewWorkRequests(
+                requests = if (snapshot.workTasksAvailable) snapshot.notifications.filter { it.isWorkRequest } else emptyList(),
+                allowAlerts = allowAlerts,
+                devicePrefs = devicePrefs,
+                approvalNotifier = approvalNotifier,
+                hostId = activeHost?.id,
+                environmentId = activeHost?.environmentId,
+                deviceId = deviceIdentityStore.deviceIdFor(activeHost?.id),
+            )
         },
         onClearAlerts = {
             notifier.clear()
@@ -432,6 +442,24 @@ class HomeViewModel internal constructor(
                 }
             }
             devicePrefs.setNotifiedApprovalIds(stillPending + reconciled + postedFresh)
+        }
+
+        internal fun alertNewWorkRequests(
+            requests: List<NotificationEntry>,
+            allowAlerts: Boolean,
+            devicePrefs: DevicePrefs,
+            approvalNotifier: ApprovalNotifier,
+            hostId: String? = null,
+            environmentId: String? = null,
+            deviceId: String? = null,
+        ) {
+            val notified = devicePrefs.notifiedWorkRequestIds()
+            val stillOpen = notified intersect requests.map { it.id }.toSet()
+            (notified - stillOpen).forEach(approvalNotifier::cancel)
+            val posted = requests.filter { allowAlerts && it.id !in stillOpen }
+                .filter { approvalNotifier.postWorkRequest(it, hostId, environmentId, deviceId) }
+                .map { it.id }
+            devicePrefs.setNotifiedWorkRequestIds(stillOpen + posted)
         }
     }
 }

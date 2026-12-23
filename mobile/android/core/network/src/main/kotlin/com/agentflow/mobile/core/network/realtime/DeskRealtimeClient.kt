@@ -270,6 +270,14 @@ object DeskRealtimeEventParser {
                 DeskRealtimeEvent.BotPageUpdated(botId, pageId, timestampMs)
             }
 
+            "work_tasks" -> payload.optionalString("sessionId")?.let { sessionId ->
+                DeskRealtimeEvent.WorkTasksUpdated(
+                    sessionId = sessionId,
+                    revision = payload.optionalString("revision"),
+                    timestampEpochMs = timestampMs,
+                )
+            }
+
             "bot.chat.progress" -> DeskRealtimeEvent.BotChatProgress(
                 botId = payload.optionalString("botId").orEmpty(),
                 conversationId = payload.optionalString("conversationId").orEmpty(),

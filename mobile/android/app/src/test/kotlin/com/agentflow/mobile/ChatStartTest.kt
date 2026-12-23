@@ -44,6 +44,13 @@ class ChatStartTest {
     }
 
     @Test
+    fun aSavedTaskConversationOpensAgainButIsNotPickedByItself() {
+        val withTask = alpha.copy(taskSessions = persistentListOf(session("a-task", "a", 20).copy(parentSessionId = "a-new")))
+        assertEquals("a" to "a-task", start(LastChat("a", "a-task"), listOf(withTask)))
+        assertEquals("a" to "a-new", start(LastChat("a", null), listOf(withTask)))
+    }
+
+    @Test
     fun withoutASavedProjectTheMostRecentConversationOpens() {
         assertEquals("b" to "b-1", start(null))
         assertEquals("b" to "b-1", start(LastChat("removed", "gone")))
