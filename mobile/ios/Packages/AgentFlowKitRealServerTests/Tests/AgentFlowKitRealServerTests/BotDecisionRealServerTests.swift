@@ -23,7 +23,7 @@ final class BotDecisionRealServerTests: XCTestCase {
             func stored() async throws -> [String] {
                 try await client.fetchDashboard(botId: botId).decisionItems.map { "\($0.title) \($0.status.rawValue)" }.sorted()
             }
-            func screen(_ phone: PairedPhone) async -> (BotDashboardMemoryViewModel, LiveBotDashboardMemoryClient) {
+            @MainActor func screen(_ phone: PairedPhone) async -> (BotDashboardMemoryViewModel, LiveBotDashboardMemoryClient) {
                 let client = LiveBotDashboardMemoryClient(api: phone.api, profileStore: phone.profiles)
                 let model = BotDashboardMemoryViewModel()
                 await model.loadAll(
