@@ -81,6 +81,12 @@ impl WorkStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteHold {
+    Answer,
+    Run,
+}
+
 struct Standing {
     status: WorkStatus,
     reason: Option<String>,
@@ -158,12 +164,16 @@ impl WorkSnapshot {
         }
     }
 
-    pub(crate) fn blocks_delete(&self, own_task: Option<&str>) -> bool {
-        self.tasks.iter().any(|task| {
-            own_task.is_none_or(|own| own == task.slice.slice_id)
-                && self.is_unfinished(task)
-                && self.standing(task).status != WorkStatus::Failed
-        })
+    pub(crate) fn delete_hold(&self, own_task: Option<&str>) -> Option<DeleteHold> {
+        let mut holding = self.tasks.iter().filter(|task| {
+            own_task.is_none_or(|own| own == task.slice.slice_id) && self.is_unfinished(task)
+        });
+        let first = holding.next()?;
+        if first.runs_in_session() || holding.any(PmWorkTask::runs_in_session) {
+            Some(DeleteHold::Answer)
+        } else {
+            Some(DeleteHold::Run)
+        }
     }
 
     pub(crate) fn is_unfinished(&self, task: &PmWorkTask) -> bool {

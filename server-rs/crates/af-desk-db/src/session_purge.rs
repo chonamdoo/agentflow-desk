@@ -46,7 +46,7 @@ impl DeskDb {
     pub fn delete_session(
         &self,
         session_id: &str,
-        has_open_work: impl FnOnce(DeleteWork) -> bool,
+        open_work: impl FnOnce(DeleteWork) -> Option<(&'static str, &'static str)>,
     ) -> Result<DeletedSession, DbError> {
         let now = now_millis();
         let data_dir = self.data_dir();
@@ -54,11 +54,8 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let session = get_session_on_conn(tx, session_id)?;
                 session.validate_wire_role()?;
-                if has_open_work(delete_work_on_conn(tx, session_id)?) {
-                    return Err(refused(
-                        "session_has_open_work",
-                        "PM 작업이 끝나지 않았어요. 작업 결과를 승인해 끝내야 지울 수 있어요. 그 전에는 보관할 수 있어요",
-                    ));
+                if let Some((code, message)) = open_work(delete_work_on_conn(tx, session_id)?) {
+                    return Err(refused(code, message));
                 }
                 if let Some((code, message)) = unfinished_session_reason(tx, session_id)? {
                     return Err(refused(code, message));
@@ -348,7 +345,7 @@ mod tests {
         })
         .expect("seed archived conversation");
 
-        db.delete_session("s-gone", |_| false)
+        db.delete_session("s-gone", |_| None)
             .expect("delete conversation");
 
         assert!(

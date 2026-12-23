@@ -243,45 +243,61 @@ fn session_tasks_follow_the_contract_table() {
 
 #[test]
 fn only_work_that_can_still_continue_holds_a_delete() {
-    let holds = |task: PmWorkTask| snapshot(vec![task]).blocks_delete(None);
+    let hold = |task: PmWorkTask| snapshot(vec![task]).delete_hold(None);
+    let answer = Some(DeleteHold::Answer);
     let paused = |mut task: PmWorkTask| {
         task.stopped_at = Some(AT.to_string());
         task.stop_reason = Some("user".to_string());
         task
     };
-    assert!(holds(session_task(Some("running"))));
-    assert!(holds(session_task(Some("completed"))));
-    assert!(holds(session_task(Some("interrupted"))));
-    assert!(holds(paused(session_task(Some("completed")))));
-    assert!(holds(with(session_task(None), |t| {
-        t.session_id = None;
-        t.slice.state = SliceState::Approved;
-    })));
-    assert!(!holds(with(session_task(None), |t| {
-        t.plan_approved = false;
-        t.slice.state = SliceState::Scoped;
-    })));
-    assert!(!holds(session_task(Some("failed"))));
-    assert!(!holds(with(session_task(Some("completed")), |t| {
-        t.outbox = vec![WorkMessage {
-            key: "k".to_string(),
-            text: "t".to_string(),
-        }];
-        t.failure_code = Some("start_failed".to_string());
-    })));
-    assert!(!holds(with(session_task(Some("completed")), |t| {
-        t.slice.state = SliceState::Withdrawn;
-    })));
-    assert!(!holds(with(session_task(Some("completed")), |t| {
-        t.accepted_at = Some(LATER.to_string());
-    })));
+    assert_eq!(hold(session_task(Some("running"))), answer);
+    assert_eq!(hold(session_task(Some("completed"))), answer);
+    assert_eq!(hold(session_task(Some("interrupted"))), answer);
+    assert_eq!(hold(session_task(Some("failed"))), answer);
+    assert_eq!(hold(paused(session_task(Some("completed")))), answer);
+    assert_eq!(
+        hold(with(session_task(Some("completed")), |t| {
+            t.outbox = vec![WorkMessage {
+                key: "k".to_string(),
+                text: "t".to_string(),
+            }];
+            t.failure_code = Some("start_failed".to_string());
+        })),
+        answer
+    );
+    assert_eq!(
+        hold(with(session_task(None), |t| {
+            t.session_id = None;
+            t.slice.state = SliceState::Approved;
+        })),
+        answer
+    );
+    assert_eq!(
+        hold(with(session_task(None), |t| {
+            t.plan_approved = false;
+            t.slice.state = SliceState::Scoped;
+        })),
+        None
+    );
+    assert_eq!(
+        hold(with(session_task(Some("completed")), |t| {
+            t.slice.state = SliceState::Withdrawn;
+        })),
+        None
+    );
+    assert_eq!(
+        hold(with(session_task(Some("completed")), |t| {
+            t.accepted_at = Some(LATER.to_string());
+        })),
+        None
+    );
 
-    let run_holds = |status: RunStatus| {
+    let checked = |status: RunStatus| {
         let checked = task("checks", WorkCompletion::Checks);
         let id = checked.slice.slice_id.clone();
         let mut view = snapshot(vec![checked]);
         view.runs.insert(id, run(status));
-        view.blocks_delete(None)
+        view.delete_hold(None)
     };
     for status in [
         RunStatus::Running,
@@ -289,7 +305,7 @@ fn only_work_that_can_still_continue_holds_a_delete() {
         RunStatus::Blocked,
         RunStatus::Unknown,
     ] {
-        assert!(run_holds(status), "{status:?}");
+        assert_eq!(checked(status), Some(DeleteHold::Run), "{status:?}");
     }
     for status in [
         RunStatus::Done,
@@ -297,12 +313,20 @@ fn only_work_that_can_still_continue_holds_a_delete() {
         RunStatus::Refused,
         RunStatus::Cancelled,
     ] {
-        assert!(!run_holds(status), "{status:?}");
+        assert_eq!(checked(status), None, "{status:?}");
     }
 
-    let open = snapshot(vec![session_task(Some("running"))]);
-    assert!(open.blocks_delete(Some("slice-poster")));
-    assert!(!open.blocks_delete(Some("slice-other")));
+    let both = snapshot(vec![
+        task("checks", WorkCompletion::Checks),
+        session_task(Some("running")),
+    ]);
+    assert_eq!(both.delete_hold(None), answer);
+    assert_eq!(
+        both.delete_hold(Some("slice-checks")),
+        Some(DeleteHold::Run)
+    );
+    assert_eq!(both.delete_hold(Some("slice-poster")), answer);
+    assert_eq!(both.delete_hold(Some("slice-other")), None);
 }
 
 #[test]

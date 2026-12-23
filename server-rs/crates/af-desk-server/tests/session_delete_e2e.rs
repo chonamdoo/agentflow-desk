@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -646,14 +647,14 @@ const PM_PLAN_NOTE: &str =
          VALUES ('note-1', 'p-work', 'plan', '{}', 'plan-1', 'sha', '2026-12-01T00:00:00Z',
                  '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');";
 
-fn work_slice(id: &str, state: &str, epoch: i64, session: &str) -> String {
+fn work_slice(id: &str, state: &str, epoch: i64, parent: &str, session: &str) -> String {
     format!(
         "INSERT INTO pm_swarm_slices
              (slice_id, project_id, mode, state, provenance, declared_owned_paths_json, plan_id,
               plan_sha, authorized_estop_epoch, request_id, pinned_provider, pinned_model,
               executor, completion_kind, parent_session_id, session_id, created_at, updated_at)
              VALUES ('{id}', 'p-work', 'single', '{state}', 'user', '[]', 'plan-1', 'sha', {epoch},
-                     'plan-1:{id}', 'claude', 'm', 'desk_session', 'human_approval', 's-pm',
+                     'plan-1:{id}', 'claude', 'm', 'desk_session', 'human_approval', '{parent}',
                      {session}, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');"
     )
 }
@@ -710,13 +711,17 @@ async fn archiving_closes_a_scheduled_resume_and_the_conversation_can_then_be_de
         "session_has_scheduled_resume"
     );
     archive(port, "s-resume").await;
-    assert_eq!(
-        count(
-            &root,
-            "SELECT COUNT(*) FROM session_limit_resumes WHERE resume_at IS NOT NULL"
-        ),
-        0
-    );
+    let scheduled = "SELECT COUNT(*) FROM session_limit_resumes WHERE resume_at IS NOT NULL";
+    assert_eq!(count(&root, scheduled), 0);
+    let (status, body) = http(
+        port,
+        Method::POST,
+        "/api/sessions/s-resume/unarchive",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(count(&root, scheduled), 0);
     let (status, body) = delete(port, "s-resume").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     server.shutdown().await;
@@ -803,7 +808,7 @@ async fn work_that_starts_while_a_delete_waits_to_write_is_still_seen() {
         ),
         (
             "s-pm",
-            work_slice("task-late", "approved", 999, "NULL"),
+            work_slice("task-late", "approved", 999, "s-pm", "NULL"),
             "session_has_open_work",
         ),
     ];
@@ -827,31 +832,159 @@ async fn work_that_starts_while_a_delete_waits_to_write_is_still_seen() {
 }
 
 #[tokio::test]
-async fn a_failed_or_withdrawn_work_task_does_not_hold_the_conversation() {
+async fn a_withdrawn_task_is_let_go_and_a_resumable_failure_still_holds() {
     let root = temp_root("finished-work");
     let server = start(&root).await;
-    for id in ["s-pm", "s-failed"] {
+    for id in ["s-pm", "s-failed", "s-gone-pm"] {
         seed_conversation(&root, id);
     }
     change(
         &root,
         &format!(
             "{PM_PLAN_NOTE}
+             UPDATE sessions SET role = 'pm', project_id = 'p-work' WHERE id = 's-gone-pm';
              UPDATE sessions SET parent_session_id = 's-pm' WHERE id = 's-failed';
              UPDATE turns SET status = 'failed' WHERE session_id = 's-failed';
              {withdrawn}
              {failed}",
-            withdrawn = work_slice("task-withdrawn", "withdrawn", 0, "NULL"),
-            failed = work_slice("task-failed", "submitted", 0, "'s-failed'"),
+            withdrawn = work_slice("task-withdrawn", "withdrawn", 0, "s-gone-pm", "NULL"),
+            failed = work_slice("task-failed", "submitted", 0, "s-pm", "'s-failed'"),
         ),
     );
 
     let port = server.port();
-    assert_eq!(refusal(port, &root, "s-pm").await, "session_has_children");
-    for id in ["s-failed", "s-pm"] {
+    assert_eq!(
+        refusal(port, &root, "s-failed").await,
+        "session_has_open_work"
+    );
+    assert_eq!(refusal(port, &root, "s-pm").await, "session_has_open_work");
+    let (status, body) = delete(port, "s-gone-pm").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+fn board_run(id: &str, state: &str, desired: &str) -> (Value, Value) {
+    let origin = format!("card:{id}");
+    let card = json!({ "key": origin, "origin": origin, "card_state": state, "run": id });
+    let run = json!({
+        "run": id, "origin": origin, "desired": desired, "card_state": state,
+        "provider": "claude", "worktree": "/tmp"
+    });
+    (card, run)
+}
+
+fn write_board(root: &Path, runs: &[(&str, &str, &str)]) {
+    let (cards, runs): (Vec<Value>, Vec<Value>) = runs
+        .iter()
+        .map(|(id, state, desired)| board_run(id, state, desired))
+        .unzip();
+    let board = json!({
+        "schema": "af-board/1",
+        "projects": [{
+            "id": "p-work",
+            "path": root.join("p-work").display().to_string(),
+            "cards": cards,
+            "runs": runs,
+        }],
+        "global": {}
+    });
+    fs::write(root.join("board.json"), board.to_string()).expect("write board");
+}
+
+fn install_fake_af(root: &Path) {
+    let script = root.join("fake-af.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \"${{1:-}}\" in\n  state-root) exit 1 ;;\n  status) cat \"{}/board.json\" ;;\nesac\n",
+            root.display()
+        ),
+    )
+    .expect("write fake af");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+    fs::write(
+        root.join("data").join("tools.lock.json"),
+        json!({ "schema": 1, "af": { "path": script.display().to_string() } }).to_string(),
+    )
+    .expect("tools lock");
+}
+
+#[tokio::test]
+async fn a_checks_run_holds_until_the_board_says_it_ended() {
+    let root = temp_root("checks-run");
+    fs::create_dir_all(root.join("p-work")).expect("project folder");
+    install_fake_af(&root);
+    let server = start(&root).await;
+    let ids = [
+        "s-pm-live",
+        "s-pm-done",
+        "s-pm-aborted",
+        "s-pm-failed",
+        "s-pm-withdrawn",
+    ];
+    for id in ids {
+        seed_conversation(&root, id);
+        change(
+            &root,
+            &format!("UPDATE sessions SET role = 'pm', project_id = 'p-work' WHERE id = '{id}';"),
+        );
+    }
+    change(
+        &root,
+        &format!(
+            "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+                 VALUES ('p-work', 'repo', 'work', 'work', '{path}', '2026-12-01T00:00:00Z',
+                         '2026-12-01T00:00:00Z');
+             INSERT INTO pm_swarm_notes
+                 (note_id, project_id, kind, body_json, plan_id, plan_sha, approved_at,
+                  consumed_at, created_at, updated_at)
+                 VALUES ('note-1', 'p-work', 'plan', '{{}}', 'plan-1', 'sha',
+                         '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z',
+                         '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');",
+            path = root.join("p-work").display()
+        ),
+    );
+    for id in ids {
+        let state = if id == "s-pm-withdrawn" {
+            "withdrawn"
+        } else {
+            "submitted"
+        };
+        change(
+            &root,
+            &format!(
+                "INSERT INTO pm_swarm_slices
+                     (slice_id, project_id, mode, state, provenance, declared_owned_paths_json,
+                      plan_id, plan_sha, authorized_estop_epoch, request_id, pinned_provider,
+                      pinned_model, executor, completion_kind, parent_session_id, created_at,
+                      updated_at)
+                     VALUES ('task-{id}', 'p-work', 'single', '{state}', 'user', '[]', 'plan-1',
+                             'sha', 0, 'plan-1:task-{id}', 'claude', 'm', 'af_run', 'checks',
+                             '{id}', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');"
+            ),
+        );
+    }
+    let board = [
+        ("task-s-pm-live", "WORKING", "live"),
+        ("task-s-pm-done", "DONE", "done"),
+        ("task-s-pm-aborted", "ABORTED", "aborted"),
+        ("task-s-pm-failed", "FAILED", "live"),
+    ];
+    write_board(&root, &board);
+
+    let port = server.port();
+    assert_eq!(
+        refusal(port, &root, "s-pm-live").await,
+        "session_has_running_work"
+    );
+    for id in &ids[1..] {
         let (status, body) = delete(port, id).await;
         assert_eq!(status, StatusCode::OK, "{id}: {body}");
     }
+    write_board(&root, &[("task-s-pm-live", "DONE", "done")]);
+    let (status, body) = delete(port, "s-pm-live").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     server.shutdown().await;
     let _ = fs::remove_dir_all(root);
 }
