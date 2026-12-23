@@ -1138,6 +1138,11 @@ public struct RoomDetailView: View {
                 }
                 KindTag(summaryText)
                     .accessibilityIdentifier("room-owner-card-settled-\(card.cardId)")
+            } else if store.state.settledElsewhereCardIds.contains(card.cardId) {
+                Text("이미 처리된 카드입니다. 화면을 당겨 새로 고치면 결과가 보입니다.")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityIdentifier("room-owner-card-settled-elsewhere-\(card.cardId)")
             } else if !canMutate {
                 if !decisionPresentation.isEmpty {
                     readOnlyOptionClaimsView(card: card, presentation: decisionPresentation)

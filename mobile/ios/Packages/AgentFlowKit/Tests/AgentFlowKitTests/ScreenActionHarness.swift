@@ -171,6 +171,18 @@ final class HostedScreen {
         elements().compactMap { ($0 as AnyObject).accessibilityIdentifier?() }.filter { !$0.isEmpty }
     }
 
+    func texts() -> [String] {
+        settle()
+        return elements().flatMap { element -> [String] in
+            guard let object = element as AnyObject as? NSObject else { return [] }
+            return ["accessibilityLabel", "accessibilityValue"].compactMap { name in
+                let selector = NSSelectorFromString(name)
+                guard object.responds(to: selector) else { return nil }
+                return object.perform(selector)?.takeUnretainedValue() as? String
+            }
+        }
+    }
+
     func close() {
         window.close()
         Self.setAccessibilityTree(enabled: false)
