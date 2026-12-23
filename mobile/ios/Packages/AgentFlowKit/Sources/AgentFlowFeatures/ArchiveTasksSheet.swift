@@ -126,8 +126,12 @@ final class SessionArchiving {
     }
 
     private nonisolated static func notStopped(_ count: Int, sessionId: String, _ client: WorkspaceClient) async throws -> Step {
-        let read = try await unfinished(sessionId, client)
-        return .ask(.notStopped(count: count, tasks: read.tasks.filter { $0.status != .paused }), read.failure)
+        do {
+            let read = try await unfinished(sessionId, client)
+            return .ask(.notStopped(count: count, tasks: read.tasks.filter { $0.status != .paused }), read.failure)
+        } catch DomainError.unauthorized {
+            return .ask(.notStopped(count: count, tasks: []), WorkTasksFailure(DomainError.unauthorized))
+        }
     }
 
     private nonisolated static func unfinished(
