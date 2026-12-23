@@ -162,6 +162,13 @@ private fun SessionTodoContent(
         }
     }
 
+    Text(
+        text = "직접 관리하는 목록이에요. 대화에 보이는 AI의 할 일과 따로 저장돼요.",
+        style = MaterialTheme.typography.bodySmall,
+        color = tokens.fg3,
+        modifier = Modifier.testTag("session_todo_source_note"),
+    )
+
     if (state.errorMessage != null) {
         NoticeBox(title = "작업 체크리스트 확인 필요", body = state.errorMessage, tone = NoticeTone.DANGER)
     } else if (state.noticeMessage != null) {
@@ -207,7 +214,7 @@ private fun SessionTodoContent(
     }
 
     HorizontalDivider(color = tokens.line)
-    val loadedCount = state.history.size.takeIf { it > 0 && state.historyFilterItemId == null }
+    val loadedCount = state.history.size.takeIf { it > 0 && state.showHistory && state.historyFilterItemId == null }
     TodoLinkButton(
         label = listOfNotNull("바뀐 기록", loadedCount?.toString()).joinToString(" "),
         onClick = { actions.onToggleHistory(null) },

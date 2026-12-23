@@ -14,6 +14,7 @@ import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -38,6 +39,7 @@ import com.agentflow.mobile.core.model.ReportedTodoEntry
 import com.agentflow.mobile.core.model.ReportedTodoList
 import com.agentflow.mobile.core.model.ReportedTodoStatus
 import com.agentflow.mobile.core.model.SessionWorkItem
+import com.agentflow.mobile.core.model.SessionWorkItemHistoryEntry
 import com.agentflow.mobile.core.model.SessionWorkItemStatus
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
@@ -186,13 +188,20 @@ class ReportedTodoViewModelAndUiTest {
         scope: MobileScope = MobileScope.MOBILE_STANDARD,
         fontScale: Float = 1f,
         actions: SessionWorkItemsActions = SessionWorkItemsActions(),
+        history: List<SessionWorkItemHistoryEntry> = emptyList(),
+        showHistory: Boolean = false,
     ) {
         val state = ProjectSessionUiState(
             sessionId = "s1",
             session = ProjectSessionSummary(sessionId = "s1", projectId = "proj-1", title = "할 일 대화", status = "idle"),
             messages = persistentListOf(ProjectSessionMessage("m1", BotChatRole.ASSISTANT, "진행할게요")),
             reportedTodo = todoList,
-            workItems = SessionWorkItemsUiState(items = workItems.toImmutableList(), isLoadedOnce = true),
+            workItems = SessionWorkItemsUiState(
+                items = workItems.toImmutableList(),
+                isLoadedOnce = true,
+                history = history.toImmutableList(),
+                showHistory = showHistory,
+            ),
         )
         composeRule.setContent {
             val density = LocalDensity.current
@@ -332,6 +341,29 @@ class ReportedTodoViewModelAndUiTest {
 
         assertEquals(listOf(Triple<String, String?, String?>("문자 보내기", null, "9시 전")), created)
         assertEquals(1, historyToggles)
+    }
+
+    private val changes = List(3) { index ->
+        SessionWorkItemHistoryEntry(
+            id = index.toLong(), sessionId = "s1", workItemId = "wi-1", revision = index.toLong(), action = "created",
+            actor = "phone", toStatus = SessionWorkItemStatus.OPEN, title = "항목 wi-1",
+        )
+    }
+
+    @Test
+    fun aClosedChangeLogShowsNoCountThatCouldBeOldAndTheSheetSaysTheListsDiffer() {
+        showScreen(todoList = todoList("하는 일" to ReportedTodoStatus.IN_PROGRESS), history = changes)
+        openList()
+        composeRule.onNodeWithTag("session_todo_source_note").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("바뀐 기록").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("바뀐 기록 3").assertCountEquals(0)
+    }
+
+    @Test
+    fun anOpenChangeLogShowsItsCount() {
+        showScreen(todoList = todoList("하는 일" to ReportedTodoStatus.IN_PROGRESS), history = changes, showHistory = true)
+        openList()
+        composeRule.onNodeWithText("바뀐 기록 3").performScrollTo().assertIsDisplayed()
     }
 
     @Test
