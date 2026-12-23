@@ -89,12 +89,22 @@ final class ProjectNoteThinking {
 
     func keep(_ text: String, from editor: ProjectNotes.Editor, notes: ProjectNotes, connection: ConnectionStore) {
         guard editor.scope == DirectoryScope(connection.state) else { return }
-        report(notes.keep(text, from: editor, to: workspace(connection)), for: Slot(editor))
+        guard let client = workspace(connection) else {
+            notes.save(text, from: editor)
+            failures[Slot(editor)] = Self.unsaved
+            return
+        }
+        report(notes.keep(text, from: editor, to: client), for: Slot(editor))
     }
 
     func erase(from editor: ProjectNotes.Editor, notes: ProjectNotes, connection: ConnectionStore) {
         guard editor.scope == DirectoryScope(connection.state) else { return }
-        report(notes.erase(from: editor, in: workspace(connection)), for: Slot(editor))
+        guard let client = workspace(connection) else {
+            notes.save("", from: editor)
+            failures[Slot(editor)] = Self.unsaved
+            return
+        }
+        report(notes.erase(from: editor, in: client), for: Slot(editor))
     }
 
     private func report(_ step: Task<Void, Error>, for slot: Slot) {
