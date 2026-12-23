@@ -6,7 +6,7 @@ use af_desk_db::bot_policy::{
     PolicySnapshot, RegisteredTool, TargetKind, ToolEnvelopeV1, ToolRoute, decide,
 };
 use af_desk_db::rusqlite::OptionalExtension;
-use af_desk_db::write_bots::CreateBotApprovalBoundInput;
+use af_desk_db::write_bots::{CreateBotApprovalBoundInput, QA_MOBILE_ACTION_ID_PREFIX};
 use af_redact::{
     INVALID_IMAGE_MARKER, PngImageBlock, PngRejection, SecretVerdict, inspect_text_for_persistence,
     is_sensitive_key, is_sensitive_key_value, redact_sensitive_text,
@@ -1416,7 +1416,7 @@ async fn execute_qa_mobile_boot(
             } else {
                 let bid = canonical_bot_id.clone();
                 let run_id = format!("qa-run-{}", Uuid::new_v4().simple());
-                let action_id = format!("qa-act-{}", Uuid::new_v4().simple());
+                let action_id = format!("{QA_MOBILE_ACTION_ID_PREFIX}{}", Uuid::new_v4().simple());
                 let sha = policy.payload_sha256.clone();
                 let ttl_sec = policy
                     .decision
