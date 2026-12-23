@@ -125,6 +125,22 @@ class ContinuedConversationTest {
         compose.waitForIdle()
     }
 
+    private fun ProjectSessionViewModel.sendWaiting(): CompletableDeferred<SentMessage> {
+        val answer = CompletableDeferred<SentMessage>()
+        desk.answer = answer
+        compose.runOnIdle {
+            editInput("이어서 해 줘")
+            sendMessage()
+        }
+        compose.waitForIdle()
+        return answer
+    }
+
+    private fun answer(waiting: CompletableDeferred<SentMessage>, returned: String?) {
+        compose.runOnIdle { waiting.complete(SentMessage("running", returned)) }
+        compose.waitForIdle()
+    }
+
     private fun card() = compose.onNodeWithTag("continued-conversation")
 
     private fun ProjectSessionViewModel.finish() {
@@ -226,6 +242,52 @@ class ContinuedConversationTest {
         card().assertIsDisplayed()
         compose.onNodeWithContentDescription("새 대화 열기").performClick()
         assertEquals(listOf("s4" to "책방"), opened)
+        conversation.finish()
+    }
+
+    @Test
+    fun anOlderAnswerThatArrivesLateLeavesTheNewerResult() {
+        val conversation = show()
+        listOf("s4" to "s4", "s1" to null).forEach { (returned, shown) ->
+            conversation.open("s1")
+            val older = conversation.sendWaiting()
+            conversation.open("s3")
+            conversation.open("s1")
+            val newer = conversation.sendWaiting()
+
+            answer(newer, returned)
+            answer(older, "s2")
+
+            assertEquals(shown, conversation.state.value.continuedSessionId)
+            conversation.open("s3")
+            conversation.open("s1")
+            assertEquals(shown, conversation.state.value.continuedSessionId)
+        }
+        conversation.finish()
+    }
+
+    @Test
+    fun anAnswerFromTheOtherComputerLeavesThisComputersRecordAlone() {
+        val conversation = show()
+        conversation.open("s1")
+        val beforeSwitch = conversation.sendWaiting()
+        compose.runOnIdle { hosts.activeProfile.value = computer("second") }
+        answer(beforeSwitch, "s2")
+        assertNull(conversation.state.value.continuedSessionId)
+        assertNull(conversation.state.value.followSessionId)
+        card().assertDoesNotExist()
+
+        compose.runOnIdle { conversation.resetConnection() }
+        conversation.open("s1")
+        val beforeSwitchBack = conversation.sendWaiting()
+        compose.runOnIdle {
+            hosts.activeProfile.value = computer("first")
+            conversation.resetConnection()
+        }
+        conversation.open("s1")
+        conversation.send("s5")
+        answer(beforeSwitchBack, "s6")
+        assertEquals("s5", conversation.state.value.continuedSessionId)
         conversation.finish()
     }
 
