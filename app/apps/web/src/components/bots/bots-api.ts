@@ -1987,7 +1987,6 @@ export function normalizeRoomSummary(raw: unknown): BotRoomSummary {
     ...(typeof obj.turnSeq === "number" && Number.isSafeInteger(obj.turnSeq)
       ? { turnSeq: obj.turnSeq }
       : {}),
-    ...(obj.turnOwner !== undefined ? { turnOwner: readOptionalTrimmedString(obj.turnOwner) } : {}),
     haltReason: readOptionalTrimmedString(obj.haltReason) ?? undefined,
     ...(members !== undefined ? { members } : {}),
     activeChainStatus:

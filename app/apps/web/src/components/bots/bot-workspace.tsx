@@ -435,7 +435,6 @@ export interface BotRoomSummary {
   turnOwner?: string;
   activeChainStatus: BotRoomChainStatus;
   turnSeq?: number;
-  turnOwner?: string | null;
   haltReason?: string;
   pipelineMaxHops?: number;
   taint?: 0 | 1;
