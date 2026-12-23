@@ -694,6 +694,22 @@ async fn a_bot_is_told_why_a_direct_api_binding_could_not_answer() {
                 "{bot_id}: {stored}"
             );
         }
+        srv.state.direct_api.set_test_runtime_enabled(
+            af_desk_server::direct_api::DirectApiRuntime::OpenaiResponses,
+            true,
+        );
+        srv.state.direct_api.set_test_vault_accessible(Some(true));
+        let (status, stored) = srv.send("GET", "/api/bots/b-empty-direct", None).await;
+        assert_eq!(status, StatusCode::OK, "{stored}");
+        let expected = if code == "capability_unavailable" {
+            "direct_api_host_not_allowed"
+        } else {
+            code
+        };
+        assert_eq!(
+            stored["bot"]["answeredBy"]["error"]["code"], expected,
+            "the view must follow the runtime the server really has: {stored}"
+        );
         srv.shutdown();
     }
 }

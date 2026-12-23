@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use af_desk_db::bot_answer_source::{BindingWriteMode, BotAnswerChange, BotBindingSwitch};
 use af_desk_db::{DbError, DeskDb};
 use bytes::Bytes;
@@ -6,6 +8,7 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use crate::direct_api::DirectApiRuntimeState;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
@@ -14,8 +17,12 @@ fn write_mode_actor(ctx: &Batch3Context<'_>) -> Option<String> {
     (!crate::oncall_repro::is_owner_approval_actor(ctx.actor)).then(|| ctx.actor.trim().to_string())
 }
 
-fn answer_changes(db: &DeskDb, changes: Vec<BotAnswerChange>) -> Result<Value, DbError> {
-    Ok(json!({ "answerChanges": crate::bot_answer::describe_changes(db, changes)? }))
+fn answer_changes(
+    db: &DeskDb,
+    direct_api: &DirectApiRuntimeState,
+    changes: Vec<BotAnswerChange>,
+) -> Result<Value, DbError> {
+    Ok(json!({ "answerChanges": crate::bot_answer::describe_changes(db, direct_api, changes)? }))
 }
 
 fn respond(ctx: &Batch3Context<'_>, result: Result<Value, DbError>) -> Response<Full<Bytes>> {
@@ -45,6 +52,7 @@ pub(crate) async fn handle_binding_switch(
     }
     let clear_bot_model = body["clearBotModel"].as_bool().unwrap_or(false);
     let actor = write_mode_actor(ctx);
+    let direct_api = Arc::clone(&ctx.state.direct_api);
     let result = run_db(ctx.db, move |db| {
         let changes = db.write_bot_binding_switch(
             &BotBindingSwitch {
@@ -57,9 +65,13 @@ pub(crate) async fn handle_binding_switch(
             mode,
         )?;
         Ok(match mode {
-            BindingWriteMode::Preview => answer_changes(db, changes)?,
+            BindingWriteMode::Preview => answer_changes(db, &direct_api, changes)?,
             BindingWriteMode::Save => json!({
-                "bot": crate::bot_write_scope::with_effective_write_scope(db, db.get_bot(&bot_id)?)?,
+                "bot": crate::bot_write_scope::with_effective_write_scope(
+                    db,
+                    &direct_api,
+                    db.get_bot(&bot_id)?,
+                )?,
             }),
         })
     })
@@ -75,11 +87,12 @@ pub(crate) async fn handle_installed_binding_write(
 ) -> Response<Full<Bytes>> {
     let binding_id = binding_id.to_string();
     let actor = write_mode_actor(ctx);
+    let direct_api = Arc::clone(&ctx.state.direct_api);
     let result = run_db(ctx.db, move |db| {
         let (binding, changes) =
             db.write_provider_binding(&binding_id, &body, actor.as_deref(), mode)?;
         match mode {
-            BindingWriteMode::Preview => answer_changes(db, changes),
+            BindingWriteMode::Preview => answer_changes(db, &direct_api, changes),
             BindingWriteMode::Save => Ok(binding),
         }
     })

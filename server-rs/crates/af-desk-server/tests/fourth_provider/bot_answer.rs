@@ -526,3 +526,59 @@ fn an_upgraded_bot_is_answered_by_the_model_that_answered_it_before() {
         let _ = fs::remove_dir_all(&install.root);
     }
 }
+
+#[tokio::test]
+async fn a_bot_whose_model_cannot_be_read_is_told_so_until_a_binding_replaces_it() {
+    let (provider, model) = LOCAL;
+    let install = Install::existing_before_the_provider_was_registered(provider, "answer-unread");
+    let srv = install.boot().await;
+    let port = srv.port();
+    allow_both_models(port).await;
+    save_binding(port, provider, model).await;
+    create_bot(
+        port,
+        json!({"bindingId": binding_id(provider), "writeMode": "workspace_write"}),
+    )
+    .await;
+    srv.shutdown().await;
+    let db = install.open_db();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT OR REPLACE INTO desk_flags (key, value, updated_at) \
+             VALUES ('bot_provider_pref:bot-answer', 'not json', 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("damage the stored bot model");
+    db.close().expect("close db");
+
+    let srv = install.boot().await;
+    let port = srv.port();
+    let answered_by = stored_bot(port).await["answeredBy"].clone();
+    assert_eq!(answered_by["source"], "bot_model", "{answered_by}");
+    assert_eq!(answered_by["provider"], Value::Null, "{answered_by}");
+    assert_eq!(
+        answered_by["error"]["code"], "bot_model_unreadable",
+        "{answered_by}"
+    );
+
+    expect(
+        port,
+        StatusCode::OK,
+        Method::PUT,
+        &format!("{BOT}/binding"),
+        json!({
+            "bindingId": binding_id(provider),
+            "expectedBindingGeneration": 1,
+            "clearBotModel": true,
+        }),
+    )
+    .await;
+    let answered_by = stored_bot(port).await["answeredBy"].clone();
+    assert_eq!(answered_by["source"], "binding", "{answered_by}");
+    assert_eq!(answered_by["provider"], provider.id(), "{answered_by}");
+    assert!(answered_by["error"].is_null(), "{answered_by}");
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&install.root);
+}

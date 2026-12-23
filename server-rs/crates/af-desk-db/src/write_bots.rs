@@ -3236,7 +3236,9 @@ impl DeskDb {
                     )?;
                 }
                 settings.persist(tx, &bid, now)?;
+                let reactivating = refreshed.get("state").and_then(Value::as_str) == Some("archived");
                 if binding_switch.is_some()
+                    || (reactivating && state != "archived")
                     || settings.harness.is_some()
                     || settings.model.is_some()
                     || settings.account_id.is_some()
@@ -3263,7 +3265,6 @@ impl DeskDb {
                         now,
                     )?;
                 }
-                let reactivating = refreshed.get("state").and_then(Value::as_str) == Some("archived");
                 if binding_switch.is_some()
                     || (state != "archived"
                         && (reactivating

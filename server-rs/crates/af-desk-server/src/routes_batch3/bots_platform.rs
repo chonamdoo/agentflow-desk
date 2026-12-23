@@ -4615,9 +4615,11 @@ pub async fn handle(
                 .get("includeArchived")
                 .or_else(|| q.get("include_archived"))
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let direct_api = Arc::clone(&ctx.state.direct_api);
             let res = run_db(ctx.db, move |db| {
                 crate::bot_write_scope::with_effective_write_scopes(
                     db,
+                    &direct_api,
                     db.list_bots_with_archived(include_archived)?,
                 )
             })
@@ -4639,6 +4641,7 @@ pub async fn handle(
             };
             let bots_root = default_bots_root(ctx);
             let create_actor = ctx.actor.to_string();
+            let direct_api = Arc::clone(&ctx.state.direct_api);
             let res = run_db(ctx.db, move |db| {
                 let bot = db.create_bot_with_actor(&body, &create_actor)?;
                 if let Some(bot_id) = bot.get("botId").and_then(Value::as_str) {
@@ -4654,7 +4657,7 @@ pub async fn handle(
                         eprintln!("Default skill auto-equip warning for bot {bot_id}: {err}");
                     }
                 }
-                crate::bot_write_scope::with_effective_write_scope(db, bot)
+                crate::bot_write_scope::with_effective_write_scope(db, &direct_api, bot)
             })
             .await;
             return Some(match res {
@@ -4796,9 +4799,13 @@ pub async fn handle(
             });
         }
         (&Method::GET, "/board") => {
-            let res = run_db(ctx.db, |db| {
-                let bots =
-                    crate::bot_write_scope::with_effective_write_scopes(db, db.list_bots()?)?;
+            let direct_api = Arc::clone(&ctx.state.direct_api);
+            let res = run_db(ctx.db, move |db| {
+                let bots = crate::bot_write_scope::with_effective_write_scopes(
+                    db,
+                    &direct_api,
+                    db.list_bots()?,
+                )?;
                 let approvals = db.list_bot_approvals(None)?;
                 Ok(json!({ "items": bots, "bots": bots, "approvals": approvals }))
             })
@@ -5263,12 +5270,14 @@ pub async fn handle(
         }
 
         if *method == Method::GET {
+            let direct_api = Arc::clone(&ctx.state.direct_api);
             let res = run_db(ctx.db, move |db| {
                 let mut payload = db.get_bot_detail_payload(&bot_id)?;
                 if let Some(obj) = payload.as_object_mut()
                     && let Some(bot) = obj.remove("bot")
                 {
-                    let bot = crate::bot_write_scope::with_effective_write_scope(db, bot)?;
+                    let bot =
+                        crate::bot_write_scope::with_effective_write_scope(db, &direct_api, bot)?;
                     obj.insert(
                         "effectiveWriteScope".to_string(),
                         bot["effectiveWriteScope"].clone(),
@@ -5320,9 +5329,10 @@ pub async fn handle(
             };
             let patch_actor = ctx.actor.to_string();
             let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
+            let direct_api = Arc::clone(&ctx.state.direct_api);
             let res = run_db(ctx.db, move |db| {
                 let updated = db.update_bot_with_actor(&bot_id, &body, &patch_actor, is_owner)?;
-                crate::bot_write_scope::with_effective_write_scope(db, updated)
+                crate::bot_write_scope::with_effective_write_scope(db, &direct_api, updated)
             })
             .await;
             return Some(match res {
@@ -5339,8 +5349,13 @@ pub async fn handle(
             });
         }
         if *method == Method::DELETE {
+            let direct_api = Arc::clone(&ctx.state.direct_api);
             let res = run_db(ctx.db, move |db| {
-                crate::bot_write_scope::with_effective_write_scope(db, db.archive_bot(&bot_id)?)
+                crate::bot_write_scope::with_effective_write_scope(
+                    db,
+                    &direct_api,
+                    db.archive_bot(&bot_id)?,
+                )
             })
             .await;
             return Some(match res {

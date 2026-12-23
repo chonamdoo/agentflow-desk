@@ -21,6 +21,7 @@ const ANSWER_BLOCKS: Readonly<Record<string, MessageKey>> = {
   binding_selection_conflict: "bots.answer.blocked.selectionConflict",
   capability_unavailable: "bots.answer.blocked.directApiOff",
   direct_api_host_not_allowed: "bots.answer.blocked.hostNotAllowed",
+  bot_model_unreadable: "bots.answer.blocked.botModelUnreadable",
 };
 
 const SERVER_ERROR_CODE_MAP: Readonly<Record<string, MessageKey>> = {

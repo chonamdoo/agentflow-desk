@@ -122,6 +122,28 @@ describe("who answers for a bot", () => {
     );
   });
 
+  it("points a damaged bot model at the binding that replaces it", async () => {
+    const { panel } = await openPanel(createMockClient(), {
+      answer: view(
+        {
+          source: "bot_model",
+          provider: null,
+          providerLabel: null,
+          model: null,
+          accountId: null,
+          error: { code: "bot_model_unreadable", message: "server text" },
+        },
+        "shared-1",
+      ),
+    });
+    const now = within(panel).getByTestId("bot-answer-now");
+    expect(within(now).getByText("답할 수 있는 모델 없음")).toBeTruthy();
+    expect(within(now).getByRole("alert").textContent).toBe(
+      "지금은 답할 수 없습니다. 저장한 봇 모델 값이 깨져 있습니다. 바인딩에서 ‘이 바인딩으로 답하기’를 누르면 그 값을 지우고 답합니다.",
+    );
+    expect(within(panel).getAllByTestId("binding-answer-btn").length).toBeGreaterThan(0);
+  });
+
   it("says that route steps do not answer yet", async () => {
     const { panel } = await openPanel(createMockClient());
     expect(within(panel).getByTestId("route-steps-unused").textContent).toBe(

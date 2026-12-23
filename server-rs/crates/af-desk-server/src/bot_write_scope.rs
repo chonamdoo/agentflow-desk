@@ -9,6 +9,7 @@ use crate::bot_answer::{BotAnswer, answer_of_bot, describe_answer};
 use crate::bot_chat_runner::{
     BotTurnGate, binding_selection_conflict_error, ensure_direct_api_can_answer,
 };
+use crate::direct_api::DirectApiRuntimeState;
 use crate::providers::CAPABILITY_UNAVAILABLE_CODE;
 
 fn turn_gate(db: &DeskDb, bot: &Value, provider_id: Option<&str>) -> Result<BotTurnGate, DbError> {
@@ -24,14 +25,16 @@ fn turn_gate(db: &DeskDb, bot: &Value, provider_id: Option<&str>) -> Result<BotT
     ))
 }
 
-pub(crate) struct ProviderRules {
+pub(crate) struct ProviderRules<'a> {
     disabled: Vec<String>,
     settings: Option<Value>,
+    direct_api: &'a DirectApiRuntimeState,
 }
 
-impl ProviderRules {
-    pub(crate) fn read(db: &DeskDb) -> Self {
+impl<'a> ProviderRules<'a> {
+    pub(crate) fn read(db: &DeskDb, direct_api: &'a DirectApiRuntimeState) -> Self {
         Self {
+            direct_api,
             disabled: db
                 .data_dir()
                 .map(af_desk_db::settings::read_disabled_providers)
@@ -61,12 +64,12 @@ fn account_block(
 
 fn find_answer_block(
     db: &DeskDb,
-    rules: &ProviderRules,
+    rules: &ProviderRules<'_>,
     bot: &Value,
     answer: &BotAnswerSelection,
 ) -> Result<Option<Value>, DbError> {
     if let BotRuntimeSelection::DirectApi(selection) = &answer.runtime_selection {
-        ensure_direct_api_can_answer(db, selection, &rules.disabled)?;
+        ensure_direct_api_can_answer(db, selection, &rules.disabled, rules.direct_api)?;
         return account_block(db, &selection.harness, selection.account_id.as_deref());
     }
     let (provider, model, account_id) = crate::bot_chat_runner::resolve_bot_provider_with(
@@ -111,7 +114,7 @@ fn find_answer_block(
 
 pub(crate) fn answer_block(
     db: &DeskDb,
-    rules: &ProviderRules,
+    rules: &ProviderRules<'_>,
     bot: &Value,
     answer: &BotAnswerSelection,
 ) -> Result<Option<Value>, DbError> {
@@ -177,7 +180,7 @@ fn effective_write_scope_for_bot(
 
 fn attach_effective_write_scope_with(
     db: &DeskDb,
-    rules: &ProviderRules,
+    rules: &ProviderRules<'_>,
     bot: &mut Value,
 ) -> Result<(), DbError> {
     let answer = answer_of_bot(db, bot)?;
@@ -191,16 +194,21 @@ fn attach_effective_write_scope_with(
     Ok(())
 }
 
-pub(crate) fn with_effective_write_scope(db: &DeskDb, mut bot: Value) -> Result<Value, DbError> {
-    attach_effective_write_scope_with(db, &ProviderRules::read(db), &mut bot)?;
+pub(crate) fn with_effective_write_scope(
+    db: &DeskDb,
+    direct_api: &DirectApiRuntimeState,
+    mut bot: Value,
+) -> Result<Value, DbError> {
+    attach_effective_write_scope_with(db, &ProviderRules::read(db, direct_api), &mut bot)?;
     Ok(bot)
 }
 
 pub(crate) fn with_effective_write_scopes(
     db: &DeskDb,
+    direct_api: &DirectApiRuntimeState,
     mut bots: Vec<Value>,
 ) -> Result<Vec<Value>, DbError> {
-    let rules = ProviderRules::read(db);
+    let rules = ProviderRules::read(db, direct_api);
     for bot in &mut bots {
         attach_effective_write_scope_with(db, &rules, bot)?;
     }

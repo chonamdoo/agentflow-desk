@@ -903,6 +903,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.answer.blocked.directApiOff": "이 서버에서는 직접 API로 답하는 기능이 꺼져 있습니다.",
   "bots.answer.blocked.hostNotAllowed":
     "직접 API의 주소가 허용 목록에 없습니다. 설정에서 호스트를 허용하세요.",
+  "bots.answer.blocked.botModelUnreadable":
+    "저장한 봇 모델 값이 깨져 있습니다. 바인딩에서 ‘이 바인딩으로 답하기’를 누르면 그 값을 지우고 답합니다.",
   "bots.answer.blocked.other": "서버가 이 모델로 답할 수 없다고 알렸습니다(코드: {code}).",
   "bots.answer.cannotAnswerNow": "지금은 답할 수 없습니다. {reason}",
   "bots.answer.clearsBotModel": "이 봇에 고른 모델은 지워집니다.",

@@ -912,6 +912,8 @@ export const enPages = {
     "Answering through a direct API is turned off on this server.",
   "bots.answer.blocked.hostNotAllowed":
     "The direct API address is not on the allowlist. Allow the host in settings.",
+  "bots.answer.blocked.botModelUnreadable":
+    "The saved bot model cannot be read. Select “Answer with this binding” on a binding to clear it and answer with that binding.",
   "bots.answer.blocked.other": "The server says this model cannot answer (code: {code}).",
   "bots.answer.cannotAnswerNow": "The bot cannot answer right now. {reason}",
   "bots.answer.clearsBotModel": "The model chosen for this bot is cleared.",

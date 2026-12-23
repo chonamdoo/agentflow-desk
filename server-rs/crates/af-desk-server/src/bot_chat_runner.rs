@@ -1060,8 +1060,11 @@ pub(crate) fn ensure_direct_api_can_answer(
     db: &DeskDb,
     selection: &af_desk_db::direct_api_binding::DirectApiSelection,
     disabled: &[String],
+    direct_api: &crate::direct_api::DirectApiRuntimeState,
 ) -> Result<(), DbError> {
-    let probe = crate::capability::ProbeCtx::default();
+    let probe_data =
+        direct_api.probe_snapshot(Some(db), db.data_dir(), Some(direct_api.keystore()));
+    let probe = crate::capability::ProbeCtx::default().with_direct_api(probe_data);
     match direct_api_runtime_gate(db, selection, disabled, &probe)? {
         BotSelectionGate::Unavailable(capability, reason) => {
             Err(direct_api_unavailable_db_error(capability, reason))

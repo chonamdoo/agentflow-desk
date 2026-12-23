@@ -272,6 +272,27 @@ fn a_binding_with_two_problems_is_refused_for_the_one_to_fix_first() {
 }
 
 #[test]
+fn reactivating_a_bot_is_refused_while_its_binding_cannot_answer() {
+    let db = open_db();
+    let binding_id = save_unregistered_binding(&db, "grok");
+    attach(&db, "b-asleep", Some(&binding_id), None);
+    db.archive_bot("b-asleep").expect("archive");
+    let archived = stored_rows(&db);
+
+    refusal(
+        "binding_has_no_chat",
+        db.update_bot("b-asleep", &json!({"state": "active"})),
+    );
+    assert_eq!(stored_rows(&db), archived);
+
+    db.update_bot(
+        "b-asleep",
+        &json!({"state": "active", "agentHarness": "codex"}),
+    )
+    .expect("a bot model of its own answers instead of the binding");
+}
+
+#[test]
 fn a_binding_without_a_registered_provider_is_refused_where_it_would_answer() {
     for (harness, _, _) in UNREGISTERED {
         let db = open_db();

@@ -6,11 +6,18 @@ use af_desk_db::{DbError, DeskDb};
 use serde_json::{Value, json};
 
 use crate::bot_write_scope::{ProviderRules, answer_block};
+use crate::direct_api::DirectApiRuntimeState;
 use crate::providers::SupportedProvider;
+
+const BOT_MODEL_UNREADABLE: &str = "bot_model_unreadable";
 
 pub(crate) enum BotAnswer {
     Selected(BotAnswerSelection),
-    CannotAnswer { code: &'static str, message: String },
+    CannotAnswer {
+        source: BotAnswerSource,
+        code: &'static str,
+        message: String,
+    },
 }
 
 pub(crate) fn answer_of_bot(db: &DeskDb, bot: &Value) -> Result<BotAnswer, DbError> {
@@ -18,9 +25,19 @@ pub(crate) fn answer_of_bot(db: &DeskDb, bot: &Value) -> Result<BotAnswer, DbErr
     match db.bot_answer_selection(bot_id) {
         Ok(selection) => Ok(BotAnswer::Selected(selection)),
         Err(DbError::Conflict { code, message }) if is_binding_refusal(code) => {
-            Ok(BotAnswer::CannotAnswer { code, message })
+            Ok(BotAnswer::CannotAnswer {
+                source: BotAnswerSource::Binding,
+                code,
+                message,
+            })
         }
-        Err(DbError::Json(_)) => Ok(BotAnswer::Selected(BotAnswerSelection::bot_default())),
+        Err(DbError::Json(_)) => Ok(BotAnswer::CannotAnswer {
+            source: BotAnswerSource::BotModel,
+            code: BOT_MODEL_UNREADABLE,
+            message: "저장한 봇 모델 값을 읽지 못해 이 봇은 답할 수 없습니다. \
+                      바인딩을 다시 붙이면서 봇 모델을 지우세요."
+                .to_string(),
+        }),
         Err(err) => Err(err),
     }
 }
@@ -61,7 +78,7 @@ fn describe_selection(db: &DeskDb, selection: &BotAnswerSelection) -> Result<Val
 
 pub(crate) fn describe_answer(
     db: &DeskDb,
-    rules: &ProviderRules,
+    rules: &ProviderRules<'_>,
     bot: &Value,
     answer: &BotAnswer,
 ) -> Result<Value, DbError> {
@@ -73,8 +90,12 @@ pub(crate) fn describe_answer(
             }
             Ok(described)
         }
-        BotAnswer::CannotAnswer { code, message } => Ok(json!({
-            "source": BotAnswerSource::Binding,
+        BotAnswer::CannotAnswer {
+            source,
+            code,
+            message,
+        } => Ok(json!({
+            "source": source,
             "provider": null,
             "providerLabel": null,
             "model": null,
@@ -92,9 +113,10 @@ fn answers_with_the_same_model(before: &Value, after: &Value) -> bool {
 
 pub(crate) fn describe_changes(
     db: &DeskDb,
+    direct_api: &DirectApiRuntimeState,
     changes: Vec<BotAnswerChange>,
 ) -> Result<Vec<Value>, DbError> {
-    let rules = ProviderRules::read(db);
+    let rules = ProviderRules::read(db, direct_api);
     let mut described = Vec::new();
     for BotAnswerChange {
         bot_id,
