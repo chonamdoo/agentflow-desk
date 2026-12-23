@@ -769,6 +769,81 @@ async fn a_failed_save_is_told_until_it_is_seen(screen: &Screen<'_>, cx: &mut As
         .await;
 }
 
+async fn every_failed_save_is_told(screen: &Screen<'_>, cx: &mut AsyncApp) {
+    let gate = Gate::before(screen.client);
+    let saved = screen.seed(cron_trigger(), session_action());
+    screen.open(cx, &saved.id).await;
+    screen.retype(cx, AutoField::Name, "before", "after");
+    screen.save(cx).await;
+    screen.remove(&saved.id);
+    screen.act(cx, |pane, _, cx| {
+        pane.set_context(
+            Some(gate.client.clone()),
+            Some("proj-nav-1".to_string()),
+            None,
+            cx,
+        )
+    });
+    let same_name = [(); 2].map(|()| screen.seed(cron_trigger(), session_action()));
+    screen.act(cx, |pane, _, cx| pane.reload(cx));
+    screen
+        .wait(cx, "both automations in the list", |pane| {
+            !pane.loading
+                && same_name
+                    .iter()
+                    .all(|auto| pane.automations.iter().any(|item| item.id == auto.id))
+        })
+        .await;
+    let mut closed = Vec::new();
+    for auto in &same_name {
+        screen.act(cx, |pane, _, cx| pane.open_edit_editor(auto, cx));
+        screen
+            .wait(cx, "the editor to load", |pane| !pane.edit_loading)
+            .await;
+        closed.push(gate.hold(format!("GET /api/automations/{} ", auto.id)));
+        screen.retype(cx, AutoField::Name, "before", "lost");
+        screen.act(cx, |pane, _, cx| pane.save_editor(cx));
+        screen.act(cx, |pane, _, _| pane.close_editor());
+    }
+    screen.check(cx, "the earlier save was not confirmed", |pane| {
+        pane.status_message.as_deref() == Some("자동화를 수정했습니다.")
+    });
+    screen.show(cx, CenterMode::Reports);
+    for auto in &same_name {
+        screen.remove(&auto.id);
+    }
+    for release in closed {
+        screen.act(cx, |pane, _, _| pane.automations = same_name.to_vec());
+        drop(release);
+        screen
+            .wait(cx, "a closed save to fail", |pane| {
+                !pane.loading && pane.automations.is_empty() && closed_failure(pane).is_some()
+            })
+            .await;
+    }
+    screen.show(cx, CenterMode::Automations);
+    screen
+        .wait(cx, "the list to come back", |pane| !pane.loading)
+        .await;
+    screen.draw(cx);
+    let told = screen
+        .probe
+        .borrow()
+        .iter()
+        .filter(|(text, _)| text.contains("닫은 자동화 'before'"))
+        .count();
+    let old_success = screen
+        .pane
+        .read_with(cx, |pane, _| pane.status_message.clone())
+        .expect("read automations pane");
+    assert_eq!(
+        (told, old_success),
+        (2, None),
+        "failed saves were not all told on their own"
+    );
+    screen.act(cx, |pane, _, cx| pane.press_refresh(cx));
+}
+
 async fn text_longer_than_the_field_is_not_cut(screen: &Screen<'_>, cx: &mut AsyncApp) {
     let long = |end: &str| format!("{}{end}", "가".repeat(100_000));
     let mut action = session_action();
@@ -1088,6 +1163,7 @@ pub(super) async fn verify(
     typing_after_save_is_kept(&screen, cx).await;
     late_answers_leave_the_open_editor_alone(&screen, cx).await;
     a_failed_save_is_told_until_it_is_seen(&screen, cx).await;
+    every_failed_save_is_told(&screen, cx).await;
     text_longer_than_the_field_is_not_cut(&screen, cx).await;
     an_action_without_a_request_takes_no_text(&screen, cx).await;
     clash_while_loading_is_reported(&screen, cx).await;
