@@ -54,6 +54,7 @@ class ComposerPlaceholderTest {
     @Test
     fun eachChatSaysWhatToTypeInIt() {
         var surface by mutableStateOf("project")
+        val composer = MutableStateFlow(BotChatComposerState())
         compose.setContent {
             AgentFlowTheme {
                 when (surface) {
@@ -76,7 +77,7 @@ class ComposerPlaceholderTest {
                     "bot" -> BotThreadScreen(
                         bot = bot,
                         live = BotLiveUiState(bot = bot),
-                        composerStateFlow = MutableStateFlow(BotChatComposerState()),
+                        composerStateFlow = composer,
                         inbox = InboxUiState(),
                         nowMs = 1_733_700_000_000L,
                         dispatchInbox = {},
