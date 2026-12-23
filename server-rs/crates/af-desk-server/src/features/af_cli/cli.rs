@@ -4369,6 +4369,7 @@ pub struct AfSupervisedSpawn<'a> {
     pub stdout: Stdio,
     pub stderr: Stdio,
     pub publish_credential: Option<&'a PublishCredentialHandle>,
+    pub project_ci_env: bool,
 }
 
 #[derive(Debug)]
@@ -4412,6 +4413,9 @@ pub async fn spawn_af_supervised(
     strip_publish_credential_env_with_isolation(&mut cmd, isolation_active);
     if let Some(ref root) = state_root {
         cmd.env("AGENT_FLOW_STATE_ROOT", root);
+    }
+    if spawn.project_ci_env && std::env::var_os("CI").is_none() {
+        cmd.env("CI", "true");
     }
     let mut child = cmd.spawn().map_err(|err| AfInvokeError {
         code: "af_invoke_failed",
