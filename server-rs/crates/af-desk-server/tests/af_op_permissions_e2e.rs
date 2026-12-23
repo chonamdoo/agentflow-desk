@@ -20,6 +20,8 @@ const OWNER_TOKEN: &str = "af-op-permissions-owner-token-0123456789abcdef";
 const FORWARD_HOST: &str = "127.0.0.1:54327";
 const FORWARD_ORIGIN: &str = "http://127.0.0.1:54327";
 const RUN_ID: &str = "019a1b2c-3d4e-7f80-9123-456789abcdef";
+const OTHER_RUN_ID: &str = "019a1b2c-3d4e-7f80-9123-456789abcdf0";
+const UNKNOWN_RUN_ID: &str = "019a1b2c-3d4e-7f80-9123-456789abcdf1";
 const REQUEST_ID: &str = "5b3c1d2e-8f9a-4b0c-9d1e-2f3a4b5c6d7e";
 const HOST_ID: &str = "11111111-1111-4111-8111-111111111111";
 const BACKGROUND_CALLS: [&str; 7] = [
@@ -82,12 +84,13 @@ impl Harness {
             assert!(init.success());
         }
         symlink(&repo_b, repo_a.join("link-to-b")).expect("symlink to repo b");
+        let runs = |run: &str| json!([{ "run": run, "desired": "done", "card_state": "DONE" }]);
         let board = json!({
             "schema": "af-board/1",
             "state_root": root.join("state"),
             "projects": [
-                { "id": "proj-a", "path": repo_a, "board": { "cards": [], "runs": [] } },
-                { "id": "proj-b", "path": repo_b, "board": { "cards": [], "runs": [] } },
+                { "id": "proj-a", "path": repo_a, "board": { "cards": [], "runs": runs(RUN_ID) } },
+                { "id": "proj-b", "path": repo_b, "board": { "cards": [], "runs": runs(OTHER_RUN_ID) } },
                 { "id": "proj-c", "path": repo_c, "board": { "cards": [], "runs": [] } },
             ]
         });
@@ -358,82 +361,336 @@ fn assert_refused(label: &str, response: &(StatusCode, Value), status: StatusCod
     assert_eq!(response.1["error"]["code"], code, "{label}: {}", response.1);
 }
 
-fn owner_only_requests() -> Vec<(&'static str, Value)> {
-    let target = json!({ "project": "proj-a", "run": RUN_ID });
+fn project_requests(project: &Value) -> Vec<(&'static str, Value)> {
     let mut requests: Vec<(&'static str, Value)> = [
-        "approve",
-        "decide",
-        "merge",
         "publish",
         "pause",
         "resume",
         "unhold",
-        "hold",
+        "approve",
+        "decide",
+        "merge",
         "retro",
+        "reconcile",
         "abort-run",
         "close",
-        "reconcile",
-        "install",
     ]
     .into_iter()
-    .map(|op| (op, target.clone()))
+    .map(|op| (op, json!({ "project": project, "run": RUN_ID })))
     .collect();
     requests.extend([
+        ("hold", json!({ "project": project, "mode": "pause" })),
         (
             "abort",
-            json!({ "project": "proj-a", "request_id": REQUEST_ID }),
+            json!({ "project": project, "request_id": REQUEST_ID }),
         ),
-        (
-            "claim",
-            json!({ "project": "proj-a", "run": RUN_ID, "card": "c-1" }),
-        ),
-        ("hold-global", json!({ "mode": "clear" })),
-        ("project-remove", json!({ "id": "proj-a" })),
+        ("claim", json!({ "project": project, "card": "c-1" })),
+        ("install", json!({ "project": project })),
         (
             "start",
-            json!({ "project": "proj-a", "task": "t", "noApproval": true }),
+            json!({ "project": project, "request_id": REQUEST_ID, "task": "t", "noApproval": true }),
         ),
-        ("pm-start", json!({ "project": "proj-a", "task": "t" })),
+        (
+            "pm-start",
+            json!({ "project": project, "request_id": REQUEST_ID, "task": "t" }),
+        ),
+        ("project-remove", json!({ "id": project })),
+    ]);
+    requests
+}
+
+fn owner_only_requests() -> Vec<(&'static str, Value)> {
+    vec![
         (
             "act",
             json!({ "project": "proj-a", "run": RUN_ID, "op": "approve", "action_key": "k" }),
         ),
-        ("future-op", target),
-    ]);
+        ("future-op", json!({ "project": "proj-a", "run": RUN_ID })),
+    ]
+}
+
+fn every_request() -> Vec<(&'static str, Value)> {
+    let mut requests = project_requests(&json!("proj-a"));
+    requests.push(("hold-global", json!({ "mode": "clear" })));
+    requests.extend(owner_only_requests());
     requests
+}
+
+fn expected_args(op: &str) -> Vec<&'static str> {
+    match op {
+        "publish" | "pause" | "resume" | "unhold" | "approve" | "decide" | "merge" | "retro" => {
+            vec!["--run", RUN_ID]
+        }
+        "reconcile" => vec!["reconcile", "--project", "proj-a", "--run", RUN_ID],
+        "abort-run" => vec!["abort", "--run", RUN_ID],
+        "close" => vec!["reconcile", "--run", RUN_ID, "--end-workers"],
+        "hold" => vec!["hold", "--pause"],
+        "abort" => vec!["abort", "--request", REQUEST_ID],
+        "claim" => vec!["host", "claim", "--origin", "card:c-1"],
+        "install" => vec!["install", "--project", "proj-a"],
+        "start" | "pm-start" => vec!["--request-id", REQUEST_ID],
+        "project-remove" => vec!["project", "remove", "proj-a"],
+        "hold-global" => vec!["hold", "--global", "--clear"],
+        other => panic!("no expectation for {other}"),
+    }
+}
+
+#[tokio::test]
+async fn phones_run_the_same_af_ops_as_an_owner() {
+    for name in ["owner", "phone", "restricted phone"] {
+        let h = Harness::start("same-ops").await;
+        let caller = match name {
+            "owner" => owner(),
+            "phone" => h.phone("mobile:standard", None).await,
+            _ => h.phone("mobile:standard", Some(json!(["proj-a"]))).await,
+        };
+        let mut requests = vec![("hold-global", json!({ "mode": "clear" }))];
+        requests.extend(project_requests(&json!("proj-a")));
+        assert_eq!(requests.len(), 19);
+        let mut wrong = Vec::new();
+        for (op, body) in requests {
+            let before = h.calls().len();
+            let (status, response) = h.af(&caller, op, body).await;
+            let calls = h.calls().split_off(before);
+            if name == "restricted phone" && op == "hold-global" {
+                if status != StatusCode::FORBIDDEN
+                    || response["error"]["code"] != "project_forbidden"
+                    || !calls.is_empty()
+                {
+                    wrong.push(format!("{op}: {status} {response} calls={calls:?}"));
+                }
+                continue;
+            }
+            let cwd = if matches!(op, "hold-global" | "project-remove") {
+                &h.data_dir
+            } else {
+                &h.repo_a
+            };
+            let mut args = expected_args(op);
+            if args[0].starts_with("--") {
+                args.insert(0, op);
+            }
+            let expected = h.call(true, cwd, &args);
+            if status != StatusCode::OK || !calls.iter().any(|call| call.starts_with(&expected)) {
+                wrong.push(format!(
+                    "{op}: {status} {response} calls={calls:?} expected={expected}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{name}: {wrong:#?}");
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn restricted_phones_cannot_leave_their_project() {
+    let h = Harness::start("restricted").await;
+    let restricted = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;
+    let mut requests = Vec::new();
+    for project in [
+        json!("proj-b"),
+        json!(h.alias_b),
+        json!(h.repo_a),
+        json!(h.repo_b),
+        json!(format!("{}/../proj-b", h.repo_a.display())),
+        json!(h.repo_a.join("link-to-b")),
+        json!(h.repo_a.join("nested")),
+        json!("../proj-b"),
+        json!(".."),
+        json!(" proj-a/../proj-b"),
+        json!("missing"),
+        json!(""),
+    ] {
+        requests.extend(project_requests(&project));
+    }
+    for project in [Value::Null, json!(["proj-a"])] {
+        requests.extend(
+            project_requests(&project)
+                .into_iter()
+                .map(|(op, mut body)| {
+                    if body.get("run").is_some() {
+                        body["run"] = json!(OTHER_RUN_ID);
+                    }
+                    (op, body)
+                }),
+        );
+    }
+    for (op, body) in project_requests(&json!("proj-a")) {
+        if body.get("run").is_none() {
+            continue;
+        }
+        let mut other_run = body.clone();
+        other_run["run"] = json!(OTHER_RUN_ID);
+        requests.push((op, other_run));
+        for run in [
+            json!(OTHER_RUN_ID),
+            json!(UNKNOWN_RUN_ID),
+            json!("--all"),
+            Value::Null,
+        ] {
+            requests.push((op, json!({ "run": run })));
+        }
+    }
+    requests.extend([
+        ("hold-global", json!({ "mode": "pause" })),
+        (
+            "hold-global",
+            json!({ "mode": "pause", "project": "proj-a" }),
+        ),
+        (
+            "hold",
+            json!({ "project": "proj-a", "mode": "pause", "global": true }),
+        ),
+        ("hold", json!({ "mode": "pause", "run": RUN_ID })),
+        ("reconcile", json!({ "all": true })),
+        ("install", json!({})),
+        ("install", json!({ "run": RUN_ID })),
+        ("install", json!({ "path": h.repo_b })),
+        ("install", json!({ "project": "proj-a", "path": h.repo_b })),
+        ("pm-start", json!({ "task": "t", "run": RUN_ID })),
+        ("start", json!({ "task": "t", "run": RUN_ID })),
+        ("project-remove", json!({ "project": "proj-b" })),
+        (
+            "project-remove",
+            json!({ "id": "proj-b", "project": "proj-a" }),
+        ),
+        (
+            "project-remove",
+            json!({ "id": 5, "project": "proj-b", "run": RUN_ID }),
+        ),
+        (
+            "project-remove",
+            json!({ "id": " ", "project": "proj-b", "run": RUN_ID }),
+        ),
+    ]);
+    let mut wrong = Vec::new();
+    for (op, body) in requests {
+        let before = h.calls().len();
+        let (status, response) = h.af(&restricted, op, body.clone()).await;
+        let calls = h.calls().split_off(before);
+        if status != StatusCode::FORBIDDEN
+            || response["error"]["code"] != "project_forbidden"
+            || !calls.is_empty()
+        {
+            wrong.push(format!("{op} {body}: {status} {response} calls={calls:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    for (op, body) in project_requests(&json!(h.alias_a)) {
+        let before = h.calls();
+        let response = h.af(&restricted, op, body).await;
+        if op == "start" {
+            assert_eq!(response.0, StatusCode::OK, "{op}: {}", response.1);
+            let expected = h.call(true, &h.repo_a, &["start", "--request-id", REQUEST_ID]);
+            assert!(
+                h.calls().iter().any(|call| call.starts_with(&expected)),
+                "{:?}",
+                h.calls()
+            );
+            continue;
+        }
+        assert_refused(op, &response, StatusCode::NOT_FOUND, "project_not_found");
+        assert_eq!(h.calls(), before, "{op}");
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn run_only_requests_use_the_project_of_the_run() {
+    let h = Harness::start("run-only").await;
+    let restricted = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;
+    let phone = h.phone("mobile:standard", None).await;
+    for (caller, run) in [
+        (&restricted, RUN_ID),
+        (&phone, RUN_ID),
+        (&phone, OTHER_RUN_ID),
+        (&phone, UNKNOWN_RUN_ID),
+    ] {
+        for op in [
+            "publish",
+            "pause",
+            "resume",
+            "unhold",
+            "approve",
+            "decide",
+            "merge",
+            "retro",
+            "reconcile",
+        ] {
+            let (status, response) = h.af(caller, op, json!({ "run": run })).await;
+            assert_eq!(status, StatusCode::OK, "{op} {run}: {response}");
+            assert_eq!(
+                h.calls().last(),
+                Some(&h.call(true, &h.data_dir, &[op, "--run", run])),
+                "{op} {run}"
+            );
+        }
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn unrestricted_phones_keep_folder_targets() {
+    let h = Harness::start("folder-targets").await;
+    let phone = h.phone("mobile:standard", None).await;
+    for (op, body, cwd, args) in [
+        (
+            "merge",
+            json!({ "project": h.repo_b, "run": OTHER_RUN_ID }),
+            &h.repo_b,
+            vec!["merge", "--run", OTHER_RUN_ID],
+        ),
+        (
+            "hold",
+            json!({ "project": "proj-b", "mode": "pause", "global": true }),
+            &h.data_dir,
+            vec!["hold", "--global", "--pause"],
+        ),
+        (
+            "reconcile",
+            json!({ "all": true }),
+            &h.data_dir,
+            vec!["reconcile", "--all"],
+        ),
+        (
+            "install",
+            json!({ "path": h.repo_b }),
+            &h.data_dir,
+            vec![
+                "install",
+                "--root",
+                h.repo_b.to_str().expect("utf-8 path"),
+                "--remove-v1-registrations",
+            ],
+        ),
+    ] {
+        let (status, response) = h.af(&phone, op, body).await;
+        assert_eq!(status, StatusCode::OK, "{op}: {response}");
+        assert_eq!(h.calls().last(), Some(&h.call(true, cwd, &args)), "{op}");
+    }
+    h.stop().await;
 }
 
 #[tokio::test]
 async fn phones_cannot_run_owner_only_or_newly_added_af_ops() {
     let h = Harness::start("owner-only").await;
-    let phones = [
-        ("standard", h.phone("mobile:standard", None).await),
-        (
-            "restricted",
-            h.phone("mobile:standard", Some(json!(["proj-a"]))).await,
-        ),
-    ];
-    let mut leaks = Vec::new();
-    for (name, phone) in &phones {
+    for phone in [
+        h.phone("mobile:standard", None).await,
+        h.phone("mobile:standard", Some(json!(["proj-a"]))).await,
+    ] {
         for (op, body) in owner_only_requests() {
-            let before = h.calls().len();
-            let (status, response) = h.af(phone, op, body).await;
-            let calls = h.calls().split_off(before);
-            if status != StatusCode::FORBIDDEN
-                || response["error"]["code"] != "owner_approval_required"
-                || !calls.is_empty()
-            {
-                leaks.push(format!(
-                    "{name} {op}: {status} {} calls={calls:?}",
-                    response["error"]["code"]
-                ));
-            }
+            let response = h.af(&phone, op, body).await;
+            assert_refused(
+                op,
+                &response,
+                StatusCode::FORBIDDEN,
+                "owner_approval_required",
+            );
         }
     }
-    assert!(leaks.is_empty(), "{leaks:#?}");
-
     let readonly = h.phone("mobile:readonly", None).await;
-    for (op, body) in owner_only_requests() {
+    for (op, body) in every_request() {
         let (status, response) = h.af(&readonly, op, body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "readonly {op}: {response}");
     }
@@ -446,7 +703,7 @@ async fn owners_keep_every_af_op_a_phone_loses() {
     let h = Harness::start("owner-keeps").await;
     let ssh = h.ssh_owner().await;
     for (name, caller) in [("desktop", owner()), ("ssh", ssh)] {
-        for (op, body) in owner_only_requests() {
+        for (op, body) in every_request() {
             let response = h.af(&caller, op, body).await;
             assert_ne!(
                 response.1["error"]["code"], "owner_approval_required",
@@ -554,31 +811,151 @@ async fn owner_project_targets_use_fixed_fields() {
 
 #[tokio::test]
 async fn body_argv_never_reaches_af() {
-    let h = Harness::start("argv").await;
+    let h = Harness::start("phone-argv").await;
     let phone = h.phone("mobile:standard", None).await;
-    let extra = json!(["--extra-from-client", "x"]);
-    let mut requests = owner_only_requests();
-    requests.retain(|(op, _)| *op != "future-op");
+    let restricted = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;
+    let readonly = h.phone("mobile:readonly", None).await;
+    let mut requests = every_request();
+    requests.retain(|(op, _)| !matches!(*op, "act" | "future-op"));
     requests.extend([
         ("board", json!({ "project": "proj-a" })),
         ("cost", json!({ "project": "proj-a", "run": RUN_ID })),
         ("doctor", json!({ "project": "proj-a" })),
         ("project-add", json!({ "path": h.repo_b })),
     ]);
+    assert_eq!(requests.len(), 23);
     for (op, body) in requests {
-        for argv in [extra.clone(), json!([]), Value::Null] {
+        for argv in [
+            json!(["--timeout", "5", "--end-workers", "--rearm"]),
+            json!([]),
+            Value::Null,
+        ] {
             let mut body = body.clone();
             body["argv"] = argv;
-            let response = h.af(&owner(), op, body.clone()).await;
+            let response = h.af(&phone, op, body.clone()).await;
             assert_refused(op, &response, StatusCode::BAD_REQUEST, "invalid_request");
-            let (status, response) = h.af(&phone, op, body).await;
-            assert!(
-                matches!(status, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN),
-                "phone {op}: {status} {response}"
-            );
+            let (status, response) = h.af(&restricted, op, body.clone()).await;
+            let expected = if matches!(op, "hold-global" | "project-add") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(status, expected, "restricted {op}: {response}");
+            let (status, response) = h.af(&readonly, op, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "readonly {op}: {response}");
         }
     }
     assert_eq!(h.calls(), Vec::<String>::new());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn owner_argv_reaches_af_as_before() {
+    let h = Harness::start("owner-argv").await;
+    let ssh = h.ssh_owner().await;
+    let extra = json!(["--extra", "x"]);
+    for caller in [owner(), ssh] {
+        for (body, args) in [
+            (
+                json!({
+                    "project": "proj-a",
+                    "run": RUN_ID,
+                    "argv": ["--timeout", "5", "--end-workers", "--rearm"],
+                }),
+                vec![
+                    "reconcile",
+                    "--project",
+                    "proj-a",
+                    "--run",
+                    RUN_ID,
+                    "--timeout",
+                    "5",
+                    "--end-workers",
+                    "--rearm",
+                ],
+            ),
+            (
+                json!({ "argv": ["--project=proj-a", "--all", "--timeout=7"] }),
+                vec![
+                    "reconcile",
+                    "--project",
+                    "proj-a",
+                    "--all",
+                    "--timeout",
+                    "7",
+                ],
+            ),
+        ] {
+            let (status, response) = h.af(&caller, "reconcile", body).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            assert_eq!(h.calls().last(), Some(&h.call(true, &h.repo_a, &args)));
+        }
+        let before = h.calls();
+        for argv in [
+            json!(["--timeout", "5", "--timeout=6"]),
+            json!(["--timeout", "soon"]),
+            json!(["--timeout"]),
+            json!(["--rearm", "--rearm"]),
+            json!(["--end-workers", "--end-workers"]),
+            json!(["--project", "proj-b"]),
+            json!(["--unknown"]),
+            json!([5]),
+            json!("--rearm"),
+        ] {
+            let body = json!({ "project": "proj-a", "argv": argv });
+            let response = h.af(&caller, "reconcile", body.clone()).await;
+            assert_refused(
+                &body.to_string(),
+                &response,
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            );
+        }
+        assert_eq!(h.calls(), before);
+
+        let mut requests = every_request();
+        requests.retain(|(op, _)| !matches!(*op, "reconcile" | "act" | "future-op"));
+        requests.extend([
+            ("board", json!({ "project": "proj-a" })),
+            ("cost", json!({ "project": "proj-a", "run": RUN_ID })),
+            ("doctor", json!({ "project": "proj-a" })),
+        ]);
+        for (op, mut body) in requests {
+            body["argv"] = extra.clone();
+            let before = h.calls().len();
+            let (status, response) = h.af(&caller, op, body).await;
+            assert_eq!(status, StatusCode::OK, "{op}: {response}");
+            let calls = h.calls().split_off(before);
+            let ignored = matches!(op, "abort" | "abort-run" | "claim" | "close" | "cost");
+            assert_eq!(
+                calls.iter().any(|call| call.contains("[--extra][x]")),
+                !ignored,
+                "{op}: {calls:?}"
+            );
+        }
+        let (status, response) = h
+            .af(
+                &caller,
+                "doctor",
+                json!({ "project": "proj-a", "argv": ["--project", "proj-a"] }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(
+            h.calls().last(),
+            Some(&h.call(false, &h.data_dir, &["doctor", "--project", "proj-a"]))
+        );
+        let before = h.calls();
+        let response = h
+            .af(
+                &caller,
+                "act",
+                json!({ "project": "proj-a", "run": RUN_ID, "op": "approve", "argv": extra }),
+            )
+            .await;
+        assert_eq!(response.0, StatusCode::BAD_REQUEST, "{}", response.1);
+        assert_eq!(h.calls(), before);
+    }
     h.stop().await;
 }
 
@@ -863,7 +1240,7 @@ async fn bot_and_session_tokens_cannot_reach_af_ops() {
         db.issue_mcp_token(token, role, "subject", None)
             .expect("issue mcp token");
         let caller = Caller::Bearer(token.to_string());
-        for (op, body) in owner_only_requests() {
+        for (op, body) in every_request() {
             let (status, response) = h.af(&caller, op, body).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{role} {op}: {response}");
         }
