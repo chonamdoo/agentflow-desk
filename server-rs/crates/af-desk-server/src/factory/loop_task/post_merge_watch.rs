@@ -17,16 +17,15 @@ use super::{
     FactorySupervisor, GhRepoState, PassReport, PassWorkCtx, build_inbox_notice,
     parse_github_remote_url, record_error, with_inbox_input,
 };
-use crate::capability::{Reason, State};
+use crate::capability::Reason;
+pub(crate) use crate::capability::misc::regression_watch_state as capability_state;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::factory::health_port::HealthPort;
 use crate::factory::ports::{InboxNotice, PortError, RepoRef};
-use crate::mcp_schema_compat::is_class_b_off;
 use crate::routes_batch1::run_db;
 
 pub const UNSHIP_TRIGGER: &str = "Remove the polling in factory/loop_task/post_merge_watch.rs (read_signals, check_health, ask_health and claim_health, with their calls to GithubPort::commit_runs and HealthPort), the deploymentRecord reading (af_factory_core::commit_has_no_deployment, environments_have_no_deployment in factory/loop_task/post_merge_revert.rs and DeploymentPort::environment_has_deployment), factory/health_port.rs, the health_port and health_answers fields of FactorySupervisor and the factory.regression_watch capability gate when the af core reports post-merge CI, deployment and health results as events. Keep the state transitions, the pause, the inbox notice, the manual resume, the conditions and the single draft in factory/loop_task/post_merge_revert.rs, its read_deployments with factory/deployment_port.rs and factory/github_gh/deployments.rs, the healthUrl check factory::health_address, and the observation of a revert pull request that already exists. Behavior after removal must equal AFDESK_B_OFF=1: no new watch starts, a running watch closes as unknown without reading, no revert pull request is created, an existing one is still observed, and a confirmed failure stays paused until a person resumes the factory.";
 
-const BUILT_STATE: State = State::Unavailable(Reason::Disabled);
 pub(super) const CI_RUN_LIMIT: usize = 100;
 const LATEST_DEADLINE: Timestamp = 253_402_300_799;
 const NEVER_READ: SignalReading = SignalReading {
@@ -53,18 +52,6 @@ fn claim_health(
         answers.insert(url.to_string(), (now, HealthAnswer::Pending));
     }
     recent
-}
-
-fn state_for(built: State, class_b_off: bool) -> State {
-    if class_b_off {
-        State::Unavailable(Reason::Disabled)
-    } else {
-        built
-    }
-}
-
-pub(crate) fn capability_state() -> State {
-    state_for(BUILT_STATE, is_class_b_off())
 }
 
 fn watch_deadline(since: Timestamp, limits: &FactoryLimits) -> Timestamp {
@@ -569,6 +556,8 @@ pub(super) fn skip_stale<T>(result: Result<T, DbError>) -> Result<Option<T>, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capability::State;
+    use crate::capability::misc::regression_watch_state_for as state_for;
 
     #[test]
     fn class_b_off_closes_an_open_watch() {
