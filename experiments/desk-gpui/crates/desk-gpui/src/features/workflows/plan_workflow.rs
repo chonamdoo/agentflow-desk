@@ -162,10 +162,16 @@ mod tests {
             }]}))
             .expect("plans from the server");
             assert!(state.apply_list_result(&project, generation, epoch, Ok(listed)));
-            state
+            let on_the_card = state.present_visible_batches(&[], guard)[0].slices[0]
+                .workflow
+                .clone();
+            let request = state
                 .begin_decision("plan-1", "sha-1", action, guard)
-                .expect("decision")
-                .compositions_shown
+                .expect("decision");
+            (
+                on_the_card.map(|text| text.name),
+                request.compositions_shown,
+            )
         };
         let workflow = json!({
             "selector": "bugfix",
@@ -173,12 +179,19 @@ mod tests {
             "disposition": "pr",
             "sha256": "0f1e",
         });
-        assert!(shown_after(
-            workflow.clone(),
-            SwarmBatchDecisionAction::Approve
-        ));
-        assert!(!shown_after(workflow, SwarmBatchDecisionAction::Reject));
-        assert!(!shown_after(Value::Null, SwarmBatchDecisionAction::Approve));
+        let name = Some("작업 흐름: 버그 수정 · PR로 끝남".to_string());
+        assert_eq!(
+            shown_after(workflow.clone(), SwarmBatchDecisionAction::Approve),
+            (name.clone(), true)
+        );
+        assert_eq!(
+            shown_after(workflow, SwarmBatchDecisionAction::Reject),
+            (name, false)
+        );
+        assert_eq!(
+            shown_after(Value::Null, SwarmBatchDecisionAction::Approve),
+            (None, false)
+        );
     }
 
     #[test]
