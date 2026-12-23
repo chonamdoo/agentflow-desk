@@ -109,7 +109,7 @@ for (const multiAccountLogin of [true, false]) {
       await expect(page.getByText(/Turn failed/)).toHaveCount(0);
       await page.screenshot({ path: info.outputPath("limit-light.png") });
       await page.emulateMedia({ colorScheme: "dark" });
-      await page.screenshot({ path: info.outputPath("limit-dark.png") });
+      await page.screenshot({ path: info.outputPath("limit-dark.png"), animations: "disabled" });
       await page.emulateMedia({ colorScheme: "light" });
 
       await page.reload();
