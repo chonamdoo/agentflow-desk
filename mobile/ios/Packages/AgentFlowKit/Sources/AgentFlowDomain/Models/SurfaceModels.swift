@@ -1839,22 +1839,6 @@ public struct HostEnvironment: Sendable, Equatable {
 
 // MARK: - Run evidence (증거)
 
-public struct RunAction: Identifiable, Sendable, Equatable, Hashable {
-    public let index: Int
-    public let op: String
-    public let label: String
-    public let actionKey: String
-
-    public var id: Int { index }
-
-    public init(index: Int, op: String, label: String, actionKey: String) {
-        self.index = index
-        self.op = op
-        self.label = label
-        self.actionKey = actionKey
-    }
-}
-
 public struct VisualEvidenceItem: Identifiable, Sendable, Equatable, Hashable {
     public let id: String
     public let kind: String
@@ -1946,6 +1930,7 @@ public struct EvidenceState: Sendable, Equatable {
     public var errorMessage: String?
     public var pendingActionIndex: Int?
     public var lastResult: ActionResult?
+    public var actionError: String?
 
     public init(
         card: BoardCard? = nil,
@@ -1954,7 +1939,8 @@ public struct EvidenceState: Sendable, Equatable {
         isLoading: Bool = false,
         errorMessage: String? = nil,
         pendingActionIndex: Int? = nil,
-        lastResult: ActionResult? = nil
+        lastResult: ActionResult? = nil,
+        actionError: String? = nil
     ) {
         self.card = card
         self.evidence = evidence
@@ -1963,6 +1949,7 @@ public struct EvidenceState: Sendable, Equatable {
         self.errorMessage = errorMessage
         self.pendingActionIndex = pendingActionIndex
         self.lastResult = lastResult
+        self.actionError = actionError
     }
 }
 
@@ -1971,14 +1958,14 @@ public enum EvidenceIntent: Sendable, Equatable {
     case loaded(RunEvidence)
     case loadFailed(String)
     case setLayout(DiffLayout)
-    case perform(RunAction)
+    case perform(RunAction, answer: RunActionAnswer = RunActionAnswer())
     case performed(ActionResult)
     case performFailed(String)
 }
 
 public enum EvidenceEffect: Sendable, Equatable {
     case fetchEvidence(project: String, run: String, state: CardState, title: String)
-    case runAction(project: String, run: String, action: RunAction)
+    case runAction(project: String, run: String, action: RunAction, answer: RunActionAnswer = RunActionAnswer())
 }
 
 public struct EvidenceReducer: MviReducer {
@@ -2005,16 +1992,16 @@ public struct EvidenceReducer: MviReducer {
         case .setLayout(let layout):
             next.layout = layout
             return ReduceResult(state: next)
-        case .perform(let action):
+        case .perform(let action, let answer):
             guard next.pendingActionIndex == nil, let evidence = next.evidence else {
                 return ReduceResult(state: next)
             }
             next.pendingActionIndex = action.index
             next.lastResult = nil
-            next.errorMessage = nil
+            next.actionError = nil
             return ReduceResult(
                 state: next,
-                effects: [.runAction(project: evidence.projectId, run: evidence.runId, action: action)]
+                effects: [.runAction(project: evidence.projectId, run: evidence.runId, action: action, answer: answer)]
             )
         case .performed(let result):
             next.pendingActionIndex = nil
@@ -2022,7 +2009,7 @@ public struct EvidenceReducer: MviReducer {
             return ReduceResult(state: next)
         case .performFailed(let message):
             next.pendingActionIndex = nil
-            next.errorMessage = message
+            next.actionError = message
             return ReduceResult(state: next)
         }
     }
