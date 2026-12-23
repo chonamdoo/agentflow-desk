@@ -376,6 +376,29 @@ fn load_work_task(
     Ok(task)
 }
 
+pub struct DeleteWork {
+    pub own_task: Option<String>,
+    pub tasks: Vec<PmWorkTask>,
+    pub estop: bool,
+    pub estop_epoch: i64,
+}
+
+pub(crate) fn delete_work_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<DeleteWork, DbError> {
+    let (parent, own_task) = match load_work_task(conn, "session_id", session_id)? {
+        Some(task) => (task.parent_session_id, Some(task.slice.slice_id)),
+        None => (session_id.to_string(), None),
+    };
+    Ok(DeleteWork {
+        own_task,
+        tasks: list_on_conn(conn, &parent)?,
+        estop: crate::write_realtime::read_estop_flag_on_conn(conn)?,
+        estop_epoch: crate::write_bots::estop_epoch_on_conn(conn)?,
+    })
+}
+
 fn require_work_task(conn: &Connection, task_id: &str) -> Result<PmWorkTask, DbError> {
     load_work_task(conn, "slice_id", task_id)?.ok_or_else(|| DbError::NotFound {
         code: "work_task_not_found",

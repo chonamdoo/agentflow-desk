@@ -6,6 +6,7 @@ use serde_json::json;
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::SessionRecord;
+use crate::pm_swarm::work::{DeleteWork, delete_work_on_conn};
 use crate::projection::ProjectionReader;
 use crate::read::get_session_on_conn;
 use crate::write::{append_event_on_conn, now_millis, with_write_tx};
@@ -42,21 +43,40 @@ pub struct DeletedSession {
 }
 
 impl DeskDb {
-    pub fn delete_session(&self, session_id: &str) -> Result<DeletedSession, DbError> {
+    pub fn delete_session(
+        &self,
+        session_id: &str,
+        has_open_work: impl FnOnce(DeleteWork) -> bool,
+    ) -> Result<DeletedSession, DbError> {
         let now = now_millis();
         let data_dir = self.data_dir();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let session = get_session_on_conn(tx, session_id)?;
                 session.validate_wire_role()?;
-                if let Some((code, message)) = unfinished_session_reason(tx, session_id)? {
-                    return Err(DbError::Conflict { code, message });
+                if has_open_work(delete_work_on_conn(tx, session_id)?) {
+                    return Err(refused(
+                        "session_has_open_work",
+                        "PM 작업이 끝나지 않았어요. 작업 결과를 승인해 끝내야 지울 수 있어요. 그 전에는 보관할 수 있어요",
+                    ));
                 }
-                if has_unfinished_run(tx, data_dir, &session)? {
-                    return Err(DbError::Conflict {
-                        code: "session_has_af_run",
-                        message: "The run bound to this conversation is not finished".to_string(),
-                    });
+                if let Some((code, message)) = unfinished_session_reason(tx, session_id)? {
+                    return Err(refused(code, message));
+                }
+                match run_gate(tx, data_dir, &session)? {
+                    RunGate::Over => {}
+                    RunGate::Running => {
+                        return Err(refused(
+                            "session_has_af_run",
+                            "이 대화에 묶인 작업이 끝나지 않았어요. 끝나거나 중단한 뒤 지울 수 있어요. 그 전에는 보관할 수 있어요",
+                        ));
+                    }
+                    RunGate::Unverified => {
+                        return Err(refused(
+                            "session_af_run_unverified",
+                            "작업이 끝났는지 확인하지 못했어요. 보관은 할 수 있어요",
+                        ));
+                    }
                 }
                 tx.execute(
                     "INSERT INTO history_purge (kind, owner_id, cursor_seq, requested_ms, done, finished_ms)
@@ -93,18 +113,35 @@ impl DeskDb {
     }
 }
 
-fn has_unfinished_run(
+fn refused(code: &'static str, message: &str) -> DbError {
+    DbError::Conflict {
+        code,
+        message: message.to_string(),
+    }
+}
+
+enum RunGate {
+    Over,
+    Running,
+    Unverified,
+}
+
+fn run_gate(
     conn: &Connection,
     data_dir: Option<&Path>,
     session: &SessionRecord,
-) -> Result<bool, DbError> {
+) -> Result<RunGate, DbError> {
     let run = session
         .af_run_compat
         .as_deref()
         .map(str::trim)
         .filter(|run| !run.is_empty());
     let Some(run) = run else {
-        return Ok(session.is_af_bound());
+        return Ok(if session.is_af_bound() {
+            RunGate::Unverified
+        } else {
+            RunGate::Over
+        });
     };
     let project_path = match session.project_id.as_deref() {
         Some(id) => conn
@@ -117,21 +154,24 @@ fn has_unfinished_run(
     let runs = data_dir
         .map(|dir| ProjectionReader::for_data_dir(dir).read_run_completion_map())
         .unwrap_or_default();
-    let over = runs
+    let state = runs
         .lookup(session.project_id.as_deref(), project_path.as_deref(), run)
-        .and_then(|run| run.state.as_deref())
-        .is_some_and(|state| matches!(state, "done" | "aborted"));
-    Ok(!over)
+        .and_then(|run| run.state.as_deref());
+    Ok(match state {
+        Some("done" | "aborted") => RunGate::Over,
+        Some(_) => RunGate::Running,
+        None => RunGate::Unverified,
+    })
 }
 
 fn unfinished_session_reason(
     conn: &Connection,
     session_id: &str,
-) -> Result<Option<(&'static str, String)>, DbError> {
+) -> Result<Option<(&'static str, &'static str)>, DbError> {
     const CHECKS: [(&str, &str, &str); 6] = [
         (
             "session_busy",
-            "Stop the running turn first",
+            "답하는 중이에요. 멈춘 뒤 지울 수 있어요",
             "SELECT EXISTS(
                  SELECT 1 FROM sessions
                  WHERE id = ?1 AND status IN ('queued', 'starting', 'running', 'waiting')
@@ -141,12 +181,12 @@ fn unfinished_session_reason(
         ),
         (
             "session_has_queued_messages",
-            "Send or remove the queued messages first",
+            "대기 중인 말이 있어요. 보내거나 지운 뒤 지울 수 있어요",
             "SELECT EXISTS(SELECT 1 FROM queued_messages WHERE session_id = ?1)",
         ),
         (
             "session_has_pending_approval",
-            "Answer the pending approval first",
+            "답하지 않은 승인이나 질문이 있어요. 답한 뒤 지울 수 있어요",
             "SELECT EXISTS(
                  SELECT 1 FROM session_tool_approvals WHERE session_id = ?1 AND status = 'pending'
              ) OR EXISTS(
@@ -156,14 +196,14 @@ fn unfinished_session_reason(
         ),
         (
             "session_has_children",
-            "Delete the work conversations of this conversation first",
+            "남은 작업 대화가 있어요. 작업 대화를 먼저 지워 주세요",
             "SELECT EXISTS(
                  SELECT 1 FROM sessions WHERE parent_session_id = ?1 AND deleted_at IS NULL
              )",
         ),
         (
             "session_has_running_check",
-            "Stop the completion check first",
+            "완료 검사가 돌고 있어요. 멈춘 뒤 지울 수 있어요",
             "SELECT EXISTS(
                  SELECT 1 FROM completion_check_chains
                  WHERE session_id = ?1
@@ -172,7 +212,7 @@ fn unfinished_session_reason(
         ),
         (
             "session_has_scheduled_resume",
-            "Cancel the scheduled resume first",
+            "예약한 이어 하기가 있어요. 보관하면 예약이 취소돼요. 그다음 지울 수 있어요",
             "SELECT EXISTS(
                  SELECT 1 FROM session_limit_resumes
                  WHERE session_id = ?1 AND resume_at IS NOT NULL
@@ -181,7 +221,7 @@ fn unfinished_session_reason(
     ];
     for (code, message, sql) in CHECKS {
         if conn.query_row(sql, [session_id], |r| r.get::<_, bool>(0))? {
-            return Ok(Some((code, message.to_string())));
+            return Ok(Some((code, message)));
         }
     }
     Ok(None)
@@ -308,7 +348,8 @@ mod tests {
         })
         .expect("seed archived conversation");
 
-        db.delete_session("s-gone").expect("delete conversation");
+        db.delete_session("s-gone", |_| false)
+            .expect("delete conversation");
 
         assert!(
             !db.begin_worktree_retirement_sweep("9999-01-01T00:00:00Z")

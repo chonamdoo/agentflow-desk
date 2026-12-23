@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use crate::features::af_cli::cli::{
 };
 use crate::features::read_api::registry::Registry;
 use crate::orchestration::pm_work::{READ_BOARD_MAX_AGE, holds_work_tasks};
-use crate::orchestration::pm_work_view::WorkSnapshot;
+use crate::orchestration::pm_work_view::{RunFacts, WorkSnapshot};
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_wave0::json_response_opts;
 
@@ -292,41 +293,22 @@ pub(crate) async fn stop_before_archive(
     .await
 }
 
-pub(crate) async fn refuse_delete_with_open_work(
+pub(crate) async fn run_facts_for_delete(
     session_id: &str,
     ctx: &Batch3Context<'_>,
-) -> Option<Reply> {
-    let db_reply = |err| Some(db_error_response(err, &ctx.as_batch1()));
+) -> Result<HashMap<String, RunFacts>, DbError> {
     let id = session_id.to_string();
-    let found = run_db(ctx.db, move |db: &DeskDb| {
-        Ok(match db.pm_work_task_for_session(&id)? {
-            Some(task) => (task.parent_session_id, Some(task.slice.slice_id)),
-            None => (id, None),
-        })
+    let parent = run_db(ctx.db, move |db: &DeskDb| {
+        Ok(db
+            .pm_work_task_for_session(&id)?
+            .map_or(id, |task| task.parent_session_id))
     })
-    .await;
-    let (parent, own_task) = match found {
-        Ok(found) => found,
-        Err(err) => return db_reply(err),
-    };
-    let snapshot = match load_snapshot(ctx, &parent, Duration::ZERO).await {
-        Ok(Some(snapshot)) => snapshot,
-        Ok(None) | Err(DbError::NotFound { .. }) => return None,
-        Err(err) => return db_reply(err),
-    };
-    let open = snapshot.tasks.iter().any(|task| {
-        snapshot.is_unfinished(task)
-            && own_task
-                .as_deref()
-                .is_none_or(|own| own == task.slice.slice_id)
-    });
-    open.then(|| {
-        ctx.err(
-            StatusCode::CONFLICT,
-            "session_has_open_work",
-            "Finish or stop the work tasks of this conversation first",
-        )
-    })
+    .await?;
+    match load_snapshot(ctx, &parent, Duration::ZERO).await {
+        Ok(Some(snapshot)) => Ok(snapshot.runs),
+        Ok(None) | Err(DbError::NotFound { .. }) => Ok(HashMap::new()),
+        Err(err) => Err(err),
+    }
 }
 
 pub(crate) async fn stop_before_fresh_start(
