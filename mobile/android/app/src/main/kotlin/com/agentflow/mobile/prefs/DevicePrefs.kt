@@ -11,7 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
 
 enum class ReadAloudScope(val label: String, val maxChars: Int, val maxSentences: Int) {
     SUMMARY("요약만", 220, 2),
-    FULL("전체", 5_000, Int.MAX_VALUE),
+    FULL("전체", Int.MAX_VALUE, Int.MAX_VALUE),
 }
 
 enum class DisplayMode(val label: String) { SYSTEM("시스템 설정"), LIGHT("밝게"), DARK("어둡게") }

@@ -512,14 +512,14 @@ class WorkTasksShellTest {
         askToArchive()
         composeRule.onNodeWithTag("archive-task-t-copy").assertTextContains("두 번째 문구 쓰는 중")
         composeRule.onNodeWithTag("archive-task-t-copy").assertTextContains("진행 중")
-        composeRule.onNodeWithTag("archive-tasks-stop").performClick()
+        composeRule.onNodeWithTag("archive-tasks-stop").performScrollTo().performClick()
         awaitText("작업 1개를 멈추지 못했어요")
         composeRule.onNodeWithText("시작됐는지 확인하지 못한 작업이에요. 그래서 대화를 아직 보관하지 않았어요.").assertIsDisplayed()
         composeRule.onNodeWithTag("archive-task-t-copy").assertDoesNotExist()
         composeRule.onNodeWithTag("archive-tasks-stop").assertDoesNotExist()
-        composeRule.onNodeWithTag("archive-tasks-keep").assertTextContains("이 작업은 두고 보관하기").performClick()
+        composeRule.onNodeWithTag("archive-tasks-keep").assertTextContains("이 작업은 두고 보관하기").performScrollTo().performClick()
         awaitText("확인하지 못한 작업 1개는 그대로 뒀어요.")
-        composeRule.onNodeWithTag("archive-tasks-open").performClick()
+        composeRule.onNodeWithTag("archive-tasks-open").performScrollTo().performClick()
         awaitText("보관됨")
         assertEquals(listOf("{}", """{"workTasks":"stop"}""", """{"workTasks":"keep"}"""), bodies.toList())
     }
@@ -546,7 +546,7 @@ class WorkTasksShellTest {
     fun openTasksCanAllBeStoppedBeforeArchiving() {
         stopFails = false
         askToArchive()
-        composeRule.onNodeWithTag("archive-tasks-stop").performClick()
+        composeRule.onNodeWithTag("archive-tasks-stop").performScrollTo().performClick()
         awaitText("작업 2개를 모두 멈췄어요. 바뀐 파일은 남아 있어요.")
         assertEquals(listOf("{}", """{"workTasks":"stop"}"""), bodies.toList())
     }
@@ -554,7 +554,7 @@ class WorkTasksShellTest {
     @Test
     fun cancellingLeavesTheConversationAndItsTasksAlone() {
         askToArchive()
-        composeRule.onNodeWithTag("archive-tasks-cancel").performClick()
+        composeRule.onNodeWithTag("archive-tasks-cancel").performScrollTo().performClick()
         composeRule.onNodeWithTag("archive-tasks").assertDoesNotExist()
         assertEquals(listOf("{}"), bodies.toList())
         assertFalse(archived)

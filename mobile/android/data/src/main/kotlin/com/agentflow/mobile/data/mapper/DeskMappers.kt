@@ -1058,19 +1058,19 @@ object DeskMappers {
                 project.path.trimEnd('/').substringAfterLast('/'),
                 project.id,
             )
-            val (sideChats, mappedSessions) = sessionsByProject[project.id]
+            val mappedSessions = sessionsByProject[project.id]
                 .orEmpty()
                 .map { session -> mapProjectSession(session, displayName, afRunCardStates) }
                 .sortedWith(compareByDescending<ProjectSessionSummary> { it.updatedAtEpochMs }.thenBy { it.sessionId })
-                .partition { it.sideChatOf != null }
+                .toImmutableList()
             RegisteredProject(
                 projectId = project.id,
                 name = displayName,
                 path = project.path,
                 defaultProvider = project.defaultProvider?.takeIf { it.isNotBlank() },
                 defaultModel = project.defaultModel?.takeIf { it.isNotBlank() },
-                sessions = mappedSessions.toImmutableList(),
-                sideChats = sideChats.toImmutableList(),
+                sessions = mappedSessions,
+                sideChats = mappedSessions.filter { it.sideChatOf != null }.toImmutableList(),
                 pinned = project.pinned,
                 defaultBranch = project.defaultBranch,
                 defaultEffort = project.defaultEffort,

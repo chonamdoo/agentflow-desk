@@ -14,11 +14,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -39,8 +38,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.MarkdownText
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
@@ -97,12 +95,10 @@ internal fun WorkDocumentView(document: WorkDocument, title: String) {
         }
     }
     if (full && !failed) {
-        Dialog(onDismissRequest = { full = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            Surface(Modifier.fillMaxSize(), color = tokens.bg) {
-                Column(Modifier.safeDrawingPadding()) {
-                    SheetHeaderBar(title = title, onClose = { full = false })
-                    LockedDocument(document, Modifier.fillMaxWidth().weight(1f)) { failed = true }
-                }
+        AgentFlowModalBottomSheet(onDismissRequest = { full = false }, sheetGesturesEnabled = false) {
+            Column(Modifier.fillMaxSize().navigationBarsPadding().testTag("work-document-sheet")) {
+                SheetHeaderBar(title = title, onClose = { full = false })
+                LockedDocument(document, Modifier.fillMaxWidth().weight(1f)) { failed = true }
             }
         }
     }

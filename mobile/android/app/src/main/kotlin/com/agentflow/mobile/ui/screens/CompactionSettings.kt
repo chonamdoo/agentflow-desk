@@ -1,10 +1,19 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -13,6 +22,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -21,15 +31,20 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
+import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.DsSwitch
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.domain.repository.CompactionChange
 import com.agentflow.mobile.domain.repository.CompactionPolicy
 import com.agentflow.mobile.domain.repository.IdleCompaction
+import com.agentflow.mobile.ui.components.SheetHeaderBar
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.coroutines.launch
 
@@ -121,7 +136,7 @@ internal fun CompactionSettings(host: HostProfile, workspace: WorkspaceViewModel
             }
         }
         when (editor) {
-            CompactionEditor.AUTO -> PercentDialog(
+            CompactionEditor.AUTO -> PercentSheet(
                 title = "자동 압축",
                 detail = "대화가 이만큼 차면 이전 내용을 요약해서 자리를 비워요.",
                 initial = current?.autoPercent,
@@ -131,7 +146,7 @@ internal fun CompactionSettings(host: HostProfile, workspace: WorkspaceViewModel
                 close = close,
                 save = { save(CompactionChange.Auto(it)) },
             )
-            CompactionEditor.IDLE -> PercentDialog(
+            CompactionEditor.IDLE -> PercentSheet(
                 title = "압축할 대화",
                 detail = "이보다 적게 찬 대화는 그대로 둬요.",
                 initial = current?.idle?.minUsedPercent,
@@ -146,8 +161,9 @@ internal fun CompactionSettings(host: HostProfile, workspace: WorkspaceViewModel
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PercentDialog(
+private fun PercentSheet(
     title: String,
     detail: String,
     initial: Int?,
@@ -159,26 +175,67 @@ private fun PercentDialog(
 ) {
     var selected by remember { mutableStateOf(initial) }
     var typed by remember { mutableStateOf(initial?.takeIf { it !in presets }?.toString().orEmpty()) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
     val typedValue = typed.toIntOrNull()?.takeIf { it in range }
     val valid = if (typed.isEmpty()) selected != null || emptyLabel != null else typedValue != null
-    PreferenceDialog(title, valid, close, { save(if (typed.isEmpty()) selected else typedValue) }) { busy ->
-        Text(detail)
-        val pick = { value: Int? -> if (busy) null else ({ selected = value; typed = "" }) }
-        emptyLabel?.let { label ->
-            SettingsRow(label, subtitle = if (typed.isEmpty() && selected == null) "선택됨" else null, onClick = pick(null))
+    val working by rememberUpdatedState(busy)
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { it != SheetValue.Hidden || !working },
+    )
+    val dismiss = { if (!busy) close() }
+    AgentFlowModalBottomSheet(onDismissRequest = dismiss, sheetState = sheetState) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+        ) {
+            SheetHeaderBar(title = title, onClose = dismiss)
+            Text(detail)
+            val pick = { value: Int? -> if (busy) null else ({ selected = value; typed = "" }) }
+            emptyLabel?.let { label ->
+                SettingsRow(label, subtitle = if (typed.isEmpty() && selected == null) "선택됨" else null, onClick = pick(null))
+            }
+            presets.forEach { preset ->
+                SettingsRow("$preset%", subtitle = if (typed.isEmpty() && selected == preset) "선택됨" else null, onClick = pick(preset))
+            }
+            OutlinedTextField(
+                typed,
+                { typed = it },
+                Modifier.fillMaxWidth().testTag("compaction-percent-input"),
+                singleLine = true,
+                enabled = !busy,
+                label = { Text("직접 입력 (${range.first}–${range.last}%)") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                isError = typed.isNotEmpty() && typedValue == null,
+            )
+            error?.let { Text(it) }
+            PrimaryActionButton(
+                label = if (busy) "저장 중" else "저장",
+                onClick = {
+                    if (!busy) {
+                        busy = true
+                        scope.launch {
+                            try {
+                                save(if (typed.isEmpty()) selected else typedValue)
+                                    .onSuccess { close() }
+                                    .onFailure { error = it.message }
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                enabled = valid && !busy,
+            )
+            SecondaryActionButton("취소", close, Modifier.fillMaxWidth(), enabled = !busy)
         }
-        presets.forEach { preset ->
-            SettingsRow("$preset%", subtitle = if (typed.isEmpty() && selected == preset) "선택됨" else null, onClick = pick(preset))
-        }
-        OutlinedTextField(
-            typed,
-            { typed = it },
-            Modifier.fillMaxWidth().testTag("compaction-percent-input"),
-            singleLine = true,
-            enabled = !busy,
-            label = { Text("직접 입력 (${range.first}–${range.last}%)") },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            isError = typed.isNotEmpty() && typedValue == null,
-        )
     }
 }
