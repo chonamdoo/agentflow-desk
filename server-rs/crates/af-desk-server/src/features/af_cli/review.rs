@@ -1170,3 +1170,9 @@ fn read_kit_from_disk(project_root: &Path) -> Option<Value> {
     let val = serde_json::from_str::<Value>(&raw).ok()?;
     val.is_object().then_some(val)
 }
+
+pub(super) fn kit_has_capability(project_root: &Path, capability: &str) -> bool {
+    extract_kit_capabilities(read_kit_from_disk(project_root).as_ref())
+        .iter()
+        .any(|item| item == capability)
+}
