@@ -1642,6 +1642,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.turn.filesChanged": "파일 {count}개 변경",
   "thread.turn.failed": "답변하지 못했어요",
   "thread.turn.compactFailed": "대화를 압축하지 못했어요",
+  "thread.turn.unknownKind": "이 앱이 모르는 종류의 작업",
+  "thread.item.unknown": "이 앱이 아직 보여 주지 못하는 항목이에요",
   "status.subagent.in_progress": "시작하는 중…",
   "status.subagent.completed": "완료",
   "status.subagent.failed": "실패",
