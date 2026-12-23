@@ -196,6 +196,7 @@ fun ProjectSessionScreen(
             },
         )
     }
+    val showsApprovalsAtEnd = parityState.toolApprovals.isNotEmpty() || parityState.approvalNotice != null
     val composerFocusRequester = remember(state.sessionId) { FocusRequester() }
     var todoSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
     var lastFocusedRevision by rememberSaveable(state.sessionId) {
@@ -262,7 +263,7 @@ fun ProjectSessionScreen(
                         actions = workItemsActions,
                     )
                 }
-                if (toolApprovalsSlot != null) {
+                if (toolApprovalsSlot != null && !showsApprovalsAtEnd) {
                     item(key = "session-tool-approvals") {
                         toolApprovalsSlot()
                     }
@@ -361,6 +362,11 @@ fun ProjectSessionScreen(
                 )
             }
             reportedTodoItem(state.reportedTodo, onOpenList = { todoSheetOpen = true })
+            if (state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd) {
+                item(key = "session-tool-approvals-waiting") {
+                    toolApprovalsSlot()
+                }
+            }
             if (state.isSending) {
                 item(key = "uploading-turn-indicator") {
                     var uploadSeconds by remember(state.sessionId, state.sendingAttachmentCount) {

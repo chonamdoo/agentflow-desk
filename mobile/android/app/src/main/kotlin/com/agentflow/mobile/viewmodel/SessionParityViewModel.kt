@@ -39,6 +39,7 @@ data class SessionParityUiState(
     val loadingApprovals: Boolean = false,
     val busyApprovalIds: ImmutableSet<String> = persistentSetOf(),
     val approvalsError: String? = null,
+    val approvalNotice: String? = null,
     val noticeMessage: String? = null,
     val answeringRequestIds: ImmutableSet<String> = persistentSetOf(),
     val answeredRequestIds: ImmutableSet<String> = persistentSetOf(),
@@ -57,15 +58,20 @@ class SessionParityViewModel @Inject constructor(
     private var generation: Long = 0L
     private var refreshGeneration: Long = 0L
     private var refreshJob: Job? = null
+    private val decidedHere = mutableSetOf<String>()
 
     fun bind(host: HostProfile?, sessionId: String?) {
         val cleanSession = sessionId?.trim()?.takeIf { it.isNotEmpty() }
-        if (boundHost == host && boundSessionId == cleanSession) return
+        if (boundHost == host && boundSessionId == cleanSession) {
+            refreshToolApprovals()
+            return
+        }
         generation++
         refreshGeneration++
         refreshJob?.cancel()
         boundHost = host
         boundSessionId = cleanSession
+        decidedHere.clear()
         _state.value = SessionParityUiState(
             hostId = host?.id,
             sessionId = cleanSession,
@@ -111,19 +117,28 @@ class SessionParityViewModel @Inject constructor(
         }
     }
 
-    fun refreshToolApprovals() {
+    fun refreshToolApprovals() = reloadToolApprovals(decisionError = null)
+
+    private fun reloadToolApprovals(decisionError: String?) {
         val host = boundHost ?: return
         val sessionId = boundSessionId ?: return
         val expectedGen = generation
         val expectedRefresh = ++refreshGeneration
         refreshJob?.cancel()
+        val shown = _state.value.toolApprovals
         _state.update { it.copy(loadingApprovals = true, approvalsError = null) }
         refreshJob = viewModelScope.launch {
             try {
                 repository.listToolApprovals(host, sessionId, "pending").onSuccess { items ->
+                    val settled = settledElsewhere(host, sessionId, shown, items)
                     if (isCurrent(expectedGen, host, sessionId) && refreshGeneration == expectedRefresh) {
+                        val hasNewRequest = items.any { item -> shown.none { it.approvalId == item.approvalId } }
                         _state.update {
-                            it.copy(toolApprovals = items.toImmutableList(), approvalsError = null)
+                            it.copy(
+                                toolApprovals = items.toImmutableList(),
+                                approvalsError = decisionError.takeIf { settled == null },
+                                approvalNotice = settled ?: it.approvalNotice.takeUnless { hasNewRequest },
+                            )
                         }
                     }
                 }.onFailure { err ->
@@ -137,6 +152,19 @@ class SessionParityViewModel @Inject constructor(
                 }
             }
         }
+    }
+
+    private suspend fun settledElsewhere(
+        host: HostProfile,
+        sessionId: String,
+        shown: List<SessionToolApproval>,
+        pending: List<SessionToolApproval>,
+    ): String? {
+        val gone = shown.map { it.approvalId }.toSet() - pending.map { it.approvalId }.toSet() - decidedHere
+        if (gone.isEmpty()) return null
+        return repository.listToolApprovals(host, sessionId, null).getOrNull().orEmpty()
+            .firstOrNull { it.approvalId in gone }
+            ?.let(::settledToolApprovalNotice)
     }
 
     fun decideToolApproval(
@@ -153,9 +181,10 @@ class SessionParityViewModel @Inject constructor(
             it.copy(
                 busyApprovalIds = (it.busyApprovalIds + approval.approvalId).toImmutableSet(),
                 approvalsError = null,
-                noticeMessage = null,
+                approvalNotice = null,
             )
         }
+        decidedHere += approval.approvalId
         viewModelScope.launch {
             try {
                 repository.decideToolApproval(
@@ -174,14 +203,17 @@ class SessionParityViewModel @Inject constructor(
                                 current.copy(
                                     toolApprovals = refreshed.getOrNull()?.toImmutableList()
                                         ?: current.toolApprovals.filterNot { it.approvalId == approval.approvalId }.toImmutableList(),
-                                    noticeMessage = if (decision == "approve") "도구 실행을 승인했습니다." else "도구 실행을 거절했습니다.",
+                                    approvalNotice = if (decision == "approve") "도구 실행을 승인했습니다." else "도구 실행을 거절했습니다.",
                                 )
                             }
                         }
                     }
                 }.onFailure { err ->
                     if (isCurrent(expectedGen, host, sessionId)) {
+                        decidedHere -= approval.approvalId
                         _state.update { it.copy(approvalsError = err.message) }
+                        val failure = err as? ParityFailureException
+                        if (failure?.isConflict == true || failure?.httpStatus in SETTLED_STATUSES) reloadToolApprovals(err.message)
                     }
                 }
             } finally {
@@ -225,11 +257,21 @@ class SessionParityViewModel @Inject constructor(
                     },
                 )
             }
-            if (error == null || (error as? ParityFailureException)?.httpStatus in SETTLED_QUESTION_STATUSES) onSettled()
+            if (error == null || (error as? ParityFailureException)?.httpStatus in SETTLED_STATUSES) onSettled()
         }
     }
 
     private companion object {
-        val SETTLED_QUESTION_STATUSES = setOf(404, 409)
+        val SETTLED_STATUSES = setOf(404, 409)
+    }
+}
+
+internal fun settledToolApprovalNotice(approval: SessionToolApproval): String {
+    val tool = approval.toolName
+    return when {
+        approval.status == "expired" && approval.decisionReason == "expired" -> "답할 시간이 지나 $tool 요청이 자동으로 거절됐어요."
+        approval.status == "expired" -> "작업이 멈춰 $tool 요청이 취소됐어요."
+        approval.decision == "approve" -> "다른 기기에서 $tool 실행을 승인했어요."
+        else -> "다른 기기에서 $tool 실행을 거절했어요."
     }
 }

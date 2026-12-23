@@ -252,6 +252,11 @@ object DeskRealtimeEventParser {
                 }
             }
 
+            "session.tool_approval.requested", "session.tool_approval.resolved" ->
+                (payload.optionalString("sessionId") ?: envelopeSessionId)?.let {
+                    DeskRealtimeEvent.SessionToolApprovalsChanged(it, timestampMs)
+                }
+
             "bot.chat.progress" -> DeskRealtimeEvent.BotChatProgress(
                 botId = payload.optionalString("botId").orEmpty(),
                 conversationId = payload.optionalString("conversationId").orEmpty(),
