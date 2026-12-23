@@ -101,7 +101,7 @@ internal class FakeGitWork : GitWork {
     override suspend fun merge(host: HostProfile, pull: PullRequest) = write("merge ${pull.number} ${pull.headSha}", true)
 }
 
-private class GitOnlyWorkspace(private val status: () -> Result<ProjectRecord>) : Workspace {
+private class GitOnlyWorkspace(private val status: () -> Result<ProjectRecord>) : TestWorkspace {
     override suspend fun record(host: HostProfile, project: String, query: ProjectQuery) = status()
     override suspend fun catalog(host: HostProfile): Result<List<CatalogTool>> = error("unused")
     override suspend fun installs(host: HostProfile): Result<List<InstalledTool>> = error("unused")

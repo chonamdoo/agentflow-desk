@@ -127,7 +127,7 @@ class UnknownInboxScreenTest {
         compose.onNodeWithText("위젯 대화").assertIsDisplayed()
     }
 
-    private class IdleWorkspace : Workspace {
+    private class IdleWorkspace : TestWorkspace {
         override suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord> =
             Result.failure(UnsupportedOperationException())
         override suspend fun catalog(host: HostProfile): Result<List<CatalogTool>> = Result.success(emptyList())
