@@ -277,6 +277,8 @@ mod pm_session_perf_and_display;
 mod pm_swarm_home_routing_e2e;
 #[path = "../pm_swarm_mcp_e2e.rs"]
 mod pm_swarm_mcp_e2e;
+#[path = "../pm_work_tasks_e2e.rs"]
+mod pm_work_tasks_e2e;
 #[path = "../policy_api_e2e.rs"]
 mod policy_api_e2e;
 #[path = "../policy_autonomy_enforce_e2e.rs"]
