@@ -1,5 +1,6 @@
 import {
   AutonomyLevel,
+  isSideChatSession,
   type ProviderInfo,
   type Session,
   type SessionStatus,
@@ -13,17 +14,19 @@ const ENDED: readonly SessionStatus[] = ["completed", "failed", "stopped"];
  * sessions start with (§11.2). A session's level is its own from the moment it is created:
  * changing the project's default (or the one in Settings) never reaches a session that exists,
  * so the project's settings name the ones that keep another level. Archived and ended sessions
- * are left out, as are the PM's (read-only by role).
+ * are left out, as are the PM's, side chats and reviews (read-only by role).
  */
 export function sessionsKeepingLevel(
   sessions: readonly Session[],
-  projectId: string,
+  projectId: string | null,
   level: AutonomyLevel,
 ): Session[] {
   return sessions.filter(
     (s) =>
-      s.projectId === projectId &&
+      (projectId === null || s.projectId === projectId) &&
       s.role === "agent" &&
+      !isSideChatSession(s) &&
+      s.forkedFrom?.kind !== "review" &&
       !s.archivedAt &&
       !ENDED.includes(s.status) &&
       s.autonomy !== level,
