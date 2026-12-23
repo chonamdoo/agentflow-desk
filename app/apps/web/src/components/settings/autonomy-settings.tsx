@@ -17,6 +17,7 @@ import { cn } from "@/lib/utils";
 import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
 
 const SHOWN = 2;
+const CARD_GRID = "grid gap-[var(--s3u)] p-[var(--s4u)] sm:grid-cols-2";
 
 export function AutonomySettings() {
   const { settings, update } = useSettings();
@@ -29,13 +30,17 @@ export function AutonomySettings() {
         title={t("settings.cap.title")}
         description={t("settings.cap.desc")}
       >
-        <LevelCards
-          testId="owner-cap-cards"
-          label={t("settings.cap.title")}
-          cap="full"
-          value={cap}
-          onPick={(level) => update({ autonomy: { ownerCap: level } })}
-        />
+        <fieldset
+          aria-label={t("settings.cap.title")}
+          className={CARD_GRID}
+          data-testid="owner-cap-cards"
+        >
+          <LevelCards
+            cap="full"
+            value={cap}
+            onPick={(level) => update({ autonomy: { ownerCap: level } })}
+          />
+        </fieldset>
         <div className="t-2xs ink3 space-y-[var(--s1u)] px-[var(--s4u)] py-[var(--s3u)]">
           <p>{t("settings.cap.lowerOnly")}</p>
           <p>{t("settings.cap.coding")}</p>
@@ -53,14 +58,18 @@ export function AutonomySettings() {
         title={t("settings.cap.defaultTitle")}
         description={t("settings.cap.defaultDesc")}
       >
-        <LevelCards
-          testId="autonomy-cards"
-          label={t("settings.cap.defaultTitle")}
-          cap={cap}
-          value={settings.autonomy.default}
-          onPick={(level) => update({ autonomy: { default: level } })}
-          recommended="auto"
-        />
+        <fieldset
+          aria-label={t("settings.cap.defaultTitle")}
+          className={CARD_GRID}
+          data-testid="autonomy-cards"
+        >
+          <LevelCards
+            cap={cap}
+            value={settings.autonomy.default}
+            onPick={(level) => update({ autonomy: { default: level } })}
+            recommended="auto"
+          />
+        </fieldset>
         <SettingRow label={t("settings.risky.label")} help={t("settings.risky.help")}>
           <span className="t-ui text-foreground">{t("settings.risky.value")}</span>
         </SettingRow>
@@ -70,15 +79,11 @@ export function AutonomySettings() {
 }
 
 function LevelCards({
-  testId,
-  label,
   cap,
   value,
   onPick,
   recommended,
 }: {
-  testId: string;
-  label: string;
   cap: AutonomyLevel;
   value: AutonomyLevel;
   onPick: (level: AutonomyLevel) => void;
@@ -87,11 +92,7 @@ function LevelCards({
   const { t } = useI18n();
   const capNote = useCapNote(cap);
   return (
-    <fieldset
-      aria-label={label}
-      className="grid gap-[var(--s3u)] p-[var(--s4u)] sm:grid-cols-2"
-      data-testid={testId}
-    >
+    <>
       {AUTONOMY_LEVELS.map((level) => {
         const { icon: Icon, tone } = AUTONOMY[level];
         const active = value === level;
@@ -131,7 +132,7 @@ function LevelCards({
           </Button>
         );
       })}
-    </fieldset>
+    </>
   );
 }
 
@@ -159,77 +160,79 @@ function OpenSessions({ cap }: { cap: AutonomyLevel }) {
   const names = open.slice(0, SHOWN).map(name).join(", ");
   const answering = changed.filter((o) => o.updated?.status === "running").length;
   return (
-    <SettingsSection testId="settings-open-sessions" title={t("settings.cap.openTitle")}>
-      {changed.length > 0 && (
-        <SettingRow
-          label={t("settings.cap.changed", { count: changed.length, level })}
-          help={
-            answering > 0
-              ? t("settings.cap.changedAnswering", { count: answering })
-              : t("settings.cap.nextAnswer")
-          }
-        >
-          {null}
-        </SettingRow>
-      )}
-      {open.length > 0 && (
-        <SettingRow
-          label={t("settings.cap.differs", { count: open.length })}
-          help={
-            <>
-              {open.length > SHOWN
-                ? t("settings.cap.namesMore", { names, count: open.length - SHOWN })
-                : names}
-              {above > 0 && (
-                <span className="block">{t("settings.cap.above", { count: above })}</span>
-              )}
-            </>
-          }
-        >
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={apply.isPending}
-            onClick={() => setAsking((value) => !value)}
+    <div data-testid="settings-open-sessions">
+      <SettingsSection title={t("settings.cap.openTitle")}>
+        {changed.length > 0 && (
+          <SettingRow
+            label={t("settings.cap.changed", { count: changed.length, level })}
+            help={
+              answering > 0
+                ? t("settings.cap.changedAnswering", { count: answering })
+                : t("settings.cap.nextAnswer")
+            }
           >
-            {t(asking ? "settings.cap.cancel" : "settings.cap.changeAll")}
-          </Button>
-        </SettingRow>
-      )}
-      {asking && open.length > 0 && (
-        <SettingRow
-          label={t("settings.cap.confirm", { count: open.length, level })}
-          help={
-            raised > 0 && (
-              <span className="text-status-waiting">
-                {t("settings.cap.confirmRaises", { count: raised })}
-              </span>
-            )
-          }
-        >
-          <Button
-            type="button"
-            size="sm"
-            disabled={apply.isPending}
-            onClick={() => apply.mutate(plan)}
+            {null}
+          </SettingRow>
+        )}
+        {open.length > 0 && (
+          <SettingRow
+            label={t("settings.cap.differs", { count: open.length })}
+            help={
+              <>
+                {open.length > SHOWN
+                  ? t("settings.cap.namesMore", { names, count: open.length - SHOWN })
+                  : names}
+                {above > 0 && (
+                  <span className="block">{t("settings.cap.above", { count: above })}</span>
+                )}
+              </>
+            }
           >
-            {t("settings.cap.confirmChange", { count: open.length })}
-          </Button>
-        </SettingRow>
-      )}
-      {failed.length > 0 && (
-        <div role="alert" className="t-2xs px-[var(--s4u)] py-[var(--s3u)] text-status-failed">
-          <p>{t("settings.cap.failed", { count: failed.length })}</p>
-          <ul>
-            {failed.map((o) => (
-              <li key={o.change.session.id}>
-                {name(o.change.session)}: {o.error}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-    </SettingsSection>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={apply.isPending}
+              onClick={() => setAsking((value) => !value)}
+            >
+              {t(asking ? "settings.cap.cancel" : "settings.cap.changeAll")}
+            </Button>
+          </SettingRow>
+        )}
+        {asking && open.length > 0 && (
+          <SettingRow
+            label={t("settings.cap.confirm", { count: open.length, level })}
+            help={
+              raised > 0 && (
+                <span className="text-status-waiting">
+                  {t("settings.cap.confirmRaises", { count: raised })}
+                </span>
+              )
+            }
+          >
+            <Button
+              type="button"
+              size="sm"
+              disabled={apply.isPending}
+              onClick={() => apply.mutate(plan)}
+            >
+              {t("settings.cap.confirmChange", { count: open.length })}
+            </Button>
+          </SettingRow>
+        )}
+        {failed.length > 0 && (
+          <div role="alert" className="t-2xs px-[var(--s4u)] py-[var(--s3u)] text-status-failed">
+            <p>{t("settings.cap.failed", { count: failed.length })}</p>
+            <ul>
+              {failed.map((o) => (
+                <li key={o.change.session.id}>
+                  {name(o.change.session)}: {o.error}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </SettingsSection>
+    </div>
   );
 }
