@@ -2914,6 +2914,65 @@ async fn handle_github(
                 },
             );
         }
+        if let Some(pr_id) = pr_rest.strip_suffix("/diff")
+            && is_get
+        {
+            let scope = match &b1.recall_scope {
+                Ok(scope) => scope,
+                Err(err) => return Some(err.clone().into_response(ctx.csp_host, ctx.skip_csp)),
+            };
+            let pr_ref = match decode_path_id(pr_id, "Pull request identifier", true, ctx) {
+                Ok(v) => v,
+                Err(resp) => return Some(*resp),
+            };
+            let project_id = parse_query_map(ctx.raw_query)
+                .get("projectId")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let (pr, project_opt) =
+                match find_pr_and_project(ctx, &aliases, scope, pr_ref, project_id).await {
+                    Ok(pair) => pair,
+                    Err(resp) => return Some(*resp),
+                };
+            let Some(project) = project_opt else {
+                return Some(gh_err(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "Project not found",
+                    ctx,
+                ));
+            };
+            if !scope.allows(Some(&project.id), &aliases) {
+                return Some(gh_err(
+                    StatusCode::NOT_FOUND,
+                    "pr_not_found",
+                    "Pull request not found",
+                    ctx,
+                ));
+            }
+            let repo = match repo_or_err(&project, ctx) {
+                Ok(r) => r,
+                Err(resp) => return Some(*resp),
+            };
+            let Some(number) = pr.get("number").and_then(Value::as_u64).filter(|&n| n > 0) else {
+                return Some(gh_err(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "Pull request number not found",
+                    ctx,
+                ));
+            };
+            return Some(match gh.view_pr_diff(&repo, number).await {
+                Ok(diff) => gh_json(StatusCode::OK, &diff, ctx),
+                Err(PortError::GhUnauthenticated(_, message)) => gh_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "gh_unauthenticated",
+                    &message,
+                    ctx,
+                ),
+                Err(err) => github_port_error_response(err, ctx),
+            });
+        }
         if is_get {
             let pr_ref = match decode_path_id(pr_rest, "Pull request identifier", true, ctx) {
                 Ok(v) => v,
