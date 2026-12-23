@@ -1,5 +1,6 @@
 import {
   type AutonomyLevel,
+  type ForkKind,
   type Project,
   ProviderCapabilities,
   type ProviderInfo,
@@ -13,6 +14,7 @@ import { describe, expect, it, vi } from "vitest";
 import { PermissionsField } from "@/components/automations/permissions-field";
 import { AutonomyPicker } from "@/components/composer/pickers";
 import { ProjectGithub } from "@/components/github/project-github";
+import { SessionsKeepingLevel } from "@/components/project/sessions-keeping-level";
 import { AutonomySettings } from "@/components/settings/autonomy-settings";
 import { DetailsPanel } from "@/components/workbench/details-panel";
 import { createMockClient } from "@/lib/api/mock";
@@ -28,6 +30,7 @@ async function setup(
   levels: AutonomyLevel[] = [],
   unattendedCap: AutonomyLevel = "full",
   provider?: ProviderInfo,
+  forks: (ForkKind | null)[] = [],
 ) {
   const base = createMockClient();
   const snapshot = await base.getSnapshot();
@@ -39,6 +42,9 @@ async function setup(
     status: i === 0 ? ("running" as const) : ("idle" as const),
     archivedAt: null,
     autonomy,
+    ...(forks[i]
+      ? { forkedFrom: { sessionId: "s-0", checkpoint: null, kind: forks[i] as ForkKind } }
+      : {}),
     ...(provider ? { provider: provider.id, model: null, accountId: null } : {}),
   }));
   let current: Snapshot = {
@@ -237,6 +243,53 @@ describe("changing every open session", () => {
       ["s-1", { autonomy: "auto" }],
     ]);
     expect(section.textContent).toContain("Changed to Auto: 1");
+  });
+
+  const readers: (ForkKind | null)[] = [null, "side_chat", "review"];
+
+  it("leaves side chats and reviews read-only when changing every project at once", async () => {
+    const client = await setup(
+      "full",
+      ["supervised", "read_only", "read_only"],
+      "full",
+      undefined,
+      readers,
+    );
+    renderWithClient(<AutonomySettings />, client);
+    const section = await screen.findByTestId("settings-open-sessions");
+    expect(section.textContent).toContain("Task 0");
+    expect(section.textContent).not.toContain("Task 1");
+    expect(section.textContent).not.toContain("Task 2");
+    fireEvent.click(within(section).getByRole("button", { name: "Change all" }));
+    fireEvent.click(within(section).getByRole("button", { name: "Change all 1" }));
+    await waitFor(() => expect(section.textContent).toContain("Changed to Full: 1"));
+    expect(client.updateSession.mock.calls).toEqual([["s-0", { autonomy: "full" }]]);
+  });
+
+  it("leaves side chats and reviews read-only in one project's open sessions", async () => {
+    const client = await setup(
+      "full",
+      ["supervised", "read_only", "read_only"],
+      "full",
+      undefined,
+      readers,
+    );
+    const { projectId } = (await client.getSnapshot()).sessions[0] as Session;
+    renderWithClient(
+      <SessionsKeepingLevel projectId={projectId as string} level="full" />,
+      client,
+      {
+        withRouter: true,
+      },
+    );
+    const listed = await screen.findByTestId("sessions-keeping-level");
+    expect(listed.textContent).toContain("1 open session is on another level");
+    expect(listed.textContent).not.toContain("Task 1");
+    expect(listed.textContent).not.toContain("Task 2");
+    fireEvent.click(screen.getByTestId("apply-level"));
+    fireEvent.click(await screen.findByRole("button", { name: /^Apply to 1/ }));
+    await waitFor(() => expect(client.updateSession).toHaveBeenCalled());
+    expect(client.updateSession.mock.calls).toEqual([["s-0", { autonomy: "full" }]]);
   });
 
   it("does not put an older answer over a newer session", async () => {
