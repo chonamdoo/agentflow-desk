@@ -1,3 +1,6 @@
+#[cfg(unix)]
+#[path = "../add_project_keyboard_real_server_journey.rs"]
+pub mod add_project_keyboard_real_server_journey;
 #[path = "../af_review_status_open_gate.rs"]
 pub mod af_review_status_open_gate;
 #[cfg(unix)]

@@ -592,6 +592,7 @@ pub struct SidebarCallbacks {
 
 pub struct TaskListPane {
     pub focus_handle: FocusHandle,
+    pub(crate) add_project_focus: FocusHandle,
     pub theme_mode: ThemeMode,
     pub active_selection: SidebarSelection,
     pub confirm_count: usize,
@@ -639,6 +640,7 @@ impl TaskListPane {
     pub fn new(cx: &mut Context<Self>, callbacks: SidebarCallbacks) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
+            add_project_focus: crate::add_project_entry::add_button_focus(cx),
             theme_mode: ThemeMode::Dark,
             active_selection: SidebarSelection::Home,
             confirm_count: 0,
@@ -876,12 +878,16 @@ impl TaskListPane {
         cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn typing_in_filter(&self, window: &Window) -> bool {
+        self.filter_focused && self.focus_handle.is_focused(window)
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
             return;
         }
-        if self.filter_focused {
+        if self.typing_in_filter(window) {
             match ks.key.as_str() {
                 "escape" => {
                     if self.filter_composer.is_composing() {
@@ -1000,8 +1006,8 @@ impl TaskListPane {
         }
     }
 
-    fn on_paste(&mut self, _: &TaskFilterPaste, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.filter_focused
+    fn on_paste(&mut self, _: &TaskFilterPaste, window: &mut Window, cx: &mut Context<Self>) {
+        if self.typing_in_filter(window)
             && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
         {
             self.filter_composer
@@ -1484,12 +1490,11 @@ impl TaskListPane {
         cx: &mut Context<Self>,
         subscription: Option<crate::subscription_rail::SubscriptionFooter>,
     ) -> impl IntoElement + use<> {
-        let is_focused = self.focus_handle.is_focused(window);
         let palette = ThemePalette::for_mode(self.theme_mode);
         let query = self.filter_composer.text().trim().to_ascii_lowercase();
         let has_query = !query.is_empty();
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-        let filter_active = is_focused && self.filter_focused;
+        let filter_active = self.typing_in_filter(window);
         let filter_caret_visible = CursorBlink::sync(
             self,
             |v| &mut v.cursor_blink,
@@ -1980,20 +1985,27 @@ impl TaskListPane {
                             .child("프로젝트"),
                     )
                     .child(
-                        div()
-                            .id("sidebar-add-project-btn")
-                            .size(px(space::legacy::PX22))
-                            .rounded(px(radius::legacy::R6))
-                            .hover(|s| s.bg(rgb(palette.s2)))
-                            .active(|s| s.bg(rgb(palette.s3)))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(move |_, _, _| {
-                                on_add_project();
-                            })
-                            .child(icon_svg(IconName::Plus, 12.5, Hsla::from(rgb(palette.fg3)))),
+                        crate::add_project_entry::add_project_button(
+                            div().id("sidebar-add-project-btn"),
+                            &self.add_project_focus,
+                            palette,
+                            move |_, _| on_add_project(),
+                        )
+                        .border_1()
+                        .border_color(Hsla::transparent_black())
+                        .size(px(space::legacy::PX22))
+                        .rounded(px(radius::legacy::R6))
+                        .hover(|s| s.bg(rgb(palette.s2)))
+                        .active(|s| s.bg(rgb(palette.s3)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .child(icon_svg(
+                            IconName::Plus,
+                            12.5,
+                            Hsla::from(rgb(palette.fg3)),
+                        )),
                     ),
             );
 

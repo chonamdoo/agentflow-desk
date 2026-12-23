@@ -543,7 +543,7 @@ fn bot_run_state(data_dir: &Path, run_id: &str) -> String {
     )
 }
 
-fn wait_server_session_idle(base_url: &str, token: &str, sid: &str, min_turns: usize) {
+pub(crate) fn wait_server_session_idle(base_url: &str, token: &str, sid: &str, min_turns: usize) {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(15) {
         let (st, snap) = http_json(

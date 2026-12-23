@@ -16,7 +16,10 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(WorkspaceEmpty, SOURCES;
 
 fn surface(fx: &mut FixtureCx, state: WorkspaceEmptyState) -> GalleryView {
     let palette = ThemePalette::for_mode(fx.theme);
-    Box::new(move || render_workspace_empty_surface(state, palette, None, None).into_any_element())
+    let focus = fx.app.focus_handle();
+    Box::new(move || {
+        render_workspace_empty_surface(state, palette, &focus, None, None).into_any_element()
+    })
 }
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
