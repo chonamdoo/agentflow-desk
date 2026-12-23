@@ -2134,3 +2134,400 @@ async fn utility_model_accepts_only_providers_that_declare_the_one_shot_capabili
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+fn provider_settings(provider: &str) -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "providers.default",
+            json!({ "providers": { "default": provider } }),
+        ),
+        (
+            "providers.pm.provider",
+            json!({ "providers": { "pm": { "provider": provider } } }),
+        ),
+        (
+            "providers.roles.worker.provider",
+            json!({ "providers": { "roles": { "worker": { "provider": provider } } } }),
+        ),
+        (
+            "providers.fallbacks.pm[0].provider",
+            json!({ "providers": { "fallbacks": { "pm": [{ "provider": provider, "model": "m" }] } } }),
+        ),
+        (
+            "providers.projects.p1.pm.provider",
+            json!({ "providers": { "projects": { "p1": { "pm": { "provider": provider } } } } }),
+        ),
+        (
+            "models.favorites[0].provider",
+            json!({ "models": { "favorites": [{ "provider": provider, "model": "m" }] } }),
+        ),
+        (
+            "models.hidden",
+            json!({ "models": { "hidden": { provider: ["m"] } } }),
+        ),
+        (
+            "models.custom",
+            json!({ "models": { "custom": { provider: [{ "id": "m" }] } } }),
+        ),
+        (
+            "af.workflowDefaults.flow.steps.plan.provider",
+            json!({ "af": { "workflowDefaults": { "flow": { "steps": { "plan": { "provider": provider } } } } } }),
+        ),
+        (
+            "usage.prices[0].provider",
+            json!({ "usage": { "prices": [{ "provider": provider, "model": "m", "inputPerMTok": 1.0 }] } }),
+        ),
+    ]
+}
+
+fn app_settings() -> Vec<Value> {
+    vec![
+        json!({ "appearance": { "theme": "dark", "language": "ko" }, "locale": "ko" }),
+        json!({ "compaction": { "autoCompactThresholdPercent": 80 } }),
+        json!({ "compaction": { "autoCompactThresholdPercent": null } }),
+        json!({ "followups": { "enabled": true, "sendOnClick": false } }),
+        json!({ "sessions": {
+            "prFeedback": true, "autoRetry": true, "conversationQuote": true, "approvedRecall": false
+        } }),
+        json!({ "lsp": { "enabled": false, "bridgeEnabled": false, "directDownload": false } }),
+        json!({ "bots": { "memoryRestoreReview": true } }),
+        json!({ "automations": { "enabled": true } }),
+        json!({ "worktrees": { "cleanup": false, "afterDays": 14 } }),
+        json!({ "autonomy": { "default": "supervised", "ownerCap": "full", "unattendedCap": null } }),
+        json!({ "updates": { "mode": "notify" } }),
+        json!({ "factory": { "enabled": false, "lessonsAutoInject": true } }),
+        json!({ "selfImprovement": { "enabled": false, "captureReviewLessons": false } }),
+        json!({ "mobile": { "allowConversationAccountSwitch": true } }),
+        json!({ "responseStyle": { "preset": "custom", "customText": "short" } }),
+        json!({ "desktop": {
+            "launchAtLogin": false, "closeToTray": true, "keepAwake": false, "nativeBrowser": true
+        } }),
+        json!({ "notifications": {
+            "toasts": true, "browser": false, "sound": true,
+            "categories": { "needs_you": true, "failure": true, "factory": false, "automation": true }
+        } }),
+        json!({ "voice": {
+            "dictation": {
+                "engine": "local", "language": "ko-KR", "pushToTalkShortcut": null,
+                "local": { "model": "base" }
+            },
+            "readAloud": {
+                "enabled": true, "content": "summary", "announceSpeaker": false,
+                "engine": "browser", "voice": null, "onlyWhenUnfocused": true,
+                "quietHours": { "start": "22:00", "end": "07:00", "timezone": "Asia/Seoul" }
+            }
+        } }),
+        json!({ "voice": { "readAloud": { "quietHours": null } } }),
+        json!({ "imageGeneration": {
+            "engine": "auto", "defaultSize": "1536x1024", "quality": "high", "dailyCap": 5,
+            "projects": { "p1": {
+                "engine": "codex", "defaultSize": "1024x1536", "quality": "low", "dailyCap": 1
+            } }
+        } }),
+        json!({ "imageGeneration": { "projects": { "p1": null } } }),
+        json!({ "tokenSaver": {
+            "default": "lite",
+            "roles": { "orchestrator": "full", "pm": null, "agent": "off" },
+            "projects": { "p1": { "level": "ultra" } }
+        } }),
+        json!({ "tokenSaver": { "projects": { "p1": null } } }),
+        json!({ "utilityModel": {
+            "provider": "auto", "model": null,
+            "jobs": {
+                "followups": true, "readAloudSummary": true, "sessionTitles": true,
+                "noticeSummaries": true, "handoffSummaries": true
+            }
+        } }),
+        json!({ "models": {
+            "favorites": [{
+                "provider": "claude", "model": "m", "effort": "high", "accountId": "acc-1"
+            }],
+            "hidden": { "codex": ["m"] },
+            "custom": { "agy": [{ "id": "m", "label": "M" }] }
+        } }),
+        json!({ "af": { "workflowDefaults": { "core-stage1": {
+            "provider": "codex", "model": null, "effort": "xhigh"
+        } } } }),
+        json!({ "af": { "workflowDefaults": { "core-stage1": null } } }),
+        json!({ "providers": {
+            "disabled": [],
+            "autoSwitchOnLimit": false,
+            "multiAccountLogin": false,
+            "agyReadOnlySandbox": null,
+            "claudeForceLivePreflight": false,
+            "httpEndpointHosts": ["llm.example.test"],
+            "cliAutoUpdate": { "claude": { "enabled": false } },
+            "accountFailover": { "codex": { "autoSwitchOnLimit": false, "backupAccountIds": [] } },
+            "orchestrator": { "provider": "claude", "model": null, "effort": null },
+            "reviewer": { "provider": "auto", "model": "m", "effort": "max" }
+        } }),
+        json!({ "usage": { "budgets": [{
+            "id": "b1", "projectId": null, "period": "monthly",
+            "limitUsd": 20.0, "warnAtPercent": 80, "enabled": true
+        }] } }),
+    ]
+}
+
+#[tokio::test]
+async fn unknown_names_and_out_of_range_values_are_refused_without_saving_anything() {
+    let root = unique_temp_dir("settings-refused");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    let file = data_dir.join("settings.json");
+    let srv = spawn_server(test_config(data_dir, lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (status, body) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "theme": "dark" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let saved = fs::read(&file).expect("saved settings");
+
+    let budget = |id: &str, limit: f64, percent: i64| {
+        json!({
+            "id": id, "projectId": null, "period": "daily",
+            "limitUsd": limit, "warnAtPercent": percent, "enabled": true
+        })
+    };
+    let refused = [
+        ("totallyUnknown", json!({ "totallyUnknown": { "x": 1 } })),
+        (
+            "notifications.soundd",
+            json!({ "notifications": { "soundd": true } }),
+        ),
+        (
+            "notifications.soundd",
+            json!({ "notifications": { "soundd": null } }),
+        ),
+        (
+            "notifications.categories.other",
+            json!({ "notifications": { "categories": { "other": true } } }),
+        ),
+        (
+            "imageGeneration.defaultSize",
+            json!({ "imageGeneration": { "defaultSize": "999x999" } }),
+        ),
+        (
+            "imageGeneration.projects.p1.defaultSize",
+            json!({ "imageGeneration": { "projects": { "p1": { "defaultSize": "999x999" } } } }),
+        ),
+        (
+            "tokenSaver.roles.nobody",
+            json!({ "tokenSaver": { "roles": { "nobody": "full" } } }),
+        ),
+        (
+            "tokenSaver.projects.p1.depth",
+            json!({ "tokenSaver": { "projects": { "p1": { "level": "full", "depth": 1 } } } }),
+        ),
+        (
+            "models.favorites[0].speed",
+            json!({ "models": { "favorites": [{ "provider": "claude", "model": "m", "speed": 1 }] } }),
+        ),
+        (
+            "projects.p1.effort",
+            json!({ "projects": { "p1": { "effort": "fastest" } } }),
+        ),
+        (
+            "skills.autoLoad",
+            json!({ "skills": { "autoLoad": "yes" } }),
+        ),
+        (
+            "usage.budgets[0].limitUsd",
+            json!({ "usage": { "budgets": [budget("b1", -5.0, 80)] } }),
+        ),
+        (
+            "usage.budgets[0].warnAtPercent",
+            json!({ "usage": { "budgets": [budget("b1", 5.0, 101)] } }),
+        ),
+        (
+            "usage.budgets",
+            json!({ "usage": { "budgets": [budget("b1", 5.0, 80), budget("b1", 6.0, 80)] } }),
+        ),
+    ];
+    for (name, mut patch) in refused {
+        patch["theme"] = json!("light");
+        let (status, body) =
+            http_req(port, Method::PATCH, "/api/settings", Some(patch.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{patch} {body}");
+        assert_eq!(body["error"]["code"], "invalid_settings_patch", "{body}");
+        let message = body["error"]["message"].as_str().expect("message");
+        assert!(message.contains(name), "{name}: {message}");
+        assert_eq!(fs::read(&file).expect("settings"), saved, "{patch}");
+    }
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn every_setting_the_apps_send_is_accepted() {
+    let root = unique_temp_dir("settings-apps");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    let srv = spawn_server(test_config(data_dir, lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    for patch in app_settings() {
+        let (status, body) =
+            http_req(port, Method::PATCH, "/api/settings", Some(patch.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{patch} {body}");
+    }
+    let (status, whole) = http_req(port, Method::GET, "/api/settings", None).await;
+    assert_eq!(status, StatusCode::OK, "{whole}");
+    for section in [
+        "imageGeneration",
+        "notifications",
+        "voice",
+        "models",
+        "tokenSaver",
+        "utilityModel",
+        "usage",
+        "af",
+    ] {
+        assert!(whole[section].is_object(), "{section}: {whole}");
+        let (status, body) = http_req(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ section: whole[section] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{section}: {body}");
+    }
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn provider_settings_follow_the_registry() {
+    let root = unique_temp_dir("settings-registry");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    let file = data_dir.join("settings.json");
+    let srv = spawn_server(test_config(data_dir, lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    for provider in SupportedProvider::ALL {
+        for (name, patch) in provider_settings(provider.id()) {
+            let (status, body) = http_req(port, Method::PATCH, "/api/settings", Some(patch)).await;
+            assert_eq!(status, StatusCode::OK, "{} {name}: {body}", provider.id());
+        }
+    }
+    let saved = fs::read(&file).expect("saved settings");
+    for (name, patch) in provider_settings("never-registered") {
+        let (status, body) = http_req(port, Method::PATCH, "/api/settings", Some(patch)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {body}");
+        assert_eq!(body["error"]["code"], "invalid_settings_patch", "{body}");
+        let message = body["error"]["message"].as_str().expect("message");
+        assert!(message.contains(name), "{name}: {message}");
+        assert!(message.contains("never-registered"), "{name}: {message}");
+        assert_eq!(fs::read(&file).expect("settings"), saved, "{name}");
+    }
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn settings_saved_before_the_check_stay_readable_and_are_kept() {
+    let root = unique_temp_dir("settings-kept");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    let file = data_dir.join("settings.json");
+    let old_favorite = json!({ "provider": "never-registered", "model": "old" });
+    let old_budget = json!({ "id": "old", "period": "weekly", "limitUsd": 3, "note": "mine" });
+    fs::write(
+        &file,
+        json!({
+            "version": 1,
+            "totallyUnknown": { "x": 1 },
+            "notifications": { "soundd": true, "sound": true },
+            "imageGeneration": { "defaultSize": "999x999" },
+            "models": {
+                "favorites": [old_favorite],
+                "custom": { "never-registered": [{ "id": "a" }, { "id": "b" }] }
+            }
+        })
+        .to_string(),
+    )
+    .expect("seed settings");
+    fs::write(
+        data_dir.join("usage-settings.json"),
+        json!({ "budgets": [old_budget] }).to_string(),
+    )
+    .expect("seed usage settings");
+
+    let srv = spawn_server(test_config(data_dir, lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+    let (status, body) = http_req(port, Method::GET, "/api/settings", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let new_favorite = json!({ "provider": "claude", "model": "new" });
+    let new_budget = json!({
+        "id": "new", "projectId": null, "period": "daily",
+        "limitUsd": 5.0, "warnAtPercent": 80, "enabled": true
+    });
+    for patch in [
+        json!({ "theme": "dark" }),
+        json!({ "notifications": { "soundd": true, "sound": false } }),
+        json!({ "imageGeneration": { "defaultSize": "999x999", "quality": "low" } }),
+        json!({ "models": { "favorites": [old_favorite, new_favorite] } }),
+        json!({ "models": { "custom": { "never-registered": [{ "id": "b" }] } } }),
+        json!({ "usage": { "budgets": [old_budget, new_budget] } }),
+    ] {
+        let (status, body) =
+            http_req(port, Method::PATCH, "/api/settings", Some(patch.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{patch} {body}");
+    }
+    let (status, body) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "notifications": { "soundd": false } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let saved: Value = serde_json::from_slice(&fs::read(&file).expect("settings")).expect("json");
+    assert_eq!(saved["theme"], "dark");
+    assert_eq!(saved["totallyUnknown"], json!({ "x": 1 }));
+    assert_eq!(
+        saved["notifications"],
+        json!({ "soundd": true, "sound": false })
+    );
+    assert_eq!(saved["imageGeneration"]["defaultSize"], "999x999");
+    assert_eq!(saved["imageGeneration"]["quality"], "low");
+    assert_eq!(
+        saved["models"]["favorites"],
+        json!([old_favorite, new_favorite])
+    );
+    assert_eq!(
+        saved["models"]["custom"]["never-registered"],
+        json!([{ "id": "b" }])
+    );
+    assert_eq!(saved["usage"]["budgets"], json!([old_budget, new_budget]));
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
