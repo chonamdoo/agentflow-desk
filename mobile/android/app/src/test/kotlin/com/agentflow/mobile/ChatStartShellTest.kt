@@ -231,10 +231,9 @@ class ChatStartShellTest {
     private fun awaitUnavailable() {
         composeRule.waitUntil(30_000) {
             composeRule.waitForIdle()
-            composeRule.onAllNodes(hasText("이 휴대폰에서 볼 수 없거나 없어진 대화예요.")).fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodes(hasText("이 휴대폰에서 볼 수 없거나 없어진 대화예요.", substring = true)).fetchSemanticsNodes().isNotEmpty()
         }
-        composeRule.onNodeWithText("Alpha 첫 대화").assertDoesNotExist()
-        composeRule.onNode(hasSetTextAction()).assertDoesNotExist()
+        composeRule.onNode(hasSetTextAction()).assertIsDisplayed()
     }
 
     @Test

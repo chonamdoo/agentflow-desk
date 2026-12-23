@@ -814,6 +814,7 @@ data class SendRoomMessageRequestDto(
 @Serializable
 data class StopRoomRequestDto(
     val reason: String? = null,
+    val botId: String? = null,
 )
 
 @Serializable
@@ -924,6 +925,12 @@ data class SendMessageResponseDto(
     val sessionId: String? = null,
     val plannedMemoryIds: List<String>? = null,
     val duplicate: Boolean? = null,
+)
+
+@Serializable
+data class OpenProjectPmRequestDto(
+    val provider: String? = null,
+    val accountId: String? = null,
 )
 
 @Serializable
@@ -1122,6 +1129,13 @@ data class AfActRequestDto(
 data class ResolveInboxRequestDto(
     val status: String = "resolved",
     val note: String? = null,
+)
+
+@Serializable
+data class AfOperationRequestDto(
+    val mode: String? = null,
+    val project: String? = null,
+    val run: String? = null,
 )
 
 @Serializable

@@ -137,13 +137,12 @@ class HomeProjectRequestRenderTest {
                 )
             }
         }
-        composeRule.onNodeWithText("홈 전체").assertDoesNotExist()
-        composeRule.onNodeWithText("프로젝트 선택")
+        composeRule.onNode(hasText("전체 프로젝트") and hasText("총괄에게 요청"))
             .assertHasClickAction().assertIsDisplayed()
             .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
             .performClick()
         composeRule.onNodeWithText("프로젝트 바꾸기").assertIsDisplayed()
-        composeRule.onNodeWithText("홈 전체").assertDoesNotExist()
+        composeRule.onNodeWithTag("project-target-all").assertIsDisplayed().assertIsSelected()
         composeRule.onNode(hasText("Alpha") and hasText("대화 0개")).assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
         composeRule.runOnIdle { assertEquals("p-alpha-1", state.selectedProjectId) }
         composeRule.onNode(hasText("Alpha") and hasText("새 대화")).assertIsDisplayed()
@@ -156,8 +155,7 @@ class HomeProjectRequestRenderTest {
             .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
         composeRule.onNodeWithTag("home-project-target-picker").performClick()
         composeRule.onNode(hasText("Alpha") and hasText("현재 프로젝트")).assertIsDisplayed().assertIsSelected()
-        composeRule.onNodeWithTag("project-target-all").assertDoesNotExist()
-        composeRule.runOnIdle { state = BriefingReducer.selectProjectTarget(state, null) }
+        composeRule.onNodeWithTag("project-target-all").performClick()
         composeRule.onNodeWithText("configured-model").assertDoesNotExist()
         composeRule.onNodeWithText(draft).assertIsDisplayed()
         assertEquals(null, state.selectedProjectId)

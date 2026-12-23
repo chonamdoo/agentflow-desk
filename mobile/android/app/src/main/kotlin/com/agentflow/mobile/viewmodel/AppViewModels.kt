@@ -68,6 +68,7 @@ import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.HomeProjectCandidate
 import com.agentflow.mobile.core.model.HomeProjectRequestInput
 import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
+import com.agentflow.mobile.ui.screens.activeProjectSessions
 import java.io.IOException
 import com.agentflow.mobile.core.model.HomeProjectRequestResult
 import com.agentflow.mobile.core.model.HomeProjectRequestUiState
@@ -2896,7 +2897,11 @@ class BriefingViewModel internal constructor(
         }
     }
 
-    fun send(sessionId: String?, projects: List<RegisteredProject> = emptyList()) {
+    fun send(
+        sessionId: String?,
+        projects: List<RegisteredProject> = emptyList(),
+        accounts: Map<AccountFailoverProvider, String> = emptyMap(),
+    ) {
         val current = mutableState.value
         val targetSessionId = current.sessionId ?: sessionId
         if (!BriefingReducer.canSend(current, targetSessionId)) return
@@ -2904,9 +2909,9 @@ class BriefingViewModel internal constructor(
         val explicitProjectId = current.selectedProjectId?.trim()?.takeIf { it.isNotEmpty() }
         val directive = if (explicitProjectId == null) parseHomeProjectDirective(trimmedInput) else null
         if (explicitProjectId != null || directive != null) {
-            if (current.attachments.isNotEmpty()) {
+            if (explicitProjectId == null && current.attachments.isNotEmpty()) {
                 mutableState.value = current.copy(
-                    resultMessage = "프로젝트 담당자에게는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼고 먼저 보낸 뒤 열린 대화에서 첨부해 주세요.",
+                    resultMessage = "첨부 파일은 위쪽 제목에서 프로젝트를 고른 뒤 보내 주세요.",
                     resultIsError = true,
                 )
                 return
@@ -2937,6 +2942,10 @@ class BriefingViewModel internal constructor(
                     requestId = java.util.UUID.randomUUID().toString(),
                 )
             }
+            val sentAttachments = current.attachments
+            val account = matchedProject
+                ?.takeIf { project -> project.activeProjectSessions().none { it.role == "pm" } }
+                ?.let { newChatAccount(it.defaultProvider, accounts) }
             val sendId = ++nextSendId
             activeSendId = sendId
             isConnected = true
@@ -2950,13 +2959,31 @@ class BriefingViewModel internal constructor(
                 ),
             )
             viewModelScope.launch {
-                quickInstruction.sendHomeProjectRequest(request)
+                val sent = if (matchedProject != null && (sentAttachments.isNotEmpty() || account != null)) {
+                    quickInstruction.startProjectChat(matchedProject.projectId, content, sentAttachments, account).map { openedId ->
+                        HomeProjectRequestResult.Delivered(
+                            bindingId = "",
+                            homeMessageId = "",
+                            projectId = matchedProject.projectId,
+                            sessionId = openedId,
+                        )
+                    }
+                } else {
+                    quickInstruction.sendHomeProjectRequest(request)
+                }
+                sent
                     .onSuccess { result ->
                         val latest = mutableState.value
                         if (activeSendId != sendId) return@onSuccess
                         activeSendId = null
+                        val sentAttachmentIds = sentAttachments.mapTo(mutableSetOf()) { it.id }
                         val sameTarget = latest.activeDraftTargetKey == sentTargetKey
                         val shouldClearInput = sameTarget && latest.input.trim() == trimmedInput
+                        val remainingAttachments = if (sameTarget) {
+                            latest.attachments.filterNot { it.id in sentAttachmentIds }.toImmutableList()
+                        } else {
+                            latest.attachments
+                        }
                         val nextDrafts = if (shouldClearInput) {
                             (latest.draftsByTarget - sentTargetKey).toPersistentMap()
                         } else {
@@ -2991,6 +3018,7 @@ class BriefingViewModel internal constructor(
                         }
                         mutableState.value = latest.copy(
                             input = if (shouldClearInput) "" else latest.input,
+                            attachments = remainingAttachments,
                             draftsByTarget = nextDrafts,
                             undoByTarget = nextUndo,
                             undoExpectedTextByTarget = nextUndoExpected,
