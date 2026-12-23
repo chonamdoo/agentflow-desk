@@ -438,16 +438,14 @@ export async function runBotRoutineSafeDryRun(
 export async function parseScheduleText(
   text: string,
   tzOffsetMinutes: number,
-): Promise<ParsedSchedule> {
+): Promise<ParsedSchedule | null> {
   const res = await fetch(`${serverOrigin}/api/schedules/parse`, {
     method: "POST",
     credentials: "include",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ text, tzOffsetMinutes }),
   });
-  const parsed = ParsedScheduleSchema.safeParse(await readJsonPayload<unknown>(res));
-  if (!parsed.success) throw new Error("예약 문장 응답 형식이 올바르지 않습니다.");
-  return parsed.data;
+  return ParsedScheduleSchema.safeParse(await readJsonPayload<unknown>(res)).data ?? null;
 }
 
 export type RoutineScheduleMode =

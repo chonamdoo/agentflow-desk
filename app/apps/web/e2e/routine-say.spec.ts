@@ -78,6 +78,6 @@ test("a one-time wish is shown as a daily repeat before it is added", async ({ p
   await openCreator(page);
   await page.getByTestId("routine-say-input").fill("10분 뒤에 서버 점검");
   await page.getByTestId("routine-say-input").press("Enter");
-  await expect(page.getByTestId("routine-say-filled")).toContainText("한 번만 하지 않고 매일");
+  await expect(page.getByTestId("routine-say-filled")).toContainText("한 번이 아니라 매일");
   await expect(page.getByTestId("routine-mode-select")).toHaveValue("daily");
 });

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { saveBotToneFile } from "@/components/bots/bot-c10-chat-api";
 import { type BotCardItem, BotCardView } from "@/components/bots/bot-cards";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
+import { parseScheduleText } from "@/components/bots/bot-templates-api";
 import { patchBot, postBotMessage, postBotRoomMessage } from "@/components/bots/bots-api";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
@@ -106,6 +107,11 @@ describe("view-only device", () => {
       ok: false,
       error: VIEW_ONLY_CHANGE_REASON,
     });
+    expect(viewOnly()).toBe(true);
+
+    useConnectionStore.setState({ viewOnly: false });
+    refuse("/api/schedules/parse", 403, "forbidden", DEVICE);
+    await expect(parseScheduleText("매일 9시 점검", 540)).rejects.toThrow(VIEW_ONLY_CHANGE_REASON);
     expect(viewOnly()).toBe(true);
   });
 

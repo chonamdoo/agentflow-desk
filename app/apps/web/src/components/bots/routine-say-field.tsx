@@ -51,14 +51,19 @@ export function RoutineSayField({
     if (!sentence || busy) return;
     setBusy(true);
     setError(null);
-    setFilled(null);
     try {
       const parsed = await parseScheduleText(sentence, timezoneOffsetMinutes(timezone));
       if (!inputRef.current) return;
+      if (!parsed) {
+        setError(t("bots.say.failed"));
+        return;
+      }
       onFill(toDraft(parsed));
       setFilled(parsed);
     } catch (err) {
-      if (inputRef.current) setError(err instanceof Error ? err.message : t("bots.say.failed"));
+      if (!inputRef.current) return;
+      const refused = err instanceof Error && !(err instanceof TypeError);
+      setError(refused ? err.message : t("bots.say.failed"));
     } finally {
       if (inputRef.current) setBusy(false);
     }
@@ -115,7 +120,7 @@ export function RoutineSayField({
           data-testid="routine-say-filled"
           className="t-2xs font-normal text-foreground"
         >
-          <p>{t("bots.say.filled")}</p>
+          {busy || error ? null : <p>{t("bots.say.filled")}</p>}
           {filled.relativeMinutes !== null ? (
             <p className="text-[var(--needs)]">
               {t("bots.say.repeats", { time: filled.timeOfDay ?? "" })}

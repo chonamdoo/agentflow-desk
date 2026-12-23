@@ -13,10 +13,11 @@ export const enPages = {
   "bots.say.help":
     "Fills in the fields below. Without a time it uses 09:00, and without a repeat day it uses every day. A schedule cannot run just once.",
   "bots.say.filled": "The fields below are filled in. Check them before you add the schedule.",
-  "bots.say.repeats": "This repeats every day at {time}, not just once.",
+  "bots.say.repeats": "Filled in to repeat every day at {time}, not just once.",
   "bots.say.deep":
     "You asked for a deep look, so it uses the model twice: first to refine the request, then to run it.",
-  "bots.say.failed": "Could not read the schedule sentence.",
+  "bots.say.failed":
+    "Could not read the schedule sentence. Try again, or fill in the fields below yourself.",
   "bots.pauseTitle": "Pause this bot",
   "bots.pauseScope":
     "Only {name} will pause. Other bots and schedule settings will stay unchanged.",

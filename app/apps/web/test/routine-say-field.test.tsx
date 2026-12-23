@@ -142,7 +142,7 @@ describe("RoutineSayField", () => {
     openCreator();
     say("10분 뒤에 점검");
     const note = await screen.findByTestId("routine-say-filled");
-    expect(note.textContent).toContain("한 번만 하지 않고 매일 14:30에 되풀이해요.");
+    expect(note.textContent).toContain("한 번이 아니라 매일 14:30에 되풀이하게 채웠어요.");
   });
 
   it("sends the deep look only when the sentence asked for it", async () => {
@@ -154,13 +154,50 @@ describe("RoutineSayField", () => {
     expect(await save(sent)).toMatchObject({ deepDrill: true });
   });
 
+  it("keeps saying what is still filled in while another sentence is read or fails", async () => {
+    let answer = (_response: Response) => {};
+    const replies: Array<Response | Promise<Response>> = [
+      json({ ...PARSED, deepDrill: true }),
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+      json({ ...PARSED, title: "비용 점검" }),
+    ];
+    const sent = serve(() => replies.shift() ?? json(PARSED));
+    openCreator();
+    const note = () => screen.getByTestId("routine-say-filled").textContent;
+    say("평일 딥드릴로 PR 요약");
+    await screen.findByTestId("routine-say-filled");
+    say("매일 비용 점검");
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(note()).toContain("모델을 두 번 써요");
+    await act(async () => answer(json({ error: { code: "busy", message: "바쁨" } }, 503)));
+    await screen.findByTestId("routine-say-error");
+    expect(note()).toContain("모델을 두 번 써요");
+    expect(note()).not.toContain("아래 칸을 채웠어요");
+    say("매일 비용 점검");
+    await waitFor(() => expect(note()).not.toContain("모델을 두 번 써요"));
+    expect(await save(sent)).not.toHaveProperty("deepDrill");
+  });
+
+  it("explains a failure in English on an English screen", async () => {
+    act(() => useLocaleStore.getState().setLanguage("en"));
+    serve(() => json({ ...PARSED, scheduleMode: "yearly" }));
+    openCreator();
+    say("every year");
+    expect((await screen.findByTestId("routine-say-error")).textContent).toContain(
+      "Could not read the schedule sentence.",
+    );
+  });
+
   it.each([
     [
       "a refusal",
       () => json({ error: { code: "invalid_schedule_text", message: "못 읽음" } }, 400),
       "못 읽음",
     ],
-    ["an unknown shape", () => json({ ...PARSED, scheduleMode: "yearly" }), "형식"],
+    ["an unknown shape", () => json({ ...PARSED, scheduleMode: "yearly" }), "직접 채우세요"],
+    ["a lost connection", () => Promise.reject(new TypeError("Failed to fetch")), "직접 채우세요"],
   ])("shows %s and leaves the fields alone", async (_name, reply, message) => {
     serve(reply);
     openCreator();
