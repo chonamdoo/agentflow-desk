@@ -179,7 +179,10 @@ private actor FakeBotDashboardMemoryClient: BotDashboardMemoryClientProtocol {
     private(set) var revokedBotIds: [String] = []
     private(set) var revokedPageIds: [String] = []
     private(set) var writeCallCount = 0
+    private(set) var sentDecisions: [[BotDashboardDecisionItem]] = []
+    private var onRead: (@Sendable () async -> Void)?
 
+    func setOnRead(_ next: (@Sendable () async -> Void)?) { onRead = next }
     func setDelay(_ nanos: UInt64) { delayNanos = nanos }
     func setMemoryDelay(_ nanos: UInt64) { memoryDelayNanos = nanos }
     func setDashboard(_ next: Result<BotDashboardSnapshot, Error>) { dashboardResult = next }
@@ -192,6 +195,7 @@ private actor FakeBotDashboardMemoryClient: BotDashboardMemoryClientProtocol {
 
     func fetchDashboard(botId: String) async throws -> BotDashboardSnapshot {
         if delayNanos > 0 { try await Task.sleep(nanoseconds: delayNanos) }
+        await onRead?()
         return try dashboardResult.get()
     }
 
@@ -221,6 +225,12 @@ private actor FakeBotDashboardMemoryClient: BotDashboardMemoryClientProtocol {
 
     func updateDecisions(botId: String, items: [BotDashboardDecisionItem]) async throws -> [BotDashboardDecisionItem] {
         writeCallCount += 1
+        sentDecisions.append(items)
+        if let current = try? dashboardResult.get() {
+            dashboardResult = .success(BotDashboardSnapshot(
+                botId: botId, state: current.state, confirmedVersion: current.confirmedVersion, decisionItems: items
+            ))
+        }
         return items
     }
 
@@ -352,6 +362,183 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
             apiClient: api
         )
         return (api, store)
+    }
+
+    @MainActor
+    private func decisionScreen(
+        _ items: [BotDashboardDecisionItem]
+    ) async -> (vm: BotDashboardMemoryViewModel, client: FakeBotDashboardMemoryClient) {
+        let client = FakeBotDashboardMemoryClient()
+        await client.setDashboard(.success(decisionBoard(items)))
+        let vm = BotDashboardMemoryViewModel()
+        await vm.loadAll(
+            botId: "bot-1", hostId: "desk", authContextKey: "desk:rw",
+            canMutate: true, mutationDisabledReason: nil, client: client
+        )
+        return (vm, client)
+    }
+
+    private func decisionBoard(_ items: [BotDashboardDecisionItem]) -> BotDashboardSnapshot {
+        BotDashboardSnapshot(botId: "bot-1", state: .confirmed, confirmedVersion: 1, decisionItems: items)
+    }
+
+    @MainActor
+    func testDecidingKeepsItemsAddedWhileTheScreenWasOpen() async {
+        let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부", reason: "소유자 확인")
+        let added = BotDashboardDecisionItem(itemId: "d2", title: "그 사이 더해진 항목")
+        let (vm, client) = await decisionScreen([shown])
+        await client.setDashboard(.success(decisionBoard([shown, added])))
+
+        let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+        XCTAssertTrue(saved)
+        let expected = [BotDashboardDecisionItem(itemId: "d1", title: "배포 여부", reason: "소유자 확인", status: .resolved), added]
+        let sent = await client.sentDecisions
+        XCTAssertEqual(sent, [expected])
+        XCTAssertEqual(vm.dashboard?.decisionItems, expected)
+    }
+
+    @MainActor
+    func testDecidingAnItemThatChangedMeanwhileOnlyShowsTheNewList() async {
+        let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부", reason: "소유자 확인")
+        let cases = [
+            (BotDashboardDecisionItem(itemId: "d1", title: "배포 여부", reason: "소유자 확인", status: .dismissed),
+             "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요."),
+            (BotDashboardDecisionItem(itemId: "d1", title: "배포 시각", reason: "소유자 확인"),
+             "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요."),
+            (BotDashboardDecisionItem(
+                itemId: "d1", title: "배포 여부", reason: "소유자 확인",
+                evidenceLinks: [BotDashboardEvidenceLink(kind: .botPage, targetId: "pg-1", label: "리포트", verified: true)]
+            ), "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요.")
+        ]
+        for (latest, message) in cases {
+            let (vm, client) = await decisionScreen([shown])
+            await client.setDashboard(.success(decisionBoard([latest])))
+
+            let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+            XCTAssertFalse(saved)
+            XCTAssertEqual(vm.mutationError, message)
+            XCTAssertEqual(vm.dashboard?.decisionItems, [latest])
+            let writes = await client.writeCallCount
+            XCTAssertEqual(writes, 0)
+        }
+    }
+
+    @MainActor
+    func testDecidingStopsWhenWritingIsTurnedOffWhileTheLatestListIsRead() async {
+        let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부")
+        let (vm, client) = await decisionScreen([shown])
+        await client.setOnRead { await vm.updateMutationEligibility(canMutate: false, mutationDisabledReason: "전체 정지 중이에요.") }
+
+        let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+        XCTAssertFalse(saved)
+        XCTAssertEqual(vm.mutationError, "전체 정지 중이에요.")
+        XCTAssertFalse(vm.isMutating)
+        let writes = await client.writeCallCount
+        XCTAssertEqual(writes, 0)
+    }
+
+    @MainActor
+    func testOnlyTheShownItemIsChangedWhenAnotherHasTheSameNumber() async {
+        let link = BotDashboardEvidenceLink(kind: .botPage, targetId: "pg-1", label: "리포트")
+        let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부", reason: "소유자 확인", evidenceLinks: [link])
+        let others = [
+            BotDashboardDecisionItem(itemId: "d1", title: "못 본 항목", reason: "소유자 확인", evidenceLinks: [link]),
+            BotDashboardDecisionItem(itemId: "d1", title: "배포 여부", reason: "다른 이유", evidenceLinks: [link]),
+            BotDashboardDecisionItem(itemId: "d1", title: "배포 여부", reason: "소유자 확인"),
+            BotDashboardDecisionItem(
+                itemId: "d1", title: "배포 여부", reason: "소유자 확인", status: .dismissed, evidenceLinks: [link]
+            )
+        ]
+        for other in others {
+            for shownFirst in [true, false] {
+                let (vm, client) = await decisionScreen([shown])
+                await client.setDashboard(.success(decisionBoard(shownFirst ? [shown, other] : [other, shown])))
+
+                let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+                XCTAssertTrue(saved, vm.mutationError ?? "")
+                let done = BotDashboardDecisionItem(
+                    itemId: "d1", title: "배포 여부", reason: "소유자 확인", status: .resolved, evidenceLinks: [link]
+                )
+                let sent = await client.sentDecisions
+                XCTAssertEqual(sent, [shownFirst ? [done, other] : [other, done]])
+            }
+        }
+    }
+
+    @MainActor
+    func testItemsThatLookExactlyTheSameAreNotChangedAndSayWhatToDo() async {
+        let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부")
+        let (vm, client) = await decisionScreen([shown, shown])
+
+        let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+        XCTAssertFalse(saved)
+        XCTAssertEqual(
+            vm.mutationError,
+            "내용까지 똑같은 항목이 둘 이상이라 어느 것인지 알 수 없어 바꾸지 않았어요. 컴퓨터에서 제목을 다르게 적어 새로 더하면 그 항목은 정할 수 있어요."
+        )
+        XCTAssertEqual(vm.dashboard?.decisionItems, [shown, shown])
+        let writes = await client.writeCallCount
+        XCTAssertEqual(writes, 0)
+    }
+
+    @MainActor
+    func testAChangedItemIsNotMistakenForAnotherWithTheSameNumber() async {
+        let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부")
+        let other = BotDashboardDecisionItem(itemId: "d1", title: "다른 항목")
+        let cases = [
+            (BotDashboardDecisionItem(itemId: "d1", title: "배포 여부", status: .resolved),
+             "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요."),
+            (BotDashboardDecisionItem(itemId: "d1", title: "배포 시각"),
+             "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요.")
+        ]
+        for (latest, message) in cases {
+            let (vm, client) = await decisionScreen([shown, other])
+            await client.setDashboard(.success(decisionBoard([latest, other])))
+
+            let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+            XCTAssertFalse(saved)
+            XCTAssertEqual(vm.mutationError, message)
+            XCTAssertEqual(vm.dashboard?.decisionItems, [latest, other])
+            let writes = await client.writeCallCount
+            XCTAssertEqual(writes, 0)
+        }
+    }
+
+    @MainActor
+    func testDecidingSendsNothingWhenTheLatestListCannotBeRead() async {
+        let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부")
+        let (vm, client) = await decisionScreen([shown])
+        await client.setDashboard(.failure(DomainError.networkFailure("offline")))
+
+        let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+        XCTAssertFalse(saved)
+        XCTAssertNotNil(vm.mutationError)
+        XCTAssertEqual(vm.dashboard?.decisionItems, [shown])
+        let writes = await client.writeCallCount
+        XCTAssertEqual(writes, 0)
+    }
+
+    @MainActor
+    func testDecidingARemovedItemOnlyRefreshesTheList() async {
+        let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부")
+        let other = BotDashboardDecisionItem(itemId: "d2", title: "다른 항목")
+        let (vm, client) = await decisionScreen([shown, other])
+        await client.setDashboard(.success(decisionBoard([other])))
+
+        let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+        XCTAssertFalse(saved)
+        XCTAssertEqual(vm.dashboard?.decisionItems, [other])
+        XCTAssertEqual(vm.mutationError, "그 사이 없어진 항목이에요. 목록을 새로 불러왔어요.")
+        let writes = await client.writeCallCount
+        XCTAssertEqual(writes, 0)
     }
 
     func testDashboardAndCompactionAndSessionProgressDecodingBoundaries() throws {
