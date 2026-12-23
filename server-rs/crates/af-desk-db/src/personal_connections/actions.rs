@@ -2376,6 +2376,17 @@ impl DeskDb {
                     message: "Action is no longer in proposed state".into(),
                 });
             }
+            append_event_on_conn(
+                tx,
+                None,
+                "bot.approval.created",
+                &json!({
+                    "approvalId": approval_id,
+                    "botId": rec.bot_id,
+                    "runId": rec.conversation_id,
+                    "actionId": rec.action_id,
+                }),
+            )?;
             append_audit_on_tx(
                 tx,
                 &AuditInsert {
@@ -3567,6 +3578,17 @@ pub(super) fn propose_and_request_approval_on_tx(
             normalized.canonical_json,
             now,
         ],
+    )?;
+    append_event_on_conn(
+        tx,
+        None,
+        "bot.approval.created",
+        &json!({
+            "approvalId": approval_id,
+            "botId": input.bot_id,
+            "runId": input.conversation_id,
+            "actionId": action_id,
+        }),
     )?;
     append_audit_on_tx(
         tx,
