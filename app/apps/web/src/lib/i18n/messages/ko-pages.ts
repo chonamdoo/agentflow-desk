@@ -8,6 +8,17 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.send.unconfirmed":
     "메시지가 나갔는지 확인하지 못했어요. 봇에게 다시 요청하기 전에 {channel}에서 먼저 확인해 주세요. ({reason})",
   "bots.send.closed": "이미 처리된 승인이에요. 이번에는 아무것도 보내지 않았어요.",
+  "bots.say.label": "말로 적기",
+  "bots.say.placeholder": "예: 평일 오전 9시 30분 PR 요약",
+  "bots.say.fill": "칸 채우기",
+  "bots.say.filling": "채우는 중",
+  "bots.say.help":
+    "적은 말로 아래 칸을 채워요. 시각이 없으면 09:00, 되풀이하는 날이 없으면 매일로 채워요. 한 번만 하는 예약은 없어요.",
+  "bots.say.filled": "아래 칸을 채웠어요. 확인한 뒤 추가하세요.",
+  "bots.say.repeats": "한 번이 아니라 매일 {time}에 되풀이하게 채웠어요.",
+  "bots.say.deep":
+    "깊게 봐 달라고 적어서 모델을 두 번 써요. 먼저 요청을 다듬고, 그다음에 실행해요.",
+  "bots.say.failed": "예약 문장을 읽지 못했어요. 다시 누르거나 아래 칸을 직접 채우세요.",
   "bots.pauseTitle": "이 봇 멈추기",
   "bots.pauseScope": "{name}에만 적용합니다. 다른 봇과 예약 설정은 그대로 유지됩니다.",
   "bots.pauseAction": "멈추기",

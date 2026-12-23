@@ -134,6 +134,23 @@ export const CRON_PRESETS: { label: string; expression: string }[] = [
   { label: "Monthly", expression: "0 4 1 * *" },
 ];
 
+export function timezoneOffsetMinutes(timezone: string, at: Date = new Date()): number {
+  try {
+    const name = new Intl.DateTimeFormat("en-US", {
+      timeZone: timezone,
+      timeZoneName: "longOffset",
+    })
+      .formatToParts(at)
+      .find((part) => part.type === "timeZoneName")?.value;
+    const match = /^GMT([+-])(\d{2}):(\d{2})/.exec(name ?? "");
+    if (!match) return 0;
+    const minutes = Number(match[2]) * 60 + Number(match[3]);
+    return match[1] === "-" ? -minutes : minutes;
+  } catch {
+    return -at.getTimezoneOffset();
+  }
+}
+
 /** The machine's IANA timezone. */
 export function localTimezone(): string {
   return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";

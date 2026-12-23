@@ -19,6 +19,7 @@ import {
   type RoutineScheduleMode,
   runBotRoutineSafeDryRun,
 } from "./bot-templates-api";
+import { type RoutineSayDraft, RoutineSayField } from "./routine-say-field";
 
 export interface RoutineEditorItem {
   readonly routineId: string;
@@ -215,6 +216,9 @@ export function RoutineEditor({
   const [quietStart, setQuietStart] = useState("22:00");
   const [quietEnd, setQuietEnd] = useState("07:00");
   const [workflowId, setWorkflowId] = useState("");
+  const [deepDrill, setDeepDrill] = useState(false);
+  const [creatorSeq, setCreatorSeq] = useState(0);
+  const lastSaidRef = useRef({ title: "", promptMd: "" });
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
   const inFlightKeysRef = useRef<Set<string>>(new Set());
   const dryRunSeqRef = useRef<Record<string, number>>({});
@@ -282,6 +286,23 @@ export function RoutineEditor({
     setQuietStart("22:00");
     setQuietEnd("07:00");
     setWorkflowId("");
+    setDeepDrill(false);
+    setCreatorSeq((seq) => seq + 1);
+    lastSaidRef.current = { title: "", promptMd: "" };
+    setErrorMsg(null);
+  };
+
+  const fillFromSaid = (draft: RoutineSayDraft) => {
+    const last = lastSaidRef.current;
+    lastSaidRef.current = { title: draft.title, promptMd: draft.promptMd };
+    setTitleDraft((cur) => (cur.trim() && cur !== last.title ? cur : draft.title));
+    setPromptDraft((cur) => (cur.trim() && cur !== last.promptMd ? cur : draft.promptMd));
+    setScheduleMode(draft.scheduleMode);
+    setDeepDrill(draft.deepDrill);
+    if (draft.timeOfDay) setTimeDraft(draft.timeOfDay);
+    if (draft.daysOfWeek.length > 0) setDaysOfWeek(draft.daysOfWeek);
+    if (draft.dayOfMonth) setDayOfMonth(draft.dayOfMonth);
+    if (draft.scheduleMode === "custom") setCustomCron(draft.cron);
     setErrorMsg(null);
   };
 
@@ -358,6 +379,7 @@ export function RoutineEditor({
         ...buildPayload(),
         title: titleDraft.trim(),
         paused: true,
+        ...(deepDrill ? { deepDrill } : {}),
       });
       setCreating(false);
       onRoutineSaved?.();
@@ -435,6 +457,9 @@ export function RoutineEditor({
       disabled={viewOnly}
       className="mt-1 flex min-w-0 flex-col gap-2 border-t border-[var(--line,var(--border))] pt-2"
     >
+      {creating ? (
+        <RoutineSayField key={creatorSeq} timezone={timezoneDraft} onFill={fillFromSaid} />
+      ) : null}
       <label className="flex flex-col gap-1">
         <span className="font-semibold text-muted-foreground">스케줄 이름</span>
         <input
