@@ -227,7 +227,7 @@ export function checkNowHelp(dark: boolean): string {
 
 /** The work-in-progress limit (`maxOpenPrs`). */
 export const WIP_HELP =
-  "The work-in-progress limit. With this many factory pull requests open, the factory finishes them before it starts more: no new build starts from the queue, the scout files nothing, and free agents go to reviews, fixes and rebases until one merges or closes. Builds that haven't opened their pull request yet take room too, since each will. Fixes for failing checks on the default branch still start. Pull requests of failed or escalated work, which wait for you, don't count (work that failed for a reason outside its code goes back by itself, so its pull request does, unless it waits on a provider that is signed out or at its usage limit). Fewer open PRs means fewer merge conflicts between them.";
+  "With this many factory pull requests being checked or waiting to merge, no new build starts until one merges or closes.";
 
 /** Work waiting on a provider (`FactoryWip.note`). */
 export const PROVIDER_WAIT_HELP =

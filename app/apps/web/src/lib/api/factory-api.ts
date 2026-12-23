@@ -24,6 +24,7 @@ import {
   FactoryStatus,
   FactoryTuning,
   FactoryWorkItem,
+  fromServerLimitNames,
   GitHubPrRef,
   type GlobalKillSwitchRequest,
   GlobalKillSwitchResponse,
@@ -196,40 +197,12 @@ function parseOptionalTimestamp(v: unknown): string | null {
   return parsed.success ? parsed.data : null;
 }
 
+function factoryWip(openPrs: number, { maxOpenPrs }: FactoryLimits) {
+  return { openPrs, limit: Math.max(1, maxOpenPrs), holding: openPrs >= maxOpenPrs };
+}
+
 function adaptFactoryLimits(raw: unknown): FactoryLimits {
-  if (!isRecord(raw)) return FactoryLimits.parse({});
-  if (isRecord(raw.dailyBudget) || isRecord(raw.itemBudget)) {
-    const parsed = FactoryLimits.safeParse(raw);
-    if (parsed.success) return parsed.data;
-  }
-  const dailyUsd =
-    typeof raw.dailyBudgetUsd === "number" && raw.dailyBudgetUsd > 0
-      ? raw.dailyBudgetUsd
-      : undefined;
-  const itemUsd =
-    typeof raw.itemBudgetUsd === "number" && raw.itemBudgetUsd > 0 ? raw.itemBudgetUsd : undefined;
-  const maxConcurrent =
-    typeof raw.maxConcurrentBuilds === "number" &&
-    Number.isInteger(raw.maxConcurrentBuilds) &&
-    raw.maxConcurrentBuilds > 0
-      ? raw.maxConcurrentBuilds
-      : undefined;
-  const failureLimit =
-    typeof raw.consecutiveFailureLimit === "number" &&
-    Number.isInteger(raw.consecutiveFailureLimit) &&
-    raw.consecutiveFailureLimit > 0
-      ? raw.consecutiveFailureLimit
-      : undefined;
-  const parsed = FactoryLimits.safeParse({
-    ...(dailyUsd !== undefined ? { dailyBudget: { usd: dailyUsd } } : {}),
-    ...(itemUsd !== undefined ? { itemBudget: { usd: itemUsd } } : {}),
-    ...(maxConcurrent !== undefined ? { maxConcurrentSessions: maxConcurrent } : {}),
-    ...(failureLimit !== undefined ? { pauseAfterConsecutiveFailures: failureLimit } : {}),
-    ...(Array.isArray(raw.protectedPaths) ? { protectedPaths: raw.protectedPaths } : {}),
-    ...(Array.isArray(raw.trustedAuthors) ? { trustedAuthors: raw.trustedAuthors } : {}),
-    ...(typeof raw.autoMerge === "boolean" ? { autoMerge: raw.autoMerge } : {}),
-    ...(typeof raw.specApproval === "boolean" ? { specApproval: raw.specApproval } : {}),
-  });
+  const parsed = FactoryLimits.safeParse(fromServerLimitNames(raw));
   return parsed.success ? parsed.data : FactoryLimits.parse({});
 }
 
@@ -455,6 +428,7 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
   );
   const ignored = items.filter((w) => w.stage === "ignored");
   const limits = adaptFactoryLimits(innerLoop?.limits);
+  const openPrs = items.filter((w) => w.stage === "verifying").length;
 
   const stopReason = typeof innerLoop?.reason === "string" ? innerLoop.reason : null;
   const globalKillSwitch = stopReason === "global_kill_switch";
@@ -476,6 +450,7 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
     globalKillSwitch,
     limits,
     tuning,
+    wip: factoryWip(openPrs, limits),
     spotChecks,
     spendToday,
     startThrottle,
@@ -510,27 +485,17 @@ function parseFactoryStatus(v: unknown): { status: FactoryStatus; adapted: boole
   throw status.error;
 }
 
-const savedFactoryLimits = FactoryLimits.extend({
+const serverLimits = z.looseObject({
   dailyBudgetUsd: z.number().positive().nullish(),
   itemBudgetUsd: z.number().positive().nullish(),
   maxConcurrentBuilds: z.int().positive().optional(),
   consecutiveFailureLimit: z.int().positive().optional(),
-}).transform(
-  ({ dailyBudgetUsd, itemBudgetUsd, maxConcurrentBuilds, consecutiveFailureLimit, ...limits }) => {
-    if (dailyBudgetUsd != null) limits.dailyBudget.usd = dailyBudgetUsd;
-    if (itemBudgetUsd != null) limits.itemBudget.usd = itemBudgetUsd;
-    if (maxConcurrentBuilds != null) limits.maxConcurrentSessions = maxConcurrentBuilds;
-    if (consecutiveFailureLimit != null) {
-      limits.pauseAfterConsecutiveFailures = consecutiveFailureLimit;
-    }
-    return limits;
-  },
-);
+});
 
 const savedMode = SetAutonomyModeResponse.pick({ projectId: true, mode: true }).extend({
   ok: z.literal(true),
   autonomyMode: AutonomyMode,
-  factoryLimits: savedFactoryLimits.nullable(),
+  factoryLimits: serverLimits.transform(fromServerLimitNames).pipe(FactoryLimits).nullable(),
 });
 
 function parseSavedMode(value: unknown): SetAutonomyModeResponse {
@@ -593,6 +558,7 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
       return FactoryStatus.parse({
         ...parsed,
         limits,
+        wip: factoryWip(parsed.wip.openPrs, limits),
         killSwitch,
         globalKillSwitch,
         loopState: killSwitch || globalKillSwitch ? "stopped" : parsed.loopState,

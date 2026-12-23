@@ -38,6 +38,7 @@ import { useShellChromeMode } from "./shell-routes";
 import { ShortcutsDialog, useGlobalShortcuts } from "./shortcuts";
 import { Sidebar } from "./sidebar/sidebar";
 import { SidebarRail } from "./sidebar/sidebar-rail";
+import { StopAllDialog } from "./stop-all-dialog";
 import { UpdateBanner } from "./update-banner";
 import "@/routes/pm-start.css";
 
@@ -279,6 +280,7 @@ function Workspace() {
       <HandoffDialog />
       <ReviewDialog />
       <WorktreeRemovalDialog />
+      <StopAllDialog />
       <ShortcutsDialog />
       <SetupFixDialogHost />
     </div>
