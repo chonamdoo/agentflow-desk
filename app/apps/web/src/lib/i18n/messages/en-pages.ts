@@ -254,6 +254,8 @@ export const enPages = {
   "channels.deviceAsk.inserted": "Added to the chat. See the reply on the Bots screen.",
   "channels.deviceAsk.insertFailed": "Could not add it to the chat. Try again later.",
   "channels.deviceAsk.insertBlocked": "This bot's AI cannot take it right now. Pick another bot.",
+  "channels.deviceAsk.insertMemoryUnknown":
+    "Not added. It is not yet confirmed that this bot's AI can be kept from remembering what your phone sent. Pick another bot and ask again.",
   "channels.deviceAsk.insertLost":
     "This answer can no longer be added, so it was cleared. Ask your phone again.",
   "channels.deviceAsk.preparing": "Phone not ready",

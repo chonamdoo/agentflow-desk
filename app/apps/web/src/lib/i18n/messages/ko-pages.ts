@@ -252,6 +252,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "channels.deviceAsk.inserted": "대화에 넣었어요. 봇의 답은 봇 화면에서 보세요.",
   "channels.deviceAsk.insertFailed": "대화에 넣지 못했어요. 잠시 뒤 다시 하세요.",
   "channels.deviceAsk.insertBlocked": "지금 이 봇의 AI에는 넣을 수 없어요. 다른 봇을 고르세요.",
+  "channels.deviceAsk.insertMemoryUnknown":
+    "넣지 않았어요. 이 봇의 AI가 휴대폰 글을 따로 기억하지 않게 막을 수 있는지 아직 확인되지 않았어요. 다른 봇을 골라 다시 물어보세요.",
   "channels.deviceAsk.insertLost": "이 답은 더 넣을 수 없어서 지웠어요. 휴대폰에 다시 물어보세요.",
   "channels.deviceAsk.preparing": "휴대폰 준비 전",
   "channels.deviceAsk.waiting": "휴대폰에서 확인 중",

@@ -449,9 +449,31 @@ describe("putting an answer into the bot chat", () => {
     expect(screen.queryByTestId("device-ask-answer-calendar_busy")).toBeNull();
   });
 
+  it("says why when it is unknown whether the AI would remember the answer", async () => {
+    const insertDeviceAnswer = async () => {
+      throw new ApiRequestError(503, "capability_unavailable", "unknown memory", {
+        capability: "personal_assist.device_query",
+        capabilityReason: "missing_dependency",
+      });
+    };
+    show(network(), {
+      askDevice: async (i: Record<string, unknown>) => answered(i),
+      insertDeviceAnswer,
+    });
+    const answer = await askFor("calendar_busy");
+    fireEvent.click(button(answer, "Add to this chat") as HTMLElement);
+    const alert = await within(answer).findByRole("alert");
+    expect(alert.textContent).toContain("remembering what your phone sent");
+    expect(alert.textContent).toContain("Pick another bot");
+    expect(button(answer, "Add to this chat")).not.toBeNull();
+  });
+
   it("tells to pick another bot when this bot cannot take the answer", async () => {
     const insertDeviceAnswer = async () => {
-      throw new ApiRequestError(503, "capability_unavailable", "unknown memory");
+      throw new ApiRequestError(503, "capability_unavailable", "stopped", {
+        capability: "personal_assist.device_query",
+        capabilityReason: "disabled",
+      });
     };
     show(network(), {
       askDevice: async (i: Record<string, unknown>) => answered(i),

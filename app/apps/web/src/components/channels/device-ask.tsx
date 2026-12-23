@@ -69,6 +69,17 @@ const INSERT_BLOCKED_CODES = new Set(["capability_unavailable", "provider_disabl
 
 const errorCode = (error: unknown) => (error instanceof ApiRequestError ? error.code : "");
 
+function insertFailure(error: unknown): MessageKey {
+  if (!INSERT_BLOCKED_CODES.has(errorCode(error))) return "channels.deviceAsk.insertFailed";
+  const memoryUnknown =
+    error instanceof ApiRequestError &&
+    error.capability === "personal_assist.device_query" &&
+    error.capabilityReason === "missing_dependency";
+  return memoryUnknown
+    ? "channels.deviceAsk.insertMemoryUnknown"
+    : "channels.deviceAsk.insertBlocked";
+}
+
 function askRequest(kind: DeviceQueryKind, target: Target): DeviceQueryRequest {
   const call = {
     ...target,
@@ -491,15 +502,7 @@ function Insert({
       >
         {t(insert.isPending ? "channels.deviceAsk.inserting" : "channels.deviceAsk.insert")}
       </Button>
-      {insert.isError && (
-        <p role="alert">
-          {t(
-            INSERT_BLOCKED_CODES.has(code)
-              ? "channels.deviceAsk.insertBlocked"
-              : "channels.deviceAsk.insertFailed",
-          )}
-        </p>
-      )}
+      {insert.isError && <p role="alert">{t(insertFailure(insert.error))}</p>}
     </div>
   );
 }
