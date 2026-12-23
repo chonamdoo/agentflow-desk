@@ -331,7 +331,8 @@ export const inboxItems: InboxItem[] = [
     createdAt: ago(44),
   }),
   inbox({
-    id: "inbox:factory-spec:fw-14",
+    id: "factory:p-storefront:fw-14",
+    itemId: "fw-14",
     kind: "spec_approval",
     notify: "needs_you",
     title: "Approve the spec: Gift cards at checkout",

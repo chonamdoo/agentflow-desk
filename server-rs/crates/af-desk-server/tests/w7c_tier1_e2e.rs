@@ -463,12 +463,20 @@ if [ "$cmd" = "host" ] && [ "${{2:-}}" = "id" ]; then
   printf '0190a1b2-c3d4-7e5f-8a9b-00000000007c\n'
   exit 0
 fi
+if [ "$cmd" = "--version" ]; then
+  printf 'af 2.5.0\n'
+  exit 0
+fi
+if [ "$cmd" = "capabilities" ] && [ "${{2:-}}" = "--json" ]; then
+  printf '{{"schema":1,"version":"2.5.0","capabilities":{{"stage_models":{{"supported":true,"syntax":"stage_model_flag"}}}}}}\n'
+  exit 0
+fi
 if [ "$cmd" = "state-root" ]; then
   printf '{{"resolved":"{state}"}}\n'
   exit 0
 fi
 if [ "$cmd" = "decl" ] && [ "${{2:-}}" = "check" ] && [ "${{3:-}}" = "composition" ]; then
-  printf '{{"ok":true,"errors":[],"warnings":[]}}\n'
+  printf '{{"ok":true,"expanded":{{"nodes":[{{"name":"plan","kind":"plan"}},{{"name":"work","kind":"agent_step"}},{{"name":"review","kind":"review"}},{{"name":"spec_check","kind":"spec_check"}},{{"name":"done","kind":"done","params":{{"disposition":"pr"}}}}],"edges":[]}},"errors":[],"warnings":[]}}\n'
   exit 0
 fi
 if [ "$cmd" = "start" ]; then
@@ -520,7 +528,14 @@ async fn w7c_1a_multi_provider_custom_workflow_claude_agy_codex_e2e() {
     let claude_bin = write_fake_claude_script(
         &fx.bin_dir,
         &provider_log,
-        r#"printf '{"type":"result","subtype":"success","session_id":"cl-w7c-plan","result":"CLAUDE_PLAN_OK"}\n'"#,
+        r#"case "${1:-}" in
+  auth) printf '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"pro"}\n' ;;
+  -p) printf '{"type":"result","subtype":"success","session_id":"cl-w7c-plan","result":"CLAUDE_PLAN_OK"}\n' ;;
+  *)
+    read -r line
+    printf '{"type":"control_response","response":{"subtype":"success","request_id":"req_1","response":{"models":[{"value":"claude-sonnet-5-5","displayName":"Sonnet","supportedEffortLevels":["low","medium","high"]}]}}}\n'
+    ;;
+esac"#,
     );
     let agy_bin = write_fake_agy_acp_script(&fx.bin_dir, &provider_log, "AGY_WORK_OK");
     let codex_bin = write_fake_codex_script(
@@ -660,7 +675,17 @@ async fn w7c_1a_multi_provider_custom_workflow_claude_agy_codex_e2e() {
     assert_eq!(resolved["steps"]["spec_check"]["provider"], "claude");
     assert_eq!(resolved["steps"]["spec_check"]["inherited"], true);
 
-    let (start_st, start_body) = http_req(
+    let (refresh_st, refreshed) = http_req(
+        port,
+        Method::POST,
+        "/api/providers/claude/refresh-models",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(refresh_st, StatusCode::OK, "{refreshed}");
+    assert_eq!(refreshed["status"], "live", "{refreshed}");
+
+    let (refused_st, refused) = http_req(
         port,
         Method::POST,
         "/api/af/start",
@@ -668,6 +693,27 @@ async fn w7c_1a_multi_provider_custom_workflow_claude_agy_codex_e2e() {
             "project": repo_dir.display().to_string(),
             "title": "W7C multi-provider run",
             "composition": ".agent-flow/compositions/w7c-multi-flow.yaml"
+        })),
+    )
+    .await;
+    assert_eq!(refused_st, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(
+        refused["error"]["message"],
+        "Stage 'work' provider 'agy' does not support af coding delegation"
+    );
+    assert!(!af_state_dir.join("run-started").exists());
+
+    let (start_st, start_body) = http_req(
+        port,
+        Method::POST,
+        "/api/af/start",
+        Some(json!({
+            "project": repo_dir.display().to_string(),
+            "title": "W7C multi-provider run",
+            "composition": ".agent-flow/compositions/w7c-multi-flow.yaml",
+            "stageModels": {
+                "plan": { "provider": "claude", "model": "claude-sonnet-5-5", "effort": "low" }
+            }
         })),
     )
     .await;
@@ -679,10 +725,18 @@ async fn w7c_1a_multi_provider_custom_workflow_claude_agy_codex_e2e() {
         fs::read_to_string(fx.root.join("server.stderr"))
     );
     let af_calls = fs::read_to_string(af_state_dir.join("af-calls.log")).expect("af calls log");
-    assert!(
-        af_calls.contains("--composition .agent-flow/compositions/w7c-multi-flow.yaml"),
-        "{af_calls}"
-    );
+    let starts: Vec<&str> = af_calls
+        .lines()
+        .filter(|line| line.starts_with("start "))
+        .collect();
+    assert_eq!(starts.len(), 1, "{af_calls}");
+    for expected in [
+        "--composition .agent-flow/compositions/w7c-multi-flow.yaml",
+        "--stage-model plan=claude:claude-sonnet-5-5",
+        "--stage-effort plan=low",
+    ] {
+        assert!(starts[0].contains(expected), "{expected}: {af_calls}");
+    }
 
     let step_expectations = [
         (
