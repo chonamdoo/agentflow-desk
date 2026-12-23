@@ -12,14 +12,33 @@ private struct StoppedRunCancelResponseDTO: Decodable, Sendable {
     let ok: Bool?
 }
 
+extension ApprovalsListResponseDTO.NeedsYouCardDTO {
+    var isStoppedRun: Bool {
+        source == "needs_you_run" && descriptor?.actionClass == "resume_run"
+    }
+}
+
 extension DtoMapper {
+    static func approvalsWithStoppedRuns(
+        _ dto: ApprovalsListResponseDTO,
+        cards: [String: ApprovalsListResponseDTO.NeedsYouCardDTO]
+    ) -> [ApprovalRequest] {
+        let stopped = mapStoppedRuns(dto.cards)
+        let ids = Set(stopped.map(\.id))
+        let runs = Set(stopped.map(\.runId))
+        let others = dto.approvals.filter { item in
+            !ids.contains(item.approvalId) && !(item.actionClass == "resume_run" && runs.contains(item.runId))
+        }
+        return others.map { mapApproval($0, card: cards[$0.approvalId]) } + stopped
+    }
+
     static func mapStoppedRuns(_ cards: [ApprovalsListResponseDTO.NeedsYouCardDTO]?) -> [ApprovalRequest] {
-        (cards ?? []).compactMap { card in
-            guard card.source == "needs_you_run",
-                  card.approvalId.hasPrefix("needs_you:"),
-                  card.questionOptions?.isEmpty ?? true,
+        var listed = Set<String>()
+        return (cards ?? []).compactMap { card in
+            guard card.isStoppedRun,
                   let botId = card.botId,
-                  let runId = card.runId else { return nil }
+                  let runId = card.runId,
+                  listed.insert(runId).inserted else { return nil }
             let botName = card.botName ?? botId
             return ApprovalRequest(
                 id: card.approvalId,

@@ -1513,10 +1513,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             (dto.cards ?? []).reduce(into: [:]) { acc, card in
                 acc[card.approvalId] = card
             }
-        var results = dto.approvals.map { item in
-            DtoMapper.mapApproval(item, card: cardByApprovalId[item.approvalId])
-        }
-        results += DtoMapper.mapStoppedRuns(dto.cards)
+        var results = DtoMapper.approvalsWithStoppedRuns(dto, cards: cardByApprovalId)
         let openInbox: [InboxItemDTO]?
         do {
             openInbox = try await apiClient.get(

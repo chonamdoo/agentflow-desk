@@ -23,24 +23,35 @@ final class StoppedRunTests: XCTestCase {
     private let heldDispatch = "desk.tail.ts.net POST /api/bots/tickets/dispatch"
     private let id = "needs_you:r1"
 
-    private func card(_ approvalId: String, source: String, options: String = "[]", runId: String = "r1") -> String {
+    private func card(
+        _ approvalId: String,
+        source: String = "needs_you_run",
+        actionClass: String = "resume_run",
+        options: String = "[]",
+        runId: String = "r1"
+    ) -> String {
         """
         {"cardId":"\(approvalId)","approvalId":"\(approvalId)","kind":"question","botId":"bot-1","botName":"처음 보는 봇",\
-        "runId":"\(runId)","descriptor":{"tool":"local-llm","actionClass":"resume_run","target":"\(runId)"},\
+        "runId":"\(runId)","descriptor":{"tool":"local-llm","actionClass":"\(actionClass)","target":"\(runId)"},\
         "payloadSha256":"\(String(repeating: "0", count: 64))","policyEpoch":1,"status":"pending",\
         "createdAt":1764115200000,"expiresAt":"2020-01-01T00:00:00Z","source":"\(source)","questionOptions":\(options)}
         """
     }
 
-    private func desk(scope: MobileScope = .standard) async throws -> ScreenActionDesk {
+    private func item(_ approvalId: String, actionClass: String, runId: String) -> String {
+        """
+        {"approvalId":"\(approvalId)","botId":"bot-1","botName":"처음 보는 봇","runId":"\(runId)",\
+        "actionClass":"\(actionClass)","payloadSha256":"\(String(repeating: "a", count: 64))","policyEpoch":1}
+        """
+    }
+
+    private func list(_ cards: [String], approvals: [String] = []) -> String {
+        #"{"approvals":[\#(approvals.joined(separator: ","))],"cards":[\#(cards.joined(separator: ","))]}"#
+    }
+
+    private func desk(scope: MobileScope = .standard, listing: String? = nil) async throws -> ScreenActionDesk {
         let desk = try await ScreenActionDesk(scope: scope)
-        let cards = [
-            card(id, source: "needs_you_run"),
-            card("needs_you:r2", source: "needs_you_run", options: #"["a"]"#, runId: "r2"),
-            card("resume-3", source: "needs_you_run", runId: "r3"),
-            card("needs_you:r4", source: "bot_approval", runId: "r4"),
-        ]
-        desk.server.reply("GET /api/bots/approvals", #"{"approvals":[],"cards":[\#(cards.joined(separator: ","))]}"#)
+        desk.server.reply("GET /api/bots/approvals", listing ?? list([card(id)]))
         desk.server.reply("GET /api/inbox", "[]")
         desk.server.reply("GET /api/tool-approvals", #"{"approvals":[]}"#)
         desk.server.reply("GET /api/af/state", "{}")
@@ -75,32 +86,68 @@ final class StoppedRunTests: XCTestCase {
         }
     }
 
-    private func opened(_ store: InboxStore, scope: MobileScope, estop: Bool = false) async -> HostedScreen {
+    private func opened(
+        _ store: InboxStore, scope: MobileScope, estop: Bool = false, approvalId: String? = nil
+    ) async -> HostedScreen {
         store.send(.load)
         await waitForScreen("확인 목록") { !store.state.approvals.isEmpty }
-        let screen = HostedScreen(ApprovalDetailView(approvalId: id, inbox: store, sessionScope: scope, estopActive: estop))
+        let screen = HostedScreen(ApprovalDetailView(approvalId: approvalId ?? id, inbox: store, sessionScope: scope, estopActive: estop))
         await waitForScreen("멈춘 실행 카드") { screen.element("stopped-run-notice") != nil }
         return screen
     }
 
-    func testOnlyTheRunWithoutAnApprovalRecordIsListedAndCounted() async throws {
-        let desk = try await desk()
+    func testAStoppedRunIsListedOnceWithOrWithoutAnApprovalRecord() async throws {
+        let listing = list(
+            [
+                card("ask-3", options: #"["a"]"#, runId: "r3"),
+                card(id),
+                card("needs_you:r2", source: "bot_approval", runId: "r2"),
+                card("needs_you:r4", actionClass: "write_local", runId: "r4"),
+            ],
+            approvals: [
+                item("ask-3", actionClass: "resume_run", runId: "r3"),
+                item("ask-old", actionClass: "resume_run", runId: "r1"),
+                item("ask-5", actionClass: "write_local", runId: "r1"),
+            ]
+        )
+        let desk = try await desk(listing: listing)
 
         let approvals = try await desk.repository.fetchPendingApprovals()
         let board = try await LiveSurfaceRepository(
             apiClient: desk.api, profileStore: desk.profiles, approvals: desk.repository
         ).fetchBoard()
 
-        XCTAssertEqual(approvals.map(\.id), [id])
-        XCTAssertEqual(approvals.first?.source, .stoppedRun)
-        XCTAssertEqual(approvals.first?.orderedActionButtons, [.deny])
-        XCTAssertEqual(approvals.first?.requiresBiometric, false)
-        XCTAssertEqual(approvals.first?.isExpired(at: Date()), false)
-        XCTAssertEqual(board.cards.map(\.origin), [.approval(approvalId: id)])
-        XCTAssertEqual(board.cards.first?.title, "처음 보는 봇")
-        XCTAssertNil(board.cards.first?.expiresAt)
-        XCTAssertNil(board.cards.first?.kindTag)
-        XCTAssertEqual(BoardState(cards: board.cards).titleCount, 1)
+        XCTAssertEqual(approvals.map(\.id), ["ask-5", "ask-3", id])
+        XCTAssertEqual(approvals.map(\.source), [.botApproval, .stoppedRun, .stoppedRun])
+        let stopped = try XCTUnwrap(approvals.last)
+        XCTAssertEqual(stopped.orderedActionButtons, [.deny])
+        XCTAssertFalse(stopped.requiresBiometric)
+        XCTAssertFalse(stopped.isExpired(at: Date()))
+        let shown = try XCTUnwrap(board.cards.first { $0.origin == .approval(approvalId: self.id) })
+        XCTAssertEqual(shown.title, "처음 보는 봇")
+        XCTAssertNil(shown.expiresAt)
+        XCTAssertNil(shown.kindTag)
+        XCTAssertEqual(BoardState(cards: board.cards).titleCount, 3)
+    }
+
+    func testARunWithAnApprovalRecordShowsOnlyCancel() async throws {
+        let listing = list(
+            [card("ask-3", options: #"["a"]"#, runId: "r3")],
+            approvals: [item("ask-3", actionClass: "resume_run", runId: "r3")]
+        )
+        let desk = try await desk(listing: listing)
+        let store = inbox(desk, CountingFace())
+        let screen = await opened(store, scope: .standard, approvalId: "ask-3")
+        defer { screen.close() }
+
+        XCTAssertNil(screen.element("deny-open"))
+        XCTAssertTrue(screen.press("stopped-run-cancel"))
+        await waitForScreen("취소 요청") { desk.server.requests(self.dispatch).count == 1 }
+        let body = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(try XCTUnwrap(desk.server.requests(dispatch).first).body.utf8))
+                as? [String: String]
+        )
+        XCTAssertEqual(body, ["kind": "answer", "botId": "bot-1", "runId": "r3", "selectedOption": "cancel"])
     }
 
     func testCancellingSendsOneRequestWithoutFaceIDAndTheCardGoesAway() async throws {

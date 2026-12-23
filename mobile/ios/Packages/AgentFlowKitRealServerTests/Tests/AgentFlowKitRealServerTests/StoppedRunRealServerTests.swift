@@ -89,6 +89,16 @@ final class StoppedRunRealServerTests: XCTestCase {
                 policy_epoch, state, token_budget, created_at, updated_at) VALUES ('run-stopped', '\(botId)', 'custom', \
                 'chain-stopped', 'owner', 0, 2, 1, 'NEEDS_YOU', 1000, 1, 1)
                 """)
+            _ = try Self.sql(server, """
+                INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, \
+                policy_epoch, state, token_budget, created_at, updated_at) VALUES ('run-recorded', '\(botId)', 'custom', \
+                'chain-recorded', 'owner', 0, 2, 1, 'NEEDS_YOU', 1000, 1, 1)
+                """)
+            _ = try Self.sql(server, """
+                INSERT INTO bot_approvals (approval_id, bot_id, run_id, action_id, action_class, payload_sha256, \
+                policy_epoch, status, created_at, expires_at) VALUES ('ask-resume', '\(botId)', 'run-recorded', 'act-1', \
+                'resume_run', '\(String(repeating: "a", count: 64))', 1, 'pending', 1, 9999999999999)
+                """)
             let state = "SELECT state FROM bot_runs WHERE run_id = 'run-stopped'"
             let id = "needs_you:run-stopped"
 
@@ -114,6 +124,14 @@ final class StoppedRunRealServerTests: XCTestCase {
 
             _ = try await profiles.selectProfile(id: standard.id)
             let listed = try await repository.fetchPendingApprovals()
+            XCTAssertEqual(listed.filter { $0.runId == "run-recorded" }.map(\.id), ["ask-resume"])
+            let recorded = try XCTUnwrap(listed.first { $0.id == "ask-resume" }, "\(listed)")
+            XCTAssertEqual(recorded.source, .stoppedRun)
+            let recordedOutcome = try await cancel(recorded, on: repository)
+            XCTAssertNil(recordedOutcome.refusalCode, recordedOutcome.message)
+            XCTAssertEqual(
+                try Self.sql(server, "SELECT status FROM bot_approvals WHERE approval_id = 'ask-resume'"), "void"
+            )
             let approval = try XCTUnwrap(listed.first { $0.id == id }, "\(listed)")
             let outcome = try await cancel(approval, on: repository)
             XCTAssertNil(outcome.refusalCode, outcome.message)
@@ -121,7 +139,7 @@ final class StoppedRunRealServerTests: XCTestCase {
             XCTAssertEqual(try Self.sql(server, state), "CANCELLED")
 
             let after = try await repository.fetchPendingApprovals()
-            XCTAssertFalse(after.contains { $0.id == id })
+            XCTAssertFalse(after.contains { $0.id == id || $0.id == "ask-resume" })
             let afterBoard = try await surface.fetchBoard()
             XCTAssertFalse(afterBoard.cards.contains { $0.origin == .approval(approvalId: id) })
 
