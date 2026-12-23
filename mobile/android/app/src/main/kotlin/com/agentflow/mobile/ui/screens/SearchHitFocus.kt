@@ -10,11 +10,17 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.ui.components.ChatFocus
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 
-internal fun searchHitFocus(state: ProjectSessionUiState, itemId: String?, indicatorShown: Boolean): ChatFocus? {
+internal fun searchHitFocus(
+    state: ProjectSessionUiState,
+    itemId: String?,
+    indicatorShown: Boolean,
+    transcript: List<SessionTranscriptRow> = emptyList(),
+): ChatFocus? {
     if (itemId == null) return null
     val index = state.messages.indexOfFirst { it.messageId == itemId }
     if (index < 0) return null
-    val messagesBelow = state.messages.size - 1 - index
+    val row = transcript.indexOfFirst { it.messageIndex == index }
+    val messagesBelow = if (row < 0) state.messages.size - 1 - index else transcript.size - 1 - row
     return ChatFocus(itemId, messagesBelow + (if (indicatorShown) 1 else 0) + 1)
 }
 

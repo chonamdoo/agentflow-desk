@@ -14,7 +14,7 @@ internal object SessionWorkMapper {
 
     fun weave(
         items: List<SessionItemDto>,
-        message: (SessionItemDto) -> ProjectSessionMessage?,
+        message: (Int, SessionItemDto) -> ProjectSessionMessage?,
     ): List<ProjectSessionMessage> {
         val woven = ArrayList<Pair<String, ProjectSessionMessage>>(items.size)
         val pending = LinkedHashMap<String, SessionWorkRow>()
@@ -44,7 +44,7 @@ internal object SessionWorkMapper {
             rows.forEach { pending[it.rowId] = it }
         }
 
-        for (entry in items) {
+        for ((index, entry) in items.withIndex()) {
             val obj = entry.item as? JsonObject ?: continue
             if (entry.turnId != pendingTurn) flush()
             val fallbackId = "${entry.turnId}-${entry.position}"
@@ -53,7 +53,7 @@ internal object SessionWorkMapper {
                 hold(entry, listOf(row))
                 continue
             }
-            val mapped = message(entry)
+            val mapped = message(index, entry)
             val kind = (obj["kind"] as? JsonPrimitive)?.content?.trim()?.lowercase().orEmpty()
             if (kind !in ANSWER_KINDS) {
                 if (mapped != null) {

@@ -28,6 +28,7 @@ object SessionWorkJsonParser {
         "todo_list",
         "subagent",
         "followups",
+        "completion_check",
     )
 
     fun parseItem(item: JsonObject, fallbackId: String): SessionWorkRow? {
