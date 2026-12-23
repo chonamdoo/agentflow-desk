@@ -7,8 +7,9 @@ internal class MovedSessions {
 
     private val targets = mutableMapOf<Source, String>()
 
-    fun record(host: HostProfile?, from: String, to: String) {
-        targets[source(host, from)] = to
+    fun record(host: HostProfile?, from: String, to: String?) {
+        val source = source(host, from)
+        if (to == null) targets.remove(source) else targets[source] = to
     }
 
     fun target(host: HostProfile?, from: String): String? = targets[source(host, from)]

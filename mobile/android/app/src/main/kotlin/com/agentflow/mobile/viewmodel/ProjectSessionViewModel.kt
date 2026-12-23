@@ -2968,11 +2968,9 @@ class ProjectSessionViewModel internal constructor(
                     forgetClientMessageId(clientMessageId)
                     val pending = pendingSendsById.remove(sendId) ?: return@onSuccess
                     val next = sent.sessionId?.takeIf { it.isNotBlank() && it != pending.sessionId }
-                    if (next != null) {
-                        movedSessions.record(originatingHost, pending.sessionId, next)
-                        if (mutableState.value.sessionId == pending.sessionId) {
-                            mutableState.value = mutableState.value.copy(continuedSessionId = next)
-                        }
+                    movedSessions.record(originatingHost, pending.sessionId, next)
+                    if (mutableState.value.sessionId == pending.sessionId) {
+                        mutableState.value = mutableState.value.copy(continuedSessionId = next)
                     }
                     val latest = mutableState.value
                     if (latest.sessionId == pending.sessionId && activeSendId == sendId) {
