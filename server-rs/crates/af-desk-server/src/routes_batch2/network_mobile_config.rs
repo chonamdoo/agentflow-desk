@@ -2789,14 +2789,9 @@ async fn handle_mcp_marketplace(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let allowed_hosts = match af_desk_db::try_read_mcp_remote_registry_hosts(ctx.data_dir) {
-            Ok(hosts) => hosts,
-            Err(err) => return Some(db_error_response(err, &b1)),
-        };
         return Some(
             match crate::mcp_marketplace_runtime::refresh_remote_catalog(
                 &ctx.state.mcp_remote_catalog,
-                &allowed_hosts,
                 &body,
             )
             .await

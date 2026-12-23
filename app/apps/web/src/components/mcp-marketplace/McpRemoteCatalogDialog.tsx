@@ -102,7 +102,8 @@ export function McpRemoteCatalogDialog({
           {refresh.error && (
             <p role="alert" className="text-xs break-words text-failed">
               {describeRequestError(refresh.error, t, {
-                remote_registry_host_not_allowlisted: "mcp.remote.hostRefused",
+                remote_registry_host_not_allowed: "mcp.remote.hostRefused",
+                remote_registry_hosts_unreadable: "mcp.remote.hostsUnreadable",
                 remote_catalog_hash_mismatch: "mcp.remote.digestMismatch",
                 invalid_url: "mcp.remote.urlInvalid",
                 remote_catalog_fetch_failed: "mcp.remote.fetchFailed",

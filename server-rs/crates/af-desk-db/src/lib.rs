@@ -213,7 +213,6 @@ pub use settings::{
     read_unattended_autonomy_cap, read_worktrees_settings, resolve_default_provider_for_kind,
     resolve_effective_compaction_threshold, resolve_enabled_provider,
     resolve_known_model_context_window, resolve_session_body_with_enabled_provider,
-    try_read_mcp_remote_registry_hosts,
 };
 pub use starter_issues::{
     DEFAULT_STARTER_ISSUES_LIMIT, DEFAULT_STARTER_ISSUES_STALE_AFTER_SEC,

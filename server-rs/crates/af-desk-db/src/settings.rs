@@ -2994,27 +2994,6 @@ pub(crate) fn try_read_persisted_settings_json(data_dir: &Path) -> Result<Value,
     Ok(base)
 }
 
-pub fn try_read_mcp_remote_registry_hosts(data_dir: &Path) -> Result<Vec<String>, DbError> {
-    let settings = try_read_persisted_settings_json(data_dir)?;
-    let Some(mcp) = settings.get("mcp") else {
-        return Ok(Vec::new());
-    };
-    if crate::settings_contract::validate_mcp_contract(mcp).is_err() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Invalid persisted mcp settings",
-        )
-        .into());
-    }
-    Ok(mcp
-        .get("remoteRegistryHosts")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|host| host.as_str().map(str::to_string))
-        .collect())
-}
-
 pub(crate) fn normalize_unreleased_reply_style(view: &mut Value) {
     if let Some(assist) = view.get_mut("personalAssist") {
         if !assist.is_object() {

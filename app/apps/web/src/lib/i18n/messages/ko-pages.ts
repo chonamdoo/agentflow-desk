@@ -631,6 +631,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "mcp.remote.digestMismatch": "목록이 입력한 SHA-256과 달라서 불러오지 않았어요.",
   "mcp.remote.hostRefused":
     "이 서버는 settings.mcp.remoteRegistryHosts에 있는 호스트만 허용해요. 이 주소는 목록에 없어요.",
+  "mcp.remote.hostsUnreadable":
+    "서버가 허용 주소 목록을 읽지 못해서 목록을 받지 않았어요. 서버 설정 파일의 settings.mcp.remoteRegistryHosts를 고친 뒤 다시 시도하세요.",
   "mcp.remote.urlInvalid": "쓸 수 없는 주소예요. https://로 시작하는 전체 주소를 입력하세요.",
   "mcp.remote.fetchFailed": "서버가 이 주소에서 목록을 받지 못했어요.",
   "mcp.remote.catalogInvalid": "이 주소의 파일은 서버가 읽을 수 있는 목록이 아니에요.",

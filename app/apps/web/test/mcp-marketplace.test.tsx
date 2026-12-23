@@ -235,7 +235,8 @@ describe("McpMarketplaceView & McpInstallDrawer", () => {
   });
 
   it.each([
-    [403, "remote_registry_host_not_allowlisted", "settings.mcp.remoteRegistryHosts"],
+    [403, "remote_registry_host_not_allowed", "this address is not one of them"],
+    [409, "remote_registry_hosts_unreadable", "couldn't read its list of allowed hosts"],
     [400, "invalid_url", "This address can't be used"],
     [502, "remote_catalog_fetch_failed", "couldn't get the list"],
     [502, "invalid_remote_catalog", "isn't a list this server can read"],

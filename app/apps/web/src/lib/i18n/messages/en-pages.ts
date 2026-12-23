@@ -641,6 +641,8 @@ export const enPages = {
     "The list does not match the SHA-256 you entered, so it was not loaded.",
   "mcp.remote.hostRefused":
     "This server only accepts the hosts in settings.mcp.remoteRegistryHosts, and this address is not one of them.",
+  "mcp.remote.hostsUnreadable":
+    "The server couldn't read its list of allowed hosts, so nothing was loaded. Fix settings.mcp.remoteRegistryHosts in the server's settings file, then try again.",
   "mcp.remote.urlInvalid": "This address can't be used. Enter a full https:// address.",
   "mcp.remote.fetchFailed": "The server couldn't get the list from this address.",
   "mcp.remote.catalogInvalid": "The file at this address isn't a list this server can read.",
