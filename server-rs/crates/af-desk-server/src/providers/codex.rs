@@ -19,6 +19,7 @@ use crate::providers::drivers::{
     extract_codex_item_text, frame_prompt, is_safe_effort_token, json_f64, json_i64,
     json_object_has_error_signal, non_empty_trimmed,
 };
+use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec,
     CliUpdateSpec, ConfigRootSpec, DiscoveryContext, ExternalMcpAttachment, InstallHint,
@@ -26,7 +27,7 @@ use crate::providers::{
     ModelPolicy, ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv,
     ProviderAdapter, ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission,
     SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SupportedProvider, TurnLauncher,
-    TurnRequest, TurnSpec, TurnTransport, UsageMode,
+    TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
 };
 use crate::readonly_brief_mcp::READONLY_BRIEF_TOKEN_ENV_VAR;
 use crate::session_runner::{
@@ -39,6 +40,8 @@ use crate::setup_status::{
     format_run_detail, locate_provider_binary, parse_codex_login, parse_version, run_cli_command,
 };
 use crate::turn_files::FileEvidence;
+use af_protocol::policy::ConfigWriteRoot;
+use af_protocol::providers::{ProviderId, ProviderRegistration};
 
 pub const CODEX_SESSION_ISOLATION_ARGS: &[&str] = &[
     "--disable",
@@ -183,13 +186,15 @@ impl CodexPermissionPlan {
 /// Adapter implementation for the `codex` provider CLI.
 pub struct CodexAdapter;
 
+const REGISTRATION: &ProviderRegistration = ProviderId::Codex.registration();
+
 impl ProviderAdapter for CodexAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
-        id: "codex",
-        aliases: &[],
+        id: REGISTRATION.id,
+        aliases: REGISTRATION.aliases,
         binary_name: "codex",
-        display_name: "Codex",
+        display_name: REGISTRATION.display_name,
         setup: SetupSpec {
             label: "Codex",
             subtitle: "OpenAI 구독 CLI",
@@ -210,8 +215,11 @@ impl ProviderAdapter for CodexAdapter {
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::BackgroundStale,
             reasoning_effort: true,
+            visual_decision: VisualDecisionSupport::EveryModel,
         },
         quota_refresh: QuotaRefreshPolicy::AutomaticProbe,
+        limit_scope: REGISTRATION.limit_scope,
+        min_usage_interval_secs: crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS,
         cli_sync: Some(CliSyncSpec {
             user_dir: ".codex",
             file_name: "AGENTS.md",
@@ -219,8 +227,11 @@ impl ProviderAdapter for CodexAdapter {
         }),
         config_root: Some(ConfigRootSpec {
             dir: ".codex",
+            write_root: ConfigWriteRoot::Codex,
             blocked_files: &["auth.json"],
         }),
+        login_store: None,
+        login_dir_rule: LoginDirRule::Argv(crate::providers::codex_login_dirs::deny_login_dirs),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::CodexHome,
             subscription_env_removals: &[
@@ -239,6 +250,7 @@ impl ProviderAdapter for CodexAdapter {
         },
         turn: TurnSpec {
             startup_timeout: StartupTimeout::CodexAppServer,
+            output: TurnOutput::Stream(StreamDialect::CodexJsonl),
         },
         capabilities: Capabilities {
             room_routing: BotRouting::DeskMcpTools,
@@ -249,13 +261,20 @@ impl ProviderAdapter for CodexAdapter {
             text_only_one_shot: false,
             supports_isolated_bot_resume: false,
             read_only: crate::providers::ReadOnlySupport::Native,
-            usage_mode: UsageMode::CumulativeThread,
+            usage_mode: REGISTRATION.usage_mode,
+            usage_tokens: REGISTRATION.usage_tokens,
             live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
+            live_tool_approval: false,
+            interactive_question: false,
+            subagent_stop: false,
+            history_hide: true,
+            hooks: false,
+            skill_switches: true,
             cli_memory: crate::providers::CliMemory::NeverSaves,
         },
         cli_update: CliUpdateSpec {
-            managed_local_cli: true,
+            managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: true,
             opt_in_auto_update: false,
             update_argv: &["update"],
@@ -789,6 +808,11 @@ impl TurnLauncher for CodexAdapter {
                 args,
                 env,
                 env_remove: request.account_env.env_remove.clone(),
+                login_guard: LoginDirGuard::for_turn(
+                    SupportedProvider::Codex,
+                    request.isolation,
+                    request.permission.policy() != TurnPermissionPolicy::FullBypass,
+                ),
             },
             dialect: StreamDialect::CodexJsonl,
             startup_timeout: Self::DESCRIPTOR.turn.startup_timeout,
@@ -1754,6 +1778,7 @@ pub(crate) async fn unarchive_codex_thread(
         args: vec!["app-server".to_string()],
         env: account_env.env.clone(),
         env_remove: account_env.env_remove.clone(),
+        login_guard: LoginDirGuard::Unguarded,
     });
     let ids = vec![thread_id.to_string()];
     if let Ok(outcome) =
@@ -1767,6 +1792,7 @@ pub(crate) async fn unarchive_codex_thread(
         args: vec!["unarchive".to_string(), thread_id.to_string()],
         env: account_env.env.clone(),
         env_remove: account_env.env_remove.clone(),
+        login_guard: LoginDirGuard::Unguarded,
     });
     let out = tokio::time::timeout(Duration::from_secs(10), unarchive_cmd.output())
         .await
@@ -1795,6 +1821,7 @@ pub(crate) async fn archive_codex_thread(
         args: vec!["app-server".to_string()],
         env: account_env.env.clone(),
         env_remove: account_env.env_remove.clone(),
+        login_guard: LoginDirGuard::Unguarded,
     });
     let ids = vec![thread_id.to_string()];
     match set_codex_threads_archived(rpc_cmd, &ids, true, CODEX_ARCHIVE_RPC_TIMEOUT).await {

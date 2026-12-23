@@ -515,7 +515,8 @@ describe("session archive and worktree cleanup (§9)", () => {
       expect(WireTurnKind.parse(alias)).toBe("work");
     }
     expect(WireTurnKind.parse("compact")).toBe("compact");
-    expect(() => WireTurnKind.parse("bogus")).toThrow();
+    expect(WireTurnKind.parse("bogus")).toBe("unknown");
+    expect(() => WireTurnKind.parse(3)).toThrow();
 
     expect(WireTurnStatus.parse("queued")).toBe("running");
     expect(WireTurnStatus.parse("starting")).toBe("running");
