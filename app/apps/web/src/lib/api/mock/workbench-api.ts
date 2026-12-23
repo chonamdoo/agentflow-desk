@@ -310,7 +310,7 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
           { path: "tests/e2e/checkout.spec.ts", status: "M" },
         ],
       }),
-    gitCommit: () => delay({ commit: "4f2a91c" }, 400),
+    gitCommit: () => delay({ sha: "4f2a91c" }, 400),
     gitPush: () => delay({ remote: "origin", branch: "codeden/fix-checkout-flake" }, 600),
     speechSummary: (text) =>
       delay({

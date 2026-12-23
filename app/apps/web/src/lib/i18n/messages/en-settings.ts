@@ -159,15 +159,24 @@ export const enSettings = {
   "settings.responseStyle.desc":
     "Choose the shared response tone applied across Claude · Codex · Antigravity alongside common instructions (INSTRUCTIONS.md).",
   "settings.responseStyle.presetLabel": "Style preset",
+  "settings.responseStyle.inUse": "This is the style in use.",
+  "settings.responseStyle.exampleLabel": "Sounds like this",
+  "settings.responseStyle.exampleHelp": "A written example. Real answers will vary.",
   "settings.responseStyle.preset.default.label": "Plain & concise",
   "settings.responseStyle.preset.default.desc":
     "Default · Explains clearly in plain language (ELI5) with short sentences (ASD-STE100).",
+  "settings.responseStyle.preset.default.example":
+    "The sign-up page now shows the application period. All 4 checks passed.",
   "settings.responseStyle.preset.concise.label": "Practical & brief",
   "settings.responseStyle.preset.concise.desc":
     "Answers briefly with only the conclusion, evidence, and next action.",
+  "settings.responseStyle.preset.concise.example":
+    "Added the application period to the sign-up page. 4 checks passed.",
   "settings.responseStyle.preset.friendly.label": "Friendly & collaborative",
   "settings.responseStyle.preset.friendly.desc":
     "Uses a warm, collaborative tone that explains context and options together.",
+  "settings.responseStyle.preset.friendly.example":
+    "The application period is now at the top of the sign-up page. After the deadline, the button turns off and says why. All 4 checks passed. Shall I update the notice next?",
   "settings.responseStyle.preset.custom.label": "Custom",
   "settings.responseStyle.preset.custom.desc":
     "Applies your custom tone rules across Claude · Codex · Antigravity.",
