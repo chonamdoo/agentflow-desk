@@ -40,7 +40,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         build: idle_compaction_off,
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
-        sources: &["settings_pane.rs"],
+        sources: &["settings_pane.rs", "settings_idle_compaction.rs"],
         expect: Some(|| {
             super::sv(&[
                 "id:settings-idle-compaction",
@@ -57,7 +57,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         build: idle_compaction_on,
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
-        sources: &["settings_pane.rs"],
+        sources: &["settings_pane.rs", "settings_idle_compaction.rs"],
         expect: Some(|| {
             super::sv(&[
                 "id:settings-idle-compaction",

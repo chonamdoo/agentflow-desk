@@ -1198,7 +1198,14 @@ pub fn run() {
                     cx,
                     "idle compaction size saved",
                     Duration::from_secs(15),
-                    |_| idle_saved() == (Some(true), Some(75), Some(50)),
+                    |cx| {
+                        idle_saved() == (Some(true), Some(75), Some(50))
+                            && app_entity
+                                .read_with(cx, |app, cx| {
+                                    app.settings_pane.read(cx).settings_are_saved()
+                                })
+                                .unwrap_or(false)
+                    },
                 )
                 .await;
                 app_entity
