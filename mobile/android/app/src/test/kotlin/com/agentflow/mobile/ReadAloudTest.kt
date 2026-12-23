@@ -196,6 +196,16 @@ class ReadAloudTest {
         assertEquals(text, chunks.joinToString(" "))
     }
 
+    @Test
+    fun aPieceBreaksAtASentenceEndThenAtASpaceThenByLength() {
+        assertEquals(
+            listOf("처음 문장이에요.", "파일은 notes.backup.json이에요"),
+            spokenChunks("처음 문장이에요. 파일은 notes.backup.json이에요", 24),
+        )
+        assertEquals(listOf("가나 다라", "마바"), spokenChunks("가나 다라 마바", 5))
+        assertEquals(listOf("abc", "def", "gh"), spokenChunks("abcdefgh", 3))
+    }
+
     private fun readySpeaker(): Pair<Speaker, ShadowTextToSpeech> {
         val engine = TextToSpeech(RuntimeEnvironment.getApplication()) {}
         val speaker = Speaker().apply {
