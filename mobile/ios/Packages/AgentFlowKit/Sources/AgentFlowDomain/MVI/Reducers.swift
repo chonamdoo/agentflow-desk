@@ -231,7 +231,8 @@ public struct InboxReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .decide(let approvalId, let decision, let reason):
-            guard let approval = next.approvals.first(where: { $0.id == approvalId }) else {
+            guard let approval = next.approvals.first(where: { $0.id == approvalId })
+                ?? next.outboundSends[approvalId].flatMap({ $0.isRefused ? $0.approval : nil }) else {
                 return ReduceResult(state: next)
             }
             guard !next.pendingSubmissionIds.contains(approvalId),
