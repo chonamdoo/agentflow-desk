@@ -1153,3 +1153,47 @@ async fn a_limited_phone_saving_its_alert_keeps_the_budgets_of_other_projects() 
     }
     fx.stop();
 }
+
+#[tokio::test]
+async fn a_limited_phone_that_sends_no_budgets_or_a_foreign_one_changes_none() {
+    let fx = TwoProjects::start("limited-other-field", "pub-alpha").await;
+    let alert = || ("mobile-daily-alert".to_string(), 10.0);
+    let hidden = || ("other".to_string(), 6.0);
+    let path = "/api/usage/settings";
+    for (token, _) in PHONES {
+        fx.save_on_the_web(json!([])).await;
+        fx.save_on_android(TEST_TOKEN, 10.0).await;
+        for body in [
+            json!({ "timezone": "UTC" }),
+            json!({ "timezone": "UTC", "budgets": null }),
+        ] {
+            let saved = fx.call(token, Method::PUT, path, Some(body.clone())).await;
+            assert_eq!(saved["settings"]["timezone"], "UTC", "{token}: {saved}");
+            assert_eq!(fx.limits().await, [alert()], "{token} {body}");
+        }
+
+        fx.save_on_the_web(json!([
+            budget("mobile-daily-alert", Value::Null, 10.0),
+            budget("other", json!("pub-bravo"), 6.0)
+        ]))
+        .await;
+        let body = json!({ "timezone": "UTC" });
+        let saved = fx.call(token, Method::PUT, path, Some(body)).await;
+        assert!(!saved.to_string().contains("bravo"), "{token}: {saved}");
+        assert_eq!(fx.limits().await, [alert(), hidden()], "{token}");
+
+        for project in ["pub-bravo", "stored-bravo"] {
+            let foreign = json!({ "budgets": [budget("new", json!(project), 1.0)] });
+            for (method, path, body) in [
+                (Method::PUT, path, foreign.clone()),
+                (Method::PATCH, "/api/settings", json!({ "usage": foreign })),
+            ] {
+                let context = format!("{token} {method} {path} {project}");
+                let (status, raw) = send_as(fx.port, token, method, path, Some(body)).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{context}: {raw}");
+                assert_eq!(fx.limits().await, [alert(), hidden()], "{context}");
+            }
+        }
+    }
+    fx.stop();
+}

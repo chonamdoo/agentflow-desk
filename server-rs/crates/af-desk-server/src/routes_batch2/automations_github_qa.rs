@@ -664,22 +664,24 @@ pub async fn handle(
         let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let write_dir = ctx.data_dir.to_path_buf();
         let write_scope = scope.clone();
+        let state = std::sync::Arc::clone(ctx.state);
         let written = run_db(ctx.db, move |db| {
             let aliases = Registry::aliases(db)?;
             let _held = crate::budget_store::one_save_at_a_time();
             if write_scope.is_restricted() {
-                if body.get("budgets").is_none() {
-                    body["budgets"] = json!([]);
+                let mut stored = af_desk_db::settings::read_usage_settings_json(&write_dir);
+                if body["budgets"].is_null() {
+                    body["budgets"] = stored["budgets"].take();
+                } else {
+                    crate::mobile_project_scope::keep_hidden_budgets(
+                        &aliases,
+                        &write_scope,
+                        &stored,
+                        &mut body,
+                    );
                 }
-                let stored = af_desk_db::settings::read_usage_settings_json(&write_dir);
-                crate::mobile_project_scope::keep_hidden_budgets(
-                    &aliases,
-                    &write_scope,
-                    &stored,
-                    &mut body,
-                );
             }
-            let written = crate::budget_store::save_usage_settings(db, &write_dir, &body);
+            let written = crate::budget_store::save_usage_settings(db, &state, &write_dir, &body);
             Ok((aliases, written))
         })
         .await;
