@@ -801,11 +801,18 @@ impl Render for InboxPane {
             let (work_requests, others): (Vec<_>, Vec<_>) = filtered
                 .into_iter()
                 .partition(InboxItemView::is_work_request);
+            let first_question = others.len();
             for (ix, item) in others.into_iter().enumerate() {
                 queue_col = queue_col.child(render_inbox_row(ix, item, self, palette, cx));
             }
             queue_col = queue_col.when(!work_requests.is_empty(), |col| {
-                col.child(render_work_requests(work_requests, self, palette, cx))
+                col.child(render_work_requests(
+                    work_requests,
+                    first_question,
+                    self,
+                    palette,
+                    cx,
+                ))
             });
             list_col = list_col.child(
                 div()
@@ -1034,6 +1041,7 @@ fn render_inbox_detail(
     let question_meta = pane.question_meta_for(&item).cloned();
     let is_malformed_question = pane.is_malformed_question(&item) && question_meta.is_none();
     let is_session_question = question_meta.is_some() || is_malformed_question;
+    let work_request = item.is_work_request();
     let attach_retry_target = pane.attach_retry_target_for(&item);
     let can_attach_retry =
         is_open && attach_retry_target.is_some() && !is_busy && !pane.gate_blocked;
@@ -1412,6 +1420,10 @@ fn render_inbox_detail(
                         "자동 검증으로 기록된 항목입니다. 다시 붙이기로 워커 연결 제한을 해제할 수 있습니다."
                     } else if af_managed {
                         "자동 검증으로 기록된 항목입니다. 작업 화면에서 상태를 확인할 수 있습니다."
+                    } else if work_request && !is_session_question {
+                        "작업 대화를 열어 내용을 보고 승인해 주세요."
+                    } else if work_request {
+                        "답하면 작업이 이어져요. 자세한 내용은 작업 대화에 있어요."
                     } else {
                         "질문 내용과 맥락 요약을 확인한 뒤 승인 또는 거절을 선택하세요."
                     },
@@ -1478,6 +1490,7 @@ fn render_authority_kv(
 
 fn render_work_requests(
     items: Vec<InboxItemView>,
+    first_question: usize,
     pane: &InboxPane,
     palette: &'static ThemePalette,
     cx: &mut Context<InboxPane>,
@@ -1503,11 +1516,13 @@ fn render_work_requests(
         .gap(px(space::S2U))
         .pt(px(space::S3U))
         .child(heading)
-        .children(
-            items
-                .into_iter()
-                .map(|item| render_work_request_row(item, now_ms, pane, palette, cx)),
-        )
+        .children(items.into_iter().enumerate().map(|(ix, item)| {
+            if pane.question_meta_for(&item).is_some() || pane.is_malformed_question(&item) {
+                render_inbox_row(first_question + ix, item, pane, palette, cx)
+            } else {
+                render_work_request_row(item, now_ms, pane, palette, cx)
+            }
+        }))
 }
 
 fn render_work_request_row(

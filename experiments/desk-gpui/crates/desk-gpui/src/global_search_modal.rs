@@ -697,6 +697,13 @@ impl GlobalSearchModal {
     }
 
     #[cfg(feature = "test-support")]
+    pub(crate) fn directory_position(&self, id: &str) -> Option<usize> {
+        let directory = self.directory.as_ref()?;
+        (0..directory.matches.len())
+            .find(|ix| directory.entry(*ix).is_some_and(|entry| entry.id == id))
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn selected_index(&self) -> usize {
         self.selected_index
     }

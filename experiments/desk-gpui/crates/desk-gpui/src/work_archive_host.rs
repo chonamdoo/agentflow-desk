@@ -2,14 +2,14 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use desk_protocol::DeskClient;
+use desk_protocol::{DeskClient, DeskError};
 use gpui::{Context, Div, InteractiveElement, MouseButton};
 
 use crate::backend::{BackendController, BackendMsg};
 use crate::theme::ThemePalette;
 use crate::ui_components::render_modal_scrim;
 use crate::work_archive::{
-    AnsweredQuestion, ArchiveAction, ArchiveCard, ArchiveHandler, ArchiveTarget, UnfinishedWork,
+    AnsweredQuestion, ArchiveAction, ArchiveHandler, ArchiveTarget, LeftWork, UnfinishedWork,
     render_archive_card,
 };
 use crate::work_board::{PM_ROLE, WorkBoard, WorkTask};
@@ -23,15 +23,19 @@ async fn read_conversation(
     session: &str,
     archived: bool,
     found: &mut Vec<WorkTask>,
-) {
-    let Ok(answer) = client.session_work_tasks(session).await else {
-        return;
+) -> bool {
+    let answer = match client.session_work_tasks(session).await {
+        Ok(answer) => answer,
+        Err(err) => return matches!(err, DeskError::HttpStatus { status: 404, .. }),
     };
-    let tasks = WorkBoard::from_wire(&answer).map_or_else(Vec::new, |board| board.tasks);
-    for mut task in tasks.into_iter().filter(WorkTask::is_left_open) {
+    let Some(board) = WorkBoard::from_wire(&answer) else {
+        return false;
+    };
+    for mut task in board.tasks.into_iter().filter(WorkTask::is_left_open) {
         task.parent_archived = archived;
         found.push(task);
     }
+    true
 }
 
 async fn read_unfinished_work(
@@ -39,12 +43,13 @@ async fn read_unfinished_work(
     target: &ArchiveTarget,
     conversations: &[String],
     found: &mut Vec<WorkTask>,
-) {
+) -> bool {
+    let mut all_read = true;
     for session in conversations {
-        read_conversation(client, session, false, found).await;
+        all_read &= read_conversation(client, session, false, found).await;
     }
     let ArchiveTarget::Project { project_id, .. } = target else {
-        return;
+        return all_read;
     };
     let mut pages = HashSet::new();
     let mut cursor: Option<String> = None;
@@ -53,14 +58,14 @@ async fn read_unfinished_work(
             .archived_sessions_page(project_id, cursor.as_deref())
             .await;
         let Ok((sessions, next)) = page else {
-            return;
+            return false;
         };
         for session in sessions.iter().filter(|session| session.role == PM_ROLE) {
-            read_conversation(client, &session.id, true, found).await;
+            all_read &= read_conversation(client, &session.id, true, found).await;
         }
         cursor = next.filter(|next| pages.insert(next.clone()));
         if cursor.is_none() {
-            return;
+            return all_read;
         }
     }
 }
@@ -71,35 +76,46 @@ impl BackendController {
         let generation = self.connection_generation();
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let mut tasks = Vec::new();
+            let mut left = LeftWork::default();
             if let Some(client) = client {
-                let reading = read_unfinished_work(&client, &target, &conversations, &mut tasks);
-                let _ = tokio::time::timeout(READ_LIMIT, reading).await;
+                let reading =
+                    read_unfinished_work(&client, &target, &conversations, &mut left.tasks);
+                left.all_read = tokio::time::timeout(READ_LIMIT, reading)
+                    .await
+                    .unwrap_or(false);
             }
             let _ = tx
                 .send(BackendMsg::UnfinishedWorkFound {
                     target,
                     generation,
-                    tasks,
+                    left,
                 })
                 .await;
         });
     }
 }
 
-fn may_hold_work(
-    target: &ArchiveTarget,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KnownWork {
+    Nothing,
+    Unfinished,
+    NotRead,
+}
+
+fn known_work(
+    session_id: &str,
     open_board: Option<&WorkBoard>,
     conversations: &[(String, String)],
-) -> bool {
-    let ArchiveTarget::Conversation { session_id, .. } = target else {
-        return true;
-    };
-    match open_board.filter(|board| board.session_id == *session_id) {
-        Some(board) => board.tasks.iter().any(WorkTask::is_left_open),
-        None => conversations
+) -> KnownWork {
+    match open_board.filter(|board| board.session_id == session_id) {
+        Some(board) if board.tasks.iter().any(WorkTask::is_left_open) => KnownWork::Unfinished,
+        None if conversations
             .iter()
-            .any(|(_, session)| session == session_id),
+            .any(|(_, session)| session == session_id) =>
+        {
+            KnownWork::NotRead
+        }
+        Some(_) | None => KnownWork::Nothing,
     }
 }
 
@@ -152,7 +168,7 @@ impl DeskApp {
     }
 
     #[cfg(feature = "test-support")]
-    pub(crate) fn archive_card(&self) -> Option<&ArchiveCard> {
+    pub(crate) fn archive_card(&self) -> Option<&crate::work_archive::ArchiveCard> {
         self.work.archive.card()
     }
 
@@ -169,38 +185,76 @@ impl DeskApp {
         }
     }
 
-    pub(crate) fn asks_about_work_first(&mut self, action: &DeleteConfirmBackendAction) -> bool {
+    pub(crate) fn asks_about_work_first(
+        &mut self,
+        action: &DeleteConfirmBackendAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(target) = target_of(action).filter(|_| self.work_tasks_enabled()) else {
             return false;
         };
-        if !may_hold_work(&target, self.work.board.board(), &self.work.conversations) {
-            return false;
+        let mut leaves_now = None;
+        if let ArchiveTarget::Conversation {
+            project_id,
+            session_id,
+        } = &target
+        {
+            let open_board = self.work.board.board().map(Arc::as_ref);
+            match known_work(session_id, open_board, &self.work.conversations) {
+                KnownWork::Nothing => return false,
+                KnownWork::Unfinished => {}
+                KnownWork::NotRead => leaves_now = Some((project_id.clone(), session_id.clone())),
+            }
         }
         if self.work.archive.start_reading(&target) {
             let conversations = self.work_conversations(&target);
             self.backend.find_unfinished_work(target, conversations);
+            if let Some((project_id, session_id)) = leaves_now {
+                self.hide_archiving_session(&project_id, &session_id, cx);
+            }
         }
         true
+    }
+
+    fn show_again(&mut self, target: &ArchiveTarget, cx: &mut Context<Self>) {
+        let ArchiveTarget::Conversation { session_id, .. } = target else {
+            return;
+        };
+        if self.pending_archiving_session_ids.remove(session_id) {
+            let rollback = self.pending_archiving_session_snapshots.remove(session_id);
+            self.bring_back_session(session_id, rollback, cx);
+        }
     }
 
     pub(crate) fn finish_reading_work(
         &mut self,
         target: ArchiveTarget,
         generation: u64,
-        tasks: Vec<WorkTask>,
+        left: LeftWork,
         cx: &mut Context<Self>,
     ) {
         if generation != self.backend.connection_generation() {
             if self.work.archive.stop_reading(&target) {
+                self.show_again(&target, cx);
                 let notice = "서버 연결이 바뀌어서 그대로 뒀어요. 다시 눌러 주세요.";
                 self.action_notice = Some((notice.to_string(), true));
                 cx.notify();
             }
             return;
         }
-        match self.work.archive.found(target, tasks) {
+        let asked = self
+            .work
+            .archive
+            .is_reading(&target)
+            .then(|| target.clone());
+        match self.work.archive.found(target, left) {
             Some(target) => self.run_delete_action(leaving(target, false), cx),
-            None => self.show_archive_card(cx),
+            None => {
+                if let Some(target) = asked {
+                    self.show_again(&target, cx);
+                }
+                self.show_archive_card(cx);
+            }
         }
     }
 
@@ -217,6 +271,12 @@ impl DeskApp {
     fn leave_archive_card(&mut self, cx: &mut Context<Self>) {
         if self.archive_card_open() {
             self.show_archive_card(cx);
+        } else if let Some(project_id) = self.work.archive.archive_to_open() {
+            if !self.open_archive_of(project_id, cx) {
+                let notice = "열린 창을 닫은 뒤 프로젝트의 보관함을 열어 주세요.";
+                self.action_notice = Some((notice.to_string(), false));
+            }
+            cx.notify();
         } else {
             self.schedule_workspace_focus();
             cx.notify();
@@ -275,14 +335,8 @@ impl DeskApp {
             }
             ArchiveAction::Close => self.close_archive_card(cx),
             ArchiveAction::OpenArchive => {
-                if let Some(ArchiveCard::Done {
-                    archive_of: Some(project_id),
-                    ..
-                }) = self.work.archive.close()
-                {
-                    self.open_archive_of(project_id, cx);
-                }
-                self.show_archive_card(cx);
+                self.work.archive.open_archive();
+                self.leave_archive_card(cx);
             }
         }
     }
@@ -366,7 +420,10 @@ mod tests {
         })
     }
 
-    async fn read(target: ArchiveTarget, conversations: &[&str]) -> (Vec<(String, bool)>, String) {
+    async fn read(
+        target: ArchiveTarget,
+        conversations: &[&str],
+    ) -> (Vec<(String, bool)>, bool, String) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("address");
         let asked = Arc::new(Mutex::new(String::new()));
@@ -378,9 +435,10 @@ mod tests {
                 let request = String::from_utf8_lossy(&buf[..size]).into_owned();
                 let path = request.split(' ').nth(1).unwrap_or_default();
                 asked_there.lock().expect("asked").push_str(path);
+                let status = if path.contains("/broken/") { 500 } else { 404 };
                 let (status, body) = match answer(path) {
                     Some(body) => (200, body.to_string()),
-                    None => (404, json!({"error": {"code": "not_found"}}).to_string()),
+                    None => (status, json!({"error": {"code": "none"}}).to_string()),
                 };
                 let reply = format!(
                     "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -393,14 +451,14 @@ mod tests {
         let client = DeskClient::new(config).expect("client");
         let conversations: Vec<_> = conversations.iter().map(ToString::to_string).collect();
         let mut found = Vec::new();
-        read_unfinished_work(&client, &target, &conversations, &mut found).await;
+        let all_read = read_unfinished_work(&client, &target, &conversations, &mut found).await;
         server.abort();
         let found = found
             .into_iter()
             .map(|task| (task.id, task.parent_archived))
             .collect();
         let asked = asked.lock().expect("asked").clone();
-        (found, asked)
+        (found, all_read, asked)
     }
 
     #[tokio::test]
@@ -409,11 +467,32 @@ mod tests {
             project_id: "p-1".into(),
             session_id: "open".into(),
         };
-        let (found, asked) = read(target.clone(), &["open"]).await;
+        let (found, all_read, asked) = read(target.clone(), &["open"]).await;
         assert_eq!(found, [("going".to_string(), false)]);
+        assert!(all_read);
         assert!(!asked.contains("archived"), "{asked}");
-        let (unreadable, _) = read(target, &["gone"]).await;
-        assert!(unreadable.is_empty(), "an unreadable list asks nothing");
+        let (without_work, all_read, _) = read(target.clone(), &["gone"]).await;
+        assert!(without_work.is_empty() && all_read);
+        let (unreadable, all_read, _) = read(target, &["broken"]).await;
+        assert!(unreadable.is_empty() && !all_read);
+    }
+
+    #[tokio::test]
+    async fn a_list_that_could_not_be_read_makes_the_count_a_minimum() {
+        let target = ArchiveTarget::Project {
+            project_id: "p-1".into(),
+            is_af_managed: false,
+        };
+        let (found, all_read, _) = read(target, &["broken", "open"]).await;
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(!all_read);
+        let unlisted = ArchiveTarget::Project {
+            project_id: "p-2".into(),
+            is_af_managed: false,
+        };
+        let (found, all_read, _) = read(unlisted, &["open"]).await;
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(!all_read, "archived conversations were not read");
     }
 
     #[tokio::test]
@@ -422,7 +501,7 @@ mod tests {
             project_id: "p-1".into(),
             is_af_managed: false,
         };
-        let (found, asked) = read(target, &["gone", "open"]).await;
+        let (found, all_read, asked) = read(target, &["gone", "open"]).await;
         assert_eq!(
             found,
             [
@@ -431,15 +510,12 @@ mod tests {
                 ("queued".to_string(), true)
             ]
         );
+        assert!(all_read);
         assert!(!asked.contains("helper"), "{asked}");
     }
 
     #[test]
-    fn a_conversation_that_cannot_hold_work_leaves_at_once() {
-        let conversation = |session: &str| ArchiveTarget::Conversation {
-            project_id: "p-1".into(),
-            session_id: session.into(),
-        };
+    fn only_unfinished_work_on_the_open_board_keeps_a_conversation_in_place() {
         let board = |tasks: &[(&str, &str, Value)]| {
             WorkBoard::from_wire(&work("open", tasks)).expect("a board")
         };
@@ -449,15 +525,16 @@ mod tests {
             ("held", "paused", json!("user")),
         ]);
         let busy = board(&[("going", "running", Value::Null)]);
-        assert!(!may_hold_work(&conversation("helper"), Some(&busy), &known));
-        assert!(!may_hold_work(&conversation("open"), Some(&quiet), &known));
-        assert!(may_hold_work(&conversation("open"), Some(&busy), &known));
-        assert!(may_hold_work(&conversation("open"), None, &known));
-        let project = ArchiveTarget::Project {
-            project_id: "p-1".into(),
-            is_af_managed: false,
-        };
-        assert!(may_hold_work(&project, Some(&quiet), &[]));
+        for (session, open_board, wanted) in [
+            ("helper", Some(&busy), KnownWork::Nothing),
+            ("open", Some(&quiet), KnownWork::Nothing),
+            ("open", Some(&busy), KnownWork::Unfinished),
+            ("open", None, KnownWork::NotRead),
+        ] {
+            assert_eq!(known_work(session, open_board, &known), wanted, "{session}");
+        }
+        let other = [("p-1".to_string(), "other".to_string())];
+        assert_eq!(known_work("other", Some(&busy), &other), KnownWork::NotRead);
     }
 
     #[test]

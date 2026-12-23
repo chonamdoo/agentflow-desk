@@ -6277,7 +6277,7 @@ impl DeskApp {
         };
         self.action_notice = None;
         let action = resolve_delete_confirm_action(confirm);
-        if self.asks_about_work_first(&action) {
+        if self.asks_about_work_first(&action, cx) {
             self.schedule_workspace_focus();
             cx.notify();
         } else {
@@ -6301,38 +6301,7 @@ impl DeskApp {
                 session_id,
                 stop_work,
             } => {
-                let prev_center_mode = self.center_mode;
-                let prev_last_workspace_mode = self.last_workspace_mode;
-                let prev_active_project_id = self.active_project_id.clone();
-                let prev_active_session_id = self.active_session_id.clone();
-                let prev_diff_open = self.right_panel.diff_open;
-                let remaining_session = begin_optimistic_session_archive(
-                    &mut self.pending_archiving_session_ids,
-                    &mut self.projects,
-                    &project_id,
-                    &session_id,
-                );
-                let session_slot = self.session_slot.clone();
-                self.finish_local_session_removal(
-                    &project_id,
-                    &session_id,
-                    remaining_session,
-                    &session_slot,
-                    cx,
-                );
-                self.pending_archiving_session_snapshots.insert(
-                    session_id.clone(),
-                    PendingSessionArchiveRollback {
-                        prev_center_mode,
-                        prev_last_workspace_mode,
-                        prev_active_project_id,
-                        prev_active_session_id,
-                        prev_diff_open,
-                        post_center_mode: self.center_mode,
-                        post_active_project_id: self.active_project_id.clone(),
-                        post_active_session_id: self.active_session_id.clone(),
-                    },
-                );
+                self.hide_archiving_session(&project_id, &session_id, cx);
                 self.backend
                     .archive_session(project_id, session_id, stop_work);
             }
@@ -6342,6 +6311,80 @@ impl DeskApp {
         }
         self.schedule_workspace_focus();
         cx.notify();
+    }
+
+    fn hide_archiving_session(
+        &mut self,
+        project_id: &str,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .pending_archiving_session_snapshots
+            .contains_key(session_id)
+        {
+            return;
+        }
+        let prev_center_mode = self.center_mode;
+        let prev_last_workspace_mode = self.last_workspace_mode;
+        let prev_active_project_id = self.active_project_id.clone();
+        let prev_active_session_id = self.active_session_id.clone();
+        let prev_diff_open = self.right_panel.diff_open;
+        let remaining_session = begin_optimistic_session_archive(
+            &mut self.pending_archiving_session_ids,
+            &mut self.projects,
+            project_id,
+            session_id,
+        );
+        let session_slot = self.session_slot.clone();
+        self.finish_local_session_removal(
+            project_id,
+            session_id,
+            remaining_session,
+            &session_slot,
+            cx,
+        );
+        self.pending_archiving_session_snapshots.insert(
+            session_id.to_string(),
+            PendingSessionArchiveRollback {
+                prev_center_mode,
+                prev_last_workspace_mode,
+                prev_active_project_id,
+                prev_active_session_id,
+                prev_diff_open,
+                post_center_mode: self.center_mode,
+                post_active_project_id: self.active_project_id.clone(),
+                post_active_session_id: self.active_session_id.clone(),
+            },
+        );
+    }
+
+    fn bring_back_session(
+        &mut self,
+        session_id: &str,
+        rollback: Option<PendingSessionArchiveRollback>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prev) = rollback
+            && prev.should_restore_workspace(
+                self.center_mode,
+                self.active_project_id.as_deref(),
+                self.active_session_id.as_deref(),
+            )
+        {
+            self.center_mode = prev.prev_center_mode;
+            self.last_workspace_mode = prev.prev_last_workspace_mode;
+            self.active_project_id = prev.prev_active_project_id;
+            self.sync_swarm_active_project(self.active_project_id.clone());
+            self.sync_self_improvement_project_scope();
+            self.right_panel.set_diff_open(prev.prev_diff_open);
+            if prev.prev_active_session_id.as_deref() == Some(session_id) {
+                self.active_session_id = Some(session_id.to_string());
+                *self.session_slot.lock().expect("sid") = Some(session_id.to_string());
+                self.load_session_surfaces(session_id, cx);
+            }
+        }
+        self.backend.refresh_snapshot();
     }
 
     fn finish_local_session_removal(
@@ -15271,28 +15314,7 @@ impl DeskApp {
                             }
                         }
                         if needs_rollback {
-                            if let Some(prev) = rollback
-                                && prev.should_restore_workspace(
-                                    self.center_mode,
-                                    self.active_project_id.as_deref(),
-                                    self.active_session_id.as_deref(),
-                                )
-                            {
-                                self.center_mode = prev.prev_center_mode;
-                                self.last_workspace_mode = prev.prev_last_workspace_mode;
-                                self.active_project_id = prev.prev_active_project_id;
-                                self.sync_swarm_active_project(self.active_project_id.clone());
-                                self.sync_self_improvement_project_scope();
-                                self.right_panel.set_diff_open(prev.prev_diff_open);
-                                if prev.prev_active_session_id.as_deref()
-                                    == Some(session_id.as_str())
-                                {
-                                    self.active_session_id = Some(session_id.clone());
-                                    *session_slot.lock().expect("sid") = Some(session_id.clone());
-                                    self.load_session_surfaces(&session_id, cx);
-                                }
-                            }
-                            self.backend.refresh_snapshot();
+                            self.bring_back_session(&session_id, rollback, cx);
                         }
                         cx.notify();
                     }
@@ -15392,8 +15414,8 @@ impl DeskApp {
             BackendMsg::UnfinishedWorkFound {
                 target,
                 generation,
-                tasks,
-            } => self.finish_reading_work(target, generation, tasks, cx),
+                left,
+            } => self.finish_reading_work(target, generation, left, cx),
             BackendMsg::ProjectWorkNotStopped { project_id, count } => {
                 if self.pending_removing_project_id.as_deref() == Some(project_id.as_str()) {
                     self.pending_removing_project_id = None;
@@ -19803,11 +19825,15 @@ impl DeskApp {
     }
 
     fn view_archived_session(&mut self, pid: &str, sid: &str, cx: &mut Context<Self>) {
-        if self.center_mode == CenterMode::Project
-            && self.active_project_id.as_deref() == Some(pid)
-            && self.has_project(pid)
-        {
+        if self.has_project(pid) {
             self.search_return_focus = None;
+            if self.active_project_id.as_deref() != Some(pid) {
+                self.active_project_id = Some(pid.to_owned());
+                self.sync_swarm_active_project(Some(pid.to_owned()));
+                self.sync_self_improvement_project_scope();
+            }
+            self.center_mode = CenterMode::Project;
+            self.last_workspace_mode = CenterMode::Project;
             self.project_tab = ProjectTab::Chat;
             self.select_session(sid.to_owned(), cx);
             self.thread_pane.update(cx, |pane, cx| {
@@ -19824,21 +19850,23 @@ impl DeskApp {
         }
     }
 
-    fn open_archive_of(&mut self, pid: String, cx: &mut Context<Self>) {
+    fn open_archive_of(&mut self, pid: String, cx: &mut Context<Self>) -> bool {
         let load = project_archive_entries(
             self.backend.clone(),
             pid.clone(),
             self.backend.connection_generation(),
         );
-        if self.open_directory(
+        let opened = self.open_directory(
             "보관함 · 읽기 전용 대화",
             Vec::new(),
             move |this, id, _, cx| this.view_archived_session(&pid, id, cx),
             cx,
-        ) {
+        );
+        if opened {
             self.global_search_modal
                 .update(cx, |modal, cx| modal.load_directory(load, cx));
         }
+        opened
     }
 
     fn render_project_archive_button(

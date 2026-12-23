@@ -79,8 +79,7 @@ use crate::server_host::{
 };
 use crate::thread_pane::{ThreadExportFormat, ThreadItemView, ThreadRoleKind};
 use crate::todo_list::TodoList;
-use crate::work_archive::ArchiveTarget;
-use crate::work_board::WorkTask;
+use crate::work_archive::{ArchiveTarget, LeftWork};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionMode {
@@ -596,7 +595,7 @@ pub enum BackendMsg {
     UnfinishedWorkFound {
         target: ArchiveTarget,
         generation: u64,
-        tasks: Vec<WorkTask>,
+        left: LeftWork,
     },
     ProjectWorkNotStopped {
         project_id: String,

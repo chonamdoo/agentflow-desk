@@ -438,6 +438,7 @@ struct World<'a> {
     plain: String,
     late: String,
     helper: String,
+    quiet: String,
 }
 
 impl World<'_> {
@@ -543,12 +544,14 @@ fn create_world<'a>(base_url: &'a str, provider: &'a Provider) -> World<'a> {
     let pm = conversation(&project, "pm", "봄 모집");
     let plain = conversation(&project, "pm", "나누지 않은 대화");
     let helper = conversation(&project, "agent", "PM이 아닌 대화");
+    let quiet = conversation(&project, "pm", "열지 않은 대화");
     let late = conversation(&garden, "pm", "가을 준비");
     World {
         pm,
         plain,
         late,
         helper,
+        quiet,
         server,
         provider,
     }
@@ -1140,7 +1143,15 @@ async fn a_plan_is_asked_and_approved(
         stage.read(|app, cx| !app.right_panel_visible(cx))?,
         "a plan nobody approved must not open the panel",
     )?;
+    stage.shows(&["swarm-details-toggle"], &["swarm-details-copy-"])?;
     stage.capture("1-plan")?;
+    #[cfg(feature = "gallery-observe")]
+    {
+        stage.press("swarm-details-toggle", |_, _| {})?;
+        stage.shows(&["swarm-details-copy-", "계획 ID", "작업 ID"], &[])?;
+        stage.capture("1-plan-details")?;
+        stage.press("swarm-details-toggle", |_, _| {})?;
+    }
     approve_plan(stage)?;
     stage
         .until("the panel opened by started work", |app, cx| {
@@ -1461,17 +1472,63 @@ fn start_archiving(stage: &mut Stage<'_>, session: &str) -> Result<(), String> {
     })
 }
 
+fn lists_conversation(app: &DeskApp, session: &str) -> bool {
+    app.projects.iter().any(|project| {
+        project
+            .tasks
+            .iter()
+            .filter_map(|task| task.session_id.as_deref())
+            .chain(project.primary_session_id.as_deref())
+            .any(|listed| listed == session)
+    })
+}
+
+async fn an_unopened_conversation_with_work_comes_back(
+    stage: &mut Stage<'_>,
+    world: &World<'_>,
+) -> Result<(), String> {
+    stage.open(&world.plain).await?;
+    ask_to_archive(stage, world, &world.pm, &[POST]).await?;
+    stage.press("work-archive-cancel", |app, cx| {
+        app.act_on_archive_card(ArchiveAction::Close, cx);
+    })?;
+    stage
+        .until("the conversation back in the list", |app, _| {
+            lists_conversation(app, &world.pm)
+                && app.active_session_id.as_deref() == Some(world.plain.as_str())
+        })
+        .await?;
+    check(
+        world.server.session(&world.pm)["archivedAt"].is_null(),
+        "asking again must not archive the conversation",
+    )
+}
+
 async fn a_conversation_without_work_is_archived_at_once(
     stage: &mut Stage<'_>,
     world: &World<'_>,
 ) -> Result<(), String> {
     stage.open(&world.helper).await?;
+    check(
+        stage.read(|app, _| lists_conversation(app, &world.quiet))?,
+        "the PM conversation nobody opened must be in the list",
+    )?;
+    start_archiving(stage, &world.quiet)?;
+    check(
+        stage.read(|app, _| !lists_conversation(app, &world.quiet))?,
+        "a PM conversation must leave the list before its work is read",
+    )?;
+    let server = &world.server;
+    stage
+        .until_real("the archived PM conversation", || {
+            !server.session(&world.quiet)["archivedAt"].is_null()
+        })
+        .await?;
     start_archiving(stage, &world.helper)?;
     check(
         stage.read(|app, _| app.active_session_id.as_deref() != Some(world.helper.as_str()))?,
         "a conversation that cannot hold work must leave the center without waiting",
     )?;
-    let server = &world.server;
     stage
         .until_real("the archived conversation", || {
             !server.session(&world.helper)["archivedAt"].is_null()
@@ -1549,6 +1606,7 @@ async fn kept_work_still_asks_after_its_conversation_is_archived(
     stage: &mut Stage<'_>,
     world: &World<'_>,
 ) -> Result<(), String> {
+    an_unopened_conversation_with_work_comes_back(stage, world).await?;
     stage.open(&world.pm).await?;
     let request = stage.ready_request("올릴 글을 확인해 주세요").await?;
     ask_to_archive(stage, world, &world.pm, &[POST]).await?;
@@ -1639,6 +1697,8 @@ async fn archiving_a_conversation_can_stop_its_work(
             &format!("the unfinished task must be stopped by the person: {stopped}"),
         )?;
     }
+    let slot = stage.read(|app, _| app.session_slot.clone())?;
+    stage.update(|app, cx| app.navigate_home(&slot, cx))?;
     stage.press("work-archive-open", |app, cx| {
         app.act_on_archive_card(ArchiveAction::OpenArchive, cx);
     })?;
@@ -1668,7 +1728,28 @@ async fn archiving_a_conversation_can_stop_its_work(
     let seen = stage.read(|app, cx| app.global_search_modal.read(cx).directory_count())?;
     listed.map_err(|err| format!("{err}: {seen:?} of {archived}"))?;
     stage.shows(&["봄 모집", "나누지 않은 대화"], &[])?;
-    stage.capture("13-archive")
+    stage.capture("13-archive")?;
+    let at = stage
+        .read(|app, cx| {
+            app.global_search_modal
+                .read(cx)
+                .directory_position(&world.plain)
+        })?
+        .ok_or("the archived conversation is not in the list")?;
+    let project = world.server.project_of(&world.plain);
+    let (viewed, session) = (project.clone(), world.plain.clone());
+    stage.press(&format!("directory-row-{at}"), move |app, cx| {
+        app.show_global_search_modal = false;
+        app.view_archived_session(&viewed, &session, cx);
+    })?;
+    stage
+        .until("the conversation opened from the archive", |app, cx| {
+            app.center_mode == CenterMode::Project
+                && app.active_project_id.as_deref() == Some(project.as_str())
+                && app.active_session_id.as_deref() == Some(world.plain.as_str())
+                && app.thread_pane.read(cx).is_session_archived()
+        })
+        .await
 }
 
 async fn work_of_an_archived_conversation_can_be_controlled(
@@ -1682,11 +1763,6 @@ async fn work_of_an_archived_conversation_can_be_controlled(
     ] {
         provider.rule(order, "이어서", json!([{"hold": hold}]), "이어서 썼어요.");
     }
-    stage.press("directory-close", |app, cx| {
-        app.show_global_search_modal = false;
-        cx.notify();
-    })?;
-    stage.open(&world.plain).await?;
     stage
         .until(
             "the stopped work of the archived conversation",
@@ -1953,7 +2029,7 @@ async fn the_choices_are_still_there_after_a_restart(
     let server = Server {
         base_url: &base_url,
     };
-    for conversation in [&world.pm, &world.plain, &world.helper] {
+    for conversation in [&world.pm, &world.plain, &world.helper, &world.quiet] {
         check(
             !server.session(conversation)["archivedAt"].is_null(),
             "an archived conversation must stay archived",
@@ -2060,6 +2136,7 @@ pub fn run() {
         plain,
         late,
         helper,
+        quiet,
         ..
     } = create_world(&base_url, &provider);
 
@@ -2138,6 +2215,7 @@ pub fn run() {
                     plain,
                     late,
                     helper,
+                    quiet,
                 };
                 let outcome = run_journey(&mut stage, &backend, &world, &journey_in_app).await;
                 journey_in_app.cleanup();

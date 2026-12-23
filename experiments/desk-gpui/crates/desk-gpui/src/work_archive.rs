@@ -52,7 +52,14 @@ pub struct ArchiveQuestion {
     pub step: ArchiveStep,
     pub count: usize,
     pub tasks: Vec<WorkTask>,
+    pub all_read: bool,
     pub stopped: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LeftWork {
+    pub tasks: Vec<WorkTask>,
+    pub all_read: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +88,7 @@ pub struct ArchiveFlow {
     cards: VecDeque<ArchiveCard>,
     reading: Vec<ArchiveTarget>,
     chosen: Vec<AnsweredQuestion>,
+    archive_to_open: Option<String>,
 }
 
 impl ArchiveFlow {
@@ -92,8 +100,23 @@ impl ArchiveFlow {
         self.cards.pop_front()
     }
 
+    pub fn open_archive(&mut self) {
+        if let Some(ArchiveCard::Done { archive_of, .. }) = self.cards.front_mut() {
+            self.archive_to_open = archive_of.take();
+            self.cards.pop_front();
+        }
+    }
+
+    pub fn archive_to_open(&mut self) -> Option<String> {
+        self.archive_to_open.take_if(|_| self.cards.is_empty())
+    }
+
+    pub fn is_reading(&self, target: &ArchiveTarget) -> bool {
+        self.reading.contains(target)
+    }
+
     pub fn start_reading(&mut self, target: &ArchiveTarget) -> bool {
-        let under_way = self.reading.contains(target)
+        let under_way = self.is_reading(target)
             || self
                 .chosen
                 .iter()
@@ -109,7 +132,8 @@ impl ArchiveFlow {
         at.map(|at| self.reading.remove(at)).is_some()
     }
 
-    pub fn found(&mut self, target: ArchiveTarget, tasks: Vec<WorkTask>) -> Option<ArchiveTarget> {
+    pub fn found(&mut self, target: ArchiveTarget, left: LeftWork) -> Option<ArchiveTarget> {
+        let LeftWork { tasks, all_read } = left;
         if self.stop_reading(&target) {
             if tasks.is_empty() {
                 return Some(target);
@@ -119,6 +143,7 @@ impl ArchiveFlow {
                 step: ArchiveStep::Unfinished,
                 count: tasks.len(),
                 tasks,
+                all_read,
                 stopped: 0,
             }));
             return None;
@@ -140,11 +165,16 @@ impl ArchiveFlow {
     pub fn not_stopped(&mut self, id: &str, count: usize) -> Option<ArchiveTarget> {
         let (question, _) = self.take_chosen(id)?;
         let target = question.target.clone();
+        let stopped = if question.all_read {
+            (question.stopped + question.count).saturating_sub(count)
+        } else {
+            0
+        };
         self.cards.push_back(ArchiveCard::Ask(ArchiveQuestion {
             step: ArchiveStep::NotStopped,
             count,
             tasks: Vec::new(),
-            stopped: (question.stopped + question.count).saturating_sub(count),
+            stopped,
             ..question
         }));
         Some(target)
@@ -159,6 +189,7 @@ impl ArchiveFlow {
         };
         let target = question.target.clone();
         self.chosen.push((question, choice));
+        self.archive_to_open = None;
         Some(target)
     }
 
@@ -196,10 +227,13 @@ impl ArchiveQuestion {
 
     pub fn title(&self) -> String {
         let count = self.count;
+        let more = if self.all_read { "" } else { " 이상" };
         match (self.step, self.is_project()) {
-            (ArchiveStep::Unfinished, false) => format!("끝나지 않은 작업이 {count}개 있어요"),
+            (ArchiveStep::Unfinished, false) => {
+                format!("끝나지 않은 작업이 {count}개{more} 있어요")
+            }
             (ArchiveStep::Unfinished, true) => {
-                format!("이 프로젝트에 끝나지 않은 작업이 {count}개 있어요")
+                format!("이 프로젝트에 끝나지 않은 작업이 {count}개{more} 있어요")
             }
             (ArchiveStep::NotStopped, _) => format!("작업 {count}개를 멈추지 못했어요"),
         }
@@ -257,15 +291,21 @@ impl ArchiveQuestion {
     fn finished(self, choice: UnfinishedWork) -> ArchiveCard {
         let count = self.count;
         let is_project = self.is_project();
+        let kept = if self.all_read {
+            format!("작업 {count}개는")
+        } else {
+            "작업은".to_string()
+        };
         let work = match (self.step, choice) {
-            (_, UnfinishedWork::Stop) => {
+            (_, UnfinishedWork::Stop) if self.all_read => {
                 format!("작업 {}개를 모두 멈췄어요.", self.stopped + count)
             }
+            (_, UnfinishedWork::Stop) => "작업을 모두 멈췄어요.".to_string(),
             (ArchiveStep::Unfinished, UnfinishedWork::Keep) if is_project => {
-                format!("작업 {count}개는 멈추지 않았어요.")
+                format!("{kept} 멈추지 않았어요.")
             }
             (ArchiveStep::Unfinished, UnfinishedWork::Keep) => {
-                format!("작업 {count}개는 계속하고 있어요. 확인할 일이 생기면 확인 화면에 나와요.")
+                format!("{kept} 계속하고 있어요. 확인할 일이 생기면 확인 화면에 나와요.")
             }
             (ArchiveStep::NotStopped, UnfinishedWork::Keep) => {
                 format!("확인하지 못한 작업 {count}개는 그대로 뒀어요.")
@@ -465,6 +505,13 @@ mod tests {
         WorkTask::list_from_wire(&tasks)
     }
 
+    fn left(reasons: &[&str]) -> LeftWork {
+        LeftWork {
+            tasks: tasks(reasons),
+            all_read: true,
+        }
+    }
+
     fn conversation() -> ArchiveTarget {
         ArchiveTarget::Conversation {
             project_id: "project".into(),
@@ -499,7 +546,7 @@ mod tests {
 
     fn read(flow: &mut ArchiveFlow, target: ArchiveTarget, reasons: &[&str]) {
         assert!(flow.start_reading(&target));
-        assert_eq!(flow.found(target, tasks(reasons)), None);
+        assert_eq!(flow.found(target, left(reasons)), None);
     }
 
     #[test]
@@ -507,14 +554,14 @@ mod tests {
         let mut flow = ArchiveFlow::default();
         assert!(flow.start_reading(&conversation()));
         assert!(!flow.start_reading(&conversation()), "one read is enough");
-        assert_eq!(flow.found(project(), Vec::new()), None);
-        assert_eq!(flow.found(conversation(), Vec::new()), Some(conversation()));
+        assert_eq!(flow.found(project(), left(&[])), None);
+        assert_eq!(flow.found(conversation(), left(&[])), Some(conversation()));
         assert_eq!(flow.card(), None);
-        assert_eq!(flow.found(conversation(), Vec::new()), None);
+        assert_eq!(flow.found(conversation(), left(&[])), None);
 
         assert!(flow.start_reading(&conversation()));
         assert!(flow.stop_reading(&conversation()));
-        assert_eq!(flow.found(conversation(), tasks(&["result"])), None);
+        assert_eq!(flow.found(conversation(), left(&["result"])), None);
         assert_eq!(flow.card(), None);
     }
 
@@ -597,11 +644,11 @@ mod tests {
                 format!("멈췄는지 확인하지 못한 작업이에요. 나머지 작업 2개는 멈췄어요. {waits}")
             );
             assert_eq!(
-                flow.found(target.clone(), tasks(&["result", "question"])),
+                flow.found(target.clone(), left(&["result", "question"])),
                 None
             );
             assert!(asked(&flow).tasks.is_empty(), "rows must match the count");
-            flow.found(target.clone(), tasks(&["start_unknown"]));
+            flow.found(target.clone(), left(&["start_unknown"]));
             let held = asked(&flow);
             assert_eq!(held.tasks.len(), 1);
             assert!(
@@ -630,6 +677,68 @@ mod tests {
         flow.choose(UnfinishedWork::Keep);
         flow.archived("pm");
         assert_eq!(told(&flow).1, "확인하지 못한 작업 2개는 그대로 뒀어요.");
+    }
+
+    #[test]
+    fn a_list_that_was_not_read_to_the_end_is_not_told_as_the_total() {
+        let partly = |target: ArchiveTarget| {
+            let mut flow = ArchiveFlow::default();
+            assert!(flow.start_reading(&target));
+            let left = LeftWork {
+                tasks: tasks(&["result", "question"]),
+                all_read: false,
+            };
+            assert_eq!(flow.found(target, left), None);
+            flow
+        };
+        let mut flow = partly(project());
+        assert_eq!(
+            asked(&flow).title(),
+            "이 프로젝트에 끝나지 않은 작업이 2개 이상 있어요"
+        );
+        flow.choose(UnfinishedWork::Stop);
+        flow.not_stopped("project", 1);
+        assert_eq!(asked(&flow).title(), "작업 1개를 멈추지 못했어요");
+        assert!(!asked(&flow).text().contains("나머지"));
+        flow.choose(UnfinishedWork::Stop);
+        flow.archived("project");
+        assert_eq!(
+            told(&flow).1,
+            "작업을 모두 멈췄어요. 디스크의 파일은 그대로 남아 있어요."
+        );
+        let mut flow = partly(project());
+        flow.choose(UnfinishedWork::Keep);
+        flow.archived("project");
+        assert!(told(&flow).1.starts_with("작업은 멈추지 않았어요."));
+        let mut flow = partly(conversation());
+        assert_eq!(asked(&flow).title(), "끝나지 않은 작업이 2개 이상 있어요");
+        flow.choose(UnfinishedWork::Keep);
+        flow.archived("pm");
+        assert!(told(&flow).1.starts_with("작업은 계속하고 있어요."));
+    }
+
+    #[test]
+    fn the_archive_opens_after_the_last_card() {
+        let mut flow = ArchiveFlow::default();
+        read(&mut flow, conversation(), &["result"]);
+        flow.open_archive();
+        assert!(matches!(flow.card(), Some(ArchiveCard::Ask(_))));
+        flow.choose(UnfinishedWork::Keep);
+        flow.archived("pm");
+        read(&mut flow, project(), &["result"]);
+        flow.open_archive();
+        assert_eq!(flow.archive_to_open(), None, "a question is still open");
+        flow.close();
+        assert_eq!(flow.archive_to_open().as_deref(), Some("project"));
+        assert_eq!(flow.archive_to_open(), None);
+
+        read(&mut flow, conversation(), &["result"]);
+        flow.choose(UnfinishedWork::Keep);
+        flow.archived("pm");
+        read(&mut flow, project(), &["result"]);
+        flow.open_archive();
+        flow.choose(UnfinishedWork::Keep);
+        assert_eq!(flow.archive_to_open(), None, "a new answer replaces it");
     }
 
     #[test]

@@ -8,7 +8,7 @@ use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::theme::ThemePalette;
 use crate::ui_components::render_modal_scrim;
 use crate::work_archive::{
-    ArchiveFlow, ArchiveHandler, ArchiveTarget, UnfinishedWork, render_archive_card,
+    ArchiveFlow, ArchiveHandler, ArchiveTarget, LeftWork, UnfinishedWork, render_archive_card,
 };
 use crate::work_board::WorkTask;
 
@@ -24,6 +24,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(WorkArchive, SOURCES;
     "not-stopped-count-only", Blocked, count_only, || sv(&["작업 2개를 멈추지 못했어요", "이 작업들은 두고 보관하기"]), None;
     "archived", Typical, archived, || sv(&["대화를 보관했어요.", "작업 2개를 모두 멈췄어요. 바뀐 파일은 남아 있어요.", "보관함 열기", "닫기"]), Some(12);
     "project", Typical, project_unfinished, || sv(&["이 프로젝트에 끝나지 않은 작업이 2개 있어요", "보관한 대화의 작업 · 6분", "작업은 계속하고 프로젝트 제거하기", "모두 멈추고 프로젝트 제거하기", "취소"]), None;
+    "project-partly-read", Typical, project_partly_read, || sv(&["이 프로젝트에 끝나지 않은 작업이 2개 이상 있어요"]), None;
     "project-held", Blocked, project_held, || sv(&["작업 1개를 멈추지 못했어요", "시작됐는지 확인하지 못한 작업이에요. 나머지 작업 1개는 멈췄어요. 그래서 프로젝트를 아직 제거하지 않았어요.", "이 작업은 두고 프로젝트 제거하기", "다시 시도"]), None;
     "project-removed", Typical, project_removed, || sv(&["프로젝트를 목록에서 뺐어요.", "작업 2개를 모두 멈췄어요. 디스크의 파일은 그대로 남아 있어요."]), Some(10);
     "long-text", LongText, long_text, || sv(&[LONG_TITLE]), None;
@@ -74,15 +75,22 @@ fn project() -> ArchiveTarget {
     }
 }
 
-fn asked_about(target: ArchiveTarget, tasks: Vec<WorkTask>) -> ArchiveFlow {
+fn all(tasks: Vec<WorkTask>) -> LeftWork {
+    LeftWork {
+        tasks,
+        all_read: true,
+    }
+}
+
+fn asked_about(target: ArchiveTarget, left: LeftWork) -> ArchiveFlow {
     let mut flow = ArchiveFlow::default();
     flow.start_reading(&target);
-    flow.found(target, tasks);
+    flow.found(target, left);
     flow
 }
 
 fn asked(target: ArchiveTarget, tasks: &[Value]) -> ArchiveFlow {
-    asked_about(target, WorkTask::list_from_wire(tasks))
+    asked_about(target, all(WorkTask::list_from_wire(tasks)))
 }
 
 fn asked_again(
@@ -98,7 +106,7 @@ fn asked_again(
     let mut flow = asked(target.clone(), first);
     flow.choose(UnfinishedWork::Stop);
     flow.not_stopped(&id, count);
-    flow.found(target, WorkTask::list_from_wire(left));
+    flow.found(target, all(WorkTask::list_from_wire(left)));
     flow
 }
 
@@ -147,7 +155,15 @@ fn archived(fx: &mut FixtureCx) -> GalleryView {
 fn project_unfinished(fx: &mut FixtureCx) -> GalleryView {
     let mut tasks = WorkTask::list_from_wire(&two_tasks());
     tasks[1].parent_archived = true;
-    view(fx, asked_about(project(), tasks))
+    view(fx, asked_about(project(), all(tasks)))
+}
+
+fn project_partly_read(fx: &mut FixtureCx) -> GalleryView {
+    let left = LeftWork {
+        tasks: WorkTask::list_from_wire(&two_tasks()),
+        all_read: false,
+    };
+    view(fx, asked_about(project(), left))
 }
 
 fn project_held(fx: &mut FixtureCx) -> GalleryView {
