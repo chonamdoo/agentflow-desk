@@ -51,12 +51,16 @@
 
 T1에서 로그인 폴더는 위치만 확인한다(`#2588`, 2026-12-23 소유자 결정). 내용 읽기, 복사, 옮기기는 계속 금지한다. 로그인 폴더, 로그인 파일이나 그 윗폴더가 링크면 `LoginGuard`(`server-rs/crates/af-desk-server/src/policy_shadow.rs`)가 실제 위치를 찾아 그곳에도 쓰지 못하게 한다. 프로바이더 이름으로 나누지 않고 등록부의 `login_store`에 적힌 경로와 그 프로바이더의 프로필 환경 변수가 가리키는 경로에 모두 같은 규칙을 쓴다.
 
-`agy-no-credential-io`는 `login_store`나 `login_store_names`를 쓰는 함수가 파일을 읽거나 복사하거나 옮기거나 열면 실패한다. 그 함수가 돌려준 경로를 같은 파일의 다른 함수가 열어도 실패한다. 이 규칙은 파일 하나 안에서 이름을 따라가므로 아래 네 가지는 막지 못한다. 리뷰에서 확인한다.
+예외가 하나 있다. 링크가 가리키는 폴더가 홈이나 다른 기본 설정 폴더(`.claude`, `.codex`, `.gemini/antigravity-cli`)의 실제 위치를 품으면 그 폴더 전체는 막지 않는다. 막으면 그 안의 설정 저장과 보통 작업까지 막히기 때문이다. 이때도 링크의 이름으로 쓰는 것과 `login_store`에 적힌 로그인 파일의 실제 위치에 쓰는 것은 막는다. 프로필 환경 변수로 정한 폴더는 파일을 하나씩 따라가지 않으므로 링크의 이름으로만 막는다.
+
+`agy-no-credential-io`는 `login_store`나 `login_store_names`를 쓰는 함수가 파일을 읽거나 복사하거나 옮기거나 열면 실패한다. 그 함수가 경로나 글자(`PathBuf`, `String`, `Vec<String>` 등)를 돌려주고 같은 파일의 다른 함수가 열어도 실패한다. 이 규칙은 파일 하나 안에서 이름을 따라가므로 아래 여섯 가지는 막지 못한다. 리뷰에서 확인한다.
 
 1. 경로를 인자로 받는 다른 함수가 파일을 연다.
 2. 다른 파일의 함수가 돌려준 경로를 연다.
 3. `LoginStoreSpec` 값을 인자로 받아 `home_dirs`나 `files`의 경로를 연다.
 4. 경로를 다른 이름의 필드에 담고, 다른 함수가 그 필드의 경로를 연다.
+5. 함수가 경로를 `impl Iterator`나 `Box<dyn Iterator>`로 돌려주고, 다른 함수가 꺼내서 연다.
+6. 구조 분해하면서 `login_store: spec`처럼 이름을 바꾸고, 바꾼 이름으로 연다.
 
 T2에서 본인 캘린더의 빈 시간 조회(#2005)는 `server-rs/crates/af-desk-server/src/personal_connections/calendar.rs`에만 `https://www.googleapis.com/auth/calendar.freebusy`와 `https://www.googleapis.com/calendar/v3/freeBusy`를 정확히 허용한다. 다른 모듈, agy 함수, 경로·쿼리 추가와 대소문자 변경은 거절한다. 공유 달력 조회, 일정 생성과 초대는 허용하지 않는다.
 

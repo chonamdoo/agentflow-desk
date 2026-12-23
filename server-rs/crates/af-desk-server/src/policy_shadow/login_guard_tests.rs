@@ -645,6 +645,11 @@ fn login_links_that_lead_to_a_shared_folder_or_nowhere_block_nothing_else() {
                 "{}",
                 target.display()
             );
+            let env_link = link.to_str().expect("utf-8 link");
+            for (home, env) in [(Some(home_name), &[][..]), (None, &[(env_link, false)][..])] {
+                let dirs = LoginGuard::for_home_and_env(root, home, env).into_dirs();
+                assert!(!dirs.contains(&"/".to_string()), "{}", target.display());
+            }
             if target_blocked {
                 assert!(blocked_by_every_guard(
                     &target.join("token"),
@@ -654,6 +659,44 @@ fn login_links_that_lead_to_a_shared_folder_or_nowhere_block_nothing_else() {
             }
             fs::remove_file(&link).expect("remove link");
         }
+    });
+}
+
+#[test]
+fn a_login_link_to_a_folder_that_holds_a_settings_folder_blocks_only_the_login_files_there() {
+    with_plain_home(|root| {
+        let home = root.join("home");
+        let home_name = home.to_str().expect("utf-8 home");
+        let shared = root.join("shared");
+        fs::create_dir_all(shared.join("claude")).expect("mkdir shared");
+        for (name, target) in [
+            (".claude", shared.join("claude")),
+            (".synthetic-store", shared.clone()),
+        ] {
+            std::os::unix::fs::symlink(target, home.join(name)).expect("symlink");
+        }
+        for (target, blocked) in [
+            (home.join(".synthetic-store/token"), true),
+            (shared.join("synthetic-store.json"), true),
+            (shared.join("claude/token"), true),
+            (shared.join("notes.md"), false),
+        ] {
+            assert_eq!(
+                blocked_by_every_guard(&target, root, home_name),
+                blocked,
+                "{}",
+                target.display()
+            );
+        }
+        let settings = home.join(".claude");
+        assert!(!is_protected_config_write_target_for_policy(
+            af_protocol::policy::ConfigWriteRoot::Claude,
+            &settings,
+            "settings.json",
+            &settings.join("settings.json"),
+            &root.join("data"),
+            Some(home_name),
+        ));
     });
 }
 
