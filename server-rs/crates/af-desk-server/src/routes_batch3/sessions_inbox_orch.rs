@@ -1717,6 +1717,7 @@ async fn handle_home_project_request(
     let home_message_id = body_str(&body, "homeMessageId").map_or_else(new_uuid, str::to_string);
     let request_id = body_str(&body, "requestId").map_or_else(new_uuid, str::to_string);
     let sha = raw_sha256.clone();
+    let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
     let planned = run_db(ctx.db, move |db| {
         let registry = Registry::aliases(db)?;
         let resolution = match target_project_id {
@@ -1729,7 +1730,9 @@ async fn handle_home_project_request(
                     target_epoch: epoch,
                 })
             }
-            None => resolve_named_target(db, project_name.as_deref().unwrap_or_default())?,
+            None => resolve_named_target(db, project_name.as_deref().unwrap_or_default(), |id| {
+                scope.allows(Some(id), &registry)
+            })?,
         };
         match resolution {
             TargetResolution::Exact(target) => {
@@ -3808,6 +3811,7 @@ pub async fn handle(
     }
 
     if let Some(rest) = path.strip_prefix("/inbox/") {
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
         if (rest == "dismiss" || rest == "restore") && *method == Method::POST {
             let body = match ctx.parse_json() {
                 Ok(v) => v,
@@ -3830,7 +3834,15 @@ pub async fn handle(
                 "open"
             };
             let (ids, skipped_af_ids) = split_af_inbox_ids(ids);
-            let res = run_db(ctx.db, move |db| db.mutate_inbox_items(&ids, target, None)).await;
+            let res = run_db(ctx.db, move |db| {
+                db.mutate_inbox_items_in_projects(
+                    &ids,
+                    target,
+                    None,
+                    scope.allowed_in(db)?.as_deref(),
+                )
+            })
+            .await;
             return Some(match res {
                 Ok(updated) => json_response_opts(
                     StatusCode::OK,
@@ -3880,7 +3892,12 @@ pub async fn handle(
             let id = iid;
             let res = run_db(ctx.db, move |db| {
                 let ids = vec![id.clone()];
-                let count = db.mutate_inbox_items(&ids, status, Some(&body))?;
+                let count = db.mutate_inbox_items_in_projects(
+                    &ids,
+                    status,
+                    Some(&body),
+                    scope.allowed_in(db)?.as_deref(),
+                )?;
                 if count == 0 {
                     return Err(af_desk_db::DbError::NotFound {
                         code: "inbox_item_not_found",
@@ -3899,7 +3916,10 @@ pub async fn handle(
             && *method == Method::POST
         {
             let id = try_decode_uri_component(raw_iid);
-            let res = run_db(ctx.db, move |db| db.retry_inbox_item(&id)).await;
+            let res = run_db(ctx.db, move |db| {
+                db.retry_inbox_item(&id, scope.allowed_in(db)?.as_deref())
+            })
+            .await;
             return Some(match res {
                 Ok(item) => json_response_opts(StatusCode::OK, &item, ctx.csp_host, ctx.skip_csp),
                 Err(err) => db_error_response(err, &b1),
@@ -5140,12 +5160,14 @@ async fn handle_orchestration(
         }
     }
     if sub == "/overview" && *method == Method::GET {
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let actor = ctx.actor.to_owned();
         let res = run_db(ctx.db, move |db| {
             let (orch, mut pms) = db.role_session_refs()?;
             let registry = Registry::aliases(db)?;
             registry.public_keys(&mut pms);
-            let mut notices = db.list_notices(None)?;
+            let mut notices =
+                db.list_notices(None, scope.allowed_ids(None, &registry).as_deref())?;
             let mut conflicts = if conflicts::owner(&actor).is_ok() {
                 db.list_session_conflicts(None, &actor, "open")?
             } else {
@@ -5154,6 +5176,9 @@ async fn handle_orchestration(
             registry.public_rows(&mut notices);
             for row in &mut conflicts {
                 conflicts::public_record(&registry, row);
+            }
+            if scope.is_restricted() {
+                pms.retain(|pid, _| scope.allows(Some(pid), &registry));
             }
             Ok(json!({
                 "orchestrator": orch,
@@ -5169,9 +5194,14 @@ async fn handle_orchestration(
         });
     }
     if sub == "/roles" && *method == Method::GET {
-        let res = run_db(ctx.db, |db| {
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let res = run_db(ctx.db, move |db| {
             let (orch, mut pms) = db.role_session_refs()?;
-            Registry::aliases(db)?.public_keys(&mut pms);
+            let registry = Registry::aliases(db)?;
+            registry.public_keys(&mut pms);
+            if scope.is_restricted() {
+                pms.retain(|pid, _| scope.allows(Some(pid), &registry));
+            }
             Ok(json!({ "orchestrator": orch, "pms": pms }))
         })
         .await;
@@ -5181,14 +5211,19 @@ async fn handle_orchestration(
         });
     }
     if sub == "/notices" && *method == Method::GET {
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let q = parse_query_map(ctx.raw_query);
-        let mut pid = q.get("projectId").cloned();
+        let pid = q.get("projectId").cloned();
         let res = run_db(ctx.db, move |db| {
             let registry = Registry::aliases(db)?;
-            if let Some(id) = &mut pid {
-                registry.storage_id(id);
-            }
-            let mut notices = db.list_notices(pid.as_deref())?;
+            let db_pid = pid.clone().map(|mut id| {
+                registry.storage_id(&mut id);
+                id
+            });
+            let mut notices = db.list_notices(
+                db_pid.as_deref(),
+                scope.allowed_ids(None, &registry).as_deref(),
+            )?;
             registry.public_rows(&mut notices);
             Ok(notices)
         })

@@ -54,8 +54,14 @@ async fn handle_list_all_approvals(ctx: &Batch3Context<'_>) -> Response<Full<Byt
     let q = parse_query_map(ctx.raw_query);
     let bot_filter = q.get("botId").filter(|s| !s.is_empty()).cloned();
     let status_filter = q.get("status").filter(|s| !s.is_empty()).cloned();
+    let scope = crate::mobile_project_guard::request_read_scope(ctx);
     let res = run_db(ctx.db, move |db| {
-        db.list_bot_approval_cards(bot_filter.as_deref(), status_filter.as_deref(), true)
+        db.list_bot_approval_cards(
+            bot_filter.as_deref(),
+            status_filter.as_deref(),
+            true,
+            scope.allowed_in(db)?.as_deref(),
+        )
     })
     .await;
     match res {
@@ -79,7 +85,7 @@ async fn handle_bot_scoped_list(bot_id: String, ctx: &Batch3Context<'_>) -> Resp
     let status_filter = q.get("status").filter(|s| !s.is_empty()).cloned();
     let bid = bot_id.clone();
     let res = run_db(ctx.db, move |db| {
-        db.list_bot_approval_cards(Some(&bid), status_filter.as_deref(), false)
+        db.list_bot_approval_cards(Some(&bid), status_filter.as_deref(), false, None)
     })
     .await;
     match res {

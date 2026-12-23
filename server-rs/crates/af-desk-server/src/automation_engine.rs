@@ -25,7 +25,12 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, watch};
 use url::Url;
 
+use crate::approved_recall::RecallProjectScope;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::features::read_api::registry::Registry;
+use crate::mobile_project_scope::{
+    automation_run_in_scope, default_project_in_scope, retain_automations,
+};
 use crate::power_gate::PowerGate;
 use crate::qa_browser::policy::decode_base64;
 use crate::routes_batch3::Batch3State;
@@ -814,7 +819,9 @@ pub(crate) fn build_automation_list_items(
     data_dir: Option<&Path>,
     list: &[AutomationRecord],
     scope_project_id: Option<&str>,
+    scope: &RecallProjectScope,
 ) -> Result<Vec<Value>, DbError> {
+    let aliases = Registry::aliases(db)?;
     let runs = db.list_scheduled_runs(200)?;
     let mut latest: BTreeMap<String, &AutomationRunRecord> = BTreeMap::new();
     for r in &runs {
@@ -823,9 +830,17 @@ pub(crate) fn build_automation_list_items(
         {
             continue;
         }
-        latest.entry(r.automation_id.clone()).or_insert(r);
+        if latest.contains_key(&r.automation_id)
+            || !automation_run_in_scope(db, &aliases, scope, &r.id)?
+        {
+            continue;
+        }
+        latest.insert(r.automation_id.clone(), r);
     }
-    let context = AutomationListContext::load(db, data_dir)?;
+    let mut context = AutomationListContext::load(db, data_dir)?;
+    context
+        .active_project_ids
+        .retain(|id| scope.allows(Some(id), &aliases));
     let mut items = Vec::with_capacity(list.len());
     for auto in list {
         items.push(context.list_item(auto, latest.get(&auto.id).copied(), scope_project_id));
@@ -836,9 +851,10 @@ pub(crate) fn build_automation_list_items(
 pub fn build_automation_list_response(
     db: &DeskDb,
     data_dir: Option<&Path>,
+    list: &[AutomationRecord],
+    scope: &RecallProjectScope,
 ) -> Result<(usize, Vec<Value>), DbError> {
-    let list = db.list_automations()?;
-    let items = build_automation_list_items(db, data_dir, &list, None)?;
+    let items = build_automation_list_items(db, data_dir, list, None, scope)?;
     let active = items
         .iter()
         .filter(|item| {
@@ -3545,9 +3561,46 @@ pub async fn dispatch_automation_event(
     project_id: Option<&str>,
     payload: &Value,
 ) -> Vec<AutomationRunRecord> {
-    dispatch_automation_event_with_outcome(runtime, event_type, project_id, payload)
+    let scope = RecallProjectScope::Unrestricted;
+    dispatch_automation_event_with_outcome(runtime, event_type, project_id, payload, &scope)
         .await
         .0
+}
+
+pub(crate) fn runs_in_every_project(target: &Value) -> bool {
+    target_project_id(target).is_none() && !is_bot_targeted_automation(target)
+}
+
+pub(crate) fn automation_run_project(
+    db: &DeskDb,
+    scope: &RecallProjectScope,
+    automation_id: &str,
+    requested: Option<String>,
+) -> Result<Option<String>, DbError> {
+    if !scope.is_restricted() || requested.as_deref().is_some_and(|id| !id.is_empty()) {
+        return Ok(requested);
+    }
+    if !runs_in_every_project(&db.get_automation(automation_id)?.target) {
+        return Ok(None);
+    }
+    default_project_in_scope(db, &Registry::aliases(db)?, scope).map(Some)
+}
+
+fn event_automations(
+    db: &DeskDb,
+    scope: &RecallProjectScope,
+) -> Result<(Vec<AutomationRecord>, Option<String>), DbError> {
+    let mut automations = db.list_automations()?;
+    if !scope.is_restricted() {
+        return Ok((automations, None));
+    }
+    let aliases = Registry::aliases(db)?;
+    retain_automations(db, &aliases, scope, &mut automations)?;
+    let default_project = default_project_in_scope(db, &aliases, scope).ok();
+    if default_project.is_none() {
+        automations.retain(|automation| !runs_in_every_project(&automation.target));
+    }
+    Ok((automations, default_project))
 }
 
 pub(crate) async fn dispatch_automation_event_with_outcome(
@@ -3555,11 +3608,14 @@ pub(crate) async fn dispatch_automation_event_with_outcome(
     event_type: &str,
     project_id: Option<&str>,
     payload: &Value,
+    scope: &RecallProjectScope,
 ) -> (Vec<AutomationRunRecord>, bool) {
     if is_internal_lifecycle_event(event_type) {
         return (Vec::new(), false);
     }
-    let Ok(automations) = run_db_err(&runtime.db, DeskDb::list_automations).await else {
+    let event_scope = scope.clone();
+    let listed = run_db_err(&runtime.db, move |db| event_automations(db, &event_scope)).await;
+    let Ok((automations, default_project)) = listed else {
         return (Vec::new(), true);
     };
     let safe_payload = sanitize_automation_event_payload(event_type, payload);
@@ -3581,7 +3637,13 @@ pub(crate) async fn dispatch_automation_event_with_outcome(
         {
             continue;
         }
-        let explicit_or_target = project_id.or(target_pid).map(ToString::to_string);
+        let default_pid = default_project
+            .as_deref()
+            .filter(|_| runs_in_every_project(&auto.target));
+        let explicit_or_target = project_id
+            .or(target_pid)
+            .or(default_pid)
+            .map(ToString::to_string);
         let auto_c = auto.clone();
         let ev_data_dir = runtime.data_dir.clone();
         let ev_host_mode = runtime.state.current_host_mode();
