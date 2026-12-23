@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use std::fs;
 use std::time::Duration;
 
@@ -12,12 +10,10 @@ use af_desk_server::providers::SupportedProvider;
 use http::{Method, StatusCode};
 use serde_json::json;
 
-mod common;
-#[path = "common/waiting_messages.rs"]
-mod waiting_messages;
-
-use common::sandbox_env::SandboxHarness;
-use waiting_messages::{answer, answers_when_idle, calls, install, send, snapshot, start_held};
+use crate::common::sandbox_env::SandboxHarness;
+use crate::common::waiting_messages::{
+    answer, answers_when_idle, calls, install, send, snapshot, start_held,
+};
 
 #[tokio::test]
 async fn every_provider_sends_the_waiting_messages_after_a_manual_compaction() {

@@ -6,8 +6,8 @@ use af_desk_server::providers::SupportedProvider;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 
-use crate::common::fake_provider::write_executable;
-use crate::common::sandbox_env::SandboxHarness;
+use super::fake_provider::write_executable;
+use super::sandbox_env::SandboxHarness;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(30);
