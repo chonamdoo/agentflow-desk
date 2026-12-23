@@ -24838,6 +24838,8 @@ pub fn run() -> Result<()> {
                 }
             })
             .detach();
+            #[cfg(all(unix, feature = "test-support"))]
+            scenarios::keep_work_on_close_real_server_journey::follow_commands(cx);
 
             let bounds = Bounds::centered(
                 None,
