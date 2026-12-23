@@ -74,7 +74,7 @@ for (const { width, height } of [
       await expect(known.getByText("busy-shop")).toBeVisible();
       await expect(future.getByText(FUTURE_TITLE)).toBeVisible();
       await expect(future.getByText("Details of future-1")).toBeVisible();
-      await expect(page.getByText("Other notices · 1")).toBeVisible();
+      await expect(page.getByText(/^(기타 알림|Other notices) · 1$/)).toBeVisible();
       await expect(page.getByText("future_kind")).toHaveCount(0);
       await page.screenshot({ path: info.outputPath(`inbox-${width}.png`), fullPage: true });
 
@@ -82,16 +82,18 @@ for (const { width, height } of [
       await post("/inbox/restore", { ids: ["future-2"] });
       const live = page.locator("#inbox-item-future-2");
       await expect(live.getByText("Arrived while the page was open")).toBeVisible();
-      await expect(page.getByText("Other notices · 2")).toBeVisible();
+      await expect(page.getByText(/^(기타 알림|Other notices) · 2$/)).toBeVisible();
       await expect(known).toBeVisible();
 
       await future.getByRole("button", { name: "Dismiss", exact: true }).click();
-      await expect(page.getByText("Other notices · 1")).toBeVisible();
+      await expect(page.getByText(/^(기타 알림|Other notices) · 1$/)).toBeVisible();
       const listed = await page.request.get(`${server.url}/api/inbox/future-1`, { headers });
       expect(await listed.json()).toMatchObject({ id: "future-1", status: "dismissed" });
 
       await page.goto(`${server.url}/projects/${project.id}`);
-      await expect(page.getByText("Fix the cart").first()).toBeVisible();
+      await expect(page.getByRole("heading", { name: "busy-shop" }).first()).toBeVisible();
+      if (width < 768) await page.getByRole("button", { name: /^(메뉴 열기|Open menu)$/ }).click();
+      await expect(page.getByRole("link", { name: "Fix the cart" })).toBeVisible();
     } finally {
       await server.stop();
     }
