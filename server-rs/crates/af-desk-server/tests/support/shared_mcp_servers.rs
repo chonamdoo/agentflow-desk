@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use af_desk_server::agent_instructions::discover_loaded_session_config_with_context;
+use af_desk_server::agent_instructions::{
+    compute_unified_diff, discover_loaded_session_config_with_context,
+};
 use af_desk_server::providers::SupportedProvider;
 use af_desk_server::server::{RunningServer, spawn_server};
 use http::{Method, StatusCode};
@@ -380,5 +382,46 @@ async fn project_servers_leave_the_shared_ones_alone() {
     );
     desk.ask(Method::DELETE, &path, None).await;
     assert_eq!(desk.stored(), before);
+    desk.stop().await;
+}
+
+#[tokio::test]
+async fn the_diff_of_a_removal_by_name_shows_what_the_removal_does() {
+    let desk = Desk::start("shared-by-name").await;
+    desk.share_three();
+    let shown = desk.diff(json!({ "name": "alpha" })).await;
+    let before = fs::read_to_string(desk.data.join("agent-config-mcp.json")).expect("before");
+    desk.ask(Method::DELETE, "/api/agent-config/mcp?name=alpha", None)
+        .await;
+    let after = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&desk.stored()).expect("encode")
+    );
+    assert_eq!(
+        shown["diff"],
+        compute_unified_diff(&before, &after, "agent-config-mcp.json")
+    );
+    desk.stop().await;
+}
+
+#[tokio::test]
+async fn the_bot_preview_shows_equal_copies_once_and_different_ones_apart() {
+    let desk = Desk::start("shared-preview").await;
+    let [first, second, others @ ..] = provider_ids();
+    let copies = others
+        .into_iter()
+        .chain([second])
+        .map(|provider| entry(provider, "alpha", shared_spec("alpha")));
+    desk.write(&json!({
+        "servers": {},
+        "entries": [entry(first, "alpha", new_spec())]
+            .into_iter()
+            .chain(copies)
+            .collect::<Vec<_>>()
+    }));
+    assert_eq!(
+        desk.previewed().await,
+        [row("alpha", "stdio"), row("alpha", "streamable-http")]
+    );
     desk.stop().await;
 }
