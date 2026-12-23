@@ -28,7 +28,9 @@ use tokio::task::JoinSet;
 use crate::agy_routing::{RoutingCall, RoutingToolset};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::power_gate::{BeforeDeliveryGate, PowerGateDeferReason};
-use crate::project_materials::{TurnRecipient, prompt_with_material, recheck_material};
+use crate::project_materials::{
+    TurnRecipient, prompt_with_material, recheck_material, withdraw_unused_start,
+};
 use crate::providers::claude::ingest_claude_value;
 use crate::providers::drivers::{
     JsonStreamIngestor, ProviderCli, StreamTerminal, StreamingUsageTracker, TurnHandles,
@@ -3889,6 +3891,7 @@ impl BotCliTurn {
             ));
         }
         let (thread_id, turn_id) = (pass.thread_id, pass.turn_id);
+        let material_started_before = cancel_ctx.material.is_some_and(MaterialDelivery::started);
         let roster = subagent_roster.filter(|slots| !slots.is_empty());
         let memory = if resume_requested || pass.pass_context == BotTurnContext::Subagent {
             None
@@ -4475,6 +4478,15 @@ impl BotCliTurn {
         }
         if let Ok(mut guard) = self.pending_usage.lock() {
             *guard = None;
+        }
+        if !matches!(pass_outcome, BotPassOutcome::Finished(Ok(_))) {
+            withdraw_unused_start(
+                &cancel_ctx.runtime.db,
+                cancel_ctx.material,
+                material_started_before,
+                &evidence_sink,
+            )
+            .await;
         }
         match pass_outcome {
             BotPassOutcome::Cancelled => {
@@ -7958,6 +7970,15 @@ async fn run_direct_api_turn(
             && let Some(reason) = revalidate_before_delivery(gate, cancel.as_deref_mut()).await?
         {
             return Ok(BotPassesOutcome::Deferred(reason));
+        }
+        if call_index == 0 {
+            recheck_material(
+                &runtime.db,
+                &runtime.data_dir,
+                turn.material.as_ref(),
+                TurnRecipient::Bot(turn.bot_id()),
+            )
+            .await?;
         }
         let call_ctx = DirectApiCallContext {
             bot_id: turn.bot_id().to_owned(),

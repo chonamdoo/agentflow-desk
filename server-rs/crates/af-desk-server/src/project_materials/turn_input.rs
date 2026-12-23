@@ -11,6 +11,7 @@ use super::{
 };
 use crate::chat_attachments::{encode_base64, validate_chat_attachments};
 use crate::conversation_recall::{escape_xml_attr, escape_xml_text, prepend_one_shot_quote_block};
+use crate::providers::TurnExecutionEvidenceSink;
 use crate::routes_batch1::run_db;
 use crate::session_runner::CliTurnError;
 
@@ -125,14 +126,33 @@ impl TurnMaterial {
         .await
     }
 
-    pub(crate) async fn withdraw_start(&self, db: &Arc<DeskDb>) {
-        if self.started_before {
-            return;
-        }
-        let delivery = self.delivery.clone();
-        if let Err(err) = run_db(db, move |d| d.set_material_started(&delivery, false)).await {
-            eprintln!("material start was not withdrawn: {err}");
-        }
+    pub(crate) async fn withdraw_unused_start(
+        &self,
+        db: &Arc<DeskDb>,
+        evidence: &TurnExecutionEvidenceSink,
+    ) {
+        withdraw_unused_start(db, Some(&self.delivery), self.started_before, evidence).await;
+    }
+}
+
+pub(crate) async fn withdraw_unused_start(
+    db: &Arc<DeskDb>,
+    delivery: Option<&MaterialDelivery>,
+    started_before: bool,
+    evidence: &TurnExecutionEvidenceSink,
+) {
+    let Some(delivery) = delivery.filter(|_| !started_before) else {
+        return;
+    };
+    let unused = evidence
+        .lock()
+        .is_ok_and(|observed| observed.produced_nothing());
+    if !unused {
+        return;
+    }
+    let delivery = delivery.clone();
+    if let Err(err) = run_db(db, move |d| d.set_material_started(&delivery, false)).await {
+        eprintln!("material start was not withdrawn: {err}");
     }
 }
 
@@ -359,6 +379,7 @@ fn material_zone(attributes: &str, body: &str) -> String {
 mod tests {
     use super::*;
     use crate::project_materials::MaterialKind;
+    use crate::providers::TurnExecutionEvidence;
 
     fn snapshot(rel_path: &str, content: Option<&str>, truncated: bool) -> ReadMaterialSnapshot {
         ReadMaterialSnapshot {
@@ -472,6 +493,14 @@ mod tests {
         }
     }
 
+    fn evidence(tool_use_count: u64, output_text_bytes: u64) -> TurnExecutionEvidenceSink {
+        Arc::new(std::sync::Mutex::new(TurnExecutionEvidence {
+            tool_use_count,
+            output_text_bytes,
+            ..TurnExecutionEvidence::default()
+        }))
+    }
+
     fn assert_changed_block(block: &str, sha256: &str) {
         assert!(block.contains("path=\"draft.md\""), "{block}");
         assert!(block.contains(sha256), "{block}");
@@ -513,7 +542,9 @@ mod tests {
         desk.recheck(&first).await.expect("same turn continues");
         let later = desk.load().await.expect("later attempt");
         assert_changed_block(later.block(), &desk.material.sha256);
-        later.withdraw_start(&desk.db).await;
+        later.withdraw_unused_start(&desk.db, &evidence(0, 0)).await;
+        first.withdraw_unused_start(&desk.db, &evidence(1, 0)).await;
+        first.withdraw_unused_start(&desk.db, &evidence(0, 1)).await;
         assert_changed_block(
             desk.load().await.expect("start is kept").block(),
             &desk.material.sha256,
@@ -523,7 +554,7 @@ mod tests {
             desk.load().await.expect("removed file").block(),
             &desk.material.sha256,
         );
-        first.withdraw_start(&desk.db).await;
+        first.withdraw_unused_start(&desk.db, &evidence(0, 0)).await;
         assert_eq!(desk.load_error().await, "material_unavailable");
         desk.write("second body\n");
         assert_eq!(desk.load_error().await, "material_version_mismatch");
@@ -559,6 +590,15 @@ mod tests {
             .expect("first delivery");
         desk.write("second body\n");
         assert_changed_block(&prompt().await.expect("next pass"), &desk.material.sha256);
+        for (started_before, observed) in [(true, evidence(0, 0)), (false, evidence(1, 0))] {
+            withdraw_unused_start(&desk.db, Some(&delivery), started_before, &observed).await;
+            assert_changed_block(&prompt().await.expect("still sent"), &desk.material.sha256);
+        }
+        withdraw_unused_start(&desk.db, Some(&delivery), false, &evidence(0, 0)).await;
+        assert_eq!(
+            prompt().await.expect_err("never used").code,
+            "material_version_mismatch"
+        );
     }
 
     #[tokio::test]

@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::room_summary::load_queue_launch_record;
 use crate::rooms::{load_room_meta, set_room_meta_tx};
 use crate::write::{set_policy_flag_on_tx, with_write_tx};
 use crate::{DbError, DeskDb};
@@ -146,6 +147,18 @@ pub(crate) fn move_room_material_tx(
     Ok(())
 }
 
+pub(crate) fn room_request_owner(
+    conn: &Connection,
+    room_id: &str,
+    queue_or_message_id: &str,
+) -> Result<String, DbError> {
+    Ok(
+        load_queue_launch_record(conn, room_id, queue_or_message_id)?
+            .and_then(|launch| launch.message_id)
+            .unwrap_or_else(|| queue_or_message_id.to_string()),
+    )
+}
+
 fn request_message(
     conn: &Connection,
     session_id: &str,
@@ -170,6 +183,11 @@ fn request_message(
          JOIN turns t ON t.session_id = i.session_id AND t.id = ?2 \
          WHERE i.session_id = ?1 AND i.kind = 'user_message' \
            AND t.kind = 'resume_recovery' AND i.created_at <= t.started_at \
+           AND (TRIM(COALESCE(json_extract(i.data, '$.input.text'), \
+                              json_extract(i.data, '$.text'), \
+                              json_extract(i.data, '$.content'), '')) <> '' \
+             OR json_array_length(i.data, '$.input.attachments') > 0 \
+             OR json_array_length(i.data, '$.attachments') > 0) \
          ORDER BY i.position DESC LIMIT 1",
     )?)
 }
@@ -206,8 +224,9 @@ impl DeskDb {
         message_id: &str,
     ) -> Result<Option<MaterialDelivery>, DbError> {
         self.with_conn(|conn| {
+            let message_id = room_request_owner(conn, room_id, message_id)?;
             Ok(
-                load_room_material(conn, room_id, message_id)?.map(|stored| {
+                load_room_material(conn, room_id, &message_id)?.map(|stored| {
                     let owner = MaterialOwner::RoomMessage {
                         room_id: room_id.to_string(),
                         message_id: message_id.to_string(),
@@ -247,15 +266,18 @@ impl DeskDb {
                 MaterialOwner::RoomMessage {
                     room_id,
                     message_id,
-                } => match load_room_material(tx, room_id, message_id)? {
-                    Some(stored) => write_room_material_tx(
-                        tx,
-                        room_id,
-                        message_id,
-                        &RoomMaterial { started, ..stored },
-                    ),
-                    None => Ok(()),
-                },
+                } => {
+                    let message_id = room_request_owner(tx, room_id, message_id)?;
+                    match load_room_material(tx, room_id, &message_id)? {
+                        Some(stored) => write_room_material_tx(
+                            tx,
+                            room_id,
+                            &message_id,
+                            &RoomMaterial { started, ..stored },
+                        ),
+                        None => Ok(()),
+                    }
+                }
             })
         })?;
         delivery.started.store(started, Ordering::SeqCst);
@@ -369,6 +391,98 @@ mod tests {
         let recovery = recover(&db, &sid);
         let found = db.turn_material(&sid, &recovery).expect("load");
         assert_eq!(found.expect("stored").material.id, "m-new");
+    }
+
+    #[test]
+    fn a_recovery_never_picks_the_material_of_a_deleted_message() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let sid = session(&db);
+        let material =
+            |id: &str| json!({ "id": id, "projectId": "p-1", "sha256": "ab", "kind": "document" });
+        let running = send(
+            &db,
+            &sid,
+            &json!({ "text": "먼저", "materialRef": material("m-kept") }),
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE turns SET status = 'running' WHERE id = ?1",
+                [&running],
+            )?;
+            Ok(())
+        })
+        .expect("start turn");
+        let queued = send(
+            &db,
+            &sid,
+            &json!({ "text": "지울 요청", "materialRef": material("m-deleted") }),
+        );
+        db.change_queued_owner_turn(&sid, &queued, None)
+            .expect("delete queued");
+        assert!(db.turn_material(&sid, &queued).expect("deleted").is_none());
+        let recovery = recover(&db, &sid);
+        let found = db.turn_material(&sid, &recovery).expect("load");
+        assert_eq!(found.expect("stored").material.id, "m-kept");
+    }
+
+    #[test]
+    fn a_started_room_request_is_found_by_its_queue_id() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        crate::test_support::seed_room_bots(&db, &["bot-a"]);
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": "room", "name": "Room", "mode": "standup", "memberBotIds": ["bot-a"]
+        }))
+        .expect("room");
+        let queued = db
+            .enqueue_p4_room_queue(
+                "room",
+                &json!({ "content": "요약해줘", "replyTarget": { "mode": "bot", "botId": "bot-a" } }),
+            )
+            .expect("enqueue");
+        let queue_id = queued["queueItem"]["queueId"].as_str().expect("queue id");
+        let material = MaterialRef {
+            id: "m-1".to_string(),
+            project_id: "p-1".to_string(),
+            sha256: "ab".to_string(),
+            kind: "document".to_string(),
+        };
+        db.with_conn(|conn| {
+            save_room_material_tx(conn, "room", queue_id, &material)?;
+            set_room_meta_tx(
+                conn,
+                "room",
+                &format!("attachments:{queue_id}"),
+                Some("[\"file-1\"]"),
+            )
+        })
+        .expect("queued files");
+        let (_, claim) = db
+            .pop_next_p4_room_queued_item_and_open_turn("room")
+            .expect("pop")
+            .expect("claim");
+        db.with_room_bot_launch(
+            "room",
+            claim["room"]["activeChainId"].as_str(),
+            "bot-a",
+            |_| true,
+            |_| Ok(()),
+        )
+        .expect("launch")
+        .expect("launched");
+        let load = || {
+            db.room_message_material("room", queue_id)
+                .expect("load")
+                .expect("material")
+        };
+        let delivery = load();
+        assert_eq!(delivery.material, material);
+        db.set_material_started(&delivery, true).expect("start");
+        assert!(load().started());
+        assert_eq!(
+            db.room_message_attachment_ids("room", queue_id)
+                .expect("files"),
+            ["file-1"]
+        );
     }
 
     #[test]

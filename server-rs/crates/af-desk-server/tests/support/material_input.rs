@@ -30,7 +30,13 @@ hold() {
   i=0
   while [ -f "$root/hold" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i + 1)); done
   if [ -f "$root/edit-and-crash" ]; then
+    printf '%s\n' "$1"
     printf '# edited by the model\n' > "$(cat "$root/edit-and-crash")"
+    exit 1
+  fi
+  if [ -f "$root/fail-unanswered" ]; then
+    printf '# edited by someone else\n' > "$(cat "$root/fail-unanswered")"
+    echo '503 Service Unavailable: overloaded' >&2
     exit 1
   fi
 }
@@ -44,7 +50,7 @@ if [ "${1:-}" = "acp" ]; then
         printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-mat-1","modes":{"availableModes":[{"id":"code","name":"Code"},{"id":"plan","name":"Plan"}]},"configOptions":[{"id":"mode","type":"select","options":[{"value":"code"},{"value":"plan"}]}]}}\n' "$id" ;;
       *'"method":"session/prompt"'*)
         record_line "$line"
-        hold
+        hold '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-mat-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"editing"}}}}'
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-mat-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}\n'
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
       *'"method":"session/close"'*)
@@ -64,7 +70,10 @@ case " $* " in
       esac
     done ;;
 esac
-hold
+case " $* " in
+  *" exec "*) hold '{"type":"item.completed","item":{"id":"m0","type":"agent_message","text":"editing"}}' ;;
+  *) hold '{"type":"assistant","message":{"content":[{"type":"text","text":"editing"}]}}' ;;
+esac
 case " $* " in
   *" exec "*)
     printf '%s\n' '{"type":"thread.started","thread_id":"th-mat-1"}'
@@ -328,6 +337,28 @@ impl Bed {
         }
     }
 
+    async fn wait_for_failed_turns(&self, session: &str, count: usize) -> Value {
+        let path = format!("/api/sessions/{session}/snapshot");
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let page = self.get(&path).await;
+            let failed = page["turns"]
+                .as_array()
+                .expect("turns")
+                .iter()
+                .filter(|turn| turn["status"] == "failed")
+                .count();
+            if failed >= count && self.harness.server.active_turn_count() == 0 {
+                return page;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {count} failed turns: {page}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
     async fn wait_for_idle_room(&self, room_id: &str) {
         let path = format!("/api/bots/rooms/{room_id}");
         let deadline = tokio::time::Instant::now() + WAIT;
@@ -568,8 +599,25 @@ async fn queued_room_message_keeps_its_material_and_stops_when_it_changed() {
             let room = bed
                 .wait_for_page("/api/bots/rooms/queue", "자료가 바뀌어 보내지 않았어요")
                 .await;
-            assert!(room.to_string().contains(&waiting), "{room}");
+            let kept = room["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .filter(|message| {
+                    message["originClass"] == "owner" && message["content"] == waiting.as_str()
+                })
+                .count();
+            assert_eq!(kept, 1, "{room}");
+            assert_eq!(room["queuedMessages"], json!([]), "{room}");
             assert!(bed.received_with("material-body-q1").is_empty());
+            bed.wait_for_idle_room("queue").await;
+            let next = "막히지 않고 이어서 답해줘.";
+            bed.post(
+                messages,
+                json!({ "content": next, "replyTarget": { "mode": "bot", "botId": "bot-b" } }),
+            )
+            .await;
+            bed.only_call_with(next).await;
         } else {
             let call = bed.only_call_with(&waiting).await;
             assert_material_once(
@@ -582,6 +630,110 @@ async fn queued_room_message_keeps_its_material_and_stops_when_it_changed() {
         }
         bed.wait_for_idle_room("queue").await;
     }
+    bed.finish().await;
+}
+
+#[tokio::test]
+async fn a_resumed_room_request_gives_its_material_to_both_passes() {
+    let bed = Bed::start("mat-room-resume", None).await;
+    let provider = SupportedProvider::ALL[0];
+    let project = bed.project("proj-resume", "Resume Project").await;
+    let draft = draft_text("resume");
+    project.write(REL_PATH, draft.as_bytes());
+    bed.bot("bot-a", "general", provider, &project).await;
+    bed.bot("bot-b", "general", provider, &project).await;
+    bed.room("resume", &["bot-a", "bot-b"]).await;
+    let path = "/api/bots/rooms/resume";
+    let messages = format!("{path}/messages");
+    bed.hold();
+    let first = "먼저 답해줘.";
+    bed.post(
+        &messages,
+        json!({ "content": first, "replyTarget": { "mode": "bot", "botId": "bot-a" } }),
+    )
+    .await;
+    bed.wait_for(first, |bed| !bed.received_with(first).is_empty())
+        .await;
+    let waiting = "깊이 살펴보고 요약해줘.";
+    let queued = bed
+        .post(
+            &messages,
+            json!({
+                "content": waiting,
+                "clientMessageId": "resume-1",
+                "sendMode": "queue",
+                "deepDrill": true,
+                "replyTarget": { "mode": "bot", "botId": "bot-b" },
+                "materialRef": material_ref(&project, REL_PATH, draft.as_bytes(), "document")
+            }),
+        )
+        .await;
+    let queue_id = queued["queueItem"]["queueId"].as_str().expect("queue id");
+    let request_id = queued["queueItem"]["requestId"]
+        .as_str()
+        .expect("request id");
+    bed.post(
+        "/api/rooms/resume/halt",
+        json!({ "reason": "pause_for_resume" }),
+    )
+    .await;
+    bed.release();
+    bed.wait_for_idle_room("resume").await;
+    let db = bed.harness.open_db();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE p4_rooms SET state = 'IDLE', turn_owner = NULL WHERE room_id = 'resume'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("idle room");
+    let (_, claim) = db
+        .pop_next_p4_room_queued_item_and_open_turn("resume")
+        .expect("pop")
+        .expect("claim");
+    let chain = claim["room"]["activeChainId"].as_str().expect("chain");
+    db.begin_room_bot_launch("resume", Some(chain), "bot-b", |_| true)
+        .expect("begin launch");
+    assert!(
+        db.recover_p4_room_to_idle_on_commit_failure("resume", Some(chain), "commit_failed")
+            .expect("recover room")
+    );
+    assert!(
+        db.abort_unstarted_room_queue_launch("resume", queue_id, request_id)
+            .expect("abort launch")
+    );
+    let scope = bed.get(path).await["roomSendScope"].clone();
+    let mut query = json!({ "clientMessageId": "resume-1", "roomSendScope": scope });
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let status = loop {
+        let status = bed
+            .post(&format!("{path}/delivery-status"), query.clone())
+            .await;
+        if status["status"] == "resumable" {
+            break status;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{status}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    query["resumeToken"] = status["resumeToken"].clone();
+    bed.post(&format!("{path}/resume-delivery"), query).await;
+    bed.wait_for("both passes", |bed| bed.received().len() >= 3)
+        .await;
+    bed.wait_for_idle_room("resume").await;
+    let sha256 = sha256_hex(draft.as_bytes());
+    let calls: Vec<Received> = bed
+        .received()
+        .into_iter()
+        .filter(|call| !call.text.contains(first) || call.text.contains(&sha256))
+        .collect();
+    assert_eq!(calls.len(), 2);
+    for call in &calls {
+        for needle in ["material-body-resume", &sha256, "content=\"full\""] {
+            assert_eq!(call.text.matches(needle).count(), 1, "{}", call.text);
+        }
+    }
+    drop(db);
     bed.finish().await;
 }
 
@@ -933,6 +1085,48 @@ async fn recovery_continues_when_the_model_changed_the_material_itself() {
             !page.contains("material_version_mismatch"),
             "{name}: {page}"
         );
+    }
+    bed.finish().await;
+}
+
+#[tokio::test]
+async fn an_unanswered_attempt_is_not_repeated_with_changed_material() {
+    let bed = Bed::start("mat-unanswered", None).await;
+    bed.harness
+        .server
+        .set_test_session_auto_retry_delays(Some(vec![Duration::from_millis(10)]));
+    let fail = bed.recorder_dir.join("fail-unanswered");
+    for (index, provider) in SupportedProvider::ALL.into_iter().enumerate() {
+        let name = provider.id();
+        let project = bed
+            .project(&format!("proj-{index}"), &format!("Project {index}"))
+            .await;
+        let draft = draft_text(&format!("u{index}"));
+        project.write(REL_PATH, draft.as_bytes());
+        let session = bed.idle_session(&project, name).await;
+        let target = project.dir.join(REL_PATH);
+        fs::write(&fail, target.display().to_string()).expect("fail marker");
+        let request = format!("답이 없던 요청 {index}.");
+        bed.post(
+            &format!("/api/sessions/{session}/messages"),
+            json!({
+                "content": request,
+                "materialRef": material_ref(&project, REL_PATH, draft.as_bytes(), "document")
+            }),
+        )
+        .await;
+        bed.wait_for_failed_turns(&session, 1).await;
+        assert_eq!(bed.received_with(&request).len(), 1, "{name}");
+
+        bed.post(
+            &format!("/api/sessions/{session}/resume-recovery"),
+            json!({}),
+        )
+        .await;
+        let page = bed.wait_for_failed_turns(&session, 2).await.to_string();
+        assert!(page.contains("material_version_mismatch"), "{name}: {page}");
+        assert_eq!(bed.received_with(&request).len(), 1, "{name}");
+        assert!(bed.received_with("# edited by someone else").is_empty());
     }
     bed.finish().await;
 }

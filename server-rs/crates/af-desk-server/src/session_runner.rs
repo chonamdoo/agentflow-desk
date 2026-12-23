@@ -7304,6 +7304,11 @@ async fn run_gated_session_turn_attempt(
     };
     let drain_report =
         drain_live_progress_consumer(live_progress_handle, LIVE_PROGRESS_DRAIN_TIMEOUT).await;
+    let answered =
+        matches!(&outcome, GatedSessionAttemptOutcome::Finished(result) if result.is_ok());
+    if !answered && let Some(material) = ctx.material {
+        material.withdraw_unused_start(ctx.db, evidence_sink).await;
+    }
     match outcome {
         GatedSessionAttemptOutcome::Finished(boxed) => match *boxed {
             Ok(output) => {
@@ -10253,9 +10258,6 @@ pub fn spawn_session_turn_with_provenance(
                 .lock()
                 .ok()
                 .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0);
-            if first_zero_side_effects && let Some(material) = &turn_material {
-                material.withdraw_start(&db).await;
-            }
             let meta = SessionTurnUsageMeta {
                 resolved_account_id: resolved_account_id.as_deref(),
                 auth_generation: turn_auth_generation,
@@ -12090,6 +12092,13 @@ async fn execute_session_failover_attempt(
             other => other,
         }
     };
+    if !matches!(maybe_out, Some(Ok(_)))
+        && let Some(material) = &failover_material
+    {
+        material
+            .withdraw_unused_start(ctx.db, &backup_evidence_sink)
+            .await;
+    }
     drop(_lease);
     if let Some(m) = mcp {
         m.close().await;
@@ -12150,9 +12159,6 @@ async fn execute_session_failover_attempt(
                 .lock()
                 .ok()
                 .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0);
-            if zero_side_effects && let Some(material) = &failover_material {
-                material.withdraw_start(ctx.db).await;
-            }
             let fb = err
                 .usage
                 .as_deref()

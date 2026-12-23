@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use af_desk_db::history_paging::{CHAIN_SUMMARY_MAX_BYTES, ChainPassReserveOutcome};
 use af_desk_db::material_refs::MaterialDelivery;
+use af_desk_db::room_summary::RoomQueuedLaunchTicket;
 use af_desk_db::rooms::reply::ReplyAttempt;
 use af_desk_db::rooms::{
     MAX_VISITS_PER_BOT, PIPELINE_MAX_HOPS, RoomActionProposalInsert, RoomBotTurnCommit,
@@ -34,11 +35,13 @@ use crate::decision_evidence::{
     ROOM_MCP_PROPOSAL_EVIDENCE_GUIDANCE, ROOM_RESPONSE_DECISION_EVIDENCE_SENTENCE,
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
-use crate::project_materials::{TurnRecipient, prompt_with_material, recheck_material};
-use crate::providers::drivers::{ProviderCli, TurnHandles, run_turn};
+use crate::project_materials::{
+    TurnRecipient, prompt_with_material, recheck_material, withdraw_unused_start,
+};
+use crate::providers::drivers::{ProviderCli, TurnHandles, run_turn_with_evidence};
 use crate::providers::{
     AccountRuntimeEnv, BotTurnContext, BotWriteMode, EffectiveInstructions, IsolationScope,
-    ProfileDirEnv, SupportedProvider, TurnInstructions, TurnRequest,
+    ProfileDirEnv, SupportedProvider, TurnExecutionEvidenceSink, TurnInstructions, TurnRequest,
 };
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::{ActiveRoomRunHandle, Batch3State};
@@ -2161,7 +2164,8 @@ async fn run_room_cli_pass(
             0,
         ));
     }
-    let user_prompt = match prompt_with_material(
+    let material_started_before = params.material.is_some_and(MaterialDelivery::started);
+    let (user_prompt, refused_material) = match prompt_with_material(
         &params.runtime.db,
         &params.runtime.data_dir,
         params.prompt,
@@ -2170,15 +2174,8 @@ async fn run_room_cli_pass(
     )
     .await
     {
-        Ok(prompt) => prompt,
-        Err(err) => {
-            return TurnExecutionResult::Failed(BotTurnFailure::new(
-                err,
-                Some(params.provider.id().to_string()),
-                params.model.map(ToString::to_string),
-                0,
-            ));
-        }
+        Ok(prompt) => (prompt, None),
+        Err(err) => (params.prompt.to_string(), Some(err)),
     };
     let staged_ro_attachments = if effective_permission.policy()
         == crate::session_runner::TurnPermissionPolicy::BotWorkspaceWrite
@@ -2550,24 +2547,18 @@ async fn run_room_cli_pass(
             ));
         }
     };
-    if let Err(err) = recheck_material(
-        &params.runtime.db,
-        &params.runtime.data_dir,
-        params.material,
-        TurnRecipient::Bot(params.bot_id),
-    )
-    .await
-    {
-        if let Some(mcp_session) = readonly_mcp_session {
-            mcp_session.server.close();
-        }
-        return TurnExecutionResult::Failed(BotTurnFailure::new(
-            err,
-            Some(provider_id.to_string()),
-            params.model.map(ToString::to_string),
-            0,
-        ));
-    }
+    let refused_material = match refused_material {
+        Some(err) => Some(err),
+        None => recheck_material(
+            &params.runtime.db,
+            &params.runtime.data_dir,
+            params.material,
+            TurnRecipient::Bot(params.bot_id),
+        )
+        .await
+        .err(),
+    };
+    let refused_material = &refused_material;
     let launch =
         |mut cmd: tokio::process::Command| -> crate::providers::drivers::LaunchGateFuture<'_> {
             Box::pin(async move {
@@ -2623,6 +2614,12 @@ async fn run_room_cli_pass(
                         Some(ticket)
                     }
                 };
+                if let Some(refused) = refused_material {
+                    if let Some(ticket) = ticket {
+                        keep_refused_queue_request(params, ticket).await?;
+                    }
+                    return Err(CliTurnError::new(refused.code, refused.message.clone()));
+                }
                 let mut child = match cmd.spawn() {
                     Ok(child) => child,
                     Err(err) => {
@@ -2713,6 +2710,7 @@ async fn run_room_cli_pass(
                 Ok(child)
             })
         };
+    let evidence_sink = TurnExecutionEvidenceSink::default();
     let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
     let mut acp_cancel_tx = Some(acp_cancel_tx);
     let pass_outcome = {
@@ -2720,7 +2718,7 @@ async fn run_room_cli_pass(
         if let Some(server) = &native_routing {
             server.decision_gate().open();
         }
-        let mut cli_fut = std::pin::pin!(run_turn(
+        let mut cli_fut = std::pin::pin!(run_turn_with_evidence(
             params.cli,
             &transport,
             TurnHandles {
@@ -2732,6 +2730,7 @@ async fn run_room_cli_pass(
                 launch_gate: Some(&launch),
                 cancel_rx: Some(acp_cancel_rx),
             },
+            Some(Arc::clone(&evidence_sink)),
             |signal| {
                 let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
                 emit_room_progress(
@@ -2787,6 +2786,15 @@ async fn run_room_cli_pass(
     let effective_model_used: Option<String> = params.model.map(ToString::to_string);
     if let Some(session) = readonly_mcp_session {
         session.server.close();
+    }
+    if !matches!(&pass_outcome, RoomPassOutcome::Finished(result) if result.is_ok()) {
+        withdraw_unused_start(
+            &params.runtime.db,
+            params.material,
+            material_started_before,
+            &evidence_sink,
+        )
+        .await;
     }
 
     match pass_outcome {
@@ -2906,6 +2914,20 @@ async fn run_room_cli_pass(
             }
         },
     }
+}
+
+async fn keep_refused_queue_request(
+    params: &RoomCliRunParams<'_>,
+    ticket: RoomQueuedLaunchTicket,
+) -> Result<(), CliTurnError> {
+    let room_id = params.snapshot.room_id.clone();
+    run_db(&params.runtime.db, move |db| {
+        db.commit_room_queue_launch_dispatched(&room_id, &ticket, None)
+    })
+    .await
+    .map_err(|err| CliTurnError::new("room_queue_launch_uncertain", err.to_string()))?;
+    sync_db_events_and_notify(&params.runtime.db, &params.runtime.realtime).await;
+    Ok(())
 }
 
 struct RoomBotExecParams<'a> {

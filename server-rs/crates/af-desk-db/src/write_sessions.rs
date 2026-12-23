@@ -1291,6 +1291,9 @@ impl DeskDb {
                     params![sid, now],
                 )?;
                 item["input"] = json!({"text":"","attachments":[],"origin":"owner"});
+                if let Some(fields) = item.as_object_mut() {
+                    fields.remove(crate::material_refs::MATERIAL_REF_KEY);
+                }
                 item["status"] = json!("cancelled");
                 record_turn_dequeue(tx, sid, turn_id, "deleted")?;
                 clear_home_bound_turn_flag_on_tx(tx, sid, turn_id)?;

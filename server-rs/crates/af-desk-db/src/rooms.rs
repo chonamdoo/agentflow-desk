@@ -3422,7 +3422,8 @@ impl DeskDb {
         message_id: &str,
     ) -> Result<Vec<String>, DbError> {
         self.with_conn(|conn| {
-            match load_room_meta(conn, room_id, &format!("attachments:{message_id}"))? {
+            let owner = crate::material_refs::room_request_owner(conn, room_id, message_id)?;
+            match load_room_meta(conn, room_id, &format!("attachments:{owner}"))? {
                 Some(ids) => Ok(serde_json::from_str(&ids)?),
                 None => Ok(Vec::new()),
             }
