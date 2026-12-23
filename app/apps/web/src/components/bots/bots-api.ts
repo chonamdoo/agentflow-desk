@@ -29,6 +29,7 @@ import type { BotEffectiveWriteScope } from "@/generated/contracts";
 import { serverOrigin } from "@/lib/api";
 import { parseRoomOwnerCardsBoundary, RoomOwnerCardWireSchema } from "@/lib/decision-queries";
 import { explainDeviceRefusal, botFetch as fetch } from "@/lib/view-only";
+import { answerModelLabel, readBotAnswer } from "./bot-answer";
 import type { BotCardItem, CardTicketDispatch } from "./bot-cards";
 import type { CreateBotFormValues } from "./bot-create-modal";
 import type {
@@ -186,6 +187,8 @@ export interface BotApiSummaryRow {
   readonly effectiveWriteScope?: BotEffectiveWriteScope;
   readonly execTier: number;
   readonly bindingId?: string | null;
+  readonly bindingGeneration?: number;
+  readonly answeredBy?: unknown;
   readonly policyEpoch: number;
   readonly state: string;
   readonly execHostId?: string;
@@ -518,6 +521,7 @@ function mapPrecheckStatus(
 }
 
 export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
+  const answer = readBotAnswer(row);
   return {
     botId: row.botId,
     name: row.displayName,
@@ -537,7 +541,8 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
     ...(row.subagentConfigStatus !== undefined
       ? { subagentConfigStatus: row.subagentConfigStatus }
       : {}),
-    modelLabel: "default",
+    answer,
+    modelLabel: answer ? answerModelLabel(answer) : "default",
     harnessLabel: `tier-${row.execTier ?? 0}`,
     currentRunId: null,
     ephemeralSessions: [],
@@ -565,6 +570,7 @@ export function mergeBotDetailIntoRosterItem(
     bot.writeMode !== undefined
       ? normalizeBotWriteMode(bot.writeMode)
       : (base.writeMode ?? "read_only");
+  const answer = readBotAnswer(bot) ?? base.answer;
   return {
     ...base,
     avatarSeed: bot.avatarSeed === undefined ? base.avatarSeed : bot.avatarSeed,
@@ -587,8 +593,10 @@ export function mergeBotDetailIntoRosterItem(
             detail.subagentConfigStatus ?? bot.subagentConfigStatus ?? base.subagentConfigStatus,
         }
       : {}),
-    modelLabel:
-      detail.providerBinding?.model ?? detail.providerPreference?.model ?? base.modelLabel,
+    answer,
+    modelLabel: answer
+      ? answerModelLabel(answer)
+      : (detail.providerBinding?.model ?? detail.providerPreference?.model ?? base.modelLabel),
     harnessLabel:
       detail.providerBinding?.harness ??
       detail.providerPreference?.harness ??
