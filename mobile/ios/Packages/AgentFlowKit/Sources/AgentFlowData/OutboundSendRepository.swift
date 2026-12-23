@@ -30,6 +30,7 @@ public final class LiveOutboundSendRepository: OutboundSendRepository, Sendable 
             return .refused(reason: "보낼 내용을 다 받지 못해 보내지 않았어요. 새로 고친 뒤 다시 시도해 주세요.")
         }
         let body = try OutboundSendWire.requestBody(approval, previewWire: previewWire)
+        var lostAnswer = false
         for _ in 0..<Self.maxCalls {
             do {
                 let answer = try await apiClient.postData(
@@ -40,12 +41,15 @@ public final class LiveOutboundSendRepository: OutboundSendRepository, Sendable 
                     answerTimeout: Self.answerTimeout,
                     acceptedErrorStatuses: Set(400...599)
                 )
-                return OutboundSendWire.read(statusCode: answer.statusCode, body: answer.data)
+                let result = OutboundSendWire.read(statusCode: answer.statusCode, body: answer.data)
+                if lostAnswer, case .refused = result { return .unanswered }
+                return result
             } catch DomainError.unauthorized {
                 throw DomainError.unauthorized
             } catch DomainError.serverRefused(let code, let message) {
-                return .refused(reason: OutboundSendWire.refusalReason(code: code, message: message))
+                return lostAnswer ? .unanswered : .refused(reason: OutboundSendWire.refusalReason(code: code, message: message))
             } catch DomainError.transportFailure(let kind, _) where kind != .timedOut {
+                lostAnswer = true
                 guard await profileStore.isContextActive(context) else { return .unanswered }
             } catch {
                 return .unanswered

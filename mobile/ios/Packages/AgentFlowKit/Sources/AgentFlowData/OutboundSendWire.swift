@@ -49,13 +49,13 @@ enum OutboundSendWire {
         let message = text(error, "message")
         guard let code else {
             let reason = message ?? "\(noReason) (HTTP \(statusCode))"
-            return statusCode >= 500 ? .unknown(reason: reason) : .refused(reason: reason)
+            return statusCode >= 500 ? .unanswered : .refused(reason: reason)
         }
         if code == closedCode { return .notSent(reason: closedReason) }
         if code == expiredCode { return .notSent(reason: expiredReason) }
         let reason = refusalReason(code: code, message: message)
         if neverLeftCodes.contains(code) || code.hasPrefix("egress_") { return .notSent(reason: reason) }
-        if statusCode >= 500 { return .unknown(reason: reason) }
+        if statusCode >= 500 { return .unanswered }
         return .refused(reason: reason)
     }
 

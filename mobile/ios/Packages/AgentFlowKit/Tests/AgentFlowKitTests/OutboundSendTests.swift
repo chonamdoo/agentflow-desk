@@ -556,7 +556,7 @@ final class OutboundSendTests: XCTestCase {
             let status = OutboundSendStatus(approval: approval, card: OutboundSendCard(approval: approval, phase: phase))
             XCTAssertFalse(status.notice.title.isEmpty)
             #if canImport(AppKit)
-            let view = OutboundSendStatusView(status: status, canAct: true, onSend: {}, onCheck: {}, onOpenApproval: { _ in })
+            let view = OutboundSendStatusView(status: status, canAct: true, canCheck: true, onSend: {}, onCheck: {}, onOpenApproval: { _ in })
             let host = NSHostingView(rootView: view.frame(width: 320))
             host.layoutSubtreeIfNeeded()
             XCTAssertGreaterThan(host.fittingSize.height, 0)

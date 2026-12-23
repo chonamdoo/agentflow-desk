@@ -32,11 +32,26 @@ struct OutboundSendStatus: Equatable {
         }
     }
 
+    static func canCheck(scope: MobileScope?) -> Bool { scope == .standard }
+
+    func showsSendGate(scope: MobileScope?, estopActive: Bool, hostMode: HostMode?) -> Bool {
+        guard approval.sendPreview != nil, !(offersCheck && Self.canCheck(scope: scope)) else { return false }
+        return !MobileBotActionGate.canApproveOutboundSend(scope: scope, estopActive: estopActive, hostMode: hostMode)
+    }
+
     var offersSend: Bool { replacesDecision && (card?.isRefused ?? true) }
     var offersCheck: Bool { card?.result == .unanswered }
     var retryApprovalId: String? { card?.retryApprovalId }
 
     var notice: Notice {
+        if case .confirming? = card?.phase {
+            return Notice(
+                title: "승인됐는지 확인하고 있어요",
+                detail: "확인되면 바로 보내요. 아직 나가지 않았어요.",
+                tone: .needs,
+                icon: "hourglass"
+            )
+        }
         guard let result = card?.result else {
             return isSending
                 ? Notice(title: "메시지를 보내고 있어요", detail: "메신저에 따라 1분 넘게 걸릴 수 있어요.", tone: .needs, icon: "paperplane")
@@ -80,6 +95,7 @@ struct OutboundSendStatus: Equatable {
 struct OutboundSendStatusView: View {
     let status: OutboundSendStatus
     let canAct: Bool
+    let canCheck: Bool
     let onSend: () -> Void
     let onCheck: () -> Void
     let onOpenApproval: (String) -> Void
@@ -101,7 +117,7 @@ struct OutboundSendStatusView: View {
             }
             if status.offersCheck {
                 ResultButton(title: "결과 확인", systemImage: "arrow.clockwise", phase: .idle, action: onCheck)
-                    .disabled(!canAct)
+                    .disabled(!canCheck)
                     .accessibilityIdentifier("outbound-send-check")
             }
             if let retryApprovalId = status.retryApprovalId {

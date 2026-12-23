@@ -61,7 +61,7 @@ public struct InboxState: Sendable, Equatable {
         self.errorMessage = errorMessage
     }
 
-    fileprivate mutating func fetchApprovals() -> InboxEffect {
+    mutating func fetchApprovals() -> InboxEffect {
         loadGeneration += 1
         return .fetchApprovals(generation: loadGeneration)
     }
@@ -205,7 +205,7 @@ public struct InboxReducer: MviReducer {
                 next.forgetOutcome(id)
             }
             next.settleResolved(liveIds: liveIds)
-            OutboundSendReducer.loaded(&next)
+            let confirmed = OutboundSendReducer.loaded(&next)
             next.retainDenialDrafts(liveKeys: liveDraftKeys, liveIds: liveIds)
             next.refusals = next.refusals.filter { liveIds.contains($0.key) }
             next.pruneOutcomeKeys()
@@ -213,7 +213,7 @@ public struct InboxReducer: MviReducer {
                !next.approvals.contains(where: { $0.id == selected }) {
                 next.selectedApprovalId = next.approvals.first?.id
             }
-            return ReduceResult(state: next, effects: [.observeApprovals(items.filter { !$0.awaitingSend })])
+            return ReduceResult(state: next, effects: [.observeApprovals(items.filter { !$0.awaitingSend })] + confirmed)
 
         case .loadFailed(let message, let generation, let unauthorized):
             guard generation == next.loadGeneration else { return ReduceResult(state: next) }
@@ -224,6 +224,7 @@ public struct InboxReducer: MviReducer {
             }
             next.isLoading = false
             next.errorMessage = message
+            OutboundSendReducer.loadFailed(&next)
             return ReduceResult(state: next)
 
         case .select(let id):

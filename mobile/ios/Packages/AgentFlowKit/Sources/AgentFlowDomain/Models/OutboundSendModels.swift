@@ -10,6 +10,7 @@ public enum OutboundSendResult: Sendable, Equatable {
 
 public enum OutboundSendPhase: Sendable, Equatable {
     case approving
+    case confirming(ApprovalRefusal)
     case sending
     case settled(OutboundSendResult)
 }
@@ -18,11 +19,13 @@ public struct OutboundSendCard: Sendable, Equatable {
     public let approval: ApprovalRequest
     public let phase: OutboundSendPhase
     public let attempt: Int
+    public let isCheck: Bool
 
-    public init(approval: ApprovalRequest, phase: OutboundSendPhase, attempt: Int = 0) {
+    public init(approval: ApprovalRequest, phase: OutboundSendPhase, attempt: Int = 0, isCheck: Bool = false) {
         self.approval = approval
         self.phase = phase
         self.attempt = attempt
+        self.isCheck = isCheck
     }
 
     public var result: OutboundSendResult? {

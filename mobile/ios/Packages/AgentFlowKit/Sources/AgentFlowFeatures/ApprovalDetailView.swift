@@ -214,7 +214,7 @@ public struct ApprovalDetailView: View {
                 )
             }
 
-            if approval.sendPreview != nil && !MobileBotActionGate.canApproveOutboundSend(scope: sessionScope, estopActive: estopActive, hostMode: hostMode) {
+            if send.showsSendGate(scope: sessionScope, estopActive: estopActive, hostMode: hostMode) {
                 InlineNotice(
                     tone: estopActive ? .failed : .needs,
                     icon: "lock.fill",
@@ -229,6 +229,7 @@ public struct ApprovalDetailView: View {
                 OutboundSendStatusView(
                     status: send,
                     canAct: MobileBotActionGate.canApproveOutboundSend(scope: sessionScope, estopActive: estopActive, hostMode: hostMode),
+                    canCheck: OutboundSendStatus.canCheck(scope: sessionScope),
                     onSend: { inbox.send(.decide(approvalId: approval.id, decision: .approve)) },
                     onCheck: { inbox.send(.checkSend(approvalId: approval.id)) },
                     onOpenApproval: onOpenApproval
