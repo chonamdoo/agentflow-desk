@@ -3,6 +3,7 @@ use gpui::{Div, ParentElement, ScrollHandle, Styled, div, px};
 
 use super::{centered_scroll, gallery_entries, sv};
 use crate::banners::{
+    ADOPT_RETIRED_HOST_COMMAND, FINISH_ADOPT_COMMAND, HOLD_EVERYTHING_COMMAND,
     REMOTE_LOCAL_ONLY_BADGE, render_abort_request_banner, render_disconnect_banner,
     render_host_mode_banner, render_remote_attach_card, render_remote_local_only_badge,
     render_vm_runtime_notice,
@@ -15,9 +16,10 @@ use crate::theme::{ThemePalette, space};
 const SOURCES: &[&str] = &["banners.rs"];
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(BannersShowcase, SOURCES;
-    "typical", Typical, typical, || sv(&["다시 붙기", "▶ 재개", "접수됨", REMOTE_LOCAL_ONLY_BADGE]), None;
-    "blocked", Blocked, blocked, || sv(&["같은 대상으로 다시 누르기", "다시 시도"]), None;
-    "busy", Busy, busy, || sv(&["받는 중", "요청 중", "취소 중 · 저장 확인 대기"]), None;
+    "typical", Typical, typical, || sv(&["다시 붙기", "컴퓨터를 다시 켠 뒤 멈춰 있어요", "다시 시작", "멈춘 채로 두기", "접수됨", REMOTE_LOCAL_ONLY_BADGE]), None;
+    "blocked", Blocked, blocked, || sv(&["읽기만 할 수 있어요", ADOPT_RETIRED_HOST_COMMAND, "같은 대상으로 다시 누르기", "다시 시도"]), None;
+    "busy", Busy, busy, || sv(&["옮겨 온 데이터를 확인하고 있어요", HOLD_EVERYTHING_COMMAND, FINISH_ADOPT_COMMAND, "요청 중", "취소 중 · 저장 확인 대기"]), None;
+    "folded", Blocked, folded, || sv(&["새 작업, 봇, 예약은 시작하지 않아요.", "다시 시작", "펼치기", "다시 시작을 요청했어요"]), Some(8);
     "long-text", LongText, long_text, || sv(&["접수 여부 미확인", "다시 붙기", "홈 화면 실행과 저장소는 원격 VM(vm-very-long-destination-host-01.tailnet.ts.net)에서 돕니다. Mac 로컬 전용 기능은 비활성입니다."]), None;
 );
 
@@ -38,7 +40,7 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
     stack_view(fx, "gallery-banners-typical", move |p| {
         vec![
             render_disconnect_banner(&c, p, || {}),
-            render_host_mode_banner(&h, true, p, || {}),
+            render_host_mode_banner(&h, true, p, |_| {}, |_, _| {}),
             render_abort_request_banner(&a, true, p, |_, _| {}).map(inset_card),
             Some(render_vm_runtime_notice(
                 "봇 화면",
@@ -74,7 +76,7 @@ fn blocked(fx: &mut FixtureCx) -> GalleryView {
     );
     stack_view(fx, "gallery-banners-blocked", move |p| {
         vec![
-            render_host_mode_banner(&h, false, p, || {}),
+            render_host_mode_banner(&h, false, p, |_| {}, |_, _| {}),
             render_abort_request_banner(&a, true, p, |_, _| {}).map(inset_card),
             Some(render_vm_runtime_notice(
                 "PM 화면",
@@ -90,7 +92,6 @@ fn blocked(fx: &mut FixtureCx) -> GalleryView {
 fn busy(fx: &mut FixtureCx) -> GalleryView {
     let h = HostModeState {
         mode: HostMode::Adopting,
-        resume_in_flight: true,
         ..Default::default()
     };
     let r = abort(
@@ -115,10 +116,29 @@ fn busy(fx: &mut FixtureCx) -> GalleryView {
     prog.local_port = Some(24327);
     stack_view(fx, "gallery-banners-busy", move |p| {
         vec![
-            render_host_mode_banner(&h, true, p, || {}),
+            render_host_mode_banner(&h, true, p, |_| {}, |_, _| {}),
             render_abort_request_banner(&r, true, p, |_, _| {}).map(inset_card),
             render_abort_request_banner(&d, true, p, |_, _| {}).map(inset_card),
             Some(inset_card(render_remote_attach_card(&prog, p, || {}))),
+        ]
+    })
+}
+
+fn folded(fx: &mut FixtureCx) -> GalleryView {
+    let kept = HostModeState {
+        mode: HostMode::BootHold,
+        can_resume: true,
+        folded: true,
+        ..Default::default()
+    };
+    let requested = HostModeState {
+        resume_in_flight: true,
+        ..kept.clone()
+    };
+    stack_view(fx, "gallery-banners-folded", move |p| {
+        vec![
+            render_host_mode_banner(&kept, true, p, |_| {}, |_, _| {}),
+            render_host_mode_banner(&requested, true, p, |_| {}, |_, _| {}),
         ]
     })
 }
@@ -131,7 +151,10 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
     let h = HostModeState {
         mode: HostMode::BootHold,
         can_resume: true,
-        resume_error: Some("재개 요청 응답 시간 초과: 원격 호스트 상태를 확인하세요.".into()),
+        resume_error: Some(
+            "다시 시작하는 명령이 실패했어요. 서버가 있는 컴퓨터를 확인하고 다시 눌러 주세요."
+                .into(),
+        ),
         ..Default::default()
     };
     let a = abort(
@@ -145,7 +168,7 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
     stack_view(fx, "gallery-banners-long", move |p| {
         vec![
             render_disconnect_banner(&c, p, || {}),
-            render_host_mode_banner(&h, true, p, || {}),
+            render_host_mode_banner(&h, true, p, |_| {}, |_, _| {}),
             render_abort_request_banner(&a, true, p, |_, _| {}).map(inset_card),
             Some(render_vm_runtime_notice(
                 "홈 화면",
