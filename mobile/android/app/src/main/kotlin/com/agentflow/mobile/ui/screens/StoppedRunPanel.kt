@@ -16,7 +16,6 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
-import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.MobileScope
@@ -77,10 +76,7 @@ internal fun StoppedRunPanel(
         }
         refusal?.let {
             Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                StatusPill(
-                    text = if (it.exitCode == AfExitCode.BUSY) "잠시 바쁨 · 잠시 후 다시" else it.detail,
-                    tone = StatusTone.REFUSAL,
-                )
+                StatusPill(text = it.detail, tone = StatusTone.REFUSAL)
             }
         }
     }
