@@ -3025,7 +3025,7 @@ where
     Err(DbError::Poisoned)
 }
 
-async fn drain_next_queued_turn(
+pub(crate) async fn drain_next_queued_turn(
     db: &Arc<DeskDb>,
     state: &Arc<Batch3State>,
     realtime: &Arc<Batch4State>,
