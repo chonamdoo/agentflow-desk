@@ -1068,5 +1068,27 @@ async fn an_ambiguous_registration_keeps_the_whole_report_and_refuses_one_projec
         assert_eq!(status, StatusCode::CONFLICT, "{context}: {raw}");
         assert!(raw.contains("ambiguous_project"), "{context}: {raw}");
     }
+
+    let db = fx.state.db.as_ref().expect("db");
+    db.with_conn(|conn| {
+        insert_usage_turn(
+            conn,
+            &TurnSeed {
+                session_id: "s-alpha",
+                turn_id: "t-home",
+                project_id: "",
+                provider: "never-seen-provider",
+                model: "local-model",
+                input_tokens: 300,
+                output_tokens: 0,
+                ts: "2026-12-10T10:00:00Z",
+            },
+        );
+        Ok(())
+    })
+    .expect("seed usage without a project");
+    let home = fx.report(TEST_TOKEN, "&projectId=unassigned").await;
+    assert_eq!(home["totals"]["totalTokens"], 300, "{home}");
+    assert_eq!(texts(&home["byProject"], "key"), ["unassigned"], "{home}");
     fx.stop();
 }
