@@ -109,21 +109,22 @@ final class ArchivedConversationTests: XCTestCase {
         let screen = archive(connection) { opened.append($0) }
         defer { screen.close() }
         await appeared("archived-restore-s-pm", on: screen)
-        XCTAssertTrue(screen.press("archived-open-s-pm"))
+        screen.press("archived-open-s-pm")
         XCTAssertEqual(opened, ["s-pm"])
 
         ArchiveDeskProtocol.reply(restoreRoute, status: 409, #"{"error":{"code":"worktree_identity_mismatch","message":"replaced"}}"#)
-        XCTAssertTrue(screen.press("archived-restore-s-pm"))
+        screen.press("archived-restore-s-pm")
         await waitUntilShown("거절") {
             screen.settle()
             return ArchiveDeskProtocol.count(restoreRoute) == 1 && screen.isEnabled("archived-restore-s-pm")
         }
         XCTAssertNotNil(screen.element("archived-open-s-pm"))
         XCTAssertNil(screen.element("archived-restored"))
+        XCTAssertTrue(screen.shows("작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요."))
 
         ArchiveDeskProtocol.reply(restoreRoute, #"{"session":\#(openPm),"worktree":{"status":"none","message":null},"seq":4}"#)
         ArchiveDeskProtocol.reply("GET /api/sessions", "[]")
-        XCTAssertTrue(screen.press("archived-restore-s-pm"))
+        screen.press("archived-restore-s-pm")
         await appeared("archived-restored", on: screen)
         await waitUntilShown("목록에서 빠짐") {
             screen.settle()
@@ -145,6 +146,51 @@ final class ArchivedConversationTests: XCTestCase {
                 XCTAssertEqual(error.userFacingMessageKo == "작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요.", explained, code)
             }
         }
+    }
+
+    func testAConversationOpenedFromTheArchiveNeverShowsAComposerEvenWhenItCannotBeRead() async throws {
+        let connection = try await connect()
+        ArchiveDeskProtocol.reply("GET /api/sessions", "[\(archivedPm)]")
+        ArchiveDeskProtocol.reply("GET /api/sessions/s-pm", status: 500, #"{"error":{"code":"internal","message":"실패"}}"#)
+        let client = try XCTUnwrap(connection.state.workspace)
+        let archived = try await client.archivedSessions(projectId: "p")
+        let router = AppRouter()
+        router.selectedTab = .projects
+        router.openConversation(try XCTUnwrap(archived.first), in: project)
+        XCTAssertEqual(router.projectsPath, [
+            .projectSession(projectId: "p", sessionId: "s-pm", projectName: "독서 모임", initialTitle: "봄 모집 준비")
+        ])
+        let known = router.knownConversation("s-pm", projectId: "p", projects: [project])
+        let store = AppStores.makeProjectSessionStore(projectRepo: Container.shared.liveRepository())
+        let screen = RenderedScreen(
+            ProjectSessionView(
+                sessionId: "s-pm", projectName: "독서 모임", initialTitle: "대화", store: store, realtimeClient: nil,
+                cachedSession: known, sessionScope: .standard, hostId: "desk"
+            ),
+            width: 320
+        )
+        defer { screen.close() }
+        XCTAssertNotNil(screen.element("project-composer-notice"))
+        XCTAssertNil(screen.element("project-composer-field"))
+        await waitUntilShown("읽기 실패") {
+            screen.settle()
+            return store.state.errorMessage != nil
+        }
+        XCTAssertNotNil(screen.element("project-composer-notice"))
+        XCTAssertNil(screen.element("project-composer-field"))
+    }
+
+    func testAnOpenConversationIsTakenFromTheListAgainAfterItIsRestored() {
+        let router = AppRouter()
+        let archived = ProjectSessionSummary(id: "s-pm", projectId: "p", title: "봄 모집 준비", status: "archived")
+        let open = ProjectSessionSummary(id: "s-pm", projectId: "p", title: "봄 모집 준비", status: "idle")
+        let listed = ProjectSummary(
+            id: "p", name: "독서 모임", path: "/p", activeSessions: 0, needsYouCount: 0, cardState: .idle, sessions: [open]
+        )
+        router.openConversation(archived, in: project)
+        XCTAssertEqual(router.knownConversation("s-pm", projectId: "p", projects: [listed]), open)
+        router.openConversation(open, in: project)
+        XCTAssertNil(router.knownConversation("s-pm", projectId: "p", projects: [project]))
     }
 
     func testAnArchivedConversationIsReadWithoutAComposer() async throws {
@@ -178,7 +224,7 @@ final class ArchivedConversationTests: XCTestCase {
         defer { screen.close() }
         await appeared("archived-open-s-0", on: screen)
         for index in providers.indices {
-            XCTAssertTrue(screen.press("archived-open-s-\(index)"), providers[index])
+            screen.press("archived-open-s-\(index)")
             XCTAssertTrue(screen.isEnabled("archived-restore-s-\(index)"), providers[index])
         }
         XCTAssertEqual(opened, providers.indices.map { "s-\($0)" })
@@ -190,7 +236,7 @@ final class ArchivedConversationTests: XCTestCase {
         let screen = archive(connection)
         defer { screen.close() }
         await appeared("archived-open-s-pm", on: screen)
-        XCTAssertFalse(screen.isEnabled("archived-restore-s-pm"))
+        XCTAssertNil(screen.element("archived-restore-s-pm"))
     }
 }
 #endif

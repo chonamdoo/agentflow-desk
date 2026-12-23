@@ -162,16 +162,7 @@ public struct RootView: View {
             estopActive: stores.halt.state.estop.active,
             unreadCount: stores.notifications.state.unreadCount,
             onOpen: open,
-            onOpenSession: { session, project in
-                router.push(
-                    .projectSession(
-                        projectId: project.id,
-                        sessionId: session.id,
-                        projectName: project.name,
-                        initialTitle: session.title
-                    )
-                )
-            },
+            onOpenSession: { session, project in router.openConversation(session, in: project) },
             onAttachMaterialToHome: stores.halt.state.estop.active ? nil : { project, draft in
                 guard !stores.halt.state.estop.active, stores.connection.state.canEditWorkspace else { return }
                 stores.orchestrator.send(.selectProjectTarget(id: project.id, name: project.name))
@@ -536,8 +527,7 @@ public struct RootView: View {
                 work: true
             )
         case .projectSession(let projectId, let sessionId, let projectName, let initialTitle):
-            let cached = stores.projects.state.projects
-                .first { $0.id == projectId }?.sessions.first { $0.id == sessionId }
+            let cached = router.knownConversation(sessionId, projectId: projectId, projects: stores.projects.state.projects)
             ProjectSessionView(
                 sessionId: sessionId,
                 projectName: projectName,

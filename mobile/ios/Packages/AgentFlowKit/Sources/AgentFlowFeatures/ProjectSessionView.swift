@@ -125,7 +125,7 @@ public struct ProjectSessionView: View {
                             estopActive: estopActive,
                             hostMode: hostMode,
                             isConnected: hostId != nil
-                        ),
+                        ) && !isArchived,
                         refreshTrigger: workItemsRefreshToken,
                         repository: workItemsRepository
                     )
@@ -180,7 +180,9 @@ public struct ProjectSessionView: View {
                 } else if state.messages.isEmpty && state.errorMessage == nil {
                     EmptyStateCard(
                         title: "아직 대화 내용이 없습니다",
-                        detail: "아래 입력창에서 메시지를 보내 대화를 이어갈 수 있습니다."
+                        detail: isArchived
+                            ? "주고받은 말 없이 보관한 대화예요."
+                            : "아래 입력창에서 메시지를 보내 대화를 이어갈 수 있습니다."
                     )
                 }
 

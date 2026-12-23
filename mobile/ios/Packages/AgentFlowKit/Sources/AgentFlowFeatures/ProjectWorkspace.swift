@@ -282,6 +282,7 @@ struct SessionActions: View {
     let connection: ConnectionStore
     var onArchiveNotice: ((String) -> Void)? = nil
     var onRestored: ((ProjectSessionSummary) -> Void)? = nil
+    var onArchiveStarted: (() -> Void)? = nil
     let reload: @MainActor @Sendable () -> Void
     @State private var action = WorkspaceAction()
     @State private var title = ""
@@ -331,6 +332,7 @@ struct SessionActions: View {
 
     private func archive(_ value: Bool) {
         archiveNotice = nil
+        onArchiveStarted?()
         action.runResult(connection, operation: { [session] in
             try await $0.setArchivedOutcome(value, session: session)
         }, success: { outcome in
@@ -389,12 +391,14 @@ struct ArchivedSessions: View {
                         session: session,
                         connection: connection,
                         onArchiveNotice: { archiveNotice = $0 },
-                        onRestored: { restored = $0.title }
+                        onRestored: { restored = $0.title },
+                        onArchiveStarted: clearNotices
                     ) { revision += 1; store.send(.load) }
                     Divider()
                 }
             } else { ProgressView("보관함 불러오는 중") }
         }
+        .onChange(of: WorkspaceRequest(connection.state)) { clearNotices() }
         .task(id: WorkspaceRequest(connection.state, revision: revision)) {
             let request = WorkspaceRequest(connection.state)
             failure = nil
@@ -408,6 +412,11 @@ struct ArchivedSessions: View {
                 failure = (error as? DomainError)?.userFacingMessageKo ?? "연결 상태를 확인하세요."
             }
         }
+    }
+
+    private func clearNotices() {
+        restored = nil
+        archiveNotice = nil
     }
 }
 
