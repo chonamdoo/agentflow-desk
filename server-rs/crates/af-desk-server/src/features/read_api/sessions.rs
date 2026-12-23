@@ -723,7 +723,12 @@ mod tests {
 
     #[tokio::test]
     async fn session_reads_never_mix_a_finished_turn_with_an_unfinished_session() {
-        for (suffix, root) in [("", ""), ("/export", "/json")] {
+        let cases = SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+            .chain(["local-llm"])
+            .flat_map(|provider| [(provider, "", ""), (provider, "/export", "/json")]);
+        for (provider, suffix, root) in cases {
             let dir = std::env::temp_dir().join(format!("af-torn-read-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&dir).expect("temp dir");
             let db_path = dir.join("agentflow.db");
@@ -731,7 +736,7 @@ mod tests {
             let db = Arc::new(DeskDb::open(&db_path, Some(&migrations)).expect("db"));
             let (session, _) = db
                 .create_session(
-                    &json!({ "provider": SupportedProvider::Codex.id(), "cwd": dir.display().to_string() }),
+                    &json!({ "provider": provider, "cwd": dir.display().to_string() }),
                     af_desk_db::UsageInitiatorKind::Unknown,
                 )
                 .expect("session");
@@ -761,6 +766,7 @@ mod tests {
                         .map(|_| ())
                 }),
             );
+            assert_eq!(session.provider, provider);
             let path = format!("/sessions/{}{suffix}", session.id);
             let seen = |body: &Value| {
                 let at = |key: &str| {
@@ -772,22 +778,29 @@ mod tests {
             };
 
             let during = get(&db, &dir, &path).await;
-            assert!(pending.lock().expect("hook").is_none(), "{path}");
+            assert!(pending.lock().expect("hook").is_none(), "{provider} {path}");
             assert_eq!(
                 seen(&during),
                 (json!("running"), json!("running")),
-                "{path}: {during}"
+                "{provider} {path}: {during}"
             );
 
             let after = get(&db, &dir, &path).await;
             assert_eq!(
                 seen(&after),
                 (json!("idle"), json!("completed")),
-                "{path}: {after}"
+                "{provider} {path}: {after}"
             );
             if suffix.is_empty() {
-                assert_eq!(during["session"]["resumeToken"], Value::Null, "{during}");
-                assert_eq!(after["session"]["resumeToken"], "resume-1", "{after}");
+                assert_eq!(
+                    during["session"]["resumeToken"],
+                    Value::Null,
+                    "{provider}: {during}"
+                );
+                assert_eq!(
+                    after["session"]["resumeToken"], "resume-1",
+                    "{provider}: {after}"
+                );
             }
             let _ = fs::remove_dir_all(&dir);
         }

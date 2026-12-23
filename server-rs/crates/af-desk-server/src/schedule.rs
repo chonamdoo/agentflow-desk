@@ -4300,7 +4300,7 @@ pub async fn run_worktree_cleanup_tick(
                 }
                 kept => {
                     let log_line = match kept {
-                        Ok(result) => result.outcome.kept_log_line(&sid_done),
+                        Ok(result) => result.unfinished_log_line(&sid_done),
                         Err(err) => Some(format!(
                             "worktree cleanup: session {sid_done} stopped before it finished: {err}"
                         )),
