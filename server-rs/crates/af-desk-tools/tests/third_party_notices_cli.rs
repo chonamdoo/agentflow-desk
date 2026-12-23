@@ -551,6 +551,44 @@ fn write_dep_info(repo: &Path, binary: &str, sources: &[&str]) {
     write_file(&repo.join(format!("{binary}.d")), &content);
 }
 
+const SUPPLEMENT_MANIFEST: &str = "experiments/desk-gpui/third-party-licenses/sources.json";
+#[cfg(unix)]
+const RUST_STD_NOTICES: [&str; 3] = [
+    "COPYRIGHT-library.html",
+    "licenses/MIT.txt",
+    "licenses/Apache-2.0.txt",
+];
+
+#[cfg(unix)]
+fn ship_a_crate_without_a_license_file(fixture: &AppFixture) {
+    write_file(
+        &fixture.tmp.path().join("gpui.json"),
+        &cargo_fixture(
+            &fixture.tmp.path().join("registry"),
+            "desk-gpui",
+            "bare-crate",
+            Some("MIT"),
+            &[],
+        ),
+    );
+}
+
+#[cfg(unix)]
+fn record_supplement(fixture: &AppFixture, gap: Option<&str>) {
+    let mut entry = json!({
+        "repository": "https://example.com/bare",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "files": [{"path": "LICENSE", "text": "texts/bare/LICENSE"}],
+    });
+    if let Some(gap) = gap {
+        entry["gap"] = json!(gap);
+    }
+    write_file(
+        &fixture.repo.join(SUPPLEMENT_MANIFEST),
+        &json!({ "cargo:bare-crate@1.0.0": entry }).to_string(),
+    );
+}
+
 #[cfg(unix)]
 fn app_fixture(label: &str) -> AppFixture {
     let tmp = TempDir::new(label);
@@ -598,6 +636,7 @@ fn app_fixture(label: &str) -> AppFixture {
             "THIRD_PARTY_NOTICES.md",
             "Copyright (c) 2026 Adapted Work Author\n",
         ),
+        (SUPPLEMENT_MANIFEST, "{}"),
     ];
     for (relative, content) in sources {
         write_file(&repo.join(relative), content);
@@ -685,6 +724,17 @@ fn app_fixture(label: &str) -> AppFixture {
             "#!/bin/sh\ncase \"$7\" in\n  */desk-gpui/Cargo.toml) cat \"{0}/gpui.json\" ;;\n  */server-rs/Cargo.toml) cat \"{0}/server.json\" ;;\n  */agentFlow/Cargo.toml) cat \"{0}/core.json\" ;;\n  *) echo \"unexpected manifest: $7\" >&2; exit 19 ;;\nesac\n",
             tmp.path().display()
         ),
+    );
+
+    for relative in RUST_STD_NOTICES {
+        write_file(
+            &tmp.path().join("sysroot/share/doc/rust").join(relative),
+            &format!("Rust standard library notice {relative}\n"),
+        );
+    }
+    write_executable(
+        &stub_bin.join("rustc"),
+        &format!("#!/bin/sh\necho \"{}/sysroot\"\n", tmp.path().display()),
     );
 
     AppFixture {
@@ -927,6 +977,137 @@ fn mac_app_notices_fail_on_a_swift_package_dependency() {
         ".package(url: \"https://example.com/mystery-swift.git\", from: \"1.0.0\")\n",
     );
     assert_refused(&fixture, &["mystery-swift"]);
+}
+
+#[test]
+fn every_recorded_license_file_names_its_source_and_exists() {
+    let manifest = repo_root().join(SUPPLEMENT_MANIFEST);
+    let base = manifest.parent().expect("manifest dir");
+    let recorded: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest).expect("read sources.json"))
+            .expect("parse sources.json");
+    let entries = recorded.as_object().expect("sources.json object");
+    assert!(!entries.is_empty());
+    let mut referenced = std::collections::BTreeSet::new();
+    for (part, entry) in entries {
+        assert!(
+            part.starts_with("cargo:") || part.starts_with("npm:"),
+            "{part}"
+        );
+        let repository = entry["repository"].as_str().expect("repository");
+        assert!(repository.starts_with("https://"), "{part}: {repository}");
+        let commit = entry["commit"].as_str().expect("commit");
+        assert_eq!(commit.len(), 40, "{part}: {commit}");
+        assert!(
+            commit.chars().all(|ch| ch.is_ascii_hexdigit()),
+            "{part}: {commit}"
+        );
+        let files = entry["files"].as_array().expect("files");
+        assert!(!files.is_empty(), "{part}");
+        for file in files {
+            assert!(!file["path"].as_str().expect("path").is_empty(), "{part}");
+            let text = base.join(file["text"].as_str().expect("text"));
+            assert!(
+                fs::metadata(&text).is_ok_and(|found| found.len() > 0),
+                "{part}: {}",
+                text.display()
+            );
+            referenced.insert(text);
+        }
+    }
+
+    let mut pending = vec![base.join("texts")];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).expect("read texts") {
+            let path = entry.expect("texts entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                assert!(referenced.contains(&path), "unused {}", path.display());
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn mac_app_notices_take_a_missing_license_text_from_the_recorded_repository_file() {
+    let fixture = app_fixture("app-notices-supplement");
+    ship_a_crate_without_a_license_file(&fixture);
+    record_supplement(&fixture, None);
+    let text = license_text("2015 Bare Author");
+    write_file(
+        &fixture
+            .repo
+            .join(SUPPLEMENT_MANIFEST)
+            .with_file_name("texts/bare/LICENSE"),
+        &text,
+    );
+
+    let notices = bundled_notices(&fixture);
+    for expected in [
+        text.trim_end(),
+        "- cargo:bare-crate@1.0.0 (LICENSE from https://example.com/bare at 0123456789)",
+    ] {
+        assert!(notices.contains(expected), "missing {expected}\n{notices}");
+    }
+    assert!(
+        !notices.contains("- cargo:bare-crate@1.0.0 (MIT)"),
+        "{notices}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mac_app_notices_keep_listing_a_part_whose_recorded_file_has_a_gap() {
+    let fixture = app_fixture("app-notices-gap");
+    ship_a_crate_without_a_license_file(&fixture);
+    record_supplement(&fixture, Some("no license text in the original file"));
+    write_file(
+        &fixture
+            .repo
+            .join(SUPPLEMENT_MANIFEST)
+            .with_file_name("texts/bare/LICENSE"),
+        "See the license online.\n",
+    );
+
+    let notices = bundled_notices(&fixture);
+    for expected in [
+        "See the license online.",
+        "- cargo:bare-crate@1.0.0 (MIT): no license text in the original file",
+    ] {
+        assert!(notices.contains(expected), "missing {expected}\n{notices}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn mac_app_notices_fail_when_a_recorded_license_file_is_gone() {
+    let fixture = app_fixture("app-notices-supplement-gone");
+    ship_a_crate_without_a_license_file(&fixture);
+    record_supplement(&fixture, None);
+    assert_refused(&fixture, &["cargo:bare-crate@1.0.0"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn mac_app_carries_the_rust_standard_library_notices_or_is_refused() {
+    let fixture = app_fixture("app-notices-std");
+    bundled_notices(&fixture);
+    let shipped = fixture.app.join("Contents/Resources/rust-standard-library");
+    for name in ["COPYRIGHT-library.html", "MIT.txt", "Apache-2.0.txt"] {
+        assert!(shipped.join(name).is_file(), "missing {name}");
+    }
+
+    let refused = app_fixture("app-notices-std-gone");
+    fs::remove_file(
+        refused
+            .tmp
+            .path()
+            .join("sysroot/share/doc/rust/COPYRIGHT-library.html"),
+    )
+    .expect("remove std notices");
+    assert_refused(&refused, &["Rust standard library"]);
 }
 
 #[test]
