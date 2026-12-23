@@ -77,7 +77,7 @@ private val projectTabs = listOf(ProjectTab.OVERVIEW, ProjectTab.TASKS, ProjectT
 private val projectTools = ProjectTab.entries.filterNot { it in projectTabs }
 internal enum class ProjectForm(val label: String) {
     ADD("프로젝트 추가"), NAME("프로젝트 이름 변경"), START("새 작업"), RENAME("대화 이름 변경"),
-    ARCHIVE("대화 보관"), RESTORE("대화 복원"), ENV("프로젝트 환경"), DISCONNECT("GitHub 연결 해제"), VISION("프로젝트 비전"),
+    ARCHIVE("대화 보관"), ENV("프로젝트 환경"), DISCONNECT("GitHub 연결 해제"), VISION("프로젝트 비전"),
 }
 
 @Composable
@@ -121,6 +121,7 @@ internal fun WorkspaceScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var revision by remember { mutableStateOf(0) }
     var kept by remember(host.id, selected) { mutableStateOf<String?>(null) }
+    var restored by remember(host.id) { mutableStateOf<ProjectSessionSummary?>(null) }
     val coroutine = rememberCoroutineScope()
     val project = snapshot.projects.find { it.projectId == selected }
     fun open(id: String?) {
@@ -128,17 +129,20 @@ internal fun WorkspaceScreen(
         tab = ProjectTab.OVERVIEW
         managing = false
         error = null
+        restored = null
     }
     fun show(next: ProjectForm?, session: ProjectSessionSummary? = null) {
         target = session
         form = next
         error = null
+        restored = null
     }
-    fun apply(change: WorkspaceEdit) {
+    fun apply(change: WorkspaceEdit, restoring: ProjectSessionSummary? = null) {
         if (busy || !writable) return
         busy = true
         error = null
         kept = null
+        restored = null
         val accountUsed = holdNewChatAccounts()
         coroutine.launch {
             try {
@@ -149,6 +153,7 @@ internal fun WorkspaceScreen(
                 }
                 result.onSuccess { id ->
                     show(null)
+                    restored = restoring
                     revision++
                     onRefresh()
                     when (change) {
@@ -372,8 +377,23 @@ internal fun WorkspaceScreen(
                                 if (sameScope) SessionRecords(host, project, workspace, gitWork, writable, online)
                             }
                             ProjectTab.ARCHIVE -> item {
+                                restored?.takeIf { it.projectId == project.projectId }?.let {
+                                    NoticeBox("보관을 해제했어요", "${it.title} 대화를 되돌렸어요. 대화 목록에서 열 수 있어요.")
+                                }
                                 key(revision) {
-                                    ArchiveList(host, project.projectId, workspace, writable && !busy) { show(ProjectForm.RESTORE, it) }
+                                    ArchiveList(
+                                        host = host,
+                                        project = project.projectId,
+                                        workspace = workspace,
+                                        blockedReason = when {
+                                            writable -> null
+                                            !online -> "연결이 끊겨 보관을 해제할 수 없어요."
+                                            else -> "이 기기는 보기만 할 수 있어요. 보관을 해제하려면 승인·검토 권한으로 다시 연결해 주세요."
+                                        },
+                                        busy = busy,
+                                        open = { onSession(it.sessionId, project.name) },
+                                        restore = { apply(WorkspaceEdit.Archive(it.sessionId, restore = true), restoring = it) },
+                                    )
                                 }
                             }
                             ProjectTab.ENV -> item {
@@ -415,7 +435,15 @@ internal fun WorkspaceScreen(
 }
 
 @Composable
-private fun ArchiveList(host: HostProfile, project: String, workspace: WorkspaceViewModel, writable: Boolean, restore: (ProjectSessionSummary) -> Unit) {
+private fun ArchiveList(
+    host: HostProfile,
+    project: String,
+    workspace: WorkspaceViewModel,
+    blockedReason: String?,
+    busy: Boolean,
+    open: (ProjectSessionSummary) -> Unit,
+    restore: (ProjectSessionSummary) -> Unit,
+) {
     var rows by remember { mutableStateOf(emptyList<ProjectSessionSummary>()) }
     var cursor by remember { mutableStateOf<String?>(null) }
     var next by remember { mutableStateOf<String?>(null) }
@@ -431,12 +459,21 @@ private fun ArchiveList(host: HostProfile, project: String, workspace: Workspace
         }.onFailure { error = it.message }
         loading = false
     }
-    Column {
+    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
         rows.forEach { session ->
-            SettingsRow(session.title, subtitle = "보관됨", trailing = {
-                TextButton({ restore(session) }, enabled = writable) { Text("복원") }
-            })
+            DsCard {
+                SettingsRow(session.title, subtitle = "보관됨")
+                Row {
+                    TextButton({ open(session) }, Modifier.testTag("archived-open-${session.sessionId}")) { Text("열기") }
+                    TextButton(
+                        { restore(session) },
+                        Modifier.testTag("archived-restore-${session.sessionId}"),
+                        enabled = blockedReason == null && !busy,
+                    ) { Text("보관 해제") }
+                }
+            }
         }
+        if (rows.isNotEmpty()) blockedReason?.let { Text(it) }
         when {
             loading -> Text("보관함을 불러오는 중")
             error != null -> SettingsRow(error.orEmpty(), subtitle = "다시 시도", onClick = { retry++ })

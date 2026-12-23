@@ -40,10 +40,10 @@ abstract class PhoneServerCase : WiringServerCase() {
             .let { it["project"]?.jsonObject ?: it }.text("id")
     }
 
-    protected fun newConversation(projectId: String, title: String): String = call(
+    protected fun newConversation(projectId: String, title: String, role: String = "agent"): String = call(
         "POST",
         "/api/sessions",
-        """{"provider":"claude","role":"agent","projectId":"$projectId","title":"$title"}""",
+        """{"provider":"claude","role":"$role","projectId":"$projectId","title":"$title"}""",
     ).text("sessionId")
 
     protected fun awaitText(text: String) = await {
