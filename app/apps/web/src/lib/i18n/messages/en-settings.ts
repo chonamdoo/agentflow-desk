@@ -294,6 +294,8 @@ export const enSettings = {
   "settings.deployment.reason.interrupted": "The deploy was interrupted.",
   "settings.deployment.reason.notConfirmed": "The new release did not start correctly.",
   "settings.deployment.reason.returnFailed": "The previous release did not start correctly either.",
+  "settings.deployment.reason.migrationPresent":
+    "The new release includes a database change, so it was not rolled back automatically.",
   "settings.deployment.reason.dbChanged":
     "The database structure changed, so it was not rolled back.",
   "settings.deployment.reason.restoreFailed": "The backup could not be restored.",

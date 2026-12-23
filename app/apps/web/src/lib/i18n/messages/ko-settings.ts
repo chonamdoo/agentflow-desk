@@ -295,6 +295,8 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.deployment.reason.interrupted": "배포가 중간에 끊겼어요.",
   "settings.deployment.reason.notConfirmed": "새 판이 정상으로 뜨지 않았어요.",
   "settings.deployment.reason.returnFailed": "이전 판도 정상으로 뜨지 않았어요.",
+  "settings.deployment.reason.migrationPresent":
+    "새 판에 데이터베이스 변경이 들어 있어 자동으로 되돌리지 않았어요.",
   "settings.deployment.reason.dbChanged": "데이터베이스 구조가 바뀌어 되돌리지 않았어요.",
   "settings.deployment.reason.restoreFailed": "백업을 복원하지 못했어요.",
   "settings.deployment.reason.recordUnreadable": "배포 기록을 읽지 못했어요.",

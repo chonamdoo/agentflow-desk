@@ -24,7 +24,7 @@ const REASON: Readonly<Record<string, MessageKey>> = {
   interrupted: "settings.deployment.reason.interrupted",
   not_confirmed: "settings.deployment.reason.notConfirmed",
   return_failed: "settings.deployment.reason.returnFailed",
-  migration_present: "settings.deployment.reason.dbChanged",
+  migration_present: "settings.deployment.reason.migrationPresent",
   db_changed: "settings.deployment.reason.dbChanged",
   restore_failed: "settings.deployment.reason.restoreFailed",
   restore_mismatch: "settings.deployment.reason.restoreFailed",
@@ -98,7 +98,7 @@ function DeploymentRows() {
     !deployment.verified &&
     (deployment.state === "rolled_back" || deployment.state === "cancelled");
   const reason = deployment.reason;
-  const reasonKey = reason === null ? undefined : REASON[reason];
+  const reasonKey = reason !== null && Object.hasOwn(REASON, reason) ? REASON[reason] : undefined;
   const releases: readonly (readonly [string, MessageKey, string | null])[] = [
     ["current", "settings.deployment.current", deployment.currentRelease],
     ["previous", "settings.deployment.previous", deployment.previousRelease],

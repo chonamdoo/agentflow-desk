@@ -80,6 +80,12 @@ describe("server deployment result", () => {
       "a halted deploy",
       { state: "needs_human", reason: "migration_present", verified: false },
       "사람 확인 필요",
+      "새 판에 데이터베이스 변경이 들어 있어 자동으로 되돌리지 않았어요.",
+    ],
+    [
+      "a halt after the database changed",
+      { state: "needs_human", reason: "db_changed", verified: false },
+      "사람 확인 필요",
       "데이터베이스 구조가 바뀌어 되돌리지 않았어요.",
     ],
     [
@@ -106,6 +112,12 @@ describe("server deployment result", () => {
       { state: "cancelled", reason: "later_reason" },
       "바꾸지 않고 끝남",
       "이유 코드: later_reason",
+    ],
+    [
+      "a reason named like a built-in property",
+      { state: "cancelled", reason: "constructor" },
+      "바꾸지 않고 끝남",
+      "이유 코드: constructor",
     ],
   ];
 

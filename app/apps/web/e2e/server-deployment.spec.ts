@@ -1,4 +1,11 @@
-import { chmodSync, copyFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
@@ -7,7 +14,11 @@ const NEW_RELEASE = "0.7.14-aaaaaaaa";
 const OLD_RELEASE = "0.7.13-bbbbbbbb";
 const repoRoot = resolve(import.meta.dirname, "../../../..");
 const serverBin =
-  process.env.AFDESK_SERVER_BIN || join(repoRoot, "server-rs/target/debug/af-desk-server");
+  process.env.AFDESK_SERVER_BIN ||
+  ["release", "debug"]
+    .map((profile) => join(repoRoot, "server-rs/target", profile, "af-desk-server"))
+    .find((candidate) => existsSync(candidate)) ||
+  "";
 
 let srv: E2eServer;
 let recordFile = "";
