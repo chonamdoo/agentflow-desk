@@ -13842,7 +13842,7 @@ done
         let signals = Arc::new(Mutex::new(Vec::new()));
         let signal_sink = Arc::clone(&signals);
         let usage_sink: super::UsageSnapshotSink = Arc::new(Mutex::new(None));
-        let output = crate::providers::drivers::run_turn(
+        let output = crate::providers::drivers::run_turn_with_auth_records(
             &cli,
             &transport,
             crate::providers::drivers::TurnHandles {
@@ -13854,6 +13854,13 @@ done
                 launch_gate: None,
                 cancel_rx: None,
             },
+            crate::providers::drivers::TurnExecutionControl {
+                evidence_sink: None,
+                tool_approval: None,
+                live_progress: None,
+                subagent_control: None,
+            },
+            &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(),
             move |signal| signal_sink.lock().expect("signals").push(signal),
         )
         .await
@@ -13969,7 +13976,7 @@ done
                 cwd: None,
             },
         );
-        let err = match crate::providers::drivers::run_turn(
+        let err = match crate::providers::drivers::run_turn_with_auth_records(
             &cli,
             &transport,
             crate::providers::drivers::TurnHandles {
@@ -13981,6 +13988,13 @@ done
                 launch_gate: None,
                 cancel_rx: None,
             },
+            crate::providers::drivers::TurnExecutionControl {
+                evidence_sink: None,
+                tool_approval: None,
+                live_progress: None,
+                subagent_control: None,
+            },
+            &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(),
             |_| {},
         )
         .await

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -203,11 +203,9 @@ pub struct AgyAcpSessionTracker {
     state: Mutex<AgyAcpTrackerState>,
 }
 
-static GLOBAL_AGY_ACP_SESSION_TRACKER: LazyLock<AgyAcpSessionTracker> =
-    LazyLock::new(AgyAcpSessionTracker::default);
-
+#[cfg(any(test, feature = "test-support"))]
 pub fn global_agy_acp_session_tracker() -> &'static AgyAcpSessionTracker {
-    &GLOBAL_AGY_ACP_SESSION_TRACKER
+    crate::providers::agy::process_agy_auth_records().acp_sessions()
 }
 
 pub fn canonical_agy_account_scope_key(profile_kind: AgyProfileKind, account_id: &str) -> String {
