@@ -273,7 +273,7 @@ for fd in os.listdir("/dev/fd"):
             with subprocess.Popen(
                 [sys.executable, "-c",
                  "import runpy,sys,pathlib; run=runpy.run_path(sys.argv[1])['run']; "
-                 "run.__globals__.update(TASKS={'trial':('rust',None,[sys.executable,'-c'])},pressure=lambda:1); "
+                 "run.__globals__.update(TASKS={'trial':('rust',None,[sys.executable,'-c'])},pressure=lambda:1,start_sweep=lambda:None); "
                  "sys.exit(run('trial',[sys.argv[3]],0,True,pathlib.Path(sys.argv[2])))",
                  str(SCRIPT), str(self.folder), child],
                 stdout=subprocess.PIPE, stderr=err, text=True,
@@ -1142,13 +1142,14 @@ class BuildFolders(unittest.TestCase):
 
     def test_nothing_is_deleted_when_processes_cannot_be_listed(self):
         idle = self.worktree("idle", 100)
-        empty = self.base / "empty"
-        empty.mkdir()
-        (empty / "lsof").write_text("#!/bin/sh\nexit 1\n")
-        (empty / "lsof").chmod(0o755)
-        with patch.dict(os.environ, PATH=f"{empty}{os.pathsep}{os.environ['PATH']}"):
-            self.assertIn("lsof", self.sweep())
-        self.assertEqual(self.kept(idle), [True])
+        for tool in ("lsof", "ps"):
+            broken = self.base / f"broken-{tool}"
+            broken.mkdir()
+            (broken / tool).write_text("#!/bin/sh\nexit 1\n")
+            (broken / tool).chmod(0o755)
+            with self.subTest(tool=tool), patch.dict(os.environ, PATH=f"{broken}{os.pathsep}{os.environ['PATH']}"):
+                self.assertIn("did not list the running processes", self.sweep())
+                self.assertEqual(self.kept(idle), [True])
 
     def test_budget_evicts_the_oldest_first_and_spares_the_last_hour(self):
         old, middle, fresh = self.worktree("old", 5), self.worktree("middle", 3), self.worktree("fresh", 0)

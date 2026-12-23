@@ -202,9 +202,9 @@ def disk_bytes(folders):
 def in_use(root):
     opened = subprocess.run(["lsof", "-nP", "-a", "-u", str(os.getuid()), "-d", "cwd,txt", "-Fpn"],
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
-    commands = subprocess.run(["ps", "-axww", "-o", "command="], stdout=subprocess.PIPE, check=True).stdout
-    if b"p%d" % os.getpid() not in opened.splitlines():
-        raise OSError("lsof did not list this process")
+    commands = subprocess.run(["ps", "-axww", "-o", "command="], stdout=subprocess.PIPE).stdout
+    if b"p%d" % os.getpid() not in opened.splitlines() or not commands:
+        raise OSError("lsof or ps did not list the running processes")
     names = "|".join(re.escape(name) for name in {str(root), os.path.realpath(root)})
     return re.search(rf"(?:{names})(?![\w.-])", os.fsdecode(opened + commands)) is not None
 
