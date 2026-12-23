@@ -77,10 +77,10 @@ final class TranscriptFocus {
 
     var anchorMessageId: String? { anchor?.messageId }
 
-    var noticeText: String? {
+    var notice: (title: String, detail: String)? {
         switch anchor {
-        case .sameTurn?: "찾은 내용은 휴대폰 대화에 표시하지 않는 항목이에요. 그 항목이 있던 차례를 보여드려요."
-        case .missing?: "찾은 메시지를 보여드릴 수 없어요. 지워졌거나 휴대폰 대화에 표시하지 않는 항목이에요."
+        case .sameTurn?: ("검색한 자리", "찾은 내용은 이 화면에 보이지 않는 항목이에요. 그 항목이 있던 차례를 보여 드려요.")
+        case .missing?: ("찾은 메시지를 보여 드릴 수 없어요", "지워졌거나 이 화면에 보이지 않는 항목이에요.")
         case .message?, nil: nil
         }
     }
@@ -140,12 +140,12 @@ struct SearchHitNotice: View {
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        if let text = focus.noticeText {
-            RefusalNoticeBanner(title: "검색한 자리", detail: text)
+        if let notice = focus.notice {
+            RefusalNoticeBanner(title: notice.title, detail: notice.detail)
                 .accessibilityIdentifier("session-search-notice")
         }
         if focus.hasEarlierTurns {
-            Text("검색한 메시지와 최근 대화만 불러왔어요.")
+            Text("찾은 메시지와 최근 대화만 불러왔어요.")
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg3)
                 .fixedSize(horizontal: false, vertical: true)
