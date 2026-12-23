@@ -22,11 +22,13 @@ pub const ENTRIES: &[GalleryEntry] = &[
             "settings_pane.rs",
             "settings_reply_style.rs",
             "settings_personal_draft.rs",
+            "settings_auto_context.rs",
         ],
         expect: Some(|| {
             super::sv(&[
                 "id:settings-pr-feedback-row",
                 "PR 검사 실패 · 리뷰 자동 전달",
+                "기억과 스킬 자동 사용",
             ])
         }),
         min_nodes: None,
@@ -42,6 +44,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
             "settings_pane.rs",
             "settings_reply_style.rs",
             "settings_personal_draft.rs",
+            "settings_auto_context.rs",
         ],
         expect: Some(|| {
             super::sv(&[

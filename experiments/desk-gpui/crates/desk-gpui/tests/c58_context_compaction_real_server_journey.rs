@@ -25,6 +25,9 @@ use crate::thread_pane::{
 };
 use crate::{DeskApp, build_app_keybindings, platform_titlebar_options};
 
+#[path = "support/auto_context.rs"]
+mod auto_context;
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const USAGE_THROTTLE: Duration = Duration::from_secs(3);
 
@@ -1573,6 +1576,15 @@ pub fn run() {
                 .await;
                 eprintln!("C58_STEP4_OWNER_OVERRIDE_DELEGATE_RELEASE_VERIFIED");
 
+                let auto_context = auto_context::Screen {
+                    app: &app_entity,
+                    window: window_handle,
+                    open: &ui_tx,
+                    bot_id: &bot_a,
+                    token: host_token,
+                };
+                auto_context.save(cx, &base_url_for_app).await;
+
                 app_entity
                     .update(cx, |app, cx| {
                         app.thread_pane.update(cx, |pane, cx| {
@@ -1768,6 +1780,7 @@ pub fn run() {
                 assert_eq!(st_rev_patch, 401, "revoked device PATCH must return 401");
 
                 journey.stop_server();
+                auto_context.refuse_while_cut_off(cx).await;
                 let base_url_after = start_isolated_server(&journey, host_token);
                 let (status, reloaded) = http_json(
                     &base_url_after,
@@ -1854,6 +1867,8 @@ pub fn run() {
                     })
                     .expect("policy unlocked after reconnect");
                 eprintln!("C58_STEP6_READONLY_REVOKE_AND_RESTART_PERSISTENCE_VERIFIED");
+                auto_context.survives_restart(cx, &base_url_after).await;
+                auto_context.refuse_view_only(cx, &base_url_after).await;
 
                 journey.cleanup();
                 journey_completed_app.store(true, Ordering::SeqCst);

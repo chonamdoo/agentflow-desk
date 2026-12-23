@@ -863,7 +863,7 @@ fn measure_rendered_live_settings_pane(
             4
         }
     });
-    let expected_general_cards = 7usize;
+    let expected_general_cards = 8usize;
 
     let outcome = (|| -> Result<(), String> {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
@@ -984,6 +984,7 @@ fn measure_rendered_live_settings_pane(
                                 "외관 · 웹 언어",
                                 "브라우저로 여는 웹 화면에만 적용됩니다. Mac 앱은 한국어로 표시됩니다.",
                                 "후속 제안 · 세션 동작",
+                                "기억과 스킬 자동 사용",
                                 "AgentFlow 데이터 폴더",
                             ],
                             SettingsTab::Media => &[
