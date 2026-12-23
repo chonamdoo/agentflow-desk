@@ -62,6 +62,8 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "hostHold.checkingBody":
     "지금은 읽기만 할 수 있어요. 원격 컴퓨터에서 AgentFlow 서버를 멈춘 채로 터미널에서 차례로 실행하면 끝나요.",
   "ambient.actions": "작업 공간 메뉴",
+  "ambient.projectMenu": "프로젝트 바꾸기",
+  "ambient.projectMenuCurrent": "프로젝트 바꾸기, 지금 {project}",
   "nav.botsAndRooms": "내 봇과 그룹",
   "nav.pinned": "고정됨",
   "nav.pinnedProjects": "고정된 프로젝트",

@@ -29,7 +29,7 @@ export type TimelineRow =
       key: string;
       type: "turn-end";
       turn: TurnState;
-      hasAuthCard?: boolean;
+      cardErrorCode?: string;
       filesChanged: number;
       durationMs: number | null;
       /** The thread's latest turn (forking from it copies the whole conversation, §9). */
@@ -46,6 +46,8 @@ const CARD_KINDS = new Set<Item["kind"]>([
   "notice",
   "error",
 ]);
+
+const OWN_CARD_ERRORS = new Set(["auth_required", "usage_limit_reached"]);
 
 /** True for a hook run that failed or blocked something: it gets a row of its own. */
 export function hookStandsOut(run: HookRun): boolean {
@@ -85,7 +87,8 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
     group = null;
   };
 
-  let authTurn: string | null = null;
+  let cardTurn: string | null = null;
+  let cardCode: string | undefined;
   const lastTurnRows = (turnId: string | null) => {
     if (!turnId) return;
     const turn = state.turns[turnId];
@@ -102,7 +105,7 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
       key: `end:${turnId}`,
       type: "turn-end",
       turn,
-      ...(authTurn === turnId ? { hasAuthCard: true } : {}),
+      ...(cardTurn === turnId ? { cardErrorCode: cardCode } : {}),
       filesChanged: filesByTurn.get(turnId)?.size ?? 0,
       durationMs: duration,
       latest: state.threads[threadId]?.turnIds.at(-1) === turnId,
@@ -159,9 +162,10 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
         streaming: item.status === "in_progress",
         ...(timestamp ? { timestamp } : {}),
       });
-    } else if (item.kind === "error" && item.error.code === "auth_required") {
-      if (authTurn === turnId) continue;
-      authTurn = turnId;
+    } else if (item.kind === "error" && OWN_CARD_ERRORS.has(item.error.code ?? "")) {
+      if (cardTurn === turnId) continue;
+      cardTurn = turnId;
+      cardCode = item.error.code;
       const latest =
         state.rootThreadId === threadId && state.threads[threadId]?.turnIds.at(-1) === turnId;
       rows.push({ key: item.id, type: "card", item, retryTurnId: latest ? turnId : null });

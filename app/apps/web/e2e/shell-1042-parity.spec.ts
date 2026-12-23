@@ -135,9 +135,13 @@ fi
     await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}/new`, {
       waitUntil: "domcontentloaded",
     });
-    const projectTitleLink = page.getByTestId("ambient-route-title").locator("a");
-    await expect(projectTitleLink).toBeVisible({ timeout: 10_000 });
-    await expect(projectTitleLink).toHaveAttribute("href", `/projects/${projectId}`);
+    const projectTitle = page.getByTestId("ambient-bar").getByTestId("project-title-menu");
+    await expect(projectTitle).toBeVisible({ timeout: 10_000 });
+    await projectTitle.click();
+    await expect(
+      page.getByTestId("project-title-menu-list").locator('[data-current="true"]'),
+    ).toHaveAttribute("href", `/projects/${projectId}`);
+    await page.keyboard.press("Escape");
     await page.goto(`${server.url}/home`, { waitUntil: "domcontentloaded" });
 
     const targetModel = "gpt-5.4";
