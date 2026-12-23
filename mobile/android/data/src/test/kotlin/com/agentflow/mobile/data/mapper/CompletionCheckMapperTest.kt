@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.mapper
 
+import com.agentflow.mobile.core.model.AutomaticReturn
 import com.agentflow.mobile.core.model.CompletionCheckFailure
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
@@ -79,7 +80,29 @@ class CompletionCheckMapperTest {
             "turn kind" to detail(listOf(row(1, "t-2", message)), listOf(turn("t-2", "completion_check"))),
             "autoTurnIds" to detail(listOf(row(1, "t-2", message), row(2, "t-1", check()))),
         )
-        marks.forEach { (mark, detail) -> assertTrue(mark, detail.messages.isEmpty()) }
+        marks.forEach { (mark, detail) ->
+            assertTrue(mark, detail.messages.isEmpty())
+            assertEquals(mark, listOf("u-2"), detail.automaticReturns.map { it.id })
+        }
+        assertEquals(listOf(null, null, 1), marks.values.map { it.automaticReturns.single().number })
+    }
+
+    @Test
+    fun automaticMessagesAreCountedInTheOrderTheServerGave() {
+        val detail = detail(
+            listOf(
+                row(1, "t-1", userMessage("u-1", "고쳐 줘")),
+                row(2, "t-1", check(autoTurnIds = """["t-2","t-3"]""")),
+                row(3, "t-2", userMessage("u-2", "실패 로그", origin = "completion_check")),
+                row(4, "t-2", answer("a-2", "다시 고쳤어요")),
+                row(5, "t-3", userMessage("u-3", "실패 로그", origin = "completion_check")),
+                row(6, "t-9", userMessage("u-9", "실패 로그", origin = "completion_check")),
+            ),
+        )
+        assertEquals(
+            listOf(AutomaticReturn("u-2", 1, "u-1"), AutomaticReturn("u-3", 2, "a-2"), AutomaticReturn("u-9", null, "a-2")),
+            detail.automaticReturns,
+        )
     }
 
     @Test
@@ -93,6 +116,7 @@ class CompletionCheckMapperTest {
             listOf(turn("t-1", null), turn("t-3", "work")),
         )
         assertEquals(listOf("u-1", "u-3"), detail.messages.map { it.messageId })
+        assertTrue(detail.automaticReturns.isEmpty())
     }
 
     @Test

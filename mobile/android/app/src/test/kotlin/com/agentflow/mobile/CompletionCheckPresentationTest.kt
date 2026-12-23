@@ -1,14 +1,19 @@
 package com.agentflow.mobile
 
+import com.agentflow.mobile.core.model.AutomaticReturn
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.CompletionCheck
 import com.agentflow.mobile.core.model.CompletionCheckFailure
 import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.ui.screens.CompletionCheckPresentation
+import com.agentflow.mobile.ui.screens.CompletionCheckRow
 import com.agentflow.mobile.ui.screens.CompletionCheckTone
+import com.agentflow.mobile.ui.screens.automaticReturnText
 import com.agentflow.mobile.ui.screens.completionCheckPresentation
 import com.agentflow.mobile.ui.screens.sessionTranscriptRows
 import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class CompletionCheckPresentationTest {
@@ -33,16 +38,31 @@ class CompletionCheckPresentationTest {
         ),
     )
 
+    private fun cost(count: String, amount: String) = listOf(
+        CompletionCheckRow("저절로 이어 한 횟수", null, count),
+        CompletionCheckRow("그동안 쓴 양", "아직 받지 못한 기록이 있어요.".takeIf { amount == "모름" }, amount),
+    )
+
     @Test
     fun everyRunningStateHasItsOwnWords() {
-        fun title(state: String, stopDetail: String? = null) = completionCheckPresentation(
-            CompletionCheck("cc_1", state = state, stopDetail = stopDetail, returnedCount = 1, maxReturns = 3),
-        ).also { assertEquals(CompletionCheckTone.RUNNING, it.tone) }.title
-        assertEquals("검사를 기다리는 중", title("check_pending"))
-        assertEquals("앞선 검사가 아직 끝나지 않아 기다리는 중", title("check_pending", "check_group_unverified"))
-        assertEquals("검사하는 중", title("check_running"))
-        assertEquals("실패를 돌려보내는 중 (1/3)", title("retry_queued"))
-        assertEquals("고치는 중 (1/3)", title("retry_running"))
+        fun shown(state: String, stopDetail: String? = null, returned: Int = 0) = completionCheckPresentation(
+            CompletionCheck("cc_1", state = state, stopDetail = stopDetail, returnedCount = returned, maxReturns = 3),
+        ).also { assertEquals(CompletionCheckTone.RUNNING, it.tone) }
+        assertEquals("검사를 기다리고 있어요", shown("check_pending").title)
+        assertEquals("대기", shown("check_pending").badge)
+        assertEquals("앞선 검사가 끝나기를 기다리고 있어요", shown("check_pending", "check_group_unverified").title)
+
+        val first = shown("check_running")
+        assertEquals("검사하는 중이에요", first.title)
+        assertEquals("답변이 끝나서 정해 둔 명령을 실행해요.", first.detail)
+        assertEquals("진행 중", first.badge)
+        assertEquals(emptyList<CompletionCheckRow>(), first.cost)
+        assertEquals("봇이 고친 뒤 정해 둔 명령을 다시 실행해요.", shown("check_running", returned = 1).detail)
+
+        assertEquals("실패한 검사를 봇에게 돌려주고 있어요", shown("retry_queued", returned = 1).title)
+        val fixing = shown("retry_running", returned = 1)
+        assertEquals("실패한 검사를 고치고 있어요", fixing.title)
+        assertEquals(cost("1번 / 최대 3번", "모름"), fixing.cost)
     }
 
     @Test
@@ -50,17 +70,24 @@ class CompletionCheckPresentationTest {
         val running = completionCheckPresentation(
             CompletionCheck("cc_1", state = "retry_running", failures = persistentListOf(failure)),
         )
-        assertEquals("고치는 중", running.title)
-        assertEquals(listOf("지난번 실패한 명령: pnpm test (종료 코드 1)"), running.lines)
+        assertEquals("지난번에 1개가 실패했어요. 고친 뒤 다시 검사해요.", running.detail)
+        assertEquals(listOf(CompletionCheckRow("pnpm test", "지난번 결과 · 종료 코드 1", "실패")), running.failures)
+        assertEquals(cost("모름", "모름"), running.cost)
     }
 
     @Test
     fun aPassedCheckSaysHowManyFixesItTook() {
-        assertEquals(emptyList<String>(), reported("passed").lines)
+        val clean = reported("passed")
+        assertEquals("검사 통과", clean.title)
+        assertNull(clean.detail)
+        assertEquals(cost("0번", "없음"), clean.cost)
+
         val fixed = reported("passed", returned = 2)
         assertEquals("검사 통과", fixed.title)
-        assertEquals(listOf("2번 고친 뒤 통과"), fixed.lines)
+        assertEquals("두 번 고친 뒤 통과했어요.", fixed.detail)
+        assertEquals("통과", fixed.badge)
         assertEquals(CompletionCheckTone.PASSED, fixed.tone)
+        assertEquals(cost("2번", "모름"), fixed.cost)
     }
 
     @Test
@@ -81,18 +108,22 @@ class CompletionCheckPresentationTest {
             ),
         )
         assertEquals("검사 실패", failed.title)
+        assertEquals("바뀐 것이 없어 멈췄어요. 어떻게 할지 말해 주세요.", failed.detail)
+        assertEquals("실패", failed.badge)
         assertEquals(CompletionCheckTone.FAILED, failed.tone)
         assertEquals(
             listOf(
-                "바뀐 것이 없어 멈췄어요",
-                "자동 턴 1번",
-                "실패한 명령: pnpm test (종료 코드 1)",
-                "실패한 명령: sleep 900 (시간 초과)",
-                "실패한 명령: make",
+                CompletionCheckRow("pnpm test", "마지막 결과 · 종료 코드 1", "실패"),
+                CompletionCheckRow("sleep 900", "마지막 결과 · 시간이 넘었어요", "실패"),
+                CompletionCheckRow("make", "마지막 결과", "실패"),
             ),
-            failed.lines,
+            failed.failures,
         )
-        assertEquals(listOf("3번 고쳤지만 통과하지 못했어요"), reported("failed", "limit_reached", returned = 3).lines)
+        assertEquals(cost("1번", "모름"), failed.cost)
+        assertEquals(
+            "세 번 고쳤지만 통과하지 못해서 멈췄어요. 어떻게 할지 말해 주세요.",
+            reported("failed", "limit_reached", returned = 3).detail,
+        )
     }
 
     @Test
@@ -100,32 +131,35 @@ class CompletionCheckPresentationTest {
         val limited = reported("failed", "retry_unavailable", stopDetail = "unattended_write_unavailable")
         assertEquals("검사 실패", limited.title)
         assertEquals(CompletionCheckTone.NEUTRAL, limited.tone)
-        assertEquals(listOf("자동으로 고치지 않았어요. 이어서 말하면 고칠 수 있어요"), limited.lines)
+        assertEquals("자동으로 고치지 않았어요. 이어서 말하면 고칠 수 있어요.", limited.detail)
     }
 
     @Test
     fun everyReasonAndEveryStopHasItsOwnWords() {
         val reasons = mapOf(
-            "interrupted" to "중간에 끊겼어요",
-            "approval_required" to "검사 명령을 다시 승인해야 해요",
-            "remote_host" to "원격 프로젝트에서는 아직 검사하지 않아요",
-            "check_error" to "검사를 시작하지 못했어요",
+            "interrupted" to "중간에 끊겼어요.",
+            "approval_required" to "검사 명령이 바뀌어서 멈췄어요. 웹의 프로젝트 설정에서 새 명령을 보고 다시 승인해 주세요.",
+            "remote_host" to "원격 프로젝트에서는 아직 검사하지 않아요.",
+            "check_error" to "검사를 시작하지 못했어요.",
         )
-        reasons.forEach { (reason, words) -> assertEquals(reason, listOf(words), reported("not_run", reason).lines) }
+        reasons.forEach { (reason, words) -> assertEquals(reason, words, reported("not_run", reason).detail) }
         val stops = mapOf(
-            "user_message" to "새 메시지를 보내서 멈췄어요",
-            "cancel" to "취소해서 멈췄어요",
-            "estop" to "비상 정지로 멈췄어요",
-            "project_paused" to "프로젝트를 멈춰서 검사도 멈췄어요",
-            "provider_disabled" to "프로바이더를 꺼서 멈췄어요",
-            "usage_limit" to "사용량 한도에 닿아 멈췄어요",
-            "policy_denied" to "권한 규칙 때문에 멈췄어요",
-            "approval_changed" to "검사 명령이나 승인이 바뀌어 멈췄어요",
-            "feature_disabled" to "기능이 꺼져서 멈췄어요",
+            "user_message" to "새 메시지를 보내서 멈췄어요.",
+            "cancel" to "취소해서 멈췄어요.",
+            "estop" to "비상 정지로 멈췄어요.",
+            "project_paused" to "프로젝트를 멈춰서 검사도 멈췄어요.",
+            "provider_disabled" to "프로바이더를 꺼서 멈췄어요.",
+            "usage_limit" to "사용량 한도에 닿아 멈췄어요.",
+            "policy_denied" to "권한 규칙 때문에 멈췄어요.",
+            "approval_changed" to "검사 명령이나 승인이 바뀌어서 멈췄어요. 웹의 프로젝트 설정에서 명령을 보고 다시 승인해 주세요.",
+            "feature_disabled" to "기능이 꺼져서 멈췄어요.",
         )
         stops.forEach { (stop, words) ->
-            assertEquals(stop, listOf(words), reported("not_run", "stopped", stoppedBy = stop).lines)
+            val stopped = reported("not_run", "stopped", stoppedBy = stop)
+            assertEquals(stop, words, stopped.detail)
+            assertEquals(stop, emptyList<CompletionCheckRow>(), stopped.cost)
         }
+        assertEquals(cost("2번", "모름"), reported("not_run", "interrupted", returned = 2).cost)
     }
 
     @Test
@@ -138,11 +172,14 @@ class CompletionCheckPresentationTest {
             reported("failed", "new_reason", returned = 1),
             reported("failed", "stopped", stoppedBy = "new_actor", returned = 1),
         )
-        unknown.forEach {
-            assertEquals("실행하지 못함", it.title)
-            assertEquals(CompletionCheckTone.NEUTRAL, it.tone)
-            assertEquals(emptyList<String>(), it.lines)
-        }
+        unknown.forEach { assertEquals(CompletionCheckPresentation("실행하지 못함"), it) }
+        assertEquals("안 함", unknown.first().badge)
+    }
+
+    @Test
+    fun anAutomaticLineNamesItsTurnOnlyWhenTheOrderIsKnown() {
+        assertEquals("검사 결과를 봇에게 저절로 돌려줬어요 · 2번째", automaticReturnText(AutomaticReturn("u-3", 2)))
+        assertEquals("검사 결과를 봇에게 저절로 돌려줬어요", automaticReturnText(AutomaticReturn("u-3")))
     }
 
     @Test
@@ -153,12 +190,23 @@ class CompletionCheckPresentationTest {
             CompletionCheck("cc_1", afterMessageId = "a-1"),
             CompletionCheck("cc_2", afterMessageId = "gone"),
         )
-        val rows = sessionTranscriptRows(messages, checks)
+        val returns = listOf(AutomaticReturn("u-2", 1, "a-1"), AutomaticReturn("u-3", 2, "a-2"), AutomaticReturn("u-9"))
+        val rows = sessionTranscriptRows(messages, checks, returns)
         assertEquals(
-            listOf("completion-check-cc_0", "u-1", "a-1", "completion-check-cc_1", "a-2", "completion-check-cc_2"),
+            listOf(
+                "completion-check-cc_0",
+                "automatic-return-u-9",
+                "u-1",
+                "a-1",
+                "completion-check-cc_1",
+                "automatic-return-u-2",
+                "a-2",
+                "automatic-return-u-3",
+                "completion-check-cc_2",
+            ),
             rows.map { it.key },
         )
         assertEquals(listOf(0, 1, 2), rows.mapNotNull { it.messageIndex })
-        assertEquals(listOf("u-1", "a-1", "a-2"), sessionTranscriptRows(messages, emptyList()).map { it.key })
+        assertEquals(listOf("u-1", "a-1", "a-2"), sessionTranscriptRows(messages, emptyList(), emptyList()).map { it.key })
     }
 }
