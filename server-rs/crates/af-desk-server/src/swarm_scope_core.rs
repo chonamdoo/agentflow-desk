@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read as _;
+use std::io::{BufRead as _, Read as _};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::LazyLock;
@@ -1145,6 +1145,91 @@ pub fn resolve_fork_point_with_timeout(
     let oid = String::from_utf8_lossy(&stdout).trim().to_string();
     validate_base_oid(&oid)?;
     Ok(oid)
+}
+
+fn optional_git_lines(
+    worktree: &Path,
+    subcommand: &'static str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<String>, ScopeGitError> {
+    match run_sterile_git_with_timeout(worktree, subcommand, args, timeout) {
+        Ok(stdout) => Ok(String::from_utf8_lossy(&stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToString::to_string)
+            .collect()),
+        Err(ScopeGitError::CommandFailed { .. }) => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
+}
+
+fn created_oid_of_first_log_line(line: &str) -> Option<String> {
+    let mut fields = line.split(' ');
+    let previous = fields.next()?;
+    let created = fields.next().filter(|oid| validate_base_oid(oid).is_ok())?;
+    (previous.len() == created.len() && previous.bytes().all(|byte| byte == b'0'))
+        .then(|| created.to_string())
+}
+
+fn run_branch_created_at(
+    worktree: &Path,
+    run_id: &str,
+    timeout: Duration,
+) -> Result<Option<String>, ScopeGitError> {
+    let log_name = format!("logs/refs/heads/int-{run_id}");
+    let Some(log) =
+        optional_git_lines(worktree, "rev-parse", &["--git-path", &log_name], timeout)?.pop()
+    else {
+        return Ok(None);
+    };
+    let first = fs::File::open(worktree.join(log))
+        .ok()
+        .and_then(|file| std::io::BufReader::new(file).lines().next())
+        .and_then(Result::ok);
+    Ok(first.as_deref().and_then(created_oid_of_first_log_line))
+}
+
+pub fn resolve_run_fork_points_with_timeout(
+    worktree: &Path,
+    run_id: &str,
+    project_head: &str,
+    timeout: Duration,
+) -> Result<Vec<String>, ScopeGitError> {
+    let created_at = run_branch_created_at(worktree, run_id, timeout)?;
+    let remote_default = optional_git_lines(
+        worktree,
+        "rev-parse",
+        &["--verify", "--quiet", "refs/remotes/origin/HEAD^{commit}"],
+        timeout,
+    )?
+    .pop();
+    let mut forks = BTreeSet::new();
+    for reference in [created_at, Some(project_head.to_string()), remote_default]
+        .into_iter()
+        .flatten()
+    {
+        let oid = validate_base_oid(&reference)?;
+        forks.extend(optional_git_lines(
+            worktree,
+            "merge-base",
+            &["HEAD", oid],
+            timeout,
+        )?);
+    }
+    if forks.is_empty() {
+        return resolve_fork_point_with_timeout(worktree, project_head, timeout)
+            .map(|fork| vec![fork]);
+    }
+    let mut args = vec!["--independent"];
+    args.extend(forks.iter().map(String::as_str));
+    let stdout = run_sterile_git_with_timeout(worktree, "merge-base", &args, timeout)?;
+    Ok(String::from_utf8_lossy(&stdout)
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect())
 }
 
 fn path_matches_frozen_runtime(path: &str, frozen_raw: &str) -> bool {
