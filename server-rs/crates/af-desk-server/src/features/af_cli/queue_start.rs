@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -22,17 +22,22 @@ use crate::routes_wave0::HostModeHandle;
 
 const SELF_MANAGED_ORIGIN_PREFIXES: [&str; 2] = ["issue:", "bot:"];
 
-static STARTS_IN_FLIGHT: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(Mutex::default);
+static STARTS_IN_FLIGHT: LazyLock<Mutex<BTreeMap<String, usize>>> = LazyLock::new(Mutex::default);
 
 /// Marks one `af start` of this process as running until it is dropped.
 pub struct StartInFlight(String);
 
 impl Drop for StartInFlight {
     fn drop(&mut self) {
-        STARTS_IN_FLIGHT
+        let mut starts = STARTS_IN_FLIGHT
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.0);
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(calls) = starts.get_mut(&self.0) {
+            *calls -= 1;
+            if *calls == 0 {
+                starts.remove(&self.0);
+            }
+        }
     }
 }
 
@@ -42,18 +47,19 @@ pub fn track_start(argv: &[String]) -> Option<StartInFlight> {
         return None;
     }
     let request_id = extract_explicit_flag_value(argv, "--request-id")?.to_string();
-    STARTS_IN_FLIGHT
+    *STARTS_IN_FLIGHT
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(request_id.clone())
-        .then(|| StartInFlight(request_id))
+        .entry(request_id.clone())
+        .or_default() += 1;
+    Some(StartInFlight(request_id))
 }
 
 fn is_in_flight(request_id: &str) -> bool {
     STARTS_IN_FLIGHT
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .contains(request_id)
+        .contains_key(request_id)
 }
 
 /// One queued request exactly as the control ledger recorded it.
@@ -577,10 +583,11 @@ mod tests {
             .map(String::from)
             .to_vec();
         let first = track_start(&argv);
-        assert!(first.is_some());
-        assert!(track_start(&argv).is_none());
-        assert!(is_in_flight("in-flight-test"));
+        let second = track_start(&argv);
+        assert!(first.is_some() && second.is_some());
         drop(first);
+        assert!(is_in_flight("in-flight-test"));
+        drop(second);
         assert!(!is_in_flight("in-flight-test"));
         assert!(track_start(&["status".to_string()]).is_none());
     }
