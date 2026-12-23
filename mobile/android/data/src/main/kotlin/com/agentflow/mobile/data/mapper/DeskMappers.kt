@@ -1129,6 +1129,7 @@ object DeskMappers {
             reportedTodo = reportedTodo,
             queuedMessages = queuedMessages,
             completionChecks = CompletionCheckMapper.map(sortedItems, messageIdsByIndex, session.sessionId),
+            automaticReturns = CompletionCheckMapper.automaticReturns(sortedItems, messageIdsByIndex, automaticTurnIds, session.sessionId),
         )
     }
 

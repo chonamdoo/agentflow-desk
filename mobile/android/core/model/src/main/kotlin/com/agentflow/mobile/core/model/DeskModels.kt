@@ -1072,6 +1072,7 @@ data class ProjectSessionDetail(
     val reportedTodo: ReportedTodoList? = null,
     val queuedMessages: ImmutableList<QueuedSessionMessage> = persistentListOf(),
     val completionChecks: ImmutableList<CompletionCheck> = persistentListOf(),
+    val automaticReturns: ImmutableList<AutomaticReturn> = persistentListOf(),
 )
 
 @Immutable

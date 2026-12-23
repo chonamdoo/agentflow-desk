@@ -169,8 +169,12 @@ fun ProjectSessionScreen(
     val session = state.session
     val isInaccessible = state.errorMessage != null &&
         isInaccessibleSessionError(state.errorHttpStatus, state.errorCode)
-    val transcript = remember(state.messages, state.completionChecks, showsCompletionChecks) {
-        sessionTranscriptRows(state.messages, if (showsCompletionChecks) state.completionChecks else emptyList())
+    val transcript = remember(state.messages, state.completionChecks, state.automaticReturns, showsCompletionChecks) {
+        sessionTranscriptRows(
+            state.messages,
+            if (showsCompletionChecks) state.completionChecks else emptyList(),
+            if (showsCompletionChecks) state.automaticReturns else emptyList(),
+        )
     }
     val effectiveOffline = isOffline ||
         state.isConnectionLost ||
@@ -401,7 +405,7 @@ fun ProjectSessionScreen(
                 }
             }
             items(transcript.size, key = { transcript[it].key }) { row ->
-                transcript[row].check?.let { CompletionCheckCard(it) }
+                CompletionCheckTranscriptRow(transcript[row])
                 val index = transcript[row].messageIndex ?: return@items
                 val userQuestion = state.messages[index].userQuestion
                 if (userQuestion != null) {

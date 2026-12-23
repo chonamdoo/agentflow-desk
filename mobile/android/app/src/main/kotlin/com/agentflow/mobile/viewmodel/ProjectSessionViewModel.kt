@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.ApproveRecallMemoryInput
 import com.agentflow.mobile.core.model.AttachedQuoteDraft
+import com.agentflow.mobile.core.model.AutomaticReturn
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatModelOption
@@ -193,6 +194,7 @@ data class ProjectSessionUiState(
     val errorHttpStatus: Int? = null,
     val errorCode: String? = null,
     val completionChecks: ImmutableList<CompletionCheck> = persistentListOf(),
+    val automaticReturns: ImmutableList<AutomaticReturn> = persistentListOf(),
 ) {
     val canSubmitChoice: Boolean
         get() = !isSending &&
@@ -3232,6 +3234,7 @@ class ProjectSessionViewModel internal constructor(
             session = mergedSession,
             messages = detail.messages,
             completionChecks = detail.completionChecks,
+            automaticReturns = detail.automaticReturns,
             isLoading = false,
             liveProgressLabel = if (turnActive) current.liveProgressLabel else null,
             turnStartedAtEpochMs = resolvedTurnStart,
