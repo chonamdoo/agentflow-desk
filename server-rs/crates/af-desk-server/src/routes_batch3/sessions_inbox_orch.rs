@@ -983,6 +983,21 @@ async fn dispatch_session_turn_action_locked(
             {
                 return Err(crate::provider_update::provider_update_in_progress_db_error());
             }
+            if !selection.as_ref().is_some_and(|s| s.picks_host_login())
+                && crate::session_runner::chat_account_is_unavailable(
+                    db,
+                    &sid_c,
+                    req_provider,
+                    req_account,
+                )?
+                && !db.session_has_client_message(&sid_c, &body)?
+                && !crate::session_runner::calls_a_bot(db, &body)?
+            {
+                return Err(DbError::Conflict {
+                    code: "account_unavailable",
+                    message: crate::session_runner::CHAT_ACCOUNT_UNAVAILABLE.to_string(),
+                });
+            }
             if crate::capability::misc::is_multi_account_login_available(
                 None,
                 Some(&data_dir_for_db),
@@ -1168,6 +1183,14 @@ async fn dispatch_session_turn_action_locked(
         };
         let saved_attachments = pending.finish();
         let is_duplicate = val.get("duplicate").and_then(Value::as_bool) == Some(true);
+        if !is_control
+            && !is_duplicate
+            && val["status"] == "running"
+            && let Some(picked) = selection.as_ref().filter(|s| s.picks_host_login())
+            && matches!(crate::session_runner::calls_a_bot(db, &body), Ok(false))
+        {
+            let _ = db.use_picked_host_login(&sid_c, &picked.provider);
+        }
         if !is_duplicate && let Some(ref audit) = pending_recall_audit {
             audit.record_allow(db, &sid_c);
         }

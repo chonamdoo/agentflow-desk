@@ -973,6 +973,10 @@ impl ChatTurnModel {
         self.account_id.as_deref().or(account_id.filter(|_| keeps))
     }
 
+    pub fn picks_host_login(&self) -> bool {
+        self.account_id.is_none() && !self.preserve_account_if_same_provider
+    }
+
     fn apply(&self, conn: &Connection, session_id: &str) -> Result<(), DbError> {
         let clear_flag: i64 = if self.effort.is_none() && self.clear_effort {
             1
@@ -1068,6 +1072,14 @@ fn write_session_login_on_conn(conn: &Connection, key: &str, login: &str) -> Res
         params![key, login, now_iso()],
     )?;
     Ok(())
+}
+
+fn has_completed_turn_on_conn(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status = 'completed')",
+        [session_id],
+        |row| row.get(0),
+    )?)
 }
 
 fn session_login_on_conn(
@@ -1706,7 +1718,7 @@ pub fn derive_first_line_title(text: &str) -> Option<String> {
     (!truncated.is_empty()).then(|| truncated.to_string())
 }
 
-fn extract_message_text(body: &Value) -> String {
+pub fn extract_message_text(body: &Value) -> String {
     body.get("input")
         .and_then(|v| v.get("text"))
         .or_else(|| body.get("text"))
@@ -4953,16 +4965,34 @@ impl DeskDb {
                 None => {
                     session_login_on_conn(tx, session_id, provider)?
                         .is_some_and(|used| used.as_deref() == account_id)
-                        && tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM turns \
-                             WHERE session_id = ?1 AND status = 'completed')",
-                            [session_id],
-                            |row| row.get(0),
-                        )?
+                        && has_completed_turn_on_conn(tx, session_id)?
                 }
             };
             let login = json!({ "accountId": account_id, "answered": answered });
             write_session_login_on_conn(tx, &key, &login.to_string())
+        })
+    }
+
+    pub fn use_picked_host_login(&self, session_id: &str, provider: &str) -> Result<(), DbError> {
+        self.with_write_tx(|tx| {
+            let kept = has_completed_turn_on_conn(tx, session_id)?;
+            let login = json!({ "accountId": null, "answered": kept });
+            let key = session_login_key(session_id, provider);
+            write_session_login_on_conn(tx, &key, &login.to_string())
+        })
+    }
+
+    pub fn session_has_client_message(
+        &self,
+        session_id: &str,
+        body: &Value,
+    ) -> Result<bool, DbError> {
+        let Some(client_message_id) = extract_client_message_id(body)? else {
+            return Ok(false);
+        };
+        self.with_conn(|conn| {
+            find_turn_by_client_message_id_on_conn(conn, session_id, &client_message_id)
+                .map(|found| found.is_some())
         })
     }
 
@@ -8174,6 +8204,41 @@ mod tests {
             db.update_session(sid, &json!({ "provider": "claude" }))
                 .unwrap();
             assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), Some(None));
+        }
+    }
+
+    #[test]
+    fn a_picked_default_login_stays_after_a_failed_login_once_the_chat_has_an_answer() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        for (turn_status, kept) in [("completed", true), ("failed", false)] {
+            let (session, _) = db
+                .create_session(
+                    &json!({ "provider": "codex", "cwd": "/tmp/ws" }),
+                    crate::write_usage::UsageInitiatorKind::Unknown,
+                )
+                .expect("create session");
+            let sid = session.id.as_str();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO turns (id, thread_id, session_id, status, started_at) \
+                     VALUES ('one', ?1, ?1, ?2, '2026-01-01T00:00:00Z')",
+                    params![sid, turn_status],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            db.set_session_login_in_use(sid, "codex", Some("acc-used"))
+                .unwrap();
+            db.confirm_session_login(sid, "codex").unwrap();
+            db.use_picked_host_login(sid, "codex").unwrap();
+            assert_eq!(db.session_login_in_use(sid, "codex").unwrap(), Some(None));
+            db.set_session_login_in_use(sid, "codex", None).unwrap();
+            db.release_unproven_session_login(sid, "codex").unwrap();
+            assert_eq!(
+                db.session_login_in_use(sid, "codex").unwrap(),
+                kept.then_some(None),
+                "{turn_status}"
+            );
         }
     }
 
