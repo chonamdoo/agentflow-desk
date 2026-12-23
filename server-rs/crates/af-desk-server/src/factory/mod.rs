@@ -559,11 +559,8 @@ async fn handle_project_autonomy_put(
             if let Some(sup) = ctx.state.factory_supervisor() {
                 if requires_autonomous_gate {
                     sup.notify_project(&pid_notify);
-                } else {
-                    sup.stop_project_task(&pid_notify);
-                    if let Err(err) = sup.close_worker_notices(&pid_notify).await {
-                        eprintln!("factory worker notices stay open for {pid_notify}: {err}");
-                    }
+                } else if let Err(err) = sup.retire_manual_project(&pid_notify).await {
+                    eprintln!("factory worker notices stay open for {pid_notify}: {err}");
                 }
             }
             project_response(aliases, ctx, StatusCode::OK, v)

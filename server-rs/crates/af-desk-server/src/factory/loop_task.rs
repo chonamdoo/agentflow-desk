@@ -509,6 +509,7 @@ pub struct FactorySupervisor {
     local_shutdown_tx: watch::Sender<bool>,
     server_shutdown_rx: watch::Receiver<bool>,
     projects: Mutex<HashMap<String, Arc<ProjectWorkerHandle>>>,
+    notice_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     reconciler_task: Mutex<Option<JoinHandle<()>>>,
     #[cfg(test)]
     on_test_hook: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
@@ -542,6 +543,7 @@ impl FactorySupervisor {
             local_shutdown_tx,
             server_shutdown_rx,
             projects: Mutex::new(HashMap::new()),
+            notice_locks: Mutex::new(HashMap::new()),
             reconciler_task: Mutex::new(None),
             #[cfg(test)]
             on_test_hook: None,
@@ -668,9 +670,19 @@ impl FactorySupervisor {
         };
         for tracked_id in tracked_ids {
             if !active_autonomous.contains(&tracked_id) {
+                let notice_lock = self.notice_lock(&tracked_id);
+                let _notice_guard = notice_lock.lock().await;
                 self.stop_project_task(&tracked_id);
             }
         }
+    }
+
+    fn notice_lock(&self, project_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .notice_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(locks.entry(project_id.to_string()).or_default())
     }
 
     fn get_or_create_project_handle(&self, project_id: &str) -> Arc<ProjectWorkerHandle> {
@@ -2215,7 +2227,17 @@ impl FactorySupervisor {
         if let Some(err) = inbox_err {
             record_error(&mut last_gh_error, err);
         }
-        let worker_refusal = if loop_state.effective_pause_reason(&limits).is_some() {
+        let notice_lock = self.notice_lock(project_id);
+        let notice_guard = notice_lock.lock().await;
+        let pid_mode = project_id.to_string();
+        let current_mode = run_db(&self.db, move |db| db.get_project(&pid_mode))
+            .await
+            .map_err(|err| err.to_string())?
+            .autonomy_mode;
+        let factory_on = parse_autonomy_mode(&current_mode).is_autonomous_factory();
+        let worker_refusal = if !factory_on {
+            None
+        } else if loop_state.effective_pause_reason(&limits).is_some() {
             persisted_worker_refusal(&existing_loop_obj)
         } else {
             waiting_worker_refusal(&core_items, &latest_project, &settings)
@@ -2225,10 +2247,9 @@ impl FactorySupervisor {
             .map(|refusal| worker_refusal_notice(&latest_project, refusal))
             .collect();
         let mut unobserved_notices = HashSet::new();
-        for row in items
-            .iter()
-            .filter(|row| row.state.provider.is_none() && row.state.live_build_run().is_some())
-        {
+        for row in items.iter().filter(|row| {
+            factory_on && row.state.provider.is_none() && row.state.live_build_run().is_some()
+        }) {
             match board_snapshot
                 .as_ref()
                 .and_then(|board| board_run_of(board, &row.state))
@@ -2311,6 +2332,7 @@ impl FactorySupervisor {
                 Value::Object(resumed_next_loop),
             )
             .await?;
+        drop(notice_guard);
         let final_phase = persisted
             .get("state")
             .and_then(Value::as_str)
@@ -3308,7 +3330,14 @@ impl FactorySupervisor {
         Ok(json!(open))
     }
 
-    pub async fn close_worker_notices(&self, project_id: &str) -> Result<(), String> {
+    pub async fn retire_manual_project(&self, project_id: &str) -> Result<(), String> {
+        let notice_lock = self.notice_lock(project_id);
+        let _notice_guard = notice_lock.lock().await;
+        self.stop_project_task(project_id);
+        self.close_worker_notices(project_id).await
+    }
+
+    async fn close_worker_notices(&self, project_id: &str) -> Result<(), String> {
         let pid = project_id.to_string();
         let Some(row) = run_db(&self.db, move |db| db.get_factory_loop_row(&pid))
             .await
@@ -3318,6 +3347,10 @@ impl FactorySupervisor {
                     .get("workerNotices")
                     .and_then(Value::as_object)
                     .is_some_and(|open| !open.is_empty())
+                    || row
+                        .loop_data
+                        .get("workerRefusal")
+                        .is_some_and(|refusal| !refusal.is_null())
             })
         else {
             return Ok(());
@@ -6903,8 +6936,7 @@ mod tests {
         supervisor: Arc<FactorySupervisor>,
         project_id: String,
     ) -> Result<(), String> {
-        supervisor.stop_project_task(&project_id);
-        supervisor.close_worker_notices(&project_id).await
+        supervisor.retire_manual_project(&project_id).await
     }
 
     struct GatedInbox {
