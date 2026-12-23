@@ -70,8 +70,19 @@ class FollowNewSessionViewModelTest {
         }
     }
 
+    private val created = mutableListOf<ProjectSessionViewModel>()
+
+    private fun following(body: TestScope.() -> Unit) = runTest(testDispatcher) {
+        try {
+            body()
+        } finally {
+            created.forEach { leave(it) }
+        }
+    }
+
     private fun TestScope.sending(desk: Desk): ProjectSessionViewModel {
         val vm = ProjectSessionViewModel(desk)
+        created += vm
         vm.openSession("s1", projectName = "책방")
         runCurrent()
         vm.editInput("이어서 해 줘")
@@ -91,7 +102,7 @@ class FollowNewSessionViewModelTest {
     }
 
     @Test
-    fun anotherSessionIdMovesToTheNewConversationWithTheSentText() = runTest(testDispatcher) {
+    fun anotherSessionIdMovesToTheNewConversationWithTheSentText() = following {
         val desk = Desk()
         val vm = sending(desk)
         answered(desk, "s2")
@@ -111,11 +122,10 @@ class FollowNewSessionViewModelTest {
         runCurrent()
         assertEquals("", vm.state.value.inputText)
         assertNull(vm.state.value.followSessionId)
-        leave(vm)
     }
 
     @Test
-    fun theDraftAndAttachmentAddedWhileWaitingStayInTheOldConversation() = runTest(testDispatcher) {
+    fun theDraftAndAttachmentAddedWhileWaitingStayInTheOldConversation() = following {
         val desk = Desk()
         val vm = sending(desk)
         val later = ChatAttachmentDraft("late", "다음 자료.txt", "text/plain", "7J6Q66OM", 6)
@@ -130,11 +140,10 @@ class FollowNewSessionViewModelTest {
         runCurrent()
         assertEquals("다음에 할 말", vm.state.value.inputText)
         assertEquals(listOf(later), vm.state.value.attachments)
-        leave(vm)
     }
 
     @Test
-    fun theSameMissingOrBlankSessionIdStays() = runTest(testDispatcher) {
+    fun theSameMissingOrBlankSessionIdStays() = following {
         listOf("s1", null, "", "  ").forEach { returned ->
             val desk = Desk()
             val vm = sending(desk)
@@ -147,7 +156,7 @@ class FollowNewSessionViewModelTest {
     }
 
     @Test
-    fun aPersonWhoOpenedAnotherConversationIsNotDragged() = runTest(testDispatcher) {
+    fun aPersonWhoOpenedAnotherConversationIsNotDragged() = following {
         val desk = Desk()
         val vm = sending(desk)
         vm.openSession("s3")
@@ -159,11 +168,10 @@ class FollowNewSessionViewModelTest {
         runCurrent()
         assertNull(vm.state.value.followSessionId)
         assertEquals("", vm.state.value.inputText)
-        leave(vm)
     }
 
     @Test
-    fun aPersonWhoLeftTheConversationIsNotDraggedWhenTheyComeBack() = runTest(testDispatcher) {
+    fun aPersonWhoLeftTheConversationIsNotDraggedWhenTheyComeBack() = following {
         val desk = Desk()
         val vm = sending(desk)
         vm.closeSession("s1")
@@ -171,21 +179,19 @@ class FollowNewSessionViewModelTest {
         vm.openSession("s1")
         runCurrent()
         assertNull(vm.state.value.followSessionId)
-        leave(vm)
     }
 
     @Test
-    fun aPersonWhoOnlyPutTheAppAwayStillMoves() = runTest(testDispatcher) {
+    fun aPersonWhoOnlyPutTheAppAwayStillMoves() = following {
         val desk = Desk()
         val vm = sending(desk)
         vm.setVisible("s1", false)
         answered(desk, "s2")
         assertEquals("s2", vm.state.value.followSessionId)
-        leave(vm)
     }
 
     @Test
-    fun aFailedSendStaysAndKeepsTheText() = runTest(testDispatcher) {
+    fun aFailedSendStaysAndKeepsTheText() = following {
         val desk = Desk()
         val vm = sending(desk)
         desk.answer.complete(Result.failure(IOException("끊김")))
@@ -193,6 +199,5 @@ class FollowNewSessionViewModelTest {
         assertEquals("s1", vm.state.value.sessionId)
         assertNull(vm.state.value.followSessionId)
         assertEquals("이어서 해 줘", vm.state.value.inputText)
-        leave(vm)
     }
 }
