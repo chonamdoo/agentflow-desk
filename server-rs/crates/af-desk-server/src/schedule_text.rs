@@ -57,6 +57,21 @@ const CONNECTORS: [&str; 13] = [
 
 const PARTICLES: [&str; 9] = ["에는", "에만", "마다", "에", "은", "는", "도", "만", "로"];
 
+const CYCLE_WORDS: [&str; 12] = [
+    "매일",
+    "매주",
+    "매주말",
+    "매월",
+    "매달",
+    "매년",
+    "매해",
+    "daily",
+    "weekly",
+    "monthly",
+    "yearly",
+    "annually",
+];
+
 const DAY_PARTICLES: [&str; 13] = [
     "마다", "에는", "에만", "에", "과", "와", "랑", "하고", "부터", "까지", "은", "는", "만",
 ];
@@ -603,12 +618,12 @@ fn date_unit(words: &Words, start: usize) -> Option<Unit> {
         return Some((used, vec![mark]));
     }
     let last = words.at(start + used - 1);
-    let delayed = matches!(last, "뒤" | "후" | "뒤에" | "후에");
     let adverbial = ["에", "에는", "부터", "까지", "마다", "은", "도"]
         .iter()
         .any(|particle| last.ends_with(particle));
-    let modifies_task = !words.at(start).is_ascii()
-        && !delayed
+    let first = words.at(start);
+    let written_date = !first.is_ascii() || digits(first).0.is_some();
+    let modifies_task = written_date
         && !adverbial
         && !words.before(start).starts_with('매')
         && !schedule_follows(words, start + used);
@@ -1097,6 +1112,21 @@ fn edge_phrases(words: &Words) -> (usize, Vec<Vec<Mark>>) {
     (front_end, found)
 }
 
+fn repeats_after_task(words: &Words) -> bool {
+    let (end, front) = scan(words, 0);
+    let timed = front
+        .iter()
+        .any(|mark| matches!(mark, Mark::Clock | Mark::Range));
+    let named = front.iter().any(|mark| *mark != Mark::Filler);
+    named
+        && !timed
+        && (end..words.len()).any(|index| {
+            let word = words.at(index);
+            matches!(word, "every" | "날마다" | "주마다" | "해마다")
+                || CYCLE_WORDS.contains(&strip_particle(word, &PARTICLES).0)
+        })
+}
+
 fn governing_marks(phrases: &[Vec<Mark>]) -> Vec<Mark> {
     let clocked = |marks: &[Mark]| {
         marks
@@ -1269,6 +1299,9 @@ pub(crate) fn revise(
     fell_back: bool,
 ) -> Result<Option<Revision>, Unreadable> {
     let words = Words::read(text);
+    if repeats_after_task(&words) {
+        return Ok(None);
+    }
     let (front_end, phrases) = edge_phrases(&words);
     let Some(change) = decide(&words, &phrases, found_clock, fell_back)? else {
         return Ok(None);
