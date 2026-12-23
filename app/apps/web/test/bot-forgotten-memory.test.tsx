@@ -28,15 +28,33 @@ const note = (noteId: string, extra: object = {}) => ({
 interface Setup {
   readonly backups?: Record<string, object[] | string>;
   readonly refusal?: string;
+  readonly deviceRefusal?: string;
   readonly available?: boolean;
   readonly locked?: boolean;
 }
 
-async function openSection({ backups = {}, refusal, available = true, locked = false }: Setup) {
+async function openSection({
+  backups = {},
+  refusal,
+  deviceRefusal,
+  available = true,
+  locked = false,
+}: Setup) {
   const restored: unknown[] = [];
   const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = String(input);
     if (url.endsWith("/api/bots/backups")) {
+      if (deviceRefusal) {
+        return json(
+          {
+            error: {
+              code: deviceRefusal,
+              message: "This endpoint is not permitted for this mobile session.",
+            },
+          },
+          403,
+        );
+      }
       return json({ backups: Object.keys(backups).map((fileName) => ({ fileName, ok: true })) });
     }
     const body = JSON.parse(String(init?.body)) as { fileName: string; items?: unknown };
@@ -64,15 +82,15 @@ async function openSection({ backups = {}, refusal, available = true, locked = f
     } as unknown as Snapshot["capabilities"],
   };
   const onRestored = vi.fn();
-  renderWithClient(
+  const { queryClient } = renderWithClient(
     <BotForgottenMemory botId="bot-1" noteCount={0} locked={locked} onRestored={onRestored} />,
     { ...base, getSnapshot: async () => next } as typeof base,
   );
-  if (!available) return { restored, onRestored, fetchSpy };
+  if (!available) return { restored, onRestored, fetchSpy, queryClient };
   const section = (await screen.findByTestId("bot-forgotten-memory")) as HTMLDetailsElement;
   section.open = true;
   fireEvent(section, new Event("toggle"));
-  return { restored, onRestored, fetchSpy };
+  return { restored, onRestored, fetchSpy, queryClient };
 }
 
 afterEach(() => {
@@ -119,6 +137,25 @@ describe("forgotten memory kept in backups", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("opened directly on the computer");
     expect(alert.textContent).not.toContain("raw server text");
+  });
+
+  it.each(["forbidden", "readonly_forbidden"])(
+    "tells a connected device where to look when the server answers %s",
+    async (deviceRefusal) => {
+      await openSection({ deviceRefusal });
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toContain("opened directly on the computer");
+      expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    },
+  );
+
+  it("reads the backups again when a note that is not in use is forgotten", async () => {
+    const backups: Record<string, object[]> = { "backup-ok.db": [] };
+    const { queryClient } = await openSection({ backups });
+    await screen.findByText("Backups hold no forgotten memory to restore.");
+    backups["backup-ok.db"] = [note("late", { status: "expired" })];
+    await queryClient.invalidateQueries({ queryKey: ["bot-memory", "bot-1"] });
+    expect(await screen.findByText("Title late")).toBeTruthy();
   });
 
   it("explains a refused restore", async () => {

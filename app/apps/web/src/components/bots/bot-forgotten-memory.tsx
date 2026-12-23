@@ -12,6 +12,8 @@ import {
 
 const ERRORS: Readonly<Record<string, MessageKey>> = {
   local_confirmation_required: "bots.forgotten.localOnly",
+  forbidden: "bots.forgotten.localOnly",
+  readonly_forbidden: "bots.forgotten.localOnly",
   unforget_not_eligible: "bots.forgotten.gone",
   active_limit_exceeded: "bots.forgotten.full",
   secret_detected: "bots.forgotten.secret",
@@ -60,7 +62,7 @@ function ForgottenList({ botId, noteCount, locked, onRestored }: BotForgottenMem
   const { t, lang } = useI18n();
   const queryClient = useQueryClient();
   const forgotten = useQuery({
-    queryKey: ["bot-forgotten-memory", botId, noteCount],
+    queryKey: ["bot-memory", botId, "forgotten", noteCount],
     queryFn: ({ signal }) => listForgottenMemory(botId, signal),
     placeholderData: keepPreviousData,
     refetchOnMount: "always",
@@ -68,14 +70,11 @@ function ForgottenList({ botId, noteCount, locked, onRestored }: BotForgottenMem
   });
   const restore = useMutation({
     mutationFn: restoreForgottenNote,
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["bot-memory", botId] });
-      onRestored?.();
-    },
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["bot-forgotten-memory", botId] }),
+    onSuccess: () => onRestored?.(),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["bot-memory", botId] }),
   });
-  const explain = (error: Error, fallback: MessageKey) =>
-    t((error instanceof ForgottenMemoryError && ERRORS[error.code]) || fallback);
+  const reasonOf = (error: Error, fallback: MessageKey) =>
+    (error instanceof ForgottenMemoryError && ERRORS[error.code]) || fallback;
 
   if (forgotten.isPending) {
     return (
@@ -85,14 +84,20 @@ function ForgottenList({ botId, noteCount, locked, onRestored }: BotForgottenMem
     );
   }
   if (forgotten.isError) {
+    const reason = reasonOf(forgotten.error, "bots.forgotten.loadFailed");
     return (
       <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-xs">
-        <p className="min-w-0 flex-1 text-destructive">
-          {explain(forgotten.error, "bots.forgotten.loadFailed")}
-        </p>
-        <Button type="button" size="sm" variant="outline" onClick={() => void forgotten.refetch()}>
-          {t("inbox.tryAgain")}
-        </Button>
+        <p className="min-w-0 flex-1 text-destructive">{t(reason)}</p>
+        {reason === "bots.forgotten.localOnly" ? null : (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => void forgotten.refetch()}
+          >
+            {t("inbox.tryAgain")}
+          </Button>
+        )}
       </div>
     );
   }
@@ -103,7 +108,7 @@ function ForgottenList({ botId, noteCount, locked, onRestored }: BotForgottenMem
     <div className="mt-2 flex flex-col gap-2 text-xs">
       {restore.isError ? (
         <p role="alert" className="text-destructive">
-          {explain(restore.error, "bots.forgotten.restoreFailed")}
+          {t(reasonOf(restore.error, "bots.forgotten.restoreFailed"))}
         </p>
       ) : null}
       {unreadable > 0 ? (
