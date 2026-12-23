@@ -37,7 +37,7 @@ final class ProviderCliUpdateTests: XCTestCase {
             UpdatesCliUpdateSummaryEnvelopeDTO.self,
             from: Data(json.utf8)
         )
-        let items = (envelope.cliUpdateSummary ?? []).compactMap { $0.toDomain() }
+        let items = (envelope.cliUpdateSummary ?? []).compactMap { $0.toDomain(providers: knownProviders) }
         XCTAssertEqual(items.count, 3)
 
         XCTAssertEqual(items[0].provider, "codex")

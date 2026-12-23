@@ -306,14 +306,14 @@ final class ChatStartTests: XCTestCase {
     }
 
     func testThePickedAccountIsUsedOnlyWhenItFitsTheProject() {
-        let picked: [AccountFailoverProvider: String] = [.codex: "cx2"]
-        XCTAssertEqual(NewChatAccount.resolve(defaultProvider: "codex", selected: picked), NewChatAccount(provider: "codex", accountId: "cx2"))
-        XCTAssertEqual(NewChatAccount.resolve(defaultProvider: nil, selected: picked), NewChatAccount(provider: "codex", accountId: "cx2"))
-        XCTAssertNil(NewChatAccount.resolve(defaultProvider: "claude", selected: picked))
-        XCTAssertNil(NewChatAccount.resolve(defaultProvider: nil, selected: [.codex: "cx2", .claude: "cl2"]))
-        XCTAssertNil(NewChatAccount.resolve(defaultProvider: "nova-cli", selected: picked))
-        XCTAssertNil(NewChatAccount.resolve(defaultProvider: "local-llm", selected: picked))
-        XCTAssertNil(NewChatAccount.resolve(defaultProvider: nil, selected: [:]))
+        let picked: [ProviderId: String] = [.codex: "cx2"]
+        XCTAssertEqual(NewChatAccount.resolve(defaultProvider: "codex", selected: picked, providers: knownProviders), NewChatAccount(provider: "codex", accountId: "cx2"))
+        XCTAssertEqual(NewChatAccount.resolve(defaultProvider: nil, selected: picked, providers: knownProviders), NewChatAccount(provider: "codex", accountId: "cx2"))
+        XCTAssertNil(NewChatAccount.resolve(defaultProvider: "claude", selected: picked, providers: knownProviders))
+        XCTAssertNil(NewChatAccount.resolve(defaultProvider: nil, selected: [.codex: "cx2", .claude: "cl2"], providers: knownProviders))
+        XCTAssertNil(NewChatAccount.resolve(defaultProvider: "nova-cli", selected: picked, providers: knownProviders))
+        XCTAssertNil(NewChatAccount.resolve(defaultProvider: "local-llm", selected: picked, providers: knownProviders))
+        XCTAssertNil(NewChatAccount.resolve(defaultProvider: nil, selected: [:], providers: knownProviders))
     }
 
     func testAComputerWithoutProjectsPointsToTheProjectsTab() async throws {

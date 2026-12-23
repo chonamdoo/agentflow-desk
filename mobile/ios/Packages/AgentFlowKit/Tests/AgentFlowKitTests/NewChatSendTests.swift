@@ -11,6 +11,7 @@ extension ChatStartTests {
     private var picking: String {
         #"""
         {"settings":{"mobile":{"allowConversationAccountSwitch":true}},
+        "providers":[{"id":"codex","displayName":"Codex","loginCommand":"codex login"}],
         "projects":[{"id":"a","name":"독서 모임","path":"/a"},{"id":"b","name":"가계부","path":"/b"}],"sessions":[]}
         """#
     }
@@ -27,21 +28,21 @@ extension ChatStartTests {
         await waitForScreen("새 대화") { stores.orchestrator.state.selectedProjectId == project }
     }
 
-    private func pick(_ account: String, _ desk: ScreenActionDesk, _ stores: AppStores) async {
+    private func pick(_ account: String, _ desk: ScreenActionDesk, _ stores: AppStores, of provider: ProviderId = .codex) async {
         if !stores.accountFailover.state.settingsSlice.allowConversationAccountSwitch {
             let accounts = ["cx2", "cx3"].map { id in
-                #"{"id":"\#(id)","account":{"id":"\#(id)","providerKind":"codex","label":"계정 \#(id)","authMode":"subscription_cli","enabled":true},"status":{"verificationState":"verified"}}"#
+                #"{"id":"\#(id)","account":{"id":"\#(id)","providerKind":"\(provider.wire)","label":"계정 \#(id)","authMode":"subscription_cli","enabled":true},"status":{"verificationState":"verified"}}"#
             }
             desk.server.reply("GET /api/provider-accounts", #"{"accounts":[\#(accounts.joined(separator: ","))]}"#)
             stores.accountFailover.send(.load)
             await waitForScreen("계정 목록") { stores.accountFailover.state.settingsSlice.allowConversationAccountSwitch }
         }
-        stores.accountFailover.send(.selectConversationAccount(provider: .codex, accountId: account))
-        XCTAssertEqual(picked(stores), account)
+        stores.accountFailover.send(.selectConversationAccount(provider: provider, accountId: account))
+        XCTAssertEqual(picked(stores, of: provider), account)
     }
 
-    private func picked(_ stores: AppStores) -> String? {
-        stores.accountFailover.state.settingsSlice.selectedNewChatAccounts[.codex]
+    private func picked(_ stores: AppStores, of provider: ProviderId = .codex) -> String? {
+        stores.accountFailover.state.settingsSlice.selectedNewChatAccounts[provider]
     }
 
     private func pressSend(_ text: String, _ stores: AppStores, _ screen: HostedScreen) async {
@@ -204,6 +205,44 @@ extension ChatStartTests {
         XCTAssertFalse(desk.server.requests(request).first?.body.contains("account") == true)
     }
 
+    func testAnAccountOfAnUnseenProviderIsUsedOnceAndARepickStays() async throws {
+        let unseen = #"""
+        {"settings":{"mobile":{"allowConversationAccountSwitch":true}},
+        "providers":[{"id":"nova-cli","displayName":"노바","aliases":["nova"],"loginCommand":"nova login"}],
+        "projects":[{"id":"a","name":"독서 모임","path":"/a","defaultProvider":"nova"},
+        {"id":"b","name":"가계부","path":"/b","defaultProvider":"nova"}],"sessions":[]}
+        """#
+        let nova = ProviderId("nova-cli")
+        let (desk, stores, router, screen) = try await openApp(unseen)
+        defer { screen.close() }
+        await startNewChat("a", stores, router)
+        await pick("cx2", desk, stores, of: nova)
+        await waitForScreen("고른 계정 안내") {
+            screen.settle()
+            return screen.texts().contains("시작 AI: 노바 · 계정 cx2")
+        }
+        desk.server.reply(openChat, chat(seq: 7))
+        desk.server.reply(firstMessage, #"{"sessionId":"pm-1","status":"sent"}"#)
+        let held = "desk.tail.ts.net \(openChat)"
+        desk.server.hold(held)
+        await pressSend("명단을 정리해 줘", stores, screen)
+        await waitForScreen("대화 만들기 요청") { desk.server.waiting(held) == 1 }
+        await pick("cx3", desk, stores, of: nova)
+        desk.server.release(held)
+        await waitForScreen("전달된 대화") { self.root(router) == "pm-1" }
+        XCTAssertTrue(desk.server.requests(openChat).first?.body.contains(#""accountId":"cx2""#) == true)
+        XCTAssertEqual(picked(stores, of: nova), "cx3")
+
+        let openNext = "POST /api/orchestration/projects/b/pm"
+        desk.server.reply(openNext, #"{"session":{"id":"b1","projectId":"b","title":"가계부 PM","status":"idle","role":"pm"},"seq":9}"#)
+        desk.server.reply("POST /api/sessions/b1/messages", #"{"sessionId":"b1","status":"sent"}"#)
+        await startNewChat("b", stores, router)
+        await pressSend("지출을 정리해 줘", stores, screen)
+        await waitForScreen("다음 대화") { self.root(router) == "b1" }
+        XCTAssertTrue(desk.server.requests(openNext).first?.body.contains(#""accountId":"cx3""#) == true)
+        XCTAssertNil(picked(stores, of: nova))
+    }
+
     func testAPickedAccountStaysUntilTheServerSaysTheChatWasMade() async throws {
         for status in [500, 0] {
             let (desk, stores, router, screen) = try await openApp(picking)
@@ -357,7 +396,7 @@ extension ChatStartTests {
             return reducer.reduce(state: loaded, intent: .selectConversationAccount(provider: .codex, accountId: "cx2")).state
         }
         let first = picking(AccountFailoverState())
-        let sent = NewChatSelection(first.settingsSlice).account(defaultProvider: "codex")
+        let sent = NewChatSelection(first.settingsSlice).account(defaultProvider: "codex", providers: knownProviders)
         XCTAssertEqual(sent?.accountId, "cx2")
         let second = picking(reducer.reduce(state: first, intent: .resetForConnectionChange).state)
         guard let sent else { return }
@@ -367,10 +406,10 @@ extension ChatStartTests {
 
     func testTheComposerNamesTheAIOfANewChatWithoutKnowingTheProvider() {
         let none = NewChatSelection.empty
-        XCTAssertEqual(none.startLabel(defaultProvider: nil), "시작 AI: 컴퓨터에 정한 기본 AI")
-        XCTAssertEqual(none.startLabel(defaultProvider: "codex"), "시작 AI: Codex · 기본 계정")
-        XCTAssertEqual(none.startLabel(defaultProvider: "local-llm"), "시작 AI: local-llm · 기본 계정")
-        XCTAssertEqual(none.startLabel(defaultProvider: "nova-cli"), "시작 AI: nova-cli · 기본 계정")
+        XCTAssertEqual(none.startLabel(defaultProvider: nil, providers: knownProviders), "시작 AI: 컴퓨터에 정한 기본 AI")
+        XCTAssertEqual(none.startLabel(defaultProvider: "codex", providers: knownProviders), "시작 AI: Codex · 기본 계정")
+        XCTAssertEqual(none.startLabel(defaultProvider: "local-llm", providers: knownProviders), "시작 AI: local-llm · 기본 계정")
+        XCTAssertEqual(none.startLabel(defaultProvider: "nova-cli", providers: knownProviders), "시작 AI: nova-cli · 기본 계정")
     }
 }
 #endif

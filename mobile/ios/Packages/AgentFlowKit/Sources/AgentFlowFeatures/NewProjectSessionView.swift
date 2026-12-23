@@ -626,6 +626,7 @@ public final class NewProjectSessionViewModel {
 public struct NewProjectSessionView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.providerDirectory) private var providers
     private let projectId: String
     private let projectName: String
     private let connection: ConnectionStore
@@ -1183,7 +1184,7 @@ public struct NewProjectSessionView: View {
     private var newTaskStartLabel: String? {
         guard connection.state.canEditWorkspace,
               let project = projectsStore?.state.projects.first(where: { $0.id == projectId }) else { return nil }
-        return newChatSelection.startLabel(defaultProvider: project.defaultProvider)
+        return newChatSelection.startLabel(defaultProvider: project.defaultProvider, providers: providers)
     }
 
     private func defaultProvider(of projectId: String) -> String? {
@@ -1228,9 +1229,16 @@ public struct NewProjectSessionView: View {
                   projectId == startProjectId else {
                 return
             }
-            let account = connection.state.canEditWorkspace
-                ? newChatSelection.account(defaultProvider: defaultProvider(of: startProjectId))
-                : nil
+            var account: NewChatAccount?
+            if connection.state.canEditWorkspace {
+                let startProvider = defaultProvider(of: startProjectId)
+                guard viewModel.accountOverride(
+                    defaultProvider: startProvider,
+                    selected: newChatSelection.accounts,
+                    providers: providers
+                ) != nil else { return }
+                account = newChatSelection.account(defaultProvider: startProvider, providers: providers)
+            }
             if let created = await viewModel.submitExplicitSend(
                 projectId: startProjectId,
                 hostId: startHostId,
