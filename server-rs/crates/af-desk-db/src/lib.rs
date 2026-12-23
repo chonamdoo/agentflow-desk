@@ -2,6 +2,7 @@
 
 pub mod af_delegations;
 pub mod approved_recall;
+pub mod archived_turns;
 pub mod automation_guards_pr_feedback;
 pub mod automations_schedule;
 pub mod bot_approvals;
