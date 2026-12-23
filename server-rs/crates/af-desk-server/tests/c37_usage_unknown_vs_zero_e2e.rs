@@ -2457,8 +2457,9 @@ async fn usage_report_labels_match_provider_names_and_keep_stored_ids() {
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    let now_ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let now = Utc::now();
+    let now_ts = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let today = now.format("%Y-%m-%d").to_string();
     let db = fx.open_db();
     let mut expected: Vec<(String, String)> = SupportedProvider::ALL
         .into_iter()
@@ -2498,19 +2499,24 @@ async fn usage_report_labels_match_provider_names_and_keep_stored_ids() {
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{report}");
-    let mut shown: Vec<(String, String)> = report["series"]["provider"]
-        .as_array()
-        .expect("provider series")
-        .iter()
-        .map(|entry| {
-            (
-                entry["key"].as_str().expect("key").to_string(),
-                entry["label"].as_str().expect("label").to_string(),
-            )
-        })
-        .collect();
-    shown.sort();
-    assert_eq!(shown, expected);
+    for (view, buckets) in [
+        ("series.provider", &report["series"]["provider"]),
+        ("byProvider", &report["byProvider"]),
+    ] {
+        let mut shown: Vec<(String, String)> = buckets
+            .as_array()
+            .expect("provider rows")
+            .iter()
+            .map(|entry| {
+                (
+                    entry["key"].as_str().expect("key").to_string(),
+                    entry["label"].as_str().expect("label").to_string(),
+                )
+            })
+            .collect();
+        shown.sort();
+        assert_eq!(shown, expected, "{view}");
+    }
 
     fx.finish().await;
 }
