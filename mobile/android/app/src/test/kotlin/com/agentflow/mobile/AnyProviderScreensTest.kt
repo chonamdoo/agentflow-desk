@@ -1,7 +1,11 @@
 package com.agentflow.mobile
 
+import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
@@ -21,15 +25,12 @@ import com.agentflow.mobile.core.model.HostUpdatesOverview
 import com.agentflow.mobile.core.model.ProviderAccountItem
 import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.ProviderId
-import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.UpdatesUiState
-import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.ui.components.LocalProviderDirectory
-import com.agentflow.mobile.ui.screens.AccountDialog
 import com.agentflow.mobile.ui.screens.AccountFailoverSectionPanel
-import com.agentflow.mobile.ui.screens.ProjectEditor
-import com.agentflow.mobile.ui.screens.ProjectForm
+import com.agentflow.mobile.ui.screens.AccountFields
 import com.agentflow.mobile.ui.screens.ProviderCliUpdatesReadOnlySection
+import com.agentflow.mobile.ui.screens.newChatAccount
 import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -80,45 +81,35 @@ class AnyProviderScreensTest {
     }
 
     @Test
-    fun addAccountSendsTheServerIdAndBlocksProvidersWithoutLogin() {
-        val saved = mutableListOf<WorkspaceEdit.Account>()
-        show { AccountDialog(close = {}, save = { saved += it; Result.success("a2") }) }
+    fun addAccountPicksTheServerIdAndBlocksProvidersWithoutLogin() {
+        val picked = mutableListOf<String>()
+        var name by mutableStateOf("")
+        show {
+            Column { AccountFields(testProviders.entries, null, name, busy = false, onProvider = { picked += it }, onName = { name = it }) }
+        }
         composeRule.onNode(hasText("노바 로컬")).assertHasNoClickAction()
+        composeRule.onNodeWithText("이 프로바이더는 로그인 계정을 쓰지 않습니다.").assertIsDisplayed()
         composeRule.onNode(hasText("오로라")).assertHasClickAction().performClick()
         composeRule.onNode(hasSetTextAction()).performTextInput("새 계정")
-        composeRule.onNodeWithText("저장").performClick()
         composeRule.waitForIdle()
-        assertEquals(listOf(WorkspaceEdit.Account(ProviderId("aurora"), "새 계정")), saved)
+        assertEquals(listOf("aurora"), picked)
+        assertEquals("새 계정", name)
     }
 
     @Test
     fun addAccountSaysWhenTheListIsMissing() {
-        show(ProviderDirectory()) { AccountDialog(close = {}, save = { Result.success("") }) }
+        show { Column { AccountFields(emptyList(), null, "", busy = false, onProvider = {}, onName = {}) } }
         composeRule.onNodeWithText("프로바이더 목록을 받지 못했습니다", substring = true).assertIsDisplayed()
     }
 
     @Test
     fun newChatUsesTheAccountPickedForANewProvider() {
-        val sent = mutableListOf<WorkspaceEdit>()
-        show {
-            ProjectEditor(
-                form = ProjectForm.START,
-                project = RegisteredProject("p1", "Alpha", defaultProvider = "aurora-cli"),
-                session = null,
-                writable = true,
-                busy = false,
-                error = null,
-                onModels = { Result.success(emptyList()) },
-                loadVision = { Result.success("") },
-                onClose = {},
-                submit = { sent += it },
-                selectedNewChatAccounts = mapOf(ProviderId("aurora") to "a1", ProviderId("claude") to "c1"),
-            )
-        }
-        composeRule.onNode(hasSetTextAction()).performTextInput("첫 대화")
-        composeRule.onNodeWithText("대화 열기").performClick()
-        val start = sent.single() as WorkspaceEdit.Start
-        assertEquals("aurora-cli" to "a1", start.provider to start.accountId)
+        val picked = mapOf(ProviderId("aurora") to "a1", ProviderId("claude") to "c1")
+        assertEquals("aurora-cli" to "a1", newChatAccount(testProviders, "aurora-cli", picked))
+        assertEquals("claude-code" to "c1", newChatAccount(testProviders, "claude-code", picked))
+        assertEquals(null to null, newChatAccount(testProviders, "nova-local", picked))
+        assertEquals(null to null, newChatAccount(testProviders, null, picked))
+        assertEquals("aurora" to "a1", newChatAccount(testProviders, null, mapOf(ProviderId("aurora") to "a1")))
     }
 
     @Test

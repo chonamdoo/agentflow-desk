@@ -4,10 +4,6 @@ import androidx.compose.runtime.Immutable
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
 
-@JvmInline
-@Immutable
-value class ProviderId(val wire: String)
-
 @Immutable
 data class ProviderEntry(
     val id: ProviderId,
