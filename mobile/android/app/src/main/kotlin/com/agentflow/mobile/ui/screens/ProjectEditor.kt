@@ -25,6 +25,8 @@ import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.ui.components.ChatModelPicker
 import com.agentflow.mobile.viewmodel.newChatAccount
+import com.agentflow.mobile.viewmodel.newConversationStartLabel
+import com.agentflow.mobile.core.model.ProviderFailoverSlice
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 
 @Composable
@@ -40,6 +42,7 @@ internal fun ProjectEditor(
     onClose: () -> Unit,
     submit: (WorkspaceEdit) -> Unit,
     selectedNewChatAccounts: Map<AccountFailoverProvider, String> = emptyMap(),
+    accountSlices: List<ProviderFailoverSlice> = emptyList(),
 ) {
     val id = project?.projectId.orEmpty()
     var input by remember {
@@ -106,6 +109,9 @@ internal fun ProjectEditor(
                         } else Text("첫 대화를 만든 뒤 모델을 선택할 수 있습니다.")
                     }
                     else -> {
+                        if (form == ProjectForm.START && writable && project != null) {
+                            NewChatStartLine(newConversationStartLabel(project.defaultProvider, selectedNewChatAccounts, accountSlices), Modifier)
+                        }
                         OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true,
                             label = { Text(if (form == ProjectForm.ADD || form == ProjectForm.NAME) "프로젝트 이름" else "대화 제목") })
                         if (form == ProjectForm.ADD) {
