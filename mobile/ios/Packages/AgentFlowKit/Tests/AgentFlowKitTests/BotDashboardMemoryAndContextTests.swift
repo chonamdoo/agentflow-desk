@@ -180,7 +180,15 @@ private actor FakeBotDashboardMemoryClient: BotDashboardMemoryClientProtocol {
     private(set) var revokedPageIds: [String] = []
     private(set) var writeCallCount = 0
     private(set) var sentDecisions: [[BotDashboardDecisionItem]] = []
+    private(set) var sentVersions: [String?] = []
+    private var decisionsRefusal: Error?
+    private var afterRefusal: Result<BotDashboardSnapshot, Error>?
     private var onRead: (@Sendable () async -> Void)?
+
+    func refuseDecisions(_ error: Error?, then next: Result<BotDashboardSnapshot, Error>? = nil) {
+        decisionsRefusal = error
+        afterRefusal = next
+    }
 
     func setOnRead(_ next: (@Sendable () async -> Void)?) { onRead = next }
     func setDelay(_ nanos: UInt64) { delayNanos = nanos }
@@ -223,9 +231,16 @@ private actor FakeBotDashboardMemoryClient: BotDashboardMemoryClientProtocol {
         return try confirmResult.get()
     }
 
-    func updateDecisions(botId: String, items: [BotDashboardDecisionItem]) async throws -> [BotDashboardDecisionItem] {
+    func updateDecisions(
+        botId: String, items: [BotDashboardDecisionItem], expectedVersion: String?
+    ) async throws -> [BotDashboardDecisionItem] {
         writeCallCount += 1
         sentDecisions.append(items)
+        sentVersions.append(expectedVersion)
+        if let decisionsRefusal {
+            if let afterRefusal { dashboardResult = afterRefusal }
+            throw decisionsRefusal
+        }
         if let current = try? dashboardResult.get() {
             dashboardResult = .success(BotDashboardSnapshot(
                 botId: botId, state: current.state, confirmedVersion: current.confirmedVersion, decisionItems: items
@@ -368,8 +383,88 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
         return (vm, client)
     }
 
-    private func decisionBoard(_ items: [BotDashboardDecisionItem]) -> BotDashboardSnapshot {
-        BotDashboardSnapshot(botId: "bot-1", state: .confirmed, confirmedVersion: 1, decisionItems: items)
+    private func decisionBoard(_ items: [BotDashboardDecisionItem], version: String? = nil) -> BotDashboardSnapshot {
+        BotDashboardSnapshot(
+            botId: "bot-1", state: .confirmed, confirmedVersion: 1, decisionItems: items, decisionsVersion: version
+        )
+    }
+
+    private var decisionsConflict: DomainError {
+        .serverRefused(code: "dashboard_decisions_conflict", message: "Dashboard decisions changed since they were read")
+    }
+
+    @MainActor
+    func testDecidingSendsTheVersionReadJustBefore() async {
+        let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부")
+        let (vm, client) = await decisionScreen([shown])
+        await client.setDashboard(.success(decisionBoard([shown], version: "v-latest")))
+
+        let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+        XCTAssertTrue(saved)
+        let versions = await client.sentVersions
+        XCTAssertEqual(versions, ["v-latest"])
+    }
+
+    @MainActor
+    func testAnyProviderSendsTheReadVersionAndShowsAConflictAgain() async throws {
+        for provider in ["claude", "codex", "agy", "local-llm"] {
+            let json = #"""
+            {"botId":"bot-1","state":"confirmed","provider":"\#(provider)","confirmedVersion":1,"decisionsVersion":"v-\#(provider)",
+             "decisionItems":[{"itemId":"d1","title":"배포 여부","status":"open","evidenceLinks":[]}]}
+            """#
+            let read = try JSONDecoder().decode(BotDashboardSnapshot.self, from: Data(json.utf8))
+            let shown = try XCTUnwrap(read.decisionItems.first)
+            let (vm, client) = await decisionScreen([shown])
+            await client.setDashboard(.success(read))
+            await client.refuseDecisions(decisionsConflict)
+
+            let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+            XCTAssertFalse(saved, provider)
+            XCTAssertEqual(vm.mutationError, BotDecisionConflict.shownAgain, provider)
+            let versions = await client.sentVersions
+            XCTAssertEqual(versions, ["v-\(provider)"])
+        }
+    }
+
+    @MainActor
+    func testAListChangedBetweenReadingAndSavingIsShownAgainAndNotSentTwice() async {
+        let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부")
+        let added = BotDashboardDecisionItem(itemId: "d2", title: "그 순간 더해진 항목")
+        let (vm, client) = await decisionScreen([shown])
+        await client.setDashboard(.success(decisionBoard([shown], version: "v1")))
+        await client.refuseDecisions(decisionsConflict, then: .success(decisionBoard([shown, added], version: "v2")))
+
+        let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+        XCTAssertFalse(saved)
+        XCTAssertFalse(vm.isMutating)
+        XCTAssertNil(vm.actionNotice)
+        XCTAssertEqual(vm.mutationError, "그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 보고 다시 눌러 주세요.")
+        XCTAssertEqual(vm.dashboard?.decisionItems, [shown, added])
+        await client.refuseDecisions(nil)
+        let again = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+        XCTAssertTrue(again)
+        let versions = await client.sentVersions
+        XCTAssertEqual(versions, ["v1", "v2"])
+        XCTAssertEqual(vm.dashboard?.decisionItems.map(\.status), [.resolved, .open])
+    }
+
+    @MainActor
+    func testAConflictWhoseNewListCannotBeReadKeepsTheShownList() async {
+        let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부")
+        let (vm, client) = await decisionScreen([shown])
+        await client.refuseDecisions(decisionsConflict, then: .failure(DomainError.networkFailure("offline")))
+
+        let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+        XCTAssertFalse(saved)
+        XCTAssertEqual(
+            vm.mutationError,
+            "그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 불러오지 못했으니 새로 고친 뒤 다시 눌러 주세요."
+        )
+        XCTAssertEqual(vm.dashboard?.decisionItems, [shown])
     }
 
     @MainActor
@@ -569,6 +664,7 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
           "decisionItems": [
             {"itemId": "d-1", "title": "외부 공유 여부", "reason": "승인 필요", "status": "open", "evidenceLinks": []}
           ],
+          "decisionsVersion": "v-1",
           "freshness": "stale",
           "stale": true,
           "codingComplete": true
@@ -576,6 +672,7 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
         """
         let dashboard = try JSONDecoder().decode(BotDashboardSnapshot.self, from: Data(dashboardJson.utf8))
         XCTAssertEqual(dashboard.state, .confirmed)
+        XCTAssertEqual(dashboard.decisionsVersion, "v-1")
         XCTAssertFalse(dashboard.codingComplete)
         XCTAssertEqual(dashboard.starterQuestions.first?.autoSend, false)
         XCTAssertEqual(dashboard.preview?.countsAsApproval, false)
@@ -788,6 +885,13 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
             json: #"{"ok":true}"#
         )
 
+        recorder.setRoute(
+            method: "POST",
+            path: "/api/bots/bot-1/dashboard/decisions",
+            status: 409,
+            json: #"{"error":{"code":"dashboard_decisions_conflict","message":"Dashboard decisions changed since they were read"}}"#
+        )
+
         let client = LiveBotDashboardMemoryClient(api: api, profileStore: store, boundHost: host)
         let fetched = try await client.fetchDashboard(botId: "bot-1")
         XCTAssertEqual(fetched.state, .empty)
@@ -827,6 +931,17 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
             XCTAssertTrue(BotDashboardMemoryPolicy.userFacingError(error).contains("철회"))
         }
 
+        for version in ["v1", nil] {
+            do {
+                _ = try await client.updateDecisions(
+                    botId: "bot-1", items: [BotDashboardDecisionItem(itemId: "d1", title: "배포 여부")], expectedVersion: version
+                )
+                XCTFail("Expected 409 dashboard_decisions_conflict")
+            } catch {
+                XCTAssertTrue(BotDecisionConflict.matches(error))
+            }
+        }
+
         let notes = try await client.listMemoryNotes(botId: "bot-1", includeInactive: true)
         XCTAssertEqual(notes.count, 1)
         let pack = try await client.fetchMemoryPack(botId: "bot-1", scopeRef: "team-a")
@@ -843,6 +958,9 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
         try await liveRepo.compactSessionNow(for: scope)
 
         let requests = recorder.recordedRequests()
+        let decisionBodies = requests.filter { $0.path == "/api/bots/bot-1/dashboard/decisions" }.compactMap(\.bodyString)
+        XCTAssertEqual(decisionBodies.map { $0.contains("\"expectedDecisionsVersion\":\"v1\"") }, [true, false])
+        XCTAssertEqual(decisionBodies.map { $0.contains("expectedDecisionsVersion") }, [true, false])
         XCTAssertTrue(requests.contains { $0.method == "GET" && $0.path == "/api/bots/bot-1/dashboard" && $0.cachePolicy == .reloadIgnoringLocalCacheData })
         XCTAssertTrue(requests.contains { $0.method == "GET" && $0.path == "/api/bots/bot-1/pages/pg-1/bundle" && $0.cachePolicy == .reloadIgnoringLocalCacheData })
         XCTAssertTrue(requests.contains { $0.method == "GET" && $0.path == "/api/bots/bot-1/memory" && $0.cachePolicy == .reloadIgnoringLocalCacheData })

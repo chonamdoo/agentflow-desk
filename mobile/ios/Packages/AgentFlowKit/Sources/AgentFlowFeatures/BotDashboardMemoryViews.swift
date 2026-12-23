@@ -641,7 +641,20 @@ public final class BotDashboardMemoryViewModel {
                     )
                     : existing
             }
-            _ = try await client.updateDecisions(botId: botId, items: updatedItems)
+            do {
+                _ = try await client.updateDecisions(
+                    botId: botId, items: updatedItems, expectedVersion: latest.decisionsVersion
+                )
+            } catch where BotDecisionConflict.matches(error) {
+                guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
+                    return false
+                }
+                await showDecisionsAgain(
+                    botId: botId, client: client, onUnauthorized: onUnauthorized,
+                    isCurrent: { self.isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) }
+                )
+                return false
+            }
             let refreshed = try await client.fetchDashboard(botId: botId)
             guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
                 return false
@@ -656,6 +669,26 @@ public final class BotDashboardMemoryViewModel {
             notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
             mutationError = BotDashboardMemoryPolicy.userFacingError(error)
             return false
+        }
+    }
+
+    private func showDecisionsAgain(
+        botId: String,
+        client: any BotDashboardMemoryClientProtocol,
+        onUnauthorized: (@MainActor () -> Void)?,
+        isCurrent: @MainActor () -> Bool
+    ) async {
+        do {
+            let latest = try await client.fetchDashboard(botId: botId)
+            guard isCurrent() else { return }
+            dashboard = latest
+            mutationError = BotDecisionConflict.shownAgain
+        } catch {
+            guard isCurrent() else { return }
+            notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
+            mutationError = BotDashboardMemoryPolicy.isRevokedError(error)
+                ? BotDashboardMemoryPolicy.userFacingError(error)
+                : BotDecisionConflict.notReadAgain
         }
     }
 
