@@ -219,7 +219,25 @@ describe("D2-B BotRoutingPanel UX overhaul", () => {
         { id: "claude", displayName: "Claude", aliases: ["claude-code"] },
         { id: "codex", displayName: "Codex", aliases: [] },
         { id: "agy", displayName: "Antigravity", aliases: ["antigravity"] },
-        { id: "new-cli", displayName: "New CLI", aliases: ["new-cli-alias"] },
+        {
+          id: "new-cli",
+          displayName: "New CLI",
+          aliases: ["new-cli-alias"],
+          loginCommand: "new-cli login",
+          loginDeferredToSession: false,
+        },
+        {
+          id: "deferred-cli",
+          displayName: "Deferred CLI",
+          loginCommand: null,
+          loginDeferredToSession: true,
+        },
+        {
+          id: "local-cli",
+          displayName: "Local CLI",
+          loginCommand: null,
+          loginDeferredToSession: false,
+        },
       ],
     });
     await client.upsertProviderBinding("b-unlisted", {
@@ -246,6 +264,8 @@ describe("D2-B BotRoutingPanel UX overhaul", () => {
         ["openai-compat", "openai-compat"],
         ["http-media", "http-media"],
         ["new-cli", "New CLI"],
+        ["deferred-cli", "Deferred CLI"],
+        ["local-cli", "Local CLI"],
       ]),
     );
     const list = within(panel).getByTestId("bot-bindings-list");
@@ -261,7 +281,41 @@ describe("D2-B BotRoutingPanel UX overhaul", () => {
     });
     fireEvent.submit(within(panel).getByTestId("binding-model-input").closest("form") as Element);
     await waitFor(() => expect(upsertSpy).toHaveBeenCalledTimes(1));
-    expect(upsertSpy.mock.calls[0]?.[1].harness).toBe("new-cli");
+    expect(upsertSpy.mock.calls[0]?.[1]).toMatchObject({
+      harness: "new-cli",
+      authMode: "host_cli_login",
+    });
+
+    const signIn = within(panel).getByTestId("binding-auth-mode-select") as HTMLSelectElement;
+    for (const [harness, authMode] of [
+      ["local-cli", "none"],
+      ["codex", "host_cli_login"],
+      ["local-cli", "none"],
+      ["deferred-cli", "host_cli_login"],
+    ] as const) {
+      fireEvent.change(select, { target: { value: harness } });
+      expect(signIn.value, harness).toBe(authMode);
+    }
+
+    fireEvent.change(within(panel).getByTestId("binding-id-input"), {
+      target: { value: "b-local" },
+    });
+    fireEvent.change(select, { target: { value: "local-cli" } });
+    fireEvent.submit(within(panel).getByTestId("binding-model-input").closest("form") as Element);
+    await waitFor(() => expect(upsertSpy).toHaveBeenCalledTimes(2));
+    expect(upsertSpy.mock.calls[1]?.[1]).toMatchObject({ harness: "local-cli", authMode: "none" });
+
+    fireEvent.click(within(panel).getByTestId("route-step-add-btn"));
+    const stepBinding = within(panel).getByTestId("route-step-binding-0") as HTMLSelectElement;
+    await waitFor(() =>
+      expect(Array.from(stepBinding.options, (option) => option.textContent)).toEqual(
+        expect.arrayContaining([
+          "b-new (New CLI)",
+          "b-local (Local CLI)",
+          "b-unlisted (never-heard-of)",
+        ]),
+      ),
+    );
   });
 
   it("applies quick role presets cleanly with empty bindings and keeps existing testids intact", async () => {

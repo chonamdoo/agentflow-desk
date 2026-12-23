@@ -465,7 +465,10 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
     if (isHttpApiHarness(nextHarness) && authMode === "host_cli_login") {
       setAuthMode("vault_ref");
     } else if (!supportsEndpointHarness(nextHarness)) {
-      setAuthMode("host_cli_login");
+      setAuthMode(
+        harnessChoices.find((choice) => choice.harness === nextHarness)?.authMode ??
+          "host_cli_login",
+      );
       setEndpoint("");
       setVaultRef("");
     }
@@ -1000,7 +1003,8 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
                       <option value="">{t("bots.routing.selectBinding")}</option>
                       {bindings.map((binding) => (
                         <option key={binding.bindingId} value={binding.bindingId}>
-                          {binding.bindingId} ({binding.harness})
+                          {binding.bindingId} (
+                          {bindingHarnessLabel(harnessChoices, binding.harness)})
                         </option>
                       ))}
                     </select>
