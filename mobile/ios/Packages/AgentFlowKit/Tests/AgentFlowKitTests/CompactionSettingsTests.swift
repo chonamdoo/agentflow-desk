@@ -65,7 +65,7 @@ final class CompactionSettingsTests: XCTestCase {
         desk.server.reply(read, settings())
         let old = await screen(desk)
         XCTAssertNil(old.element("compaction-idle-switch"))
-        XCTAssertNil(old.element("compaction-change-on-mac"))
+        XCTAssertNil(old.element("compaction-read-only"))
         old.close()
 
         desk.server.reply(read, settings(idle: idle(false)))
@@ -97,14 +97,14 @@ final class CompactionSettingsTests: XCTestCase {
         XCTAssertEqual(try body(desk.server.requests(write).last), ["compaction": ["idleCompactEnabled": true]])
     }
 
-    func testAReadonlyPhoneSeesTheValueAndIsSentToTheMac() async throws {
+    func testAReadonlyPhoneSeesTheValueAndIsToldWhy() async throws {
         let desk = try await ScreenActionDesk(scope: .readonly)
         desk.server.reply(read, settings(auto: "75", idle: idle(true)))
         let screen = await screen(desk, canWrite: false)
         defer { screen.close() }
         XCTAssertFalse(screen.press("compaction-auto"))
         XCTAssertFalse(screen.isEnabled("compaction-idle-switch"))
-        XCTAssertNotNil(screen.element("compaction-change-on-mac"))
+        XCTAssertNotNil(screen.element("compaction-read-only"))
         do {
             _ = try await client(desk).changeCompaction(.auto(50))
             XCTFail("보기만 권한으로 저장했습니다")
@@ -112,7 +112,7 @@ final class CompactionSettingsTests: XCTestCase {
         XCTAssertTrue(desk.server.requests(write).isEmpty)
     }
 
-    func testARefusedChangeKeepsTheSavedValueAndPointsToTheMac() async throws {
+    func testARefusedChangeKeepsTheSavedValueAndSaysWhy() async throws {
         let desk = try await ScreenActionDesk()
         desk.server.reply(read, settings(auto: "75"))
         desk.server.reply(write, status: 403, #"{"error":{"code":"readonly_forbidden","message":"denied"}}"#)
@@ -121,7 +121,7 @@ final class CompactionSettingsTests: XCTestCase {
         let saved = await model.apply(.auto(50), client(desk))
         XCTAssertFalse(saved)
         XCTAssertEqual(model.policy?.autoPercent, 75)
-        XCTAssertEqual(model.failure?.contains("Mac에서 바꿔 주세요."), true)
+        XCTAssertEqual(model.failure?.contains("표준 권한으로 다시 연결해 주세요."), true)
     }
 
     func testTheEditorSavesAPresetOnceAndCloses() async throws {
