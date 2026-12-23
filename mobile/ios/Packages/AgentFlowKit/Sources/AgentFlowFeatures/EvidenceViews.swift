@@ -30,6 +30,7 @@ public struct EvidenceListView: View {
     @State private var searching = false
     @State private var searchQuery = ""
     @State private var archiveNotice: String?
+    @State private var attachStops = AttachStopState()
     @FocusState private var searchFocused: Bool
 
     public init(
@@ -313,6 +314,8 @@ public struct EvidenceListView: View {
                         }
                         if let project = selectedProject {
                             let projectRuns = page == .tasks ? visibleRuns.filter { $0.projectId == project.id } : []
+                            let stopRequest = AttachStopRequest(scope: DirectoryScope(connection.state), projectID: project.id, active: page == .tasks, reloading: board.state.isLoading)
+                            let stops = page == .tasks ? attachStops.visible(projectID: project.id, scope: stopRequest.scope) : []
                             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                                 Label(project.githubRepository?.split(separator: "/").first.map(String.init) ?? "미확인", systemImage: "book.closed")
                                     .font(AgentFlowFont.ui)
@@ -341,7 +344,7 @@ public struct EvidenceListView: View {
                                         .keyboardShortcut("k")
                                         .frame(minHeight: AgentFlowComponentSize.composerButton)
                                 }
-                                if page == .tasks && projectRuns.isEmpty && issues.isEmpty {
+                                if page == .tasks && projectRuns.isEmpty && issues.isEmpty && attachStops.hasNone(projectID: project.id, scope: stopRequest.scope) {
                                     Text("표시할 작업이나 PR이 없습니다.").foregroundStyle(.secondary)
                                 }
                                 if page == .overview && project.sessions.isEmpty {
@@ -399,7 +402,12 @@ public struct EvidenceListView: View {
                                 ForEach(projectRuns) { card in
                                     runRowButton(card, palette: palette)
                                 }
+                                AttachStopSection(
+                                    stops: stops,
+                                    failed: page == .tasks && attachStops.hasFailed(projectID: project.id, scope: stopRequest.scope)
+                                )
                             }
+                            .modifier(AttachStopLoader(request: stopRequest, connection: connection, state: $attachStops))
                             .id("workspace-detail-\(project.id)")
                         }
 
