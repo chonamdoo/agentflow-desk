@@ -512,6 +512,7 @@ mod tests {
             "/api/qa/mobile/devices/windows/dev-1/boot",
             None,
             &manager,
+            None,
             b"",
         )
         .await
@@ -525,6 +526,7 @@ mod tests {
             "/api/qa/mobile/devices/android/avd:-inject/boot",
             None,
             &manager,
+            None,
             b"",
         )
         .await
@@ -538,6 +540,7 @@ mod tests {
             "/api/qa/mobile/devices/ios/not-a-uuid/boot",
             None,
             &manager,
+            None,
             b"",
         )
         .await
@@ -551,6 +554,7 @@ mod tests {
             "/api/qa/mobile/devices/android/avd:Medium_Phone/boot",
             None,
             &manager,
+            None,
             b"",
         )
         .await;
@@ -572,6 +576,7 @@ mod tests {
             "/api/qa/mobile/devices/android/emulator-5554/framestats",
             None,
             &manager,
+            None,
             b"",
         )
         .await
@@ -585,6 +590,7 @@ mod tests {
             "/api/qa/mobile/devices/android/emulator-5554/framestats",
             Some("package=com.bad;id"),
             &manager,
+            None,
             b"",
         )
         .await
@@ -598,6 +604,7 @@ mod tests {
             "/api/qa/mobile/devices/ios/8010C576-41B5-4C64-BA6C-8D3CE304109B/hierarchy",
             None,
             &manager,
+            None,
             b"",
         )
         .await
@@ -613,6 +620,7 @@ mod tests {
             "/api/qa/mobile/devices/ios/8010C576-41B5-4C64-BA6C-8D3CE304109B/baseline",
             None,
             &manager,
+            None,
             b"{}",
         )
         .await
@@ -627,6 +635,7 @@ mod tests {
             "/api/qa/mobile/devices/ios/8010C576-41B5-4C64-BA6C-8D3CE304109B/framestats",
             Some("package=com.example.app"),
             &manager,
+            None,
             b"",
         )
         .await
@@ -641,6 +650,7 @@ mod tests {
             "/api/qa/mobile/devices/ios/8010C576-41B5-4C64-BA6C-8D3CE304109B/launch",
             None,
             &manager,
+            None,
             br#"{"bundleId":"com.bad;whoami"}"#,
         )
         .await
@@ -654,6 +664,7 @@ mod tests {
             "/api/qa/mobile/devices/android/emulator-5554/compare",
             None,
             &manager,
+            None,
             b"{}",
         )
         .await
@@ -679,6 +690,7 @@ mod tests {
             "/api/qa/mobile/devices/web/emulator-5554/shutdown",
             None,
             &manager,
+            None,
             b"",
         )
         .await
@@ -692,6 +704,7 @@ mod tests {
             "/api/qa/mobile/devices/android/R3CW123456/shutdown",
             None,
             &manager,
+            None,
             b"",
         )
         .await
@@ -710,6 +723,7 @@ mod tests {
             "/api/qa/mobile/devices/android/avd:Medium_Phone/shutdown",
             None,
             &manager,
+            None,
             b"",
         )
         .await
@@ -727,6 +741,7 @@ mod tests {
             "/api/qa/mobile/devices/ios/not-a-uuid/shutdown",
             None,
             &manager,
+            None,
             b"",
         )
         .await
@@ -740,6 +755,7 @@ mod tests {
             "/api/qa/mobile/devices/android/emulator-5554/shutdown",
             None,
             &manager,
+            None,
             b"",
         )
         .await;

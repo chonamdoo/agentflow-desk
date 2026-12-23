@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use af_desk_db::rusqlite::params;
-use af_desk_db::write::sha256_lower_hex;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{RunningServer, spawn_server_with_trust_anchors};
 use af_skill_bundle::store::keys::VerifyingKey;
@@ -298,6 +297,27 @@ async fn http_as(
     (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
 }
 
+async fn pair_phone(port: u16, projects: Value) -> String {
+    let scope = "mobile:standard";
+    let request = json!({"scope": scope, "allowLoopback": true, "projectIds": projects});
+    let (code, issued) = http(
+        port,
+        Method::POST,
+        "/api/network/mobile-pair",
+        Some(request),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{issued}");
+    let exchange = json!({"code": issued["code"], "deviceName": "phone", "scope": scope});
+    let path = "/api/auth/pair/exchange";
+    let (code, exchanged) = http_as(port, "", Method::POST, path, Some(exchange)).await;
+    assert_eq!(code, StatusCode::OK, "{exchanged}");
+    exchanged["sessionToken"]
+        .as_str()
+        .expect("session token")
+        .to_string()
+}
+
 async fn wait_for_status(port: u16, mut done: impl FnMut(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -572,51 +592,22 @@ async fn scoped_phone_proposals_drop_only_the_bots_of_other_projects() {
     let server = env.start().await;
     let port = server.port();
     wait_for_status(port, |body| body["state"] == "ok").await;
-    let devices: Vec<Value> = [
-        ("cds_skills_open", json!([])),
-        ("cds_skills_a", json!(["proj-a"])),
-    ]
-    .into_iter()
-    .map(|(token, projects)| {
-        json!({
-            "id": format!("dev-{token}"),
-            "tokenHash": sha256_lower_hex(token.as_bytes()),
-            "label": token,
-            "scope": "mobile:standard",
-            "boundHost": format!("127.0.0.1:{port}"),
-            "expiresAt": "2099-01-01T00:00:00Z",
-            "projectIds": projects,
-        })
-    })
-    .collect();
-    fs::write(
-        env.home.join("remote-access.json"),
-        json!({ "devices": devices }).to_string(),
-    )
-    .expect("remote-access.json");
-
     let migrations = af_desk_db::test_support::migrations_dir();
     let db = DeskDb::open(&env.home.join("agentflow.db"), Some(&migrations)).expect("open db");
-    let mut ids = Vec::new();
-    for (slug, project) in [
-        ("bot-of-a", Some("proj-a")),
-        ("bot-of-b", Some("proj-b")),
-        ("bot-of-none", None),
-    ] {
-        let (code, bot) = http(
-            port,
-            Method::POST,
-            "/api/bots",
-            Some(json!({"slug": slug, "displayName": slug, "kind": "specialist", "role": "ops"})),
+    for id in ["proj-a", "proj-b"] {
+        let dir = env.root.join(id);
+        fs::create_dir_all(&dir).expect("project dir");
+        db.create_project(&json!({"id": id, "name": id, "path": s(&dir)}))
+            .expect("create project");
+    }
+    let ids = ["bot-of-a", "bot-of-b", "bot-of-none"];
+    for (bot_id, project) in ids.into_iter().zip([Some("proj-a"), Some("proj-b"), None]) {
+        db.create_bot_with_actor(
+            &json!({"botId": bot_id, "slug": bot_id, "displayName": bot_id, "projectId": project}),
+            "desktop_owner:local-human",
         )
-        .await;
-        assert_eq!(code, StatusCode::CREATED);
-        let bot_id = bot["bot"]["botId"].as_str().expect("botId").to_string();
+        .expect("create bot");
         db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE bots SET current_project_id = ?2 WHERE bot_id = ?1",
-                params![bot_id, project],
-            )?;
             conn.execute(
                 "INSERT INTO bot_skill_catalog \
                  (bot_id, skill_id, git_commit, tree_sha256, name, description, manifest_json, instructions_bytes, version, origin, pinned_by, pinned_at) \
@@ -631,13 +622,14 @@ async fn scoped_phone_proposals_drop_only_the_bots_of_other_projects() {
             Ok(())
         })
         .expect("seed bot");
-        ids.push(bot_id);
     }
 
+    let open = pair_phone(port, json!([])).await;
+    let limited = pair_phone(port, json!(["proj-a"])).await;
     for (token, expected) in [
-        (TOKEN, vec![&ids[0], &ids[1], &ids[2]]),
-        ("cds_skills_open", vec![&ids[0], &ids[1], &ids[2]]),
-        ("cds_skills_a", vec![&ids[0], &ids[2]]),
+        (TOKEN, vec![ids[0], ids[1], ids[2]]),
+        (open.as_str(), vec![ids[0], ids[1], ids[2]]),
+        (limited.as_str(), vec![ids[0], ids[2]]),
     ] {
         let (code, body) =
             http_as(port, token, Method::GET, "/api/skills/sync/proposals", None).await;
@@ -649,8 +641,6 @@ async fn scoped_phone_proposals_drop_only_the_bots_of_other_projects() {
             .filter_map(|row| row["botId"].as_str())
             .collect();
         seen.sort_unstable();
-        let mut expected: Vec<&str> = expected.into_iter().map(String::as_str).collect();
-        expected.sort_unstable();
         assert_eq!(seen, expected, "{token}");
         let (code, _) = http_as(port, token, Method::GET, "/api/skills/sync/status", None).await;
         assert_eq!(code, StatusCode::OK, "{token}");
