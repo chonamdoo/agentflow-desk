@@ -1015,7 +1015,7 @@ fn resolve_git_clone_target(raw: &str) -> Result<String, &'static str> {
     Err("Clone url must be https://, http://, ssh://, file://, git@host:path, or owner/repo")
 }
 
-fn parse_optional_clone_path<'a>(
+pub(super) fn parse_optional_clone_path<'a>(
     body: &'a Value,
     key: &str,
 ) -> Result<Option<&'a str>, &'static str> {
