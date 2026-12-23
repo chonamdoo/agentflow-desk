@@ -47,6 +47,8 @@ mod batch3_sessions_bots;
 mod batch4_realtime_cutover;
 #[path = "../bot_approvals_g10_e2e.rs"]
 mod bot_approvals_g10_e2e;
+#[path = "../bot_browser_switch_e2e.rs"]
+mod bot_browser_switch_e2e;
 #[path = "../bot_channel_owner_only.rs"]
 mod bot_channel_owner_only;
 #[path = "../bot_compaction_source_e2e.rs"]

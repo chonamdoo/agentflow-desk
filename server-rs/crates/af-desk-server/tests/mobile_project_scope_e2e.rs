@@ -428,6 +428,7 @@ const EVENT_WRITERS: [(&str, usize); 5] = [
 
 const DYNAMIC_EVENT_SITES: &[(&str, &str)] = &[
     ("af-desk-db/src/bot_browser_db.rs", "event_type"),
+    ("af-desk-db/src/bot_capability_switches.rs", "event"),
     ("af-desk-db/src/bot_workflows.rs", "ev_n"),
     ("af-desk-db/src/channel_tickets.rs", "event_type"),
     ("af-desk-db/src/connectors.rs", "event_kind"),
