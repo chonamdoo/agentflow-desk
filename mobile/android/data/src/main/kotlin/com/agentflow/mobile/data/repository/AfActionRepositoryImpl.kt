@@ -25,13 +25,14 @@ class AfActionRepositoryImpl @Inject constructor(
         answer: AfActionAnswer,
     ): Result<ApprovalOutcome> = runSuspendCatching {
         hostRepository.requireHost()
+        val key = requireNotNull(action.actionKey) { "이 앱이 모르는 조치라 보낼 수 없어요." }
         val response = api.actOnRun(
             AfActRequestDto(
                 project = target.projectId,
                 run = target.runId,
                 op = action.op,
                 index = action.index,
-                actionKey = action.actionKey,
+                actionKey = key,
                 choice = answer.choice?.label,
                 choiceKey = answer.choice?.choiceKey,
                 text = answer.text,
@@ -44,6 +45,7 @@ class AfActionRepositoryImpl @Inject constructor(
         val detail = when (response.code()) {
             403 -> "이 기기의 권한으로는 실행할 수 없어요 (HTTP 403)"
             409 -> "작업 상태가 바뀌어 실행하지 않았어요. 새 상태를 확인해 주세요."
+            504 -> "시간 안에 결과를 받지 못했어요. 접수됐을 수 있으니 새 상태를 확인해 주세요."
             else -> parseApiError(response.errorBody()?.string())?.message ?: "전송 오류 (HTTP ${response.code()})"
         }
         val exit = if (response.code() == 403 || response.code() == 409) AfExitCode.REFUSED else AfExitCode.IO_OR_CORRUPT
