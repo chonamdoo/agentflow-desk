@@ -265,6 +265,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "inbox.group.triage": "분류 결정",
   "inbox.group.automation_result": "자동화 결과",
   "inbox.group.message": "메시지",
+  "inbox.group.other": "기타 알림",
   "channels.title": "채널",
   "channels.meta": "{connected}/4 연결됨 · {paired}개 페어링 · 대기 티켓 {tickets}개",
   "channels.refresh": "새로고침",
@@ -539,6 +540,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "agents.tab.skills": "스킬",
   "agents.tab.subagents": "서브에이전트",
   "agents.tab.mcp": "MCP 서버",
+  "agents.mcp.savedOnly":
+    "여기에 저장한 외부 MCP 서버는 참고용이에요. AgentFlow의 대화와 봇에는 자동으로 연결되지 않아요. 마켓플레이스에서 설치한 서버는 따로 관리해요.",
+  "agents.mcp.empty": "추가한 서버가 여기에 보여요.",
   "agents.mcp.subtab.marketplace": "마켓플레이스",
   "agents.mcp.subtab.manual": "설치됨 · 수동 설정",
   "agents.tab.hooks": "훅",
