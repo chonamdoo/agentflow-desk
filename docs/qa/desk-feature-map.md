@@ -222,6 +222,14 @@
 |---|---|---|---|
 | Web | `testid:device-discovery-select`, `testid:device-discovery-bot-id`, `testid:device-discovery-conversation-id`, `testid:device-discovery-check`, `testid:device-discovery-result`, `testid:device-discovery-supported`, `testid:device-discovery-allowed`, `testid:device-discovery-available`, `testid:device-discovery-error` | 로컬 소유자 세션(`!remote`), `personal_assist.device_query` 활성, `mobile:standard` 페어링 기기 1대 이상, 기기 로그아웃 요청 미진행 (`device-query-support.tsx`) | `testid:device-discovery-select`로 기기를 선택하고 `testid:device-discovery-bot-id`·`testid:device-discovery-conversation-id`를 입력한다(세 값 중 하나라도 비거나 조회 중이면 `testid:device-discovery-check` 비활성). 입력값을 바꾸면 이전 결과·오류를 즉시 비우고 이전 요청 응답을 버린다. `testid:device-discovery-check` 클릭 시 `POST /api/personal-connections/device/discovery` 조회 결과를 `testid:device-discovery-result`(온라인/오프라인·기기 ID, `testid:device-discovery-supported`, `testid:device-discovery-allowed`, `testid:device-discovery-available`)에 표시하고 실패 시 `testid:device-discovery-error`(`role="alert"`)를 표시한다. |
 
+### 6.5 휴대폰에 한 번만 물어보기 (Device Query, #2849)
+
+채널 화면(`/channels`)의 연결 관리 탭에서 페어링된 `mobile:standard` 휴대폰에 오늘과 내일의 바쁜 시간 또는 고른 연락처 한 건을 한 번 묻는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web | `testid:device-ask`, `testid:device-ask-phone`, `testid:device-ask-bot`, `testid:device-ask-prepare` | 로컬 소유자 세션(`!remote`). 서버가 `personal_assist.device_query` 표지를 알려 줄 때만 보인다. 표지가 꺼져 있으면 질문마다 `켜기`만 보이고 조회 경로를 부르지 않는다. 휴대폰이 없으면 연결 화면으로 가는 단추만 보인다 (`device-ask.tsx`) | 휴대폰과 봇을 고르고 질문마다 `켜기`를 누르면 `PUT /api/personal-connections/device-permission`으로 저장한다. 휴대폰이 준비되기 전에는 `testid:device-ask-prepare` 안내만 보이고 `물어보기`는 보이지 않는다. 준비되면 `물어보기`가 `POST /api/personal-connections/device/query`를 한 번 보낸다. 답은 화면에만 보이고 휴대폰·봇을 바꾸거나 `지우기`를 누르면 사라진다. 거절·시간 초과·꺼짐은 서로 다른 글로 보인다. |
+
 ---
 
 ## 7. 시장 조사 봇·스킬·MCP 마켓플레이스 (Market Research Bot + Skills)
