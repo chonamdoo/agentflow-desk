@@ -26,6 +26,24 @@ public struct CompletionCheckUsage: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+package enum CompletionCheckUsageFailure {
+    package static func words(_ error: Error) -> String {
+        let unread = "사용량을 불러오지 못했어요."
+        guard case DomainError.serverRefused(let code, let message) = error else { return unread }
+        switch code.lowercased() {
+        case "mobile_readonly", "mobile_scope_denied", "mobile_forbidden", "readonly_forbidden", "readonly_scope":
+            return "보기만 권한으로 연결된 기기에서는 할 수 없습니다. 컴퓨터에서 권한을 확인해 주세요."
+        case "project_forbidden":
+            return "이 프로젝트에 접근할 권한이 없습니다."
+        case "forbidden":
+            return "이 기기의 권한으로는 할 수 없습니다. 컴퓨터에서 권한을 확인해 주세요."
+        default:
+            let sentence = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return sentence.isEmpty || sentence.hasPrefix("Server returned status") ? unread : sentence
+        }
+    }
+}
+
 public struct CompletionCheck: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
     public let state: String?
@@ -40,6 +58,7 @@ public struct CompletionCheck: Identifiable, Codable, Sendable, Equatable, Hasha
     public let afterMessageId: String?
     package var usage: CompletionCheckUsage?
     package var isUsageLoading = false
+    package var usageFailure: String?
 
     public init(
         id: String,
@@ -69,7 +88,9 @@ public struct CompletionCheck: Identifiable, Codable, Sendable, Equatable, Hasha
 }
 
 extension [CompletionCheck] {
-    package func withUsage(_ usage: CompletionCheckUsage?, isLoading: Bool = false) -> [CompletionCheck] {
+    package func withUsage(
+        _ usage: CompletionCheckUsage?, isLoading: Bool = false, failure: String? = nil
+    ) -> [CompletionCheck] {
         let owners = indices.filter { !self[$0].autoTurnIds.isEmpty }
         guard owners.count == 1, let owner = owners.first else { return self }
         let turns = Set(self[owner].autoTurnIds).count
@@ -77,6 +98,7 @@ extension [CompletionCheck] {
         var next = self
         next[owner].usage = own
         next[owner].isUsageLoading = isLoading && own?.totalTokens == nil
+        next[owner].usageFailure = isLoading ? nil : failure
         return next
     }
 }

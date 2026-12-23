@@ -156,6 +156,53 @@ final class CompletionCheckUsageTests: XCTestCase {
         }
     }
 
+    func testAFailedReadKeepsTheServerSentenceAndThePermissionGuide() async throws {
+        let unread = "사용량을 불러오지 못했어요."
+        func refusal(_ status: Int, _ code: String, _ message: String) -> (Int, String) {
+            (status, #"{"error":{"code":"\#(code)","message":"\#(message)"}}"#)
+        }
+        let cases: [((Int, String)?, String)] = [
+            (nil, unread),
+            ((500, "{}"), unread),
+            (body("", sessionId: "s-2"), unread),
+            (refusal(500, "internal", "usage ledger is busy"), "usage ledger is busy"),
+            (
+                refusal(403, "mobile_scope_denied", "scope denied"),
+                "보기만 권한으로 연결된 기기에서는 할 수 없습니다. 컴퓨터에서 권한을 확인해 주세요."
+            ),
+            (refusal(403, "project_forbidden", "project forbidden"), "이 프로젝트에 접근할 권한이 없습니다.")
+        ]
+        for (answer, words) in cases {
+            do {
+                _ = try await read(answer)
+                XCTFail(words)
+            } catch {
+                XCTAssertEqual(CompletionCheckUsageFailure.words(error), words)
+            }
+        }
+    }
+
+    @MainActor
+    func testTheCardSaysWhyTheAmountIsUnknown() async throws {
+        let permission = "보기만 권한으로 연결된 기기에서는 할 수 없습니다. 컴퓨터에서 권한을 확인해 주세요."
+        let cases: [(@Sendable () throws -> CompletionCheckUsage?, String)] = [
+            ({ throw URLError(.networkConnectionLost) }, "사용량을 불러오지 못했어요."),
+            ({ throw DomainError.serverRefused(code: "mobile_scope_denied", message: "scope denied") }, permission),
+            ({ nil }, "이 대화의 합계만 알 수 있어요.")
+        ]
+        for (answer, note) in cases {
+            let source = ComposerUsageSource(profile: try host(), repository: UsageReader { _ in try answer() })
+            let checks = [check("cc_1", "t-2")]
+            let request = CompletionCheckUsageRequest(source: source, sessionId: "s-1", checks: checks)
+            let reading = CompletionCheckUsageReading()
+            await reading.read(request, from: source)
+            XCTAssertEqual(
+                reading.applied(to: checks, for: request).first.flatMap { CompletionCheckPresentation($0).cost.last },
+                CompletionCheckRow("그동안 쓴 양", note: note, value: "모름")
+            )
+        }
+    }
+
     private func check(_ id: String, _ turns: String...) -> CompletionCheck {
         CompletionCheck(
             id: id, state: "reported", status: "passed", returnedCount: turns.count, autoTurnIds: turns, afterMessageId: "a-1"

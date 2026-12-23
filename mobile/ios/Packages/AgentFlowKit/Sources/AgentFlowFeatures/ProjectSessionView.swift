@@ -195,10 +195,7 @@ public struct ProjectSessionView: View {
                 let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
                 let usageRequest = checkUsageRequest
                 let completionChecks = CompletionCheckPlacement(
-                    checks: state.completionChecks.withUsage(
-                        checkUsage.current(for: usageRequest),
-                        isLoading: checkUsage.isReading(usageRequest)
-                    ),
+                    checks: checkUsage.applied(to: state.completionChecks, for: usageRequest),
                     returns: state.automaticReturns,
                     messageIds: state.messages.map(\.id),
                     isOpen: projectsStore?.state.serverCapabilities.supportsCompletionChecks == true

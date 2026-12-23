@@ -24,6 +24,7 @@ struct CompletionCheckUsageRequest: Equatable, Sendable {
 final class CompletionCheckUsageReading {
     private var request: CompletionCheckUsageRequest?
     private var usage: CompletionCheckUsage?
+    private var reason: String?
 
     func current(for next: CompletionCheckUsageRequest) -> CompletionCheckUsage? {
         request?.isSameConversation(as: next) == true ? usage : nil
@@ -33,11 +34,23 @@ final class CompletionCheckUsageReading {
         next.asks && request != next
     }
 
+    func applied(to checks: [CompletionCheck], for next: CompletionCheckUsageRequest) -> [CompletionCheck] {
+        let isSame = request?.isSameConversation(as: next) == true
+        return checks.withUsage(current(for: next), isLoading: isReading(next), failure: isSame ? reason : nil)
+    }
+
     func read(_ next: CompletionCheckUsageRequest, from source: ComposerUsageSource?) async {
         guard let source, let scope = next.scope, next.asks else { return }
-        let read = try? await source.repository.fetchCompletionCheckUsage(for: scope)
+        var amount: CompletionCheckUsage?
+        var refusal: String?
+        do {
+            amount = try await source.repository.fetchCompletionCheckUsage(for: scope)
+        } catch {
+            refusal = CompletionCheckUsageFailure.words(error)
+        }
         guard !Task.isCancelled else { return }
         request = next
-        usage = read
+        usage = amount
+        reason = refusal
     }
 }
