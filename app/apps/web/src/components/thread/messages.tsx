@@ -11,6 +11,7 @@ import {
 } from "@/lib/attachments";
 import { copyWithFeedback } from "@/lib/copy";
 import { messageTimestamp } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { foldDigest } from "@/lib/orchestration";
 import { DigestDisclosure, WakeLine } from "./digest-fold";
 import { Markdown } from "./markdown";
@@ -236,6 +237,7 @@ export function UserMessage({
   item: ItemOf<"user_message">;
   timestamp?: string;
 }) {
+  const { lang } = useI18n();
   const { attachments, from: recorded } = item.input;
   const folded = useMemo(() => foldDigest(item.input.text), [item.input.text]);
   const sender = useMemo(() => splitSender(folded.text, recorded), [folded.text, recorded]);
@@ -244,7 +246,7 @@ export function UserMessage({
   }
   const from = sender.from === "user" ? null : sender.from;
   const text = folded.text;
-  const formatted = timestamp ? messageTimestamp(timestamp) : "";
+  const formatted = timestamp ? messageTimestamp(timestamp, lang) : "";
   return (
     <div className="group flex flex-col items-end gap-1.5 animate-rise">
       <DigestDisclosure folded={folded} />
@@ -288,7 +290,8 @@ export function AssistantMessage({
   sessionId?: string;
   current?: boolean;
 }) {
-  const formatted = timestamp ? messageTimestamp(timestamp) : "";
+  const { lang } = useI18n();
+  const formatted = timestamp ? messageTimestamp(timestamp, lang) : "";
   const rendered = useMemo(
     () => (sessionId ? renderableDecisionEntries(item.genuiBlocks) : []),
     [sessionId, item.genuiBlocks],
