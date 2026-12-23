@@ -255,7 +255,7 @@ struct ProjectChooser: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     if store.state.isLoading { ProgressView() }
-                    else if connection.state.canEditWorkspace {
+                    else if connection.state.activeProfile != nil {
                         Button { adding = true } label: { Label("프로젝트 추가", systemImage: "plus") }
                     }
                 }
@@ -265,6 +265,10 @@ struct ProjectChooser: View {
                     registeredId = id
                     adding = false
                     query = ""
+                    store.send(.load)
+                } checkList: { name in
+                    adding = false
+                    query = name
                     store.send(.load)
                 }
             }
@@ -325,6 +329,9 @@ private struct AddProjectForm: View {
     @Environment(\.dismiss) private var dismiss
     let connection: ConnectionStore
     let added: (String) -> Void
+    let checkList: (String) -> Void
+    @State private var method = AddProjectMethod.folder
+    @State private var blank = EmptyProjectCreation()
     @State private var path = ""
     @State private var busy = false
     @State private var failure: String?
@@ -332,25 +339,40 @@ private struct AddProjectForm: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("연결된 Desk의 저장소 경로") {
-                    TextField("저장소 절대 경로", text: $path, axis: .vertical)
-                        .autocorrectionDisabled()
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        #endif
-                    Text("폴더 이름을 프로젝트 이름으로 사용합니다. 필요하면 저장소에 실행 도구를 설치합니다.").font(.footnote)
+                AddProjectMethodSection(
+                    method: $method, busy: busy || blank.busy, blockedReason: connection.state.addProjectBlockedReason
+                )
+                if method == .blank {
+                    EmptyProjectSection(creation: blank, submit: createBlank, checkList: checkList)
+                } else {
+                    Section("연결된 Desk의 저장소 경로") {
+                        TextField("저장소 절대 경로", text: $path, axis: .vertical)
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            #endif
+                        Text("폴더 이름을 프로젝트 이름으로 사용합니다. 필요하면 저장소에 실행 도구를 설치합니다.").font(.footnote)
+                    }
+                    if let failure { RefusalNoticeBanner(title: "등록을 확인하지 못했습니다", detail: failure) }
                 }
-                if let failure { RefusalNoticeBanner(title: "등록을 확인하지 못했습니다", detail: failure) }
             }
             .navigationTitle("프로젝트 추가")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() }.disabled(busy) }
+                ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() }.disabled(busy || blank.busy) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("추가", action: register).disabled(busy || !connection.state.canEditWorkspace || !path.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/"))
+                    if method == .blank {
+                        EmptyProjectSubmit(creation: blank, allowed: connection.state.canEditWorkspace, submit: createBlank)
+                    } else {
+                        Button("추가", action: register).disabled(busy || !connection.state.canEditWorkspace || !path.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/"))
+                    }
                 }
             }
-            .interactiveDismissDisabled(busy)
+            .interactiveDismissDisabled(busy || blank.busy)
         }
+    }
+
+    private func createBlank() {
+        blank.create(connection) { added($0) }
     }
 
     private func register() {
