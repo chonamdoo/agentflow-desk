@@ -33,7 +33,7 @@ const CONVERSATIONS: [(&str, &str); 3] = [
     ("agy", "gemini-4-neon"),
 ];
 
-static CASES: [(&str, fn()); 10] = [
+static CASES: [(&str, fn()); 11] = [
     (
         "closing_the_last_window_keeps_running_conversations",
         closing_the_last_window_keeps_running_conversations,
@@ -45,6 +45,10 @@ static CASES: [(&str, fn()); 10] = [
     (
         "an_unknown_local_model_keeps_running_like_the_others",
         an_unknown_local_model_keeps_running_like_the_others,
+    ),
+    (
+        "an_answer_in_an_older_bot_conversation_keeps_the_server",
+        an_answer_in_an_older_bot_conversation_keeps_the_server,
     ),
     (
         "a_reopened_app_takes_over_the_server_left_behind",
@@ -427,6 +431,17 @@ impl World {
         assert!(status.success(), "quitting ended with {status}");
     }
 
+    fn watch_leftover_server(&self) -> Child {
+        self.isolated(&std::env::current_exe().expect("test executable"))
+            .arg("--watch-leftover-server")
+            .arg(self.home())
+            .env(COMMAND_FILE, self.path("watcher"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start the watcher")
+    }
+
     fn reconnect(&mut self) {
         let done = self.command_file().with_extension("reconnected");
         let _ = fs::remove_file(&done);
@@ -795,6 +810,47 @@ fn an_unknown_local_model_keeps_running_like_the_others() {
         "UPDATE bot_chat_messages SET phase = 'done' WHERE message_id = 'local-answer'",
     );
     server.assert_stops_by_itself();
+}
+
+fn an_answer_in_an_older_bot_conversation_keeps_the_server() {
+    let mut world = World::new("older-chat");
+    world.release_work();
+    world.open_app();
+    let server = world.server();
+    let bot_id = world.start_bot_turn(&server);
+    wait_until("the first answer", TURN_LIMIT, || {
+        server.last_bot_phase(&bot_id) == "done"
+    });
+    world.change_one_row(&format!(
+        "INSERT INTO bot_chat_messages \
+         (message_id, conversation_id, bot_id, seq, role, content, created_at, phase) \
+         SELECT 'older-answer', conversation_id, bot_id, MAX(seq) + 1, 'assistant', 'older', \
+         MAX(created_at) + 1, 'pass1' FROM bot_chat_messages \
+         WHERE bot_id = '{bot_id}' GROUP BY conversation_id"
+    ));
+    world.change_one_row(&format!(
+        "INSERT INTO bot_conversations (conversation_id, bot_id, created_at, updated_at) \
+         SELECT 'newer-conversation', bot_id, MAX(updated_at) + 1, MAX(updated_at) + 1 \
+         FROM bot_conversations WHERE bot_id = '{bot_id}'"
+    ));
+    world.change_one_row(&format!(
+        "INSERT INTO bot_chat_messages \
+         (message_id, conversation_id, bot_id, seq, role, content, created_at, phase) \
+         SELECT 'newer-answer', 'newer-conversation', '{bot_id}', 1, 'assistant', 'newer', \
+         MAX(created_at) + 1, 'done' FROM bot_chat_messages"
+    ));
+    assert_eq!(server.last_bot_phase(&bot_id), "done");
+    world.force_quit_app();
+
+    let mut watcher = world.watch_leftover_server();
+
+    server.assert_stays("a bot answers in an older conversation");
+    assert_eq!(server.last_bot_phase(&bot_id), "done");
+    world.change_one_row(
+        "UPDATE bot_chat_messages SET phase = 'done' WHERE message_id = 'older-answer'",
+    );
+    server.assert_stops_by_itself();
+    assert!(watcher.wait().expect("reap the watcher").success());
 }
 
 fn reconnecting_keeps_the_server_and_its_work() {

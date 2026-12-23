@@ -25,6 +25,7 @@ const IDLE_CHECKS_BEFORE_STOP: u32 = 2;
 const ACTIVITY_TIMEOUT: Duration = Duration::from_secs(5);
 const ADOPTED_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const RECENT_BOT_MESSAGES: usize = 20;
+const BOT_ANSWER_DAYS: u32 = 90;
 const OWNER_LOCK: &str = "owner.lock";
 const STARTUP_LOCK: &str = "startup.lock";
 const STARTUP_LOCK_WAIT: Duration = Duration::from_secs(30);
@@ -282,6 +283,13 @@ async fn bots_have_work(client: &DeskClient) -> Result<bool, DeskError> {
         }) => return Ok(false),
         bots => bots?,
     };
+    if bots.is_empty() {
+        return Ok(false);
+    }
+    let health = client.get_bot_skill_health_summary(BOT_ANSWER_DAYS).await?;
+    if health.summary.open_orphaned_messages > 0 {
+        return Ok(true);
+    }
     for bot in bots {
         let recent = client
             .list_bot_messages_page(&bot.bot_id, None, None, RECENT_BOT_MESSAGES)
