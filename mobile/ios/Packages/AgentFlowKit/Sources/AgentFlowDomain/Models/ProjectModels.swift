@@ -805,6 +805,24 @@ public struct HomeProjectCandidate: Identifiable, Sendable, Equatable, Hashable 
     }
 }
 
+public struct NewChatAccount: Sendable, Equatable, Hashable {
+    public let provider: String
+    public let accountId: String
+    public var pick = 0
+
+    public static func resolve(
+        defaultProvider: String?,
+        selected: [AccountFailoverProvider: String]
+    ) -> NewChatAccount? {
+        guard let defaultProvider else {
+            guard selected.count == 1, let only = selected.first else { return nil }
+            return NewChatAccount(provider: only.key.rawValue, accountId: only.value)
+        }
+        guard let provider = AccountFailoverProvider(wire: defaultProvider), let accountId = selected[provider] else { return nil }
+        return NewChatAccount(provider: defaultProvider, accountId: accountId)
+    }
+}
+
 public struct HomeProjectRequestInput: Sendable, Equatable, Hashable {
     public let content: String
     public let targetProjectId: String?
@@ -814,6 +832,8 @@ public struct HomeProjectRequestInput: Sendable, Equatable, Hashable {
     public let requestId: String?
     public let whenBusy: String?
     public let materialRef: MaterialRef?
+    public let attachments: [ChatAttachmentDraft]
+    public let account: NewChatAccount?
 
     public init(
         content: String,
@@ -823,7 +843,9 @@ public struct HomeProjectRequestInput: Sendable, Equatable, Hashable {
         homeMessageId: String? = nil,
         requestId: String? = nil,
         whenBusy: String? = nil,
-        materialRef: MaterialRef? = nil
+        materialRef: MaterialRef? = nil,
+        attachments: [ChatAttachmentDraft] = [],
+        account: NewChatAccount? = nil
     ) {
         self.content = content
         self.targetProjectId = targetProjectId
@@ -833,6 +855,8 @@ public struct HomeProjectRequestInput: Sendable, Equatable, Hashable {
         self.requestId = requestId
         self.whenBusy = whenBusy
         self.materialRef = materialRef
+        self.attachments = attachments
+        self.account = account
     }
 }
 
