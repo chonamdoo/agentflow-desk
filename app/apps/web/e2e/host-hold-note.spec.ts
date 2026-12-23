@@ -1,12 +1,12 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
-import { startE2eServer } from "./support/server";
+import { LOST_CONNECTION, startProxiedServer } from "./support/proxied-server";
 
 test("the stopped note folds to one line and says why it can't start again", async ({
   page,
 }, info) => {
-  const server = await startE2eServer({
+  const server = await startProxiedServer({
     env: (base, env) => {
       const file = join(base, "host-mode");
       writeFileSync(file, "boot-hold\n", "utf8");
@@ -39,12 +39,12 @@ test("the stopped note folds to one line and says why it can't start again", asy
     await page.screenshot({ path: info.outputPath("open-narrow.png") });
 
     const restart = note.getByRole("button", { name: "다시 시작" });
-    await page.route("**/api/host/resume", (route) => route.abort());
+    const reconnect = server.onPageRequest("/api/host/resume", () => LOST_CONNECTION);
     await restart.click();
     await expect(note).toContainText("서버의 답을 받지 못했어요");
     await expect(restart).toBeEnabled();
     await page.screenshot({ path: info.outputPath("lost-narrow.png") });
-    await page.unroute("**/api/host/resume");
+    reconnect();
     await restart.click();
     await expect(note).toContainText("이 서버는 앱에서 다시 시작할 수 없어요");
     await expect(restart).toBeVisible();

@@ -149,7 +149,7 @@ describe("Settings › Network access", () => {
         qrUri: `${first.qrUri}&n=${index}`,
         expiresAt: new Date(Date.now() + minutes * 60_000).toISOString(),
       }));
-      const until = messageTimestamp(codes[0]?.expiresAt ?? "");
+      const until = messageTimestamp(codes[0]?.expiresAt ?? "", "en");
       const pair = vi.fn(async () => codes.shift() ?? first);
       const status = vi.fn(client.network.tailscale.status);
       client.network.tailscale.pair = pair;
