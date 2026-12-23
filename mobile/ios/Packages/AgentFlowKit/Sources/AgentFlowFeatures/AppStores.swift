@@ -176,6 +176,7 @@ public final class AppStores {
     private let pushRepo: any PushRegistrationRepository
     private let qaRepo: any QaRepository
     private let clearRealtimeConnectionId: @Sendable () -> Void
+    let searchHitSessionStore: @MainActor (@escaping SessionDetailFetch) -> ProjectSessionStore
     private var connectionBoundary = ConnectionBoundaryTracker()
     private var lastBotScope: MobileScope?
     private var inboxBoundary: InboxBoundaryTracker
@@ -1141,6 +1142,14 @@ public final class AppStores {
             notifyIfUnauthorized: notifyIfUnauthorized,
             onClearRealtimeConnectionId: clearRealtimeConnectionId
         )
+        self.searchHitSessionStore = { fetchDetail in
+            Self.makeProjectSessionStore(
+                projectRepo: projectRepo,
+                notifyIfUnauthorized: notifyIfUnauthorized,
+                onClearRealtimeConnectionId: clearRealtimeConnectionId,
+                fetchDetail: fetchDetail
+            )
+        }
 
         let haltStore = HaltStore(initialState: GlobalHaltState(), reducer: GlobalHaltReducer()) { effect, dispatch in
             Task {
@@ -1788,8 +1797,10 @@ public final class AppStores {
     public static func makeProjectSessionStore(
         projectRepo: any ProjectRepository,
         notifyIfUnauthorized: @escaping @MainActor (Error) -> Void = { _ in },
-        onClearRealtimeConnectionId: @escaping @Sendable () -> Void = {}
+        onClearRealtimeConnectionId: @escaping @Sendable () -> Void = {},
+        fetchDetail: (@Sendable (String) async throws -> ProjectSessionDetail)? = nil
     ) -> ProjectSessionStore {
+        let loadDetail = fetchDetail ?? { try await projectRepo.fetchSessionDetail(sessionId: $0) }
         @MainActor final class FetchTaskBox {
             var activeFetch: Task<Void, Never>?
         }
@@ -1801,7 +1812,7 @@ public final class AppStores {
                 fetchBox.activeFetch = Task {
                     guard !Task.isCancelled else { return }
                     do {
-                        let detail = try await projectRepo.fetchSessionDetail(sessionId: sessionId)
+                        let detail = try await loadDetail(sessionId)
                         guard !Task.isCancelled else { return }
                         dispatch(.loaded(detail, generation: generation))
                     } catch is CancellationError {
