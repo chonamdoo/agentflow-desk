@@ -79,7 +79,7 @@
       "id": "u6-activate-without-script-approval-403",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "실행 스크립트가 있는 스킬을 scriptApprovalId 없이 활성화하면 403으로 차단됨을 검증한다",
+      "intent": "실행 스크립트가 있는 스킬을 승인 없이 활성화하면 403으로 차단되고 서버가 승인 요청을 만듦을 검증한다",
       "api": {
         "method": "POST",
         "path": "/api/bots/u6-bot/skills/activate",
@@ -89,14 +89,18 @@
           "skillId": "blog-draft",
           "skillDir": "$SKILL_DIR_BLOG_DRAFT"
         },
-        "expectJson": { "/error/code": "script_execution_not_approved" }
-      }
+        "expectJson": {
+          "/error/code": "script_execution_not_approved",
+          "/approval/status": "pending"
+        }
+      },
+      "save": { "approval_id": "/approval/approvalId" }
     },
     {
-      "id": "u6-create-script-approval",
+      "id": "u6-create-handmade-approval",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "실행 스크립트 다이제스트에 바인딩된 scriptApprovalId를 발급한다",
+      "intent": "서버의 요청이 아닌 일반 승인을 같은 다이제스트로 만든다",
       "api": {
         "method": "POST",
         "path": "/api/bots/u6-bot/approvals",
@@ -112,13 +116,68 @@
           "ttlSec": 300
         }
       },
-      "save": { "approval_id": "/approvalId" }
+      "save": { "handmade_id": "/approvalId" }
+    },
+    {
+      "id": "u6-activate-with-handmade-approval-409",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "서버가 만들지 않은 승인으로는 활성화되지 않음을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u6-bot/skills/activate",
+        "expectStatus": 409,
+        "body": {
+          "runId": "$VAR_RUN_ID",
+          "skillId": "blog-draft",
+          "skillDir": "$SKILL_DIR_BLOG_DRAFT",
+          "scriptApprovalId": "$VAR_HANDMADE_ID"
+        },
+        "expectJson": { "/error/code": "script_approval_rejected" }
+      },
+      "dbAssert": [
+        { "table": "bot_run_skill_activations", "where": { "run_id": "$VAR_RUN_ID" }, "minRows": 0, "maxRows": 0 }
+      ]
+    },
+    {
+      "id": "u6-activate-with-pending-approval-409",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "아직 승인하지 않은 요청으로는 활성화되지 않음을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u6-bot/skills/activate",
+        "expectStatus": 409,
+        "body": {
+          "runId": "$VAR_RUN_ID",
+          "skillId": "blog-draft",
+          "skillDir": "$SKILL_DIR_BLOG_DRAFT",
+          "scriptApprovalId": "$VAR_APPROVAL_ID"
+        },
+        "expectJson": { "/error/code": "script_approval_rejected" }
+      },
+      "dbAssert": [
+        { "table": "bot_run_skill_activations", "where": { "run_id": "$VAR_RUN_ID" }, "minRows": 0, "maxRows": 0 }
+      ]
+    },
+    {
+      "id": "u6-approve-script",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "소유자가 서버가 만든 승인 요청을 승인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u6-bot/approvals/$VAR_APPROVAL_ID/approve",
+        "expectStatus": 200,
+        "body": {},
+        "expectJson": { "/status": "approved" }
+      }
     },
     {
       "id": "u6-activate-with-script-approval",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "scriptApprovalId를 제공해 blog-draft 스킬을 활성화하고 승인 소비를 확인한다",
+      "intent": "scriptApprovalId를 제공해 blog-draft 스킬을 활성화하고 승인이 유지됨을 확인한다",
       "api": {
         "method": "POST",
         "path": "/api/bots/u6-bot/skills/activate",
@@ -137,7 +196,7 @@
       },
       "dbAssert": [
         { "table": "bot_run_skill_activations", "where": { "run_id": "$VAR_RUN_ID", "bot_id": "u6-bot", "skill_id": "blog-draft" }, "minRows": 1, "maxRows": 1 },
-        { "table": "bot_approvals", "where": { "approval_id": "$VAR_APPROVAL_ID", "status": "consumed" }, "minRows": 1, "maxRows": 1 }
+        { "table": "bot_approvals", "where": { "approval_id": "$VAR_APPROVAL_ID", "status": "approved" }, "minRows": 1, "maxRows": 1 }
       ]
     },
     {
