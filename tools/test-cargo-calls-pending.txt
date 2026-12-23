@@ -1,0 +1,15 @@
+server-rs/crates/af-desk-server/tests/agy_multi_login_e2e.rs AF_DESK_SERVER_BIN 도 만든 파일도 없으면 af-desk-server 를 빌드함
+server-rs/crates/af-desk-server/tests/claude_multi_login_e2e.rs 받은 서버 실행 파일이 없으면 af-desk-server 를 빌드함
+server-rs/crates/af-desk-server/tests/host_boot_hold_and_adopt.rs skills-sync 기능에서 desk-skills 를 빌드함
+server-rs/crates/af-desk-server/tests/oncall_repro_e2e.rs af-skill-eval-loop 실행 파일이 없으면 빌드함
+server-rs/crates/af-desk-server/tests/provider_account_probe_e2e.rs AF_DESK_SERVER_BIN 도 만든 파일도 없으면 af-desk-server 를 빌드함
+server-rs/crates/af-desk-server/tests/qa_codemode_mcp_e2e.rs AFDESK_JOURNEY_RUNNER_BIN 이 없으면 af-journey-runner 를 빌드함
+server-rs/crates/af-desk-server/tests/qa_node_report_evidence_real_node_e2e.rs AFDESK_QA_NODE_BIN 이 없으면 qa-node 를 빌드함
+server-rs/crates/af-desk-server/tests/skills_sync_e2e.rs desk-skills 를 빌드함
+server-rs/crates/af-desk-tools/tests/gallery_gate.rs 가짜 저장소에서 cargo metadata 와 실제 cargo 를 씀
+server-rs/crates/af-desk-tools/tests/prebuilt_test_binaries.rs 가짜 저장소의 시험 실행 파일 목록을 cargo 로 만듦
+server-rs/crates/af-desk-tools/tests/settings_effect_gate.rs 가짜 저장소를 cargo 로 빌드해 관문 동작을 확인함
+server-rs/crates/af-journey-runner/tests/j09_fake_cost.rs AFDESK_SERVER_BIN 이 없으면 af-desk-server 를 빌드함
+server-rs/crates/af-journey-runner/tests/journey_l1_core.rs AFDESK_SERVER_BIN 이 없으면 af-desk-server 를 빌드함
+server-rs/crates/af-journey-runner/tests/journey_l1_sandbox.rs AFDESK_SERVER_BIN 이 없으면 af-desk-server 를 빌드함
+server-rs/crates/af-skills-sync/tests/common/mod.rs AFDESK_DESK_SKILLS_BIN 이 없으면 desk-skills 를 빌드함

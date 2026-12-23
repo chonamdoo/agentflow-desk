@@ -255,7 +255,7 @@ fn is_autodiscovered_test_path(crate_dir: &str, id: &str) -> bool {
     }
 }
 
-fn quoted_value(text: &str, key: &str) -> Option<String> {
+pub(super) fn quoted_value(text: &str, key: &str) -> Option<String> {
     let rest = text
         .trim()
         .strip_prefix(key)?
@@ -525,7 +525,7 @@ pub fn has_test_marker(src: &str) -> bool {
     false
 }
 
-fn collect_rs_files(dir: &Path, skip: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>) {
+pub(super) fn collect_rs_files(dir: &Path, skip: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };

@@ -1,0 +1,11 @@
+server-rs/crates/af-desk-server/tests/agent_config_unified_api.rs 자기 실행 파일을 --exact 로 다시 부름
+server-rs/crates/af-desk-server/tests/agy_pm_sandbox_e2e.rs 자기 실행 파일을 --exact 로 다시 부름
+server-rs/crates/af-desk-server/tests/derived_sessions_e2e.rs 자기 실행 파일을 --exact 로 다시 부름
+server-rs/crates/af-desk-server/tests/git_dir_isolation.rs 자기 실행 파일을 --exact 로 다시 부름
+server-rs/crates/af-desk-server/tests/lsp_manager_ls2_e2e.rs 자기 실행 파일을 --exact 로 다시 부름
+server-rs/crates/af-desk-server/tests/lsp_swarm_advisory_ls8_e2e.rs 자기 실행 파일을 --exact 로 다시 부름
+server-rs/crates/af-desk-server/tests/publish_credential.rs 자기 실행 파일을 --exact 로 다시 부름
+server-rs/crates/af-desk-server/tests/qa_arm_b_synthetic_verdicts.rs 자기 실행 파일을 --exact 로 다시 부름
+server-rs/crates/af-desk-server/tests/runtime_reliability_hardening.rs 자기 실행 파일을 --exact 로 다시 부름
+server-rs/crates/af-desk-server/tests/self_improvement_api.rs 자기 실행 파일을 --exact 로 다시 부름
+server-rs/crates/af-desk-server/tests/skills_sync_e2e.rs skills-sync 기능이 있어야 컴파일됨(required-features)

@@ -20,6 +20,7 @@ use crate::text::{first_added_in_span, is_word_end, is_word_start, split_top_lev
 mod doc_refs;
 mod g1_pending;
 mod gallery_pending;
+mod server_test_speed;
 mod unrun_tests;
 
 pub use doc_refs::{
@@ -30,6 +31,11 @@ pub use doc_refs::{
 };
 pub use g1_pending::check_g1_pending_list;
 pub use gallery_pending::check_gallery_pending_list;
+pub use server_test_speed::{
+    Enforcement, SERVER_TEST_BINARIES_LIST, SERVER_TEST_SPEED_ENFORCEMENT, SERVER_TEST_SPEED_RULE,
+    SERVER_TEST_SPEED_RULE_SOURCE, TEST_CARGO_CALLS_LIST, apply_server_test_speed_enforcement,
+    check_server_test_speed_list_diff, check_server_test_speed_repo,
+};
 pub use unrun_tests::{check_unrun_tests_list_diff, check_unrun_tests_repo};
 
 pub struct RuleContext {

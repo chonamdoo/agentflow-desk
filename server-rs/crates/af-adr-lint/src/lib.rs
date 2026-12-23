@@ -35,9 +35,10 @@ use crate::manifests::check_all_manifests;
 use crate::rejection_pairing::check_rejection_test_pairing;
 use crate::repo_guards::{RepoGuardConfig, check_repo_guards};
 use crate::rules::{
-    RuleContext, check_doc_refs_list_diff, check_doc_refs_repo, check_file_diff,
-    check_g1_pending_list, check_gallery_pending_list, check_unrun_tests_list_diff,
-    check_unrun_tests_repo,
+    RuleContext, SERVER_TEST_SPEED_ENFORCEMENT, apply_server_test_speed_enforcement,
+    check_doc_refs_list_diff, check_doc_refs_repo, check_file_diff, check_g1_pending_list,
+    check_gallery_pending_list, check_server_test_speed_list_diff, check_server_test_speed_repo,
+    check_unrun_tests_list_diff, check_unrun_tests_repo,
 };
 use crate::token_baseline::check_design_tokens;
 use crate::w7b1_ratchets::{
@@ -100,6 +101,7 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
     };
     let mut unrun_tests_checked = false;
     let mut doc_refs_checked = false;
+    let mut server_test_speed_checked = false;
 
     if let Some(source) = &config.diff_source {
         let diff_text = load_diff_text(&config.repo_root, source)?;
@@ -113,7 +115,10 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
         check_gallery_pending_list(&file_diffs, &mut violations);
         check_unrun_tests_list_diff(&file_diffs, &mut violations);
         check_doc_refs_list_diff(&file_diffs, &mut violations);
+        check_server_test_speed_list_diff(&file_diffs, &mut violations);
         if matches!(source, DiffSource::Staged | DiffSource::Base(_)) {
+            check_server_test_speed_repo(&config.repo_root, &mut violations);
+            server_test_speed_checked = true;
             check_unrun_tests_repo(&config.repo_root, &mut violations);
             unrun_tests_checked = true;
             check_doc_refs_repo(&config.repo_root, &mut violations);
@@ -205,6 +210,9 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
         if !doc_refs_checked {
             check_doc_refs_repo(&config.repo_root, &mut violations);
         }
+        if !server_test_speed_checked {
+            check_server_test_speed_repo(&config.repo_root, &mut violations);
+        }
         let (base_ref, staged_only) = if let Some(base) = &config.repo_guards_base {
             (base.clone(), false)
         } else if matches!(config.diff_source, Some(DiffSource::Staged)) {
@@ -247,7 +255,21 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
     }
 
     finalize_violations(&mut violations);
+    settle_server_test_speed(&mut violations);
     Ok(violations)
+}
+
+fn settle_server_test_speed(violations: &mut Vec<Violation>) {
+    let warnings = apply_server_test_speed_enforcement(SERVER_TEST_SPEED_ENFORCEMENT, violations);
+    for warning in &warnings {
+        eprintln!("af-adr-lint: warning: {warning}");
+    }
+    if !warnings.is_empty() {
+        eprintln!(
+            "af-adr-lint: {} warning(s); they do not fail until SERVER_TEST_SPEED_ENFORCEMENT is Block",
+            warnings.len()
+        );
+    }
 }
 
 pub fn lint_diff_text(diff_text: &str, allow_legacy_ts: bool) -> Vec<Violation> {
@@ -278,6 +300,7 @@ pub fn lint_diff_text_with_files(
     check_gallery_pending_list(&file_diffs, &mut violations);
     check_unrun_tests_list_diff(&file_diffs, &mut violations);
     check_doc_refs_list_diff(&file_diffs, &mut violations);
+    check_server_test_speed_list_diff(&file_diffs, &mut violations);
     check_g1_pending_list(&file_diffs, &mut violations);
     check_dead_write_baseline_diff(&file_diffs, &mut violations);
     check_g3_pending_diff(&file_diffs, &mut violations);
@@ -289,6 +312,7 @@ pub fn lint_diff_text_with_files(
     check_rejection_test_pairing(None, &loaded_files, Some(files), &mut violations);
     check_class_ab_and_unship_diff(&loaded_files, &mut violations);
     finalize_violations(&mut violations);
+    settle_server_test_speed(&mut violations);
     violations
 }
 
