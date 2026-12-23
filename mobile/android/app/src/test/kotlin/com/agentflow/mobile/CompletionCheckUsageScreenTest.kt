@@ -56,6 +56,7 @@ class CompletionCheckUsageScreenTest {
     private var answer: suspend (String) -> Result<CompletionCheckUsage?> = { Result.success(null) }
     private var shown by mutableStateOf(state("s-1", returned("t-2")))
     private var isOpen by mutableStateOf(true)
+    private var hostId by mutableStateOf("host")
 
     private fun returned(vararg turns: String) = CompletionCheck(
         id = "cc_1",
@@ -73,16 +74,16 @@ class CompletionCheckUsageScreenTest {
     )
 
     private fun show(fontScale: Float = 1f) {
-        val source = ComposerUsageSource(
-            "host",
-            "local",
-            1L,
-            readChecks = { id ->
-                asked += id
-                answer(id)
-            },
-        ) { Result.failure(IllegalStateException("offline")) }
         composeRule.setContent {
+            val source = ComposerUsageSource(
+                hostId,
+                "local",
+                1L,
+                readChecks = { id ->
+                    asked += id
+                    answer(id)
+                },
+            ) { Result.failure(IllegalStateException("offline")) }
             CompositionLocalProvider(
                 LocalComposerUsage provides source,
                 LocalDensity provides Density(LocalDensity.current.density, fontScale),
@@ -112,6 +113,9 @@ class CompletionCheckUsageScreenTest {
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("completion_check_cc_1"))
         words.forEach { composeRule.onAllNodesWithText(it).assertCountEquals(1) }
     }
+
+    private fun assertCardOmits(vararg words: String) =
+        words.forEach { composeRule.onAllNodesWithText(it).assertCountEquals(0) }
 
     @Test
     fun theAmountIsReadWhenTheConversationOpensAndAgainOnlyWhenTheResultChanges() {
@@ -153,21 +157,49 @@ class CompletionCheckUsageScreenTest {
         answer = { Result.failure(IllegalStateException("offline")) }
         show()
         assertCardSays("검사 통과", "모름", "이 대화의 합계만 알 수 있어요.")
+        assertCardOmits("불러오는 중…")
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("고쳤어요"))
     }
 
     @Test
-    fun aLateAnswerDoesNotMoveToTheNextConversation() {
-        val late = CompletableDeferred<Result<CompletionCheckUsage?>>()
-        answer = { id -> if (id == "s-1") late.await() else Result.success(null) }
+    fun theConversationShowsWhileTheAmountHasNotArrived() {
+        val pending = CompletableDeferred<Result<CompletionCheckUsage?>>()
+        answer = { pending.await() }
         show()
-        assertCardSays("모름")
-        composeRule.runOnIdle { shown = state("s-2", returned("t-9")) }
-        composeRule.waitForIdle()
-        late.complete(Result.success(CompletionCheckUsage(1, 0, 9_100, 0.15)))
-        composeRule.waitForIdle()
-        assertCardSays("모름")
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("고쳤어요"))
+        assertCardSays("검사 통과", "그동안 쓴 양", "불러오는 중…")
+        assertCardOmits("모름", "이 대화의 합계만 알 수 있어요.")
+
+        pending.complete(Result.success(CompletionCheckUsage(1, 0, 9_100, 0.15)))
+        assertCardSays("토큰 9,100 · 약 $0.15")
+        assertCardOmits("불러오는 중…")
+    }
+
+    @Test
+    fun aLateAnswerDoesNotMoveToTheNextConversation() {
+        assertLateAnswerIsDropped { shown = state("s-2", returned("t-9")) }
         assertEquals(listOf("s-1", "s-2"), asked)
+    }
+
+    @Test
+    fun aLateAnswerDoesNotMoveToTheNextComputer() {
+        assertLateAnswerIsDropped { hostId = "other-host" }
+        assertEquals(listOf("s-1", "s-1"), asked)
+    }
+
+    private fun assertLateAnswerIsDropped(move: () -> Unit) {
+        val answers = List(2) { CompletableDeferred<Result<CompletionCheckUsage?>>() }
+        answer = { answers[asked.lastIndex].await() }
+        show()
+        assertCardSays("불러오는 중…")
+        composeRule.runOnIdle(move)
+        composeRule.waitForIdle()
+        answers[0].complete(Result.success(CompletionCheckUsage(1, 0, 9_100, 0.15)))
+        composeRule.waitForIdle()
+        assertCardSays("불러오는 중…")
+        assertCardOmits("토큰 9,100 · 약 $0.15")
+        answers[1].complete(Result.success(CompletionCheckUsage(1, 0, 200)))
+        assertCardSays("토큰 200")
     }
 
     @Test
