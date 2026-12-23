@@ -1091,7 +1091,7 @@ enum SurfaceMapper {
 
     static func notification(_ dto: InboxItemDTO) -> NotificationItem {
         let kind: NotificationKind
-        var isError = false
+        var isError = dto.notify == "failure"
         var rawKind: String?
         switch dto.kind {
         case "pr_review": kind = .ready
