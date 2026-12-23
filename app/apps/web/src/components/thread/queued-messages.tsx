@@ -16,6 +16,7 @@ import {
   isClientDisconnected,
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
+import { useProjectArchived } from "@/lib/queries";
 import { queueKey, queuePosition, senderLabel, useQueuedMessages } from "@/lib/queue";
 import { matchesCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -62,14 +63,16 @@ function QueuedRow({
   session,
   message,
   index,
+  running,
   canSendNow,
 }: {
   session: Session;
   message: QueuedMessage;
   index: number;
+  running: boolean;
   canSendNow: boolean;
 }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState<string | null>(null);
@@ -243,11 +246,7 @@ function QueuedRow({
               size="icon-xs"
               variant="ghost"
               aria-label="Send now"
-              title={
-                lang === "ko"
-                  ? "지금 보내기: 하던 답변을 멈춥니다"
-                  : "Send now: stops the current answer"
-              }
+              title={t(running ? "thread.queue.sendNowStops" : "thread.queue.sendNow")}
               disabled={busy}
               onClick={handleSendNow}
             >
@@ -285,13 +284,15 @@ function QueuedRow({
 function QueuedMessagesTray({
   session,
   messages,
+  running,
   canSendNow,
 }: {
   session: Session;
   messages: readonly QueuedMessage[];
+  running: boolean;
   canSendNow: boolean;
 }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const now = useNow();
   const next = messages[0]?.createdAt;
   const waited = next ? now - Date.parse(next) : 0;
@@ -323,7 +324,7 @@ function QueuedMessagesTray({
             {messages.length} queued
           </span>
           <span className="min-w-0 flex-1 truncate">
-            {preview ? `· ${preview}` : "· sent one at a time when the current turn ends"}
+            {`· ${preview || t(running ? "thread.queue.waitsForTurn" : "thread.queue.waitsForYou")}`}
           </span>
           {next && waited >= 60_000 && (
             <span
@@ -339,7 +340,14 @@ function QueuedMessagesTray({
         </div>
         <ul className="max-h-64 divide-y divide-[var(--line,var(--border))] overflow-y-auto scroll-thin">
           {messages.map((m, i) => (
-            <QueuedRow key={m.id} session={session} message={m} index={i} canSendNow={canSendNow} />
+            <QueuedRow
+              key={m.id}
+              session={session}
+              message={m}
+              index={i}
+              running={running}
+              canSendNow={canSendNow}
+            />
           ))}
         </ul>
       </div>
@@ -349,6 +357,14 @@ function QueuedMessagesTray({
 
 export function QueuedMessages({ session, running }: { session: Session; running: boolean }) {
   const { data: messages = [] } = useQueuedMessages(session.id);
+  const projectArchived = useProjectArchived(session.projectId);
   if (messages.length === 0) return null;
-  return <QueuedMessagesTray session={session} messages={messages} canSendNow={running} />;
+  return (
+    <QueuedMessagesTray
+      session={session}
+      messages={messages}
+      running={running}
+      canSendNow={!projectArchived}
+    />
+  );
 }
