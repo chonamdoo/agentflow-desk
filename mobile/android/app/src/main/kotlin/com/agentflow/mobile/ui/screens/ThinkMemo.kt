@@ -58,7 +58,7 @@ internal fun ThinkMemo(
                 SettingsRow(
                     row.title,
                     subtitle = UiFormat.relativeAgo(now, row.updatedAtEpochMs).ifEmpty { null },
-                    onClick = { open(row.sessionId) },
+                    onClick = { editor.leave { open(row.sessionId) } },
                 )
             }
         }

@@ -59,7 +59,14 @@ internal class ProjectNoteEditor(
         if (current.original == sent) empty(if (current.text == sent) "" else current.text)
     }
 
-    private fun afterPending(step: () -> Unit) {
+    fun leave(open: () -> Unit) = afterPending {
+        val current = mutable.value
+        val unsaved = current.original != null && current.failure == null &&
+            current.text.isNotEmpty() && current.text != current.original
+        if (!unsaved || store(current.text)) open()
+    }
+
+    private fun afterPending(step: suspend () -> Unit) {
         scope.launch {
             while (mutable.value.busy) pending?.join()
             step()
