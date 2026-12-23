@@ -69,6 +69,14 @@ public struct ProjectSessionView: View {
     @State private var showRecallSearch = false
     @State private var isVerifyingQuotes = false
 
+    private var openedSession: ProjectSessionSummary? {
+        (store.state.sessionId == sessionId ? store.state.session : nil) ?? cachedSession
+    }
+
+    private var isArchived: Bool {
+        openedSession?.isArchived == true
+    }
+
     private var canCompose: Bool {
         sessionScope != .readonly
             && !estopActive
@@ -465,12 +473,14 @@ public struct ProjectSessionView: View {
         let trimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         let canSend = canCompose && !state.isSending && (!trimmed.isEmpty || !state.attachments.isEmpty)
 
-        if !canCompose {
+        if !canCompose || isArchived {
             let notice = estopActive
                 ? "전체 정지 중에는 메시지를 보낼 수 없습니다."
                 : (hostMode == .quarantine || hostMode == .adopting
                     ? "호스트 점검 중에는 메시지를 보낼 수 없습니다."
-                    : "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다.")
+                    : (canCompose
+                        ? "보관한 대화라 읽기만 할 수 있어요. 이어서 쓰려면 보관을 해제하세요."
+                        : "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다."))
             VStack(spacing: 0) {
                 Rectangle().fill(palette.line2).frame(height: 0.5)
                 Text(notice)
@@ -479,6 +489,7 @@ public struct ProjectSessionView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, AgentFlowSpace.u4)
                     .padding(.vertical, AgentFlowSpace.u3)
+                    .accessibilityIdentifier("project-composer-notice")
             }
             .background(palette.s2, ignoresSafeAreaEdges: .bottom)
         } else {
