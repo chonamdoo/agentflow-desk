@@ -290,10 +290,10 @@ final class WorkTasksTests: XCTestCase {
         defer { screen.close() }
         await waitForScreen("작업 내용") {
             screen.settle()
-            return model.detail != nil && screen.identifiers().contains("work-task-review-on-mac")
+            return model.detail != nil && screen.identifiers().contains("work-task-review-unshown")
         }
         XCTAssertNil(screen.element("work-task-accept"))
-        XCTAssertTrue(screen.identifiers().contains("work-task-review-on-mac"))
+        XCTAssertTrue(screen.identifiers().contains("work-task-review-unshown"))
         XCTAssertNil(screen.element("session-question-send"))
         XCTAssertNil(store.state.taskQuestion)
     }
