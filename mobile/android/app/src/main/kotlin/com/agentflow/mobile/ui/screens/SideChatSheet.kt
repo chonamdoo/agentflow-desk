@@ -36,6 +36,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.ui.components.AskAside
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
+import com.agentflow.mobile.viewmodel.SessionParityUiState
 import com.agentflow.mobile.viewmodel.SideChatUiState
 import kotlinx.collections.immutable.ImmutableList
 
@@ -49,6 +50,8 @@ internal data class SideChatUi(
     val onAsk: () -> Unit,
     val onShow: (String?) -> Unit,
     val onReload: () -> Unit,
+    val answers: SessionParityUiState,
+    val onAnswer: (String, Map<String, List<String>>) -> Unit,
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -57,7 +60,8 @@ internal fun SideChatSheet(ui: SideChatUi, lockNotice: String?) {
     val tokens = AgentFlowTokens.colors
     val state = ui.state
     val list = rememberLazyListState()
-    val rows = state.messages.size + if (state.isAnswering) 1 else 0
+    val isWriting = state.isAnswering && state.messages.none { it.userQuestion?.isPending == true }
+    val rows = state.messages.size + if (isWriting) 1 else 0
     LaunchedEffect(state.sessionId, rows) {
         if (rows > 0) list.scrollToItem(rows - 1)
     }
@@ -109,16 +113,16 @@ internal fun SideChatSheet(ui: SideChatUi, lockNotice: String?) {
                             } else {
                                 SessionQuestionCard(
                                     userQuestion = question,
-                                    disabledReason = "이 질문에는 컴퓨터에서 답해 주세요.",
-                                    isSending = false,
-                                    isSent = false,
-                                    errorMessage = null,
-                                    onAnswer = {},
+                                    disabledReason = lockNotice,
+                                    isSending = question.requestId in ui.answers.answeringRequestIds,
+                                    isSent = question.requestId in ui.answers.answeredRequestIds,
+                                    errorMessage = ui.answers.questionErrors[question.requestId],
+                                    onAnswer = { ui.onAnswer(question.requestId, it) },
                                 )
                             }
                         }
                     }
-                    if (state.isAnswering || state.isLoading) {
+                    if (isWriting || state.isLoading) {
                         item(key = "side-chat-progress") {
                             Text(
                                 if (state.isLoading) "대화를 불러오는 중…" else "답을 쓰고 있어요…",
