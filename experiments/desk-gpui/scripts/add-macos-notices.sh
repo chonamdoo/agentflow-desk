@@ -33,6 +33,7 @@ set -- \
   --notice-file "$REPO_ROOT/THIRD_PARTY_NOTICES.md" \
   --own-assets "$REPO_ROOT/experiments/desk-gpui/assets" \
   --own-assets "$REPO_ROOT/design/ui/agentflow/icons" \
+  --own-assets "$REPO_ROOT/design/ui/agentflow/assets/profiles" \
   --asset "$REPO_ROOT/design/ui/agentflow/icons/macos/AgentFlow.icns" \
   --dep-info "$REPO_ROOT/experiments/desk-gpui/target/release/desk-gpui.d"
 

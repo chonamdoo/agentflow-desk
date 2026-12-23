@@ -503,6 +503,7 @@ fn app_fixture(label: &str) -> AppFixture {
             "experiments/desk-gpui/crates/desk-gpui/src/main.rs",
             "experiments/desk-gpui/crates/desk-gpui/src/../../../assets/icons/home.svg",
             "design/ui/agentflow/assets/brands/Maker.png",
+            "design/ui/agentflow/assets/profiles/preset-0.svg",
         ],
     );
     write_dep_info(
@@ -705,6 +706,7 @@ fn mac_app_without_web_or_af_lists_only_what_it_ships() {
     )
     .expect("read bundled notices");
     assert!(notices.contains("- server-part@1.0.0 (MIT)"));
+    assert!(notices.contains("assets/profiles/preset-0.svg (project artwork)"));
     for absent in [
         "JavaScript / Node Packages",
         "agentFlow Core Notice",
