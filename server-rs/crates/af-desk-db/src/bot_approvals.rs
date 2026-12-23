@@ -52,6 +52,7 @@ pub struct CreateLiveSessionQuestionInput<'a> {
     pub title: &'a str,
     pub body: &'a str,
     pub questions: &'a [Value],
+    pub provider_asks_questions: fn(&str) -> bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1165,10 +1166,13 @@ impl DeskDb {
                 message: format!("Session {sid} is archived"),
             });
         }
-        if session.provider != "claude" {
+        if !(input.provider_asks_questions)(&session.provider) {
             return Err(DbError::Conflict {
                 code: "unsupported_provider",
-                message: "Live user questions are only supported for Claude sessions".to_string(),
+                message: format!(
+                    "{} sessions cannot ask the user a question",
+                    session.provider
+                ),
             });
         }
 
