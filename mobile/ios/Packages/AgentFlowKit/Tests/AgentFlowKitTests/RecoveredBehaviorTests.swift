@@ -156,7 +156,8 @@ final class RecoveredBehaviorTests: XCTestCase {
         router.push(.halt)
 
         await waitForScreen("컴퓨터가 없다는 안내") {
-            screen.texts().contains { $0.contains("연결된 컴퓨터가 없습니다. 컴퓨터를 연결하면 정지 상태를 확인합니다.") }
+            screen.settle()
+            return screen.texts().contains { $0.contains("연결된 컴퓨터가 없습니다. 컴퓨터를 연결하면 정지 상태를 확인합니다.") }
         }
         XCTAssertFalse(screen.texts().contains { $0.contains("호스트에 상태를 묻는 중입니다.") })
     }
@@ -164,6 +165,7 @@ final class RecoveredBehaviorTests: XCTestCase {
     func testHaltScreenStillSaysItIsAskingBeforeTheComputersAreRead() async throws {
         let screen = HostedScreen(GlobalHaltView(state: GlobalHaltState()) { _ in })
         defer { screen.close() }
+        screen.settle()
 
         XCTAssertTrue(screen.texts().contains { $0.contains("호스트에 상태를 묻는 중입니다.") })
     }

@@ -172,13 +172,9 @@ final class HostedScreen {
     }
 
     func texts() -> [String] {
-        settle()
-        return elements().flatMap { element -> [String] in
-            guard let object = element as AnyObject as? NSObject else { return [] }
-            return ["accessibilityLabel", "accessibilityValue"].compactMap { name in
-                let selector = NSSelectorFromString(name)
-                guard object.responds(to: selector) else { return nil }
-                return object.perform(selector)?.takeUnretainedValue() as? String
+        elements().compactMap { $0 as? NSObject }.flatMap { object in
+            ["accessibilityLabel", "accessibilityValue"].compactMap { key in
+                object.responds(to: NSSelectorFromString(key)) ? object.value(forKey: key) as? String : nil
             }
         }
     }
