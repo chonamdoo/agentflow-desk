@@ -200,6 +200,13 @@ export const enPages = {
   "inbox.resolved": "Resolved {ago}",
   "inbox.group.approval": "Approvals",
   "inbox.group.question": "Questions",
+  "factory.spec.viewOnly": "This connection is view only. Decide in the app on the computer.",
+  "factory.spec.loadFailed": "Couldn't read the spec.",
+  "factory.spec.notWaiting": "This item has no spec waiting for approval.",
+  "factory.spec.asksAgain": "It asks for your approval again when its turn comes.",
+  "factory.spec.changesPlaceholder": "What should change?",
+  "factory.spec.changesSaved":
+    "Your request is saved. It isn't sent to the agent automatically yet. Retry on the item page asks for your approval again.",
   "inbox.group.spec_approval": "Specs to approve",
   "inbox.group.setup_change": "Setup changes",
   "inbox.group.pr_review": "Pull requests ready",

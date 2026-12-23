@@ -230,8 +230,7 @@ export function mockFactoryApi(world: MockWorld): FactoryApi {
       p?.factoryLimits ?? defaultFactoryLimits,
     );
     const toWork = (w: FixtureWorkItem) => work(w, f.limits);
-    // Spec approval is on where a spec waits for it.
-    const tuning = FactoryTuning.parse({ specApproval: f.inProgress.some((w) => w.specApproval) });
+    const tuning = FactoryTuning.parse({});
     const s = FactoryStatus.parse({
       ...f,
       experimental: isFactoryMode(f.mode),

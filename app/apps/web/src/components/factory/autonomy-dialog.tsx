@@ -94,7 +94,12 @@ export function AutonomyDialog({
     mutationFn: () =>
       client.factory.setMode(project.id, {
         mode,
-        ...(factory ? { limits, ...(tuning ? { tuning } : {}) } : {}),
+        ...(factory
+          ? {
+              limits: mode === "dark_factory" ? { ...limits, specApproval: false } : limits,
+              ...(tuning ? { tuning } : {}),
+            }
+          : {}),
       }),
     onMutate: () => project.autonomyMode,
     onSuccess: (res, _, previousMode) => {
