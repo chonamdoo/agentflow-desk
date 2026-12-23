@@ -44,6 +44,10 @@ pub(crate) enum WriteCheck {
     Allowed,
     Missing(Refusal),
     Refused(Refusal),
+    QuotedCreate {
+        project_id: String,
+        refusal: Refusal,
+    },
 }
 
 const FIXED_PATH_WORDS: [&str; 30] = [
@@ -287,6 +291,20 @@ impl WriteScope<'_> {
             .then(|| Refusal::missing("automation_not_found", format!("No automation {id}"))))
     }
 
+    fn foreign_quoted_project(&self, path: &str, body: &Value) -> Option<String> {
+        let quotes = body["quoteRefs"]
+            .as_array()
+            .is_some_and(|refs| !refs.is_empty());
+        if path != "/api/sessions" || !quotes {
+            return None;
+        }
+        body["projectId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && !self.scope.allows(Some(id), self.aliases))
+            .map(str::to_string)
+    }
+
     fn owner_refusal(&self, resource: &BoundResource) -> Result<Option<Refusal>, DbError> {
         let binding = resource.binding(self.db, self.aliases, self.scope)?;
         Ok(self.hides(binding).then(|| resource.not_found()))
@@ -376,6 +394,11 @@ fn names_folder(key: &str) -> bool {
     matches!(key.as_str(), "cwd" | "worktree" | "directory") || key.ends_with("path")
 }
 
+fn handler_checks_body_project(path: &str) -> bool {
+    path.strip_prefix("/api/prs/")
+        .is_some_and(|rest| rest.ends_with("/merge"))
+}
+
 fn handler_checks_named_owners(path: &str) -> bool {
     ["/api/af", "/api/recall", "/api/qa", "/api/inbox"]
         .into_iter()
@@ -401,7 +424,13 @@ pub(crate) fn foreign_write_refusal(
         scope,
         starts_held,
     };
-    let body = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+    let mut body = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+    if handler_checks_body_project(path)
+        && let Some(fields) = body.as_object_mut()
+        && fields.get("projectId").is_some_and(Value::is_string)
+    {
+        fields.remove("projectId");
+    }
     let mut check = WriteCheck::Allowed;
     if let Some(named) = NamedItem::from_path(path) {
         check = match writes.named_binding(&named)? {
@@ -424,7 +453,13 @@ pub(crate) fn foreign_write_refusal(
     }
     for named in [&query, &body] {
         if let Some(refusal) = writes.body_refusal(named, true)? {
-            return Ok(WriteCheck::Refused(refusal));
+            return Ok(match writes.foreign_quoted_project(path, &body) {
+                Some(project_id) => WriteCheck::QuotedCreate {
+                    project_id,
+                    refusal,
+                },
+                None => WriteCheck::Refused(refusal),
+            });
         }
     }
     Ok(check)
