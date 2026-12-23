@@ -1,24 +1,33 @@
 import {
   type AutonomyLevel,
   type Project,
+  ProviderCapabilities,
+  type ProviderInfo,
   type Session,
   Settings,
   type Snapshot,
 } from "@codeden/contracts";
+import { QueryClient } from "@tanstack/react-query";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { PermissionsField } from "@/components/automations/permissions-field";
 import { AutonomyPicker } from "@/components/composer/pickers";
 import { ProjectGithub } from "@/components/github/project-github";
 import { AutonomySettings } from "@/components/settings/autonomy-settings";
+import { DetailsPanel } from "@/components/workbench/details-panel";
 import { createMockClient } from "@/lib/api/mock";
-import { projects as fixtureProjects } from "@/lib/api/mock/fixtures/world";
+import { projects as fixtureProjects, providers as known } from "@/lib/api/mock/fixtures/world";
+import { applyLevels } from "@/lib/apply-level";
+import { planLevelChanges } from "@/lib/project-permissions";
+import { snapshotKey } from "@/lib/queries";
+import { NewSessionPage } from "@/routes/new-session";
 import { renderWithClient } from "./utils";
 
 async function setup(
   ownerCap: AutonomyLevel,
   levels: AutonomyLevel[] = [],
   unattendedCap: AutonomyLevel = "full",
+  provider?: ProviderInfo,
 ) {
   const base = createMockClient();
   const snapshot = await base.getSnapshot();
@@ -30,10 +39,12 @@ async function setup(
     status: i === 0 ? ("running" as const) : ("idle" as const),
     archivedAt: null,
     autonomy,
+    ...(provider ? { provider: provider.id, model: null, accountId: null } : {}),
   }));
   let current: Snapshot = {
     ...snapshot,
     sessions,
+    ...(provider ? { runner: { ...snapshot.runner, providers: [provider] } } : {}),
     settings: { ...snapshot.settings, autonomy: { default: "auto", ownerCap, unattendedCap } },
   };
   const updateSession = vi.fn(async (id: string, patch: { autonomy?: AutonomyLevel }) => {
@@ -140,9 +151,18 @@ describe("the owner's permission limit", () => {
   });
 });
 
-describe("starting work on an issue above the limit", () => {
-  it("sends the level that was picked and leaves lowering it to the server", async () => {
-    const client = await setup("supervised");
+const unheardOf: ProviderInfo = {
+  id: "acme",
+  displayName: "Acme local",
+  capabilities: ProviderCapabilities.parse({}),
+  models: [],
+};
+
+describe.each([...known, unheardOf])("on $id", (provider) => {
+  const note = "Lowered to Supervised when it runs.";
+
+  it("starts work on an issue with the level that was picked", async () => {
+    const client = await setup("supervised", [], "full", provider);
     const startSession = vi.fn(async () => ({ status: "skipped" as const }));
     client.startSession = startSession;
     const project = fixtureProjects.find((p) => p.id === "p-storefront") as Project;
@@ -151,12 +171,49 @@ describe("starting work on an issue above the limit", () => {
     renderWithClient(<ProjectGithub project={project} />, client, { withRouter: true });
     fireEvent.click(await screen.findByTestId(`issue-start-${issue?.number}`));
     const levels = await screen.findByTestId<HTMLSelectElement>("issue-start-permission");
-    expect(Array.from(levels.options).map((o) => o.value)).toContain("full");
+    await waitFor(() =>
+      expect(Array.from(levels.options).map((o) => o.value)).toEqual([
+        ...(provider.capabilities.readOnly ? ["read_only"] : []),
+        "supervised",
+        "auto",
+        "full",
+      ]),
+    );
     fireEvent.change(levels, { target: { value: "full" } });
-    expect(levels.selectedOptions[0]?.textContent).toContain("Lowered to Supervised when it runs.");
+    expect(levels.selectedOptions[0]?.textContent).toContain(note);
     fireEvent.click(screen.getByTestId("issue-start-confirm"));
     await waitFor(() =>
-      expect(startSession).toHaveBeenCalledWith(expect.objectContaining({ autonomy: "full" })),
+      expect(startSession).toHaveBeenCalledWith(
+        expect.objectContaining({ autonomy: "full", provider: provider.id }),
+      ),
+    );
+  });
+
+  it("changes its open sessions together", async () => {
+    const client = await setup("supervised", ["full", "read_only"], "full", provider);
+    renderWithClient(<AutonomySettings />, client);
+    const section = await screen.findByTestId("settings-open-sessions");
+    fireEvent.click(within(section).getByRole("button", { name: "Change all" }));
+    fireEvent.click(within(section).getByRole("button", { name: "Change all 2" }));
+    await waitFor(() => expect(section.textContent).toContain("Changed to Supervised: 2"));
+    expect(levelsIn("autonomy-cards")).toHaveLength(4);
+  });
+
+  it("shows a session's saved level and that it is lowered", async () => {
+    const client = await setup("supervised", ["full"], "full", provider);
+    const session = (await client.getSnapshot()).sessions[0] as Session;
+    renderWithClient(<DetailsPanel session={session} />, client, { withRouter: true });
+    await screen.findByText(note);
+    expect(screen.getAllByText("Full").length).toBeGreaterThan(0);
+  });
+
+  it("names the saved default and that it is lowered before a session starts", async () => {
+    const client = await setup("supervised", [], "full", provider);
+    renderWithClient(<NewSessionPage projectId="p-storefront" />, client, { withRouter: true });
+    await waitFor(() =>
+      expect(document.querySelector('[data-preflight="permission"]')?.textContent).toBe(
+        `Auto · ${note}`,
+      ),
     );
   });
 });
@@ -180,6 +237,20 @@ describe("changing every open session", () => {
       ["s-1", { autonomy: "auto" }],
     ]);
     expect(section.textContent).toContain("Changed to Auto: 1");
+  });
+
+  it("does not put an older answer over a newer session", async () => {
+    const client = await setup("auto", ["full"]);
+    const queryClient = new QueryClient();
+    const snapshot = await client.getSnapshot();
+    const session = snapshot.sessions[0] as Session;
+    const newer = { ...session, status: "idle" as const, updatedAt: "2099-01-01T00:00:00.000Z" };
+    client.updateSession.mockImplementationOnce(async () => {
+      queryClient.setQueryData(snapshotKey, { ...snapshot, sessions: [newer] });
+      return { ...session, autonomy: "auto" };
+    });
+    await applyLevels(client, queryClient, planLevelChanges([session], "auto", []));
+    expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.sessions).toEqual([newer]);
   });
 
   it("stays away when every session already matches", async () => {

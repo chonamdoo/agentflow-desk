@@ -1,8 +1,8 @@
-import type { Session, Snapshot } from "@codeden/contracts";
+import type { Session } from "@codeden/contracts";
 import type { QueryClient } from "@tanstack/react-query";
+import { applySession } from "@/components/composer/session-account";
 import type { CodeDenClient } from "@/lib/api";
 import type { LevelChange } from "@/lib/project-permissions";
-import { snapshotKey } from "@/lib/queries";
 
 export interface LevelOutcome {
   change: LevelChange;
@@ -24,9 +24,6 @@ export async function applyLevels(
         ),
     ),
   );
-  const updated = new Map(outcomes.flatMap((o) => (o.updated ? [[o.updated.id, o.updated]] : [])));
-  queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-    s ? { ...s, sessions: s.sessions.map((x) => updated.get(x.id) ?? x) } : s,
-  );
+  for (const { updated } of outcomes) if (updated) applySession(queryClient, updated);
   return outcomes;
 }
