@@ -80,7 +80,7 @@ final class StoppedRunTests: XCTestCase {
                     } catch {
                         send(.decisionFailed(key: key, message: error.localizedDescription, connection: connection, attempt: attempt))
                     }
-                case .observeApprovals, .sessionUnauthorized:
+                case .observeApprovals, .sessionUnauthorized, .executeSend:
                     break
                 }
             }
