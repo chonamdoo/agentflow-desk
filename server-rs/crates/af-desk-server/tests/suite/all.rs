@@ -301,6 +301,8 @@ mod proc_profiles_hardening;
 mod progress_heartbeats_e2e;
 #[path = "../project_add_diagnostic.rs"]
 mod project_add_diagnostic;
+#[path = "../project_agent_ci_env_e2e.rs"]
+mod project_agent_ci_env_e2e;
 #[path = "../project_brief_mcp_e2e.rs"]
 mod project_brief_mcp_e2e;
 #[path = "../project_materials_e2e.rs"]
