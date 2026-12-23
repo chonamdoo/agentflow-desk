@@ -335,6 +335,12 @@ if (process.argv.includes("acp")) {
   return bin;
 }
 
+function installFailingDiscovery(base: string) {
+  const bin = join(base, "model-discovery");
+  writeFileSync(bin, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  return bin;
+}
+
 async function backgroundRecordsDone(baseUrl: string, ticket: string, sessionId: string) {
   const waiting = new Set(["claude models", "codex models", "first request"]);
   const socket = new globalThis.WebSocket(
@@ -383,10 +389,16 @@ for (const hasTouch of [false, true]) {
       }) => {
         const server = await startE2eServer({
           pinPath: true,
-          env: (base, serverEnv) => ({
-            ...serverEnv,
-            AFDESK_TEST_PROVIDER_BIN: installCountingProvider(base),
-          }),
+          env: (base, serverEnv) => {
+            const { AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: _, ...inherited } = serverEnv;
+            const discovery = installFailingDiscovery(base);
+            return {
+              ...inherited,
+              AFDESK_TEST_PROVIDER_BIN: installCountingProvider(base),
+              AFDESK_TEST_DISCOVERY_BIN_CLAUDE: discovery,
+              AFDESK_TEST_DISCOVERY_BIN_CODEX: discovery,
+            };
+          },
         });
         try {
           const headers = { authorization: `Bearer ${server.token}` };
