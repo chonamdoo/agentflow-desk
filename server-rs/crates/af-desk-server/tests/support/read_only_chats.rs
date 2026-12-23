@@ -166,8 +166,20 @@ impl DerivedHarness {
     }
 
     async fn start_chat(&self, project_id: &str, provider: &str, autonomy: &str) -> String {
+        self.start_chat_as(TEST_TOKEN, project_id, provider, autonomy)
+            .await
+    }
+
+    async fn start_chat_as(
+        &self,
+        token: &str,
+        project_id: &str,
+        provider: &str,
+        autonomy: &str,
+    ) -> String {
         let (status, created) = self
-            .call(
+            .call_as(
+                token,
                 Method::POST,
                 "/api/sessions",
                 Some(json!({
@@ -248,6 +260,13 @@ impl DerivedHarness {
         let db = self.server().state().db.clone().expect("server db");
         let saved = db.get_session(chat).expect("read chat");
         (saved.autonomy, saved.title)
+    }
+
+    fn saved_permission(&self, chat: &str) -> (String, Value) {
+        let db = self.server().state().db.clone().expect("server db");
+        let saved = db.get_session(chat).expect("read chat");
+        let meta = saved.start_meta.expect("start meta");
+        (saved.autonomy, meta["elevationGrant"].clone())
     }
 
     fn save_permission(&self, chat: &str, autonomy: &str) {
@@ -478,13 +497,19 @@ async fn a_fork_with_an_unknown_permission_follows_the_chat_it_came_from() {
                 );
 
                 if *is_read_only_chat {
-                    for unread in ["not-a-level", "", "workspace_auto"] {
+                    for unread in [json!("not-a-level"), json!(""), json!(null), json!(7)] {
                         let (status, patched) = harness
                             .patch_chat(token, source, json!({ "autonomy": unread }))
                             .await;
                         assert_eq!(status, StatusCode::OK, "{label} {unread}: {patched}");
                         assert_eq!(harness.saved(source).0, "full", "{label} {unread}");
                     }
+                    let (status, refused) = harness
+                        .patch_chat(token, source, json!({ "autonomy": "workspace_auto" }))
+                        .await;
+                    assert_eq!(status, StatusCode::CONFLICT, "{label}: {refused}");
+                    assert_eq!(refused["error"]["code"], "session_read_only");
+                    assert_eq!(harness.saved(source).0, "full", "{label}");
                     assert_eq!(
                         harness.ask(token, source).await,
                         inherited_answer,
@@ -492,6 +517,117 @@ async fn a_fork_with_an_unknown_permission_follows_the_chat_it_came_from() {
                     );
                 }
             }
+        }
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_a_permission_that_can_be_read_changes_a_chat() {
+    let (harness, project_id, phone) =
+        DerivedHarness::start_with_permission_answers("patch-permission").await;
+    let db = harness.server().state().db.clone().expect("server db");
+    for role in ["bot", "session"] {
+        db.issue_mcp_token(&format!("patch-permission-{role}"), role, "someone", None)
+            .expect("issue token");
+    }
+
+    for provider in SupportedProvider::ALL.map(SupportedProvider::id) {
+        let full_chat = harness.start_chat(&project_id, provider, "full").await;
+        let full = harness.ask(TEST_TOKEN, &full_chat).await;
+        let auto_chat = harness.start_chat(&project_id, provider, "auto").await;
+        let auto = harness.ask(TEST_TOKEN, &auto_chat).await;
+
+        let approved = harness.saved_permission(&full_chat);
+        for unread in [json!("not-a-level"), json!(""), json!(null), json!(7)] {
+            let (status, patched) = harness
+                .patch_chat(&phone, &full_chat, json!({ "autonomy": unread }))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{provider} {unread}: {patched}");
+            assert_eq!(
+                harness.saved_permission(&full_chat),
+                approved,
+                "{provider} {unread}"
+            );
+        }
+        assert_eq!(
+            harness.ask(TEST_TOKEN, &full_chat).await,
+            full,
+            "{provider}: a phone cannot narrow a chat with a value nobody can read"
+        );
+
+        let chat = harness
+            .start_chat_as(&phone, &project_id, provider, "full")
+            .await;
+        let from_phone = ("full".to_string(), json!("mobile_standard"));
+        assert_eq!(harness.saved_permission(&chat), from_phone, "{provider}");
+        let narrowed = harness.ask(TEST_TOKEN, &chat).await;
+        assert_ne!(narrowed, full, "{provider}: a phone cannot approve full");
+
+        for unread in [json!("not-a-level"), json!(""), json!(null), json!(7)] {
+            let (status, patched) = harness
+                .patch_chat(
+                    TEST_TOKEN,
+                    &chat,
+                    json!({ "autonomy": unread, "title": "Notes" }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{provider} {unread}: {patched}");
+            assert_eq!(patched["title"], "Notes", "{provider} {unread}");
+            assert_eq!(
+                harness.saved_permission(&chat),
+                from_phone,
+                "{provider} {unread}"
+            );
+            assert_eq!(
+                harness.ask(TEST_TOKEN, &chat).await,
+                narrowed,
+                "{provider} {unread}"
+            );
+        }
+
+        let (status, patched) = harness
+            .patch_chat(&phone, &chat, json!({ "autonomy": "full" }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{provider}: {patched}");
+        for role in ["bot", "session"] {
+            let (status, refused) = harness
+                .patch_chat(
+                    &format!("patch-permission-{role}"),
+                    &chat,
+                    json!({ "autonomy": "full" }),
+                )
+                .await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "{provider} {role}: {refused}"
+            );
+        }
+        assert_eq!(harness.saved_permission(&chat), from_phone, "{provider}");
+        assert_eq!(
+            harness.ask(TEST_TOKEN, &chat).await,
+            narrowed,
+            "{provider}: neither a phone nor a bot widens the chat"
+        );
+
+        for (written, saved, answer) in [("workspace_auto", "auto", &auto), ("full", "full", &full)]
+        {
+            let (status, patched) = harness
+                .patch_chat(TEST_TOKEN, &chat, json!({ "autonomy": written }))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{provider} {written}: {patched}");
+            assert_eq!(patched["autonomy"], saved, "{provider} {written}");
+            assert_eq!(
+                harness.saved_permission(&chat),
+                (saved.to_string(), json!("owner")),
+                "{provider} {written}"
+            );
+            assert_eq!(
+                &harness.ask(TEST_TOKEN, &chat).await,
+                answer,
+                "{provider} {written}"
+            );
         }
     }
     harness.shutdown().await;
