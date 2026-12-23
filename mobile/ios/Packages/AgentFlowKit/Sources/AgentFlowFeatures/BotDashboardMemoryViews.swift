@@ -620,9 +620,10 @@ public final class BotDashboardMemoryViewModel {
             guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
                 return false
             }
-            if let changed = Self.whyDecisionChanged(shown: item, found: latest.decisionItems.filter { $0.itemId == item.itemId }) {
+            let matches = latest.decisionItems.indices.filter { Self.isShown(latest.decisionItems[$0], as: item) }
+            guard matches.count == 1, let position = matches.first else {
                 dashboard = latest
-                mutationError = changed
+                mutationError = Self.whyDecisionWasNotChanged(shown: item, latest: latest.decisionItems)
                 return false
             }
             guard canMutate else {
@@ -630,8 +631,8 @@ public final class BotDashboardMemoryViewModel {
                 mutationError = mutationDisabledReason ?? "보기 전용 연결에서는 결정 항목을 변경할 수 없습니다."
                 return false
             }
-            let updatedItems = latest.decisionItems.map { existing in
-                existing.itemId == item.itemId
+            let updatedItems = latest.decisionItems.enumerated().map { index, existing in
+                index == position
                     ? BotDashboardDecisionItem(
                         itemId: existing.itemId,
                         title: existing.title,
@@ -660,16 +661,27 @@ public final class BotDashboardMemoryViewModel {
         }
     }
 
-    private static func whyDecisionChanged(
-        shown: BotDashboardDecisionItem, found: [BotDashboardDecisionItem]
-    ) -> String? {
-        guard let latest = found.first else { return "그 사이 없어진 항목이에요. 목록을 새로 불러왔어요." }
-        if found.count > 1 { return "번호가 같은 항목이 둘 이상 있어 바꾸지 않았어요. 컴퓨터에서 확인해 주세요." }
-        if latest.status != shown.status { return "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요." }
-        if latest.title != shown.title || latest.reason != shown.reason || latest.evidenceLinks != shown.evidenceLinks {
-            return "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요."
+    private static func isShown(_ item: BotDashboardDecisionItem, as shown: BotDashboardDecisionItem) -> Bool {
+        item.status == shown.status && hasSameContent(item, as: shown)
+    }
+
+    private static func hasSameContent(_ item: BotDashboardDecisionItem, as shown: BotDashboardDecisionItem) -> Bool {
+        item.itemId == shown.itemId && item.title == shown.title && item.reason == shown.reason
+            && item.evidenceLinks == shown.evidenceLinks
+    }
+
+    private static func whyDecisionWasNotChanged(
+        shown: BotDashboardDecisionItem, latest: [BotDashboardDecisionItem]
+    ) -> String {
+        let sameNumber = latest.filter { $0.itemId == shown.itemId }
+        if sameNumber.isEmpty { return "그 사이 없어진 항목이에요. 목록을 새로 불러왔어요." }
+        if sameNumber.contains(where: { isShown($0, as: shown) }) {
+            return "내용까지 똑같은 항목이 둘 이상이라 어느 것인지 알 수 없어 바꾸지 않았어요. 컴퓨터에서 제목을 다르게 적어 새로 더하면 그 항목은 정할 수 있어요."
         }
-        return nil
+        if sameNumber.contains(where: { hasSameContent($0, as: shown) }) || sameNumber.allSatisfy({ $0.status != shown.status }) {
+            return "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요."
+        }
+        return "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요."
     }
 
     @discardableResult
@@ -1738,7 +1750,7 @@ public struct BotDashboardSectionView: View {
                         Text("소유자 결정 항목")
                             .font(AgentFlowFont.xxs.weight(.semibold))
                             .foregroundStyle(palette.fg2)
-                        ForEach(dashboard.decisionItems) { item in
+                        ForEach(Array(dashboard.decisionItems.enumerated()), id: \.offset) { _, item in
                             VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                                 HStack(spacing: AgentFlowSpace.u2) {
                                     StatusPill(text: item.status.labelKo, tone: item.status.tone)
