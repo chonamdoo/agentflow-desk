@@ -11,7 +11,7 @@ import {
   StatusGlyph,
   toneSurfaceStyle,
 } from "./bot-design-tokens";
-import { bindingSaveError, type RoutingError, routingErrorText } from "./bot-routing-errors";
+import { answerBlockMessage, resolveRoutingErrorKey } from "./bot-routing-errors";
 
 type Translate = (key: MessageKey, params?: MessageParams) => string;
 
@@ -20,12 +20,6 @@ const SOURCE_REASONS = {
   binding: "bots.answer.fromBinding",
   default: "bots.answer.fromDefault",
 } satisfies Record<BotAnsweredBy["source"], MessageKey>;
-
-const BLOCKED_REASONS: Readonly<Record<string, MessageKey>> = {
-  read_only_unsupported: "bots.answer.blocked.readOnly",
-  model_not_allowed: "bots.answer.blocked.modelNotAllowed",
-  provider_disabled: "bots.answer.blocked.providerDisabled",
-};
 
 type PendingAnswer =
   | {
@@ -51,8 +45,8 @@ function answerText(t: Translate, answer: BotAnsweredBy | null): string {
 }
 
 function blockedText(t: Translate, blocked: NonNullable<BotAnswerChange["blocked"]>): string {
-  const key = BLOCKED_REASONS[blocked.code];
-  return key ? t(key) : blocked.message;
+  const { key, params } = answerBlockMessage(blocked.code);
+  return t(key, params);
 }
 
 export function BotAnswerNow({ answer }: { readonly answer: BotAnswerView }) {
@@ -65,15 +59,16 @@ export function BotAnswerNow({ answer }: { readonly answer: BotAnswerView }) {
     >
       <p className="text-muted-foreground">{t("bots.answer.heading")}</p>
       <p className="break-words font-semibold text-foreground">{answerText(t, answeredBy)}</p>
-      {answeredBy.error ? (
-        <p role="alert" className="break-words text-destructive">
-          {answeredBy.error.message}
-        </p>
-      ) : (
+      {answeredBy.provider ? (
         <p className="break-words text-muted-foreground">
           {t(SOURCE_REASONS[answeredBy.source], { bindingId: bindingId ?? "" })}
         </p>
-      )}
+      ) : null}
+      {answeredBy.error ? (
+        <p role="alert" className="break-words text-destructive">
+          {t("bots.answer.cannotAnswerNow", { reason: blockedText(t, answeredBy.error) })}
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -208,7 +203,7 @@ export function useBindingAnswer({
   const { t } = useI18n();
   const [working, setWorking] = useState(false);
   const [pending, setPending] = useState<PendingAnswer | null>(null);
-  const [error, setError] = useState<RoutingError | null>(null);
+  const [error, setError] = useState<MessageKey | null>(null);
   const [attachedId, setAttachedId] = useState<string | null>(null);
 
   const run = async (task: () => Promise<void>) => {
@@ -218,9 +213,9 @@ export function useBindingAnswer({
     try {
       await task();
     } catch (err) {
-      const failure = bindingSaveError(err, "bots.answer.attachFailed");
+      const failure = resolveRoutingErrorKey(err, "bots.answer.attachFailed");
       setError(failure);
-      if ("key" in failure && failure.key === "bots.routing.err.changedElsewhere") onChanged?.();
+      if (failure === "bots.routing.err.changedElsewhere") onChanged?.();
     } finally {
       setWorking(false);
     }
@@ -288,7 +283,7 @@ export function useBindingAnswer({
       data-testid="binding-answer-error"
       className="break-words text-[length:var(--t-2xs)] text-destructive"
     >
-      {routingErrorText(t, error)}
+      {t(error)}
     </p>
   ) : attachedId ? (
     <p

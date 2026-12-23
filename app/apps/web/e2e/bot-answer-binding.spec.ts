@@ -167,10 +167,39 @@ test("a binding that cannot answer is refused with its reason", async ({ page })
 
   await answerWith(panel, "key-without-account").click();
   await expect(panel.getByTestId("binding-answer-error")).toContainText(
-    "바인딩 'key-without-account'의 보관함 키로는",
+    "보관함 키만으로는 대화에 답할 수 없습니다.",
   );
   await expect(page.getByTestId("bot-answer-confirm-dialog")).toHaveCount(0);
   expect(await storedAnswer(page, botId)).toEqual(before);
+});
+
+test("a bot is told that the account of its binding is off before and after the switch", async ({
+  page,
+}) => {
+  await api(page, "POST", "/provider-accounts", {
+    id: "acc-answer-off",
+    providerKind: "codex",
+    label: "Answer Off",
+    authMode: "subscription_cli",
+  });
+  await saveBinding(page, "account-off", { harness: "codex", accountId: "acc-answer-off" });
+  const botId = await createBot(page, "Account Off Bot");
+  await api(page, "PATCH", "/provider-accounts/acc-answer-off", { enabled: false });
+  const reason = "계정이 꺼졌거나 보관됐거나 없습니다.";
+  let panel = await openPanel(page, botId);
+
+  await answerWith(panel, "account-off").click();
+  const dialog = page.getByTestId("bot-answer-confirm-dialog");
+  await expect(dialog.getByTestId("bot-answer-change")).toContainText(
+    `바꾸면 이 봇은 답할 수 없습니다. ${reason}`,
+  );
+  await dialog.getByTestId("bot-answer-confirm").click();
+  await expect(rowOf(panel, "account-off").getByTestId("binding-in-use")).toBeVisible();
+
+  panel = await openPanel(page, botId);
+  await expect(panel.getByTestId("bot-answer-now").getByRole("alert")).toContainText(
+    `지금은 답할 수 없습니다. ${reason}`,
+  );
 });
 
 test("saving a shared binding names every bot whose model changes first", async ({ page }) => {

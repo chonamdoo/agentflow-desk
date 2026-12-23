@@ -40,13 +40,7 @@ import {
   ROUTE_ROLE_PRESETS,
   type RouteRolePreset,
 } from "./bot-routing-copy";
-import {
-  bindingSaveError,
-  type LocalizedMessage,
-  type RoutingError,
-  resolveRoutingErrorKey,
-  routingErrorText,
-} from "./bot-routing-errors";
+import { type LocalizedMessage, resolveRoutingErrorKey } from "./bot-routing-errors";
 
 const BINDING_HARNESS_OPTIONS: readonly HarnessId[] = [
   "claude-code",
@@ -344,7 +338,7 @@ export function BotRoutingPanel({
   const [endpoint, setEndpoint] = useState("");
   const [vaultRef, setVaultRef] = useState("");
   const [bindingBusy, setBindingBusy] = useState(false);
-  const [bindingError, setBindingError] = useState<RoutingError | null>(null);
+  const [bindingError, setBindingError] = useState<LocalizedMessage | null>(null);
   const [bindingNotice, setBindingNotice] = useState<BindingNoticeState | null>(null);
   const [lastSavedCopyId, setLastSavedCopyId] = useState<string | null>(null);
   const answering = useBindingAnswer({
@@ -497,7 +491,7 @@ export function BotRoutingPanel({
         return;
       }
     } catch (err) {
-      setBindingError(bindingSaveError(err, "bots.routing.err.saveBindingFailed"));
+      setBindingError({ key: resolveRoutingErrorKey(err, "bots.routing.err.saveBindingFailed") });
       return;
     } finally {
       setBindingBusy(false);
@@ -528,7 +522,7 @@ export function BotRoutingPanel({
         onAnswerChanged?.();
       }
     } catch (err) {
-      setBindingError(bindingSaveError(err, "bots.routing.err.saveBindingFailed"));
+      setBindingError({ key: resolveRoutingErrorKey(err, "bots.routing.err.saveBindingFailed") });
     } finally {
       setBindingBusy(false);
     }
@@ -871,7 +865,7 @@ export function BotRoutingPanel({
                 data-testid="binding-form-error"
                 className="text-[11px] text-destructive"
               >
-                {routingErrorText(t, bindingError)}
+                {t(bindingError.key, bindingError.params)}
               </p>
             ) : null}
             {bindingNotice ? (

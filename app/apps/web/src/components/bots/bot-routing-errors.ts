@@ -6,9 +6,25 @@ export interface LocalizedMessage {
   readonly params?: MessageParams;
 }
 
-export type RoutingError = LocalizedMessage | { readonly text: string };
+const BINDING_REFUSALS = {
+  binding_has_no_chat: "bots.answer.blocked.noChat",
+  binding_key_needs_account: "bots.answer.blocked.keyNeedsAccount",
+  binding_account_mismatch: "bots.answer.blocked.accountMismatch",
+} satisfies Readonly<Record<string, MessageKey>>;
+
+const ANSWER_BLOCKS: Readonly<Record<string, MessageKey>> = {
+  ...BINDING_REFUSALS,
+  read_only_unsupported: "bots.answer.blocked.readOnly",
+  model_not_allowed: "bots.answer.blocked.modelNotAllowed",
+  provider_disabled: "bots.answer.blocked.providerDisabled",
+  account_unavailable: "bots.answer.blocked.accountUnavailable",
+  binding_selection_conflict: "bots.answer.blocked.selectionConflict",
+  capability_unavailable: "bots.answer.blocked.directApiOff",
+  direct_api_host_not_allowed: "bots.answer.blocked.hostNotAllowed",
+};
 
 const SERVER_ERROR_CODE_MAP: Readonly<Record<string, MessageKey>> = {
+  ...BINDING_REFUSALS,
   invalid_provider_binding: "bots.routing.err.invalidBinding",
   binding_id_mismatch: "bots.routing.err.bindingIdMismatch",
   invalid_provider_endpoint: "bots.routing.err.endpointNotAllowedServer",
@@ -58,15 +74,7 @@ export function resolveRoutingErrorKey(err: unknown, fallbackKey: MessageKey): M
   return fallbackKey;
 }
 
-export function bindingSaveError(err: unknown, fallbackKey: MessageKey): RoutingError {
-  return err instanceof ApiRequestError && err.code === "binding_cannot_answer"
-    ? { text: err.message }
-    : { key: resolveRoutingErrorKey(err, fallbackKey) };
-}
-
-export function routingErrorText(
-  t: (key: MessageKey, params?: MessageParams) => string,
-  error: RoutingError,
-): string {
-  return "text" in error ? error.text : t(error.key, error.params);
+export function answerBlockMessage(code: string): LocalizedMessage {
+  const key = ANSWER_BLOCKS[code];
+  return key ? { key } : { key: "bots.answer.blocked.other", params: { code } };
 }

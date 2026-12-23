@@ -793,6 +793,21 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.answer.blocked.modelNotAllowed":
     "허용 목록에 없는 모델입니다. 프로바이더 설정에서 모델을 켜세요.",
   "bots.answer.blocked.providerDisabled": "꺼 둔 프로바이더입니다. 프로바이더 설정에서 켜세요.",
+  "bots.answer.blocked.noChat":
+    "이 하네스에는 대화에 답하는 기능이 없습니다. 봇 모델을 고르거나 다른 바인딩을 쓰세요.",
+  "bots.answer.blocked.keyNeedsAccount":
+    "보관함 키만으로는 대화에 답할 수 없습니다. 키를 등록한 계정을 연결하거나 다른 인증 방식을 고르세요.",
+  "bots.answer.blocked.accountMismatch":
+    "바인딩에 다른 프로바이더의 계정이 붙어 있습니다. 같은 프로바이더의 계정을 고르세요.",
+  "bots.answer.blocked.accountUnavailable":
+    "계정이 꺼졌거나 보관됐거나 없습니다. 계정 설정에서 켜거나 다른 계정을 고르세요.",
+  "bots.answer.blocked.selectionConflict":
+    "봇 모델과 직접 API 바인딩이 서로 다릅니다. 둘 중 하나로 맞추세요.",
+  "bots.answer.blocked.directApiOff": "이 서버에서는 직접 API로 답하는 기능이 꺼져 있습니다.",
+  "bots.answer.blocked.hostNotAllowed":
+    "직접 API의 주소가 허용 목록에 없습니다. 설정에서 호스트를 허용하세요.",
+  "bots.answer.blocked.other": "서버가 이 모델로 답할 수 없다고 알렸습니다(코드: {code}).",
+  "bots.answer.cannotAnswerNow": "지금은 답할 수 없습니다. {reason}",
   "bots.answer.clearsBotModel": "이 봇에 고른 모델은 지워집니다.",
   "bots.answer.voidsApprovals": "대기 중인 승인 요청은 무효가 됩니다.",
   "bots.answer.confirmAnyway": "그래도 바꾸기",

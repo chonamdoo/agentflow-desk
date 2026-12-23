@@ -797,6 +797,22 @@ export const enPages = {
     "This model is not on the allowlist. Turn it on in provider settings.",
   "bots.answer.blocked.providerDisabled":
     "This provider is turned off. Turn it on in provider settings.",
+  "bots.answer.blocked.noChat":
+    "This harness cannot answer in chat. Choose a bot model or use another binding.",
+  "bots.answer.blocked.keyNeedsAccount":
+    "A vault key alone cannot answer in chat. Link the account that holds the key or choose another auth mode.",
+  "bots.answer.blocked.accountMismatch":
+    "The binding uses another provider's account. Choose an account of the same provider.",
+  "bots.answer.blocked.accountUnavailable":
+    "The account is turned off, archived, or missing. Turn it on in account settings or choose another account.",
+  "bots.answer.blocked.selectionConflict":
+    "The bot model and the direct API binding do not match. Make them the same.",
+  "bots.answer.blocked.directApiOff":
+    "Answering through a direct API is turned off on this server.",
+  "bots.answer.blocked.hostNotAllowed":
+    "The direct API address is not on the allowlist. Allow the host in settings.",
+  "bots.answer.blocked.other": "The server says this model cannot answer (code: {code}).",
+  "bots.answer.cannotAnswerNow": "The bot cannot answer right now. {reason}",
   "bots.answer.clearsBotModel": "The model chosen for this bot is cleared.",
   "bots.answer.voidsApprovals": "Pending approval requests become invalid.",
   "bots.answer.confirmAnyway": "Change anyway",

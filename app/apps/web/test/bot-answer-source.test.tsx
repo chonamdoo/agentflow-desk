@@ -86,8 +86,7 @@ describe("who answers for a bot", () => {
     expect(within(now).getByText(reason)).toBeTruthy();
   });
 
-  it("shows the server's reason when the attached binding cannot answer", async () => {
-    const message = "바인딩 'x'의 'grok'에는 대화에 답하는 기능이 없습니다.";
+  it("shows why the attached binding cannot answer", async () => {
     const { panel } = await openPanel(createMockClient(), {
       answer: view(
         {
@@ -96,14 +95,31 @@ describe("who answers for a bot", () => {
           providerLabel: null,
           model: null,
           accountId: null,
-          error: { code: "binding_cannot_answer", message },
+          error: { code: "binding_has_no_chat", message: "server text" },
         },
         "x",
       ),
     });
     const now = within(panel).getByTestId("bot-answer-now");
     expect(within(now).getByText("답할 수 있는 모델 없음")).toBeTruthy();
-    expect(within(now).getByRole("alert").textContent).toBe(message);
+    expect(within(now).getByRole("alert").textContent).toBe(
+      "지금은 답할 수 없습니다. 이 하네스에는 대화에 답하는 기능이 없습니다. 봇 모델을 고르거나 다른 바인딩을 쓰세요.",
+    );
+  });
+
+  it("keeps the model on screen and says why it cannot answer right now", async () => {
+    const { panel } = await openPanel(createMockClient(), {
+      answer: view(
+        { ...UNSEEN, error: { code: "account_unavailable", message: "server text" } },
+        "shared-1",
+      ),
+    });
+    const now = within(panel).getByTestId("bot-answer-now");
+    expect(within(now).getByText("Never Seen · ns-1 · 계정 acc-ns")).toBeTruthy();
+    expect(within(now).getByText("이 봇이 쓰는 바인딩(shared-1)의 모델입니다.")).toBeTruthy();
+    expect(within(now).getByRole("alert").textContent).toBe(
+      "지금은 답할 수 없습니다. 계정이 꺼졌거나 보관됐거나 없습니다. 계정 설정에서 켜거나 다른 계정을 고르세요.",
+    );
   });
 
   it("says that route steps do not answer yet", async () => {
@@ -180,7 +196,10 @@ describe("answering with a binding", () => {
       { code: "read_only_unsupported", message: "server text" },
       "읽기 전용으로 실행하지 못하는 프로바이더입니다. 다른 프로바이더를 고르세요.",
     ],
-    [{ code: "seen_first_today", message: "서버가 보낸 까닭" }, "서버가 보낸 까닭"],
+    [
+      { code: "seen_first_today", message: "server text" },
+      "서버가 이 모델로 답할 수 없다고 알렸습니다(코드: seen_first_today).",
+    ],
   ])("warns before saving when the bot could not answer afterwards (%#)", async (blocked, text) => {
     const client = createMockClient();
     vi.spyOn(client, "previewBotBinding").mockResolvedValue([change({ blocked })]);
@@ -194,19 +213,53 @@ describe("answering with a binding", () => {
     expect(dialog.textContent).not.toContain("이 봇에 고른 모델은 지워집니다.");
   });
 
-  it("shows why a binding is refused and attaches nothing", async () => {
-    const client = createMockClient();
-    const message = "바인딩 'default-claude'의 보관함 키로는 답할 수 없습니다.";
-    vi.spyOn(client, "previewBotBinding").mockRejectedValue(
-      new ApiRequestError(409, "binding_cannot_answer", message),
-    );
-    const attach = vi.spyOn(client, "switchBotBinding");
-    const { panel } = await openPanel(client);
-    fireEvent.click(within(panel).getByTestId("binding-answer-btn"));
-    expect((await within(panel).findByTestId("binding-answer-error")).textContent).toBe(message);
-    expect(screen.queryByTestId("bot-answer-confirm-dialog")).toBeNull();
-    expect(attach).not.toHaveBeenCalled();
-  });
+  it.each([
+    [
+      "ko",
+      "binding_has_no_chat",
+      "이 하네스에는 대화에 답하는 기능이 없습니다. 봇 모델을 고르거나 다른 바인딩을 쓰세요.",
+    ],
+    [
+      "ko",
+      "binding_key_needs_account",
+      "보관함 키만으로는 대화에 답할 수 없습니다. 키를 등록한 계정을 연결하거나 다른 인증 방식을 고르세요.",
+    ],
+    [
+      "ko",
+      "binding_account_mismatch",
+      "바인딩에 다른 프로바이더의 계정이 붙어 있습니다. 같은 프로바이더의 계정을 고르세요.",
+    ],
+    [
+      "en",
+      "binding_has_no_chat",
+      "This harness cannot answer in chat. Choose a bot model or use another binding.",
+    ],
+    [
+      "en",
+      "binding_key_needs_account",
+      "A vault key alone cannot answer in chat. Link the account that holds the key or choose another auth mode.",
+    ],
+    [
+      "en",
+      "binding_account_mismatch",
+      "The binding uses another provider's account. Choose an account of the same provider.",
+    ],
+  ] as const)(
+    "shows why a binding is refused and attaches nothing (%s %s)",
+    async (language, code, reason) => {
+      const client = createMockClient();
+      vi.spyOn(client, "previewBotBinding").mockRejectedValue(
+        new ApiRequestError(409, code, "서버 문장"),
+      );
+      const attach = vi.spyOn(client, "switchBotBinding");
+      const { panel } = await openPanel(client);
+      act(() => useLocaleStore.getState().setLanguage(language));
+      fireEvent.click(within(panel).getByTestId("binding-answer-btn"));
+      expect((await within(panel).findByTestId("binding-answer-error")).textContent).toBe(reason);
+      expect(screen.queryByTestId("bot-answer-confirm-dialog")).toBeNull();
+      expect(attach).not.toHaveBeenCalled();
+    },
+  );
 
   it("reloads the bot when it was changed somewhere else first", async () => {
     const client = createMockClient();
@@ -276,12 +329,13 @@ describe("saving a binding other bots use", () => {
     expect(save).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId("bot-answer-confirm-dialog")).toBeNull();
 
-    const message = "이 바인딩으로는 답할 수 없습니다.";
     vi.spyOn(client, "previewProviderBinding").mockRejectedValue(
-      new ApiRequestError(409, "binding_cannot_answer", message),
+      new ApiRequestError(409, "binding_has_no_chat", "server text"),
     );
     fireEvent.click(within(panel).getByTestId("binding-save-btn"));
-    expect((await within(panel).findByTestId("binding-form-error")).textContent).toBe(message);
+    expect((await within(panel).findByTestId("binding-form-error")).textContent).toBe(
+      "이 하네스에는 대화에 답하는 기능이 없습니다. 봇 모델을 고르거나 다른 바인딩을 쓰세요.",
+    );
     expect(save).toHaveBeenCalledTimes(1);
   });
 });
