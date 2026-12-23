@@ -601,8 +601,7 @@ public final class BotDashboardMemoryViewModel {
         guard let botId = activeBotId,
               let hostId = activeHostId,
               let authKey = activeAuthContextKey,
-              let client,
-              let current = dashboard else {
+              let client else {
             return false
         }
         guard !isMutating else { return false }
@@ -616,19 +615,28 @@ public final class BotDashboardMemoryViewModel {
                 isMutating = false
             }
         }
-        let updatedItems = current.decisionItems.map { existing in
-            existing.itemId == item.itemId
-                ? BotDashboardDecisionItem(
-                    itemId: existing.itemId,
-                    title: existing.title,
-                    reason: existing.reason,
-                    status: status,
-                    evidenceLinks: existing.evidenceLinks,
-                    updatedAt: existing.updatedAt
-                )
-                : existing
-        }
         do {
+            let latest = try await client.fetchDashboard(botId: botId)
+            guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
+                return false
+            }
+            if let changed = Self.whyDecisionChanged(shown: item, latest: latest.decisionItems.first { $0.itemId == item.itemId }) {
+                dashboard = latest
+                mutationError = changed
+                return false
+            }
+            let updatedItems = latest.decisionItems.map { existing in
+                existing.itemId == item.itemId
+                    ? BotDashboardDecisionItem(
+                        itemId: existing.itemId,
+                        title: existing.title,
+                        reason: existing.reason,
+                        status: status,
+                        evidenceLinks: existing.evidenceLinks,
+                        updatedAt: existing.updatedAt
+                    )
+                    : existing
+            }
             _ = try await client.updateDecisions(botId: botId, items: updatedItems)
             let refreshed = try await client.fetchDashboard(botId: botId)
             guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
@@ -645,6 +653,17 @@ public final class BotDashboardMemoryViewModel {
             mutationError = BotDashboardMemoryPolicy.userFacingError(error)
             return false
         }
+    }
+
+    private static func whyDecisionChanged(
+        shown: BotDashboardDecisionItem, latest: BotDashboardDecisionItem?
+    ) -> String? {
+        guard let latest else { return "그 사이 없어진 항목이에요. 목록을 새로 불러왔어요." }
+        if latest.status != shown.status { return "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요." }
+        if latest.title != shown.title || latest.reason != shown.reason {
+            return "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요."
+        }
+        return nil
     }
 
     @discardableResult
