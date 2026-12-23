@@ -286,7 +286,7 @@ fn check_test_binaries(repo_root: &Path, violations: &mut Vec<Violation>) {
             )
         } else if *gated {
             format!(
-                "`{path}`는 required-features 때문에 따로 컴파일됩니다. `[[test]]`의 required-features 대신 파일 첫 줄에 `#![cfg(feature = \"<기능>\")]`를 넣고, {}",
+                "`{path}`는 required-features 때문에 따로 컴파일됩니다. `{SUITE}`의 시험은 `test-support` 기능만 켜고 빌드합니다. 다른 기능이 필요하면 합치지 마세요(합치면 0건이 통과로 보입니다). `{list}` {next_line}번째 줄에 다음 한 줄을 넣으세요(줄을 더하는 것은 경고 단계에서만 통과합니다):\n{path} required-features\n`test-support`만 필요하면 `[[test]]` 블록을 지우고, {}",
                 merge_advice(path, &suite)
             )
         } else {

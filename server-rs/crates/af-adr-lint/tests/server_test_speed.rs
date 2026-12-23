@@ -224,7 +224,16 @@ fn new_gated_nested_and_custom_path_targets_are_findings() {
         &format!("{CRATE}/Cargo.toml"),
         "\n[[test]]\nname = \"beta\"\nrequired-features = [\"extra\"]\n",
     );
-    assert!(gated.only_finding().message.contains("#![cfg(feature"));
+    let message = gated.only_finding().message;
+    assert!(message.contains("합치지 마세요"), "{message}");
+    assert!(
+        message.contains(&format!("\n{CRATE}/tests/beta.rs required-features\n")),
+        "{message}"
+    );
+    assert!(
+        message.contains("#[path = \"../beta.rs\"]\nmod beta;"),
+        "{message}"
+    );
 
     let nested = TempRepo::new();
     nested.server("tests/beta/main.rs", PLAIN);
