@@ -42,6 +42,15 @@ class ThinkMapperTest {
     }
 
     @Test
+    fun conversationsOfEveryProviderAreListedTheSameWay() {
+        val providers = listOf("claude", "codex", "agy", "local-llm")
+
+        val rows = ThinkMapper.recent(providers.map { session(it, provider = it) })
+
+        assertEquals(providers.reversed(), rows.map { it.sessionId })
+    }
+
+    @Test
     fun onlyTheFiveNewestAreKeptAndAnEmptyListStaysEmpty() {
         val six = (1..6).map { session("s$it") }
 
