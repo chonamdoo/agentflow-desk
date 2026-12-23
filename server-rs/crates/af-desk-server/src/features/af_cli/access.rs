@@ -4,13 +4,15 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::Value;
 
+use af_desk_db::ProjectionReader;
+
 use crate::approved_recall::RecallProjectScope;
 use crate::oncall_repro::is_owner_approval_actor;
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch2::{Batch2Context, SCOPE_MOBILE_STANDARD, parse_json_body_or_empty_obj};
 use crate::routes_wave0::json_error_opts;
 
-use super::cli::resolve_af_project_cwd;
+use super::cli::{non_empty_body_str, resolve_af_project_cwd};
 use super::compositions::resolve_project_root;
 
 type Refusal = Box<Response<Full<Bytes>>>;
@@ -20,6 +22,8 @@ enum PhoneAccess {
     AddProject,
     ReadProject(&'static [&'static str]),
     ChangeProject(&'static [&'static str]),
+    ChangeInRoot(&'static [&'static str]),
+    ChangeRun,
     ChangeProjectFromQuery,
     EveryProject,
 }
@@ -38,7 +42,16 @@ fn phone_access(actor: &str, method: &Method, route: &str) -> Option<PhoneAccess
         ("PUT", "review/config") | ("POST", "review/floor") => {
             Some(PhoneAccess::ChangeProject(&["projectId", "project"]))
         }
-        ("POST", "attach/retry" | "compositions/check") => {
+        ("POST", "project-remove") => Some(PhoneAccess::ChangeInRoot(&["id", "project"])),
+        ("POST", "abort" | "claim" | "hold" | "install" | "pm-start") => {
+            Some(PhoneAccess::ChangeInRoot(&["project"]))
+        }
+        (
+            "POST",
+            "abort-run" | "act" | "approve" | "close" | "decide" | "merge" | "pause" | "publish"
+            | "reconcile" | "resume" | "retro" | "unhold",
+        ) => Some(PhoneAccess::ChangeRun),
+        ("POST", "attach/retry" | "compositions/check" | "start") => {
             Some(PhoneAccess::ChangeProject(&["project"]))
         }
         ("POST", "retro/proposals") => Some(PhoneAccess::ChangeProject(&["projectId"])),
@@ -46,7 +59,8 @@ fn phone_access(actor: &str, method: &Method, route: &str) -> Option<PhoneAccess
         ("DELETE", _) if composition => Some(PhoneAccess::ChangeProjectFromQuery),
         (
             "POST",
-            "compositions/resolve-models"
+            "hold-global"
+            | "compositions/resolve-models"
             | "diagnostics/toggle"
             | "diagnostics/render"
             | "incidents/report"
@@ -96,27 +110,20 @@ pub(crate) async fn refuse(
 }
 
 async fn check(method: &Method, route: &str, ctx: &Batch2Context<'_>) -> Result<(), Refusal> {
-    let access = if is_owner_approval_actor(ctx.actor) {
-        None
-    } else {
-        let access = phone_access(ctx.actor, method, route).ok_or_else(|| {
-            error(
-                StatusCode::FORBIDDEN,
-                "owner_approval_required",
-                "Only an owner session may run this af operation.",
-                ctx,
-            )
-        })?;
-        Some(access)
-    };
-    let is_op = *method == Method::POST && !route.is_empty() && !route.contains('/');
-    if access.is_none() && !is_op {
+    if is_owner_approval_actor(ctx.actor) {
         return Ok(());
     }
+    let access = phone_access(ctx.actor, method, route).ok_or_else(|| {
+        error(
+            StatusCode::FORBIDDEN,
+            "owner_approval_required",
+            "Only an owner session may run this af operation.",
+            ctx,
+        )
+    })?;
     let body = parse_json_body_or_empty_obj(ctx.body, ctx)?;
-    if let Some(access) = access {
-        check_phone(access, &body, ctx).await?;
-    }
+    check_phone(access, route, &body, ctx).await?;
+    let is_op = *method == Method::POST && !route.contains('/');
     if is_op && body.get("argv").is_some() {
         return Err(error(
             StatusCode::BAD_REQUEST,
@@ -130,6 +137,7 @@ async fn check(method: &Method, route: &str, ctx: &Batch2Context<'_>) -> Result<
 
 async fn check_phone(
     access: PhoneAccess,
+    route: &str,
     body: &Value,
     ctx: &Batch2Context<'_>,
 ) -> Result<(), Refusal> {
@@ -149,23 +157,36 @@ async fn check_phone(
             ));
         }
         PhoneAccess::AddProject | PhoneAccess::EveryProject => None,
-        PhoneAccess::ReadProject(fields) | PhoneAccess::ChangeProject(fields) => fields
+        PhoneAccess::ReadProject(fields)
+        | PhoneAccess::ChangeProject(fields)
+        | PhoneAccess::ChangeInRoot(fields) => fields
             .iter()
             .find_map(|field| body.get(*field))
             .and_then(Value::as_str),
+        PhoneAccess::ChangeRun => body.get("project").and_then(Value::as_str),
         PhoneAccess::ChangeProjectFromQuery => query.get("project").map(String::as_str),
     };
     let reads = matches!(access, PhoneAccess::ReadProject(_));
+    if unrestricted && (project.is_none() || !reads) {
+        return Ok(());
+    }
+    let beyond_project = match route {
+        "hold" => body.get("global").and_then(Value::as_bool) == Some(true),
+        "install" => non_empty_body_str(body, &["path"]).is_some(),
+        _ => false,
+    };
+    if beyond_project {
+        return Err(project_forbidden(ctx));
+    }
+    let run_is_known =
+        matches!(access, PhoneAccess::ChangeRun) && require_allowed_run(&scope, body, ctx).await?;
     let Some(project) = project else {
-        return if unrestricted {
+        return if run_is_known {
             Ok(())
         } else {
             Err(project_forbidden(ctx))
         };
     };
-    if unrestricted && !reads {
-        return Ok(());
-    }
     require_allowed(&scope, project.trim(), ctx).await?;
     let (id, root) = resolve_project_root(project, ctx).await.map_err(Box::new)?;
     require_allowed(&scope, &id, ctx).await?;
@@ -174,7 +195,11 @@ async fn check_phone(
             .and_then(|cwd| cwd.canonicalize().ok())
             .is_some_and(|cwd| cwd == root)
     };
-    if reads && !runs_in_root() {
+    let must_run_in_root = !matches!(
+        access,
+        PhoneAccess::ChangeProject(_) | PhoneAccess::ChangeProjectFromQuery
+    );
+    if must_run_in_root && !runs_in_root() {
         return Err(error(
             StatusCode::NOT_FOUND,
             "project_not_found",
@@ -183,6 +208,24 @@ async fn check_phone(
         ));
     }
     Ok(())
+}
+
+async fn require_allowed_run(
+    scope: &RecallProjectScope,
+    body: &Value,
+    ctx: &Batch2Context<'_>,
+) -> Result<bool, Refusal> {
+    let Some(run) = non_empty_body_str(body, &["run"]).map(str::to_string) else {
+        return Ok(false);
+    };
+    let reader = ProjectionReader::for_data_dir(ctx.data_dir);
+    let projects = run_db(ctx.db, move |_| reader.projects_of_run(&run))
+        .await
+        .map_err(|err| Box::new(db_error_response(err, &ctx.as_batch1())))?;
+    for project in &projects {
+        require_allowed(scope, project, ctx).await?;
+    }
+    Ok(!projects.is_empty())
 }
 
 async fn require_allowed(
@@ -247,7 +290,7 @@ mod tests {
     #[test]
     fn unlisted_routes_and_methods_are_denied_by_default() {
         for (method, route) in [
-            (Method::POST, "merge"),
+            (Method::POST, "act/"),
             (Method::POST, "future-op"),
             (Method::POST, ""),
             (Method::POST, "project-add/"),
