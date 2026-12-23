@@ -1145,14 +1145,6 @@ fn bind_project_pm_claude(base_url: &str, token: &str, project_id: &str) {
     assert_eq!(role["session"]["provider"], "claude", "pm role: {role}");
 }
 
-fn create_mobile_standard_client(base_url: &str, owner_token: &str) -> DeskClient {
-    pair_mobile_client(
-        base_url,
-        owner_token,
-        &json!({ "allowLoopback": true, "scope": "mobile:standard" }),
-    )
-}
-
 fn create_project_mobile_client(base_url: &str, owner_token: &str, project: &str) -> DeskClient {
     pair_mobile_client(
         base_url,
@@ -5873,18 +5865,18 @@ pub fn run() {
     ));
     assert_eq!(read_log_lines(&start_log).len(), 0);
 
-    let mobile_client = create_mobile_standard_client(&base_url, &token);
-    let non_owner_err = runtime
+    let mobile_client = create_project_mobile_client(&base_url, &token, &proj_b);
+    let other_project_err = runtime
         .block_on(mobile_client.decide_swarm_batch(
             &proj_a,
             &plan_approve_id,
             &sha_approve,
             SwarmBatchDecisionAction::Approve,
         ))
-        .expect_err("non-owner mobile token must be forbidden");
+        .expect_err("a phone limited to another project must not decide this plan");
     assert!(matches!(
-        non_owner_err,
-        DeskError::HttpStatus { status: 403, .. }
+        &other_project_err,
+        DeskError::HttpStatus { status: 404, message } if message.contains("project_not_found")
     ));
     assert_eq!(read_log_lines(&start_log).len(), 0);
 
