@@ -98,7 +98,10 @@ export function splitForDismiss(items: InboxItem[]): { dismiss: InboxItem[]; sta
 
 /** Count per filter tab. */
 export function inboxCounts(items: InboxItem[], conflicts: number): Record<InboxFilter, number> {
-  const count = (f: InboxFilter) => groupInbox(items, f).reduce((n, g) => n + g.items.length, 0);
+  const listed = items.filter((item) => !isWorkRequestItem(item));
+  const count = (f: InboxFilter) =>
+    groupInbox(listed, f).reduce((n, g) => n + g.items.length, 0) +
+    openWorkRequests(items, f).length;
   return {
     all: count("all") + conflicts,
     asks: count("asks") + conflicts,

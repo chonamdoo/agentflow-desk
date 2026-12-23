@@ -505,11 +505,12 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   }, [focusItemId]);
 
   const viewItems = body === "list" ? groups.flatMap((g) => g.items) : NO_ITEMS;
-  const selectedItem =
-    viewItems.find((i) => i.id === selectedId) ??
-    resolved.find((i) => i.id === selectedId) ??
-    viewItems[0] ??
-    resolved[0];
+  const selectedItem = workRequests.some((i) => i.id === selectedId)
+    ? undefined
+    : (viewItems.find((i) => i.id === selectedId) ??
+      resolved.find((i) => i.id === selectedId) ??
+      viewItems[0] ??
+      resolved[0]);
   const showMobileDetail = mobileDetailOpen && selectedItem?.id === selectedId;
   const { drawerNav } = useViewport();
   const empty = body === "empty" && !selectedItem && !drawerNav;

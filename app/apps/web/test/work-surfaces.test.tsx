@@ -20,6 +20,7 @@ import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { httpWorkTasksApi } from "@/lib/api/work-tasks-api";
 import { type MessageParams, translate } from "@/lib/i18n";
+import { inboxCounts } from "@/lib/inbox";
 import { InboxPage } from "@/routes/inbox";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
@@ -130,6 +131,36 @@ describe("work tasks outside the panel", () => {
     );
     expect(order).not.toContain(-1);
     expect(order).toEqual([...order].sort((a, b) => a - b));
+  });
+
+  it("does not put another item's decision beside the task request it was opened for", async () => {
+    const { client, pm } = await splitClient();
+    const snapshot = await client.getSnapshot();
+    const task = (await client.workTasks?.board(pm.id))?.tasks.find((entry) => entry.request);
+    if (!task?.request) throw new Error("expected a request");
+    const base = { ...snapshot.inbox[0], status: "open", itemId: null, pr: null, issue: null };
+    const inbox = [
+      { ...base, id: task.request.id, kind: "approval", sessionId: task.sessionId },
+      { ...base, id: "a-1", kind: "approval", title: "승인" },
+    ] as unknown as InboxItem[];
+    vi.spyOn(client, "getSnapshot").mockResolvedValue({ ...snapshot, inbox });
+    vi.spyOn(client, "listConflicts").mockResolvedValue([]);
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ approvals: [] })));
+    renderWithClient(<InboxPage focusItemId={task.request.id} />, client, { withRouter: true });
+    await screen.findByTestId("inbox-work-requests");
+    await screen.findByText(t("inbox.waitingMeta", { count: 2 }));
+    expect(screen.queryByTestId("inbox-inspector")).toBeNull();
+  });
+
+  it("counts a task request in the tabs that list it", () => {
+    const item = {
+      id: "wreq-1",
+      sessionId: "s-1",
+      kind: "pr_review",
+      status: "open",
+      createdAt: "2026-12-23T00:00:00.000Z",
+    } as unknown as InboxItem;
+    expect(inboxCounts([item], 0)).toEqual({ all: 1, asks: 1, reviews: 0, problems: 0 });
   });
 
   it.each([

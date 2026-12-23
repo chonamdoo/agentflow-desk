@@ -101,6 +101,7 @@ test("a plan is approved, answered and sent from the PM conversation", async ({ 
     await expect(card("result", "포스터 시안을 골라 주세요")).toBeVisible({ timeout: 30_000 });
     await page.goto(`${server.url}/inbox`);
     const waiting = page.getByTestId("inbox-work-requests");
+    await expect(waiting).toBeVisible();
     await expect(waiting.getByRole("button")).toHaveCount(0);
     await waiting.getByRole("link", { name: /포스터 시안을 골라 주세요/ }).click();
     await expect(page).toHaveURL(/\/sessions\//);

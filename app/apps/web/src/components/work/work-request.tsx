@@ -382,21 +382,15 @@ function WorkRequestCard({
   );
 }
 
-export function WorkRequests({
-  session,
-  fallback = null,
-}: {
-  session: Session;
-  fallback?: ReactNode;
-}) {
+export function WorkRequests({ session }: { session: Session }) {
   const { ownerId, board } = useWorkBoard(session);
-  if (!ownerId || !board) return fallback;
+  if (!ownerId || !board) return null;
   const open = board.tasks.flatMap((task) =>
     task.request && (session.id === ownerId || task.sessionId === session.id)
       ? [{ task, request: task.request }]
       : [],
   );
-  if (open.length === 0) return fallback;
+  if (open.length === 0) return null;
   return (
     <div className="mt-[var(--s3u)] flex flex-col gap-[var(--s3u)]" data-testid="work-requests">
       {open.map(({ task, request }) => (
