@@ -1,3 +1,5 @@
+mod incident_inputs;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
@@ -3464,6 +3466,10 @@ fn execute_incident_action_inner(
         ));
     }
 
+    incident_inputs::check_action(action, body)?;
+    let named = incident_inputs::with_owner_repo(action, body);
+    let body = &named;
+
     let mut tracking = load_tracking_record(&store, &id, &now);
 
     match action {
@@ -3609,6 +3615,7 @@ fn execute_incident_action_inner(
                 &mut approvals,
                 &now,
             )?;
+            incident_inputs::check_tracking(body)?;
             let record = build_incident_record(
                 &id,
                 action,
