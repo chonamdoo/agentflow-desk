@@ -54,9 +54,13 @@ private val GIT_REASONS = mapOf(
     "gh_unauthenticated" to "컴퓨터의 GitHub 로그인이 풀렸어요. 컴퓨터에서 다시 로그인해 주세요.",
 )
 
+private const val PATHS_NOT_FOUND =
+    "고른 파일을 찾지 못했어요. 저장소의 하위 폴더에서 시작한 대화는 파일을 모두 골라야 커밋할 수 있어요."
+
 internal fun gitRefusal(status: Int, rawBody: String?): String {
     val error = runCatching { gitErrorJson.decodeFromString<ApiErrorEnvelopeDto>(rawBody.orEmpty()).error }.getOrNull()
-    val headline = GIT_REASONS[error?.code]
+    val headline = PATHS_NOT_FOUND.takeIf { error?.code == "git_commit_failed" && "did not match any files" in error.message.orEmpty() }
+        ?: GIT_REASONS[error?.code]
         ?: serverErrorMessageKo(error?.code, error?.message)
         ?: "요청을 처리하지 못했어요 (HTTP $status)."
     val cause = error?.message?.trim().orEmpty().take(MAX_CAUSE_LENGTH)
@@ -92,13 +96,19 @@ class GitWorkRepository @Inject constructor(
 
     private suspend fun <T> request(host: HostProfile, write: Boolean, call: suspend (HostBinding) -> T): Result<T> {
         val endpoint = registry.snapshot()
-        if (endpoint == null || endpoint.baseUrl != host.baseUrl || profiles.activeProfile.value != host) {
+        if (endpoint == null || endpoint.baseUrl != host.baseUrl || endpoint.hostId != host.id ||
+            endpoint.pairedAtEpochMs != host.pairedAtEpochMs || profiles.activeProfile.value != host
+        ) {
             return Result.failure(Refused("연결을 확인하고 다시 시도해 주세요."))
         }
         if (sessionExpiry.isExpired(host)) return Result.failure(UnauthorizedSessionException())
         if (write && !MobileScope.isMobileOwner(host.scope)) return Result.failure(Refused("보기만 권한으로 연결돼 있어 할 수 없어요."))
         return try {
-            Result.success(call(endpoint.binding))
+            val result = call(endpoint.binding)
+            if (!write && (registry.snapshot() !== endpoint || profiles.activeProfile.value != host)) {
+                throw Refused("연결된 기기가 바뀌었어요. 새로 고쳐 주세요.")
+            }
+            Result.success(result)
         } catch (error: UnauthorizedSessionException) {
             if (registry.snapshot() === endpoint && profiles.activeProfile.value == host) sessionExpiry.expire(host)
             Result.failure(error)

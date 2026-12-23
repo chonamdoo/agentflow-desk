@@ -98,16 +98,24 @@ internal class SessionGitWork(
         val status = (current.status as? Loadable.Loaded)?.value
         if (!current.canCommit || status == null) return
         val included = current.included
-        val everything = status.truncated && included.size == status.files.size
+        val everything = included.size == status.files.size
         val paths = if (everything) null else included.filterNot { it.isStagedRemoval }.map { it.path }
-        val count = if (everything) "모든 변경" else "파일 ${included.size}개"
+        val count = if (everything && status.truncated) "모든 변경" else "파일 ${included.size}개"
         perform(GitStep.COMMIT, setOf(GitPart.STATUS, GitPart.DIFF), "커밋하지 못했어요") {
-            git.commit(host, session, current.message.trim(), paths).map { sha ->
+            val sent = if (everything && isOutdated(status)) {
+                Result.failure(IllegalStateException("그사이 바뀐 파일이 달라져 보내지 않았어요. 새로 읽은 목록을 보고 다시 눌러 주세요."))
+            } else {
+                git.commit(host, session, current.message.trim(), paths)
+            }
+            sent.map { sha ->
                 mutable.update { it.copy(message = "") }
                 "커밋했어요" to listOf(sha.take(SHORT_SHA_LENGTH), count).filter { it.isNotBlank() }.joinToString(" · ")
             }
         }
     }
+
+    private suspend fun isOutdated(shown: ProjectRecord.Git): Boolean =
+        (readStatus().getOrNull() as? ProjectRecord.Git)?.files != shown.files
 
     fun push(target: String) {
         val current = mutable.value

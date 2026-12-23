@@ -160,6 +160,22 @@ class GitWorkRepositoryTest {
     }
 
     @Test
+    fun aPhonePairedAgainNeverUsesTheOldConnection() = runBlocking {
+        hosts.activeProfile.value = host.copy(pairedAtEpochMs = 20L)
+        assertNotNull(git.commit(requireNotNull(hosts.activeProfile.value), "s", "m", null).exceptionOrNull())
+        assertNotNull(git.pull(requireNotNull(hosts.activeProfile.value), "s").exceptionOrNull())
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun aPartialCommitGitCannotFindSaysToChooseEveryFile() = runBlocking {
+        refuse(409, "git_commit_failed", "fatal: pathspec 'packages/sub/a.kt' did not match any files")
+        val message = git.commit(host, "s", "m", listOf("packages/sub/a.kt")).exceptionOrNull()?.message.orEmpty()
+        assertTrue(message.contains("파일을 모두 골라야 커밋할 수 있어요."))
+        assertTrue(message.contains("did not match any files"))
+    }
+
+    @Test
     fun aLostAnswerIsNotSentAgain() = runBlocking {
         val pull = openPull()
         server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
