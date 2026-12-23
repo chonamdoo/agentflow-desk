@@ -59,7 +59,19 @@ final class SearchJumpRealServerTests: XCTestCase {
         }
     }
 
-    private func phone(_ server: RealAfDeskServerHandle, scope: MobileScope) async throws -> Phone {
+    private struct Desk: Sendable {
+        let baseURL: URL
+        let token: String
+        let rootDir: URL
+
+        init(_ server: RealAfDeskServerHandle) {
+            baseURL = server.baseURL
+            token = server.token
+            rootDir = server.rootDir
+        }
+    }
+
+    private func phone(_ server: Desk, scope: MobileScope) async throws -> Phone {
         let (pairStatus, pairBody) = try await Self.requestJSON(
             method: "POST",
             url: server.baseURL.appendingPathComponent("/api/network/mobile-pair"),
@@ -91,7 +103,7 @@ final class SearchJumpRealServerTests: XCTestCase {
         return Phone(token: token, repository: repository, profile: profile)
     }
 
-    private func waitForTurns(_ server: RealAfDeskServerHandle, sessionId: String, count: Int) async throws {
+    private func waitForTurns(_ server: Desk, sessionId: String, count: Int) async throws {
         let limit = Date().addingTimeInterval(30)
         while Date() < limit {
             let (_, body) = try await Self.requestJSON(
@@ -107,7 +119,7 @@ final class SearchJumpRealServerTests: XCTestCase {
         XCTFail("턴 \(count)개가 끝나지 않았습니다")
     }
 
-    private func seed(_ server: RealAfDeskServerHandle) async throws -> (projectId: String, sessionId: String) {
+    private func seed(_ server: Desk) async throws -> (projectId: String, sessionId: String) {
         let (setupStatus, _) = try await Self.requestJSON(
             method: "POST",
             url: server.baseURL.appendingPathComponent("/api/setup/complete"),
@@ -246,9 +258,9 @@ final class SearchJumpRealServerTests: XCTestCase {
                 .appendingPathComponent("server-rs/crates/af-desk-db/migrations", isDirectory: true)
         )
         do {
-            let seeded = try await seed(server)
-            let standard = try await phone(server, scope: .standard)
-            let readonly = try await phone(server, scope: .readonly)
+            let seeded = try await seed(Desk(server))
+            let standard = try await phone(Desk(server), scope: .standard)
+            let readonly = try await phone(Desk(server), scope: .readonly)
             let total = try await standard.repository.fetchSessionDetail(sessionId: seeded.sessionId).messages.count
 
             for (handset, marker) in [(standard, "SEARCHMARK_OLD"), (readonly, "SEARCHMARK_RECENT")] {
