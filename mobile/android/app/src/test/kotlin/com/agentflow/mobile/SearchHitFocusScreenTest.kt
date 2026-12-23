@@ -31,7 +31,7 @@ class SearchHitFocusScreenTest {
     @get:Rule
     val compose = createComposeRule()
 
-    private val notice = "찾은 메시지를 보여주지 못했습니다"
+    private val notice = "찾은 메시지를 보여 드릴 수 없어요"
 
     private fun conversation(count: Int = 40) = ProjectSessionUiState(
         sessionId = "s1",

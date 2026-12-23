@@ -444,8 +444,8 @@ fun ProjectSessionScreen(
         }
         if (sessionSynced && searchHitMissing(state, focusItemId)) {
             NoticeBox(
-                title = "찾은 메시지를 보여주지 못했습니다",
-                body = "지워졌거나, 이 화면에 보이지 않는 기록(도구 실행 등)입니다.",
+                title = "찾은 메시지를 보여 드릴 수 없어요",
+                body = "지워졌거나 이 화면에 보이지 않는 항목이에요.",
                 tone = NoticeTone.WARN,
                 modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2u),
             )
