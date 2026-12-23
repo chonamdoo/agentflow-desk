@@ -628,17 +628,11 @@ pub(crate) fn deny_login_dirs(args: &mut Vec<String>, dirs: &LoginDirs) -> bool 
     });
     extend_string_list(&mut settings["permissions"], "deny", rules);
     if settings.get("sandbox").is_some() {
-        let filesystem = &mut settings["sandbox"]["filesystem"];
-        let as_strings =
-            |paths: Vec<PathBuf>| paths.into_iter().map(|path| path.display().to_string());
         extend_string_list(
-            filesystem,
+            &mut settings["sandbox"]["filesystem"],
             "denyRead",
-            as_strings(dirs.roots().map(Path::to_path_buf).collect()),
+            dirs.closed().iter().map(|dir| dir.display().to_string()),
         );
-        if !dirs.own().is_empty() {
-            extend_string_list(filesystem, "allowRead", as_strings(dirs.own().to_vec()));
-        }
     }
     let settings = settings.to_string();
     match value_at {

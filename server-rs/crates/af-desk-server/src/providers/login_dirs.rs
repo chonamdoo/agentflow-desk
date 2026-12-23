@@ -725,21 +725,25 @@ done
             }
             let filesystem = &settings["sandbox"]["filesystem"];
             let os_denied = filesystem["denyRead"].as_array().expect("denyRead");
-            for root in [
+            for closed in [
                 "data/vault",
                 "data/secrets.json",
-                "data/profiles",
+                "data/profiles/acc-b",
                 "data/agy-gated",
+                "data/profiles/acc-a/.credentials.json",
             ] {
-                assert!(os_denied.contains(&json!(stage.real(root))), "{settings}");
+                assert!(
+                    os_denied.contains(&json!(stage.real(closed))),
+                    "{closed}: {settings}"
+                );
             }
-            assert!(
-                filesystem["allowRead"]
-                    .as_array()
-                    .expect("allowRead")
-                    .contains(&json!(stage.real("data/profiles/acc-a"))),
-                "{settings}"
-            );
+            for open in ["data/profiles", "data/profiles/acc-a"] {
+                assert!(
+                    !os_denied.contains(&json!(stage.real(open))),
+                    "{open}: {settings}"
+                );
+            }
+            assert!(filesystem.get("allowRead").is_none(), "{settings}");
             let before: Value =
                 serde_json::from_str(after(&spec.args, "--settings")[0]).expect("settings before");
             for rule in before["permissions"]["deny"].as_array().expect("deny") {

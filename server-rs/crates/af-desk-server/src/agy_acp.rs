@@ -1297,6 +1297,52 @@ fn extract_acp_tool_call_paths(tool_call: &Value) -> Vec<PathBuf> {
     out
 }
 
+fn collect_acp_path_words(val: &Value, out: &mut Vec<PathBuf>) {
+    match val {
+        Value::String(text) => out.extend(
+            text.split(|c: char| c.is_whitespace() || "'\"`;|&()<>=,".contains(c))
+                .filter(|word| word.contains('/'))
+                .map(PathBuf::from),
+        ),
+        Value::Array(items) => {
+            for item in items {
+                collect_acp_path_words(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                if !is_acp_non_path_content_key(key) {
+                    collect_acp_path_words(item, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expand_home_prefix(path: &Path, home: Option<&Path>) -> PathBuf {
+    home.and_then(|home| {
+        ["~", "$HOME", "${HOME}"]
+            .into_iter()
+            .find_map(|prefix| path.strip_prefix(prefix).ok())
+            .map(|rest| home.join(rest))
+    })
+    .unwrap_or_else(|| path.to_path_buf())
+}
+
+fn names_closed_login_dir(
+    login_dirs: &LoginDirs,
+    tool_call: &Value,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> bool {
+    let mut targets = extract_acp_tool_call_paths(tool_call);
+    collect_acp_path_words(&tool_call["rawInput"], &mut targets);
+    targets
+        .iter()
+        .any(|target| login_dirs.blocks(&cwd.join(expand_home_prefix(target, home))))
+}
+
 pub fn permission_outcome_for_policy_with_context(
     profile: ToolProfile,
     policy: TurnPermissionPolicy,
@@ -2280,11 +2326,13 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         let Some(login_dirs) = &self.login_dirs else {
             return false;
         };
-        let base_cwd = self.cwd.as_deref().unwrap_or(Path::new("/"));
-        let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
-        extract_acp_tool_call_paths(tool_call)
-            .iter()
-            .any(|target| login_dirs.blocks(&base_cwd.join(target)))
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        names_closed_login_dir(
+            login_dirs,
+            params.get("toolCall").unwrap_or(&Value::Null),
+            self.cwd.as_deref().unwrap_or(Path::new("/")),
+            home.as_deref(),
+        )
     }
 
     fn is_readable_dir_read_permission(&self, params: &Value) -> bool {
@@ -10930,6 +10978,44 @@ done
         );
 
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn closed_login_dirs_are_recognized_in_commands_and_home_paths() {
+        let home = std::env::temp_dir().join(format!("af-acp-closed-{}", uuid::Uuid::new_v4()));
+        let data = home.join(".agentflow-desk");
+        let cwd = home.join("project");
+        for dir in ["vault", "profiles/acc-a", "profiles/acc-b", "clones/repo"] {
+            std::fs::create_dir_all(data.join(dir)).expect("mkdir");
+        }
+        std::fs::create_dir_all(&cwd).expect("mkdir");
+        let dirs = LoginDirs::for_data_dir(&data).with_own(&data.join("profiles/acc-a"));
+        let root = data.display().to_string();
+        let command = |text: String| json!({ "rawInput": { "command": text } });
+        let named = |call: &Value| names_closed_login_dir(&dirs, call, &cwd, Some(&home));
+        for closed in [
+            command(format!("cat {root}/vault/key")),
+            command(format!("ls {root}/profiles")),
+            command(format!("cat '{root}/profiles/acc-b/login' | wc -c")),
+            command(format!("cat {root}/profiles/*/login")),
+            command("cat ~/.agentflow-desk/vault/key".to_string()),
+            command("cd /tmp\ncat $HOME/.agentflow-desk/secrets.json".to_string()),
+            command("wc <${HOME}/.agentflow-desk/vault/key".to_string()),
+            command("cat ../.agentflow-desk/vault/key".to_string()),
+            json!({ "rawInput": { "path": "~/.agentflow-desk/vault/key" } }),
+            json!({ "locations": [{ "path": "~/.agentflow-desk/profiles/acc-b/login" }] }),
+        ] {
+            assert!(named(&closed), "{closed}");
+        }
+        for open in [
+            command(format!("cat {root}/profiles/acc-a/notes; ls ~/project")),
+            command(format!("ls {root}/clones/repo")),
+            command("sed s/vault/profiles/ src/main.rs > out/vault/key".to_string()),
+            json!({ "rawInput": { "path": "notes.md", "content": format!("{root}/vault/key") } }),
+        ] {
+            assert!(!named(&open), "{open}");
+        }
+        std::fs::remove_dir_all(home).expect("cleanup temp dir");
     }
 
     #[tokio::test]

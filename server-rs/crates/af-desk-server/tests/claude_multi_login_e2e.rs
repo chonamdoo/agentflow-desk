@@ -645,13 +645,22 @@ async fn claude_multi_account_a_b_restart_concurrent_and_individual_logout() {
             !denied.contains(&format!("Read(/{}/**)", own.display())),
             "{settings}"
         );
-        assert!(
-            settings["sandbox"]["filesystem"]["allowRead"]
-                .as_array()
-                .expect("allowRead")
-                .contains(&json!(own.display().to_string())),
-            "{settings}"
-        );
+        let filesystem = &settings["sandbox"]["filesystem"];
+        let os_denied = filesystem["denyRead"].as_array().expect("denyRead");
+        for (path, closed) in [
+            (vault.clone(), true),
+            (other, true),
+            (own.join(".credentials.json"), true),
+            (own, false),
+        ] {
+            assert_eq!(
+                os_denied.contains(&json!(path.display().to_string())),
+                closed,
+                "{}: {settings}",
+                path.display()
+            );
+        }
+        assert!(filesystem.get("allowRead").is_none(), "{settings}");
     }
 
     server.shutdown();
