@@ -103,7 +103,7 @@ public struct ProjectSessionView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                if let focus { SearchHitNotice(focus: focus) }
+                if focus?.hasEarlierTurns == true { SearchHitWindowLine() }
 
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                     if !projectName.isEmpty {
@@ -271,6 +271,9 @@ public struct ProjectSessionView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let focus { SearchHitNotice(focus: focus) }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             composerBar(state: state, palette: palette)
         }

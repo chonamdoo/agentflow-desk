@@ -1137,12 +1137,13 @@ public final class AppStores {
         }
         self.projects = projectsStore
 
-        self.projectSession = Self.makeProjectSessionStore(
+        let sharedSession = Self.makeProjectSessionStore(
             projectRepo: projectRepo,
             notifyIfUnauthorized: notifyIfUnauthorized,
             onClearRealtimeConnectionId: clearRealtimeConnectionId
         )
-        self.searchHitSessionStore = { fetchDetail in
+        self.projectSession = sharedSession
+        self.searchHitSessionStore = Self.searchHitStores(sharingDraftsWith: sharedSession) { fetchDetail in
             Self.makeProjectSessionStore(
                 projectRepo: projectRepo,
                 notifyIfUnauthorized: notifyIfUnauthorized,

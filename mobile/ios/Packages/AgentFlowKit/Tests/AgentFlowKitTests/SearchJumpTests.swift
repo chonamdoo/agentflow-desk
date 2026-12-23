@@ -1,4 +1,5 @@
 #if os(macOS)
+@testable import AgentFlowAGUI
 @testable import AgentFlowData
 @testable import AgentFlowDomain
 @testable import AgentFlowFeatures
@@ -33,11 +34,19 @@ final class SearchJumpTests: XCTestCase {
         (101...120).map { item("m-\($0)", $0) } + extra
     }
 
-    private func snapshot(_ items: [String], focused: [String] = [], hasMore: Bool) -> String {
+    private func brokenCard(_ id: String, _ position: Int) -> String {
+        let block = #"{"kind":"choice_list","title":"고르기","note":1e400,"options":[{"id":"a","title":"A"}]}"#
+        let blocks = #"[{"blockId":"\#(id):0","fenceIndex":0,"block":\#(block)}]"#
+        return #"{"turnId":"t\#(position)","position":\#(position),"item":{"id":"\#(id)","kind":"assistant_message","text":"카드","genuiBlocks":\#(blocks)}}"#
+    }
+
+    private func snapshot(
+        _ items: [String], focused: [String] = [], hasMore: Bool, earlierTurns: Int = 0, afRun: String = ""
+    ) -> String {
         let block = focused.isEmpty ? "null" : #"{"items":[\#(focused.joined(separator: ","))]}"#
         return """
-        {"session":{"id":"s","projectId":"p","title":"회의","status":"idle","role":"pm","provider":"unheard-of"},
-         "items":[\(items.joined(separator: ","))],"focused":\(block),"hasMoreTurns":\(hasMore)}
+        {"session":{"id":"s","projectId":"p","title":"회의","status":"idle","role":"pm","provider":"unheard-of","afRun":"\(afRun)"},
+         "items":[\(items.joined(separator: ","))],"focused":\(block),"hasMoreTurns":\(hasMore),"earlierTurns":\(earlierTurns)}
         """
     }
 
@@ -113,15 +122,166 @@ final class SearchJumpTests: XCTestCase {
         XCTAssertNil(opened.screen.element("session-search-gap"))
     }
 
+    private func isOnScreen(_ id: String, _ screen: HostedScreen) -> Bool {
+        screen.settle()
+        guard let frame = screen.frame(id) else { return false }
+        return frame.height > 0 && NSRect(x: 0, y: 0, width: 360, height: 600).intersects(frame)
+    }
+
     func testADeletedMessageStillOpensTheConversationAndSaysWhy() async throws {
         let opened = try await open(hit: "gone", reply: snapshot(latest(), hasMore: false))
         defer { opened.screen.close() }
-        await waitForScreen("이유") {
-            opened.screen.settle()
-            return opened.screen.element(self.notice) != nil
-        }
+        await waitForScreen("이유") { self.isOnScreen(self.notice, opened.screen) }
         XCTAssertNil(opened.screen.element(anchor))
         XCTAssertEqual(opened.stores.last?.state.messages.count, 20)
+    }
+
+    func testTheReasonStaysOnScreenAfterScrollingToTheTurn() async throws {
+        let tool = item("tool-1", 121, kind: "tool_call", turn: 112)
+        let opened = try await open(hit: "tool-1", reply: snapshot(latest(extra: [tool]), hasMore: false))
+        defer { opened.screen.close() }
+        await waitUntilVisible(opened)
+        XCTAssertTrue(isOnScreen(notice, opened.screen))
+    }
+
+    func testAConversationWithABrokenCardStillOpensFromSearch() async throws {
+        let reply = snapshot(
+            latest(extra: [brokenCard("card-new", 121)]), focused: [brokenCard("card-old", 3)], hasMore: true,
+            earlierTurns: 9
+        )
+        let opened = try await open(hit: "card-old", reply: reply)
+        defer { opened.screen.close() }
+        await waitUntilVisible(opened)
+        let messages = try XCTUnwrap(opened.stores.last?.state.messages)
+        XCTAssertEqual(messages.count, 22)
+        for message in messages where message.id.hasPrefix("card-") {
+            let blocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "봇")
+            XCTAssertEqual(blocks.count, 1, message.id)
+        }
+    }
+
+    func testTheGapLineShowsOnlyWhenSomethingIsLeftOut() async throws {
+        let desk = try await ScreenActionDesk(scope: .readonly)
+        let workspace = desk.repository.workspace(for: desk.profile)
+
+        desk.server.reply(window, snapshot(latest(), focused: [item("m-100", 100)], hasMore: true, earlierTurns: 5))
+        var result = try await workspace.sessionWindow(sessionId: "s", itemId: "m-100")
+        XCTAssertNil(result.resumesAtMessageId)
+        XCTAssertTrue(result.hasEarlierTurns)
+
+        desk.server.reply(window, snapshot(latest(), focused: [item("m-3", 3)], hasMore: true, earlierTurns: 1))
+        result = try await workspace.sessionWindow(sessionId: "s", itemId: "m-3")
+        XCTAssertNil(result.resumesAtMessageId)
+        XCTAssertFalse(result.hasEarlierTurns)
+
+        let tool = item("tool-1", 3, kind: "tool_call")
+        desk.server.reply(window, snapshot(latest(), focused: [tool], hasMore: true, earlierTurns: 5))
+        result = try await workspace.sessionWindow(sessionId: "s", itemId: "tool-1")
+        XCTAssertNil(result.resumesAtMessageId)
+        XCTAssertEqual(result.anchor, .missing)
+    }
+
+    func testAHitInASubagentTurnLeadsToTheTurnThatOwnsIt() async throws {
+        let desk = try await ScreenActionDesk(scope: .readonly)
+        let child = item("child-tool", 8, kind: "tool_call", turn: 999)
+        desk.server.reply(window, snapshot(latest(), focused: [item("m-7", 7), child], hasMore: true, earlierTurns: 7))
+        let result = try await desk.repository.workspace(for: desk.profile)
+            .sessionWindow(sessionId: "s", itemId: "child-tool")
+        XCTAssertEqual(result.anchor, .sameTurn("m-7"))
+    }
+
+    func testACancelledOpeningStopsInsteadOfReturningHalfAnAnswer() async throws {
+        let desk = try await ScreenActionDesk(scope: .readonly)
+        let cardState = "desk.tail.ts.net GET /api/snapshot"
+        desk.server.reply(window, snapshot(latest(), hasMore: false, afRun: "run-1"))
+        desk.server.reply("GET /api/snapshot", #"{"af":{}}"#)
+        desk.server.hold(cardState)
+        let workspace = desk.repository.workspace(for: desk.profile)
+        let opening = Task { try await workspace.sessionWindow(sessionId: "s", itemId: "m-112") }
+        await waitForScreen("카드 상태 요청") { desk.server.waiting(cardState) == 1 }
+        opening.cancel()
+        desk.server.release(cardState)
+        do {
+            _ = try await opening.value
+            XCTFail("취소한 읽기가 결과를 돌려줬습니다")
+        } catch {}
+    }
+
+    func testAReplyIsSeenEvenWhenTheLatestPageDoesNotGrow() async throws {
+        let desk = try await ScreenActionDesk()
+        desk.server.reply(window, snapshot(latest(), hasMore: true))
+        desk.server.reply("POST /api/sessions/s/messages", #"{"status":"sent"}"#)
+        let workspace = desk.repository.workspace(for: desk.profile)
+        let store = AppStores.makeProjectSessionStore(projectRepo: desk.repository) {
+            try await workspace.sessionWindow(sessionId: $0, itemId: "m-112").detail
+        }
+        store.send(.open(sessionId: "s", projectName: "소식지", cachedSession: nil))
+        await waitForScreen("대화") { store.state.messages.count == 20 }
+        let answered = (103...120).map { item("m-\($0)", $0) }
+            + [item("m-121", 121), item("m-122", 122, kind: "assistant_message")]
+        desk.server.reply(window, snapshot(answered, hasMore: true))
+        store.send(.updateComposer("이어서"))
+        store.send(.sendMessage)
+        await waitForScreen("답") { store.state.messages.last?.id == "m-122" }
+        XCTAssertFalse(store.state.isAwaitingReply)
+    }
+
+    func testWritingMovesBothWaysBetweenTheUsualScreenAndTheScreenFromSearch() async throws {
+        let desk = try await ScreenActionDesk()
+        desk.server.reply(window, snapshot(latest(), hasMore: false))
+        desk.server.reply(whole, snapshot(latest(), hasMore: false))
+        let send = "POST /api/sessions/s/messages"
+        let heldSend = "desk.tail.ts.net \(send)"
+        let repository = desk.repository
+        let workspace = repository.workspace(for: desk.profile)
+        let usual = AppStores.makeProjectSessionStore(projectRepo: repository)
+        let fromSearch = AppStores.searchHitStores(sharingDraftsWith: usual) {
+            AppStores.makeProjectSessionStore(projectRepo: repository, fetchDetail: $0)
+        }
+        let opened = { fromSearch { try await workspace.sessionWindow(sessionId: $0, itemId: "m-112").detail } }
+        let file = ChatAttachmentDraft(name: "a.txt", mimeType: "text/plain", dataBase64: "YQ==", sizeBytes: 1)
+
+        usual.send(.open(sessionId: "s", projectName: "소식지", cachedSession: nil))
+        usual.send(.updateComposer("내일까지"))
+        usual.send(.updateAttachments([file]))
+        let search = opened()
+        search.send(.open(sessionId: "s", projectName: "소식지", cachedSession: nil))
+        XCTAssertEqual(search.state.composerText, "내일까지")
+        XCTAssertEqual(search.state.attachments, [file])
+
+        usual.send(.open(sessionId: "other", projectName: "소식지", cachedSession: nil))
+        search.send(.updateComposer("모레까지"))
+        XCTAssertEqual(usual.state.composerText, "")
+        usual.send(.open(sessionId: "s", projectName: "소식지", cachedSession: nil))
+        XCTAssertEqual(usual.state.composerText, "모레까지")
+        XCTAssertEqual(usual.state.attachments, [file])
+
+        desk.server.reply(send, status: 500, #"{"error":{"code":"internal","message":"실패"}}"#)
+        search.send(.sendMessage)
+        await waitForScreen("보내기 실패") { !search.state.isSending }
+        XCTAssertNotNil(search.state.errorMessage)
+        XCTAssertEqual(usual.state.composerText, "모레까지")
+        XCTAssertEqual(usual.state.attachments, [file])
+
+        desk.server.reply(send, #"{"status":"sent"}"#)
+        desk.server.hold(heldSend)
+        search.send(.sendMessage)
+        await waitForScreen("보내는 중") { desk.server.waiting(heldSend) == 1 }
+        usual.send(.updateComposer("다음 말"))
+        desk.server.release(heldSend)
+        await waitForScreen("보냄") { !search.state.isSending }
+        XCTAssertEqual(usual.state.composerText, "다음 말")
+        XCTAssertEqual(usual.state.attachments, [])
+        XCTAssertEqual(search.state.composerText, "다음 말")
+
+        search.send(.sendMessage)
+        await waitForScreen("보냄") { usual.state.composerText.isEmpty }
+        XCTAssertNil(usual.state.draftsBySessionId["s"])
+
+        usual.send(.updateComposer("남길 말"))
+        usual.send(.resetForConnectionChange)
+        XCTAssertEqual(search.state.composerText, "")
+        XCTAssertTrue(search.state.draftsBySessionId.isEmpty)
     }
 
     func testARefusedConversationOpensAndKeepsTheReason() async throws {

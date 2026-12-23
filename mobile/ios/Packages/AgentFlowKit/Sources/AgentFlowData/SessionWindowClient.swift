@@ -29,6 +29,7 @@ private struct SessionWindowDTO: Decodable {
 
     let focused: Focused?
     let hasMoreTurns: Bool?
+    let earlierTurns: Int?
 }
 
 extension WorkspaceClient {
@@ -50,22 +51,30 @@ extension WorkspaceClient {
                 bearerToken: context.token,
                 accept: "application/json"
             ).data
-            let latest = try SessionDetailResponseDTO.isolatingGenuiBlocks(in: body) {
-                try api.decode(SessionDetailResponseDTO.self, from: $0)
-            }
-            let extra = try api.decode(SessionWindowDTO.self, from: body)
-            let older = extra.focused?.items ?? []
+            let stored = GenUiActivityMapper.storedBlocks(inSessionDetail: body)
+            let envelope = stored?.envelope ?? body
+            let latest = try api.decode(SessionDetailResponseDTO.self, from: envelope)
+                .keepingGenuiSources(stored?.sources ?? [])
+            let extra = try api.decode(SessionWindowDTO.self, from: envelope)
+            let older = SessionDetailResponseDTO(session: nil, items: extra.focused?.items)
+                .keepingGenuiSources(stored?.focusedSources ?? [])
+                .items ?? []
             let items = older + (latest.items ?? [])
             let detail = DtoMapper.mapSessionDetail(
                 SessionDetailResponseDTO(session: latest.session, items: items),
                 fallbackSessionId: sessionId
             )
             let recent = Set((latest.items ?? []).compactMap(Self.itemId))
+            let showsOlder = detail.messages.contains { !recent.contains($0.id) }
+            let onlyOlderTurnIsShown = !older.isEmpty && extra.earlierTurns == 1
+            let isAdjacent = onlyOlderTurnIsShown || Self.touches(older, latest.items ?? [])
             return SessionWindow(
-                detail: await withLinkedCardState(detail, context: context),
-                anchor: Self.anchor(itemId: itemId, items: items, messages: detail.messages),
-                resumesAtMessageId: older.isEmpty ? nil : detail.messages.first { recent.contains($0.id) }?.id,
-                hasEarlierTurns: extra.hasMoreTurns == true
+                detail: try await withLinkedCardState(detail, context: context),
+                anchor: Self.anchor(itemId: itemId, older: older, latest: latest.items ?? [], messages: detail.messages),
+                resumesAtMessageId: showsOlder && !isAdjacent
+                    ? detail.messages.first { recent.contains($0.id) }?.id
+                    : nil,
+                hasEarlierTurns: extra.hasMoreTurns == true && !onlyOlderTurnIsShown
             )
         }
     }
@@ -74,15 +83,33 @@ extension WorkspaceClient {
         entry.item?.objectValue?["id"]?.stringValue
     }
 
+    private static func touches(_ older: [SessionItemDTO], _ latest: [SessionItemDTO]) -> Bool {
+        guard let end = older.compactMap(\.position).max(), let start = latest.compactMap(\.position).min() else {
+            return false
+        }
+        return start == end + 1
+    }
+
     private static func anchor(
         itemId: String,
-        items: [SessionItemDTO],
+        older: [SessionItemDTO],
+        latest: [SessionItemDTO],
         messages: [ProjectSessionMessage]
     ) -> SessionWindow.Anchor {
         if messages.contains(where: { $0.id == itemId }) { return .message(itemId) }
-        if let turn = items.first(where: { Self.itemId($0) == itemId })?.turnId,
-           let near = messages.first(where: { $0.turnId == turn }) {
-            return .sameTurn(near.id)
+        for page in [older, latest] {
+            guard let hit = page.first(where: { Self.itemId($0) == itemId }) else { continue }
+            if let turn = hit.turnId, let near = messages.first(where: { $0.turnId == turn }) {
+                return .sameTurn(near.id)
+            }
+            let shown = Set(messages.map(\.id))
+            let before = page
+                .filter { ($0.position ?? 0) < (hit.position ?? 0) }
+                .sorted { ($0.position ?? 0) > ($1.position ?? 0) }
+                .lazy
+                .compactMap(Self.itemId)
+                .first { shown.contains($0) }
+            if let before { return .sameTurn(before) }
         }
         return .missing
     }
@@ -90,15 +117,22 @@ extension WorkspaceClient {
     private func withLinkedCardState(
         _ detail: ProjectSessionDetail,
         context: HostRequestContext
-    ) async -> ProjectSessionDetail {
+    ) async throws -> ProjectSessionDetail {
         var session = detail.session
         var resolved = session.linkedCardState != nil
-        if let afRun = session.afRun, !afRun.isEmpty,
-           let snapshot: SnapshotResponseDTO = try? await api.get(
-               baseURL: context.profile.baseURL, path: "/api/snapshot", bearerToken: context.token
-           ) {
-            session = session.withLinkedCardState(DtoMapper.mapAfRunStates(snapshot.af).byRun[afRun])
-            resolved = true
+        if let afRun = session.afRun, !afRun.isEmpty {
+            do {
+                let snapshot: SnapshotResponseDTO = try await api.get(
+                    baseURL: context.profile.baseURL, path: "/api/snapshot", bearerToken: context.token
+                )
+                session = session.withLinkedCardState(DtoMapper.mapAfRunStates(snapshot.af).byRun[afRun])
+                resolved = true
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                resolved = session.linkedCardState != nil
+            }
         }
         return ProjectSessionDetail(
             session: session,
