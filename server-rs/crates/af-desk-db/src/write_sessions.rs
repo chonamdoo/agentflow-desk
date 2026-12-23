@@ -14,6 +14,7 @@ use crate::read::{
     extract_item_search_text, extract_item_search_text_from_raw, get_inbox_item_on_conn,
     get_session_on_conn,
 };
+use crate::role_sessions::open_role_session_ids_newest_first;
 use crate::settings::{is_known_provider_id, normalize_provider_id};
 use crate::worktree_claims::{
     CreatedWorktree, ensure_paths_not_retiring, ensure_session_worktree_available_on_conn,
@@ -1447,7 +1448,7 @@ pub fn repair_duplicate_empty_role_sessions_on_conn(
                       OR EXISTS (SELECT 1 FROM items WHERE items.session_id = sessions.id) \
                       OR EXISTS (SELECT 1 FROM inbox_items WHERE inbox_items.session_id = sessions.id AND inbox_items.status = 'open') \
                  THEN 1 ELSE 0 END) DESC, \
-           updated_at DESC, created_at DESC, id DESC",
+           created_at DESC, id DESC",
     )?;
     for (role, project_id) in groups {
         let ids: Vec<String> = member_stmt
@@ -1478,15 +1479,9 @@ fn active_role_session_id_on_conn(
     role: &str,
     project_id: Option<&str>,
 ) -> Result<Option<String>, rusqlite::Error> {
-    conn.query_row(
-        "SELECT id FROM sessions WHERE role = ?1 \
-         AND ((?2 IS NULL AND project_id IS NULL) OR project_id = ?2) \
-         AND archived_at IS NULL \
-         ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1",
-        params![role, project_id],
-        |r| r.get(0),
-    )
-    .optional()
+    Ok(open_role_session_ids_newest_first(conn, role, project_id)?
+        .into_iter()
+        .next())
 }
 
 fn extract_initial_prompt_text(input: &Value) -> Option<&str> {
@@ -5442,11 +5437,8 @@ impl DeskDb {
                     )?;
                     return Ok((created, seq, Vec::new()));
                 }
-                let stale_ids = crate::archived_turns::open_role_session_ids_on_conn(
-                    tx,
-                    &role_owned,
-                    pid_owned.as_deref(),
-                )?;
+                let stale_ids =
+                    open_role_session_ids_newest_first(tx, &role_owned, pid_owned.as_deref())?;
                 if held.is_some_and(|held| stale_ids.iter().any(|sid| !held.contains(sid))) {
                     return Err(crate::archived_turns::role_sessions_changed(&role_owned));
                 }

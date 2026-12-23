@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::SessionRecord;
+use crate::role_sessions::open_role_session_ids_newest_first;
 use crate::write::append_event_on_conn;
 use crate::write_sessions::finalize_aborted_subagents_on_conn;
 use crate::write_usage::UsageInitiatorKind;
@@ -59,30 +60,13 @@ pub(crate) fn end_running_turns_on_conn(
     Ok(ended.len())
 }
 
-pub(crate) fn open_role_session_ids_on_conn(
-    conn: &Connection,
-    role: &str,
-    project_id: Option<&str>,
-) -> Result<Vec<String>, DbError> {
-    let mut statement = conn.prepare(
-        "SELECT id FROM sessions WHERE role = ?1 \
-         AND ((?2 IS NULL AND project_id IS NULL) OR project_id = ?2) \
-         AND archived_at IS NULL \
-         ORDER BY updated_at DESC, created_at DESC",
-    )?;
-    let ids = statement
-        .query_map(params![role, project_id], |row| row.get(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(ids)
-}
-
 impl DeskDb {
     pub fn open_role_session_ids(
         &self,
         role: &str,
         project_id: Option<&str>,
     ) -> Result<Vec<String>, DbError> {
-        self.with_conn(|conn| open_role_session_ids_on_conn(conn, role, project_id))
+        self.with_conn(|conn| Ok(open_role_session_ids_newest_first(conn, role, project_id)?))
     }
 
     pub fn replace_held_role_sessions(
