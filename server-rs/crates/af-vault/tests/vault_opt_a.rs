@@ -514,9 +514,16 @@ fn a_remembered_secret_is_not_changed_when_it_cannot_be_encrypted() {
     vault
         .update_persisted("connector.one", "after")
         .expect("update");
+    let before_loading = open();
+    assert!(
+        before_loading
+            .update_persisted("connector.one", "lost")
+            .is_err()
+    );
     let reopened = open();
     reopened.load_persisted().expect("load");
     assert_eq!(value(&reopened).as_deref(), Some("after"));
+    assert!(reopened.get_secret("connector.two").is_some());
 
     vault.forget_persisted("connector.one").expect("forget");
     assert!(!vault.is_persisted("connector.one"));

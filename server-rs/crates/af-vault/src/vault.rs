@@ -272,6 +272,9 @@ impl SecretVault {
             .as_ref()
             .ok_or_else(|| VaultError::ProtectedStorageUnavailable("Missing directory".into()))?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.persisted.contains_key(key) {
+            return Err(VaultError::InvalidSecretKey);
+        }
         let (master_key, _) = self.resolver.load_existing()?;
         let value = Zeroizing::new(trimmed.to_string());
         let mut next = guard.persisted.clone();
@@ -279,6 +282,21 @@ impl SecretVault {
         write_encrypted_map(path, &master_key, &next)?;
         guard.persisted = next;
         guard.memory.insert(key.to_string(), value);
+        Ok(())
+    }
+
+    pub fn replace_in_memory(&self, key: &str, value: &str) -> Result<(), VaultError> {
+        if !is_valid_secret_key(key) {
+            return Err(VaultError::InvalidSecretKey);
+        }
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(VaultError::EmptySecretValue);
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .memory
+            .insert(key.to_string(), Zeroizing::new(trimmed.to_string()));
         Ok(())
     }
 

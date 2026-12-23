@@ -180,13 +180,11 @@ pub(crate) fn merge_connector_secrets(saved: &Map<String, Value>, sent: &Value) 
         sent.insert("webhookSecret".to_string(), token);
     }
     let mut merged = saved.clone();
-    if let Some(newest) = WEBHOOK_SIGNING_NAMES
+    if WEBHOOK_SIGNING_NAMES
         .iter()
-        .position(|name| sent.get(*name).is_some_and(|value| !value.is_null()))
+        .any(|name| sent.get(*name).is_some_and(|value| !value.is_null()))
     {
-        for name in &WEBHOOK_SIGNING_NAMES[..newest] {
-            merged.remove(*name);
-        }
+        merged.retain(|name, _| !WEBHOOK_SIGNING_NAMES.contains(&name.as_str()));
     }
     for (name, value) in sent {
         if value.is_null() {
@@ -226,15 +224,15 @@ pub(crate) fn resave_connector_secrets(
     mode: PersistenceMode,
 ) -> Result<StoredSecretsMeta, (StatusCode, &'static str, String)> {
     write_connector_secrets(connector_id, secrets, |key, text| {
-        if vault.is_persisted(key) {
-            if mode == PersistenceMode::Remember {
-                return vault.update_persisted(key, text).map(|()| None);
+        match (vault.is_persisted(key), mode) {
+            (true, PersistenceMode::Remember) => vault.update_persisted(key, text).map(|()| None),
+            (true, PersistenceMode::MemoryOnly) => {
+                vault.replace_in_memory(key, text).map(|()| None)
             }
-            vault.forget_persisted(key)?;
+            (false, _) => vault
+                .set_secret(key, text, mode)
+                .map(|outcome| outcome.warning),
         }
-        vault
-            .set_secret(key, text, mode)
-            .map(|outcome| outcome.warning)
     })
 }
 

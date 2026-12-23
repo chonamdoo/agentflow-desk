@@ -2554,6 +2554,16 @@ async fn a_new_signing_secret_wins_over_one_saved_under_another_name() {
     assert_eq!(st, StatusCode::OK, "{answer}");
     let (st, answer) = signed_webhook(port, "slack", old).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "{answer}");
+
+    save_channel(port, "slack", json!({ "webhookSecret": old })).await;
+    let (st, answer) = signed_webhook(port, "slack", new).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{answer}");
+    save_channel(port, "slack", json!({ "webhookSecret": null })).await;
+    for replaced in [old, new] {
+        let (st, answer) = signed_webhook(port, "slack", replaced).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{answer}");
+        assert_eq!(answer["error"]["code"], "webhook_not_configured");
+    }
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
@@ -2640,6 +2650,25 @@ async fn resaving_without_a_storage_choice_keeps_the_choice_made_before() {
         fs::read(data_dir.join(VAULT_FILE_NAME)).expect("vault file"),
         on_disk
     );
+    for rejected in [
+        json!({ "persistenceMode": "memory_only", "transportMode": "bogus" }),
+        json!({ "botToken": secrets[0], "persistenceMode": "memory_only", "transportMode": "bogus" }),
+    ] {
+        let (st, _, answer) = http_req(
+            port,
+            Method::PUT,
+            "/api/channels/connectors/slack",
+            Some(rejected),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["error"]["code"], "invalid_transport_mode");
+        assert_eq!(saved_secrets(&vault, "slack")["botToken"], secrets[1]);
+        assert_eq!(
+            fs::read(data_dir.join(VAULT_FILE_NAME)).expect("vault file"),
+            on_disk
+        );
+    }
     assert_not_on_disk(&data_dir, &secrets);
     ks.set_read_failure(None);
     srv.shutdown().await;

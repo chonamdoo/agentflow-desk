@@ -1237,16 +1237,11 @@ async fn upsert_connector_with_vault(
                 Err((st, code, msg)) => return ctx.err(st, code, &msg),
             }
         }
-        _ => {
-            if was_remembered
-                && requested_mode == Some(PersistenceMode::MemoryOnly)
-                && let Err((st, code, msg)) = forget_remembered_secrets(&vault, &resolved_id)
-            {
-                return ctx.err(st, code, &msg);
-            }
-            (None, None, None)
-        }
+        _ => (None, None, None),
     };
+    let leaves_disk = was_remembered
+        && persistence_mode == PersistenceMode::MemoryOnly
+        && (vault_ref.is_some() || requested_mode.is_some());
 
     let vref = vault_ref.clone();
     let fp = fingerprint.clone();
@@ -1259,6 +1254,11 @@ async fn upsert_connector_with_vault(
     match res {
         Ok(rec) => {
             ctx.state.personal_reads.clear_connector(&rec.id);
+            if leaves_disk
+                && let Err((st, code, msg)) = forget_remembered_secrets(&vault, &resolved_id)
+            {
+                return ctx.err(st, code, &msg);
+            }
             let status_json = match channel_provider {
                 Some(provider) => build_messenger_adapter_status(provider, Some(&rec), &vault),
                 None => hydrate_connector_status(&vault, &rec),
@@ -1278,18 +1278,18 @@ async fn upsert_connector_with_vault(
             ))
         }
         Err(err) => {
-            if vault_ref.is_some() || was_remembered {
-                if let Some(prev) = had_prior_secret {
-                    let _ = store_connector_secrets(
-                        &vault,
-                        &resolved_id,
-                        &Value::Object(prev),
-                        if was_remembered {
-                            PersistenceMode::Remember
-                        } else {
-                            PersistenceMode::MemoryOnly
-                        },
-                    );
+            if vault_ref.is_some() {
+                if let Some(prev) = had_prior_secret.map(Value::Object) {
+                    let _ = if was_remembered {
+                        resave_connector_secrets(&vault, &resolved_id, &prev, persistence_mode)
+                    } else {
+                        store_connector_secrets(
+                            &vault,
+                            &resolved_id,
+                            &prev,
+                            PersistenceMode::MemoryOnly,
+                        )
+                    };
                 } else {
                     delete_connector_secrets(&vault, &resolved_id);
                 }
