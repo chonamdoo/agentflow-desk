@@ -42,15 +42,16 @@ private final class StubAccountFailoverRepo: AccountFailoverRepository, @uncheck
             accounts: [
                 ProviderAccountItem(id: "acc-c1", provider: .claude, label: "Claude 1", authMode: "subscription_cli", enabled: true, priority: 0),
                 ProviderAccountItem(id: "acc-x1", provider: .codex, label: "Codex 1", authMode: "subscription_cli", enabled: true, priority: 0),
-            ]
+            ],
+            providers: knownProviders
         )
     }
 
     func patchPolicy(
-        provider: AccountFailoverProvider,
+        provider: ProviderId,
         autoSwitchOnLimit: Bool?,
         backupAccountIds: [String]?
-    ) async throws -> [AccountFailoverProvider: ProviderFailoverPolicyData] {
+    ) async throws -> [ProviderId: ProviderFailoverPolicyData] {
         [
             provider: ProviderFailoverPolicyData(
                 autoSwitchOnLimit: autoSwitchOnLimit ?? false,
@@ -374,7 +375,8 @@ final class SettingsObservationSlicingTests: XCTestCase {
                 ProviderAccountItem(id: "acc-c1", provider: .claude, label: "Claude 1", authMode: "subscription_cli", enabled: true, priority: 0),
                 ProviderAccountItem(id: "acc-x1", provider: .codex, label: "Codex 1", authMode: "subscription_cli", enabled: true, priority: 0, displayAlias: "노을"),
             ],
-            allowConversationAccountSwitch: false
+            allowConversationAccountSwitch: false,
+            providers: knownProviders
         ), generation: accountFailover.state.loadGeneration, startEpoch: accountFailover.state.policyEpoch))
         pumpRunLoop(controller: controller, window: window)
         let afterFailover = counter.snapshot()
@@ -688,7 +690,8 @@ final class SettingsObservationSlicingTests: XCTestCase {
         failoverA.send(.loaded(AccountFailoverSnapshot(
             policies: [:],
             accounts: [ProviderAccountItem(id: "acc-c1", provider: .claude, label: "Claude", authMode: "subscription_cli", enabled: true, priority: 0, displayAlias: "아침")],
-            allowConversationAccountSwitch: false
+            allowConversationAccountSwitch: false,
+            providers: knownProviders
         ), generation: failoverA.state.loadGeneration, startEpoch: failoverA.state.policyEpoch))
         pumpRunLoop(controller: controller, window: window)
         XCTAssertEqual(counter.value(for: "device-list"), beforeNewStoreMutation["device-list"])
@@ -704,7 +707,8 @@ final class SettingsObservationSlicingTests: XCTestCase {
                 ProviderAccountItem(id: "acc-c1", provider: .claude, label: "Claude 1", authMode: "subscription_cli", enabled: true, priority: 0),
                 ProviderAccountItem(id: "acc-x1", provider: .codex, label: "Codex 1", authMode: "subscription_cli", enabled: true, priority: 0, displayAlias: "노을"),
             ],
-            allowConversationAccountSwitch: false
+            allowConversationAccountSwitch: false,
+            providers: knownProviders
         ), generation: failoverB.state.loadGeneration, startEpoch: failoverB.state.policyEpoch))
         pumpRunLoop(controller: controller, window: window)
         XCTAssertGreaterThan(counter.value(for: "device-list"), beforeNewStoreMutation["device-list", default: 0])

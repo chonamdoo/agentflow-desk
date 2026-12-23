@@ -6,6 +6,7 @@ public struct BriefingView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.providerDirectory) private var providers
     private let board: BoardStore
     private let orchestrator: OrchestratorStore
     private let bots: BotsStore?
@@ -701,7 +702,7 @@ public struct BriefingView: View {
 
     private var newChatStartLabel: String? {
         guard connection.state.canEditWorkspace else { return nil }
-        return selectedNewChatProject.map { newChatSelection.startLabel(defaultProvider: $0.defaultProvider) }
+        return selectedNewChatProject.map { newChatSelection.startLabel(defaultProvider: $0.defaultProvider, providers: providers) }
     }
 
     private func waitsForSend(_ project: ProjectSummary?) -> Bool {
@@ -739,7 +740,7 @@ public struct BriefingView: View {
         }
         composerFocused = false
         orchestrator.send(.chooseNewChatAccount(selectedNewChatProject.flatMap {
-            newChatSelection.account(defaultProvider: $0.defaultProvider)
+            newChatSelection.account(defaultProvider: $0.defaultProvider, providers: providers)
         }))
         orchestrator.send(.submitPrompt)
     }

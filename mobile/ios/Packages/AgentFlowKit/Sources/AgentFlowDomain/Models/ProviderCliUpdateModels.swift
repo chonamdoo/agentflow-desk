@@ -269,7 +269,7 @@ public struct ProviderCliUpdateStatusSummary: Identifiable, Sendable, Equatable 
         loadError: String? = nil
     ) {
         self.provider = provider
-        self.displayName = displayName ?? ProviderCliUpdateCopy.providerDisplayName(provider)
+        self.displayName = displayName ?? ProviderCliUpdateCopy.providerDisplayName(provider, providers: ProviderDirectory())
         self.installed = installed
         self.currentVersion = currentVersion
         self.latestVersion = latestVersion
@@ -291,13 +291,11 @@ public enum ProviderCliUpdateCopy {
     public static let readOnlyNoticeKo =
         "설치와 자동 업데이트 설정은 연결된 컴퓨터(웹 · Mac)에서만 관리합니다. 이 기기에서는 연결된 컴퓨터의 버전과 상태를 읽기 전용으로 확인합니다."
 
-    public static func providerDisplayName(_ wire: String) -> String {
-        switch wire.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "claude", "claude-code": return "Claude CLI"
-        case "codex": return "Codex CLI"
-        case "agy", "antigravity": return "Antigravity CLI"
-        default: return wire
-        }
+    public static let missingFromHostKo = "연결된 컴퓨터가 이 프로바이더의 설치 정보를 보내지 않았습니다."
+    public static let emptySummaryKo = "연결된 컴퓨터가 CLI 설치 정보를 보내지 않았습니다."
+
+    public static func providerDisplayName(_ wire: String, providers: ProviderDirectory) -> String {
+        "\(providers.name(for: wire)) CLI"
     }
 
     public static func installMethodLabelKo(_ raw: String?) -> String? {
