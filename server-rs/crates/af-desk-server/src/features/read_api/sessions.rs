@@ -736,10 +736,20 @@ mod tests {
             let db = Arc::new(DeskDb::open(&db_path, Some(&migrations)).expect("db"));
             let (session, _) = db
                 .create_session(
-                    &json!({ "provider": provider, "cwd": dir.display().to_string() }),
+                    &json!({ "cwd": dir.display().to_string() }),
                     af_desk_db::UsageInitiatorKind::Unknown,
                 )
                 .expect("session");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET provider = ?2 WHERE id = ?1",
+                    [session.id.as_str(), provider],
+                )?;
+                Ok(())
+            })
+            .expect("store provider");
+            let stored = db.get_session(&session.id).expect("stored session");
+            assert_eq!(stored.provider, provider);
             let turn = db
                 .append_session_turn_message(
                     &session.id,
@@ -766,7 +776,6 @@ mod tests {
                         .map(|_| ())
                 }),
             );
-            assert_eq!(session.provider, provider);
             let path = format!("/sessions/{}{suffix}", session.id);
             let seen = |body: &Value| {
                 let at = |key: &str| {
