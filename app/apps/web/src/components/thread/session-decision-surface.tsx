@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/genui";
 import { stripA2UiFencesByIndex } from "@/lib/a2ui-fences";
 import { useClient } from "@/lib/api";
+import { useFollowSession } from "@/lib/follow-session";
 import { useProjectArchived, useSession } from "@/lib/queries";
 import { useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
@@ -84,6 +85,7 @@ export function SessionDecisionSurfaces({
   current: boolean;
 }) {
   const client = useClient();
+  const followSession = useFollowSession();
   const session = useSession(sessionId);
   const projectArchived = useProjectArchived(session?.projectId);
   const disconnected = useConnectionStore((s) => s.disconnected);
@@ -93,7 +95,7 @@ export function SessionDecisionSurfaces({
   const inFlight = useRef(false);
   const reply = useMutation({
     mutationFn: ({ text }: { blockId: string; text: string }) =>
-      client.sendMessage(sessionId, { text }, "send"),
+      followSession(sessionId, client.sendMessage(sessionId, { text }, "send")),
     onMutate: () => setFailedBlock(null),
     onSuccess: (_data, { blockId }) => setSubmitted((prev) => new Set(prev).add(blockId)),
     onError: (_error, { blockId }) => setFailedBlock(blockId),

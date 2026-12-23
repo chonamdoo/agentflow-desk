@@ -62,9 +62,9 @@ function item(genuiBlocks: unknown, text: string = fixture.assistantText) {
 
 function mount(
   genuiBlocks: unknown,
-  opts: { current?: boolean; sendMessage?: () => Promise<void>; text?: string } = {},
+  opts: { current?: boolean; sendMessage?: () => Promise<undefined>; text?: string } = {},
 ) {
-  const sendMessage = vi.fn(opts.sendMessage ?? (async () => {}));
+  const sendMessage = vi.fn(opts.sendMessage ?? (async () => undefined));
   const client = { ...createMockClient(), sendMessage };
   renderWithClient(
     <AssistantMessage
@@ -349,8 +349,8 @@ describe("session inline decision surface from core genuiBlocks", () => {
     let fail = true;
     const { sendMessage, surface } = mount(wire(), {
       sendMessage: () =>
-        new Promise<void>((resolveSend, rejectSend) => {
-          release = () => (fail ? rejectSend(new Error("offline")) : resolveSend());
+        new Promise<undefined>((resolveSend, rejectSend) => {
+          release = () => (fail ? rejectSend(new Error("offline")) : resolveSend(undefined));
         }),
     });
     fireEvent.click(within(surface).getByRole("button", { name: /안 A/ }));
@@ -506,8 +506,8 @@ describe("session inline decision surface from core genuiBlocks", () => {
     const { sendMessage, surface } = mount(blocks, {
       text: expressText,
       sendMessage: () =>
-        new Promise<void>((resolveSend, rejectSend) => {
-          release = () => (fail ? rejectSend(new Error("network")) : resolveSend());
+        new Promise<undefined>((resolveSend, rejectSend) => {
+          release = () => (fail ? rejectSend(new Error("network")) : resolveSend(undefined));
         }),
     });
     const container = surface.parentElement as HTMLElement;
@@ -588,8 +588,8 @@ describe("session inline decision surface from core genuiBlocks", () => {
     const { sendMessage, surface } = mount(blocks, {
       text: expressFormText,
       sendMessage: () =>
-        new Promise<void>((resolveSend, rejectSend) => {
-          release = () => (fail ? rejectSend(new Error("timeout")) : resolveSend());
+        new Promise<undefined>((resolveSend, rejectSend) => {
+          release = () => (fail ? rejectSend(new Error("timeout")) : resolveSend(undefined));
         }),
     });
 

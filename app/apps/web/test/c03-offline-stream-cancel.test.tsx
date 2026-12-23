@@ -253,7 +253,7 @@ describe("C03 #822 offline send guard and zero phantom auto-send on reconnect", 
   it("blocks offline interrupt, ErrorCard retry, and QueuedMessages mutations without phantom replay on reconnect", async () => {
     const base = createMockClient();
     const interrupt = vi.fn(async () => {});
-    const sendMessage = vi.fn(async () => {});
+    const sendMessage = vi.fn(async () => undefined);
     const remove = vi.fn(async () => {});
     const sendNow = vi.fn(async () => ({ status: "steered" as const }));
     const queuedItem: QueuedMessage = {

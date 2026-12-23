@@ -8,7 +8,7 @@ export async function sendToSession(
   input: UserInputInit,
   mode: SendMode,
   opts?: { materialRef?: MaterialRef },
-): Promise<void> {
+): Promise<string | undefined> {
   if (session.role === "agent" || session.role === "worker") {
     return client.sendMessage(session.id, input, mode, opts);
   }
@@ -19,10 +19,11 @@ export async function sendToSession(
       "Verified material references are not supported on this route",
     );
   }
-  await client.orchestration.send(
+  const sent = await client.orchestration.send(
     session.role,
     session.projectId,
     input,
     mode === "steer" ? "steer" : "queue",
   );
+  return sent.sessionId;
 }

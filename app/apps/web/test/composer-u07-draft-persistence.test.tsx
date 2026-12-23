@@ -998,6 +998,7 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
       await new Promise<void>((resolve) => {
         resolvers.push(resolve);
       });
+      return undefined;
     });
 
     const att = makeFileAttachment("att-retry", "retry.txt", "retry-payload");

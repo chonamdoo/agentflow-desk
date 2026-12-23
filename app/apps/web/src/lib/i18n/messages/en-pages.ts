@@ -1,4 +1,10 @@
 export const enPages = {
+  "session.moved.label": "Continued chat",
+  "session.moved.title": "Continued in a new chat",
+  "session.moved.body":
+    "Your last message continued in a new chat. The earlier conversation and what you were writing stay here.",
+  "session.moved.open": "Open",
+  "session.moved.openName": "Open new chat",
   "bots.send.sent": "Sent to {target} on {channel}.",
   "bots.send.retry": "Not sent yet. Fix the cause, then approve again to send. ({reason})",
   "bots.send.rejected":

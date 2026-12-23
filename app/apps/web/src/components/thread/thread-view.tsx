@@ -11,6 +11,7 @@ import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/s
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
+import { useFollowSession } from "@/lib/follow-session";
 import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
@@ -34,6 +35,7 @@ import { useNewSessionStore } from "@/stores/new-session";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { FirstMessage } from "./first-message";
 import { McpNotice } from "./mcp-notice";
+import { MovedSessionCard } from "./moved-session-card";
 import { QueuedMessages } from "./queued-messages";
 import { SessionToolApprovalsList } from "./session-tool-approvals";
 import { ThreadHeader } from "./thread-header";
@@ -50,6 +52,7 @@ function FollowupChips({
   onSent?: () => void;
 }) {
   const client = useClient();
+  const followSession = useFollowSession();
   const { lang, t } = useI18n();
   const sendOnClick = useSnapshotData((s) => s.settings.followups.sendOnClick, false);
   const setText = useComposerStore((s) => s.setText);
@@ -62,7 +65,7 @@ function FollowupChips({
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return client.sendMessage(sessionId, { text: prompt }, "send");
+      return followSession(sessionId, client.sendMessage(sessionId, { text: prompt }, "send"));
     },
     onError: (e) => toast.error(t("role.sendError"), { description: e.message }),
     onSettled: () => {
@@ -316,7 +319,10 @@ export function ThreadView({
       )}
       {!history &&
         (isArchivedRole(session) ? (
-          <ArchivedRoleNotice session={session} />
+          <>
+            <MovedSessionCard sessionId={session.id} />
+            <ArchivedRoleNotice session={session} />
+          </>
         ) : (
           <>
             {followups && !running && !archived && (

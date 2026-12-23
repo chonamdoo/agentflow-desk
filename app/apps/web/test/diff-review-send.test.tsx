@@ -32,8 +32,8 @@ function comment(text: string, line = 1): string {
 function deferred() {
   let resolve: () => void = () => {};
   let reject: (e: Error) => void = () => {};
-  const promise = new Promise<void>((res, rej) => {
-    resolve = res;
+  const promise = new Promise<undefined>((res, rej) => {
+    resolve = () => res(undefined);
     reject = rej;
   });
   return { promise, resolve, reject };

@@ -114,7 +114,9 @@ const session = {
 function renderPanel(opts: { turnDiff?: Promise<void> } = {}) {
   const patch = { current: guarded };
   const base = createMockClient();
-  const sendMessage = vi.fn(async (..._args: Parameters<CodeDenClient["sendMessage"]>) => {});
+  const sendMessage = vi.fn(
+    async (..._args: Parameters<CodeDenClient["sendMessage"]>) => undefined,
+  );
   const client = {
     ...base,
     sendMessage,

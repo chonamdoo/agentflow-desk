@@ -11,6 +11,7 @@ import {
   type ReviewAnchors,
   rangeLabel,
 } from "@/lib/diff-review";
+import { useFollowSession } from "@/lib/follow-session";
 import { sendToSession } from "@/lib/send-to-session";
 import { formatCombo, matchesCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -265,6 +266,7 @@ export function ReviewBar({
   onShow?: (comment: ReviewComment) => void;
 }) {
   const client = useClient();
+  const followSession = useFollowSession();
   const all = useDiffReviewStore((s) => sessionComments(s, session.id));
   // In the store, not this component: leaving the panel mid-send keeps Send disabled.
   const sending = useDiffReviewStore((s) => s.sending[session.id] !== undefined);
@@ -282,7 +284,9 @@ export function ReviewBar({
     const busy = busyStatuses.includes(session.status);
     useDiffReviewStore
       .getState()
-      .sendReview(session.id, (text) => sendToSession(client, session, { text }, "queue"))
+      .sendReview(session.id, (text) =>
+        followSession(session.id, sendToSession(client, session, { text }, "queue")).then(() => {}),
+      )
       .then((result) => {
         if (result !== "sent") return;
         if (busy) toast("Review queued", { description: "It's sent when the current turn ends." });

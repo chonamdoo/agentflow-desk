@@ -609,6 +609,7 @@ export type MessageDeliveryStatus = z.infer<typeof MessageDeliveryStatus>;
 
 export const SendMessageResponse = z.object({
   status: MessageDeliveryStatus,
+  sessionId: Id.optional(),
 });
 export type SendMessageResponse = z.infer<typeof SendMessageResponse>;
 

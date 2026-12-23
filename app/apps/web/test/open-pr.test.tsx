@@ -214,7 +214,9 @@ describe("Issue / PR tab: Open pull request", () => {
   /** A client for `subject`, whose queue (as the server reports it) holds `queue`. */
   function clientFor(subject: Session, queue: QueuedMessage[] = []) {
     const base = createMockClient();
-    const sendMessage = vi.fn(async (..._args: Parameters<CodeDenClient["sendMessage"]>) => {});
+    const sendMessage = vi.fn(
+      async (..._args: Parameters<CodeDenClient["sendMessage"]>) => undefined,
+    );
     const client: CodeDenClient = {
       ...base,
       sendMessage,

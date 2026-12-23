@@ -26,6 +26,8 @@ interface UiState {
   addProjectOpen: boolean;
   shortcutsOpen: boolean;
   stopAllOpen: boolean;
+  movedSessions: Record<string, { to?: string; order: number }>;
+  noteAnsweredSession: (from: string, to: string | undefined, order: number) => void;
   /** The sidebar drawer on phones and tablets. */
   navOpen: boolean;
   /** A native browser view is on screen (toasts move away from it). */
@@ -82,6 +84,7 @@ export const useUiStore = create<UiState>()((set, get) => ({
   addProjectOpen: false,
   shortcutsOpen: false,
   stopAllOpen: false,
+  movedSessions: {},
   navOpen: false,
   nativeBrowserShown: false,
   composerBounds: null,
@@ -106,6 +109,12 @@ export const useUiStore = create<UiState>()((set, get) => ({
   setAddProjectOpen: (addProjectOpen) => set({ addProjectOpen }),
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
   setStopAllOpen: (stopAllOpen) => set({ stopAllOpen }),
+  noteAnsweredSession: (from, to, order) =>
+    set((s) => {
+      if (order < (s.movedSessions[from]?.order ?? 0)) return s;
+      const moved = to && to !== from ? to : undefined;
+      return { movedSessions: { ...s.movedSessions, [from]: { to: moved, order } } };
+    }),
   setNavOpen: (navOpen) => set({ navOpen }),
   setNativeBrowserShown: (nativeBrowserShown) => set({ nativeBrowserShown }),
   setComposerBounds: (composerBounds) => {

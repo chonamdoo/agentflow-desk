@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { useShallow } from "zustand/react/shallow";
 import { useClient } from "@/lib/api";
+import { useFollowSession } from "@/lib/follow-session";
 import {
   canAskForPullRequest,
   latestUserMessage,
@@ -53,9 +54,11 @@ export function usePullRequestOffer(sessionId: string): PullRequestOffer {
  */
 export function useAskForPullRequest(sessionId: string): () => void {
   const client = useClient();
+  const followSession = useFollowSession();
   const queryClient = useQueryClient();
   const send = useMutation({
-    mutationFn: () => client.sendMessage(sessionId, { text: OPEN_PR_PROMPT }, "queue"),
+    mutationFn: () =>
+      followSession(sessionId, client.sendMessage(sessionId, { text: OPEN_PR_PROMPT }, "queue")),
     onSuccess: () => toast.success("Asked the agent to open a pull request"),
     onError: (e) => {
       usePrRequestsStore.getState().forget(sessionId);

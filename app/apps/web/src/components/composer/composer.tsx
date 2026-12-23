@@ -14,9 +14,11 @@ import {
   type HomeProjectInterceptDecision,
   wasHomeProjectErrorShownInline,
 } from "@/components/orchestration/home-project-request-controller";
+import { MovedSessionCard } from "@/components/thread/moved-session-card";
 import { Button } from "@/components/ui/button";
 import { type SendMode, useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useFollowSession } from "@/lib/follow-session";
 import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
@@ -345,6 +347,7 @@ export function SessionComposer({
   deferClearOnIntercept?: boolean;
 }) {
   const client = useClient();
+  const followSession = useFollowSession();
   const { lang, t } = useI18n();
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const projects = useSnapshotData((s) => s.projects, []);
@@ -419,12 +422,15 @@ export function SessionComposer({
       if (!draftActionAllowed(epoch) || isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return sendToSession(
-        client,
-        targetSession,
-        input,
-        sendMode,
-        attachedMaterialRef ? { materialRef: attachedMaterialRef } : undefined,
+      return followSession(
+        targetSession.id,
+        sendToSession(
+          client,
+          targetSession,
+          input,
+          sendMode,
+          attachedMaterialRef ? { materialRef: attachedMaterialRef } : undefined,
+        ),
       );
     },
     onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch, deferClear }) =>
@@ -683,6 +689,7 @@ export function SessionComposer({
 
   return (
     <div ref={attachMountRef} className="contents">
+      <MovedSessionCard sessionId={session.id} />
       <Composer
         draftKey={session.id}
         source={{ kind: "session", sessionId: session.id, sideChatDisabledReason, homeMentions }}

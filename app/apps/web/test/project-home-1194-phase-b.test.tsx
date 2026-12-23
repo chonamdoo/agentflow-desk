@@ -2200,9 +2200,9 @@ describe("Unified #1194 Phase B + #1204 Express assembly invariants", () => {
       let shouldFailSend = true;
       const sendMessage = vi.fn(
         () =>
-          new Promise<void>((resolveSend, rejectSend) => {
+          new Promise<undefined>((resolveSend, rejectSend) => {
             releaseSend = () =>
-              shouldFailSend ? rejectSend(new Error("transient")) : resolveSend();
+              shouldFailSend ? rejectSend(new Error("transient")) : resolveSend(undefined);
           }),
       );
       const baseBotClient = makeBotClient(makePhaseBCapabilities({ resultChecklists: true }));

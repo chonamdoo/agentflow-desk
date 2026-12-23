@@ -24,6 +24,7 @@ import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { effectiveAccountDisplayName, providerAccountsKey } from "@/lib/api/provider-accounts-api";
 import { copyWithFeedback } from "@/lib/copy";
+import { useFollowSession } from "@/lib/follow-session";
 import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
@@ -158,6 +159,7 @@ type ErrorCardProps = {
 
 function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
   const client = useClient();
+  const followSession = useFollowSession();
   const queryClient = useQueryClient();
   const { t, lang } = useI18n();
   const session = useSession(sessionId);
@@ -261,7 +263,7 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
       if (splitSender(text, from).from !== "user" || relayedForUser || checksRound !== undefined)
         throw new Error(t("authRetry.changed"));
       if (isClientDisconnected()) throw createOfflineApiError(lang);
-      await client.sendMessage(sessionId, { text, attachments }, "send");
+      await followSession(sessionId, client.sendMessage(sessionId, { text, attachments }, "send"));
     },
     onError: (error) => {
       sending.current = false;
@@ -373,6 +375,7 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
 /** Inline error with a retry when the provider says it may succeed. */
 export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
   const client = useClient();
+  const followSession = useFollowSession();
   const { lang, t } = useI18n();
   const retryInFlightRef = useRef(false);
   const retry = useMutation({
@@ -382,7 +385,10 @@ export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return client.sendMessage(sessionId, { text: "Please retry the last step." }, "send");
+      return followSession(
+        sessionId,
+        client.sendMessage(sessionId, { text: "Please retry the last step." }, "send"),
+      );
     },
     onError: (e) => toast.error(t("role.sendError"), { description: e.message }),
     onSettled: () => {

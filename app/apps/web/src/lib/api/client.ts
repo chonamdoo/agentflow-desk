@@ -272,7 +272,7 @@ export interface CodeDenClient extends AfCompositionsApi {
     input: UserInputInit,
     mode: SendMode,
     opts?: { materialRef?: MaterialRef },
-  ): Promise<void>;
+  ): Promise<string | undefined>;
   interrupt(sessionId: string): Promise<void>;
   stopSubagent(sessionId: string, body: StopSubagentRequest): Promise<StopSubagentResponse>;
   /**

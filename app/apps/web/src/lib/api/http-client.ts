@@ -55,6 +55,7 @@ import {
   RevokeRecallMemoryResponse,
   remoteImagePath,
   type SendMessageRequestInit,
+  SendMessageResponse,
   Session,
   SessionDetail,
   SessionFileContent,
@@ -294,7 +295,11 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         whenBusy: whenBusy[mode],
         ...(opts?.materialRef ? { materialRef: opts.materialRef } : {}),
       };
-      await post(`/sessions/${enc(id)}/messages`, body);
+      return post(
+        `/sessions/${enc(id)}/messages`,
+        body,
+        (v) => SendMessageResponse.pick({ sessionId: true }).safeParse(v).data?.sessionId,
+      );
     },
     async interrupt(id) {
       await post(`/sessions/${enc(id)}/interrupt`);
