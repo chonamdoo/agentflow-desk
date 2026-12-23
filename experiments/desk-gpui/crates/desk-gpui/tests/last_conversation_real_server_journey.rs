@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use desk_protocol::{DeskClient, DeskConfig, HostMode};
 use gpui::{
-    AnyWindowHandle, AppContext, AsyncApp, Bounds, Entity, Point, WindowBounds, WindowOptions, px,
-    size,
+    AnyWindowHandle, AppContext, AsyncApp, Bounds, Entity, EntityInputHandler, Keystroke, Point,
+    WindowBounds, WindowOptions, px, size,
 };
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
@@ -150,6 +150,17 @@ fn assert_viewing(cx: &mut AsyncApp, app: &Entity<DeskApp>, project: &str, sessi
     .expect("read opened conversation");
 }
 
+fn press(cx: &mut AsyncApp, window: AnyWindowHandle, key: &str) {
+    let key = Keystroke::parse(key).expect("keystroke");
+    window
+        .update(cx, |_, window, cx| {
+            window.draw(cx).clear();
+            window.dispatch_keystroke(key, cx);
+            window.draw(cx).clear();
+        })
+        .expect("press key");
+}
+
 async fn verify(cx: &mut AsyncApp, runtime: &Arc<Runtime>, base_url: &str, root: &Path) {
     let (window, app) = open_app(cx, runtime, base_url, None).await;
     app.update(cx, |app, cx| {
@@ -186,8 +197,39 @@ async fn verify(cx: &mut AsyncApp, runtime: &Arc<Runtime>, base_url: &str, root:
     assert_eq!(status, 200, "archive: {body}");
     let (window, app) = open_app(cx, runtime, base_url, None).await;
     assert_viewing(cx, &app, &beta, Some(&latest));
-    close(cx, window);
     eprintln!("LAST_CONVERSATION_LATEST_VERIFIED");
+
+    press(cx, window, "secondary-shift-p");
+    let picker = app
+        .read_with(cx, |app, cx| {
+            assert!(app.show_global_search_modal, "the project picker must open");
+            assert_eq!(app.center_mode, CenterMode::Project);
+            assert_eq!(
+                app.global_search_modal.read(cx).directory_count(),
+                Some(2),
+                "only projects are listed outside Home"
+            );
+            app.global_search_modal.clone()
+        })
+        .expect("read project picker");
+    window
+        .update(cx, |_, window, cx| {
+            picker.update(cx, |modal, cx| {
+                modal.replace_text_in_range(None, "alpha", window, cx);
+            });
+        })
+        .expect("filter projects");
+    press(cx, window, "enter");
+    wait_for(cx, "picked project", WAIT, |cx| {
+        app.read_with(cx, |app, _| {
+            app.active_project_id.as_deref() == Some(&alpha)
+        })
+        .unwrap_or(false)
+    })
+    .await;
+    assert_viewing(cx, &app, &alpha, Some(&older));
+    close(cx, window);
+    eprintln!("LAST_CONVERSATION_PROJECT_PICKER_SHORTCUT_VERIFIED");
 
     let (window, app) = open_app(cx, runtime, base_url, Some(&older)).await;
     assert_viewing(cx, &app, &alpha, Some(&older));

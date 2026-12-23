@@ -261,6 +261,7 @@ actions!(
         FocusBots,
         FocusSearch,
         PickProject,
+        PickRecipient,
         OpenSettings,
         ToggleSidebar,
         ToggleTheme,
@@ -24271,6 +24272,14 @@ impl Render for DeskApp {
             .on_action(cx.listener(|this, _: &PickProject, _, cx| {
                 this.pick_project(ProjectPicker::Switch, cx);
             }))
+            .on_action(cx.listener(|this, _: &PickRecipient, _, cx| {
+                let picker = if this.center_mode == CenterMode::Home {
+                    ProjectPicker::Recipient
+                } else {
+                    ProjectPicker::Switch
+                };
+                this.pick_project(picker, cx);
+            }))
             .on_action(cx.listener(|this, _: &FocusSearch, _, _| {
                 if !this.show_global_search_modal {
                     let _ = this.backend.ui_tx.try_send(BackendMsg::OpenGlobalSearch);
@@ -24603,6 +24612,7 @@ pub fn build_app_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-6", FocusBots, None),
         KeyBinding::new("secondary-k", FocusSearch, None),
         KeyBinding::new("secondary-p", PickProject, None),
+        KeyBinding::new("secondary-shift-p", PickRecipient, None),
         KeyBinding::new("secondary-,", OpenSettings, None),
         KeyBinding::new("secondary-\\", ToggleSidebar, None),
         KeyBinding::new("secondary-shift-t", ToggleTheme, None),
@@ -29684,6 +29694,7 @@ mod tests {
         }
 
         assert!(!listed_keystrokes.contains(&normalize("secondary-3")));
+        assert!(listed_keystrokes.contains(&normalize("secondary-shift-p")));
         assert!(listed_keystrokes.contains(&normalize("secondary-,")));
         assert!(listed_keystrokes.contains(&normalize("secondary-k")));
     }

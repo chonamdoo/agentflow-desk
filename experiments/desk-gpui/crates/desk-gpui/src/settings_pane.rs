@@ -247,6 +247,13 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
         binding_keystroke: Some("secondary-p"),
     },
     ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Navigation,
+        label_ko: "대화할 프로젝트 고르기",
+        mods: ShortcutMods::PRIMARY_SHIFT,
+        key: "P",
+        binding_keystroke: Some("secondary-shift-p"),
+    },
+    ShortcutCheatsheetEntry {
         group: ShortcutGroup::General,
         label_ko: "새 작업 시작",
         mods: ShortcutMods::PRIMARY,
