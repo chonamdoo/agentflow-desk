@@ -7222,3 +7222,48 @@ async fn scoped_phone_bot_dashboards_open_and_change_only_for_allowed_bots() {
     assert_ne!(stored(), before, "an unlimited phone changes every bot");
     fx.stop().await;
 }
+
+#[tokio::test]
+async fn an_ambiguous_project_registration_stops_only_limited_phones_from_saving_settings() {
+    let (port, root, data_dir, state, server) = start_test_server("settings-ambiguous").await;
+    let db = state.db.as_ref().expect("db");
+    let alpha_dir = root.join("work-alpha");
+    let bravo_dir = root.join("work-bravo");
+    for (id, dir) in [("proj-alpha", &alpha_dir), ("proj-bravosecret", &bravo_dir)] {
+        fs::create_dir_all(dir).expect("mkdir project");
+        db.create_project(&json!({"id": id, "name": id, "path": dir.to_string_lossy()}))
+            .expect("create project");
+    }
+    let applied = af_desk_db::ProjectionWriter::for_data_dir(&data_dir)
+        .apply_snapshot_value(&json!({
+            "schema": "af-board/1",
+            "projects": [
+                {"id": "proj-alpha", "path": bravo_dir.to_string_lossy(), "board": {"runs": []}}
+            ]
+        }))
+        .expect("apply af projection");
+    assert!(applied.is_complete());
+    let stored = || -> Value {
+        let file = fs::read(data_dir.join("settings.json")).expect("read settings");
+        serde_json::from_slice::<Value>(&file).expect("parse settings")["tokenSaver"]["default"]
+            .take()
+    };
+    let change = |level: &str| json!({"tokenSaver": {"default": level}});
+
+    for (token, level) in [(TEST_TOKEN, "full"), (UNRESTRICTED_PHONE, "ultra")] {
+        let body = change(level);
+        let (status, _, raw) = send_json(port, token, "PATCH", "/api/settings", Some(&body)).await;
+        assert_eq!(status, StatusCode::OK, "{token}: {raw}");
+        assert_eq!(stored(), level, "{token}: {raw}");
+    }
+    for token in STANDARD_PHONES {
+        let body = change("off");
+        let (status, reply, raw) =
+            send_json(port, token, "PATCH", "/api/settings", Some(&body)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{token}: {raw}");
+        assert_eq!(reply["error"]["code"], "internal_error", "{token}: {raw}");
+        assert_eq!(stored(), "ultra", "{token}: {raw}");
+    }
+    server.abort();
+    let _ = fs::remove_dir_all(&root);
+}
