@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
@@ -359,5 +360,209 @@ async fn conversation_with_unfinished_work_is_not_deleted() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     server.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+async fn delete(port: u16, id: &str) -> (StatusCode, Value) {
+    http(port, Method::DELETE, &format!("/api/sessions/{id}"), None).await
+}
+
+fn change(root: &Path, sql: &str) {
+    database(root).execute_batch(sql).expect("change rows");
+}
+
+async fn refusal(port: u16, root: &Path, id: &str) -> Value {
+    let (status, body) = delete(port, id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{id}: {body}");
+    let kept = format!("SELECT COUNT(*) FROM sessions WHERE id = '{id}' AND deleted_at IS NULL");
+    assert_eq!(count(root, &kept), 1, "{id}");
+    body["error"]["code"].clone()
+}
+
+#[tokio::test]
+async fn conversation_with_open_server_work_is_not_deleted() {
+    let root = temp_root("server-work");
+    let server = start(&root).await;
+    for id in ["s-check", "s-resume", "s-pm", "s-task"] {
+        seed_conversation(&root, id);
+    }
+    change(
+        &root,
+        "UPDATE sessions SET role = 'pm', project_id = 'p-work' WHERE id = 's-pm';
+         INSERT INTO completion_check_chains
+             (id, project_id, session_id, origin_turn_id, state, commands_hash, estop_epoch,
+              origin_elevation_grant, origin_autonomy, created_at, updated_at)
+             VALUES ('chain-1', 'p-work', 's-check', 'turn-1', 'check_pending', 'h', 0, 'owner',
+                     'auto', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+         INSERT INTO session_limit_resumes
+             (session_id, failed_turn_id, resume_at, estop_epoch, provider, provenance)
+             VALUES ('s-resume', 'turn-1', '2099-01-01T00:00:00Z', 0, 'never-seen-provider',
+                     'user');
+         INSERT INTO pm_swarm_notes
+             (note_id, project_id, kind, body_json, plan_id, plan_sha, approved_at, consumed_at,
+              created_at, updated_at)
+             VALUES ('note-1', 'p-work', 'plan', '{}', 'plan-1', 'sha', '2026-12-01T00:00:00Z',
+                     '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+         INSERT INTO pm_swarm_slices
+             (slice_id, project_id, mode, state, provenance, declared_owned_paths_json, plan_id,
+              plan_sha, authorized_estop_epoch, request_id, pinned_provider, pinned_model,
+              executor, completion_kind, parent_session_id, session_id, stopped_at, stop_reason,
+              created_at, updated_at)
+             VALUES
+             ('task-1', 'p-work', 'single', 'approved', 'user', '[]', 'plan-1', 'sha', 999,
+              'plan-1:a', 'claude', 'm', 'desk_session', 'human_approval', 's-pm', NULL, NULL,
+              NULL, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+             ('task-2', 'p-work', 'single', 'approved', 'user', '[]', 'plan-1', 'sha', 999,
+              'plan-1:b', 'claude', 'm', 'desk_session', 'human_approval', 's-pm', 's-task',
+              '2026-12-01T00:00:00Z', 'user', '2026-12-01T00:00:00Z',
+              '2026-12-01T00:00:00Z');",
+    );
+
+    let port = server.port();
+    assert_eq!(
+        refusal(port, &root, "s-check").await,
+        "session_has_running_check"
+    );
+    assert_eq!(
+        refusal(port, &root, "s-resume").await,
+        "session_has_scheduled_resume"
+    );
+    assert_eq!(refusal(port, &root, "s-pm").await, "session_has_open_work");
+    assert_eq!(
+        refusal(port, &root, "s-task").await,
+        "session_has_open_work"
+    );
+
+    change(
+        &root,
+        "UPDATE completion_check_chains
+             SET state = 'reported', status = 'not_run', stopped_by = 'cancel';
+         UPDATE session_limit_resumes SET resume_at = NULL, reason = 'stopped';
+         UPDATE pm_swarm_slices SET stopped_at = '2026-12-01T00:00:00Z', stop_reason = 'user'
+             WHERE slice_id = 'task-1';
+         UPDATE pm_swarm_slices SET state = 'withdrawn' WHERE slice_id = 'task-2';",
+    );
+    for id in ["s-check", "s-resume", "s-pm", "s-task"] {
+        let (status, body) = delete(server.port(), id).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {body}");
+    }
+    assert_eq!(
+        count(&root, "SELECT COUNT(*) FROM session_limit_resumes"),
+        0
+    );
+    assert_eq!(
+        count(&root, "SELECT COUNT(*) FROM completion_check_chains"),
+        1
+    );
+    server.shutdown().await;
+
+    let db = DeskDb::open(
+        &root.join("data").join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open desk db");
+    assert!(db.list_pm_work_parents().expect("work parents").is_empty());
+    db.close().expect("close desk db");
+    let _ = fs::remove_dir_all(root);
+}
+
+fn git(folder: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("run git");
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+async fn input_tokens(port: u16) -> Value {
+    let (status, report) = http(
+        port,
+        Method::GET,
+        "/api/usage/report?from=2026-12-01&to=2026-12-31",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    report["totals"]["inputTokens"].clone()
+}
+
+#[tokio::test]
+async fn deletion_keeps_usage_totals_run_records_and_unsaved_work() {
+    let root = temp_root("kept");
+    let server = start(&root).await;
+    seed_conversation(&root, "s-work");
+
+    let folder = root.join("work");
+    fs::create_dir_all(folder.join(".agent-flow")).expect("work folder");
+    git(&folder, &["init", "-q"]);
+    fs::write(folder.join("done.txt"), "committed").expect("write");
+    git(&folder, &["add", "done.txt"]);
+    git(&folder, &["commit", "-q", "-m", "not pushed"]);
+    fs::write(folder.join("done.txt"), "changed").expect("write");
+    fs::write(folder.join("new.txt"), "untracked").expect("write");
+    fs::write(folder.join(".agent-flow").join("events.jsonl"), "{}\n").expect("ledger");
+    let unsaved = git(&folder, &["status", "--porcelain"]);
+
+    change(
+        &root,
+        &format!(
+            "UPDATE sessions SET project_id = 'p-work', cwd = '{folder}',
+                 worktree_path = '{folder}', worktree_origin = 'desk_created'
+                 WHERE id = 's-work';
+             UPDATE usage_ledger SET input_tokens = 321 WHERE session_id = 's-work';
+             INSERT INTO automation_runs
+                 (id, automation_id, status, triggered_by, started_by, purpose, work_key, scope,
+                  session_id, started_at)
+                 VALUES ('run-1', 'auto-1', 'success', 'schedule', 'user', 'p', 'k', 'write',
+                         's-work', '2026-12-01T00:00:00Z');",
+            folder = folder.display()
+        ),
+    );
+    assert_eq!(input_tokens(server.port()).await, 321);
+
+    let (status, body) = delete(server.port(), "s-work").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["worktree"]["removed"], false);
+    assert_eq!(body["worktree"]["reason"], "kept_on_delete");
+    assert_eq!(input_tokens(server.port()).await, 321);
+    assert_eq!(
+        count(
+            &root,
+            "SELECT COUNT(*) FROM automation_runs WHERE session_id = 's-work'"
+        ),
+        1
+    );
+    server.shutdown().await;
+
+    finish_purge(&root);
+    let db = DeskDb::open(
+        &root.join("data").join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open desk db");
+    assert!(
+        !db.begin_worktree_retirement_sweep("9999-01-01T00:00:00Z")
+            .expect("sweep")
+    );
+    db.close().expect("close desk db");
+    assert_eq!(git(&folder, &["status", "--porcelain"]), unsaved);
+    assert_eq!(git(&folder, &["rev-list", "--count", "HEAD"]).trim(), "1");
+    assert_eq!(
+        fs::read_to_string(folder.join(".agent-flow").join("events.jsonl")).expect("ledger"),
+        "{}\n"
+    );
     let _ = fs::remove_dir_all(root);
 }
