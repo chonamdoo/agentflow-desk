@@ -5734,3 +5734,6 @@ async fn attach_suppressed_by_estop_and_kill_switch() {
     fx.shutdown_server().await;
     let _ = fs::remove_dir_all(&root_marker);
 }
+
+#[path = "support/worker_autonomy_cap.rs"]
+mod worker_autonomy_cap;
