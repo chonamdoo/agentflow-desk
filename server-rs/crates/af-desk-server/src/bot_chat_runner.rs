@@ -10667,9 +10667,9 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         let eff = pool.effective_account_id("codex", None);
         assert_eq!(eff, Some("acc-codex-iso"));
         assert!(
-            pool.host_default_account_auth_generations
-                .get("acc-codex-iso")
-                .is_none()
+            !pool
+                .host_default_account_auth_generations
+                .contains_key("acc-codex-iso")
         );
         let mapped = pool.resolve_failed_auth_generation(eff, None, Some(0));
         assert_eq!(mapped, None);

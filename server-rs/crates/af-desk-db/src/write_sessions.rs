@@ -16,11 +16,14 @@ use crate::read::{
 };
 use crate::settings::{is_known_provider_id, normalize_provider_id};
 use crate::worktree_claims::{
-    CreatedWorktree, ensure_paths_not_retiring, ensure_session_worktree_available_on_conn,
-    record_worktree_identity_on_conn, worktree_was_replaced_on_conn,
+    CreatedWorktree, SessionWorktreeBinding, ensure_paths_not_retiring,
+    ensure_session_worktree_available_on_conn, record_worktree_identity_on_conn,
+    worktree_was_replaced_on_conn,
 };
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 use crate::write_usage::UsageInitiatorKind;
+
+type StaleWorktreeRow = (String, Option<String>, String, String, Option<String>);
 
 const MAX_RECORDED_PROVIDER_TURN_IDS: usize = 256;
 
@@ -2319,10 +2322,12 @@ fn create_session_on_conn_with_git_refs(
     ensure_paths_not_retiring(&[workspace, &cwd])?;
     let (worktree_origin, _recorded_fp) = record_worktree_identity_on_conn(
         tx,
-        &id,
-        project_id.as_deref(),
-        requested_worktree.as_deref(),
-        workspace,
+        &SessionWorktreeBinding {
+            session_id: &id,
+            project_id: project_id.as_deref(),
+            requested_worktree: requested_worktree.as_deref(),
+            path: workspace,
+        },
         forked_from.as_deref(),
         &now,
         created,
@@ -3017,7 +3022,7 @@ impl DeskDb {
             let mut last_updated: Option<String> = None;
             let mut last_id: Option<String> = None;
             while candidates.len() < PAGE_SIZE {
-                let page: Vec<(String, Option<String>, String, String, Option<String>)> = stmt
+                let page: Vec<StaleWorktreeRow> = stmt
                     .query_map(
                         params![cutoff_iso, last_updated.as_deref(), last_id.as_deref()],
                         |r| {
