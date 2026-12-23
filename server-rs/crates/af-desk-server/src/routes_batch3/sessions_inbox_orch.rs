@@ -3128,6 +3128,17 @@ pub async fn handle(
                 let current = db.get_session(&sid)?;
                 current.validate_wire_role()?;
                 let mut patch_body = body;
+                if crate::policy_shadow::raises_read_only_chat(
+                    &current,
+                    patch_body.get("autonomy").and_then(Value::as_str),
+                ) {
+                    return Err(DbError::Conflict {
+                        code: "session_read_only",
+                        message:
+                            "Review and side chats are read-only. Fork the chat to edit files."
+                                .to_string(),
+                    });
+                }
                 let enable_blackbox = patch_body.get("blackbox").and_then(Value::as_bool)
                     == Some(true)
                     || crate::policy_shadow::is_blackbox_start_meta(
