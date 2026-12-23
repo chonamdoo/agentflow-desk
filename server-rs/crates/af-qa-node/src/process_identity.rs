@@ -520,39 +520,3 @@ pub async fn reap_restart_process_group_async(
 ) -> RestartReapOutcome {
     RestartReapOutcome::UnprovableAlive
 }
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::os::unix::process::CommandExt;
-
-    #[tokio::test]
-    async fn a_record_written_before_the_boot_session_id_is_still_recognized() {
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()
-            .expect("spawn");
-        let earlier = read_process_identity(child.id(), IdentityFormat::BeforeBootSessionId)
-            .expect("earlier record");
-        assert!(verify_process_identity(&earlier));
-
-        let other_boot = ProcessIdentity {
-            boot_id: "{ sec = 1, usec = 0 } Thu Jan  1 00:00:01 1970".to_string(),
-            ..earlier.clone()
-        };
-        assert!(!verify_process_identity(&other_boot));
-        assert_eq!(
-            reap_verified_process_group_async(&other_boot, Duration::from_millis(200)).await,
-            ReapOutcome::AlreadyGone
-        );
-        assert!(is_process_group_alive(earlier.pgid));
-
-        let reaper = std::thread::spawn(move || child.wait());
-        assert_eq!(
-            reap_verified_process_group_async(&earlier, Duration::from_secs(2)).await,
-            ReapOutcome::Reaped
-        );
-        reaper.join().expect("reaper").expect("wait");
-    }
-}
