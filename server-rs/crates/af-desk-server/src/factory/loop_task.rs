@@ -6887,6 +6887,205 @@ mod tests {
         assert_eq!(h.supervisor.active_project_task_count(), 0);
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HeldCall {
+        ItemLookup,
+        WorkerNoticeRaised,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PassDriver {
+        DirectTick,
+        ProjectTask,
+    }
+
+    async fn switch_factory_off(
+        supervisor: Arc<FactorySupervisor>,
+        project_id: String,
+    ) -> Result<(), String> {
+        supervisor.stop_project_task(&project_id);
+        supervisor.close_worker_notices(&project_id).await
+    }
+
+    struct GatedInbox {
+        inner: Arc<FakeInbox>,
+        hold: HeldCall,
+        armed: AtomicBool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl GatedInbox {
+        async fn pause_at(&self, call: HeldCall) {
+            if self.hold == call && self.armed.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+        }
+    }
+
+    impl InboxPort for GatedInbox {
+        fn raise<'a>(&'a self, notice: InboxNotice) -> PortFuture<'a, Result<(), PortError>> {
+            Box::pin(async move {
+                let worker_notice = notice.kind == InboxKind::WorkerNotice;
+                let raised = self.inner.raise(notice).await;
+                if worker_notice {
+                    self.pause_at(HeldCall::WorkerNoticeRaised).await;
+                }
+                raised
+            })
+        }
+
+        fn resolve<'a>(
+            &'a self,
+            project_id: &'a str,
+            item_id: &'a str,
+        ) -> PortFuture<'a, Result<(), PortError>> {
+            self.inner.resolve(project_id, item_id)
+        }
+
+        fn open_kind<'a>(
+            &'a self,
+            project_id: &'a str,
+            item_id: &'a str,
+        ) -> PortFuture<'a, Result<Option<InboxKind>, PortError>> {
+            Box::pin(async move {
+                self.pause_at(HeldCall::ItemLookup).await;
+                self.inner.open_kind(project_id, item_id).await
+            })
+        }
+    }
+
+    async fn switch_to_manual_while_the_pass_is_held(
+        label: &str,
+        hold: HeldCall,
+        driver: PassDriver,
+    ) {
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            label,
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        h.db.update_project(
+            &h.project_id,
+            &json!({ "defaultProvider": "provider-from-the-future" }),
+        )
+        .expect("set an unregistered default provider");
+        h.gh.upsert_issue(
+            &h.repo_ref,
+            sample_issue(761, "maintainer", "Held pass", base_ts + 1),
+        );
+        let gated = Arc::new(GatedInbox {
+            inner: Arc::new(FakeInbox::new()),
+            hold,
+            armed: AtomicBool::new(true),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let supervisor = FactorySupervisor::new(
+            Arc::clone(&h.db),
+            h.data_dir.clone(),
+            h.host_state.mode_handle(),
+            Arc::clone(&h.realtime),
+            FactoryPorts {
+                github: h.gh.clone(),
+                af: h.af.clone(),
+                clock: h.clock.clone(),
+                inbox: gated.clone(),
+            },
+            FactoryLoopConfig {
+                pass_interval: Duration::from_secs(60),
+                intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+                viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
+                spawn_background_tasks: driver == PassDriver::ProjectTask,
+            },
+            shutdown_rx,
+        );
+
+        let pass = match driver {
+            PassDriver::DirectTick => {
+                let ticking = Arc::clone(&supervisor);
+                let ticked_project = h.project_id.clone();
+                Some(tokio::spawn(async move {
+                    ticking.run_pass(&ticked_project, PassTrigger::Tick).await
+                }))
+            }
+            PassDriver::ProjectTask => {
+                supervisor.request_tick(&h.project_id).await;
+                None
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), gated.entered.notified())
+            .await
+            .expect("the pass reaches the held inbox call");
+
+        h.db.set_project_factory_mode_at(&h.project_id, "manual", None, base_ts + 20)
+            .expect("set manual");
+        let mut close = tokio::spawn(switch_factory_off(
+            Arc::clone(&supervisor),
+            h.project_id.clone(),
+        ));
+        let closed_early = tokio::time::timeout(Duration::from_millis(500), &mut close).await;
+        gated.release.notify_one();
+        match closed_early {
+            Ok(joined) => joined.expect("close task").expect("close notices"),
+            Err(_) => close.await.expect("close task").expect("close notices"),
+        }
+        if let Some(pass) = pass {
+            pass.await.expect("pass task").expect("pass");
+        }
+
+        let open = gated.inner.open_notices();
+        assert!(
+            open.iter()
+                .all(|notice| notice.kind != InboxKind::WorkerNotice),
+            "{open:?}"
+        );
+        let row =
+            h.db.get_factory_loop_row(&h.project_id)
+                .expect("read loop")
+                .expect("persisted loop");
+        assert_eq!(
+            row.loop_data["workerRefusal"],
+            Value::Null,
+            "{}",
+            row.loop_data
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_switch_during_a_notice_raise_leaves_no_worker_notice_open() {
+        switch_to_manual_while_the_pass_is_held(
+            "manual-mid-raise",
+            HeldCall::WorkerNoticeRaised,
+            PassDriver::DirectTick,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn manual_switch_before_the_notice_step_raises_no_worker_notice() {
+        switch_to_manual_while_the_pass_is_held(
+            "manual-before-raise",
+            HeldCall::ItemLookup,
+            PassDriver::DirectTick,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn manual_switch_does_not_cut_the_project_task_between_raise_and_record() {
+        switch_to_manual_while_the_pass_is_held(
+            "manual-task-cut",
+            HeldCall::WorkerNoticeRaised,
+            PassDriver::ProjectTask,
+        )
+        .await;
+    }
+
     #[test]
     fn is_active_tracked_item_excludes_ignored_and_terminal_stages() {
         let item_for = |data: StageData| ItemState {
