@@ -61,12 +61,15 @@ import com.agentflow.mobile.personal.CalendarBusyReadResult
 import com.agentflow.mobile.personal.DeviceCalendarBusyProvider
 import com.agentflow.mobile.personal.DeviceSelectedContactReader
 import com.agentflow.mobile.personal.SelectedContactReadResult
+import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
+import com.agentflow.mobile.ui.screens.EvidenceListScreen
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.RegisteredHostsCard
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
+import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
@@ -193,7 +196,7 @@ class AndroidWiringServerTest {
         startDesk()
     }
 
-    private fun startDesk(): LiveDesk {
+    private fun startDesk(withStatefulAf: Boolean = false): LiveDesk {
         val bin = File(requireNotNull(System.getenv("AF_DESK_SERVER_BIN")) { "Missing required env var: AF_DESK_SERVER_BIN" })
         require(bin.canExecute()) { "Executable af-desk-server not found at $bin" }
         val root = Files.createTempDirectory("af-2559-android-server-").toFile()
@@ -216,6 +219,7 @@ class AndroidWiringServerTest {
             )
             setExecutable(true)
         }
+        val af = if (withStatefulAf) installStatefulAf(root) else null
         val process = ProcessBuilder(
             bin.absolutePath,
             "--host", "127.0.0.1",
@@ -236,11 +240,39 @@ class AndroidWiringServerTest {
                 "AFDESK_TEST" to "1",
                 "AFDESK_ISOLATED_BIN_DIR" to File(root, "bin").absolutePath,
             )
+            af?.let { environment()["AF_BIN"] = it.absolutePath }
         }.start()
         val ready = process.inputStream.bufferedReader().readLine()
             ?: error("af-desk-server exited early: ${File(root, "server.stderr.log").readText()}")
         return LiveDesk(root, process, json.parseToJsonElement(ready).jsonObject.text("url")).also { desks += it }
     }
+
+    private fun installStatefulAf(root: File): File {
+        val fixture = File(migrationsDir().parentFile, "../af-desk-server/tests/fixtures/fake_af_stateful.sh").canonicalFile
+        val af = File(root, "bin/af")
+        fixture.copyTo(af)
+        af.setExecutable(true)
+        File(root, "bin/fake-af-state").mkdirs()
+        File(root, "bin/fake-af-state/state_root").writeText(File(root, "state").absolutePath)
+        return af
+    }
+
+    private fun startRunWithoutPermissionMode() {
+        val started = ProcessBuilder(
+            File(root, "bin/af").absolutePath,
+            "start", "--origin", "card:stopped", "--host", "0190a1b2-c3d4-7e5f-8a9b-00000000f00d", "task",
+        ).redirectErrorStream(true).start()
+        val output = started.inputStream.bufferedReader().readText()
+        check(started.waitFor() == 0) { output }
+    }
+
+    private fun status(method: String, path: String, body: String, token: String): Int =
+        admin.newCall(
+            Request.Builder().url(baseUrl.trimEnd('/') + path)
+                .method(method, body.toRequestBody("application/json".toMediaType()))
+                .header("Authorization", "Bearer $token")
+                .build(),
+        ).execute().use { it.code }
 
     @After
     fun stopServer() {
@@ -612,4 +644,60 @@ private object NoCalendar : DeviceCalendarBusyProvider {
 private object NoContacts : DeviceSelectedContactReader {
     override fun readSelectedContact(contactUri: Uri?, allowedFields: List<PersonalContactField>): SelectedContactReadResult =
         SelectedContactReadResult.Unavailable(DevicePermissionStatus.DENIED)
+
+    @Test
+    fun theReasonARealServerGivesForAStoppedTaskIsOnTheTaskRowAndDetail() {
+        stopServer()
+        desks.clear()
+        startDesk(withStatefulAf = true)
+        val owner = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val readonlyToken = pairedToken(MobileScope.MOBILE_READONLY)
+        val readonly = Device(readonlyToken, MobileScope.MOBILE_READONLY.wire)
+        fun load(device: Device): DeskSnapshot = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
+
+        var snapshot by mutableStateOf(load(owner))
+        assertTrue(snapshot.evidence.isEmpty())
+        startRunWithoutPermissionMode()
+        await {
+            Thread.sleep(500)
+            snapshot = load(owner)
+            snapshot.evidence.any { it.stopReason != null }
+        }
+        val target = snapshot.evidence.single()
+        val reason = target.stopReason!!
+        assertEquals("비대화형 권한 방식이 없어 대화형 세션이 필요합니다.", reason.summary)
+        assertEquals(reason, load(readonly).evidence.single().stopReason)
+        assertEquals(
+            403,
+            status("POST", "/api/af/attach/retry", """{"project":"${target.projectId}","card":"card:stopped"}""", readonlyToken),
+        )
+        assertEquals(reason, load(owner).evidence.single().stopReason)
+
+        var openedRun by mutableStateOf<String?>(null)
+        compose.setContent {
+            AgentFlowTheme {
+                val opened = openedRun
+                if (opened == null) {
+                    EvidenceListScreen(title = "변경", targets = snapshot.evidence, connected = true, onOpen = { openedRun = it.runId })
+                } else {
+                    EvidenceDetailScreen(
+                        target = snapshot.evidence.firstOrNull { it.runId == opened },
+                        unlocked = false,
+                        state = EvidenceViewModel.State(),
+                        onUnlock = {},
+                        onSetMode = {},
+                        onAct = {},
+                        onLoadImage = {},
+                        onRetry = {},
+                        onBack = {},
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText("멈춘 까닭: ${reason.summary}").assertIsDisplayed()
+        compose.onNodeWithText(target.title).performClick()
+        await { openedRun == target.runId }
+        compose.onNodeWithText("멈춘 까닭: ${reason.summary}").assertIsDisplayed()
+        compose.onNodeWithText("다음에 할 일: ${reason.nextStep}").assertIsDisplayed()
+    }
 }
