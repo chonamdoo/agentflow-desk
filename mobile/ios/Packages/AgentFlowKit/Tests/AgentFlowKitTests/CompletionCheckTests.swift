@@ -225,6 +225,75 @@ final class CompletionCheckTests: XCTestCase {
         XCTAssertEqual(reopened.automaticReturns, state.automaticReturns)
     }
 
+    private func liveEvents(origin: String, afterTurnEnds: Bool = false) -> [DeskSessionEvent] {
+        let ended = """
+        {"seq":7,"type":"agent.turn.completed","payload":{"type":"turn.completed","sessionId":"s-1","turnId":"t-1"}},
+        """
+        let frame = """
+        {"type":"events","events":[\(afterTurnEnds ? ended : "")
+         {"seq":8,"type":"agent.item.completed","payload":{"type":"item.completed","sessionId":"s-1","threadId":"th-1",
+          "turnId":"t-2","item":{"id":"u-2","kind":"user_message","status":"completed","clientMessageId":"dedup",
+          "input":{"text":"자동으로 보낸 실패 로그","attachments":[],"origin":\(origin)}}}},
+         {"seq":9,"type":"session.updated","payload":{"session":{"id":"s-1","status":"running"}}}]}
+        """
+        return DeskRealtimeFrameParser.parseSessionEvents(from: Data(frame.utf8), sessionId: "s-1")
+    }
+
+    func testAnAutomaticMessageThatArrivesLiveIsOneThinLineAndNeverABubble() throws {
+        let live = liveEvents(origin: #""completion_check""#)
+        XCTAssertEqual(live, [.resync(sessionId: "s-1")])
+        XCTAssertEqual(
+            liveEvents(origin: #""completion_check""#, afterTurnEnds: true),
+            [.terminal(sessionId: "s-1", turnId: "t-1")]
+        )
+
+        let before = try detail([
+            row(1, "t-1", userMessage("u-1", "고쳐 줘")),
+            row(2, "t-1", answer("a-1", "고쳤어요")),
+            row(3, "t-1", check("check_running", returned: 0, autoTurnIds: "[]"))
+        ])
+        let after = try conversation(check("retry_running"))
+        for signal in [ProjectSessionIntent.realtimeResync, .realtimeTerminal(turnId: "t-1")] {
+            let reducer = ProjectSessionReducer()
+            var state = reducer.reduce(
+                state: ProjectSessionState(),
+                intent: .open(sessionId: "s-1", projectName: "프로젝트", cachedSession: nil)
+            ).state
+            state = reducer.reduce(state: state, intent: .loaded(before, generation: state.loadGeneration)).state
+
+            let asked = reducer.reduce(state: state, intent: signal)
+            XCTAssertEqual(asked.effects, [.fetchSession(sessionId: "s-1", generation: asked.state.loadGeneration)])
+            XCTAssertEqual(asked.state.messages.map(\.id), ["u-1", "a-1"])
+            XCTAssertTrue(asked.state.automaticReturns.isEmpty)
+            state = asked.state
+
+            for _ in 1...2 {
+                state = reducer.reduce(state: state, intent: .loaded(after, generation: state.loadGeneration)).state
+                XCTAssertEqual(state.messages.map(\.id), ["u-1", "a-1", "a-2"])
+                XCTAssertEqual(state.automaticReturns, [AutomaticReturn(id: "u-2", number: 1, afterMessageId: "a-1")])
+                XCTAssertEqual(state.automaticReturns.map(\.words), ["검사 결과를 봇에게 저절로 돌려줬어요 · 1번째"])
+                state = reducer.reduce(state: state, intent: .realtimeResync).state
+            }
+        }
+    }
+
+    func testAnUnknownOriginBreaksNothingAndKeepsTheMessage() throws {
+        for origin in [#""a_new_origin""#, #""""#, "null", "7", "true", "{}", "[]"] {
+            XCTAssertEqual(liveEvents(origin: origin), [.resync(sessionId: "s-1")], origin)
+            let message = """
+            {"id":"u-2","kind":"user_message","status":"completed",
+             "input":{"text":"이어서 해 줘","attachments":[],"origin":\(origin)}}
+            """
+            let loaded = try detail([row(1, "t-2", message), row(2, "t-2", answer("a-2", "했어요"))])
+            XCTAssertEqual(loaded.messages.map(\.id), ["u-2", "a-2"], origin)
+            XCTAssertTrue(loaded.automaticReturns.isEmpty, origin)
+
+            let automatic = try detail([row(1, "t-2", message)], turns: [turn("t-2", "completion_check")])
+            XCTAssertTrue(automatic.messages.isEmpty, origin)
+            XCTAssertEqual(automatic.automaticReturns.map(\.id), ["u-2"], origin)
+        }
+    }
+
     func testResultsKeepTheirPlaceAndAClosedFeatureShowsNone() {
         let checks = [
             CompletionCheck(id: "cc_0"),
