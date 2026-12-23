@@ -105,6 +105,7 @@ public struct ProjectSessionView: View {
                             KindTag(model)
                         }
                     }
+                    SessionFileRestoreAction(connection: connectionStore, sessionID: sessionId)
                 }
 
                 if workItemsRepository != nil {
@@ -241,6 +242,7 @@ public struct ProjectSessionView: View {
         }
         .scrollDismissesKeyboard(.immediately)
         .screenBackground(palette)
+        .fileRestoreToast(connection: connectionStore, sessionID: sessionId)
         .navigationTitle(resolvedTitle)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
