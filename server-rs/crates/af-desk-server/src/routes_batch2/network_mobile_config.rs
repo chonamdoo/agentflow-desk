@@ -1199,7 +1199,7 @@ async fn handle_agent_config(
                     .map(String::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(SupportedProvider::Claude.id());
+                    .unwrap_or(SHARED_MCP_PROVIDER);
                 let scope_param = q
                     .get("scope")
                     .map(String::as_str)
@@ -2104,6 +2104,7 @@ fn pretty_json_with_newline(val: &Value) -> String {
 }
 
 static AGENT_CONFIG_MCP_LOCK: Mutex<()> = Mutex::new(());
+const SHARED_MCP_PROVIDER: &str = SupportedProvider::Claude.id();
 const STORED_MCP_FILE_NAME: &str = "agent-config-mcp.json";
 
 fn validate_mcp_provider(raw: &str) -> Result<&'static str, String> {
@@ -2182,17 +2183,16 @@ fn read_all_stored_mcp_entries(doc: &Value) -> Vec<Value> {
     if let Some(servers_map) = doc.get("servers").and_then(Value::as_object) {
         let mut names: Vec<&String> = servers_map.keys().collect();
         names.sort();
-        let default_provider = SupportedProvider::Claude.id();
         for name in names {
             let Some(spec) = servers_map.get(name).filter(|v| v.is_object()) else {
                 continue;
             };
-            let key = mcp_entry_identity(default_provider, "user", None, name);
+            let key = mcp_entry_identity(SHARED_MCP_PROVIDER, "user", None, name);
             if !seen.insert(key) {
                 continue;
             }
             entries.push(json!({
-                "provider": default_provider,
+                "provider": SHARED_MCP_PROVIDER,
                 "scope": "user",
                 "name": name,
                 "spec": spec,
