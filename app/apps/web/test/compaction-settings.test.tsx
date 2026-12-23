@@ -10,6 +10,8 @@ import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { COMPACTION_SETTINGS_ANCHOR } from "@/lib/compact-session";
+import { enSettings } from "@/lib/i18n/messages/en-settings";
+import { koSettings } from "@/lib/i18n/messages/ko-settings";
 import { startRealtime } from "@/lib/realtime";
 import { createAppRouter } from "@/router";
 import { useLocaleStore } from "@/stores/locale";
@@ -121,6 +123,16 @@ describe("idle compaction settings", () => {
   });
 });
 
+describe("idle compaction wording", () => {
+  it("names the cache condition and no provider", () => {
+    for (const messages of [koSettings, enSettings]) {
+      const help = messages["settings.compaction.idleHelp"];
+      expect(help).toMatch(/캐시|cache/);
+      expect(help).not.toMatch(/claude|codex|gemini/i);
+    }
+  });
+});
+
 describe("compaction in the usage window", () => {
   const session = makeSession({
     id: "s-compaction-window",
@@ -133,7 +145,10 @@ describe("compaction in the usage window", () => {
     workKey: "issue:2697",
   });
 
-  function usage(idle?: { wouldTrigger: boolean | null; blockedReason: string | null }) {
+  function usage(
+    idle?: { wouldTrigger: boolean | null; blockedReason: string | null } | null,
+    costStatus: "estimated" | "no_data" = "estimated",
+  ) {
     return SessionUsage.parse({
       sessionId: session.id,
       totals: {
@@ -145,7 +160,7 @@ describe("compaction in the usage window", () => {
         totalTokens: 101_000,
         costUsd: 0.4,
         resolvedCostUsd: 0.4,
-        costStatus: "estimated",
+        costStatus,
         usageStatus: "observed",
         estimatedCostUsd: 0.4,
         unpricedTurns: 0,
@@ -172,6 +187,7 @@ describe("compaction in the usage window", () => {
           autoCompactCount: 0,
           manualCompactCount: 0,
           totalCompactCount: 0,
+          ...(idle === null && { idle }),
           ...(idle && {
             idle: {
               owner: "user",
@@ -223,5 +239,32 @@ describe("compaction in the usage window", () => {
     expect((await screen.findByTestId("context-compaction-idle")).textContent).toBe(
       "Compact idle conversations early · from 50% · 2 times",
     );
+  });
+
+  it("keeps the usage window when the server sends an empty idle policy", async () => {
+    vi.spyOn(mockUsageApi, "session").mockResolvedValue(usage(null));
+    renderWithClient(<ContextWindow session={session} />, createMockClient(), { withRouter: true });
+
+    expect(await screen.findByTestId("session-compaction-controls")).toBeTruthy();
+    expect(screen.queryByTestId("context-compaction-idle")).toBeNull();
+  });
+
+  it("gives an unseen local provider the same settings, without the button it cannot run", async () => {
+    const unseen = makeSession({ ...session, provider: "unseen-local-llm", model: "local-model" });
+    vi.spyOn(mockUsageApi, "session").mockResolvedValue(
+      usage({ wouldTrigger: true, blockedReason: null }, "no_data"),
+    );
+    const client = createMockClient();
+    const { providers } = (await client.getSnapshot()).runner;
+    expect(providers.some((p) => p.id === unseen.provider)).toBe(false);
+    renderWithClient(<ContextWindow session={unseen} />, client, { withRouter: true });
+
+    expect(await screen.findByTestId("session-compaction-controls")).toBeTruthy();
+    expect(screen.getByTestId("context-compaction-policy").textContent).toContain("80%");
+    expect(screen.getByTestId("context-compaction-idle").textContent).toContain("from 50%");
+    expect(screen.getByTestId("open-compaction-settings").getAttribute("href")).toBe(
+      `/settings/general#${COMPACTION_SETTINGS_ANCHOR}`,
+    );
+    expect(screen.queryByTestId("compact-now")).toBeNull();
   });
 });

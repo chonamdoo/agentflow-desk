@@ -1,6 +1,6 @@
 import type { Role, UiLanguage } from "@codeden/contracts";
 import { AlertTriangle, CheckCircle2, CircleMinus } from "lucide-react";
-import { type CSSProperties, type ReactNode, useState } from "react";
+import type { CSSProperties } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { NumberField } from "@/components/common/number-field";
 import { PickerFooterChoice } from "@/components/composer/model-picker/footer";
@@ -12,7 +12,6 @@ import { AUTONOMY } from "@/components/thread/autonomy";
 import { Button, Input } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
 import { isCapabilityAvailable } from "@/lib/capabilities";
-import { COMPACTION_SETTINGS_ANCHOR } from "@/lib/compact-session";
 import { useGlobalStopSetting } from "@/lib/factory";
 import { useI18n } from "@/lib/i18n";
 import {
@@ -24,6 +23,7 @@ import {
 import { cn } from "@/lib/utils";
 import { type ThemePreference, useThemeStore } from "@/stores/theme";
 import { AgentEnvironmentSettings } from "./agent-environment";
+import { CompactionSettings } from "./compaction-settings";
 import { CustomModelSettings } from "./custom-models";
 import { GeneralFeatureControls, ProviderFeatureControls } from "./feature-controls";
 import { HttpEndpointHostsSettings, ProviderSecretKeysSettings } from "./http-endpoint-settings";
@@ -57,146 +57,6 @@ function GlobalStopSettingRow() {
         size="xs"
       />
     </SettingRow>
-  );
-}
-
-function parsePercent(raw: string, min: number, max: number): number | null {
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) return null;
-  const value = Number(trimmed);
-  if (!Number.isSafeInteger(value) || value < min || value > max) return null;
-  return value;
-}
-
-function PercentSetting({
-  value,
-  min,
-  max,
-  label,
-  testId,
-  onApply,
-  children,
-}: {
-  value: number;
-  min: number;
-  max: number;
-  label: string;
-  testId: string;
-  onApply: (percent: number) => void;
-  children?: ReactNode;
-}) {
-  const { t } = useI18n();
-  const base = String(value);
-  const [draftState, setDraftState] = useState({ base, value: base });
-  const draft = draftState.base === base ? draftState.value : base;
-  const parsed = parsePercent(draft, min, max);
-  return (
-    <div className="flex flex-wrap items-center gap-(--s1_5u)">
-      <Input
-        type="number"
-        min={min}
-        max={max}
-        step={1}
-        aria-label={label}
-        title={label}
-        data-testid={`${testId}-input`}
-        value={draft}
-        onChange={(e) => setDraftState({ base, value: e.target.value })}
-        className="h-8 w-16 px-(--s2u) py-0 text-xs tabular-nums md:text-xs"
-      />
-      <Button
-        type="button"
-        size="sm"
-        variant="outline"
-        data-testid={`${testId}-apply`}
-        disabled={parsed === null}
-        onClick={() => {
-          if (parsed !== null) onApply(parsed);
-        }}
-      >
-        {t("settings.compaction.apply")}
-      </Button>
-      {children}
-    </div>
-  );
-}
-
-function CompactionSettings() {
-  const { settings, update } = useSettings();
-  const { t } = useI18n();
-  const { autoCompactThresholdPercent, idleCompactEnabled, idleCompactMinUsedPercent } =
-    settings.compaction;
-  return (
-    <div id={COMPACTION_SETTINGS_ANCHOR}>
-      <SettingsSection
-        title={t("settings.compaction.title")}
-        description={t("settings.compaction.desc")}
-        testId="settings-compaction"
-      >
-        <div data-testid="global-compaction-setting">
-          <SettingRow
-            label={t("settings.compaction.threshold")}
-            help={
-              autoCompactThresholdPercent !== null
-                ? t("settings.compaction.thresholdHelp", { percent: autoCompactThresholdPercent })
-                : t("settings.compaction.thresholdDelegated")
-            }
-          >
-            <PercentSetting
-              value={autoCompactThresholdPercent ?? 50}
-              min={1}
-              max={100}
-              label={t("settings.compaction.thresholdInput")}
-              testId="global-compaction"
-              onApply={(percent) =>
-                update({ compaction: { autoCompactThresholdPercent: percent } })
-              }
-            >
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                data-testid="global-compaction-clear"
-                disabled={autoCompactThresholdPercent === null}
-                onClick={() => update({ compaction: { autoCompactThresholdPercent: null } })}
-              >
-                {t("settings.compaction.reset")}
-              </Button>
-            </PercentSetting>
-          </SettingRow>
-        </div>
-        {typeof idleCompactEnabled === "boolean" && (
-          <div data-testid="idle-compaction-setting">
-            <SettingRow
-              label={t("settings.compaction.idle")}
-              help={t("settings.compaction.idleHelp")}
-            >
-              <Switch
-                aria-label={t("settings.compaction.idle")}
-                data-testid="idle-compaction-switch"
-                checked={idleCompactEnabled}
-                onCheckedChange={(on) => update({ compaction: { idleCompactEnabled: on } })}
-              />
-            </SettingRow>
-          </div>
-        )}
-        {idleCompactEnabled === true && (
-          <SettingRow
-            label={t("settings.compaction.idleMin")}
-            help={t("settings.compaction.idleMinHelp")}
-          >
-            <PercentSetting
-              value={idleCompactMinUsedPercent ?? 50}
-              min={40}
-              max={90}
-              label={t("settings.compaction.idleMinInput")}
-              testId="idle-compaction-min"
-              onApply={(percent) => update({ compaction: { idleCompactMinUsedPercent: percent } })}
-            />
-          </SettingRow>
-        )}
-      </SettingsSection>
-    </div>
   );
 }
 

@@ -149,7 +149,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.compaction.reset": "해제",
   "settings.compaction.idle": "쉬는 대화 미리 압축",
   "settings.compaction.idleHelp":
-    "1시간 넘게 쉰 긴 대화에 다시 말하면 전체 대신 요약과 최근 대화만 보내요. AI가 읽어 둔 파일은 다시 읽어야 할 수 있어요. 지금은 Claude 대화에만 적용돼요.",
+    "1시간 넘게 쉰 긴 대화에 다시 말하면 전체 대신 요약과 최근 대화만 보내요. AI가 읽어 둔 파일은 다시 읽어야 할 수 있어요. 1시간 동안 유지되는 캐시를 쓴 기록이 있는 대화에만 적용돼요.",
   "settings.compaction.idleMin": "압축할 대화",
   "settings.compaction.idleMinHelp": "이보다 적게 찬 대화는 그대로 둬요.",
   "settings.compaction.idleMinInput": "압축할 대화의 최소 사용량(40~90%)",

@@ -148,7 +148,7 @@ export const enSettings = {
   "settings.compaction.reset": "Reset",
   "settings.compaction.idle": "Compact idle conversations early",
   "settings.compaction.idleHelp":
-    "When you return to a long conversation after more than an hour, only a summary and the recent messages are sent instead of everything. The AI may need to read files again. Currently applies only to Claude conversations.",
+    "When you return to a long conversation after more than an hour, only a summary and the recent messages are sent instead of everything. The AI may need to read files again. Applies only to conversations that recorded a one-hour prompt cache.",
   "settings.compaction.idleMin": "Conversations to compact",
   "settings.compaction.idleMinHelp": "Conversations less full than this stay as they are.",
   "settings.compaction.idleMinInput": "Minimum usage of conversations to compact (40–90%)",

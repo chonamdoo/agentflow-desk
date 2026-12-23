@@ -324,7 +324,7 @@ export const SessionCompactionPolicy = z.object({
   deskCompactCount: z.int().nonnegative().optional(),
   providerCompactCount: z.int().nonnegative().optional(),
   countStatus: CompactionCountStatus.nullable().optional(),
-  idle: SessionIdleCompaction.optional(),
+  idle: SessionIdleCompaction.nullable().optional(),
 });
 export type SessionCompactionPolicy = z.infer<typeof SessionCompactionPolicy>;
 
