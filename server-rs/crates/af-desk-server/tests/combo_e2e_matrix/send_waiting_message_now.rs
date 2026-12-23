@@ -1,10 +1,9 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 use af_desk_db::DeskDb;
 use af_desk_db::write_sessions::TurnOrigin;
-use af_desk_server::policy_shadow::{
-    TurnProvenance, get_last_turn_provenance_db, park_queued_turn_provenance_db,
-};
+use af_desk_server::policy_shadow::{TurnProvenance, park_queued_turn_provenance_db};
 use af_desk_server::providers::SupportedProvider;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -12,6 +11,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+use crate::common::fake_provider::write_executable;
 use crate::common::sandbox_env::{SANDBOX_TOKEN, SandboxHarness};
 use crate::common::waiting_messages::{
     answer, answers_when_idle, calls, install, send, snapshot, start_held,
@@ -152,74 +152,96 @@ async fn every_provider_sends_the_chosen_message_now_and_the_rest_in_order() {
     }
 }
 
-#[tokio::test]
-async fn a_message_left_in_a_resting_session_can_be_sent_alone() {
-    let harness = SandboxHarness::start("resting-now").await;
-    install(&harness, SupportedProvider::ALL[0]);
-    let (status, created) = harness
-        .request(
-            Method::POST,
-            "/api/sessions",
-            Some(json!({
-                "provider": SupportedProvider::ALL[0].id(),
-                "cwd": harness.repo_dir.display().to_string(),
-            })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    let sid = created["sessionId"].as_str().expect("sid").to_string();
-    let db = open_db(&harness);
-    let add = |text: &str| {
-        db.append_session_turn_message(
-            &sid,
-            "messages",
-            &json!({ "text": text }),
-            TurnOrigin::Owner,
-        )
-        .expect("append")
-    };
-    let first = add("one");
-    let left = add("two");
-    db.complete_session_turn(
-        &sid,
-        first["threadId"].as_str().expect("thread"),
-        first["turnId"].as_str().expect("turn"),
-        "done",
-        None,
-        None,
-    )
-    .expect("complete");
-    let phone_sent = TurnProvenance::for_actor("mobile:standard");
-    park_queued_turn_provenance_db(
-        &db,
-        &sid,
-        left["turnId"].as_str().expect("turn"),
-        phone_sent,
-    )
-    .expect("park");
-
-    let path = waiting_path(&harness, &sid, "two").await;
-    let (status, sent) = harness
-        .request(Method::POST, &format!("{path}/send-now"), Some(json!({})))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{sent}");
-    assert_eq!(
-        answers_when_idle(&harness, &sid).await,
-        [
-            answer("one", "completed", "done"),
-            answer("two", "completed", "reply-1"),
-        ]
+fn install_recording(harness: &SandboxHarness, provider: SupportedProvider) -> PathBuf {
+    install(harness, provider);
+    let binary = harness.bin_dir.join(provider.descriptor().binary_name);
+    let recorded = harness.root.join("arguments");
+    let script = std::fs::read_to_string(&binary).expect("fake CLI");
+    let recording = format!(
+        "set -eu\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+        recorded.display()
     );
-    assert_eq!(get_last_turn_provenance_db(&db, &sid), Some(phone_sent));
-    harness.shutdown().await;
+    assert!(script.contains("set -eu\n"));
+    write_executable(&binary, &script.replacen("set -eu\n", &recording, 1));
+    recorded
+}
+
+#[tokio::test]
+async fn a_message_left_in_a_resting_session_is_sent_alone_with_its_senders_rights() {
+    for (sender, full_access) in [("mobile:standard", false), ("desktop_owner:local", true)] {
+        let harness = SandboxHarness::start(&format!("resting-now-{full_access}")).await;
+        let recorded = install_recording(&harness, SupportedProvider::ALL[0]);
+        let (status, created) = harness
+            .request(
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "provider": SupportedProvider::ALL[0].id(),
+                    "autonomy": "full",
+                    "cwd": harness.repo_dir.display().to_string(),
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let sid = created["sessionId"].as_str().expect("sid").to_string();
+        let db = open_db(&harness);
+        let add = |text: &str| {
+            db.append_session_turn_message(
+                &sid,
+                "messages",
+                &json!({ "text": text }),
+                TurnOrigin::Owner,
+            )
+            .expect("append")
+        };
+        let first = add("one");
+        let left = add("two");
+        db.complete_session_turn(
+            &sid,
+            first["threadId"].as_str().expect("thread"),
+            first["turnId"].as_str().expect("turn"),
+            "done",
+            None,
+            None,
+        )
+        .expect("complete");
+        park_queued_turn_provenance_db(
+            &db,
+            &sid,
+            left["turnId"].as_str().expect("turn"),
+            TurnProvenance::for_actor(sender),
+        )
+        .expect("park");
+
+        let path = waiting_path(&harness, &sid, "two").await;
+        let (status, sent) = harness
+            .request(Method::POST, &format!("{path}/send-now"), Some(json!({})))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{sent}");
+        assert_eq!(
+            answers_when_idle(&harness, &sid).await,
+            [
+                answer("one", "completed", "done"),
+                answer("two", "completed", "reply-1"),
+            ],
+            "{sender}"
+        );
+        let arguments = std::fs::read_to_string(&recorded).expect("arguments");
+        assert_eq!(
+            arguments.contains("--dangerously-skip-permissions"),
+            full_access,
+            "{sender}: {arguments}"
+        );
+        harness.shutdown().await;
+    }
 }
 
 #[tokio::test]
 async fn an_emergency_stop_refuses_send_now_and_keeps_the_message() {
     let harness = SandboxHarness::start("estop-now").await;
+    let db = open_db(&harness);
     let sid = start_held(&harness, SupportedProvider::ALL[0]).await;
     let path = waiting_path(&harness, &sid, "two").await;
-    let db = open_db(&harness);
     db.set_estop(true).expect("estop");
     let (status, refused) = harness
         .request(Method::POST, &format!("{path}/send-now"), Some(json!({})))
@@ -235,6 +257,7 @@ async fn an_emergency_stop_refuses_send_now_and_keeps_the_message() {
 #[tokio::test]
 async fn a_phone_changes_only_what_a_phone_sent_in_a_project_it_may_use() {
     let harness = SandboxHarness::start("phone-queue").await;
+    let db = open_db(&harness);
     let sid = start_held(&harness, SupportedProvider::ALL[0]).await;
     let mut projects = Vec::new();
     for name in ["mine", "other"] {
@@ -250,7 +273,6 @@ async fn a_phone_changes_only_what_a_phone_sent_in_a_project_it_may_use() {
         assert!(status.is_success(), "{made}");
         projects.push(made["project"]["id"].as_str().expect("id").to_string());
     }
-    let db = open_db(&harness);
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE sessions SET project_id = ?1 WHERE id = ?2",
@@ -301,6 +323,8 @@ async fn a_phone_changes_only_what_a_phone_sent_in_a_project_it_may_use() {
         }
     }
     assert_eq!(waiting(&harness, &sid).await, before);
+    let snap = snapshot(&harness, &sid).await;
+    assert_eq!(snap["turns"][0]["status"], "running", "{snap:#}");
 
     let (status, edited) = call_as(
         &harness,
