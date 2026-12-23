@@ -788,6 +788,7 @@ fun AgentFlowAppShell(
                             online = homeState.errorMessage == null,
                             scope = actionScope,
                             workspace = workspace,
+                            readProjectNames = afParityViewModel::projectNamesAwait,
                             onRefresh = homeViewModel::refresh,
                             onSearch = { push(AppDestination.Search) },
                             onRequest = { id ->
@@ -799,7 +800,6 @@ fun AgentFlowAppShell(
                             onModels = projectSessionViewModel::loadModels,
                             onBack = ::pop,
                             onAllWork = { push(AppDestination.Projects(ProjectStart.CHANGES)) },
-                            readProjectNames = afParityViewModel::projectNamesAwait,
                             selectedNewChatAccounts = if (allowEdit && accountFailoverState.allowConversationAccountSwitch) {
                                 accountFailoverState.selectedNewChatAccounts
                             } else {
