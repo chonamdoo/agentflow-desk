@@ -125,7 +125,7 @@ function Verdict({ review, item }: { review: ReviewVerdict; item: FactoryItem })
 export function FactoryItemPage({ projectId, itemId }: { projectId: string; itemId: string }) {
   const project = useProject(projectId);
   const { data, error } = useFactoryItem(projectId, itemId);
-  if (error) return <div className="p-8 text-sm text-fg3">{error.message}</div>;
+  if (!data && error) return <div className="p-8 text-sm text-fg3">{error.message}</div>;
   if (!data || !project) return <Skeleton className="m-6 h-64 rounded-xl" />;
   const { item, cost } = data;
   const cap = capText(cost);

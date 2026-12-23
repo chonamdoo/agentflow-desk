@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useI18n } from "@/lib/i18n";
 import {
+  addBotDashboardDecision,
   applyBotDashboardStarterDraft,
   BotDashboardMemoryError,
   confirmBotDashboard,
@@ -14,7 +15,6 @@ import {
   recordBotDashboardMetrics,
   restoreBotDashboard,
   revokeBotDashboard,
-  upsertBotDashboardDecisions,
 } from "./dashboard-memory-api";
 import type {
   BotDashboard,
@@ -78,6 +78,10 @@ export function BotDashboardPanel({
       queryClient.removeQueries({ queryKey });
       setDiagnostics(null);
       setStatusMessage(t("bots.dashboard.revoked"));
+      return;
+    }
+    if (error instanceof BotDashboardMemoryError && error.code === "decision_limit") {
+      setStatusMessage(t("bots.dashboard.decisionsFull"));
       return;
     }
     setStatusMessage(error instanceof Error ? error.message : String(error));
@@ -187,14 +191,9 @@ export function BotDashboardPanel({
 
   const decisionsMutation = useMutation({
     mutationFn: () =>
-      upsertBotDashboardDecisions(botId, {
-        decisionItems: [
-          {
-            title: decisionTitleInput.trim(),
-            reason: decisionReasonInput.trim() || undefined,
-            status: "open",
-          },
-        ],
+      addBotDashboardDecision(botId, {
+        title: decisionTitleInput.trim(),
+        reason: decisionReasonInput.trim() || undefined,
       }),
     onSuccess: async () => {
       setDecisionTitleInput("");
