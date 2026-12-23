@@ -224,6 +224,10 @@ public struct EmptyBody: Encodable, Sendable {
     public init() {}
 }
 
+private protocol SessionUsageResponse: Decodable, Sendable {
+    var sessionId: String { get }
+}
+
 public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsageRepository, SessionCompactionPolicyRepository, BotRepository, InboxRepository, ProjectRepository, EstopRepository, Sendable {
     let apiClient: AgentFlowAPIClient
     let profileStore: RemoteProfileStore
@@ -1210,29 +1214,21 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         return DtoMapper.mapDiffFiles(dto)
     }
 
+    public func fetchCompletionCheckUsage(for scope: ComposerUsageScope) async throws -> CompletionCheckUsage? {
+        struct ChecksResponse: SessionUsageResponse {
+            let sessionId: String
+            let completionChecks: JsonValue?
+        }
+        let response: ChecksResponse = try await readSessionUsage(for: scope)
+        return CompletionCheckMapper.usage(response.completionChecks)
+    }
+
     public func fetchContextUsage(for scope: ComposerUsageScope) async throws -> ComposerUsage? {
-        struct UsageResponse: Decodable, Sendable {
+        struct ContextResponse: SessionUsageResponse {
             let sessionId: String
             let contextUsage: ComposerUsage?
         }
-        let sessionID = scope.sessionID
-        let (profile, token) = try await profileStore.roomCredentials()
-        guard ComposerUsageScope(profile: profile, sessionID: sessionID) == scope else {
-            throw DomainError.invalidInput("연결된 서버가 바뀌었어요.")
-        }
-        let key = try encodedSegment(sessionID, field: "sessionId").replacingOccurrences(of: "%3A", with: ":")
-        let response: UsageResponse = try await apiClient.get(
-            baseURL: profile.baseURL,
-            path: "/api/usage/sessions/\(key)",
-            bearerToken: token
-        )
-        guard response.sessionId == sessionID else {
-            throw DomainError.invalidInput("다른 대화의 사용량이 도착했어요.")
-        }
-        guard let active = await profileStore.activeProfile(),
-              ComposerUsageScope(profile: active, sessionID: sessionID) == scope else {
-            throw DomainError.invalidInput("연결된 서버가 바뀌었어요.")
-        }
+        let response: ContextResponse = try await readSessionUsage(for: scope)
         guard let usage = response.contextUsage else { return nil }
         let valid: Bool
         switch usage.usageStatus {
@@ -1247,6 +1243,28 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             throw DomainError.invalidInput("컨텍스트 사용량을 확인할 수 없어요.")
         }
         return usage
+    }
+
+    private func readSessionUsage<Response: SessionUsageResponse>(for scope: ComposerUsageScope) async throws -> Response {
+        let sessionID = scope.sessionID
+        let (profile, token) = try await profileStore.roomCredentials()
+        guard ComposerUsageScope(profile: profile, sessionID: sessionID) == scope else {
+            throw DomainError.invalidInput("연결된 서버가 바뀌었어요.")
+        }
+        let key = try encodedSegment(sessionID, field: "sessionId").replacingOccurrences(of: "%3A", with: ":")
+        let response: Response = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/usage/sessions/\(key)",
+            bearerToken: token
+        )
+        guard response.sessionId == sessionID else {
+            throw DomainError.invalidInput("다른 대화의 사용량이 도착했어요.")
+        }
+        guard let active = await profileStore.activeProfile(),
+              ComposerUsageScope(profile: active, sessionID: sessionID) == scope else {
+            throw DomainError.invalidInput("연결된 서버가 바뀌었어요.")
+        }
+        return response
     }
 
     public func updateCompactionPolicy(
@@ -1919,7 +1937,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 hasResolvedCardState: detail.session.linkedCardState != nil,
                 reportedTodoLists: detail.reportedTodoLists,
                 observedSubagents: detail.observedSubagents,
-                userQuestions: detail.userQuestions
+                userQuestions: detail.userQuestions,
+                completionChecks: detail.completionChecks,
+                automaticReturns: detail.automaticReturns
             )
         }
         do {
@@ -1935,7 +1955,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 hasResolvedCardState: true,
                 reportedTodoLists: detail.reportedTodoLists,
                 observedSubagents: detail.observedSubagents,
-                userQuestions: detail.userQuestions
+                userQuestions: detail.userQuestions,
+                completionChecks: detail.completionChecks,
+                automaticReturns: detail.automaticReturns
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -1946,7 +1968,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 hasResolvedCardState: detail.session.linkedCardState != nil,
                 reportedTodoLists: detail.reportedTodoLists,
                 observedSubagents: detail.observedSubagents,
-                userQuestions: detail.userQuestions
+                userQuestions: detail.userQuestions,
+                completionChecks: detail.completionChecks,
+                automaticReturns: detail.automaticReturns
             )
         }
     }

@@ -535,9 +535,15 @@ public struct SessionItemDTO: Decodable, Sendable {
     }
 }
 
+public struct SessionTurnDTO: Decodable, Sendable {
+    public let id: String?
+    public let kind: String?
+}
+
 public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let session: SnapshotResponseDTO.SessionDTO?
     public let items: [SessionItemDTO]?
+    public let turns: [SessionTurnDTO]?
 
     static func isolatingGenuiBlocks(
         in data: Data, decode: (Data) throws -> SessionDetailResponseDTO
@@ -550,7 +556,7 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         guard var items, items.contains(where: { $0.item?.objectValue?["genuiBlocks"] != nil }) else { return self }
         let isAligned = sources.count == items.count
         for index in items.indices { items[index].genuiSource = .response(isAligned ? sources[index] : nil) }
-        return SessionDetailResponseDTO(session: session, items: items)
+        return SessionDetailResponseDTO(session: session, items: items, turns: turns)
     }
 }
 
@@ -2040,7 +2046,12 @@ extension DtoMapper {
                 let rid = rhs.item?.objectValue?["id"]?.stringValue ?? "\(rhs.turnId ?? "")-\(rp)"
                 return lid < rid
             }
-        let messages = SessionWorkMapper.weave(sortedItems, message: mapSessionItem)
+        let automaticTurnIds = CompletionCheckMapper.automaticTurnIds(items: sortedItems, turns: dto.turns ?? [])
+        let shownMessage = { (entry: SessionItemDTO) -> ProjectSessionMessage? in
+            CompletionCheckMapper.isAutomaticMessage(entry, automaticTurnIds: automaticTurnIds) ? nil : mapSessionItem(entry)
+        }
+        let messageIds = sortedItems.map { shownMessage($0)?.id }
+        let messages = SessionWorkMapper.weave(sortedItems, message: shownMessage)
         let reportedTodoLists = sortedItems.compactMap(mapSessionTodoList)
         let observedSubagents = SessionObservedSubagent.sanitizedControls(
             sortedItems.compactMap(mapSessionSubagent),
@@ -2051,7 +2062,18 @@ extension DtoMapper {
             messages: messages,
             reportedTodoLists: reportedTodoLists,
             observedSubagents: observedSubagents,
-            userQuestions: mapSessionUserQuestions(sortedItems) { mapSessionItem($0)?.id }
+            userQuestions: mapSessionUserQuestions(sortedItems) { shownMessage($0)?.id },
+            completionChecks: CompletionCheckMapper.map(
+                sortedItems,
+                messageIds: messageIds,
+                sessionId: session.id
+            ),
+            automaticReturns: CompletionCheckMapper.automaticReturns(
+                sortedItems,
+                messageIds: messageIds,
+                automaticTurnIds: automaticTurnIds,
+                sessionId: session.id
+            )
         )
     }
 

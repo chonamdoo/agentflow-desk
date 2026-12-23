@@ -6,6 +6,8 @@ import SwiftUI
 public struct ProjectSessionView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.composerUsageSource) private var usageSource
+    @State private var checkUsage = CompletionCheckUsageReading()
     private let sessionId: String
     private let projectName: String
     private let initialTitle: String
@@ -108,6 +110,16 @@ public struct ProjectSessionView: View {
 
     private var isArchived: Bool {
         openedSession?.isArchived == true
+    }
+
+    private var checkUsageRequest: CompletionCheckUsageRequest {
+        let isOpen = store.state.sessionId == sessionId
+            && projectsStore?.state.serverCapabilities.supportsCompletionChecks == true
+        return CompletionCheckUsageRequest(
+            source: usageSource,
+            sessionId: sessionId,
+            checks: isOpen ? store.state.completionChecks : []
+        )
     }
 
     private var canCompose: Bool {
@@ -240,6 +252,14 @@ public struct ProjectSessionView: View {
                 let disconnected = connectionOffline || state.isOffline
                 let choiceBlocked = disconnected || sessionScope == nil || choiceSession?.isArchived == true || choiceTurnInFlight || state.isSendBusy || state.isAwaitingReply
                 let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
+                let usageRequest = checkUsageRequest
+                let completionChecks = CompletionCheckPlacement(
+                    checks: checkUsage.applied(to: state.completionChecks, for: usageRequest),
+                    returns: state.automaticReturns,
+                    messageIds: state.messages.map(\.id),
+                    isOpen: projectsStore?.state.serverCapabilities.supportsCompletionChecks == true
+                )
+                CompletionCheckList(entries: completionChecks.leading)
                 questionCards(after: nil, state: state, isConnected: !disconnected)
                 ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
                     let isLatest = offset == lastAssistantOffset && !state.messages[(offset + 1)...].contains { $0.role == .user }
@@ -250,8 +270,10 @@ public struct ProjectSessionView: View {
                         canChoose: isLatest && canCompose && !choiceBlocked
                     )
                     .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
+                    CompletionCheckList(entries: completionChecks.after(message.id))
                     questionCards(after: message.id, state: state, isConnected: !disconnected)
                 }
+                CompletionCheckList(entries: completionChecks.trailing)
 
                 let isTurnInFlight = state.isTurnInFlight
                     || (state.session == nil && cachedSession?.isActiveTurn == true)
@@ -372,6 +394,7 @@ public struct ProjectSessionView: View {
                 }
             )
         }
+        .task(id: checkUsageRequest) { await checkUsage.read(checkUsageRequest, from: usageSource) }
         .task(id: "rt-\(sessionId)-\(scenePhase == .active)") {
             guard scenePhase == .active, let realtimeClient else { return }
             for await event in realtimeClient.streamSessionEvents(sessionId: sessionId) {
