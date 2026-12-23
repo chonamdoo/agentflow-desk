@@ -67,6 +67,7 @@ pub mod starter_issues;
 pub mod storage_maintenance;
 pub mod subagent_stop;
 #[cfg(any(test, feature = "test-support"))]
+pub mod telegram_receive;
 pub mod test_support;
 pub mod tool_schema;
 pub mod types;

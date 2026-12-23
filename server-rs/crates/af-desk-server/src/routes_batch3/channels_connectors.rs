@@ -133,7 +133,10 @@ fn build_messenger_adapter_status(
             Value::String(CHANNEL_WEBHOOK_SIGNATURE_HEADER.to_string()),
         );
         obj.insert("signatureVerified".to_string(), Value::Bool(false));
-        obj.insert("pollingActive".to_string(), Value::Bool(false));
+        obj.insert(
+            "pollingActive".to_string(),
+            Value::Bool(configured && rec.receives_on_its_own()),
+        );
     }
     status
 }
