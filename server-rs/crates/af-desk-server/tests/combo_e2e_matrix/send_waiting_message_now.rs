@@ -434,7 +434,7 @@ async fn an_emergency_stop_refuses_send_now_and_keeps_the_message() {
 }
 
 #[tokio::test]
-async fn a_phone_changes_only_what_a_phone_sent_in_a_project_it_may_use() {
+async fn a_phone_deletes_and_sends_what_a_person_sent_in_a_project_it_may_use() {
     let harness = SandboxHarness::start("phone-queue").await;
     let db = open_db(&harness);
     let sid = start_held(&harness, SupportedProvider::ALL[0]).await;
@@ -478,17 +478,27 @@ async fn a_phone_changes_only_what_a_phone_sent_in_a_project_it_may_use() {
     }
     let before = waiting(&harness, &sid).await;
     let own = waiting_path(&harness, &sid, "from phone").await;
-    let owners = waiting_path(&harness, &sid, "two").await;
-    for (token, path, denied, code) in [
-        (&mine, &owners, StatusCode::FORBIDDEN, "owner_required"),
-        (&stranger, &own, StatusCode::NOT_FOUND, "session_not_found"),
-        (&viewer, &own, StatusCode::FORBIDDEN, "forbidden"),
-    ] {
-        for (method, path) in [
-            (Method::PATCH, path.clone()),
-            (Method::DELETE, path.clone()),
+    let owners = waiting_path(&harness, &sid, "three").await;
+    let edit = |path: &str| vec![(Method::PATCH, path.to_string())];
+    let every = |path: &str| {
+        vec![
+            (Method::PATCH, path.to_string()),
+            (Method::DELETE, path.to_string()),
             (Method::POST, format!("{path}/send-now")),
-        ] {
+        ]
+    };
+    let owner_only = (StatusCode::FORBIDDEN, "owner_required");
+    let unseen = (StatusCode::NOT_FOUND, "session_not_found");
+    let read_only = (StatusCode::FORBIDDEN, "forbidden");
+    for (token, calls, (denied, code)) in [
+        (&mine, edit(&owners), owner_only),
+        (&mine, edit(&own), owner_only),
+        (&stranger, every(&owners), unseen),
+        (&stranger, every(&own), unseen),
+        (&viewer, every(&owners), read_only),
+        (&viewer, every(&own), read_only),
+    ] {
+        for (method, path) in calls {
             let (status, refused) = call_as(
                 &harness,
                 token,
@@ -521,20 +531,11 @@ async fn a_phone_changes_only_what_a_phone_sent_in_a_project_it_may_use() {
     let snap = snapshot(&harness, &sid).await;
     assert_eq!(snap["turns"][0]["status"], "running", "{snap:#}");
 
-    let (status, refused) = call_as(
-        &harness,
-        &mine,
-        Method::PATCH,
-        &own,
-        json!({ "text": "phone edited" }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
-    assert_eq!(refused["error"]["code"], "owner_required", "{refused}");
-    assert_eq!(waiting(&harness, &sid).await, before);
     let dropped = waiting_path(&harness, &sid, "drop this").await;
-    let (status, removed) = call_as(&harness, &mine, Method::DELETE, &dropped, json!({})).await;
-    assert_eq!(status, StatusCode::OK, "{removed}");
+    for path in [&dropped, &owners] {
+        let (status, removed) = call_as(&harness, &mine, Method::DELETE, path, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{removed}");
+    }
     let (status, sent) = call_as(
         &harness,
         &mine,
@@ -550,14 +551,12 @@ async fn a_phone_changes_only_what_a_phone_sent_in_a_project_it_may_use() {
         [
             answer("one", "interrupted", ""),
             answer("two", "completed", "reply-3"),
-            answer("three", "completed", "reply-4"),
+            answer("", "interrupted", ""),
             answer("from phone", "completed", "reply-2"),
             answer("", "interrupted", ""),
         ]
     );
     let late = (StatusCode::CONFLICT, "already_sent");
-    let unseen = (StatusCode::NOT_FOUND, "session_not_found");
-    let owner_only = (StatusCode::FORBIDDEN, "owner_required");
     for (token, edit, other) in [(&mine, owner_only, late), (&stranger, unseen, unseen)] {
         for path in [&own, &dropped] {
             for (method, path, (status, code)) in [
