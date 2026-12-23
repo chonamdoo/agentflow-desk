@@ -31,6 +31,7 @@ import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.data.mapper.OutboundSendMapper
 import com.agentflow.mobile.data.mapper.ThinkMapper
 import com.agentflow.mobile.data.mapper.approvalsWithStoppedRuns
 import com.agentflow.mobile.data.mapper.ParallelReviewMapper
@@ -335,7 +336,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                 httpStatus = httpCode,
             ) to null
         }
-        return ApprovalFeedState.Loaded(approvalsWithStoppedRuns(body)) to body
+        return ApprovalFeedState.Loaded(approvalsWithStoppedRuns(body) + OutboundSendMapper.approvedButUnsent(body)) to body
     }
 }
 
@@ -709,6 +710,7 @@ class ApprovalRepositoryImpl @Inject constructor(
                 exitCode = AfExitCode.REFUSED,
                 awaitingSnapshot = false,
                 detail = detail,
+                errorCode = code,
             )
         }
         423, 429 -> ApprovalOutcome(
