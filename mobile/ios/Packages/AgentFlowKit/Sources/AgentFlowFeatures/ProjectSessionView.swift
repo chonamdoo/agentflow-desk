@@ -115,6 +115,12 @@ public struct ProjectSessionView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                if state.sessionId == sessionId, state.isUnavailable {
+                    ConversationUnavailableNotice {
+                        store.send(.forceRefresh)
+                        workItemsRefreshToken &+= 1
+                    }
+                }
                 AgentFlowWrapLayout(spacing: AgentFlowLegacySpace.v7) {
                     StatusPill(
                         text: session?.statusLabelKo ?? "대기",
@@ -193,7 +199,7 @@ public struct ProjectSessionView: View {
                     ProgressView()
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, AgentFlowSpace.u6)
-                } else if state.messages.isEmpty && state.userQuestions.isEmpty && state.errorMessage == nil {
+                } else if state.messages.isEmpty && state.userQuestions.isEmpty && state.errorMessage == nil && !state.isUnavailable {
                     EmptyStateCard(
                         title: "아직 대화 내용이 없습니다",
                         detail: isArchived
