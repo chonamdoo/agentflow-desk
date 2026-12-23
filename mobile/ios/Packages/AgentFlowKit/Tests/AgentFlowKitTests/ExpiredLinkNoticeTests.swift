@@ -9,6 +9,7 @@ import AppKit
 
 final class ExpiredLinkNoticeTests: XCTestCase {
     private static let approvedSentence = "연결이 만료됐어요. 다시 연결을 누르면 쓰던 글이 지워져요. 먼저 복사해 두세요."
+    private static let reconnectScreenSentence = "연결이 만료됐어요. 다시 연결해 주세요."
 
     private static func connection(requiresRepair: Bool) throws -> ConnectionState {
         let profile = RemoteHostProfile(
@@ -19,12 +20,12 @@ final class ExpiredLinkNoticeTests: XCTestCase {
         return ConnectionState(profiles: [profile], activeProfileId: "desk", requiresRepair: requiresRepair)
     }
 
-    func testExpiredSessionReadsTheApprovedSentenceFromOnePlace() throws {
+    func testLongSentenceStaysOnTheNoticeLineAndReconnectScreenReadsTheShortOne() throws {
         let reduced = ConnectionReducer().reduce(
             state: try Self.connection(requiresRepair: false),
             intent: .sessionUnauthorized
         )
-        XCTAssertEqual(reduced.state.errorMessage, Self.approvedSentence)
+        XCTAssertEqual(reduced.state.errorMessage, Self.reconnectScreenSentence)
         XCTAssertEqual(ExpiredLinkCopy.message, Self.approvedSentence)
         XCTAssertEqual(ExpiredLinkCopy.reconnect, "다시 연결")
         XCTAssertEqual(ExpiredLinkCopy.accessibilityLabel, "연결 만료, 다시 연결")

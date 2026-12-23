@@ -514,7 +514,7 @@ public struct ConnectionReducer: MviReducer {
             next.isCheckingHealth = false
             next.isSigningOut = false
             next.health = nil
-            next.errorMessage = ExpiredLinkCopy.message
+            next.errorMessage = ExpiredLinkCopy.reconnectScreenMessage
             return ReduceResult(state: next)
 
         case .devicesFailed(let message):
