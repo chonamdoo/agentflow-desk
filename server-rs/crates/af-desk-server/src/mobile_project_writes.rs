@@ -46,13 +46,14 @@ pub(crate) enum WriteCheck {
     Refused(Refusal),
 }
 
-const FIXED_PATH_WORDS: [&str; 30] = [
+const FIXED_PATH_WORDS: [&str; 31] = [
     "backups",
     "board",
     "clone",
     "config-schema",
     "create-options",
     "draft",
+    "empty",
     "estop",
     "events",
     "export",
