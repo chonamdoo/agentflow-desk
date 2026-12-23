@@ -17,8 +17,8 @@ use crate::models::{
     AutomationSpendRecord, InboxCounts, InboxItemRecord, ItemRecord, ProjectExecution,
     ProjectRecord, QueuedMessageRecord, RateLimitWindowRecord, RateLimitsResponse,
     ResumableSessionItem, RunnerRecord, SessionCompactionPolicySummary, SessionContextUsageSummary,
-    SessionRecord, SessionSnapshotResponse, ThreadItemsPage, ThreadRecord, TokenCountsSummary,
-    TranscriptPage, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord,
+    SessionDetail, SessionRecord, SessionSnapshotResponse, ThreadItemsPage, ThreadRecord,
+    TokenCountsSummary, TranscriptPage, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord,
     UsageAutomationsSummary, UsageAveragesSummary, UsageBucket, UsageBudgetsResponse,
     UsageProjectSummary, UsageQueryEcho, UsageReportResponse, UsageSeriesRecord,
     UsageSessionRowRecord, UsageSessionSummary, UsageSettingsResponse,
@@ -863,6 +863,23 @@ impl DeskDb {
 
     pub fn list_items(&self, session_id: &str) -> Result<Vec<ItemRecord>, DbError> {
         self.with_conn(|conn| list_items_on_conn(conn, session_id))
+    }
+
+    pub fn session_detail(&self, session_id: &str) -> Result<SessionDetail, DbError> {
+        self.with_conn(|conn| {
+            let read = conn.unchecked_transaction()?;
+            let session = get_session_on_conn(&read, session_id)?;
+            session.validate_wire_role()?;
+            Ok(SessionDetail {
+                session,
+                threads: list_threads_on_conn(&read, session_id)?,
+                turns: list_turns_on_conn(&read, session_id)?,
+                items: list_items_on_conn(&read, session_id)?,
+                queued_messages: crate::write_sessions::load_queued_messages_on_conn(
+                    &read, session_id,
+                )?,
+            })
+        })
     }
 
     pub fn session_snapshot(

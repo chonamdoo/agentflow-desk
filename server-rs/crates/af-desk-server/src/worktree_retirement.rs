@@ -120,6 +120,17 @@ impl WorktreeRemovalOutcome {
         self.status == "removed"
     }
 
+    pub fn kept_log_line(&self, session_id: &str) -> Option<String> {
+        if self.is_removed() {
+            return None;
+        }
+        let message = self.message.as_deref()?;
+        let reason = self.reason.unwrap_or(self.status);
+        Some(format!(
+            "worktree cleanup: session {session_id} was not cleaned up ({reason}): {message}"
+        ))
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "status": self.status,
@@ -3621,6 +3632,32 @@ mod tests {
         let session = db.get_session(&session_id).expect("session");
         assert_eq!(session.updated_at, past_cutoff);
         assert!(session.worktree_removed_at.is_none());
+    }
+
+    #[test]
+    fn worktree_retirement_log_line_names_the_session_and_why_it_was_kept() {
+        let kept = WorktreeRemovalOutcome::kept_with_reason(
+            "open_handles",
+            "Another process or handle still has files open in this worktree, so it was kept",
+        );
+        assert_eq!(
+            kept.kept_log_line("s-1").as_deref(),
+            Some(
+                "worktree cleanup: session s-1 was not cleaned up (open_handles): Another process or handle still has files open in this worktree, so it was kept"
+            )
+        );
+        assert_eq!(
+            WorktreeRemovalOutcome::failed("disk error")
+                .kept_log_line("s-1")
+                .as_deref(),
+            Some("worktree cleanup: session s-1 was not cleaned up (failed): disk error")
+        );
+        assert_eq!(WorktreeRemovalOutcome::none().kept_log_line("s-1"), None);
+        assert_eq!(
+            WorktreeRemovalOutcome::new("removed", None, Some("done".to_string()))
+                .kept_log_line("s-1"),
+            None
+        );
     }
 
     #[tokio::test]
