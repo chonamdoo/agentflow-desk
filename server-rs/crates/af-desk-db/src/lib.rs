@@ -63,6 +63,7 @@ pub mod session_tool_approvals;
 pub mod settings;
 pub(crate) mod settings_contract;
 pub mod skill_release;
+pub mod skill_script_approvals;
 pub mod starter_issues;
 pub mod storage_maintenance;
 pub mod subagent_stop;
