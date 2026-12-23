@@ -1467,15 +1467,14 @@ async fn a_conversation_without_work_is_archived_at_once(
 ) -> Result<(), String> {
     stage.open(&world.helper).await?;
     start_archiving(stage, &world.helper)?;
+    check(
+        stage.read(|app, _| app.active_session_id.as_deref() != Some(world.helper.as_str()))?,
+        "a conversation that cannot hold work must leave the center without waiting",
+    )?;
     let server = &world.server;
     stage
         .until_real("the archived conversation", || {
             !server.session(&world.helper)["archivedAt"].is_null()
-        })
-        .await?;
-    stage
-        .until("the conversation out of the center", |app, _| {
-            app.active_session_id.as_deref() != Some(world.helper.as_str())
         })
         .await?;
     check(
@@ -1942,10 +1941,63 @@ async fn narrow_window_folds_the_panel(stage: &mut Stage<'_>) -> Result<(), Stri
     )
 }
 
+async fn the_choices_are_still_there_after_a_restart(
+    stage: &mut Stage<'_>,
+    world: &World<'_>,
+    backend: &Arc<BackendController>,
+    journey: &Journey,
+) -> Result<(), String> {
+    let removed = [&world.plain, &world.late].map(|session| world.server.project_of(session));
+    journey.stop_server();
+    let base_url = start_isolated_server(journey, HOST_TOKEN, true);
+    let server = Server {
+        base_url: &base_url,
+    };
+    for conversation in [&world.pm, &world.plain, &world.helper] {
+        check(
+            !server.session(conversation)["archivedAt"].is_null(),
+            "an archived conversation must stay archived",
+        )?;
+    }
+    for name in ["leaves", "map"] {
+        let stopped = server.task(&world.late, name)?;
+        check(
+            stopped["status"] == "paused" && stopped["reason"] == "user",
+            &format!("stopped work must not start again by itself: {stopped}"),
+        )?;
+    }
+    check(
+        !removed.iter().any(|project| server.lists(project)),
+        "a removed project must stay out of the server's list",
+    )?;
+    let root = &world.provider.root;
+    output_of("git", root, &["clone", "-q", "workspace", "later"]);
+    let place = root.join("later").display().to_string();
+    let added = server.ok(
+        "POST",
+        "/api/projects",
+        Some(json!({"name": "later", "path": place})),
+    );
+    let config = DeskConfig::new(&base_url, HOST_TOKEN).map_err(|err| err.to_string())?;
+    backend.connect_client(DeskClient::new(config).map_err(|err| err.to_string())?);
+    stage
+        .until("the project added after the restart", |app, _| {
+            app.projects
+                .iter()
+                .any(|row| added["project"]["id"] == row.id.as_str())
+        })
+        .await?;
+    check(
+        stage.read(|app, _| app.projects.iter().all(|row| !removed.contains(&row.id)))?,
+        "a removed project must stay out of the Mac's list",
+    )
+}
+
 async fn run_journey(
     stage: &mut Stage<'_>,
     backend: &Arc<BackendController>,
     world: &World<'_>,
+    journey: &Journey,
 ) -> Result<(), String> {
     nothing_shows_while_the_server_flag_is_off(stage, world).await?;
     println!("work_panel_journey: flag off PASSED");
@@ -1982,6 +2034,8 @@ async fn run_journey(
     println!("work_panel_journey: remove a project and keep its work PASSED");
     removing_a_project_can_stop_all_its_work(stage, world).await?;
     println!("work_panel_journey: remove a project and stop its work PASSED");
+    the_choices_are_still_there_after_a_restart(stage, world, backend, journey).await?;
+    println!("work_panel_journey: still there after a restart PASSED");
     Ok(())
 }
 
@@ -2085,7 +2139,7 @@ pub fn run() {
                     late,
                     helper,
                 };
-                let outcome = run_journey(&mut stage, &backend, &world).await;
+                let outcome = run_journey(&mut stage, &backend, &world, &journey_in_app).await;
                 journey_in_app.cleanup();
                 if let Err(err) = outcome {
                     eprintln!("work_panel_journey failed: {err}");

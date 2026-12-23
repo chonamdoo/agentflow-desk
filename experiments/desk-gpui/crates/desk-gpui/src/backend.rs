@@ -4502,8 +4502,13 @@ impl BackendController {
         self.remove_project_with_options(project_id, is_af_managed, false, stop_work);
     }
 
-    pub fn remove_project_with_force(&self, project_id: String, is_af_managed: bool) {
-        self.remove_project_with_options(project_id, is_af_managed, true, false);
+    pub fn remove_project_with_force(
+        &self,
+        project_id: String,
+        is_af_managed: bool,
+        stop_work: bool,
+    ) {
+        self.remove_project_with_options(project_id, is_af_managed, true, stop_work);
     }
 
     fn remove_project_with_options(

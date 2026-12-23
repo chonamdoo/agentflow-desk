@@ -1733,6 +1733,7 @@ struct ProjectDeleteBlockerBannerState {
     blocker: ProjectRemoveBlocker,
     retrying: bool,
     timer: HoverPausableTimer,
+    answered: Option<work_archive::AnsweredQuestion>,
 }
 
 fn resolve_account_id_for_provider(
@@ -15407,7 +15408,7 @@ impl DeskApp {
                 is_af_managed,
                 blocker,
             } => {
-                self.refuse_archive_choice(&project_id);
+                let answered = self.refuse_archive_choice(&project_id);
                 if self.pending_removing_project_id.as_deref() == Some(project_id.as_str()) {
                     self.pending_removing_project_id = None;
                 }
@@ -15424,6 +15425,7 @@ impl DeskApp {
                     blocker,
                     retrying: false,
                     timer: HoverPausableTimer::new(now_epoch_ms(), 12_000),
+                    answered,
                 });
                 cx.notify();
             }
@@ -24141,8 +24143,6 @@ impl Render for DeskApp {
             && !blocker_state.timer.is_expired(now_epoch_ms())
         {
             let view_pid = blocker_state.project_id.clone();
-            let force_pid = blocker_state.project_id.clone();
-            let force_is_af = blocker_state.is_af_managed;
             let app_view = cx.entity().clone();
             let app_force = cx.entity().clone();
             let app_dismiss = cx.entity().clone();
@@ -24163,17 +24163,7 @@ impl Render for DeskApp {
                         cx.notify();
                     });
                 },
-                move |cx| {
-                    let pid = force_pid.clone();
-                    app_force.update(cx, |this, cx| {
-                        if let Some(b) = this.project_delete_blocker.as_mut() {
-                            b.retrying = true;
-                        }
-                        this.pending_removing_project_id = Some(pid.clone());
-                        this.backend.remove_project_with_force(pid, force_is_af);
-                        cx.notify();
-                    });
-                },
+                move |cx| app_force.update(cx, |this, cx| this.force_project_removal(cx)),
                 move |cx| {
                     app_dismiss.update(cx, |this, cx| {
                         this.project_delete_blocker = None;

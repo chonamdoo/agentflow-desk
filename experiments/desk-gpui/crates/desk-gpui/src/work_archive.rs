@@ -74,11 +74,13 @@ pub enum ArchiveAction {
 
 pub type ArchiveHandler = Arc<dyn Fn(ArchiveAction, &mut App) + Send + Sync>;
 
+pub type AnsweredQuestion = (ArchiveQuestion, UnfinishedWork);
+
 #[derive(Debug, Default)]
 pub struct ArchiveFlow {
     cards: VecDeque<ArchiveCard>,
     reading: Vec<ArchiveTarget>,
-    chosen: Vec<(ArchiveQuestion, UnfinishedWork)>,
+    chosen: Vec<AnsweredQuestion>,
 }
 
 impl ArchiveFlow {
@@ -168,11 +170,17 @@ impl ArchiveFlow {
         true
     }
 
-    pub fn refused(&mut self, id: &str) {
-        self.take_chosen(id);
+    pub fn refused(&mut self, id: &str) -> Option<AnsweredQuestion> {
+        self.take_chosen(id)
     }
 
-    fn take_chosen(&mut self, id: &str) -> Option<(ArchiveQuestion, UnfinishedWork)> {
+    pub fn answer_again(&mut self, answered: Option<AnsweredQuestion>) -> bool {
+        let stop_work = matches!(answered, Some((_, UnfinishedWork::Stop)));
+        self.chosen.extend(answered);
+        stop_work
+    }
+
+    fn take_chosen(&mut self, id: &str) -> Option<AnsweredQuestion> {
         let at = self
             .chosen
             .iter()
@@ -639,6 +647,27 @@ mod tests {
         flow.refused("pm");
         assert!(!flow.archived("pm"));
         assert!(flow.start_reading(&conversation()));
+    }
+
+    #[test]
+    fn a_forced_removal_keeps_what_was_chosen() {
+        for (choice, stop_work) in [(UnfinishedWork::Keep, false), (UnfinishedWork::Stop, true)] {
+            let mut flow = ArchiveFlow::default();
+            read(&mut flow, project(), &["result"]);
+            flow.choose(choice);
+            let answered = flow.refused("project");
+            assert!(!flow.archived("project"));
+            assert_eq!(flow.answer_again(answered.clone()), stop_work);
+            assert_eq!(flow.not_stopped("project", 1), Some(project()));
+            assert_eq!(asked(&flow).title(), "작업 1개를 멈추지 못했어요");
+            flow.close();
+            assert_eq!(flow.answer_again(answered), stop_work);
+            assert!(flow.archived("project"));
+            assert_eq!(told(&flow).0, "프로젝트를 목록에서 뺐어요.");
+        }
+        let mut unasked = ArchiveFlow::default();
+        assert!(!unasked.answer_again(None));
+        assert!(!unasked.archived("project"));
     }
 
     #[test]

@@ -85,7 +85,7 @@ cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpu
 
 | ID | 점검 항목 | 확인 경로 / 조건 | 합격 기준 |
 |---|---|---|---|
-| **RT-1** | 프로젝트 하위 대화 삭제(0ms 낙관적 제거·롤백) | 사이드바에서 프로젝트 하위 대화 삭제 확인(대화 2개 이상인 경우, 마지막 1개인 경우, API 강제 실패 경우) | 확인 클릭 즉시(0ms) 사이드바와 채팅 화면에서 제거된다. 남은 대화가 있으면 다음 대화로 전환되고, 마지막 대화면 `WorkspaceEmpty`로 즉시 전환된다. API 실패 시 목록·화면을 롤백하고 오류를 안내한다. |
+| **RT-1** | 프로젝트 하위 대화 삭제(0ms 낙관적 제거·롤백) | 사이드바에서 프로젝트 하위 대화 삭제 확인(대화 2개 이상인 경우, 마지막 1개인 경우, API 강제 실패 경우) | 확인 클릭 즉시(0ms) 사이드바와 채팅 화면에서 제거된다. 남은 대화가 있으면 다음 대화로 전환되고, 마지막 대화면 `WorkspaceEmpty`로 즉시 전환된다. API 실패 시 목록·화면을 롤백하고 오류를 안내한다. 예외: 작업을 나눈 PM 대화(`sessions.pmWorkTasks` 켜짐)에 끝나지 않은 작업이 있으면 제거하기 전에 먼저 묻는다. |
 | **RT-2** | 서버 세션 아카이브 즉시 WS 푸시 | `POST /api/sessions/:id/archive` 호출(워크트리가 있는 세션 포함) | DB 아카이브 커밋 직후(git worktree 정리 완료 전) `sync_db_events_and_notify`가 호출되어 다른 클라이언트에도 즉시 반영되며, HTTP 응답 `{ session, worktree, seq }` 계약은 그대로 유지된다. |
 | **RT-3** | Web 활성 세션 삭제 이탈 및 원격 삭제 정리 | Web `/sessions/$sessionId`에서 스레드 메뉴·목록·커맨드 팔레트로 삭제하거나, 타 클라이언트에서 프로젝트·세션·봇·봇 대화·그룹방·자동화·설정 파일 삭제 | 삭제된 대화·프로젝트·그룹방·자동화 화면에 고착되거나 빈 화면이 되지 않고 안전하게 이탈한다. 죽은 선택 ID(`selected_session_id`, `selectedRoomId` 등)와 오래된 `file_diff` 미리보기가 남지 않는다. |
 | **RT-4** | 봇 승인·사이드바 배지·그룹방 카드 즉시 반영 | 타 클라이언트/API에서 봇 승인 생성·승인(`bot.approval.approved`)·거절, 그룹방 액션 카드 생성·확정·예산 중단(`room.card_created`, `room.card_settled`, `room.halted_budget`) 발생 | GPUI `BotsPane`/`InboxPane` 카드, 사이드바 `확인할 일` 미확인 배지, 열린 그룹방 카드 목록이 수동 새로고침 없이 즉시 갱신된다. |

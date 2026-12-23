@@ -40,7 +40,7 @@ pub(crate) struct Journey {
 }
 
 impl Journey {
-    fn stop_server(&self) {
+    pub(crate) fn stop_server(&self) {
         if let Some(mut child) = self.server.lock().unwrap().take() {
             let _ = child.kill();
             let _ = child.wait();

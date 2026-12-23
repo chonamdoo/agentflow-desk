@@ -9,7 +9,8 @@ use crate::backend::{BackendController, BackendMsg};
 use crate::theme::ThemePalette;
 use crate::ui_components::render_modal_scrim;
 use crate::work_archive::{
-    ArchiveAction, ArchiveCard, ArchiveHandler, ArchiveTarget, UnfinishedWork, render_archive_card,
+    AnsweredQuestion, ArchiveAction, ArchiveCard, ArchiveHandler, ArchiveTarget, UnfinishedWork,
+    render_archive_card,
 };
 use crate::work_board::{PM_ROLE, WorkBoard, WorkTask};
 use crate::work_host::epoch_ms_now;
@@ -86,6 +87,22 @@ impl BackendController {
     }
 }
 
+fn may_hold_work(
+    target: &ArchiveTarget,
+    open_board: Option<&WorkBoard>,
+    conversations: &[(String, String)],
+) -> bool {
+    let ArchiveTarget::Conversation { session_id, .. } = target else {
+        return true;
+    };
+    match open_board.filter(|board| board.session_id == *session_id) {
+        Some(board) => board.tasks.iter().any(WorkTask::is_left_open),
+        None => conversations
+            .iter()
+            .any(|(_, session)| session == session_id),
+    }
+}
+
 fn leaving(target: ArchiveTarget, stop_work: bool) -> DeleteConfirmBackendAction {
     match target {
         ArchiveTarget::Conversation {
@@ -156,6 +173,9 @@ impl DeskApp {
         let Some(target) = target_of(action).filter(|_| self.work_tasks_enabled()) else {
             return false;
         };
+        if !may_hold_work(&target, self.work.board.board(), &self.work.conversations) {
+            return false;
+        }
         if self.work.archive.start_reading(&target) {
             let conversations = self.work_conversations(&target);
             self.backend.find_unfinished_work(target, conversations);
@@ -209,8 +229,26 @@ impl DeskApp {
         }
     }
 
-    pub(crate) fn refuse_archive_choice(&mut self, id: &str) {
-        self.work.archive.refused(id);
+    pub(crate) fn refuse_archive_choice(&mut self, id: &str) -> Option<AnsweredQuestion> {
+        self.work.archive.refused(id)
+    }
+
+    pub(crate) fn force_project_removal(&mut self, cx: &mut Context<Self>) {
+        let Some(blocked) = self
+            .project_delete_blocker
+            .as_mut()
+            .filter(|blocked| !blocked.retrying)
+        else {
+            return;
+        };
+        blocked.retrying = true;
+        let project_id = blocked.project_id.clone();
+        let is_af_managed = blocked.is_af_managed;
+        let stop_work = self.work.archive.answer_again(blocked.answered.clone());
+        self.pending_removing_project_id = Some(project_id.clone());
+        self.backend
+            .remove_project_with_force(project_id, is_af_managed, stop_work);
+        cx.notify();
     }
 
     pub(crate) fn ask_about_work_that_goes_on(
@@ -394,6 +432,32 @@ mod tests {
             ]
         );
         assert!(!asked.contains("helper"), "{asked}");
+    }
+
+    #[test]
+    fn a_conversation_that_cannot_hold_work_leaves_at_once() {
+        let conversation = |session: &str| ArchiveTarget::Conversation {
+            project_id: "p-1".into(),
+            session_id: session.into(),
+        };
+        let board = |tasks: &[(&str, &str, Value)]| {
+            WorkBoard::from_wire(&work("open", tasks)).expect("a board")
+        };
+        let known = [("p-1".to_string(), "open".to_string())];
+        let quiet = board(&[
+            ("finished", "done", Value::Null),
+            ("held", "paused", json!("user")),
+        ]);
+        let busy = board(&[("going", "running", Value::Null)]);
+        assert!(!may_hold_work(&conversation("helper"), Some(&busy), &known));
+        assert!(!may_hold_work(&conversation("open"), Some(&quiet), &known));
+        assert!(may_hold_work(&conversation("open"), Some(&busy), &known));
+        assert!(may_hold_work(&conversation("open"), None, &known));
+        let project = ArchiveTarget::Project {
+            project_id: "p-1".into(),
+            is_af_managed: false,
+        };
+        assert!(may_hold_work(&project, Some(&quiet), &[]));
     }
 
     #[test]
