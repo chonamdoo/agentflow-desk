@@ -305,7 +305,7 @@ impl<'a> AutoTurnEnd<'a> {
     fn code_fingerprint(self) -> Option<&'a str> {
         match self {
             Self::Changed { code_fingerprint } => Some(code_fingerprint),
-            Self::Unchanged | Self::FingerprintUnavailable => None,
+            Self::Unchanged | Self::FingerprintUnavailable | Self::NotCompleted => None,
         }
     }
 }
