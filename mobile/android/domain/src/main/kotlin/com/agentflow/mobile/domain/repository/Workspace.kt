@@ -5,8 +5,7 @@ import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
-import com.agentflow.mobile.core.model.WORK_TASKS_ACTIVE_KO
-import com.agentflow.mobile.core.model.WorkTask
+import com.agentflow.mobile.core.model.WORK_TASKS_NOT_STOPPED_KO
 
 data class ImageEngine(val id: String, val label: String, val available: Boolean, val active: Boolean)
 data class TranscriptHit(val sessionId: String, val snippet: String, val itemId: String)
@@ -26,9 +25,9 @@ data class AnswerTone(val preset: AnswerTonePreset, val customText: String) {
 
 data class WorkspacePage<T>(val records: List<T>, val cursor: String?)
 
-enum class OpenTasksChoice(val wire: String) { KEEP("keep"), STOP("stop") }
+enum class OpenTasksChoice { KEEP, STOP }
 
-class OpenTasksException(val tasks: List<WorkTask>) : Exception(WORK_TASKS_ACTIVE_KO)
+class TasksNotStoppedException(val openCount: Int) : Exception(WORK_TASKS_NOT_STOPPED_KO)
 
 sealed interface WorkspaceEdit {
     data class Add(val name: String, val path: String) : WorkspaceEdit

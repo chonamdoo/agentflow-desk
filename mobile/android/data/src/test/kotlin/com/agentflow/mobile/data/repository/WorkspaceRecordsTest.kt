@@ -1,17 +1,16 @@
 package com.agentflow.mobile.data.repository
 
-import com.agentflow.mobile.core.model.WORK_TASKS_ACTIVE_KO
-import com.agentflow.mobile.core.model.WorkTaskStatus
+import com.agentflow.mobile.core.model.WORK_TASKS_NOT_STOPPED_KO
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.domain.repository.CommandEvent
 import com.agentflow.mobile.domain.repository.OpenTasksChoice
-import com.agentflow.mobile.domain.repository.OpenTasksException
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.repository.TasksNotStoppedException
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import java.io.IOException
 import kotlinx.coroutines.runBlocking
@@ -95,7 +94,7 @@ class WorkspaceRecordsTest {
     }
 
     @Test
-    fun aConversationWithOpenTasksNamesThemAndSendsTheChoice() = runBlocking {
+    fun archivingSendsStopOnlyWhenChosenAndReportsTasksThatWouldNotStop() = runBlocking {
         MockWebServer().use { server ->
             val current = host.copy(baseUrl = server.url("/").toString().trimEnd('/'))
             hosts.activeProfile.value = current
@@ -107,15 +106,16 @@ class WorkspaceRecordsTest {
                 server.enqueue(MockResponse().setResponseCode(409).setBody(body))
                 return workspace.edit(current, WorkspaceEdit.Archive("s", false, choice)).exceptionOrNull()
             }
-            fun conflict(code: String, tasks: String = "") = """{"error":{"code":"$code","message":"no"},"tasks":[$tasks]}"""
-            val task = """{"id":"t","title":"포스터","status":"needs_review","reason":"start_unknown"}"""
-            val open = refusal(conflict("work_tasks_active", task)) as OpenTasksException
-            assertEquals(listOf("t" to WorkTaskStatus.NEEDS_REVIEW), open.tasks.map { it.id to it.status })
-            assertTrue(open.tasks.single().startIsUnknown)
-            assertEquals("{}", server.takeRequest().body.readUtf8())
-            refusal(conflict("work_tasks_active", task), OpenTasksChoice.STOP)
+            fun conflict(code: String, extra: String = "") = """{"error":{"code":"$code","message":"no"}$extra}"""
+            val twoLeft = conflict("work_tasks_not_stopped", ""","openCount":2""")
+            val left = refusal(twoLeft, OpenTasksChoice.STOP) as TasksNotStoppedException
+            assertEquals(2, left.openCount)
             assertEquals("""{"workTasks":"stop"}""", server.takeRequest().body.readUtf8())
-            assertEquals(WORK_TASKS_ACTIVE_KO, refusal(conflict("work_tasks_active"))?.message)
+            refusal(twoLeft, OpenTasksChoice.KEEP)
+            assertEquals("{}", server.takeRequest().body.readUtf8())
+            refusal(twoLeft)
+            assertEquals("{}", server.takeRequest().body.readUtf8())
+            assertEquals(WORK_TASKS_NOT_STOPPED_KO, refusal(conflict("work_tasks_not_stopped"))?.message)
             assertEquals("항목이 바뀌었습니다. 목록을 새로 고치세요.", refusal(conflict("turn_running"))?.message)
             assertEquals("항목이 바뀌었습니다. 목록을 새로 고치세요.", refusal("<html>")?.message)
         }
