@@ -117,6 +117,7 @@ import com.agentflow.mobile.ui.screens.BotParitySection
 import com.agentflow.mobile.ui.screens.FollowSessionToolApprovals
 import com.agentflow.mobile.ui.screens.SessionCompactAction
 import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
+import com.agentflow.mobile.ui.screens.workActionsBlockedReason
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
@@ -1218,7 +1219,8 @@ fun AgentFlowAppShell(
                         state = evidenceState,
                         onUnlock = ::requestUnlock,
                         onSetMode = evidenceViewModel::setMode,
-                        onAct = { action -> target?.let { evidenceViewModel.act(it, action) } },
+                        onAct = { action, answer -> target?.let { evidenceViewModel.act(it, action, answer) } },
+                        workActionsBlocked = workActionsBlockedReason(actionScope, homeState.isHostOffline),
                         onLoadImage = evidenceViewModel::loadImage,
                         onRetry = { target?.let(evidenceViewModel::load) },
                         onBack = ::pop,

@@ -1,0 +1,97 @@
+package com.agentflow.mobile
+
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.AfActionAnswer
+import com.agentflow.mobile.core.model.AfActionChoice
+import com.agentflow.mobile.core.model.AfActionRef
+import com.agentflow.mobile.core.model.AfExitCode
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.domain.mvi.ActionButtonState
+import com.agentflow.mobile.ui.screens.workActions
+import com.agentflow.mobile.ui.screens.workActionsBlockedReason
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [34], qualifiers = "w360dp-h1200dp-xhdpi")
+class WorkActionsSectionTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private val safe = AfActionChoice("안전하게", "k-safe")
+    private val approve = AfActionRef(0, "approve", "승인", "k-approve")
+    private val decide = AfActionRef(1, "decide", "고르기", "k-decide", question = "어느 쪽?", choices = listOf(safe))
+    private val write = AfActionRef(2, "decide", "쓰기", "k-text", question = "이름은?", takesText = true)
+
+    @Test
+    fun everyWaitingActionCanBeAnsweredWithItsOwnInput() {
+        val sent = mutableListOf<Pair<Int, AfActionAnswer>>()
+        compose.setContent {
+            AgentFlowTheme {
+                LazyColumn {
+                    workActions(listOf(approve, decide, write), ActionButtonState.Idle, null) { action, answer ->
+                        sent += action.index to answer
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("승인").performClick()
+        compose.onNodeWithText("어느 쪽?").assertIsDisplayed()
+        compose.onNodeWithText("안전하게").performClick()
+        compose.onNodeWithText("답변 보내기").assertIsNotEnabled()
+        compose.onNodeWithTag("work-action-text-2").performTextInput("새 이름")
+        compose.onNodeWithText("답변 보내기").performClick()
+        assertEquals(
+            listOf(0 to AfActionAnswer(), 1 to AfActionAnswer(choice = safe), 2 to AfActionAnswer(text = "새 이름")),
+            sent,
+        )
+    }
+
+    @Test
+    fun nothingCanBePressedTwiceAndARefusalIsShown() {
+        var state by mutableStateOf<ActionButtonState>(ActionButtonState.Submitting)
+        compose.setContent {
+            AgentFlowTheme { LazyColumn { workActions(listOf(approve, decide), state, null) { _, _ -> } } }
+        }
+        compose.onNodeWithText("보내는 중").assertIsNotEnabled()
+        compose.onNodeWithText("안전하게").assertIsNotEnabled()
+
+        state = ActionButtonState.Refused("작업 상태가 바뀌었어요", AfExitCode.REFUSED)
+        compose.onNodeWithText("작업 상태가 바뀌었어요").assertIsDisplayed()
+        compose.onNodeWithText("승인").assertIsEnabled()
+        compose.onNodeWithText("안전하게").assertIsEnabled()
+    }
+
+    @Test
+    fun aDeviceThatCannotActKeepsTheButtonsAndSaysWhy() {
+        var reason by mutableStateOf(workActionsBlockedReason(MobileScope.MOBILE_READONLY.wire, offline = false))
+        compose.setContent {
+            AgentFlowTheme { LazyColumn { workActions(listOf(approve), ActionButtonState.Idle, reason) { _, _ -> } } }
+        }
+        compose.onNodeWithText("승인").assertIsNotEnabled()
+        compose.onNodeWithText("이 기기는 보기만 할 수 있어요. 실행하려면 승인·검토 권한으로 다시 연결해 주세요.").assertIsDisplayed()
+
+        reason = workActionsBlockedReason(MobileScope.MOBILE_STANDARD.wire, offline = true)
+        compose.onNodeWithText("연결이 끊겨 지금은 실행할 수 없어요. 다시 연결되면 할 수 있어요.").assertIsDisplayed()
+        reason = workActionsBlockedReason(MobileScope.MOBILE_STANDARD.wire, offline = false)
+        compose.onNodeWithText("승인").assertIsEnabled()
+    }
+}
