@@ -251,12 +251,23 @@ fn gardener_run_done_line(run_id: &str) -> String {
     )
 }
 
+fn git_head(repo_dir: &Path) -> String {
+    let out = af_desk_server::git_env::git_std_command()
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo_dir)
+        .output()
+        .expect("git rev-parse");
+    assert!(out.status.success(), "git rev-parse failed");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 fn build_fake_af_script(
     first_project_poll: &Path,
     argv_log: &Path,
     af_run_id: &str,
     branch: &str,
     worktree: &str,
+    head_sha: &str,
 ) -> String {
     format!(
         r#"#!/bin/sh
@@ -288,7 +299,7 @@ case "$cmd" in
     done
     case "$mode" in
       summary)
-        printf '%s\n' '{{"summary":{{"sha":"59d65a479674753040f4e442cbfbf1966504e85f","base_oid":"59d65a479674753040f4e442cbfbf1966504e85f","verify":[]}}}}'
+        printf '%s\n' '{{"summary":{{"sha":"{head_sha}","base_oid":"{head_sha}","verify":[]}}}}'
         ;;
       watch)
         printf '%s\n' '{run_done}'
@@ -548,6 +559,7 @@ async fn codebase_gardener_owner_approved_delegate_af_records_delegation_and_com
         "af-run-gardener-101",
         "af/af-run-gardener-101",
         &wt_path.display().to_string(),
+        &git_head(&repo_dir),
     ));
 
     let (st_proj, proj) = fixture
