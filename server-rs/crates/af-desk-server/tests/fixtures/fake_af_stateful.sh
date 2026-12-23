@@ -159,11 +159,11 @@ counted_runs() {
 }
 
 board_extra() {
-  if [ -f "$st/hold" ]; then
-    printf ',"control":{"hold":{"gen":1,"mode":"pause","scope":"repo","drained":true}}'
-  fi
   if [ -f "$st/max_live_runs" ] && [ ! -f "$st/capacity_unknown" ]; then
     printf ',"capacity":{"max_live_runs":%s,"counted":%s}' "$(cat "$st/max_live_runs")" "$(counted_runs)"
+  fi
+  if [ -f "$st/hold" ]; then
+    printf ',"control":{"hold":{"gen":1,"mode":"pause","scope":"repo","drained":true}}'
   fi
 }
 

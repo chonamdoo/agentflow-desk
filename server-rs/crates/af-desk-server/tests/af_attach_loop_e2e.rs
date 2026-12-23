@@ -6112,7 +6112,16 @@ async fn queued_start_keeps_waiting_after_busy_and_at_capacity() {
     assert_eq!(fx.origins(), ["card:first", "card:second"]);
     let (st, state) = fx.request(Method::GET, "/api/af/state", Value::Null).await;
     assert_eq!(st, StatusCode::OK, "{state}");
-    assert_eq!(state["attach"]["blocked"], json!([]));
+    let blocked: Vec<_> = state["attach"]["blocked"]
+        .as_array()
+        .expect("blocked")
+        .iter()
+        .map(|entry| (entry["card"].as_str(), entry["code"].as_str()))
+        .collect();
+    assert_eq!(
+        blocked,
+        [(Some("card:second"), Some("needs_interactive_session"))]
+    );
 
     fs::remove_file(fx.af.state.join("start_busy")).expect("no longer busy");
     fx.tick_until_origin_runs("card:third").await;
