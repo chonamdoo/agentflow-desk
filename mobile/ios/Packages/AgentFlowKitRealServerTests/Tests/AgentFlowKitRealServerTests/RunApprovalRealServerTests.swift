@@ -128,7 +128,7 @@ final class RunApprovalRealServerTests: XCTestCase {
                 )
             }
             _ = try await phone.profiles.selectProfile(id: phone.profile.id)
-            await assertRefused("이미 바뀐 작업의 승인") {
+            await assertRefused("이미 바뀐 작업의 승인", codes: ["action_unavailable"]) {
                 _ = try await repository.performAction(
                     project: evidence.projectId, run: evidence.runId,
                     action: RunAction(index: 0, op: "approve", label: "", actionKey: "stale"), answer: RunActionAnswer()
