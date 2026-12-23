@@ -14,8 +14,6 @@ import {
   CloneProjectResponse,
   CompactSessionResponse,
   CreateProjectResponse,
-  DeviceDiscoveryRequestSchema,
-  DeviceDiscoveryResponseSchema,
   DiffResult,
   DisconnectGithubResponse,
   DismissInboxResponse,
@@ -483,12 +481,6 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     updateSettings: (patch) => call("PATCH", "/settings", patch, (v) => Settings.parse(v)),
     getFeatureStatus: () =>
       get("/settings/feature-status", (v) => FeatureStatusResponseSchema.parse(v)),
-    discoverDeviceQueries: (input) =>
-      post(
-        "/personal-connections/device/discovery",
-        DeviceDiscoveryRequestSchema.parse(input),
-        (v) => DeviceDiscoveryResponseSchema.parse(v),
-      ),
     secrets: httpSecretsApi(http),
     network: httpNetworkApi(http),
     auth: httpAuthApi(origin),
@@ -598,6 +590,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         "hold-global",
         "reconcile",
         "close",
+        "merge",
       ].includes(op);
       if (res.code !== 0 && !(res.code === 4 && reportsPartial)) {
         const detail = (res.stderr || res.stdout).trim();
