@@ -2711,11 +2711,13 @@ pub(crate) mod tests {
                 descriptor.id
             );
             let env_vars: Vec<&str> = descriptor.credential_env_vars().collect();
-            assert!(
+            assert_eq!(
                 env_vars.contains(&descriptor.account_env.api_key.api_key_var),
+                !is_local,
                 "{}",
                 descriptor.id
             );
+            assert!(!env_vars.contains(&""), "{}", descriptor.id);
             for key in descriptor.account_env.isolated_only_subscription_removals {
                 assert!(env_vars.contains(key), "{} {key}", descriptor.id);
             }

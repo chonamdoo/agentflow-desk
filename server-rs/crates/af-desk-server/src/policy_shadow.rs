@@ -3460,8 +3460,9 @@ mod tests {
         let env_vars = registered_provider_home_env_vars();
         for descriptor in crate::providers::registered_descriptors() {
             let env_key = descriptor.account_env.profile_dir.env_var_name();
-            assert!(
+            assert_eq!(
                 env_vars.iter().any(|(key, _)| *key == env_key),
+                !env_key.is_empty(),
                 "{} {env_key}: {env_vars:?}",
                 descriptor.id
             );
@@ -3540,7 +3541,6 @@ mod tests {
                 ("CODEX_HOME", true),
                 ("AGY_HOME", false),
                 ("SYNTHETIC_HOME", false),
-                ("", true),
             ]
         );
     }
