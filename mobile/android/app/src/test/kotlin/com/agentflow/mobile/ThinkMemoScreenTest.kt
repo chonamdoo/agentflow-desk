@@ -25,7 +25,6 @@ import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.ThinkRepository
 import com.agentflow.mobile.domain.repository.ThinkStart
 import com.agentflow.mobile.domain.repository.TranscriptHit
-import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
@@ -52,7 +51,7 @@ class ThinkMemoScreenTest {
     @get:Rule
     val compose = createComposeRule()
 
-    private class Notes : Workspace {
+    private class Notes : TestWorkspace {
         var stored = ""
         var writing: CompletableDeferred<Unit>? = null
         var refusal: String? = null
