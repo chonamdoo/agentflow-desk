@@ -953,6 +953,7 @@ async fn run_session_in(
     port: u16,
     root: &Path,
     provider: &str,
+    project_id: Option<&str>,
     autonomy: Option<&str>,
     cwd: &Path,
 ) -> (Vec<PathBuf>, Value) {
@@ -965,6 +966,7 @@ async fn run_session_in(
         Some(json!({
             "provider": provider,
             "role": "worker",
+            "projectId": project_id,
             "autonomy": autonomy,
             "text": "home folder",
             "cwd": cwd
@@ -1011,7 +1013,7 @@ async fn probe_home_sessions(root: &Path) {
     for supported in SupportedProvider::ALL {
         let provider = supported.id();
         for cwd in &home_folders {
-            let (runs, _) = run_session_in(port, root, provider, None, cwd).await;
+            let (runs, _) = run_session_in(port, root, provider, None, None, cwd).await;
             assert!(
                 !runs.is_empty()
                     && runs
@@ -1021,13 +1023,13 @@ async fn probe_home_sessions(root: &Path) {
                 cwd.display()
             );
         }
-        let (runs, error) = run_session_in(port, root, provider, None, &repo).await;
+        let (runs, error) = run_session_in(port, root, provider, None, None, &repo).await;
         assert!(
             !runs.is_empty() && runs.iter().all(|run| *run == repo),
             "{provider}: {runs:?} {error}"
         );
         let linked = links.join("repo-again");
-        let (runs, error) = run_session_in(port, root, provider, None, &linked).await;
+        let (runs, error) = run_session_in(port, root, provider, None, None, &linked).await;
         assert!(
             runs.iter().all(|run| *run == repo),
             "{provider}: {runs:?} {error}"
@@ -1038,10 +1040,30 @@ async fn probe_home_sessions(root: &Path) {
         #[cfg(target_os = "macos")]
         if supported.descriptor().capabilities.read_only == ReadOnlySupport::Native {
             let hidden = spelled_by_inode(&repo);
-            let (runs, error) =
-                run_session_in(port, root, provider, Some("read_only"), &hidden).await;
-            assert!(runs.is_empty(), "{provider}: {runs:?}");
-            assert_eq!(error["code"], "invalid_session_cwd", "{provider}: {error}");
+            let id = format!("hidden-{provider}");
+            let (status, project) = call(
+                port,
+                Method::POST,
+                "/api/projects",
+                Some(json!({ "id": id, "name": id, "path": hidden })),
+            )
+            .await;
+            assert!(status.is_success(), "{project}");
+            let project: Value = serde_json::from_str(&project).expect("project json");
+            let project_id = project["project"]["id"].as_str().expect("project id");
+            for (project_id, cwd) in [
+                (None, hidden.as_path()),
+                (Some(project_id), hidden.as_path()),
+                (Some(project_id), Path::new(".")),
+            ] {
+                let (runs, error) =
+                    run_session_in(port, root, provider, project_id, Some("read_only"), cwd).await;
+                assert!(runs.is_empty(), "{provider} {project_id:?}: {runs:?}");
+                assert_eq!(
+                    error["code"], "invalid_session_cwd",
+                    "{provider} {project_id:?}: {error}"
+                );
+            }
         }
     }
     assert_eq!(
