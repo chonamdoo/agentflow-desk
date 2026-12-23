@@ -348,17 +348,25 @@ async fn review_and_side_chats_answer_read_only_whatever_permission_is_saved() {
                 inherited["session"]["autonomy"], "read_only",
                 "{provider}: a chat forked from {action} saved as full"
             );
-            for level in ["full", "auto", "supervised", "read_only"] {
-                let (status, kept_or_lowered) = harness
+            for level in ["full", "auto", "supervised"] {
+                let (status, refused) = harness
                     .patch_chat(TEST_TOKEN, &chat, json!({ "autonomy": level }))
                     .await;
-                assert_eq!(status, StatusCode::OK, "{provider}: {kept_or_lowered}");
-                assert_eq!(kept_or_lowered["autonomy"], level);
+                assert_eq!(status, StatusCode::CONFLICT, "{provider}: {refused}");
+                assert_eq!(refused["error"]["code"], "session_read_only");
+                assert_eq!(harness.saved(&chat).0, "full");
             }
-            let (status, refused) = harness
-                .patch_chat(TEST_TOKEN, &chat, json!({ "autonomy": "supervised" }))
+            let (status, renamed) = harness
+                .patch_chat(TEST_TOKEN, &chat, json!({ "title": "Saved as full" }))
                 .await;
-            assert_eq!(status, StatusCode::CONFLICT, "{provider}: {refused}");
+            assert_eq!(status, StatusCode::OK, "{provider}: {renamed}");
+            assert_eq!(renamed["title"], "Saved as full");
+            assert_eq!(harness.saved(&chat).0, "full");
+            let (status, lowered) = harness
+                .patch_chat(TEST_TOKEN, &chat, json!({ "autonomy": "read_only" }))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{provider}: {lowered}");
+            assert_eq!(lowered["autonomy"], "read_only");
             let (status, forked) = harness
                 .open_from(&chat, "fork", json!({ "autonomy": "full" }))
                 .await;

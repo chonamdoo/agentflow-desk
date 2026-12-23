@@ -738,11 +738,9 @@ fn effective_parent_session_id_of(
 }
 
 pub(crate) fn raises_read_only_chat(session: &SessionRecord, requested: Option<&str>) -> bool {
-    let saved =
-        AutonomyLevel::from_str_lossy(Some(&session.autonomy)).unwrap_or(AutonomyLevel::ReadOnly);
     af_desk_db::models::is_read_only_chat(session.forked_from.as_ref())
         && AutonomyLevel::from_str_lossy(af_desk_db::normalize_autonomy_level(requested))
-            .is_some_and(|level| level > saved)
+            .is_some_and(|level| level > AutonomyLevel::ReadOnly)
 }
 
 fn session_shape_cap(role: &str, plan_mode: bool, forked_from: Option<&Value>) -> AutonomyLevel {
@@ -3397,7 +3395,7 @@ mod tests {
     }
 
     #[test]
-    fn only_raising_a_review_or_side_chat_counts_as_a_raise() {
+    fn only_a_review_or_side_chat_set_above_read_only_counts_as_a_raise() {
         let (_dir, db) = temp_db();
         let levels = ["read_only", "supervised", "auto", "full"];
         let providers = crate::providers::SupportedProvider::ALL
@@ -3406,7 +3404,7 @@ mod tests {
             .chain(["acme-local"]);
         for provider in providers {
             for kind in ["review", "side_chat", "fork", "handoff"] {
-                for (saved_rank, saved) in levels.iter().enumerate() {
+                for saved in levels {
                     let (chat, _) = db
                         .create_session(
                             &json!({
@@ -3419,11 +3417,11 @@ mod tests {
                             af_desk_db::UsageInitiatorKind::Unknown,
                         )
                         .expect("create session");
-                    assert_eq!(chat.autonomy, *saved);
-                    for (rank, requested) in levels.iter().enumerate() {
+                    assert_eq!(chat.autonomy, saved);
+                    for requested in levels {
                         assert_eq!(
                             raises_read_only_chat(&chat, Some(requested)),
-                            matches!(kind, "review" | "side_chat") && rank > saved_rank,
+                            matches!(kind, "review" | "side_chat") && requested != "read_only",
                             "{provider} {kind} {saved} to {requested}"
                         );
                     }

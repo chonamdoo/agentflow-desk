@@ -3135,7 +3135,7 @@ pub async fn handle(
                     return Err(DbError::Conflict {
                         code: "session_read_only",
                         message:
-                            "Review and side chats are read-only. Fork the chat to edit files."
+                            "Review and side chats are read-only. To edit files, fork the chat and raise the permission there."
                                 .to_string(),
                     });
                 }
