@@ -28,7 +28,7 @@ use crate::theme::{
 use crate::thread_pane::humanize_approval_reason_ko;
 use crate::ui_components::{
     explain_bot_approval_reason_ko, explain_inbox_approval_reason_ko,
-    render_approval_reason_callout,
+    render_approval_reason_callout, stopped_run_cancel_label, stopped_run_notice,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -195,6 +195,7 @@ impl AttachRetryState {
 pub struct InboxPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
+    pub english: bool,
     pub open_items: Vec<InboxItemView>,
     pub bot_approvals: Vec<BotApprovalCard>,
     pub selected_bot_question_options: HashMap<String, String>,
@@ -233,6 +234,7 @@ impl InboxPane {
         Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
+            english: false,
             open_items: Vec::new(),
             bot_approvals: Vec::new(),
             selected_bot_question_options: HashMap::new(),
@@ -1941,7 +1943,12 @@ fn render_bot_approval_inbox_card(
     } else {
         card.bot_name.clone()
     };
-    let question_text = format_bot_approval_prompt(&card, &[]);
+    let stopped_run = card.is_stopped_run();
+    let question_text = if stopped_run {
+        stopped_run_notice(pane.english).to_string()
+    } else {
+        format_bot_approval_prompt(&card, &[])
+    };
     let context_rows = collect_bot_approval_context_rows(&card);
     let preview_body = card
         .send_preview
@@ -2023,10 +2030,12 @@ fn render_bot_approval_inbox_card(
                 .text_color(rgb(palette.fg))
                 .child(question_text),
         )
-        .child(render_approval_reason_callout(
-            palette,
-            explain_bot_approval_reason_ko(&card),
-        ));
+        .when(!stopped_run, |el| {
+            el.child(render_approval_reason_callout(
+                palette,
+                explain_bot_approval_reason_ko(&card),
+            ))
+        });
 
     if has_context_panel {
         let mut context_panel = div()
@@ -2149,44 +2158,46 @@ fn render_bot_approval_inbox_card(
                     .flex_wrap()
                     .items_center()
                     .gap(px(space::S2U))
-                    .child(
-                        div()
-                            .id(("inbox-bot-approve", ix))
-                            .h(px(component_size::INLINE_ACTION_HEIGHT))
-                            .flex_shrink_0()
-                            .px(px(space::S3U))
-                            .rounded(px(radius::MD))
-                            .bg(action_bg)
-                            .when(can_primary_submit, |s| {
-                                s.hover(|h| h.shadow(palette.lift_2())).cursor_pointer()
-                            })
-                            .when(!can_primary_submit, |s| s.cursor_default())
-                            .shadow(palette.lift_1())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(type_scale::legacy::T12))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(action_fg)
-                            .whitespace_nowrap()
-                            .on_click(move |_, _, _| {
-                                if !can_primary_submit {
-                                    return;
-                                }
-                                if let Some(chosen) = selected_option.clone() {
-                                    (on_answer_question)(answer_card.clone(), chosen);
-                                } else if !has_question_options {
-                                    (on_decide_approve)(approve_card.clone(), true);
-                                }
-                            })
-                            .child(if pane.bot_action_busy {
-                                "처리 중…"
-                            } else if has_question_options {
-                                "답변 보내기"
-                            } else {
-                                "승인"
-                            }),
-                    )
+                    .when(!stopped_run, |row| {
+                        row.child(
+                            div()
+                                .id(("inbox-bot-approve", ix))
+                                .h(px(component_size::INLINE_ACTION_HEIGHT))
+                                .flex_shrink_0()
+                                .px(px(space::S3U))
+                                .rounded(px(radius::MD))
+                                .bg(action_bg)
+                                .when(can_primary_submit, |s| {
+                                    s.hover(|h| h.shadow(palette.lift_2())).cursor_pointer()
+                                })
+                                .when(!can_primary_submit, |s| s.cursor_default())
+                                .shadow(palette.lift_1())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(type_scale::legacy::T12))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(action_fg)
+                                .whitespace_nowrap()
+                                .on_click(move |_, _, _| {
+                                    if !can_primary_submit {
+                                        return;
+                                    }
+                                    if let Some(chosen) = selected_option.clone() {
+                                        (on_answer_question)(answer_card.clone(), chosen);
+                                    } else if !has_question_options {
+                                        (on_decide_approve)(approve_card.clone(), true);
+                                    }
+                                })
+                                .child(if pane.bot_action_busy {
+                                    "처리 중…"
+                                } else if has_question_options {
+                                    "답변 보내기"
+                                } else {
+                                    "승인"
+                                }),
+                        )
+                    })
                     .child(
                         div()
                             .id(("inbox-bot-deny", ix))
@@ -2218,7 +2229,11 @@ fn render_bot_approval_inbox_card(
                                     (on_decide_deny)(deny_card.clone(), false);
                                 }
                             })
-                            .child("거절"),
+                            .child(if stopped_run {
+                                stopped_run_cancel_label(pane.english)
+                            } else {
+                                "거절"
+                            }),
                     ),
             )
             .child(
@@ -2231,6 +2246,8 @@ fn render_bot_approval_inbox_card(
                         "현재 호스트 상태에서는 결정을 보낼 수 없습니다."
                     } else if missing_question_choice {
                         "선택지를 먼저 고른 뒤 답변 보내기를 누르세요."
+                    } else if stopped_run {
+                        ""
                     } else {
                         "질문과 맥락을 확인한 뒤 선택하세요."
                     }),
@@ -2516,6 +2533,20 @@ mod tests {
         assert!(!message.can_approve_deny());
         assert!(!run_failed.is_approval());
         assert!(!run_failed.can_approve_deny());
+    }
+
+    #[test]
+    fn only_a_waiting_run_without_an_approval_record_counts_as_stopped() {
+        let card = |source: &str, approval_id: &str, options: &[&str]| BotApprovalCard {
+            source: source.to_string(),
+            approval_id: approval_id.to_string(),
+            question_options: options.iter().map(|o| o.to_string()).collect(),
+            ..Default::default()
+        };
+        assert!(card("needs_you_run", "needs_you:run-1", &[]).is_stopped_run());
+        assert!(!card("needs_you_run", "resume-1", &[]).is_stopped_run());
+        assert!(!card("needs_you_run", "needs_you:run-1", &["09:00"]).is_stopped_run());
+        assert!(!card("bot_approval", "approval-1", &[]).is_stopped_run());
     }
 
     #[test]

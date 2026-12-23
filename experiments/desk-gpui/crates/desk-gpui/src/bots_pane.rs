@@ -117,7 +117,7 @@ use crate::ui_components::{
     parse_mention_segments, render_approval_reason_callout, render_bot_call_row,
     render_bot_mention_popup, render_bot_model_badge, render_mcp_preview_tray,
     render_user_message_bubble, render_user_message_with_mentions, render_wrap_chip_row,
-    truncate_utf8_chars,
+    stopped_run_cancel_label, stopped_run_notice, truncate_utf8_chars,
 };
 use crate::working_card::{
     WORKING_LATE_THRESHOLD_MS, WorkingBotIdentity, WorkingCardCallbacks, WorkingCardData,
@@ -2728,6 +2728,7 @@ pub struct BotsPane {
     pub(crate) room_retry_focus: FocusHandle,
     pub(crate) room_discard_focus: FocusHandle,
     theme_mode: ThemeMode,
+    pub(crate) english: bool,
     bots: Vec<BotListItemView>,
     selection: bot_selection::BotSelection,
     active_conversation_id_by_bot: HashMap<String, String>,
@@ -2958,6 +2959,7 @@ impl BotsPane {
             pause_focus: crate::ui_components::decision::DecisionFocus::new(cx, 0),
             room_discard_focus: cx.focus_handle().tab_stop(true),
             theme_mode: ThemeMode::Dark,
+            english: false,
             bots: Vec::new(),
             selection: bot_selection::BotSelection::default(),
             active_conversation_id_by_bot: HashMap::new(),
@@ -3240,6 +3242,11 @@ impl BotsPane {
 
     pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         self.theme_mode = mode;
+        cx.notify();
+    }
+
+    pub fn set_english(&mut self, english: bool, cx: &mut Context<Self>) {
+        self.english = english;
         cx.notify();
     }
 
@@ -12097,7 +12104,12 @@ impl BotsPane {
             let pane_defer = pane_entity.clone();
             let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked);
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-            let question = format_bot_approval_prompt(card, runs);
+            let stopped_run = card.is_stopped_run();
+            let question = if stopped_run {
+                stopped_run_notice(self.english).to_string()
+            } else {
+                format_bot_approval_prompt(card, runs)
+            };
             col = col.child(
                 amber_rimmed_card(palette)
                     .id(("bots-inline-confirm", ix))
@@ -12140,10 +12152,12 @@ impl BotsPane {
                                     )),
                             ),
                     )
-                    .child(render_approval_reason_callout(
-                        palette,
-                        explain_bot_approval_reason_ko(card),
-                    ))
+                    .when(!stopped_run, |el| {
+                        el.child(render_approval_reason_callout(
+                            palette,
+                            explain_bot_approval_reason_ko(card),
+                        ))
+                    })
                     .child(
                         div()
                             .w_full()
@@ -12152,44 +12166,46 @@ impl BotsPane {
                             .flex_wrap()
                             .items_center()
                             .gap(px(space::S2U))
-                            .child(
-                                div()
-                                    .id(("bots-inline-confirm-approve", ix))
-                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
-                                    .flex_shrink_0()
-                                    .px(px(space::S3U))
-                                    .rounded(px(radius::MD))
-                                    .bg(action_bg)
-                                    .hover(|s| {
-                                        if gate_blocked {
-                                            s
-                                        } else {
-                                            s.shadow(palette.lift_2())
-                                        }
-                                    })
-                                    .active(|s| {
-                                        if gate_blocked {
-                                            s
-                                        } else {
-                                            s.shadow(palette.lift_1())
-                                        }
-                                    })
-                                    .shadow(palette.lift_1())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(type_scale::legacy::T12))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(action_fg)
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, _| {
-                                        if !gate_blocked {
-                                            on_decide_approve(approve_card.clone(), true);
-                                        }
-                                    })
-                                    .child("승인"),
-                            )
+                            .when(!stopped_run, |row| {
+                                row.child(
+                                    div()
+                                        .id(("bots-inline-confirm-approve", ix))
+                                        .h(px(component_size::INLINE_ACTION_HEIGHT))
+                                        .flex_shrink_0()
+                                        .px(px(space::S3U))
+                                        .rounded(px(radius::MD))
+                                        .bg(action_bg)
+                                        .hover(|s| {
+                                            if gate_blocked {
+                                                s
+                                            } else {
+                                                s.shadow(palette.lift_2())
+                                            }
+                                        })
+                                        .active(|s| {
+                                            if gate_blocked {
+                                                s
+                                            } else {
+                                                s.shadow(palette.lift_1())
+                                            }
+                                        })
+                                        .shadow(palette.lift_1())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(type_scale::legacy::T12))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(action_fg)
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, _| {
+                                            if !gate_blocked {
+                                                on_decide_approve(approve_card.clone(), true);
+                                            }
+                                        })
+                                        .child("승인"),
+                                )
+                            })
                             .child(
                                 div()
                                     .id(("bots-inline-confirm-deny", ix))
@@ -12221,7 +12237,11 @@ impl BotsPane {
                                             on_decide_deny(deny_card.clone(), false);
                                         }
                                     })
-                                    .child("거절"),
+                                    .child(if stopped_run {
+                                        stopped_run_cancel_label(self.english)
+                                    } else {
+                                        "거절"
+                                    }),
                             )
                             .child(
                                 div()

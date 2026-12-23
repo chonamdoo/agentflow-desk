@@ -1718,6 +1718,14 @@ pub struct BotApprovalCard {
     pub send_preview: Option<crate::connectors::OutboundSendPreview>,
 }
 
+impl BotApprovalCard {
+    pub fn is_stopped_run(&self) -> bool {
+        self.source == "needs_you_run"
+            && self.approval_id.starts_with("needs_you:")
+            && self.question_options.is_empty()
+    }
+}
+
 #[derive(Deserialize)]
 struct BotsListEnvelope {
     #[serde(default, deserialize_with = "null_as_default")]

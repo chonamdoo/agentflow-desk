@@ -3,6 +3,9 @@ export const enPages = {
   "bots.pauseScope":
     "Only {name} will pause. Other bots and schedule settings will stay unchanged.",
   "bots.pauseAction": "Pause",
+  "bots.stoppedRun":
+    "This run stopped when it was moved to another computer. To continue, ask the bot again.",
+  "bots.cancelStoppedRun": "Cancel run",
   "home.readonlyBadge": "Read-only home",
   "home.heading": "How can I help?",
   "home.subtitle": "A place to work with your AI teammates.",

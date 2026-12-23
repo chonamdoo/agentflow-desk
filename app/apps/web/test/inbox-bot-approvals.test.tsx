@@ -8,11 +8,15 @@ import {
   useConfirmCount,
 } from "@/components/shell/sidebar/sidebar-bots";
 import { createMockClient } from "@/lib/api/mock";
+import { useLocaleStore } from "@/lib/i18n";
 import { renderWithClient } from "./utils";
+
+const { language: initialLanguage } = useLocaleStore.getState();
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  useLocaleStore.setState({ language: initialLanguage });
 });
 
 const card = (id: string): BotCardItem => ({
@@ -60,6 +64,66 @@ it("says why a decision failed inside that card only, and sends it once", async 
   expect(fetchMock.mock.calls.map(([url]) => new URL(url, "http://desk.test").pathname)).toEqual([
     "/api/bots/bot-1/approvals/one/execute",
   ]);
+});
+
+const waitingRun = (approvalId: string): BotCardItem => ({
+  ...card(approvalId),
+  kind: "question",
+  descriptor: { tool: "custom", actionClass: "resume_run", target: "run-1" },
+  source: "needs_you_run",
+  questionOptions: [],
+  actions: [
+    { id: "answer", action: "answer", label: "Answer & Resume", variant: "primary" },
+    { id: "deny", action: "deny", label: "Cancel", variant: "danger" },
+  ],
+});
+
+function recordRequests() {
+  const sent: { path: string; body: unknown }[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url, "http://desk.test").pathname;
+      if (init?.method === "POST") sent.push({ path, body: JSON.parse(String(init.body)) });
+      return Response.json({ ok: true, ticket: { ticketId: "t-1" } });
+    }),
+  );
+  return sent;
+}
+
+it.each([
+  ["ko", "실행 취소", /다른 컴퓨터로 옮기면서 멈춘 실행이에요/],
+  ["en", "Cancel run", /stopped when it was moved to another computer/],
+] as const)("offers only cancel for a stopped run (%s)", async (language, label, notice) => {
+  useLocaleStore.setState({ language });
+  const sent = recordRequests();
+  renderWithClient(<InboxBotApprovals cards={[waitingRun("needs_you:run-1")]} />);
+  const stopped = screen.getByRole("article");
+  expect(within(stopped).getByText(notice)).toBeTruthy();
+  expect(within(stopped).getAllByRole("button")).toHaveLength(1);
+  fireEvent.click(within(stopped).getByRole("button", { name: label }));
+  await waitFor(() => expect(sent).toHaveLength(1));
+  expect(sent[0]).toMatchObject({
+    path: "/api/bots/tickets/dispatch",
+    body: { kind: "answer", botId: "bot-1", runId: "run-1", selectedOption: "cancel" },
+  });
+});
+
+it("leaves a waiting run that has an approval record as it was", async () => {
+  const sent = recordRequests();
+  renderWithClient(<InboxBotApprovals cards={[waitingRun("resume-1")]} />);
+  const waiting = screen.getByRole("article");
+  expect(within(waiting).queryByText(/멈춘 실행이에요/)).toBeNull();
+  const answer = within(waiting).getByRole<HTMLButtonElement>("button", {
+    name: "Answer & Resume",
+  });
+  expect(answer.disabled).toBe(true);
+  fireEvent.click(within(waiting).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(sent.length).toBeGreaterThan(0));
+  expect(sent[0]).toMatchObject({
+    path: "/api/bots/tickets/issue",
+    body: { approvalId: "resume-1", action: "deny" },
+  });
 });
 
 function CountAndState() {

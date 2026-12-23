@@ -4,6 +4,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.pauseTitle": "이 봇 멈추기",
   "bots.pauseScope": "{name}에만 적용합니다. 다른 봇과 예약 설정은 그대로 유지됩니다.",
   "bots.pauseAction": "멈추기",
+  "bots.stoppedRun":
+    "다른 컴퓨터로 옮기면서 멈춘 실행이에요. 이어서 하려면 봇에게 다시 시켜 주세요.",
+  "bots.cancelStoppedRun": "실행 취소",
   "home.readonlyBadge": "읽기 전용 홈",
   "home.heading": "무엇을 도와드릴까요?",
   "home.subtitle": "AI 동료들과 함께 일하는 공간",

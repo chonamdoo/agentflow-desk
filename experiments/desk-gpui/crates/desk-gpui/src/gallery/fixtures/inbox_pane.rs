@@ -6,6 +6,7 @@ use gpui::{AppContext, IntoElement, ParentElement, Styled, div};
 use super::{gallery_entries, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::inbox_pane::{InboxItemView, InboxPane};
+use crate::ui_components::{stopped_run_cancel_label, stopped_run_notice};
 
 const SOURCES: &[&str] = &["inbox_pane.rs"];
 const LONG_TITLE: &str = "긴승인제목-외부저장소동기화및워크플로우승인요청검토안내-20261208";
@@ -17,6 +18,9 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(InboxPane, SOURCES;
     "dense", Dense, dense, || sv(&["결정 4건이 기다립니다", "병합 검토", "스펙 승인", "코딩"]), None;
     "blocked", Blocked, blocked, || sv(&["결정 1건이 기다립니다", "서버 연결이 일시적으로 중단되었습니다."]), None;
     "long-text", LongText, long_text, || sv(&["결정 1건이 기다립니다", LONG_TITLE]), None;
+    "stopped-run", Typical, |fx| stopped_run(fx, false), || stopped_run_expectations(false), None;
+    "stopped-run-en", Typical, |fx| stopped_run(fx, true), || stopped_run_expectations(true), None;
+    "waiting-run", Typical, waiting_run, || sv(&["승인", "거절", "!text:실행 취소"]), None;
 );
 
 fn sample_item(id: &str, kind: &str, priority: &str, title: &str, body: &str) -> InboxItemView {
@@ -46,6 +50,33 @@ fn sample_bot_card() -> BotApprovalCard {
         "source": "needs_you_run"
     }))
     .unwrap()
+}
+
+fn stopped_run_expectations(english: bool) -> Vec<String> {
+    sv(&[
+        stopped_run_notice(english),
+        stopped_run_cancel_label(english),
+        "!text:승인",
+        "!text:거절",
+        "!text:요청 사유",
+    ])
+}
+
+fn stopped_run(fx: &mut FixtureCx, english: bool) -> GalleryView {
+    build_pane(fx, move |pane| {
+        pane.english = english;
+        pane.set_bot_approvals(vec![sample_bot_card()]);
+    })
+}
+
+fn waiting_run(fx: &mut FixtureCx) -> GalleryView {
+    build_pane(fx, |pane| {
+        pane.set_bot_approvals(vec![BotApprovalCard {
+            card_id: "apr:resume-1".to_string(),
+            approval_id: "resume-1".to_string(),
+            ..sample_bot_card()
+        }]);
+    })
 }
 
 fn build_pane(fx: &mut FixtureCx, configure: impl FnOnce(&mut InboxPane) + 'static) -> GalleryView {

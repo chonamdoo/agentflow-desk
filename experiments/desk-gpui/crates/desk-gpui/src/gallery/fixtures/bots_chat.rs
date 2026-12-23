@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use desk_protocol::{
-    BotDirectWriteScope, BotEffectiveWriteScope, BotMessagePhase, BotWriteScopeReason,
-    EffectiveWriteScopeView,
+    BotApprovalCard, BotDirectWriteScope, BotEffectiveWriteScope, BotMessagePhase,
+    BotWriteScopeReason, EffectiveWriteScopeView,
 };
 use gpui::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb,
@@ -18,6 +18,7 @@ use crate::gallery::registry::{
     FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
 };
 use crate::theme::{ThemeMode, ThemePalette, space};
+use crate::ui_components::{stopped_run_cancel_label, stopped_run_notice};
 
 const SOURCES: &[&str] = &[
     "bots_pane.rs",
@@ -126,6 +127,24 @@ pub const ENTRIES: &[GalleryEntry] = &[
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
         expect: Some(expected_session_note),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
+        state: "stopped-run",
+        class: StateClass::Typical,
+        build: stopped_run,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| {
+            super::sv(&[
+                stopped_run_notice(false),
+                stopped_run_cancel_label(false),
+                "!text:승인",
+                "!text:거절",
+            ])
+        }),
         min_nodes: None,
     },
 ];
@@ -291,10 +310,33 @@ fn chat(fx: &mut FixtureCx, messages: Vec<BotChatMessageView>) -> GalleryView {
     chat_with_pages(fx, messages, false)
 }
 
+fn stopped_run(fx: &mut FixtureCx) -> GalleryView {
+    let card = BotApprovalCard {
+        card_id: "needs_you:run-1".to_string(),
+        approval_id: "needs_you:run-1".to_string(),
+        kind: "question".to_string(),
+        bot_id: BOT_ID.to_string(),
+        run_id: "run-1".to_string(),
+        source: "needs_you_run".to_string(),
+        ..Default::default()
+    };
+    let messages = vec![message(1, "user", "아침 뉴스를 정리해 주세요.")];
+    chat_with(fx, messages, false, vec![card])
+}
+
 fn chat_with_pages(
     fx: &mut FixtureCx,
     messages: Vec<BotChatMessageView>,
     pages_enabled: bool,
+) -> GalleryView {
+    chat_with(fx, messages, pages_enabled, Vec::new())
+}
+
+fn chat_with(
+    fx: &mut FixtureCx,
+    messages: Vec<BotChatMessageView>,
+    pages_enabled: bool,
+    cards: Vec<BotApprovalCard>,
 ) -> GalleryView {
     let theme = fx.theme;
     let pane = fx.app.new(|cx| {
@@ -305,6 +347,7 @@ fn chat_with_pages(
         pane.set_theme(theme, cx);
         pane.set_bots(vec![demo_bot()], Some(BOT_ID.to_string()), cx);
         pane.select_bot_external(BOT_ID.to_string(), cx);
+        pane.set_bot_approval_cards(cards, cx);
         pane.on_load_bot_messages_page = Some(Arc::new(|_| {}));
         pane.on_load_room_messages_page = Some(Arc::new(|_, _, _| {}));
         let generation = pane.current_request_generation(BOT_ID);

@@ -135,6 +135,48 @@ test("the confirm list shows every waiting bot approval its count includes", asy
   }
 });
 
+test("a run stopped by a move can only be cancelled", async ({ page }, info) => {
+  test.setTimeout(90_000);
+  const server = await startE2eServer({ useAfStub: true });
+  try {
+    const api = apiFor(page, server);
+    await api("POST", "/setup/complete", {});
+    await botWithRun(server, api);
+    writeDb(server, (db) => db.exec("UPDATE bot_runs SET state = 'NEEDS_YOU'"));
+    await page.goto(server.launchUrl);
+    const cards = page.getByTestId("inbox-bot-approvals").getByRole("article");
+    for (const [language, label, notice] of [
+      ["en", "Cancel run", "This run stopped when it was moved to another computer."],
+      ["ko", "실행 취소", "다른 컴퓨터로 옮기면서 멈춘 실행이에요."],
+    ] as const) {
+      for (const theme of ["dark", "light"]) {
+        await api("PATCH", "/settings", { appearance: { language, theme } });
+        for (const width of [390, 1440]) {
+          await page.setViewportSize({ width, height: 900 });
+          await page.goto(`${server.url}/inbox`);
+          await expect(cards).toHaveCount(1);
+          await expect(cards).toContainText(notice);
+          await expect(cards.getByRole("button")).toHaveText([label]);
+          expect(await cards.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+          const name = `stopped-run-${language}-${theme}-${width}.png`;
+          await page.screenshot({ path: info.outputPath(name), fullPage: true });
+        }
+      }
+    }
+    const badge = page.getByTestId("app-sidebar").getByTestId("sidebar-inbox-total-badge");
+    await expect(badge).toHaveText("1");
+    await cards.getByRole("button", { name: "실행 취소", exact: true }).click();
+    await expect(cards).toHaveCount(0);
+    await expect(badge).toHaveCount(0);
+    writeDb(server, (db) => {
+      const run = db.prepare("SELECT state FROM bot_runs WHERE run_id = 'run-ask'").get();
+      expect(run?.state).toBe("CANCELLED");
+    });
+  } finally {
+    await server.stop();
+  }
+});
+
 test("the confirm list does not look empty when bot approvals fail to load", async ({
   page,
 }, info) => {

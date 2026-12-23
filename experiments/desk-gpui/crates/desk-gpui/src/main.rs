@@ -8293,6 +8293,16 @@ impl DeskApp {
         }
     }
 
+    fn sync_card_language(&mut self, cx: &mut Context<Self>) {
+        let english = self.settings_pane.read(cx).settings.effective_language() == "en";
+        self.inbox_pane.update(cx, |pane, cx| {
+            pane.english = english;
+            cx.notify();
+        });
+        self.bots_pane
+            .update(cx, |pane, cx| pane.set_english(english, cx));
+    }
+
     fn optimistically_remove_bot_approval(&mut self, card_id: &str, cx: &mut Context<Self>) {
         let inbox_changed = self.inbox_pane.update(cx, |pane, cx| {
             let before = pane.bot_approvals.len();
@@ -15344,6 +15354,7 @@ impl DeskApp {
                     self.agent_config_pane.update(cx, |p, cx| {
                         p.set_response_style(response_style, cx);
                     });
+                    self.sync_card_language(cx);
                     if policy_changed {
                         self.status_bar_session_usage_cache.clear();
                         self.status_bar_last_session_usage_fetch = None;
@@ -15841,6 +15852,7 @@ impl DeskApp {
             self.agent_config_pane.update(cx, |p, cx| {
                 p.set_response_style(response_style, cx);
             });
+            self.sync_card_language(cx);
             let next_settings_providers = snap
                 .settings
                 .get("providers")
