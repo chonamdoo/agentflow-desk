@@ -173,6 +173,7 @@ fun ProjectSessionScreen(
     val completionChecks = completionChecksWithUsage(
         state.sessionId,
         if (showsCompletionChecks) state.completionChecks else persistentListOf(),
+        state.reloadCount,
     )
     val transcript = remember(state.messages, completionChecks, state.automaticReturns, showsCompletionChecks) {
         sessionTranscriptRows(
