@@ -530,6 +530,11 @@ pub async fn handle(
             }
             Some(_) => true,
         };
+        let modifies_owner_registry_hosts = match body.get("mcp") {
+            None => false,
+            Some(Value::Object(mcp)) => mcp.contains_key("remoteRegistryHosts"),
+            Some(_) => true,
+        };
         let modifies_owner_mobile_policy = body.get("mobile").is_some();
         let modifies_owner_autonomy_policy = body.get("autonomy").is_some()
             || match body.get("projects") {
@@ -540,6 +545,7 @@ pub async fn handle(
                 Some(_) => true,
             };
         if (modifies_owner_provider_policy
+            || modifies_owner_registry_hosts
             || modifies_owner_mobile_policy
             || modifies_owner_autonomy_policy)
             && !crate::oncall_repro::is_owner_approval_actor(ctx.actor)
