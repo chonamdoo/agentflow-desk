@@ -230,8 +230,7 @@ export function mockFactoryApi(world: MockWorld): FactoryApi {
       p?.factoryLimits ?? defaultFactoryLimits,
     );
     const toWork = (w: FixtureWorkItem) => work(w, f.limits);
-    // Spec approval is on where a spec waits for it.
-    const tuning = FactoryTuning.parse({ specApproval: f.inProgress.some((w) => w.specApproval) });
+    const tuning = FactoryTuning.parse({});
     const s = FactoryStatus.parse({
       ...f,
       experimental: isFactoryMode(f.mode),
@@ -239,11 +238,10 @@ export function mockFactoryApi(world: MockWorld): FactoryApi {
       globalKillSwitch: world.snapshot.settings.factory.killSwitch,
       tuning,
       activeSessions: Math.min(f.inProgress.length, f.limits.maxConcurrentSessions),
-      // The work-in-progress limit follows the agent limit (no `maxOpenPrs` set).
       wip: {
         openPrs: f.inProgress.filter((w) => w.pr).length,
-        limit: f.limits.maxConcurrentSessions,
-        holding: f.inProgress.filter((w) => w.pr).length >= f.limits.maxConcurrentSessions,
+        limit: Math.max(1, f.limits.maxOpenPrs),
+        holding: f.inProgress.filter((w) => w.pr).length >= f.limits.maxOpenPrs,
       },
       backlog: f.backlog.map(toWork),
       inProgress: crowd(
@@ -545,25 +543,7 @@ export function mockFactoryApi(world: MockWorld): FactoryApi {
         day: now().slice(0, 10),
         shipped: [],
         rejected: [],
-        spend: { usd: 0, tokens: 0, budgetUsd: null, budgetTokens: null },
         waiting: [],
-        decisions: [],
-        handled: [],
-        spotChecks: {
-          checkedToday: 0,
-          problemsToday: 0,
-          outstanding: status(projectId).spotChecks.outstanding,
-          checked30d: status(projectId).spotChecks.checked30d,
-          problems30d: status(projectId).spotChecks.problems30d,
-        },
-        lessons: [],
-        followUps: {
-          held: 0,
-          filed: filedFollowUps.size,
-          dropped: 0,
-          dismissed: dismissedFollowUps.size,
-          waiting: status(projectId).scout?.heldFollowUps.length ?? 0,
-        },
         text: "Nothing shipped yet today.",
         createdAt: now(),
       };

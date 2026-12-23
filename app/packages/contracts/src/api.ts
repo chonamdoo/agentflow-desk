@@ -28,7 +28,7 @@ import { ProjectExecutionBackend } from "./execution";
 import { UserInput } from "./input";
 import { FollowupsItem } from "./items";
 import { MaterialRef } from "./project-materials";
-import { AfScope, BrokenExecutable, ProviderInfo, RuntimeResponse } from "./provider";
+import { AfScope, BrokenExecutable, ModelInfo, RuntimeResponse } from "./provider";
 import { ProviderAccountId } from "./provider-accounts";
 import { ExcludeMemoryIds, QuoteRefs } from "./recall";
 import { NewTaskHeadroomSelection } from "./usage";
@@ -195,6 +195,12 @@ export const CreateProjectResponse = z.object({
   detected: ProjectDetection,
 });
 export type CreateProjectResponse = z.infer<typeof CreateProjectResponse>;
+
+export const ProjectStatusResponse = z.object({
+  project: Project,
+  sessions: z.array(Session),
+});
+export type ProjectStatusResponse = z.infer<typeof ProjectStatusResponse>;
 
 /** `PATCH /api/projects/:id`. */
 export const UpdateProjectRequest = z.object({
@@ -766,15 +772,10 @@ export const DismissInboxRequest = z
   });
 export type DismissInboxRequest = z.infer<typeof DismissInboxRequest>;
 
-/**
- * What a bulk dismiss did: how many items it dismissed and which (for Undo), and how many open
- * items in its scope it left because they wait on the user.
- */
 export const DismissInboxResponse = z.object({
-  dismissed: z.int().nonnegative(),
-  ids: z.array(Id).default([]),
-  kept: z.int().nonnegative().default(0),
-  skippedAfIds: z.array(Id).optional(),
+  ok: z.literal(true),
+  updated: z.int().nonnegative(),
+  skippedAfIds: z.array(Id).default([]),
 });
 export type DismissInboxResponse = z.infer<typeof DismissInboxResponse>;
 
@@ -786,11 +787,10 @@ export type DismissInboxResponse = z.infer<typeof DismissInboxResponse>;
 export const RestoreInboxRequest = z.object({ ids: z.array(Id).min(1).max(INBOX_BULK_MAX) });
 export type RestoreInboxRequest = z.infer<typeof RestoreInboxRequest>;
 
-/** How many items a restore reopened, and which. */
 export const RestoreInboxResponse = z.object({
-  restored: z.int().nonnegative(),
-  ids: z.array(Id),
-  skippedAfIds: z.array(Id).optional(),
+  ok: z.literal(true),
+  updated: z.int().nonnegative(),
+  skippedAfIds: z.array(Id).default([]),
 });
 export type RestoreInboxResponse = z.infer<typeof RestoreInboxResponse>;
 
@@ -823,24 +823,14 @@ export type InboxCounts = z.infer<typeof InboxCounts>;
  * A first-run check (§14): the agent CLIs (`claude`, `codex`, `agy`, `opencode`, `cursor`: the
  * Cursor CLI, `agent`), then `gh`, `git`, the browser and Node.js.
  */
-export const SetupToolId = z.enum([
-  "claude",
-  "codex",
-  "agy",
-  "opencode",
-  "cursor",
-  "gh",
-  "git",
-  "browser",
-  "node",
-]);
+export const SetupToolId = z.string().min(1);
 export type SetupToolId = z.infer<typeof SetupToolId>;
 
 /**
  * Setup checks whose sign-in command the UI can run in its embedded terminal (`cursor` runs
  * `agent login`; `agy` runs `agy acp --login`).
  */
-export const LoginToolId = z.enum(["claude", "codex", "agy", "opencode", "cursor", "gh"]);
+export const LoginToolId = z.string().min(1);
 export type LoginToolId = z.infer<typeof LoginToolId>;
 
 /** A command the UI runs in its embedded terminal to fix a check (§14 step 3). */
@@ -918,12 +908,12 @@ export const ClaudeSdkStatus = z.object({
 });
 export type ClaudeSdkStatus = z.infer<typeof ClaudeSdkStatus>;
 
-/**
- * `POST /api/providers/:id/refresh-models` response: the runner re-detected the provider and
- * asked it for its models again; `providers` is every provider's list after that refresh.
- */
 export const RefreshModelsResponse = z.object({
-  providers: z.array(ProviderInfo),
+  id: ProviderId,
+  models: z.array(ModelInfo),
+  status: z.enum(["live", "failed"]),
+  error: z.string().nullable(),
+  fetchedAt: z.string().nullable(),
 });
 export type RefreshModelsResponse = z.infer<typeof RefreshModelsResponse>;
 
