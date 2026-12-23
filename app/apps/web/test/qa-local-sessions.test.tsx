@@ -103,7 +103,7 @@ function makeQaClient(opts: {
     },
   };
 
-  return { client, createBrowserSession, closeBrowserSession };
+  return { client, qa: client.qa, createBrowserSession, closeBrowserSession };
 }
 
 describe("QaLocalSessionsPanel", () => {
@@ -136,5 +136,35 @@ describe("QaLocalSessionsPanel", () => {
 
     fireEvent.click(screen.getByTestId("qa-local-browser-close-sess-1"));
     await waitFor(() => expect(closeBrowserSession).toHaveBeenCalledWith("sess-1"));
+  });
+
+  it("requests only the list whose capability is available", async () => {
+    const devicesOnly = makeQaClient({
+      headlessCap: false,
+      mobileCap: true,
+      iosInputCap: false,
+      browserAvailable: true,
+    });
+    const first = renderWithClient(
+      <QaLocalSessionsPanel projectId="proj-1" canMutate />,
+      devicesOnly.client,
+    );
+    await screen.findByTestId("qa-local-device-ios-sim-1");
+    expect(devicesOnly.qa.listMobileDevices).toHaveBeenCalledTimes(1);
+    expect(devicesOnly.qa.listBrowserSessions).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("qa-local-browser-session-sess-1")).toBeNull();
+    first.unmount();
+
+    const browserOnly = makeQaClient({
+      headlessCap: true,
+      mobileCap: false,
+      iosInputCap: false,
+      browserAvailable: true,
+    });
+    renderWithClient(<QaLocalSessionsPanel projectId="proj-1" canMutate />, browserOnly.client);
+    await screen.findByTestId("qa-local-browser-session-sess-1");
+    expect(browserOnly.qa.listBrowserSessions).toHaveBeenCalledTimes(1);
+    expect(browserOnly.qa.listMobileDevices).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("qa-local-device-ios-sim-1")).toBeNull();
   });
 });
