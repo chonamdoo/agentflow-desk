@@ -10,7 +10,7 @@ mod studio;
 
 pub(crate) use sessions::{
     approved_recall_state_for_data_dir, conversation_quote_state,
-    conversation_quote_state_for_data_dir,
+    conversation_quote_state_for_data_dir, pm_work_tasks_enabled_for_data_dir,
 };
 
 pub use af_protocol::capabilities::{

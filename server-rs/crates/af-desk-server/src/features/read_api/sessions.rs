@@ -3,6 +3,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use af_desk_db::DbError;
+use af_protocol::host_mode::HostMode;
 use bytes::Bytes;
 use http::StatusCode;
 use http::header::{CACHE_CONTROL, HeaderValue};
@@ -11,6 +12,7 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use super::projects::{list_folder_tree, read_slash_commands_for_context};
+use crate::orchestration::pm_work::READ_BOARD_MAX_AGE;
 #[cfg(windows)]
 use crate::routes_batch1::resolve_contained_path;
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
@@ -19,6 +21,34 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 use super::registry::Registry;
 
 const MAX_READ_FILE_BYTES: usize = 1024 * 1024;
+
+async fn work_tasks_view(
+    ctx: &Batch1Context<'_>,
+    session_id: &str,
+) -> Result<Option<Value>, DbError> {
+    let (Some(work_tasks), Ok(scope)) = (ctx.work_tasks.as_ref(), &ctx.recall_scope) else {
+        return Ok(None);
+    };
+    if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(ctx.data_dir)) {
+        return Ok(None);
+    }
+    let Some(snapshot) = work_tasks
+        .load(
+            ctx.db,
+            ctx.data_dir,
+            session_id,
+            ctx.host_mode != HostMode::Normal,
+            READ_BOARD_MAX_AGE,
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let project_id = snapshot.project_id.clone();
+    let scope = scope.clone();
+    let allowed = run_db(ctx.db, move |db| Ok(scope.project_filter(db)?(&project_id))).await?;
+    Ok(allowed.then(|| snapshot.to_json(chrono::Utc::now())))
+}
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
     let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
@@ -101,6 +131,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         None => {
             let data_dir = ctx.data_dir.to_path_buf();
             let subagent_control = ctx.subagent_control.clone();
+            let session_id = id.clone();
             let res = run_db(ctx.db, move |db| {
                 let mut session = db.get_session(&id)?;
                 session.validate_wire_role()?;
@@ -143,7 +174,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             })
             .await;
             Some(match res {
-                Ok((detail, attached_control)) => {
+                Ok((mut detail, attached_control)) => {
+                    match work_tasks_view(ctx, &session_id).await {
+                        Ok(Some(view)) => detail["workTasks"] = view,
+                        Ok(None) => {}
+                        Err(err) => return Some(db_error_response(err, ctx)),
+                    }
                     let mut resp =
                         json_response_opts(StatusCode::OK, &detail, ctx.csp_host, ctx.skip_csp);
                     if attached_control {
