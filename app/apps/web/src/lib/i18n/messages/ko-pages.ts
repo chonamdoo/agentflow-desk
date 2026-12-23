@@ -811,7 +811,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.answer.clearsBotModel": "이 봇에 고른 모델은 지워집니다.",
   "bots.answer.voidsApprovals": "대기 중인 승인 요청은 무효가 됩니다.",
   "bots.answer.confirmAnyway": "그래도 바꾸기",
-  "bots.answer.attached": "이제 {bindingId} 바인딩으로 답합니다.",
+  "bots.answer.attached": "이제 {bindingId} 바인딩을 씁니다.",
   "bots.answer.attachFailed": "이 봇의 바인딩을 바꾸지 못했습니다.",
   "bots.routing.title": "프로바이더 바인딩과 라우트 단계",
   "bots.routing.loading": "바인딩과 라우트 단계를 불러오는 중…",

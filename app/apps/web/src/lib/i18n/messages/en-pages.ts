@@ -816,7 +816,7 @@ export const enPages = {
   "bots.answer.clearsBotModel": "The model chosen for this bot is cleared.",
   "bots.answer.voidsApprovals": "Pending approval requests become invalid.",
   "bots.answer.confirmAnyway": "Change anyway",
-  "bots.answer.attached": "This bot now answers with binding {bindingId}.",
+  "bots.answer.attached": "This bot now uses binding {bindingId}.",
   "bots.answer.attachFailed": "Could not change this bot's binding.",
   "bots.routing.title": "Provider bindings & route steps",
   "bots.routing.loading": "Loading bindings and steps…",

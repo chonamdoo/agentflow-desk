@@ -100,7 +100,7 @@ test("every registered provider answers for a bot once its binding is attached",
     await answerWith(panel, bindingId).click();
     await page.getByTestId("bot-answer-confirm").click();
     await expect(panel.getByTestId("binding-answer-notice")).toHaveText(
-      `이제 ${bindingId} 바인딩으로 답합니다.`,
+      `이제 ${bindingId} 바인딩을 씁니다.`,
     );
     await expect(rowOf(panel, bindingId).getByTestId("binding-in-use")).toBeVisible();
     await expect(panel.getByTestId("bot-answer-now")).toContainText(`${provider.displayName} · `);
