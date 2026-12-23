@@ -114,10 +114,7 @@ fn extract_explanation_from_args(args: Option<&Value>) -> Option<String> {
 
 fn build_actions_for_card(is_resume_run: bool) -> Vec<Value> {
     if is_resume_run {
-        vec![
-            json!({ "id": "answer", "action": "answer", "label": "Answer & Resume", "variant": "primary" }),
-            json!({ "id": "deny", "action": "deny", "label": "Cancel", "variant": "danger" }),
-        ]
+        vec![json!({ "id": "deny", "action": "deny", "label": "Cancel", "variant": "danger" })]
     } else {
         vec![
             json!({ "id": "approve", "action": "approve", "label": "Approve", "variant": "primary" }),
