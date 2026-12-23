@@ -669,6 +669,8 @@ export const enPages = {
   "composer.sideChatStartError": "Couldn't start side chat",
   "composer.sideChatNoAttachments": "Side chats don't support attachments yet",
   "composer.sideChatPlaceholder": "Ask a follow-up in this side chat…",
+  "childThread.talkElsewhere":
+    "You can't message a helper directly. Say what to change in the main chat.",
   "sideChat.title": "Side chat",
   "sideChat.plural": "Side chats",
   "sideChat.readOnly": "Read-only side chat",

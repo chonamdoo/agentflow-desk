@@ -667,6 +667,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.sideChatStartError": "사이드 채팅을 시작할 수 없습니다",
   "composer.sideChatNoAttachments": "사이드 채팅은 아직 첨부 파일을 지원하지 않습니다",
   "composer.sideChatPlaceholder": "이 사이드 채팅에서 이어서 질문하세요…",
+  "childThread.talkElsewhere":
+    "도우미에게는 직접 말할 수 없어요. 바꿀 점은 작업 대화의 입력창에서 말하세요.",
   "sideChat.title": "사이드 채팅",
   "sideChat.plural": "사이드 채팅",
   "sideChat.readOnly": "읽기 전용 사이드 채팅",
