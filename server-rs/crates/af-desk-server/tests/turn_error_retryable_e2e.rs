@@ -178,7 +178,7 @@ async fn failed_turn_error_items_carry_retryable_by_whether_resending_can_succee
     let auth = failed_turn_error(
         "auth",
         "claude",
-        &[r#"{"type":"result","subtype":"success","is_error":true,"result":"Invalid API key · Please run /login","session_id":"cl-auth-1","api_error_status":401}"#],
+        &[r#"{"type":"result","subtype":"success","is_error":true,"result":"OAuth token has expired, please log in","session_id":"cl-auth-1","api_error_status":401}"#],
     )
     .await;
     assert_eq!(auth["code"], "auth_required", "{auth}");
@@ -209,7 +209,7 @@ async fn failed_turn_error_items_carry_retryable_by_whether_resending_can_succee
         ],
     )
     .await;
-    assert_eq!(transient["code"], "cli_error", "{transient}");
+    assert_eq!(transient["code"], "network_error", "{transient}");
     assert!(
         transient["message"]
             .as_str()

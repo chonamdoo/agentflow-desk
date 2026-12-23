@@ -33,6 +33,28 @@ describe("retrying stopped factory work (#259)", () => {
     expect(stoppedRetry({ ...failed, pr: { ...pr, state: "draft" } })?.mode).toBe("rereview");
   });
 
+  it("retries a spec whose requested changes never reached the agent", () => {
+    const spec = { state: "changes_requested", sentAt: null };
+    const held: StoppedItem = {
+      stage: "building",
+      pr: null,
+      failureKind: null,
+      attempts: 0,
+      reason: null,
+      specApproval: spec,
+    };
+    expect(stoppedRetry(held)).toEqual({ mode: "rebuild", pr: null, label: null });
+    for (const specApproval of [
+      { ...spec, sentAt: "2026-12-23T00:42:10.000Z" },
+      { ...spec, state: "pending" },
+      { ...spec, state: "approved" },
+      "changes_requested",
+      null,
+    ])
+      expect(stoppedRetry({ ...held, specApproval })).toBeNull();
+    expect(stoppedRetry({ ...held, stage: "backlog" })).toBeNull();
+  });
+
   it("rebuilds without an open PR, and labels only what needs a re-review", () => {
     const closed = { ...failed, pr: { ...pr, state: "closed" as const } };
     expect(stoppedRetry(closed)).toEqual({ mode: "rebuild", pr: null, label: null });

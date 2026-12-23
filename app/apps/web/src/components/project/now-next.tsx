@@ -23,26 +23,20 @@ import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 const starterIcon = { user: User, orchestrator: Bot, pm: Bot, automation: Workflow };
-const starterLabel = {
-  user: "you",
-  orchestrator: "orchestrator",
-  pm: "PM",
-  automation: "automation",
-};
-
-function idleText(status: string): string {
-  if (status === "queued") return "Queued behind running work";
-  if (status === "waiting") return "Waiting for your answer in the inbox";
-  if (status === "starting" || status === "created") return "Starting…";
-  return "Working…";
+function nowState(status: string) {
+  if (status === "queued" || status === "waiting") return status;
+  return status === "starting" || status === "created" ? "starting" : "running";
 }
 
 function NowCard({ work, title }: { work: WorkSummary; title?: string | null }) {
+  const { lang, t } = useI18n();
+  const starter = t("now.startedBy", { who: t(`details.startedBy.${work.startedBy.kind}`) });
   const Icon = starterIcon[work.startedBy.kind];
   const waiting = work.status === "waiting";
   const queued = work.status === "queued";
   const tone = waiting ? "var(--needs)" : queued ? "var(--idle)" : "var(--running)";
-  const badgeLabel = waiting ? "Waiting on you" : queued ? "Queued" : "Working";
+  const state = nowState(work.status);
+  const badgeLabel = t(`details.status.${state}`);
   const StateGlyph = waiting ? AlertCircle : queued ? Layers : LoaderCircle;
   const body = (
     <>
@@ -63,16 +57,16 @@ function NowCard({ work, title }: { work: WorkSummary; title?: string | null }) 
           )}
           title={`Started ${new Date(work.startedAt).toLocaleString()}`}
         >
-          {waiting ? "Waiting" : queued ? "Queued" : ageShort(work.startedAt)}
+          {waiting || queued ? badgeLabel : ageShort(work.startedAt, lang)}
         </span>
       </div>
       <p className="mt-1.5 line-clamp-2 text-2xs leading-relaxed text-[var(--fg3)]">
-        {work.progress?.text ?? idleText(work.status)}
+        {work.progress?.text ?? t(`now.idle.${state}`)}
       </p>
       <div className="mt-1.5 flex items-center gap-2 text-3xs text-[var(--fg4)]">
         <span className="inline-flex items-center gap-1">
-          <Icon className="size-3" aria-label={`Started by ${starterLabel[work.startedBy.kind]}`} />
-          <span>Started by {starterLabel[work.startedBy.kind]}</span>
+          <Icon className="size-3" aria-hidden />
+          <span>{starter}</span>
         </span>
         <span aria-hidden="true">·</span>
         <code className="truncate font-mono text-[var(--fg4)]" title="Work key">
@@ -102,12 +96,13 @@ function NowCard({ work, title }: { work: WorkSummary; title?: string | null }) 
 }
 
 function NextRow({ run }: { run: ScheduledRun }) {
+  const { lang, t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const skip = useMutation({
     mutationFn: () => client.automations.skipNext(run.automationId, run.projectId ?? ""),
     onSuccess: (skipped) => {
-      toast.success(skipped ? `Skipped the ${formatAt(run.at)} run` : "Nothing left to skip");
+      toast.success(skipped ? `Skipped the ${formatAt(run.at, lang)} run` : "Nothing left to skip");
       void queryClient.invalidateQueries({ queryKey: automationKeys.all });
     },
     onError: (e) => toast.error("Couldn't skip the run", { description: e.message }),
@@ -117,7 +112,7 @@ function NextRow({ run }: { run: ScheduledRun }) {
       className={cn("lrow py-2.5 text-[13px]", run.skipped && "opacity-65")}
       data-testid="next-run"
       data-skipped={run.skipped || undefined}
-      title={`${run.workKey} · ${formatAt(run.at)}`}
+      title={`${run.workKey} · ${formatAt(run.at, lang)}`}
     >
       <CalendarClock className="g size-4 shrink-0 text-[var(--fg4)]" />
       <div className="min-w-0">
@@ -138,7 +133,7 @@ function NextRow({ run }: { run: ScheduledRun }) {
           </span>
         )}
         <span className="block font-mono text-3xs text-[var(--fg4)] tabular-nums">
-          {until(run.at)}
+          {until(run.at, lang)}
         </span>
       </div>
       {run.skipped ? (
@@ -147,7 +142,7 @@ function NextRow({ run }: { run: ScheduledRun }) {
           data-tone=""
           style={{ "--tone": "var(--refusal)" } as CSSProperties}
         >
-          Skipped
+          {t("status.run.skipped")}
         </span>
       ) : (
         <button
@@ -201,6 +196,7 @@ export function NowNext({
   projectId: string;
   titleOf?: (sessionId: string | null) => string | null;
 }) {
+  const { t } = useI18n();
   const running = work.filter((w) => w.status !== "queued").length;
   const queued = work.length - running;
   return (
@@ -210,14 +206,15 @@ export function NowNext({
     >
       <div className="min-w-0">
         <div className="mb-2.5 flex items-center gap-2">
-          <SectionLabel>Now</SectionLabel>
+          <SectionLabel>{t("now.title")}</SectionLabel>
           <span className="chip t-3xs py-0.5 font-mono tabular-nums">
-            {running} running{queued > 0 ? ` · ${queued} queued` : ""}
+            {t("now.running", { count: running })}
+            {queued > 0 ? ` · ${t("now.queued", { count: queued })}` : ""}
           </span>
         </div>
         {work.length === 0 ? (
           <div className="rounded-[var(--r-lg)] border border-dashed border-[var(--line-2)] bg-[var(--sunk)] px-4 py-6 text-center text-xs text-[var(--fg3)]">
-            Nothing running right now.
+            {t("now.empty")}
           </div>
         ) : (
           <div className="lst">
@@ -228,7 +225,7 @@ export function NowNext({
         )}
       </div>
       <div>
-        <SectionLabel className="mb-2.5">Next</SectionLabel>
+        <SectionLabel className="mb-2.5">{t("now.next")}</SectionLabel>
         <NextRuns projectId={projectId} limit={5} />
       </div>
     </section>
