@@ -306,6 +306,7 @@ async fn manual_admit_persists_item_state_and_executes_via_factory_supervisor() 
         &pid,
         Ok(BoardSnapshot {
             runs: vec![BoardRunEntry {
+                provider: None,
                 run: RunId::new(run_id.clone()),
                 origin: Some("issue:42".to_string()),
                 request_id: Some(expected_req_id.clone()),
@@ -1286,6 +1287,7 @@ async fn manual_admit_is_consumed_once_across_stop_manual_and_auto_modes_with_pr
         &pid,
         Ok(BoardSnapshot {
             runs: vec![BoardRunEntry {
+                provider: None,
                 run: RunId::new(run_id),
                 origin: Some("issue:51".to_string()),
                 request_id: Some(start.request_id.clone()),
