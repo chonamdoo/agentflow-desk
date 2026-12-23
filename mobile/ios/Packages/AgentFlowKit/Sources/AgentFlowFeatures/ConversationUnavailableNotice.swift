@@ -12,6 +12,7 @@ struct ConversationUnavailableNotice: View {
             )
             Button("다시 확인", action: retry)
                 .buttonStyle(SurfaceSecondaryButtonStyle())
+                .accessibilityIdentifier("conversation-unavailable-retry")
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("conversation-unavailable")
