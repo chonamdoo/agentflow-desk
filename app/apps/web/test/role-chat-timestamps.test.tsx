@@ -16,11 +16,11 @@ describe("messageTimestamp formatting (#653)", () => {
     const earlierIso = new Date(2026, 4, 10, 11, 20, 0).toISOString();
     const lastYearIso = new Date(2025, 0, 15, 8, 0, 0).toISOString();
 
-    expect(messageTimestamp(todayIso, now)).toBe("09:05");
-    expect(messageTimestamp(yesterdayIso, now)).toBe("Yesterday 18:45");
-    expect(messageTimestamp(earlierIso, now)).toContain("11:20");
-    expect(messageTimestamp(lastYearIso, now)).toContain("2025");
-    expect(messageTimestamp("not-a-date", now)).toBe("");
+    expect(messageTimestamp(todayIso, "en", now)).toBe("09:05");
+    expect(messageTimestamp(yesterdayIso, "en", now)).toBe("Yesterday 18:45");
+    expect(messageTimestamp(earlierIso, "en", now)).toContain("11:20");
+    expect(messageTimestamp(lastYearIso, "en", now)).toContain("2025");
+    expect(messageTimestamp("not-a-date", "en", now)).toBe("");
   });
 });
 

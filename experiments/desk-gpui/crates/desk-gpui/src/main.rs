@@ -19365,7 +19365,6 @@ impl DeskApp {
         let can_change = self.can_change_home_target(cx);
         let app_change_home = cx.entity();
         let app_clear_home = cx.entity();
-        let app_add_proj_home = cx.entity();
         let app_panel_home = cx.entity();
         let app_apply_sugg = cx.entity();
         let app_dismiss_sugg = cx.entity();
@@ -19403,11 +19402,6 @@ impl DeskApp {
                         });
                     }) as project_home_confirm::PreSendWindowAction
                 }),
-                on_add_project: Some(Arc::new(move |_, cx| {
-                    app_add_proj_home.update(cx, |this, _| {
-                        let _ = this.backend.ui_tx.try_send(BackendMsg::OpenAddProjectModal);
-                    });
-                })),
                 on_toggle_evidence_panel: Some(Arc::new(move |window, cx| {
                     app_panel_home.update(cx, |this, cx| {
                         this.toggle_diff_pane(window, cx);
@@ -20158,7 +20152,6 @@ impl DeskApp {
                                 });
                             })),
                             on_clear_target: None,
-                            on_add_project: None,
                             on_toggle_evidence_panel: Some(Arc::new(move |window, cx| {
                                 app_panel_proj.update(cx, |this, cx| {
                                     this.toggle_diff_pane(window, cx);

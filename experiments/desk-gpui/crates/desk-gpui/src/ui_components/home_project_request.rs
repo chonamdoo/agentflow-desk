@@ -1089,6 +1089,7 @@ mod tests {
                     },
                 ],
                 wakes: 0,
+                a2ui: None,
             }),
             |_| None,
         );
@@ -1181,6 +1182,151 @@ mod tests {
         assert!(state.begin_confirm("alpha-12345678").is_none());
     }
 
+    struct RealServer {
+        child: std::process::Child,
+        root: std::path::PathBuf,
+    }
+
+    impl Drop for RealServer {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[tokio::test]
+    async fn real_server_ambiguous_a2ui_response_labels_same_named_projects_apart() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::{Command, Stdio};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use desk_protocol::{DeskClient, DeskConfig, HomeProjectRequestBody};
+        use serde_json::{Value, json};
+
+        let token = "home-ambiguous-real-server-token-0123456789abcdef";
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("af-home-ambig-{}-{nanos}", std::process::id()));
+        for dir in ["data", "lock", "home", "one/repo", "two/repo"] {
+            std::fs::create_dir_all(root.join(dir)).expect("mkdir");
+        }
+        let child = Command::new(crate::test_server_bin::af_desk_server_bin())
+            .args(["--host", "127.0.0.1", "--port", "0", "--lock-home"])
+            .arg(root.join("lock"))
+            .arg("--data-dir")
+            .arg(root.join("data"))
+            .arg("--migrations-dir")
+            .arg(crate::test_server_bin::migrations_dir())
+            .env("AFDESK_TOKEN", token)
+            .env("AFDESK_HOME", &root)
+            .env("AF_DESK_HOME", &root)
+            .env("HOME", root.join("home"))
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+            .env_remove("AF_BIN")
+            .env_remove("AGY_HOME")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn af-desk-server");
+        let mut server = RealServer {
+            child,
+            root: root.clone(),
+        };
+        let mut stdout = BufReader::new(server.child.stdout.take().expect("stdout"));
+        let mut ready_line = String::new();
+        stdout.read_line(&mut ready_line).expect("read ready");
+        let ready: Value = serde_json::from_str(ready_line.trim()).expect("ready json");
+        let port = ready["port"].as_u64().expect("port") as u16;
+
+        let post = |path: &str, body: Value| -> Value {
+            let body = body.to_string();
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            write!(
+                stream,
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("send");
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).expect("read");
+            let (_, payload) = raw.split_once("\r\n\r\n").expect("response body");
+            serde_json::from_str(payload).expect("json body")
+        };
+        let mut project_ids: Vec<String> = ["one/repo", "two/repo"]
+            .into_iter()
+            .map(|dir| {
+                let created = post(
+                    "/api/projects",
+                    json!({ "name": "도서관", "path": root.join(dir) }),
+                );
+                created["project"]["id"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("project id missing: {created}"))
+                    .to_string()
+            })
+            .collect();
+        project_ids.sort();
+
+        let client = DeskClient::new(
+            DeskConfig::new(format!("http://127.0.0.1:{port}"), token).expect("config"),
+        )
+        .expect("client");
+        let response = client
+            .send_home_project_request(&HomeProjectRequestBody {
+                content: "배포 상태 확인".into(),
+                project_name: Some("도서관".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("decode real ambiguous response");
+        let HomeProjectRequestResponse::AmbiguousProjectTarget {
+            a2ui: Some(surface),
+            wakes: 0,
+            ..
+        } = &response
+        else {
+            panic!("expected an ambiguous response with a2ui, got {response:?}");
+        };
+        assert!(surface["components"].is_array(), "{surface}");
+
+        let mut state = HomeProjectRequestUiState::Idle;
+        state.begin_send("도서관".into(), "배포 상태 확인".into());
+        state.apply_request_result(
+            "도서관".into(),
+            "배포 상태 확인".into(),
+            None,
+            Ok(response),
+            |_| None,
+        );
+        let HomeProjectRequestUiState::Ambiguous { candidates, .. } = &state else {
+            panic!("expected the choice card, got {state:?}");
+        };
+        let mut candidate_ids: Vec<String> =
+            candidates.iter().map(|c| c.project_id.clone()).collect();
+        candidate_ids.sort();
+        assert_eq!(candidate_ids, project_ids);
+        assert!(candidates.iter().all(|c| c.project_name == "도서관"));
+        let labels: Vec<String> = candidates
+            .iter()
+            .map(|c| {
+                home_project_label(
+                    &c.project_id,
+                    &c.project_name,
+                    candidates
+                        .iter()
+                        .map(|p| (p.project_id.as_str(), p.project_name.as_str())),
+                )
+            })
+            .collect();
+        assert_ne!(labels[0], labels[1]);
+        assert!(labels.iter().all(|l| l.contains("도서관")), "{labels:?}");
+    }
+
     #[test]
     fn ambiguous_target_change_preserves_candidate_for_explicit_confirm_and_recovers_on_detach() {
         let selection = SendMessageModelSelection {
@@ -1211,6 +1357,7 @@ mod tests {
                     },
                 ],
                 wakes: 0,
+                a2ui: None,
             }),
             |_| None,
         );
@@ -1259,6 +1406,7 @@ mod tests {
                     target_epoch: "ep-a".into(),
                 }],
                 wakes: 0,
+                a2ui: None,
             }),
             |_| None,
         );

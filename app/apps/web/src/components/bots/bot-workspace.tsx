@@ -138,6 +138,7 @@ import {
   type BotBrowserPendingApproval,
   createEmptyBotBrowserState,
 } from "./bot-browser-card";
+import type { BotBrowserWallError } from "./bot-browser-wall-card";
 import { BotC10PersonaPanel } from "./bot-c10-persona-panel";
 import { type BotCardItem, BotCardView, type CardTicketDispatch } from "./bot-cards";
 import { BotCharacter, deriveBotCharacterState } from "./bot-character";
@@ -163,6 +164,7 @@ import {
   tonePillStyle,
   toneSurfaceStyle,
 } from "./bot-design-tokens";
+import { BotForgottenMemory } from "./bot-forgotten-memory";
 import { BotMemoryPanel } from "./bot-memory-panel";
 import { BotMessageSearch } from "./bot-message-search";
 import { BotModelPicker } from "./bot-model-picker";
@@ -184,6 +186,7 @@ import {
   type BotGenUiBlockRow,
   type BotModelSelection,
   type BotResultChecklistResult,
+  type BotRoomChange,
   type BotRoomMessageRow,
   type BotRunSummaryRow,
   type BotSubagentConfigStatus,
@@ -196,6 +199,7 @@ import {
   fetchBotResultChecklist,
   type PostBotRoomMessagePayload,
   type PostBotRoomMessageResult,
+  type PostStopBotRoomResult,
   patchBot,
   patchBotResultChecklistItem,
   postBotRoomMessage,
@@ -210,6 +214,7 @@ import { RoomExecutionHoldNotice } from "./room-execution-hold";
 import { roomRequestId } from "./room-outbox";
 import type { PendingRoomRetry, RoomDeliveryLookupOutcome } from "./room-outbox-coordinator";
 import { RoomReplyEvidence, RoomReplySummary } from "./room-reply-progress";
+import { EndRoomButton, RoomSettings } from "./room-settings";
 import { RoutineEditor } from "./routine-editor";
 import { StopReasonBanner } from "./stop-reason-banner";
 import { useRoomOutbox } from "./use-room-outbox";
@@ -318,6 +323,7 @@ export interface BotRosterItem {
   role: string;
   originTemplateId?: string | null;
   isPrimary: boolean;
+  roomEligible?: boolean;
   status: "idle" | "thinking" | "browsing" | "waiting" | "delegating" | "paused";
   autonomyLevel: 0 | 1 | 2 | 3;
   writeMode?: BotWriteMode;
@@ -425,6 +431,8 @@ export interface BotRoomSummary {
   name: string;
   memberCount: number;
   members?: readonly string[];
+  coordinatorBotId?: string;
+  turnOwner?: string;
   activeChainStatus: BotRoomChainStatus;
   turnSeq?: number;
   haltReason?: string;
@@ -486,6 +494,8 @@ export interface BotWorkspaceProps {
   } | null;
   readonly roomWorkingItems?: readonly WorkingRoomItem[];
   readonly onStopRoom?: (roomId: string, turnSeq?: number) => void;
+  readonly onChangeRoom?: (roomId: string, change: BotRoomChange) => Promise<PostStopBotRoomResult>;
+  readonly onEndRoom?: (roomId: string) => Promise<PostStopBotRoomResult>;
   readonly genUiBlocks?: readonly BotGenUiBlockRow[];
   readonly activeConversationId?: string | null;
   readonly onSubmitGenUiForm?: (
@@ -588,6 +598,13 @@ const ROOM_STATE_ORDER: readonly RoomState[] = [
   "HALTED_BUDGET",
   "ESTOPPED",
 ];
+
+const ENDED_RUN_STATES: ReadonlySet<string> = new Set([
+  "DONE",
+  "FAILED",
+  "CANCELLED",
+  "ESTOPPED",
+]);
 
 function mapComputerStateToFsm(state: BotRosterItem["computerState"]): BotComputerState {
   if (state === "bot_control") return "AUTONOMOUS";
@@ -1320,6 +1337,8 @@ export function BotWorkspace({
   streamingChatMessage = null,
   roomWorkingItems,
   onStopRoom,
+  onChangeRoom,
+  onEndRoom,
   genUiBlocks = [],
   activeConversationId = null,
   onSubmitGenUiForm,
@@ -2054,28 +2073,45 @@ export function BotWorkspace({
     [onDispatchTicket],
   );
 
+  const [resolvedWallRunIds, setResolvedWallRunIds] = useState<readonly string[]>([]);
+  const [wallErrorByBotId, setWallErrorByBotId] = useState<
+    Record<string, BotBrowserWallError | null>
+  >({});
+  const shownBrowserState = botRuns.some(
+    (run) =>
+      run.runId === activeBotBrowserState.activeWall?.runId && ENDED_RUN_STATES.has(run.state),
+  )
+    ? { ...activeBotBrowserState, activeWall: null }
+    : activeBotBrowserState;
+  const waitingWallRunId =
+    botRuns.find(
+      (run) => run.state === "WAITING_HUMAN_WALL" && !resolvedWallRunIds.includes(run.runId),
+    )?.runId ?? null;
+
   const handleResolveBrowserWall = useCallback(
-    async (botId: string, action: "finish" | "abort", runId?: string | null) => {
+    async (botId: string, action: "finish" | "abort", runId: string | null) => {
       if (browserWallBusyByBotId[botId]) return;
       setBrowserWallBusyByBotId((prev) => ({ ...prev, [botId]: true }));
+      setWallErrorByBotId((prev) => ({ ...prev, [botId]: null }));
       try {
         if (onResolveBrowserWall) {
           await onResolveBrowserWall(botId, action, runId);
         } else {
           const result = await postResolveBotBrowserWall(botId, { action, runId });
-          if (!result.ok) {
-            setBrowserCapError(result.error);
-            return;
-          }
+          if (!result.ok) throw new Error(result.error);
         }
+        if (runId) setResolvedWallRunIds((prev) => [...prev, runId]);
         setBrowserStateByBotId((prev) => {
           const current = prev[botId];
           if (!current) return prev;
           return { ...prev, [botId]: { ...current, activeWall: null } };
         });
-        onRefreshWorkspace?.();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        setWallErrorByBotId((prev) => ({ ...prev, [botId]: { runId, message } }));
       } finally {
         setBrowserWallBusyByBotId((prev) => ({ ...prev, [botId]: false }));
+        onRefreshWorkspace?.();
       }
     },
     [browserWallBusyByBotId, onRefreshWorkspace, onResolveBrowserWall],
@@ -4133,12 +4169,14 @@ export function BotWorkspace({
             <BotBrowserCard
               botId={activeBot.botId}
               botName={activeBot.name}
-              state={activeBotBrowserState}
+              state={shownBrowserState}
+              waitingWallRunId={waitingWallRunId}
               gateBlocked={estopActive || bootHold}
               busy={Boolean(browserWallBusyByBotId[activeBot.botId])}
               onApproveStep={(approval) => handleBrowserApprovalAction(approval, "approve")}
               onRejectStep={(approval) => handleBrowserApprovalAction(approval, "deny")}
               onLaterStep={(approval) => handleBrowserApprovalAction(approval, "later")}
+              wallError={wallErrorByBotId[activeBot.botId] ?? null}
               onResolveWall={(action, runId) => {
                 void handleResolveBrowserWall(activeBot.botId, action, runId);
               }}
@@ -5409,6 +5447,14 @@ export function BotWorkspace({
                           {activeRoom.taint ? "외부 입력 감지" : "외부 입력 감지 기록 없음"}
                         </ToneBadge>
                       )}
+                      {onChangeRoom && !viewOnly && (
+                        <RoomSettings
+                          key={activeRoom.roomId}
+                          room={activeRoom}
+                          bots={orderedBots}
+                          onChange={onChangeRoom}
+                        />
+                      )}
                       {activeBot ? (
                         <button
                           type="button"
@@ -5543,6 +5589,15 @@ export function BotWorkspace({
                           ? "내용을 확인하고 ‘재개하고 보내기’를 눌러 대화를 이어가세요."
                           : "그룹 대화가 멈췄습니다."}
                       </p>
+                      {onEndRoom && !viewOnly && (
+                        <div className="mt-3">
+                          <EndRoomButton
+                            key={activeRoom.roomId}
+                            room={activeRoom}
+                            onEnd={onEndRoom}
+                          />
+                        </div>
+                      )}
                     </div>
                   ) : null}
 
@@ -6757,6 +6812,15 @@ export function BotWorkspace({
                     fallbackNotes={activeBot.memoryNotes}
                     onMemoryChanged={() => onRefreshWorkspace?.()}
                   />
+                  {viewOnly ? null : (
+                    <BotForgottenMemory
+                      key={`forgotten:${activeBot.botId}`}
+                      botId={activeBot.botId}
+                      noteCount={activeBot.memoryNotes.length}
+                      locked={changesLocked || Boolean(bootHold)}
+                      onRestored={() => onRefreshWorkspace?.()}
+                    />
+                  )}
                 </details>
 
                 <details

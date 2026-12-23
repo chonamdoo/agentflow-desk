@@ -16,6 +16,7 @@ import { PermissionsField } from "@/components/automations/permissions-field";
 import { RunsTable } from "@/components/automations/runs-table";
 import { TriggerEditor } from "@/components/automations/trigger-editor";
 import { createMockClient } from "@/lib/api/mock";
+import { enPages } from "@/lib/i18n/messages/en-pages";
 import { AutomationsPage } from "@/routes/automations";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
@@ -104,7 +105,10 @@ describe("the automation editor", () => {
     fireEvent.click(within(field).getByRole("button", { name: /Read-only/ }));
     expect(onDraft.mock.lastCall?.[0].action.autonomy).toBe("read_only");
     fireEvent.click(within(field).getByRole("button", { name: /Full/ }));
-    expect(screen.getByText(/Full never asks before acting/)).toBeTruthy();
+    expect(screen.getByText(/even while nobody is watching/)).toBeTruthy();
+    expect(within(field).getByRole("button", { name: /Supervised/ }).textContent).toMatch(
+      /does not ask/,
+    );
   });
 
   it("disables Read-only for a provider that can't enforce it", () => {
@@ -176,7 +180,10 @@ describe("importing automations", () => {
     const row = await within(dialog).findByTestId("import-preview-row");
     expect(row.textContent).toContain("Release notes draft");
     expect(row.textContent).toContain("Every Friday at 16:00");
-    expect(row.textContent).toMatch(/Full permissions/);
+    expect(row.textContent).toContain("Full");
+    expect(row.textContent).toContain(
+      `${enPages["composer.levelFullUnattended"]} Check the prompt before you switch it on.`,
+    );
     expect(within(dialog).getByText(/would act without asking/)).toBeTruthy();
     fireEvent.click(within(dialog).getByRole("button", { name: /Import 1 of 1, off/ }));
     await waitFor(() =>
