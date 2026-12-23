@@ -60,7 +60,7 @@ class StoppedRunPanelTest {
     fun onlyTheReasonAndCancelAreShownAndCancelStaysAvailableWhileBotsAreStopped() {
         show(MobileScope.MOBILE_STANDARD, estop = true)
 
-        compose.onNodeWithText("다른 컴퓨터로 옮기면서 멈춘 실행이에요. 이어서 하려면 봇에게 다시 시켜 주세요.").assertIsDisplayed()
+        compose.onNodeWithText("컴퓨터를 옮기거나 백업을 복원하면서 멈춘 실행이에요. 이어서 하려면 봇에게 다시 시켜 주세요.").assertIsDisplayed()
         compose.onNodeWithText("승인").assertDoesNotExist()
         compose.onNodeWithText("거절").assertDoesNotExist()
         compose.onNodeWithTag("stopped-run-cancel").assertIsEnabled().performClick()

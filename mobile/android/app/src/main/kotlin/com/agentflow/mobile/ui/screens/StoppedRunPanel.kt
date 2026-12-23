@@ -24,7 +24,7 @@ import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
 
-internal const val STOPPED_RUN_NOTICE = "다른 컴퓨터로 옮기면서 멈춘 실행이에요. 이어서 하려면 봇에게 다시 시켜 주세요."
+internal const val STOPPED_RUN_NOTICE = "컴퓨터를 옮기거나 백업을 복원하면서 멈춘 실행이에요. 이어서 하려면 봇에게 다시 시켜 주세요."
 internal const val STOPPED_RUN_CANCEL = "실행 취소"
 internal const val STOPPED_RUN_VIEW_ONLY = "보기 전용 기기에서는 실행을 취소할 수 없어요."
 
