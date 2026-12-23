@@ -68,11 +68,13 @@ final class SessionFollowTests: XCTestCase {
         opened.screen.settle()
     }
 
-    func testAnotherSessionIdOpensThatConversationAndKeepsTheLaterDraftBehind() async throws {
+    func testAnotherSessionIdOpensThatConversationAndKeepsTheLaterDraftAndAttachmentBehind() async throws {
         let opened = try await open(reply: receipt("t"))
         defer { opened.screen.close() }
         await sendAndHold(opened)
+        let later = ChatAttachmentDraft(name: "다음 자료.txt", mimeType: "text/plain", dataBase64: "7J6Q66OM", sizeBytes: 6)
         opened.store.send(.updateComposer("남길 글"))
+        opened.store.send(.updateAttachments([later]))
         try await finish(opened)
         XCTAssertEqual(opened.followed.ids, ["t"])
         XCTAssertFalse(opened.store.state.isSending)
@@ -86,6 +88,7 @@ final class SessionFollowTests: XCTestCase {
 
         opened.store.send(.open(sessionId: "s", projectName: "", cachedSession: nil))
         XCTAssertEqual(opened.store.state.composerText, "남길 글")
+        XCTAssertEqual(opened.store.state.attachments, [later])
         XCTAssertFalse(opened.store.state.isSending)
     }
 
