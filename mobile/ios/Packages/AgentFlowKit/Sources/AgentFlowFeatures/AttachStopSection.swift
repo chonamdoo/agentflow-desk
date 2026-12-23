@@ -8,6 +8,8 @@ struct AttachStopRequest: Equatable {
     let projectID: String
     let active: Bool
     let reloading: Bool
+
+    var canRead: Bool { active && !reloading && scope.profile != nil }
 }
 
 struct AttachStopState {
@@ -69,7 +71,7 @@ struct AttachStopLoader: ViewModifier {
     func body(content: Content) -> some View {
         content.task(id: request) {
             state.begin(request)
-            guard request.active, !request.reloading, request.scope == DirectoryScope(connection.state) else { return }
+            guard request.canRead, request.scope == DirectoryScope(connection.state) else { return }
             let result = await AttachStopReader.read(request, client: connection.state.workspace)
             guard !Task.isCancelled, request.scope == DirectoryScope(connection.state) else { return }
             state.finish(result.stops, for: request)

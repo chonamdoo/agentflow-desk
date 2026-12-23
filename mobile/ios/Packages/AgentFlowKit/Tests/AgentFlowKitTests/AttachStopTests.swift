@@ -97,6 +97,21 @@ final class AttachStopTests: XCTestCase {
         XCTAssertFalse(state.hasFailed(projectID: "p", scope: scope))
     }
 
+    func testAnExpiredConnectionIsNotReadSoNoFailureIsShown() throws {
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:1"))
+        let host = RemoteHostProfile(id: "a", label: "a", baseURL: url, scope: .standard)
+        var connection = ConnectionState(profiles: [host], activeProfileId: host.id)
+        func request(active: Bool = true, reloading: Bool = false) -> AttachStopRequest {
+            AttachStopRequest(scope: DirectoryScope(connection), projectID: "p", active: active, reloading: reloading)
+        }
+
+        XCTAssertTrue(request().canRead)
+        XCTAssertFalse(request(active: false).canRead)
+        XCTAssertFalse(request(reloading: true).canRead)
+        connection.requiresRepair = true
+        XCTAssertFalse(request().canRead)
+    }
+
     func testNothingStoppedIsOnlySaidAfterTheAnswerArrives() throws {
         let url = try XCTUnwrap(URL(string: "http://127.0.0.1:1"))
         let host = RemoteHostProfile(id: "a", label: "a", baseURL: url, scope: .standard)
