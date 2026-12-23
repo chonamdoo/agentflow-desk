@@ -1011,10 +1011,8 @@ fun AgentFlowAppShell(
                         conversation = key.sessionId,
                         loaded = sessionSynced && !projectSessionState.isLoading,
                         loadEpoch = projectSessionState.historyEpoch,
-                        active = projectSessionState.session?.isActiveTurn == true ||
-                            projectSessionState.turnStartedAtEpochMs != null,
                         stopped = projectSessionState.isInterrupting,
-                        answer = projectAnswer(projectSessionState.messages),
+                        answers = projectAnswers(projectSessionState.messages),
                         prefs = prefs,
                         speaker = speaker,
                     )
@@ -1438,9 +1436,8 @@ fun AgentFlowAppShell(
                         conversation = botLiveState.conversationId,
                         loaded = botLiveState.bot?.botId == key.botId && !botLiveState.isLoadingHistory,
                         loadEpoch = botLiveState.historyEpoch,
-                        active = botLiveState.hasPendingReply,
                         stopped = botLiveState.conversationStop?.phase?.isInProgress == true,
-                        answer = botAnswer(botLiveState.chatMessages),
+                        answers = botAnswers(botLiveState.chatMessages),
                         prefs = prefs,
                         speaker = speaker,
                     )
@@ -1630,6 +1627,7 @@ fun AgentFlowAppShell(
                         prefs = prefs,
                         onNotifications = settingsViewModel::setNotifications,
                         onReadAloud = settingsViewModel::setReadAloud,
+                        onReadAloudScope = settingsViewModel::setReadAloudScope,
                         onQuietHours = settingsViewModel::setQuietHours,
                         onQuietRange = settingsViewModel::setQuietRange,
                         onDisplayMode = settingsViewModel::setDisplayMode,

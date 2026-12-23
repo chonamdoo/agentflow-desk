@@ -111,6 +111,7 @@ import com.agentflow.mobile.domain.usecase.withoutDamagedReplacements
 import com.agentflow.mobile.notification.OngoingStatusNotifier
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.DevicePrefsState
+import com.agentflow.mobile.prefs.ReadAloudScope
 import java.time.LocalTime
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
@@ -3492,6 +3493,7 @@ class SettingsViewModel @Inject constructor(
 
     fun setNotifications(value: Boolean) { devicePrefs.setNotifications(value); if (!value) notifier.clear() }
     fun setReadAloud(value: Boolean) = devicePrefs.setReadAloud(value)
+    fun setReadAloudScope(scope: ReadAloudScope) = devicePrefs.setReadAloudScope(scope)
     fun setQuietHours(value: Boolean) = devicePrefs.setQuietHours(value)
     fun setQuietRange(start: LocalTime, end: LocalTime) = devicePrefs.setQuietRange(start, end)
     fun setDisplayMode(value: com.agentflow.mobile.prefs.DisplayMode) = devicePrefs.setDisplayMode(value)

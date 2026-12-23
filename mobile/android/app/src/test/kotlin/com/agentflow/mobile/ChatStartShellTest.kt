@@ -1,5 +1,7 @@
 package com.agentflow.mobile
 
+import android.os.Looper
+import android.speech.tts.TextToSpeech
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -31,6 +33,7 @@ import com.agentflow.mobile.update.AppReleasePhase
 import com.agentflow.mobile.update.AppReleaseUpdateUiState
 import com.agentflow.mobile.update.AppReleaseUpdateViewModel
 import java.security.Security
+import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -43,6 +46,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -50,7 +54,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowTextToSpeech
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h1400dp-xhdpi")
@@ -65,6 +71,17 @@ class ChatStartShellTest {
     private val prefs get() = DevicePrefs(RuntimeEnvironment.getApplication())
     private val store by lazy {
         EncryptedHostProfileStore(RuntimeEnvironment.getApplication(), KeystoreTokenCipher(), NetworkModule.provideJson())
+    }
+
+    @Volatile
+    private var openTurn: String? = null
+
+    private fun turn(status: String, vararg texts: Pair<String, String>): String {
+        val items = texts.mapIndexed { index, (kind, text) ->
+            """{"sessionId":"s-old","turnId":"t","position":$index,"item":{"id":"i$index","kind":"$kind","text":"$text","input":{"text":"$text"}}}"""
+        }
+        val opened = sessions.first().replace("\"status\":\"idle\"", "\"status\":\"$status\"")
+        return """{"session":$opened,"items":[${items.joinToString(",")}]}"""
     }
 
     private fun session(id: String, project: String, title: String, updatedAt: String) =
@@ -97,6 +114,7 @@ class ChatStartShellTest {
                     path == "/api/orchestration/home/project-request" -> MockResponse().setBody(
                         """{"kind":"delivered","bindingId":"b-1","homeMessageId":"m-1","projectId":"p-empty","sessionId":"s-old"}""",
                     )
+                    path == "/api/sessions/s-old" && openTurn != null -> MockResponse().setBody(openTurn.orEmpty())
                     detail != null -> MockResponse().setBody("""{"session":$detail,"items":[]}""")
                     else -> MockResponse().setResponseCode(404).setBody("""{"error":{"code":"not_found","message":"missing"}}""")
                 }
@@ -173,6 +191,57 @@ class ChatStartShellTest {
         awaitChat("Alpha", "Alpha 첫 대화")
         scenario?.recreate()
         awaitChat("Alpha", "Alpha 첫 대화")
+    }
+
+    private fun spoken(): String? {
+        val engine = ShadowTextToSpeech.getLastTextToSpeechInstance()
+        shadowOf(engine).onInitListener.onInit(TextToSpeech.SUCCESS)
+        return shadowOf(engine).lastSpokenText
+    }
+
+    private fun reload(turn: String) {
+        openTurn = turn
+        val before = requests.count { it == "GET /api/sessions/s-old" }
+        composeRule.waitUntil(30_000) {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(6))
+            composeRule.waitForIdle()
+            requests.count { it == "GET /api/sessions/s-old" } > before
+        }
+    }
+
+    private val asked = "user_message" to "어제 회의 정리해 줘"
+    private val earlier = "assistant_message" to "먼저 받은 답이에요."
+
+    @Test
+    fun aFinishedAnswerIsReadOnceAndEarlierAnswersStaySilent() {
+        prefs.setReadAloud(true)
+        openTurn = turn("idle", asked, earlier)
+        launch(LastChat("p-alpha", "s-old"))
+        awaitChat("Alpha", "Alpha 첫 대화")
+        assertNull(spoken())
+
+        reload(turn("running", asked, earlier, asked))
+        assertNull(spoken())
+        reload(turn("idle", asked, earlier, asked, "assistant_message" to "**회의**를 정리했어요."))
+        composeRule.waitUntil(30_000) {
+            composeRule.waitForIdle()
+            spoken() == "회의를 정리했어요."
+        }
+    }
+
+    @Test
+    fun nothingIsReadWhenReadingAloudIsOff() {
+        prefs.setReadAloud(false)
+        openTurn = turn("running", asked)
+        launch(LastChat("p-alpha", "s-old"))
+        awaitChat("Alpha", "Alpha 첫 대화")
+        assertNull(spoken())
+        reload(turn("idle", asked, "assistant_message" to "정리했어요."))
+        composeRule.waitUntil(30_000) {
+            composeRule.waitForIdle()
+            composeRule.onAllNodes(hasText("정리했어요.", substring = true)).fetchSemanticsNodes().isNotEmpty()
+        }
+        assertNull(spoken())
     }
 
     @Test
