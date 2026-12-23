@@ -5,6 +5,7 @@ import type {
   SnapshotProviderDescriptor,
 } from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SkillsView } from "@/components/agents/memory-editor";
 import { describeWriteScope } from "@/components/bots/bot-write-scope";
@@ -90,6 +91,7 @@ const MCP_ENTRY: McpCatalogEntry = {
 };
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   useLocaleStore.getState().setLanguage("en");
 });
@@ -131,7 +133,7 @@ describe("screens follow the server's provider list", () => {
     }
   });
 
-  it.each(IDS)("signs in again to %s and shows the server's reason on refusal", async (id) => {
+  async function openSignInCard(provider: SnapshotProviderDescriptor) {
     const client = await registryClient();
     const snapshot = await client.getSnapshot();
     const session = snapshot.sessions[0];
@@ -156,15 +158,37 @@ describe("screens follow the server's provider list", () => {
         loginCommand,
         getSnapshot: async () => ({
           ...snapshot,
-          sessions: [{ ...session, provider: id, accountId: null, archivedAt: null }],
+          providers: [...DESCRIPTORS.filter((p) => p.id !== provider.id), provider],
+          sessions: [{ ...session, provider: provider.id, accountId: null, archivedAt: null }],
         }),
       },
     );
-    const name = REGISTRY.find((p) => p.id === id)?.displayName ?? "";
-    expect((await screen.findByText(new RegExp(name))).textContent).toContain(name);
-    fireEvent.click(await screen.findByRole("button", { name: "Sign in again" }));
-    await waitFor(() => expect(loginCommand).toHaveBeenCalledWith(id));
-  });
+    return loginCommand;
+  }
+
+  it.each(DESCRIPTORS.filter((p) => p.loginCommand))(
+    "signs in again to $id and shows the server's reason on refusal",
+    async (provider) => {
+      const shown = vi.spyOn(toast, "error");
+      const loginCommand = await openSignInCard(provider);
+      const name = provider.displayName ?? "";
+      expect((await screen.findByText(new RegExp(name))).textContent).toContain(name);
+      fireEvent.click(await screen.findByRole("button", { name: "Sign in again" }));
+      await waitFor(() => expect(loginCommand).toHaveBeenCalledWith(provider.id));
+      await waitFor(() =>
+        expect(shown).toHaveBeenCalledWith(expect.any(String), { description: "Unknown tool" }),
+      );
+    },
+  );
+
+  it.each(["", null])(
+    "explains why a provider whose sign-in command is %j has no sign-in button",
+    async (loginCommand) => {
+      await openSignInCard({ id: "local-llm", displayName: "", loginCommand });
+      expect(await screen.findByText(/^local-llm check has no sign-in command/)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Sign in again" })).toBeNull();
+    },
+  );
 
   it("installs a marketplace server for any registered provider", async () => {
     const client = await registryClient();
@@ -195,6 +219,33 @@ describe("screens follow the server's provider list", () => {
     expect((await screen.findByTestId("mcp-install-error")).textContent).toContain(
       "Unsupported targetProvider 'brand-new-cli'",
     );
+  });
+
+  it("picks the server's first provider when the list arrives after the drawer opens", async () => {
+    const client = await registryClient();
+    const snapshot = await client.getSnapshot();
+    let arrive = () => {};
+    const arrived = new Promise<void>((resolve) => {
+      arrive = resolve;
+    });
+    renderWithClient(
+      <McpInstallDrawer entry={MCP_ENTRY} onClose={() => {}} onInstalled={() => {}} />,
+      {
+        ...client,
+        getSnapshot: async () => {
+          await arrived;
+          return {
+            ...snapshot,
+            providers: DESCRIPTORS.filter((p) => ["brand-new-cli", "local-llm"].includes(p.id)),
+          };
+        },
+      },
+    );
+    expect(await screen.findByTestId("mcp-provider-toggle-claude")).toBeTruthy();
+    arrive();
+    const first = await screen.findByTestId("mcp-provider-toggle-brand-new-cli");
+    expect(first.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.queryByTestId("mcp-provider-toggle-claude")).toBeNull();
   });
 
   it.each(IDS)("saves a catalog MCP server for %s", async (id) => {
@@ -287,6 +338,9 @@ describe("screens follow the server's provider list", () => {
     await expect(client.loginCommand(id)).resolves.toMatchObject(reply);
     reply.tool = "rm";
     await expect(client.loginCommand(id)).rejects.toThrow(`not "${id}"`);
+    reply.tool = id;
+    reply.command = "";
+    await expect(client.loginCommand(id)).rejects.toThrow("has no sign-in command");
   });
 
   it("offers the models the server lists in a studio session", async () => {

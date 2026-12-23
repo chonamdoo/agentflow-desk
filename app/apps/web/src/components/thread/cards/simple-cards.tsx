@@ -265,7 +265,7 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
     retry.mutate();
   };
   const baseProvider =
-    descriptor?.displayName ?? check?.label ?? session?.provider ?? t("authRetry.provider");
+    descriptor?.displayName || check?.label || session?.provider || t("authRetry.provider");
   const cachedAccounts =
     queryClient.getQueryData<ProviderAccountsListResponse>(providerAccountsKey)?.accounts;
   const matchedAccount =
@@ -280,6 +280,11 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
     : null;
   const provider = accountDisplayName ? `${baseProvider} · ${accountDisplayName}` : baseProvider;
   const scopedLogin = active && accountId != null && !verified;
+  const noLogin =
+    accountId == null &&
+    !verified &&
+    descriptor?.loginCommand !== undefined &&
+    !descriptor.loginCommand;
   return (
     <div role="status" className="auth-recovery">
       <span>
@@ -309,7 +314,9 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
               ? t("authRetry.sent")
               : verified
                 ? t("authRetry.unsent")
-                : t("authRetry.hint")}
+                : noLogin
+                  ? t("authRetry.noLogin", { provider: baseProvider })
+                  : t("authRetry.hint")}
           </p>
         )}
         {!verified && (
@@ -339,7 +346,7 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
             </Button>
           </div>
         )}
-        {active && !scopedLogin && (tool || verified) && !retry.isSuccess && (
+        {active && !scopedLogin && !noLogin && (tool || verified) && !retry.isSuccess && (
           <Button
             type="button"
             className="h-auto min-h-10 rounded-[11px] px-4 py-2.5 text-sm leading-[1.6] font-[650] tracking-normal pointer-coarse:min-h-11"

@@ -172,7 +172,7 @@ export function SetupChecklist() {
   const rows: { id: string; label: string; check?: SetupCheck }[] = data
     ? data.checks.map((c) => ({ id: c.id, label: c.label, check: c }))
     : [
-        ...registered.map((p) => ({ id: p.id, label: p.setupLabel ?? p.displayName ?? p.id })),
+        ...registered.map((p) => ({ id: p.id, label: p.setupLabel || p.displayName || p.id })),
         ...PENDING_TOOLS,
       ];
 

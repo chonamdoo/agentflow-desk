@@ -492,6 +492,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         if (login.tool !== tool) {
           throw new Error(`Sign-in command is for "${login.tool}", not "${tool}"`);
         }
+        if (!login.command.trim()) throw new Error(`"${tool}" has no sign-in command`);
         return login;
       }),
     refreshModels: (providerId) =>

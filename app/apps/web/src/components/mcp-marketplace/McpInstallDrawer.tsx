@@ -74,8 +74,12 @@ export function McpInstallDrawer({
     buildDefaultConfigValues(entry),
   );
   const [secrets, setSecrets] = useState<Record<string, string>>({});
-  const [targetProviders, setTargetProviders] = useState<McpMarketplaceProviderTarget[]>(
-    () => existingInstall?.targetProviders ?? [providerChoices.first],
+  const [pickedProviders, setPickedProviders] = useState<McpMarketplaceProviderTarget[] | null>(
+    () => existingInstall?.targetProviders ?? null,
+  );
+  const targetProviders = useMemo(
+    () => pickedProviders ?? [providerChoices.first],
+    [pickedProviders, providerChoices.first],
   );
   const [targetBotIds, setTargetBotIds] = useState<string[]>(
     () => existingInstall?.targetBotIds ?? [],
@@ -96,7 +100,7 @@ export function McpInstallDrawer({
     setSyncedSessionKey(drawerSessionKey);
     setConfigValues(buildDefaultConfigValues(entry));
     setSecrets({});
-    setTargetProviders(existingInstall?.targetProviders ?? [providerChoices.first]);
+    setPickedProviders(existingInstall?.targetProviders ?? null);
     setTargetBotIds(existingInstall?.targetBotIds ?? []);
     setSyncNativeFiles(true);
     setPreview(null);
@@ -425,8 +429,10 @@ export function McpInstallDrawer({
                       }
                       onClick={() => {
                         invalidateApprovalState();
-                        setTargetProviders((prev) =>
-                          prev.includes(id) ? prev.filter((p) => p !== id) : [...prev, id],
+                        setPickedProviders(
+                          active
+                            ? targetProviders.filter((p) => p !== id)
+                            : [...targetProviders, id],
                         );
                       }}
                     >

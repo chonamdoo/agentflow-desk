@@ -1955,7 +1955,7 @@ export function BotWorkspace({
   const readOnlyProviders = (
     useOptionalSnapshotData((s) => s.providers, undefined) ?? []
   ).flatMap((p) =>
-    p.capabilities?.readOnly && p.enabled !== false ? [p.displayName ?? p.id] : [],
+    p.capabilities?.readOnly && p.enabled !== false ? [p.displayName || p.id] : [],
   );
   const writeScopeLine = describeWriteScope(activeBot?.effectiveWriteScope, readOnlyProviders);
 
