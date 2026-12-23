@@ -953,7 +953,9 @@ public struct EvidenceDetailView: View {
             .padding(AgentFlowSpace.u3)
             .agentFlowCard()
         }
-        RunActionsSection(actions: item.actions, state: state, blockedReason: runActionsBlocked) { action, answer in
+        RunActionsSection(
+            actions: item.actions, state: state, blockedReason: runActionsBlocked, onReread: { evidence.send(.reread) }
+        ) { action, answer in
             evidence.send(.perform(action, answer: answer))
         }
     }

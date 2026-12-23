@@ -64,7 +64,53 @@ public struct RunActionTarget: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+public enum RunActionPhase: Sendable, Equatable {
+    case sending
+    case confirming(readsLeft: Int)
+    case unconfirmed
+    case finished
+}
+
+public struct RunActionAttempt: Sendable, Equatable {
+    public static let confirmReads = 6
+    public static let secondsBetweenReads = 2
+
+    public let action: RunAction
+    public let cardState: CardState
+    public var phase: RunActionPhase
+    public var result: ActionResult?
+    public var error: String?
+
+    public var isWaiting: Bool { phase != .finished }
+
+    public init(
+        action: RunAction,
+        cardState: CardState,
+        phase: RunActionPhase = .sending,
+        result: ActionResult? = nil,
+        error: String? = nil
+    ) {
+        self.action = action
+        self.cardState = cardState
+        self.phase = phase
+        self.result = result
+        self.error = error
+    }
+
+    public func isReflected(in evidence: RunEvidence) -> Bool {
+        evidence.cardState != cardState || !evidence.actions.contains { $0.actionKey == action.actionKey }
+    }
+}
+
 public enum RunActionGate {
+    public static func awaitsChange(after error: any Error) -> Bool {
+        switch error as? DomainError {
+        case .serverRefused(let code, _)?: return code == "action_unavailable"
+        case .unauthorized?, .invalidInput?: return false
+        default: return true
+        }
+    }
+
     public static func blockedReason(scope: MobileScope?) -> String? {
         switch scope {
         case .standard: return nil
