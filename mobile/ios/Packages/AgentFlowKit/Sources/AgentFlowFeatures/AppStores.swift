@@ -1924,7 +1924,11 @@ public final class AppStores {
                             dispatch(.clearSubagentControls)
                         }
                         notifyIfUnauthorized(error)
-                        dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
+                        if (error as? DomainError)?.isConversationUnavailable == true {
+                            dispatch(.conversationUnavailable(generation: generation))
+                        } else {
+                            dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
+                        }
                     }
                 }
             case .postMessage(let sessionId, let text, let sendToken, let model, let attachments):
