@@ -102,7 +102,6 @@ final class QueuedMessageRealServerTests: XCTestCase {
             let dropped = try XCTUnwrap(store.state.messages.first { $0.delivery == .dropped })
             XCTAssertEqual(dropped.returnableText, "둘째 말")
             XCTAssertEqual(dropped.unsentNotice, "보내지 않은 말이에요.")
-            store.send(.updateComposer(ProjectSessionMessage.returnedDraft("쓰던 글", unsent: "둘째 말")))
             let saved = try await repository.fetchSessionDetail(sessionId: sessionId).messages.filter { $0.role == .user }
             XCTAssertEqual(saved.map(\.rawText), ["HOLD_TURN_MARKER", "둘째 말"])
             XCTAssertEqual(saved.map(\.delivery), [.sent, .dropped])

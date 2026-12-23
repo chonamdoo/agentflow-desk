@@ -15,9 +15,11 @@ final class UnsentMessageTests: XCTestCase {
         Scope.singleton.reset()
     }
 
-    private func conversation(session: String, turn: String, item: String = "completed", attachments: String = "[]") -> String {
+    private func conversation(
+        session: String, turn: String, item: String = "completed", attachments: String = "[]", provider: String = "claude"
+    ) -> String {
         """
-        {"session":{"id":"s-pm","projectId":"p","title":"봄 모집 준비","status":"\(session)","role":"pm"},
+        {"session":{"id":"s-pm","projectId":"p","title":"봄 모집 준비","status":"\(session)","role":"pm","provider":"\(provider)"},
          "turns":[{"id":"t1","status":"running"},{"id":"t2","status":"\(turn)"}],
          "items":[
          {"sessionId":"s-pm","turnId":"t1","position":1,"item":{"id":"one","kind":"user_message","status":"completed","input":{"text":"첫 말"}}},
@@ -64,6 +66,16 @@ final class UnsentMessageTests: XCTestCase {
         XCTAssertEqual(ProjectSessionMessage.returnedDraft("쓰던 글\n둘째 말", unsent: "둘째 말"), "쓰던 글\n둘째 말")
     }
 
+    func testEveryProviderMarksAWaitingOrDroppedMessageTheSameWay() throws {
+        for provider in ["claude", "codex", "agy", "local-llm"] {
+            let waiting = try detail(conversation(session: "running", turn: "queued", provider: provider))
+            XCTAssertEqual(waiting.session.provider, provider)
+            XCTAssertEqual(waiting.messages.last?.unsentNotice, "답변이 끝나면 이어서 볼게요", provider)
+            let json = conversation(session: "idle", turn: "interrupted", item: "cancelled", provider: provider)
+            XCTAssertEqual(try detail(json).messages.first { $0.id == "two" }?.returnableText, "둘째 말", provider)
+        }
+    }
+
     private func open(_ desk: ScreenActionDesk, _ store: ProjectSessionStore, scope: MobileScope) -> HostedScreen {
         HostedScreen(
             ProjectSessionView(
@@ -90,6 +102,26 @@ final class UnsentMessageTests: XCTestCase {
             XCTAssertEqual(store.state.composerText, "쓰던 글\n둘째 말")
         }
         XCTAssertEqual(desk.server.requests("POST /api/sessions/s-pm/messages"), [])
+    }
+
+    func testTheReturnButtonStaysButWaitsWhileAMessageIsBeingSent() async throws {
+        let desk = try await ScreenActionDesk()
+        desk.server.reply(route, conversation(session: "idle", turn: "interrupted", item: "cancelled"))
+        desk.server.reply("POST /api/sessions/s-pm/messages", #"{"ok":true,"status":"running"}"#)
+        let store = AppStores.makeProjectSessionStore(projectRepo: desk.repository)
+        let screen = open(desk, store, scope: .standard)
+        defer { screen.close() }
+        await waitForScreen("보내지 않은 말") { screen.settle(); return screen.isEnabled("message-return-two") }
+        let held = "desk.tail.ts.net POST /api/sessions/s-pm/messages"
+        desk.server.hold(held)
+        store.send(.updateComposer("새 말"))
+        store.send(.sendMessage)
+        await waitForScreen("보내는 중") { desk.server.waiting(held) == 1 }
+        screen.settle()
+        XCTAssertNotNil(screen.element("message-return-two"))
+        XCTAssertFalse(screen.isEnabled("message-return-two"))
+        desk.server.release(held)
+        await waitForScreen("다시 누를 수 있음") { screen.settle(); return screen.isEnabled("message-return-two") }
     }
 
     func testAReadonlyPhoneSeesTheNoticeWithoutTheButton() async throws {
