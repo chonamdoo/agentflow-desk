@@ -1,31 +1,69 @@
 const PICK_AND_ANSWER: &[&str] = &[
-    "골라서답할수있",
-    "골라답할수있",
-    "골라서답하게",
-    "골라서답하도록",
-    "골라서답변할수있",
-    "골라서대답할수있",
-    "골라서대답하게",
-    "선택해서답할수있",
-    "선택해답할수있",
-    "선택해서답하게",
-    "선택해서답하도록",
-    "선택해서답변할수있",
-    "선택해서대답할수있",
-    "눌러서답할수있",
-    "눌러서답하게",
+    "골라서답",
+    "골라답",
+    "골라서대답",
+    "선택해서답",
+    "선택해답",
+    "선택해서대답",
+    "눌러서답",
 ];
-
+const ENABLED: &[&str] = &[
+    "할수있게",
+    "할수있도록",
+    "하게",
+    "하도록",
+    "변할수있게",
+    "변할수있도록",
+    "변하게",
+];
 const PICK_ONLY: &[&str] = &[
     "고를수있게",
     "고를수있도록",
     "선택할수있게",
     "선택할수있도록",
-    "선택지로",
-    "객관식으로",
 ];
-
-const OTHER_PEOPLE: &[&str] = &[
+const AS_CHOICES: &[&str] = &["선택지로", "객관식으로"];
+const SHOW_OR_ASK: &[&str] = &[
+    "보여",
+    "물어",
+    "질문해",
+    "제시해",
+    "제안해",
+    "알려",
+    "정리해",
+];
+const REQUEST_ENDINGS: &[&str] = &[
+    "봐줘",
+    "봐주",
+    "주세요",
+    "주시",
+    "주고",
+    "주면",
+    "줄래",
+    "줄수",
+    "줘요",
+    "줘",
+    "봐",
+    "보고",
+];
+const BUILD: &[&str] = &[
+    "만들",
+    "구현하",
+    "구현해",
+    "추가하",
+    "추가해",
+    "개발하",
+    "개발해",
+    "작성하",
+    "작성해",
+    "수정하",
+    "수정해",
+    "고치",
+    "고쳐",
+    "바꾸",
+    "바꿔",
+];
+const PEOPLE: &[&str] = &[
     "사용자",
     "유저",
     "고객",
@@ -34,156 +72,189 @@ const OTHER_PEOPLE: &[&str] = &[
     "참가자",
     "응답자",
     "학생",
-    "사람들",
     "이용자",
+    "사람들",
 ];
-
-const PRODUCT_PLACES: &[&str] = &[
-    "화면에",
-    "페이지에",
-    "앱에",
-    "웹에",
-    "폼에",
-    "목록에서",
+const PLACES: &[&str] = &[
+    "화면",
+    "페이지",
+    "앱",
+    "웹",
+    "폼",
+    "목록",
     "메뉴",
+    "설정",
     "드롭다운",
-    "버튼을",
-    "버튼이",
-    "컴포넌트",
-    "다이얼로그",
-    "팝업",
     "모달",
-    "필터",
+    "팝업",
+    "다이얼로그",
+    "컴포넌트",
 ];
 
-const NOT_A_REPLY: &[&str] = &[
-    "방법",
-    "기능",
-    "어떻게",
-    "코드",
-    "구현",
-    "개발",
-    "추가",
-    "수정",
-    "고쳐",
-    "바꿔",
-    "테스트",
-    "문구",
-    "문장",
-    "라는",
-    "말고",
-    "지마",
-    "지말",
-    "\"",
-    "'",
-    "”",
-    "’",
-];
+fn describes_a_product(word: &str) -> bool {
+    let ends_with = |nouns: &[&str], particles: &[&str]| {
+        particles
+            .iter()
+            .filter_map(|particle| word.strip_suffix(particle))
+            .any(|stem| nouns.iter().any(|noun| stem.ends_with(noun)))
+    };
+    ends_with(
+        PEOPLE,
+        &["가", "이", "도", "는", "은", "들이", "들도", "에게", "한테"],
+    ) || ends_with(PLACES, &["에", "에서", "로", "으로"])
+}
 
-const SHOW_OR_ASK: &[&str] = &[
-    "보여",
-    "물어",
-    "질문해",
-    "제시해",
-    "알려",
-    "정리해",
-    "제안해",
-];
+fn is_direct_request(tail: &str) -> bool {
+    tail.is_empty()
+        || REQUEST_ENDINGS
+            .iter()
+            .find_map(|ending| tail.strip_prefix(ending))
+            .is_some_and(|rest| {
+                !rest.starts_with(['"', '\'', '”', '」', '야', '라']) && !rest.starts_with("서")
+            })
+}
 
-fn asks_for_reply(rest: &str, bare_request: bool) -> bool {
-    let rest = rest.trim_start_matches(['게', '도', '록']);
-    if NOT_A_REPLY.iter().any(|word| rest.contains(word)) {
+fn shows_or_asks(rest: &str) -> bool {
+    let Some((at, verb)) = SHOW_OR_ASK
+        .iter()
+        .filter_map(|verb| rest.find(verb).map(|at| (at, verb)))
+        .min()
+    else {
         return false;
-    }
-    SHOW_OR_ASK.iter().any(|verb| rest.contains(verb))
-        || rest.starts_with("카드로")
-        || (bare_request
-            && ["", "해", "해줘", "해주세요", "해줄래", "부탁해", "부탁해요"].contains(&rest))
+    };
+    !BUILD.iter().any(|build| rest[..at].contains(build))
+        && is_direct_request(&rest[at + verb.len()..])
 }
 
 fn korean_request(sentence: &str) -> bool {
-    let after = |phrases: &[&str]| {
-        phrases.iter().find_map(|phrase| {
-            sentence
-                .split_once(phrase)
-                .map(|(before, rest)| (before.to_owned(), rest.to_owned()))
-        })
-    };
-    if sentence.contains("번역") {
+    if sentence.split_whitespace().any(describes_a_product) {
         return false;
     }
-    if let Some((before, rest)) = after(PICK_AND_ANSWER) {
-        return !OTHER_PEOPLE.iter().any(|word| before.contains(word))
-            && asks_for_reply(&rest, true);
+    let compact = sentence.split_whitespace().collect::<String>();
+    if compact.contains("번역해줘:") || compact.contains("번역해주세요:") {
+        return false;
     }
-    after(PICK_ONLY).is_some_and(|(before, rest)| {
-        !OTHER_PEOPLE.iter().any(|word| before.contains(word))
-            && !PRODUCT_PLACES.iter().any(|word| sentence.contains(word))
-            && asks_for_reply(&rest, false)
+    let after = |phrases: &[&str]| phrases.iter().find_map(|phrase| compact.split_once(phrase));
+    if let Some(rest) = after(PICK_AND_ANSWER)
+        .and_then(|(_, rest)| ENABLED.iter().find_map(|ending| rest.strip_prefix(ending)))
+    {
+        return rest.is_empty()
+            || rest.strip_prefix('해').is_some_and(is_direct_request)
+            || rest.starts_with("카드로")
+            || (!rest.starts_with(['하', '한']) && shows_or_asks(rest));
+    }
+    if let Some((_, rest)) = after(PICK_ONLY) {
+        return !rest.starts_with(['하', '한', '해']) && shows_or_asks(rest);
+    }
+    after(AS_CHOICES).is_some_and(|(before, rest)| {
+        !before.ends_with(['번', '째', '이', '그'])
+            && ["보여", "물어", "질문해", "제시해"]
+                .iter()
+                .find_map(|verb| rest.strip_prefix(verb))
+                .is_some_and(is_direct_request)
     })
 }
 
+const ENGLISH_ASK: &[&str] = &[
+    "show",
+    "give",
+    "ask",
+    "list",
+    "offer",
+    "present",
+    "suggest",
+    "propose",
+    "compare",
+    "summarize",
+    "outline",
+    "recommend",
+    "explain",
+    "tell",
+    "i",
+    "what",
+    "which",
+];
+const ENGLISH_BUILD: &[&str] = &[
+    "build",
+    "create",
+    "make",
+    "add",
+    "implement",
+    "write",
+    "fix",
+    "refactor",
+    "design",
+    "update",
+    "change",
+    "develop",
+    "how",
+    "why",
+];
+const ENGLISH_PICK: &[&str] = &[
+    "let me pick",
+    "let me choose",
+    "let me select",
+    "so i can pick",
+    "so i can choose",
+    "so i can select",
+    "so that i can pick",
+    "so that i can choose",
+    "so that i can select",
+    "for me to pick",
+    "for me to choose",
+    "for me to select",
+];
+
 fn english_request(sentence: &str) -> bool {
+    if sentence.trim_start().starts_with("translate") {
+        return false;
+    }
     let words = sentence
+        .replace([',', ';', ':'], " then ")
+        .replace('-', " ");
+    let words = words
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>();
-    let has = |choices: &[&str]| words.iter().any(|word| choices.contains(word));
-    let says = |phrases: &[&str]| {
-        let text = format!(" {} ", words.join(" "));
-        phrases
-            .iter()
-            .any(|phrase| text.contains(&format!(" {phrase} ")))
-    };
-    if has(&[
-        "don't",
-        "translate",
-        "users",
-        "customers",
-        "dropdown",
-        "menu",
-        "modal",
-        "dialog",
-        "component",
-        "settings",
-        "add",
-        "implement",
-        "fix",
-        "refactor",
-    ]) || says(&["do not", "how can i", "how do i"])
-    {
-        return false;
+    let mut asked = false;
+    for clause in words.split(|word| matches!(*word, "then" | "and" | "but")) {
+        let lead = clause.iter().position(|word| {
+            !matches!(*word, "please" | "can" | "could" | "would" | "you" | "just")
+        });
+        let Some(clause) = lead.map(|lead| &clause[lead..]) else {
+            continue;
+        };
+        let text = format!(" {} ", clause.join(" "));
+        let says = |phrases: &[&str]| {
+            phrases
+                .iter()
+                .any(|phrase| text.contains(&format!(" {phrase} ")))
+        };
+        if says(&["don't", "do not", "without"]) {
+            asked = false;
+            continue;
+        }
+        if ENGLISH_BUILD.contains(&clause[0]) {
+            asked = false;
+        } else if ENGLISH_ASK.contains(&clause[0]) {
+            asked = matches!(clause[0], "list" | "compare" | "summarize" | "outline")
+                || says(&["me", "options", "choices", "want", "need", "are"]);
+        } else if clause[0] == "let" && says(&["options", "choices", "answers"]) {
+            asked = true;
+        }
+        if asked && (says(ENGLISH_PICK) || says(&["ask me"]) && says(&["multiple choice"])) {
+            return true;
+        }
     }
-    let picks = says(&[
-        "let me pick",
-        "let me choose",
-        "let me select",
-        "so i can pick",
-        "so i can choose",
-        "so i can select",
-        "so that i can pick",
-        "so that i can choose",
-        "so that i can select",
-        "for me to pick",
-        "for me to choose",
-        "for me to select",
-        "i can pick from",
-        "i can choose from",
-    ]);
-    let reply = has(&[
-        "options", "option", "choices", "choice", "answer", "answers", "reply", "respond",
-    ]) || says(&["show me", "give me", "ask me"]);
-    (picks && reply) || (says(&["ask me"]) && says(&["multiple choice"]))
+    false
 }
 
 pub fn requests_choice_card(prompt: &str) -> bool {
     prompt
         .to_lowercase()
+        .replace(['’', '‘'], "'")
         .split(['.', '!', '?', '\n'])
-        .any(|sentence| {
-            let compact = sentence.split_whitespace().collect::<String>();
-            korean_request(&compact) || english_request(sentence)
-        })
+        .any(|sentence| korean_request(sentence) || english_request(sentence))
 }
 
 #[cfg(test)]
@@ -207,6 +278,19 @@ mod tests {
             "Ask me a multiple-choice question before you start",
             "Give me three choices and let me select one",
             "List the deployment strategies so that I can choose an answer",
+            "내가 고를 수 있게 방법을 세 가지 보여 줘",
+            "골라서 답할 수 있게 해결 방법을 보여 줘",
+            "골라서 답할 수 있게 수정 방향을 보여 줘",
+            "골라서 답할 수 있게 보여 주고, 내가 고르면 구현해 줘",
+            "사용자 인증 방식을 고를 수 있게 보여 줘",
+            "모달 문구를 고를 수 있게 세 개 제안해 줘",
+            "골라서 답하게 물어봐 줘",
+            "Show me a few ways to fix this so I can pick one",
+            "Give me options to add caching and let me choose",
+            "Show me the options so I can pick one, then implement it",
+            "Fix the bug, then show me the next steps so I can choose",
+            "Could you please show me names for the dropdown so I can pick one?",
+            "Summarize the approaches and let me pick",
         ] {
             assert!(requests_choice_card(prompt), "{prompt}");
         }
@@ -238,6 +322,22 @@ mod tests {
             "Don't let me pick; show me your answer",
             "Choose the best option and show me the result",
             "Write an answer for the reviewer",
+            "설정에서 언어를 선택할 수 있게 목록을 보여 주는 화면을 만들어 줘",
+            "파일을 고를 수 있게 목록을 보여 주는 CLI를 만들어 줘",
+            "파일을 고를 수 있게 목록을 추가하고 결과를 보여 줘",
+            "언어를 선택할 수 있게 해 주고 결과를 보여 줘",
+            "두 번째 선택지로 진행하고 결과를 알려 줘",
+            "1번 선택지로 정리해 줘",
+            "1번 선택지로 보여 줘",
+            "드롭다운으로 골라서 답할 수 있게 보여 줘",
+            "모달에서 골라서 답할 수 있게 해 줘",
+            "골라서 답할 수 있게 사용자에게 보여 줘",
+            "Build a page so I can choose options",
+            "Create a form so I can select an option",
+            "Show a dropdown in the settings page so I can pick an option",
+            "Show me the diff and build a page so I can choose options",
+            "Don’t let me pick; show me your answer",
+            "Do not ask me a multiple-choice question",
         ] {
             assert!(!requests_choice_card(prompt), "{prompt}");
         }
