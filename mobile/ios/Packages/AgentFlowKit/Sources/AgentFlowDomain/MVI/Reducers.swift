@@ -2956,6 +2956,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var confirmedChoiceCount: Int
     public var errorMessage: String?
     public var movedSession: MovedSession?
+    public var movedToBySessionId: [String: String] = [:]
 
     public init(
         sessionId: String = "",
@@ -3629,6 +3630,7 @@ public struct ProjectSessionReducer: MviReducer {
             )
 
         case .messageSent(let sentSessionId, let sentText, let sendToken):
+            next.movedToBySessionId.removeValue(forKey: sentSessionId)
             let reconciledPending = Self.reconcileSubmittedSessionDraft(
                 in: &next,
                 sessionId: sentSessionId,

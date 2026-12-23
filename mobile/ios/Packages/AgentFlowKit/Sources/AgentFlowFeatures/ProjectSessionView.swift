@@ -229,6 +229,8 @@ public struct ProjectSessionView: View {
                         .agentFlowCard()
                     }
                 }
+
+                MovedSessionCard(destination: state.movedToBySessionId[sessionId], open: openMovedSession)
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u3)
