@@ -156,7 +156,7 @@ describe("Settings › Network access", () => {
       renderWithClient(<NetworkSettings />, client);
 
       await user.click(await screen.findByTestId("tailscale-pair-button"));
-      const until = messageTimestamp(new Date(Date.now() + 5 * 60_000).toISOString());
+      const until = messageTimestamp(codes[0]?.expiresAt ?? "", "en");
       expect((await screen.findByTestId("tailscale-pair-expiry")).textContent).toContain(until);
       await act(async () => void vi.advanceTimersByTime(4 * 60_000));
       expect(screen.getByTestId("tailscale-pair-uri")).toBeTruthy();

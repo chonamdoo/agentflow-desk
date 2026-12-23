@@ -278,7 +278,7 @@ function PairingCard({
   onRenew: () => void;
   onHide: () => void;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const now = useNow(1000);
   if (now >= Date.parse(pairing.expiresAt)) {
     return (
@@ -318,7 +318,7 @@ function PairingCard({
           </span>
         </div>
         <p className="text-2xs text-muted-foreground" data-testid="tailscale-pair-expiry">
-          {t("settings.network.tsExpiresAt", { time: messageTimestamp(pairing.expiresAt) })}
+          {t("settings.network.tsExpiresAt", { time: messageTimestamp(pairing.expiresAt, lang) })}
         </p>
         <dl className="kv">
           <dt>{t("settings.network.tsHost")}</dt>
