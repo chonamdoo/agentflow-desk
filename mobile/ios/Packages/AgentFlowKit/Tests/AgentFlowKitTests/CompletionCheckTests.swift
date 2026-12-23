@@ -102,6 +102,34 @@ final class CompletionCheckTests: XCTestCase {
         XCTAssertTrue(byOrigin.messages.isEmpty)
         XCTAssertTrue(byTurnKind.messages.isEmpty)
         XCTAssertTrue(byAutoTurn.messages.isEmpty)
+        for loaded in [byOrigin, byTurnKind, byAutoTurn] {
+            XCTAssertEqual(loaded.automaticReturns.map(\.id), ["u-2"])
+        }
+        XCTAssertNil(byOrigin.automaticReturns[0].number)
+        XCTAssertNil(byTurnKind.automaticReturns[0].number)
+        XCTAssertEqual(byAutoTurn.automaticReturns[0].number, 1)
+    }
+
+    func testAutomaticMessagesAreCountedInTheOrderTheServerGave() throws {
+        let sent = "completion_check"
+        let loaded = try detail([
+            row(1, "t-1", userMessage("u-1", "고쳐 줘")),
+            row(2, "t-1", check("retry_running", returned: 2, autoTurnIds: #"["t-2","t-3"]"#)),
+            row(3, "t-2", userMessage("u-2", "실패 로그", origin: sent)),
+            row(4, "t-2", answer("a-2", "다시 고쳤어요")),
+            row(5, "t-3", userMessage("u-3", "실패 로그", origin: sent)),
+            row(6, "t-9", userMessage("u-9", "실패 로그", origin: sent))
+        ])
+        XCTAssertEqual(loaded.automaticReturns, [
+            AutomaticReturn(id: "u-2", number: 1, afterMessageId: "u-1"),
+            AutomaticReturn(id: "u-3", number: 2, afterMessageId: "a-2"),
+            AutomaticReturn(id: "u-9", afterMessageId: "a-2")
+        ])
+        XCTAssertEqual(loaded.automaticReturns.map(\.words), [
+            "검사 결과를 봇에게 저절로 돌려줬어요 · 1번째",
+            "검사 결과를 봇에게 저절로 돌려줬어요 · 2번째",
+            "검사 결과를 봇에게 저절로 돌려줬어요"
+        ])
     }
 
     func testAPersonsMessageIsNeverHiddenByItsWords() throws {
@@ -114,6 +142,7 @@ final class CompletionCheckTests: XCTestCase {
             turns: [turn("t-1", nil), turn("t-3", "work")]
         )
         XCTAssertEqual(loaded.messages.map(\.id), ["u-1", "u-3"])
+        XCTAssertTrue(loaded.automaticReturns.isEmpty)
     }
 
     func testTheSameIdReplacesTheEarlierValueAndMissingFieldsAreSafe() throws {
@@ -176,12 +205,14 @@ final class CompletionCheckTests: XCTestCase {
         }
         XCTAssertEqual(state.completionChecks.map(\.status), ["failed"])
         XCTAssertEqual(state.messages.map(\.id), ["u-1", "a-1", "a-2"])
+        XCTAssertEqual(state.automaticReturns, [AutomaticReturn(id: "u-2", number: 1, afterMessageId: "a-1")])
 
         let other = reducer.reduce(
             state: state,
             intent: .open(sessionId: "s-2", projectName: "프로젝트", cachedSession: nil)
         ).state
         XCTAssertTrue(other.completionChecks.isEmpty)
+        XCTAssertTrue(other.automaticReturns.isEmpty)
         let back = reducer.reduce(
             state: other,
             intent: .open(sessionId: "s-1", projectName: "프로젝트", cachedSession: nil)
@@ -191,6 +222,7 @@ final class CompletionCheckTests: XCTestCase {
             intent: .loaded(try conversation(steps[2]), generation: back.loadGeneration)
         ).state
         XCTAssertEqual(reopened.completionChecks, state.completionChecks)
+        XCTAssertEqual(reopened.automaticReturns, state.automaticReturns)
     }
 
     func testResultsKeepTheirPlaceAndAClosedFeatureShowsNone() {
@@ -199,13 +231,17 @@ final class CompletionCheckTests: XCTestCase {
             CompletionCheck(id: "cc_1", afterMessageId: "a-1"),
             CompletionCheck(id: "cc_2", afterMessageId: "gone")
         ]
-        let open = CompletionCheckPlacement(checks: checks, messageIds: ["u-1", "a-1"], isOpen: true)
-        XCTAssertEqual(open.leading.map(\.id), ["cc_0"])
+        let returns = [
+            AutomaticReturn(id: "u-2", number: 1, afterMessageId: "a-1"),
+            AutomaticReturn(id: "u-9")
+        ]
+        let open = CompletionCheckPlacement(checks: checks, returns: returns, messageIds: ["u-1", "a-1"], isOpen: true)
+        XCTAssertEqual(open.leading.map(\.id), ["check-cc_0", "sent-u-9"])
         XCTAssertEqual(open.after("u-1"), [])
-        XCTAssertEqual(open.after("a-1").map(\.id), ["cc_1"])
-        XCTAssertEqual(open.trailing.map(\.id), ["cc_2"])
+        XCTAssertEqual(open.after("a-1").map(\.id), ["check-cc_1", "sent-u-2"])
+        XCTAssertEqual(open.trailing.map(\.id), ["check-cc_2"])
 
-        let closed = CompletionCheckPlacement(checks: checks, messageIds: ["u-1", "a-1"], isOpen: false)
+        let closed = CompletionCheckPlacement(checks: checks, returns: returns, messageIds: ["u-1", "a-1"], isOpen: false)
         XCTAssertEqual(closed.leading + closed.after("a-1") + closed.trailing, [])
     }
 
@@ -230,35 +266,59 @@ final class CompletionCheckTests: XCTestCase {
         ))
     }
 
+    private func cost(_ count: String, _ amount: String) -> [CompletionCheckRow] {
+        [
+            CompletionCheckRow("저절로 이어 한 횟수", value: count),
+            CompletionCheckRow("그동안 쓴 양", note: amount == "모름" ? "아직 받지 못한 기록이 있어요." : nil, value: amount)
+        ]
+    }
+
     func testEveryRunningStateHasItsOwnWords() {
-        func title(_ state: String, stopDetail: String? = nil) -> String {
+        func shown(_ state: String, stopDetail: String? = nil, returned: Int = 0) -> CompletionCheckPresentation {
             let shown = CompletionCheckPresentation(
-                CompletionCheck(id: "cc_1", state: state, stopDetail: stopDetail, returnedCount: 1, maxReturns: 3)
+                CompletionCheck(id: "cc_1", state: state, stopDetail: stopDetail, returnedCount: returned, maxReturns: 3)
             )
             XCTAssertEqual(shown.tone, .running)
-            return shown.title
+            return shown
         }
-        XCTAssertEqual(title("check_pending"), "검사를 기다리는 중")
-        XCTAssertEqual(title("check_pending", stopDetail: "check_group_unverified"), "앞선 검사가 아직 끝나지 않아 기다리는 중")
-        XCTAssertEqual(title("check_running"), "검사하는 중")
-        XCTAssertEqual(title("retry_queued"), "실패를 돌려보내는 중 (1/3)")
-        XCTAssertEqual(title("retry_running"), "고치는 중 (1/3)")
+        XCTAssertEqual(shown("check_pending").title, "검사를 기다리고 있어요")
+        XCTAssertEqual(shown("check_pending").badge, "대기")
+        XCTAssertEqual(shown("check_pending", stopDetail: "check_group_unverified").title, "앞선 검사가 끝나기를 기다리고 있어요")
+
+        let first = shown("check_running")
+        XCTAssertEqual(first.title, "검사하는 중이에요")
+        XCTAssertEqual(first.detail, "답변이 끝나서 정해 둔 명령을 실행해요.")
+        XCTAssertEqual(first.badge, "진행 중")
+        XCTAssertEqual(first.cost, [])
+        XCTAssertEqual(shown("check_running", returned: 1).detail, "봇이 고친 뒤 정해 둔 명령을 다시 실행해요.")
+
+        XCTAssertEqual(shown("retry_queued", returned: 1).title, "실패한 검사를 봇에게 돌려주고 있어요")
+        let fixing = shown("retry_running", returned: 1)
+        XCTAssertEqual(fixing.title, "실패한 검사를 고치고 있어요")
+        XCTAssertEqual(fixing.cost, cost("1번 / 최대 3번", "모름"))
 
         let withoutCounts = CompletionCheckPresentation(CompletionCheck(
             id: "cc_1",
             state: "retry_running",
             failures: [CompletionCheckFailure(command: "pnpm test", exitCode: 1)]
         ))
-        XCTAssertEqual(withoutCounts.title, "고치는 중")
-        XCTAssertEqual(withoutCounts.lines, ["지난번 실패한 명령: pnpm test (종료 코드 1)"])
+        XCTAssertEqual(withoutCounts.detail, "지난번에 1개가 실패했어요. 고친 뒤 다시 검사해요.")
+        XCTAssertEqual(withoutCounts.failures, [CompletionCheckRow("pnpm test", note: "지난번 결과 · 종료 코드 1", value: "실패")])
+        XCTAssertEqual(withoutCounts.cost, cost("모름", "모름"))
     }
 
     func testReportedResultsSayWhatHappened() {
-        XCTAssertEqual(reported("passed").lines, [])
+        let clean = reported("passed")
+        XCTAssertEqual(clean.title, "검사 통과")
+        XCTAssertNil(clean.detail)
+        XCTAssertEqual(clean.cost, cost("0번", "없음"))
+
         let fixed = reported("passed", returned: 2)
         XCTAssertEqual(fixed.title, "검사 통과")
-        XCTAssertEqual(fixed.lines, ["2번 고친 뒤 통과"])
+        XCTAssertEqual(fixed.detail, "두 번 고친 뒤 통과했어요.")
+        XCTAssertEqual(fixed.badge, "통과")
         XCTAssertEqual(fixed.tone, .done)
+        XCTAssertEqual(fixed.cost, cost("2번", "모름"))
 
         let failed = reported("failed", reason: "no_progress", returned: 1, failures: [
             CompletionCheckFailure(command: "pnpm test", exitCode: 1),
@@ -266,48 +326,67 @@ final class CompletionCheckTests: XCTestCase {
             CompletionCheckFailure(command: "make")
         ])
         XCTAssertEqual(failed.title, "검사 실패")
+        XCTAssertEqual(failed.detail, "바뀐 것이 없어 멈췄어요. 어떻게 할지 말해 주세요.")
+        XCTAssertEqual(failed.badge, "실패")
         XCTAssertEqual(failed.tone, .failed)
-        XCTAssertEqual(failed.lines, [
-            "바뀐 것이 없어 멈췄어요",
-            "자동 턴 1번",
-            "실패한 명령: pnpm test (종료 코드 1)",
-            "실패한 명령: sleep 900 (시간 초과)",
-            "실패한 명령: make"
+        XCTAssertEqual(failed.failures, [
+            CompletionCheckRow("pnpm test", note: "마지막 결과 · 종료 코드 1", value: "실패"),
+            CompletionCheckRow("sleep 900", note: "마지막 결과 · 시간이 넘었어요", value: "실패"),
+            CompletionCheckRow("make", note: "마지막 결과", value: "실패")
         ])
-        XCTAssertEqual(reported("failed", reason: "limit_reached", returned: 3).lines, ["3번 고쳤지만 통과하지 못했어요"])
+        XCTAssertEqual(failed.cost, cost("1번", "모름"))
+        XCTAssertEqual(
+            failed.spoken,
+            """
+            검사 실패
+            바뀐 것이 없어 멈췄어요. 어떻게 할지 말해 주세요.
+            pnpm test, 마지막 결과 · 종료 코드 1, 실패
+            sleep 900, 마지막 결과 · 시간이 넘었어요, 실패
+            make, 마지막 결과, 실패
+            저절로 이어 한 횟수, 1번
+            그동안 쓴 양, 아직 받지 못한 기록이 있어요., 모름
+            """
+        )
+        XCTAssertEqual(
+            reported("failed", reason: "limit_reached", returned: 3).detail,
+            "세 번 고쳤지만 통과하지 못해서 멈췄어요. 어떻게 할지 말해 주세요."
+        )
     }
 
     func testATurnWithoutUnattendedWritesIsNotShownAsAnError() {
         let limited = reported("failed", reason: "retry_unavailable", stopDetail: "unattended_write_unavailable")
         XCTAssertEqual(limited.title, "검사 실패")
         XCTAssertEqual(limited.tone, .idle)
-        XCTAssertEqual(limited.lines, ["자동으로 고치지 않았어요. 이어서 말하면 고칠 수 있어요"])
+        XCTAssertEqual(limited.detail, "자동으로 고치지 않았어요. 이어서 말하면 고칠 수 있어요.")
     }
 
     func testEveryReasonAndEveryStopHasItsOwnWords() {
         let reasons = [
-            "interrupted": "중간에 끊겼어요",
-            "approval_required": "검사 명령을 다시 승인해야 해요",
-            "remote_host": "원격 프로젝트에서는 아직 검사하지 않아요",
-            "check_error": "검사를 시작하지 못했어요"
+            "interrupted": "중간에 끊겼어요.",
+            "approval_required": "검사 명령이 바뀌어서 멈췄어요. 웹의 프로젝트 설정에서 새 명령을 보고 다시 승인해 주세요.",
+            "remote_host": "원격 프로젝트에서는 아직 검사하지 않아요.",
+            "check_error": "검사를 시작하지 못했어요."
         ]
         for (reason, words) in reasons {
-            XCTAssertEqual(reported("not_run", reason: reason).lines, [words], reason)
+            XCTAssertEqual(reported("not_run", reason: reason).detail, words, reason)
         }
         let stops = [
-            "user_message": "새 메시지를 보내서 멈췄어요",
-            "cancel": "취소해서 멈췄어요",
-            "estop": "비상 정지로 멈췄어요",
-            "project_paused": "프로젝트를 멈춰서 검사도 멈췄어요",
-            "provider_disabled": "프로바이더를 꺼서 멈췄어요",
-            "usage_limit": "사용량 한도에 닿아 멈췄어요",
-            "policy_denied": "권한 규칙 때문에 멈췄어요",
-            "approval_changed": "검사 명령이나 승인이 바뀌어 멈췄어요",
-            "feature_disabled": "기능이 꺼져서 멈췄어요"
+            "user_message": "새 메시지를 보내서 멈췄어요.",
+            "cancel": "취소해서 멈췄어요.",
+            "estop": "비상 정지로 멈췄어요.",
+            "project_paused": "프로젝트를 멈춰서 검사도 멈췄어요.",
+            "provider_disabled": "프로바이더를 꺼서 멈췄어요.",
+            "usage_limit": "사용량 한도에 닿아 멈췄어요.",
+            "policy_denied": "권한 규칙 때문에 멈췄어요.",
+            "approval_changed": "검사 명령이나 승인이 바뀌어서 멈췄어요. 웹의 프로젝트 설정에서 명령을 보고 다시 승인해 주세요.",
+            "feature_disabled": "기능이 꺼져서 멈췄어요."
         ]
         for (stop, words) in stops {
-            XCTAssertEqual(reported("not_run", reason: "stopped", stoppedBy: stop).lines, [words], stop)
+            let stopped = reported("not_run", reason: "stopped", stoppedBy: stop)
+            XCTAssertEqual(stopped.detail, words, stop)
+            XCTAssertEqual(stopped.cost, [], stop)
         }
+        XCTAssertEqual(reported("not_run", reason: "interrupted", returned: 2).cost, cost("2번", "모름"))
     }
 
     func testUnknownValuesReadAsNotRun() {
@@ -321,8 +400,10 @@ final class CompletionCheckTests: XCTestCase {
         ]
         for shown in unknown {
             XCTAssertEqual(shown.title, "실행하지 못함")
+            XCTAssertEqual(shown.badge, "안 함")
             XCTAssertEqual(shown.tone, .idle)
-            XCTAssertEqual(shown.lines, [])
+            XCTAssertNil(shown.detail)
+            XCTAssertEqual(shown.failures + shown.cost, [])
         }
     }
 
@@ -338,7 +419,7 @@ final class CompletionCheckTests: XCTestCase {
                 failures: [CompletionCheckFailure(command: command, exitCode: 1)]
             )
             let size = NSHostingView(
-                rootView: VStack { CompletionCheckList(checks: [check]) }
+                rootView: VStack { CompletionCheckList(entries: [.check(check)]) }
                     .frame(width: 320)
                     .environment(\.colorScheme, scheme)
             ).fittingSize
@@ -353,11 +434,11 @@ final class CompletionCheckTests: XCTestCase {
 
     @MainActor
     func testNoResultsTakeNoSpace() {
-        func height(_ checks: [CompletionCheck]) -> CGFloat {
+        func height(_ entries: [CompletionCheckEntry]) -> CGFloat {
             NSHostingView(
                 rootView: VStack(spacing: 12) {
                     Text("위")
-                    CompletionCheckList(checks: checks)
+                    CompletionCheckList(entries: entries)
                     Text("아래")
                 }.frame(width: 320)
             ).fittingSize.height
@@ -369,7 +450,23 @@ final class CompletionCheckTests: XCTestCase {
             }.frame(width: 320)
         ).fittingSize.height
         XCTAssertEqual(height([]), plain, accuracy: 0.5)
-        XCTAssertGreaterThan(height([CompletionCheck(id: "cc_1")]), plain)
+        XCTAssertGreaterThan(height([.check(CompletionCheck(id: "cc_1"))]), plain)
+        XCTAssertGreaterThan(height([.sent(AutomaticReturn(id: "u-2", number: 1))]), plain)
+    }
+
+    @MainActor
+    func testTheAutomaticLineIsThinAndWrapsWhenThePhoneIsNarrow() {
+        func size(_ width: CGFloat) -> CGSize {
+            NSHostingView(
+                rootView: AutomaticReturnLine(sent: AutomaticReturn(id: "u-2", number: 1)).frame(width: width)
+            ).fittingSize
+        }
+        let card = NSHostingView(
+            rootView: CompletionCheckCard(check: CompletionCheck(id: "cc_1")).frame(width: 400)
+        ).fittingSize
+        XCTAssertLessThan(size(400).height, card.height)
+        XCTAssertGreaterThan(size(160).height, size(400).height)
+        XCTAssertLessThanOrEqual(size(160).width, 160.5)
     }
     #endif
 }
