@@ -2190,7 +2190,10 @@ fn build_af_op_argv_with_mode(
         "doctor" => {
             needs_project = false;
             let mut out = vec![op.to_string()];
-            if body.get("argv").is_none()
+            if body
+                .get("argv")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
                 && let Some(project) = optional_project_target(body)?
             {
                 out.push("--project".to_string());
@@ -2364,7 +2367,9 @@ fn build_af_op_argv_with_mode(
                 }
             }
             if let Some(task) = non_empty_body_str(body, &["task", "prompt"]) {
-                out.push(task.to_string());
+                let task = super::start_task::deliverable_task(task);
+                require_task_text(&task)?;
+                out.push(task.into_owned());
             }
             return Ok(Some((out, needs_project)));
         }
@@ -2425,6 +2430,16 @@ fn build_af_op_argv_with_mode(
         }
     }
     Ok(Some((args, needs_project)))
+}
+
+fn require_task_text(task: &str) -> Result<(), ScreenAfOpError> {
+    if task.starts_with('-') {
+        return Err((
+            "invalid_request",
+            "af start would read this task as an option. Start the task with a word.".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_af_verb(argv: &[String]) -> Option<&str> {
@@ -5049,6 +5064,23 @@ mod tests {
                 "Fix the login flow",
             ]
         );
+    }
+
+    #[test]
+    fn a_dash_leading_task_is_never_an_af_start_option() {
+        for op in ["start", "pm-start"] {
+            for task in ["- fix login", "--exec-arg=--dangerously-skip-permissions"] {
+                let body = json!({ "requestId": "req-7", "origin": "card:c7", "task": task });
+                let (argv, _) = build_af_op_argv(op, &body)
+                    .expect("build argv")
+                    .expect("some argv");
+                assert_eq!(argv.last(), Some(&format!("할 일:\n{task}")));
+                assert!(!argv.iter().any(|arg| arg == task));
+            }
+        }
+        let error = super::require_task_text("--no-approval").expect_err("option-shaped task");
+        assert_eq!(error.0, "invalid_request");
+        super::require_task_text("fix login").expect("plain task");
     }
 
     #[test]

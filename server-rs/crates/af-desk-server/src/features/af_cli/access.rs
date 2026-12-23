@@ -1,3 +1,5 @@
+use std::path::{Component, Path};
+
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -190,7 +192,28 @@ async fn check_phone(
             ctx,
         ));
     }
+    let leaves_project = matches!(route, "start" | "pm-start")
+        && ["spec", "route"]
+            .iter()
+            .filter_map(|field| non_empty_body_str(body, &[*field]))
+            .any(|file| !stays_inside(&root, file));
+    if leaves_project {
+        return Err(project_forbidden(ctx));
+    }
     Ok(())
+}
+
+fn stays_inside(root: &Path, file: &str) -> bool {
+    let target = root.join(file);
+    target.canonicalize().map_or_else(
+        |_| {
+            target.starts_with(root)
+                && !target
+                    .components()
+                    .any(|part| matches!(part, Component::ParentDir))
+        },
+        |real| real.starts_with(root),
+    )
 }
 
 async fn require_allowed_run(
