@@ -23,7 +23,7 @@ const PLACES: [(&str, &str, &[Scope]); 3] = [
         ],
     ),
     ("codex", "Codex", &[("user", "User (config.toml)")]),
-    ("agy", "AGY", &[USER]),
+    ("agy", "Antigravity", &[USER]),
 ];
 const NEEDS_PROJECT: &str = "이 범위를 쓰려면 위에서 프로젝트를 골라 주세요.";
 
