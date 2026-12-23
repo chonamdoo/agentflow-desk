@@ -745,6 +745,7 @@ pub struct ManualSwitchInput {
     pub provider_update_in_progress: bool,
     pub target_verification_state: Option<String>,
     pub target_isolation_unsupported: bool,
+    pub accept_accounts_without_login: bool,
     pub initiator_kind: af_desk_db::UsageInitiatorKind,
 }
 
@@ -1001,7 +1002,18 @@ pub fn apply_manual_session_switch_on_db(
 
     let norm = norm_provider(current.provider.trim());
     let accounts = db.list_provider_accounts()?;
-    if find_eligible_subscription_account(&accounts, &norm, &target_account_id).is_none() {
+    let needs_login =
+        find_eligible_subscription_account(&accounts, &norm, &target_account_id).is_some();
+    let usable_without_login = input.accept_accounts_without_login
+        && accounts.iter().any(|account| {
+            account["id"].as_str() == Some(target_account_id.as_str())
+                && account["authMode"].as_str() != Some("subscription_cli")
+                && account["archivedAt"].is_null()
+                && crate::routes_batch2::providers_secrets::account_matches_enabled_provider(
+                    account, &norm,
+                )
+        });
+    if !needs_login && !usable_without_login {
         return Err(DbError::InvalidInput {
             code: "invalid_account_id",
             message: format!(
@@ -1019,7 +1031,7 @@ pub fn apply_manual_session_switch_on_db(
             }
             .into());
         }
-        if input.target_isolation_unsupported {
+        if needs_login && input.target_isolation_unsupported {
             return Err(DbError::Conflict {
                 code: "account_multi_login_unsupported",
                 message: "Multi-account login isolation is unsupported for this account"
@@ -1028,6 +1040,7 @@ pub fn apply_manual_session_switch_on_db(
             .into());
         }
         match input.target_verification_state.as_deref() {
+            _ if !needs_login => {}
             Some("verified") => {}
             Some("needs_login") => {
                 return Err(DbError::Conflict {
@@ -1791,6 +1804,7 @@ mod tests {
             provider_update_in_progress: false,
             target_verification_state: Some("verified".to_string()),
             target_isolation_unsupported: false,
+            accept_accounts_without_login: false,
             initiator_kind: af_desk_db::UsageInitiatorKind::Owner,
         };
         assert!(matches!(
@@ -1826,6 +1840,7 @@ mod tests {
                     provider_update_in_progress: false,
                     target_verification_state: Some("verified".to_string()),
                     target_isolation_unsupported: false,
+                    accept_accounts_without_login: false,
                     initiator_kind: af_desk_db::UsageInitiatorKind::Owner,
                 },
             ),
@@ -1852,6 +1867,7 @@ mod tests {
                     provider_update_in_progress: false,
                     target_verification_state: Some("verified".to_string()),
                     target_isolation_unsupported: false,
+                    accept_accounts_without_login: false,
                     initiator_kind: af_desk_db::UsageInitiatorKind::Owner,
                 },
             ),
@@ -1878,6 +1894,7 @@ mod tests {
                     provider_update_in_progress: false,
                     target_verification_state: Some("verified".to_string()),
                     target_isolation_unsupported: false,
+                    accept_accounts_without_login: false,
                     initiator_kind: af_desk_db::UsageInitiatorKind::Owner,
                 },
             ),
@@ -1903,6 +1920,7 @@ mod tests {
                 provider_update_in_progress: false,
                 target_verification_state: Some("verified".to_string()),
                 target_isolation_unsupported: false,
+                accept_accounts_without_login: false,
                 initiator_kind: af_desk_db::UsageInitiatorKind::Owner,
             },
         )
