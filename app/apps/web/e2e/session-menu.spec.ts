@@ -73,8 +73,10 @@ test("archive a session from the sidebar, find it under archived, unarchive it",
     const dialog = page.getByTestId(`delete-task-dialog-${started.sessionId}`);
     await expect(dialog).toBeVisible();
     await dialog.getByTestId("confirm-task-delete-btn").click();
-    await expect(page.getByText("대화가 삭제되었습니다")).toBeVisible();
+    await expect(page.getByText(/대화를 보관했어요|Chat archived/)).toBeVisible();
     await expect(row).toHaveCount(0);
+    await page.getByRole("button", { name: /^(?:보관함 열기|Open the archive)$/ }).click();
+    await expect(page).toHaveURL(/tab=work.*archived=true/);
   });
 
   await test.step("the project lists it under archived", async () => {
@@ -95,6 +97,20 @@ test("archive a session from the sidebar, find it under archived, unarchive it",
     await expect(row).toBeVisible();
     await expect(page.locator("main").getByText(title)).toHaveCount(0);
     expect(await archivedCount(page, project)).toBe(before);
+  });
+
+  await test.step("the archive dialog fits a phone-width screen", async () => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole("button", { name: /^(?:메뉴 열기|Open menu)$/ }).click();
+    await page
+      .getByTestId(`sidebar-project-task-delete-${started.sessionId}`)
+      .last()
+      .click({ force: true });
+    const dialog = page.getByTestId(`delete-task-dialog-${started.sessionId}`);
+    await expect(dialog.getByTestId("confirm-task-delete-btn")).toBeVisible();
+    expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
   });
 
   await api(page, "POST", `/sessions/${started.sessionId}/stop`, {});
