@@ -5,19 +5,24 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use clap::Parser;
 use desk_protocol::{
-    CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, DeskClient, DeskConfig,
-    HostMode, ProviderRegistry, WorkflowDefinitionRecord, WorkflowStepKind,
+    AppliedEvent, CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
+    ConnectionState, DeskClient, DeskConfig, DeskState, HostMode, ProviderRegistry,
+    RawEventEnvelope, Snapshot, WorkflowDefinitionRecord, WorkflowStepKind, apply_domain_event,
 };
-use gpui::{App, AppContext, Application, AsyncApp, Entity};
+use gpui::{App, AppContext, Application, AsyncApp, Entity, WindowOptions};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 
 use self::kept_values_server::{Direct, RealServer, Relay, TOKEN};
 use super::bot_write_scope_real_server_journey::test_callbacks;
+use crate::DeskApp;
 use crate::agent_config_pane::AgentConfigPane;
-use crate::backend::{BackendController, BackendMsg};
+use crate::backend::{BackendController, BackendMsg, ConnectionMode};
+use crate::bench::BenchTracker;
 use crate::bots_pane::BotsPane;
+use crate::cli::Args;
 use crate::composer::ComposerBuffer;
 use crate::factory_incidents_pane::FactoryIncidentsPane;
 use crate::features::workflows::workflow_modal::WorkflowModal;
@@ -1285,6 +1290,114 @@ async fn saving_the_vision(cx: &mut AsyncApp, desk: &mut Desk) {
     desk.expect("the reason for a vision that does not fit", refused);
 }
 
+async fn showing_the_rest_beside_unknown_inbox_values(cx: &mut AsyncApp, desk: &Desk) {
+    let mut served = desk.server.ok("GET", "/api/snapshot", None);
+    let known = |id: &str, title: &str| {
+        json!({
+            "id": id, "kind": "message", "status": "open", "notify": "needs_you", "title": title
+        })
+    };
+    let unknown = |id: &str, title: &str| {
+        json!({
+            "id": id, "kind": "never_seen_kind", "status": "open",
+            "notify": "never_seen_notify", "priority": "never_seen_priority", "title": title
+        })
+    };
+    served["inbox"] = json!([
+        known("known-first", "아는 알림"),
+        unknown("unknown-served", "처음 보는 종류"),
+        known("known-last", "뒤에 오는 알림"),
+    ]);
+    let mut snapshot: Snapshot = serde_json::from_value(served)
+        .expect("a snapshot with inbox values this app does not know");
+    let live = RawEventEnvelope {
+        seq: snapshot.seq + 1,
+        session_id: None,
+        event_type: "inbox.created".to_string(),
+        payload: json!({ "item": unknown("unknown-live", "실시간으로 온 처음 보는 종류") }),
+        ts: String::new(),
+    };
+    assert_eq!(
+        apply_domain_event(&mut snapshot, &live),
+        AppliedEvent::Applied
+    );
+    let state = DeskState {
+        inbox: snapshot.inbox.clone(),
+        snapshot: Some(snapshot),
+        last_seq: live.seq,
+        connection: ConnectionState::Open,
+        resync_count: 0,
+        last_error: None,
+    };
+
+    let (to_app, from_backend) = async_channel::unbounded();
+    let backend = Arc::new(BackendController::new(Arc::clone(&desk.runtime), to_app));
+    let generation = backend.connection_generation();
+    let bench = Arc::new(Mutex::new(BenchTracker::new(None, None)));
+    let args = Args::parse_from(["desk-gpui"]);
+    let hidden = WindowOptions {
+        show: false,
+        focus: false,
+        ..Default::default()
+    };
+    let window = cx
+        .open_window(hidden, move |window, cx| {
+            cx.new(|cx| {
+                DeskApp::new(
+                    window,
+                    cx,
+                    &args,
+                    backend,
+                    bench,
+                    from_backend,
+                    None,
+                    ConnectionMode::Local {
+                        is_standalone: false,
+                        identity: None,
+                    },
+                    None,
+                    None,
+                )
+            })
+        })
+        .expect("open a window");
+    window
+        .update(cx, |app, _, cx| {
+            let session = Arc::new(Mutex::new(None));
+            app.handle_backend_msg(
+                BackendMsg::ConnectionSnapshotUpdated(generation, Box::new(state)),
+                &session,
+                cx,
+            );
+            let mut shown: Vec<String> = app
+                .inbox_pane
+                .read(cx)
+                .filtered_items()
+                .into_iter()
+                .map(|item| item.id)
+                .collect();
+            shown.sort();
+            assert_eq!(
+                shown,
+                [
+                    "known-first",
+                    "known-last",
+                    "unknown-live",
+                    "unknown-served"
+                ]
+            );
+            assert!(app.projects.iter().any(|project| project.id == PROJECT));
+            for provider in PROVIDERS {
+                let conversation = conversation_with(provider);
+                assert!(
+                    app.sessions_meta.contains_key(&conversation),
+                    "{conversation} disappeared"
+                );
+            }
+        })
+        .expect("read the app");
+}
+
 pub fn run() {
     let server = RealServer::start();
     let folder = server.folder("project");
@@ -1362,6 +1475,7 @@ pub fn run() {
             changing_other_mcp_servers(cx, &mut desk, &config).await;
             keeping_shared_mcp_servers(cx, &mut desk, &config).await;
             leaving_an_unsaved_file(cx, &mut desk, &config).await;
+            showing_the_rest_beside_unknown_inbox_values(cx, &desk).await;
             assert!(desk.lost.is_empty(), "values were lost: {:#?}", desk.lost);
             println!("keep_saved_values_real_server_journey: PASSED");
             drop(server.lock().expect("server").take());
