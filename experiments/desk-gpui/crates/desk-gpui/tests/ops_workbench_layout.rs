@@ -215,6 +215,7 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                     last_seen_at: "2026-11-30T00:00:00Z".to_string(),
                 }],
                 start_throttle: None,
+                worker_refusal: None,
                 worker: None,
             }),
             Some(FactoryScorecard {
