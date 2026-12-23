@@ -73,6 +73,8 @@ pub struct PendingOAuthSession {
     pub expires_at_ms: i64,
 }
 
+pub(crate) const WEBHOOK_SIGNING_NAMES: [&str; 3] = ["webhookSecret", "signingSecret", "appSecret"];
+
 pub struct StoredSecretsMeta {
     pub vault_ref: String,
     pub fingerprint: String,
@@ -126,12 +128,16 @@ pub fn resolve_vault(ctx: &Batch3Context<'_>) -> Arc<ServerVault> {
 }
 
 pub fn parse_persistence_mode(body: &Value) -> Result<PersistenceMode, String> {
+    Ok(requested_persistence_mode(body)?.unwrap_or(PersistenceMode::MemoryOnly))
+}
+
+pub(crate) fn requested_persistence_mode(body: &Value) -> Result<Option<PersistenceMode>, String> {
     if let Some(mode_val) = body.get("persistenceMode")
         && !mode_val.is_null()
     {
         return match mode_val.as_str().map(str::trim) {
-            Some("memory_only") => Ok(PersistenceMode::MemoryOnly),
-            Some("remember") => Ok(PersistenceMode::Remember),
+            Some("memory_only") => Ok(Some(PersistenceMode::MemoryOnly)),
+            Some("remember") => Ok(Some(PersistenceMode::Remember)),
             _ => Err("persistenceMode must be 'memory_only' or 'remember'".to_string()),
         };
     }
@@ -139,12 +145,65 @@ pub fn parse_persistence_mode(body: &Value) -> Result<PersistenceMode, String> {
         && !remember_val.is_null()
     {
         return match remember_val.as_bool() {
-            Some(true) => Ok(PersistenceMode::Remember),
-            Some(false) => Ok(PersistenceMode::MemoryOnly),
+            Some(true) => Ok(Some(PersistenceMode::Remember)),
+            Some(false) => Ok(Some(PersistenceMode::MemoryOnly)),
             None => Err("rememberSecrets must be a boolean".to_string()),
         };
     }
-    Ok(PersistenceMode::MemoryOnly)
+    Ok(None)
+}
+
+pub(crate) fn connector_is_remembered(vault: &ServerVault, connector_id: &str) -> bool {
+    connector_vault_key(connector_id).is_ok_and(|key| vault.is_persisted(&key))
+}
+
+fn is_blank_secret(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| text.trim().is_empty())
+}
+
+pub(crate) fn merge_connector_secrets(saved: &Map<String, Value>, sent: &Value) -> Value {
+    let Some(sent) = sent.as_object() else {
+        return sent.clone();
+    };
+    let mut sent: Map<String, Value> = sent
+        .iter()
+        .filter(|(_, value)| !is_blank_secret(value))
+        .map(|(name, value)| (name.trim().to_string(), value.clone()))
+        .collect();
+    if sent.is_empty() {
+        return Value::Object(sent);
+    }
+    if saved.contains_key("webhookSecret")
+        && !sent.contains_key("webhookSecret")
+        && let Some(token) = sent.get("webhookSecretToken").cloned()
+    {
+        sent.insert("webhookSecret".to_string(), token);
+    }
+    let mut merged = saved.clone();
+    if let Some(newest) = WEBHOOK_SIGNING_NAMES
+        .iter()
+        .position(|name| sent.get(*name).is_some_and(|value| !value.is_null()))
+    {
+        for name in &WEBHOOK_SIGNING_NAMES[..newest] {
+            merged.remove(*name);
+        }
+    }
+    for (name, value) in sent {
+        if value.is_null() {
+            merged.remove(&name);
+        } else {
+            merged.insert(name, value);
+        }
+    }
+    Value::Object(merged)
+}
+
+fn vault_write_failed(err: &crate::vault::VaultError) -> (StatusCode, &'static str, String) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "vault_write_failed",
+        af_redact::redact_sensitive_text(&err.to_string()),
+    )
 }
 
 pub fn store_connector_secrets(
@@ -152,6 +211,49 @@ pub fn store_connector_secrets(
     connector_id: &str,
     secrets: &Value,
     mode: PersistenceMode,
+) -> Result<StoredSecretsMeta, (StatusCode, &'static str, String)> {
+    write_connector_secrets(connector_id, secrets, |key, text| {
+        vault
+            .set_secret(key, text, mode)
+            .map(|outcome| outcome.warning)
+    })
+}
+
+pub(crate) fn resave_connector_secrets(
+    vault: &ServerVault,
+    connector_id: &str,
+    secrets: &Value,
+    mode: PersistenceMode,
+) -> Result<StoredSecretsMeta, (StatusCode, &'static str, String)> {
+    write_connector_secrets(connector_id, secrets, |key, text| {
+        if vault.is_persisted(key) {
+            if mode == PersistenceMode::Remember {
+                return vault.update_persisted(key, text).map(|()| None);
+            }
+            vault.forget_persisted(key)?;
+        }
+        vault
+            .set_secret(key, text, mode)
+            .map(|outcome| outcome.warning)
+    })
+}
+
+pub(crate) fn forget_remembered_secrets(
+    vault: &ServerVault,
+    connector_id: &str,
+) -> Result<(), (StatusCode, &'static str, String)> {
+    match connector_vault_key(connector_id) {
+        Ok(key) => vault
+            .forget_persisted(&key)
+            .map_err(|err| vault_write_failed(&err)),
+        Err(_) => Ok(()),
+    }
+}
+
+fn write_connector_secrets(
+    connector_id: &str,
+    secrets: &Value,
+    write: impl FnOnce(&str, &str) -> Result<Option<VaultWarning>, crate::vault::VaultError>,
 ) -> Result<StoredSecretsMeta, (StatusCode, &'static str, String)> {
     let Some(obj) = secrets.as_object() else {
         return Err((
@@ -200,20 +302,12 @@ pub fn store_connector_secrets(
     })?;
     let digest = sha256_lower_hex(serialized.as_bytes());
     let fingerprint = digest[..12].to_string();
-    let outcome = vault
-        .set_secret(&vault_key, &serialized, mode)
-        .map_err(|err| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "vault_write_failed",
-                af_redact::redact_sensitive_text(&err.to_string()),
-            )
-        })?;
+    let warning = write(&vault_key, &serialized).map_err(|err| vault_write_failed(&err))?;
     Ok(StoredSecretsMeta {
         vault_ref: format!("vault:{vault_key}"),
         fingerprint,
         configured_keys: keys.into_iter().collect(),
-        warning: outcome.warning,
+        warning,
     })
 }
 
