@@ -54,8 +54,8 @@ class KeptFolderNoticeTest {
     fun everyKnownReasonIsWrittenInKoreanInsteadOfTheServerText() {
         listOf(
             "external_origin", "unknown_origin", "unapproved_repository", "identity_unavailable", "identity_mismatch",
-            "active_session", "open_terminal", "dirty_files", "ignored_files", "git_locked", "cleanup_busy",
-            "open_handles", "missing", "session_unarchived", "path_changed",
+            "active_session", "open_terminal", "dirty_files", "ignored_files", "git_locked",
+            "missing", "session_unarchived", "path_changed",
             "already_removed",
         ).forEach { reason ->
             val notice = requireNotNull(keptFolderNotice(KeptFolder("kept_changes", reason, "server text")))
@@ -72,6 +72,8 @@ class KeptFolderNoticeTest {
             "unsafe_worktree" to "Pull request acme/demo#7 is still open, so the worktree was kept",
             "unsafe_worktree" to "The worktree has commits that were not pushed, so it was kept",
             "inspection_failed" to "Could not confirm the pull request state (github CLI binary not found), so the worktree was kept",
+            "open_handles" to "Could not confirm open file handles before removal: lsof failed, so it was kept",
+            "cleanup_busy" to "Could not stop the worktree's language servers, so it was kept",
         ).forEach { (reason, message) ->
             val lines = requireNotNull(keptFolderNotice(KeptFolder("kept_changes", reason, message))).lines()
             assertEquals(message, 3, lines.size)
@@ -90,11 +92,21 @@ class KeptFolderNoticeTest {
     }
 
     @Test
-    fun nothingKeptOrNoReasonSaysNothing() {
+    fun nothingKeptSaysNothing() {
         assertNull(keptFolderNotice(KeptFolder("none", null, null)))
         assertNull(keptFolderNotice(KeptFolder("none", "missing", null)))
         assertNull(keptFolderNotice(KeptFolder("removed", null, null)))
-        assertNull(keptFolderNotice(KeptFolder("kept_changes", null, null)))
+    }
+
+    @Test
+    fun aKeptFolderWithoutAReasonStillSaysItWasKept() {
+        assertEquals(
+            "변경된 작업 폴더 보존됨\n커밋되지 않은 변경이나 추적되지 않은 파일이 있어 폴더를 보존했습니다.",
+            keptFolderNotice(KeptFolder("kept_changes", null, null)),
+        )
+        assertEquals(external, keptFolderNotice(KeptFolder("skipped_external", " ", "")))
+        assertEquals("작업 폴더 정리 실패", keptFolderNotice(KeptFolder("failed", null, null)))
+        assertEquals("작업 폴더 상태 확인 필요", keptFolderNotice(KeptFolder("held", null, null)))
     }
 
     @Test
