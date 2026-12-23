@@ -208,10 +208,22 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
         warning: null,
       }),
     // The fixtures are the provider lists; a refresh finds them unchanged.
-    refreshModels: (providerId) =>
-      world.snapshot.runner.providers.some((p) => p.id === providerId)
-        ? delay({ providers: world.snapshot.runner.providers }, 700)
-        : Promise.reject(new Error(`No provider "${providerId}" is loaded`)),
+    refreshModels: (providerId) => {
+      const provider = world.snapshot.runner.providers.find((p) => p.id === providerId);
+      const fetchedAt = new Date().toISOString();
+      return delay(
+        provider
+          ? { id: providerId, models: provider.models, status: "live", error: null, fetchedAt }
+          : {
+              id: providerId,
+              models: [],
+              status: "failed",
+              error: "Unsupported provider",
+              fetchedAt,
+            },
+        700,
+      );
+    },
     // Three reviewer threads the vendor's app still lists, until they are hidden.
     getProviderHistory: (providerId) =>
       delay(
