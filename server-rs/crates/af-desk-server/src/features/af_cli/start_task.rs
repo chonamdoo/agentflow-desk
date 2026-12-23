@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-pub const UNSHIP_TRIGGER: &str = "Remove once Desk ships an af whose `af start` accepts the `--` separator: start_task.rs and its call in cli.rs, which then passes `--` before the task.";
+pub const UNSHIP_TRIGGER: &str = "Remove once Desk ships an af whose `af start` accepts the `--` separator: start_task.rs and its call in cli.rs. There, replace require_task_text with `--` before the task.";
 
 const TASK_HEADING: &str = "할 일:";
 

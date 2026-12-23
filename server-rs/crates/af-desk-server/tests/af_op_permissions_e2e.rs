@@ -702,18 +702,61 @@ async fn a_dash_leading_task_is_the_same_text_for_every_provider() {
 }
 
 #[tokio::test]
+async fn class_b_off_refuses_a_dash_leading_task_and_starts_the_rest() {
+    if std::env::var("AFDESK_B_OFF").as_deref() != Ok("1") {
+        let rerun = command_std_without_git_env(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "class_b_off_refuses_a_dash_leading_task_and_starts_the_rest",
+                "--nocapture",
+            ])
+            .env("AFDESK_B_OFF", "1")
+            .output()
+            .expect("run with class B off");
+        let text = String::from_utf8_lossy(&rerun.stdout);
+        assert!(
+            rerun.status.success() && text.contains("1 passed"),
+            "{text}\n{}",
+            String::from_utf8_lossy(&rerun.stderr)
+        );
+        return;
+    }
+    let h = Harness::start("class-b-off").await;
+    let phone = h.phone("mobile:standard", None).await;
+    for caller in [owner(), phone] {
+        for op in ["start", "pm-start"] {
+            let request =
+                |task: &str| json!({ "project": "proj-a", "request_id": REQUEST_ID, "task": task });
+            let _ = fs::remove_file(&h.log);
+            let response = h.af(&caller, op, request("- fix login")).await;
+            assert_refused(op, &response, StatusCode::BAD_REQUEST, "invalid_request");
+            let log = fs::read_to_string(&h.log).unwrap_or_default();
+            assert!(!log.contains(REQUEST_ID), "{op}: {log}");
+
+            let (status, response) = h.af(&caller, op, request("fix login")).await;
+            assert_eq!(status, StatusCode::OK, "{op}: {response}");
+            let log = fs::read_to_string(&h.log).expect("af log");
+            assert!(log.contains("[fix login]\n"), "{op}: {log}");
+        }
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn only_restricted_phones_keep_start_files_inside_the_project() {
     let h = Harness::start("start-files").await;
     for repo in [&h.repo_a.join("nested"), &h.repo_b] {
         fs::write(repo.join("plan.md"), "plan").expect("start file");
     }
     symlink(h.repo_b.join("plan.md"), h.repo_a.join("linked.md")).expect("link to repo b file");
+    symlink(h.repo_b.join("missing.md"), h.repo_a.join("dangling.md")).expect("dangling link");
     let restricted = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;
     let phone = h.phone("mobile:standard", None).await;
     let inside = [
         "nested/plan.md".to_string(),
         "nested/../nested/plan.md".to_string(),
         "missing.md".to_string(),
+        "nested/new/missing.md".to_string(),
         h.repo_a.join("nested/plan.md").display().to_string(),
     ];
     let outside = [
@@ -722,6 +765,9 @@ async fn only_restricted_phones_keep_start_files_inside_the_project() {
         "../proj-b/plan.md".to_string(),
         "../proj-b/missing.md".to_string(),
         "link-to-b/plan.md".to_string(),
+        "link-to-b/missing.md".to_string(),
+        "link-to-b/new/missing.md".to_string(),
+        "dangling.md".to_string(),
         "linked.md".to_string(),
     ];
     let mut wrong = Vec::new();
