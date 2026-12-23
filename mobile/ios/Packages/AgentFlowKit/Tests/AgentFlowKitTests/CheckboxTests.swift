@@ -31,7 +31,7 @@ final class CheckboxTests: XCTestCase {
         var body: some View {
             Toggle("문구 확인", isOn: $isOn)
                 .toggleStyle(SurfaceCheckboxStyle())
-                .disabled(!enabled)
+                .environment(\.isEnabled, enabled)
                 .accessibilityIdentifier("item")
                 .onChange(of: isOn) { changed($1) }
         }
