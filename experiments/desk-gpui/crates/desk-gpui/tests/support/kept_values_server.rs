@@ -83,6 +83,23 @@ impl RealServer {
         folder
     }
 
+    pub fn add_conversation(&self, id: &str, project: &str, provider: &str) {
+        let output = Command::new("sqlite3")
+            .args(["-cmd", ".timeout 5000"])
+            .arg(self.root.join("data/agentflow.db"))
+            .arg(format!(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, title, provider, autonomy, plan_mode, status, cwd, created_at, updated_at) VALUES ('{id}', '{project}', 'coding', '{{\"kind\":\"human\"}}', 'work', '{id}', '{{}}', '{id}', '{provider}', 'supervised', 0, 'idle', '{}', '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z');",
+                self.folder("project").display()
+            ))
+            .output()
+            .expect("run sqlite3");
+        assert!(
+            output.status.success(),
+            "add a conversation: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     pub fn direct(&self) -> Direct {
         Direct(self.address.clone())
     }

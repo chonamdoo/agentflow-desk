@@ -2433,8 +2433,10 @@ impl FactoryIncidentsPane {
     }
 
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
-        let saved = std::mem::take(&mut self.vision_raw);
-        self.show_vision(&saved);
+        if !self.vision_saving {
+            let saved = std::mem::take(&mut self.vision_raw);
+            self.show_vision(&saved);
+        }
         self.reload(cx);
     }
 
@@ -2446,6 +2448,7 @@ impl FactoryIncidentsPane {
             return;
         };
         let pid = self.active_project_id.clone();
+        let asked_while_saving = self.vision_saving;
         self.loading = true;
         self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
@@ -2517,7 +2520,9 @@ impl FactoryIncidentsPane {
                         }
                         match vision_res {
                             Ok(vision)
-                                if !pane.vision_saving && pane.vision_text() == pane.vision_raw =>
+                                if !asked_while_saving
+                                    && !pane.vision_saving
+                                    && pane.vision_text() == pane.vision_raw =>
                             {
                                 pane.show_vision(&vision.vision_text());
                                 pane.vision_read = Some(vision);

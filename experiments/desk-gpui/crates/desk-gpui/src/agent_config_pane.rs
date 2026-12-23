@@ -1235,6 +1235,10 @@ impl AgentConfigPane {
             cx.notify();
             return;
         };
+        if !self.file_fits() {
+            cx.notify();
+            return;
+        }
         let client = match self.current_client() {
             Ok(c) => c,
             Err(err) => {
@@ -1693,7 +1697,7 @@ impl AgentConfigPane {
                 match result {
                     Ok((changed, _)) => {
                         view.file_diff = None;
-                        let kept_text = view.has_kept_text("agentflow", "INSTRUCTIONS.md");
+                        let kept_text = view.has_text_not_saved("agentflow", "INSTRUCTIONS.md");
                         view.status_banner = Some(if changed && kept_text {
                             format!("{legacy_path_display} 내용을 공통 지침(INSTRUCTIONS.md)으로 가져왔습니다. 저장하지 않은 글이 있어 그 글을 보여 줍니다. 되돌리기를 누르면 가져온 내용이 보입니다.")
                         } else if changed {

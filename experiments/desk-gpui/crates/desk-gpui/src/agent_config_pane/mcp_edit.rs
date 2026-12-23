@@ -1,10 +1,11 @@
-use desk_protocol::{AgentConfigMcpResponse, AgentMcpServerItem, DeskClient};
+use desk_protocol::{AgentConfigMcpResponse, AgentMcpServerItem, DeskClient, DeskError};
 use gpui::{
     Context, Div, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, px, rgb,
 };
 use serde_json::{Value, json};
 
 use super::{AgentConfigPane, seeded_buf};
+use crate::composer::ComposerBuffer;
 use crate::theme::{ThemePalette, space, type_scale};
 use crate::ui_components::{render_segmented_toggle_group, render_segmented_toggle_item};
 
@@ -25,6 +26,24 @@ const PLACES: [(&str, &str, &[Scope]); 3] = [
     ("agy", "AGY", &[USER]),
 ];
 const NEEDS_PROJECT: &str = "이 범위를 쓰려면 위에서 프로젝트를 골라 주세요.";
+
+fn reason(err: &DeskError, provider: &str) -> String {
+    let text = err.to_string();
+    if text.contains("Unsupported MCP provider") {
+        format!(
+            "연결된 AgentFlow 서버가 {provider}의 MCP 서버를 아직 다루지 못해 바꾸지 않았습니다. 서버를 업데이트한 뒤 다시 해 주세요."
+        )
+    } else {
+        text
+    }
+}
+
+fn typed(field: &ComposerBuffer, shown: Option<&str>) -> String {
+    match shown {
+        Some(shown) if seeded_buf(shown).text() == field.text() => shown.to_string(),
+        _ => field.text().trim().to_string(),
+    }
+}
 
 fn scopes(provider: &str) -> &'static [Scope] {
     PLACES
@@ -212,7 +231,7 @@ async fn put(
         .put_agent_config_mcp(project, &body)
         .await
         .map(McpEditOutcome::Saved)
-        .map_err(|err| err.to_string())
+        .map_err(|err| reason(&err, provider))
 }
 
 fn already_there(name: &str) -> String {
@@ -287,11 +306,16 @@ async fn save_edit(
 
 impl AgentConfigPane {
     fn typed_mcp_form(&self) -> McpForm {
+        let shown = self
+            .mcp_editing
+            .as_ref()
+            .map(|editing| McpForm::of(&editing.item));
+        let shown = shown.as_ref();
         McpForm {
-            name: self.mcp_name.text().trim().to_string(),
+            name: typed(&self.mcp_name, shown.map(|form| form.name.as_str())),
             remote: self.mcp_transport_http,
-            target: self.mcp_target.text().trim().to_string(),
-            args: self.mcp_args.text().trim().to_string(),
+            target: typed(&self.mcp_target, shown.map(|form| form.target.as_str())),
+            args: typed(&self.mcp_args, shown.map(|form| form.args.as_str())),
             enabled: self.mcp_enabled,
         }
     }
@@ -535,7 +559,7 @@ impl AgentConfigPane {
                 client
                     .delete_agent_config_mcp_server(project.as_deref(), &item)
                     .await
-                    .map_err(|err| err.to_string())
+                    .map_err(|err| reason(&err, &item.provider))
             },
             move |view, result, cx| {
                 view.busy = false;
@@ -586,6 +610,44 @@ mod tests {
         expected["args"] = json!(["-y", "pkg"]);
         expected["enabled"] = json!(false);
         assert_eq!(form.spec(&shown, &saved), expected);
+    }
+
+    #[test]
+    fn a_field_nobody_typed_in_keeps_its_exact_value() {
+        for args in [
+            json!(["--token", ""]),
+            json!(["-c", "cd /x && node s.js\n"]),
+        ] {
+            let saved = json!({"command": " spaced ", "args": args});
+            let shown = McpForm::of(&item(saved.clone()));
+            let mut form = McpForm {
+                target: typed(&seeded_buf(&shown.target), Some(&shown.target)),
+                args: typed(&seeded_buf(&shown.args), Some(&shown.args)),
+                ..shown.clone()
+            };
+            assert_eq!(form.spec(&shown, &saved), saved);
+            form.target = typed(&seeded_buf(" other "), Some(&shown.target));
+            assert_eq!(
+                form.spec(&shown, &saved),
+                json!({"command": "other", "args": args})
+            );
+        }
+        assert_eq!(typed(&seeded_buf(" new "), None), "new");
+    }
+
+    #[test]
+    fn a_provider_the_server_does_not_know_is_named_in_the_reason() {
+        let refused = |message: &str| DeskError::HttpStatus {
+            status: 400,
+            message: message.to_string(),
+        };
+        let told = reason(
+            &refused("Unsupported MCP provider `a-new-provider`"),
+            "a-new-provider",
+        );
+        assert!(told.contains("a-new-provider") && !told.contains("Unsupported"));
+        let other = refused("Field `name` must be non-empty");
+        assert_eq!(reason(&other, "a-new-provider"), other.to_string());
     }
 
     #[test]

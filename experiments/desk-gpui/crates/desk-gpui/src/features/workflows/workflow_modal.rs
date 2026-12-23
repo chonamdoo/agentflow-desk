@@ -18,7 +18,7 @@ use gpui::{
 };
 use serde_json::Value;
 
-use super::workflow_edit::{keep_branch_goals, untouched};
+use super::workflow_edit::{NEW_BRANCH_GONE, check_branch_goals, keep_branch_goals, untouched};
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::theme::{
     ThemeMode, ThemePalette, border, danger_pill_colors, primary_action_style, radius, space,
@@ -282,8 +282,12 @@ impl WorkflowModalState {
         let next = kind.default_step_json(self.steps.len());
         let before = self.steps.len();
         self.steps.push(next);
-        let came_from: Vec<_> = (0..before).map(Some).chain([None]).collect();
-        keep_branch_goals(&mut self.steps, &came_from, before);
+        let must_run = matches!(kind, WorkflowStepKind::Check | WorkflowStepKind::DelegateAf);
+        let came_from: Vec<_> = (0..before)
+            .map(Some)
+            .chain([must_run.then_some(before)])
+            .collect();
+        keep_branch_goals(&mut self.steps, &came_from, before + usize::from(must_run));
         self.selected_step_idx = before;
         self.sync_step_note_from_selected();
     }
@@ -368,6 +372,7 @@ impl WorkflowModalState {
                 saved: Box::new(saved.clone()),
             });
         }
+        check_branch_goals(&self.steps, NEW_BRANCH_GONE)?;
         let triggers_skills_enabled = self.triggers_skills_available();
         let trigger = if triggers_skills_enabled {
             self.picked_trigger()?

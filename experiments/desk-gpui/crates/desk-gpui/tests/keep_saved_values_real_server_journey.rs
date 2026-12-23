@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use desk_protocol::{
     CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, DeskClient, DeskConfig,
-    HostMode, ProviderRegistry, WorkflowDefinitionRecord,
+    HostMode, ProviderRegistry, WorkflowDefinitionRecord, WorkflowStepKind,
 };
 use gpui::{App, AppContext, Application, AsyncApp, Entity};
 use serde_json::{Value, json};
@@ -26,6 +26,11 @@ use crate::ui_components::factory_stop::FactoryStopControl;
 
 const BOT: &str = "bot-keep-values";
 const PROJECT: &str = "proj-keep-values";
+const PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
+
+fn conversation_with(provider: &str) -> String {
+    format!("conversation-with-{provider}")
+}
 
 struct Desk {
     backend: Arc<BackendController>,
@@ -109,6 +114,24 @@ impl Desk {
             None,
         )["servers"]
             .clone()
+    }
+
+    fn mcp_used_by(&self, provider: &str) -> BTreeMap<String, Value> {
+        let id = conversation_with(provider);
+        self.server.ok(
+            "GET",
+            &format!("/api/sessions/{id}/agent-config/loaded"),
+            None,
+        )["mcpServers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| {
+                let name = entry["name"].as_str().unwrap_or_default().to_string();
+                (name, entry["spec"].clone())
+            })
+            .collect()
     }
 
     fn usage_settings(&self) -> Value {
@@ -204,7 +227,11 @@ fn apart_from_the_name(mut workflow: Value) -> Value {
     workflow
 }
 
-async fn save_workflow(cx: &mut AsyncApp, desk: &Desk, modal: &Entity<WorkflowModal>) {
+async fn send_workflow(
+    cx: &mut AsyncApp,
+    desk: &Desk,
+    modal: &Entity<WorkflowModal>,
+) -> Result<(), String> {
     modal
         .update(cx, |modal, cx| modal.submit(cx))
         .expect("save the workflow");
@@ -221,7 +248,13 @@ async fn save_workflow(cx: &mut AsyncApp, desk: &Desk, modal: &Entity<WorkflowMo
     modal
         .update(cx, |modal, _| modal.state.submitting = false)
         .expect("finish the save");
-    saved.expect("the server saves the workflow");
+    saved.map(|_| ())
+}
+
+async fn save_workflow(cx: &mut AsyncApp, desk: &Desk, modal: &Entity<WorkflowModal>) {
+    send_workflow(cx, desk, modal)
+        .await
+        .expect("the server saves the workflow");
 }
 
 async fn renaming_a_workflow(cx: &mut AsyncApp, desk: &mut Desk, modal: &Entity<WorkflowModal>) {
@@ -328,7 +361,12 @@ async fn reordering_workflow_steps(
         let id = desk.seed_workflow(
             what,
             json!({"type": "manual"}),
-            json!([ask_step("start"), decide, ask_step("yes"), ask_step("no")]),
+            json!([
+                ask_step("start"),
+                decide.clone(),
+                ask_step("yes"),
+                ask_step("no")
+            ]),
         );
         let before = desk.workflow(&id);
         let record = desk.stored_workflow(&id);
@@ -344,6 +382,40 @@ async fn reordering_workflow_steps(
         let after = desk.workflow(&id);
         desk.judge(what, &branch_goals(&before), &branch_goals(&after));
     }
+
+    let mut to_the_end = decide;
+    to_the_end["elseNextIndex"] = json!(4);
+    let id = desk.seed_workflow(
+        "a branch to the end",
+        json!({"type": "manual"}),
+        json!([
+            ask_step("start"),
+            to_the_end,
+            ask_step("yes"),
+            ask_step("no")
+        ]),
+    );
+    let record = desk.stored_workflow(&id);
+    modal
+        .update(cx, |modal, _| {
+            modal
+                .state
+                .reset_for_bot(BOT.to_string(), Some(&record), HostMode::Normal, false);
+            modal.state.add_step(WorkflowStepKind::Check);
+        })
+        .expect("add a check");
+    let sent = send_workflow(cx, desk, modal).await;
+    desk.judge("saving an added check", &json!(null), &json!(sent.err()));
+    let steps = desk.workflow(&id)["definition"]["steps"].clone();
+    desk.judge(
+        "a branch to the end after adding a check",
+        &json!([2, 4, "check"]),
+        &json!([
+            steps[1]["thenNextIndex"],
+            steps[1]["elseNextIndex"],
+            steps[4]["kind"]
+        ]),
+    );
 }
 
 async fn switching_the_bot_browser(cx: &mut AsyncApp, desk: &mut Desk) {
@@ -497,7 +569,7 @@ async fn saving_an_mcp_server(cx: &mut AsyncApp, desk: &mut Desk, pane: &Entity<
             None,
             "files",
             json!({
-                "type": "stdio", "command": "old-command", "args": ["--root", "/My Folder"],
+                "type": "stdio", "command": "old-command", "args": ["-c", "cd '/My Folder' && run\n"],
                 "env": {"TOKEN": "kept"}, "cwd": "/kept", "futureSpecField": 1
             }),
         ),
@@ -690,6 +762,119 @@ async fn changing_other_mcp_servers(
     );
 }
 
+async fn keeping_shared_mcp_servers(
+    cx: &mut AsyncApp,
+    desk: &mut Desk,
+    pane: &Entity<AgentConfigPane>,
+) {
+    let spec = |command: &str| {
+        json!({
+            "type": "stdio", "command": command, "args": ["--kept"], "env": {"TOKEN": "kept"}
+        })
+    };
+    let unknown = json!({
+        "provider": "a-new-provider", "scope": "user", "name": "not-known", "spec": spec("kept")
+    });
+    desk.server.ok(
+        "PUT",
+        "/api/agent-config/mcp",
+        Some(&json!({
+            "servers": {
+                "edited": spec("old-command"), "deleted": spec("gone"), "other": spec("stays")
+            },
+            "entries": [unknown],
+        })),
+    );
+    let before = PROVIDERS.map(|provider| (provider, desk.mcp_used_by(provider)));
+    for (provider, used) in &before {
+        assert!(
+            ["edited", "deleted", "other"]
+                .iter()
+                .all(|name| used.contains_key(*name)),
+            "{provider} does not use the shared MCP servers: {used:?}"
+        );
+    }
+    let listed = |pane: &AgentConfigPane, name: &str| {
+        pane.mcp_servers
+            .iter()
+            .find(|item| item.name == name)
+            .cloned()
+            .expect("the MCP server is listed")
+    };
+    pane.update(cx, |pane, cx| pane.reload_all(cx))
+        .expect("load the shared MCP servers");
+    idle_config(cx, pane).await;
+
+    let mut edited = spec("old-command");
+    edited["command"] = json!("new-command");
+    for step in ["editing", "adding", "deleting"] {
+        pane.update(cx, |pane, cx| match step {
+            "editing" => {
+                let item = listed(pane, "edited");
+                pane.edit_mcp_server(&item, cx);
+                pane.mcp_target = typed("new-command");
+                pane.save_mcp_server(cx);
+            }
+            "adding" => {
+                pane.choose_mcp_place("codex", "user", cx);
+                pane.mcp_name = typed("added");
+                pane.mcp_target = typed("added-command");
+                pane.save_mcp_server(cx);
+            }
+            _ => {
+                let item = listed(pane, "deleted");
+                pane.delete_mcp_server(item, cx);
+            }
+        })
+        .expect("change one MCP server");
+        let failed = mcp_error(cx, pane).await;
+        desk.judge(
+            &format!("{step} beside shared MCP servers"),
+            &json!(null),
+            &json!(failed),
+        );
+        for (provider, used) in &before {
+            let now = desk.mcp_used_by(provider);
+            let deleted = used.get("deleted").filter(|_| step != "deleting");
+            for (name, expected) in [
+                ("other", used.get("other")),
+                ("edited", Some(&edited)),
+                ("deleted", deleted),
+            ] {
+                desk.judge(
+                    &format!("shared MCP server {name} in {provider} after {step}"),
+                    &json!(expected),
+                    &json!(now.get(name)),
+                );
+            }
+        }
+    }
+
+    for deleting in [false, true] {
+        pane.update(cx, |pane, cx| {
+            let item = listed(pane, "not-known");
+            if deleting {
+                pane.delete_mcp_server(item, cx);
+            } else {
+                pane.edit_mcp_server(&item, cx);
+                pane.mcp_target = typed("changed");
+                pane.save_mcp_server(cx);
+            }
+        })
+        .expect("change a server of an unknown provider");
+        let told = mcp_error(cx, pane).await.unwrap_or_default();
+        desk.expect(
+            "the reason for a provider the server does not know",
+            told.contains("a-new-provider") && !told.contains("Unsupported"),
+        );
+    }
+    desk.judge(
+        "an MCP server of an unknown provider",
+        &unknown["spec"],
+        &mcp_entry(&desk.mcp_entries(PROJECT), "not-known")["spec"].clone(),
+    );
+}
+
 async fn open_file(cx: &mut AsyncApp, pane: &Entity<AgentConfigPane>, file: &(String, String)) {
     pane.update(cx, |pane, cx| {
         pane.choose_file(file.0.clone(), file.1.clone(), cx);
@@ -775,6 +960,29 @@ async fn leaving_an_unsaved_file(
         &json!(written),
         &desk.server.ok("GET", shared_url, None)["content"],
     );
+
+    let long = "가".repeat(100 * 1024);
+    let seen = desk.server.ok("GET", shared_url, None);
+    desk.server.ok(
+        "PUT",
+        "/api/agent-config/file",
+        Some(&json!({
+            "root": shared.0, "path": shared.1, "content": long, "expectedSha256": seen["sha256"]
+        })),
+    );
+    pane.update(cx, |pane, _| pane.file_draft = ComposerBuffer::new())
+        .expect("throw away the text that was not saved");
+    open_file(cx, pane, &other).await;
+    open_file(cx, pane, &shared).await;
+    pane.update(cx, |pane, cx| {
+        pane.error_message = None;
+        pane.save_current_file(cx);
+    })
+    .expect("save a settings file that does not fit");
+    let refused = mcp_error(cx, pane).await.is_some();
+    let same = desk.server.ok("GET", shared_url, None)["content"] == json!(long);
+    desk.expect("the end of a settings file that does not fit", same);
+    desk.expect("the reason for a settings file that does not fit", refused);
 }
 
 async fn change_sub_agents(
@@ -959,6 +1167,29 @@ async fn saving_the_vision(cx: &mut AsyncApp, desk: &mut Desk) {
     let refreshed = shown(cx) == saved;
     desk.expect("the saved vision after a refresh", refreshed);
     desk.set_vision(elsewhere);
+    desk.set_vision(saved);
+    let same_text = "# 목표\n같은 글 위에 쓴 글";
+    let refused = write_vision(cx, &pane, same_text).await;
+    let after = desk.vision();
+    desk.expect(
+        "saving over the same vision with a new revision",
+        !refused && after == json!(same_text),
+    );
+    let during = "# 목표\n저장하는 동안 새로고침한 글";
+    pane.update(cx, |pane, cx| {
+        pane.vision_editor.reset(during);
+        pane.save_vision(cx);
+        pane.refresh(cx);
+    })
+    .expect("refresh while the vision is being saved");
+    idle_vision(cx, &pane).await;
+    let kept = shown(cx) == during;
+    let after = desk.vision();
+    desk.expect(
+        "the typed vision after a refresh during a save",
+        kept && after == json!(during),
+    );
+    desk.set_vision(elsewhere);
     let mine = "# 목표\n이 화면에서 고친 글";
     let refused = write_vision(cx, &pane, mine).await;
     let after = desk.vision();
@@ -1023,6 +1254,11 @@ pub fn run() {
         "/api/projects",
         Some(&json!({"id": PROJECT, "name": PROJECT, "path": folder})),
     );
+    if let Some(server) = server.lock().expect("server").as_ref() {
+        for provider in PROVIDERS {
+            server.add_conversation(&conversation_with(provider), PROJECT, provider);
+        }
+    }
     let runtime = Arc::new(Runtime::new().expect("tokio runtime"));
     let client = DeskClient::new(DeskConfig::new(&relay.url, TOKEN).expect("client config"))
         .expect("connect the client");
@@ -1065,6 +1301,7 @@ pub fn run() {
             idle_config(cx, &config).await;
             saving_an_mcp_server(cx, &mut desk, &config).await;
             changing_other_mcp_servers(cx, &mut desk, &config).await;
+            keeping_shared_mcp_servers(cx, &mut desk, &config).await;
             leaving_an_unsaved_file(cx, &mut desk, &config).await;
             assert!(desk.lost.is_empty(), "values were lost: {:#?}", desk.lost);
             println!("keep_saved_values_real_server_journey: PASSED");

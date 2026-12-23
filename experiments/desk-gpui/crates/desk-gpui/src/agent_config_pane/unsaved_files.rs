@@ -3,10 +3,11 @@ use std::collections::HashMap;
 use desk_protocol::{AgentConfigFileContent, WriteAgentConfigFileRequest};
 
 use super::{AgentConfigPane, seeded_buf};
-use crate::composer::ComposerBuffer;
+use crate::composer::{ComposerBuffer, DEFAULT_COMPOSER_MAX_BYTES};
 
 pub(super) const FILE_NOT_READ: &str =
     "파일을 읽지 못해 저장하지 않았습니다. 목록에서 파일을 다시 눌러 주세요.";
+pub(super) const FILE_TOO_LONG: &str = "파일이 이 화면에 다 들어가지 않습니다(최대 256KB). 저장하면 뒷부분이 사라지므로 저장하지 않습니다. 파일을 직접 고쳐 주세요.";
 
 #[derive(PartialEq, Eq, Hash)]
 struct FileKey {
@@ -18,6 +19,10 @@ struct FileKey {
 
 #[derive(Default)]
 pub(super) struct UnsavedFiles(HashMap<FileKey, (AgentConfigFileContent, ComposerBuffer)>);
+
+fn too_long(file: &AgentConfigFileContent) -> bool {
+    file.content.len() > DEFAULT_COMPOSER_MAX_BYTES
+}
 
 impl AgentConfigPane {
     fn unsaved_key(&self, project: Option<&str>, root: &str, path: &str) -> FileKey {
@@ -33,9 +38,22 @@ impl AgentConfigPane {
     }
 
     pub(super) fn has_unsaved_text(&self) -> bool {
-        self.loaded_file
-            .as_ref()
-            .is_some_and(|file| file.content != self.file_draft.text())
+        let written = self.file_draft.text();
+        self.loaded_file.as_ref().is_some_and(|file| {
+            if too_long(file) {
+                !file.content.starts_with(written)
+            } else {
+                file.content != written
+            }
+        })
+    }
+
+    pub(super) fn file_fits(&mut self) -> bool {
+        let fits = !self.loaded_file.as_ref().is_some_and(too_long);
+        if !fits {
+            self.error_message = Some(FILE_TOO_LONG.to_string());
+        }
+        fits
     }
 
     pub(crate) fn close_file(&mut self) {
@@ -70,8 +88,14 @@ impl AgentConfigPane {
             ))
     }
 
+    pub(super) fn has_text_not_saved(&self, root: &str, path: &str) -> bool {
+        self.has_kept_text(root, path)
+            || (self.has_unsaved_text()
+                && self.is_open(self.selected_project_id.as_deref(), root, path))
+    }
+
     pub(super) fn is_open(&self, project: Option<&str>, root: &str, path: &str) -> bool {
-        self.selected_project_id.as_deref() == project
+        (root != "project" || self.selected_project_id.as_deref() == project)
             && self
                 .selected_file
                 .as_ref()
@@ -82,6 +106,7 @@ impl AgentConfigPane {
         if !self.has_unsaved_text() {
             self.file_draft = seeded_buf(&file.content);
             self.loaded_file = Some(file);
+            self.file_fits();
         }
     }
 

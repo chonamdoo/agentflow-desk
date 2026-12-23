@@ -277,9 +277,9 @@ pub use ops_studios::{
     GithubConnectionStatus, GithubIssueRecord, GithubIssuesResponse, GithubPrRecord,
     GithubPrsResponse, GithubSyncStatusRecord, IncidentActionResponse, IncidentRecordEntry,
     IncidentsStoreResponse, MergeGithubPrResponse, ProjectAutomationSettings,
-    ProjectVisionResponse, ProjectVisionSave, RunAutomationOutcome, ScorecardParticipantRow, StartThinkSessionRequest,
-    StudioDeliverableRecord, StudioRecipeRecord, StudioRecord, UpdateAutomationRequest,
-    UpsertGithubIssueRequest,
+    ProjectVisionResponse, ProjectVisionSave, RunAutomationOutcome, ScorecardParticipantRow,
+    StartThinkSessionRequest, StudioDeliverableRecord, StudioRecipeRecord, StudioRecord,
+    UpdateAutomationRequest, UpsertGithubIssueRequest,
 };
 pub use orchestration::{
     ConfirmHomeProjectRequestBody, HomeProjectCandidate, HomeProjectRequestBody,

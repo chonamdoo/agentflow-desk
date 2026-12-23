@@ -18234,7 +18234,7 @@ Idle: 2
         backend.create_bot_routine("bot-1".to_string(), CreateBotRoutineRequest::default());
         backend.patch_bot_workflow(
             "bot-1".to_string(),
-            "workflow-1".to_string(),
+            Box::default(),
             PatchBotWorkflowRequest::default(),
         );
         backend.run_bot_inline_prompt("bot-1".to_string(), "old choice".to_string());

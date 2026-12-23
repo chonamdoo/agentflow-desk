@@ -9,6 +9,8 @@ use crate::composer::ComposerBuffer;
 
 const BRANCHES: [&str; 2] = ["thenNextIndex", "elseNextIndex"];
 const BRANCH_GONE: &str = "분기 대상은 현재 단계보다 뒤의 단계여야 합니다. 저장하지 않고 닫으면 이전 단계가 그대로 남습니다.";
+pub(super) const NEW_BRANCH_GONE: &str =
+    "분기 단계가 가리키던 단계가 없어졌습니다. 분기 단계를 지우고 다시 더해 주세요.";
 
 fn branch_goal(step: &Value, branch: &str) -> Option<usize> {
     usize::try_from(step.get(branch)?.as_u64()?).ok()
@@ -44,18 +46,14 @@ pub(super) fn keep_branch_goals(
     }
 }
 
-fn check_branch_goals(steps: &[Value]) -> Result<(), String> {
+pub(super) fn check_branch_goals(steps: &[Value], gone: &str) -> Result<(), String> {
     let valid = steps.iter().enumerate().all(|(index, step)| {
         !is_rule(step)
             || BRANCHES.iter().all(|branch| {
                 branch_goal(step, branch).is_some_and(|goal| goal > index && goal <= steps.len())
             })
     });
-    if valid {
-        Ok(())
-    } else {
-        Err(BRANCH_GONE.to_string())
-    }
+    if valid { Ok(()) } else { Err(gone.to_string()) }
 }
 
 pub(super) fn untouched(field: &ComposerBuffer, saved: &str) -> bool {
@@ -101,7 +99,7 @@ impl WorkflowModalState {
     ) -> Result<PatchBotWorkflowRequest, String> {
         let steps_changed = self.steps != saved.definition.steps;
         if steps_changed {
-            check_branch_goals(&self.steps)?;
+            check_branch_goals(&self.steps, BRANCH_GONE)?;
         }
         let typed = |field: &ComposerBuffer, saved: &str| {
             (!untouched(field, saved)).then(|| field.text().trim().to_string())
@@ -401,6 +399,41 @@ mod tests {
             assert_eq!(goals[0], None);
             assert_eq!(sent, Err(BRANCH_GONE.to_string()));
         }
+    }
+
+    #[test]
+    fn a_step_that_must_run_is_not_skipped_by_a_branch_to_the_end() {
+        let saved = record(
+            WorkflowTriggerSpec::Manual,
+            vec![ask("start"), rule(2, 4), ask("yes"), ask("no")],
+        );
+        for (kind, end) in [
+            (WorkflowStepKind::Check, 4),
+            (WorkflowStepKind::DelegateAf, 4),
+            (WorkflowStepKind::File, 5),
+        ] {
+            let mut state = opened(&saved, HostMode::Normal);
+            state.add_step(kind);
+            assert_eq!(
+                BRANCHES.map(|branch| branch_goal(&state.steps[1], branch)),
+                [Some(2), Some(end)]
+            );
+            assert!(patch(&mut state).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_new_workflow_is_not_sent_with_a_lost_branch() {
+        let mut state = WorkflowModalState::default();
+        state.reset_for_bot("bot-1".into(), None, HostMode::Normal, false);
+        state.name_composer = typed("새 작업 흐름");
+        state.steps = vec![rule(1, 2), ask("yes")];
+        assert!(state.build_payload().is_ok());
+        state.move_step(0, 1);
+        assert_eq!(
+            state.build_payload().map(|_| ()),
+            Err(NEW_BRANCH_GONE.to_string())
+        );
     }
 
     #[test]
