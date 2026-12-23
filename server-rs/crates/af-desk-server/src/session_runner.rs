@@ -3614,6 +3614,7 @@ fn account_identity(matched: Option<&Value>) -> (Option<String>, Option<i64>) {
 
 pub(crate) fn next_turn_account(
     session: &SessionRecord,
+    login_in_use: Option<Option<String>>,
     accounts: &[Value],
 ) -> Option<LimitResumeAccount> {
     let provider = SupportedProvider::from_id(&session.provider).ok()?;
@@ -3622,7 +3623,7 @@ pub(crate) fn next_turn_account(
         accounts,
         session.account_id.as_deref(),
         false,
-        None,
+        login_in_use,
     )
     .ok()?;
     let (id, auth_generation) = account_identity(matched.as_ref());

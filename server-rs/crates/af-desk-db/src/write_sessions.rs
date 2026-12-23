@@ -1106,7 +1106,7 @@ fn has_completed_turn_on_conn(conn: &Connection, session_id: &str) -> Result<boo
     )?)
 }
 
-fn session_login_on_conn(
+pub(crate) fn session_login_on_conn(
     conn: &Connection,
     session_id: &str,
     provider: &str,

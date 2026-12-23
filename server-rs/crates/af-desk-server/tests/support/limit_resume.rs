@@ -10,11 +10,17 @@ set -eu
 dir='@DIR@'
 limit=''
 if [ -f "$dir/limited" ]; then limit=$(cat "$dir/limited"); fi
+signin=$({ env; printf '%s\n' "$@"; } | sed -n 's|.*/profiles/\(acc-[a-z0-9_-]*\).*|\1|p' | head -n 1)
+signin=${signin:-host}
+is_acp=''
+for arg in "$@"; do
+  if [ "$arg" = "acp" ]; then is_acp=1; fi
+done
 case "${1:-}" in
   --version|-v) echo '9.9.9'; exit 0 ;;
   auth|login) printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0 ;;
 esac
-if [ "${1:-}" = "acp" ]; then
+if [ -n "$is_acp" ]; then
   while IFS= read -r line; do
     id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
     case "$line" in
@@ -23,7 +29,7 @@ if [ "${1:-}" = "acp" ]; then
       *'"method":"session/new"'*)
         printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"limit-s-1"}}\n' "$id" ;;
       *'"method":"session/prompt"'*)
-        echo turn >> "$dir/turns"
+        echo "$signin" >> "$dir/turns"
         while [ -f "$dir/hold" ]; do sleep 0.02; done
         if [ -n "$limit" ]; then
           printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"%s"}}\n' "$id" "$limit"
@@ -42,7 +48,7 @@ if [ "${1:-}" = "acp" ]; then
   done
   exit 0
 fi
-echo turn >> "$dir/turns"
+echo "$signin" >> "$dir/turns"
 while [ -f "$dir/hold" ]; do sleep 0.02; done
 if [ -n "$limit" ]; then
   printf '%s\n' "$limit" >&2
@@ -146,11 +152,16 @@ impl Desk {
         self.set_gap(SHORT_GAP);
     }
 
-    fn turns_run(&self) -> usize {
+    fn calls(&self) -> Vec<String> {
         fs::read_to_string(self.root.join("turns"))
             .unwrap_or_default()
             .lines()
-            .count()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    fn turns_run(&self) -> usize {
+        self.calls().len()
     }
 
     async fn detail(&self, sid: &str) -> Value {
@@ -250,7 +261,11 @@ impl Desk {
     }
 
     fn register_account(&self, provider: &str) -> String {
-        let id = format!("acc-{provider}");
+        self.register_account_as(provider, &format!("acc-{provider}"))
+    }
+
+    fn register_account_as(&self, provider: &str, id: &str) -> String {
+        fs::create_dir_all(self.root.join("data/profiles").join(id)).expect("profile dir");
         self.db()
             .create_provider_account(&json!({
                 "id": id,
@@ -262,7 +277,7 @@ impl Desk {
                 "enabled": true
             }))
             .expect("register account");
-        id
+        id.to_string()
     }
 
     async fn limit_resume(&self, sid: &str) -> Value {
@@ -653,10 +668,12 @@ async fn a_provider_or_sign_in_changed_during_the_turn_is_never_used_to_resume()
         desk.release(&signed_in).await;
 
         desk.lift_limit();
+        let ran = desk.turns_run();
         desk.make_all_due();
-        for sid in [&switched, &signed_in] {
-            desk.assert_never_resumes(sid, "account_changed", id).await;
-        }
+        desk.assert_never_resumes(&switched, "account_changed", id)
+            .await;
+        desk.assert_resumes(&signed_in, id).await;
+        assert_eq!(desk.calls()[ran..], ["host"], "{id}");
     }
     desk.stop().await;
 }
@@ -670,19 +687,52 @@ async fn a_new_sign_in_is_shown_before_the_resume_is_due() {
         let sid = desk.scheduled_chat(id).await;
         let account = desk.register_account(id);
         let resume = desk.limit_resume(&sid).await;
-        assert_eq!(resume["reason"], "account_changed", "{id}: {resume}");
-
-        desk.edit_reservation(
-            &sid,
-            &format!("resolved_account_id = '{account}', auth_generation = 1"),
-        );
-        let resume = desk.limit_resume(&sid).await;
         assert_eq!(resume["state"], "scheduled", "{id}: {resume}");
+        desk.lift_limit();
+        let ran = desk.turns_run();
+        desk.make_due(&sid, TimeDelta::minutes(1));
+        desk.assert_resumes(&sid, id).await;
+        assert_eq!(desk.calls()[ran..], ["host"], "{id}");
+
+        desk.limit_until(Some(in_one_hour()));
+        let sid = desk.scheduled_chat(id).await;
+        assert_eq!(desk.calls().last(), Some(&account), "{id}");
         desk.db()
             .bump_provider_account_auth_generation(&account)
             .expect("sign in again");
+        let resume = desk.limit_resume(&sid).await;
+        assert_eq!(resume["reason"], "account_changed", "{id}: {resume}");
         desk.lift_limit();
+        let ran = desk.turns_run();
+        desk.make_due(&sid, TimeDelta::minutes(1));
         desk.assert_never_resumes(&sid, "account_changed", id).await;
+        assert_eq!(desk.turns_run(), ran, "{id}");
+    }
+    desk.stop().await;
+}
+
+#[tokio::test]
+async fn a_chat_whose_sign_in_was_turned_off_resumes_on_no_other_sign_in() {
+    let desk = Desk::start("limit-sign-in-off").await;
+    for provider in SupportedProvider::ALL {
+        let id = provider.id();
+        let used = desk.register_account(id);
+        desk.limit_until(Some(in_one_hour()));
+        let sid = desk.scheduled_chat(id).await;
+        assert_eq!(desk.calls().last(), Some(&used), "{id}");
+
+        desk.register_account_as(id, &format!("{used}-spare"));
+        desk.call(
+            Method::PATCH,
+            &format!("/api/provider-accounts/{used}"),
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+        desk.lift_limit();
+        let ran = desk.turns_run();
+        desk.make_due(&sid, TimeDelta::minutes(1));
+        desk.assert_never_resumes(&sid, "account_changed", id).await;
+        assert_eq!(desk.turns_run(), ran, "{id}");
     }
     desk.stop().await;
 }
