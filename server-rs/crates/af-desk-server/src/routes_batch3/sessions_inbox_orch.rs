@@ -1871,7 +1871,9 @@ fn swarm_batch_decision_denial(
     owner_message: &'static str,
     require_normal_host_mode: bool,
 ) -> Option<(StatusCode, &'static str, &'static str)> {
-    if !crate::oncall_repro::is_owner_approval_actor(actor) {
+    if !crate::oncall_repro::is_owner_approval_actor(actor)
+        && actor != crate::routes_batch2::SCOPE_MOBILE_STANDARD
+    {
         return Some((StatusCode::FORBIDDEN, "owner_required", owner_message));
     }
     match mode {
@@ -1890,21 +1892,38 @@ fn swarm_batch_decision_denial(
     }
 }
 
-fn authorize_swarm_batch_decision(
+async fn authorize_swarm_batch_decision(
     ctx: &Batch3Context<'_>,
+    project: &str,
     owner_message: &'static str,
     require_normal_host_mode: bool,
 ) -> Option<Response<Full<Bytes>>> {
     let mode = ctx.host_state.current_mode();
-    let (status, code, message) =
-        swarm_batch_decision_denial(ctx.actor, mode, owner_message, require_normal_host_mode)?;
-    if code == "host_boot_hold" && mode == crate::config::HostMode::BootHold {
-        return Some(crate::boot_hold::boot_hold_response(
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+    if let Some((status, code, message)) =
+        swarm_batch_decision_denial(ctx.actor, mode, owner_message, require_normal_host_mode)
+    {
+        if code == "host_boot_hold" && mode == crate::config::HostMode::BootHold {
+            return Some(crate::boot_hold::boot_hold_response(
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        return Some(ctx.err(status, code, message));
     }
-    Some(ctx.err(status, code, message))
+    let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+        Ok(scope) => scope,
+        Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+    };
+    let project = project.to_string();
+    match run_db(ctx.db, move |db| Ok(scope.project_filter(db)?(&project))).await {
+        Ok(true) => None,
+        Ok(false) => Some(ctx.err(
+            StatusCode::FORBIDDEN,
+            "project_forbidden",
+            "This session is not permitted to access this project.",
+        )),
+        Err(err) => Some(db_error_response(err, &ctx.as_batch1())),
+    }
 }
 
 pub async fn handle(
@@ -2015,8 +2034,13 @@ pub async fn handle(
         && let ["", "projects", project, "swarm", "batches", batch] =
             path.split('/').collect::<Vec<_>>().as_slice()
     {
-        if let Some(resp) =
-            authorize_swarm_batch_decision(ctx, "Only a human owner can revise a batch", true)
+        if let Some(resp) = authorize_swarm_batch_decision(
+            ctx,
+            project,
+            "Only a human owner can revise a batch",
+            true,
+        )
+        .await
         {
             return Some(resp);
         }
@@ -2150,8 +2174,13 @@ pub async fn handle(
         && let ["", "projects", project, "swarm", "batches", batch, "retry"] =
             path.split('/').collect::<Vec<_>>().as_slice()
     {
-        if let Some(resp) =
-            authorize_swarm_batch_decision(ctx, "Only a human owner can retry a batch", true)
+        if let Some(resp) = authorize_swarm_batch_decision(
+            ctx,
+            project,
+            "Only a human owner can retry a batch",
+            true,
+        )
+        .await
         {
             return Some(resp);
         }
@@ -2226,8 +2255,13 @@ pub async fn handle(
         ] = path.split('/').collect::<Vec<_>>().as_slice()
     {
         let approve = *action == "approve";
-        if let Some(resp) =
-            authorize_swarm_batch_decision(ctx, "Only a human owner can decide a batch", approve)
+        if let Some(resp) = authorize_swarm_batch_decision(
+            ctx,
+            project,
+            "Only a human owner can decide a batch",
+            approve,
+        )
+        .await
         {
             return Some(resp);
         }
@@ -5407,7 +5441,11 @@ mod tests {
         use crate::config::HostMode;
         use http::StatusCode;
 
-        for owner in ["desktop_owner:local", "ssh_attach:session-1"] {
+        for owner in [
+            "desktop_owner:local",
+            "ssh_attach:session-1",
+            "mobile:standard",
+        ] {
             assert_eq!(
                 super::swarm_batch_decision_denial(owner, HostMode::Normal, "owner only", true),
                 None
@@ -5445,6 +5483,9 @@ mod tests {
             "pm:proj-1",
             "bot:bot-1",
             "mobile:device-1",
+            "mobile:readonly",
+            "qa:node",
+            "anonymous",
             "system:role_wake",
             "",
         ] {

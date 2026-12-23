@@ -337,6 +337,36 @@ impl Fx {
         self.try_api(method, path, body).await.expect("http")
     }
 
+    async fn phone(&self, scope: &str, projects: &[&str]) -> String {
+        let (st, pair) = self
+            .api(
+                Method::POST,
+                "/api/network/mobile-pair",
+                Some(json!({
+                    "allowLoopback": true,
+                    "scope": scope,
+                    "projectIds": projects
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{pair}");
+        let (st, device) = self
+            .api_with_token(
+                Method::POST,
+                "/api/auth/pair/exchange",
+                Some(json!({
+                    "code": pair["code"],
+                    "deviceName": "Plan Phone",
+                    "scope": scope
+                })),
+                "",
+            )
+            .await
+            .unwrap();
+        assert_eq!(st, StatusCode::OK, "{device}");
+        device["sessionToken"].as_str().unwrap().to_string()
+    }
+
     fn install_fakes(&self) {
         let logs = self.sub("logs");
         write_exec(
@@ -1373,7 +1403,11 @@ async fn c53_retry_guards_offline_auth_estop_rejected_and_agy_refusal_zero_side_
         .api(
             Method::POST,
             "/api/network/mobile-pair",
-            Some(json!({"allowLoopback": true, "scope": "mobile:standard"})),
+            Some(json!({
+                "allowLoopback": true,
+                "scope": "mobile:standard",
+                "projectIds": [seeded.other_project_id]
+            })),
         )
         .await;
     assert_eq!(st, StatusCode::OK);
@@ -1401,7 +1435,7 @@ async fn c53_retry_guards_offline_auth_estop_rejected_and_agy_refusal_zero_side_
         .await
         .unwrap();
     assert_eq!(st, StatusCode::FORBIDDEN, "{mobile_denied}");
-    assert_eq!(mobile_denied["error"]["code"], "owner_required");
+    assert_eq!(mobile_denied["error"]["code"], "project_forbidden");
 
     let (st, _) = fx
         .api_with_token(
@@ -2013,7 +2047,11 @@ async fn c21_c53_batch_list_state_all_revise_stale_sha_and_realtime_frames_e2e()
         .api(
             Method::POST,
             "/api/network/mobile-pair",
-            Some(json!({ "scope": "mobile:standard", "allowLoopback": true })),
+            Some(json!({
+                "scope": "mobile:standard",
+                "allowLoopback": true,
+                "projectIds": [seeded.other_project_id]
+            })),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{pair_resp}");
@@ -2054,7 +2092,7 @@ async fn c21_c53_batch_list_state_all_revise_stale_sha_and_realtime_frames_e2e()
         .await
         .unwrap();
     assert_eq!(st, StatusCode::FORBIDDEN, "{mobile_revise_denied}");
-    assert_eq!(mobile_revise_denied["error"]["code"], "owner_required");
+    assert_eq!(mobile_revise_denied["error"]["code"], "project_forbidden");
 
     let (st, one_slice_revise) = fx
         .api(
@@ -3040,4 +3078,147 @@ async fn c53_boot_hold_blocks_approve_retry_revise_allows_reject() {
     assert!(plan.consumed_at.is_some());
     assert!(plan.approved_at.is_none());
     assert!(fx.af_start_lines().is_empty());
+}
+
+#[tokio::test]
+async fn a_standard_phone_decides_plans_only_in_the_projects_it_may_use() {
+    let fx = Fx::start("phone-plan").await;
+    let seeded = fx.seed().await;
+    let batches = format!("/api/projects/{}/swarm/batches", seeded.project_id);
+    let slices = |note: &str| {
+        json!([
+            slice_spec("a", "src/a.rs", "claude", "claude-sonnet-4-5", note),
+            slice_spec("b", "src/b.rs", "codex", "gpt-5-codex", note),
+        ])
+    };
+    let anywhere = fx.phone("mobile:standard", &[]).await;
+    let here = fx.phone("mobile:standard", &[&seeded.project_id]).await;
+    let elsewhere = fx
+        .phone("mobile:standard", &[&seeded.other_project_id])
+        .await;
+    let viewer = fx.phone("mobile:readonly", &[&seeded.project_id]).await;
+
+    let dropped = ok_plan_data(&fx.run_plan_slices(&seeded, slices("Drop me")).await);
+    let dropped_id = dropped["plan_id"].as_str().unwrap();
+    let (st, rejected) = fx
+        .api_with_token(
+            Method::POST,
+            &format!("{batches}/{dropped_id}/reject"),
+            Some(json!({ "planSha": dropped["plan_sha"] })),
+            &anywhere,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, StatusCode::OK, "{rejected}");
+
+    let plan = ok_plan_data(&fx.run_plan_slices(&seeded, slices("First wording")).await);
+    let plan_id = plan["plan_id"].as_str().unwrap();
+    let first_sha = plan["plan_sha"].as_str().unwrap();
+    let batch = format!("{batches}/{plan_id}");
+    let revision = json!({ "planSha": first_sha, "slices": slices("Edited on the phone") });
+    for (token, code) in [(&elsewhere, "project_forbidden"), (&viewer, "forbidden")] {
+        for (method, path, body) in [
+            (Method::PATCH, batch.clone(), revision.clone()),
+            (
+                Method::POST,
+                format!("{batch}/approve"),
+                json!({ "planSha": first_sha }),
+            ),
+            (
+                Method::POST,
+                format!("{batch}/reject"),
+                json!({ "planSha": first_sha }),
+            ),
+            (
+                Method::POST,
+                format!("{batch}/retry"),
+                json!({ "planSha": first_sha }),
+            ),
+        ] {
+            let (st, refused) = fx
+                .api_with_token(method.clone(), &path, Some(body), token)
+                .await
+                .unwrap();
+            assert_eq!(st, StatusCode::FORBIDDEN, "{method} {path}: {refused}");
+            assert_eq!(refused["error"]["code"], code, "{method} {path}: {refused}");
+        }
+    }
+    let untouched = fx.db().get_pm_plan(plan_id).unwrap().unwrap();
+    assert_eq!(untouched.plan_sha, first_sha);
+    assert!(untouched.approved_at.is_none());
+    assert!(untouched.consumed_at.is_none());
+    assert!(fx.af_start_lines().is_empty());
+
+    let (st, revised) = fx
+        .api_with_token(Method::PATCH, &batch, Some(revision), &here)
+        .await
+        .unwrap();
+    assert_eq!(st, StatusCode::OK, "{revised}");
+    let sha = revised["planSha"].as_str().unwrap();
+    assert_ne!(sha, first_sha);
+    let approve = format!("{batch}/approve");
+    let (st, stale) = fx
+        .api_with_token(
+            Method::POST,
+            &approve,
+            Some(json!({ "planSha": first_sha })),
+            &here,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(stale["error"]["code"], "plan_sha_mismatch");
+    assert!(fx.af_start_lines().is_empty());
+    let (st, approved) = fx
+        .api_with_token(
+            Method::POST,
+            &approve,
+            Some(json!({ "planSha": sha })),
+            &here,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, StatusCode::OK, "{approved}");
+    assert_eq!(fx.af_start_lines().len(), 2);
+
+    let stored = fx
+        .db()
+        .list_pm_plan_slices(&seeded.project_id, plan_id)
+        .unwrap();
+    let states = ["DONE", "FAILED"];
+    let rows = |shape: &dyn Fn(usize) -> Value| (0..2).map(shape).collect::<Vec<_>>();
+    let worktrees = [
+        fx.add_worktree(&seeded.repo_dir, "wt-phone-a", &seeded.head),
+        fx.add_worktree(&seeded.repo_dir, "wt-phone-b", &seeded.head),
+    ];
+    fx.write_board(json!({
+        "schema": "af-board/1",
+        "projects": [{
+            "id": seeded.project_id,
+            "path": seeded.repo_dir.display().to_string(),
+            "cards": rows(&|i| {
+                let origin = format!("card:{}", stored[i].slice_id);
+                json!({"key": origin, "origin": origin, "card_state": states[i], "run": stored[i].af_run_id})
+            }),
+            "runs": rows(&|i| {
+                let origin = format!("card:{}", stored[i].slice_id);
+                let desired = if states[i] == "DONE" { "done" } else { "live" };
+                json!({"run": stored[i].af_run_id, "origin": origin, "desired": desired, "card_state": states[i], "worktree": worktrees[i].display().to_string()})
+            }),
+            "requests": []
+        }],
+        "global": {}
+    }));
+    let (st, retried) = fx
+        .api_with_token(
+            Method::POST,
+            &format!("{batch}/retry"),
+            Some(json!({ "planSha": sha, "sliceRefs": ["b"] })),
+            &here,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, StatusCode::OK, "{retried}");
+    assert_eq!(retried["retried"].as_array().unwrap().len(), 1, "{retried}");
+    assert_eq!(fx.af_start_lines().len(), 3);
 }
