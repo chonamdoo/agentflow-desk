@@ -621,12 +621,25 @@ class DeskMappersTest {
 
     @Test
     fun onlyOpenRequestsForTheOwnerNeedAnAnswer() {
-        fun needsYou(status: String, notify: String) = DeskMappers.mapNotification(
-            com.agentflow.mobile.core.network.dto.InboxItemDto(id = "n", status = status, notify = notify, sessionId = "s"),
-        ).needsYou
-        assertTrue(needsYou("open", "needs_you"))
-        assertFalse(needsYou("resolved", "needs_you"))
-        assertFalse(needsYou("open", "failure"))
-        assertFalse(needsYou("open", "later_kind"))
+        fun needsYou(kind: String, notify: String, priority: String = "normal", status: String = "open") =
+            DeskMappers.mapNotification(
+                com.agentflow.mobile.core.network.dto.InboxItemDto(
+                    id = "n",
+                    kind = kind,
+                    status = status,
+                    notify = notify,
+                    priority = priority,
+                    sessionId = "s",
+                ),
+            ).needsYou
+        listOf("question", "approval", "spec_approval", "setup_change", "conflict", "triage").forEach {
+            assertTrue(it, needsYou(it, "needs_you"))
+        }
+        assertTrue(needsYou("run_failed", "failure", "high"))
+        assertTrue(needsYou("later_kind", "needs_you", "high"))
+        assertFalse(needsYou("question", "needs_you", status = "resolved"))
+        assertFalse(needsYou("pr_review", "needs_you"))
+        assertFalse(needsYou("run_failed", "failure"))
+        assertFalse(needsYou("later_kind", "later_notify", "high"))
     }
 }

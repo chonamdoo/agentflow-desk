@@ -5,6 +5,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -16,6 +17,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
@@ -26,7 +28,9 @@ import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.ui.screens.UsageLimitUi
 import com.agentflow.mobile.ui.screens.UsageLimitSettings
+import com.agentflow.mobile.ui.screens.rememberUsageLimit
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.util.Collections
 import kotlinx.serialization.json.Json
@@ -38,6 +42,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -84,7 +89,7 @@ class UsageLimitSettingsTest {
     @After
     fun stopServer() = server.shutdown()
 
-    private fun open(writable: Boolean = true, canPickAccount: Boolean = false) {
+    private fun phone(writable: Boolean): Pair<HostProfile, WorkspaceViewModel> {
         val host = HostProfile(
             id = "host",
             displayName = "Desk",
@@ -99,11 +104,16 @@ class UsageLimitSettingsTest {
         val api = NetworkModule.provideWorkspaceApi(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
         val repository = WorkspaceRepository(InMemoryHostRepository(listOf(host)), registry, api, SessionExpiry()) { error("Unexpected note") }
         val workspace = WorkspaceViewModel(repository, DevicePrefs(RuntimeEnvironment.getApplication()))
+        return host to workspace
+    }
+
+    private fun open(writable: Boolean = true, accounts: AccountFailoverUiState = AccountFailoverUiState()) {
+        val (host, workspace) = phone(writable)
         compose.setContent {
             AgentFlowTheme {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     Text("설정")
-                    UsageLimitSettings(host, workspace, writable, canPickAccount)
+                    UsageLimitSettings(host, workspace, writable, accounts)
                 }
             }
         }
@@ -150,15 +160,30 @@ class UsageLimitSettingsTest {
         open(writable = false)
         awaitText("보기 전용")
         switch.assertIsOn().assertIsNotEnabled()
-        compose.onNodeWithText("컴퓨터의 AgentFlow 설정에서 켜면", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("보기만 할 수 있어서 새 대화에 쓸 계정을 고를 수 없어요.", substring = true).assertIsDisplayed()
+        compose.onAllNodesWithText("컴퓨터의 AgentFlow 설정에서 켜면", substring = true).assertCountEquals(0)
         assertTrue(patches.isEmpty())
+    }
+
+    @Test
+    fun switchedOffThePhoneAsksNothingAndBuildsNoCard() {
+        val (host, workspace) = phone(writable = true)
+        var loads = 0
+        var built: UsageLimitUi? = UsageLimitUi(0L, null, null, false) {}
+        compose.setContent {
+            built = rememberUsageLimit(host, "s-1", true, null, 0L, false, workspace, { loads += 1 }, {}, on = false)
+        }
+        compose.waitForIdle()
+        assertNull(built)
+        assertEquals(0, loads)
+        assertEquals(0, server.requestCount)
     }
 
     @Test
     fun aServerThatDoesNotSayShowsNoSwitch() {
         settings = """{"sessions":{}}"""
-        open(canPickAccount = true)
-        awaitText("켜져 있어요. 아래 연결 계정에서 고른 계정은 프로젝트의 새 작업으로 시작하는 새 대화에 써요.")
+        open(accounts = AccountFailoverUiState(allowConversationAccountSwitch = true))
+        awaitText("켜져 있어요. 아래 연결 계정에서 고른 계정은 새로 만드는 대화에 한 번만 써요.")
         compose.waitUntil(10_000) { server.requestCount == 1 }
         compose.waitForIdle()
         switch.assertDoesNotExist()

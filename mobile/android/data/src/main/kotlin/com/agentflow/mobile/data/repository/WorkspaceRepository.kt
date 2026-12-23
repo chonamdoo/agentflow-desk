@@ -59,7 +59,12 @@ class WorkspaceRepository @Inject constructor(
 
     private class Rejected(message: String) : Exception(message)
 
-    private suspend fun <T> request(host: HostProfile, write: Boolean = false, call: suspend (HostBinding) -> T): Result<T> {
+    private suspend fun <T> request(
+        host: HostProfile,
+        write: Boolean = false,
+        recheck: String = RECHECK_LIST,
+        call: suspend (HostBinding) -> T,
+    ): Result<T> {
         val endpoint = registry.snapshot()
         if (endpoint == null || endpoint.baseUrl != host.baseUrl || profiles.activeProfile.value != host) {
             return Result.failure(Rejected("연결을 확인하고 다시 시도하세요."))
@@ -80,17 +85,17 @@ class WorkspaceRepository @Inject constructor(
         } catch (error: Rejected) {
             Result.failure(error)
         } catch (_: SerializationException) {
-            Result.failure(Rejected("서버 응답을 확인할 수 없습니다. 목록을 새로 고치세요."))
+            Result.failure(Rejected("서버 응답을 확인할 수 없습니다. $recheck"))
         } catch (_: IOException) {
-            Result.failure(Rejected("연결이 끊겼습니다. 다시 시도하기 전에 목록을 새로 고치세요."))
+            Result.failure(Rejected("연결이 끊겼습니다. 다시 시도하기 전에 $recheck"))
         }
     }
 
-    private fun <T> Response<T>.refusingReplacedFolder(): Response<T> {
-        if (code() == 409 && parseApiError(errorBody()?.string().orEmpty())?.code == "worktree_identity_mismatch") {
-            throw Rejected("작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요.")
-        }
-        return this
+    private fun <T> Response<T>.explainingRestoreRefusal(): Response<T> {
+        if (code() != 409) return this
+        val refusal = parseApiError(errorBody()?.string().orEmpty())
+        if (refusal?.code == "worktree_identity_mismatch") throw Rejected("작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요.")
+        throw Rejected(refusal?.message?.takeIf { it.isNotBlank() } ?: "항목이 바뀌었습니다. 목록을 새로 고치세요.")
     }
 
     private fun <T> Response<T>.refusingUnstoppedTasks(): Response<T> {
@@ -102,13 +107,13 @@ class WorkspaceRepository @Inject constructor(
         throw TasksNotStoppedException(openCount)
     }
 
-    private fun <T> Response<T>.value(): T {
+    private fun <T> Response<T>.value(recheck: String = RECHECK_LIST): T {
         if (isSuccessful) return body() ?: throw Rejected("서버에서 결과를 받지 못했습니다.")
         errorBody()?.close()
         if (code() == 401) throw UnauthorizedSessionException()
         throw Rejected(when (code()) {
             403 -> "이 기기에는 권한이 없습니다."
-            404, 409 -> "항목이 바뀌었습니다. 목록을 새로 고치세요."
+            404, 409 -> "항목이 바뀌었습니다. $recheck"
             else -> "요청을 처리하지 못했습니다 (HTTP ${code()})."
         })
     }
@@ -244,13 +249,14 @@ class WorkspaceRepository @Inject constructor(
             response.errorBody()?.close()
             throw Rejected("이 기기의 권한으로는 바꿀 수 없어요. 승인·검토 권한으로 다시 연결해 주세요.")
         }
-        response.value()
-        return api.settings(binding).value()
+        response.value(RECHECK_TONE)
+        return api.settings(binding).value(RECHECK_TONE)
     }
 
-    override suspend fun answerTone(host: HostProfile) = request(host) { binding -> answerTone(api.settings(binding).value()) }
+    override suspend fun answerTone(host: HostProfile) =
+        request(host, recheck = RECHECK_TONE) { binding -> answerTone(api.settings(binding).value(RECHECK_TONE)) }
 
-    override suspend fun changeAnswerTone(host: HostProfile, tone: AnswerTone) = request(host, write = true) { binding ->
+    override suspend fun changeAnswerTone(host: HostProfile, tone: AnswerTone) = request(host, write = true, recheck = RECHECK_TONE) { binding ->
         val saved = answerTone(changedSettings(binding, answerTonePatch(tone)))
         if (saved == null || saved.preset != tone.preset || (tone.preset == AnswerTonePreset.CUSTOM && saved.customText != tone.customText)) {
             throw Rejected("말투가 저장되지 않았어요. 다시 확인해 주세요.")
@@ -318,7 +324,7 @@ class WorkspaceRepository @Inject constructor(
             is WorkspaceEdit.Rename -> api.rename(binding, change.session, buildJsonObject { put("title", change.title.trim()) }).value().id
             is WorkspaceEdit.Archive -> {
                 val result = if (change.restore) {
-                    api.restoreSession(binding, change.session).refusingReplacedFolder()
+                    api.restoreSession(binding, change.session).explainingRestoreRefusal()
                 } else {
                     api.archiveSession(binding, change.session, buildJsonObject { if (change.openTasks == OpenTasksChoice.STOP) put("workTasks", "stop") })
                         .refusingUnstoppedTasks()
@@ -349,6 +355,9 @@ class WorkspaceRepository @Inject constructor(
         }
     }
 }
+
+private const val RECHECK_LIST = "목록을 새로 고치세요."
+private const val RECHECK_TONE = "말투를 다시 확인해 주세요."
 
 internal fun answerTone(settings: JsonObject): AnswerTone? {
     val style = settings["responseStyle"] as? JsonObject ?: return null

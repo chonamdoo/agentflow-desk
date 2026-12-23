@@ -126,6 +126,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import okhttp3.ResponseBody
 import com.agentflow.mobile.core.network.dto.BiometricKeyRequestDto
+import com.agentflow.mobile.core.network.dto.SessionToolApprovalsListDto
 import retrofit2.Response
 
 /** Every endpoint answers a harmless default or fails loudly; each test overrides only what its path touches. */
@@ -137,6 +138,8 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getBotsStatus(): Response<BotsStatusDto> = Response.success(BotsStatusDto())
     override suspend fun getBotApprovals(): Response<BotApprovalsResponseDto> =
         Response.success(BotApprovalsResponseDto(approvals = emptyList()))
+    override suspend fun getToolApprovals(status: String): Response<SessionToolApprovalsListDto> =
+        Response.success(SessionToolApprovalsListDto(approvals = emptyList()))
     override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
         Response.success(IssueBotTicketResponseDto(ticket = null))
     override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> =
@@ -170,11 +173,11 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getQaEvidence(runId: String): Response<QaEvidenceListDto> = unused()
     override suspend fun getRecentSessionTurn(sessionId: String, binding: HostBinding): Response<SessionDetailResponseDto> = unused()
     override suspend fun getSessionDetail(sessionId: String): Response<SessionDetailResponseDto> = unused()
-    override suspend fun sendSessionMessage(sessionId: String, request: SendMessageRequestDto): Response<SendMessageResponseDto> = unused()
+    override suspend fun sendSessionMessage(sessionId: String, request: SendMessageRequestDto, computer: com.agentflow.mobile.core.network.interceptor.ActiveHostEndpoint?): Response<SendMessageResponseDto> = unused()
     override suspend fun interruptSession(sessionId: String, body: EmptyJsonBodyDto): Response<SendMessageResponseDto> = unused()
     override suspend fun stopSubagent(sessionId: String, request: StopSubagentRequestDto): Response<StopSubagentResponseDto> = unused()
     override suspend fun getOrchestratorSession(): Response<OrchestratorSessionResponseDto> = unused()
-    override suspend fun openProjectPm(projectId: String, request: OpenProjectPmRequestDto): Response<OrchestratorSessionResponseDto> = unused()
+    override suspend fun openProjectPm(projectId: String, request: OpenProjectPmRequestDto, computer: com.agentflow.mobile.core.network.interceptor.ActiveHostEndpoint?): Response<OrchestratorSessionResponseDto> = unused()
     override suspend fun sendOrchestratorMessage(request: SendMessageRequestDto): Response<SendMessageResponseDto> = unused()
     override suspend fun sendHomeProjectRequest(request: HomeProjectRequestDto): Response<HomeProjectRequestResponseDto> = unused()
     override suspend fun confirmHomeProjectRequest(bindingId: String, request: ConfirmHomeProjectRequestDto): Response<HomeProjectRequestResponseDto> = unused()

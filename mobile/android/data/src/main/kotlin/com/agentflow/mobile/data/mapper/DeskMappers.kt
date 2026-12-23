@@ -952,7 +952,7 @@ object DeskMappers {
             isError = dto.notify == "failure" || dto.kind in errorKinds,
             cardState = state,
             sessionId = dto.sessionId,
-            needsYou = dto.status == "open" && dto.notify == "needs_you",
+            needsYou = dto.status == "open" && inboxWaitsOnYou(dto),
             isApproval = dto.kind == "approval",
         )
     }

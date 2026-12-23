@@ -59,6 +59,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.navigation.WAITS_FOR_SEND
 
 @Composable
 internal fun SearchInput(
@@ -136,6 +137,7 @@ internal fun ProjectTargetList(
     allProjectsLabel: String? = null,
     allProjectsDetail: String? = null,
     allSelected: Boolean = selectedId == null,
+    waits: (String?) -> Boolean = { false },
 ) {
     val tokens = AgentFlowTokens.colors
     var query by rememberSaveable { mutableStateOf("") }
@@ -160,7 +162,10 @@ internal fun ProjectTargetList(
             TextButton(onDismiss) { Text("닫기") }
         }
         SearchInput("프로젝트 검색", query, { query = it }, Modifier.testTag("project-target-query")) {
-            if (term.isNotEmpty()) matches.singleOrNull()?.let { onSelect(it.projectId) }
+            if (term.isNotEmpty()) matches.singleOrNull()?.takeUnless { waits(it.projectId) }?.let { onSelect(it.projectId) }
+        }
+        if (matches.any { waits(it.projectId) } || (allProjectsLabel != null && waits(null))) {
+            Text(WAITS_FOR_SEND, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
         }
         Text(
             when {
@@ -175,7 +180,13 @@ internal fun ProjectTargetList(
         )
         LazyColumn(Modifier.weight(1f).testTag("project-target-list"), state = listState) {
             if (term.isEmpty() && allProjectsLabel != null) item(key = "all") {
-                TargetRow(allProjectsLabel, allProjectsDetail, allSelected, Modifier.testTag("project-target-all")) { onSelect(null) }
+                TargetRow(
+                    allProjectsLabel,
+                    allProjectsDetail,
+                    allSelected,
+                    Modifier.testTag("project-target-all"),
+                    enabled = !waits(null),
+                ) { onSelect(null) }
             }
             items(matches, key = { "project:${it.projectId}" }) { project ->
                 val name = if (duplicates[project.name] == 1) project.name else "${project.name} · ${project.projectId}"
@@ -184,6 +195,7 @@ internal fun ProjectTargetList(
                     name = name,
                     detail = if (selected) "현재 프로젝트" else "대화 ${project.activeProjectSessions().size}개",
                     selected = selected,
+                    enabled = !waits(project.projectId),
                 ) { onSelect(project.projectId) }
             }
         }
@@ -191,15 +203,22 @@ internal fun ProjectTargetList(
 }
 
 @Composable
-private fun TargetRow(name: String, detail: String?, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+private fun TargetRow(
+    name: String,
+    detail: String?,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
     val tokens = AgentFlowTokens.colors
     Row(
-        modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(selected, role = Role.RadioButton, onClick = onClick)
+        modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
             .padding(vertical = AgentFlowSpacing.s2_5u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(name, color = if (selected) tokens.action else tokens.fg)
+            Text(name, color = if (!enabled) tokens.fg3 else if (selected) tokens.action else tokens.fg)
             if (detail != null) Text(detail, color = tokens.fg2, style = MaterialTheme.typography.labelMedium)
         }
         if (selected) Icon(DsIcons.Check, null, Modifier.size(AgentFlowComponentSize.iconSm), tint = tokens.action)
@@ -214,6 +233,7 @@ internal fun ProjectSwitchSheet(
     onSelect: (String?) -> Unit,
     onDismiss: () -> Unit,
     allSelected: Boolean = selectedId == null,
+    waits: (String?) -> Boolean = { false },
 ) {
     AgentFlowModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
         ProjectTargetList(
@@ -224,6 +244,7 @@ internal fun ProjectSwitchSheet(
             allProjectsLabel = ALL_PROJECTS_CHAT,
             allProjectsDetail = ALL_PROJECTS_CHAT_DETAIL,
             allSelected = allSelected,
+            waits = waits,
         )
     }
 }

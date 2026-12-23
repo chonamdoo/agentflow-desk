@@ -3,6 +3,7 @@ package com.agentflow.mobile
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
@@ -14,6 +15,7 @@ import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -29,6 +31,7 @@ import com.agentflow.mobile.core.model.ComposerUsage
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
@@ -98,7 +101,7 @@ class CompactionSettingsTest {
     @After
     fun stopServer() = server.shutdown()
 
-    private fun open(writable: Boolean = true) {
+    private fun open(writable: Boolean = true, restoration: StateRestorationTester? = null) {
         val host = HostProfile(
             id = "host",
             displayName = "Desk",
@@ -113,11 +116,12 @@ class CompactionSettingsTest {
         val api = NetworkModule.provideWorkspaceApi(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
         val repository = WorkspaceRepository(InMemoryHostRepository(listOf(host)), registry, api, SessionExpiry()) { error("Unexpected note") }
         val workspace = WorkspaceViewModel(repository, DevicePrefs(RuntimeEnvironment.getApplication()))
-        compose.setContent {
+        val content: @Composable () -> Unit = {
             AgentFlowTheme {
                 Column(Modifier.verticalScroll(rememberScrollState())) { CompactionSettings(host, workspace, writable) }
             }
         }
+        if (restoration == null) compose.setContent(content) else restoration.setContent(content)
     }
 
     private fun awaitText(text: String) = compose.waitUntil(10_000) {
@@ -164,6 +168,67 @@ class CompactionSettingsTest {
             listOf("""{"compaction":{"autoCompactThresholdPercent":63}}""", """{"compaction":{"autoCompactThresholdPercent":null}}"""),
             patches.toList(),
         )
+    }
+
+    @Test
+    fun aTypedLevelSurvivesTheScreenBeingCreatedAgain() {
+        val restoration = StateRestorationTester(compose)
+        open(restoration = restoration)
+        awaitText("모델에 맡겨요.")
+        compose.onNodeWithTag("compaction-auto").performClick()
+        compose.onNodeWithTag("compaction-percent-input").performScrollTo().performTextInput("63")
+
+        restoration.emulateSavedInstanceStateRestore()
+
+        compose.onNodeWithTag("compaction-percent-input").performScrollTo().assertTextContains("63")
+        assertTrue(patches.isEmpty())
+    }
+
+    private fun showConversation(
+        usage: Result<ComposerUsage>,
+        estopActive: Boolean = false,
+        onCompact: () -> Unit = {},
+    ) {
+        val source = ComposerUsageSource("host", "local", 1L) { usage }
+        val session = ProjectSessionSummary(sessionId = "s1", projectId = "p", title = "대화", status = "idle", provider = "local-llm")
+        compose.setContent {
+            AgentFlowTheme {
+                CompositionLocalProvider(LocalComposerUsage provides source) {
+                    ProjectSessionScreen(
+                        state = ProjectSessionUiState(sessionId = "s1", session = session),
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                        estopActive = estopActive,
+                        hostMode = HostMode.NORMAL,
+                        onEditInput = {},
+                        onSendMessage = {},
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        onRetry = {},
+                        onBack = {},
+                        compactAction = { SessionCompactAction(!estopActive, false, null, null, onCompact = onCompact) },
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun compactNowStaysWhenAProviderReportsNoUsage() {
+        var runs = 0
+        showConversation(Result.failure(IllegalStateException("컨텍스트를 불러올 수 없습니다.")), onCompact = { runs += 1 })
+        compose.onNodeWithTag("composer-plus-button").performClick()
+        compose.onNodeWithTag("composer-usage").assertDoesNotExist()
+        compose.onNodeWithTag("project-session-compact-button").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithText("압축 실행").performClick()
+        compose.runOnIdle { assertEquals(1, runs) }
+    }
+
+    @Test
+    fun compactNowStaysOnAHaltedConversationAndCannotBePressed() {
+        showConversation(Result.success(ComposerUsage(null, null, null, null)), estopActive = true)
+        compose.onNodeWithTag("composer-plus-button").assertDoesNotExist()
+        compose.onNodeWithTag("project-session-compact-button").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithText("전체 정지 중에는 메시지를 보낼 수 없습니다.").assertIsDisplayed()
     }
 
     @Test

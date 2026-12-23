@@ -34,6 +34,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.platform.testTag
 import com.agentflow.mobile.core.designsystem.components.AgentFlowSegmentedTabs
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
@@ -45,6 +46,7 @@ import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowProjectMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.model.AccountFailoverProvider
+import com.agentflow.mobile.core.model.ProviderFailoverSlice
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.HostProfile
@@ -59,6 +61,7 @@ import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.navigation.ProjectStart
+import com.agentflow.mobile.navigation.WAITS_FOR_SEND
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
@@ -100,8 +103,11 @@ internal fun WorkspaceScreen(
     onOpenDrawer: (ProjectDrawer) -> Unit,
     onAllWork: () -> Unit,
     selectedNewChatAccounts: Map<AccountFailoverProvider, String> = emptyMap(),
+    accountSlices: List<ProviderFailoverSlice> = emptyList(),
+    holdNewChatAccounts: () -> (String?) -> Unit = { {} },
     onAddProjectAf: (suspend (String) -> Result<String>)? = null,
     loadWorkTasks: suspend (HostProfile, String) -> Result<WorkTaskBoard?> = { _, _ -> Result.success(null) },
+    waits: (String) -> Boolean = { false },
 ) {
     val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
@@ -116,7 +122,7 @@ internal fun WorkspaceScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var archiveStep by remember(host.id) { mutableStateOf<ArchiveStep?>(null) }
     var revision by remember { mutableStateOf(0) }
-    var restored by remember(host.id) { mutableStateOf<String?>(null) }
+    var restored by remember(host.id) { mutableStateOf<ProjectSessionSummary?>(null) }
     val coroutine = rememberCoroutineScope()
     val project = snapshot.projects.find { it.projectId == selected }
     fun open(id: String?) {
@@ -141,6 +147,7 @@ internal fun WorkspaceScreen(
         busy = true
         error = null
         restored = null
+        val accountUsed = holdNewChatAccounts()
         coroutine.launch {
             try {
                 if (change is WorkspaceEdit.Archive && !change.restore && change.openTasks == null) {
@@ -159,12 +166,15 @@ internal fun WorkspaceScreen(
                 result.onSuccess { id ->
                     val asked = archiveStep as? ArchiveStep.Ask
                     show(null)
-                    restored = restoring?.title
+                    restored = restoring
                     revision++
                     onRefresh()
                     when (change) {
                         is WorkspaceEdit.Add -> { query = ""; filter = ProjectList.ALL; open(id) }
-                        is WorkspaceEdit.Start -> onSession(id, project?.name.orEmpty())
+                        is WorkspaceEdit.Start -> {
+                            accountUsed(change.provider)
+                            onSession(id, project?.name.orEmpty())
+                        }
                         is WorkspaceEdit.Archive -> archiveStep = change.openTasks?.let { asked?.finished(it) }
                         else -> Unit
                     }
@@ -196,8 +206,12 @@ internal fun WorkspaceScreen(
             ProjectList.PINNED -> matched.filter { (p, sessions) -> p.pinned || sessions.any { it.sessionId in pins } }
         }
     }
-    val groups = remember(snapshot.projects, snapshot.notifications, query, start) {
-        if (start == ProjectStart.LIST) conversationGroups(snapshot.projects, snapshot.notifications, query) else emptyMap()
+    val groups = remember(snapshot.projects, snapshot.notifications, snapshot.toolApprovalWaits, query, start) {
+        if (start == ProjectStart.LIST) {
+            conversationGroups(snapshot.projects, snapshot.notifications, query, snapshot.toolApprovalWaits)
+        } else {
+            emptyMap()
+        }
     }
     Box(modifier.fillMaxSize()) {
         Row(Modifier.fillMaxSize()) {
@@ -332,8 +346,19 @@ internal fun WorkspaceScreen(
                         when (tab) {
                             ProjectTab.OVERVIEW -> item {
                                 FlowRow {
-                                    TextButton({ onRequest(project.projectId) }, enabled = writable && !busy) { Text("담당 PM에게 요청") }
+                                    TextButton(
+                                        { onRequest(project.projectId) },
+                                        enabled = writable && !busy && !waits(project.projectId),
+                                    ) { Text("담당 PM에게 요청") }
                                     TextButton({ show(ProjectForm.START) }, enabled = writable && !busy) { Text("새 작업") }
+                                    if (waits(project.projectId)) {
+                                        Text(
+                                            WAITS_FOR_SEND,
+                                            modifier = Modifier.fillMaxWidth(),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = AgentFlowTokens.colors.fg2,
+                                        )
+                                    }
                                 }
                                 SettingsRow("활성 대화 ${active.size}개", onClick = { tab = ProjectTab.TASKS })
                             }
@@ -375,7 +400,9 @@ internal fun WorkspaceScreen(
                                 }
                             }
                             ProjectTab.ARCHIVE -> item {
-                                restored?.let { NoticeBox("보관을 해제했어요", "$it 대화를 되돌렸어요. 대화 목록에서 열 수 있어요.") }
+                                restored?.takeIf { it.projectId == project.projectId }?.let {
+                                    NoticeBox("보관을 해제했어요", "${it.title} 대화를 되돌렸어요. 대화 목록에서 열 수 있어요.")
+                                }
                                 key(revision) {
                                     ArchiveList(
                                         host = host,
@@ -443,6 +470,7 @@ internal fun WorkspaceScreen(
                 onClose = { show(null) },
                 submit = ::apply,
                 selectedNewChatAccounts = if (writable) selectedNewChatAccounts else emptyMap(),
+                accountSlices = accountSlices,
             )
         }
     }

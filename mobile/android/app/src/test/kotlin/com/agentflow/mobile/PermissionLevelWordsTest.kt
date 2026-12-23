@@ -23,6 +23,7 @@ import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.AgentConfiguration
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
+import com.agentflow.mobile.ui.screens.resolveHomeComposerPermissionMode
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -85,6 +86,15 @@ class PermissionLevelWordsTest {
             words,
         )
         assertEquals(listOf(null, null, "later_level"), listOf(null, " ", "later_level").map(PermissionLevel::labelKo))
+    }
+
+    @Test
+    fun everyProviderGetsTheSameWords() {
+        listOf("claude", "codex", "agy", "local-llm").forEach { provider ->
+            val project = RegisteredProject("p", "독서 모임", defaultProvider = provider, autonomy = "supervised")
+            val mode = resolveHomeComposerPermissionMode(writable = true, selectedProject = project)
+            assertEquals(provider, "승인 후 실행", mode?.label)
+        }
     }
 
     @Test
