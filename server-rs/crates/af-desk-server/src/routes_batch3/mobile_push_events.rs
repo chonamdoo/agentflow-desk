@@ -12,7 +12,7 @@ use crate::approved_recall::RecallProjectScope;
 use crate::event_hub::{Batch4State, RealtimeEvent};
 use crate::features::read_api::registry::Registry;
 use crate::routes_batch1::run_db;
-use crate::routes_batch2::Batch2State;
+use crate::routes_batch2::{Batch2State, is_valid_mobile_scope};
 
 const MAX_PARALLEL_NOTICES: usize = 4;
 const DELIVERY_ID_MAX_CHARS: usize = 200;
@@ -92,6 +92,7 @@ async fn notify(
         .live_mobile_device_ids()
         .into_iter()
         .filter_map(|id| b2.verified_mobile_session_by_id(&id))
+        .filter(|phone| is_valid_mobile_scope(&phone.scope))
         .map(|phone| {
             let scope = RecallProjectScope::from_allowed(Some(phone.allowed_project_ids));
             (phone.session_id, scope)
@@ -171,8 +172,9 @@ fn turn_notice(
     event: &RealtimeEvent,
     session: SessionRecord,
 ) -> Result<Option<Notice>, DbError> {
-    let failed = event.event_type == "agent.turn.failed";
-    let stopped = event.payload["interrupted"] == true;
+    let server_error = event.payload["reason"] == "internal_error";
+    let failed = server_error || event.event_type == "agent.turn.failed";
+    let stopped = !server_error && event.payload["interrupted"] == true;
     let started_by = session.started_by["kind"].as_str().unwrap_or_default();
     let has_more_work = matches!(session.status.as_str(), "running" | "starting" | "queued");
     if stopped
