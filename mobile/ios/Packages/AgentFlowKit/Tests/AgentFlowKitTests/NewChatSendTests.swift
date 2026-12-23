@@ -275,6 +275,21 @@ extension ChatStartTests {
         XCTAssertEqual(stores.orchestrator.state.composerText, "명단을 정리해 줘")
     }
 
+    func testTheNewTaskScreenNamesItsOwnAIBeforeSending() async throws {
+        let listed = #"""
+        {"projects":[{"id":"a","name":"독서 모임","path":"/a","defaultProvider":"local-llm"},
+        {"id":"b","name":"가계부","path":"/b"}],"sessions":[]}
+        """#
+        let (_, stores, router, screen) = try await openApp(listed)
+        defer { screen.close() }
+        await startNewChat("b", stores, router)
+        router.push(.newProjectSession(projectId: "a", projectName: "독서 모임"))
+        await waitForScreen("새 작업의 시작 AI") {
+            screen.settle()
+            return screen.texts().contains("시작 AI: local-llm · 기본 계정")
+        }
+    }
+
     func testANewTaskUsesThePickedAccountOnce() async throws {
         for (status, left) in [(500, "cx2"), (200, nil)] as [(Int, String?)] {
             let (desk, stores, router, screen) = try await openApp(picking)
