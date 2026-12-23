@@ -714,6 +714,7 @@ class BotLiveViewModel @Inject constructor(
     private var isThreadVisible: Boolean = true
     private var botGeneration = 0L
     private var loadHistoryGeneration = 0L
+    private var freshEpoch = 0
     private var genUiHydrateGeneration = 0L
     private var hydratedGenUiBotId: String? = null
     private var hydratedGenUiBlocks: List<GenUiGateResult> = emptyList()
@@ -1058,6 +1059,7 @@ class BotLiveViewModel @Inject constructor(
             historySyncJob = null
             pendingReplyPollJob?.cancel()
             pendingReplyPollJob = null
+            freshEpoch += 1
             mutableState.value = BotLiveUiState(
                 bot = bot,
                 genUiHold = genUi.currentHold(thread),
@@ -1187,6 +1189,7 @@ class BotLiveViewModel @Inject constructor(
         if (mutableState.value.bot?.botId != botId) return
         if (!visible) {
             isThreadVisible = false
+            freshEpoch += 1
             pendingReplyPollJob?.cancel()
             pendingReplyPollJob = null
             streamJob?.cancel()
@@ -1437,7 +1440,8 @@ class BotLiveViewModel @Inject constructor(
                     }
                 }
             }
-            mutableState.value = BotLiveReducer.reduce(
+            val shownConversation = mutableState.value.conversationId
+            val loaded = BotLiveReducer.reduce(
                 mutableState.value,
                 BotLiveUiIntent.HistoryLoaded(
                     conversationId = thread.conversationId,
@@ -1446,6 +1450,8 @@ class BotLiveViewModel @Inject constructor(
                     request = requestBinding,
                 ),
             ).state
+            if (shownConversation != null && shownConversation != loaded.conversationId) freshEpoch += 1
+            mutableState.value = loaded.copy(historyEpoch = freshEpoch)
             if (targetConvId != null) {
                 reconcileConversationStops(botId, targetConvId, scopedMessages)
             }
@@ -1601,6 +1607,7 @@ class BotLiveViewModel @Inject constructor(
     private fun handleRealtimeEvent(botId: String, event: DeskRealtimeEvent) {
         val intent = when (event) {
             is DeskRealtimeEvent.Reconnected -> {
+                if (event.reason != "ws_connected") freshEpoch += 1
                 refreshHistory(botId)
                 return
             }

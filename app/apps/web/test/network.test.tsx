@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { qrPath } from "@/components/common/qr-code";
@@ -7,6 +7,7 @@ import type { CodeDenClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { httpAuthApi, httpNetworkApi, mockAuthApi } from "@/lib/api/network-api";
+import { messageTimestamp } from "@/lib/format";
 import { viewportFrom } from "@/lib/viewport";
 import { renderWithClient } from "./utils";
 
@@ -134,6 +135,44 @@ describe("Settings › Network access", () => {
       expect(screen.getByTestId("tailscale-toggle").getAttribute("data-state")).toBe("unchecked"),
     );
     expect(screen.getByTestId("tailscale-state").textContent).toBe("Off");
+  });
+
+  it("says how long a pairing code works and takes it away when it stops working", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      const client = createMockClient();
+      await client.network.tailscale.enable();
+      const first = await client.network.tailscale.pair({ scope: "mobile:standard" });
+      const codes = [5, 10].map((minutes, index) => ({
+        ...first,
+        qrUri: `${first.qrUri}&n=${index}`,
+        expiresAt: new Date(Date.now() + minutes * 60_000).toISOString(),
+      }));
+      const until = messageTimestamp(codes[0]?.expiresAt ?? "");
+      const pair = vi.fn(async () => codes.shift() ?? first);
+      const status = vi.fn(client.network.tailscale.status);
+      client.network.tailscale.pair = pair;
+      client.network.tailscale.status = status;
+      renderWithClient(<NetworkSettings />, client);
+
+      await user.click(await screen.findByTestId("tailscale-pair-button"));
+      expect((await screen.findByTestId("tailscale-pair-expiry")).textContent).toContain(until);
+      await act(async () => void vi.advanceTimersByTime(4 * 60_000));
+      expect(screen.getByTestId("tailscale-pair-uri")).toBeTruthy();
+      await act(async () => void vi.advanceTimersByTime(61_000));
+      expect(screen.queryByTestId("tailscale-pair-uri")).toBeNull();
+      expect(screen.queryByTestId("tailscale-pairing-card")).toBeNull();
+      const expired = screen.getByTestId("tailscale-pairing-expired");
+      await user.click(within(expired).getByRole("button", { name: "Make a new one" }));
+      expect((await screen.findByTestId("tailscale-pair-uri")).textContent).toContain("n=1");
+
+      const before = status.mock.calls.length;
+      await user.click(screen.getByTestId("tailscale-recheck"));
+      expect(status.mock.calls.length).toBe(before + 1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("lists and revokes paired Tailscale mobile devices without touching LAN devices", async () => {

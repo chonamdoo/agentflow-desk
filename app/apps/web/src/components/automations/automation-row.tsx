@@ -31,7 +31,7 @@ export function AutomationRow({
   globalEnabled?: boolean;
   projectEnabled?: boolean;
 }) {
-  const { lang: language } = useI18n();
+  const { lang: language, t } = useI18n();
   const isKo = language === "ko";
   const hostMode = useSnapshotData((s) => s.hostMode ?? "normal", "normal");
   const bootHold = hostMode === "boot-hold";
@@ -83,7 +83,7 @@ export function AutomationRow({
               data-tone="idle"
               style={{ "--tone": "var(--idle)" } as CSSProperties}
             >
-              Paused
+              {t("status.afRun.paused")}
             </span>
           )}
           {state?.enabledOverride != null && (
@@ -123,8 +123,8 @@ export function AutomationRow({
                   last.status === "failed" && "text-[var(--failed)]",
                 )}
               >
-                {RUN_STATUS[last.status].label}
-                {last.skipReason && ` (${SKIP_REASON[last.skipReason].toLowerCase()})`}
+                {t(RUN_STATUS[last.status].label)}
+                {last.skipReason && ` (${t(SKIP_REASON[last.skipReason]).toLowerCase()})`}
               </span>{" "}
               {ago(last.startedAt)}
             </span>

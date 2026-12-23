@@ -442,6 +442,7 @@ data class BotLiveUiState(
     val detailError: String? = null,
     val activeStopTarget: BotStopTarget? = null,
     val conversationStop: BotStopState? = null,
+    val historyEpoch: Int = 0,
 ) {
     val hasPendingReply: Boolean
         get() = chatMessages.any { message ->

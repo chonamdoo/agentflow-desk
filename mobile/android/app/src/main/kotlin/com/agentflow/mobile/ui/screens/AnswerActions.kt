@@ -122,7 +122,7 @@ private fun AnswerMenuItem(label: String, blockedReason: String? = null, onClick
 
 @Composable
 private fun AnswerIconButton(icon: ImageVector, label: String, testTag: String, onClick: () -> Unit) {
-    IconButton(onClick = onClick, modifier = Modifier.size(44.dp).testTag(testTag)) {
+    IconButton(onClick = onClick, modifier = Modifier.size(48.dp).testTag(testTag)) {
         Icon(
             imageVector = icon,
             contentDescription = label,
