@@ -3489,7 +3489,8 @@ async fn scoped_phone_lists_keep_allowed_rows_and_drop_foreign_rows() {
             .iter()
             .filter_map(|device| device["id"].as_str())
             .collect();
-        assert_eq!(ids.len(), PHONES.len() + 1, "{token}: {raw}");
+        let paired = PHONES.len() + [MULTI_PHONE, NEIGHBOUR_PHONE].len();
+        assert_eq!(ids.len(), paired, "{token}: {raw}");
     }
     assert_eq!(seen[0], seen[1], "an unlimited phone must match the owner");
     for (restricted, row) in &seen {
@@ -5779,7 +5780,17 @@ async fn scoped_phone_gets_the_same_answers_for_every_provider_and_an_unknown_on
                     send_json(fx.port, token, "PATCH", &path, Some(&title)).await;
                 let saved = db.get_session(id).expect("session").title
                     == title["title"].as_str().map(str::to_string);
-                if written != expected || saved != (expected == StatusCode::OK) {
+                let read_only_locked = expected == StatusCode::OK
+                    && provider == af_desk_server::providers::SupportedProvider::Agy.id();
+                let wanted = if read_only_locked {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    expected
+                };
+                if written != wanted
+                    || saved != (wanted == StatusCode::OK)
+                    || (read_only_locked && !raw.contains("capability_unavailable"))
+                {
                     problems.push(format!(
                         "{provider} {token} PATCH {path}: {written} {raw:.200}"
                     ));
@@ -5810,7 +5821,7 @@ fn stored_work(fx: &ScopeFixture) -> Vec<String> {
         "SELECT json_array('room', room_id, name) FROM p4_rooms",
         "SELECT json_array('member', room_id, bot_id) FROM p4_room_members",
         "SELECT json_array('home', binding_id, target_project_id) FROM home_target_bindings",
-        "SELECT json_array('qa', request_id, status) FROM qa_requests",
+        "SELECT json_array('qa', request_id, state) FROM qa_requests",
     ];
     let mut rows = db
         .with_conn(|conn| {
@@ -6632,6 +6643,12 @@ async fn scoped_phone_answers_questions_of_allowed_and_projectless_sessions_only
 async fn scoped_phone_automation_lists_hide_foreign_projects_and_bots() {
     let fx = start_scope_fixture("automation-lists").await;
     seed_scoped_rows(&fx);
+    fx.owner(
+        "PATCH",
+        "/api/settings",
+        json!({"automations": {"enabled": true}}),
+    )
+    .await;
     let db = Arc::clone(fx.state.db.as_ref().expect("db"));
     let cron = |name: &str, target: Value| {
         db.create_automation(&json!({
@@ -6800,20 +6817,32 @@ async fn scoped_phone_budget_and_settings_writes_keep_what_the_phone_cannot_see(
         fx.owner("PUT", path, both.clone()).await;
 
         let (_, before, _) = fx.get(TEST_TOKEN, "/api/settings").await;
-        for change in [
-            json!({"projects": null}),
-            json!({"usage": null}),
-            json!({"usage": {"budgets": null}}),
-            json!({"providers": null}),
-            json!({"providers": {"projects": null}}),
-            json!({"imageGeneration": null}),
-            json!({"imageGeneration": {"projects": null}}),
-            json!({"tokenSaver": null}),
-            json!({"tokenSaver": {"projects": null}}),
+        for (change, expected) in [
+            (json!({"projects": null}), StatusCode::FORBIDDEN),
+            (json!({"usage": null}), StatusCode::BAD_REQUEST),
+            (json!({"usage": {"budgets": null}}), StatusCode::BAD_REQUEST),
+            (json!({"providers": null}), StatusCode::FORBIDDEN),
+            (
+                json!({"providers": {"projects": null}}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (json!({"imageGeneration": null}), StatusCode::BAD_REQUEST),
+            (
+                json!({"imageGeneration": {"projects": null}}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (json!({"tokenSaver": null}), StatusCode::BAD_REQUEST),
+            (
+                json!({"tokenSaver": {"projects": null}}),
+                StatusCode::BAD_REQUEST,
+            ),
         ] {
-            let (status, _, raw) =
+            let (status, reply, raw) =
                 send_json(fx.port, token, "PATCH", "/api/settings", Some(&change)).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{token} {change}: {raw}");
+            assert_eq!(status, expected, "{token} {change}: {raw}");
+            if expected == StatusCode::FORBIDDEN {
+                assert_eq!(reply["error"]["code"], "owner_required", "{raw}");
+            }
             let (_, after, _) = fx.get(TEST_TOKEN, "/api/settings").await;
             assert_eq!(after, before, "{token} {change}");
         }

@@ -526,7 +526,7 @@ done
     let script = f.root.join("fake-cli.sh");
     fs::write(&script,r#"#!/bin/sh
 case " $* " in
-    *" -c sandbox_mode="read-only" "*) ;;
+    *' -c sandbox_mode="read-only" '*) ;;
     *) exit 12 ;;
 esac
 while [ "$#" -gt 0 ]; do

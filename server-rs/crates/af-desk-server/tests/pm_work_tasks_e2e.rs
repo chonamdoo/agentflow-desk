@@ -144,6 +144,9 @@ case "${1:-}" in
       printf '%s\n' '{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}'
     fi
     ;;
+  project)
+    if [ "${2:-}" = "add" ]; then cat "__ROOT__/project-add.json"; fi
+    ;;
 esac
 "#;
 
@@ -2142,10 +2145,16 @@ async fn a_removed_project_starts_nothing_new_and_goes_on_after_it_returns() {
     assert_eq!(task(&still, "two")["status"], "waiting", "{still:#}");
     assert!(task(&still, "two")["sessionId"].is_null(), "{still:#}");
 
+    let path = desk.dir.display().to_string();
+    fs::write(
+        fx.root.join("project-add.json"),
+        json!({ "project": { "id": desk.project_id, "path": path } }).to_string(),
+    )
+    .expect("registration");
     fx.ok(
         Method::POST,
-        "/api/projects",
-        Some(json!({ "name": "alpha", "path": desk.dir.display().to_string() })),
+        "/api/af/project-add",
+        Some(json!({ "path": path })),
     )
     .await;
     fx.held("two").await;

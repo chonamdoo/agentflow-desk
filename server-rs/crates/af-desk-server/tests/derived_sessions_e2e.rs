@@ -3585,6 +3585,7 @@ async fn session_title_from_the_first_line_is_replaced_once_and_only_by_the_util
     let has_followups = |detail: &Value| !followup_items(detail).is_empty();
     let mut kept: Vec<(String, &str)> = Vec::new();
 
+    patch_settings_ok(&harness, json!({ "providers": claude_only() })).await;
     let auto = start_titled_by_first_line(&harness, pid, "Local only", None).await;
     wait_for_session_detail(&harness, &auto, "the local-only turn", first_turn_done).await;
     settle_post_turn_jobs().await;
