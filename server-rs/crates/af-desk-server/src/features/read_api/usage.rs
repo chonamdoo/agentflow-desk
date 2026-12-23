@@ -391,9 +391,9 @@ pub async fn handle(
             };
             if scope.is_restricted() {
                 let aliases = Registry::aliases(db)?;
-                report.budgets.retain(|entry| {
-                    scope.allows_or_projectless(entry["budget"]["projectId"].as_str(), &aliases)
-                });
+                report
+                    .budgets
+                    .retain(|entry| scope.allows(entry["budget"]["projectId"].as_str(), &aliases));
             }
             Ok(report)
         })
