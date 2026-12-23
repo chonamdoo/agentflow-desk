@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::contract_parity_gate;
 use crate::settings_effect_gate::{
-    CargoTargetKind, GateOptions, check_repo_with_options as check_g3_repo, check_shrink_only_for,
-    parse_pending_list_with_prefix, parse_prefixed_g_id, read_safe_repo_file, run_cargo_test,
-    rust_test_path_matches_target, strip_rust_cfg_test, validate_safe_repo_file,
+    CargoTargetKind, GateOptions, cargo_test_result, check_repo_with_options as check_g3_repo,
+    check_shrink_only_for, parse_pending_list_with_prefix, parse_prefixed_g_id,
+    read_safe_repo_file, run_cargo_tests, rust_test_path_matches_target, strip_rust_cfg_test,
+    validate_safe_repo_file,
 };
 
 pub const AUDIT_MANIFEST_PATH: &str = "tools/g5-release-audit.json";
@@ -414,6 +415,7 @@ fn run_journey_subset(
         return (false, 0);
     }
     let mut executed = BTreeSet::new();
+    let mut planned = Vec::new();
     let initial_err_count = errors.len();
     for entry in tests {
         if entry.package.is_empty()
@@ -426,45 +428,49 @@ fn run_journey_subset(
             || entry.test_id.starts_with('-')
             || entry.test_id.chars().any(|c| c == '\n' || c == '\r')
         {
-            errors.push(format!(
+            planned.push(Err(format!(
                 "{AUDIT_MANIFEST_PATH}: invalid journey test coordinates (`{}` / `{}`)",
                 entry.target_name, entry.test_id
-            ));
+            )));
             continue;
         }
         let (canon_rel, _) = match validate_safe_repo_file(canon_root, repo_root, &entry.test_path)
         {
             Ok(v) => v,
             Err(e) => {
-                errors.push(format!("{AUDIT_MANIFEST_PATH}: journey testPath: {e}"));
+                planned.push(Err(format!("{AUDIT_MANIFEST_PATH}: journey testPath: {e}")));
                 continue;
             }
         };
         if !rust_test_path_matches_target(&canon_rel, &entry.target_name) {
-            errors.push(format!(
+            planned.push(Err(format!(
                 "{AUDIT_MANIFEST_PATH}: journey testPath `{canon_rel}` does not match target `{}`",
                 entry.target_name
-            ));
+            )));
             continue;
         }
-        let key = (
+        let case = (
             entry.package.clone(),
-            entry.target_name.clone(),
+            CargoTargetKind::Test,
+            Some(entry.target_name.clone()),
             entry.test_id.clone(),
         );
-        if executed.insert(key)
-            && let Err(msg) = run_cargo_test(
-                canon_root,
-                &entry.package,
-                CargoTargetKind::Test,
-                Some(&entry.target_name),
-                &entry.test_id,
-            )
-        {
-            errors.push(format!(
-                "journey `{}` (`{}`) failed: {msg}",
-                entry.target_name, entry.test_id
-            ));
+        if executed.insert(case.clone()) {
+            planned.push(Ok((entry, case)));
+        }
+    }
+    let results = run_cargo_tests(canon_root, &executed);
+    for item in planned {
+        match item {
+            Err(message) => errors.push(message),
+            Ok((entry, case)) => {
+                if let Err(msg) = cargo_test_result(&results, &case) {
+                    errors.push(format!(
+                        "journey `{}` (`{}`) failed: {msg}",
+                        entry.target_name, entry.test_id
+                    ));
+                }
+            }
         }
     }
     (errors.len() == initial_err_count, executed.len())
