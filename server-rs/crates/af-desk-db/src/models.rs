@@ -238,6 +238,15 @@ pub struct SessionRecord {
 
 pub const AF_SESSION_ID_PREFIX: &str = "af:";
 
+pub fn is_read_only_chat(forked_from: Option<&Value>) -> bool {
+    matches!(
+        forked_from
+            .and_then(|origin| origin.get("kind"))
+            .and_then(Value::as_str),
+        Some("review" | "side_chat")
+    )
+}
+
 impl SessionRecord {
     pub fn wire_role(&self) -> Option<SessionWireRole> {
         classify_session_wire_role(&self.role)
