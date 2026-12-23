@@ -1147,12 +1147,23 @@ fn bind_project_pm_claude(base_url: &str, token: &str, project_id: &str) {
 }
 
 fn create_mobile_standard_client(base_url: &str, owner_token: &str) -> DeskClient {
-    let pair = post_json_curl(
+    pair_mobile_client(
         base_url,
         owner_token,
-        "/api/network/mobile-pair",
         &json!({ "allowLoopback": true, "scope": "mobile:standard" }),
-    );
+    )
+}
+
+fn create_project_mobile_client(base_url: &str, owner_token: &str, project: &str) -> DeskClient {
+    pair_mobile_client(
+        base_url,
+        owner_token,
+        &json!({ "allowLoopback": true, "scope": "mobile:standard", "projectIds": [project] }),
+    )
+}
+
+fn pair_mobile_client(base_url: &str, owner_token: &str, request: &Value) -> DeskClient {
+    let pair = post_json_curl(base_url, owner_token, "/api/network/mobile-pair", request);
     let device = post_json_curl(
         base_url,
         owner_token,
@@ -3714,7 +3725,7 @@ async fn run_swarm_third_task_question_journey(
             ))
         })
         .await
-        .expect_err("non-owner mobile token must be forbidden on /api/af/act");
+        .expect_err("a phone limited to another project must be forbidden on /api/af/act");
     assert!(matches!(
         mob_err,
         DeskError::HttpStatus { status: 403, .. }
@@ -6783,7 +6794,7 @@ pub fn run() {
             let run_s1_flow = run_s1.clone();
             let run_s2_flow = run_s2.clone();
             let run_s3_flow = run_s3.clone();
-            let mobile_client_flow = mobile_client;
+            let mobile_client_flow = create_project_mobile_client(&base_url, &token, &proj_b);
             let retried_run_id_flow = retried_run_id.clone();
             let retried_question_id_flow = retried_question_id.clone();
             let active_detail_flow = active_detail.clone();

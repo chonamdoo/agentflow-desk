@@ -4,7 +4,8 @@ import { PickerFooterChoice } from "@/components/composer/model-picker/footer";
 import { ModelPicker } from "@/components/composer/model-picker/model-picker";
 import { Segmented, SettingRow, SettingsSection } from "@/components/settings/settings-ui";
 import { ProjectTokenSaverRow } from "@/components/settings/token-saver";
-import { AUTONOMY, AUTONOMY_LEVELS } from "@/components/thread/autonomy";
+import { AUTONOMY_LEVELS } from "@/components/thread/autonomy";
+import { useI18n } from "@/lib/i18n";
 import { useProjectActions } from "@/lib/project-actions";
 import { useEnabledProviders, useSnapshotData } from "@/lib/queries";
 import { SessionsKeepingLevel } from "./sessions-keeping-level";
@@ -25,6 +26,7 @@ export function ProjectSettings({ project }: { project: Project }) {
     "supervised",
   );
   const { setSessionDefaults } = useProjectActions();
+  const { t } = useI18n();
   const level = project.autonomy ?? globalAutonomy;
   const inherits = project.defaultProvider === null;
   const toSettings = (
@@ -96,7 +98,7 @@ export function ProjectSettings({ project }: { project: Project }) {
       </SettingRow>
       <SettingRow
         label="Permissions"
-        help={`What new sessions start with. Default: ${AUTONOMY[globalAutonomy].short}, from Settings → Autonomy.`}
+        help={`What new sessions start with. Default: ${t(`composer.level.${globalAutonomy}`)}, from Settings → Autonomy.`}
         stacked
       >
         <Segmented<AutonomyLevel | typeof SETTINGS_DEFAULT>
@@ -106,7 +108,10 @@ export function ProjectSettings({ project }: { project: Project }) {
           }
           options={[
             { value: SETTINGS_DEFAULT, label: "Default" },
-            ...AUTONOMY_LEVELS.map((level) => ({ value: level, label: AUTONOMY[level].short })),
+            ...AUTONOMY_LEVELS.map((level) => ({
+              value: level,
+              label: t(`composer.level.${level}`),
+            })),
           ]}
         />
         <SessionsKeepingLevel projectId={project.id} level={level} />

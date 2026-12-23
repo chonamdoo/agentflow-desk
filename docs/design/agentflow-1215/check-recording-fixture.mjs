@@ -75,7 +75,7 @@ export async function cancelRecordingFixture(frame, label) {
   assert.ok(waveformMetrics.paintedChildren > 0, label + " waveform children painted");
   assert.equal(await composer.locator(".af-bar:visible").count(), 0, label + " toolbar hidden while recording");
   assert.equal(await composer.locator(".af-comp-model:visible").count(), 0, label + " model hidden while recording");
-  assert.equal(await composer.locator('[data-action="composer-stop"]:visible').count(), 0, label + " stop hidden while recording");
+  assert.equal(await composer.locator('[data-af-stop]:visible').count(), 0, label + " stop hidden while recording");
   const before = await readComposerState(frame, composer);
   assertComposerInvariants(before, label + " before cancel");
   await cancelRec.click();
@@ -85,9 +85,10 @@ export async function cancelRecordingFixture(frame, label) {
   await stopRec.waitFor({ state: "hidden" });
   await sendRec.waitFor({ state: "hidden" });
   assert.equal(await waveform.count(), 0, label + " waveform hidden after cancel");
-  const answerStop = composer.locator('[data-action="composer-stop"]:visible');
-  await answerStop.first().waitFor();
-  assert.equal(await answerStop.count(), 1, label + " answer stop restored");
+  const primary = composer.locator('[data-action="composer-send"]:visible');
+  await primary.first().waitFor();
+  assert.equal(await primary.count(), 1, label + " one primary button restored");
+  assert.equal(await composer.locator('[data-af-stop]:visible').count(), 0, label + " draft keeps send instead of stop");
   await assertComposerState(frame, composer, before, label + " after cancel");
   return before;
 }

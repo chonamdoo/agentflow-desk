@@ -27,7 +27,7 @@ import { AssistantMessage } from "@/components/thread/messages";
 import type { CodeDenClient } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
-import { agoLocalized } from "@/lib/format";
+import { ago } from "@/lib/format";
 import {
   buildMaterialDraftPrompt,
   formatMaterialLabel,
@@ -1231,7 +1231,6 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
           kind: "error",
           code: "route_unsupported",
           statusCode: status,
-          fromChat: true,
         });
         expect(fetchSpy).toHaveBeenCalledTimes(1);
         const [input, init] = fetchSpy.mock.calls[0] ?? [];
@@ -1347,12 +1346,12 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
 
   it("localizes relative time in Korean and avoids duplicate filename when title equals relPath", async () => {
     const now = Date.parse("2026-12-14T12:00:00Z");
-    expect(agoLocalized("2026-12-14T11:59:40Z", "ko", now)).toBe("방금 전");
-    expect(agoLocalized("2026-12-14T11:57:00Z", "ko", now)).toBe("3분 전");
-    expect(agoLocalized("2026-12-14T10:00:00Z", "ko", now)).toBe("2시간 전");
-    expect(agoLocalized("2026-12-13T12:00:00Z", "ko", now)).toBe("어제");
-    expect(agoLocalized("2026-12-09T12:00:00Z", "ko", now)).toBe("5일 전");
-    expect(agoLocalized("2026-12-14T11:59:40Z", "en", now)).toBe("just now");
+    expect(ago("2026-12-14T11:59:40Z", "ko", now)).toBe("방금 전");
+    expect(ago("2026-12-14T11:57:00Z", "ko", now)).toBe("3분 전");
+    expect(ago("2026-12-14T10:00:00Z", "ko", now)).toBe("2시간 전");
+    expect(ago("2026-12-13T12:00:00Z", "ko", now)).toBe("어제");
+    expect(ago("2026-12-09T12:00:00Z", "ko", now)).toBe("5일 전");
+    expect(ago("2026-12-14T11:59:40Z", "en", now)).toBe("just now");
 
     expect(formatMaterialLabel("guests.txt", "guests.txt")).toBe("guests.txt");
     expect(formatMaterialLabel("가을 행사 기획안", "docs/event-plan.md")).toBe(

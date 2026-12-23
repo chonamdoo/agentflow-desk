@@ -22,6 +22,7 @@ use crate::bot_chat_runner::{
     execute_bot_turn_with_gate, prepare_bot_chat_turn,
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::factory::github_gh::GhCli;
 use crate::lsp_manager::LspManager;
 use crate::power_gate::{BeforeDeliveryGate, PowerGate};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
@@ -4207,6 +4208,25 @@ pub async fn run_worktree_cleanup_tick(
     lsp_manager: Option<Arc<LspManager>>,
     realtime: Option<Arc<Batch4State>>,
 ) -> usize {
+    run_worktree_cleanup_tick_with_github(
+        db,
+        data_dir,
+        now_ms,
+        lsp_manager,
+        realtime,
+        &GhCli::new(),
+    )
+    .await
+}
+
+pub async fn run_worktree_cleanup_tick_with_github(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    now_ms: i64,
+    lsp_manager: Option<Arc<LspManager>>,
+    realtime: Option<Arc<Batch4State>>,
+    github: &GhCli,
+) -> usize {
     let wt_cfg = read_worktrees_settings(&read_settings_json(data_dir));
     if !wt_cfg.cleanup {
         return 0;
@@ -4292,7 +4312,7 @@ pub async fn run_worktree_cleanup_tick(
                     lsp_manager: lsp_manager.clone(),
                 },
             }
-            .begin(None);
+            .begin_with_github(None, github.clone());
             match cleanup.await {
                 Ok(result) if result.outcome.is_removed() && result.session.is_some() => {
                     removed += 1;
@@ -4345,6 +4365,7 @@ pub fn spawn_routine_scheduler(
     tokio::spawn(async move {
         let mut sched_state = RoutineSchedulerState::new(now_millis());
         let mut last_worktree_cleanup_ms = now_millis();
+        let mut worktree_cleanup: Option<tokio::task::JoinHandle<()>> = None;
         let mut ticker = tokio::time::interval(Duration::from_secs(SCHEDULER_TICK_SECS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
@@ -4357,10 +4378,18 @@ pub fn spawn_routine_scheduler(
                     }
                     let tick_now = now_millis();
                     run_routine_scheduler_tick(&runtime, &power_gate, &mut sched_state, tick_now, &shutdown_rx).await;
-                    if tick_now.saturating_sub(last_worktree_cleanup_ms) >= WORKTREE_CLEANUP_INTERVAL_MS {
+                    if tick_now.saturating_sub(last_worktree_cleanup_ms) >= WORKTREE_CLEANUP_INTERVAL_MS
+                        && worktree_cleanup.as_ref().is_none_or(|running| running.is_finished())
+                    {
                         last_worktree_cleanup_ms = tick_now;
-                        let _ = run_worktree_cleanup_tick(&runtime.db, &runtime.data_dir, tick_now, runtime.state.lsp_manager(), Some(Arc::clone(&runtime.realtime))).await;
-                        sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+                        let db = Arc::clone(&runtime.db);
+                        let realtime = Arc::clone(&runtime.realtime);
+                        let data_dir = runtime.data_dir.clone();
+                        let lsp_manager = runtime.state.lsp_manager();
+                        worktree_cleanup = Some(tokio::spawn(async move {
+                            let _ = run_worktree_cleanup_tick(&db, &data_dir, tick_now, lsp_manager, Some(Arc::clone(&realtime))).await;
+                            sync_db_events_and_notify(&db, &realtime).await;
+                        }));
                     }
                 }
                 ev_res = event_rx.recv(), if events_open => {
