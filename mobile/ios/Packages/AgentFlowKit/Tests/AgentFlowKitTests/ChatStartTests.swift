@@ -193,7 +193,7 @@ final class ChatStartTests: XCTestCase {
     }
 
     func testThePickedAccountIsUsedOnlyWhenItFitsTheProject() {
-        let picked: [AccountFailoverProvider: String] = [.codex: "cx2"]
+        let picked: [ProviderId: String] = [.codex: "cx2"]
         XCTAssertEqual(NewChatAccount.resolve(defaultProvider: "codex", selected: picked), NewChatAccount(provider: "codex", accountId: "cx2"))
         XCTAssertEqual(NewChatAccount.resolve(defaultProvider: nil, selected: picked), NewChatAccount(provider: "codex", accountId: "cx2"))
         XCTAssertNil(NewChatAccount.resolve(defaultProvider: "claude", selected: picked))

@@ -89,6 +89,7 @@ public struct RootView: View {
         }
         #endif
         .environment(projectNotes)
+        .providerDirectory(from: stores.connection)
         .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
             if previous != scope { router.reconcileProjects([]) }
             projectNotes.select(scope)
@@ -400,7 +401,7 @@ public struct RootView: View {
         )
     }
 
-    private var newChatAccounts: [AccountFailoverProvider: String] {
+    private var newChatAccounts: [ProviderId: String] {
         let settings = stores.accountFailover.state.settingsSlice
         return stores.connection.state.canEditWorkspace && settings.allowConversationAccountSwitch ? settings.selectedNewChatAccounts : [:]
     }

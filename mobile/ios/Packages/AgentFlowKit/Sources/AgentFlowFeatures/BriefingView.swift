@@ -9,6 +9,7 @@ public struct BriefingView: View {
     private let board: BoardStore
     private let orchestrator: OrchestratorStore
     private let bots: BotsStore?
+    @Environment(\.providerDirectory) private var providers
     private let hostMode: HostMode?
     private let connection: ConnectionStore
     private let projects: ProjectsStore?
@@ -17,7 +18,7 @@ public struct BriefingView: View {
     private let unreadCount: Int
     private let qaPendingCount: Int
     private let estopActive: Bool
-    private let newChatAccounts: [AccountFailoverProvider: String]
+    private let newChatAccounts: [ProviderId: String]
     private let onTarget: (ProjectSummary?) -> Void
     private let onOpenCard: (BoardCard) -> Void
     private let onOpenConfirmations: () -> Void
@@ -70,7 +71,7 @@ public struct BriefingView: View {
         unreadCount: Int = 0,
         qaPendingCount: Int = 0,
         estopActive: Bool = false,
-        newChatAccounts: [AccountFailoverProvider: String] = [:],
+        newChatAccounts: [ProviderId: String] = [:],
         onTarget: @escaping (ProjectSummary?) -> Void = { _ in },
         onOpenCard: @escaping (BoardCard) -> Void = { _ in },
         onOpenConfirmations: @escaping () -> Void = {},
@@ -704,7 +705,7 @@ public struct BriefingView: View {
         let project = projects?.state.projects.first { $0.id == orchestrator.state.selectedProjectId }
         orchestrator.send(.chooseNewChatAccount(project.flatMap {
             $0.visibleManager(fallback: nil) == nil
-                ? NewChatAccount.resolve(defaultProvider: $0.defaultProvider, selected: newChatAccounts)
+                ? NewChatAccount.resolve(defaultProvider: $0.defaultProvider, selected: newChatAccounts, providers: providers)
                 : nil
         }))
         orchestrator.send(.submitPrompt)

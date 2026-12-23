@@ -8,7 +8,7 @@ public struct MobileCliUpdateSummaryItemDTO: Decodable, Sendable {
     public let displayState: String?
     public let checkedAt: String?
 
-    public func toDomain() -> ProviderCliUpdateStatusSummary? {
+    public func toDomain(providers: ProviderDirectory = ProviderDirectory()) -> ProviderCliUpdateStatusSummary? {
         guard let rawProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawProvider.isEmpty else {
             return nil
@@ -26,6 +26,7 @@ public struct MobileCliUpdateSummaryItemDTO: Decodable, Sendable {
         )
         return ProviderCliUpdateStatusSummary(
             provider: rawProvider,
+            displayName: ProviderCliUpdateCopy.providerDisplayName(rawProvider, providers: providers),
             installed: current != nil,
             currentVersion: current,
             latestVersion: latest,
@@ -53,7 +54,25 @@ public enum MobileCliUpdateSummaryResult: Sendable, Equatable {
 }
 
 extension WorkspaceClient {
-    package func cachedCliUpdateSummary() async -> MobileCliUpdateSummaryResult {
+    private static func cliRowsMissing(
+        from reported: [ProviderCliUpdateStatusSummary],
+        providers: ProviderDirectory
+    ) -> [ProviderCliUpdateStatusSummary] {
+        let seen = Set(reported.compactMap { providers.id(for: $0.provider) })
+        return providers.entries.filter { !seen.contains($0.id) }.map { entry in
+            ProviderCliUpdateStatusSummary(
+                provider: entry.id.wire,
+                displayName: ProviderCliUpdateCopy.providerDisplayName(entry.id.wire, providers: providers),
+                installed: false,
+                checkStatus: .checkOnHost,
+                loadError: ProviderCliUpdateCopy.missingFromHostKo
+            )
+        }
+    }
+
+    package func cachedCliUpdateSummary(
+        providers: ProviderDirectory = ProviderDirectory()
+    ) async -> MobileCliUpdateSummaryResult {
         do {
             let context = try await profiles.boundRequestContext(for: host, requireWrite: false)
             return try await profiles.executeIsolated(context: context) { bound in
@@ -65,8 +84,8 @@ extension WorkspaceClient {
                 guard let items = envelope.cliUpdateSummary else {
                     return .unsupportedCheckOnHost
                 }
-                let mapped = items.compactMap { $0.toDomain() }
-                return mapped.isEmpty ? .unsupportedCheckOnHost : .available(mapped)
+                let mapped = items.compactMap { $0.toDomain(providers: providers) }
+                return .available(mapped + Self.cliRowsMissing(from: mapped, providers: providers))
             }
         } catch {
             let message = (error as? DomainError)?.userFacingMessageKo ?? "CLI 업데이트 요약을 불러오지 못했습니다."

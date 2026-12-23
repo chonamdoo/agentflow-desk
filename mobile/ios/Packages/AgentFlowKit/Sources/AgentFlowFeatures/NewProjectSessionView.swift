@@ -624,6 +624,7 @@ public final class NewProjectSessionViewModel {
 public struct NewProjectSessionView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.providerDirectory) private var providers
     private let projectId: String
     private let projectName: String
     private let connection: ConnectionStore
@@ -632,7 +633,7 @@ public struct NewProjectSessionView: View {
     private let hostMode: HostMode?
     private let customClient: (any NewProjectSessionClient)?
     private let customRecallClient: (any ConversationRecallClientProtocol)?
-    private let selectedNewChatAccounts: [AccountFailoverProvider: String]
+    private let selectedNewChatAccounts: [ProviderId: String]
     private let onManageMemories: (() -> Void)?
     private let onCreatedSession: (ProjectSessionSummary) -> Void
     private let onOpenExistingSession: (String, String, String, String?) -> Void
@@ -654,7 +655,7 @@ public struct NewProjectSessionView: View {
         hostMode: HostMode? = nil,
         client: (any NewProjectSessionClient)? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
-        selectedNewChatAccounts: [AccountFailoverProvider: String] = [:],
+        selectedNewChatAccounts: [ProviderId: String] = [:],
         onManageMemories: (() -> Void)? = nil,
         onCreatedSession: @escaping (ProjectSessionSummary) -> Void,
         onOpenExistingSession: @escaping (String, String, String, String?) -> Void
@@ -1210,10 +1211,15 @@ public struct NewProjectSessionView: View {
                   projectId == startProjectId else {
                 return
             }
-            let account = connection.state.canEditWorkspace ? NewChatAccount.resolve(
-                defaultProvider: projectsStore?.state.projects.first { $0.id == startProjectId }?.defaultProvider,
-                selected: selectedNewChatAccounts
-            ) : nil
+            var account = NewChatAccountOverride()
+            if connection.state.canEditWorkspace {
+                guard let resolved = viewModel.accountOverride(
+                    defaultProvider: projectsStore?.state.projects.first { $0.id == startProjectId }?.defaultProvider,
+                    selected: selectedNewChatAccounts,
+                    providers: providers
+                ) else { return }
+                account = resolved
+            }
             if let created = await viewModel.submitExplicitSend(
                 projectId: startProjectId,
                 hostId: startHostId,
@@ -1222,8 +1228,8 @@ public struct NewProjectSessionView: View {
                 client: activeClient,
                 quoteRefs: verifiedQuoteRefs,
                 excludeMemoryIds: verifiedExcludes,
-                provider: account?.provider,
-                accountId: account?.accountId
+                provider: account.provider,
+                accountId: account.accountId
             ) {
                 recallController.clearQuotesAfterSend()
                 onCreatedSession(created)

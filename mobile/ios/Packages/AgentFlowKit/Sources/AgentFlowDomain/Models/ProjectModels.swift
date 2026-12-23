@@ -815,13 +815,14 @@ public struct NewChatAccount: Sendable, Equatable, Hashable {
 
     public static func resolve(
         defaultProvider: String?,
-        selected: [AccountFailoverProvider: String]
+        selected: [ProviderId: String],
+        providers: ProviderDirectory = ProviderDirectory()
     ) -> NewChatAccount? {
         guard let defaultProvider else {
             guard selected.count == 1, let only = selected.first else { return nil }
-            return NewChatAccount(provider: only.key.rawValue, accountId: only.value)
+            return NewChatAccount(provider: only.key.wire, accountId: only.value)
         }
-        guard let provider = AccountFailoverProvider(wire: defaultProvider), let accountId = selected[provider] else { return nil }
+        guard let provider = providers.id(for: defaultProvider), let accountId = selected[provider] else { return nil }
         return NewChatAccount(provider: defaultProvider, accountId: accountId)
     }
 }
