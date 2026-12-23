@@ -284,6 +284,48 @@ final class SearchJumpTests: XCTestCase {
         XCTAssertTrue(search.state.draftsBySessionId.isEmpty)
     }
 
+    func testTheSameWordsCannotGoTwiceWhileTheOtherScreenIsSending() async throws {
+        let desk = try await ScreenActionDesk()
+        desk.server.reply(window, snapshot(latest(), hasMore: false))
+        desk.server.reply(whole, snapshot(latest(), hasMore: false))
+        let send = "POST /api/sessions/s/messages"
+        let heldSend = "desk.tail.ts.net \(send)"
+        desk.server.reply(send, status: 500, #"{"error":{"code":"internal","message":"실패"}}"#)
+        let repository = desk.repository
+        let workspace = repository.workspace(for: desk.profile)
+        let usual = AppStores.makeProjectSessionStore(projectRepo: repository)
+        let fromSearch = AppStores.searchHitStores(sharingDraftsWith: usual) {
+            AppStores.makeProjectSessionStore(projectRepo: repository, fetchDetail: $0)
+        }
+        let search = fromSearch { try await workspace.sessionWindow(sessionId: $0, itemId: "m-112").detail }
+        usual.send(.open(sessionId: "s", projectName: "소식지", cachedSession: nil))
+        search.send(.open(sessionId: "s", projectName: "소식지", cachedSession: nil))
+
+        for (writer, other) in [(usual, search), (search, usual)] {
+            let sent = desk.server.requests(send).count
+            desk.server.hold(heldSend)
+            writer.send(.updateComposer("한 번만"))
+            writer.send(.sendMessage)
+            await waitForScreen("보내는 중") { desk.server.waiting(heldSend) == 1 }
+            XCTAssertEqual(other.state.composerText, "한 번만")
+            for again in [ProjectSessionIntent.sendMessage, .sendMessageWithVerifiedQuotes([]), .submitChoice("A")] {
+                other.send(again)
+                XCTAssertFalse(other.state.isSending)
+            }
+            writer.send(.open(sessionId: "other", projectName: "소식지", cachedSession: nil))
+            other.send(.sendMessage)
+            XCTAssertFalse(other.state.isSending)
+
+            desk.server.release(heldSend)
+            await waitForScreen("보내기 끝") { writer.state.pendingSubmissionsBySessionId.isEmpty }
+            XCTAssertEqual(desk.server.requests(send).count, sent + 1)
+            writer.send(.open(sessionId: "s", projectName: "소식지", cachedSession: nil))
+            other.send(.sendMessage)
+            XCTAssertTrue(other.state.isSending)
+            await waitForScreen("다시 보내기 끝") { !other.state.isSending }
+        }
+    }
+
     func testARefusedConversationOpensAndKeepsTheReason() async throws {
         let opened = try await open(
             hit: "m-3", reply: #"{"error":{"code":"forbidden","message":"권한이 없습니다."}}"#, status: 403
