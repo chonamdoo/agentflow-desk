@@ -4,18 +4,25 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
+import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
@@ -26,6 +33,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.WorkTask
 import com.agentflow.mobile.domain.repository.OpenTasksChoice
+import com.agentflow.mobile.ui.components.SheetHeaderBar
 
 internal sealed interface ArchiveStep {
     @Immutable
@@ -52,8 +60,9 @@ internal sealed interface ArchiveStep {
     data class Done(val note: String) : ArchiveStep
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun ArchiveTasksDialog(
+internal fun ArchiveTasksSheet(
     step: ArchiveStep,
     writable: Boolean,
     busy: Boolean,
@@ -62,52 +71,53 @@ internal fun ArchiveTasksDialog(
     onOpenArchive: () -> Unit,
     onClose: () -> Unit,
 ) {
-    AlertDialog(
-        modifier = Modifier.testTag("archive-tasks"),
-        onDismissRequest = { if (!busy) onClose() },
-        title = { Text(if (step is ArchiveStep.Ask) step.title else "대화를 보관했어요.") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
-                when (step) {
-                    is ArchiveStep.Ask -> {
-                        Text(step.body)
-                        step.tasks.forEach { OpenTaskRow(it) }
-                        error?.let { NoticeBox("보관하지 못했어요", it, tone = NoticeTone.WARN) }
-                    }
-                    is ArchiveStep.Done -> Text(step.note)
-                }
-            }
-        },
-        confirmButton = {
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                val wide = Modifier.fillMaxWidth()
-                when (step) {
-                    is ArchiveStep.Ask -> {
-                        val enabled = writable && !busy
-                        PrimaryActionButton(
-                            label = if (!step.stopFailed) "작업은 계속하고 보관하기" else if (step.tasks.size == 1) "이 작업은 두고 보관하기" else "이 작업들은 두고 보관하기",
-                            onClick = { onChoose(step, OpenTasksChoice.KEEP) },
-                            modifier = wide.testTag("archive-tasks-keep"),
+    val working by rememberUpdatedState(busy)
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { it != SheetValue.Hidden || !working },
+    )
+    val close = { if (!busy) onClose() }
+    AgentFlowModalBottomSheet(onDismissRequest = close, modifier = Modifier.testTag("archive-tasks"), sheetState = sheetState) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+        ) {
+            SheetHeaderBar(title = if (step is ArchiveStep.Ask) step.title else "대화를 보관했어요.", onClose = close)
+            val wide = Modifier.fillMaxWidth()
+            when (step) {
+                is ArchiveStep.Ask -> {
+                    Text(step.body)
+                    step.tasks.forEach { OpenTaskRow(it) }
+                    error?.let { NoticeBox("보관하지 못했어요", it, tone = NoticeTone.WARN) }
+                    val enabled = writable && !busy
+                    PrimaryActionButton(
+                        label = if (!step.stopFailed) "작업은 계속하고 보관하기" else if (step.tasks.size == 1) "이 작업은 두고 보관하기" else "이 작업들은 두고 보관하기",
+                        onClick = { onChoose(step, OpenTasksChoice.KEEP) },
+                        modifier = wide.testTag("archive-tasks-keep"),
+                        enabled = enabled,
+                    )
+                    if (!step.stopFailed) {
+                        DangerActionButton(
+                            label = "모두 멈추고 보관하기",
+                            onClick = { onChoose(step, OpenTasksChoice.STOP) },
+                            modifier = wide.testTag("archive-tasks-stop"),
                             enabled = enabled,
                         )
-                        if (!step.stopFailed) {
-                            DangerActionButton(
-                                label = "모두 멈추고 보관하기",
-                                onClick = { onChoose(step, OpenTasksChoice.STOP) },
-                                modifier = wide.testTag("archive-tasks-stop"),
-                                enabled = enabled,
-                            )
-                        }
-                        SecondaryActionButton(if (busy) "처리 중" else "취소", onClose, wide.testTag("archive-tasks-cancel"), enabled = !busy)
                     }
-                    is ArchiveStep.Done -> {
-                        PrimaryActionButton("보관함 열기", onOpenArchive, wide.testTag("archive-tasks-open"))
-                        SecondaryActionButton("닫기", onClose, wide)
-                    }
+                    SecondaryActionButton(if (busy) "처리 중" else "취소", onClose, wide.testTag("archive-tasks-cancel"), enabled = !busy)
+                }
+                is ArchiveStep.Done -> {
+                    Text(step.note)
+                    PrimaryActionButton("보관함 열기", onOpenArchive, wide.testTag("archive-tasks-open"))
+                    SecondaryActionButton("닫기", onClose, wide)
                 }
             }
-        },
-    )
+        }
+    }
 }
 
 @Composable
