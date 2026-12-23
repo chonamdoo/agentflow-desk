@@ -1756,7 +1756,6 @@ impl FactorySupervisor {
                     .as_ref()
                     .is_some_and(|r| current_state.issue.repo.eq_ignore_ascii_case(&r.slug()));
             if matches_project_repo
-                && current_state.stage() != ItemStage::Watching
                 && let Some(issue_snap) = observed_issues.get(&current_state.issue.number)
                 && issue_snap.state == IssueState::Closed
                 && !matches!(

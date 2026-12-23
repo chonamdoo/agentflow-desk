@@ -579,10 +579,11 @@ async fn regression_watch_replaces_other_pauses_and_outlives_the_day() {
 #[tokio::test]
 async fn regression_watch_behaves_the_same_for_every_provider() {
     let env = watching_env("watch-providers", watch_on()).await;
-    let mut seen: Vec<(&'static str, Value)> = Vec::new();
-    for (num, provider) in (1_001..).zip(SupportedProvider::ALL) {
+    let mut seen: Vec<(&str, Value)> = Vec::new();
+    let providers = SupportedProvider::ALL.map(SupportedProvider::id);
+    for (num, provider) in (1_001..).zip(providers.into_iter().chain(["first-seen"])) {
         env.db()
-            .update_project(&env.pid, &json!({ "defaultProvider": provider.id() }))
+            .update_project(&env.pid, &json!({ "defaultProvider": provider }))
             .expect("provider");
         merge(&env, num).await;
         set_runs(&env, num, vec![run(1, "failure")]);
@@ -599,15 +600,12 @@ async fn regression_watch_behaves_the_same_for_every_provider() {
             "body": notice["body"],
         });
         let neutral = outcome.to_string().replace(&num.to_string(), "N");
-        seen.push((
-            provider.id(),
-            serde_json::from_str(&neutral).expect("neutral"),
-        ));
+        seen.push((provider, serde_json::from_str(&neutral).expect("neutral")));
         resume(&env).await;
         env.pass().await;
-        assert_eq!(stage(&env, num), ItemStage::Merged, "{}", provider.id());
+        assert_eq!(stage(&env, num), ItemStage::Merged, "{provider}");
     }
-    assert!(seen.len() > 1);
+    assert_eq!(seen.len(), providers.len() + 1);
     for (provider, outcome) in &seen {
         assert_eq!(outcome, &seen[0].1, "{provider}");
     }
