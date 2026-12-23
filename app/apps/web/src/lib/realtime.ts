@@ -557,14 +557,11 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       }
       if (env.type === "provider.limit_reached") {
         const known = queryClient.getQueryData<Snapshot>(snapshotKey);
-        const { sessionId, accountId } = env.payload;
-        const used = known?.sessions.find((s) => s.id === sessionId)?.accountId;
-        useSessionLimitsStore
-          .getState()
-          .record(
-            { ...env.payload, accountId: accountId ?? used },
-            known?.settings.sessions.autoRetry ?? false,
-          );
+        const session = known?.sessions.find((s) => s.id === env.payload.sessionId);
+        useSessionLimitsStore.getState().record(env.payload, {
+          autoRetry: known?.settings.sessions.autoRetry ?? false,
+          sessionAccountId: session && (session.accountId ?? null),
+        });
       }
       if (env.type === "provider.failover" || env.type === "provider.limit_reached") {
         void queryClient.invalidateQueries({ queryKey: providerAccountsKey });
@@ -849,5 +846,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     unsubscribe?.();
     clearLiveControls();
     resetBotChatProgressStore();
+    useSessionLimitsStore.getState().clear();
   };
 }

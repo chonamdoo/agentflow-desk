@@ -785,7 +785,7 @@ export const enPages = {
   "limit.title": "{account} reached its usage limit",
   "limit.windowTitle": "{account} reached its {window} limit",
   "limit.outlook.resumes":
-    "Available again {when}. Keep AgentFlow running and this conversation continues after the limit resets. If it does not, send your message again.",
+    "Available again {when}. Keep AgentFlow running and this conversation usually continues after the limit resets. If it does not, send your message again.",
   "limit.outlook.manual":
     "Available again {when}. Send your message again after that. Turning the setting on now does not resume a conversation that already stopped.",
   "limit.outlook.unsure":
@@ -810,6 +810,8 @@ export const enPages = {
   "limit.switch": "Switch to this account",
   "limit.switched": "Switched the account for this conversation",
   "limit.switchedOutlook": "This conversation now uses {account}. Send the stopped request again.",
+  "limit.switchedResumes":
+    "This conversation now uses {account}. Send the stopped request again to continue now. Otherwise it usually continues on the new account after the limit resets.",
   "limit.switchError": "Couldn't switch the account",
   "setup.fix.upgrade": "Upgrade",
   "setup.fix.configure": "Set up",

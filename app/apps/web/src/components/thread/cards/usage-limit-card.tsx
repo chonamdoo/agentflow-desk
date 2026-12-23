@@ -4,12 +4,12 @@ import {
   type ProviderAccountWithStatus,
   type Session,
 } from "@codeden/contracts";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Hourglass, RotateCcw } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
-import { switchAccount } from "@/components/composer/session-account";
+import { switchAccount, useAccountRecovery } from "@/components/composer/session-account";
 import { Button } from "@/components/ui/button";
 import { quotaWindowPeriod } from "@/components/usage/format";
 import { useClient } from "@/lib/api";
@@ -56,12 +56,12 @@ function switchTargets(
 export function UsageLimitCard({
   item,
   sessionId,
-  latest,
+  latestTurnId,
   retry,
 }: {
   item: ItemOf<"error">;
   sessionId: string;
-  latest: boolean;
+  latestTurnId: string | null | undefined;
   retry: { pending: boolean; run: () => void };
 }) {
   const client = useClient();
@@ -73,9 +73,12 @@ export function UsageLimitCard({
   const offline = useConnectionStore((s) => s.disconnected);
   const autoRetry = useSnapshotData((s) => s.settings.sessions.autoRetry, false);
   const live = useSessionLimitsStore((s) => s.byId[sessionId]);
+  const switchedTurn = useSessionLimitsStore((s) => s.switchedTurn[sessionId]);
+  const switching = useIsMutating({ mutationKey: ["session-account", sessionId] }) > 0;
+  const unconfirmed = useAccountRecovery(sessionId).data === true;
   const streak = useTranscriptsStore((s) => limitStreak(s.byId[sessionId]));
   const providers = useEnabledProviders(session?.provider);
-  const active = Boolean(latest && session && !archived && !session.archivedAt);
+  const active = Boolean(latestTurnId && session && !archived && !session.archivedAt);
   const accounts = useProviderAccountsList({ enabled: active }).data?.accounts ?? [];
   const [picked, setPicked] = useState<string | null>(null);
 
@@ -109,17 +112,23 @@ export function UsageLimitCard({
   const siblings = accounts.filter((entry) => entry.account.providerKind === provider);
   const nameOf = (entry: ProviderAccountWithStatus) =>
     `${providerName} · ${effectiveAccountDisplayName(entry, siblings)}`;
-  const currentId = session?.accountId ?? `default:${provider}`;
+  const chosenId = session?.accountId ?? null;
+  const moved = live?.sessionAccountId !== undefined && chosenId !== live.sessionAccountId;
+  const marked = Boolean(latestTurnId) && switchedTurn === latestTurnId;
+  const switched = (moved || marked) && !(live && chosenId === live.accountId);
+  const currentId = chosenId ?? `default:${provider}`;
   const limitedId = live ? (live.accountId ?? `default:${provider}`) : currentId;
-  const switched = live !== undefined && limitedId !== currentId;
-  const known = siblings.find((entry) => entry.account.id === limitedId);
+  const known =
+    active && (live || !switched)
+      ? siblings.find((entry) => entry.account.id === limitedId)
+      : undefined;
   const quota = known ? accountQuotaSummary(known) : null;
   const limited = live || quota?.isLimited ? known : undefined;
   const windowId = quota?.isLimited ? quota.limitingWindowId : null;
   const current = siblings.find((entry) => entry.account.id === currentId);
   const account = limited ? nameOf(limited) : providerName;
   const title =
-    active && windowId && windowId !== "account"
+    windowId && windowId !== "account"
       ? t("limit.windowTitle", { account, window: quotaWindowPeriod(windowId, lang) })
       : t("limit.title", { account });
 
@@ -134,7 +143,8 @@ export function UsageLimitCard({
       ? switchTargets(accounts, session, limitedId)
       : [];
   const target = targets.find((entry) => entry.account.id === picked) ?? targets[0];
-  const busy = Boolean(session && isActiveSession(session));
+  const busy =
+    Boolean(session && isActiveSession(session)) || switching || unconfirmed || retry.pending;
 
   return (
     <div role="status" className="auth-recovery" data-testid="usage-limit-card">
@@ -146,7 +156,9 @@ export function UsageLimitCard({
         {active && (
           <p data-testid="usage-limit-outlook">
             {switched
-              ? t("limit.switchedOutlook", { account: current ? nameOf(current) : providerName })
+              ? t(outlook === "resumes" ? "limit.switchedResumes" : "limit.switchedOutlook", {
+                  account: current ? nameOf(current) : providerName,
+                })
               : t(`limit.outlook.${outlook}`, {
                   when: resetsAt ? limitResetLabel(resetsAt, lang) : "",
                 })}
@@ -171,7 +183,7 @@ export function UsageLimitCard({
                     key={entry.account.id}
                     type="button"
                     aria-pressed={entry === target}
-                    disabled={start.isPending}
+                    disabled={busy}
                     onClick={() => setPicked(entry.account.id)}
                     className="grid min-h-11 min-w-0 gap-[var(--s1u)] rounded-[var(--r-md)] border border-border px-[var(--s3u)] py-[var(--s2u)] text-left text-sm outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring aria-pressed:border-primary aria-pressed:bg-primary/8"
                   >
@@ -199,18 +211,17 @@ export function UsageLimitCard({
             {target && (
               <Button
                 className="pointer-coarse:min-h-11"
-                disabled={offline || busy || start.isPending}
+                disabled={offline || busy}
                 onClick={() => start.mutate(target.account.id)}
               >
                 {t(opensNew ? "limit.start" : "limit.switch")}
               </Button>
             )}
-            {(switched ||
-              (item.error.retryable && (outlook === "unknown" || outlook === "passed"))) && (
+            {(switched || outlook === "unknown" || outlook === "passed") && (
               <Button
                 variant="outline"
                 className="pointer-coarse:min-h-11"
-                disabled={offline || busy || retry.pending}
+                disabled={offline || busy}
                 onClick={retry.run}
               >
                 <RotateCcw /> {t("limit.retry")}

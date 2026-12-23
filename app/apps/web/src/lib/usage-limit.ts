@@ -21,8 +21,16 @@ export function limitOutlook({
   return scheduled ? "resumes" : "unsure";
 }
 
+function rootTurnIds(state: TranscriptState | undefined): readonly string[] {
+  return state?.rootThreadId ? (state.threads[state.rootThreadId]?.turnIds ?? []) : [];
+}
+
+export function lastTurnId(state: TranscriptState | undefined): string | undefined {
+  return rootTurnIds(state).at(-1);
+}
+
 export function limitStreak(state: TranscriptState | undefined): number {
-  const ids = state?.rootThreadId ? (state.threads[state.rootThreadId]?.turnIds ?? []) : [];
+  const ids = rootTurnIds(state);
   let streak = 0;
   for (const id of ids.toReversed()) {
     const turn = state?.turns[id];

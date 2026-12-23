@@ -781,7 +781,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "limit.title": "{account}의 사용 한도가 찼어요",
   "limit.windowTitle": "{account}의 {window} 한도가 찼어요",
   "limit.outlook.resumes":
-    "{when}에 다시 쓸 수 있어요. AgentFlow를 켜 두면 한도가 풀린 뒤 이 대화를 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요.",
+    "{when}에 다시 쓸 수 있어요. AgentFlow를 켜 두면 보통 한도가 풀린 뒤 이 대화를 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요.",
   "limit.outlook.manual":
     "{when}에 다시 쓸 수 있어요. 그 뒤에 직접 다시 보내 주세요. 지금 설정을 켜도 이미 멈춘 대화는 이어지지 않아요.",
   "limit.outlook.unsure":
@@ -807,6 +807,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "limit.switched": "이 대화의 계정을 바꿨어요",
   "limit.switchedOutlook":
     "이 대화의 계정을 바꿨어요: {account}. 멈춘 요청은 직접 다시 보내 주세요.",
+  "limit.switchedResumes":
+    "이 대화의 계정을 바꿨어요: {account}. 지금 이어 가려면 직접 다시 보내 주세요. 보내지 않으면 보통 한도가 풀린 뒤 바꾼 계정으로 이어서 해요.",
   "limit.switchError": "계정을 바꾸지 못했어요",
   "setup.fix.upgrade": "업그레이드",
   "setup.fix.configure": "설정",

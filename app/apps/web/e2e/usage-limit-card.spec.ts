@@ -80,7 +80,7 @@ for (const multiAccountLogin of [true, false]) {
         provider: "claude",
         purpose: "한도 시험",
         workKey: "task:limit",
-        accountId: own,
+        accountId: multiAccountLogin ? own : undefined,
       });
       const session = created.session;
 
@@ -96,7 +96,7 @@ for (const multiAccountLogin of [true, false]) {
 
       await say("안내문을 써 주세요");
       await expect(outlook).toContainText(
-        "AgentFlow를 켜 두면 한도가 풀린 뒤 이 대화를 이어서 해요",
+        "AgentFlow를 켜 두면 보통 한도가 풀린 뒤 이 대화를 이어서 해요",
       );
       await expect(outlook).toContainText(/(오늘|내일) \d\d:\d\d에 다시 쓸 수 있어요/);
       await expect(
@@ -130,6 +130,7 @@ for (const multiAccountLogin of [true, false]) {
       ).toBe(0);
       await page.setViewportSize({ width: 1280, height: 800 });
 
+      if (!multiAccountLogin) await page.reload();
       const request = page.waitForRequest((r) => r.url().endsWith("/switch-account"));
       await card
         .getByRole("button", {

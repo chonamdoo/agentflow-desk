@@ -137,7 +137,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     '직접 시작한 세션의 PR에서 체크 실패, 신뢰된 리뷰어의 수정 요청, 병합 충돌이 생기면 확인 탭에 항목을 만들고 "세션의 PR에 수정이 필요할 때" 이벤트로 설정한 자동화를 실행합니다. 커밋당 1회, PR당 최대 3회입니다. 세션에는 메시지를 직접 보내지 않습니다.',
   "settings.general.autoRetry": "일시적 실패 후 자동 재시도",
   "settings.general.autoRetryHelp":
-    "API 과부하나 연결 끊김으로 턴이 실패하면 20초, 90초, 5분 뒤에 자동으로 이어갑니다. 사용 한도가 차면, AgentFlow를 켜 둔 동안 한도가 풀린 뒤 같은 계정으로 이어갑니다. 풀리는 시각을 모르거나 이미 멈춘 대화에는 적용되지 않습니다. 모든 에이전트 세션에 적용됩니다.",
+    "API 과부하나 연결 끊김으로 턴이 실패하면 20초, 90초, 5분 뒤에 자동으로 이어갑니다. 사용 한도가 차면, AgentFlow를 켜 둔 동안 한도가 풀린 뒤 그때 대화에 정해진 계정으로 이어갑니다. 풀리는 시각을 모르거나 이미 멈춘 대화에는 적용되지 않습니다. 모든 에이전트 세션에 적용됩니다.",
   "settings.general.backgroundTitle": "백그라운드 작업",
   "settings.general.automations": "자동화",
   "settings.general.automationsHelp":

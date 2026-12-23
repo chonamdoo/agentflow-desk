@@ -2,6 +2,9 @@ import type { Session, Snapshot } from "@codeden/contracts";
 import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type CodeDenClient, useClient } from "@/lib/api";
 import { sessionRecordKey, snapshotKey } from "@/lib/queries";
+import { lastTurnId } from "@/lib/usage-limit";
+import { useSessionLimitsStore } from "@/stores/session-limits";
+import { useTranscriptsStore } from "@/stores/transcripts";
 
 const unconfirmedKey = (id: string) => ["session-account-unconfirmed", id] as const;
 
@@ -60,6 +63,8 @@ export async function switchAccount(
   }
   if (updated.id === sessionId) {
     applySession(queryClient, updated);
+    const turnId = lastTurnId(useTranscriptsStore.getState().byId[sessionId]);
+    if (turnId) useSessionLimitsStore.getState().markSwitched(sessionId, turnId);
     await confirmAccount(client, queryClient, sessionId);
   } else {
     addSession(queryClient, updated);

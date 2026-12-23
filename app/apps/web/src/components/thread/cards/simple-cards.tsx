@@ -399,7 +399,7 @@ export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
       <UsageLimitCard
         item={item}
         sessionId={sessionId}
-        latest={Boolean(retryTurnId)}
+        latestTurnId={retryTurnId}
         retry={{ pending: retry.isPending, run: handleRetry }}
       />
     );
