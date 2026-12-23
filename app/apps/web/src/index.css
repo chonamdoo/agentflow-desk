@@ -3732,16 +3732,16 @@
       margin-bottom: var(--s1u);
     }
 
-    .message-dock:has(.message-above) .candidate-menu {
+    .voice-composer:has(.message-above) .candidate-menu {
       margin-bottom: var(--s0_5u);
       padding-top: 0;
     }
 
-    .message-dock:has(.message-above) .candidate-title {
+    .voice-composer:has(.message-above) .candidate-title {
       padding-block: var(--s0_5u);
     }
 
-    .message-dock:has(.message-above) .candidate-title + [role="listbox"] {
+    .voice-composer:has(.message-above) .candidate-title + [role="listbox"] {
       max-height: min(25dvh, calc(var(--sz-control-lg) * 2 + var(--s1u)));
       scroll-padding-block: var(--s1u);
     }

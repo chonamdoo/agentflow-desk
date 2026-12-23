@@ -179,6 +179,7 @@ describe("card-linked subagent deep-links under live events", () => {
     await screen.findByText("Earlier turn");
     expect(await screen.findByText("First older child message")).toBeTruthy();
     expect(screen.getByText("Focused older child message")).toBeTruthy();
+    expect(screen.queryByText(/You can't message a helper directly/)).toBeNull();
     expect(useLayoutStore.getState().childThread).toEqual({
       sessionId: "s-card-deep",
       threadId: "c-old",

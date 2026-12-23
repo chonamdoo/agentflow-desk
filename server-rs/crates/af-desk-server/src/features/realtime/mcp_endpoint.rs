@@ -1389,7 +1389,14 @@ async fn execute_qa_mobile_boot(
                 let sha = policy.payload_sha256.clone();
                 let epoch = policy.policy_epoch;
                 let cas_res = run_db(ctx.db, move |db| {
-                    db.consume_approved_bot_approval_once(&bid, &aid, &sha, epoch, "local-human")
+                    db.consume_approved_bot_approval_once(
+                        &bid,
+                        &aid,
+                        ActionClass::WriteExternal.as_str(),
+                        &sha,
+                        epoch,
+                        "local-human",
+                    )
                 })
                 .await;
                 if let Err(err) = cas_res {

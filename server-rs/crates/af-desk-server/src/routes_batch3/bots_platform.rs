@@ -5596,21 +5596,32 @@ async fn handle_bot_subroute(
         && *method == Method::POST
     {
         let approval_id = aid.to_string();
+        let approver_is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
         let actor = if ctx.actor.trim().is_empty() {
             "local-human".to_string()
         } else {
             ctx.actor.to_string()
         };
         let res = run_db(ctx.db, move |db| {
-            db.approve_bot_approval_only(&bot_id, &approval_id, &actor)
+            if approver_is_owner {
+                db.approve_bot_approval_only(&bot_id, &approval_id, &actor)
+            } else {
+                db.approve_bot_approval_only_unsigned(&bot_id, &approval_id, &actor)
+            }
         })
         .await;
         return Some(match res {
             Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-            Err(af_desk_db::DbError::Conflict {
-                code: "approval_bot_mismatch",
-                ..
-            }) => ctx.err(
+            Err(
+                af_desk_db::DbError::Conflict {
+                    code: "approval_bot_mismatch",
+                    ..
+                }
+                | af_desk_db::DbError::NotFound {
+                    code: "approval_not_found",
+                    ..
+                },
+            ) => ctx.err(
                 StatusCode::NOT_FOUND,
                 "approval_not_found",
                 "Approval not found",
@@ -5657,6 +5668,7 @@ async fn handle_bot_subroute(
             .map(ToString::to_string);
         let expected_epoch = body.get("expectedPolicyEpoch").and_then(Value::as_i64);
         let approval_id = aid.to_string();
+        let approver_is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
         let actor = if ctx.actor.trim().is_empty() {
             "local-human".to_string()
         } else {
@@ -5676,7 +5688,7 @@ async fn handle_bot_subroute(
         let aid_for_genui = aid.to_string();
         let decision_for_genui = decision.clone();
         let res = run_db(ctx.db, move |db| {
-            db.consume_bot_approval_cas(ConsumeBotApprovalInput {
+            let input = ConsumeBotApprovalInput {
                 bot_id: &bot_id,
                 approval_id: &approval_id,
                 decision: &decision,
@@ -5686,7 +5698,12 @@ async fn handle_bot_subroute(
                 expected_policy_epoch: expected_epoch,
                 channel: channel.as_deref(),
                 actor: &actor,
-            })
+            };
+            if approver_is_owner {
+                db.consume_bot_approval_cas(input)
+            } else {
+                db.consume_bot_approval_cas_unsigned(input)
+            }
         })
         .await;
         return Some(match res {
@@ -5705,10 +5722,16 @@ async fn handle_bot_subroute(
                 }
                 json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
             }
-            Err(af_desk_db::DbError::Conflict {
-                code: "approval_bot_mismatch",
-                ..
-            }) => ctx.err(
+            Err(
+                af_desk_db::DbError::Conflict {
+                    code: "approval_bot_mismatch",
+                    ..
+                }
+                | af_desk_db::DbError::NotFound {
+                    code: "approval_not_found",
+                    ..
+                },
+            ) => ctx.err(
                 StatusCode::NOT_FOUND,
                 "approval_not_found",
                 "Approval not found",
@@ -8598,11 +8621,16 @@ mod tests {
             .expect("payloadSha256")
             .to_string();
         let policy_epoch = gate["policyEpoch"].as_i64().expect("policyEpoch");
+        let action_class = gate["actionClass"]
+            .as_str()
+            .expect("actionClass")
+            .to_string();
 
         assert!(
             db.consume_approved_bot_approval_once(
                 "bot-apr",
                 &approval_id,
+                &action_class,
                 &payload_sha,
                 policy_epoch,
                 "bot-runtime",
@@ -8626,7 +8654,7 @@ mod tests {
             data_dir: &data_dir,
             host_state: &host_state,
             ingress_mode: &ingress,
-            actor: "owner-human",
+            actor: "desktop_owner:local-human",
             install_token: "tok",
             version: "0.1.0",
             port: 0,
@@ -8644,12 +8672,13 @@ mod tests {
         let bytes = resp.into_body().collect().await.expect("body").to_bytes();
         let body: Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(body["status"], "approved");
-        assert_eq!(body["approvedBy"], "owner-human");
+        assert_eq!(body["approvedBy"], "desktop_owner:local-human");
 
         let consumed = db
             .consume_approved_bot_approval_once(
                 "bot-apr",
                 &approval_id,
+                &action_class,
                 &payload_sha,
                 policy_epoch,
                 "bot-runtime",
@@ -8661,6 +8690,7 @@ mod tests {
             db.consume_approved_bot_approval_once(
                 "bot-apr",
                 &approval_id,
+                &action_class,
                 &payload_sha,
                 policy_epoch,
                 "bot-runtime",

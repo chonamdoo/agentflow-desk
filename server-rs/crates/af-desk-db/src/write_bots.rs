@@ -2655,6 +2655,32 @@ pub(crate) fn create_bot_approval_bound_on_tx(
     }))
 }
 
+fn reject_unsigned_high_risk_approval_on_tx(
+    tx: &Connection,
+    bot_id: &str,
+    approval_id: &str,
+) -> Result<(), DbError> {
+    let resolved_bid = get_bot_on_conn(tx, bot_id)
+        .ok()
+        .and_then(|b| b["botId"].as_str().map(ToString::to_string))
+        .unwrap_or_else(|| bot_id.to_string());
+    let high_risk: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_approvals \
+         WHERE approval_id = ?1 AND (?2 = '' OR bot_id = ?2) \
+         AND action_class IN ('financial', 'destructive'))",
+        params![approval_id, resolved_bid],
+        |r| r.get(0),
+    )?;
+    if high_risk {
+        return Err(DbError::Forbidden {
+            code: "biometric_required",
+            message: "Financial and destructive approvals require a verified biometric signature."
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn approve_bot_approval_only_on_tx(
     tx: &Connection,
     bot_id: &str,
@@ -3820,6 +3846,20 @@ impl DeskDb {
         self.consume_bot_approval_with_intent(input, None)
     }
 
+    pub fn consume_bot_approval_cas_unsigned(
+        &self,
+        input: ConsumeBotApprovalInput<'_>,
+    ) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                if input.decision != "deny" {
+                    reject_unsigned_high_risk_approval_on_tx(tx, input.bot_id, input.approval_id)?;
+                }
+                Self::consume_bot_approval_on_tx(tx, &input, None, false)
+            })?
+        })
+    }
+
     pub fn consume_bot_approval_with_intent(
         &self,
         input: ConsumeBotApprovalInput<'_>,
@@ -4232,10 +4272,26 @@ impl DeskDb {
         })
     }
 
+    pub fn approve_bot_approval_only_unsigned(
+        &self,
+        bot_id: &str,
+        approval_id: &str,
+        actor: &str,
+    ) -> Result<Value, DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                reject_unsigned_high_risk_approval_on_tx(tx, bot_id, approval_id)?;
+                approve_bot_approval_only_on_tx(tx, bot_id, approval_id, actor, now)
+            })
+        })
+    }
+
     pub fn consume_approved_bot_approval_once(
         &self,
         bot_id: &str,
         approval_id: &str,
+        expected_action_class: &str,
         expected_payload_sha256: &str,
         expected_policy_epoch: i64,
         actor: &str,
@@ -4394,6 +4450,15 @@ impl DeskDb {
                     return Err(DbError::Conflict {
                         code: "approval_payload_mismatch",
                         message: format!("Approval {aid} payloadSha256 mismatch"),
+                    });
+                }
+                if row.action_class != expected_action_class {
+                    return Err(DbError::Conflict {
+                        code: "approval_action_class_mismatch",
+                        message: format!(
+                            "Approval {aid} actionClass '{}' does not cover '{expected_action_class}'",
+                            row.action_class
+                        ),
                     });
                 }
                 if let Some((ref pending_tool_name, ref args_json)) = pending_action {
