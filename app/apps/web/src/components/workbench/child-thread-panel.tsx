@@ -93,7 +93,7 @@ export function ChildThreadPanel({
         focusItemId={focusItemId}
         contentClassName="max-w-none px-4 pt-4"
       />
-      {session && !session.archivedAt && !projectArchived && (
+      {!history && session && !session.archivedAt && !projectArchived && (
         <p className="shrink-0 border-t border-border px-4 py-2.5 text-2xs text-muted-foreground">
           {t("childThread.talkElsewhere")}
         </p>

@@ -17,6 +17,7 @@ import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { mockExportSession } from "@/lib/api/mock/export-session";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
+import { snapshotKey } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
 import { coversTranscript } from "@/lib/transcript/merge";
 import { transcriptFromSnapshot } from "@/lib/transcript/reducer";
@@ -372,10 +373,12 @@ describe("subagent individual stop (#1747)", () => {
       client,
       { withRouter: true },
     );
-    await screen.findByTestId("child-thread-stop-button");
-    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
-    const note = screen.queryByText(/You can't message a helper directly/);
-    expect(note !== null).toBe(shown);
+    await screen.findByText("Worker child1");
+    await waitFor(() => {
+      expect(queryClient.getQueryData(snapshotKey)).toBeDefined();
+      expect(screen.queryByTestId("child-thread-stop-button") !== null).toBe(shown);
+      expect(screen.queryByText(/You can't message a helper directly/) !== null).toBe(shown);
+    });
   });
 
   it.each([
