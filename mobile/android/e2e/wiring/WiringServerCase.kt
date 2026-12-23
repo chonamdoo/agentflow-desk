@@ -133,11 +133,11 @@ abstract class WiringServerCase {
     }
 
     @Before
-    fun startServer() {
+    open fun startServer() {
         startDesk()
     }
 
-    protected fun startDesk(): LiveDesk {
+    protected fun startDesk(extraEnv: (File) -> Map<String, String> = { emptyMap() }): LiveDesk {
         val root = Files.createTempDirectory("af-2559-android-server-").toFile()
         listOf("lock", "data", "state", "home", "bin", "work").forEach { File(root, it).mkdirs() }
         File(root, "bin/claude").apply {
@@ -158,7 +158,7 @@ abstract class WiringServerCase {
             )
             setExecutable(true)
         }
-        return launch(root, 0).also { desks += it }
+        return launch(root, 0, extraEnv).also { desks += it }
     }
 
     protected fun restartDesk() {
@@ -167,7 +167,7 @@ abstract class WiringServerCase {
         desks[0] = launch(desk.root, URI(desk.baseUrl).port)
     }
 
-    private fun launch(root: File, port: Int): LiveDesk {
+    private fun launch(root: File, port: Int, extraEnv: (File) -> Map<String, String> = { emptyMap() }): LiveDesk {
         val bin = File(requireNotNull(System.getenv("AF_DESK_SERVER_BIN")) { "Missing required env var: AF_DESK_SERVER_BIN" })
         require(bin.canExecute()) { "Executable af-desk-server not found at $bin" }
         val process = ProcessBuilder(
@@ -190,6 +190,7 @@ abstract class WiringServerCase {
                 "AFDESK_TEST" to "1",
                 "AFDESK_ISOLATED_BIN_DIR" to File(root, "bin").absolutePath,
             )
+            environment() += extraEnv(root)
         }.start()
         val ready = process.inputStream.bufferedReader().readLine()
             ?: error("af-desk-server exited early: ${File(root, "server.stderr.log").readText()}")

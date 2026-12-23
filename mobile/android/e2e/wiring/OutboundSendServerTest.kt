@@ -36,7 +36,6 @@ import com.agentflow.mobile.ui.screens.ApprovalScreen
 import com.agentflow.mobile.ui.screens.approvalCard
 import com.agentflow.mobile.viewmodel.InboxViewModel
 import java.io.File
-import java.nio.file.Files
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -62,38 +61,12 @@ class OutboundSendServerTest : WiringServerCase() {
     private lateinit var botId: String
 
     @Before
-    fun startServerWithALocalMessenger() {
-        val root = Files.createTempDirectory("af-2877-android-server-").toFile()
-        listOf("lock", "data", "state", "home", "bin", "messenger").forEach { File(root, it).mkdirs() }
-        reply(Reply.OK, root)
-        val migrations = generateSequence(File(System.getProperty("user.dir") ?: ".").canonicalFile) { it.parentFile }
-            .map { File(it, "server-rs/crates/af-desk-db/migrations") }
-            .first { it.isDirectory }
-        val process = ProcessBuilder(
-            requireNotNull(System.getenv("AF_DESK_SERVER_BIN")) { "Missing required env var: AF_DESK_SERVER_BIN" },
-            "--host", "127.0.0.1",
-            "--port", "0",
-            "--attach-port", "0",
-            "--lock-home", File(root, "lock").absolutePath,
-            "--data-dir", File(root, "data").absolutePath,
-            "--migrations-dir", migrations.absolutePath,
-        ).apply {
-            redirectError(File(root, "server.stderr.log"))
-            environment().keys.removeAll(setOf("AF_BIN", "AGY_HOME", "CLAUDE_CONFIG_DIR", "AFDESK_TEST_PROVIDER_BIN"))
-            environment() += mapOf(
-                "AFDESK_TOKEN" to "af2559_android_live_token_0123456789abcdef0123456789",
-                "AFDESK_HOME" to root.absolutePath,
-                "AFDESK_LOCK_HOME" to File(root, "lock").absolutePath,
-                "AGENT_FLOW_STATE_ROOT" to File(root, "state").absolutePath,
-                "HOME" to File(root, "home").absolutePath,
-                "AFDESK_TEST" to "1",
-                "AFDESK_ISOLATED_BIN_DIR" to File(root, "bin").absolutePath,
-                "PATH" to File(root, "messenger").absolutePath + File.pathSeparator + System.getenv("PATH"),
-            )
-        }.start()
-        val ready = process.inputStream.bufferedReader().readLine()
-            ?: error("af-desk-server exited early: ${File(root, "server.stderr.log").readText()}")
-        desks.add(0, LiveDesk(root, process, json.parseToJsonElement(ready).jsonObject.text("url")))
+    override fun startServer() {
+        startDesk { folder ->
+            val messenger = File(folder, "messenger").apply { mkdirs() }
+            reply(Reply.OK, folder)
+            mapOf("PATH" to messenger.absolutePath + File.pathSeparator + System.getenv("PATH"))
+        }
 
         call("POST", "/api/setup/complete", "{}")
         call(

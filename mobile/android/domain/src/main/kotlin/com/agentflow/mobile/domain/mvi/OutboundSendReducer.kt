@@ -54,14 +54,16 @@ internal object OutboundSendReducer {
     ): Reduction<InboxUiState, InboxUiEffect> {
         val card = state.outboundSends[approvalId]?.takeIf { it.isBusy } ?: return Reduction(state)
         if (result is OutboundSendResult.ApprovalRefused) {
-            return InboxReducer.reduce(
+            val refused = InboxReducer.reduce(
                 state.copy(outboundSends = state.outboundSends - approvalId),
                 InboxUiIntent.DecisionCompleted(result.outcome),
             )
+            return refused.copy(effects = refused.effects + InboxUiEffect.RefreshApprovals)
         }
         val isError = result !is OutboundSendResult.Sent
+        val kept = if (isError) state.outboundSends else without(state.outboundSends, setOf(approvalId))
         return Reduction(
-            state.with(card.copy(phase = OutboundSendPhase.Settled(result)))
+            state.copy(outboundSends = kept).with(card.copy(phase = OutboundSendPhase.Settled(result)))
                 .copy(pendingApprovalIds = state.pendingApprovalIds - approvalId),
             listOf(
                 InboxUiEffect.ShowMessage(message(result), isRefusal = false, isError = isError),
@@ -84,6 +86,20 @@ internal object OutboundSendReducer {
         val result = state.outboundSends[approvalId]?.result as? OutboundSendResult.NotSent
         val retryId = result?.retryApprovalId ?: return Reduction(state)
         return Reduction(state, listOf(InboxUiEffect.OpenApproval(retryId)))
+    }
+
+    fun loaded(state: InboxUiState, listedIds: Set<String>): Map<String, OutboundSendCard> {
+        if (state.readState != ApprovalScreenReadState.Authoritative) return state.outboundSends
+        val dropped = state.outboundSends.filter { (id, card) -> !card.approved && !card.isBusy && id !in listedIds }
+        return without(state.outboundSends, dropped.keys)
+    }
+
+    fun without(cards: Map<String, OutboundSendCard>, ids: Set<String>): Map<String, OutboundSendCard> {
+        if (ids.isEmpty()) return cards
+        val replaced = cards.filterValues { card ->
+            (card.result as? OutboundSendResult.NotSent)?.retryApprovalId?.let(ids::contains) == true
+        }.keys
+        return without(cards - replaced, replaced) - ids
     }
 
     private fun started(item: BotApprovalItem, approved: Boolean) = OutboundSendCard(

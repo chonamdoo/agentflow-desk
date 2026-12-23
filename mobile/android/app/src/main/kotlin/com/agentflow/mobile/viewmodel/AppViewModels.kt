@@ -600,11 +600,8 @@ class InboxViewModel internal constructor(
         val sessionKey = lastSessionKey
         viewModelScope.launch {
             val host = sendingHost(sessionKey)
-            val result = if (host == null) {
-                OutboundSendResult.Unanswered
-            } else {
-                approveOutboundSend(host, item, decision = null, onApproved = {})
-            }
+            val answered = host?.let { approveOutboundSend(it, item, decision = null, onApproved = {}) }
+            val result = answered?.takeUnless { it is OutboundSendResult.Refused } ?: OutboundSendResult.Unanswered
             if (lastSessionKey == sessionKey) dispatch(InboxUiIntent.OutboundSendSettled(item.approvalId, result))
         }
     }
