@@ -9,7 +9,7 @@ use crate::theme::ThemePalette;
 pub const PM_WORK_TASKS_CAPABILITY: &str = "sessions.pm_work_tasks";
 pub const WORK_TASK_PURPOSE: &str = "work_task";
 const WORK_TASKS_SCHEMA: &str = "desk-work-tasks/1";
-const PM_ROLE: &str = "pm";
+pub const PM_ROLE: &str = "pm";
 
 pub fn pm_work_tasks_available(caps: Option<&Capabilities>) -> bool {
     caps.and_then(|caps| caps.items.get(PM_WORK_TASKS_CAPABILITY))
@@ -223,7 +223,7 @@ impl WorkTask {
             ended_ms: text(value, "endedAt").as_deref().and_then(epoch_ms),
             elapsed_ms: value.get("elapsedMs").and_then(Value::as_i64),
             can_resume: flag(value, "canResume"),
-            parent_archived: flag(value, "parentArchived"),
+            parent_archived: false,
             request: value.get("request").and_then(|request| {
                 Some(WorkRequestRef {
                     id: text(request, "id")?,
@@ -234,8 +234,18 @@ impl WorkTask {
         })
     }
 
+    #[cfg(any(test, feature = "gallery"))]
     pub fn list_from_wire(values: &[Value]) -> Vec<Self> {
         values.iter().filter_map(Self::from_wire).collect()
+    }
+
+    pub fn is_left_open(&self) -> bool {
+        match self.state {
+            WorkState::Done | WorkState::NotStarted => false,
+            WorkState::Failed => self.can_resume,
+            WorkState::Paused => self.reason.as_deref() != Some("user"),
+            WorkState::Waiting | WorkState::Running | WorkState::NeedsReview => true,
+        }
     }
 
     pub fn start_is_unknown(&self) -> bool {
@@ -526,6 +536,28 @@ mod tests {
             "revision": revision, "pm": {"answerCount": answers, "latestAnswerAt": null},
             "tasks": tasks
         })
+    }
+
+    #[test]
+    fn work_is_left_open_until_it_ends_or_a_person_stops_it() {
+        for (status, reason, can_resume, open) in [
+            ("running", None, false, true),
+            ("waiting", Some("slot"), false, true),
+            ("needs_review", Some("result"), false, true),
+            ("needs_review", Some("start_unknown"), false, true),
+            ("paused", Some("server_restarted"), true, true),
+            ("paused", Some("user"), true, false),
+            ("failed", Some("turn_failed"), true, true),
+            ("failed", Some("cancelled"), false, false),
+            ("not_started", Some("plan_not_approved"), false, false),
+            ("done", None, false, false),
+        ] {
+            let mut wire = task("one", status);
+            wire["reason"] = json!(reason);
+            wire["canResume"] = json!(can_resume);
+            let task = WorkTask::from_wire(&wire).expect("a task");
+            assert_eq!(task.is_left_open(), open, "{status} {reason:?}");
+        }
     }
 
     #[test]

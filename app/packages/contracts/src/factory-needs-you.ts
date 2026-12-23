@@ -17,7 +17,7 @@ import type { FactoryFailureKind } from "./factory-prs";
  * - `retry_or_dismiss`: it stopped without a pull request;
  * - `answer`: its agent asked a question or for an approval;
  * - `approve_spec`: its feature spec waits for a person to approve it or ask for changes
- *   (`FactoryTuning.specApproval`).
+ *   (`FactoryLimits.specApproval`).
  */
 export const FactoryNeedKind = z.enum([
   "merge",

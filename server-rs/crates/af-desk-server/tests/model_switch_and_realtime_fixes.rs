@@ -726,20 +726,31 @@ async fn realtime_events_for_session_archive_bot_archive_conv_delete_and_github_
         .to_string();
 
     let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("db");
-    let sid = db
-        .create_session(
-            &json!({
-                "projectId": pid,
-                "provider": "claude",
-                "role": "agent",
-                "cwd": wt_dir.display().to_string(),
-                "worktreePath": wt_dir.display().to_string()
-            }),
-            af_desk_db::UsageInitiatorKind::Unknown,
-        )
-        .expect("create worktree session")
-        .0
-        .id;
+    let wt_dir = fs::canonicalize(&wt_dir).expect("canonical worktree");
+    let wt_meta = fs::symlink_metadata(&wt_dir).expect("worktree metadata");
+    let sid = af_desk_db::write::new_uuid();
+    let created = af_desk_db::worktree_claims::CreatedWorktree {
+        session_id: sid.clone(),
+        project_id: pid.clone(),
+        path: wt_dir.display().to_string(),
+        fingerprint: af_desk_db::worktree_claims::worktree_fingerprint(&wt_dir, &wt_meta)
+            .expect("worktree fingerprint"),
+    };
+    db.create_derived_session_with_worktree(
+        &json!({
+            "id": sid,
+            "projectId": pid,
+            "provider": "claude",
+            "role": "agent",
+            "cwd": wt_dir.display().to_string(),
+            "worktreePath": wt_dir.display().to_string()
+        }),
+        None,
+        None,
+        af_desk_db::UsageInitiatorKind::Unknown,
+        &created,
+    )
+    .expect("create desk-created worktree session");
     let (status, snap_check) = http_req(
         port,
         Method::GET,

@@ -55,6 +55,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import type { GithubState } from "@/lib/api/feature-apis";
 import { ago } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import {
   buildStartRequest,
   emptyChoice,
@@ -228,13 +229,20 @@ function IssueRow({
   onStart: () => void;
   onRowKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => void;
 }) {
+  const { t } = useI18n();
   const inProgress = issue.sessionIds.length > 0;
   const stateTone = inProgress
     ? "var(--running)"
     : issue.state === "open"
       ? "var(--needs)"
       : "var(--refusal)";
-  const stateLabel = inProgress ? "In progress" : issue.state === "open" ? "Open" : "Closed";
+  const stateLabel = t(
+    inProgress
+      ? "status.issue.working"
+      : issue.state === "open"
+        ? "status.issue.open"
+        : "status.issue.closed",
+  );
   const StateIcon = inProgress ? LoaderCircle : issue.state === "open" ? CircleDot : CircleCheck;
   const authorInitial = issue.author ? issue.author.slice(0, 1).toUpperCase() : "";
   const itemId = String(issue.number);

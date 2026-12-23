@@ -279,7 +279,7 @@ impl DiffPane {
                 },
             )
         });
-        let work_panel = cx.new(|_| WorkPanel::new());
+        let work_panel = cx.new(WorkPanel::new);
         cx.observe(&workbench_git, |this: &mut Self, _, cx| {
             this.sync_work_prs(cx)
         })
@@ -2135,6 +2135,11 @@ impl Render for DiffPane {
         let palette = ThemePalette::for_mode(self.theme_mode);
         let body = self.active_tab.body(self.is_no_workspace_state());
         if body != InspectorBody::Workspace {
+            let changed_count = if self.work_available {
+                self.changed_files().len()
+            } else {
+                0
+            };
             let content = match body {
                 InspectorBody::Work => div()
                     .flex_1()
@@ -2208,7 +2213,7 @@ impl Render for DiffPane {
                         .px(px(space::S2_5U))
                         .py(px(space::S1U))
                         .bg(rgb(palette.s1))
-                        .child(self.render_primary_tabs(0, palette, cx)),
+                        .child(self.render_primary_tabs(changed_count, palette, cx)),
                 )
                 .child(content);
         }
@@ -2762,6 +2767,7 @@ impl DiffPane {
                     |button| {
                         button.child(
                             div()
+                                .id("inspector-changed-count")
                                 .flex_shrink_0()
                                 .px(px(space::S1U))
                                 .py(px(space::legacy::PX0_5))

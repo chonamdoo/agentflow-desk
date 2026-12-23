@@ -4,15 +4,14 @@ use std::sync::Arc;
 use desk_protocol::ops_studios::GithubPrRecord;
 use desk_protocol::types::ProviderRegistry;
 use gpui::{
-    Context, Div, ElementId, EventEmitter, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, Window, canvas, div, prelude::*, px, rgb, rgba,
+    Context, Div, ElementId, Entity, EventEmitter, FontWeight, Hsla, InteractiveElement,
+    IntoElement, ParentElement, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, canvas, div, prelude::*, px, rgb, rgba,
 };
 
-use crate::bots_pane::LayoutProbe;
 use crate::icons::{IconName, brand_logo, icon_svg, provider_mark};
 use crate::theme::{ThemeMode, ThemePalette, border, component_size, radius, space, type_scale};
-use crate::todo_list::{self, TodoList};
+use crate::todo_section::{TodoSection, TodoView};
 use crate::ui_components::{
     format_provider_display_name, render_fixed_wrap_row_tight, render_primary_button,
     render_secondary_button,
@@ -131,7 +130,7 @@ pub struct WorkPanelView {
     pub board: Option<Arc<WorkBoard>>,
     pub viewing: String,
     pub unread: u64,
-    pub todo: Option<Arc<TodoList>>,
+    pub todo: TodoView,
     pub error: Option<String>,
     pub now_ms: i64,
     pub registry: Arc<ProviderRegistry>,
@@ -155,13 +154,13 @@ pub struct WorkPanel {
     finished_open: bool,
     expanded_pr: Option<i64>,
     scroll: ScrollHandle,
-    pub layout_probe: Option<LayoutProbe>,
+    pub todo: Entity<TodoSection>,
 }
 
 impl EventEmitter<WorkPanelEvent> for WorkPanel {}
 
 impl WorkPanel {
-    pub fn new() -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             theme_mode: ThemeMode::Dark,
             view: WorkPanelView::default(),
@@ -170,18 +169,21 @@ impl WorkPanel {
             finished_open: false,
             expanded_pr: None,
             scroll: ScrollHandle::new(),
-            layout_probe: None,
+            todo: cx.new(TodoSection::new),
         }
     }
 
     pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         if self.theme_mode != mode {
             self.theme_mode = mode;
+            self.todo.update(cx, |todo, cx| todo.set_theme(mode, cx));
             cx.notify();
         }
     }
 
     pub fn set_view(&mut self, view: WorkPanelView, cx: &mut Context<Self>) {
+        self.todo
+            .update(cx, |todo, cx| todo.set_view(view.todo.clone(), cx));
         if self.view != view {
             self.view = view;
             self.linked = linked_prs(&self.view, &self.prs);
@@ -463,24 +465,6 @@ impl WorkPanel {
         }
         Some(section.child(list))
     }
-
-    fn render_todo(&self, palette: &'static ThemePalette) -> Option<Div> {
-        let todo = self.view.todo.as_ref()?;
-        Some(
-            divided_section(palette)
-                .child(section_label(palette).child(todo.title()))
-                .child(
-                    div()
-                        .w_full()
-                        .px(px(space::S2U))
-                        .child(todo_list::render_steps(
-                            todo,
-                            palette,
-                            self.layout_probe.as_ref(),
-                        )),
-                ),
-        )
-    }
 }
 
 impl Render for WorkPanel {
@@ -500,6 +484,7 @@ impl Render for WorkPanel {
             .board
             .clone()
             .filter(|board| !board.tasks.is_empty());
+        let todo = (!self.view.todo.session.is_empty()).then(|| self.todo.clone());
         content = match board {
             Some(board) => {
                 let mut lanes = lane_list().child(self.render_pm_row(&board, palette, cx));
@@ -521,12 +506,14 @@ impl Render for WorkPanel {
                         )
                     })
                     .children(self.render_finished(&board, palette, cx))
+                    .children(todo.map(|todo| divided_section(palette).child(todo)))
             }
-            None => content.child(render_empty(palette)),
+            None => {
+                let first = todo.is_none();
+                content.children(todo).child(render_empty(first, palette))
+            }
         };
-        content = content
-            .children(self.render_todo(palette))
-            .children(self.render_prs(palette, cx));
+        content = content.children(self.render_prs(palette, cx));
         div()
             .id("work-panel")
             .flex_1()
@@ -539,7 +526,7 @@ impl Render for WorkPanel {
     }
 }
 
-fn section() -> Div {
+pub(crate) fn section() -> Div {
     div().w_full().flex().flex_col().gap(px(space::S2U))
 }
 
@@ -550,7 +537,7 @@ fn divided_section(palette: &ThemePalette) -> Div {
         .border_color(rgba(palette.line))
 }
 
-fn lane_list() -> Div {
+pub(crate) fn lane_list() -> Div {
     div().w_full().flex().flex_col().gap(px(space::S0_5U))
 }
 
@@ -568,13 +555,13 @@ pub(crate) fn problem_text(message: String, palette: &ThemePalette) -> Div {
         .child(message)
 }
 
-fn section_label(palette: &ThemePalette) -> Div {
+pub(crate) fn section_label(palette: &ThemePalette) -> Div {
     secondary_text(palette)
         .px(px(space::S2U))
         .font_weight(FontWeight::SEMIBOLD)
 }
 
-fn lane_row(
+pub(crate) fn lane_row(
     id: impl Into<ElementId>,
     selected: bool,
     enabled: bool,
@@ -603,7 +590,7 @@ fn fold_row(id: &'static str, palette: &'static ThemePalette) -> Stateful<Div> {
     lane_row(id, false, true, palette)
 }
 
-fn fold_icon(open: bool, palette: &ThemePalette) -> impl IntoElement {
+pub(crate) fn fold_icon(open: bool, palette: &ThemePalette) -> impl IntoElement {
     icon_svg(
         if open {
             IconName::ChevronDown
@@ -749,7 +736,7 @@ fn count_badge(count: u64, palette: &ThemePalette) -> Div {
         .child(count.to_string())
 }
 
-fn fact(label: &'static str, value: String, palette: &ThemePalette) -> Div {
+pub(crate) fn fact(label: &'static str, value: String, palette: &ThemePalette) -> Div {
     secondary_text(palette)
         .w_full()
         .flex()
@@ -770,11 +757,13 @@ fn fact(label: &'static str, value: String, palette: &ThemePalette) -> Div {
         )
 }
 
-fn render_empty(palette: &ThemePalette) -> Div {
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
+fn render_empty(first: bool, palette: &ThemePalette) -> Div {
+    let place = if first {
+        section()
+    } else {
+        divided_section(palette)
+    };
+    place
         .gap(px(space::S1_5U))
         .px(px(space::S2U))
         .child(

@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use desk_protocol::work_tasks::UnfinishedWork;
 use gpui::IntoElement;
 use serde_json::{Value, json};
 
@@ -8,7 +7,9 @@ use super::{gallery_entries, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::theme::ThemePalette;
 use crate::ui_components::render_modal_scrim;
-use crate::work_archive::{ArchiveFlow, ArchiveHandler, ArchiveTarget, render_archive_card};
+use crate::work_archive::{
+    ArchiveFlow, ArchiveHandler, ArchiveTarget, UnfinishedWork, render_archive_card,
+};
 use crate::work_board::WorkTask;
 
 const SOURCES: &[&str] = &["work_archive.rs"];
@@ -18,11 +19,12 @@ const LONG_TITLE: &str = "신청 화면에 모집 기간과 남은 자리를 함
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(WorkArchive, SOURCES;
     "unfinished", Typical, unfinished, || sv(&["끝나지 않은 작업이 2개 있어요", "작업은 계속하고 보관하기", "모두 멈추고 보관하기", "취소"]), None;
     "many", Dense, many, || sv(&["끝나지 않은 작업이 12개 있어요", "작업은 계속하고 보관하기"]), None;
-    "start-unknown", Blocked, start_unknown, || sv(&["작업 1개를 멈추지 못했어요", "시작됐는지 확인하지 못한 작업이에요. 그래서 대화를 아직 보관하지 않았어요.", "이 작업은 두고 보관하기"]), None;
+    "start-unknown", Blocked, start_unknown, || sv(&["작업 1개를 멈추지 못했어요", "시작됐는지 확인하지 못한 작업이에요. 나머지 작업 1개는 멈췄어요. 그래서 대화를 아직 보관하지 않았어요.", "이 작업은 두고 보관하기"]), None;
     "not-stopped", Blocked, not_stopped, || sv(&["작업 2개를 멈추지 못했어요", "멈췄는지 확인하지 못한 작업이에요. 그래서 대화를 아직 보관하지 않았어요.", "이 작업들은 두고 보관하기"]), None;
+    "not-stopped-count-only", Blocked, count_only, || sv(&["작업 2개를 멈추지 못했어요", "이 작업들은 두고 보관하기"]), None;
     "archived", Typical, archived, || sv(&["대화를 보관했어요.", "작업 2개를 모두 멈췄어요. 바뀐 파일은 남아 있어요.", "보관함 열기", "닫기"]), Some(12);
-    "project", Typical, project_unfinished, || sv(&["이 프로젝트에 끝나지 않은 작업이 2개 있어요", "보관한 대화의 작업 · 6분", "모두 멈추고 프로젝트 제거하기", "취소"]), None;
-    "project-held", Blocked, project_held, || sv(&["작업 1개를 멈추지 못해서 프로젝트를 제거하지 못했어요", "시작됐는지 확인하지 못한 작업이에요. 나머지 작업 1개는 멈췄어요. 이 작업을 확인한 뒤 다시 제거해 주세요.", "다시 시도"]), None;
+    "project", Typical, project_unfinished, || sv(&["이 프로젝트에 끝나지 않은 작업이 2개 있어요", "보관한 대화의 작업 · 6분", "작업은 계속하고 프로젝트 제거하기", "모두 멈추고 프로젝트 제거하기", "취소"]), None;
+    "project-held", Blocked, project_held, || sv(&["작업 1개를 멈추지 못했어요", "시작됐는지 확인하지 못한 작업이에요. 나머지 작업 1개는 멈췄어요. 그래서 프로젝트를 아직 제거하지 않았어요.", "이 작업은 두고 프로젝트 제거하기", "다시 시도"]), None;
     "project-removed", Typical, project_removed, || sv(&["프로젝트를 목록에서 뺐어요.", "작업 2개를 모두 멈췄어요. 디스크의 파일은 그대로 남아 있어요."]), Some(10);
     "long-text", LongText, long_text, || sv(&[LONG_TITLE]), None;
 );
@@ -72,16 +74,31 @@ fn project() -> ArchiveTarget {
     }
 }
 
-fn asked(target: ArchiveTarget, tasks: &[Value]) -> ArchiveFlow {
+fn asked_about(target: ArchiveTarget, tasks: Vec<WorkTask>) -> ArchiveFlow {
     let mut flow = ArchiveFlow::default();
-    flow.ask(target, WorkTask::list_from_wire(tasks));
+    flow.start_reading(&target);
+    flow.found(target, tasks);
     flow
 }
 
-fn asked_again(target: ArchiveTarget, first: &[Value], left: &[Value]) -> ArchiveFlow {
+fn asked(target: ArchiveTarget, tasks: &[Value]) -> ArchiveFlow {
+    asked_about(target, WorkTask::list_from_wire(tasks))
+}
+
+fn asked_again(
+    target: ArchiveTarget,
+    first: &[Value],
+    count: usize,
+    left: &[Value],
+) -> ArchiveFlow {
+    let id = match &target {
+        ArchiveTarget::Conversation { session_id, .. } => session_id.clone(),
+        ArchiveTarget::Project { project_id, .. } => project_id.clone(),
+    };
     let mut flow = asked(target.clone(), first);
     flow.choose(UnfinishedWork::Stop);
-    flow.ask(target, WorkTask::list_from_wire(left));
+    flow.not_stopped(&id, count);
+    flow.found(target, WorkTask::list_from_wire(left));
     flow
 }
 
@@ -106,11 +123,18 @@ fn unknown_start() -> Value {
 
 fn start_unknown(fx: &mut FixtureCx) -> GalleryView {
     let left = [unknown_start()];
-    view(fx, asked_again(conversation(), &two_tasks(), &left))
+    view(fx, asked_again(conversation(), &two_tasks(), 1, &left))
 }
 
 fn not_stopped(fx: &mut FixtureCx) -> GalleryView {
-    view(fx, asked_again(conversation(), &two_tasks(), &two_tasks()))
+    view(
+        fx,
+        asked_again(conversation(), &two_tasks(), 2, &two_tasks()),
+    )
+}
+
+fn count_only(fx: &mut FixtureCx) -> GalleryView {
+    view(fx, asked_again(conversation(), &two_tasks(), 2, &[]))
 }
 
 fn archived(fx: &mut FixtureCx) -> GalleryView {
@@ -121,14 +145,14 @@ fn archived(fx: &mut FixtureCx) -> GalleryView {
 }
 
 fn project_unfinished(fx: &mut FixtureCx) -> GalleryView {
-    let mut tasks = two_tasks();
-    tasks[1]["parentArchived"] = json!(true);
-    view(fx, asked(project(), &tasks))
+    let mut tasks = WorkTask::list_from_wire(&two_tasks());
+    tasks[1].parent_archived = true;
+    view(fx, asked_about(project(), tasks))
 }
 
 fn project_held(fx: &mut FixtureCx) -> GalleryView {
     let left = [unknown_start()];
-    view(fx, asked_again(project(), &two_tasks(), &left))
+    view(fx, asked_again(project(), &two_tasks(), 1, &left))
 }
 
 fn project_removed(fx: &mut FixtureCx) -> GalleryView {

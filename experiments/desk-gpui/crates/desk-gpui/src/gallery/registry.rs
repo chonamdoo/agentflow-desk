@@ -338,6 +338,12 @@ screens! {
         frame: Center,
         required: [Typical, Dense, Empty, Blocked, LongText, Busy],
     },
+    WorkTodos => {
+        key: "inspector.work-todos",
+        entries: fixtures::work_panel::TODO_ENTRIES,
+        frame: Center,
+        required: [Typical, Dense, Empty, Blocked, LongText, Busy],
+    },
     DiffInspector => {
         key: "inspector.diff",
         entries: fixtures::diff_pane::ENTRIES,

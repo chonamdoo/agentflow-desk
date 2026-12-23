@@ -36,6 +36,7 @@ use crate::types::{
     SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse, SlashCommand,
     Snapshot, StartSideChatRequest, StartSideChatResponse,
 };
+use crate::work_tasks::STOP_WORK;
 
 #[derive(Serialize)]
 struct SendMessageInput<'a> {
@@ -1644,11 +1645,7 @@ impl DeskClient {
         url.path_segments_mut()
             .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
             .push(clean_id);
-        let body = stop_work.then(|| {
-            serde_json::json!({
-                "workTasks": crate::work_tasks::UnfinishedWork::Stop.wire()
-            })
-        });
+        let body = stop_work.then(|| serde_json::json!({ "workTasks": STOP_WORK }));
         self.bots_send_json::<serde_json::Value, serde_json::Value>(
             Method::DELETE,
             url,
@@ -1803,7 +1800,7 @@ impl DeskClient {
         self.get_url_json(url).await
     }
 
-    fn session_url(&self, session_id: &str, suffix: &str) -> Result<Url, DeskError> {
+    pub(crate) fn session_url(&self, session_id: &str, suffix: &str) -> Result<Url, DeskError> {
         if session_id.trim().is_empty() {
             return Err(DeskError::InvalidConfig(
                 "session_id must not be empty".to_string(),
@@ -2137,7 +2134,7 @@ fn parse_archived_sessions_page(
     Ok((sessions, cursor))
 }
 
-fn parse_work_items_response(
+pub(crate) fn parse_work_items_response(
     value: serde_json::Value,
 ) -> Result<crate::transcript::SessionWorkItemsResponse, DeskError> {
     let items_val = value.get("workItems").ok_or_else(|| {

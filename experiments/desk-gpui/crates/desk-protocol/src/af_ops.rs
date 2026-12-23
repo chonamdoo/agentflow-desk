@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::client::{DeskClient, decode_json_response};
 use crate::error::DeskError;
 use crate::types::{AfAttachBlocked, AfAttachState};
-use crate::work_tasks::UnfinishedWork;
+use crate::work_tasks::STOP_WORK;
 
 const AF_PROJECT_ADD_TIMEOUT: Duration = Duration::from_secs(60);
 const AF_START_RUN_TIMEOUT: Duration = Duration::from_secs(120);
@@ -2148,7 +2148,7 @@ impl DeskClient {
             .json(&ProjectRemoveBody {
                 id: &clean_id,
                 force_cleanup: force_cleanup.then_some(true),
-                work_tasks: stop_work.then(|| UnfinishedWork::Stop.wire()),
+                work_tasks: stop_work.then_some(STOP_WORK),
             })
             .send()
             .await

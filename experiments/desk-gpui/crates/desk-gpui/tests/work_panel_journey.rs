@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use desk_protocol::orchestration::{SwarmBatchDecisionAction, SwarmBatchState};
-use desk_protocol::work_tasks::UnfinishedWork;
 use desk_protocol::{DeskClient, DeskConfig, HostMode};
 use gpui::{
     AnyWindowHandle, AppContext, AsyncApp, Bounds, Entity, Point, WindowBounds, WindowOptions, px,
@@ -24,14 +23,17 @@ use crate::scenarios::session_question_answer_real_server_journey::{
     start_isolated_server, wait_for,
 };
 use crate::theme::work_panel_layout::SIDE_PANEL_MIN_WINDOW;
-use crate::thread_pane::slash_commands::{
-    SPLIT_NEEDS_TASK_KO, SPLIT_PM_ONLY_KO, SPLIT_TURNED_OFF_KO,
-};
-use crate::work_archive::{ArchiveAction, ArchiveCard, ArchiveStep};
+use crate::thread_pane::can_interrupt_session;
+use crate::thread_pane::slash_commands::SPLIT_NEEDS_TASK_KO;
+use crate::work_archive::{ArchiveAction, ArchiveCard, ArchiveStep, UnfinishedWork};
+use crate::work_board::WorkState;
 use crate::work_panel::WorkPanelEvent;
 use crate::work_request::{WorkAnswer, WorkRequestBody};
 use crate::work_request_card::WorkRequestAction;
 use crate::{CenterMode, DeskApp, build_app_keybindings, platform_titlebar_options};
+
+#[path = "support/work_panel_todos.rs"]
+mod todos;
 
 const WAIT: Duration = Duration::from_secs(45);
 const WINDOW_HEIGHT: f32 = 900.0;
@@ -43,6 +45,8 @@ const GUIDE: &str = "여름 안내 글";
 const PHOTO: &str = "여름 안내 사진";
 const LEAVES: &str = "가을 안내 글";
 const MAP: &str = "가을 안내 지도";
+const APP_SWARM: &str = "PM에게 일을 나눈 계획을 부탁해요. 승인하면 시작해요";
+const PROVIDER_SWARM: &str = "프로바이더가 가진 나누기";
 
 const FAKE_CLAUDE: &str = r##"#!__PY__
 import json, os, sys, time, urllib.request
@@ -372,6 +376,7 @@ fn write_rules(provider: &Provider, head: &str) {
         json!([]),
         "확인할 결과가 두 개 있어요.",
     );
+    todos::write_rules(provider);
 }
 
 struct Server<'a> {
@@ -405,6 +410,21 @@ impl Server<'_> {
         self.ok("GET", &format!("/api/sessions/{id}"), None)["session"].clone()
     }
 
+    fn project_of(&self, session: &str) -> String {
+        self.session(session)["projectId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn lists(&self, project: &str) -> bool {
+        self.ok("GET", "/api/projects", None)
+            .as_array()
+            .expect("the project list")
+            .iter()
+            .any(|row| row["id"] == project)
+    }
+
     fn finished(&self, pm: &str, name: &str) -> bool {
         self.task(pm, name)
             .is_ok_and(|task| task["status"] == "done")
@@ -417,6 +437,7 @@ struct World<'a> {
     pm: String,
     plain: String,
     late: String,
+    helper: String,
 }
 
 impl World<'_> {
@@ -443,6 +464,13 @@ fn create_world<'a>(base_url: &'a str, provider: &'a Provider) -> World<'a> {
     let workspace = provider.root.join("workspace");
     std::fs::create_dir_all(workspace.join("src")).expect("mkdir workspace");
     std::fs::write(workspace.join("src/a.rs"), "fn a() {}\n").expect("seed workspace");
+    let commands = workspace.join(".claude/commands");
+    std::fs::create_dir_all(&commands).expect("mkdir provider commands");
+    std::fs::write(
+        commands.join("swarm.md"),
+        format!("---\ndescription: {PROVIDER_SWARM}\n---\n\n$ARGUMENTS\n"),
+    )
+    .expect("write the provider command");
     for args in [
         &["init", "-q", "-b", "main"][..],
         &["config", "user.name", "work-panel"],
@@ -456,31 +484,48 @@ fn create_world<'a>(base_url: &'a str, provider: &'a Provider) -> World<'a> {
         provider,
         &output_of("git", &workspace, &["rev-parse", "HEAD"]),
     );
-    let place = workspace.display().to_string();
-    let created = server.ok(
-        "POST",
-        "/api/projects",
-        Some(json!({"name": "work-panel", "path": place})),
+    let garden = provider.root.join("garden");
+    output_of(
+        "git",
+        &provider.root,
+        &["clone", "-q", "workspace", "garden"],
     );
-    let project = created["project"]["id"].as_str().expect("project id");
+    let register = |name: &str, folder: &Path| {
+        let place = folder.display().to_string();
+        let created = server.ok(
+            "POST",
+            "/api/projects",
+            Some(json!({"name": name, "path": place})),
+        );
+        let id = created["project"]["id"]
+            .as_str()
+            .expect("project id")
+            .to_string();
+        let row = json!({
+            "id": id, "path": place, "board": {"cards": [], "runs": [], "requests": []}
+        });
+        (id, row)
+    };
+    let (project, row) = register("work-panel", &workspace);
+    let (garden, garden_row) = register("garden", &garden);
     provider.write(
         "board.json",
-        &json!({"schema": "af-board/1", "global": {}, "projects": [
-            {"id": project, "path": place, "board": {"cards": [], "runs": [], "requests": []}}
-        ]}),
+        &json!({"schema": "af-board/1", "global": {}, "projects": [row, garden_row]}),
     );
-    server.ok(
-        "POST",
-        &format!("/api/orchestration/projects/{project}/pm"),
-        Some(json!({"provider": "claude"})),
-    );
-    let conversation = |title: &str| {
+    for project in [&project, &garden] {
+        server.ok(
+            "POST",
+            &format!("/api/orchestration/projects/{project}/pm"),
+            Some(json!({"provider": "claude"})),
+        );
+    }
+    let conversation = |project: &str, role: &str, title: &str| {
         let created = server.ok(
             "POST",
             "/api/sessions",
             Some(json!({
                 "projectId": project, "provider": "claude", "model": MODEL,
-                "autonomy": "supervised", "role": "pm", "title": title
+                "autonomy": "supervised", "role": role, "title": title
             })),
         );
         let id = created["sessionId"]
@@ -495,13 +540,15 @@ fn create_world<'a>(base_url: &'a str, provider: &'a Provider) -> World<'a> {
         );
         id
     };
-    let pm = conversation("봄 모집");
-    let plain = conversation("나누지 않은 대화");
-    let late = conversation("가을 준비");
+    let pm = conversation(&project, "pm", "봄 모집");
+    let plain = conversation(&project, "pm", "나누지 않은 대화");
+    let helper = conversation(&project, "agent", "PM이 아닌 대화");
+    let late = conversation(&garden, "pm", "가을 준비");
     World {
         pm,
         plain,
         late,
+        helper,
         server,
         provider,
     }
@@ -596,6 +643,69 @@ impl Stage<'_> {
                 pane.error_message.clone()
             })
         })
+    }
+
+    fn swarm_commands(&mut self) -> Result<Vec<String>, String> {
+        self.update(|app, cx| {
+            app.thread_pane.update(cx, |pane, _| {
+                pane.composer.clear();
+                pane.composer.replace_text_in_range(None, "/swarm");
+                let listed = pane.active_slash_popup();
+                pane.composer.clear();
+                listed
+                    .into_iter()
+                    .flat_map(|(_, items, _)| items)
+                    .map(|item| item.description)
+                    .collect()
+            })
+        })
+    }
+
+    async fn lists_only(&mut self, wanted: &str) -> Result<(), String> {
+        let started = Instant::now();
+        loop {
+            let listed = self.swarm_commands()?;
+            if listed == [wanted] {
+                return Ok(());
+            }
+            if started.elapsed() > WAIT {
+                return Err(format!("/swarm must be {wanted:?} only: {listed:?}"));
+            }
+            self.cx
+                .background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+        }
+    }
+
+    async fn sends_as_typed(
+        &mut self,
+        world: &World<'_>,
+        session: &str,
+        draft: &str,
+    ) -> Result<(), String> {
+        let refused = self.send_draft(draft).await?;
+        check(
+            refused.is_none(),
+            &format!("{draft} must be sent: {refused:?}"),
+        )?;
+        self.until_real("the provider got the typed command", || {
+            world.provider.turns().iter().any(|turn| {
+                turn["said"]
+                    .as_str()
+                    .is_some_and(|said| said.contains(draft))
+            })
+        })
+        .await?;
+        self.until_real("the finished answer", || {
+            let status = world.server.session(session)["status"].to_string();
+            !can_interrupt_session(status.trim_matches('"'))
+        })
+        .await?;
+        self.until("the finished answer on screen", |app, cx| {
+            !can_interrupt_session(&app.thread_pane.read(cx).session_status)
+        })
+        .await
     }
 
     async fn until_real(
@@ -867,6 +977,7 @@ async fn nothing_shows_while_the_server_flag_is_off(
         .until("sessions from the real server", |app, _| {
             app.sessions_meta.contains_key(&world.pm)
                 && app.sessions_meta.contains_key(&world.plain)
+                && app.sessions_meta.contains_key(&world.helper)
                 && app.picker_catalog_loaded
                 && app
                     .picker_providers
@@ -888,11 +999,10 @@ async fn nothing_shows_while_the_server_flag_is_off(
         "the panel must stay hidden while the flag is off",
     )?;
     stage.shows(&[], &["inspector-tab-work", "work-brief-bar", "work-panel"])?;
-    let reason = stage.send_draft("/swarm 봄 모집 준비").await?;
-    check(
-        reason.as_deref() == Some(SPLIT_TURNED_OFF_KO),
-        &format!("a turned off feature must say so: {reason:?}"),
-    )
+    stage.lists_only(PROVIDER_SWARM).await?;
+    stage
+        .sends_as_typed(world, &world.pm, "/swarm 여름 모집 준비")
+        .await
 }
 
 async fn the_flag_turns_the_feature_on(
@@ -918,7 +1028,23 @@ async fn the_flag_turns_the_feature_on(
     check(
         stage.read(|app, cx| !app.right_panel_visible(cx))?,
         "an undivided conversation must not open the panel by itself",
-    )
+    )?;
+    stage.lists_only(APP_SWARM).await
+}
+
+async fn other_conversations_keep_the_provider_command(
+    stage: &mut Stage<'_>,
+    world: &World<'_>,
+) -> Result<(), String> {
+    stage.open(&world.helper).await?;
+    stage.lists_only(PROVIDER_SWARM).await?;
+    stage
+        .sends_as_typed(world, &world.helper, "/swarm 가을 모집 준비")
+        .await?;
+    let project = stage.read(|app, _| app.active_project_id.clone())?;
+    check(project.is_some(), "the conversation belongs to a project")?;
+    stage.update(|app, cx| app.begin_new_project_task(project, None, cx))?;
+    stage.lists_only(APP_SWARM).await
 }
 
 fn proposed_plan(app: &DeskApp) -> Option<(String, String)> {
@@ -1030,10 +1156,21 @@ async fn a_result_is_chosen(stage: &mut Stage<'_>, world: &World<'_>) -> Result<
         &["session-question-card"],
     )?;
     stage.capture("3-result-in-the-task-conversation")?;
-    let refused = stage.send_draft("/swarm 다른 일").await?;
+    stage
+        .until("the steps the task's AI wrote", |app, cx| {
+            let panel = app.diff_pane.read(cx).work_panel.read(cx);
+            let todo = panel.todo.read(cx).view();
+            todo.session == session
+                && todo
+                    .plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.entries.len() == 2)
+        })
+        .await?;
+    let listed = stage.swarm_commands()?;
     check(
-        refused.as_deref() == Some(SPLIT_PM_ONLY_KO),
-        &format!("a task conversation cannot split work: {refused:?}"),
+        !listed.iter().any(|listed| listed == APP_SWARM),
+        &format!("a task conversation cannot split work: {listed:?}"),
     )?;
 
     let pick = || WorkRequestAction::Answer(WorkAnswer::Pick("option-2".to_string()));
@@ -1085,7 +1222,30 @@ async fn a_pm_answer_is_counted_while_away(
     stage.viewing(&world.pm).await?;
     stage
         .until("the PM answer read", |app, _| app.unread_pm_answers() == 0)
-        .await
+        .await?;
+    a_changed_file_is_counted_beside_the_work_list(stage, world).await
+}
+
+async fn a_changed_file_is_counted_beside_the_work_list(
+    stage: &mut Stage<'_>,
+    world: &World<'_>,
+) -> Result<(), String> {
+    let changed = |app: &DeskApp, cx: &gpui::App| app.diff_pane.read(cx).changed_files().len();
+    let before = stage.read(changed)?;
+    let file = world.provider.root.join("workspace/src/apply.rs");
+    std::fs::write(&file, "fn apply() {}\n").map_err(|err| err.to_string())?;
+    let pm = world.pm.clone();
+    stage.update(|app, cx| app.refresh_active_workspace_inspector(&pm, cx))?;
+    stage
+        .until("the changed file", |app, cx| changed(app, cx) == before + 1)
+        .await?;
+    check(
+        stage.read(|app, cx| app.diff_pane.read(cx).active_tab == InspectorTab::Work)?,
+        "the work list stays open",
+    )?;
+    stage.shows(&["inspector-tab-work", "inspector-changed-count"], &[])?;
+    stage.capture("4-changed-files")?;
+    std::fs::remove_file(&file).map_err(|err| err.to_string())
 }
 
 async fn a_result_is_sent_back_and_then_approved(
@@ -1201,12 +1361,7 @@ async fn finished_work_is_told_and_not_resumed(
     )
 }
 
-async fn ask_to_archive(
-    stage: &mut Stage<'_>,
-    world: &World<'_>,
-    session: &str,
-    unfinished: &[&str],
-) -> Result<(), String> {
+fn start_archiving(stage: &mut Stage<'_>, session: &str) -> Result<(), String> {
     stage.update(|app, cx| {
         let project = app.active_project_id.clone().unwrap_or_default();
         app.open_task_delete_confirm(&project, session, cx);
@@ -1214,7 +1369,39 @@ async fn ask_to_archive(
     stage.shows(&["대화 보관", "보관함으로 옮겨요."], &[])?;
     stage.press("delete-confirm-submit", |app, cx| {
         app.confirm_pending_delete(cx);
-    })?;
+    })
+}
+
+async fn a_conversation_without_work_is_archived_at_once(
+    stage: &mut Stage<'_>,
+    world: &World<'_>,
+) -> Result<(), String> {
+    stage.open(&world.helper).await?;
+    start_archiving(stage, &world.helper)?;
+    let server = &world.server;
+    stage
+        .until_real("the archived conversation", || {
+            !server.session(&world.helper)["archivedAt"].is_null()
+        })
+        .await?;
+    stage
+        .until("the conversation out of the center", |app, _| {
+            app.active_session_id.as_deref() != Some(world.helper.as_str())
+        })
+        .await?;
+    check(
+        stage.read(|app, _| !app.archive_card_open())?,
+        "a conversation without unfinished work must ask nothing",
+    )
+}
+
+async fn ask_to_archive(
+    stage: &mut Stage<'_>,
+    world: &World<'_>,
+    session: &str,
+    unfinished: &[&str],
+) -> Result<(), String> {
+    start_archiving(stage, session)?;
     stage
         .until("the question about unfinished work", |app, _| {
             matches!(
@@ -1239,19 +1426,23 @@ async fn ask_to_archive(
     )
 }
 
-async fn answer_unfinished_work(
-    stage: &mut Stage<'_>,
-    world: &World<'_>,
-    session: &str,
-    choice: UnfinishedWork,
-) -> Result<(), String> {
+fn choose(stage: &mut Stage<'_>, choice: UnfinishedWork) -> Result<(), String> {
     let button = match choice {
         UnfinishedWork::Keep => "work-archive-keep",
         UnfinishedWork::Stop => "work-archive-stop",
     };
     stage.press(button, |app, cx| {
         app.act_on_archive_card(ArchiveAction::Choose(choice), cx);
-    })?;
+    })
+}
+
+async fn answer_unfinished_work(
+    stage: &mut Stage<'_>,
+    world: &World<'_>,
+    session: &str,
+    choice: UnfinishedWork,
+) -> Result<(), String> {
+    choose(stage, choice)?;
     let server = &world.server;
     stage
         .until_real("the archived conversation", || {
@@ -1280,7 +1471,12 @@ async fn kept_work_still_asks_after_its_conversation_is_archived(
     stage.press("work-archive-close", |app, cx| {
         app.act_on_archive_card(ArchiveAction::Close, cx);
     })?;
+    an_archived_conversation_still_shows_its_work(stage, world).await?;
     let task = world.server.task(&world.pm, "post")?;
+    check(
+        task["reason"] != "user",
+        &format!("keeping the work must not stop it: {task}"),
+    )?;
     let session = task["sessionId"].as_str().unwrap_or_default().to_string();
     stage.update(|app, cx| {
         app.center_mode = CenterMode::Confirm;
@@ -1387,14 +1583,177 @@ async fn archiving_a_conversation_can_stop_its_work(
     stage.capture("13-archive")
 }
 
-async fn removing_a_project_stops_all_its_work(
+async fn work_of_an_archived_conversation_can_be_controlled(
     stage: &mut Stage<'_>,
     world: &World<'_>,
 ) -> Result<(), String> {
+    let (server, provider) = (&world.server, world.provider);
+    for (order, hold) in [
+        ("61-guide-again", "guide-again"),
+        ("62-guide-once-more", "guide-once-more"),
+    ] {
+        provider.rule(order, "이어서", json!([{"hold": hold}]), "이어서 썼어요.");
+    }
     stage.press("directory-close", |app, cx| {
         app.show_global_search_modal = false;
         cx.notify();
     })?;
+    stage.open(&world.plain).await?;
+    stage
+        .until(
+            "the stopped work of the archived conversation",
+            |app, cx| {
+                app.right_panel_visible(cx)
+                    && app.thread_pane.read(cx).is_session_archived()
+                    && app.work_board().is_some_and(|board| {
+                        board.session_id == world.plain
+                            && board.tasks.len() == 2
+                            && board.tasks.iter().all(|task| task.can_resume)
+                    })
+            },
+        )
+        .await?;
+    stage.shows(&[GUIDE, PHOTO], &["thread-send-btn"])?;
+    stage.capture("14-stopped-in-the-archived-conversation")?;
+    let task = server.task(&world.plain, "guide")?;
+    let id = task["id"].as_str().unwrap_or_default().to_string();
+    let session = task["sessionId"].as_str().unwrap_or_default().to_string();
+    stage.press_row(&id, &session)?;
+    stage.viewing(&session).await?;
+    stage
+        .until("the stopped work", |app, cx| {
+            let pane = app.thread_pane.read(cx);
+            pane.displayed_session_id.as_deref() == Some(session.as_str())
+                && !pane.is_session_archived()
+        })
+        .await?;
+    stage.press("work-resume", |app, cx| app.resume_viewed_work(cx))?;
+    stage
+        .until_real("the work started again", || provider.holds("guide-again"))
+        .await?;
+    stage
+        .until("the button that stops the work", |app, cx| {
+            app.thread_pane.read(cx).can_stop_composer_turn()
+        })
+        .await?;
+    stage.capture("15-started-again")?;
+    stage.press("thread-send-btn", |app, cx| {
+        app.thread_pane
+            .update(cx, |pane, cx| pane.stop_active_working_turn(cx));
+    })?;
+    let stopped = stage
+        .until("the work stopped again", |app, _| {
+            app.work_board().is_some_and(|board| {
+                board
+                    .task_for_session(&session)
+                    .is_some_and(|task| task.state == WorkState::Paused && task.can_resume)
+            })
+        })
+        .await;
+    stopped.map_err(|err| world.explain(&err, &world.plain))?;
+    provider.release("guide-again");
+    stage.press("work-resume", |app, cx| app.resume_viewed_work(cx))?;
+    stage
+        .until_real("the work started once more", || {
+            provider.holds("guide-once-more")
+        })
+        .await?;
+    check(
+        !server.session(&world.plain)["archivedAt"].is_null(),
+        "using the work must leave its conversation archived",
+    )
+}
+
+async fn ask_to_remove(
+    stage: &mut Stage<'_>,
+    world: &World<'_>,
+    project: &str,
+    unfinished: &[&str],
+) -> Result<(), String> {
+    stage.update(|app, cx| app.open_project_delete_confirm(project, cx))?;
+    stage.press("delete-confirm-submit", |app, cx| {
+        app.confirm_pending_delete(cx);
+    })?;
+    let asked = stage
+        .until("the question about the project's work", |app, _| {
+            matches!(
+                app.archive_card(),
+                Some(ArchiveCard::Ask(question))
+                    if question.step == ArchiveStep::Unfinished
+                        && question.tasks.len() == unfinished.len()
+            )
+        })
+        .await;
+    let seen = stage.read(|app, _| {
+        format!(
+            "{:?} {:?} {:?}",
+            app.archive_card(),
+            app.action_notice,
+            app.server_error
+        )
+    })?;
+    asked.map_err(|err| format!("{err}: {seen}"))?;
+    check(
+        world.server.lists(project),
+        "asking must not remove the project",
+    )?;
+    stage.shows(unfinished, &[])?;
+    stage.shows(
+        &[
+            &format!(
+                "이 프로젝트에 끝나지 않은 작업이 {}개 있어요",
+                unfinished.len()
+            ),
+            "작업은 계속하고 프로젝트 제거하기",
+            "모두 멈추고 프로젝트 제거하기",
+        ],
+        &[],
+    )
+}
+
+async fn removes(stage: &mut Stage<'_>, world: &World<'_>, project: &str) -> Result<(), String> {
+    stage
+        .until("the removed project", |app, _| {
+            matches!(app.archive_card(), Some(ArchiveCard::Done { .. }))
+                && app.projects.iter().all(|row| row.id != project)
+        })
+        .await?;
+    check(
+        !world.server.lists(project),
+        "the server must drop the project",
+    )
+}
+
+async fn removing_a_project_can_leave_its_work_going(
+    stage: &mut Stage<'_>,
+    world: &World<'_>,
+) -> Result<(), String> {
+    let project = world.server.project_of(&world.plain);
+    ask_to_remove(stage, world, &project, &[GUIDE]).await?;
+    stage.shows(&["보관한 대화의 작업"], &[])?;
+    stage.capture("17-project-with-work-of-an-archived-conversation")?;
+    choose(stage, UnfinishedWork::Keep)?;
+    removes(stage, world, &project).await?;
+    let kept = world.server.task(&world.plain, "guide")?;
+    check(
+        kept["status"] == "running",
+        &format!("keeping the work must leave it running: {kept}"),
+    )?;
+    stage.shows(
+        &["프로젝트를 목록에서 뺐어요.", "작업 1개는 멈추지 않았어요."],
+        &["work-archive-open"],
+    )?;
+    stage.capture("18-project-removed-and-work-kept")?;
+    world.provider.release("guide-once-more");
+    stage.press("work-archive-close", |app, cx| {
+        app.act_on_archive_card(ArchiveAction::Close, cx);
+    })
+}
+
+async fn removing_a_project_can_stop_all_its_work(
+    stage: &mut Stage<'_>,
+    world: &World<'_>,
+) -> Result<(), String> {
     stage.open(&world.late).await?;
     let refused = stage.send_draft("/swarm 가을 안내 준비").await?;
     check(refused.is_none(), &format!("the plan request: {refused:?}"))?;
@@ -1409,18 +1768,7 @@ async fn removing_a_project_stops_all_its_work(
         })
         .await;
     working.map_err(|err| world.explain(&err, &world.late))?;
-    let project = stage
-        .read(|app, _| app.active_project_id.clone())?
-        .ok_or("no open project")?;
     let server = &world.server;
-    let listed = || {
-        server
-            .ok("GET", "/api/projects", None)
-            .as_array()
-            .expect("the project list")
-            .iter()
-            .any(|row| row["id"] == project.as_str())
-    };
     let still_running = || {
         ["leaves", "map"].iter().all(|name| {
             server
@@ -1429,56 +1777,12 @@ async fn removing_a_project_stops_all_its_work(
         })
     };
     stage.until_real("running work", still_running).await?;
-
-    stage.update(|app, cx| app.open_project_delete_confirm(&project, cx))?;
-    stage.press("delete-confirm-submit", |app, cx| {
-        app.confirm_pending_delete(cx);
-    })?;
-    let asked = stage
-        .until("the question about the project's work", |app, _| {
-            matches!(
-                app.archive_card(),
-                Some(ArchiveCard::Ask(question))
-                    if question.step == ArchiveStep::Unfinished
-                        && question.tasks.len() == 4
-                        && question.tasks.iter().filter(|task| task.parent_archived).count() == 2
-            )
-        })
-        .await;
-    let seen = stage.read(|app, _| {
-        format!(
-            "{:?} {:?} {:?}",
-            app.archive_card(),
-            app.action_notice,
-            app.server_error
-        )
-    })?;
-    asked.map_err(|err| format!("{err}: {seen}"))?;
-    check(
-        listed() && still_running(),
-        "asking must neither remove the project nor stop its work",
-    )?;
-    stage.shows(
-        &[
-            "이 프로젝트에 끝나지 않은 작업이 4개 있어요",
-            "모두 멈추고 프로젝트 제거하기",
-            "보관한 대화의 작업",
-            GUIDE,
-            LEAVES,
-        ],
-        &["work-archive-keep"],
-    )?;
-    stage.capture("14-project-unfinished")?;
-    stage.press("work-archive-stop", |app, cx| {
-        app.act_on_archive_card(ArchiveAction::Choose(UnfinishedWork::Stop), cx);
-    })?;
-    stage
-        .until("the removed project", |app, _| {
-            matches!(app.archive_card(), Some(ArchiveCard::Done { .. }))
-                && app.projects.iter().all(|row| row.id != project)
-        })
-        .await?;
-    check(!listed(), "the server must drop the project")?;
+    let project = server.project_of(&world.late);
+    ask_to_remove(stage, world, &project, &[LEAVES, MAP]).await?;
+    check(still_running(), "asking must not stop the work")?;
+    stage.capture("19-project-with-unfinished-work")?;
+    choose(stage, UnfinishedWork::Stop)?;
+    removes(stage, world, &project).await?;
     for name in ["leaves", "map"] {
         let stopped = server.task(&world.late, name)?;
         check(
@@ -1487,10 +1791,35 @@ async fn removing_a_project_stops_all_its_work(
         )?;
     }
     stage.shows(
-        &["프로젝트를 목록에서 뺐어요.", "작업 4개를 모두 멈췄어요."],
+        &["프로젝트를 목록에서 뺐어요.", "작업 2개를 모두 멈췄어요."],
         &["work-archive-open"],
     )?;
-    stage.capture("15-project-removed")
+    stage.capture("20-project-removed-and-work-stopped")
+}
+
+async fn an_archived_conversation_still_shows_its_work(
+    stage: &mut Stage<'_>,
+    world: &World<'_>,
+) -> Result<(), String> {
+    let post = world.server.task(&world.pm, "post")?;
+    stage.open(&world.pm).await?;
+    stage
+        .until("the work of the archived conversation", |app, cx| {
+            let pane = app.thread_pane.read(cx);
+            pane.displayed_session_id.as_deref() == Some(world.pm.as_str())
+                && pane.is_session_archived()
+                && app.right_panel_visible(cx)
+                && app.work_board().is_some_and(|board| {
+                    board.session_id == world.pm
+                        && board
+                            .tasks
+                            .iter()
+                            .any(|task| post["id"] == task.id.as_str())
+                })
+        })
+        .await?;
+    stage.shows(&[POST], &["thread-send-btn", "todo-add"])?;
+    stage.capture("16-archived-conversation-keeps-its-work")
 }
 
 async fn narrow_window_folds_the_panel(stage: &mut Stage<'_>) -> Result<(), String> {
@@ -1542,6 +1871,10 @@ async fn run_journey(
     nothing_shows_while_the_server_flag_is_off(stage, world).await?;
     println!("work_panel_journey: flag off PASSED");
     the_flag_turns_the_feature_on(stage, world, backend).await?;
+    other_conversations_keep_the_provider_command(stage, world).await?;
+    println!("work_panel_journey: provider command outside the PM conversation PASSED");
+    todos::todos_live_in_the_panel(stage, world).await?;
+    println!("work_panel_journey: todos in the panel PASSED");
     a_plan_is_asked_and_approved(stage, world).await?;
     println!("work_panel_journey: plan and approve PASSED");
     a_result_is_chosen(stage, world).await?;
@@ -1556,11 +1889,17 @@ async fn run_journey(
     println!("work_panel_journey: finished work PASSED");
     narrow_window_folds_the_panel(stage).await?;
     println!("work_panel_journey: narrow window PASSED");
+    a_conversation_without_work_is_archived_at_once(stage, world).await?;
+    println!("work_panel_journey: archive without work PASSED");
     kept_work_still_asks_after_its_conversation_is_archived(stage, world).await?;
     println!("work_panel_journey: archive and keep the work PASSED");
     archiving_a_conversation_can_stop_its_work(stage, world).await?;
     println!("work_panel_journey: archive and stop the work PASSED");
-    removing_a_project_stops_all_its_work(stage, world).await?;
+    work_of_an_archived_conversation_can_be_controlled(stage, world).await?;
+    println!("work_panel_journey: control the work of an archived conversation PASSED");
+    removing_a_project_can_leave_its_work_going(stage, world).await?;
+    println!("work_panel_journey: remove a project and keep its work PASSED");
+    removing_a_project_can_stop_all_its_work(stage, world).await?;
     println!("work_panel_journey: remove a project and stop its work PASSED");
     Ok(())
 }
@@ -1582,7 +1921,11 @@ pub fn run() {
     seed_settings(&journey.root.join("data"), &journey.root.join("bin/claude"));
     let base_url = start_isolated_server(&journey, HOST_TOKEN, true);
     let World {
-        pm, plain, late, ..
+        pm,
+        plain,
+        late,
+        helper,
+        ..
     } = create_world(&base_url, &provider);
 
     let runtime = Arc::new(
@@ -1659,6 +2002,7 @@ pub fn run() {
                     pm,
                     plain,
                     late,
+                    helper,
                 };
                 let outcome = run_journey(&mut stage, &backend, &world).await;
                 journey_in_app.cleanup();

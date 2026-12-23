@@ -4,9 +4,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use desk_protocol::inbox::InboxItem;
 use desk_protocol::state::DeskState;
-use desk_protocol::types::{CapabilityState, CapabilityUnavailableReason, Snapshot};
+use desk_protocol::types::Snapshot;
 use gpui::{
-    App, Context, Div, FocusHandle, InteractiveElement, MouseButton, ParentElement, Stateful,
+    App, Context, Div, FocusHandle, InteractiveElement, ParentElement, Stateful,
     StatefulInteractiveElement, Styled, Window, div, px, rgba,
 };
 
@@ -16,18 +16,11 @@ use crate::inbox_pane::WorkRequestPlace;
 use crate::selectable_text::SharedChatTextSelection;
 use crate::swarm_batches::SwarmBatchPresentation;
 use crate::theme::{ThemePalette, radius, space, work_panel_layout};
-use crate::thread_pane::slash_commands::{
-    SPLIT_NOT_SUPPORTED_KO, SPLIT_PM_ONLY_KO, SPLIT_TURNED_OFF_KO,
-};
-use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
-use crate::todo_list::TodoList;
-use crate::ui_components::render_modal_scrim;
-use crate::work_archive::{
-    ArchiveAction, ArchiveCard, ArchiveFlow, ArchiveHandler, ArchiveTarget, render_archive_card,
-};
+use crate::todo_host::TodoHost;
+use crate::todo_section::TodoView;
+use crate::work_archive::ArchiveFlow;
 use crate::work_board::{
-    PM_WORK_TASKS_CAPABILITY, WorkBoardRequest, WorkBoardState, WorkTask, board_owner, epoch_ms,
-    pm_work_tasks_available,
+    PM_ROLE, WorkBoardRequest, WorkBoardState, board_owner, epoch_ms, pm_work_tasks_available,
 };
 use crate::work_panel::{
     WorkAction, WorkHeaderActions, WorkPanelEvent, WorkPanelView, render_brief_bar,
@@ -35,7 +28,7 @@ use crate::work_panel::{
 };
 use crate::work_request::{WorkRequestLoad, WorkRequestState, is_work_request_id};
 use crate::work_request_card::{WorkRequestAction, WorkRequestHandler, WorkRequestView};
-use crate::{CenterMode, DeleteConfirmBackendAction, DeskApp};
+use crate::{CenterMode, DeskApp};
 
 #[derive(Default)]
 pub(crate) struct WorkHost {
@@ -47,19 +40,15 @@ pub(crate) struct WorkHost {
     resume_error: Option<(String, String)>,
     narrow: bool,
     folded_list_open: bool,
+    todo_opened_for: Option<String>,
     folded_list_height: f32,
     requests: WorkRequestState,
     requests_height: f32,
     request_focus: HashMap<String, (FocusHandle, FocusHandle)>,
     request_selection: SharedChatTextSelection,
-    archive: ArchiveFlow,
-}
-
-fn latest_todo(items: &[ThreadItemView]) -> Option<Arc<TodoList>> {
-    items.iter().rev().find_map(|item| match &item.role_kind {
-        ThreadRoleKind::TodoList(list) => Some(Arc::clone(list)),
-        _ => None,
-    })
+    pub(crate) todo: TodoHost,
+    pub(crate) archive: ArchiveFlow,
+    pub(crate) conversations: Vec<(String, String)>,
 }
 
 pub(crate) fn work_request_places(state: &DeskState) -> HashMap<String, WorkRequestPlace> {
@@ -89,7 +78,7 @@ pub(crate) fn work_request_places(state: &DeskState) -> HashMap<String, WorkRequ
         .collect()
 }
 
-fn epoch_ms_now() -> i64 {
+pub(crate) fn epoch_ms_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as i64)
@@ -110,37 +99,51 @@ impl DeskApp {
         pm_work_tasks_available(self.capabilities.as_ref())
     }
 
-    fn split_disabled_reason(&self) -> Option<&'static str> {
-        let state = self
-            .capabilities
-            .as_ref()
-            .and_then(|caps| caps.items.get(PM_WORK_TASKS_CAPABILITY));
-        let in_other_session = self
-            .active_session_id
-            .as_ref()
-            .is_some_and(|session| self.work.owners.get(session) != Some(session));
-        match state {
-            Some(CapabilityState::Available) if in_other_session => Some(SPLIT_PM_ONLY_KO),
-            Some(CapabilityState::Available) => None,
-            Some(CapabilityState::Unavailable {
-                reason: CapabilityUnavailableReason::Disabled,
-            }) => Some(SPLIT_TURNED_OFF_KO),
-            _ => Some(SPLIT_NOT_SUPPORTED_KO),
+    fn in_pm_conversation(&self) -> bool {
+        let Some(session) = self.active_session_id.as_ref() else {
+            return self.unsent_conversation_project().is_some();
+        };
+        match self.work.owners.get(session) {
+            Some(owner) => owner == session,
+            None => self
+                .sessions_meta
+                .get(session)
+                .is_some_and(|meta| meta.role == PM_ROLE),
         }
     }
 
+    pub(crate) fn sync_split_command(&mut self, cx: &mut Context<Self>) {
+        let offered = self.work_tasks_enabled() && self.in_pm_conversation();
+        self.thread_pane
+            .update(cx, |pane, cx| pane.set_split_offered(offered, cx));
+    }
+
     pub(crate) fn index_work_sessions(&mut self, snapshot: &Snapshot) {
-        let sessions = || {
-            snapshot
-                .sessions
-                .iter()
-                .filter(|session| session.archived_at.is_none())
-        };
-        self.work.owners = sessions()
-            .filter_map(|session| Some((session.id.clone(), board_owner(session)?)))
+        self.work.todo.index_sessions(snapshot);
+        let viewed = self
+            .active_session_id
+            .as_ref()
+            .and_then(|session| self.work.owners.remove_entry(session));
+        self.work.owners = viewed
+            .into_iter()
+            .chain(
+                snapshot
+                    .sessions
+                    .iter()
+                    .filter_map(|session| Some((session.id.clone(), board_owner(session)?))),
+            )
             .collect();
-        self.work.worktree_branches = sessions()
-            .filter(|session| session.worktree_path.is_some())
+        self.work.conversations = snapshot
+            .sessions
+            .iter()
+            .filter(|session| session.archived_at.is_none())
+            .filter(|session| board_owner(session).as_ref() == Some(&session.id))
+            .filter_map(|session| Some((session.project_id.clone()?, session.id.clone())))
+            .collect();
+        self.work.worktree_branches = snapshot
+            .sessions
+            .iter()
+            .filter(|session| session.archived_at.is_none() && session.worktree_path.is_some())
             .filter_map(|session| Some((session.id.clone(), session.branch.clone()?)))
             .collect();
         self.work.run_prs = snapshot
@@ -150,6 +153,18 @@ impl DeskApp {
             .flat_map(|project| project.pr_rows())
             .filter_map(|row| Some((row.run?, i64::try_from(row.number?).ok()?)))
             .collect();
+    }
+
+    pub(crate) fn note_work_owner(
+        &mut self,
+        session: &str,
+        owner: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(owner) = owner {
+            self.work.owners.insert(session.to_string(), owner);
+        }
+        self.sync_work_board(cx);
     }
 
     pub(crate) fn sync_work_board(&mut self, cx: &mut Context<Self>) {
@@ -380,101 +395,6 @@ impl DeskApp {
         cx.notify();
     }
 
-    pub(crate) fn archive_card_open(&self) -> bool {
-        self.work.archive.card().is_some()
-    }
-
-    #[cfg(feature = "test-support")]
-    pub(crate) fn archive_card(&self) -> Option<&ArchiveCard> {
-        self.work.archive.card()
-    }
-
-    pub(crate) fn close_archive_card(&mut self, cx: &mut Context<Self>) {
-        self.work.archive.close();
-        self.schedule_workspace_focus();
-        cx.notify();
-    }
-
-    pub(crate) fn finish_archive_choice(&mut self, id: &str) {
-        if self.work.archive.archived(id) {
-            self.pending_delete_confirm_focus = true;
-        }
-    }
-
-    pub(crate) fn refuse_archive_choice(&mut self, id: &str) {
-        self.work.archive.refused(id);
-    }
-
-    pub(crate) fn ask_about_unfinished_work(
-        &mut self,
-        target: ArchiveTarget,
-        tasks: Vec<WorkTask>,
-    ) {
-        self.work.archive.ask(target, tasks);
-        self.pending_delete_confirm_focus = true;
-    }
-
-    pub(crate) fn act_on_archive_card(&mut self, action: ArchiveAction, cx: &mut Context<Self>) {
-        match action {
-            ArchiveAction::Choose(choice) => {
-                let action = match self.work.archive.choose(choice) {
-                    Some(ArchiveTarget::Conversation {
-                        project_id,
-                        session_id,
-                    }) => DeleteConfirmBackendAction::ArchiveSession {
-                        project_id,
-                        session_id,
-                        unfinished: Some(choice),
-                    },
-                    Some(ArchiveTarget::Project {
-                        project_id,
-                        is_af_managed,
-                    }) => DeleteConfirmBackendAction::RemoveProject {
-                        project_id,
-                        is_af_managed,
-                        stop_work: true,
-                    },
-                    None => return,
-                };
-                self.run_delete_action(action, cx);
-            }
-            ArchiveAction::Close => self.close_archive_card(cx),
-            ArchiveAction::OpenArchive => {
-                if let Some(ArchiveCard::Done {
-                    archive_of: Some(project_id),
-                    ..
-                }) = self.work.archive.close()
-                {
-                    self.open_archive_of(project_id, cx);
-                }
-                cx.notify();
-            }
-        }
-    }
-
-    pub(crate) fn render_archive_modal(
-        &self,
-        palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let card = self.work.archive.card()?;
-        let app = cx.entity();
-        let on_action: ArchiveHandler = Arc::new(move |action, cx| {
-            app.update(cx, |this, cx| this.act_on_archive_card(action, cx));
-        });
-        Some(render_modal_scrim(
-            palette,
-            render_archive_card(
-                card,
-                epoch_ms_now(),
-                &self.delete_confirm_focus_handle,
-                palette,
-                &on_action,
-            )
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-        ))
-    }
-
     fn has_started_work(&self) -> bool {
         self.work
             .board
@@ -530,11 +450,17 @@ impl DeskApp {
     }
 
     pub(crate) fn push_work_view(&mut self, cx: &mut Context<Self>) {
-        let view = self.work_tasks_enabled().then(|| WorkPanelView {
+        let available = self.work_tasks_enabled();
+        let todo = if available {
+            self.todo_view(cx)
+        } else {
+            TodoView::default()
+        };
+        let view = available.then(|| WorkPanelView {
             board: self.work.board.board().cloned(),
             viewing: self.active_session_id.clone().unwrap_or_default(),
             unread: self.work.board.unread(),
-            todo: latest_todo(&self.thread_pane.read(cx).items),
+            todo,
             error: self.work.board.error().map(str::to_string),
             now_ms: epoch_ms_now(),
             registry: Arc::new(self.provider_registry.clone()),
@@ -546,11 +472,11 @@ impl DeskApp {
                 .as_ref()
                 .is_some_and(|board| board.task_for_session(&view.viewing).is_some())
         });
-        let split_disabled_reason = self.split_disabled_reason();
         self.thread_pane.update(cx, |pane, cx| {
             pane.set_in_work_session(in_work_session, cx);
-            pane.set_split_disabled_reason(split_disabled_reason, cx);
+            pane.set_todo_list_opens(available, cx);
         });
+        self.sync_split_command(cx);
         self.diff_pane
             .update(cx, |pane, cx| pane.set_work_view(view, cx));
     }
@@ -588,16 +514,22 @@ impl DeskApp {
     }
 
     pub(crate) fn folded_work_list_visible(&self, cx: &App) -> bool {
-        self.work.folded_list_open && self.work_panel_folded(cx) && self.shows_work_cards()
+        self.work_panel_folded(cx)
+            && if self.shows_work_cards() {
+                self.work.folded_list_open
+            } else {
+                self.center_mode == CenterMode::Project
+                    && self.active_session_id.is_some()
+                    && self.work.todo_opened_for == self.active_session_id
+            }
     }
 
     pub(crate) fn toggle_folded_work_list(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.work_panel_folded(cx) {
             return false;
         }
-        if self.shows_work_cards() {
-            self.work.folded_list_open = !self.work.folded_list_open;
-            cx.notify();
+        if self.shows_work_cards() || self.folded_work_list_visible(cx) {
+            self.open_folded_work_list(cx);
             return true;
         }
         self.unfold_to_changes(cx);
@@ -638,8 +570,19 @@ impl DeskApp {
         let close = self.folded_work_list_visible(cx);
         self.diff_pane
             .update(cx, |pane, cx| pane.set_tab(InspectorTab::Work, cx));
-        self.work.folded_list_open = !close;
+        if self.shows_work_cards() {
+            self.work.folded_list_open = !close;
+        } else {
+            self.work.todo_opened_for = self.active_session_id.clone().filter(|_| !close);
+        }
         cx.notify();
+    }
+
+    pub(crate) fn open_todo_list(&mut self, cx: &mut Context<Self>) {
+        let panel = self.diff_pane.read(cx).work_panel.clone();
+        let todo = panel.read(cx).todo.clone();
+        todo.update(cx, |todo, cx| todo.unfold(cx));
+        self.open_work_panel(cx);
     }
 
     pub(crate) fn open_work_panel(&mut self, cx: &mut Context<Self>) {
@@ -669,18 +612,17 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        if !self.shows_work_cards() {
+        let list_open = self.folded_work_list_visible(cx);
+        let divided = self.shows_work_cards();
+        if !divided && !list_open {
             return None;
         }
-        let board = self.work.board.board()?;
-        let viewing = self.active_session_id.as_deref()?;
         let app = cx.entity();
         let frame = div()
             .w_full()
             .flex_shrink_0()
             .px(px(space::S4U))
             .pt(px(space::S3U));
-        let list_open = self.folded_work_list_visible(cx);
         let folded_list = list_open.then(|| {
             div()
                 .w_full()
@@ -694,6 +636,11 @@ impl DeskApp {
                 .border_color(rgba(palette.line))
                 .child(self.diff_pane.read(cx).work_panel.clone())
         });
+        if !divided {
+            return Some(frame.children(folded_list));
+        }
+        let board = self.work.board.board()?;
+        let viewing = self.active_session_id.as_deref()?;
         let in_pm_conversation = viewing == board.session_id;
         let requests = (!list_open)
             .then(|| self.render_work_requests(viewing, in_pm_conversation, palette, cx))

@@ -135,6 +135,7 @@ case "${1:-}" in
   host) printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d' ;;
   state-root) exit 1 ;;
   start)
+    if [ -f "__ROOT__/no-answer" ]; then exit 0; fi
     n=$(grep -c '^start ' "__ROOT__/af.log")
     printf '{"run":"run-%s","branch":"af/run-%s","worktree":"__ROOT__/wt"}\n' "$n" "$n"
     ;;
@@ -402,6 +403,34 @@ impl Fx {
             "{path}: {value}"
         );
         value
+    }
+
+    async fn hides(
+        &self,
+        token: &str,
+        method: Method,
+        path: &str,
+        session_id: &str,
+        body: Option<Value>,
+    ) {
+        let missing = "00000000-0000-4000-8000-000000000000";
+        let (status, denied) = self
+            .call_as(token, method.clone(), path, body.clone())
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {denied}");
+        assert_eq!(
+            denied["error"]["code"], "session_not_found",
+            "{path}: {denied}"
+        );
+        let (status, absent) = self
+            .call_as(token, method, &path.replace(session_id, missing), body)
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {absent}");
+        assert_eq!(
+            denied.to_string().replace(session_id, missing),
+            absent.to_string(),
+            "{path}"
+        );
     }
 
     async fn turn_on(&self) {
@@ -1234,6 +1263,51 @@ async fn the_flag_off_keeps_the_plan_tool_and_reads_as_before() {
     assert_eq!(fx.af_calls("start").len(), 2, "{approved}");
 }
 
+#[tokio::test]
+async fn with_the_flag_off_every_message_reaches_the_provider_as_typed() {
+    let fx = Fx::start("typed").await;
+    let desk = fx.project("alpha").await;
+    let typed = [
+        "/swarm 로그인 화면과 결제 화면을 나눠서 해 줘",
+        "/swarm",
+        "/review src/a.rs",
+        "작업을 셋으로 나눠서 동시에 해 줘",
+    ];
+    for (sent, text) in typed.iter().enumerate() {
+        fx.say(&desk.pm, text).await;
+        let turns = tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let turns = fx.turns();
+                if turns.len() > sent && turns[sent]["finished"] == true {
+                    return turns;
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{text} never reached the provider"));
+        assert_eq!(turns.len(), sent + 1, "{text}");
+        let prompt = turns[sent]["prompt"].as_str().expect("prompt");
+        let said = prompt
+            .rsplit_once("\n[User Message]\n")
+            .map_or(prompt, |(_, said)| said);
+        assert_eq!(said.trim_end(), *text, "{prompt}");
+    }
+    let plans = fx
+        .ok(
+            Method::GET,
+            &format!("/api/projects/{}/swarm/batches", desk.project_id),
+            None,
+        )
+        .await;
+    assert_eq!(
+        plans["batches"].as_array().map(Vec::len),
+        Some(0),
+        "{plans}"
+    );
+    assert!(fx.af_calls("start").is_empty());
+}
+
 fn seven_drafts() -> Value {
     Value::Array(
         (1..=7)
@@ -1416,23 +1490,39 @@ async fn stop_archive_other_projects_and_agents_are_all_refused() {
 
     let phone = fx.phone("mobile:standard", &other.project_id).await;
     let reader = fx.phone("mobile:readonly", &desk.project_id).await;
-    let (status, denied) = fx
-        .call_as(&phone, Method::GET, &desk.tasks_path(), None)
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    for (method, path) in [
+        (Method::GET, desk.tasks_path()),
+        (
+            Method::GET,
+            format!("{}/{}", desk.tasks_path(), two["id"].as_str().unwrap()),
+        ),
+        (Method::POST, desk.action(&two, "pause")),
+        (Method::POST, desk.action(&two, "resume")),
+    ] {
+        fx.hides(&phone, method, &path, &desk.pm, None).await;
+    }
     let respond = format!(
         "/api/sessions/{}/respond",
         one["sessionId"].as_str().unwrap()
     );
     let allow = json!({ "requestId": one["request"]["id"], "response": { "kind": "approval", "decision": "allow_once" } });
-    for token in [&phone, &reader] {
-        let (status, denied) = fx
-            .call_as(token, Method::POST, &respond, Some(allow.clone()))
-            .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
-        let (status, denied) = fx
-            .call_as(token, Method::POST, &desk.action(&two, "pause"), None)
-            .await;
+    let (status, denied) = fx
+        .call_as(&phone, Method::POST, &respond, Some(allow.clone()))
+        .await;
+    let code = denied["error"]["code"].as_str();
+    assert!(
+        [
+            (StatusCode::FORBIDDEN, Some("project_forbidden")),
+            (StatusCode::NOT_FOUND, Some("session_not_found")),
+        ]
+        .contains(&(status, code)),
+        "{status} {denied}"
+    );
+    for (path, body) in [
+        (&respond, Some(allow.clone())),
+        (&desk.action(&two, "pause"), None),
+    ] {
+        let (status, denied) = fx.call_as(&reader, Method::POST, path, body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
     }
     let inbox_id = one["request"]["id"].as_str().unwrap();
@@ -1446,20 +1536,6 @@ async fn stop_archive_other_projects_and_agents_are_all_refused() {
     assert!(status.is_client_error(), "{status} {kept}");
 
     let archive = format!("/api/sessions/{}/archive", desk.pm);
-    let blocked = fx
-        .refused(
-            Method::POST,
-            &archive,
-            None,
-            (StatusCode::CONFLICT, "work_tasks_active"),
-        )
-        .await;
-    assert_eq!(
-        blocked["tasks"].as_array().map(Vec::len),
-        Some(3),
-        "{blocked}"
-    );
-
     fx.ok(
         Method::POST,
         "/api/bots/estop",
@@ -1575,11 +1651,13 @@ async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
         );
     }
     let stranger = fx.phone("mobile:standard", &other.project_id).await;
-    for (token, decision) in [
-        (&phone, "approve"),
-        (&phone, "reject"),
-        (&stranger, "approve"),
-        (&stranger, "reject"),
+    let owner_only = (StatusCode::FORBIDDEN, Some("owner_required"));
+    let unseen = (StatusCode::NOT_FOUND, Some("project_not_found"));
+    for (token, decision, answers) in [
+        (&phone, "approve", &[owner_only][..]),
+        (&phone, "reject", &[owner_only]),
+        (&stranger, "approve", &[owner_only, unseen]),
+        (&stranger, "reject", &[owner_only, unseen]),
     ] {
         let (status, denied) = fx
             .call_as(
@@ -1589,10 +1667,9 @@ async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
                 Some(json!({ "planSha": plan["data"]["plan_sha"] })),
             )
             .await;
-        assert_eq!(
-            (status, denied["error"]["code"].as_str()),
-            (StatusCode::FORBIDDEN, Some("owner_required")),
-            "{decision}: {denied}"
+        assert!(
+            answers.contains(&(status, denied["error"]["code"].as_str())),
+            "{decision}: {status} {denied}"
         );
     }
     let kept = fx.ok(Method::GET, &batches, None).await;
@@ -1605,14 +1682,12 @@ async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
         .call_as(&stranger, Method::GET, &conversation, None)
         .await;
     assert!(hidden.get("workTasks").is_none(), "{hidden}");
-    let (status, denied) = fx
-        .call_as(&stranger, Method::GET, &desk.tasks_path(), None)
+    fx.hides(&stranger, Method::GET, &desk.tasks_path(), &desk.pm, None)
         .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
 }
 
 #[tokio::test]
-async fn a_fresh_conversation_and_other_phones_cannot_drop_unfinished_tasks() {
+async fn a_fresh_conversation_goes_on_and_stops_tasks_only_when_asked() {
     let fx = Fx::start("fresh").await;
     fx.turn_on().await;
     let desk = fx.project("alpha").await;
@@ -1637,27 +1712,32 @@ async fn a_fresh_conversation_and_other_phones_cannot_drop_unfinished_tasks() {
         desk.project_id
     );
     let stranger = fx.phone("mobile:standard", &other.project_id).await;
-    for path in [&archive, &fresh] {
-        for choice in [json!({}), json!({ "workTasks": "stop" })] {
-            let (status, denied) = fx
-                .call_as(&stranger, Method::POST, path, Some(choice.clone()))
-                .await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{path} {choice}: {denied}");
-            assert!(denied.get("tasks").is_none(), "{path} {choice}: {denied}");
-        }
-        let blocked = fx
-            .refused(
-                Method::POST,
-                path,
-                None,
-                (StatusCode::CONFLICT, "work_tasks_active"),
-            )
+    let stop = json!({ "workTasks": "stop" });
+    fx.hides(
+        &stranger,
+        Method::POST,
+        &archive,
+        &desk.pm,
+        Some(stop.clone()),
+    )
+    .await;
+    for (path, code) in [
+        (&archive, "session_not_found"),
+        (&fresh, "project_not_found"),
+    ] {
+        let (status, denied) = fx
+            .call_as(&stranger, Method::POST, path, Some(stop.clone()))
             .await;
-        assert_eq!(
-            blocked["tasks"].as_array().map(Vec::len),
-            Some(2),
-            "{path}: {blocked}"
-        );
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {denied}");
+        assert_eq!(denied["error"]["code"], code, "{path}: {denied}");
+        assert!(denied.get("openCount").is_none(), "{path}: {denied}");
+        fx.refused(
+            Method::POST,
+            path,
+            Some(json!({ "workTasks": "keep" })),
+            (StatusCode::BAD_REQUEST, "invalid_work_tasks"),
+        )
+        .await;
     }
     let kept = fx
         .until_status(
@@ -1674,11 +1754,20 @@ async fn a_fresh_conversation_and_other_phones_cannot_drop_unfinished_tasks() {
         .await;
     assert!(own["session"]["archivedAt"].is_null(), "{own}");
 
-    let started = fx
-        .ok(Method::POST, &fresh, Some(json!({ "workTasks": "stop" })))
-        .await;
+    let started = fx.ok(Method::POST, &fresh, None).await;
     assert_eq!(started["archivedSessionId"], desk.pm, "{started}");
     assert_ne!(started["session"]["id"], desk.pm, "{started}");
+    fx.until_status(
+        &desk,
+        &[
+            ("one", "running", None),
+            ("two", "waiting", Some("dependency")),
+        ],
+    )
+    .await;
+
+    fx.ok(Method::POST, &archive, Some(json!({ "workTasks": "stop" })))
+        .await;
     fx.until_status(
         &desk,
         &[
@@ -1805,7 +1894,7 @@ impl Fx {
 }
 
 #[tokio::test]
-async fn a_work_session_and_its_project_are_not_put_away_over_unfinished_tasks() {
+async fn putting_away_a_work_session_or_its_project_can_stop_its_tasks() {
     let fx = Fx::start("away").await;
     fx.turn_on().await;
     let desk = fx.project("alpha").await;
@@ -1819,52 +1908,41 @@ async fn a_work_session_and_its_project_are_not_put_away_over_unfinished_tasks()
     let archive = format!("{work}/archive");
     let removal = format!("/api/projects/{}", desk.project_id);
     let stranger = fx.phone("mobile:standard", &other.project_id).await;
+    let unseen = StatusCode::NOT_FOUND;
     let ways = [
-        (Method::POST, archive.as_str(), json!({}), 1),
-        (Method::DELETE, removal.as_str(), json!({}), 2),
         (
-            Method::POST,
-            "/api/af/project-remove",
-            json!({ "id": desk.project_id }),
-            2,
+            (Method::POST, archive.as_str(), json!({})),
+            (unseen, "session_not_found"),
+        ),
+        (
+            (Method::DELETE, removal.as_str(), json!({})),
+            (unseen, "project_not_found"),
+        ),
+        (
+            (
+                Method::POST,
+                "/api/af/project-remove",
+                json!({ "id": desk.project_id }),
+            ),
+            (StatusCode::FORBIDDEN, "project_forbidden"),
         ),
     ];
-    for (method, path, body, open) in &ways {
-        let with = |choice: Option<&str>| {
+    for ((method, path, body), (refused, code)) in &ways {
+        let with = |choice: &str| {
             let mut body = body.clone();
-            if let Some(choice) = choice {
-                body["workTasks"] = json!(choice);
-            }
+            body["workTasks"] = json!(choice);
             Some(body)
         };
-        for choice in [None, Some("stop")] {
-            let (status, denied) = fx
-                .call_as(&stranger, method.clone(), path, with(choice))
-                .await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {denied}");
-            assert!(denied.get("tasks").is_none(), "{path}: {denied}");
-        }
-        let blocked = fx
-            .refused(
-                method.clone(),
-                path,
-                with(None),
-                (StatusCode::CONFLICT, "work_tasks_active"),
-            )
+        let (status, denied) = fx
+            .call_as(&stranger, method.clone(), path, with("stop"))
             .await;
-        assert_eq!(
-            blocked["tasks"].as_array().map(Vec::len),
-            Some(*open),
-            "{path}: {blocked}"
-        );
-        for left in blocked["tasks"].as_array().unwrap() {
-            assert_eq!(left["parentSessionId"], json!(desk.pm), "{path}: {left}");
-            assert_eq!(left["parentArchived"], json!(false), "{path}: {left}");
-        }
+        assert_eq!(status, *refused, "{path}: {denied}");
+        assert_eq!(denied["error"]["code"], *code, "{path}: {denied}");
+        assert!(denied.get("openCount").is_none(), "{path}: {denied}");
         fx.refused(
             method.clone(),
             path,
-            with(Some("keep")),
+            with("keep"),
             (StatusCode::BAD_REQUEST, "invalid_work_tasks"),
         )
         .await;
@@ -1931,7 +2009,7 @@ async fn a_work_session_and_its_project_are_not_put_away_over_unfinished_tasks()
 }
 
 #[tokio::test]
-async fn requests_of_a_kept_conversation_stay_answerable() {
+async fn requests_of_an_archived_conversation_stay_answerable() {
     let fx = Fx::start("kept").await;
     fx.turn_on().await;
     let desk = fx.project("alpha").await;
@@ -1950,7 +2028,7 @@ async fn requests_of_a_kept_conversation_stay_answerable() {
     fx.ok(
         Method::POST,
         &format!("/api/sessions/{}/archive", desk.pm),
-        Some(json!({ "workTasks": "keep" })),
+        None,
     )
     .await;
 
@@ -1966,24 +2044,29 @@ async fn requests_of_a_kept_conversation_stay_answerable() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{answered}");
+    assert_eq!(answered["idempotentReplay"], false, "{answered}");
     fx.held("two").await;
-    fx.until_status(&desk, &[("one", "done", None), ("two", "running", None)])
+    let view = fx
+        .until_status(&desk, &[("one", "done", None), ("two", "running", None)])
         .await;
-
-    let removal = "/api/af/project-remove";
-    let blocked = fx
-        .refused(
-            Method::POST,
-            removal,
-            Some(json!({ "id": desk.project_id })),
-            (StatusCode::CONFLICT, "work_tasks_active"),
+    let (status, replayed) = fx
+        .answer(
+            &one,
+            json!({ "kind": "approval", "decision": "allow_once" }),
         )
         .await;
-    assert_eq!(blocked["tasks"][0]["ref"], "two", "{blocked}");
-    assert_eq!(blocked["tasks"][0]["parentSessionId"], json!(desk.pm));
-    assert_eq!(blocked["tasks"][0]["parentArchived"], json!(true));
-    assert!(fx.af_calls("project").is_empty());
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed["idempotentReplay"], true, "{replayed}");
+    assert_eq!(replayed["seq"], answered["seq"], "{replayed}");
+    let (status, late) = fx
+        .answer(&one, json!({ "kind": "approval", "decision": "deny" }))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{late}");
+    assert_eq!(late["error"]["code"], "request_already_settled", "{late}");
+    assert_eq!(fx.tasks(&desk).await["revision"], view["revision"]);
 
+    let removal = "/api/af/project-remove";
+    assert!(fx.af_calls("project").is_empty());
     let removed = fx
         .ok(
             Method::POST,
@@ -2010,6 +2093,62 @@ async fn requests_of_a_kept_conversation_stay_answerable() {
         (StatusCode::CONFLICT, "project_archived"),
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_removed_project_starts_nothing_new_and_goes_on_after_it_returns() {
+    let fx = Fx::start("removed").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.rule(
+        "# one",
+        json!([
+            { "hold": "one" },
+            work_tool("submit_result", json!({ "title": "보세요", "content": "첫 결과" })),
+        ]),
+    );
+    fx.rule("# two", json!([{ "hold": "two" }]));
+    fx.run_plan(&desk, one_then_two()).await;
+    fx.held("one").await;
+    let removal = format!("/api/projects/{}", desk.project_id);
+    fx.ok(Method::DELETE, &removal, None).await;
+
+    fx.release("one");
+    let view = fx
+        .until_status(
+            &desk,
+            &[
+                ("one", "needs_review", Some("result")),
+                ("two", "waiting", Some("dependency")),
+            ],
+        )
+        .await;
+    let one = task(&view, "one");
+    let row = fx
+        .inbox(one["request"]["id"].as_str().unwrap())
+        .await
+        .expect("the request stays");
+    assert_eq!(row["status"], "open", "{row}");
+    let (status, answered) = fx
+        .answer(
+            &one,
+            json!({ "kind": "approval", "decision": "allow_once" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let still = fx.tasks(&desk).await;
+    assert_eq!(task(&still, "one")["status"], "done", "{still:#}");
+    assert_eq!(task(&still, "two")["status"], "waiting", "{still:#}");
+    assert!(task(&still, "two")["sessionId"].is_null(), "{still:#}");
+
+    fx.ok(
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "alpha", "path": desk.dir.display().to_string() })),
+    )
+    .await;
+    fx.held("two").await;
 }
 
 #[tokio::test]
@@ -2084,4 +2223,108 @@ async fn a_run_that_just_finished_is_not_paused_from_an_old_board() {
     )
     .await;
     assert!(fx.af_calls("pause").is_empty());
+}
+
+fn a_run_and_a_draft() -> Value {
+    json!([
+        slice(
+            "app",
+            "claude",
+            json!({
+                "completion": "checks",
+                "ownedPaths": ["src/a.rs"],
+                "acceptanceCommand": "cargo test"
+            })
+        ),
+        slice("copy", "codex", json!({ "completion": "human_approval" })),
+    ])
+}
+
+#[tokio::test]
+async fn blocked_cancelled_and_refused_runs_are_not_shown_as_running() {
+    let fx = Fx::start("blocked").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.rule("# copy", json!([{ "hold": "copy" }]));
+    fx.run_plan(&desk, a_run_and_a_draft()).await;
+    fx.held("copy").await;
+    let started = fx.until_status(&desk, &[("app", "running", None)]).await;
+    let app = task(&started, "app");
+    let id = app["id"].as_str().unwrap();
+
+    fx.board(&desk, id, "run-1", json!({ "card_state": "BLOCKED" }));
+    let view = fx
+        .until_status(&desk, &[("app", "needs_review", Some("run_blocked"))])
+        .await;
+    let blocked = task(&view, "app");
+    assert_eq!(blocked["canPause"], false, "{blocked}");
+    assert_eq!(blocked["canResume"], false, "{blocked}");
+
+    fx.board(&desk, id, "run-1", json!({ "card_state": "CANCELLED" }));
+    fx.until_status(&desk, &[("app", "failed", Some("cancelled"))])
+        .await;
+}
+
+#[tokio::test]
+async fn a_start_the_core_refused_later_is_shown_as_a_failed_start() {
+    let fx = Fx::start("late-refusal").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fs::write(fx.root.join("no-answer"), "1").unwrap();
+    fx.rule("# copy", json!([{ "hold": "copy" }]));
+    fx.run_plan(&desk, a_run_and_a_draft()).await;
+    fx.held("copy").await;
+    let view = fx
+        .until_status(&desk, &[("app", "needs_review", Some("start_unknown"))])
+        .await;
+    let app = task(&view, "app");
+    let origin = format!("card:{}", app["id"].as_str().unwrap());
+    let mut board = json!([{
+        "id": desk.project_id,
+        "path": desk.dir.display().to_string(),
+        "runs": [],
+        "cards": [{ "key": origin, "origin": origin, "card_state": "CANCELLED", "run": null }],
+        "requests": [{ "origin": origin, "state": "cancelled", "run": null }],
+    }]);
+    fx.write_board(board.clone());
+    fx.until_status(&desk, &[("app", "failed", Some("cancelled"))])
+        .await;
+    board[0]["requests"][0]["refused"] = json!("capacity_exceeded");
+    fx.write_board(board);
+    fx.until_status(&desk, &[("app", "failed", Some("start_failed"))])
+        .await;
+}
+
+#[tokio::test]
+async fn a_run_of_a_removed_project_is_refused_before_the_core_resumes_it() {
+    let fx = Fx::start("removed").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.rule("# copy", json!([{ "hold": "copy" }]));
+    fx.run_plan(&desk, a_run_and_a_draft()).await;
+    fx.held("copy").await;
+    let started = fx.until_status(&desk, &[("app", "running", None)]).await;
+    let app = task(&started, "app");
+    let id = app["id"].as_str().unwrap();
+    fx.board(&desk, id, "run-1", json!({ "card_state": "WORKING" }));
+    fx.until(&desk, "the run on the board", |view| {
+        task(view, "app")["runId"] == "run-1"
+    })
+    .await;
+
+    fx.ok(
+        Method::DELETE,
+        &format!("/api/projects/{}", desk.project_id),
+        Some(json!({ "workTasks": "stop" })),
+    )
+    .await;
+    assert_eq!(fx.af_calls("pause").len(), 1);
+    fx.refused(
+        Method::POST,
+        &desk.action(&app, "resume"),
+        None,
+        (StatusCode::CONFLICT, "project_archived"),
+    )
+    .await;
+    assert!(fx.af_calls("resume").is_empty());
 }

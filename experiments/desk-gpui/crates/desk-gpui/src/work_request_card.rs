@@ -54,7 +54,6 @@ pub fn work_request_action_id(action: &str, request_id: &str) -> ElementId {
 fn body_text(palette: &ThemePalette) -> Div {
     div()
         .w_full()
-        .min_w_0()
         .text_size(px(type_scale::BODY))
         .line_height(px(type_scale::LH_BODY))
         .text_color(rgb(palette.fg))
@@ -108,7 +107,6 @@ fn drawn_picture(
 fn preview_frame(palette: &ThemePalette) -> Div {
     div()
         .w_full()
-        .min_w_0()
         .rounded(px(radius::LG))
         .bg(rgb(palette.sunk))
         .border(px(border::HAIRLINE))
@@ -292,7 +290,7 @@ impl WorkRequestView {
                         .w(px(work_panel_layout::SEND_LABEL_WIDTH))
                         .child(label),
                 )
-                .child(body_text(palette).flex_1().child(value))
+                .child(body_text(palette).flex_1().min_w_0().child(value))
         };
         preview_frame(palette)
             .p(px(space::S3U))
@@ -406,6 +404,7 @@ impl WorkRequestView {
                     "무엇을 고치면 될지 적어 주세요"
                 }
                 .to_string(),
+                single_line: false,
                 palette,
                 on_change: Arc::new(move |typed, cx| {
                     on_type(&type_id, WorkRequestAction::Type(typed), cx);

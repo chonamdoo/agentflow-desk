@@ -336,6 +336,21 @@ fn find_board_evidence_for_slice<'a>(
     SliceBoardMatch::ConfirmedAbsent
 }
 
+fn start_was_refused(board: &BoardSnapshot, project_id: &str, slice: &PmSwarmSlice) -> bool {
+    let request_id = af_request_id_for_slice(slice);
+    let origin = format!("card:{}", slice.slice_id);
+    board
+        .projects
+        .iter()
+        .filter(|project| project.id == project_id)
+        .flat_map(|project| &project.requests)
+        .filter(|request| match request.request_id.as_deref() {
+            Some(id) => id == request_id,
+            None => request.origin.as_deref() == Some(&origin),
+        })
+        .any(|request| request.refused.is_some())
+}
+
 fn board_card_is_aborted(card: &BoardCard) -> bool {
     card.card_state.eq_ignore_ascii_case("cancelled")
         || card.card_state.eq_ignore_ascii_case("canceled")
@@ -687,6 +702,13 @@ pub(crate) async fn read_run_facts(
                 SliceBoardMatch::ConfirmedRun { run_id, run, .. } => (Some(run_id.clone()), *run),
                 _ => (slice.af_run_id.clone(), None),
             };
+            let is_blocked = match &evidence {
+                SliceBoardMatch::ConfirmedRun { run, card, .. } => run
+                    .and_then(|run| run.card_state.as_deref())
+                    .or_else(|| card.map(|card| card.card_state.as_str()))
+                    .is_some_and(|state| state.eq_ignore_ascii_case("blocked")),
+                _ => false,
+            };
             let waits_for_person = run.is_some_and(|run| {
                 run.waiting_kind
                     .as_deref()
@@ -695,8 +717,13 @@ pub(crate) async fn read_run_facts(
             let facts = RunFacts {
                 status: match status {
                     "done" | "merged" => RunStatus::Done,
-                    "failed" | "cancelled" => RunStatus::Failed,
+                    "failed" => RunStatus::Failed,
+                    "cancelled" if start_was_refused(&board, project_id, slice) => {
+                        RunStatus::Refused
+                    }
+                    "cancelled" => RunStatus::Cancelled,
                     "unknown" => RunStatus::Unknown,
+                    _ if is_blocked => RunStatus::Blocked,
                     _ if waits_for_person => RunStatus::NeedsYou,
                     _ => RunStatus::Running,
                 },

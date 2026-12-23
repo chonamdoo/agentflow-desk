@@ -1,4 +1,7 @@
-use gpui::{Div, FontWeight, Hsla, ParentElement, Styled, div, prelude::*, px, rgb, rgba};
+use gpui::{
+    Div, FontWeight, Hsla, ParentElement, SharedString, Stateful, Styled, div, prelude::*, px, rgb,
+    rgba,
+};
 use serde_json::Value;
 
 use crate::bots_pane::LayoutProbe;
@@ -28,7 +31,7 @@ impl TodoState {
         }
     }
 
-    fn label_ko(self) -> Option<&'static str> {
+    pub(crate) fn label_ko(self) -> Option<&'static str> {
         match self {
             Self::Pending => None,
             Self::Running => Some("진행 중"),
@@ -108,7 +111,11 @@ fn observe_child(el: Div, probe: Option<&LayoutProbe>, key: &'static str) -> Div
     })
 }
 
-fn step_mark(state: TodoState, palette: &ThemePalette, probe: Option<&LayoutProbe>) -> Div {
+pub(crate) fn step_mark(
+    state: TodoState,
+    palette: &ThemePalette,
+    probe: Option<&LayoutProbe>,
+) -> Div {
     let ring = div()
         .size(px(STEP_MARK_SIZE))
         .flex_shrink_0()
@@ -190,7 +197,39 @@ pub fn render_steps(list: &TodoList, palette: &ThemePalette, probe: Option<&Layo
         )
 }
 
-pub fn render_card(list: &TodoList, palette: &ThemePalette, probe: Option<&LayoutProbe>) -> Div {
+pub fn open_button(index: usize, palette: &'static ThemePalette) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(format!("thread-todo-open-{index}")))
+        .tab_index(0)
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .flex()
+        .items_center()
+        .gap(px(space::S1U))
+        .px(px(space::S2U))
+        .py(px(space::S1U))
+        .rounded(px(radius::MD))
+        .cursor_pointer()
+        .hover(|style| style.bg(palette.sidebar_hover_bg()))
+        .focus(|style| style.shadow(palette.settings_outline(rgb(palette.ring).into())))
+        .text_size(px(type_scale::UI))
+        .line_height(px(type_scale::LH_UI))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(palette.fg2))
+        .child("목록")
+        .child(icon_svg(
+            IconName::ChevronRight,
+            component_size::ICON_SM,
+            Hsla::from(rgb(palette.fg3)),
+        ))
+}
+
+pub fn render_card(
+    list: &TodoList,
+    open_list: Option<Stateful<Div>>,
+    palette: &ThemePalette,
+    probe: Option<&LayoutProbe>,
+) -> Div {
     div()
         .w_full()
         .p(px(space::S4U))
@@ -203,11 +242,20 @@ pub fn render_card(list: &TodoList, palette: &ThemePalette, probe: Option<&Layou
         .gap(px(space::S3U))
         .child(
             div()
-                .text_size(px(type_scale::TITLE))
-                .line_height(px(type_scale::LH_TITLE))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.fg))
-                .child(list.title()),
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(type_scale::TITLE))
+                        .line_height(px(type_scale::LH_TITLE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(list.title()),
+                )
+                .children(open_list),
         )
         .child(render_steps(list, palette, probe))
 }

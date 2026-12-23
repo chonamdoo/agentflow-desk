@@ -17,6 +17,7 @@ use crate::session_question_card::{
 use crate::swarm_batches::{
     SwarmActionNotice, SwarmBadgePresentation, SwarmBatchPresentation, SwarmSlicePresentation,
 };
+use crate::swarm_details::SwarmDetails;
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemePalette, dim, radius, space, spacing, type_scale,
 };
@@ -844,7 +845,9 @@ pub(crate) fn render_swarm_batches_panel<V: 'static>(
         for (idx, slice) in selected_batch.slices.iter().enumerate() {
             list = list.child(render_slice_row(slice, idx, &row_ctx, cx));
         }
-        card = card.child(list);
+        card = card
+            .child(list)
+            .child(SwarmDetails::for_batch(selected_batch, palette));
 
         if selected_batch.unlinked_open_project_questions > 0 {
             let open_inbox = Arc::clone(&callbacks.on_open_inbox);

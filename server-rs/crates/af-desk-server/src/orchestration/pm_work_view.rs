@@ -16,9 +16,23 @@ const MAX_ACTIVITY_CHARS: usize = 200;
 pub(crate) enum RunStatus {
     Running,
     NeedsYou,
+    Blocked,
     Unknown,
     Failed,
+    Refused,
+    Cancelled,
     Done,
+}
+
+impl RunStatus {
+    fn over_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Failed => Some("run_failed"),
+            Self::Refused => Some("start_failed"),
+            Self::Cancelled => Some("cancelled"),
+            Self::Running | Self::NeedsYou | Self::Blocked | Self::Unknown | Self::Done => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,10 +147,14 @@ impl WorkSnapshot {
     }
 
     fn is_over(&self, task: &PmWorkTask) -> bool {
-        task.slice.state == SliceState::Withdrawn
-            || self
-                .run(task)
-                .is_some_and(|run| run.status == RunStatus::Failed)
+        self.over_reason(task).is_some()
+    }
+
+    fn over_reason(&self, task: &PmWorkTask) -> Option<&'static str> {
+        if task.slice.state == SliceState::Withdrawn {
+            return Some("withdrawn");
+        }
+        self.run(task).and_then(|run| run.status.over_reason())
     }
 
     pub(crate) fn holds_epoch(&self, task: &PmWorkTask) -> bool {
@@ -147,11 +165,8 @@ impl WorkSnapshot {
         if self.is_done(task) {
             return Standing::plain(WorkStatus::Done);
         }
-        if task.slice.state == SliceState::Withdrawn {
-            return Standing::new(WorkStatus::Failed, "withdrawn");
-        }
-        if self.is_over(task) {
-            return Standing::new(WorkStatus::Failed, "run_failed");
+        if let Some(reason) = self.over_reason(task) {
+            return Standing::new(WorkStatus::Failed, reason);
         }
         if !task.plan_approved {
             return Standing::new(WorkStatus::NotStarted, "plan_not_approved");
@@ -219,6 +234,7 @@ impl WorkSnapshot {
             (_, Some(RunStatus::NeedsYou)) => {
                 Standing::new(WorkStatus::NeedsReview, "run_needs_you")
             }
+            (_, Some(RunStatus::Blocked)) => Standing::new(WorkStatus::NeedsReview, "run_blocked"),
             (_, Some(RunStatus::Unknown)) | (SliceState::Unknown, None) => {
                 Standing::new(WorkStatus::NeedsReview, "start_unknown")
             }
@@ -302,7 +318,8 @@ impl WorkSnapshot {
         let can_pause = unfinished
             && !matches!(standing.status, WorkStatus::Paused | WorkStatus::Failed)
             && !standing.is(WorkStatus::NeedsReview, "no_result")
-            && !standing.is(WorkStatus::NeedsReview, "start_unknown");
+            && !standing.is(WorkStatus::NeedsReview, "start_unknown")
+            && !standing.is(WorkStatus::NeedsReview, "run_blocked");
         let can_resume = unfinished
             && !self.estop
             && (matches!(standing.status, WorkStatus::Paused | WorkStatus::Failed)

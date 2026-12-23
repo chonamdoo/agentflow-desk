@@ -935,6 +935,16 @@ fn finish_send_on_conn(
     }
 }
 
+fn require_resumable(conn: &Connection, task_id: &str) -> Result<PmWorkTask, DbError> {
+    let task = require_work_task(conn, task_id)?;
+    ensure_unfinished(&task)?;
+    if is_estop_on_conn(conn)? {
+        return Err(conflict("estop_active", "Desk emergency stop is active"));
+    }
+    check_place_on_conn(conn, &task)?;
+    Ok(task)
+}
+
 fn ensure_unfinished(task: &PmWorkTask) -> Result<(), DbError> {
     if task.is_accepted() {
         return Err(conflict(
@@ -1327,14 +1337,13 @@ impl DeskDb {
         })
     }
 
+    pub fn check_pm_work_task_resumable(&self, task_id: &str) -> Result<(), DbError> {
+        self.with_conn(|conn| require_resumable(conn, task_id).map(|_| ()))
+    }
+
     pub fn resume_pm_work_task(&self, task_id: &str) -> Result<PmWorkTask, DbError> {
         self.with_write_tx(|conn| {
-            let task = require_work_task(conn, task_id)?;
-            ensure_unfinished(&task)?;
-            if is_estop_on_conn(conn)? {
-                return Err(conflict("estop_active", "Desk emergency stop is active"));
-            }
-            check_place_on_conn(conn, &task)?;
+            let task = require_resumable(conn, task_id)?;
             let epoch = estop_epoch_on_conn(conn)?;
             let now = now_iso();
             conn.execute(

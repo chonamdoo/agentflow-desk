@@ -19,10 +19,6 @@ pub const COMPACT_RUNNING_REASON_KO: &str = "진행 중인 응답이 끝난 뒤 
 pub const SPLIT_COMMAND: &str = "swarm";
 pub const SPLIT_NEEDS_TASK_KO: &str =
     "나눠서 할 일을 뒤에 적어 주세요. 예: /swarm 모집 페이지와 포스터 만들기";
-pub const SPLIT_NOT_SUPPORTED_KO: &str =
-    "이 서버에서는 일을 나눠서 할 수 없어요. 서버를 업데이트해 주세요.";
-pub const SPLIT_TURNED_OFF_KO: &str = "일 나누기가 서버 설정에서 꺼져 있어요.";
-pub const SPLIT_PM_ONLY_KO: &str = "PM 대화에서 쓸 수 있어요.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SideChatVerb {
@@ -183,7 +179,7 @@ pub fn build_slash_suggestions(
     side_chat_disabled_reason: Option<&str>,
     compact_disabled_reason: Option<&str>,
     include_compact: bool,
-    split_disabled_reason: Option<&str>,
+    split_offered: bool,
 ) -> Vec<SlashSuggestion> {
     let mut host_entries: Vec<SlashSuggestion> = vec![
         to_suggestion(
@@ -207,7 +203,10 @@ pub fn build_slash_suggestions(
             },
             side_chat_disabled_reason.map(ToString::to_string),
         ),
-        to_suggestion(
+    ];
+    let mut reserved: HashSet<String> = ["btw", "side"].into_iter().map(str::to_string).collect();
+    if split_offered {
+        host_entries.push(to_suggestion(
             SlashCommand {
                 name: SPLIT_COMMAND.to_string(),
                 description: "PM에게 일을 나눈 계획을 부탁해요. 승인하면 시작해요".to_string(),
@@ -215,13 +214,10 @@ pub fn build_slash_suggestions(
                 provider: None,
                 argument_hint: Some("<할 일>".to_string()),
             },
-            split_disabled_reason.map(ToString::to_string),
-        ),
-    ];
-    let mut reserved: HashSet<String> = ["btw", "side", SPLIT_COMMAND]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+            None,
+        ));
+        reserved.insert(SPLIT_COMMAND.to_string());
+    }
     if include_compact {
         host_entries.push(to_suggestion(
             SlashCommand {
@@ -519,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn split_command_takes_the_whole_task_and_hides_a_provider_command_of_the_same_name() {
+    fn split_command_takes_the_whole_task_and_leaves_a_provider_command_alone_when_not_offered() {
         assert_eq!(
             parse_split_draft("/swarm  모집 페이지 만들기\n포스터도"),
             Some("모집 페이지 만들기\n포스터도")
@@ -539,10 +535,17 @@ mod tests {
             provider: Some("someone-new".to_string()),
             argument_hint: None,
         };
-        let found = build_slash_suggestions(&[provider_own], "swa", None, None, true, None);
+        let provider_own = [provider_own];
+        let found = build_slash_suggestions(&provider_own, "swa", None, None, true, true);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].argument_hint.as_deref(), Some("<할 일>"));
         assert_eq!(found[0].disabled_reason, None);
+
+        let found = build_slash_suggestions(&provider_own, "swa", None, None, true, false);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].description, "provider");
+        assert_eq!(found[0].disabled_reason, None);
+        assert!(build_slash_suggestions(&[], "swa", None, None, true, false).is_empty());
     }
 
     #[test]
@@ -577,7 +580,7 @@ mod tests {
             Some(SIDE_CHAT_NEEDS_REPLY_REASON_KO),
             None,
             true,
-            Some(SPLIT_TURNED_OFF_KO),
+            false,
         );
         let labels: Vec<&str> = all.iter().map(|s| s.label.as_str()).collect();
         assert_eq!(
@@ -585,7 +588,6 @@ mod tests {
             vec![
                 "/btw",
                 "/side",
-                "/swarm",
                 "/compact",
                 "/frontend:fix-issue",
                 "/skill:react-best-practices"
@@ -595,10 +597,9 @@ mod tests {
             all[0].disabled_reason.as_deref(),
             Some(SIDE_CHAT_NEEDS_REPLY_REASON_KO)
         );
-        assert_eq!(all[2].disabled_reason.as_deref(), Some(SPLIT_TURNED_OFF_KO));
-        assert_eq!(all[3].disabled_reason, None);
+        assert_eq!(all[2].disabled_reason, None);
 
-        let skill_only = build_slash_suggestions(&server, "skill:react", None, None, true, None);
+        let skill_only = build_slash_suggestions(&server, "skill:react", None, None, true, false);
         assert_eq!(skill_only.len(), 1);
         assert_eq!(skill_only[0].insert, "/skill:react-best-practices");
 

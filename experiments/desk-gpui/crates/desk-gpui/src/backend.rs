@@ -9,7 +9,8 @@ use anyhow::{Result, bail};
 use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
 use desk_protocol::bots::BotSubagentConfig;
 use desk_protocol::realtime::{BotChatProgress, ProviderLimitReachedNotice};
-use desk_protocol::work_tasks::{UnfinishedWork, WorkTaskControl, unfinished_work_tasks};
+use desk_protocol::todo_items::{NewTodo, TodoChange};
+use desk_protocol::work_tasks::{WorkTaskControl, work_not_stopped};
 use desk_protocol::{
     AbortTarget, AccountLoginCommandResponse, ActiveComputerSessionDto, AdvanceRoomRequest,
     AfAbortOutcome, AfAttachRetryRequest, AfCheckCompositionResponse, AfCompositionListResponse,
@@ -42,19 +43,19 @@ use desk_protocol::{
     SelfImprovementProjectState, SelfImprovementProposalExport, SelfImprovementSettings,
     SendExecuteRequest, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,
     SessionSnapshot, SessionStatus, SessionTranscriptExport, SessionWorkItem,
-    SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse,
-    SetupLoginCommandResponse, SetupStatusResponse, SlashCommand, StartSessionOutcome,
-    StartSessionRequest, StartSideChatRequest, TailscalePairRequest, TailscalePairResponse,
-    TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields, ToolOutputBlobResponse, TurnStatus,
-    UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
-    UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UploadBotToneRequest,
-    UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse,
-    UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
-    UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
-    VoiceInventoryResponse, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
-    WorkflowRunStepsResponse, classify_project_remove_blocker, classify_project_remove_op,
-    format_attach_retry_cleared, format_attach_retry_error, parse_af_abort_outcome,
-    parse_project_remove_http_blocker,
+    SessionWorkItemsResponse, SetNetworkPasswordRequest, SetNetworkPasswordResponse,
+    SettingsDocument, SetupCompleteResponse, SetupLoginCommandResponse, SetupStatusResponse,
+    SlashCommand, StartSessionOutcome, StartSessionRequest, StartSideChatRequest,
+    TailscalePairRequest, TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe,
+    ToolCallItemFields, ToolOutputBlobResponse, TurnStatus, UnifiedConnectorsResponse,
+    UpdateNotesResponse, UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest,
+    UpdateStatusResponse, UploadBotToneRequest, UpsertBotBindingRequest, UpsertConnectorRequest,
+    UsageBreakdownRequest, UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse,
+    UsageProjectSummary, UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
+    UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
+    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
+    classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
+    format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -78,6 +79,7 @@ use crate::server_host::{
 };
 use crate::thread_pane::{ThreadExportFormat, ThreadItemView, ThreadRoleKind};
 use crate::todo_list::TodoList;
+use crate::work_archive::ArchiveTarget;
 use crate::work_board::WorkTask;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +137,7 @@ pub struct ThreadLoadedPayload {
     pub archived: bool,
     pub project_archived: bool,
     pub project_id: Option<String>,
+    pub work_owner: Option<String>,
     pub last_user_prompt: Option<(String, String)>,
     pub subagents: Option<desk_protocol::SubagentParentProjection>,
     pub user_questions: Vec<desk_protocol::UserQuestionItemFields>,
@@ -513,6 +516,10 @@ pub enum BackendMsg {
         request_seq: u64,
         result: Result<(Vec<SessionWorkItem>, Option<u64>), String>,
     },
+    WorkItemChangesLoaded {
+        request: u64,
+        result: Result<Vec<TodoChange>, String>,
+    },
     ChatSendFinished {
         request: u64,
         result: Result<Option<String>, crate::thread_pane::chat_send::SendFailure>,
@@ -586,10 +593,14 @@ pub enum BackendMsg {
         project_id: String,
         result: Result<(), String>,
     },
-    ProjectHasWork {
-        project_id: String,
-        is_af_managed: bool,
+    UnfinishedWorkFound {
+        target: ArchiveTarget,
+        generation: u64,
         tasks: Vec<WorkTask>,
+    },
+    ProjectWorkNotStopped {
+        project_id: String,
+        count: usize,
     },
     ProjectRemoveBlocked {
         project_id: String,
@@ -3143,6 +3154,7 @@ impl BackendController {
                         .is_some_and(|v| !v.trim().is_empty());
                     let project_archived = snap.project_archived;
                     let project_id = snap.session.project_id.clone();
+                    let work_owner = crate::work_board::board_owner(&snap.session);
                     Ok(ThreadLoadedPayload {
                         title,
                         status,
@@ -3155,6 +3167,7 @@ impl BackendController {
                         archived,
                         project_archived,
                         project_id,
+                        work_owner,
                         last_user_prompt,
                         subagents,
                         user_questions,
@@ -3170,15 +3183,20 @@ impl BackendController {
         });
     }
 
-    pub fn load_session_work_items(&self, session_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            return;
-        };
+    fn request_work_items<Answer>(
+        &self,
+        session_id: String,
+        ask: impl FnOnce(DeskClient, String) -> Answer,
+    ) -> Option<u64>
+    where
+        Answer: Future<Output = Result<SessionWorkItemsResponse, DeskError>> + Send + 'static,
+    {
+        let client = self.client_slot.lock().expect("client").clone()?;
         let request_seq = self.work_items_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let tx = self.ui_tx.clone();
+        let answer = ask(client, session_id.clone());
         self.runtime.spawn(async move {
-            let res = client
-                .get_session_work_items(&session_id)
+            let result = answer
                 .await
                 .map(|resp| (resp.work_items, resp.seq))
                 .map_err(|e| format_work_item_error_ko(&e));
@@ -3186,9 +3204,16 @@ impl BackendController {
                 .send(BackendMsg::WorkItemsUpdated {
                     session_id,
                     request_seq,
-                    result: res,
+                    result,
                 })
                 .await;
+        });
+        Some(request_seq)
+    }
+
+    pub fn load_session_work_items(&self, session_id: String) {
+        self.request_work_items(session_id, |client, session_id| async move {
+            client.get_session_work_items(&session_id).await
         });
     }
 
@@ -3198,14 +3223,9 @@ impl BackendController {
         item_id: String,
         status: String,
         evidence_ref: Option<String>,
-    ) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            return;
-        };
-        let request_seq = self.work_items_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            let res = client
+    ) -> Option<u64> {
+        self.request_work_items(session_id, |client, session_id| async move {
+            client
                 .transition_session_work_item(
                     &session_id,
                     &item_id,
@@ -3213,14 +3233,27 @@ impl BackendController {
                     evidence_ref.as_deref(),
                 )
                 .await
-                .map(|resp| (resp.work_items, resp.seq))
+        })
+    }
+
+    pub fn add_work_item(&self, session_id: String, todo: NewTodo) -> Option<u64> {
+        self.request_work_items(session_id, |client, session_id| async move {
+            client.add_session_work_item(&session_id, &todo).await
+        })
+    }
+
+    pub fn load_work_item_changes(&self, session_id: String, request: u64) {
+        let Some(client) = self.live_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .session_work_item_changes(&session_id)
+                .await
                 .map_err(|e| format_work_item_error_ko(&e));
             let _ = tx
-                .send(BackendMsg::WorkItemsUpdated {
-                    session_id,
-                    request_seq,
-                    result: res,
-                })
+                .send(BackendMsg::WorkItemChangesLoaded { request, result })
                 .await;
         });
     }
@@ -4428,12 +4461,7 @@ impl BackendController {
         });
     }
 
-    pub fn archive_session(
-        &self,
-        project_id: String,
-        session_id: String,
-        unfinished: Option<UnfinishedWork>,
-    ) {
+    pub fn archive_session(&self, project_id: String, session_id: String, stop_work: bool) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionArchived {
                 project_id,
@@ -4447,12 +4475,13 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
-            let archived = match unfinished {
-                Some(choice) => client.archive_session_with_work(&session_id, choice).await,
-                None => client.archive_session(&session_id, false).await.map(|_| ()),
+            let archived = if stop_work {
+                client.archive_session_and_stop_work(&session_id).await
+            } else {
+                client.archive_session(&session_id, false).await
             };
             let result = match archived {
-                Ok(()) => {
+                Ok(_) => {
                     refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
                     Ok(())
                 }
@@ -4520,13 +4549,9 @@ impl BackendController {
                         })
                         .await;
                 }
-                Err(ProjectRemoveFailure::WorkLeft(tasks)) => {
+                Err(ProjectRemoveFailure::WorkNotStopped(count)) => {
                     let _ = tx
-                        .send(BackendMsg::ProjectHasWork {
-                            project_id,
-                            is_af_managed,
-                            tasks,
-                        })
+                        .send(BackendMsg::ProjectWorkNotStopped { project_id, count })
                         .await;
                 }
                 Err(ProjectRemoveFailure::Message(msg)) => {
@@ -12049,18 +12074,14 @@ fn jittered_snapshot_backoff(attempt: usize, policy: SnapshotRetryPolicy, seed: 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArchiveFailure {
-    WorkLeft(Vec<WorkTask>),
+    WorkNotStopped(usize),
     Refused(String),
 }
 
-fn work_left(err: &DeskError) -> Option<Vec<WorkTask>> {
-    unfinished_work_tasks(err).map(|tasks| WorkTask::list_from_wire(&tasks))
-}
-
 fn archive_failure(err: &DeskError) -> ArchiveFailure {
-    work_left(err).map_or_else(
+    work_not_stopped(err).map_or_else(
         || ArchiveFailure::Refused(format_archive_session_error(err)),
-        ArchiveFailure::WorkLeft,
+        ArchiveFailure::WorkNotStopped,
     )
 }
 
@@ -12276,14 +12297,14 @@ pub(crate) fn format_work_item_error_ko(err: &DeskError) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectRemoveFailure {
     Blocked(ProjectRemoveBlocker),
-    WorkLeft(Vec<WorkTask>),
+    WorkNotStopped(usize),
     Message(String),
 }
 
 fn project_delete_failure(err: &DeskError) -> ProjectRemoveFailure {
-    work_left(err).map_or_else(
+    work_not_stopped(err).map_or_else(
         || ProjectRemoveFailure::Message(format_project_delete_error(err)),
-        ProjectRemoveFailure::WorkLeft,
+        ProjectRemoveFailure::WorkNotStopped,
     )
 }
 
@@ -12317,7 +12338,7 @@ async fn execute_remove_project(
         .await
         .map_err(|failure| match failure {
             ProjectRemoveFailure::Blocked(blocker) => blocker.message,
-            ProjectRemoveFailure::WorkLeft(tasks) => format!("작업 {}개", tasks.len()),
+            ProjectRemoveFailure::WorkNotStopped(count) => format!("작업 {count}개"),
             ProjectRemoveFailure::Message(msg) => msg,
         })
 }
@@ -12355,9 +12376,7 @@ async fn execute_remove_project_with_options(
                 .delete_project(project_id, stop_work)
                 .await
                 .map_err(|err| project_delete_failure(&err)),
-            Err(ref err) if unfinished_work_tasks(err).is_some() => {
-                Err(project_delete_failure(err))
-            }
+            Err(ref err) if work_not_stopped(err).is_some() => Err(project_delete_failure(err)),
             Err(DeskError::HttpStatus {
                 status: _,
                 ref message,
@@ -12403,6 +12422,9 @@ async fn execute_remove_project_with_options(
                                 ))
                             }
                         }
+                    }
+                    Err(ref err) if work_not_stopped(err).is_some() => {
+                        Err(project_delete_failure(err))
                     }
                     Err(DeskError::HttpStatus {
                         status,
@@ -16273,42 +16295,24 @@ Idle: 2
     }
 
     #[test]
-    fn unfinished_work_is_asked_once_and_then_only_what_could_not_stop_is_named() {
-        let shared: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../../design/fixtures/pm-work-tasks/responses.json"
-        ))
-        .expect("shared responses");
-        let row = shared["list"]["tasks"][0].clone();
-        let tasks = WorkTask::list_from_wire(std::slice::from_ref(&row));
-        assert_eq!(tasks.len(), 1);
+    fn only_work_that_could_not_stop_keeps_the_question_open() {
         let left = conflict(serde_json::json!({
-            "error": {"code": "work_tasks_active", "message": "Some work tasks are not finished"},
-            "tasks": [row],
+            "error": {"code": "work_tasks_not_stopped", "message": "Some work tasks could not be stopped"},
+            "openCount": 2,
         }));
-        assert_eq!(
-            archive_failure(&left),
-            ArchiveFailure::WorkLeft(tasks.clone())
-        );
+        assert_eq!(archive_failure(&left), ArchiveFailure::WorkNotStopped(2));
         assert_eq!(
             project_delete_failure(&left),
-            ProjectRemoveFailure::WorkLeft(tasks)
-        );
-        let ProjectRemoveFailure::WorkLeft(blocked) =
-            project_delete_failure(&conflict(shared["archiveBlocked"].clone()))
-        else {
-            panic!("the shared refusal must name the work that is left");
-        };
-        assert_eq!(
-            blocked
-                .iter()
-                .map(|task| (task.title.as_str(), task.parent_archived))
-                .collect::<Vec<_>>(),
-            [("경쟁 상품 조사", false), ("신청 화면", false)]
+            ProjectRemoveFailure::WorkNotStopped(2)
         );
         let other = conflict(serde_json::json!({"error": {"code": "af_run_not_ended"}}));
         assert!(matches!(
             archive_failure(&other),
             ArchiveFailure::Refused(reason) if reason.contains("진행 중인 작업")
+        ));
+        assert!(matches!(
+            project_delete_failure(&other),
+            ProjectRemoveFailure::Message(_)
         ));
     }
 
@@ -16590,57 +16594,31 @@ Idle: 2
     }
 
     #[tokio::test]
-    async fn removing_a_project_names_unfinished_work_and_stops_it_only_when_asked() {
+    async fn removing_a_project_stops_its_work_only_when_asked() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let left = serde_json::json!({
-            "error": {"code": "work_tasks_active"},
-            "tasks": [{"id": "t-1", "title": "모집 문구", "status": "running"}]
-        });
-        let held = serde_json::json!({
-            "error": {"code": "work_tasks_active"},
-            "tasks": [{
-                "id": "t-1", "title": "모집 문구", "status": "needs_review",
-                "reason": "start_unknown"
-            }]
-        });
-        let busy = left.clone();
         let server = tokio::spawn(async move {
             let done = serde_json::json!({ "ok": true, "code": 0 });
+            let held = serde_json::json!({
+                "error": {"code": "work_tasks_not_stopped"}, "openCount": 1
+            });
+            let managed = serde_json::json!({"error": {"code": "af_project_managed"}});
+            let plain = "DELETE /api/projects/plain";
+            let through_af = "POST /api/af/project-remove";
+            let stop = r#"{"workTasks":"stop"}"#;
+            let stop_managed = r#"{"id":"managed","workTasks":"stop"}"#;
             let exchanges = [
-                (
-                    "DELETE /api/projects/plain",
-                    "\r\n\r\n",
-                    409u16,
-                    busy.clone(),
-                ),
-                (
-                    "DELETE /api/projects/plain",
-                    r#"{"workTasks":"stop"}"#,
-                    409,
-                    held,
-                ),
-                (
-                    "DELETE /api/projects/plain",
-                    r#"{"workTasks":"stop"}"#,
-                    200,
-                    done.clone(),
-                ),
-                (
-                    "POST /api/af/project-remove",
-                    r#"{"id":"managed"}"#,
-                    409,
-                    busy,
-                ),
-                (
-                    "POST /api/af/project-remove",
-                    r#"{"id":"managed","workTasks":"stop"}"#,
-                    200,
-                    done,
-                ),
+                (plain, "\r\n\r\n", 200u16, done.clone()),
+                (plain, stop, 409, held.clone()),
+                (plain, stop, 200, done.clone()),
+                (through_af, r#"{"id":"managed"}"#, 200, done.clone()),
+                (through_af, stop_managed, 409, held.clone()),
+                (through_af, stop_managed, 200, done),
+                ("DELETE /api/projects/managed", stop, 409, managed),
+                (through_af, stop_managed, 409, held),
             ];
             for (head, sent, status, body) in exchanges {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -16660,26 +16638,24 @@ Idle: 2
         let client =
             DeskClient::new(DeskConfig::new(format!("http://{addr}"), "test-token").unwrap())
                 .unwrap();
-        let unfinished = |outcome: Result<(), ProjectRemoveFailure>| match outcome {
-            Err(ProjectRemoveFailure::WorkLeft(tasks)) => tasks,
-            other => panic!("unfinished work must come back as a list: {other:?}"),
-        };
-
-        let asked =
-            execute_remove_project_with_options(&client, "plain", false, false, false).await;
-        assert_eq!(unfinished(asked)[0].title, "모집 문구");
-        let retried =
-            execute_remove_project_with_options(&client, "plain", false, false, true).await;
-        assert!(unfinished(retried)[0].start_is_unknown());
-        execute_remove_project_with_options(&client, "plain", false, false, true)
-            .await
-            .expect("the project goes away after its work stops");
-        let asked =
-            execute_remove_project_with_options(&client, "managed", true, false, false).await;
-        assert_eq!(unfinished(asked).len(), 1);
-        execute_remove_project_with_options(&client, "managed", true, false, true)
-            .await
-            .expect("a managed project goes away the same way");
+        let held = Err(ProjectRemoveFailure::WorkNotStopped(1));
+        for (project, is_af_managed) in [("plain", false), ("managed", true)] {
+            let remove = |stop_work| {
+                execute_remove_project_with_options(
+                    &client,
+                    project,
+                    is_af_managed,
+                    false,
+                    stop_work,
+                )
+            };
+            assert_eq!(remove(false).await, Ok(()), "{project} keeps its work");
+            assert_eq!(remove(true).await, held, "{project}");
+            assert_eq!(remove(true).await, Ok(()), "{project} stops its work");
+        }
+        let moved =
+            execute_remove_project_with_options(&client, "managed", false, false, true).await;
+        assert_eq!(moved, held, "the second request must ask to stop as well");
         server.await.unwrap();
     }
 

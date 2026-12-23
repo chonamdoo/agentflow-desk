@@ -965,6 +965,12 @@ struct SessionQuestionTextInputModel {
     on_submit: TextSubmitCallback,
     lines: Vec<ShapedLogicalLine>,
     bounds: Bounds<Pixels>,
+    single_line: bool,
+    scroll_x: Pixels,
+}
+
+fn scroll_to_caret(scroll_x: Pixels, caret_x: Pixels, width: Pixels) -> Pixels {
+    scroll_x.clamp((caret_x - width).max(Pixels::ZERO), caret_x)
 }
 
 impl SessionQuestionTextInputModel {
@@ -973,6 +979,7 @@ impl SessionQuestionTextInputModel {
         initial_value: &str,
         on_change: TextChangeCallback,
         on_submit: TextSubmitCallback,
+        single_line: bool,
     ) -> Self {
         let mut buffer = ComposerBuffer::new();
         if !initial_value.is_empty() {
@@ -985,6 +992,17 @@ impl SessionQuestionTextInputModel {
             on_submit,
             lines: Vec::new(),
             bounds: Bounds::default(),
+            single_line,
+            scroll_x: Pixels::ZERO,
+        }
+    }
+
+    fn typed_text(&self, text: &str) -> String {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        if self.single_line {
+            normalized.replace('\n', " ")
+        } else {
+            normalized
         }
     }
 
@@ -1050,8 +1068,7 @@ impl SessionQuestionTextInputModel {
                 }
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-                        self.replace_text_in_range(None, &normalized, window, cx);
+                        self.replace_text_in_range(None, &text, window, cx);
                     }
                     return true;
                 }
@@ -1059,6 +1076,12 @@ impl SessionQuestionTextInputModel {
             }
         }
         match ks.key.as_str() {
+            "enter" if self.single_line => {
+                if !event.is_held {
+                    (self.on_submit)(&mut *cx);
+                }
+                true
+            }
             "tab" if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform => {
                 if ks.modifiers.shift {
                     window.focus_prev();
@@ -1132,7 +1155,7 @@ impl SessionQuestionTextInputModel {
         for (idx, line) in self.lines.iter().enumerate() {
             if byte_offset >= line.byte_start && byte_offset <= line.byte_end {
                 let rel = byte_offset - line.byte_start;
-                let x = self.bounds.left() + pad_x + line.shaped.x_for_index(rel);
+                let x = self.bounds.left() + pad_x - self.scroll_x + line.shaped.x_for_index(rel);
                 let y = self.bounds.top() + pad_y + line_h * (idx as f32);
                 return point(x, y);
             }
@@ -1150,7 +1173,7 @@ impl SessionQuestionTextInputModel {
         let rel_y = (pt.y - (self.bounds.top() + pad_y)).max(Pixels::ZERO);
         let line_idx = ((rel_y / line_h).floor() as usize).min(self.lines.len() - 1);
         let line = &self.lines[line_idx];
-        let local_x = (pt.x - (self.bounds.left() + pad_x)).max(Pixels::ZERO);
+        let local_x = (pt.x + self.scroll_x - (self.bounds.left() + pad_x)).max(Pixels::ZERO);
         let utf8_ix = line.byte_start + line.shaped.closest_index_for_x(local_x);
         self.buffer.set_cursor_utf8(utf8_ix);
     }
@@ -1206,7 +1229,7 @@ impl EntityInputHandler for SessionQuestionTextInputModel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let normalized = self.typed_text(text);
         self.buffer.replace_text_in_range(range_utf16, &normalized);
         self.emit_change(cx);
         cx.notify();
@@ -1221,7 +1244,7 @@ impl EntityInputHandler for SessionQuestionTextInputModel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let normalized = new_text.replace("\r\n", "\n").replace('\r', "\n");
+        let normalized = self.typed_text(new_text);
         self.buffer
             .replace_and_mark_text_in_range(range_utf16, &normalized, new_selected_range);
         self.emit_change(cx);
@@ -1266,7 +1289,7 @@ impl EntityInputHandler for SessionQuestionTextInputModel {
         let rel_y = (pt.y - (self.bounds.top() + pad_y)).max(Pixels::ZERO);
         let line_idx = ((rel_y / line_h).floor() as usize).min(self.lines.len() - 1);
         let line = &self.lines[line_idx];
-        let local_x = (pt.x - (self.bounds.left() + pad_x)).max(Pixels::ZERO);
+        let local_x = (pt.x + self.scroll_x - (self.bounds.left() + pad_x)).max(Pixels::ZERO);
         let utf8_ix = line.byte_start + line.shaped.closest_index_for_x(local_x);
         Some(self.buffer.utf8_to_utf16_offset(utf8_ix))
     }
@@ -1279,6 +1302,7 @@ pub(crate) struct SessionQuestionTextInput {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) external_value: String,
     pub(crate) placeholder: String,
+    pub(crate) single_line: bool,
     pub(crate) palette: &'static ThemePalette,
     pub(crate) on_change: TextChangeCallback,
     pub(crate) on_submit: TextSubmitCallback,
@@ -1297,6 +1321,7 @@ impl RenderOnce for SessionQuestionTextInput {
                 &initial_value,
                 init_on_change,
                 init_on_submit,
+                self.single_line,
             )
         });
         model.update(cx, |state, _| {
@@ -1316,7 +1341,7 @@ impl RenderOnce for SessionQuestionTextInput {
                 .split('\n')
                 .count()
                 .max(self.external_value.split('\n').count())
-                .clamp(2, 6) as f32;
+                .clamp(if self.single_line { 1 } else { 2 }, 6) as f32;
             (state.focus_handle.clone(), lines)
         };
         (self.on_focus_ready)(focus_handle.clone(), cx);
@@ -1384,6 +1409,7 @@ struct SessionQuestionTextInputPrepaint {
     selection: Range<usize>,
     is_focused: bool,
     is_placeholder: bool,
+    scroll_x: Pixels,
 }
 
 impl IntoElement for SessionQuestionTextInputCanvas {
@@ -1486,7 +1512,17 @@ impl Element for SessionQuestionTextInputCanvas {
                 offset = byte_end + 1;
             }
         }
-        self.model.update(cx, |state, _| {
+        let caret_x = lines
+            .iter()
+            .find(|line| (line.byte_start..=line.byte_end).contains(&selection.end))
+            .filter(|_| is_focused && !is_placeholder)
+            .map_or(Pixels::ZERO, |line| {
+                line.shaped.x_for_index(selection.end - line.byte_start)
+            });
+        let text_width =
+            (bounds.size.width - px(space::both_sides(space::S2_5U))).max(Pixels::ZERO);
+        let scroll_x = self.model.update(cx, |state, _| {
+            state.scroll_x = scroll_to_caret(state.scroll_x, caret_x, text_width);
             state.lines = lines
                 .iter()
                 .map(|l| ShapedLogicalLine {
@@ -1496,12 +1532,14 @@ impl Element for SessionQuestionTextInputCanvas {
                 })
                 .collect();
             state.bounds = bounds;
+            state.scroll_x
         });
         SessionQuestionTextInputPrepaint {
             lines,
             selection,
             is_focused,
             is_placeholder,
+            scroll_x,
         }
     }
 
@@ -1528,7 +1566,7 @@ impl Element for SessionQuestionTextInputCanvas {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (idx, line) in prepaint.lines.iter().enumerate() {
                 let origin = point(
-                    bounds.left() + pad_x,
+                    bounds.left() + pad_x - prepaint.scroll_x,
                     bounds.top() + pad_y + line_h * (idx as f32),
                 );
                 if prepaint.is_focused && !prepaint.is_placeholder && !prepaint.selection.is_empty()
@@ -2209,6 +2247,7 @@ fn render_question_card_with_origin<V: 'static>(
                         external_value: q_draft.custom_text.clone(),
                         placeholder: "직접 답변을 입력하세요 (Enter 줄바꿈 · ⌘/Ctrl+Enter 전송)"
                             .to_string(),
+                        single_line: false,
                         palette,
                         on_change,
                         on_submit,
@@ -2462,6 +2501,16 @@ mod tests {
     use super::*;
     use desk_protocol::UserQuestionOption;
     use desk_protocol::orchestration::swarm_batches::MAX_SWARM_ACTION_KEY_LEN;
+
+    #[test]
+    fn a_long_line_moves_only_as_far_as_its_caret() {
+        let moved = |from: f32, caret: f32| scroll_to_caret(px(from), px(caret), px(100.0));
+        assert_eq!(moved(0.0, 60.0), px(0.0));
+        assert_eq!(moved(0.0, 160.0), px(60.0));
+        assert_eq!(moved(60.0, 100.0), px(60.0));
+        assert_eq!(moved(60.0, 20.0), px(20.0));
+        assert_eq!(moved(60.0, 0.0), px(0.0));
+    }
 
     fn sample_meta() -> SessionQuestionMeta {
         SessionQuestionMeta {

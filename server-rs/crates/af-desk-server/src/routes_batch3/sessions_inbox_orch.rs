@@ -3720,7 +3720,7 @@ pub async fn handle(
             if (action == "archive" || action == "unarchive") && *method == Method::POST {
                 let archive = action == "archive";
                 if archive
-                    && let Some(reply) = super::work_tasks::settle_before_archive(&sid, ctx).await
+                    && let Some(reply) = super::work_tasks::stop_before_archive(&sid, ctx).await
                 {
                     return Some(reply);
                 }
@@ -3992,6 +3992,32 @@ async fn handle_session_switch_account(
     sid: String,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
+    let verify_mobile = || {
+        if ctx.actor != "mobile:standard" {
+            return Ok(None);
+        }
+        ctx.bearer_token
+            .and_then(|token| ctx.b2.verify_cds_token(token))
+            .filter(|v| v.scope == "mobile:standard")
+            .map(Some)
+            .ok_or_else(|| {
+                Box::new(ctx.err(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Missing or invalid mobile session token",
+                ))
+            })
+    };
+    if ctx.actor == "mobile:readonly" {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Read-only mobile sessions cannot switch accounts",
+        );
+    }
+    if let Err(response) = verify_mobile() {
+        return *response;
+    }
     let body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
         Err(r) => return *r,
@@ -4105,29 +4131,6 @@ async fn handle_session_switch_account(
         );
     }
 
-    let mobile_verified = if ctx.actor == "mobile:readonly" {
-        return ctx.err(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Read-only mobile sessions cannot switch accounts",
-        );
-    } else if ctx.actor == "mobile:standard" {
-        let Some(verified) = ctx
-            .bearer_token
-            .and_then(|token| ctx.b2.verify_cds_token(token))
-            .filter(|v| v.scope == "mobile:standard")
-        else {
-            return ctx.err(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "Missing or invalid mobile session token",
-            );
-        };
-        Some(verified)
-    } else {
-        None
-    };
-
     let switch_lock = ctx.state.session_switch_lock(&sid);
     let Ok(_switch_guard) = switch_lock.try_lock() else {
         return account_switch_blocked_response(
@@ -4156,21 +4159,9 @@ async fn handle_session_switch_account(
     {
         return account_switch_blocked_response(ctx, "turn_running", "A turn is already active");
     }
-    let mobile_verified = if ctx.actor == "mobile:standard" {
-        let Some(verified) = ctx
-            .bearer_token
-            .and_then(|token| ctx.b2.verify_cds_token(token))
-            .filter(|v| v.scope == "mobile:standard")
-        else {
-            return ctx.err(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "Missing or invalid mobile session token",
-            );
-        };
-        Some(verified)
-    } else {
-        mobile_verified
+    let mobile_verified = match verify_mobile() {
+        Ok(verified) => verified,
+        Err(response) => return *response,
     };
 
     let effort = if body.get("effort").is_some() || body.get("model").is_some() {
@@ -5214,7 +5205,7 @@ async fn handle_orchestration(
             let force_new = tail == "pm/start-fresh";
             if force_new {
                 if let Some(reply) =
-                    super::work_tasks::settle_before_fresh_start(&project_id, ctx).await
+                    super::work_tasks::stop_before_fresh_start(&project_id, ctx).await
                 {
                     return Some(reply);
                 }
@@ -6367,7 +6358,60 @@ mod tests {
 
         let existing_msg_path = format!("/sessions/{}/messages", session.id);
         let switch_path = format!("/sessions/{}/switch-account", session.id);
-        for bearer in [None, Some("cds_revoked_r6_token")] {
+        let post = async |path: &str, payload: &[u8], bearer: Option<&str>| {
+            let ctx = Batch3Context {
+                model_discovery: &model_discovery,
+                db: &db,
+                b2: &b2,
+                state: &b3,
+                realtime: &b4,
+                data_dir: &dir,
+                host_state: &host_state,
+                ingress_mode: &ingress,
+                actor: "mobile:standard",
+                install_token: "tok",
+                version: "0.1.0",
+                port: 0,
+                csp_host: None,
+                skip_csp: true,
+                bearer_token: bearer,
+                raw_query: None,
+                body: payload,
+            };
+            let resp = super::handle(&Method::POST, path, &ctx)
+                .await
+                .expect("handled");
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+            let parsed: Value = serde_json::from_slice(&bytes).expect("json");
+            (status, parsed)
+        };
+        let issued =
+            b2.issue_pair_code("localhost".into(), "test".into(), "mobile:standard".into());
+        let phone = b2
+            .exchange_pair_code(crate::routes_batch2::PairExchangeInput {
+                code: issued.code,
+                device_name: "phone".into(),
+                platform: Some("ios".into()),
+                requested_scope: None,
+                env: Some(issued.environment_id),
+                host: Some(issued.bound_host),
+                biometric_public_key: None,
+                node_id: None,
+                requested_project_ids: None,
+                requested_platforms: None,
+            })
+            .expect("pair");
+        let (status, parsed) = post(&switch_path, &[], Some(&phone.session_token)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{parsed}");
+        assert_eq!(parsed["error"]["code"], "account_auto_switch_forbidden");
+        assert!(b2.revoke_device(&phone.session_id));
+
+        for bearer in [
+            None,
+            Some("cds_revoked_r6_token"),
+            Some(phone.session_token.as_str()),
+        ] {
             let routes: [(&str, &[u8]); 5] = [
                 ("/sessions", &create_body),
                 ("/sessions/nonexistent-session-id/messages", &msg_body),
@@ -6379,35 +6423,12 @@ mod tests {
                 (switch_path.as_str(), &[]),
             ];
             for (path, payload) in routes {
-                let ctx = Batch3Context {
-                    model_discovery: &model_discovery,
-                    db: &db,
-                    b2: &b2,
-                    state: &b3,
-                    realtime: &b4,
-                    data_dir: &dir,
-                    host_state: &host_state,
-                    ingress_mode: &ingress,
-                    actor: "mobile:standard",
-                    install_token: "tok",
-                    version: "0.1.0",
-                    port: 0,
-                    csp_host: None,
-                    skip_csp: true,
-                    bearer_token: bearer,
-                    raw_query: None,
-                    body: payload,
-                };
-                let resp = super::handle(&Method::POST, path, &ctx)
-                    .await
-                    .expect("handled");
+                let (status, parsed) = post(path, payload, bearer).await;
                 assert_eq!(
-                    resp.status(),
+                    status,
                     StatusCode::UNAUTHORIZED,
-                    "path={path} bearer={bearer:?}"
+                    "path={path} bearer={bearer:?} body={parsed}"
                 );
-                let bytes = resp.into_body().collect().await.expect("body").to_bytes();
-                let parsed: Value = serde_json::from_slice(&bytes).expect("json");
                 assert_eq!(
                     parsed["error"]["code"], "unauthorized",
                     "path={path} body={parsed}"

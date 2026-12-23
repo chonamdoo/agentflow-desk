@@ -266,8 +266,11 @@ fn runs_follow_the_board_and_unknown_counts_stay_null() {
     let states = [
         (RunStatus::Running, "running", None),
         (RunStatus::NeedsYou, "needs_review", Some("run_needs_you")),
+        (RunStatus::Blocked, "needs_review", Some("run_blocked")),
         (RunStatus::Unknown, "needs_review", Some("start_unknown")),
         (RunStatus::Failed, "failed", Some("run_failed")),
+        (RunStatus::Refused, "failed", Some("start_failed")),
+        (RunStatus::Cancelled, "failed", Some("cancelled")),
         (RunStatus::Done, "done", None),
     ];
     for (status, name, reason) in states {
@@ -278,6 +281,20 @@ fn runs_follow_the_board_and_unknown_counts_stay_null() {
         assert_eq!(view["reason"].as_str(), reason);
         assert_eq!(view["changedFiles"], Value::Null);
         assert_eq!(view["runId"], "run-1");
+        assert_eq!(
+            view["canPause"].as_bool(),
+            Some(matches!(status, RunStatus::Running | RunStatus::NeedsYou)),
+            "{status:?}"
+        );
+        assert_eq!(view["canResume"], false, "{status:?}");
+        assert_eq!(
+            snapshot.is_unfinished(&snapshot.tasks[0]),
+            matches!(
+                status,
+                RunStatus::Running | RunStatus::NeedsYou | RunStatus::Blocked | RunStatus::Unknown
+            ),
+            "{status:?}"
+        );
     }
     let lost = with(task("app", WorkCompletion::Checks), |t| {
         t.slice.state = SliceState::Unknown;

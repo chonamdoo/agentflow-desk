@@ -3412,7 +3412,7 @@ done
         srv.port(),
         Method::POST,
         "/api/provider-accounts/team-a/probe",
-        None,
+        Some(json!({ "refresh": "manual" })),
     )
     .await;
     assert_eq!(failed["ok"], false);
@@ -3424,7 +3424,8 @@ done
             .iter()
             .any(|w| w["accountId"] == "team-a"
                 && w["windowId"] == "weekly"
-                && w["status"] == "stale")
+                && w["status"] == "stale"),
+        "probe={failed} limits={limits}"
     );
     drop(srv);
     fs::remove_dir_all(root).unwrap();

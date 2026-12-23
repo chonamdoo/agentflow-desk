@@ -83,6 +83,7 @@ pub(crate) mod surface_state;
 pub mod swarm_batches;
 #[cfg(not(feature = "test-support"))]
 pub(crate) mod swarm_batches;
+mod swarm_details;
 #[cfg(feature = "test-support")]
 pub mod swarm_view;
 #[cfg(not(feature = "test-support"))]
@@ -92,9 +93,12 @@ pub(crate) mod task_pane;
 mod test_server_bin;
 pub(crate) mod theme;
 pub(crate) mod thread_pane;
+mod todo_host;
 pub(crate) mod todo_list;
+pub(crate) mod todo_section;
 mod ui_components;
 pub(crate) mod work_archive;
+mod work_archive_host;
 pub(crate) mod work_board;
 mod work_host;
 pub(crate) mod work_panel;
@@ -109,8 +113,6 @@ use crate::ui_components::{
     render_fill_column_dense, render_fill_column_sm, render_fill_row, render_fill_row_clip,
     render_settings_summary_card,
 };
-use crate::work_archive::ArchiveTarget;
-use desk_protocol::work_tasks::UnfinishedWork;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1562,7 +1564,7 @@ enum DeleteConfirmBackendAction {
     ArchiveSession {
         project_id: String,
         session_id: String,
-        unfinished: Option<UnfinishedWork>,
+        stop_work: bool,
     },
     DeleteBot {
         bot_id: String,
@@ -1587,7 +1589,7 @@ fn resolve_delete_confirm_action(confirm: PendingDeleteConfirm) -> DeleteConfirm
         } => DeleteConfirmBackendAction::ArchiveSession {
             project_id,
             session_id,
-            unfinished: None,
+            stop_work: false,
         },
         PendingDeleteConfirm::Bot { bot_id, .. } => {
             DeleteConfirmBackendAction::DeleteBot { bot_id }
@@ -4073,6 +4075,11 @@ impl DeskApp {
         .detach();
         cx.subscribe(
             &thread_pane,
+            |this, _, _: &thread_pane::OpenTodoList, cx| this.open_todo_list(cx),
+        )
+        .detach();
+        cx.subscribe(
+            &thread_pane,
             |this, _, _: &thread_pane::ModelPickerSelectionUpdated, cx| {
                 this.sync_thread_model_picker(cx);
             },
@@ -5785,6 +5792,9 @@ impl DeskApp {
             this.on_work_panel_event(event, cx);
         })
         .detach();
+        let todo = work_panel.read(cx).todo.clone();
+        cx.subscribe(&todo, |this, _, event, cx| this.on_todo_event(event, cx))
+            .detach();
         let mut viewing_pages = false;
         cx.observe(&app.bots_pane, move |this, pane, cx| {
             this.sync_bot_usage(cx);
@@ -6074,6 +6084,10 @@ impl DeskApp {
         if !self.new_task_draft_mode {
             return None;
         }
+        self.unsent_conversation_project()
+    }
+
+    fn unsent_conversation_project(&self) -> Option<String> {
         self.draft_project_slot
             .lock()
             .expect("draft_project")
@@ -6251,13 +6265,20 @@ impl DeskApp {
     }
 
     fn confirm_pending_delete(&mut self, cx: &mut Context<Self>) {
-        if let Some(confirm) = self.pending_delete_confirm.take() {
-            self.run_delete_action(resolve_delete_confirm_action(confirm), cx);
+        let Some(confirm) = self.pending_delete_confirm.take() else {
+            return;
+        };
+        self.action_notice = None;
+        let action = resolve_delete_confirm_action(confirm);
+        if self.asks_about_work_first(&action) {
+            self.schedule_workspace_focus();
+            cx.notify();
+        } else {
+            self.run_delete_action(action, cx);
         }
     }
 
     fn run_delete_action(&mut self, action: DeleteConfirmBackendAction, cx: &mut Context<Self>) {
-        self.action_notice = None;
         match action {
             DeleteConfirmBackendAction::RemoveProject {
                 project_id,
@@ -6271,7 +6292,7 @@ impl DeskApp {
             DeleteConfirmBackendAction::ArchiveSession {
                 project_id,
                 session_id,
-                unfinished,
+                stop_work,
             } => {
                 let prev_center_mode = self.center_mode;
                 let prev_last_workspace_mode = self.last_workspace_mode;
@@ -6306,7 +6327,7 @@ impl DeskApp {
                     },
                 );
                 self.backend
-                    .archive_session(project_id, session_id, unfinished);
+                    .archive_session(project_id, session_id, stop_work);
             }
             DeleteConfirmBackendAction::DeleteBot { bot_id } => {
                 self.backend.delete_bot(bot_id);
@@ -8175,20 +8196,15 @@ impl DeskApp {
         });
     }
 
-    fn refresh_thread_slash_commands(&mut self, _cx: &mut Context<Self>) {
+    fn refresh_thread_slash_commands(&mut self, cx: &mut Context<Self>) {
+        self.sync_split_command(cx);
         if let Some(sid) = self.active_session_id.clone() {
             let key = format!("session:{sid}");
             if self.slash_commands_scope_key.as_deref() != Some(key.as_str()) {
                 self.slash_commands_scope_key = Some(key.clone());
                 self.backend.load_session_slash_commands(key, sid);
             }
-        } else if let Some(pid) = self
-            .draft_project_slot
-            .lock()
-            .expect("draft_project")
-            .clone()
-            .or_else(|| self.active_project_id.clone())
-        {
+        } else if let Some(pid) = self.unsent_conversation_project() {
             let provider = self
                 .project_defaults
                 .get(&pid)
@@ -11154,7 +11170,7 @@ impl DeskApp {
                         if prev_running && !now_running {
                             self.refresh_active_workspace_inspector(&session_id, cx);
                         }
-                        self.push_work_view(cx);
+                        self.note_work_owner(&session_id, payload.work_owner, cx);
                         match self.active_session_usage_sync.on_thread_loaded(
                             &session_id,
                             generation,
@@ -11189,6 +11205,7 @@ impl DeskApp {
                 request_seq,
                 result,
             } => {
+                let from_panel = self.finish_todo_request(request_seq, result.as_ref().err(), cx);
                 if self.active_session_id.as_deref() != Some(session_id.as_str()) {
                     return;
                 }
@@ -11205,7 +11222,9 @@ impl DeskApp {
                                 cx.notify();
                             }
                         });
+                        self.push_work_view(cx);
                     }
+                    Err(_) if from_panel => {}
                     Err(err) => {
                         self.thread_pane.update(cx, |pane, cx| {
                             if pane.accepts_work_items_error(&session_id, request_seq) {
@@ -11215,6 +11234,9 @@ impl DeskApp {
                         });
                     }
                 }
+            }
+            BackendMsg::WorkItemChangesLoaded { request, result } => {
+                self.finish_todo_changes(request, result, cx);
             }
             BackendMsg::ChatSendFinished { request, result } => {
                 let blocked_by_pre_send = self
@@ -15233,17 +15255,13 @@ impl DeskApp {
                             session_slot,
                             cx,
                         );
-                        self.finish_archive_choice(&session_id);
+                        self.finish_archive_choice(&session_id, cx);
                         cx.notify();
                     }
                     Err(err) => {
                         match err {
-                            backend::ArchiveFailure::WorkLeft(tasks) => {
-                                let target = ArchiveTarget::Conversation {
-                                    project_id,
-                                    session_id: session_id.clone(),
-                                };
-                                self.ask_about_unfinished_work(target, tasks);
+                            backend::ArchiveFailure::WorkNotStopped(count) => {
+                                self.ask_about_work_that_goes_on(&session_id, count, cx);
                             }
                             backend::ArchiveFailure::Refused(reason) => {
                                 self.refuse_archive_choice(&session_id);
@@ -15354,7 +15372,7 @@ impl DeskApp {
                             self.sync_thread_pending_approvals(cx);
                             self.sync_sidebar_selection(cx);
                         }
-                        self.finish_archive_choice(&project_id);
+                        self.finish_archive_choice(&project_id, cx);
                         cx.notify();
                     }
                     Err(err) => {
@@ -15369,23 +15387,18 @@ impl DeskApp {
                     }
                 }
             }
-            BackendMsg::ProjectHasWork {
-                project_id,
-                is_af_managed,
+            BackendMsg::UnfinishedWorkFound {
+                target,
+                generation,
                 tasks,
-            } => {
+            } => self.finish_reading_work(target, generation, tasks, cx),
+            BackendMsg::ProjectWorkNotStopped { project_id, count } => {
                 if self.pending_removing_project_id.as_deref() == Some(project_id.as_str()) {
                     self.pending_removing_project_id = None;
                 }
                 self.project_delete_blocker
                     .take_if(|blocker| blocker.project_id == project_id);
-                self.ask_about_unfinished_work(
-                    ArchiveTarget::Project {
-                        project_id,
-                        is_af_managed,
-                    },
-                    tasks,
-                );
+                self.ask_about_work_that_goes_on(&project_id, count, cx);
                 cx.notify();
             }
             BackendMsg::ProjectRemoveBlocked {
@@ -19475,7 +19488,6 @@ impl DeskApp {
         let can_change = self.can_change_home_target(cx);
         let app_change_home = cx.entity();
         let app_clear_home = cx.entity();
-        let app_add_proj_home = cx.entity();
         let app_panel_home = cx.entity();
         let app_apply_sugg = cx.entity();
         let app_dismiss_sugg = cx.entity();
@@ -19513,11 +19525,6 @@ impl DeskApp {
                         });
                     }) as project_home_confirm::PreSendWindowAction
                 }),
-                on_add_project: Some(Arc::new(move |_, cx| {
-                    app_add_proj_home.update(cx, |this, _| {
-                        let _ = this.backend.ui_tx.try_send(BackendMsg::OpenAddProjectModal);
-                    });
-                })),
                 on_toggle_evidence_panel: Some(Arc::new(move |window, cx| {
                     app_panel_home.update(cx, |this, cx| {
                         this.toggle_diff_pane(window, cx);
@@ -20270,7 +20277,6 @@ impl DeskApp {
                                 });
                             })),
                             on_clear_target: None,
-                            on_add_project: None,
                             on_toggle_evidence_panel: Some(Arc::new(move |window, cx| {
                                 app_panel_proj.update(cx, |this, cx| {
                                     this.toggle_diff_pane(window, cx);
@@ -27061,7 +27067,7 @@ mod tests {
             DeleteConfirmBackendAction::ArchiveSession {
                 project_id: "proj-1".into(),
                 session_id: "sess-pm".into(),
-                unfinished: None,
+                stop_work: false,
             }
         );
 
