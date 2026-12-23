@@ -9,7 +9,7 @@ const evidence = (name: string) =>
 const TEXT = {
   ko: {
     reason: "비대화형 권한 방식이 없어 대화형 세션이 필요합니다.",
-    next: "다음에 할 일: 컴퓨터에서 이 작업을 직접 이어 하거나, 프로젝트 권한과 권한 상한 설정을 확인해 주세요.",
+    next: "다음에 할 일: 컴퓨터에서 이 작업을 직접 이어 하거나, 작업을 맡긴 프로젝트나 봇의 권한을 확인해 주세요.",
   },
   en: {
     reason: "it needs an interactive session.",

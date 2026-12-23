@@ -481,6 +481,7 @@ describe("A3f board card attach blocked reason line", () => {
     expect(byRawOrigin).toBeDefined();
     const formatted = formatAttachBlockedReason(
       byRawOrigin as NonNullable<typeof byRawOrigin>,
+      "ko",
       Date.parse("2026-12-06T01:05:00.000Z"),
     );
     expect(formatted).toContain("3회");
@@ -530,6 +531,7 @@ describe("A3f board card attach blocked reason line", () => {
       },
     });
 
+    useLocaleStore.setState({ language: "ko" });
     const base = createMockClient();
     const firstRender = renderWithClient(
       <AfCardList projectId={PROJECT_ID} />,
@@ -563,48 +565,87 @@ describe("A3f board card attach blocked reason line", () => {
     expect(screen.queryByTestId("af-card-attach-blocked")).toBeNull();
   });
 
+  const renderBlocked = async (code: string, provider: string) => {
+    const snapshot = await buildSnapshot({
+      projectState: {
+        id: PROJECT_ID,
+        path: "/repos/proj-1",
+        cards: [
+          { key: "card:ask", origin: "card:ask", run: "run-1", card_state: "IDLE", provider },
+        ],
+        runs: [],
+      },
+      attach: {
+        running: true,
+        host_id: "host-1",
+        reason: null,
+        active_runs: [],
+        blocked: [
+          {
+            project: PROJECT_ID,
+            card: "card:ask",
+            run: "run-1",
+            code,
+            until: null,
+            count: null,
+            inbox_id: null,
+          },
+        ],
+      },
+    });
+    renderWithClient(
+      <AfCardList projectId={PROJECT_ID} />,
+      { ...createMockClient(), getSnapshot: async () => snapshot },
+      { withRouter: true },
+    );
+    return within(await screen.findByTestId("af-card-card:ask")).getByTestId(
+      "af-card-attach-blocked",
+    );
+  };
+
   it.each([
-    ["ko", "대화형 세션이 필요합니다.", "프로젝트 권한과 권한 상한 설정을 확인해 주세요."],
-    ["en", "it needs an interactive session.", "the permission limit in Settings."],
+    ["ko", "대화형 세션이 필요합니다.", "작업을 맡긴 프로젝트나 봇의 권한을 확인해 주세요."],
+    ["en", "it needs an interactive session.", "the permission of the project or bot"],
   ] as const)(
     "says what to do when a task may not run on its own (%s)",
     async (lang, reason, next) => {
-      const snapshot = await buildSnapshot({
-        projectState: {
-          id: PROJECT_ID,
-          path: "/repos/proj-1",
-          cards: [{ key: "card:ask", origin: "card:ask", run: "run-1", card_state: "IDLE" }],
-          runs: [],
-        },
-        attach: {
-          running: true,
-          host_id: "host-1",
-          reason: null,
-          active_runs: [],
-          blocked: [
-            {
-              project: PROJECT_ID,
-              card: "card:ask",
-              run: "run-1",
-              code: "needs_interactive_session",
-              until: null,
-              count: null,
-              inbox_id: null,
-            },
-          ],
-        },
-      });
       useLocaleStore.setState({ language: lang });
-      renderWithClient(
-        <AfCardList projectId={PROJECT_ID} />,
-        { ...createMockClient(), getSnapshot: async () => snapshot },
-        { withRouter: true },
-      );
-      const blocked = within(await screen.findByTestId("af-card-card:ask")).getByTestId(
-        "af-card-attach-blocked",
-      );
+      const blocked = await renderBlocked("needs_interactive_session", "claude");
       expect(blocked.textContent).toContain(reason);
       expect(within(blocked).getByTestId("af-card-attach-next").textContent).toContain(next);
     },
   );
+
+  it.each([
+    ["ko", "자동 연결을 지원하지 않는 프로바이더입니다."],
+    ["en", "This provider can't be connected automatically."],
+  ] as const)(
+    "gives the server's reason for a provider it has never seen (%s)",
+    async (lang, reason) => {
+      useLocaleStore.setState({ language: lang });
+      const blocked = await renderBlocked("unsupported", "never-seen");
+      expect(blocked.textContent).toBe(reason);
+    },
+  );
+
+  it.each([
+    ["ko", "빠른 종료가 반복되어 잠시 쉬는 중입니다 · 3회 · 재시도 예정: 5분 뒤"],
+    ["en", "Resting after repeated quick exits · exits: 3 · retry: in 5 min"],
+  ] as const)("writes the whole reason in the screen's language (%s)", (lang, text) => {
+    expect(
+      formatAttachBlockedReason(
+        {
+          project: PROJECT_ID,
+          card: "card:ask",
+          run: "run-1",
+          code: "backed_off",
+          until: "2026-12-06T01:10:00.000Z",
+          count: 3,
+          inbox_id: null,
+        },
+        lang,
+        Date.parse("2026-12-06T01:05:00.000Z"),
+      ),
+    ).toBe(text);
+  });
 });

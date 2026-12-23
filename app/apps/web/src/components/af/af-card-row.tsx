@@ -208,7 +208,7 @@ export function AfCardRow({
     : (card.cleanup?.pending ?? []);
   const abort = resolvePinnedAbortTarget(projectId, card);
   const isAborting = effectiveState === "ABORTING";
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const [localAbortingSince, setLocalAbortingSince] = useState<number | null>(null);
   const [abortingSlow, setAbortingSlow] = useState(false);
 
@@ -450,14 +450,12 @@ export function AfCardRow({
           )}
         >
           <AlertTriangle className="size-3.5 shrink-0" />
-          {attachBlocked.code === "needs_interactive_session" ? (
-            <div className="min-w-0">
-              <p>{t("af.attach.needsPerson")}</p>
+          <div className="min-w-0">
+            <p>{formatAttachBlockedReason(attachBlocked, lang)}</p>
+            {attachBlocked.code === "needs_interactive_session" && (
               <p data-testid="af-card-attach-next">{t("af.attach.needsPersonNext")}</p>
-            </div>
-          ) : (
-            <span>{formatAttachBlockedReason(attachBlocked)}</span>
-          )}
+            )}
+          </div>
         </div>
       )}
 
