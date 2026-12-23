@@ -108,7 +108,10 @@ public struct ProjectSessionView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 if state.sessionId == sessionId, state.isUnavailable {
-                    ConversationUnavailableNotice { store.send(.forceRefresh) }
+                    ConversationUnavailableNotice {
+                        store.send(.forceRefresh)
+                        workItemsRefreshToken &+= 1
+                    }
                 }
                 AgentFlowWrapLayout(spacing: AgentFlowLegacySpace.v7) {
                     StatusPill(

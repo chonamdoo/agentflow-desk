@@ -147,7 +147,7 @@ struct ComposerToolRow: View {
 extension HomeComposerQuickAction {
     var isComposerShortcut: Bool {
         switch destination {
-        case .openBots, .openMaterials, .openPair: true
+        case .openBots, .chooseProject, .openMaterials, .openPair: true
         case .fillPrompt, .openConfirmations, .openProjects: false
         }
     }

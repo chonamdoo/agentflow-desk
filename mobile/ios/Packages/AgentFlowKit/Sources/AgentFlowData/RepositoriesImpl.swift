@@ -1969,6 +1969,32 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         clientMessageId: String?
     ) async throws -> String {
         let (profile, token) = try await activeContext()
+        return try await postSessionMessage(
+            sessionId: sessionId,
+            text: text,
+            model: model,
+            attachments: attachments,
+            materialRef: materialRef,
+            quoteRefs: quoteRefs,
+            excludeMemoryIds: excludeMemoryIds,
+            clientMessageId: clientMessageId,
+            profile: profile,
+            token: token
+        )
+    }
+
+    private func postSessionMessage(
+        sessionId: String,
+        text: String,
+        model: ComposerModel?,
+        attachments: [ChatAttachmentDraft],
+        materialRef: MaterialRef?,
+        quoteRefs: [QuoteRef] = [],
+        excludeMemoryIds: [String] = [],
+        clientMessageId: String? = nil,
+        profile: RemoteHostProfile,
+        token: String?
+    ) async throws -> String {
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 대화에 메시지를 보낼 수 없습니다.")
         }
@@ -2169,6 +2195,13 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     public func sendHomeProjectRequest(_ input: HomeProjectRequestInput) async throws -> HomeProjectRequestResult {
+        try await sendHomeProjectRequest(input, chatMade: {})
+    }
+
+    public func sendHomeProjectRequest(
+        _ input: HomeProjectRequestInput,
+        chatMade: @escaping @Sendable () async -> Void
+    ) async throws -> HomeProjectRequestResult {
         let (profile, token) = try await activeContext()
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 요청을 보낼 수 없습니다.")
@@ -2184,13 +2217,16 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             throw DomainError.invalidInput("대상 프로젝트를 선택하세요.")
         }
         if let cleanTargetProjectId, !input.attachments.isEmpty || input.account != nil {
-            let session = try await openProjectPM(cleanTargetProjectId, account: input.account, profile: profile, token: token)
-            _ = try await sendSessionMessage(
+            let (session, made) = try await openProjectPM(cleanTargetProjectId, account: input.account, profile: profile, token: token)
+            if made, input.account != nil { await chatMade() }
+            _ = try await postSessionMessage(
                 sessionId: session.id,
                 text: input.content,
                 model: nil,
                 attachments: input.attachments,
-                materialRef: input.materialRef
+                materialRef: input.materialRef,
+                profile: profile,
+                token: token
             )
             return .delivered(bindingId: "", homeMessageId: "", projectId: cleanTargetProjectId, sessionId: session.id)
         }
@@ -2222,7 +2258,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         account: NewChatAccount?,
         profile: RemoteHostProfile,
         token: String?
-    ) async throws -> ProjectSessionSummary {
+    ) async throws -> (ProjectSessionSummary, made: Bool) {
         let response: OrchestratorSessionResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/orchestration/projects/\(try encodedSegment(projectId, field: "projectId"))/pm",
@@ -2232,7 +2268,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         guard let session = response.session, session.projectId == projectId, session.role == "pm" else {
             throw DomainError.invalidInput("열린 대화가 고른 프로젝트와 달라요. 새로고침한 뒤 다시 보내 주세요.")
         }
-        return DtoMapper.mapProjectSession(session)
+        return (DtoMapper.mapProjectSession(session), (response.seq ?? 0) > 0)
     }
 
     public func confirmHomeProjectRequest(

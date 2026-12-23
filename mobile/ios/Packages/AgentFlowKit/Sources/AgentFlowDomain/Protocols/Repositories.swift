@@ -696,6 +696,10 @@ public protocol ProjectRepository: Sendable {
         materialRef: MaterialRef?
     ) async throws -> OrchestratorPromptReceipt
     func sendHomeProjectRequest(_ input: HomeProjectRequestInput) async throws -> HomeProjectRequestResult
+    func sendHomeProjectRequest(
+        _ input: HomeProjectRequestInput,
+        chatMade: @escaping @Sendable () async -> Void
+    ) async throws -> HomeProjectRequestResult
     func confirmHomeProjectRequest(
         bindingId: String,
         input: ConfirmHomeProjectRequestInput
@@ -864,6 +868,13 @@ public extension ProjectRepository {
 
     func sendHomeProjectRequest(_ input: HomeProjectRequestInput) async throws -> HomeProjectRequestResult {
         throw DomainError.serverRefused(code: "unsupported", message: "프로젝트 직접 요청을 지원하지 않습니다.")
+    }
+
+    func sendHomeProjectRequest(
+        _ input: HomeProjectRequestInput,
+        chatMade: @escaping @Sendable () async -> Void
+    ) async throws -> HomeProjectRequestResult {
+        try await sendHomeProjectRequest(input)
     }
 
     func confirmHomeProjectRequest(
