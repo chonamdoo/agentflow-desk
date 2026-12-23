@@ -33,6 +33,7 @@ RAN="$FAKE_DIR/ran"
 NESTED_BINARIES=(
   "af-desk-tools release_audit_gate"
   "af-desk-tools settings_effect_gate"
+  "af-desk-tools prebuilt_test_binaries"
 )
 HELPER_BINS=(
   "af-skills-mcp desk-skills AFDESK_DESK_SKILLS_BIN af-skills-sync/tests/common/mod.rs"
@@ -334,6 +335,7 @@ af-review-gate bin af-review-gate gate_test
 af-desk-tools test feature_map_cli map_test
 af-desk-tools test release_audit_gate audit_test
 af-desk-tools test settings_effect_gate effect_test
+af-desk-tools test prebuilt_test_binaries prebuilt_test
 af-skills-sync test list_pages pages_test
 af-skills-sync test sync_identity identity_test
 af-skills-sync test sync_matrix matrix_test
@@ -359,12 +361,15 @@ UNIVERSE
     artifact test feature_map_cli feature_map_cli-9
     artifact test release_audit_gate release_audit_gate-10
     artifact test settings_effect_gate settings_effect_gate-11
+    artifact test prebuilt_test_binaries prebuilt_test_binaries-15
     printf '     Running tests/feature_map_cli.rs (t/debug/deps/feature_map_cli-9)\n'
     printf 'map_test: test\n'
     printf '     Running tests/release_audit_gate.rs (t/debug/deps/release_audit_gate-10)\n'
     printf 'audit_test: test\n'
     printf '     Running tests/settings_effect_gate.rs (t/debug/deps/settings_effect_gate-11)\n'
     printf 'effect_test: test\n'
+    printf '     Running tests/prebuilt_test_binaries.rs (t/debug/deps/prebuilt_test_binaries-15)\n'
+    printf 'prebuilt_test: test\n'
   } > "$FAKE_DIR/cargo-af-desk-tools"
   {
     artifact test list_pages list_pages-12
@@ -606,7 +611,7 @@ for SHELL_BIN in "${shells[@]}"; do
   server_expr="(package(=af-desk-server) & ((kind(bin) & binary(=desk-doctor)) | (kind(test) & binary(=qa_node_report_evidence_real_node_e2e)) | (kind(test) & binary(=all) & test(/^(alpha|qa_codemode_mcp_e2e)::/)))) | (package(=af-desk-server) & (kind(lib)) & (test(~one::) | test(~two)))"
   other_select="-p af-protocol -p af-review-gate -p af-desk-tools -p af-skills-sync"
   other_expr="((package(=af-protocol)) | (package(=af-review-gate) & (kind(lib) | kind(bin))) | (package(=af-desk-tools)) | (package(=af-skills-sync) & ((kind(test) & binary(=list_pages)) | (kind(test) & binary(=sync_identity)) | (kind(test) & binary(=sync_matrix)))))"
-  nested_expr="(package(=af-desk-tools) & kind(test) & (binary(=release_audit_gate) | binary(=settings_effect_gate)))"
+  nested_expr="(package(=af-desk-tools) & kind(test) & (binary(=release_audit_gate) | binary(=settings_effect_gate) | binary(=prebuilt_test_binaries)))"
   base="list --locked --manifest-path server-rs/Cargo.toml"
   list_args="--list-type binaries-only --message-format json"
   tail_args="--retries 0 --no-tests fail"
@@ -636,10 +641,11 @@ af-review-gate::bin/af-review-gate gate_test
 af-skills-sync::list_pages pages_test
 af-skills-sync::sync_identity identity_test
 af-skills-sync::sync_matrix matrix_test' ] || fail "other group: $(ran_in other)"
-  [ "$(ran_in nested)" = 'af-desk-tools::release_audit_gate audit_test
+  [ "$(ran_in nested)" = 'af-desk-tools::prebuilt_test_binaries prebuilt_test
+af-desk-tools::release_audit_gate audit_test
 af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_in nested)"
-  [ "$(wc -l < "$RAN" | tr -d ' ')" = 15 ] || fail "tests lost or run twice"
-  [ "$(cut -d' ' -f2- "$RAN" | LC_ALL=C sort -u | wc -l | tr -d ' ')" = 15 ] || fail "tests lost or run twice"
+  [ "$(wc -l < "$RAN" | tr -d ' ')" = 16 ] || fail "tests lost or run twice"
+  [ "$(cut -d' ' -f2- "$RAN" | LC_ALL=C sort -u | wc -l | tr -d ' ')" = 16 ] || fail "tests lost or run twice"
   lacks "$CALLS" "desk-protocol"
   no_cargo_test
   has "$CALLS" "build --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --bin af-desk-server"
@@ -900,6 +906,24 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   [ "$(tree_of nested)" != "$expected" ] || fail "the change is missing from the tree hash"
   rm "$FAKE_REPO/racy.txt"
 
+  CASE="a file system monitor that misses a change is not trusted"
+  reset_fixtures
+  printf '#!/bin/sh\nprintf "token\\0"\n' > "$TMP_DIR/lying-monitor"
+  chmod +x "$TMP_DIR/lying-monitor"
+  printf 'aaaa\n' > "$FAKE_REPO/watched.txt"
+  expected="$(stage_fake_repo)"
+  fake_git config core.fsmonitor "$TMP_DIR/lying-monitor"
+  fake_git config core.fsmonitorHookVersion 2
+  fake_git update-index --fsmonitor
+  fake_git status --porcelain > /dev/null
+  printf 'bbbbbb\n' > "$FAKE_REPO/watched.txt"
+  run_ok "${run[@]}" run
+  [ "$(tree_of nested)" != "$expected" ] || fail "the change the monitor hid is missing from the tree hash"
+  fake_git config --unset core.fsmonitor
+  fake_git config --unset core.fsmonitorHookVersion
+  fake_git update-index --no-fsmonitor
+  rm "$FAKE_REPO/watched.txt"
+
   CASE="outside GIT_ variables are ignored"
   reset_fixtures
   expected="$(stage_fake_repo)"
@@ -1015,6 +1039,7 @@ af-desk-server lib one::lib_test
 af-desk-server qa_codemode_mcp_e2e codemode_test
 af-desk-server qa_node_report_evidence_real_node_e2e node_test
 af-desk-tools feature_map_cli map_test
+af-desk-tools prebuilt_test_binaries prebuilt_test
 af-desk-tools release_audit_gate audit_test
 af-desk-tools settings_effect_gate effect_test
 af-protocol lib feature_discovery::tests::ts_gen_declarations_emit_expected_types
@@ -1030,7 +1055,7 @@ af-skills-sync sync_matrix matrix_test'
   for case_spec in \
     'server=^af-desk-server ' \
     'other=^af-(protocol|review-gate|skills-sync) |test feature_map_cli ' \
-    'nested=test (release_audit_gate|settings_effect_gate) '; do
+    'nested=test (release_audit_gate|settings_effect_gate|prebuilt_test_binaries) '; do
     CASE="list selects nothing in ${case_spec%%=*}"
     reset_fixtures
     drop_tests "${case_spec#*=}"
@@ -1042,7 +1067,7 @@ af-skills-sync sync_matrix matrix_test'
   reset_fixtures
   run_ok "${run[@]}" verify
   has "$OUT" "OK"
-  has "$OUT" "cargo 14건, 추가 1건"
+  has "$OUT" "cargo 15건, 추가 1건"
   has "$OUT" "추가 시험 (nextest 만): $EXTRA_TEST"
   lacks "$CALLS" "build "
   has "$CALLS" "test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test alpha --bin desk-doctor --test qa_codemode_mcp_e2e --test qa_node_report_evidence_real_node_e2e --message-format=json-render-diagnostics -- --list"
@@ -1189,7 +1214,7 @@ af-skills-sync sync_matrix matrix_test'
   has "$CALLS" "nextest build other $base $other_select $list_args"
   has "$CALLS" "/server.binaries.json -E $server_expr --profile server $tail_args"
   has "$CALLS" "/other.binaries.json -E $other_expr & not $nested_expr --profile other $tail_args"
-  [ "$(wc -l < "$RAN" | tr -d ' ')" = 15 ] || fail "nextest tests changed"
+  [ "$(wc -l < "$RAN" | tr -d ' ')" = 16 ] || fail "nextest tests changed"
   before run-nested feature-af-desk-server
   before feature-af-desk-server feature-af-protocol
   for pkg in af-desk-server af-protocol; do
@@ -1248,7 +1273,7 @@ af-skills-sync sync_matrix matrix_test'
   CASE="list includes feature line tests"
   feature_fixtures
   run_ok "${run[@]}" list
-  [ "$(grep -c . "$OUT")" = 17 ] || fail "list count differs"
+  [ "$(grep -c . "$OUT")" = 18 ] || fail "list count differs"
   [ "$(tail -2 "$OUT")" = 'af-desk-server gated gated_test [features: synthetic-provider]
 af-protocol lib one::extra_test [features: extra]' ] || fail "feature tests missing from list"
   called "listdir af-desk-server $TMP_DIR/target/nested"
@@ -1260,7 +1285,7 @@ af-protocol lib one::extra_test [features: extra]' ] || fail "feature tests miss
   run_ok "${run[@]}" verify
   has "$OUT" "기능 시험 (cargo test 로 따로): af-desk-server gated gated_test [features: synthetic-provider]"
   has "$OUT" "기능 시험 (cargo test 로 따로): af-protocol lib one::extra_test [features: extra]"
-  has "$OUT" "cargo 14건, 추가 1건"
+  has "$OUT" "cargo 15건, 추가 1건"
   list_head="test --locked --manifest-path server-rs/Cargo.toml -p"
   list_tail="--message-format=json-render-diagnostics -- --list"
   called "$list_head af-desk-server --features test-support --features synthetic-provider --test gated $list_tail"
@@ -1325,6 +1350,7 @@ af-protocol lib one::extra_test [features: extra]' ] || fail "feature tests miss
   for expected_place in \
     nested=af-desk-tools::release_audit_gate \
     nested=af-desk-tools::settings_effect_gate \
+    nested=af-desk-tools::prebuilt_test_binaries \
     other=af-skills-sync::sync_identity \
     other=af-skills-sync::sync_matrix; do
     [ "$(awk -v id="${expected_place#*=}" '$2 == id { print $1 }' "$RAN")" = "${expected_place%%=*}" ] \

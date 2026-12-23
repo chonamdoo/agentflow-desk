@@ -10,7 +10,7 @@ MERGED_BIN="all"
 MERGED_FILE="$SERVER_CRATE/tests/suite/$MERGED_BIN.rs"
 NAME_PATTERN='^[A-Za-z0-9_:-]+$'
 NESTED_CARGO_PKG="af-desk-tools"
-NESTED_CARGO_BINARIES=(release_audit_gate settings_effect_gate)
+NESTED_CARGO_BINARIES=(release_audit_gate settings_effect_gate prebuilt_test_binaries)
 FALLBACK_CPUS=4
 COUNT_PATTERN='^[1-9][0-9]*$'
 HASH_PATTERN='^[0-9a-f]{40}$'
@@ -700,11 +700,12 @@ resolve_threads() {
 work_tree_hash() (
   trap - EXIT INT TERM HUP
   local name index objects
+  local -a safe_git=(git -c core.fsmonitor=false -c core.splitIndex=false)
   for name in "${!GIT_@}"; do
     unset "$name"
   done
-  index="$(git rev-parse --git-path index)" || exit 1
-  objects="$(git rev-parse --git-path objects)" || exit 1
+  index="$("${safe_git[@]}" rev-parse --git-path index)" || exit 1
+  objects="$("${safe_git[@]}" rev-parse --git-path objects)" || exit 1
   case "$objects" in
     /*) ;;
     *) objects="$REPO_ROOT/$objects" ;;
@@ -714,8 +715,8 @@ work_tree_hash() (
   export GIT_INDEX_FILE="$WORK_DIR/tree-index"
   export GIT_OBJECT_DIRECTORY="$WORK_DIR/tree-objects"
   export GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects"
-  git -c core.splitIndex=false add -A >&2 || exit 1
-  git write-tree
+  "${safe_git[@]}" add -A >&2 || exit 1
+  "${safe_git[@]}" write-tree
 )
 
 run_all() {
