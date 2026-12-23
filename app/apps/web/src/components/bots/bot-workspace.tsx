@@ -186,6 +186,7 @@ import {
   type BotGenUiBlockRow,
   type BotModelSelection,
   type BotResultChecklistResult,
+  type BotRoomChange,
   type BotRoomMessageRow,
   type BotRunSummaryRow,
   type BotSubagentConfigStatus,
@@ -198,6 +199,7 @@ import {
   fetchBotResultChecklist,
   type PostBotRoomMessagePayload,
   type PostBotRoomMessageResult,
+  type PostStopBotRoomResult,
   patchBot,
   patchBotResultChecklistItem,
   postBotRoomMessage,
@@ -212,6 +214,7 @@ import { RoomExecutionHoldNotice } from "./room-execution-hold";
 import { roomRequestId } from "./room-outbox";
 import type { PendingRoomRetry, RoomDeliveryLookupOutcome } from "./room-outbox-coordinator";
 import { RoomReplyEvidence, RoomReplySummary } from "./room-reply-progress";
+import { EndRoomButton, RoomSettings } from "./room-settings";
 import { RoutineEditor } from "./routine-editor";
 import { StopReasonBanner } from "./stop-reason-banner";
 import { useRoomOutbox } from "./use-room-outbox";
@@ -320,6 +323,7 @@ export interface BotRosterItem {
   role: string;
   originTemplateId?: string | null;
   isPrimary: boolean;
+  roomEligible?: boolean;
   status: "idle" | "thinking" | "browsing" | "waiting" | "delegating" | "paused";
   autonomyLevel: 0 | 1 | 2 | 3;
   writeMode?: BotWriteMode;
@@ -427,6 +431,8 @@ export interface BotRoomSummary {
   name: string;
   memberCount: number;
   members?: readonly string[];
+  coordinatorBotId?: string;
+  turnOwner?: string;
   activeChainStatus: BotRoomChainStatus;
   turnSeq?: number;
   haltReason?: string;
@@ -488,6 +494,8 @@ export interface BotWorkspaceProps {
   } | null;
   readonly roomWorkingItems?: readonly WorkingRoomItem[];
   readonly onStopRoom?: (roomId: string, turnSeq?: number) => void;
+  readonly onChangeRoom?: (roomId: string, change: BotRoomChange) => Promise<PostStopBotRoomResult>;
+  readonly onEndRoom?: (roomId: string) => Promise<PostStopBotRoomResult>;
   readonly genUiBlocks?: readonly BotGenUiBlockRow[];
   readonly activeConversationId?: string | null;
   readonly onSubmitGenUiForm?: (
@@ -1329,6 +1337,8 @@ export function BotWorkspace({
   streamingChatMessage = null,
   roomWorkingItems,
   onStopRoom,
+  onChangeRoom,
+  onEndRoom,
   genUiBlocks = [],
   activeConversationId = null,
   onSubmitGenUiForm,
@@ -5437,6 +5447,14 @@ export function BotWorkspace({
                           {activeRoom.taint ? "외부 입력 감지" : "외부 입력 감지 기록 없음"}
                         </ToneBadge>
                       )}
+                      {onChangeRoom && !viewOnly && (
+                        <RoomSettings
+                          key={activeRoom.roomId}
+                          room={activeRoom}
+                          bots={orderedBots}
+                          onChange={onChangeRoom}
+                        />
+                      )}
                       {activeBot ? (
                         <button
                           type="button"
@@ -5571,6 +5589,15 @@ export function BotWorkspace({
                           ? "내용을 확인하고 ‘재개하고 보내기’를 눌러 대화를 이어가세요."
                           : "그룹 대화가 멈췄습니다."}
                       </p>
+                      {onEndRoom && !viewOnly && (
+                        <div className="mt-3">
+                          <EndRoomButton
+                            key={activeRoom.roomId}
+                            room={activeRoom}
+                            onEnd={onEndRoom}
+                          />
+                        </div>
+                      )}
                     </div>
                   ) : null}
 
