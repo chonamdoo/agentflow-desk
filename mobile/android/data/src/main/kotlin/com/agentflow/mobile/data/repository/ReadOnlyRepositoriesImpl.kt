@@ -763,7 +763,7 @@ private suspend fun fetchSessionDetailWithSnapshot(
                 ?: "대화를 불러오지 못했습니다 (HTTP ${response.code()})",
         )
     }
-    val detail = DeskMappers.mapSessionDetail(body, sessionId)
+    val detail = DeskMappers.mapSessionDetail(body, sessionId).withCompletionCheckUsage(hostRepository, api, sessionId)
     val afRun = detail.session.afRun?.takeIf { it.isNotBlank() }
         ?: return detail.copy(hasResolvedCardState = detail.session.linkedCardState != null)
     val snapResponse = try {

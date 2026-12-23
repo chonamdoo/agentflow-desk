@@ -3,6 +3,8 @@ package com.agentflow.mobile.ui.screens
 import com.agentflow.mobile.core.model.AutomaticReturn
 import com.agentflow.mobile.core.model.CompletionCheck
 import com.agentflow.mobile.core.model.CompletionCheckFailure
+import com.agentflow.mobile.ui.UiFormat
+import java.util.Locale
 
 internal enum class CompletionCheckTone { RUNNING, PASSED, FAILED, NEUTRAL }
 
@@ -118,12 +120,22 @@ private fun costRows(check: CompletionCheck, withLimit: Boolean): List<Completio
             null,
             if (returned == null) UNKNOWN else "${returned}번" + limit?.let { " / 최대 ${it}번" }.orEmpty(),
         ),
-        if (returned == 0) {
-            CompletionCheckRow("그동안 쓴 양", null, "없음")
-        } else {
-            CompletionCheckRow("그동안 쓴 양", "아직 받지 못한 기록이 있어요.", UNKNOWN)
-        },
+        usageRow(check),
     )
+}
+
+private fun usageRow(check: CompletionCheck): CompletionCheckRow {
+    val title = "그동안 쓴 양"
+    if (check.returnedCount == 0) return CompletionCheckRow(title, null, "없음")
+    val usage = check.usage ?: return CompletionCheckRow(title, "이 대화의 합계만 알 수 있어요.", UNKNOWN)
+    val tokens = usage.totalTokens ?: return CompletionCheckRow(title, "아직 받지 못한 기록이 있어요.", UNKNOWN)
+    return CompletionCheckRow(title, null, String.format(Locale.US, "토큰 %,d · %s", tokens, costText(usage.costUsd)))
+}
+
+private fun costText(costUsd: Double?): String = when {
+    costUsd == null -> "금액 모름"
+    costUsd > 0.0 && costUsd < 0.01 -> "$0.01 미만"
+    else -> "약 ${UiFormat.usd(costUsd)}"
 }
 
 private fun timesText(check: CompletionCheck): String? = when (val returned = check.returnedCount ?: 0) {

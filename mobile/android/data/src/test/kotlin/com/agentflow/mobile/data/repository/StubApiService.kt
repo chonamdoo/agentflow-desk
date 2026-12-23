@@ -54,6 +54,7 @@ import com.agentflow.mobile.core.network.dto.BotsListResponseDto
 import com.agentflow.mobile.core.network.dto.BotsStatusDto
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffRequestDto
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffResponseDto
+import com.agentflow.mobile.core.network.dto.CompletionCheckUsageResponseDto
 import com.agentflow.mobile.core.network.dto.ComposerFolderFilesDto
 import com.agentflow.mobile.core.network.dto.ComposerSlashCommandDto
 import com.agentflow.mobile.core.network.dto.ConnectorsResponseDto
@@ -182,6 +183,7 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun sendHomeProjectRequest(request: HomeProjectRequestDto): Response<HomeProjectRequestResponseDto> = unused()
     override suspend fun confirmHomeProjectRequest(bindingId: String, request: ConfirmHomeProjectRequestDto): Response<HomeProjectRequestResponseDto> = unused()
     override suspend fun getSessionUsage(id: String, binding: HostBinding): Response<SessionUsageDto> = unused()
+    override suspend fun getCompletionCheckUsage(id: String): Response<CompletionCheckUsageResponseDto> = unused()
     override suspend fun getCommands(binding: HostBinding): Response<List<ComposerSlashCommandDto>> = unused()
     override suspend fun getProjectCommands(id: String, binding: HostBinding): Response<List<ComposerSlashCommandDto>> = unused()
     override suspend fun getProjectFiles(id: String, binding: HostBinding): Response<ComposerFolderFilesDto> = unused()

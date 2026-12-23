@@ -36,6 +36,7 @@ import com.agentflow.mobile.core.network.dto.BudgetsDto
 import com.agentflow.mobile.core.network.dto.CommitRoomCardRequestDto
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffRequestDto
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffResponseDto
+import com.agentflow.mobile.core.network.dto.CompletionCheckUsageResponseDto
 import com.agentflow.mobile.core.network.dto.ComposerFolderFilesDto
 import com.agentflow.mobile.core.network.dto.ComposerSlashCommandDto
 import com.agentflow.mobile.core.network.dto.ConfirmHomeProjectRequestDto
@@ -397,6 +398,9 @@ interface AgentFlowApiService {
 
     @GET("/api/usage/sessions/{id}")
     suspend fun getSessionUsage(@Path("id") id: String, @Tag binding: HostBinding): Response<SessionUsageDto>
+
+    @GET("/api/usage/sessions/{id}")
+    suspend fun getCompletionCheckUsage(@Path("id") id: String): Response<CompletionCheckUsageResponseDto>
 
     @GET("/api/commands")
     suspend fun getCommands(@Tag binding: HostBinding): Response<List<ComposerSlashCommandDto>>
