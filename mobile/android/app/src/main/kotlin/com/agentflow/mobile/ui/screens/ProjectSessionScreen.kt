@@ -140,6 +140,7 @@ fun ProjectSessionScreen(
     subagentActions: ProjectSessionSubagentActions = ProjectSessionSubagentActions(),
     onOpenExistingSession: ((sessionId: String, title: String) -> Unit)? = null,
     compactAction: (@Composable () -> Unit)? = null,
+    restoreAction: (@Composable () -> Unit)? = null,
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
     parityState: SessionParityUiState = SessionParityUiState(),
     onAnswerQuestion: ((requestId: String, answers: Map<String, List<String>>) -> Unit)? = null,
@@ -247,6 +248,7 @@ fun ProjectSessionScreen(
                             modifier = Modifier.testTag("project-session-recall-search-button"),
                         )
                         compactAction?.invoke()
+                        restoreAction?.invoke()
                     }
                 }
             }

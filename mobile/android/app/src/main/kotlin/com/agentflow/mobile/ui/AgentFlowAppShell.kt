@@ -115,6 +115,7 @@ import com.agentflow.mobile.viewmodel.BotParityViewModel
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
 import com.agentflow.mobile.ui.screens.BotParitySection
 import com.agentflow.mobile.ui.screens.SessionCompactAction
+import com.agentflow.mobile.ui.screens.SessionFileRestoreAction
 import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
@@ -124,6 +125,7 @@ import com.agentflow.mobile.viewmodel.SchedulesViewModel
 import com.agentflow.mobile.viewmodel.SessionRecoveryViewModel
 import com.agentflow.mobile.viewmodel.SettingsViewModel
 import com.agentflow.mobile.viewmodel.UsageViewModel
+import com.agentflow.mobile.viewmodel.FileRestoreViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.delay
@@ -159,6 +161,7 @@ fun AgentFlowAppShell(
     val incidentsViewModel: IncidentsViewModel = hiltViewModel()
     val settingsViewModel: SettingsViewModel = hiltViewModel()
     val workspace: WorkspaceViewModel = hiltViewModel()
+    val fileRestore: FileRestoreViewModel = hiltViewModel()
     val devicesViewModel: DevicesViewModel = hiltViewModel()
     val qaViewModel: QaAndHostViewModel = hiltViewModel()
     val botCatalogViewModel: BotCatalogViewModel = hiltViewModel()
@@ -420,6 +423,11 @@ fun AgentFlowAppShell(
     }
     LaunchedEffect(projectSessionViewModel) {
         projectSessionViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
+    }
+    LaunchedEffect(fileRestore) {
+        fileRestore.messages.collect {
+            snackbarHostState.showAgentFlowSnackbar(it, SnackbarTone.SUCCESS, duration = SnackbarDuration.Long)
+        }
     }
     LaunchedEffect(healthStudioViewModel) {
         healthStudioViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
@@ -887,6 +895,13 @@ fun AgentFlowAppShell(
                                     }
                                 },
                             )
+                        },
+                        restoreAction = if (activeHost != null) {
+                            {
+                                SessionFileRestoreAction(fileRestore.of(activeHost, key.sessionId), nowMs, fileRestore::announce)
+                            }
+                        } else {
+                            null
                         },
                         toolApprovalsSlot = if (sessionParityState.sessionId == key.sessionId) {
                             {
