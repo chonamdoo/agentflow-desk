@@ -7,6 +7,8 @@ import {
   type BotTemplateListingV1,
   type BringItOverSource,
   type FromALinkPreviewResult,
+  type ParsedSchedule,
+  ParsedScheduleSchema,
   type RoutineSafeDryRunResult,
   RoutineSafeDryRunResultSchema,
   type WorkBoardBucket,
@@ -433,6 +435,21 @@ export async function runBotRoutineSafeDryRun(
   }
 }
 
+export async function parseScheduleText(
+  text: string,
+  tzOffsetMinutes: number,
+): Promise<ParsedSchedule> {
+  const res = await fetch(`${serverOrigin}/api/schedules/parse`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text, tzOffsetMinutes }),
+  });
+  const parsed = ParsedScheduleSchema.safeParse(await readJsonPayload<unknown>(res));
+  if (!parsed.success) throw new Error("예약 문장 응답 형식이 올바르지 않습니다.");
+  return parsed.data;
+}
+
 export type RoutineScheduleMode =
   | "daily"
   | "weekly"
@@ -465,6 +482,7 @@ export interface BotRoutineMutationInput {
     readonly timezone?: string;
   } | null;
   readonly critical?: boolean;
+  readonly deepDrill?: boolean;
   readonly skillIds?: readonly string[];
   readonly workflowId?: string | null;
 }
