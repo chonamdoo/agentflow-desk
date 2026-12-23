@@ -455,6 +455,60 @@ final class WorkTasksTests: XCTestCase {
         XCTAssertNil(screen.element("work-tasks-failed"))
     }
 
+    func testAFirstLoadThatLosesTheConnectionSaysWhyAndCanBeRetried() async throws {
+        let desk = try await ScreenActionDesk()
+        replyWithSessions(desk)
+        desk.server.reply(list, status: 0, "")
+        let store = AppStores.makeProjectSessionStore(projectRepo: desk.repository)
+        let screen = screen("s-pm", desk, store, ui(desk, WorkTasksModel()))
+        defer { screen.close() }
+        await appeared("work-tasks-retry", on: screen)
+        XCTAssertTrue(screen.texts().joined().contains("연결이 끊겼습니다. 다시 불러오세요."))
+        XCTAssertNil(screen.element("work-tasks-strip"))
+        desk.server.reply(list, tasksJSON())
+        XCTAssertTrue(screen.press("work-tasks-retry"))
+        await appeared("work-tasks-strip", on: screen)
+        XCTAssertNil(screen.element("work-tasks-failed"))
+    }
+
+    func testARereadThatFailsKeepsTheListAndOffersToLoadAgain() async throws {
+        let desk = try await ScreenActionDesk()
+        replyWithSessions(desk)
+        let store = AppStores.makeProjectSessionStore(projectRepo: desk.repository)
+        let model = WorkTasksModel()
+        let screen = screen("s-pm", desk, store, ui(desk, model))
+        defer { screen.close() }
+        await appeared("work-tasks-strip", on: screen)
+        desk.server.reply(list, status: 0, "")
+        model.refresh()
+        await appeared("work-tasks-retry", on: screen)
+        XCTAssertNotNil(screen.element("work-tasks-strip"))
+        desk.server.reply(list, tasksJSON())
+        XCTAssertTrue(screen.press("work-tasks-retry"))
+        await waitForScreen("work-tasks-failed") {
+            screen.settle()
+            return screen.element("work-tasks-failed") == nil
+        }
+    }
+
+    func testAFailedRereadOfAnEmptyListIsNotShownAsNothing() async throws {
+        let desk = try await ScreenActionDesk()
+        replyWithSessions(desk)
+        desk.server.reply(list, #"{"schema":"desk-work-tasks/1","sessionId":"s-pm","projectId":"p","revision":"0000000000000001","pm":{"answerCount":0},"tasks":[]}"#)
+        let store = AppStores.makeProjectSessionStore(projectRepo: desk.repository)
+        let model = WorkTasksModel()
+        let screen = screen("s-pm", desk, store, ui(desk, model))
+        defer { screen.close() }
+        await waitForScreen("empty-board") {
+            screen.settle()
+            return model.board != nil
+        }
+        XCTAssertNil(screen.element("work-tasks-strip"))
+        desk.server.reply(list, status: 0, "")
+        model.refresh()
+        await appeared("work-tasks-retry", on: screen)
+    }
+
     func testGeneratedPagesCannotRunScriptsOrNavigate() async throws {
         let view = LockedPage.makeView()
         XCTAssertFalse(view.configuration.defaultWebpagePreferences.allowsContentJavaScript)
