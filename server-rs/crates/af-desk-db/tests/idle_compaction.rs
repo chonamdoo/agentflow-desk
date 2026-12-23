@@ -246,6 +246,45 @@ fn unknown_lifetime_usage_or_window_never_compacts() {
 }
 
 #[test]
+fn every_provider_is_judged_by_recorded_facts_and_never_by_its_name() {
+    for provider in [
+        "claude",
+        "codex",
+        "agy",
+        "cursor",
+        "grok",
+        "unseen-local-llm",
+    ] {
+        let verdict = |context_tokens, cache_write_1h, window| {
+            let db = seed(Seed {
+                provider,
+                context_tokens,
+                cache_write_5m: 0,
+                cache_write_1h,
+            });
+            status_at(&db, ONE_HOUR_CACHE_LIFETIME_MS, window).verdict
+        };
+        assert_eq!(
+            [
+                verdict(100_000, 4_000, Some(WINDOW)),
+                verdict(99_999, 4_000, Some(WINDOW)),
+                verdict(100_000, 0, Some(WINDOW)),
+                verdict(0, 4_000, Some(WINDOW)),
+                verdict(100_000, 4_000, None),
+            ],
+            [
+                Verdict::Ready,
+                Verdict::BelowMinUsage,
+                Verdict::CacheLifetimeUnknown,
+                Verdict::UsageUnknown,
+                Verdict::UsageUnknown,
+            ],
+            "{provider}"
+        );
+    }
+}
+
+#[test]
 fn running_turns_block_but_the_current_and_queued_turns_do_not() {
     for (status, expected) in [
         ("running", Verdict::TurnActive),

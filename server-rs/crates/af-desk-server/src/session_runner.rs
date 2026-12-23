@@ -5903,6 +5903,9 @@ pub(crate) fn capture_test_cli_stream(
 }
 
 #[cfg(test)]
+mod idle_provider_tests;
+
+#[cfg(test)]
 mod file_stream_tests {
     use super::FileEvidenceSink;
     use crate::providers::StreamDialect;

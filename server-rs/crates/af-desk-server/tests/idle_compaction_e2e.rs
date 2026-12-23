@@ -8,6 +8,7 @@ use std::process::{Child, Stdio};
 use std::time::Duration;
 
 use af_desk_db::rusqlite::{Connection, params};
+use af_desk_server::providers::SupportedProvider;
 use bytes::Bytes;
 use chrono::{DateTime, SecondsFormat, Utc};
 use http::{Method, Request, StatusCode};
@@ -19,6 +20,7 @@ use tokio::net::TcpStream;
 const TOKEN: &str = "idle-compaction-e2e-install-token-0123456789abcdef";
 const MINUTE_MS: i64 = 60_000;
 const HANDOFF_MARKER: &str = "[Previous Conversation Handoff]";
+const UNSEEN_PROVIDER: &str = "unseen-local-llm";
 
 const FAKE_CLI: &str = r#"#!/bin/sh
 set -eu
@@ -911,6 +913,84 @@ async fn date_range_does_not_change_the_idle_report() {
             expected("default", json!("threshold_applies")),
         ],
         "{rows:?}"
+    );
+    desk.finish();
+}
+
+#[tokio::test]
+async fn every_registered_and_unseen_provider_gets_the_same_idle_report() {
+    let desk = Desk::start("providers", false);
+    desk.set_compaction(json!({ "idleCompactEnabled": true }))
+        .await;
+    let registered = SupportedProvider::ALL.map(|provider| provider.descriptor().id);
+    for provider in registered.into_iter().chain([UNSEEN_PROVIDER]) {
+        let sid = desk.new_session().await;
+        desk.say(&sid, "tokens-120000 first", 1).await;
+        desk.age(&sid, 61 * MINUTE_MS);
+        let conn = desk.conn();
+        conn.execute(
+            "UPDATE sessions SET provider = ?1 WHERE id = ?2",
+            params![provider, sid],
+        )
+        .expect("move session");
+        conn.execute(
+            "UPDATE usage_ledger SET provider = ?1 WHERE session_id = ?2",
+            params![provider, sid],
+        )
+        .expect("move usage");
+        for (cache_write_1h, context_tokens, expected) in [
+            (1_000, 120_000, json!([true, null, 3_600_000])),
+            (0, 120_000, json!([null, "cache_lifetime_unknown", null])),
+            (0, 0, json!([null, "usage_unknown", null])),
+        ] {
+            conn.execute(
+                "UPDATE usage_ledger SET cache_write_1h_tokens = ?1, last_context_tokens = ?2
+                 WHERE session_id = ?3",
+                params![cache_write_1h, context_tokens, sid],
+            )
+            .expect("record facts");
+            let idle = desk.compaction(&sid).await["idle"].clone();
+            assert_eq!(
+                json!([
+                    idle["wouldTrigger"],
+                    idle["blockedReason"],
+                    idle["cacheLifetimeMs"]
+                ]),
+                expected,
+                "{provider}: {idle}"
+            );
+        }
+    }
+    desk.finish();
+}
+
+#[tokio::test]
+async fn message_to_an_unseen_provider_is_not_run_by_another_provider_or_compacted() {
+    let desk = Desk::start("unseen", false);
+    desk.set_compaction(json!({ "idleCompactEnabled": true }))
+        .await;
+    let sid = desk.new_session().await;
+    desk.say(&sid, "tokens-120000 first", 1).await;
+    desk.age(&sid, 61 * MINUTE_MS);
+    for sql in [
+        "UPDATE sessions SET provider = ?1 WHERE id = ?2",
+        "UPDATE usage_ledger SET provider = ?1 WHERE session_id = ?2",
+    ] {
+        desk.conn()
+            .execute(sql, params![UNSEEN_PROVIDER, sid])
+            .expect("move to the unseen provider");
+    }
+    let calls = desk.calls();
+    let path = format!("/api/sessions/{sid}/messages");
+    let (status, answer) = desk
+        .call(Method::POST, &path, Some(json!({ "text": "NOW:next" })))
+        .await;
+    desk.wait_settled(&sid, 1).await;
+    assert_eq!(desk.calls(), calls, "{status} {answer}");
+    assert_eq!(
+        desk.compaction(&sid).await["idle"]["idleCompactCount"],
+        0,
+        "{status} {answer}"
     );
     desk.finish();
 }
