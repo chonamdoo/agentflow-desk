@@ -2849,7 +2849,7 @@ async fn a_save_that_cannot_remove_the_remembered_value_changes_nothing() {
         assert_eq!(answer["error"]["code"], "vault_write_failed", "{body}");
         let message = answer["error"]["message"].as_str().expect("message");
         assert!(message.contains("다시 저장해 주세요"), "{message}");
-        assert!(message.contains("locked"), "{message}");
+        assert!(message.contains("열쇠"), "{message}");
         assert!(!answer.to_string().contains("token"), "{answer}");
         assert_eq!(saved_secrets(&vault, "first"), kept, "{body}");
         assert_eq!(file(), before_file, "{body}");
