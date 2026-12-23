@@ -382,10 +382,12 @@ impl ProviderCli {
                 env: &spec.env,
                 env_remove: &spec.env_remove,
                 inherits_env: !self.clear_inherited_env,
+                cwd: &self.cwd,
             };
             let denied_by_cli = matches!(
                 spec.login_guard,
-                LoginDirGuard::Cli(provider) if provider.deny_login_dirs(&mut args, &run)
+                LoginDirGuard::Cli(provider)
+                    if provider.descriptor().login_dir_rule.closes(&mut args, &run)
             );
             if !denied_by_cli {
                 wrapper = dirs.wrapper_command();

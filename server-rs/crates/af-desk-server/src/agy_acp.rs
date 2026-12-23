@@ -2282,11 +2282,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         };
         let base_cwd = self.cwd.as_deref().unwrap_or(Path::new("/"));
         let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
-        extract_acp_tool_call_paths(tool_call).iter().any(|target| {
-            login_dirs.blocks(&base_cwd.join(target))
-                || resolve_path_for_containment(target, base_cwd)
-                    .is_some_and(|resolved| login_dirs.blocks(&resolved))
-        })
+        extract_acp_tool_call_paths(tool_call)
+            .iter()
+            .any(|target| login_dirs.blocks(&base_cwd.join(target)))
     }
 
     fn is_readable_dir_read_permission(&self, params: &Value) -> bool {
@@ -6584,6 +6582,9 @@ done
                     "toolPermission": "request-review",
                     "permissions": { "deny": [
                         format!("read_file({})", data_root.join("vault").display()),
+                        format!("read_file({})", data_root.join("secrets.json").display()),
+                        format!("read_file({})", data_root.join("vault.enc.json").display()),
+                        format!("read_file({})", data_root.join("direct-api-keys.vault").display()),
                         format!("read_file({})", data_root.join("profiles").display()),
                         format!("read_file({})", data_root.join("synthetic-gated").display()),
                     ] },

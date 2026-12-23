@@ -79,16 +79,6 @@ macro_rules! supported_providers {
                     || self.multi_account_capabilities().individual_logout
             }
 
-            pub(crate) fn deny_login_dirs(
-                self,
-                args: &mut Vec<String>,
-                run: &login_dirs::LoginDenyRun<'_>,
-            ) -> bool {
-                match self {
-                    $(SupportedProvider::$variant => $adapter.deny_login_dirs(args, run)),+
-                }
-            }
-
             pub fn min_usage_fetch_interval_secs(self) -> u64 {
                 match self {
                     $(SupportedProvider::$variant => $adapter.min_usage_fetch_interval_secs()),+
@@ -747,6 +737,7 @@ pub struct ProviderDescriptor {
     pub cli_sync: Option<CliSyncSpec>,
     pub config_root: Option<ConfigRootSpec>,
     pub login_store: Option<LoginStoreSpec>,
+    pub login_dir_rule: login_dirs::LoginDirRule,
     pub account_env: AccountEnvSpec,
     pub turn: TurnSpec,
     pub capabilities: Capabilities,
@@ -1398,6 +1389,18 @@ const fn has_guardable_settings_dirs(descriptor: &ProviderDescriptor) -> bool {
     config_ok && sync_ok
 }
 
+const fn is_guardable_data_dir(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if !matches!(bytes[index], b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_') {
+            return false;
+        }
+        index += 1;
+    }
+    !bytes.is_empty()
+}
+
 const fn has_guardable_login_dirs(descriptor: &ProviderDescriptor) -> bool {
     let Some(spec) = descriptor.login_store else {
         return true;
@@ -1405,6 +1408,13 @@ const fn has_guardable_login_dirs(descriptor: &ProviderDescriptor) -> bool {
     let mut index = 0;
     while index < spec.home_dirs.len() {
         if !is_guardable_login_dir(spec.home_dirs[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    let mut index = 0;
+    while index < spec.data_dirs.len() {
+        if !is_guardable_data_dir(spec.data_dirs[index]) {
             return false;
         }
         index += 1;
@@ -1421,7 +1431,7 @@ const _: () = {
         );
         assert!(
             has_guardable_login_dirs(SupportedProvider::ALL[index].descriptor()),
-            "login_store home_dirs must be lowercase dot paths without empty, `.` or `..` segments"
+            "login_store home_dirs must be lowercase dot paths without empty, `.` or `..` segments, and data_dirs must be single lowercase names"
         );
         index += 1;
     }
@@ -1509,14 +1519,6 @@ pub trait ProviderAdapter:
     const MULTI_ACCOUNT_CAPABILITIES: MultiAccountCapabilities =
         MultiAccountCapabilities::DEFAULT_DISABLED;
     const DESCRIPTOR: ProviderDescriptor;
-
-    fn deny_login_dirs(
-        &self,
-        _args: &mut Vec<String>,
-        _run: &login_dirs::LoginDenyRun<'_>,
-    ) -> bool {
-        false
-    }
 
     fn min_usage_fetch_interval_secs(&self) -> u64 {
         if matches!(
@@ -2702,6 +2704,7 @@ pub(crate) mod tests {
         cli_sync: None,
         config_root: None,
         login_store: None,
+        login_dir_rule: login_dirs::LoginDirRule::NoFileTools,
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::Custom(""),
             subscription_env_removals: &[],
@@ -2802,6 +2805,20 @@ pub(crate) mod tests {
         ] {
             assert!(!is_guardable_login_dir(rejected), "{rejected}");
         }
+        for rejected in [
+            "",
+            ".",
+            "..",
+            "../synthetic",
+            "a/b",
+            "/a",
+            "Synthetic",
+            "a b",
+            "*",
+        ] {
+            assert!(!is_guardable_data_dir(rejected), "{rejected}");
+        }
+        assert!(is_guardable_data_dir("synthetic-gated"));
         for accepted in [".synthetic", ".synthetic/login", ".config/synthetic"] {
             assert!(is_guardable_login_dir(accepted), "{accepted}");
         }

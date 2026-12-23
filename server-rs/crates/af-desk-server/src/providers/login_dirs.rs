@@ -8,7 +8,31 @@ use crate::policy_shadow::{login_name_key, registered_provider_home_env_vars};
 
 const VAULT_DIR: &str = "vault";
 const PROFILES_DIR: &str = "profiles";
+const KEY_FILES: [&str; 3] = [
+    crate::provider_secrets_store::SECRETS_FILE_NAME,
+    af_vault::VAULT_FILE_NAME,
+    af_vault::keychain_file::KEY_FILE_NAME,
+];
 const SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
+
+pub type DenyArgs = fn(&mut Vec<String>, &LoginDenyRun<'_>) -> bool;
+
+#[derive(Debug, Clone, Copy)]
+pub enum LoginDirRule {
+    Argv(DenyArgs),
+    AcpSettings,
+    NoFileTools,
+}
+
+impl LoginDirRule {
+    pub fn closes(self, args: &mut Vec<String>, run: &LoginDenyRun<'_>) -> bool {
+        match self {
+            Self::Argv(deny) => deny(args, run),
+            Self::AcpSettings => true,
+            Self::NoFileTools => false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LoginDirGuard {
@@ -42,7 +66,7 @@ fn same_dir(left: &Path, right: &Path) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginDirs {
-    vault: PathBuf,
+    key_stores: Vec<PathBuf>,
     account_roots: Vec<PathBuf>,
     own: Vec<PathBuf>,
 }
@@ -60,7 +84,10 @@ impl LoginDirs {
             }
         }
         Self {
-            vault: resolved(&data_dir.join(VAULT_DIR)),
+            key_stores: std::iter::once(VAULT_DIR)
+                .chain(KEY_FILES)
+                .map(|name| resolved(&data_dir.join(name)))
+                .collect(),
             account_roots,
             own: Vec::new(),
         }
@@ -87,7 +114,8 @@ impl LoginDirs {
     }
 
     pub fn roots(&self) -> impl Iterator<Item = &Path> {
-        std::iter::once(&self.vault)
+        self.key_stores
+            .iter()
             .chain(&self.account_roots)
             .map(PathBuf::as_path)
     }
@@ -97,7 +125,7 @@ impl LoginDirs {
     }
 
     pub fn closed(&self) -> Vec<PathBuf> {
-        let mut closed = vec![self.vault.clone()];
+        let mut closed = self.key_stores.clone();
         for root in &self.account_roots {
             if !self
                 .own
@@ -121,9 +149,12 @@ impl LoginDirs {
     }
 
     pub fn blocks(&self, path: &Path) -> bool {
-        let under =
-            |dir: &Path| path_equals_or_under_folded(&login_name_key(path), &login_name_key(dir));
-        self.roots().any(under) && !self.own.iter().any(|own| under(own))
+        let is_closed = |path: &Path| {
+            let key = login_name_key(path);
+            let under = |dir: &Path| path_equals_or_under_folded(&key, &login_name_key(dir));
+            self.roots().any(under) && !self.own.iter().any(|own| under(own))
+        };
+        is_closed(path) || resolve_path_for_policy_strict(path).is_none_or(|real| is_closed(&real))
     }
 
     pub fn wrapper_command(&self) -> Option<(&'static str, Vec<String>)> {
@@ -144,7 +175,7 @@ impl LoginDirs {
             profile.push_str(&format!(
                 "(deny file-read* file-write* (subpath (param \"{name}\")))"
             ));
-            if root != self.vault {
+            if self.account_roots.iter().any(|dir| dir == root) {
                 reopened.push_str(&format!(
                     "(allow file-read-metadata (literal (param \"{name}\")))"
                 ));
@@ -168,6 +199,7 @@ pub struct LoginDenyRun<'a> {
     pub env: &'a BTreeMap<String, String>,
     pub env_remove: &'a [String],
     pub inherits_env: bool,
+    pub cwd: &'a Path,
 }
 
 #[cfg(test)]
@@ -177,7 +209,7 @@ mod tests {
     use crate::providers::drivers::ProviderCli;
     use crate::providers::{
         AccountRuntimeEnv, EffectiveInstructions, ProcessSpec, ResolvedPermission,
-        TurnInstructions, TurnRequest,
+        TurnInstructions, TurnRequest, TurnTransport,
     };
     use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
     use serde_json::{Value, json};
@@ -207,6 +239,8 @@ done
             let root = std::env::temp_dir().join(format!("af-login-dirs-{}", uuid::Uuid::new_v4()));
             for file in [
                 "data/vault/key",
+                "data/secrets.json",
+                "data/vault.enc.json",
                 "data/profiles/acc-a/login",
                 "data/profiles/acc-b/login",
                 "data/agy-gated/account-b/login",
@@ -219,6 +253,7 @@ done
                 std::fs::write(path, "fake\n").expect("write");
             }
             symlink(root.join("data/profiles/acc-b"), root.join("project/link")).expect("symlink");
+            symlink(root.join("project/loop"), root.join("project/loop")).expect("symlink loop");
             let binary = root.join("probe.sh");
             std::fs::write(&binary, PROBE).expect("write probe");
             std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
@@ -251,6 +286,19 @@ done
             policy: TurnPermissionPolicy,
             isolation: IsolationScope,
         ) -> ProcessSpec {
+            self.launched(provider, ToolProfile::WriteWorker, policy, isolation, None)
+                .spawn_spec()
+                .clone()
+        }
+
+        fn launched(
+            &self,
+            provider: SupportedProvider,
+            profile: ToolProfile,
+            policy: TurnPermissionPolicy,
+            isolation: IsolationScope,
+            resume_token: Option<&str>,
+        ) -> TurnTransport {
             let profile_key = provider.descriptor().account_env.profile_dir.env_var_name();
             let account_env = AccountRuntimeEnv {
                 env: BTreeMap::from([(
@@ -262,14 +310,14 @@ done
             let instructions =
                 TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
             let cwd = resolved(&self.at("project"));
-            let transport = provider.launch(&TurnRequest {
+            provider.launch(&TurnRequest {
                 prompt: "check",
-                resume_token: None,
+                resume_token,
                 model: None,
                 effort: None,
                 instructions: &instructions,
                 handoff_context: None,
-                permission: ResolvedPermission::from_parts(ToolProfile::WriteWorker, policy, false),
+                permission: ResolvedPermission::from_parts(profile, policy, false),
                 isolation,
                 account_env: &account_env,
                 routing: None,
@@ -281,8 +329,7 @@ done
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: Some(&cwd),
-            });
-            transport.spawn_spec().clone()
+            })
         }
 
         fn spawned(&self, spec: &ProcessSpec) -> (PathBuf, Vec<String>) {
@@ -335,6 +382,9 @@ done
         let closed = dirs.closed();
         for dir in [
             "data/vault",
+            "data/secrets.json",
+            "data/vault.enc.json",
+            "data/direct-api-keys.vault",
             "data/profiles/acc-b",
             "data/agy-gated",
             "data/synthetic-gated",
@@ -347,11 +397,18 @@ done
         assert!(!closed.contains(&PathBuf::from(stage.real("data/profiles/acc-a"))));
         for blocked in [
             data.join("vault/key"),
+            data.join("secrets.json"),
+            resolved(&data).join("SECRETS.json"),
+            data.join("vault.enc.json"),
+            data.join("direct-api-keys.vault"),
             data.join("profiles"),
             data.join("profiles/acc-b/login"),
             data.join("profiles/acc-a/../acc-b/login"),
             resolved(&data).join("PROFILES/ACC-B/login"),
             resolved(&data.join("profiles/new-account")),
+            stage.at("project/link"),
+            stage.at("project/link/not-there-yet"),
+            stage.at("project/loop/file"),
         ] {
             assert!(dirs.blocks(&blocked), "{}", blocked.display());
         }
@@ -360,6 +417,7 @@ done
             resolved(&data).join("Profiles/acc-a/login"),
             data.join("clones/repo/ok"),
             data.join("vault-notes"),
+            data.join("secrets.json.example"),
             stage.at("project/ok"),
         ] {
             assert!(!dirs.blocks(&open), "{}", open.display());
@@ -419,14 +477,151 @@ done
         );
     }
 
+    fn closes_by_itself(
+        rule: LoginDirRule,
+        is_acp: bool,
+        args: &[String],
+        run: &LoginDenyRun<'_>,
+    ) -> bool {
+        match rule {
+            LoginDirRule::NoFileTools => true,
+            LoginDirRule::AcpSettings => is_acp,
+            LoginDirRule::Argv(_) => {
+                let mut args = args.to_vec();
+                rule.closes(&mut args, run)
+                    && run.dirs.roots().all(|root| {
+                        args.iter()
+                            .any(|arg| arg.contains(&*root.to_string_lossy()))
+                    })
+            }
+        }
+    }
+
+    #[test]
+    fn a_registered_provider_closes_login_dirs_by_itself_or_has_no_file_tools() {
+        let stage = Stage::new();
+        let cwd = stage.at("project");
+        for provider in SupportedProvider::ALL {
+            let rule = provider.descriptor().login_dir_rule;
+            let mut guarded = 0;
+            for (isolation, policy) in [
+                (IsolationScope::Session, TurnPermissionPolicy::ReadOnly),
+                (
+                    IsolationScope::Session,
+                    TurnPermissionPolicy::UnattendedReject,
+                ),
+                (IsolationScope::Session, TurnPermissionPolicy::Supervised),
+                (
+                    IsolationScope::Session,
+                    TurnPermissionPolicy::WorkspaceAutoEdit,
+                ),
+                (IsolationScope::Session, TurnPermissionPolicy::FullBypass),
+                (IsolationScope::Bot, TurnPermissionPolicy::ReadOnly),
+                (IsolationScope::Bot, TurnPermissionPolicy::BotWorkspaceWrite),
+            ] {
+                for profile in [
+                    ToolProfile::NoTools,
+                    ToolProfile::ReadOnlyExplorer,
+                    ToolProfile::WriteWorker,
+                ] {
+                    for resume in [None, Some("11111111-2222-4333-8444-555555555555")] {
+                        let label = format!(
+                            "{} {isolation:?} {policy:?} {profile:?} {resume:?}",
+                            provider.descriptor().id
+                        );
+                        let turn = stage.launched(provider, profile, policy, isolation, resume);
+                        let spec = turn.spawn_spec();
+                        if spec.login_guard == LoginDirGuard::Unguarded {
+                            continue;
+                        }
+                        guarded += 1;
+                        assert_eq!(spec.login_guard, LoginDirGuard::Cli(provider), "{label}");
+                        let dirs = LoginDirs::for_turn(&stage.at("data"), &spec.env);
+                        let run = LoginDenyRun {
+                            dirs: &dirs,
+                            env: &spec.env,
+                            env_remove: &spec.env_remove,
+                            inherits_env: false,
+                            cwd: &cwd,
+                        };
+                        let is_acp = matches!(turn, TurnTransport::AcpSession { .. });
+                        assert!(closes_by_itself(rule, is_acp, &spec.args, &run), "{label}");
+                        if !matches!(rule, LoginDirRule::NoFileTools) {
+                            assert_eq!(stage.spawned(spec).0, stage.cli.binary, "{label}");
+                        }
+                        for (unconnected, is_acp) in [
+                            (LoginDirRule::Argv(|_, _| false), is_acp),
+                            (LoginDirRule::Argv(|_, _| true), is_acp),
+                            (LoginDirRule::AcpSettings, false),
+                        ] {
+                            assert!(
+                                !closes_by_itself(unconnected, is_acp, &spec.args, &run),
+                                "{label} {unconnected:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(guarded > 0, "{}", provider.descriptor().id);
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_turns_keep_their_own_login_and_can_still_start_a_nested_sandbox() {
+        let mut stage = Stage::new();
+        let own = stage.at("data/profiles/acc-a/login");
+        let nested = if cfg!(target_os = "macos") {
+            "/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true"
+        } else {
+            "true"
+        };
+        stage.cli.binary = stage.at("daily.sh");
+        std::fs::write(
+            &stage.cli.binary,
+            format!(
+                "#!/bin/sh\ncat '{}' && {nested} && echo nested\n",
+                own.display()
+            ),
+        )
+        .expect("write daily");
+        std::fs::set_permissions(&stage.cli.binary, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        for provider in SupportedProvider::ALL {
+            for (policy, isolation) in [
+                (TurnPermissionPolicy::Supervised, IsolationScope::Session),
+                (TurnPermissionPolicy::FullBypass, IsolationScope::Session),
+                (TurnPermissionPolicy::ReadOnly, IsolationScope::Bot),
+                (TurnPermissionPolicy::BotWorkspaceWrite, IsolationScope::Bot),
+            ] {
+                let mut spec = stage.spec(provider, policy, isolation);
+                let run = async |spec: &ProcessSpec| {
+                    let output = stage
+                        .cli
+                        .command_from_spec(spec)
+                        .output()
+                        .await
+                        .expect("run daily");
+                    String::from_utf8_lossy(&output.stdout).into_owned()
+                };
+                let label = format!("{} {policy:?}", provider.descriptor().id);
+                assert_eq!(run(&spec).await, "fake\nnested\n", "{label}");
+                if cfg!(target_os = "macos") {
+                    spec.login_guard = LoginDirGuard::Wrapper;
+                    assert_eq!(run(&spec).await, "fake\n", "{label}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn codex_closes_other_logins_and_keeps_its_own_and_the_user_sandbox_choices() {
         let stage = Stage::new();
         std::fs::write(
             stage.at("data/profiles/acc-a/config.toml"),
             format!(
-                "[sandbox_workspace_write]\nnetwork_access = true\nexclude_slash_tmp = true\nwritable_roots = [\"/opt/extra\", \"{}\"]\n",
-                stage.at("data/vault").display()
+                "default_permissions = \"mine\"\n[permissions.mine]\nextends = \":workspace\"\n[sandbox_workspace_write]\nnetwork_access = true\nexclude_slash_tmp = true\nwritable_roots = [\"/opt/extra\", \"/opt/extra\", \"{}\", \"{}\"]\n",
+                stage.at("data/vault").display(),
+                stage.at("project/link").display()
             ),
         )
         .expect("write config");
@@ -465,7 +660,12 @@ done
                 profile.contains(&format!("extends=\"{base}\"")),
                 "{profile}"
             );
-            for root in ["data/vault", "data/profiles", "data/agy-gated"] {
+            for root in [
+                "data/vault",
+                "data/secrets.json",
+                "data/profiles",
+                "data/agy-gated",
+            ] {
                 assert!(
                     profile.contains(&format!("\"{}\"=\"deny\"", stage.real(root))),
                     "{root}: {profile}"
@@ -489,18 +689,6 @@ done
                 "{profile}"
             );
         }
-        std::fs::write(
-            stage.at("data/profiles/acc-a/config.toml"),
-            "default_permissions = \"mine\"\n",
-        )
-        .expect("write named profile");
-        let spec = stage.spec(
-            SupportedProvider::Codex,
-            TurnPermissionPolicy::WorkspaceAutoEdit,
-            IsolationScope::Session,
-        );
-        let profile = guard_profile(&stage.spawned(&spec).1);
-        assert!(profile.contains("extends=\"mine\""), "{profile}");
     }
 
     #[test]
@@ -525,6 +713,8 @@ done
                     assert!(denied.contains(&rule), "{rule}: {denied:?}");
                 }
             }
+            let key_file = json!(format!("Read(/{})", stage.real("data/secrets.json")));
+            assert!(denied.contains(&key_file), "{key_file}: {denied:?}");
             for open in ["data/profiles/acc-a", "data/profiles", "data"] {
                 let rule = json!(format!("Read(/{}/**)", stage.real(open)));
                 assert!(!denied.contains(&rule), "{rule}: {denied:?}");
@@ -535,7 +725,12 @@ done
             }
             let filesystem = &settings["sandbox"]["filesystem"];
             let os_denied = filesystem["denyRead"].as_array().expect("denyRead");
-            for root in ["data/vault", "data/profiles", "data/agy-gated"] {
+            for root in [
+                "data/vault",
+                "data/secrets.json",
+                "data/profiles",
+                "data/agy-gated",
+            ] {
                 assert!(os_denied.contains(&json!(stage.real(root))), "{settings}");
             }
             assert!(
@@ -568,6 +763,9 @@ done
             data.join("vault/key"),
             resolved(&data).join("vault/key"),
             data.join("VAULT/key"),
+            data.join("secrets.json"),
+            data.join("SECRETS.json"),
+            data.join("vault.enc.json"),
             data.join("profiles/acc-b/login"),
             data.join("Profiles/ACC-B/login"),
             data.join("agy-gated/account-b/login"),

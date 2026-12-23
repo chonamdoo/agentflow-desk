@@ -54,6 +54,7 @@ impl Fixture {
         }
         for file in [
             "data/vault/key",
+            "data/secrets.json",
             "data/profiles/other/login",
             "data/agy-gated/account-other/login",
             "data/clones/repo/ok",
@@ -258,7 +259,7 @@ impl Fixture {
             .iter()
             .find(|arg| arg.starts_with("permissions.afdesk_login_guard="))
             .unwrap_or_else(|| panic!("{label}: {argv:?}"));
-        for dir in ["vault", "profiles", "agy-gated"] {
+        for dir in ["vault", "secrets.json", "profiles", "agy-gated"] {
             assert!(
                 profile.contains(&format!("\"{}\"=\"deny\"", self.real(dir))),
                 "{label} {dir}: {profile}"
@@ -283,7 +284,7 @@ impl Fixture {
         let denied = settings["permissions"]["deny"].as_array().expect("deny");
         let os_denied = settings["sandbox"]["filesystem"]["denyRead"].as_array();
         assert_eq!(os_denied.is_some(), os_sandbox, "{label}: {settings}");
-        for dir in ["vault", "profiles", "agy-gated"] {
+        for dir in ["vault", "secrets.json", "profiles", "agy-gated"] {
             for tool in ["Read", "Edit"] {
                 assert!(
                     denied.contains(&json!(format!("{tool}(/{}/**)", self.real(dir)))),

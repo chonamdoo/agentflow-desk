@@ -40,7 +40,7 @@ use crate::providers::drivers::{
     frame_prompt, json_f64, json_i64, non_empty_trimmed, parse_json_values_fwd,
     parse_single_json_payload, reap_child_process_group,
 };
-use crate::providers::login_dirs::LoginDirGuard;
+use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
     AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, CliUpdateSpec,
     DiscoveryContext, ExternalMcpAttachment, InstallHint, InstructionChannel, InstructionPolicy,
@@ -133,6 +133,7 @@ impl ProviderAdapter for AgyAdapter {
             files: &["oauth_creds.json"],
             data_dirs: &[crate::agy_account::REVIEW_HOME_DIR],
         }),
+        login_dir_rule: LoginDirRule::AcpSettings,
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::AgyHome,
             subscription_env_removals: &[
@@ -181,14 +182,6 @@ impl ProviderAdapter for AgyAdapter {
             install_methods: crate::provider_update::AGY_INSTALL_METHODS,
         },
     };
-
-    fn deny_login_dirs(
-        &self,
-        _args: &mut Vec<String>,
-        _run: &crate::providers::login_dirs::LoginDenyRun<'_>,
-    ) -> bool {
-        true
-    }
 }
 
 impl PermissionMapping for AgyAdapter {

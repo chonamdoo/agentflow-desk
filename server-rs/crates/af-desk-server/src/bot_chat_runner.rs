@@ -34,6 +34,7 @@ use crate::providers::drivers::{
     non_empty_trimmed, parse_json_objects_rev, parse_json_values_fwd, parse_single_json_payload,
     resolve_account_env_for_spec, run_turn_with_evidence,
 };
+use crate::providers::login_dirs::LoginDirGuard;
 use crate::providers::{
     AccountRuntimeEnv as ProviderAccountRuntimeEnv, BotRouting, BotTurnContext, BotWriteMode,
     EffectiveInstructions, IsolationScope, ProcessSpec, ProfileDirEnv, ProviderError,
@@ -282,7 +283,7 @@ fn legacy_readonly_subagent_invocation(
         args,
         env: BTreeMap::new(),
         env_remove: Vec::new(),
-        login_guard: Default::default(),
+        login_guard: LoginDirGuard::Unguarded,
     }
 }
 
@@ -5293,7 +5294,7 @@ fn is_bot_cli_provider(provider: &str) -> bool {
 }
 
 pub(crate) fn read_vault_secret_keys(data_dir: &Path) -> BTreeMap<String, Value> {
-    let file = data_dir.join("secrets.json");
+    let file = data_dir.join(crate::provider_secrets_store::SECRETS_FILE_NAME);
     let Ok(raw) = std::fs::read_to_string(file) else {
         return BTreeMap::new();
     };
@@ -12496,6 +12497,26 @@ while [ "$i" -lt 1100 ]; do
   i=$((i + 1))
 done
 "#;
+
+    #[test]
+    fn the_unregistered_subagent_still_runs_without_a_wrapper() {
+        for profile in [
+            ToolProfile::NoTools,
+            ToolProfile::ReadOnlyExplorer,
+            ToolProfile::WriteWorker,
+        ] {
+            let spawn = legacy_readonly_subagent_invocation(
+                LegacySubagentHarness::Cursor,
+                "check",
+                None,
+                None,
+                None,
+                None,
+                profile,
+            );
+            assert_eq!(spawn.login_guard, LoginDirGuard::Unguarded, "{profile:?}");
+        }
+    }
 
     async fn run_fake_cursor(body: &str) -> Result<ProviderCliOutput, CliTurnError> {
         let dir = std::env::temp_dir().join(format!("af-cursor-terminal-{}", uuid::Uuid::new_v4()));

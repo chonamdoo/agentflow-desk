@@ -19,7 +19,7 @@ use crate::providers::drivers::{
     extract_codex_item_text, frame_prompt, is_safe_effort_token, json_f64, json_i64,
     json_object_has_error_signal, non_empty_trimmed,
 };
-use crate::providers::login_dirs::LoginDirGuard;
+use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec,
     CliUpdateSpec, ConfigRootSpec, DiscoveryContext, ExternalMcpAttachment, InstallHint,
@@ -223,6 +223,7 @@ impl ProviderAdapter for CodexAdapter {
             blocked_files: &["auth.json"],
         }),
         login_store: None,
+        login_dir_rule: LoginDirRule::Argv(crate::providers::codex_login_dirs::deny_login_dirs),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::CodexHome,
             subscription_env_removals: &[
@@ -265,14 +266,6 @@ impl ProviderAdapter for CodexAdapter {
             install_methods: crate::provider_update::CODEX_INSTALL_METHODS,
         },
     };
-
-    fn deny_login_dirs(
-        &self,
-        args: &mut Vec<String>,
-        run: &crate::providers::login_dirs::LoginDenyRun<'_>,
-    ) -> bool {
-        crate::providers::codex_login_dirs::deny_login_dirs(args, run)
-    }
 }
 
 impl CodexAdapter {

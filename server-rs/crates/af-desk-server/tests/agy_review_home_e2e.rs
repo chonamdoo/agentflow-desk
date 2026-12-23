@@ -506,6 +506,9 @@ async fn supervised_agy_turn_runs_in_server_review_home_and_asks_owner_before_wr
             "toolPermission": "request-review",
             "permissions": { "deny": [
                 format!("read_file({})", data_root.join("vault").display()),
+                format!("read_file({})", data_root.join("secrets.json").display()),
+                format!("read_file({})", data_root.join("vault.enc.json").display()),
+                format!("read_file({})", data_root.join("direct-api-keys.vault").display()),
                 format!("read_file({})", data_root.join("profiles").display()),
             ] },
         })
@@ -744,6 +747,7 @@ async fn isolated_accounts_use_their_own_login_in_auto_and_supervised_turns() {
         );
     }
     assert!(denied.contains(&rule(&data_root.join("vault"))));
+    assert!(denied.contains(&rule(&data_root.join("secrets.json"))));
     assert!(denied.contains(&rule(&data_root.join("profiles/isolated-a"))));
     assert!(!denied.contains(&rule(&data_root.join("profiles/isolated-b"))));
     assert!(!denied.contains(&rule(&data_root.join("profiles"))));
