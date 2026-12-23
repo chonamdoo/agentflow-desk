@@ -1999,6 +1999,13 @@ pub(crate) fn filter_settings_value(
                 {
                     by_project.retain(|project_id, _| scope.allows(Some(project_id), aliases));
                 }
+                if key == "budgets"
+                    && let Value::Array(budgets) = child
+                {
+                    budgets.retain(|budget| {
+                        scope.allows(non_empty_pointer(budget, "/projectId"), aliases)
+                    });
+                }
                 filter_settings_value(aliases, scope, child);
             }
         }
@@ -2020,30 +2027,40 @@ pub(crate) fn keep_hidden_budgets(
     scope: &RecallProjectScope,
     stored: &Value,
     change: &mut Value,
-) {
+) -> Result<(), DbError> {
     if !scope.is_restricted() {
-        return;
+        return Ok(());
     }
     let Some(budgets) = change.get_mut("budgets").and_then(Value::as_array_mut) else {
-        return;
+        return Ok(());
     };
-    let sent: BTreeSet<&str> = budgets
+    if budgets
+        .iter()
+        .any(|budget| non_empty_pointer(budget, "/projectId").is_none())
+    {
+        return Err(DbError::Forbidden {
+            code: "project_forbidden",
+            message: "모든 프로젝트의 예산은 이 휴대폰에서 바꿀 수 없어요. 컴퓨터에서 바꿔 주세요."
+                .to_string(),
+        });
+    }
+    let (shown, hidden): (Vec<Value>, Vec<Value>) = stored["budgets"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .partition(|budget| scope.allows(non_empty_pointer(budget, "/projectId"), aliases));
+    let mut shown_ids: BTreeSet<&str> = shown
         .iter()
         .filter_map(|budget| non_empty_pointer(budget, "/id"))
         .collect();
-    let mut hidden: Vec<Value> = stored["budgets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|budget| row_project_id(budget).is_some_and(|id| !scope.allows(Some(id), aliases)))
-        .cloned()
-        .collect();
-    for budget in &mut hidden {
-        if non_empty_pointer(budget, "/id").is_some_and(|id| sent.contains(id)) {
+    for budget in budgets.iter_mut() {
+        if !non_empty_pointer(budget, "/id").is_some_and(|id| shown_ids.remove(id)) {
             budget["id"] = json!(format!("budget-{}", uuid::Uuid::new_v4().simple()));
         }
     }
     budgets.extend(hidden);
+    Ok(())
 }
 
 fn non_empty_pointer<'a>(payload: &'a Value, pointer: &str) -> Option<&'a str> {
@@ -2118,6 +2135,9 @@ pub(crate) fn inbox_item_in_scope(
     item: &InboxItemRecord,
 ) -> Result<bool, DbError> {
     let (project_id, session_id) = (item.project_id.as_deref(), item.session_id.as_deref());
+    if item.id.starts_with("budget:") {
+        return Ok(scope.allows(project_id, aliases));
+    }
     record_in_scope(db, aliases, scope, project_id, session_id)
 }
 
