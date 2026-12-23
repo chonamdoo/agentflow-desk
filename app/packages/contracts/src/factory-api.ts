@@ -228,6 +228,7 @@ export const FactoryItem = z.object({
    * null when the spec needed none (approval off, a dark factory, or not a feature).
    */
   specApproval: SpecApproval.nullable().default(null),
+  runId: z.string().nullish(),
   issue: GitHubIssueRef.nullable(),
   pr: GitHubPrRef.nullable(),
   builderSessionId: Id.nullable(),
@@ -576,6 +577,22 @@ export const FactoryDigest = z.object({
   createdAt: Timestamp,
 });
 export type FactoryDigest = z.infer<typeof FactoryDigest>;
+
+const FactoryDigestEntry = z.object({ itemId: Id, title: z.string() });
+
+export const FactoryDigestSummary = z.object({
+  id: Id,
+  projectId: Id,
+  day: z.string(),
+  shipped: z.array(FactoryDigestEntry),
+  rejected: z.array(FactoryDigestEntry),
+  waiting: z.array(FactoryDigestEntry),
+  text: z.string(),
+  createdAt: Timestamp,
+});
+export type FactoryDigestSummary = z.infer<typeof FactoryDigestSummary>;
+
+export const FactoryDigestCreated = z.object({ digest: FactoryDigestSummary });
 
 /**
  * `factory_record_decision` (§10.1): in a dark factory nobody is watching, so a factory agent
@@ -1006,7 +1023,7 @@ export const FactoryStatus = z.object({
   lessons: z.array(FactoryLesson).default([]),
   /** Spot-checks of automatic merges: the share in force, the figures and the lists. */
   spotChecks: FactorySpotChecks.prefault({}),
-  lastDigest: FactoryDigest.nullable(),
+  lastDigest: FactoryDigestSummary.nullable(),
   /**
    * When the loop last ticked (the panel's "last check"), changed or not. After a server
    * restart, the last tick that changed the loop until the first tick runs.
@@ -1060,7 +1077,7 @@ export type FactoryAllowLargeChangeRequest = z.infer<typeof FactoryAllowLargeCha
 export const FACTORY_EVENT_PAYLOADS = {
   "factory.loop.updated": z.object({ loop: FactoryLoop }),
   "factory.item.updated": z.object({ item: FactoryItem }),
-  "factory.digest.created": z.object({ digest: FactoryDigest }),
+  "factory.digest.created": z.object({ projectId: Id, digestId: Id, day: z.string() }),
   /** A lesson recorded, recorded again (`times`) or forgotten (`removedAt`); an upsert. */
   "factory.lesson.updated": z.object({ lesson: FactoryLesson }),
 } as const;
