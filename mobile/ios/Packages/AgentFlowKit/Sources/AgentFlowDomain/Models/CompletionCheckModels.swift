@@ -39,7 +39,18 @@ package enum CompletionCheckUsageFailure {
             return "이 기기의 권한으로는 할 수 없습니다. 컴퓨터에서 권한을 확인해 주세요."
         default:
             let sentence = message.trimmingCharacters(in: .whitespacesAndNewlines)
-            return sentence.isEmpty || sentence.hasPrefix("Server returned status") ? unread : sentence
+            if sentence.isEmpty || sentence.hasPrefix("Server returned status") { return unread }
+            let korean = #"^[^A-Za-z]*[가-힣]|[가-힣](니다|세요|시오|아요|어요|해요|예요|에요)"#
+            if sentence.range(of: korean, options: .regularExpression) != nil { return sentence }
+            switch code.lowercased() {
+            case "session_not_found": return "대화를 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요."
+            case "not_found": return "대상을 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요."
+            default: break
+            }
+            if code.isEmpty || code.hasPrefix("http_") { return unread }
+            let known = UserFacingCopy.refusalMessageKo(code: code, fallback: "")
+            let unknown = UserFacingCopy.refusalMessageKo(code: "", fallback: "")
+            return known.isEmpty || known == unknown ? "처리하지 못했습니다 (\(code))" : known
         }
     }
 }

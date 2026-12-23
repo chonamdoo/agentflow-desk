@@ -10,10 +10,10 @@ enum CompletionCheckMapper {
             && text(payload?["item"]?.objectValue?["kind"]) == kind
     }
 
-    static func automaticTurnIds(items: [SessionItemDTO], turns: [SessionTurnDTO]) -> Set<String> {
+    static func automaticTurnIds(items: [SessionItemDTO], turns: [SessionTurnDTO], sessionId: String) -> Set<String> {
         var ids = Set(turns.filter { $0.kind == kind }.compactMap(\.id))
         for entry in items {
-            if let object = checkObject(entry) { ids.formUnion(autoTurnIds(object)) }
+            if let object = checkObject(entry, sessionId: sessionId) { ids.formUnion(autoTurnIds(object)) }
         }
         ids.remove("")
         return ids
@@ -32,9 +32,8 @@ enum CompletionCheckMapper {
         var lastMessageId: String?
         for (entry, messageId) in zip(sortedItems, messageIds) {
             lastMessageId = messageId ?? lastMessageId
-            if let owner = entry.sessionId, !owner.isEmpty, owner != sessionId { continue }
-            guard let object = checkObject(entry) else { continue }
-            let id = text(object["id"]) ?? text(object["chainId"]) ?? "\(entry.turnId ?? "turn")-\(entry.position ?? 0)"
+            guard let object = checkObject(entry, sessionId: sessionId) else { continue }
+            let id = text(object["chainId"]) ?? text(object["id"]) ?? "\(entry.turnId ?? "turn")-\(entry.position ?? 0)"
             if checks[id] == nil { order.append(id) }
             checks[id] = CompletionCheck(
                 id: id,
@@ -59,14 +58,15 @@ enum CompletionCheckMapper {
         automaticTurnIds: Set<String>,
         sessionId: String
     ) -> [AutomaticReturn] {
-        let orders = sortedItems.compactMap(checkObject).map(autoTurnIds)
+        let orders = sortedItems.compactMap { checkObject($0, sessionId: sessionId) }.map(autoTurnIds)
         var returns: [AutomaticReturn] = []
         var seen: Set<String> = []
         var lastMessageId: String?
         for (entry, messageId) in zip(sortedItems, messageIds) {
             lastMessageId = messageId ?? lastMessageId
-            if let owner = entry.sessionId, !owner.isEmpty, owner != sessionId { continue }
-            guard isAutomaticMessage(entry, automaticTurnIds: automaticTurnIds) else { continue }
+            guard belongs(entry, to: sessionId), isAutomaticMessage(entry, automaticTurnIds: automaticTurnIds) else {
+                continue
+            }
             let id = text(entry.item?.objectValue?["id"]) ?? "\(entry.turnId ?? "turn")-\(entry.position ?? 0)"
             guard seen.insert(id).inserted else { continue }
             let place = entry.turnId.flatMap { turnId in orders.compactMap { $0.firstIndex(of: turnId) }.last }
@@ -107,8 +107,14 @@ enum CompletionCheckMapper {
         }
     }
 
-    private static func checkObject(_ entry: SessionItemDTO) -> [String: JsonValue]? {
-        guard let object = entry.item?.objectValue, text(object["kind"]) == kind else { return nil }
+    private static func belongs(_ entry: SessionItemDTO, to sessionId: String) -> Bool {
+        (entry.sessionId ?? "").isEmpty || entry.sessionId == sessionId
+    }
+
+    private static func checkObject(_ entry: SessionItemDTO, sessionId: String) -> [String: JsonValue]? {
+        guard belongs(entry, to: sessionId), let object = entry.item?.objectValue, text(object["kind"]) == kind else {
+            return nil
+        }
         return object
     }
 

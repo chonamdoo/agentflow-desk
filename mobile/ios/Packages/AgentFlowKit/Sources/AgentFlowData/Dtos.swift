@@ -2008,7 +2008,9 @@ extension DtoMapper {
                 let rid = rhs.item?.objectValue?["id"]?.stringValue ?? "\(rhs.turnId ?? "")-\(rp)"
                 return lid < rid
             }
-        let automaticTurnIds = CompletionCheckMapper.automaticTurnIds(items: sortedItems, turns: dto.turns ?? [])
+        let automaticTurnIds = CompletionCheckMapper.automaticTurnIds(
+            items: sortedItems, turns: dto.turns ?? [], sessionId: session.id
+        )
         let mappedMessages = sortedItems.map { entry -> ProjectSessionMessage? in
             CompletionCheckMapper.isAutomaticMessage(entry, automaticTurnIds: automaticTurnIds) ? nil : mapSessionItem(entry)
         }

@@ -77,7 +77,8 @@ public struct ProjectSessionView: View {
         return CompletionCheckUsageRequest(
             source: usageSource,
             sessionId: sessionId,
-            checks: isOpen ? store.state.completionChecks : []
+            checks: isOpen ? store.state.completionChecks : [],
+            attempt: checkUsage.attempt
         )
     }
 
@@ -259,6 +260,7 @@ public struct ProjectSessionView: View {
         }
         .refreshable {
             store.send(.forceRefresh)
+            checkUsage.retryIfFailed()
             workItemsRefreshToken &+= 1
         }
         .scrollDismissesKeyboard(.immediately)
@@ -279,6 +281,7 @@ public struct ProjectSessionView: View {
         }
         .onChange(of: scenePhase) { oldPhase, newPhase in
             Self.handleScenePhaseChange(from: oldPhase, to: newPhase, store: store) {
+                checkUsage.retryIfFailed()
                 workItemsRefreshToken &+= 1
             }
         }
