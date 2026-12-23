@@ -168,12 +168,12 @@ private fun settledNotice(result: OutboundSendResult, approved: Boolean, destina
             NoticeTone.DANGER,
         )
         is OutboundSendResult.Unknown -> OutboundSendNoticeCopy(
-            "보냈는지 확인할 수 없어요",
+            "보냈는지 확인하지 못했어요",
             listOfNotNull(result.reason, "이미 나갔을 수 있어요. 메신저에서 확인해 주세요.").joinToString("\n"),
             NoticeTone.WARN,
         )
         OutboundSendResult.Unanswered -> OutboundSendNoticeCopy(
-            "보냈는지 확인할 수 없어요",
+            "보냈는지 확인하지 못했어요",
             "서버의 답을 받지 못했어요. 결과 확인을 누르면 결과를 받아 와요. 아직 나가지 않았다면 이때 한 번만 나가요.",
             NoticeTone.WARN,
         )

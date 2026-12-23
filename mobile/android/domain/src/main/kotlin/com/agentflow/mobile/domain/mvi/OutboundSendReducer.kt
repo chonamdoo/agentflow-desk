@@ -91,6 +91,6 @@ internal object OutboundSendReducer {
         is OutboundSendResult.Sent -> "메시지를 보냈어요"
         is OutboundSendResult.NotSent -> "메시지를 보내지 못했어요"
         is OutboundSendResult.Refused, is OutboundSendResult.ApprovalRefused -> "메시지를 보내지 않았어요"
-        is OutboundSendResult.Unknown, OutboundSendResult.Unanswered -> "보냈는지 확인할 수 없어요"
+        is OutboundSendResult.Unknown, OutboundSendResult.Unanswered -> "보냈는지 확인하지 못했어요"
     }
 }

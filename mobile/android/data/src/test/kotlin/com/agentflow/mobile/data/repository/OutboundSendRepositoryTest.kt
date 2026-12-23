@@ -267,9 +267,63 @@ class OutboundSendRepositoryTest {
         }
     }
 
+    private fun askedAgain(delivery: String?) = answer(
+        409,
+        """{"error":{"code":"approval_already_consumed","message":"Outbound send approval has already been executed or closed"}""" +
+            delivery?.let { ""","delivery":$it""" }.orEmpty() + "}",
+    )
+
+    @Test
+    fun askingAgainShowsTheFirstResultInsteadOfAClosedApproval() {
+        assertEquals(
+            OutboundSendResult.Sent("2026-12-23T03:40:12.120Z"),
+            askedAgain("""{"state":"sent","effectId":"eff-1","deliveredAt":"2026-12-23T03:40:12.120Z"}"""),
+        )
+        assertEquals(
+            OutboundSendResult.NotSent("slack API error: channel_not_found", "send-2"),
+            askedAgain(
+                """{"state":"not_sent","reasonCode":"channel_not_found","reason":"slack API error: channel_not_found","retryApprovalId":"send-2"}""",
+            ),
+        )
+        assertEquals(
+            OutboundSendResult.Unknown("Sending started, but its result was never recorded"),
+            askedAgain("""{"state":"unknown","reasonCode":"result_not_recorded","reason":"Sending started, but its result was never recorded"}"""),
+        )
+        assertEquals(
+            OutboundSendResult.NotSent("gate_closed_before_dispatch"),
+            askedAgain("""{"state":"not_sent","reasonCode":"gate_closed_before_dispatch"}"""),
+        )
+        assertEquals(
+            OutboundSendResult.NotSent("이미 끝났거나 거절된 요청이라 보내기를 시작하지 않았습니다."),
+            askedAgain(null),
+        )
+    }
+
+    @Test
+    fun anEmergencyStopRightAfterTheStartIsNotSentAndHasNoNewCard() {
+        val stopped = """"error":{"code":"estop_active","message":"Emergency stop is active"}"""
+        val reason = "전체 봇 멈춤이 켜져 있어 보내지 않았습니다."
+        assertEquals(
+            OutboundSendResult.NotSent(reason),
+            answer(409, """{$stopped,"delivery":{"state":"not_sent","reasonCode":"gate_closed_before_dispatch"}}"""),
+        )
+        assertEquals(OutboundSendResult.Refused(reason), answer(409, "{$stopped}"))
+    }
+
+    @Test
+    fun aMessengerThatDoesNotConfirmIsUnknown() {
+        assertEquals(
+            OutboundSendResult.Unknown("telegram did not confirm the message"),
+            answer(
+                502,
+                """{"error":{"code":"delivery_failed","message":"telegram did not confirm the message"},"delivery":{"state":"unknown","reasonCode":"upstream_unconfirmed","reason":"telegram did not confirm the message"}}""",
+            ),
+        )
+    }
+
     @Test
     fun answersWithoutADeliveryAreReadFromTheCode() {
-        listOf("approval_already_consumed" to 409, "delivery_failed" to 502, "upstream_timeout" to 502, "internal_error" to 500)
+        listOf("delivery_failed" to 502, "upstream_timeout" to 502, "internal_error" to 500)
             .forEach { (code, status) ->
                 assertTrue(code, answer(status, """{"error":{"code":"$code","message":"m"}}""") is OutboundSendResult.Unknown)
             }

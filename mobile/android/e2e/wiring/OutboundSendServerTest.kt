@@ -248,7 +248,7 @@ class OutboundSendServerTest : WiringServerCase() {
         val phone = Phone(MobileScope.MOBILE_STANDARD).apply { show() }
         phone.approve(approvalId)
         assertTrue("${phone.result(approvalId)}", phone.result(approvalId) is OutboundSendResult.Unknown)
-        shows("보냈는지 확인할 수 없어요")
+        shows("보냈는지 확인하지 못했어요")
         hides("다시 보내기", "보내기", "결과 확인", "승인", "보냈어요")
         assertEquals(1, sent().size)
     }
