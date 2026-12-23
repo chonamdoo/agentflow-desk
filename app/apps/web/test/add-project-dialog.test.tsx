@@ -265,7 +265,11 @@ describe("ProjectSourcePicker", () => {
     const name = screen.getByLabelText("Project name");
     fireEvent.change(name, { target: { value: "taken" } });
     fireEvent.click(screen.getByTestId("add-project-submit"));
-    expect((await screen.findByRole("alert")).textContent).toMatch(reason);
+    const alert = (await screen.findByRole("alert")).textContent;
+    expect(alert).toMatch(reason);
+    expect(alert?.includes("refused")).toBe(
+      code === "project_folder_unavailable" || code === "git_init_failed",
+    );
     expect(name.getAttribute("aria-invalid")).toBe("true");
     expect(toast.error).not.toHaveBeenCalled();
     fireEvent.change(name, { target: { value: "other" } });

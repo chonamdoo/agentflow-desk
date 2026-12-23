@@ -186,7 +186,7 @@ export function ProjectSourcePicker({
   const [folder, setFolder] = useState<string | null>(null);
   const [url, setUrl] = useState("");
   const [name, setName] = useState("");
-  const [nameError, setNameError] = useState<string | null>(null);
+  const [nameError, setNameError] = useState<{ text: string; detail: string | null } | null>(null);
   const [isRemoteAttach, setIsRemoteAttach] = useState<boolean | null>(() =>
     platform.capabilities.folderPicker ? null : false,
   );
@@ -266,9 +266,14 @@ export function ProjectSourcePicker({
         return;
       }
       setRemediation(null);
-      const reason = e instanceof ApiRequestError ? EMPTY_PROJECT_ERRORS[e.code] : undefined;
+      const code = e instanceof ApiRequestError ? e.code : "";
+      const reason = EMPTY_PROJECT_ERRORS[code];
       if (reason && source === "empty") {
-        setNameError(t(reason));
+        setNameError({
+          text: t(reason),
+          detail:
+            code === "project_folder_unavailable" || code === "git_init_failed" ? e.message : null,
+        });
         return;
       }
       toast.error(t("addProject.addError"), { description: e.message });
@@ -406,7 +411,10 @@ export function ProjectSourcePicker({
           />
           {nameError ? (
             <p id={`${id}-name-note`} role="alert" className="t-2xs text-[var(--failed)]">
-              {nameError}
+              {nameError.text}
+              {nameError.detail && (
+                <span className="ink3 mt-1 block break-words">{nameError.detail}</span>
+              )}
             </p>
           ) : (
             <p id={`${id}-name-note`} className="t-2xs ink3 leading-snug">
