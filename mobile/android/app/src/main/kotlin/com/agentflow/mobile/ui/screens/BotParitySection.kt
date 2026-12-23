@@ -352,6 +352,7 @@ private fun BotDecisionRow(
         when {
             item.status == "resolved" -> StatusPill("확정", StatusTone.DONE)
             item.status == "dismissed" -> StatusPill("닫음", StatusTone.IDLE)
+            item.status != "open" -> StatusPill("상태를 알 수 없음", StatusTone.IDLE)
             canConfirm -> SecondaryActionButton(
                 label = "확정하기",
                 onClick = onConfirm,

@@ -63,7 +63,7 @@ class BotDecisionRenderTest {
             confirmedAt = null,
             confirmedBy = null,
             metrics = listOf(metric("a", 42.0), metric("b", 0.0), metric("c", 1.5), metric("d", null, "unknown")),
-            decisionItems = listOf(item("a", "open"), item("b", "resolved"), item("c", "dismissed")),
+            decisionItems = listOf(item("a", "open"), item("b", "resolved"), item("c", "dismissed"), item("d", "never-seen-status")),
             pendingApprovalsCount = 0L,
             staleAfterSec = 60L,
             lastDataUpdatedAt = null,
@@ -104,6 +104,7 @@ class BotDecisionRenderTest {
         compose.onNodeWithTag("bot-decision-confirm-a").assertHeightIsAtLeast(44.dp).performClick()
         assertEquals(listOf("a"), confirmed)
         compose.onNodeWithText("닫음").assertExists()
+        compose.onNodeWithText("상태를 알 수 없음").assertExists()
         compose.onAllNodesWithText("open", substring = true).assertCountEquals(0)
         compose.onAllNodesWithText("confirmed", substring = true).assertCountEquals(0)
     }
