@@ -743,6 +743,40 @@ fn factory_digest_notice_body(digest: &Value) -> String {
     lines.join("\n")
 }
 
+fn factory_digest_merge_facts(
+    tx: &Connection,
+    project_id: &str,
+    item_id: &str,
+) -> Result<(Option<Value>, Option<bool>), DbError> {
+    let mut stmt = tx.prepare(
+        "SELECT event FROM factory_item_events \
+         WHERE project_id = ?1 AND item_id = ?2 ORDER BY seq",
+    )?;
+    let events = stmt
+        .query_map(params![project_id, item_id], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let (mut pr, mut reverted) = (None, None);
+    for raw in events {
+        match serde_json::from_str::<ItemEvent>(&raw) {
+            Ok(ItemEvent::Published { pr: found }) if found.url.starts_with("https://") => {
+                pr = Some(json!({ "number": found.number, "url": found.url, "state": "merged" }));
+            }
+            Ok(ItemEvent::WatchingCompleted) => reverted = Some(false),
+            Ok(ItemEvent::RevertedObserved { .. }) => reverted = Some(true),
+            _ => {}
+        }
+    }
+    Ok((pr, reverted))
+}
+
+fn factory_digest_rejection_reason(raw: &str) -> Option<Value> {
+    match serde_json::from_str::<ItemState>(raw).ok()?.data {
+        StageData::Rejected { reason } => serde_json::to_value(reason).ok(),
+        StageData::Failed { code, .. } => Some(json!(code)),
+        _ => None,
+    }
+}
+
 fn raise_factory_digest_notice_on_conn(
     tx: &Connection,
     project_id: &str,
@@ -2660,7 +2694,8 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let mut stmt = tx.prepare(
-                    "SELECT id, stage, work_key, item FROM factory_items WHERE project_id = ?1",
+                    "SELECT id, stage, work_key, item FROM factory_items WHERE project_id = ?1 \
+                     ORDER BY created_at, id",
                 )?;
                 let rows = stmt
                     .query_map([&pid], |r| {
@@ -2686,12 +2721,26 @@ impl DeskDb {
                         .to_string();
                     match stage.as_str() {
                         "merged" | "shipped" => {
-                            shipped.push(json!({ "itemId": iid, "title": title }))
+                            let (pr, reverted) = factory_digest_merge_facts(tx, &pid, iid)?;
+                            shipped.push(json!({
+                                "itemId": iid,
+                                "title": title,
+                                "pr": pr,
+                                "reverted": reverted
+                            }))
                         }
-                        "rejected" | "failed" => {
-                            rejected.push(json!({ "itemId": iid, "title": title, "stage": stage }))
-                        }
-                        _ => waiting.push(json!({ "itemId": iid, "title": title, "stage": stage })),
+                        "rejected" | "failed" => rejected.push(json!({
+                            "itemId": iid,
+                            "title": title,
+                            "stage": stage,
+                            "reason": factory_digest_rejection_reason(raw)
+                        })),
+                        _ => waiting.push(json!({
+                            "itemId": iid,
+                            "title": title,
+                            "stage": stage,
+                            "inboxItemId": null
+                        })),
                     }
                 }
                 let text = format!(
@@ -2709,7 +2758,13 @@ impl DeskDb {
                     "waiting": waiting,
                     "totalItems": rows.len(),
                     "text": text,
-                    "createdAt": now
+                    "createdAt": now,
+                    "spend": null,
+                    "decisions": null,
+                    "handled": null,
+                    "spotChecks": null,
+                    "lessons": null,
+                    "followUps": null
                 });
                 if let (Some(dst), Some(src)) = (digest_val.as_object_mut(), body_clone.as_object())
                 {
@@ -2732,13 +2787,11 @@ impl DeskDb {
                     &json!({ "projectId": pid, "digestId": id, "day": day }),
                 )?;
                 raise_factory_digest_notice_on_conn(tx, &pid, &day, &digest_val, &now)?;
-                Ok(json!({
-                    "id": id,
-                    "projectId": pid,
-                    "day": day,
-                    "digest": digest_val,
-                    "createdAt": now
-                }))
+                let mut response = digest_val.clone();
+                response["day"] = json!(day);
+                response["createdAt"] = json!(now);
+                response["digest"] = digest_val;
+                Ok(response)
             })
         })
     }

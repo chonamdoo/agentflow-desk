@@ -534,17 +534,30 @@ export const FactoryDigest = z.object({
   projectId: Id,
   day: z.string(),
   shipped: z.array(
-    z.object({ itemId: Id, title: z.string(), pr: GitHubPrRef.nullable(), reverted: z.boolean() }),
+    z.object({
+      itemId: Id,
+      title: z.string(),
+      pr: GitHubPrRef.nullable(),
+      reverted: z.boolean().nullable(),
+    }),
   ),
   rejected: z.array(
-    z.object({ itemId: Id, title: z.string(), stage: FactoryItemStage, reason: z.string() }),
+    z.object({
+      itemId: Id,
+      title: z.string(),
+      stage: FactoryItemStage,
+      reason: z.string().nullable(),
+    }),
   ),
-  spend: z.object({
-    usd: z.number().nonnegative(),
-    tokens: z.int().nonnegative(),
-    budgetUsd: z.number().nullable(),
-    budgetTokens: z.int().nullable(),
-  }),
+  /** Null when the server does not know what the day cost. */
+  spend: z
+    .object({
+      usd: z.number().nonnegative(),
+      tokens: z.int().nonnegative(),
+      budgetUsd: z.number().nullable(),
+      budgetTokens: z.int().nullable(),
+    })
+    .nullable(),
   waiting: z.array(
     z.object({ title: z.string(), inboxItemId: Id.nullable(), itemId: Id.nullable() }),
   ),
@@ -558,6 +571,7 @@ export const FactoryDigest = z.object({
         inboxItemId: Id,
       }),
     )
+    .nullable()
     .default([]),
   /**
    * Failures of its own sessions the factory handled during the day: a reviewer or builder that
@@ -566,13 +580,14 @@ export const FactoryDigest = z.object({
    */
   handled: z
     .array(z.object({ title: z.string(), detail: z.string(), inboxItemId: Id }))
+    .nullable()
     .default([]),
   /** Spot-checks people recorded during the day and over the window, and those outstanding. */
-  spotChecks: DigestSpotChecks.prefault({}),
+  spotChecks: DigestSpotChecks.nullable().prefault({}),
   /** Lessons the factory learned during the day; each is listed in one digest only. */
-  lessons: z.array(DigestLesson).default([]),
+  lessons: z.array(DigestLesson).nullable().default([]),
   /** Review follow-ups the day held for the scout, filed and dropped (#435). */
-  followUps: DigestFollowUps.prefault({}),
+  followUps: DigestFollowUps.nullable().prefault({}),
   text: z.string(),
   createdAt: Timestamp,
 });
