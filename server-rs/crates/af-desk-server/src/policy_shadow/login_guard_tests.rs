@@ -15,6 +15,8 @@ use super::{
 };
 use crate::config::{Config, HostMode};
 use crate::features::read_api::system_fs::is_forbidden_config_relative_path;
+#[cfg(target_os = "macos")]
+use crate::providers::ReadOnlySupport;
 use crate::providers::tests::LOCAL_DESCRIPTOR;
 use crate::providers::{ProviderDescriptor, SupportedProvider, registered_descriptors};
 use crate::server::{RunningServer, spawn_server};
@@ -279,7 +281,7 @@ async fn probe_spelled_folders(port: u16, home: &Path, root: &Path) {
             StatusCode::BAD_REQUEST
         };
         for (rel, expected) in [
-            (PathBuf::from("repo/notes.md"), plain),
+            (home_rel.join("repo/notes.md"), plain),
             (PathBuf::from("data/vault/a.md"), StatusCode::FORBIDDEN),
             (home_rel.join(".codex/a.md"), StatusCode::FORBIDDEN),
             (home_rel.join(".synthetic/a.md"), StatusCode::FORBIDDEN),
@@ -413,7 +415,6 @@ async fn probe_running_server(root: &Path) {
     }
 
     probe_config_api(port, &repo).await;
-    probe_spelled_folders(port, &home, root).await;
     probe_linked_login_folder(port, &home, root).await;
     #[cfg(target_os = "macos")]
     probe_hidden_folder(port, &repo).await;
@@ -1010,7 +1011,13 @@ fn home_and_root_folders_are_recognized_in_every_spelling() {
 
 const SESSION_RUNS_FILE: &str = "session-runs";
 
-async fn session_run_folders(port: u16, root: &Path, provider: &str, cwd: &Path) -> Vec<PathBuf> {
+async fn run_session_in(
+    port: u16,
+    root: &Path,
+    provider: &str,
+    autonomy: Option<&str>,
+    cwd: &Path,
+) -> (Vec<PathBuf>, Value) {
     let runs = root.join(SESSION_RUNS_FILE);
     fs::write(&runs, "").expect("clear runs");
     let (status, created) = call(
@@ -1020,6 +1027,7 @@ async fn session_run_folders(port: u16, root: &Path, provider: &str, cwd: &Path)
         Some(json!({
             "provider": provider,
             "role": "worker",
+            "autonomy": autonomy,
             "text": "home folder",
             "cwd": cwd
         })),
@@ -1042,11 +1050,11 @@ async fn session_run_folders(port: u16, root: &Path, provider: &str, cwd: &Path)
             snapshot["turns"][0]["status"].as_str(),
             Some("completed" | "failed")
         ) {
-            return fs::read_to_string(&runs)
-                .expect("read runs")
-                .lines()
-                .map(PathBuf::from)
-                .collect();
+            let folders = fs::read_to_string(&runs).expect("read runs");
+            return (
+                folders.lines().map(PathBuf::from).collect(),
+                snapshot["turns"][0]["error"].clone(),
+            );
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
@@ -1061,10 +1069,11 @@ async fn probe_home_sessions(root: &Path) {
     home_folders.extend([links.join("home"), links.join("home-again")]);
     let server = spawn_guarded_server(root).await;
     let port = server.port();
-    let mut plain_runs = Vec::new();
-    for provider in SupportedProvider::ALL.map(SupportedProvider::id) {
+    let mut refuses_links = Vec::new();
+    for supported in SupportedProvider::ALL {
+        let provider = supported.id();
         for cwd in &home_folders {
-            let runs = session_run_folders(port, root, provider, cwd).await;
+            let (runs, _) = run_session_in(port, root, provider, None, cwd).await;
             assert!(
                 !runs.is_empty()
                     && runs
@@ -1074,13 +1083,34 @@ async fn probe_home_sessions(root: &Path) {
                 cwd.display()
             );
         }
-        plain_runs
-            .extend(session_run_folders(port, root, provider, &links.join("repo-again")).await);
+        let (runs, error) = run_session_in(port, root, provider, None, &repo).await;
+        assert!(
+            !runs.is_empty() && runs.iter().all(|run| *run == repo),
+            "{provider}: {runs:?} {error}"
+        );
+        let linked = links.join("repo-again");
+        let (runs, error) = run_session_in(port, root, provider, None, &linked).await;
+        assert!(
+            runs.iter().all(|run| *run == repo),
+            "{provider}: {runs:?} {error}"
+        );
+        if runs.is_empty() {
+            refuses_links.push((provider, error["code"].clone()));
+        }
+        #[cfg(target_os = "macos")]
+        if supported.descriptor().capabilities.read_only == ReadOnlySupport::Native {
+            let hidden = spelled_by_inode(&repo);
+            let (runs, error) =
+                run_session_in(port, root, provider, Some("read_only"), &hidden).await;
+            assert!(runs.is_empty(), "{provider}: {runs:?}");
+            assert_eq!(error["code"], "invalid_session_cwd", "{provider}: {error}");
+        }
     }
-    assert!(
-        !plain_runs.is_empty() && plain_runs.iter().all(|run| *run == repo),
-        "{plain_runs:?}"
+    assert_eq!(
+        refuses_links,
+        [("claude", json!("claude_isolation_path_rejected"))]
     );
+    probe_spelled_folders(port, &home, root).await;
     server.shutdown().await;
 }
 

@@ -1428,7 +1428,7 @@ async fn resolve_optional_project_dir(
     }
 }
 
-fn forbidden_config_message<'a>(base: &Path, forbidden_msg: &'a str) -> &'a str {
+pub(super) fn forbidden_config_message<'a>(base: &Path, forbidden_msg: &'a str) -> &'a str {
     if usual_path_spelling(base).is_some() {
         forbidden_msg
     } else {
@@ -1456,6 +1456,15 @@ async fn resolve_agentflow_config_target(
     }
     let resolved_proj = resolve_optional_project_dir(project_id, ctx).await?;
     let (base_dir, target) = if let Some((_, proj_dir)) = resolved_proj {
+        if usual_path_spelling(&proj_dir).is_none() {
+            return Err(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden_file",
+                forbidden_config_message(&proj_dir, forbidden_msg),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         if is_symlink_path_flag(&proj_dir) {
             return Err(json_error_opts(
                 StatusCode::BAD_REQUEST,
@@ -1611,7 +1620,7 @@ async fn resolve_agentflow_config_target(
         return Err(json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
-            forbidden_config_message(&base_dir, forbidden_msg),
+            forbidden_msg,
             ctx.csp_host,
             ctx.skip_csp,
         ));
