@@ -277,7 +277,7 @@ export function ProviderCliUpdateRow({
         ) : lastUpdate?.outcome === "failed" || isUnsupportedMethod ? (
           <X className="size-3.5" strokeWidth={2.75} aria-hidden="true" />
         ) : lastUpdate?.outcome === "updated" ? (
-          <Check className="size-3.5" strokeWidth={2.75} aria-hidden="true" />
+          <Check className="size-4" strokeWidth={2.75} aria-hidden="true" />
         ) : (
           <ArrowUpCircle className="size-3.5" aria-hidden="true" />
         )}
