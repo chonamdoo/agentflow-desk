@@ -487,6 +487,7 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
     public let af: AfStateDTO?
     public let settings: DeskSettingsDTO?
     public let capabilities: CapabilitiesEnvelopeDTO?
+    public let providers: [ProviderDescriptorDTO]?
 }
 
 public struct SessionItemDTO: Decodable, Sendable {

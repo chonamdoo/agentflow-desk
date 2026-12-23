@@ -5,6 +5,7 @@ import SwiftUI
 
 public struct ProviderCliUpdateReadOnlySection: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.providerDirectory) private var providers
     let connection: ConnectionStore
     @State private var result: MobileCliUpdateSummaryResult?
     @State private var isLoading = false
@@ -60,7 +61,7 @@ public struct ProviderCliUpdateReadOnlySection: View {
                 }
             }
         }
-        .task(id: connection.state.activeProfile?.id) {
+        .task(id: SummaryRequest(hostId: connection.state.activeProfile?.id, providers: providers)) {
             await loadSummary()
         }
         .onChange(of: connection.state.activeProfile?.id) { _, nextId in
@@ -70,6 +71,11 @@ public struct ProviderCliUpdateReadOnlySection: View {
             }
         }
         .foregroundStyle(palette.fg)
+    }
+
+    private struct SummaryRequest: Equatable {
+        let hostId: String?
+        let providers: ProviderDirectory
     }
 
     @MainActor
@@ -82,7 +88,7 @@ public struct ProviderCliUpdateReadOnlySection: View {
             return
         }
         isLoading = true
-        let fetched = await client.cachedCliUpdateSummary()
+        let fetched = await client.cachedCliUpdateSummary(providers: providers)
         guard !Task.isCancelled, connection.state.activeProfile?.id == activeId else {
             return
         }

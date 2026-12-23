@@ -13,15 +13,6 @@ public enum ReviewConfigContract {
         if lower == "antigravity" { return "agy" }
         return lower
     }
-
-    public static func providerDisplayName(_ raw: String) -> String {
-        switch normalizeProvider(raw) {
-        case "claude": return "Claude"
-        case "codex": return "Codex"
-        case "agy": return "Antigravity"
-        default: return raw
-        }
-    }
 }
 
 public enum ReviewFloor: String, Codable, Sendable, Equatable, CaseIterable, Identifiable {
@@ -923,18 +914,18 @@ public enum ReviewPolicyLogic {
                 slots: slots
             )
         }
-        let provider = defaultProviderForNewSlot(status: status, existingSlots: [])
+        let firstSlot = defaultProviderForNewSlot(status: status, existingSlots: []).map { provider in
+            ReviewPolicySlot(
+                id: "slot-1",
+                primary: defaultCandidate(for: provider, status: status, accounts: accounts),
+                backups: []
+            )
+        }
         return ReviewPolicyDraft(
             revision: status.revision,
             parallel: false,
             maxRounds: clampRounds(ReviewConfigContract.defaultMaxRounds),
-            slots: [
-                ReviewPolicySlot(
-                    id: "slot-1",
-                    primary: defaultCandidate(for: provider, status: status, accounts: accounts),
-                    backups: []
-                )
-            ]
+            slots: firstSlot.map { [$0] } ?? []
         )
     }
 
@@ -991,7 +982,9 @@ public enum ReviewPolicyLogic {
         status: ReviewStatus,
         accounts: [ReviewAccountRecord]
     ) -> ReviewPolicyDraft {
-        let provider = defaultProviderForNewSlot(status: status, existingSlots: draft.slots)
+        guard let provider = defaultProviderForNewSlot(status: status, existingSlots: draft.slots) else {
+            return draft
+        }
         let normalized = ReviewConfigContract.normalizeProvider(provider)
         let unit = status.units.first(where: { ReviewConfigContract.normalizeProvider($0.provider) == normalized })
         let options = unitAccountOptions(unit: unit, accounts: accounts)
@@ -1527,7 +1520,7 @@ public enum ReviewPolicyLogic {
     ) -> Bool {
         guard let status, let draft, let baseline else { return false }
         guard canEditWorkspace, status.supportsPolicyConfig, !isSaving, !isLoadingStatus else { return false }
-        guard accountBlockers(draft: draft, status: status).isEmpty else { return false }
+        guard !draft.slots.isEmpty, accountBlockers(draft: draft, status: status).isEmpty else { return false }
         return draft != baseline || status.stackConflict
     }
 
@@ -1566,14 +1559,14 @@ public enum ReviewPolicyLogic {
     private static func defaultProviderForNewSlot(
         status: ReviewStatus,
         existingSlots: [ReviewPolicySlot]
-    ) -> String {
+    ) -> String? {
         let usable = status.units.filter(\.usable)
         let pool = usable.isEmpty ? status.units : usable
         let used = Set(existingSlots.map { ReviewConfigContract.normalizeProvider($0.primary.provider) })
         if let unused = pool.first(where: { !used.contains(ReviewConfigContract.normalizeProvider($0.provider)) }) {
             return unused.provider
         }
-        return pool.first?.provider ?? "claude"
+        return pool.first?.provider
     }
 
     private static func nextSlotId(existingSlots: [ReviewPolicySlot]) -> String {

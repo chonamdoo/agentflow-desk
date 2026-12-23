@@ -498,6 +498,7 @@ struct SettingsCodeReviewGate: View {
 
 public struct CodeReviewSettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.providerDirectory) private var providers
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Bindable private var viewModel: CodeReviewSettingsViewModel
     private let client: any ReviewConfigClientProtocol
@@ -922,7 +923,7 @@ public struct CodeReviewSettingsView: View {
                     let options = ReviewPolicyLogic.unitAccountOptions(unit: unit, accounts: viewModel.accounts)
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                         HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
-                            Text(ReviewConfigContract.providerDisplayName(unit.provider))
+                            Text(providers.name(for: unit.provider))
                                 .font(AgentFlowFont.ui.weight(.semibold))
                                 .foregroundStyle(palette.fg)
                             Text(
@@ -982,6 +983,14 @@ public struct CodeReviewSettingsView: View {
                 .buttonStyle(SurfaceSecondaryButtonStyle())
                 .disabled(!viewModel.canEditPolicy || status.units.isEmpty)
                 .accessibilityIdentifier("code-review-slot-add-btn")
+
+                if status.units.isEmpty {
+                    Text("연결된 컴퓨터가 리뷰에 쓸 프로바이더를 보내지 않아 리뷰어를 더할 수 없습니다.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("code-review-no-provider-notice")
+                }
 
                 ForEach(Array(draft.slots.enumerated()), id: \.element.id) { slotIndex, slot in
                     slotCard(status: status, draft: draft, slotIndex: slotIndex, slot: slot, palette: palette)
@@ -1184,11 +1193,11 @@ public struct CodeReviewSettingsView: View {
                     )
                 ) {
                     if matchedUnit == nil && !candidate.provider.isEmpty {
-                        Text(ReviewConfigContract.providerDisplayName(candidate.provider))
+                        Text(providers.name(for: candidate.provider))
                             .tag(candidate.provider)
                     }
                     ForEach(status.units) { unit in
-                        Text(ReviewConfigContract.providerDisplayName(unit.provider))
+                        Text(providers.name(for: unit.provider))
                             .tag(unit.provider)
                     }
                 }
