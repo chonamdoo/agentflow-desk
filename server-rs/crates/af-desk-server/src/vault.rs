@@ -66,6 +66,10 @@ impl ServerVault {
         self.inner.check_vault_file()
     }
 
+    pub(crate) fn check_remember_available(&self) -> Result<(), VaultError> {
+        self.inner.check_remember_available()
+    }
+
     /// Stores a secret in memory and persists encrypted only when `mode == PersistenceMode::Remember`.
     pub fn set_secret(
         &self,

@@ -13,7 +13,7 @@ use crate::keystore::{
 };
 use crate::os_keystore::OsKeyringMasterKeyStore;
 use crate::storage::{read_file_no_symlink, refuse_symlink, write_file_atomic_0600};
-use crate::{VAULT_FILE_NAME, VaultError, is_valid_secret_key};
+use crate::{VAULT_FILE_NAME, VaultError, VaultMasterKey, is_valid_secret_key};
 
 const VAULT_FILE_AAD_CONTEXT: &str = "desk.vault.secrets.v1";
 
@@ -176,17 +176,32 @@ impl SecretVault {
         }
         match self.read_vault_file(state) {
             Ok(_) => Ok(()),
-            Err(error @ (VaultError::IoFailure(_) | VaultError::InvalidEnvKey(_))) => Err(error),
-            Err(VaultError::ProtectedStorageUnavailable(_)) => Err(VaultError::VaultFileLocked),
-            Err(_) => Err(VaultError::VaultFileDamaged),
+            Err(error) => Err(unreadable_file(error)),
         }
+    }
+
+    pub fn check_remember_available(&self) -> Result<(), VaultError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.current_file_key(&mut guard).map(|_| ())
+    }
+
+    fn current_file_key(
+        &self,
+        state: &mut VaultState,
+    ) -> Result<Option<(VaultMasterKey, KeySource)>, VaultError> {
+        self.require_vault_file_read(state)?;
+        let Some(ref path) = self.vault_path else {
+            return Ok(None);
+        };
+        let found = self.decrypt_vault_file(path).map_err(unreadable_file)?;
+        Ok(found.map(|(_, master_key, backend)| (master_key, backend)))
     }
 
     fn read_vault_file(&self, state: &mut VaultState) -> Result<VaultLoadReport, VaultError> {
         state.file = VaultFile::Unread;
         let mut report = VaultLoadReport::empty();
         if let Some(ref path) = self.vault_path
-            && let Some((mut stored, backend)) = self.decrypt_vault_file(path)?
+            && let Some((mut stored, _, backend)) = self.decrypt_vault_file(path)?
         {
             let stored_count = stored.len();
             stored.retain(|key, _| !state.deleted_while_unread.contains(key));
@@ -210,7 +225,10 @@ impl SecretVault {
         Ok(report)
     }
 
-    fn decrypt_vault_file(&self, path: &Path) -> Result<Option<StoredSecrets>, VaultError> {
+    fn decrypt_vault_file(
+        &self,
+        path: &Path,
+    ) -> Result<Option<(StoredSecrets, VaultMasterKey, KeySource)>, VaultError> {
         let Some(raw) = read_file_no_symlink(path)? else {
             return Ok(None);
         };
@@ -227,7 +245,7 @@ impl SecretVault {
         if !stored.keys().all(|key| is_valid_secret_key(key)) {
             return Err(VaultError::InvalidSecretKey);
         }
-        Ok(Some((stored, backend)))
+        Ok(Some((stored, master_key, backend)))
     }
 
     /// Stores a secret in memory and persists it encrypted only when `mode == PersistenceMode::Remember`.
@@ -257,14 +275,16 @@ impl SecretVault {
 
         let secret_val = Zeroizing::new(trimmed.to_string());
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(error) = self.require_vault_file_read(&mut guard)
-            && mode == PersistenceMode::Remember
-        {
-            return Err(error);
-        }
+        let file_key = match mode {
+            PersistenceMode::Remember => self.current_file_key(&mut guard)?,
+            PersistenceMode::MemoryOnly => {
+                let _ = self.require_vault_file_read(&mut guard);
+                None
+            }
+        };
         let previous_memory = guard.memory.get(key).cloned();
         let previous_disk = guard.persisted.get(key).cloned();
-        let outcome = self.write_secret(&mut guard, key, secret_val, mode)?;
+        let outcome = self.write_secret(&mut guard, key, secret_val, mode, file_key)?;
         let disk = if guard.persisted.get(key) == previous_disk.as_ref() {
             DiskBefore::Untouched
         } else {
@@ -315,6 +335,7 @@ impl SecretVault {
         key: &str,
         secret_val: Zeroizing<String>,
         mode: PersistenceMode,
+        file_key: Option<(VaultMasterKey, KeySource)>,
     ) -> Result<SecretWriteOutcome, VaultError> {
         guard.memory.insert(key.to_string(), secret_val.clone());
 
@@ -344,7 +365,8 @@ impl SecretVault {
                     });
                 };
 
-                let (master_key, backend) = match self.resolver.acquire_or_create() {
+                let key_for_write = file_key.map_or_else(|| self.resolver.acquire_or_create(), Ok);
+                let (master_key, backend) = match key_for_write {
                     Ok(pair) => pair,
                     Err(VaultError::InvalidEnvKey(reason)) => {
                         let warning = VaultWarning {
@@ -508,6 +530,14 @@ impl SecretVault {
             let (master_key, _) = self.resolver.load_existing()?;
             write_encrypted_map(path, &master_key, persisted)
         }
+    }
+}
+
+fn unreadable_file(error: VaultError) -> VaultError {
+    match error {
+        VaultError::IoFailure(_) | VaultError::InvalidEnvKey(_) => error,
+        VaultError::ProtectedStorageUnavailable(_) => VaultError::VaultFileLocked,
+        _ => VaultError::VaultFileDamaged,
     }
 }
 

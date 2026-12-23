@@ -251,7 +251,7 @@ pub(crate) fn require_rememberable(
         return Ok(());
     }
     vault
-        .check_vault_file()
+        .check_remember_available()
         .map_err(|err| af_redact::redact_sensitive_text(&err.to_string()))
 }
 

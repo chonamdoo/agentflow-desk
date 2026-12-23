@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals};
 use af_desk_server::vault::{
-    InMemoryKeyStore, KeyStoreError, MapEnvLookup, ServerVault, VAULT_FILE_NAME,
+    InMemoryKeyStore, KeyStoreError, MapEnvLookup, PersistenceMode, ServerVault, VAULT_FILE_NAME,
 };
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
@@ -50,6 +50,14 @@ impl TestServer {
     }
 
     async fn start_in(label: &str, root_dir: PathBuf) -> Self {
+        Self::start_prepared(label, root_dir, |_| {}).await
+    }
+
+    async fn start_prepared(
+        label: &str,
+        root_dir: PathBuf,
+        prepare: impl FnOnce(&mut ServerState),
+    ) -> Self {
         let data_dir = root_dir.join("data");
         let lock_dir = root_dir.join("lock");
         fs::create_dir_all(&data_dir).expect("mkdir data");
@@ -75,11 +83,11 @@ impl TestServer {
             web_dir: None,
             migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
         };
-        let state = Arc::new(
-            ServerState::from_config(cfg, port, None)
-                .await
-                .expect("from_config"),
-        );
+        let mut state = ServerState::from_config(cfg, port, None)
+            .await
+            .expect("from_config");
+        prepare(&mut state);
+        let state = Arc::new(state);
         let signals = ShutdownSignals::register().expect("signals");
         let srv_state = Arc::clone(&state);
         let task = tokio::spawn(async move {
@@ -251,6 +259,82 @@ async fn an_unread_vault_file_refuses_remembered_connectors_and_mcp_secrets_unti
         assert_eq!(status, StatusCode::CREATED, "{saved}");
     }
     assert!(vault_file.exists());
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn a_keystore_locked_after_the_vault_was_read_keeps_the_mcp_intent_and_the_file() {
+    let root = temp_dir("locked-intent");
+    let keystore = Arc::new(InMemoryKeyStore::new());
+    let vault = Arc::new(ServerVault::with_backends(
+        Some(root.join("data")),
+        keystore.clone(),
+        Arc::new(MapEnvLookup::empty()),
+    ));
+    let _ = vault.load_persisted();
+    let shared = Arc::clone(&vault);
+    let srv = TestServer::start_prepared("locked-intent", root.clone(), move |state| {
+        state.batch3_state.set_vault(Some(Arc::clone(&shared)));
+        state.vault = shared;
+    })
+    .await;
+    vault
+        .set_secret(
+            "connector.seed",
+            "synthetic-seed",
+            PersistenceMode::Remember,
+        )
+        .expect("seed the vault file");
+    let (status, preview) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/preview",
+            Some(json!({
+                "catalogId": "slack",
+                "installId": "locked-intent",
+                "configValues": { "teamId": "T12345" },
+                "targetProviders": ["claude"],
+                "targetBotIds": []
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let confirmed = json!({
+        "intentId": preview["intentId"],
+        "expectedIntentHash": preview["intentHash"],
+        "confirmedByOwner": true,
+        "secrets": { "SLACK_BOT_TOKEN": "synthetic-intent-secret-8" },
+        "rememberSecrets": true
+    });
+    let install = || {
+        srv.send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(confirmed.clone()),
+        )
+    };
+    let vault_file = root.join("data").join(VAULT_FILE_NAME);
+    let on_disk = fs::read(&vault_file).expect("read vault");
+
+    keystore.set_read_failure(Some(KeyStoreError::AccessFailed("locked".to_string())));
+    for _ in 0..2 {
+        let (status, refused) = install().await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
+        assert_eq!(refused["error"]["code"], "vault_write_failed", "{refused}");
+        assert!(!refused.to_string().contains("synthetic-"), "{refused}");
+    }
+    let (_, installs) = srv
+        .send(Method::GET, "/api/mcp-marketplace/installs", None)
+        .await;
+    assert!(
+        !installs.to_string().contains("locked-intent"),
+        "{installs}"
+    );
+    assert_eq!(fs::read(&vault_file).expect("read vault"), on_disk);
+
+    keystore.set_read_failure(None);
+    let (status, saved) = install().await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
     srv.shutdown();
 }
 

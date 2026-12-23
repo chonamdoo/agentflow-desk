@@ -2518,3 +2518,87 @@ async fn a_remembered_save_without_an_old_vault_file_or_keystore_still_warns_and
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn a_keystore_locked_after_the_vault_was_read_refuses_remembered_connector_saves() {
+    let root = temp_root("locked-after-read");
+    let ks = Arc::new(InMemoryKeyStore::new());
+    let upstream = spawn_mock_upstream().await;
+    let (srv, vault, data_dir) = spawn_test_server(&root, Arc::clone(&ks)).await;
+    srv.set_connector_egress_override("connector.test.example:80", upstream.addr);
+    let start_path = "/api/connectors/gmail-late/oauth/start";
+    let complete_path = "/api/connectors/gmail-late/oauth/complete";
+    let post =
+        |path: &'static str, body: Value| http_req(srv.port(), Method::POST, path, Some(body));
+    let slack = |id: &str, mode: &str, token: &str| {
+        json!({
+            "id": id,
+            "kind": "slack",
+            "label": "Slack",
+            "persistenceMode": mode,
+            "secrets": { "botToken": token }
+        })
+    };
+    let (status, _, saved) = post(
+        "/api/connectors",
+        slack("slack-before", "remember", "synthetic-before-token"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    let (status, _, started) =
+        post(start_path, gmail_start("remember", "late-client-secret")).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let on_disk = fs::read(data_dir.join(VAULT_FILE_NAME)).expect("vault file");
+
+    ks.set_read_failure(Some(KeyStoreError::AccessFailed("locked".to_string())));
+    for (path, body) in [
+        (
+            "/api/connectors",
+            slack("slack-after", "remember", "synthetic-after-token"),
+        ),
+        (
+            "/api/connectors",
+            slack("slack-before", "remember", "synthetic-replaced-token"),
+        ),
+        (start_path, gmail_start("remember", "other-client-secret")),
+        (complete_path, gmail_complete(&started)),
+    ] {
+        let (status, _, refused) = post(path, body).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
+        assert_eq!(refused["error"]["code"], "vault_write_failed", "{refused}");
+    }
+    assert!(
+        vault
+            .get_secret("connector.slack-before")
+            .is_some_and(|value| value.contains("synthetic-before-token"))
+    );
+    assert!(vault.get_secret("connector.slack-after").is_none());
+    assert!(vault.get_secret("connector.gmail-late").is_none());
+    let (_, _, listed) = http_req(srv.port(), Method::GET, "/api/connectors", None).await;
+    let listed = listed.to_string();
+    assert!(!listed.contains("slack-after"), "{listed}");
+    assert!(!listed.contains("gmail-late"), "{listed}");
+    let (status, _, in_memory) = post(
+        "/api/connectors",
+        slack("slack-memory", "memory_only", "synthetic-memory-token"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{in_memory}");
+    assert_eq!(
+        fs::read(data_dir.join(VAULT_FILE_NAME)).expect("vault file"),
+        on_disk
+    );
+
+    ks.set_read_failure(None);
+    let (status, _, done) = post(complete_path, gmail_complete(&started)).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let reopened = reopen_vault(&srv, &data_dir, &ks);
+    assert!(
+        reopened
+            .get_secret("connector.slack-before")
+            .is_some_and(|value| value.contains("synthetic-before-token"))
+    );
+    assert!(reopened.get_secret("connector.gmail-late").is_some());
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

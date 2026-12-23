@@ -408,7 +408,7 @@ pub fn prepare_install_payload(
             && let Some(vault) = vault
         {
             vault
-                .check_vault_file()
+                .check_remember_available()
                 .map_err(|e| (500, "vault_write_failed", e.to_string()))?;
         }
 

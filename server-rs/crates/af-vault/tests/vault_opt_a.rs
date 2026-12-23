@@ -597,6 +597,45 @@ fn a_secret_deleted_while_locked_stays_deleted_and_a_newer_memory_value_wins() {
 }
 
 #[test]
+fn a_keystore_locked_after_the_file_was_read_refuses_only_remembered_saves() {
+    let dir = temp_dir("locked-after-read");
+    let path = dir.join(VAULT_FILE_NAME);
+    let keystore = Arc::new(InMemoryKeyStore::new());
+    let open = |env: MapEnvLookup| {
+        SecretVault::new_with_backends(Some(dir.clone()), keystore.clone(), Arc::new(env))
+    };
+    save_known_secrets(&open(MapEnvLookup::empty()));
+    let on_disk = fs::read(&path).expect("read vault file");
+    let [first, ..] = SAVED_KEYS;
+    let other_key = MapEnvLookup::from_pairs([(AFDESK_VAULT_KEY_ENV, "0".repeat(64))]);
+    for (env, expected) in [
+        (MapEnvLookup::empty(), VaultError::VaultFileLocked),
+        (other_key, VaultError::VaultFileDamaged),
+    ] {
+        keystore.set_read_failure(None);
+        let vault = open(env);
+        vault.check_remember_available().expect("unlocked");
+        keystore.set_read_failure(Some(KeyStoreError::AccessFailed("locked".to_string())));
+        for key in [first, "mcp.new.token"] {
+            let refused = vault
+                .set_secret(key, "refused", PersistenceMode::Remember)
+                .expect_err("an existing file that cannot be opened now");
+            assert_eq!(refused, expected);
+        }
+        let checked = vault.check_remember_available().expect_err("still locked");
+        assert_eq!(checked, expected);
+        vault.check_vault_file().expect("already read");
+        assert_eq!(read_value(&vault, first), Some(format!("saved-{first}")));
+        assert_eq!(read_value(&vault, "mcp.new.token"), None);
+        vault
+            .set_secret("mcp.run.token", "this-run", PersistenceMode::MemoryOnly)
+            .expect("memory only");
+        assert_eq!(fs::read(&path).expect("read vault file"), on_disk);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn undoing_a_rejected_write_restores_memory_and_disk_as_they_were() {
     let dir = temp_dir("undo-write");
     let keystore = Arc::new(InMemoryKeyStore::new());
