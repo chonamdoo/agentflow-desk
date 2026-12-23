@@ -12218,7 +12218,7 @@ mod bot_name_dedup_tests {
     #[test]
     fn routine_failure_notice_counts_again_from_zero_after_a_success() {
         let (dir, db) = open_temp_db();
-        let bot_id = routine_failure_bot(&db, "점검 봇", "codex");
+        let bot_id = routine_failure_bot(&db, "점검 봇", "local-llm");
         let routine_id = routine_failure_routine(&db, &bot_id, "watch", "아침 점검");
         let end = |states: &[&str]| {
             for state in states {
@@ -12240,7 +12240,7 @@ mod bot_name_dedup_tests {
     #[test]
     fn routine_failure_notice_ignores_cancelled_runs() {
         let (dir, db) = open_temp_db();
-        let bot_id = routine_failure_bot(&db, "점검 봇", "codex");
+        let bot_id = routine_failure_bot(&db, "점검 봇", "local-llm");
         let routine_id = routine_failure_routine(&db, &bot_id, "watch", "아침 점검");
         for state in ["FAILED", "CANCELLED", "FAILED", "CANCELLED", "CANCELLED"] {
             end_routine_run(&db, &bot_id, &routine_id, state);
@@ -12256,8 +12256,8 @@ mod bot_name_dedup_tests {
     #[test]
     fn routine_failure_notice_never_mixes_routines_or_bots() {
         let (dir, db) = open_temp_db();
-        let first = routine_failure_bot(&db, "첫째 봇", "codex");
-        let second = routine_failure_bot(&db, "둘째 봇", "codex");
+        let first = routine_failure_bot(&db, "첫째 봇", "local-llm");
+        let second = routine_failure_bot(&db, "둘째 봇", "local-llm");
         let watch = routine_failure_routine(&db, &first, "watch", "아침 점검");
         let report = routine_failure_routine(&db, &first, "report", "저녁 보고");
         let other = routine_failure_routine(&db, &second, "watch", "다른 봇 점검");
@@ -12287,7 +12287,7 @@ mod bot_name_dedup_tests {
     #[test]
     fn routine_failure_notice_keeps_the_count_after_a_restart() {
         let (dir, db) = open_temp_db();
-        let bot_id = routine_failure_bot(&db, "점검 봇", "codex");
+        let bot_id = routine_failure_bot(&db, "점검 봇", "local-llm");
         let routine_id = routine_failure_routine(&db, &bot_id, "watch", "아침 점검");
         end_routine_run(&db, &bot_id, &routine_id, "FAILED");
         end_routine_run(&db, &bot_id, &routine_id, "FAILED");
@@ -12322,7 +12322,7 @@ mod bot_name_dedup_tests {
     #[test]
     fn routine_failure_notice_is_skipped_for_a_deleted_routine_and_a_plain_run() {
         let (dir, db) = open_temp_db();
-        let bot_id = routine_failure_bot(&db, "점검 봇", "codex");
+        let bot_id = routine_failure_bot(&db, "점검 봇", "local-llm");
         let routine_id = routine_failure_routine(&db, &bot_id, "watch", "아침 점검");
         end_routine_run(&db, &bot_id, &routine_id, "FAILED");
         end_routine_run(&db, &bot_id, &routine_id, "FAILED");
