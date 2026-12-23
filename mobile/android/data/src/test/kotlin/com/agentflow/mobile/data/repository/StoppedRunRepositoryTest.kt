@@ -226,6 +226,15 @@ class StoppedRunRepositoryTest {
         val outcome = repository(desk).send(cancel(item))
 
         assertFalse(outcome.accepted)
-        assertEquals("No matching NEEDS_YOU bot run found", outcome.detail)
+        assertEquals("이미 취소됐거나 끝난 실행입니다", outcome.detail)
+    }
+
+    @Test
+    fun aStoppedRunKeepsWhatTheBotWrote() = runTest {
+        val asked = card("needs_you:r1", "r1").replace("\"questionOptions\"", "\"botExplanation\":\"어느 파일을 고칠까요?\",\"questionOptions\"")
+
+        val item = load(Desk(listOf(asked))).second.single()
+
+        assertEquals("어느 파일을 고칠까요?", item.botProseNote)
     }
 }

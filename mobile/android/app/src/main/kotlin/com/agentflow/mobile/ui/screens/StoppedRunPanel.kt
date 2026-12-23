@@ -8,6 +8,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import com.agentflow.mobile.core.designsystem.components.BotProseCard
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
@@ -52,6 +53,9 @@ internal fun StoppedRunPanel(
             color = tokens.fg2,
             modifier = Modifier.testTag("stopped-run-notice"),
         )
+        if (item.botProseNote.isNotBlank()) {
+            BotProseCard(text = item.botProseNote)
+        }
         if (!canCancel) {
             NoticeBox(
                 title = "실행 잠김",

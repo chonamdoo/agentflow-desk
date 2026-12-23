@@ -44,7 +44,7 @@ private fun mapStoppedRun(card: NeedsYouCardDto) = BotApprovalItem(
         reversible = true,
         tainted = false,
     ),
-    botProseNote = "",
+    botProseNote = card.botExplanation,
     createdAtEpochMs = DeskMappers.parseWireTimestampMs(card.createdAt) ?: 0L,
     expiresAtEpochMs = 0L,
     cardId = card.cardId,

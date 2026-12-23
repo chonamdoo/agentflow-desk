@@ -45,10 +45,15 @@ class StoppedRunPanelTest {
     )
     private val sent = mutableListOf<InboxUiIntent>()
 
-    private fun show(scope: MobileScope, estop: Boolean = false, inbox: InboxUiState = InboxUiState()) = compose.setContent {
+    private fun show(
+        scope: MobileScope,
+        estop: Boolean = false,
+        inbox: InboxUiState = InboxUiState(),
+        shown: BotApprovalItem = item,
+    ) = compose.setContent {
         AgentFlowTheme {
             ApprovalPanel(
-                item = item,
+                item = shown,
                 inbox = inbox,
                 nowMs = 2L,
                 dispatch = { sent += it },
@@ -67,6 +72,15 @@ class StoppedRunPanelTest {
         compose.onNodeWithText("거절").assertDoesNotExist()
         compose.onNodeWithTag("stopped-run-cancel").assertIsEnabled().performClick()
         assertEquals(listOf(InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.REJECT)), sent)
+    }
+
+    @Test
+    fun theCardKeepsWhatTheBotWrote() {
+        show(MobileScope.MOBILE_STANDARD, shown = item.copy(botProseNote = "어느 파일을 고칠까요?"))
+
+        compose.onNodeWithText("봇이 쓴 글 (참고용, 판단 근거 아님)").assertIsDisplayed()
+        compose.onNodeWithText("어느 파일을 고칠까요?").assertIsDisplayed()
+        compose.onNodeWithTag("stopped-run-cancel").assertIsEnabled()
     }
 
     @Test
