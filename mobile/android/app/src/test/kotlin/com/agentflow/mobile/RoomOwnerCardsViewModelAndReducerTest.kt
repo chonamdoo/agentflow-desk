@@ -92,6 +92,16 @@ internal interface TestRoomRepository : RoomRepository {
     override suspend fun discard(context: RoomDeliveryContext, pending: PendingRoomDelivery): Result<Unit> =
         error("Unexpected discard")
 
+    override suspend fun stopRoom(
+        roomId: String,
+        reason: String?,
+        botId: String?,
+    ): Result<RoomSummary> = if (!botId.isNullOrBlank()) {
+        error("Unexpected stopRoom(botId=$botId)")
+    } else {
+        stopRoom(roomId, reason)
+    }
+
     override suspend fun commitRoomCard(
         roomId: String,
         cardId: String,
@@ -175,7 +185,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
         val commitGate = CompletableDeferred<RoomCardCommitResult>()
         var lastSendMode: RoomSendMode? = null
         var lastResume: Boolean? = null
-        var stopCount = 0
+        var lastStoppedBotId: String? = null
         var commitCount = 0
         var getRoomCount = 0
 
@@ -249,8 +259,14 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 lastResume = submission.resume
                 return Result.success(RoomSendResult(room = activeRoom))
             }
-            override suspend fun stopRoom(roomId: String, reason: String?): Result<RoomSummary> {
-                stopCount += 1
+            override suspend fun stopRoom(roomId: String, reason: String?): Result<RoomSummary> =
+                Result.success(activeRoom)
+            override suspend fun stopRoom(
+                roomId: String,
+                reason: String?,
+                botId: String?,
+            ): Result<RoomSummary> {
+                lastStoppedBotId = botId
                 return Result.success(activeRoom.copy(state = "HALTED", chainStatus = "halted"))
             }
             override suspend fun commitRoomCard(
@@ -286,9 +302,9 @@ class RoomOwnerCardsViewModelAndReducerTest {
         assertEquals(RoomSendMode.STOP_AND_SEND, lastSendMode)
         assertEquals(false, lastResume)
 
-        vm.stopRoom()
+        vm.stopRoom(botId = "bot-a")
         runCurrent()
-        assertEquals(1, stopCount)
+        assertEquals("bot-a", lastStoppedBotId)
 
         vm.resumeRoom()
         runCurrent()

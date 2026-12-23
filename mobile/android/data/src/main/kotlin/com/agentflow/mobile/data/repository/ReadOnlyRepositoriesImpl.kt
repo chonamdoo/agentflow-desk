@@ -41,6 +41,7 @@ import com.agentflow.mobile.core.network.dto.DiffRequestDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
 import com.agentflow.mobile.core.network.dto.HomeProjectRequestDto
 import com.agentflow.mobile.core.network.dto.HomeProjectRequestResponseDto
+import com.agentflow.mobile.core.network.dto.OpenProjectPmRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageInputDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
@@ -53,6 +54,7 @@ import com.agentflow.mobile.domain.repository.HomeInstructionReceipt
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.IncidentRepository
+import com.agentflow.mobile.domain.repository.NewChatAccount
 import com.agentflow.mobile.domain.repository.NotificationReadStore
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
@@ -442,6 +444,33 @@ class QuickInstructionRepositoryImpl @Inject constructor(
             status = body.status,
             sessionId = body.sessionId?.takeIf { it.isNotBlank() } ?: sessionId,
         )
+    }
+
+    override suspend fun startProjectChat(
+        projectId: String,
+        text: String,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+        account: NewChatAccount?,
+    ): Result<String> = runSuspendCatching {
+        requireWritableHost(hostRepository)
+        require(text.isNotBlank() || attachments.isNotEmpty()) { "메시지를 입력하세요" }
+        val response = api.openProjectPm(projectId, OpenProjectPmRequestDto(account?.provider, account?.accountId))
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val session = response.body()?.session
+        if (!response.isSuccessful || session == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                err?.message?.takeIf { it.isNotBlank() }
+                    ?: "프로젝트 대화를 열지 못했습니다 (HTTP ${response.code()})",
+            )
+        }
+        check(session.projectId == projectId && session.role == "pm") {
+            "열린 대화가 고른 프로젝트와 다릅니다. 새로고침한 뒤 다시 보내 주세요."
+        }
+        dispatchSessionTurn(hostRepository, text, null, attachments) { request ->
+            api.sendSessionMessage(session.id, request)
+        }
+        session.id
     }
 
     override suspend fun sendHomeProjectRequest(
