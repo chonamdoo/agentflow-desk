@@ -3,13 +3,19 @@ package com.agentflow.mobile.ui.screens
 import com.agentflow.mobile.domain.repository.KeptFolder
 
 private val NOTHING_KEPT = setOf("none", "removed")
+private val EXPLAINED_BY_MESSAGE = setOf("unsafe_worktree", "inspection_failed")
 
 internal fun keptFolderNotice(folder: KeptFolder): String? {
     if (folder.status in NOTHING_KEPT) return null
     val reason = folder.reason?.trim()?.takeIf { it.isNotEmpty() }
     val message = folder.message?.trim()?.takeIf { it.isNotEmpty() }
     if (reason == null && message == null) return null
-    val detail = reason?.let(::keptFolderReason) ?: message ?: "까닭 코드: $reason"
+    val known = reason?.let(::keptFolderReason)
+    val detail = when {
+        known == null -> message ?: "까닭 코드: $reason"
+        reason in EXPLAINED_BY_MESSAGE && message != null -> "$known\n$message"
+        else -> known
+    }
     return "${keptFolderStatus(folder.status)}\n$detail"
 }
 

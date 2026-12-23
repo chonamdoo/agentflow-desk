@@ -55,7 +55,7 @@ class KeptFolderNoticeTest {
         listOf(
             "external_origin", "unknown_origin", "unapproved_repository", "identity_unavailable", "identity_mismatch",
             "active_session", "open_terminal", "dirty_files", "ignored_files", "git_locked", "cleanup_busy",
-            "open_handles", "unsafe_worktree", "missing", "inspection_failed", "session_unarchived", "path_changed",
+            "open_handles", "missing", "session_unarchived", "path_changed",
             "already_removed",
         ).forEach { reason ->
             val notice = requireNotNull(keptFolderNotice(KeptFolder("kept_changes", reason, "server text")))
@@ -64,6 +64,22 @@ class KeptFolderNoticeTest {
             assertTrue(reason, lines.last().endsWith("."))
             assertTrue(reason, "server text" !in notice && reason !in notice)
         }
+    }
+
+    @Test
+    fun aReasonThatCoversSeveralCausesAlsoShowsWhichOneItWas() {
+        listOf(
+            "unsafe_worktree" to "Pull request acme/demo#7 is still open, so the worktree was kept",
+            "unsafe_worktree" to "The worktree has commits that were not pushed, so it was kept",
+            "inspection_failed" to "Could not confirm the pull request state (github CLI binary not found), so the worktree was kept",
+        ).forEach { (reason, message) ->
+            val lines = requireNotNull(keptFolderNotice(KeptFolder("kept_changes", reason, message))).lines()
+            assertEquals(message, 3, lines.size)
+            assertEquals(message, "변경된 작업 폴더 보존됨", lines[0])
+            assertTrue(message, lines[1].endsWith("보존했습니다."))
+            assertEquals(message, message, lines[2])
+        }
+        assertEquals("변경된 작업 폴더 보존됨\n안전상 워크트리 폴더를 보존했습니다.", keptFolderNotice(KeptFolder("kept_changes", "unsafe_worktree", null)))
     }
 
     @Test
