@@ -4,8 +4,9 @@ import {
   isWorkTaskSession,
   type Session,
   WORK_TASK_DONE_CODE,
-  WORK_TASKS_ACTIVE_CODE,
   WORK_TASKS_CAPABILITY,
+  WORK_TASKS_NOT_STOPPED_CODE,
+  type WorkTask,
 } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
@@ -90,64 +91,74 @@ describe("work tasks outside the panel", () => {
     );
   });
 
-  it.each([
-    ["work.archiveKeep", "keep"],
-    ["work.archiveStop", "stop"],
-  ] as const)(
-    "asks what to do with open tasks before a new conversation: %s",
-    async (key, sent) => {
-      const client = createMockClient();
-      const pm = (await client.getSnapshot()).sessions.find((s) => s.role === "pm") as Session;
-      const startFresh = vi
-        .spyOn(client.orchestration, "startFresh")
-        .mockRejectedValueOnce(
-          new ApiRequestError(409, WORK_TASKS_ACTIVE_CODE, "open tasks", {
-            conflictBody: { tasks: serverSample.list.tasks },
-          }),
-        )
-        .mockResolvedValue({ session: { ...pm, id: "s-pm-next" }, archivedSessionId: pm.id });
-      const idle = { ...pm, status: "idle" as const };
-      renderWithClient(<StartFreshProbe session={idle} />, client, { withRouter: true });
-      fireEvent.click(await screen.findByRole("button", { name: "open" }));
-      fireEvent.click(await screen.findByRole("button", { name: "Start fresh" }));
-      fireEvent.click(await screen.findByRole("button", { name: t(key) }));
-      await waitFor(() => expect(startFresh).toHaveBeenCalledTimes(2));
-      expect(startFresh.mock.calls.map((call) => call[3])).toEqual([undefined, sent]);
-    },
-  );
-
-  it("names only the tasks it could not stop, and then starts beside them", async () => {
+  async function startFreshSetup(board?: () => Promise<never>) {
     const client = createMockClient();
     const pm = (await client.getSnapshot()).sessions.find((s) => s.role === "pm") as Session;
-    const refused = (tasks: unknown[]) =>
-      new ApiRequestError(409, WORK_TASKS_ACTIVE_CODE, "open tasks", { conflictBody: { tasks } });
-    const [first, second] = serverSample.list.tasks as { id: string; title: string }[];
-    if (!first || !second) throw new Error("expected two tasks");
-    const started = vi.spyOn(toast, "success");
+    const api = client.workTasks;
+    if (!api) throw new Error("expected work tasks");
+    const tasks = (serverSample.list.tasks as unknown as WorkTask[]).map((task) => ({
+      ...task,
+      canPause: true,
+    }));
+    vi.spyOn(api, "board").mockImplementation(
+      board ??
+        (async () => ({
+          schema: "desk-work-tasks/1" as const,
+          sessionId: pm.id,
+          projectId: pm.projectId as string,
+          revision: "1",
+          pm: { answerCount: 0, latestAnswerAt: null },
+          tasks,
+        })),
+    );
     const startFresh = vi
       .spyOn(client.orchestration, "startFresh")
-      .mockRejectedValueOnce(refused([first, second]))
-      .mockRejectedValueOnce(refused([second]))
       .mockResolvedValue({ session: { ...pm, id: "s-pm-next" }, archivedSessionId: pm.id });
     renderWithClient(<StartFreshProbe session={{ ...pm, status: "idle" }} />, client, {
       withRouter: true,
     });
-    const listed = () =>
-      within(screen.getByTestId("open-work-tasks"))
-        .getAllByRole("listitem")
-        .map((row) => row.querySelector(".font-medium")?.textContent);
     fireEvent.click(await screen.findByRole("button", { name: "open" }));
     fireEvent.click(await screen.findByRole("button", { name: "Start fresh" }));
-    await screen.findByText(t("work.archiveTitle", { count: 2 }));
-    expect(listed()).toEqual([first.title, second.title]);
-    fireEvent.click(screen.getByRole("button", { name: t("work.archiveStop") }));
+    return { startFresh, tasks };
+  }
+
+  const sent = (startFresh: Awaited<ReturnType<typeof startFreshSetup>>["startFresh"]) =>
+    startFresh.mock.calls.map((call) => call[3]);
+
+  it.each([
+    ["work.archiveKeep", undefined],
+    ["work.archiveStop", "stop"],
+  ] as const)(
+    "asks about open tasks before starting a new conversation: %s",
+    async (key, choice) => {
+      const { startFresh, tasks } = await startFreshSetup();
+      await screen.findByText(t("work.archiveTitle", { count: tasks.length }));
+      expect(within(screen.getByTestId("open-work-tasks")).getAllByRole("listitem")).toHaveLength(
+        tasks.length,
+      );
+      expect(startFresh).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: t(key) }));
+      await waitFor(() => expect(startFresh).toHaveBeenCalledTimes(1));
+      expect(sent(startFresh)).toEqual([choice]);
+    },
+  );
+
+  it("says how many tasks it could not stop, and then starts beside them", async () => {
+    const started = vi.spyOn(toast, "success");
+    const { startFresh } = await startFreshSetup();
+    startFresh.mockRejectedValueOnce(
+      new ApiRequestError(409, WORK_TASKS_NOT_STOPPED_CODE, "not stopped", {
+        conflictBody: { openCount: 1 },
+      }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: t("work.archiveStop") }));
     await screen.findByText(t("work.archiveLeftTitle", { count: 1 }));
-    expect(screen.getByText(t("work.archiveLeftStop"))).toBeTruthy();
-    expect(listed()).toEqual([second.title]);
-    expect(screen.queryByRole("button", { name: t("work.archiveStop") })).toBeNull();
+    expect(screen.getByText(t("work.freshNotStarted"))).toBeTruthy();
+    expect(screen.queryByTestId("open-work-tasks")).toBeNull();
+    expect(screen.getByRole("button", { name: t("work.retryStop") })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: t("work.archiveLeftKeep") }));
-    await waitFor(() => expect(startFresh).toHaveBeenCalledTimes(3));
-    expect(startFresh.mock.calls.map((call) => call[3])).toEqual([undefined, "stop", "keep"]);
+    await waitFor(() => expect(startFresh).toHaveBeenCalledTimes(2));
+    expect(sent(startFresh)).toEqual(["stop", undefined]);
     await waitFor(() =>
       expect(started).toHaveBeenCalledWith(
         t("work.freshStarted"),
@@ -156,31 +167,14 @@ describe("work tasks outside the panel", () => {
     );
   });
 
-  it("says it could not confirm the start only when that is true of every task left", async () => {
-    const client = createMockClient();
-    const pm = (await client.getSnapshot()).sessions.find((s) => s.role === "pm") as Session;
-    const [first, second] = serverSample.list.tasks;
-    const unknown = { ...first, status: "needs_review", reason: "start_unknown" };
-    const refused = (tasks: unknown[]) =>
-      new ApiRequestError(409, WORK_TASKS_ACTIVE_CODE, "open tasks", { conflictBody: { tasks } });
-    const startFresh = vi.spyOn(client.orchestration, "startFresh");
-    renderWithClient(<StartFreshProbe session={{ ...pm, status: "idle" }} />, client, {
-      withRouter: true,
+  it("says it could not read the tasks, and still starts", async () => {
+    const { startFresh } = await startFreshSetup(async () => {
+      throw new ApiRequestError(500, "internal", "boom");
     });
-    for (const [left, body, keep] of [
-      [[unknown], "work.archiveLeftStart", "work.archiveLeftKeep"],
-      [[unknown, second], "work.archiveLeftStop", "work.archiveLeftKeepMany"],
-    ] as const) {
-      startFresh
-        .mockRejectedValueOnce(refused([unknown, second]))
-        .mockRejectedValueOnce(refused([...left]));
-      fireEvent.click(await screen.findByRole("button", { name: "open", hidden: true }));
-      fireEvent.click(await screen.findByRole("button", { name: "Start fresh" }));
-      fireEvent.click(await screen.findByRole("button", { name: t("work.archiveStop") }));
-      await screen.findByText(t(body));
-      expect(screen.getByRole("button", { name: t(keep) })).toBeTruthy();
-      fireEvent.click(screen.getByRole("button", { name: t("work.cancel") }));
-    }
+    await screen.findByText(t("work.unreadTitle"));
+    fireEvent.click(screen.getByRole("button", { name: t("work.archiveKeep") }));
+    await waitFor(() => expect(startFresh).toHaveBeenCalledTimes(1));
+    expect(sent(startFresh)).toEqual([undefined]);
   });
 
   it("reloads the list instead of raising an error when the task is already done", async () => {

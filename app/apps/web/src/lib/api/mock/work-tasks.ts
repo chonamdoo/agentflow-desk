@@ -1,7 +1,6 @@
 import {
   type RuntimeResponse,
   WORK_TASK_PURPOSE,
-  WORK_TASKS_ACTIVE_CODE,
   WORK_TASKS_SCHEMA,
   WorkTask,
   type WorkTaskBoard,
@@ -70,6 +69,9 @@ const PLAN = [
     after: ["poster", "copy"],
   },
 ] as const;
+
+const canPauseMockTask = (task: WorkTask) =>
+  !["done", "failed", "paused"].includes(task.status) && task.reason !== "start_unknown";
 
 function isSplitRequest(text: string): boolean {
   return (["ko", "en"] as const).some((lang) =>
@@ -197,16 +199,9 @@ export class MockWorkTasks {
   }
 
   settleBeforeArchive(sessionId: string, choice: WorkTasksArchiveChoice | undefined): void {
-    const open = this.boards
-      .get(sessionId)
-      ?.tasks.filter((task) => task.status !== "done" && task.status !== "not_started");
-    if (!open?.length || choice === "keep") return;
-    if (!choice) {
-      throw new ApiRequestError(409, WORK_TASKS_ACTIVE_CODE, "Some work tasks are not finished", {
-        conflictBody: { tasks: open },
-      });
-    }
-    for (const task of open) {
+    if (choice !== "stop") return;
+    for (const task of this.boards.get(sessionId)?.tasks ?? []) {
+      if (!canPauseMockTask(task)) continue;
       this.change(sessionId, task.id, { status: "paused", reason: "user", canResume: true });
     }
   }
@@ -332,7 +327,7 @@ export class MockWorkTasks {
       projectId: session.projectId,
       revision: String(board?.revision ?? 0),
       pm: { answerCount: board?.answers ?? 0, latestAnswerAt: null },
-      tasks: board?.tasks ?? [],
+      tasks: (board?.tasks ?? []).map((task) => ({ ...task, canPause: canPauseMockTask(task) })),
     };
   }
 

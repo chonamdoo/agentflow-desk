@@ -203,28 +203,21 @@ export function elapsedLabel(task: WorkTask, now: number, t: Translate): string 
 
 export interface OpenWork {
   tasks: WorkTask[];
-  stopped: boolean;
-  retried?: boolean;
-  total: number;
+  unread: boolean;
   at: number;
+  left?: number;
+  retried?: boolean;
 }
 
-export function nextOpenWork(
-  tasks: WorkTask[],
-  stopped: boolean,
-  previous: OpenWork | null,
-): OpenWork {
+export function leftOpenWork(previous: OpenWork, left: number): OpenWork {
   return {
-    tasks,
-    stopped,
-    retried: stopped && previous?.stopped === true,
-    total: stopped && previous ? previous.total : tasks.length,
+    tasks: [],
+    unread: false,
     at: Date.now(),
+    left,
+    retried: previous.left !== undefined,
   };
 }
-
-export const unconfirmedStart = (tasks: readonly WorkTask[]): boolean =>
-  tasks.every((task) => task.reason === "start_unknown");
 
 export function liveSummary(tasks: readonly WorkTask[], t: Translate): string {
   const parts = (["running", "needs_review", "paused", "failed"] as const).flatMap((status) => {

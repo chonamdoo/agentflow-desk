@@ -16,7 +16,7 @@ import { useI18n } from "@/lib/i18n";
 import { useProjectActions } from "@/lib/project-actions";
 import { showsProject } from "@/lib/project-pages";
 import { canStop } from "@/lib/session-availability";
-import { type OpenWork, unconfirmedStart } from "@/lib/work-tasks";
+import type { OpenWork } from "@/lib/work-tasks";
 
 /**
  * Confirms removing a project from AgentFlow, opened from its row menu or hover delete button.
@@ -66,34 +66,38 @@ export function ArchiveProjectDialog({
     if (onProject) void navigate({ to: "/" });
   }
 
+  async function askThenArchive() {
+    setBusy(true);
+    const work = await actions.openWork(project);
+    if (!work) return archive();
+    setOpenWork(work);
+    setBusy(false);
+  }
+
   if (openWork) {
-    const { tasks, stopped, total } = openWork;
-    const count = tasks.length;
-    const halted = total - count;
+    const { left, tasks } = openWork;
+    const count = left ?? tasks.length;
+    const [title, body] =
+      left !== undefined
+        ? [t("work.projectLeftTitle", { count }), t("work.projectLeft")]
+        : count === 0
+          ? [t("work.unreadTitle"), t("work.unread")]
+          : [t("work.projectTitle", { count }), t("work.projectBody")];
     return (
       <OpenWorkDialog
         open={open}
         onOpenChange={changeOpen}
         pending={busy}
         work={openWork}
-        title={t(stopped ? "work.projectLeftTitle" : "work.projectTitle", { count })}
-        body={
-          !stopped
-            ? t("work.projectBody")
-            : [
-                t(unconfirmedStart(tasks) ? "work.projectLeftStart" : "work.projectLeftStop"),
-                halted > 0 && t("work.projectHalted", { count: halted }),
-                t("work.projectLeftNext"),
-              ]
-                .filter(Boolean)
-                .join(" ")
-        }
+        title={title}
+        body={body}
         actions={[
           {
-            label: t(stopped ? "work.retryStop" : "work.projectStop"),
-            destructive: !stopped,
+            label: t(left !== undefined ? "work.retryStop" : "work.stopRemove"),
+            destructive: left === undefined,
             onSelect: () => void archive(openWork),
           },
+          { label: t("work.keepRemove"), onSelect: () => void archive() },
         ]}
       />
     );
@@ -126,7 +130,7 @@ export function ArchiveProjectDialog({
             onClick={(event) => {
               // Stay open until the server has answered; a failure keeps the dialog.
               event.preventDefault();
-              void archive();
+              void askThenArchive();
             }}
           >
             제거

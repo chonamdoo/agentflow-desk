@@ -34,14 +34,13 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
-import { openWorkTasks } from "@/lib/api/work-tasks-api";
 import { statusTone } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import { findOpenWork, sessionWorkSources } from "@/lib/open-work";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { useSessionActions } from "@/lib/session-actions";
 import { withArchivedSession } from "@/lib/snapshot-reducer";
 import { cn } from "@/lib/utils";
-import { nextOpenWork } from "@/lib/work-tasks";
 import { describeWorktreePreservationReason } from "@/lib/worktree-preservation";
 import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
@@ -334,6 +333,14 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
       if (busy) return;
       setBusy(true);
       try {
+        const work = resolvedSession
+          ? await findOpenWork(client.workTasks, sessionWorkSources(resolvedSession))
+          : null;
+        if (work && resolvedSession) {
+          setConfirming(false);
+          setArchiveWork({ session: resolvedSession, work });
+          return;
+        }
         const archived = await client.archiveSession(sessionId, { force: false });
         const archivedAt = archived?.session?.archivedAt ?? new Date().toISOString();
         queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
@@ -369,12 +376,6 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
           void navigate({ to: "/projects/$projectId", params: { projectId } });
         }
       } catch (error) {
-        const tasks = openWorkTasks(error);
-        if (tasks && resolvedSession) {
-          setConfirming(false);
-          setArchiveWork({ session: resolvedSession, work: nextOpenWork(tasks, false, null) });
-          return;
-        }
         toast.error(t("sidebar.archiveChatFailed"), {
           description: error instanceof Error ? error.message : String(error),
         });
