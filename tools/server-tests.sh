@@ -704,7 +704,7 @@ job_gate() {
       ;;
     server)
       case "$STATE_server_build" in
-        ok) if first_runs_done; then GATE=start; fi ;;
+        ok) case "$STATE_server_warm" in ok | fail) GATE=start ;; esac ;;
         fail | skipped) GATE=skip ;;
       esac
       ;;
