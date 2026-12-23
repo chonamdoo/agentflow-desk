@@ -780,7 +780,8 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   before build-server build-other
   before build-other run-other
   before build-other run-nested
-  for group in server other nested; do
+  before warm-server run-server
+  for group in other nested; do
     before plain "run-$group"
     before exec-plain "run-$group"
     before warm-server "run-$group"
@@ -928,7 +929,8 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
     CASE="slow $slow is waited for"
     reset_fixtures
     run_ok FAKE_SLOW="$slow" "${run[@]}" run
-    for group in server other nested; do
+    before warm-server run-server
+    for group in other nested; do
       before plain "run-$group"
       before exec-plain "run-$group"
       before warm-server "run-$group"
@@ -938,6 +940,16 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
     before build-server build-other
     before build-other warm-other
     test_binaries_are nested "$BOTH_LISTS"
+  done
+
+  CASE="server starts while the plain build and the other warm-up are still running"
+  reset_fixtures
+  run_ok FAKE_MEET="plain:run-server warm-other:run-server" "${run[@]}" run
+  lacks "$CALLS" "no overlap"
+  before warm-server run-server
+  for group in other nested; do
+    before plain "run-$group"
+    before warm-other "run-$group"
   done
 
   CASE="stale junit is not reported"
@@ -1169,11 +1181,13 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   interrupted INT 130 "plain build-server"
   [ -z "$(ran_groups)" ] || fail "tests ran after interrupt: $(ran_groups)"
 
-  for hang in "warm-server build-other" warm-other; do
-    CASE="interrupt while running: $hang"
-    interrupted INT 130 "$hang"
-    [ -z "$(ran_groups)" ] || fail "tests ran after interrupt: $(ran_groups)"
-  done
+  CASE="interrupt while running: warm-server build-other"
+  interrupted INT 130 "warm-server build-other"
+  [ -z "$(ran_groups)" ] || fail "tests ran after interrupt: $(ran_groups)"
+
+  CASE="interrupt while running: warm-other run-server"
+  interrupted INT 130 "warm-other run-server"
+  [ "$(ran_groups)" = "server " ] || fail "only server may run before other_warm ends: $(ran_groups)"
 
   for stop in TERM=143 HUP=129; do
     CASE="${stop%%=*} while all groups run"
@@ -1417,7 +1431,6 @@ af-skills-sync sync_matrix matrix_test'
   [ "$(grep -c '^test ' "$CALLS")" = 4 ] || fail "each feature line is run once before the tests and once as a test"
   for pkg in af-desk-server af-protocol; do
     called "listdir $pkg $TMP_DIR/target/nested"
-    before "list-feature-$pkg" run-server
     before "list-feature-$pkg" run-nested
   done
   has "$CALLS" "nextest build server $base $server_select $list_args"
