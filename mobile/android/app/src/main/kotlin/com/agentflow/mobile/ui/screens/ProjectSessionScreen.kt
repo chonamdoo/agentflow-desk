@@ -237,8 +237,8 @@ internal fun ProjectSessionScreen(
             .background(tokens.bg)
             .imePadding(),
     ) {
-        val projectName = state.projectName.takeIf { it.isNotBlank() && !state.isUnavailable }
-        val sessionTitle = session?.title?.takeIf { it.isNotBlank() && !state.isUnavailable } ?: "프로젝트 대화"
+        val projectName = state.projectName.takeIf { it.isNotBlank() }
+        val sessionTitle = session?.title?.takeIf { it.isNotBlank() } ?: "프로젝트 대화"
         ConversationHeader(
             title = projectName ?: sessionTitle,
             subtitle = sessionTitle.takeIf { projectName != null },
@@ -256,14 +256,18 @@ internal fun ProjectSessionScreen(
             trailing = headerStatus,
         )
         if (state.isUnavailable) {
-            EmptyStateCard(
-                title = "볼 수 없는 대화예요",
-                body = "이 휴대폰에서 볼 수 없거나 없어진 대화예요.",
-                modifier = Modifier.padding(AgentFlowSpacing.s4u).testTag("conversation-unavailable"),
-                actionLabel = "다시 확인",
-                onAction = onRetry,
-            )
-            return@Column
+            Column(
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u)
+                    .testTag("conversation-unavailable"),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            ) {
+                NoticeBox(
+                    title = "대화를 새로 불러오지 못했어요",
+                    body = "이 휴대폰에서 볼 수 없거나 없어진 대화예요.",
+                    tone = NoticeTone.WARN,
+                )
+                SecondaryActionButton("다시 확인", onRetry, Modifier.fillMaxWidth())
+            }
         }
         ChatScreenList(
             conversationKey = state.sessionId,
@@ -343,7 +347,7 @@ internal fun ProjectSessionScreen(
                         color = tokens.fg3,
                     )
                 }
-            } else if (state.messages.isEmpty() && state.errorMessage == null) {
+            } else if (state.messages.isEmpty() && state.errorMessage == null && !state.isUnavailable) {
                 if (session?.isArchived == true) {
                     item(key = "archived-empty-state") {
                         EmptyStateCard(

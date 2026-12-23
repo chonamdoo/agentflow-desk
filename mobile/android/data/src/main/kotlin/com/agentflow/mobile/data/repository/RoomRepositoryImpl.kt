@@ -458,11 +458,22 @@ class RoomRepositoryImpl @Inject constructor(
     override suspend fun stopRoom(
         roomId: String,
         reason: String?,
+    ): Result<RoomSummary> = stopRoom(roomId, reason, null)
+
+    override suspend fun stopRoom(
+        roomId: String,
+        reason: String?,
+        botId: String?,
     ): Result<RoomSummary> = runCatching {
         val (active, snap) = requireMutableSession()
         val cleanReason = reason?.trim()?.takeIf { it.isNotEmpty() }
-        val request = StopRoomRequestDto(reason = cleanReason)
-        val response = api.stopRoom(roomId = roomId, request = request)
+        val cleanBotId = botId?.trim()?.takeIf { it.isNotEmpty() }
+        val request = StopRoomRequestDto(reason = cleanReason, botId = cleanBotId)
+        val response = if (cleanBotId != null) {
+            api.haltRoom(roomId = roomId, request = request)
+        } else {
+            api.stopRoom(roomId = roomId, request = request)
+        }
         if (response.code() == 401) {
             expireIfCurrent(active, snap)
             throw UnauthorizedSessionException()
