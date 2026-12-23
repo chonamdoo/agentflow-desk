@@ -11,6 +11,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.agentflow.mobile.core.model.BotPageDeadline
 import com.agentflow.mobile.core.model.BotPageSummary
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 
 private const val EXPIRY_CHECK_MS = 15_000L
@@ -21,6 +22,22 @@ internal fun pageTimeLeftMs(expiresAt: Long, opened: PageClock, now: PageClock):
     expiresAt - opened.wallMs - maxOf(now.wallMs - opened.wallMs, now.monotonicMs - opened.monotonicMs)
 
 private fun deviceClock() = PageClock(System.currentTimeMillis(), SystemClock.elapsedRealtime())
+
+@Composable
+internal fun OpenBotPageVisibility(onVisible: (Boolean) -> Unit) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val visible by rememberUpdatedState(onVisible)
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            visible(true)
+            try {
+                awaitCancellation()
+            } finally {
+                visible(false)
+            }
+        }
+    }
+}
 
 @Composable
 internal fun OpenBotPageGuard(

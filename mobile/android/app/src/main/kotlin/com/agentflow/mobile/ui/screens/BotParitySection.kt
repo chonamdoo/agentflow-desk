@@ -60,6 +60,7 @@ fun BotParitySection(
     onConfirmDashboard: (String) -> Unit,
     onPageExpired: (String) -> Unit = {},
     onRecheckPage: () -> Unit = {},
+    onPageVisible: (Boolean) -> Unit = {},
     onEditMemoryDraft: (BotMemoryDraft?) -> Unit,
     onSaveMemoryDraft: () -> Unit,
     onApproveMemory: (BotMemoryNote) -> Unit,
@@ -69,6 +70,7 @@ fun BotParitySection(
     modifier: Modifier = Modifier,
 ) {
     var selectedTab by rememberSaveable(state.botId) { mutableStateOf(BotParityTab.DASHBOARD) }
+    OpenBotPageVisibility(onPageVisible)
     val tokens = AgentFlowTokens.colors
     Column(
         modifier = modifier.fillMaxWidth().testTag("bot-parity-section"),

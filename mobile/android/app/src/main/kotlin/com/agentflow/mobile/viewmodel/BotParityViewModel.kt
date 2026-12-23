@@ -309,6 +309,8 @@ class BotParityViewModel private constructor(
 
     fun recheckOpenPage() = pageWatch.recheck()
 
+    fun pageVisible(shown: Boolean) = pageWatch.visible(shown)
+
     fun expireOpenPage(pageId: String) = pageWatch.expire(pageId)
 
     fun revokePage(pageId: String) {

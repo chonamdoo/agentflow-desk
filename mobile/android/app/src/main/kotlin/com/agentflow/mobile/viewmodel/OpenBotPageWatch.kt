@@ -47,6 +47,8 @@ internal class OpenBotPageWatch(
         listening = null
     }
 
+    fun visible(shown: Boolean) = Unit
+
     fun recheck() {
         val page = watched ?: return
         scope.launch { check(page) }
