@@ -237,6 +237,129 @@ impl Drop for MockUpstream {
     }
 }
 
+fn action_ids(card: &Value) -> Vec<&str> {
+    card["actions"]
+        .as_array()
+        .expect("card actions")
+        .iter()
+        .map(|action| action["action"].as_str().expect("action"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_stopped_run_offers_only_cancel_whatever_the_provider_while_other_cards_stay_answerable()
+{
+    let h = Harness::start("stopped-any-provider").await;
+    let p = h.port();
+    for (index, provider) in [Some("codex"), Some("provider-not-seen-before"), None]
+        .into_iter()
+        .enumerate()
+    {
+        let mut bot = json!({
+            "slug": format!("stopped-{index}"),
+            "displayName": format!("Stopped {index}"),
+            "role": "ops"
+        });
+        if let Some(provider) = provider {
+            bot["agentHarness"] = json!(provider);
+        }
+        let (st, created) = req_json(p, "POST", "/api/bots", Some(bot)).await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+        let bot_id = created["bot"]["botId"]
+            .as_str()
+            .or_else(|| created["botId"].as_str())
+            .expect("botId")
+            .to_string();
+        let stopped = format!("run-stopped-{index}");
+        let unrecorded = format!("run-unrecorded-{index}");
+        let waiting = format!("run-waiting-{index}");
+        let now = now_millis();
+        h.db()
+            .with_conn(|conn| {
+                for (run_id, state) in [
+                    (&stopped, "NEEDS_YOU"),
+                    (&unrecorded, "NEEDS_YOU"),
+                    (&waiting, "WAITING_APPROVAL"),
+                ] {
+                    conn.execute(
+                        "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at) \
+                         VALUES (?1, ?2, 'inbox', ?1, 'owner', 0, 2, 1, ?3, 1000, ?4, ?4)",
+                        af_desk_db::rusqlite::params![run_id, &bot_id, state, now],
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("seed runs");
+        let mut approvals = Vec::new();
+        for (run_id, action_class) in [(&stopped, "resume_run"), (&waiting, "write_scoped")] {
+            let (st, approval) = req_json(
+                p,
+                "POST",
+                &format!("/api/bots/{bot_id}/approvals"),
+                Some(json!({
+                    "runId": run_id,
+                    "stepId": format!("step-{run_id}"),
+                    "actionClass": action_class,
+                    "tool": "schedule.pick",
+                    "target": "weekly-digest",
+                    "questionOptions": ["오전 9시", "오후 2시"]
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{approval}");
+            approvals.push(approval);
+        }
+
+        let (st, listed) = req_json(p, "GET", "/api/bots/approvals", None).await;
+        assert_eq!(st, StatusCode::OK, "{listed}");
+        let card = |run_id: &str| {
+            listed["cards"]
+                .as_array()
+                .expect("cards")
+                .iter()
+                .find(|card| card["runId"] == run_id)
+                .unwrap_or_else(|| panic!("card for {run_id}: {listed}"))
+        };
+        assert_eq!(action_ids(card(&stopped)), ["deny"], "{provider:?}");
+        assert_eq!(action_ids(card(&unrecorded)), ["deny"], "{provider:?}");
+        assert_eq!(
+            action_ids(card(&waiting)),
+            ["approve", "deny"],
+            "{provider:?}"
+        );
+
+        let answer = |selected: &str| {
+            json!({
+                "kind": "answer",
+                "botId": bot_id,
+                "runId": stopped,
+                "selectedOption": selected,
+                "approvalId": approvals[0]["approvalId"],
+                "payloadSha256": approvals[0]["payloadSha256"],
+                "policyEpoch": approvals[0]["policyEpoch"]
+            })
+        };
+        let dispatch = "/api/bots/tickets/dispatch";
+        let (st, refused) = req_json(p, "POST", dispatch, Some(answer("오전 9시"))).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{provider:?}: {refused}");
+        assert_eq!(refused["error"]["code"], "action_unavailable");
+        let (st, cancelled) = req_json(p, "POST", dispatch, Some(answer("cancel"))).await;
+        assert_eq!(st, StatusCode::OK, "{provider:?}: {cancelled}");
+        assert_eq!(cancelled["status"], "CANCELLED");
+
+        let waiting_id = approvals[1]["approvalId"].as_str().expect("approvalId");
+        let (st, approved) = req_json(
+            p,
+            "POST",
+            &format!("/api/bots/{bot_id}/approvals/{waiting_id}/approve"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{provider:?}: {approved}");
+    }
+    h.shutdown().await;
+}
+
 #[tokio::test]
 async fn g10_bot_approvals_cards_send_preview_deny_and_needs_you_question_options_e2e() {
     let h = Harness::start("g10-full").await;

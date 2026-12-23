@@ -1877,7 +1877,7 @@ impl DeskDb {
 
                 Err(DbError::Conflict {
                     code: "action_unavailable",
-                    message: "This run stopped when the host moved and cannot continue. Cancel it and ask the bot again."
+                    message: "This run has stopped and cannot continue. Cancel it and ask the bot again."
                         .to_string(),
                 })
             })
