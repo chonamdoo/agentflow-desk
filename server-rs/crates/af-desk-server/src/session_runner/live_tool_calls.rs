@@ -8,7 +8,7 @@ use af_desk_db::rusqlite::{Connection, OptionalExtension, params};
 use af_desk_db::write::append_event_on_conn;
 use af_desk_db::write_sessions::sync_item_search_by_id_on_conn;
 use af_desk_db::{DbError, DeskDb};
-use af_redact::{RedactedText, is_sensitive_key, redacted_marker, scan_secret_spans, sha256_hex};
+use af_redact::{RedactedText, is_sensitive_key, redacted_marker, sha256_hex};
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
@@ -17,7 +17,7 @@ use crate::providers::live_progress::NormalizedItemStatus;
 use crate::providers::tool_calls::{FileChange, NormalizedToolCall, ToolAction};
 use crate::routes_batch1::run_db;
 
-use super::bracket_fallback::only_brackets_are_wrong;
+use super::bracket_fallback::shown_despite_open_brackets;
 use super::known_secrets::KnownSecrets;
 use super::{
     LivePersistOutcome, LiveProgressDrainReport, LiveTurnProgressProjector,
@@ -215,21 +215,7 @@ fn redact_text(known: &KnownSecrets, raw: &str) -> String {
     if redacted != redacted_marker(raw) {
         return redacted;
     }
-    let mut masked = String::with_capacity(raw.len());
-    let mut copied = 0;
-    for span in scan_secret_spans(raw).spans {
-        if span.start >= copied {
-            masked.push_str(&raw[copied..span.start]);
-            masked.push_str(&redacted_marker(&raw[span.start..span.end]));
-            copied = span.end;
-        }
-    }
-    masked.push_str(&raw[copied..]);
-    if only_brackets_are_wrong(known, raw, &masked) {
-        masked
-    } else {
-        redacted
-    }
+    shown_despite_open_brackets(raw).unwrap_or(redacted)
 }
 
 fn redact_value(known: &KnownSecrets, key: &str, value: &Value) -> Value {

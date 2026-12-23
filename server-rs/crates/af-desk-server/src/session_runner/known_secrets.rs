@@ -66,8 +66,13 @@ impl KnownSecrets {
         if let Some(token) = &state.server_token {
             known.add(token);
         }
-        let keystore = state.direct_api.keystore();
-        for key in direct_api_keys(data_dir, keystore, KEYCHAIN_WAIT).await {
+        let keys = direct_api_keys(
+            data_dir,
+            state.direct_api.keystore(),
+            state.direct_api.keychain_read_lock(),
+            KEYCHAIN_WAIT,
+        );
+        for key in keys.await {
             known.add(&key);
         }
         known
@@ -97,7 +102,7 @@ impl KnownSecrets {
 
     pub(super) fn hide<'a>(&self, text: &'a str) -> Cow<'a, str> {
         let (joined, breaks) = without_line_breaks(text);
-        let mut hidden: Vec<(usize, usize)> = self
+        let hidden: Vec<(usize, usize)> = self
             .0
             .iter()
             .flat_map(|secret| {
@@ -115,20 +120,7 @@ impl KnownSecrets {
         if hidden.is_empty() {
             return Cow::Borrowed(text);
         }
-        hidden.sort_unstable();
-        let mut shown = String::with_capacity(text.len());
-        let mut copied = 0;
-        let mut ranges = hidden.into_iter().peekable();
-        while let Some((start, mut end)) = ranges.next() {
-            while let Some((_, next_end)) = ranges.next_if(|(next, _)| *next < end) {
-                end = end.max(next_end);
-            }
-            shown.push_str(&text[copied..start]);
-            shown.push_str(&redacted_marker(&text[start..end]));
-            copied = end;
-        }
-        shown.push_str(&text[copied..]);
-        Cow::Owned(shown)
+        Cow::Owned(hide_ranges(text, hidden))
     }
 
     fn add_env(&mut self, name: &str, value: &str) {
@@ -194,29 +186,68 @@ impl KnownSecrets {
 
     fn add_exact(&mut self, value: &str) {
         let (joined, _) = without_line_breaks(value);
-        if joined.len() >= SHORTEST_VALUE_BYTES
-            && !self.0.iter().any(|known| known.as_str() == joined)
-        {
-            self.0.push(Zeroizing::new(joined.into_owned()));
+        if joined.len() < SHORTEST_VALUE_BYTES {
+            return;
+        }
+        let plain = Zeroizing::new(joined.into_owned());
+        let quoted = Zeroizing::new(plain.replace('\\', "\\\\").replace('"', "\\\""));
+        let slashed = Zeroizing::new(quoted.replace('/', "\\/"));
+        for form in [plain, quoted, slashed] {
+            if !self.0.iter().any(|known| known.as_str() == form.as_str()) {
+                self.0.push(form);
+            }
         }
     }
+}
+
+pub(super) fn hide_ranges(text: &str, mut ranges: Vec<(usize, usize)>) -> String {
+    ranges.sort_unstable();
+    let mut shown = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut ranges = ranges.into_iter().peekable();
+    while let Some((start, mut end)) = ranges.next() {
+        while let Some((_, next_end)) = ranges.next_if(|(next, _)| *next < end) {
+            end = end.max(next_end);
+        }
+        shown.push_str(&text[copied..start]);
+        shown.push_str(&redacted_marker(&text[start..end]));
+        copied = end;
+    }
+    shown.push_str(&text[copied..]);
+    shown
 }
 
 async fn direct_api_keys(
     data_dir: &Path,
     keystore: Arc<dyn MasterKeyStore>,
+    read_lock: Arc<tokio::sync::Mutex<()>>,
     wait: Duration,
 ) -> Vec<Zeroizing<String>> {
     let file = KeychainOnlyFile::new(data_dir, keystore);
-    let read = tokio::task::spawn_blocking(move || file.values());
-    let failure = match tokio::time::timeout(wait, read).await {
-        Ok(Ok(Ok(keys))) => return keys,
-        Ok(Ok(Err(error))) => error.to_string(),
-        Ok(Err(error)) => error.to_string(),
+    let failure = match tokio::time::timeout(wait, read_on_own_thread(file, read_lock)).await {
+        Ok(Ok(keys)) => return keys,
+        Ok(Err(error)) => error,
         Err(elapsed) => elapsed.to_string(),
     };
     eprintln!("Direct API keys are not hidden by value in this turn's tool records: {failure}");
     Vec::new()
+}
+
+async fn read_on_own_thread(
+    file: KeychainOnlyFile,
+    read_lock: Arc<tokio::sync::Mutex<()>>,
+) -> Result<Vec<Zeroizing<String>>, String> {
+    let reading = read_lock.lock_owned().await;
+    let (sent, received) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("direct-api-keys".to_string())
+        .spawn(move || {
+            let keys = file.values().map_err(|error| error.to_string());
+            drop(reading);
+            let _ = sent.send(keys);
+        })
+        .map_err(|error| error.to_string())?;
+    received.await.map_err(|error| error.to_string())?
 }
 
 fn without_line_breaks(text: &str) -> (Cow<'_, str>, Vec<usize>) {
@@ -424,7 +455,21 @@ mod tests {
         assert_eq!(keystore.0.load(Ordering::SeqCst), 0);
     }
 
-    struct SilentKeyStore(Mutex<mpsc::Receiver<()>>);
+    struct SilentKeyStore {
+        prompt: Mutex<mpsc::Receiver<()>>,
+        asked: AtomicUsize,
+    }
+
+    impl SilentKeyStore {
+        fn unanswered() -> (mpsc::Sender<()>, Arc<Self>) {
+            let (answer, prompt) = mpsc::channel();
+            let keystore = Self {
+                prompt: Mutex::new(prompt),
+                asked: AtomicUsize::new(0),
+            };
+            (answer, Arc::new(keystore))
+        }
+    }
 
     impl MasterKeyStore for SilentKeyStore {
         fn load_master_key(
@@ -432,7 +477,8 @@ mod tests {
             _: &str,
             _: &str,
         ) -> Result<Option<VaultMasterKey>, KeyStoreError> {
-            let _ = self.0.lock().map(|prompt| prompt.recv());
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let _ = self.prompt.lock().map(|prompt| prompt.recv());
             Ok(None)
         }
 
@@ -459,12 +505,55 @@ mod tests {
         let state = Batch3State::default();
         let dir = data_dir();
         register_direct_api_key(&state, &dir, "violetharborlanternbreeze");
-        let (answer, prompt) = mpsc::channel();
-        let keystore = Arc::new(SilentKeyStore(Mutex::new(prompt)));
-        let keys = direct_api_keys(&dir, keystore, Duration::from_millis(50)).await;
+        let (answer, keystore) = SilentKeyStore::unanswered();
+        let wait = Duration::from_millis(50);
+        let keys = direct_api_keys(&dir, keystore, Arc::default(), wait).await;
         drop(answer);
         std::fs::remove_dir_all(&dir).expect("remove temp dir");
         assert!(keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_keychain_read_is_not_started_again() {
+        let state = Batch3State::default();
+        let dir = data_dir();
+        register_direct_api_key(&state, &dir, "violetharborlanternbreeze");
+        let (answer, keystore) = SilentKeyStore::unanswered();
+        let read_lock: Arc<tokio::sync::Mutex<()>> = Arc::default();
+        for _ in 0..3 {
+            let wait = Duration::from_millis(50);
+            let lock = Arc::clone(&read_lock);
+            let keys = direct_api_keys(&dir, keystore.clone(), lock, wait).await;
+            assert!(keys.is_empty());
+        }
+        assert_eq!(keystore.asked.load(Ordering::SeqCst), 1);
+        drop(answer);
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
+    }
+
+    #[test]
+    fn a_keychain_that_never_answers_does_not_hold_the_shutdown() {
+        let state = Batch3State::default();
+        let dir = data_dir();
+        register_direct_api_key(&state, &dir, "violetharborlanternbreeze");
+        let (answer, keystore) = SilentKeyStore::unanswered();
+        let (stopped, shutdown) = mpsc::channel();
+        let read_dir = dir.clone();
+        let server = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("build runtime");
+            let wait = Duration::from_millis(50);
+            runtime.block_on(direct_api_keys(&read_dir, keystore, Arc::default(), wait));
+            drop(runtime);
+            let _ = stopped.send(());
+        });
+        let shutdown = shutdown.recv_timeout(Duration::from_secs(10));
+        drop(answer);
+        server.join().expect("join runtime thread");
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
+        assert!(shutdown.is_ok());
     }
 
     #[tokio::test]
