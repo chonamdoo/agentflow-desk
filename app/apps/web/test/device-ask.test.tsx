@@ -352,6 +352,31 @@ describe("asking a phone once", () => {
     view.unmount();
     expect(signals[1]?.aborted).toBe(true);
   });
+
+  it("sends neither phone request after the feature closes and still lets it be turned on", async () => {
+    let open = true;
+    const discoverDeviceQueries = vi.fn(async () => discovery());
+    const askDevice = vi.fn();
+    const setDeviceQueryPermission = vi.fn(async () => ({
+      allowed: true,
+      deviceId: "phone-1",
+      queryKind: "calendar_busy",
+      permissionVersion: 1,
+    }));
+    const methods = { discoverDeviceQueries, askDevice, setDeviceQueryPermission };
+    const view = show(network(), methods, () => (open ? OPEN : CLOSED));
+    const calendar = await row("calendar_busy");
+    await waitFor(() => expect(button(calendar, "Ask")).not.toBeNull());
+    open = false;
+    await view.queryClient.invalidateQueries({ queryKey: ["snapshot"] });
+    await waitFor(() => expect(button(calendar, "Ask")).toBeNull());
+    const calls = discoverDeviceQueries.mock.calls.length;
+    await view.queryClient.invalidateQueries({ queryKey: ["personal-connections"] });
+    expect(discoverDeviceQueries.mock.calls.length).toBe(calls);
+    expect(askDevice).not.toHaveBeenCalled();
+    fireEvent.click(button(calendar, "Turn on") as HTMLElement);
+    await waitFor(() => expect(setDeviceQueryPermission).toHaveBeenCalledTimes(1));
+  });
 });
 
 describe("the calendar question", () => {

@@ -4347,6 +4347,40 @@ pub async fn run_worktree_cleanup_tick_with_github(
     removed
 }
 
+struct WorktreeCleanupTimer {
+    last_started_ms: i64,
+    running: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl WorktreeCleanupTimer {
+    fn new(now_ms: i64) -> Self {
+        Self {
+            last_started_ms: now_ms,
+            running: None,
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+    }
+
+    fn start_if_due(
+        &mut self,
+        now_ms: i64,
+        cleanup: impl Future<Output = ()> + Send + 'static,
+    ) -> bool {
+        let is_due = now_ms.saturating_sub(self.last_started_ms) >= WORKTREE_CLEANUP_INTERVAL_MS;
+        if !is_due || self.is_running() {
+            return false;
+        }
+        self.last_started_ms = now_ms;
+        self.running = Some(tokio::spawn(cleanup));
+        true
+    }
+}
+
 pub fn spawn_routine_scheduler(
     db: Arc<DeskDb>,
     state: Arc<Batch3State>,
@@ -4364,8 +4398,7 @@ pub fn spawn_routine_scheduler(
     };
     tokio::spawn(async move {
         let mut sched_state = RoutineSchedulerState::new(now_millis());
-        let mut last_worktree_cleanup_ms = now_millis();
-        let mut worktree_cleanup: Option<tokio::task::JoinHandle<()>> = None;
+        let mut worktree_cleanup = WorktreeCleanupTimer::new(now_millis());
         let mut ticker = tokio::time::interval(Duration::from_secs(SCHEDULER_TICK_SECS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
@@ -4378,19 +4411,14 @@ pub fn spawn_routine_scheduler(
                     }
                     let tick_now = now_millis();
                     run_routine_scheduler_tick(&runtime, &power_gate, &mut sched_state, tick_now, &shutdown_rx).await;
-                    if tick_now.saturating_sub(last_worktree_cleanup_ms) >= WORKTREE_CLEANUP_INTERVAL_MS
-                        && worktree_cleanup.as_ref().is_none_or(|running| running.is_finished())
-                    {
-                        last_worktree_cleanup_ms = tick_now;
-                        let db = Arc::clone(&runtime.db);
-                        let realtime = Arc::clone(&runtime.realtime);
-                        let data_dir = runtime.data_dir.clone();
-                        let lsp_manager = runtime.state.lsp_manager();
-                        worktree_cleanup = Some(tokio::spawn(async move {
-                            let _ = run_worktree_cleanup_tick(&db, &data_dir, tick_now, lsp_manager, Some(Arc::clone(&realtime))).await;
-                            sync_db_events_and_notify(&db, &realtime).await;
-                        }));
-                    }
+                    let db = Arc::clone(&runtime.db);
+                    let realtime = Arc::clone(&runtime.realtime);
+                    let data_dir = runtime.data_dir.clone();
+                    let lsp_manager = runtime.state.lsp_manager();
+                    worktree_cleanup.start_if_due(tick_now, async move {
+                        let _ = run_worktree_cleanup_tick(&db, &data_dir, tick_now, lsp_manager, Some(Arc::clone(&realtime))).await;
+                        sync_db_events_and_notify(&db, &realtime).await;
+                    });
                 }
                 ev_res = event_rx.recv(), if events_open => {
                     if *shutdown_rx.borrow() {
@@ -4441,10 +4469,38 @@ mod tests {
 
     use super::{
         ActiveRoutineRunGuard, Batch3State, Batch4State, BotChatRuntime, ParsedCron,
-        ScheduleCalendarQuery, build_schedule_calendar, dispatch_bot_routine_run,
-        expand_routine_occurrences, format_schedule_summary, parse_natural_language_schedule,
-        resolve_timezone_offset, select_due_slots,
+        ScheduleCalendarQuery, WORKTREE_CLEANUP_INTERVAL_MS, WorktreeCleanupTimer,
+        build_schedule_calendar, dispatch_bot_routine_run, expand_routine_occurrences,
+        format_schedule_summary, parse_natural_language_schedule, resolve_timezone_offset,
+        select_due_slots,
     };
+
+    #[tokio::test]
+    async fn worktree_retirement_sweep_waits_for_the_running_one_and_starts_after_it() {
+        let hour = WORKTREE_CLEANUP_INTERVAL_MS;
+        let finish = Arc::new(tokio::sync::Semaphore::new(0));
+        let cleanup = || {
+            let finish = Arc::clone(&finish);
+            async move {
+                let _ = finish.acquire().await;
+            }
+        };
+        let mut timer = WorktreeCleanupTimer::new(0);
+        assert!(!timer.start_if_due(hour - 1, cleanup()));
+        assert!(timer.start_if_due(hour, cleanup()));
+        assert!(!timer.start_if_due(2 * hour, cleanup()));
+
+        finish.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while timer.is_running() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cleanup finished");
+        assert!(timer.start_if_due(2 * hour + 1, cleanup()));
+        assert!(!timer.start_if_due(3 * hour, cleanup()));
+    }
 
     fn ts_ms(iso: &str) -> i64 {
         DateTime::parse_from_rfc3339(iso)
