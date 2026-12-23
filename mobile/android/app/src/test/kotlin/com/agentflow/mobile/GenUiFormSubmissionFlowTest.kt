@@ -291,7 +291,7 @@ class GenUiFormSubmissionFlowTest {
         val expiredBlock = formBlock("blk-401")
         vm.submitForm("bot-c13a", expiredBlock, mapOf("target" to "prod"))
         runCurrent()
-        assertEquals(FormSubmitState.Failed("연결이 만료됐습니다. 기기를 다시 연결하세요."), vm.formStates.value[expiredBlock.id])
+        assertEquals(FormSubmitState.Failed("연결이 만료됐어요. 다시 연결해 주세요."), vm.formStates.value[expiredBlock.id])
     }
 
     @Test

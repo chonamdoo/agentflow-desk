@@ -1,5 +1,6 @@
 package com.agentflow.mobile.viewmodel
 
+import com.agentflow.mobile.core.model.ConnectionExpiredNotice
 import com.agentflow.mobile.domain.repository.RecentProjectMaterial
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
@@ -660,7 +661,7 @@ class BotLiveViewModel @Inject constructor(
                             }
                         }
                         is UnauthorizedSessionException -> {
-                            val message = "연결이 만료됐습니다. 기기를 다시 연결하세요."
+                            val message = ConnectionExpiredNotice.MESSAGE_KO
                             updateFormState(botId, block.id, FormSubmitState.Failed(message))
                             if (generation == botGeneration && activeFormBotId == botId) {
                                 effectChannel.trySend(message)
@@ -3357,7 +3358,7 @@ class IncidentsViewModel @Inject constructor(
     }
 
     private fun incidentFailureMessage(error: Throwable): String = when (error) {
-        is UnauthorizedSessionException -> "연결이 만료됐습니다. 기기를 다시 연결하세요."
+        is UnauthorizedSessionException -> ConnectionExpiredNotice.MESSAGE_KO
         is SecurityException -> "이 기기에는 장애 초안 조회 권한이 없습니다."
         is HostNotConnectedException, is IOException -> "호스트 연결을 확인한 뒤 다시 시도하세요."
         is IllegalArgumentException, is SerializationException -> "서버에서 받은 초안 형식을 확인할 수 없습니다."

@@ -113,7 +113,7 @@ fun formatSubagentStopErrorKo(
     fallback: String? = null,
 ): String = when (kind) {
     SubagentStopErrorKind.UNAUTHORIZED ->
-        "기기 인증이 만료되었습니다. 기기를 다시 연결해 주세요."
+        ConnectionExpiredNotice.MESSAGE_KO
     SubagentStopErrorKind.FORBIDDEN ->
         "보기만 권한 또는 읽기 전용 대화에서는 하위 에이전트를 중지할 수 없습니다."
     SubagentStopErrorKind.NOT_FOUND ->
