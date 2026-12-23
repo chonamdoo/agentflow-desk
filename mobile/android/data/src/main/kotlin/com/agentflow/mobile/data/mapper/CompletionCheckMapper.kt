@@ -3,6 +3,7 @@ package com.agentflow.mobile.data.mapper
 import com.agentflow.mobile.core.model.AutomaticReturn
 import com.agentflow.mobile.core.model.CompletionCheck
 import com.agentflow.mobile.core.model.CompletionCheckFailure
+import com.agentflow.mobile.core.model.CompletionCheckUsage
 import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
 import com.agentflow.mobile.core.network.dto.SessionItemDto
 import com.agentflow.mobile.core.network.dto.SessionTurnDto
@@ -14,7 +15,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 
 object CompletionCheckMapper {
     const val CAPABILITY = "sessions.completion_checks"
@@ -84,6 +87,25 @@ object CompletionCheckMapper {
             if (id !in returns) returns[id] = AutomaticReturn(id, place?.plus(1), lastMessageId)
         }
         return returns.values.toImmutableList()
+    }
+
+    fun usage(element: JsonElement?): CompletionCheckUsage? {
+        val obj = element as? JsonObject ?: return null
+        val turns = (obj["turns"] as? JsonPrimitive)?.intOrNull ?: return null
+        val unknownTurns = when (obj["usageStatus"].text()) {
+            "observed" -> 0
+            "partial" -> (obj["unknownTurns"] as? JsonPrimitive)?.intOrNull?.takeIf { it in 1 until turns }
+            else -> null
+        } ?: return CompletionCheckUsage(turns)
+        val totals = obj["totals"] as? JsonObject
+        val isPriced = ((totals?.get("unpricedTurns") as? JsonPrimitive)?.intOrNull ?: 0) == 0
+        return CompletionCheckUsage(
+            turns = turns,
+            unknownTurns = unknownTurns,
+            totalTokens = (totals?.get("totalTokens") as? JsonPrimitive)?.longOrNull?.takeIf { it >= 0 },
+            costUsd = (totals?.get("costUsd") as? JsonPrimitive)?.doubleOrNull
+                ?.takeIf { isPriced && it.isFinite() && it >= 0.0 },
+        )
     }
 
     private fun checkObject(entry: SessionItemDto): JsonObject? =

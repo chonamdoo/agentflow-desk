@@ -673,7 +673,12 @@ fun AgentFlowAppShell(
                     readLimits = usageViewModel::subscriptionLimits,
                 ),
                 com.agentflow.mobile.ui.components.LocalComposerUsage provides activeHost?.let { host ->
-                    com.agentflow.mobile.ui.components.ComposerUsageSource(host.id, host.baseUrl, host.pairedAtEpochMs) { id ->
+                    com.agentflow.mobile.ui.components.ComposerUsageSource(
+                        host.id,
+                        host.baseUrl,
+                        host.pairedAtEpochMs,
+                        readChecks = { id -> usageViewModel.completionCheckUsage(host, id) },
+                    ) { id ->
                         usageViewModel.sessionUsage(host, id)
                     }
                 },

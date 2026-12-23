@@ -30,6 +30,7 @@ import com.agentflow.mobile.core.model.SubagentStopResult
 import com.agentflow.mobile.core.model.formatSubagentStopErrorKo
 import com.agentflow.mobile.core.model.UnifiedPatchParser
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
+import com.agentflow.mobile.core.model.CompletionCheckUsage
 import com.agentflow.mobile.core.model.ComposerUsage
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.VisualEvidence
@@ -43,8 +44,10 @@ import com.agentflow.mobile.core.network.dto.HomeProjectRequestResponseDto
 import com.agentflow.mobile.core.network.dto.SendMessageInputDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
+import com.agentflow.mobile.core.network.dto.SessionUsageDto
 import com.agentflow.mobile.core.network.dto.StopSubagentRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.data.mapper.CompletionCheckMapper
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.repository.EvidenceRepository
 import com.agentflow.mobile.domain.repository.HomeInstructionReceipt
@@ -124,7 +127,10 @@ class UsageRepositoryImpl @Inject constructor(
 
     override fun subscriptionLimits(host: HostProfile) = limits.observe(host)
 
-    override suspend fun sessionUsage(host: HostProfile, id: String): Result<ComposerUsage> = runSuspendCatching {
+    override suspend fun completionCheckUsage(host: HostProfile, id: String): Result<CompletionCheckUsage?> =
+        runSuspendCatching { CompletionCheckMapper.usage(readSessionUsage(host, id)?.completionChecks) }
+
+    private suspend fun readSessionUsage(host: HostProfile, id: String): SessionUsageDto? {
         val endpoint = registry.snapshot() ?: throw HostNotConnectedException()
         fun matchesActiveHost(): Boolean {
             val active = hostRepository.activeProfile.value ?: return false
@@ -138,8 +144,12 @@ class UsageRepositoryImpl @Inject constructor(
         val response = api.getSessionUsage(id, endpoint.binding)
         check(matchesActiveHost()) { "연결된 서버가 바뀌었어요." }
         if (response.code() == 401 || endpoint.isRevoked) throw UnauthorizedSessionException()
-        val summary = response.body()?.takeIf { it.sessionId == id }?.contextUsage
-        check(response.isSuccessful && summary != null) { "컨텍스트를 불러올 수 없습니다." }
+        return response.takeIf { it.isSuccessful }?.body()?.takeIf { it.sessionId == id }
+    }
+
+    override suspend fun sessionUsage(host: HostProfile, id: String): Result<ComposerUsage> = runSuspendCatching {
+        val summary = readSessionUsage(host, id)?.contextUsage
+        check(summary != null) { "컨텍스트를 불러올 수 없습니다." }
         val valid = when (summary.usageStatus) {
             "observed" -> (summary.usedTokens ?: -1L) >= 0 && (summary.remainingTokens ?: 0L) >= 0 &&
                 summary.usedPercent?.let { it.isFinite() && it >= 0.0 } != false
@@ -763,7 +773,7 @@ private suspend fun fetchSessionDetailWithSnapshot(
                 ?: "대화를 불러오지 못했습니다 (HTTP ${response.code()})",
         )
     }
-    val detail = DeskMappers.mapSessionDetail(body, sessionId).withCompletionCheckUsage(hostRepository, api, sessionId)
+    val detail = DeskMappers.mapSessionDetail(body, sessionId)
     val afRun = detail.session.afRun?.takeIf { it.isNotBlank() }
         ?: return detail.copy(hasResolvedCardState = detail.session.linkedCardState != null)
     val snapResponse = try {

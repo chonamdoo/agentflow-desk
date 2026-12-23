@@ -129,11 +129,12 @@ private fun usageRow(check: CompletionCheck): CompletionCheckRow {
     if (check.returnedCount == 0) return CompletionCheckRow(title, null, "없음")
     val usage = check.usage ?: return CompletionCheckRow(title, "이 대화의 합계만 알 수 있어요.", UNKNOWN)
     val tokens = usage.totalTokens ?: return CompletionCheckRow(title, "아직 받지 못한 기록이 있어요.", UNKNOWN)
-    return CompletionCheckRow(title, null, String.format(Locale.US, "토큰 %,d · %s", tokens, costText(usage.costUsd)))
+    val note = usage.unknownTurns.takeIf { it > 0 }?.let { "${it}개 턴은 모름" }
+    val amount = listOfNotNull(String.format(Locale.US, "토큰 %,d", tokens), usage.costUsd?.let(::costText))
+    return CompletionCheckRow(title, note, amount.joinToString(" · "))
 }
 
-private fun costText(costUsd: Double?): String = when {
-    costUsd == null -> "금액 모름"
+private fun costText(costUsd: Double): String = when {
     costUsd > 0.0 && costUsd < 0.01 -> "$0.01 미만"
     else -> "약 ${UiFormat.usd(costUsd)}"
 }

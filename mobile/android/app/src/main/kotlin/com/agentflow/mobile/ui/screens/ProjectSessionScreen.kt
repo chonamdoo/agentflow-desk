@@ -86,6 +86,7 @@ import com.agentflow.mobile.viewmodel.ProjectSessionSubagentActions
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.SessionParityUiState
 import com.agentflow.mobile.viewmodel.SessionWorkItemsActions
+import kotlinx.collections.immutable.persistentListOf
 
 internal enum class ProjectSessionComposerLockReason {
     ESTOP,
@@ -169,10 +170,14 @@ fun ProjectSessionScreen(
     val session = state.session
     val isInaccessible = state.errorMessage != null &&
         isInaccessibleSessionError(state.errorHttpStatus, state.errorCode)
-    val transcript = remember(state.messages, state.completionChecks, state.automaticReturns, showsCompletionChecks) {
+    val completionChecks = completionChecksWithUsage(
+        state.sessionId,
+        if (showsCompletionChecks) state.completionChecks else persistentListOf(),
+    )
+    val transcript = remember(state.messages, completionChecks, state.automaticReturns, showsCompletionChecks) {
         sessionTranscriptRows(
             state.messages,
-            if (showsCompletionChecks) state.completionChecks else emptyList(),
+            completionChecks,
             if (showsCompletionChecks) state.automaticReturns else emptyList(),
         )
     }

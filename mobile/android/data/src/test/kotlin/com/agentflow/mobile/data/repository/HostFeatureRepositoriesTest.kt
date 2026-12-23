@@ -2,6 +2,7 @@ package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.CompletionCheckUsage
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.TailscaleTransportKind
@@ -108,6 +109,46 @@ class HostFeatureRepositoriesTest {
                 assertNull(unknown.model)
                 assertNull(unknown.compactionOwner)
             }
+        }
+    }
+
+    @Test
+    fun automaticTurnUsageKeepsUnknownApartFromZero() = runTest {
+        MockWebServer().use { server ->
+            val hosts = FakeHostRepository()
+            val host = requireNotNull(hosts.activeProfile.value).copy(baseUrl = server.url("/").toString().trimEnd('/'))
+            hosts.activeProfile.value = host
+            val registry = ActiveHostRegistry().apply { update(host.baseUrl, "test-token", host.id, host.pairedAtEpochMs) }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            val repo = UsageRepositoryImpl(hosts, api, registry)
+            suspend fun read(field: String, session: String = "s-1"): Result<CompletionCheckUsage?> {
+                val whole = """{"turns":9,"totalTokens":99999,"costUsd":9.9,"unpricedTurns":0}"""
+                server.enqueue(MockResponse().setBody("""{"sessionId":"$session","totals":$whole,"turns":[]$field}"""))
+                return repo.completionCheckUsage(host, "s-1")
+            }
+            fun field(turns: String, unknown: Int, status: String, totals: String) =
+                ""","completionChecks":{"turns":$turns,"unknownTurns":$unknown,"usageStatus":"$status","totals":$totals}"""
+            val priced = """{"turns":2,"totalTokens":18400,"inputTokens":18000,"costUsd":0.31,"unpricedTurns":0}"""
+            val unpriced = """{"turns":2,"totalTokens":18400,"costUsd":0,"unpricedTurns":1}"""
+
+            assertEquals(CompletionCheckUsage(2, 0, 18_400, 0.31), read(field("2", 0, "observed", priced)).getOrThrow())
+            assertEquals(CompletionCheckUsage(2, 0, 18_400), read(field("2", 0, "observed", unpriced)).getOrThrow())
+            assertEquals(CompletionCheckUsage(3, 1, 18_400, 0.31), read(field("3", 1, "partial", priced)).getOrThrow())
+            assertEquals(CompletionCheckUsage(2), read(field("2", 0, "partial", priced)).getOrThrow())
+            assertEquals(CompletionCheckUsage(2), read(field("2", 2, "unknown", "null")).getOrThrow())
+            assertEquals(CompletionCheckUsage(2), read(field("2", 0, "a_new_status", priced)).getOrThrow())
+            for (missing in listOf("", ""","completionChecks":null""", ""","completionChecks":[]""", field("null", 0, "observed", priced))) {
+                assertNull(missing, read(missing).getOrThrow())
+            }
+            assertNull(read(field("2", 0, "observed", priced), session = "s-2").getOrThrow())
+            assertEquals("/api/usage/sessions/s-1", server.takeRequest().path)
+
+            server.enqueue(MockResponse().setResponseCode(500))
+            assertNull(repo.completionCheckUsage(host, "s-1").getOrThrow())
+            val other = host.copy(id = "other-desk")
+            hosts.activeProfile.value = other
+            assertTrue(repo.completionCheckUsage(host, "s-1").isFailure)
         }
     }
 
