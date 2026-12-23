@@ -29,6 +29,7 @@ import { StatusDot } from "@/components/common/status-dot";
 import { RoleBadge } from "@/components/orchestration/role-badge";
 import { useStartFresh } from "@/components/orchestration/start-fresh";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
+import { ProjectTitleMenu } from "@/components/shell/project-title-menu";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -48,6 +49,7 @@ import { EXPORT_HINT, useSessionActions } from "@/lib/session-actions";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
+import { useViewport } from "@/lib/viewport";
 import { countStatus } from "@/lib/work-tasks";
 import { useLayoutStore } from "@/stores/layout";
 import { EverydayPromoteMenu } from "./promote-everyday";
@@ -116,9 +118,18 @@ function ForkedFromChip({ origin, className }: { origin: ForkOrigin; className?:
  * permission level live under the message box (the composer), not here, so they aren't shown
  * twice.
  */
-export function ThreadHeader({ session, running }: { session: Session; running: boolean }) {
+export function ThreadHeader({
+  session,
+  running,
+  hideProjectMenu,
+}: {
+  session: Session;
+  running: boolean;
+  hideProjectMenu?: boolean;
+}) {
   const project = useProject(session.projectId);
   const layout = useLayoutStore();
+  const viewport = useViewport();
   const { t } = useI18n();
   const { work, open: panelOpen } = useRightPanelView(session);
   const needsYou = work.board && !panelOpen ? countStatus(work.board.tasks, "needs_review") : 0;
@@ -128,6 +139,8 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
   const fresh = useStartFresh(session, running);
 
   const everyday = isEverydaySession(session);
+  const projectMenu =
+    viewport.phone && !hideProjectMenu && session.role !== "orchestrator" ? project : undefined;
   const title =
     session.role === "orchestrator"
       ? t("role.orchestrator")
@@ -144,17 +157,23 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
         <RoleBadge role={session.role} short />
       )}
       <div className="flex min-w-0 shrink items-baseline gap-2 overflow-hidden sm:min-w-[10rem]">
-        {project && session.role !== "orchestrator" && (
-          <Link
-            to="/projects/$projectId"
-            params={{ projectId: project.id }}
-            className="hidden shrink-0 items-center gap-1 text-[length:var(--t-ui)] text-muted-foreground hover:text-foreground pointer-coarse:min-h-[var(--sz-control-lg)] pointer-coarse:min-w-[var(--sz-control-lg)] @[48rem]:inline-flex"
-          >
-            {project.name}
-            <span className="text-muted-foreground/50">/</span>
-          </Link>
+        {projectMenu && (
+          <ProjectTitleMenu
+            project={projectMenu}
+            className={cn(
+              "text-[length:var(--t-ui)]",
+              session.role !== "pm" && "max-w-[45%] shrink-0",
+            )}
+          />
         )}
-        <h1 className="min-w-0 truncate text-[14px] font-medium">{title}</h1>
+        <h1
+          className={cn(
+            "min-w-0 truncate text-[length:var(--t-body)] font-medium",
+            projectMenu && session.role === "pm" && "sr-only",
+          )}
+        >
+          {title}
+        </h1>
         <span
           className={cn(
             "shrink-0 text-2xs",

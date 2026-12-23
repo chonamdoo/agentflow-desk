@@ -54,6 +54,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import type { GithubState } from "@/lib/api/feature-apis";
+import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
 import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import {
@@ -504,6 +505,7 @@ function IssueStartDialog({
   );
   const [providerId, setProviderId] = useState<string>(defaultResolved.provider?.id ?? "");
   const [autonomy, setAutonomy] = useState<AutonomyLevel>(defaultResolved.autonomy);
+  const capNote = useCapNote(useOwnerCap());
   const [serverConflict, setServerConflict] = useState<{
     record: ConflictRecord;
     request: StartSessionRequestInit;
@@ -708,6 +710,7 @@ function IssueStartDialog({
               {availableLevels.map((lvl) => (
                 <option key={lvl} value={lvl}>
                   {t(`composer.level.${lvl}`)}
+                  {capNote(lvl) ? ` · ${capNote(lvl)}` : ""}
                 </option>
               ))}
             </select>
