@@ -10,6 +10,7 @@ workspace = true
 
 [features]
 test-support = ["af-test-support-guard/enabled-by-af-desk-server"]
+synthetic-provider = ["af-desk-db/synthetic-provider", "af-protocol/synthetic-provider"]
 skills-sync = ["dep:af-skills-sync"]
 
 [dependencies]
@@ -68,6 +69,10 @@ required-features = ["skills-sync"]
 name = "all"
 path = "tests/suite/all.rs"
 test = false
+
+[[test]]
+name = "fourth_provider_e2e"
+required-features = ["synthetic-provider"]
 
 [[bin]]
 name = "fake_af_skill_mcp"
