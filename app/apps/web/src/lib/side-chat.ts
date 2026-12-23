@@ -104,12 +104,14 @@ export function useSideChatEntry(session: Session): SideChatEntry {
     mutationFn: async (turnId: string | undefined) => {
       if (isClientDisconnected()) throw createOfflineApiError(lang);
       const epoch = getComposerDraftAuthEpoch();
+      const askedFrom = window.location.pathname;
       const unused = siblings.find(
         (other) => (other.forkedFrom?.turnId ?? undefined) === turnId && isUnused(other.id),
       );
       const sessionId =
         unused?.id ?? (await client.startSideChat(session.id, turnId ? { turnId } : {})).sessionId;
       if (epoch !== getComposerDraftAuthEpoch()) return;
+      if (window.location.pathname !== askedFrom) return;
       if (isShowing(session.id)(useLayoutStore.getState())) openSideChat(session.id, sessionId);
     },
     onError: (error) =>

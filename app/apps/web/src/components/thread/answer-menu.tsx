@@ -100,6 +100,11 @@ function AnswerMenuItems({
   const composerOnScreen = useTranscriptsStore((s) =>
     Boolean(turnId && s.byId[session.id]?.turns[turnId]),
   );
+  const quoteBlock = composerOnScreen
+    ? shown.trim()
+      ? null
+      : t("answer.quoteEmpty")
+    : t("answer.quoteNeedsLatest");
   const quote = () => {
     const composer = useComposerStore.getState();
     composer.setText(session.id, quoteAnswer(shown, getDraft(composer, session.id).text));
@@ -110,15 +115,13 @@ function AnswerMenuItems({
       {writable && (
         <>
           <DropdownMenuLabel>{t("answer.continue")}</DropdownMenuLabel>
-          <DropdownMenuItem disabled={!composerOnScreen} onSelect={quote}>
+          <DropdownMenuItem disabled={quoteBlock !== null} onSelect={quote}>
             <TextQuote aria-hidden="true" />
             <span className="flex min-w-0 flex-col">
               {t("answer.quote")}
-              {composerOnScreen ? null : (
-                <span className="text-2xs text-muted-foreground">
-                  {t("answer.quoteNeedsLatest")}
-                </span>
-              )}
+              {quoteBlock ? (
+                <span className="text-2xs text-muted-foreground">{quoteBlock}</span>
+              ) : null}
             </span>
           </DropdownMenuItem>
           {sideChat.available && (

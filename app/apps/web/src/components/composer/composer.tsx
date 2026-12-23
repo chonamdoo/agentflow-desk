@@ -734,7 +734,11 @@ export function SessionComposer({
           !compact && session.role !== "orchestrator" && session.role !== "pm" ? session : undefined
         }
         toolItems={
-          !compact && allowSideChat !== false && sideChatEntry.available ? (
+          !compact &&
+          session.role !== "orchestrator" &&
+          session.role !== "pm" &&
+          allowSideChat !== false &&
+          sideChatEntry.available ? (
             <>
               <SideChatMenuItem entry={sideChatEntry} label="sideChat.ask" />
               <PastSideChats parentId={session.id} />
