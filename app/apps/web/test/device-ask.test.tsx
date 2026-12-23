@@ -435,9 +435,18 @@ describe("putting an answer into the bot chat", () => {
     expect(insertDeviceAnswer).toHaveBeenCalledTimes(1);
   });
 
-  it("clears an answer the server no longer accepts", async () => {
+  it.each([
+    ["the permission changed", new ApiRequestError(409, "permission_changed", "changed")],
+    [
+      "every phone permission is off",
+      new ApiRequestError(503, "capability_unavailable", "off", {
+        capability: "personal_assist.device_query",
+        capabilityReason: "disabled",
+      }),
+    ],
+  ])("clears an answer the server no longer accepts because %s", async (_why, refusal) => {
     const insertDeviceAnswer = async () => {
-      throw new ApiRequestError(409, "permission_changed", "changed");
+      throw refusal;
     };
     show(network(), {
       askDevice: async (i: Record<string, unknown>) => answered(i),
@@ -471,7 +480,7 @@ describe("putting an answer into the bot chat", () => {
   it("tells to pick another bot when this bot cannot take the answer", async () => {
     const insertDeviceAnswer = async () => {
       throw new ApiRequestError(503, "capability_unavailable", "stopped", {
-        capability: "personal_assist.device_query",
+        capability: "providers.direct_api",
         capabilityReason: "disabled",
       });
     };

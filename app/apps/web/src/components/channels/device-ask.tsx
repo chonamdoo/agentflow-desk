@@ -69,15 +69,21 @@ const INSERT_BLOCKED_CODES = new Set(["capability_unavailable", "provider_disabl
 
 const errorCode = (error: unknown) => (error instanceof ApiRequestError ? error.code : "");
 
+const askingRefused = (error: unknown) =>
+  errorCode(error) === "capability_unavailable" &&
+  (error as ApiRequestError).capability === CAPABILITY;
+
+const memoryUnknown = (error: unknown) =>
+  askingRefused(error) && (error as ApiRequestError).capabilityReason === "missing_dependency";
+
+const insertLost = (error: unknown) =>
+  INSERT_LOST_CODES.has(errorCode(error)) || (askingRefused(error) && !memoryUnknown(error));
+
 function insertFailure(error: unknown): MessageKey {
-  if (!INSERT_BLOCKED_CODES.has(errorCode(error))) return "channels.deviceAsk.insertFailed";
-  const memoryUnknown =
-    error instanceof ApiRequestError &&
-    error.capability === "personal_assist.device_query" &&
-    error.capabilityReason === "missing_dependency";
-  return memoryUnknown
-    ? "channels.deviceAsk.insertMemoryUnknown"
-    : "channels.deviceAsk.insertBlocked";
+  if (memoryUnknown(error)) return "channels.deviceAsk.insertMemoryUnknown";
+  return INSERT_BLOCKED_CODES.has(errorCode(error))
+    ? "channels.deviceAsk.insertBlocked"
+    : "channels.deviceAsk.insertFailed";
 }
 
 function askRequest(kind: DeviceQueryKind, target: Target): DeviceQueryRequest {
@@ -495,7 +501,7 @@ function Insert({
         onClick={() =>
           insert.mutate(undefined, {
             onError: (error) => {
-              if (INSERT_LOST_CODES.has(errorCode(error))) onLost();
+              if (insertLost(error)) onLost();
             },
           })
         }

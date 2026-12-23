@@ -115,8 +115,11 @@ test("asks a paired phone once and sends an answer to the bot only when its butt
   });
 
   const asked: string[] = [];
+  const allowed: Record<string, unknown>[] = [];
   page.on("request", (request) => {
     const { pathname } = new URL(request.url());
+    if (pathname === "/api/personal-connections/device-permission")
+      allowed.push(request.postDataJSON());
     if (pathname.startsWith("/api/personal-connections/device/")) asked.push(pathname);
   });
   const empty = await openAsk(page);
@@ -167,8 +170,8 @@ test("asks a paired phone once and sends an answer to the bot only when its butt
   });
   await expect(page.getByTestId("device-ask-answer-contact_selected")).toContainText("김하늘");
 
-  const chat = async () =>
-    JSON.stringify(await api("GET", `/bots/${encodeURIComponent(bot.botId)}/messages?limit=50`));
+  const chat = async (botId = bot.botId) =>
+    JSON.stringify(await api("GET", `/bots/${encodeURIComponent(botId)}/messages?limit=50`));
   expect(await chat()).not.toContain("휴대폰에서 받은");
   await expect(answer).toContainText("AI 회사로 전달되고 대화 기록에 남아요.");
   await answer.getByRole("button", { name: "이 대화에 넣기" }).click();
@@ -187,7 +190,23 @@ test("asks a paired phone once and sends an answer to the bot only when its butt
   expect(await ask.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
   await page.setViewportSize({ width: 1440, height: 900 });
 
-  await contact.getByRole("button", { name: "물어보기" }).click();
+  const late = page.getByTestId("device-ask-answer-contact_selected");
+  await expect(late.getByRole("button", { name: "이 대화에 넣기" })).toBeVisible();
+  expect(allowed).toHaveLength(2);
+  await Promise.all(
+    allowed.map((permission) =>
+      api("PUT", "/personal-connections/device-permission", { ...permission, allow: false }),
+    ),
+  );
+  await late.getByRole("button", { name: "이 대화에 넣기" }).click();
+  await expect(contact).toContainText("이 답은 더 넣을 수 없어서 지웠어요.");
+  await expect(late).toHaveCount(0);
+  expect(await chat()).not.toContain("김하늘");
+  await calendar.getByRole("button", { name: "켜기" }).click({ timeout: 10_000 });
+  await contact.getByRole("button", { name: "켜기" }).click({ timeout: 10_000 });
+  await presence(sessionToken, ["calendar_busy", "contact_selected"]);
+
+  await contact.getByRole("button", { name: "물어보기" }).click({ timeout: 10_000 });
   await pendingOnPhone(sessionToken);
   await contact.getByRole("button", { name: "그만 물어보기" }).click();
   await expect(async () => {
@@ -211,4 +230,23 @@ test("asks a paired phone once and sends an answer to the bot only when its butt
   await expect(contact.getByRole("button", { name: "켜기" })).toBeVisible();
   await expect(page.getByTestId("device-ask-prepare")).toHaveCount(0);
   await expect(ask.getByRole("button", { name: "물어보기" })).toHaveCount(0);
+
+  const { bot: unknown } = await api<{ bot: { botId: string } }>("POST", "/bots", {
+    displayName: "기억 모름",
+    slug: "unknown-memory",
+    role: "engineer",
+    agentHarness: "agy",
+    model: "offline-model",
+    writeMode: "read_only",
+  });
+  await openAsk(page);
+  await page.getByTestId("device-ask-bot").click();
+  await page.getByRole("option", { name: "기억 모름" }).click();
+  await calendar.getByRole("button", { name: "켜기" }).click();
+  await presence(sessionToken, ["calendar_busy", "contact_selected"]);
+  await calendar.getByRole("button", { name: "물어보기" }).click({ timeout: 10_000 });
+  await reply(sessionToken, "accepted", { busy: [{ start: at(10), end: at(11) }] });
+  await answer.getByRole("button", { name: "이 대화에 넣기" }).click();
+  await expect(answer.getByRole("alert")).toContainText("따로 기억하지 않게 막을 수 있는지");
+  expect(await chat(unknown.botId)).not.toContain("휴대폰에서 받은");
 });
