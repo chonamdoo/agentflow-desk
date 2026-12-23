@@ -183,36 +183,34 @@ describe("shortcuts", () => {
 describe("formatting", () => {
   const now = Date.parse("2026-11-07T12:00:00.000Z");
   it("formats ages, durations and upcoming times", () => {
-    expect(ageShort("2026-11-07T11:57:00.000Z", now)).toBe("3m");
-    expect(duration(96_000)).toBe("1m 36s");
-    expect(duration(4200)).toBe("4.2s");
-    expect(until("2026-11-07T12:38:00.000Z", now)).toBe("in 38 min");
+    expect(ageShort("2026-11-07T11:57:00.000Z", "en", now)).toBe("3m");
+    expect(duration(96_000, "en")).toBe("1m 36s");
+    expect(duration(4200, "en")).toBe("4.2s");
+    expect(until("2026-11-07T12:38:00.000Z", "en", now)).toBe("in 38 min");
   });
   it("formats a subagent's reported figures, only those present", () => {
-    expect(subagentStatsParts({ totalTokens: 48_213, toolUses: 23, durationMs: 72_000 })).toEqual([
-      "48.2k tokens",
-      "23 tool calls",
-      "1m 12s",
-    ]);
-    expect(subagentStatsParts({ totalTokens: 1_250_000, toolUses: 1 })).toEqual([
+    expect(
+      subagentStatsParts({ totalTokens: 48_213, toolUses: 23, durationMs: 72_000 }, "en"),
+    ).toEqual(["48.2k tokens", "23 tool calls", "1m 12s"]);
+    expect(subagentStatsParts({ totalTokens: 1_250_000, toolUses: 1 }, "en")).toEqual([
       "1.3M tokens",
       "1 tool call",
     ]);
-    expect(subagentStatsParts({ totalTokens: 640, durationMs: 4200 })).toEqual([
+    expect(subagentStatsParts({ totalTokens: 640, durationMs: 4200 }, "en")).toEqual([
       "640 tokens",
       "4.2s",
     ]);
-    expect(subagentStatsParts({ totalTokens: 1 })).toEqual(["1 token"]);
-    expect(subagentStatsParts({})).toEqual([]);
-    expect(subagentStatsParts(undefined)).toEqual([]);
+    expect(subagentStatsParts({ totalTokens: 1 }, "en")).toEqual(["1 token"]);
+    expect(subagentStatsParts({}, "en")).toEqual([]);
+    expect(subagentStatsParts(undefined, "en")).toEqual([]);
   });
   it("gives every reported subagent figure exactly in the tooltip", () => {
-    expect(subagentStatsTitle({ totalTokens: 48_213, toolUses: 23, durationMs: 72_000 })).toBe(
-      "48,213 tokens · 23 tool calls · 1m 12s (72,000 ms)",
-    );
-    expect(subagentStatsTitle({ totalTokens: 1, toolUses: 1 })).toBe("1 token · 1 tool call");
-    expect(subagentStatsTitle({ durationMs: 4210 })).toBe("4.2s (4,210 ms)");
-    expect(subagentStatsTitle(undefined)).toBe("");
+    expect(
+      subagentStatsTitle({ totalTokens: 48_213, toolUses: 23, durationMs: 72_000 }, "en"),
+    ).toBe("48,213 tokens · 23 tool calls · 1m 12s (72,000 ms)");
+    expect(subagentStatsTitle({ totalTokens: 1, toolUses: 1 }, "en")).toBe("1 token · 1 tool call");
+    expect(subagentStatsTitle({ durationMs: 4210 }, "en")).toBe("4.2s (4,210 ms)");
+    expect(subagentStatsTitle(undefined, "en")).toBe("");
   });
   it("describes automation triggers", () => {
     expect(describeTrigger({ type: "cron", expression: "0 9 * * 1" })).toBe(
