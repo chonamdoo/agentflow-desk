@@ -1,6 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="43" height="43" viewBox="0 0 43 43" fill="none">
+  <title>Slack</title>
   <rect width="43" height="43" rx="12" fill="#fff"/>
   <svg x="8.5" y="8.5" width="26" height="26" viewBox="0 0 24 24">
+    <title>Slack</title>
     <g transform="rotate(0 12 12)" fill="#35c5f0"><rect x="1" y="7" width="10" height="4" rx="2"/><circle cx="9" cy="4" r="2"/></g><g transform="rotate(90 12 12)" fill="#2bb881"><rect x="1" y="7" width="10" height="4" rx="2"/><circle cx="9" cy="4" r="2"/></g><g transform="rotate(180 12 12)" fill="#ec2866"><rect x="1" y="7" width="10" height="4" rx="2"/><circle cx="9" cy="4" r="2"/></g><g transform="rotate(270 12 12)" fill="#ecae32"><rect x="1" y="7" width="10" height="4" rx="2"/><circle cx="9" cy="4" r="2"/></g>
   </svg>
   <rect x=".5" y=".5" width="42" height="42" rx="11.5" stroke="#83808c30"/>
