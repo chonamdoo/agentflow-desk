@@ -573,6 +573,10 @@ pub struct SessionRetryChoice {
     pub max_returns: i64,
 }
 
+pub(crate) fn read_session_checks(raw: Option<String>) -> Option<Value> {
+    raw.map(|text| serde_json::from_str(&text).unwrap_or_else(|_| json!({})))
+}
+
 pub fn session_retry_choice(checks: Option<&Value>) -> SessionRetryChoice {
     let Some(checks) = checks.filter(|v| !v.is_null()) else {
         return SessionRetryChoice {
@@ -672,21 +676,32 @@ pub(crate) fn store_session_checks_input_on_conn(
     if !can_session_run_checks(&session) {
         return Ok(session);
     }
-    let inherited = match (&session.checks, &session.forked_from) {
-        (None, Some(origin)) => origin["sessionId"]
-            .as_str()
-            .and_then(|id| get_session_on_conn(conn, id).ok())
-            .filter(|source| source.project_id == session.project_id)
-            .and_then(|source| source.checks),
-        _ => None,
-    };
-    let stored = session.checks.as_ref().or(inherited.as_ref());
-    let Some(next) = apply_session_checks_input(stored, input)?.or_else(|| inherited.clone())
-    else {
+    let Some(next) = apply_session_checks_input(session.checks.as_ref(), input)? else {
         return Ok(session);
     };
     write_session_checks_on_conn(conn, &session.id, &next)?;
     get_session_on_conn(conn, &session.id)
+}
+
+pub(crate) fn start_session_checks_on_conn(
+    conn: &Connection,
+    mut session: SessionRecord,
+    input: &Value,
+) -> Result<SessionRecord, DbError> {
+    let source_checks = session
+        .forked_from
+        .as_ref()
+        .and_then(|origin| origin["sessionId"].as_str())
+        .filter(|_| can_session_run_checks(&session))
+        .and_then(|id| get_session_on_conn(conn, id).ok())
+        .filter(|source| source.project_id == session.project_id)
+        .and_then(|source| source.checks);
+    if let Some(checks) = source_checks {
+        let inherited = session_checks_json(&json!([]), session_retry_choice(Some(&checks)));
+        write_session_checks_on_conn(conn, &session.id, &inherited)?;
+        session.checks = Some(inherited);
+    }
+    store_session_checks_input_on_conn(conn, session, input)
 }
 
 fn show_check_commands_on_conn(
@@ -923,7 +938,7 @@ pub(crate) fn upsert_completion_check_item_on_conn(
     let Some(stored_checks) = stored_checks else {
         return Ok(item_json);
     };
-    let checks: Option<Value> = stored_checks.and_then(|raw| serde_json::from_str(&raw).ok());
+    let checks = read_session_checks(stored_checks);
     let max_returns = session_retry_choice(checks.as_ref()).max_returns;
     item_json["maxReturns"] = json!(max_returns.max(chain.returned_count));
     let item_data = serde_json::to_string(&item_json)?;
@@ -1365,24 +1380,28 @@ impl DeskDb {
         &self,
         project_id: Option<&str>,
         commands: &Value,
-    ) -> Result<(), DbError> {
+    ) -> Result<usize, DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let ids = tx
                     .prepare(
                         "SELECT id FROM sessions \
-                         WHERE (?1 IS NULL OR project_id = ?1) AND archived_at IS NULL \
+                         WHERE (?1 IS NULL OR project_id = ?1) \
                            AND role IN ('agent', 'worker') \
-                           AND (checks IS NOT NULL OR ?2 <> '[]')",
+                           AND (checks IS NOT NULL OR (archived_at IS NULL AND ?2 <> '[]'))",
                     )?
                     .query_map(params![project_id, commands.to_string()], |r| {
                         r.get::<_, String>(0)
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
+                let mut changed = 0;
                 for id in ids {
-                    show_check_commands_on_conn(tx, get_session_on_conn(tx, &id)?, commands)?;
+                    let session = get_session_on_conn(tx, &id)?;
+                    let before = session.checks.clone();
+                    let after = show_check_commands_on_conn(tx, session, commands)?;
+                    changed += usize::from(after.checks != before);
                 }
-                Ok(())
+                Ok(changed)
             })
         })
     }

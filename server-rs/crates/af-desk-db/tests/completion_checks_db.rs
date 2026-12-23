@@ -1627,6 +1627,30 @@ fn a_damaged_choice_returns_no_failure_to_the_agent() {
             "{stored}"
         );
     }
+
+    let root = TempDirGuard::new("damaged");
+    let (_, db) = open_db(root.path());
+    for stored in [r#"{"untilPass":true,"maxRou"#, "", "[]", "7"] {
+        let seed = seed_chain(&db, root.path());
+        set_session_column(&db, &seed.session, "checks", stored);
+        let session = db.get_session(&seed.session).expect("session");
+        assert_eq!(choice_of(&session), (false, 1), "{stored}");
+        assert_eq!(wire_checks(&session), Value::Null, "{stored}");
+        start_check(&db, &seed.chain);
+        assert_eq!(result_item(&db, &seed)["maxReturns"], 1, "{stored}");
+    }
+}
+
+fn result_item(db: &DeskDb, seed: &Seed) -> Value {
+    db.with_conn(|conn| {
+        let raw: String = conn.query_row(
+            "SELECT data FROM items WHERE session_id = ?1 AND id = ?2",
+            [&seed.session, &seed.chain],
+            |row| row.get(0),
+        )?;
+        Ok(serde_json::from_str::<Value>(&raw)?)
+    })
+    .expect("item")
 }
 
 #[test]
@@ -1634,16 +1658,24 @@ fn a_fork_starts_with_the_choice_of_its_source() {
     let root = TempDirGuard::new("fork");
     let (_, db) = open_db(root.path());
     let (_, source, _, _) = seed_session(&db, root.path(), "claude");
+    let (_, stranger, _, _) = seed_session(&db, root.path(), "claude");
+    let origin = json!({ "sessionId": source, "kind": "fork" });
+    let earlier = start_like(&db, &source, &json!({ "forkedFrom": origin })).expect("fork");
     db.update_session(
         &source,
         &json!({ "untilChecksPass": false, "checkRounds": 2 }),
     )
     .expect("patch");
-    let (_, stranger, _, _) = seed_session(&db, root.path(), "claude");
-    let origin = json!({ "sessionId": source, "kind": "fork" });
+    db.show_session_check_commands(&source, &json!([{ "command": "true", "timeoutSec": 30 }]))
+        .expect("show");
+    let (renamed, _) = db
+        .update_session(&earlier.id, &json!({ "title": "renamed" }))
+        .expect("patch");
+    assert_eq!(renamed.checks, None);
 
     let fork = start_like(&db, &source, &json!({ "forkedFrom": origin })).expect("fork");
     assert_eq!(choice_of(&fork), (false, 2));
+    assert_eq!(wire_checks(&fork), Value::Null);
     let switched = start_like(
         &db,
         &source,
@@ -1671,6 +1703,10 @@ fn chats_show_the_check_commands_only_while_they_are_approved() {
     for provider in ["claude", "codex", "agy", UNSEEN_PROVIDER] {
         let chat = start_like(&db, &source, &json!({ "untilChecksPass": false })).expect("start");
         set_session_column(&db, &chat.id, "provider", provider);
+        let (chosen, _) = db
+            .update_session(&chat.id, &json!({ "checkRounds": 2 }))
+            .expect("patch");
+        assert_eq!(choice_of(&chosen), (false, 2), "{provider}");
         let before = updates(&chat.id);
 
         let shown = db
@@ -1678,7 +1714,7 @@ fn chats_show_the_check_commands_only_while_they_are_approved() {
             .expect("show");
         assert_eq!(
             wire_checks(&shown),
-            json!({ "commands": commands, "untilPass": false, "maxRounds": 3 }),
+            json!({ "commands": commands, "untilPass": false, "maxRounds": 2 }),
             "{provider}"
         );
         assert_eq!(updates(&chat.id), before + 1, "{provider}");
@@ -1690,7 +1726,7 @@ fn chats_show_the_check_commands_only_while_they_are_approved() {
             .expect("hide");
         let hidden = db.get_session(&chat.id).expect("session");
         assert_eq!(wire_checks(&hidden), Value::Null, "{provider}");
-        assert_eq!(choice_of(&hidden), (false, 3), "{provider}");
+        assert_eq!(choice_of(&hidden), (false, 2), "{provider}");
         assert_eq!(updates(&chat.id), before + 2, "{provider}");
     }
 
@@ -1712,6 +1748,7 @@ fn chats_show_the_check_commands_only_while_they_are_approved() {
         let session = db.get_session(untouched).expect("session");
         assert_eq!(session.checks, None);
     }
+    db.set_session_archived(&source, true).expect("archive");
     db.show_project_check_commands(None, &json!([]))
         .expect("hide everywhere");
     let hidden = db.get_session(&source).expect("session");
@@ -1723,17 +1760,7 @@ fn the_result_item_reports_the_turns_the_chat_allows() {
     let root = TempDirGuard::new("item");
     let (_, db) = open_db(root.path());
     let seed = seed_chain(&db, root.path());
-    let stored_item = || {
-        db.with_conn(|conn| {
-            let raw: String = conn.query_row(
-                "SELECT data FROM items WHERE session_id = ?1 AND id = ?2",
-                [&seed.session, &seed.chain],
-                |row| row.get(0),
-            )?;
-            Ok(serde_json::from_str::<Value>(&raw)?)
-        })
-        .expect("item")
-    };
+    let stored_item = || result_item(&db, &seed);
     let set_rounds = |rounds: i64| {
         db.update_session(&seed.session, &json!({ "checkRounds": rounds }))
             .expect("patch");
@@ -1763,17 +1790,23 @@ fn the_result_item_reports_the_turns_the_chat_allows() {
 
 #[test]
 fn auto_turn_usage_says_unknown_instead_of_zero() {
+    assert_auto_turn_usage("codex", "gpt-5.4", (0.4, 0));
+    assert_auto_turn_usage(UNSEEN_PROVIDER, "local-model", (0.0, 1));
+}
+
+fn assert_auto_turn_usage(provider: &str, model: &str, (cost, unpriced): (f64, i64)) {
     let root = TempDirGuard::new("auto-usage");
     let (_, db) = open_db(root.path());
     let seed = seed_chain(&db, root.path());
+    set_session_column(&db, &seed.session, "provider", provider);
     let record = |turn: &str, kind: Option<&str>| {
         db.record_turn_usage(RecordTurnUsageInput {
             session_id: seed.session.clone(),
             turn_id: turn.to_string(),
             thread_id: format!("th-{turn}"),
             project_id: Some(seed.project.clone()),
-            provider: "codex".to_string(),
-            model: "gpt-5.4".to_string(),
+            provider: provider.to_string(),
+            model: model.to_string(),
             role: "agent".to_string(),
             source: "user".to_string(),
             input_tokens: 100_000,
@@ -1808,7 +1841,8 @@ fn auto_turn_usage_says_unknown_instead_of_zero() {
     let totals = &known["completionChecks"]["totals"];
     assert_eq!(totals["inputTokens"], 100_000, "{known}");
     assert_eq!(totals["outputTokens"], 10_000, "{known}");
-    assert_eq!(totals["estimatedCostUsd"], 0.4, "{known}");
+    assert_eq!(totals["estimatedCostUsd"], cost, "{known}");
+    assert_eq!(totals["unpricedTurns"], unpriced, "{known}");
     assert_eq!(known["totals"]["turns"], 2, "{known}");
 
     end_retry(

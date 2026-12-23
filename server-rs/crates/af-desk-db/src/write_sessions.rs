@@ -2272,7 +2272,7 @@ fn create_session_on_conn_with_git_refs(
         "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
         params![id, root_thread_id, now],
     )?;
-    let created = crate::completion_checks::store_session_checks_input_on_conn(
+    let created = crate::completion_checks::start_session_checks_on_conn(
         tx,
         get_session_on_conn(tx, &id)?,
         input,

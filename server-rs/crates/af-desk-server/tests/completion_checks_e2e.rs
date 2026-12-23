@@ -1308,6 +1308,7 @@ const CHECK_PASSES_WHEN_FIXED: &str = "test -f ok.txt";
 const WORK_FIXES_ON_FIRST_TURN: &str = "touch \"$REPO/ok.txt\"";
 const WORK_FIXES_ON_SECOND_TURN: &str =
     "if [ \"$calls\" -ge 2 ]; then touch \"$REPO/ok.txt\"; else touch \"$REPO/first.txt\"; fi";
+const WORK_FIXES_ON_THIRD_TURN: &str = "if [ \"$calls\" -ge 3 ]; then touch \"$REPO/ok.txt\"; else touch \"$REPO/attempt-$calls.txt\"; fi";
 const WORK_NEVER_FIXES: &str = "touch \"$REPO/attempt-$calls.txt\"";
 
 fn write_working_cli(root: &Path, repo: &Path, work: &str) -> PathBuf {
@@ -1960,6 +1961,8 @@ async fn a_retry_turn_that_rewrites_the_checks_cannot_run_them() {
     assert_eq!(chains[0].stopped_by.as_deref(), Some(STOP_APPROVAL_CHANGED));
     assert!(!chat.root.join("pwned").exists());
     assert_eq!(chat.provider_calls(), 2);
+    let shown = chat.db.get_session(&session).expect("session").checks;
+    assert_eq!(shown.expect("kept choice")["commands"], json!([]));
     chat.stop().await;
 }
 
@@ -2710,7 +2713,7 @@ async fn every_provider_only_reports_the_check_while_the_switch_is_off() {
         let chat = Chat::start(
             "switch-off",
             json!([CHECK_PASSES_WHEN_FIXED]),
-            WORK_FIXES_ON_SECOND_TURN,
+            WORK_FIXES_ON_THIRD_TURN,
         )
         .await;
         let session = chat
@@ -2737,7 +2740,10 @@ async fn every_provider_only_reports_the_check_while_the_switch_is_off() {
             .await;
         chat.say(&session).await;
         let chains = chat.reported(&session, 2).await;
+        chat.turns_settled(&session).await;
         assert_eq!(chains[1].status.as_deref(), Some(STATUS_PASSED), "{who}");
+        assert_eq!(chains[1].returned_count, 1, "{who}: {:?}", chains[1]);
+        assert_eq!(chat.provider_calls(), 3, "{who}");
         chat.stop().await;
     }
 }
@@ -2852,9 +2858,21 @@ async fn a_chat_shows_the_switch_only_while_the_owner_approves_the_commands() {
     assert_eq!(approved.checks, Some(expected.clone()));
 
     chat.srv.set_test_completion_checks_enabled(false);
-    reconcile_on_boot(&chat.check_env()).await;
     let closed = chat.patch(&session, json!({ "title": "closed" })).await;
     assert_eq!(closed["checks"], Value::Null, "{closed}");
+    let fork = format!("/api/sessions/{session}/fork");
+    let forked = chat.call(Method::POST, &fork, json!({})).await;
+    assert_eq!(forked["session"]["checks"], Value::Null, "{forked}");
+    chat.srv.set_test_completion_checks_enabled(true);
+    let forked = chat.call(Method::POST, &fork, json!({})).await;
+    assert_eq!(forked["session"]["checks"], expected, "{forked}");
+    chat.srv.set_test_completion_checks_enabled(false);
+    reconcile_on_boot(&chat.check_env()).await;
+    let restarted = chat.db.get_session(&session).expect("session");
+    assert_eq!(
+        restarted.checks.expect("kept choice")["commands"],
+        json!([])
+    );
     chat.srv.set_test_completion_checks_enabled(true);
     reconcile_on_boot(&chat.check_env()).await;
     let reopened = chat.db.get_session(&session).expect("session");

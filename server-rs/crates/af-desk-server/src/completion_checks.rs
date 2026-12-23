@@ -499,21 +499,36 @@ pub fn show_approved_commands_on_db(
     let Some(project_id) = session
         .project_id
         .as_deref()
-        .filter(|_| feature_enabled && can_session_run_checks(&session))
+        .filter(|_| can_session_run_checks(&session))
     else {
         return session;
     };
     let setting = read_project_completion_checks_setting(&read_settings_json(data_dir), project_id);
-    if !setting.enabled && session.checks.is_none() {
+    let is_on = feature_enabled && setting.enabled;
+    if !is_on && session.checks.is_none() {
         return session;
     }
-    let shown = db.get_project(project_id).and_then(|project| {
-        db.show_session_check_commands(&session.id, &approved_commands_to_show(&project, &setting))
-    });
+    let commands = if is_on {
+        db.get_project(project_id)
+            .map(|project| approved_commands_to_show(&project, &setting))
+    } else {
+        Ok(json!([]))
+    };
+    let shown =
+        commands.and_then(|commands| db.show_session_check_commands(&session.id, &commands));
     shown.unwrap_or_else(|err| {
         eprintln!("completion_checks shown commands warning: {err}");
         session
     })
+}
+
+async fn refresh_shown_commands(env: &CheckEnv, session: &SessionRecord) {
+    let feature_enabled = is_feature_enabled(&env.state);
+    let shown =
+        show_approved_commands_on_db(&env.db, feature_enabled, &env.data_dir, session.clone());
+    if shown.checks != session.checks {
+        env.publish().await;
+    }
 }
 
 async fn show_approved_commands_in_project(
@@ -536,24 +551,25 @@ async fn show_approved_commands_in_project(
     }
 }
 
-fn show_approved_commands_in_every_project(env: &CheckEnv, feature_enabled: bool) {
+fn show_approved_commands_in_every_project(env: &CheckEnv, feature_enabled: bool) -> usize {
     let shown = if feature_enabled {
         env.db.list_projects(false).and_then(|projects| {
             let settings = read_settings_json(&env.data_dir);
-            projects.iter().try_for_each(|project| {
+            projects.iter().try_fold(0, |changed, project| {
                 let setting = read_project_completion_checks_setting(&settings, &project.id);
-                env.db.show_project_check_commands(
-                    Some(&project.id),
-                    &approved_commands_to_show(project, &setting),
-                )
+                let commands = approved_commands_to_show(project, &setting);
+                env.db
+                    .show_project_check_commands(Some(&project.id), &commands)
+                    .map(|count| changed + count)
             })
         })
     } else {
         env.db.show_project_check_commands(None, &json!([]))
     };
-    if let Err(err) = shown {
+    shown.unwrap_or_else(|err| {
         eprintln!("completion_checks shown commands warning: {err}");
-    }
+        0
+    })
 }
 
 async fn wait_for_reaped_checks(waiters: Vec<oneshot::Receiver<()>>) {
@@ -1204,6 +1220,13 @@ pub struct TurnCompletedContext<'a> {
 }
 
 pub async fn on_turn_completed(ctx: TurnCompletedContext<'_>) {
+    let env = CheckEnv {
+        db: Arc::clone(ctx.db),
+        state: Arc::clone(ctx.state),
+        realtime: Arc::clone(ctx.realtime),
+        data_dir: ctx.data_dir.to_path_buf(),
+    };
+    refresh_shown_commands(&env, ctx.session).await;
     if ctx
         .db
         .is_completion_check_turn(&ctx.session.id, ctx.turn_id)
@@ -1249,10 +1272,6 @@ pub async fn on_turn_completed(ctx: TurnCompletedContext<'_>) {
         },
     };
     let eval = evaluate_project_checks_config(&project);
-    let _ = ctx.db.show_session_check_commands(
-        &ctx.session.id,
-        &approved_commands_to_show(&project, &setting),
-    );
     let current_hash = eval
         .current_hash
         .clone()
@@ -1396,6 +1415,7 @@ async fn settle_auto_turn(run: AutoTurnRun) {
         env.publish().await;
         return;
     };
+    refresh_shown_commands(&env, &session).await;
     let cwd = match run.cwd {
         Some(cwd) => Ok(cwd),
         None => session_work_dir(&env, &session).await,
@@ -2154,7 +2174,7 @@ pub async fn reconcile_on_boot(env: &CheckEnv) {
             return;
         }
     };
-    show_approved_commands_in_every_project(env, feature_enabled);
+    let shown_changes = show_approved_commands_in_every_project(env, feature_enabled);
     let mut pending_chains = report.pending_chains;
     for orphan in &report.orphan_chains {
         reconcile_orphan_check_chain(&env.db, orphan, &report.current_restore_generation).await;
@@ -2164,7 +2184,8 @@ pub async fn reconcile_on_boot(env: &CheckEnv) {
             pending_chains.push(fresh);
         }
     }
-    if !report.interrupted_chains.is_empty()
+    if shown_changes > 0
+        || !report.interrupted_chains.is_empty()
         || !pending_chains.is_empty()
         || !report.queued_recoveries.is_empty()
         || !report.orphan_chains.is_empty()

@@ -213,7 +213,7 @@ pub(crate) fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
         effort: row.get(13)?,
         autonomy: row.get(14)?,
         plan_mode: row.get::<_, i64>(15)? != 0,
-        checks: parse_json_opt(row.get(16)?),
+        checks: crate::completion_checks::read_session_checks(row.get(16)?),
         status: row.get(17)?,
         cwd: row.get(18)?,
         worktree_path: row.get(19)?,
