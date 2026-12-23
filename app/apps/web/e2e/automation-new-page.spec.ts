@@ -35,34 +35,61 @@ test("the new automation page speaks the screen language and fits a narrow scree
     await expect(editor.getByTestId("schedule-summary")).toHaveText("평일 09:00");
     await shot(page, "automation-new-ko-1440");
 
+    const sizes = await editor.evaluate((root) =>
+      ["-name", "-desc"].map(
+        (end) => getComputedStyle(root.querySelector(`[id$="${end}"]`) as Element).fontSize,
+      ),
+    );
+    expect(sizes[1]).toBe(sizes[0]);
+
     const english = async () => {
-      const text = (await editor.textContent()) ?? "";
+      const text = await editor.evaluate((root) =>
+        [
+          ...[...root.querySelectorAll("*")].flatMap((el) =>
+            [...el.childNodes].filter((node) => node.nodeType === 3).map((node) => node.nodeValue),
+          ),
+          ...[...root.querySelectorAll("[aria-label]")].map((el) => el.getAttribute("aria-label")),
+        ].join("\n"),
+      );
       const names =
-        /\{\{[\w.]+\}\}|\b(Markdown|AgentFlow|PM|PR|GitHub|cron|Asia\/Seoul|UTC|[A-Z][a-z]+\/[A-Z][A-Za-z_]+|Claude|Codex|Antigravity|AGY)\b/g;
-      return text.replace(names, "").match(/[A-Za-z]{2,}( [A-Za-z]+)+/g) ?? [];
+        /\{\{[\w.]+\}\}|\b(Markdown|AgentFlow|PM|PR|GitHub|[Cc]ron|Asia\/Seoul|UTC|[A-Z][a-z]+\/[A-Z][A-Za-z_]+|Claude|Codex|Antigravity|AGY)\b/g;
+      return text.replace(names, "").match(/[A-Za-z]{2,}/g) ?? [];
     };
     expect(await english()).toEqual([]);
+
+    const cut = async () => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.evaluate(() => {
+        document.documentElement.style.fontSize = "200%";
+      });
+      const labels = await editor.evaluate((root) =>
+        [...root.querySelectorAll("input, button, textarea, [data-testid=prompt-editor]")]
+          .filter((el) => {
+            const box = el.getBoundingClientRect();
+            return box.width > 0 && (box.right > window.innerWidth || box.left < 0);
+          })
+          .map((el) => el.getAttribute("aria-label") ?? el.textContent),
+      );
+      return labels;
+    };
+    expect(await cut()).toEqual([]);
+    await editor.getByRole("combobox", { name: "얼마나 자주" }).scrollIntoViewIfNeeded();
+    await shot(page, "automation-schedule-ko-390-200");
+    for (const kind of ["몇 시간마다", "매주", "직접 입력 (cron)"]) {
+      await editor.getByRole("combobox", { name: "얼마나 자주" }).click();
+      await page.getByRole("option", { name: kind }).click();
+      expect(await cut(), kind).toEqual([]);
+      expect(await english(), kind).toEqual([]);
+    }
     await editor.getByRole("button", { name: /^일이 생겼을 때/ }).click();
     await expect(editor.getByRole("combobox", { name: "이벤트" })).toHaveText(
       "PR 검사가 실패했을 때",
     );
     expect(await english()).toEqual([]);
 
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.evaluate(() => {
-      document.documentElement.style.fontSize = "200%";
-    });
+    expect(await cut()).toEqual([]);
     await editor.getByRole("button", { name: "이슈 분류" }).scrollIntoViewIfNeeded();
     await shot(page, "automation-new-ko-390-200");
-    const cut = await editor.evaluate((root) =>
-      [...root.querySelectorAll("input, button, textarea, [data-testid=prompt-editor]")]
-        .filter((el) => {
-          const box = el.getBoundingClientRect();
-          return box.width > 0 && (box.right > window.innerWidth || box.left < 0);
-        })
-        .map((el) => el.getAttribute("aria-label") ?? el.textContent),
-    );
-    expect(cut).toEqual([]);
 
     await page.goto(`${server.url}/settings/notifications`);
     await page.evaluate(() => {

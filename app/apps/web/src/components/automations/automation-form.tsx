@@ -107,7 +107,7 @@ export function AutomationForm({
             rows={2}
             placeholder={t("automations.form.descriptionPlaceholder")}
             onChange={(e) => set({ description: e.target.value || null })}
-            className="min-h-0 t-ui"
+            className="min-h-0 text-base md:text-[length:var(--t-ui)]"
           />
         </Field>
         <Field label={t("automations.form.runsIn")}>

@@ -146,9 +146,9 @@ export function timezones(): string[] {
   return list.includes("UTC") ? list : ["UTC", ...list];
 }
 
-/** "Mon 10 Nov, 03:00" in the given timezone. */
-export function formatAt(date: Date | string, timezone?: string): string {
-  return new Date(date).toLocaleString(undefined, {
+/** "Mon, Nov 10, 03:00 AM" in the given language and timezone. */
+export function formatAt(date: Date | string, lang: UiLanguage, timezone?: string): string {
+  return new Date(date).toLocaleString(lang, {
     weekday: "short",
     day: "numeric",
     month: "short",

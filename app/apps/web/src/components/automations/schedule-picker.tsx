@@ -139,7 +139,7 @@ function ChoiceFields({
             }))}
             onChange={(every) => onChange({ ...choice, every })}
           />
-          {word("at minute", "매시")}
+          {word("at minute", choice.every === 1 ? "매시" : "")}
           <Pick
             label={t("automations.schedule.minuteOfHour")}
             value={choice.minute}
@@ -217,7 +217,7 @@ function ChoiceFields({
           spellCheck={false}
           placeholder="0 9 * * 1-5"
           onChange={(e) => onChange({ kind: "custom", expression: e.target.value })}
-          className="h-8 w-56 font-mono t-ui"
+          className="h-8 w-56 max-w-full font-mono t-ui"
         />
       );
   }
@@ -259,7 +259,7 @@ export function SchedulePicker({
           label={t("automations.schedule.howOften")}
           value={choice.kind}
           disabled={disabled}
-          className="min-w-40"
+          className="min-w-[min(10rem,100%)]"
           options={SCHEDULE_KINDS.map((kind) => ({
             value: kind,
             label: t(`automations.schedule.kind.${kind}`),
@@ -318,7 +318,7 @@ export function SchedulePicker({
             )}
             <span className="mt-1 block ink3">
               {t("automations.schedule.next", {
-                runs: preview.next.map((d) => formatAt(d, tz)).join("  ·  "),
+                runs: preview.next.map((d) => formatAt(d, lang, tz)).join("  ·  "),
               })}
             </span>
           </span>
