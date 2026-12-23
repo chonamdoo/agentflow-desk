@@ -3197,6 +3197,7 @@ pub async fn invoke_af_with_options_and_stdin(
     opts: AfInvokeOptions<'_>,
     stdin_bytes: Option<&[u8]>,
 ) -> Result<AfInvokeResult, AfInvokeError> {
+    let _start = super::queue_start::track_start(opts.argv);
     let (af_bin_env, effective_state_root_env) =
         read_effective_af_env(opts.home_dir, opts.state_root_override)?;
     let launch = resolve_af_launch(

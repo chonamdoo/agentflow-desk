@@ -8,7 +8,6 @@ import { providerAvailability } from "@/components/composer/model-picker/logic";
 import { ModelPicker } from "@/components/composer/model-picker/model-picker";
 import { KillSwitchButton } from "@/components/factory/kill-switch";
 import { ProviderCliUpdatePanel } from "@/components/setup/provider-cli-update-panel";
-import { AUTONOMY } from "@/components/thread/autonomy";
 import { Button, Input } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
 import { isCapabilityAvailable } from "@/lib/capabilities";
@@ -34,6 +33,7 @@ import { ProviderDiagnosticsSection } from "./provider-diagnostics";
 import { ProviderHistorySettings } from "./provider-history";
 import { ResponseStyleSettingsSection } from "./response-style";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
+import { SkillAutoLoadSetting } from "./skill-auto-load-setting";
 import { TokenSaverSettingsSection } from "./token-saver";
 import { UpdateModeSetting } from "./update-mode";
 
@@ -165,6 +165,7 @@ export function GeneralSettings() {
         </SettingRow>
         <CompactionSettings />
       </SettingsSection>
+      <SkillAutoLoadSetting />
       <GeneralFeatureControls />
       <ResponseStyleSettingsSection />
       <TokenSaverSettingsSection />
@@ -422,62 +423,6 @@ export function ProviderSettings({
       <ProviderFeatureControls />
       <ProviderDiagnosticsSection />
     </>
-  );
-}
-
-export function AutonomySettings() {
-  const { t } = useI18n();
-  const { settings, update } = useSettings();
-  return (
-    <SettingsSection
-      title="Default permissions"
-      description={`From ${t("composer.level.read_only")} to ${t("composer.level.full")}, mapped onto each provider's native enforcement. Override per project, per session and per automation.`}
-    >
-      <div
-        className="grid gap-[var(--s3u)] p-[var(--s4u)] sm:grid-cols-2"
-        data-testid="autonomy-cards"
-      >
-        {(Object.keys(AUTONOMY) as (keyof typeof AUTONOMY)[]).map((level) => {
-          const a = AUTONOMY[level];
-          const active = settings.autonomy.default === level;
-          return (
-            <Button
-              key={level}
-              type="button"
-              variant="unstyled"
-              size="unstyled"
-              aria-pressed={active}
-              data-autonomy-level={level}
-              onClick={() => update({ autonomy: { default: level } })}
-              className="pick flex-col items-stretch justify-start whitespace-normal font-normal transition-colors hover:bg-[var(--s2)]"
-            >
-              <span className="flex w-full items-center gap-[var(--s2_5u)]">
-                <a.icon
-                  className={cn("ic size-[18px] shrink-0", active ? "text-[var(--ember)]" : a.tone)}
-                  aria-hidden="true"
-                />
-                <span className="t-ui flex-1 font-semibold text-foreground">
-                  {t(`composer.level.${level}`)}
-                </span>
-                {level === "auto" && (
-                  <span className="chip t-3xs py-[var(--s0_5u)] px-[var(--s2u)]">recommended</span>
-                )}
-              </span>
-              <span className="t-2xs ink3 mt-[var(--s2u)] block leading-relaxed">
-                {t(`composer.levelHint.${level}`)}
-              </span>
-              <code className="t-3xs ink4 mono mt-[var(--s2u)] block">{level}</code>
-            </Button>
-          );
-        })}
-      </div>
-      <SettingRow
-        label="Risky actions"
-        help="Writes outside the worktree, force pushes, deleting branches, global installs, unlisted network hosts and secrets access always go to your inbox in Auto."
-      >
-        <span className="t-ui text-foreground">Always ask</span>
-      </SettingRow>
-    </SettingsSection>
   );
 }
 
