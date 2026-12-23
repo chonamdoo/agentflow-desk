@@ -1,3 +1,5 @@
+mod incident_inputs;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
@@ -3451,7 +3453,9 @@ fn execute_incident_action_inner(
             });
     let existing = existing_from_drafts.or(existing_from_incidents);
 
-    if matches!(action, "approve" | "publish") && existing.is_none() {
+    if (matches!(action, "approve" | "publish") || incident_inputs::needs_existing_draft(action))
+        && existing.is_none()
+    {
         return Err(IncidentHttpError::with_extra(
             StatusCode::NOT_FOUND,
             "draft_not_found",
@@ -3463,6 +3467,21 @@ fn execute_incident_action_inner(
             }),
         ));
     }
+
+    if let Some(message) = incident_inputs::rejected_input(action, body) {
+        return Err(IncidentHttpError::with_extra(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            message,
+            json!({
+                "realWorkCreated": false,
+                "sideEffectCount": 0,
+                "external_requests_sent": 0,
+            }),
+        ));
+    }
+    let named = incident_inputs::with_owner_repo(action, body);
+    let body = &named;
 
     let mut tracking = load_tracking_record(&store, &id, &now);
 
