@@ -11,11 +11,11 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -29,7 +29,9 @@ import androidx.test.core.app.ActivityScenario
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.MainActivity
 import com.agentflow.mobile.SoftwareAndroidKeyStore
+import com.agentflow.mobile.core.designsystem.components.WorkingCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.DeviceCalendarOption
 import com.agentflow.mobile.core.model.DevicePermissionStatus
@@ -57,6 +59,7 @@ import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
 import com.agentflow.mobile.data.repository.HostConnectionRepositoryImpl
 import com.agentflow.mobile.data.repository.PersonalAssistRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
+import com.agentflow.mobile.data.repository.QuickInstructionRepositoryImpl
 import com.agentflow.mobile.data.repository.RoomOutbox
 import com.agentflow.mobile.data.repository.RoomRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionParityRepositoryImpl
@@ -90,6 +93,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
@@ -143,6 +147,7 @@ class AndroidWiringServerTest {
         private val api = NetworkModule.provideApiService(retrofit)
         val snapshots = DeskSnapshotRepositoryImpl(hosts, api)
         val sessions = ProjectSessionRepositoryImpl(hosts, api)
+        val quick = QuickInstructionRepositoryImpl(hosts, api, registry)
         val parity = SessionParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
         val personal = PersonalAssistRepositoryImpl(hosts, registry, expiry, NetworkModule.providePersonalAssistApi(retrofit))
         val workspace = WorkspaceViewModel(
@@ -438,7 +443,7 @@ class AndroidWiringServerTest {
     }
 
     @Test
-    fun aRunningRealRoomIsStoppedFromTheComposer() {
+    fun onlyTheRespondingBotOfARealRoomCanBeStoppedFromTheScreen() {
         call(
             "PATCH",
             "/api/settings",
@@ -472,6 +477,7 @@ class AndroidWiringServerTest {
                     onDiscardDelivery = {},
                     onUpdateRoom = { _, _, _ -> },
                     onStopRoom = { vm.stopRoom() },
+                    onStopBot = { vm.stopRoom(botId = it) },
                     onRetry = {},
                     onBack = {},
                 )
@@ -483,16 +489,19 @@ class AndroidWiringServerTest {
         waitForFile("room.started")
         await { vm.state.value.activeProgress?.botId == "bot-a" }
 
-        val readonlyRefusal = runBlocking { staleReadonly.rooms.stopRoom("room-1") }
+        val readonlyRefusal = runBlocking { staleReadonly.rooms.stopRoom("room-1", null, "bot-a") }
+        val wrongBotRefusal = runBlocking { owner.rooms.stopRoom("room-1", null, "bot-b") }
         assertTrue(readonlyRefusal.isFailure)
+        assertEquals("현재 응답 중인 봇이 아니어서 멈출 수 없습니다.", wrongBotRefusal.exceptionOrNull()?.message)
         assertTrue(!runBlocking { owner.rooms.getRoom("room-1").getOrThrow() }.isHalted)
 
-        compose.onAllNodesWithContentDescription("멈추기").assertCountEquals(1)
-        compose.onNodeWithTag("composer-primary-action").performClick()
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(WorkingCopy.ACTION_STOP))
+        compose.onNodeWithText(WorkingCopy.ACTION_STOP).performClick()
+        compose.onNodeWithText("이 봇 멈추기").performClick()
         await { vm.state.value.room?.isHalted == true }
         assertTrue(runBlocking { owner.rooms.getRoom("room-1").getOrThrow() }.isHalted)
         compose.waitForIdle()
-        compose.onAllNodesWithContentDescription("멈추기").assertCountEquals(0)
+        compose.onAllNodesWithText("이 봇 멈추기").assertCountEquals(0)
     }
 
     @Test
@@ -522,7 +531,30 @@ class AndroidWiringServerTest {
             await { prefs.lastChat(host.id) == LastChat(atlas, other) }
             switchTo("empty-room", "대화 0개")
             awaitHeader("empty-room", "새 대화")
+            switchTo("전체 프로젝트", "총괄에게 요청")
+            awaitHeader("전체 프로젝트", "총괄에게 요청")
         }
+    }
+
+    @Test
+    fun theFirstMessageOfARealProjectKeepsItsAttachment() {
+        val project = newProject("first-file")
+        val file = ChatAttachmentDraft("a", "memo.txt", "text/plain", "bm90ZQ==", 4L)
+        val phone = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val sessionId = runBlocking { phone.quick.startProjectChat(project, "첨부 봐 줘", listOf(file), null).getOrThrow() }
+        val saved = call("GET", "/api/sessions/$sessionId")
+        val session = saved.getValue("session").jsonObject
+        assertEquals("pm", session.text("role"))
+        assertEquals(project, session.text("projectId"))
+        val said = saved.getValue("items").jsonArray.map { it.jsonObject.getValue("item").jsonObject }
+            .single { it.text("kind") == "user_message" }.toString()
+        assertTrue(said, said.contains("첨부 봐 줘") && said.contains("memo.txt"))
+        assertEquals(
+            sessionId,
+            runBlocking { phone.quick.startProjectChat(project, "한 번 더", listOf(file), null).getOrThrow() },
+        )
+        val viewer = Device(pairedToken(MobileScope.MOBILE_READONLY), MobileScope.MOBILE_READONLY.wire)
+        assertTrue(runBlocking { viewer.quick.startProjectChat(project, "보기만", listOf(file), null) }.isFailure)
     }
 
     @Test
