@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.AutomaticReturn
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.CompletionCheckUsage
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
@@ -37,10 +38,13 @@ import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeEventParser
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
+import com.agentflow.mobile.ui.components.ComposerUsageSource
+import com.agentflow.mobile.ui.components.LocalComposerUsage
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.sessionTranscriptRows
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -242,6 +246,139 @@ class CompletionCheckConversationTest {
             assertWhole(words)
         }
         composeRule.onAllNodesWithText("자동으로 보낸 실패 로그", substring = true).assertCountEquals(0)
+    }
+
+    @Test
+    fun aFailedAmountIsReadAgainOnRefreshAndShowsTheNumber() {
+        answer = { Result.failure(IllegalStateException("offline")) }
+        val viewModel = openWithUsage()
+        assertCardSays("모름", "사용량을 불러오지 못했어요.")
+        settle(viewModel)
+        assertEquals(1, asked)
+
+        answer = { Result.success(CompletionCheckUsage(1, 0, 9_100)) }
+        viewModel.refresh()
+        settle(viewModel)
+        assertCardSays("토큰 9,100")
+        assertEquals(2, asked)
+        viewModel.closeSession("s-1")
+    }
+
+    @Test
+    fun aFailedAmountIsReadAgainWhenTheAppComesBack() {
+        answer = { Result.failure(IllegalStateException("offline")) }
+        val viewModel = openWithUsage()
+
+        viewModel.setVisible("s-1", false)
+        settle(viewModel)
+        assertEquals(1, asked)
+
+        answer = { Result.success(CompletionCheckUsage(1, 0, 9_100)) }
+        viewModel.setVisible("s-1", true)
+        settle(viewModel)
+        assertCardSays("토큰 9,100")
+        assertEquals(2, asked)
+        viewModel.closeSession("s-1")
+    }
+
+    @Test
+    fun anAmountThatWasReadIsNotReadAgain() {
+        answer = { Result.success(CompletionCheckUsage(1, 0, 9_100)) }
+        val viewModel = openWithUsage()
+
+        viewModel.refresh()
+        settle(viewModel)
+        viewModel.setVisible("s-1", false)
+        viewModel.setVisible("s-1", true)
+        settle(viewModel)
+
+        assertCardSays("토큰 9,100")
+        assertEquals(1, asked)
+        viewModel.closeSession("s-1")
+    }
+
+    @Test
+    fun aLateSecondAnswerDoesNotMoveToTheNextConversation() =
+        assertLateSecondAnswerIsDropped { shownState = shownState.copy(sessionId = "s-2") }
+
+    @Test
+    fun aLateSecondAnswerDoesNotMoveToTheNextComputer() =
+        assertLateSecondAnswerIsDropped { computer = "other-host" }
+
+    private fun assertLateSecondAnswerIsDropped(move: () -> Unit) {
+        val second = CompletableDeferred<Result<CompletionCheckUsage?>>()
+        answer = { Result.failure(IllegalStateException("offline")) }
+        val viewModel = openWithUsage()
+        answer = { second.await() }
+        viewModel.refresh()
+        settle(viewModel)
+        assertCardSays("불러오는 중…")
+
+        answer = { Result.success(CompletionCheckUsage(1, 0, 200)) }
+        composeRule.runOnIdle(move)
+        composeRule.waitForIdle()
+        second.complete(Result.success(CompletionCheckUsage(1, 0, 9_100)))
+        composeRule.waitForIdle()
+
+        assertCardSays("토큰 200")
+        composeRule.onAllNodesWithText("토큰 9,100").assertCountEquals(0)
+        assertEquals(3, asked)
+        viewModel.closeSession("s-1")
+    }
+
+    private var shownState by mutableStateOf(ProjectSessionUiState())
+    private var computer by mutableStateOf("host")
+    private var asked = 0
+    private var answer: suspend () -> Result<CompletionCheckUsage?> = { Result.success(null) }
+
+    private fun openWithUsage(): ProjectSessionViewModel {
+        val viewModel = ProjectSessionViewModel(repository = Desk(failed), realtimeRepository = Realtime())
+        viewModel.openSession("s-1", "프로젝트")
+        testDispatcher.scheduler.runCurrent()
+        shownState = viewModel.state.value
+        composeRule.setContent {
+            val source = ComposerUsageSource(
+                computer,
+                "local",
+                1L,
+                readChecks = {
+                    asked += 1
+                    answer()
+                },
+            ) { Result.failure(IllegalStateException("offline")) }
+            CompositionLocalProvider(LocalComposerUsage provides source) {
+                AgentFlowTheme(darkTheme = false) {
+                    Box(Modifier.width(360.dp).height(800.dp)) {
+                        ProjectSessionScreen(
+                            state = shownState,
+                            scope = MobileScope.MOBILE_READONLY.wire,
+                            estopActive = false,
+                            hostMode = HostMode.NORMAL,
+                            onEditInput = {},
+                            onSendMessage = {},
+                            onLoadModels = { Result.success(emptyList()) },
+                            onSelectModel = {},
+                            onRetry = {},
+                            onBack = {},
+                            showsCompletionChecks = true,
+                        )
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        return viewModel
+    }
+
+    private fun settle(viewModel: ProjectSessionViewModel) {
+        testDispatcher.scheduler.runCurrent()
+        composeRule.runOnIdle { shownState = viewModel.state.value }
+        composeRule.waitForIdle()
+    }
+
+    private fun assertCardSays(vararg words: String) {
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("completion_check_cc_1"))
+        words.forEach { composeRule.onAllNodesWithText(it).assertCountEquals(1) }
     }
 
     private fun assertWhole(words: String) {
