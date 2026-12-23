@@ -664,14 +664,10 @@ koQA(
     const hold = Promise.withResolvers<void>();
     const palette = page.getByRole("dialog", { name: "명령 팔레트" });
     const waiting = page.getByTestId("initial-connection");
-    await page.route(
-      "**/api/snapshot*",
-      async (route) => {
-        await hold.promise;
-        await route.continue();
-      },
-      { times: 1 },
-    );
+    await page.route("**/api/snapshot*", async (route) => {
+      await hold.promise;
+      await route.continue();
+    });
     try {
       await page.goto(`${env("CODEDEN_E2E_URL")}/`);
       await expect(waiting).toBeVisible();
