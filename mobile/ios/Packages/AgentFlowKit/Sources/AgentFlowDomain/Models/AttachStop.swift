@@ -56,19 +56,19 @@ public struct AttachStop: Sendable, Equatable, Identifiable {
     public var nextStepText: String {
         switch code {
         case "no_scope":
-            return "컴퓨터의 Desk에서 이 작업을 열어 주세요."
+            return "컴퓨터에서 이 작업의 실행 범위를 초기화한 뒤 새로 시작해 주세요."
         case "unsupported":
-            return "컴퓨터에서 이 작업을 직접 이어 주세요."
+            return "컴퓨터에서 이 작업을 직접 이어 하거나, 다른 프로바이더로 새로 시작해 주세요."
         case "needs_interactive_session":
-            return "컴퓨터에서 이 작업을 직접 이어 주세요. 자동으로 붙이려면 이 작업의 권한 설정을 확인해 주세요."
+            return "컴퓨터에서 이 작업을 직접 이어 하거나, 프로젝트 권한과 권한 상한 설정을 확인해 주세요."
         case "provider_not_locked":
-            return "컴퓨터의 Desk에서 프로바이더 잠금 목록을 확인해 주세요."
+            return "컴퓨터에서 이 프로바이더의 설치 상태와 잠금 목록을 확인해 주세요."
         case "backed_off":
-            return "기다리면 자동으로 다시 시도합니다. 계속 반복되면 컴퓨터에서 이 작업을 확인해 주세요."
+            return "기다리면 자동으로 다시 시도합니다. 계속되면 컴퓨터에서 이 작업을 확인해 주세요."
         case "stalled":
-            return "컴퓨터의 Desk에서 '다시 붙이기'를 눌러 주세요."
+            return "컴퓨터에서 이 작업을 확인한 뒤 '다시 붙이기'를 눌러 주세요."
         default:
-            return "컴퓨터의 Desk에서 이 작업을 확인해 주세요."
+            return "컴퓨터에서 이 작업의 상태를 확인해 주세요."
         }
     }
 }

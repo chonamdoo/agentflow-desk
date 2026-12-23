@@ -52,6 +52,10 @@ final class AttachStopTests: XCTestCase {
             XCTAssertFalse(stop(code).nextStepText.isEmpty, code)
         }
         XCTAssertEqual(
+            stop("needs_interactive_session").nextStepText,
+            "컴퓨터에서 이 작업을 직접 이어 하거나, 프로젝트 권한과 권한 상한 설정을 확인해 주세요."
+        )
+        XCTAssertEqual(
             stop("backed_off", count: 3, until: Date(timeIntervalSince1970: 3_720)).reasonText(timeZone: utc),
             "빠른 종료가 반복되어 잠시 쉬는 중입니다 · 3회 · 재시도 예정: 01:02"
         )

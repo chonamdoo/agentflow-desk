@@ -91,7 +91,7 @@ struct AttachStopSection: View {
                     Label(stop.reasonText(), systemImage: "pause.circle")
                         .font(AgentFlowFont.ui)
                         .foregroundStyle(palette.fg2)
-                    Text("다음 할 일: \(stop.nextStepText)")
+                    Text("다음에 할 일: \(stop.nextStepText)")
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                 }
