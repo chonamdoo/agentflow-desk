@@ -8,6 +8,28 @@ import XCTest
 final class SessionGitRealServerTests: XCTestCase {
     private static let headSha = String(repeating: "a", count: 40)
 
+    private struct LateFileService: SessionGitService {
+        let client: SessionGitClient
+        let beforeCommit: @Sendable () throws -> Void
+
+        func status(sessionID: String) async throws -> SessionGitStatus { try await client.status(sessionID: sessionID) }
+        func diff(sessionID: String) async throws -> [DiffFile] { try await client.diff(sessionID: sessionID) }
+        func commit(sessionID: String, message: String, scope: SessionGitCommitScope) async throws -> String {
+            try beforeCommit()
+            return try await client.commit(sessionID: sessionID, message: message, scope: scope)
+        }
+        func push(sessionID: String, refspec: String) async throws {
+            try await client.push(sessionID: sessionID, refspec: refspec)
+        }
+        func syncPullRequests(projectID: String) async throws { try await client.syncPullRequests(projectID: projectID) }
+        func pullRequest(sessionID: String) async throws -> SessionPullRequestLink {
+            try await client.pullRequest(sessionID: sessionID)
+        }
+        func merge(pullRequestID: String, headSha: String) async throws -> Bool {
+            try await client.merge(pullRequestID: pullRequestID, headSha: headSha)
+        }
+    }
+
     private struct Workspace {
         let root: URL
         var repo: URL { root.appendingPathComponent("repo", isDirectory: true) }
@@ -145,27 +167,40 @@ final class SessionGitRealServerTests: XCTestCase {
     }
 
     @MainActor
-    private func drive(baseURL: URL, ownerToken: String, workspace: Workspace) async throws {
-        let (setup, _) = try await Self.request(baseURL, "/api/setup/complete", token: ownerToken, body: [:])
+    private static func openConversation(
+        _ baseURL: URL, ownerToken: String, folder: URL
+    ) async throws -> (projectID: String, sessionID: String) {
+        let (setup, _) = try await request(baseURL, "/api/setup/complete", token: ownerToken, body: [:])
         XCTAssertLessThan(setup, 300)
-        let (projectStatus, project) = try await Self.request(
-            baseURL, "/api/projects", token: ownerToken, body: ["name": "iOS Git", "path": workspace.repo.path]
+        let (projectStatus, project) = try await request(
+            baseURL, "/api/projects", token: ownerToken, body: ["name": "iOS Git", "path": folder.path]
         )
         XCTAssertLessThan(projectStatus, 300)
-        let projectID = try Self.created(project, "project")
-        let (sessionStatus, session) = try await Self.request(
+        let projectID = try created(project, "project")
+        let (sessionStatus, session) = try await request(
             baseURL, "/api/sessions", token: ownerToken,
             body: [
-                "projectId": projectID, "cwd": workspace.repo.path, "title": "iOS Git",
+                "projectId": projectID, "cwd": folder.path, "title": "iOS Git",
                 "provider": "claude", "role": "agent", "autonomy": "supervised"
             ]
         )
         XCTAssertLessThan(sessionStatus, 300)
-        let sessionID = try Self.created(session, "session")
-        let (syncStatus, sync) = try await Self.request(
-            baseURL, "/api/projects/\(projectID)/github/sync", token: ownerToken, body: [:]
+        return (projectID, try created(session, "session"))
+    }
+
+    @MainActor
+    private func drive(baseURL: URL, ownerToken: String, workspace: Workspace) async throws {
+        let (projectID, sessionID) = try await Self.openConversation(
+            baseURL, ownerToken: ownerToken, folder: workspace.repo
         )
-        XCTAssertEqual(syncStatus, 200, "\(sync)")
+        let standard = try await Self.pairedClient(baseURL, ownerToken: ownerToken, scope: .standard)
+        let store = SessionGitStore()
+        store.attach(standard.client, sessionID: sessionID)
+        await store.reload()
+        XCTAssertNil(store.link?.pullRequest)
+        await store.reload(syncing: projectID)
+        XCTAssertNil(store.syncNotice)
+        XCTAssertEqual(store.link?.pullRequest?.number, 7)
 
         try Self.write("one\ntwo\n", to: "a.txt", in: workspace)
         try Self.write("new\n", to: "b.txt", in: workspace)
@@ -177,14 +212,15 @@ final class SessionGitRealServerTests: XCTestCase {
         let refusals: [(String, [String: Any])] = [
             ("/api/sessions/\(sessionID)/git/commit", ["message": "blocked"]),
             ("/api/sessions/\(sessionID)/git/push", ["branch": "feat/ios-git"]),
-            ("/api/prs/\(pullRequestID)/merge", ["method": "squash", "sha": Self.headSha])
+            ("/api/prs/\(pullRequestID)/merge", ["method": "squash", "sha": Self.headSha]),
+            ("/api/projects/\(projectID)/github/sync", [:])
         ]
         for (path, body) in refusals {
             let (status, _) = try await Self.request(baseURL, path, token: readonly.token, body: body)
             XCTAssertEqual(status, 403, path)
         }
         do {
-            _ = try await readonly.client.commit(sessionID: sessionID, message: "blocked", scope: .everything)
+            _ = try await readonly.client.commit(sessionID: sessionID, message: "blocked", scope: .paths(["a.txt"]))
             XCTFail("읽기 전용 연결이 커밋했습니다.")
         } catch DomainError.serverRefused(let code, _) {
             XCTAssertEqual(code, "mobile_readonly")
@@ -198,9 +234,6 @@ final class SessionGitRealServerTests: XCTestCase {
         XCTAssertEqual(try Self.git(["for-each-ref"], in: workspace.remote), "")
         XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.mergedMarker.path))
 
-        let standard = try await Self.pairedClient(baseURL, ownerToken: ownerToken, scope: .standard)
-        let store = SessionGitStore()
-        store.attach(standard.client, sessionID: sessionID)
         await store.reload()
         XCTAssertNil(store.statusNotice)
         XCTAssertNil(store.diffNotice)
@@ -251,7 +284,84 @@ final class SessionGitRealServerTests: XCTestCase {
     }
 
     @MainActor
+    private func keepUnseenFilesOut(baseURL: URL, ownerToken: String, workspace: Workspace) async throws {
+        let (_, sessionID) = try await Self.openConversation(baseURL, ownerToken: ownerToken, folder: workspace.repo)
+        try Self.write("one\ntwo\n", to: "a.txt", in: workspace)
+        _ = try Self.git(["add", "a.txt"], in: workspace.repo)
+        try Self.write("one\ntwo\nthree\n", to: "a.txt", in: workspace)
+        try Self.write("new\n", to: "b.txt", in: workspace)
+        let phone = try await Self.pairedClient(baseURL, ownerToken: ownerToken, scope: .standard)
+        let late = workspace.repo.appendingPathComponent("late.txt")
+        let store = SessionGitStore()
+        store.attach(
+            LateFileService(client: phone.client) { try "late\n".write(to: late, atomically: true, encoding: .utf8) },
+            sessionID: sessionID
+        )
+        await store.reload()
+        XCTAssertEqual(store.selectedFiles.map(\.path).sorted(), ["a.txt", "b.txt"])
+        store.message = "본 파일만"
+        await store.commit(access: nil)
+        XCTAssertNil(store.gitNotice)
+        XCTAssertNotNil(store.lastCommit)
+        XCTAssertEqual(try Self.git(["show", "--name-only", "--format=", "HEAD"], in: workspace.repo), "a.txt\nb.txt")
+        XCTAssertEqual(try Self.git(["show", "HEAD:a.txt"], in: workspace.repo), "one\ntwo")
+        XCTAssertEqual(try Self.git(["diff", "--name-only"], in: workspace.repo), "a.txt")
+        XCTAssertEqual(try Self.git(["ls-files", "--others", "--exclude-standard"], in: workspace.repo), "late.txt")
+    }
+
+    @MainActor
+    private func refuseSubfolderPaths(baseURL: URL, ownerToken: String, workspace: Workspace) async throws {
+        let folder = workspace.repo.appendingPathComponent("packages/sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Self.write("sub\n", to: "packages/sub/a.txt", in: workspace)
+        _ = try Self.git(["add", "."], in: workspace.repo)
+        _ = try Self.git(["commit", "-m", "sub"], in: workspace.repo)
+        try Self.write("one\ntwo\n", to: "a.txt", in: workspace)
+        try Self.write("sub\nother\n", to: "packages/sub/a.txt", in: workspace)
+        let before = try Self.git(["rev-parse", "HEAD"], in: workspace.repo)
+        let (_, sessionID) = try await Self.openConversation(baseURL, ownerToken: ownerToken, folder: folder)
+        let phone = try await Self.pairedClient(baseURL, ownerToken: ownerToken, scope: .standard)
+        let store = SessionGitStore()
+        store.attach(phone.client, sessionID: sessionID)
+        await store.reload()
+        let twin = try XCTUnwrap(store.status?.files.first { $0.path == "packages/sub/a.txt" })
+        store.toggle(twin)
+        XCTAssertEqual(store.selectedFiles.map(\.path), ["a.txt"])
+        store.message = "맨 위 파일"
+        await store.commit(access: nil)
+        XCTAssertNil(store.lastCommit)
+        XCTAssertEqual(store.gitNotice?.detail.contains("하위 폴더에서 시작한 대화"), true)
+        XCTAssertEqual(try Self.git(["rev-parse", "HEAD"], in: workspace.repo), before)
+        XCTAssertEqual(try Self.git(["diff", "--cached", "--name-only"], in: workspace.repo), "")
+        await store.reload()
+        XCTAssertNotNil(store.commitBlocker(access: nil))
+
+        _ = try Self.git(["add", "a.txt"], in: workspace.repo)
+        await store.reload()
+        XCTAssertNil(store.commitBlocker(access: nil))
+        await store.commit(access: nil)
+        XCTAssertNil(store.gitNotice)
+        XCTAssertEqual(try Self.git(["show", "--name-only", "--format=", "HEAD"], in: workspace.repo), "a.txt")
+        XCTAssertEqual(try Self.git(["diff", "--name-only"], in: workspace.repo), "packages/sub/a.txt")
+    }
+
+    @MainActor
     func testCommitPushAndMergeReachTheServerAndComeBackToTheScreen() async throws {
+        try await withServer { try await self.drive(baseURL: $0, ownerToken: $1, workspace: $2) }
+    }
+
+    @MainActor
+    func testFilesTheScreenNeverShowedStayOutOfTheCommit() async throws {
+        try await withServer { try await self.keepUnseenFilesOut(baseURL: $0, ownerToken: $1, workspace: $2) }
+    }
+
+    @MainActor
+    func testSubfolderConversationNeverCommitsTheFileWithTheSameName() async throws {
+        try await withServer { try await self.refuseSubfolderPaths(baseURL: $0, ownerToken: $1, workspace: $2) }
+    }
+
+    @MainActor
+    private func withServer(_ body: @MainActor (URL, String, Workspace) async throws -> Void) async throws {
         guard let serverBin = ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
               !serverBin.isEmpty, FileManager.default.isExecutableFile(atPath: serverBin) else {
@@ -269,7 +379,7 @@ final class SessionGitRealServerTests: XCTestCase {
         let baseURL = server.baseURL
         let token = server.token
         do {
-            try await drive(baseURL: baseURL, ownerToken: token, workspace: workspace)
+            try await body(baseURL, token, workspace)
         } catch {
             await server.stop()
             throw error

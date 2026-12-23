@@ -15,6 +15,9 @@ private actor FakeSessionGitService: SessionGitService {
     var commitError: DomainError?
     var pushError: DomainError?
     var merged = true
+    private var statusError: DomainError?
+    private var syncError: DomainError?
+    private(set) var syncs: [String] = []
     private(set) var commits: [SessionGitCommitScope] = []
     private(set) var messages: [String] = []
     private(set) var pushes: [String] = []
@@ -35,6 +38,8 @@ private actor FakeSessionGitService: SessionGitService {
     }
 
     func holdCommit() { holdsCommit = true }
+    func failStatus(_ error: DomainError) { statusError = error }
+    func failSync(_ error: DomainError) { syncError = error }
 
     func releaseCommit() {
         holdsCommit = false
@@ -45,7 +50,8 @@ private actor FakeSessionGitService: SessionGitService {
     var isHolding: Bool { !gates.isEmpty }
 
     func status(sessionID: String) async throws -> SessionGitStatus {
-        statuses.count > 1 ? statuses.removeFirst() : statuses[0]
+        if let statusError { throw statusError }
+        return statuses.count > 1 ? statuses.removeFirst() : statuses[0]
     }
 
     func diff(sessionID: String) async throws -> [DiffFile] {
@@ -72,6 +78,11 @@ private actor FakeSessionGitService: SessionGitService {
         if let pushError { throw pushError }
     }
 
+    func syncPullRequests(projectID: String) async throws {
+        syncs.append(projectID)
+        if let syncError { throw syncError }
+    }
+
     func pullRequest(sessionID: String) async throws -> SessionPullRequestLink {
         links.count > 1 ? links.removeFirst() : links[0]
     }
@@ -89,17 +100,18 @@ final class SessionGitPanelTests: XCTestCase {
     )
     private let added = SessionGitFile(path: "b.ts", index: "?", workingTree: "?")
     private let staged = SessionGitFile(path: "c.ts", index: "M", workingTree: " ")
+    private let partlyStaged = SessionGitFile(path: "e.ts", index: "M", workingTree: "M")
     private let conflicted = SessionGitFile(path: "d.ts", index: "U", workingTree: "U")
 
     private func pullRequest(
         state: String = "open", sha: String = "abc1234", checks: String = "success",
-        mergeable: String = "mergeable", base: String = "main"
+        mergeable: String = "mergeable", base: String = "main", linkedIssues: [Int] = [38]
     ) -> SessionPullRequest {
         SessionPullRequest(
             id: "p1:42", number: 42, title: "신청 화면에 모집 기간과 남은 자리 표시", state: state,
             headBranch: "feat/apply-window", baseBranch: base, headSha: sha,
             checks: .init(state: checks, total: 4, passed: 4), reviewDecision: "approved", approvals: 2,
-            mergeable: mergeable, linkedIssues: [38], changedFiles: 1,
+            mergeable: mergeable, linkedIssues: linkedIssues, changedFiles: 1,
             files: [.init(path: "b.ts", additions: 1, deletions: 0)]
         )
     }
@@ -228,22 +240,116 @@ final class SessionGitPanelTests: XCTestCase {
         XCTAssertEqual(store.gitNotice, SessionGitNotice(title: "푸시하지 못했어요", detail: "! [rejected] non-fast-forward (git_push_failed)"))
     }
 
-    func testPartialCommitThatGitCannotFindSaysToChooseEveryFile() async {
+    func testChoosingEveryFileStillSendsOnlyTheShownPaths() async {
         let service = FakeSessionGitService(
-            statuses: [SessionGitStatus(branch: "feat/a", files: [edited, added])], links: [link(nil)],
+            statuses: [SessionGitStatus(branch: "feat/a", files: [edited, added])], links: [link(nil)]
+        )
+        let store = await loaded(service)
+        store.message = "고침"
+        await store.commit(access: nil)
+        let commits = await service.commits
+        XCTAssertEqual(commits, [.paths([edited.path, added.path])])
+    }
+
+    func testPartlyStagedFileIsNeverAddedAgain() async {
+        let service = FakeSessionGitService(
+            statuses: [SessionGitStatus(branch: "feat/a", files: [edited, partlyStaged])], links: [link(nil)]
+        )
+        let store = await loaded(service)
+        store.message = "고침"
+        await store.commit(access: nil)
+        await store.reload()
+        store.toggle(edited)
+        store.message = "고침"
+        await store.commit(access: nil)
+        let commits = await service.commits
+        XCTAssertEqual(commits, [.paths([edited.path]), .stagedOnly])
+    }
+
+    func testSubfolderConversationStopsBeforeAnotherFileIsCommitted() async {
+        let service = FakeSessionGitService(
+            statuses: [SessionGitStatus(branch: "feat/a", files: [edited, staged])], links: [link(nil)],
             commitError: .serverRefused(
-                code: "git_commit_failed", message: "fatal: pathspec 'packages/sub/a.ts' did not match any files"
+                code: "git_commit_failed", message: "fatal: pathspec '.git' did not match any files"
             )
         )
         let store = await loaded(service)
-        store.toggle(added)
         store.message = "고침"
         await store.commit(access: nil)
         XCTAssertNil(store.lastCommit)
         XCTAssertEqual(store.message, "고침")
         XCTAssertEqual(store.gitNotice?.title, "커밋하지 못했어요")
-        XCTAssertEqual(store.gitNotice?.detail.contains("파일을 모두 골라야 커밋할 수 있어요."), true)
-        XCTAssertEqual(store.gitNotice?.detail.contains("did not match any files"), true)
+        XCTAssertEqual(store.gitNotice?.detail.contains("하위 폴더에서 시작한 대화"), true)
+        XCTAssertEqual(store.gitNotice?.detail.contains("아무것도 커밋하지 않았어요."), true)
+        await store.reload()
+        XCTAssertEqual(store.commitBlocker(access: nil)?.contains("하위 폴더에서 시작한 대화"), true)
+        await store.commit(access: nil)
+        let blocked = await service.commits
+        XCTAssertEqual(blocked, [.paths([edited.path])])
+        store.toggle(edited)
+        XCTAssertNil(store.commitBlocker(access: nil))
+        await store.commit(access: nil)
+        let commits = await service.commits
+        XCTAssertEqual(commits, [.paths([edited.path]), .stagedOnly])
+    }
+
+    func testVanishedFileSaysToChooseAgainAndKeepsTheServerReason() async {
+        let service = FakeSessionGitService(
+            statuses: [SessionGitStatus(branch: "feat/a", files: [edited])], links: [link(nil)],
+            commitError: .serverRefused(
+                code: "git_commit_failed", message: "fatal: pathspec 'src/a.ts' did not match any files"
+            )
+        )
+        let store = await loaded(service)
+        store.message = "고침"
+        await store.commit(access: nil)
+        XCTAssertEqual(store.gitNotice?.detail.contains("고른 파일을 찾지 못했어요."), true)
+        XCTAssertEqual(store.gitNotice?.detail.contains("pathspec 'src/a.ts' did not match any files"), true)
+        await store.reload()
+        XCTAssertNil(store.commitBlocker(access: nil))
+    }
+
+    func testRefreshBringsANewPullRequestAndAFailedOneOnlySaysWhy() async {
+        let service = FakeSessionGitService(
+            statuses: [SessionGitStatus(branch: "feat/a")], links: [link(nil), link(pullRequest())]
+        )
+        let store = await loaded(service)
+        XCTAssertNil(store.link?.pullRequest)
+        let before = await service.syncs
+        XCTAssertTrue(before.isEmpty)
+        await store.reload(syncing: "p1")
+        let after = await service.syncs
+        XCTAssertEqual(after, ["p1"])
+        XCTAssertEqual(store.link?.pullRequest?.number, 42)
+        XCTAssertNil(store.syncNotice)
+        await service.failSync(.serverRefused(code: "github_repo_not_configured", message: "No repository"))
+        await store.reload(syncing: "p1")
+        XCTAssertEqual(store.syncNotice, SessionGitNotice(
+            title: "GitHub 저장소가 연결되지 않았어요", detail: "No repository (github_repo_not_configured)"
+        ))
+        XCTAssertNil(store.mergeBlocker(access: nil))
+    }
+
+    func testMergeStopsWhenTheFreshPullRequestIsNoLongerReady() async {
+        let cases: [(SessionPullRequestLink, String)] = [
+            (link(pullRequest(), connected: false), "컴퓨터의 GitHub 연결을 확인하세요."),
+            (link(pullRequest(mergeable: "conflicting")), "main 브랜치와 충돌해요. 충돌을 풀어야 병합할 수 있어요."),
+            (link(pullRequest(checks: "failure")), "실패한 검사가 있어 병합할 수 없어요."),
+            (link(pullRequest(checks: "pending")), "검사가 끝나야 병합할 수 있어요.")
+        ]
+        for (latest, reason) in cases {
+            let service = FakeSessionGitService(
+                statuses: [SessionGitStatus(branch: "feat/a")], links: [link(pullRequest()), latest]
+            )
+            let store = await loaded(service)
+            XCTAssertNil(store.mergeBlocker(access: nil))
+            await store.merge(access: nil)
+            let merges = await service.merges
+            XCTAssertTrue(merges.isEmpty, reason)
+            XCTAssertNil(store.lastMerge)
+            XCTAssertEqual(store.mergeNotice, SessionGitNotice(title: "병합하지 않았어요", detail: reason))
+            XCTAssertEqual(store.link, latest)
+        }
     }
 
     func testTimeoutSaysTheServerMayHaveFinished() async {
@@ -344,7 +450,7 @@ final class SessionGitPanelTests: XCTestCase {
 
     func testCardsFitSmallPhonesInEveryState() async {
         let status = SessionGitStatus(
-            branch: "feat/apply-window-with-a-very-long-branch-name", ahead: 2, files: [edited, added, staged, conflicted], truncated: true
+            branch: "feat/apply-window-with-a-very-long-branch-name", ahead: 2, files: [edited, added, staged, partlyStaged, conflicted], truncated: true
         )
         let ready = await loaded(FakeSessionGitService(statuses: [status], links: [link(pullRequest())]))
         assertFits(SessionGitCards(store: ready, access: nil, onChanged: {}))
@@ -356,16 +462,89 @@ final class SessionGitPanelTests: XCTestCase {
         assertFits(SessionGitCards(store: SessionGitStore(), access: "연결 상태를 확인하세요.", onChanged: {}))
     }
 
-    func testPanelIsTheSameForUnknownAndLocalProviders() {
-        let connection = ConnectionStore(
-            initialState: ConnectionState(), reducer: ConnectionReducer(), effectHandler: { _, _ in }
-        )
-        let heights = [nil, "처음-보는-프로바이더", "local-llm"].map { provider in
-            let session = ProjectSessionSummary(
-                id: "s1", projectId: "p1", title: "대화", status: "idle", provider: provider
+    private func height<Content: View>(_ view: Content) -> CGFloat {
+        NSHostingController(rootView: view).sizeThatFits(in: CGSize(width: 328, height: 8_000)).height
+    }
+
+    func testFailedRefreshShowsTheServerReasonBesideTheOldFiles() async {
+        var heights: [CGFloat] = []
+        for message in ["짧은 까닭", String(repeating: "서버가 알려 준 긴 까닭이에요. ", count: 30)] {
+            let service = FakeSessionGitService(
+                statuses: [SessionGitStatus(branch: "feat/a", files: [edited])], links: [link(nil)]
             )
-            let panel = SessionGitPanel(session: session, connection: connection, revision: 0, onChanged: {})
-            return NSHostingController(rootView: panel).sizeThatFits(in: CGSize(width: 328, height: 4_000)).height
+            let store = await loaded(service)
+            await service.failStatus(.serverRefused(code: "git_status_failed", message: message))
+            await store.reload()
+            XCTAssertEqual(store.status?.files, [edited])
+            XCTAssertEqual(store.statusNotice?.detail, "\(message) (git_status_failed)")
+            heights.append(height(SessionGitCards(store: store, access: nil, onChanged: {})))
+        }
+        XCTAssertGreaterThan(heights[1], heights[0] + 48)
+    }
+
+    func testLinkedIssuesTakeNoRowWhenGithubGivesNone() async {
+        var heights: [CGFloat] = []
+        for issues in [[], [38]] {
+            let store = await loaded(FakeSessionGitService(
+                statuses: [SessionGitStatus(branch: "feat/a")], links: [link(pullRequest(linkedIssues: issues))]
+            ))
+            heights.append(height(SessionGitCards(store: store, access: nil, onChanged: {})))
+        }
+        XCTAssertLessThan(heights[0], heights[1])
+    }
+
+    private func panel(
+        provider: String?, scope: MobileScope = .standard, service: FakeSessionGitService
+    ) -> SessionGitPanel {
+        let host = RemoteHostProfile(id: "h", label: "Desk", baseURL: URL(fileURLWithPath: "/"), scope: scope)
+        let connection = ConnectionStore(
+            initialState: ConnectionState(profiles: [host], activeProfileId: "h"),
+            reducer: ConnectionReducer(), effectHandler: { _, _ in }
+        )
+        let session = ProjectSessionSummary(id: "s1", projectId: "p1", title: "대화", status: "idle", provider: provider)
+        return SessionGitPanel(
+            session: session, connection: connection, revision: 0, onChanged: {}, connect: { _ in service }
+        )
+    }
+
+    func testReadonlyRefreshNeverAsksForASync() async {
+        let service = FakeSessionGitService(statuses: [SessionGitStatus(branch: "feat/a")], links: [link(pullRequest())])
+        let store = SessionGitStore()
+        await panel(provider: "처음-보는-프로바이더", scope: .readonly, service: service).load(store, syncing: true)
+        let syncs = await service.syncs
+        XCTAssertTrue(syncs.isEmpty)
+        XCTAssertEqual(store.link?.pullRequest?.number, 42)
+    }
+
+    func testUnknownAndLocalProvidersCommitPushAndMergeTheSameWay() async {
+        var heights: [CGFloat] = []
+        for provider in [nil, "처음-보는-프로바이더", "local-llm"] {
+            let service = FakeSessionGitService(
+                statuses: [SessionGitStatus(branch: "feat/a", files: [edited, added])], links: [link(pullRequest())]
+            )
+            let panel = self.panel(provider: provider, service: service)
+            let access = panel.connection.state.sessionGitAccessBlocker
+            XCTAssertNil(access)
+            let store = SessionGitStore()
+            await panel.load(store, syncing: true)
+            store.message = "고침"
+            await store.commit(access: access)
+            XCTAssertEqual(store.lastCommit, SessionGitStore.Commit(sha: "0123456789abcdef", fileCount: 2))
+            await panel.load(store, syncing: false)
+            await store.push(.work, access: access)
+            XCTAssertEqual(store.lastPush, "feat/a")
+            await panel.load(store, syncing: false)
+            await store.merge(access: access)
+            XCTAssertEqual(store.lastMerge, "main")
+            let syncs = await service.syncs
+            let commits = await service.commits
+            let pushes = await service.pushes
+            let merges = await service.merges
+            XCTAssertEqual(syncs, ["p1"])
+            XCTAssertEqual(commits, [.paths([edited.path, added.path])])
+            XCTAssertEqual(pushes, ["feat/a"])
+            XCTAssertEqual(merges, ["p1:42@abc1234"])
+            heights.append(height(SessionGitCards(store: store, access: access, onChanged: {})))
         }
         XCTAssertGreaterThan(heights[0], 48 * 4)
         XCTAssertEqual(Set(heights).count, 1)

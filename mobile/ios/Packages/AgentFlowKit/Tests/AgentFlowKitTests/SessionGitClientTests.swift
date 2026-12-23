@@ -119,29 +119,51 @@ final class SessionGitClientTests: XCTestCase {
     func testCommitBodyMatchesEachSelection() async throws {
         let client = try await makeClient()
         SessionGitURLProtocol.configure { _, _ in (200, #"{"ok":true,"sha":"0123456789"}"#) }
-        let sha = try await client.commit(sessionID: "s1", message: "고침", scope: .everything)
-        _ = try await client.commit(sessionID: "s1", message: "고침", scope: .paths(["a.ts"]))
+        let sha = try await client.commit(sessionID: "s1", message: "고침", scope: .paths(["a.ts"]))
         _ = try await client.commit(sessionID: "s1", message: "고침", scope: .stagedOnly)
         XCTAssertEqual(sha, "0123456789")
         let sent = SessionGitURLProtocol.requests()
-        XCTAssertEqual(sent.map(\.path), Array(repeating: "/api/sessions/s1/git/commit", count: 3))
-        XCTAssertEqual(sent.map { $0.body["message"] as? String }, ["고침", "고침", "고침"])
-        XCTAssertEqual(sent.map { $0.body["stageAll"] as? Bool }, [true, false, false])
-        XCTAssertNil(sent[0].body["paths"])
-        XCTAssertEqual(sent[1].body["paths"] as? [String], ["a.ts"])
-        XCTAssertNil(sent[2].body["paths"])
+        XCTAssertEqual(sent.map(\.path), Array(repeating: "/api/sessions/s1/git/commit", count: 2))
+        XCTAssertEqual(sent.map { $0.body["message"] as? String }, ["고침", "고침"])
+        XCTAssertEqual(sent.map { $0.body["stageAll"] as? Bool }, [false, false])
+        XCTAssertEqual(sent[0].body["paths"] as? [String], [".git", "a.ts"])
+        XCTAssertNil(sent[1].body["paths"])
     }
 
-    func testCommitScopeLeavesStagedOnlyPathsOutAndNeverStagesUnseenFiles() {
+    func testCommitScopeNamesEveryShownFileAndLeavesStagedPartsAsTheyAre() {
         let edited = SessionGitFile(path: "a", index: " ", workingTree: "M")
         let staged = SessionGitFile(path: "b", index: "D", workingTree: " ")
         let other = SessionGitFile(path: "c", index: "?", workingTree: "?")
-        let status = SessionGitStatus(branch: "x", files: [edited, staged, other])
-        XCTAssertEqual(SessionGitCommitScope.resolve(status: status, selected: [edited, staged, other]), .everything)
-        XCTAssertEqual(SessionGitCommitScope.resolve(status: status, selected: [edited, staged]), .paths(["a"]))
-        XCTAssertEqual(SessionGitCommitScope.resolve(status: status, selected: [staged]), .stagedOnly)
-        let partial = SessionGitStatus(branch: "x", files: [edited, other], truncated: true)
-        XCTAssertEqual(SessionGitCommitScope.resolve(status: partial, selected: [edited, other]), .paths(["a", "c"]))
+        let partly = SessionGitFile(path: "d", index: "M", workingTree: "M")
+        let conflicted = SessionGitFile(path: "e", index: "U", workingTree: "U")
+        XCTAssertEqual(SessionGitCommitScope.resolve(selected: [edited, staged, other]), .paths(["a", "c"]))
+        XCTAssertEqual(SessionGitCommitScope.resolve(selected: [edited, staged, partly]), .paths(["a"]))
+        XCTAssertEqual(SessionGitCommitScope.resolve(selected: [staged, partly]), .stagedOnly)
+        XCTAssertEqual(SessionGitCommitScope.resolve(selected: [conflicted]), .paths(["e"]))
+        XCTAssertEqual([edited, staged, other, partly, conflicted].map(\.isPartlyStaged), [false, false, false, true, false])
+    }
+
+    func testRefreshAsksTheServerToReadThePullRequestsOfTheProject() async throws {
+        let client = try await makeClient()
+        SessionGitURLProtocol.configure { _, _ in (200, #"{"ok":true,"projectId":"p 1","syncedPrs":1,"prs":[],"issues":[]}"#) }
+        try await client.syncPullRequests(projectID: "p 1")
+        let sent = SessionGitURLProtocol.requests()
+        XCTAssertEqual(sent.map(\.method), ["POST"])
+        XCTAssertEqual(sent.map(\.path), ["/api/projects/p 1/github/sync"])
+    }
+
+    func testSignedOutGithubDoesNotSignThePhoneOut() async throws {
+        let client = try await makeClient()
+        SessionGitURLProtocol.configure { _, _ in
+            (401, #"{"error":{"code":"gh_unauthenticated","message":"gh auth login required"}}"#)
+        }
+        do {
+            try await client.syncPullRequests(projectID: "p1")
+            XCTFail("GitHub 로그인이 풀린 것을 성공으로 읽었습니다.")
+        } catch DomainError.serverRefused(let code, let message) {
+            XCTAssertEqual(code, "gh_unauthenticated")
+            XCTAssertEqual(message, "gh auth login required")
+        }
     }
 
     func testPushNeverAsksForForce() async throws {
@@ -202,7 +224,8 @@ final class SessionGitClientTests: XCTestCase {
         let client = try await makeClient(scope: .readonly)
         SessionGitURLProtocol.configure { _, _ in (200, #"{"ok":true,"merged":true}"#) }
         let writes: [() async throws -> Void] = [
-            { _ = try await client.commit(sessionID: "s1", message: "고침", scope: .everything) },
+            { _ = try await client.commit(sessionID: "s1", message: "고침", scope: .paths(["a.ts"])) },
+            { try await client.syncPullRequests(projectID: "p1") },
             { try await client.push(sessionID: "s1", refspec: "feat/a") },
             { _ = try await client.merge(pullRequestID: "p1:42", headSha: "abc1234") }
         ]
