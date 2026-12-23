@@ -502,6 +502,10 @@ describe("mobile scopes and ingress kinds", () => {
   it("allows pairing requests and session records with additive scopes", () => {
     expect(TailscalePairRequest.parse({})).toEqual({ scope: "mobile:standard" });
     roundTrip(TailscalePairRequest, { label: "Mac QA Node", scope: "qa:node" });
+    roundTrip(TailscalePairRequest, { scope: "qa:node", projectIds: ["project-1"] });
+    expect(TailscalePairRequest.safeParse({ scope: "qa:node", projectIds: [""] }).success).toBe(
+      false,
+    );
     roundTrip(TailscalePairRequest, { label: "Mac Desktop", scope: "desktop:attach" });
     roundTrip(RemoteSessionRecord, {
       id: "sess-attach-1",
