@@ -69,9 +69,105 @@ final class OutboundSendTests: XCTestCase {
         desk.answer(issue: .json(409, #"{"error":{"code":"approval_not_pending","message":"already approved"}}"#))
         desk.answer(send: SendDesk.sent)
         let phone = try await openPhone()
+        desk.approveElsewhere()
         phone.approve()
         guard case .sent = try await phone.settle() else { return XCTFail("\(String(describing: phone.card))") }
         XCTAssertEqual(desk.paths, [issue, send])
+    }
+
+    func testARequestRefusedElsewhereIsNotSentAsApproved() async throws {
+        for isGone in [true, false] {
+            desk.reset()
+            desk.answer(issue: .json(409, #"{"error":{"code":"approval_not_pending","message":"Bot approval is already denied"}}"#))
+            desk.answer(send: SendDesk.sent)
+            let phone = try await openPhone()
+            if isGone { desk.forget() }
+            phone.approve()
+            try await phone.wait { phone.store.state.refusalBanner != nil }
+            XCTAssertNil(phone.card)
+            XCTAssertTrue(try XCTUnwrap(phone.store.state.refusalBanner).contains("approval_not_pending"))
+            XCTAssertTrue(desk.sendBodies.isEmpty)
+        }
+    }
+
+    func testAListThatCannotBeReadAgainNeverSends() async throws {
+        desk.answer(issue: .json(409, #"{"error":{"code":"approval_not_pending","message":"already approved"}}"#))
+        desk.answer(send: SendDesk.sent)
+        let phone = try await openPhone()
+        desk.breakList()
+        phone.approve()
+        try await phone.wait { phone.store.state.decisionErrors["send-1"] != nil }
+        XCTAssertNil(phone.card)
+        XCTAssertTrue(try XCTUnwrap(phone.store.state.decisionErrors["send-1"]).contains("메시지는 보내지 않았어요."))
+        XCTAssertTrue(desk.sendBodies.isEmpty)
+    }
+
+    func testARefusalAfterALostAnswerDoesNotSayItWasNotSent() async throws {
+        desk.answer(send: .fail(.networkConnectionLost), .json(403, #"{"error":{"code":"forbidden","message":"Forbidden"}}"#))
+        let phone = try await openPhone()
+        phone.approve()
+        let result = try await phone.settle()
+        XCTAssertEqual(result, .unanswered)
+        XCTAssertEqual(desk.sendBodies.count, 2)
+    }
+
+    func testARefusalWhileCheckingNeverSaysItWasNotSent() async throws {
+        desk.answer(send: .fail(.networkConnectionLost), .fail(.notConnectedToInternet))
+        let phone = try await openPhone()
+        phone.approve()
+        _ = try await phone.settle()
+        desk.answer(send: .json(409, #"{"error":{"code":"estop_active","message":"Emergency stop is active"}}"#))
+        phone.store.send(.checkSend(approvalId: "send-1"))
+        let stopped = try await phone.settle()
+        XCTAssertEqual(stopped, .unanswered)
+        desk.answer(send: SendDesk.sent)
+        phone.store.send(.checkSend(approvalId: "send-1"))
+        guard case .sent = try await phone.settle() else { return XCTFail("\(String(describing: phone.card))") }
+    }
+
+    func testSendingTheNewCardForgetsTheFailedOne() {
+        let first = OutboundSendFixture.approval
+        var state = InboxState()
+        state.outboundSends["send-1"] = OutboundSendCard(
+            approval: first, phase: .settled(.notSent(reason: "channel_not_found", retryApprovalId: "send-2"))
+        )
+        state.outboundSends["send-2"] = OutboundSendCard(approval: first, phase: .sending, attempt: 1)
+        let next = InboxReducer().reduce(
+            state: state, intent: .sendSettled(approvalId: "send-2", result: .sent(), connection: 0, attempt: 1)
+        ).state
+        XCTAssertNil(next.outboundSends["send-1"])
+        XCTAssertEqual(next.outboundSends["send-2"]?.result, .sent())
+    }
+
+    func testRejectingTheNewCardForgetsTheFailedOne() {
+        var failed = InboxState(approvals: [OutboundSendFixture.approval])
+        failed.outboundSends["send-0"] = OutboundSendCard(
+            approval: OutboundSendFixture.approval, phase: .settled(.notSent(reason: "no", retryApprovalId: "send-1"))
+        )
+        let asked = InboxReducer().reduce(state: failed, intent: .decide(approvalId: "send-1", decision: .deny)).state
+        let answered = InboxReducer().reduce(
+            state: asked,
+            intent: .decisionSubmitted(
+                ApprovalOutcome(approvalId: "send-1", decision: .deny, acceptedByServer: true, message: "거절했습니다"),
+                key: ApprovalDraftKey(approval: OutboundSendFixture.approval), connection: 0, attempt: 1
+            )
+        ).state
+        XCTAssertNil(answered.outboundSends["send-0"])
+    }
+
+    func testAGlobalStopStillAllowsCheckingTheResult() {
+        let waiting = OutboundSendStatus(
+            approval: OutboundSendFixture.approval,
+            card: OutboundSendCard(approval: OutboundSendFixture.approval, phase: .settled(.unanswered))
+        )
+        XCTAssertTrue(OutboundSendStatus.canCheck(scope: .standard))
+        XCTAssertFalse(OutboundSendStatus.canCheck(scope: .readonly))
+        XCTAssertFalse(OutboundSendStatus.canCheck(scope: nil))
+        XCTAssertFalse(waiting.showsSendGate(scope: .standard, estopActive: true, hostMode: nil))
+        XCTAssertTrue(waiting.showsSendGate(scope: .readonly, estopActive: false, hostMode: nil))
+        let fresh = OutboundSendStatus(approval: OutboundSendFixture.approval, card: nil)
+        XCTAssertTrue(fresh.showsSendGate(scope: .standard, estopActive: true, hostMode: nil))
+        XCTAssertFalse(fresh.showsSendGate(scope: .standard, estopActive: false, hostMode: nil))
     }
 
     func testACardThatIsApprovedButUnsentOnlyCallsTheSendAndAsksNoFaceId() async throws {
@@ -115,6 +211,7 @@ final class OutboundSendTests: XCTestCase {
 
         desk.answer(issue: .json(409, #"{"error":{"code":"approval_not_pending","message":"already approved"}}"#))
         desk.answer(send: SendDesk.sent)
+        desk.approveElsewhere()
         phone.approve()
         guard case .sent = try await phone.settle() else { return XCTFail("\(String(describing: phone.card))") }
         XCTAssertNil(phone.store.state.decisionErrors["send-1"])
@@ -282,8 +379,11 @@ final class OutboundSendTests: XCTestCase {
 
     func testAnswersWithoutADeliveryAreReadFromTheCode() async throws {
         for (code, status) in [("delivery_failed", 502), ("upstream_timeout", 502), ("internal_error", 500)] {
-            guard case .unknown = try await answer(status, #"{"error":{"code":"\#(code)","message":"m"}}"#) else { return XCTFail(code) }
+            let result = try await answer(status, #"{"error":{"code":"\#(code)","message":"m"}}"#)
+            XCTAssertEqual(result, .unanswered, code)
         }
+        let gateway = try await answer(502, "")
+        XCTAssertEqual(gateway, .unanswered)
         for code in ["upstream_resolve_failed", "ssrf_blocked", "egress_denied"] {
             guard case .notSent(_, nil) = try await answer(502, #"{"error":{"code":"\#(code)","message":"m"}}"#) else { return XCTFail(code) }
         }

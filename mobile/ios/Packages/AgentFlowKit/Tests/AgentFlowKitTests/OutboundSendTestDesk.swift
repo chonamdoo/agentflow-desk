@@ -57,6 +57,8 @@ final class SendDesk: @unchecked Sendable {
     func answer(dispatch reply: Reply) { locked { dispatch = reply } }
     func answer(send replies: Reply...) { locked { queue += replies } }
     func forget() { locked { status = "gone" } }
+    func approveElsewhere() { locked { status = "approved" } }
+    func breakList() { locked { status = "broken" } }
     var calls: [Call] { locked { recorded } }
     var paths: [String] { calls.map(\.path) }
     var sendBodies: [String] { calls.filter { $0.path.hasSuffix("/send-execute") }.map(\.body) }
@@ -83,6 +85,7 @@ final class SendDesk: @unchecked Sendable {
             if method == "POST" { recorded.append(Call(path: path, body: body)) }
             switch path {
             case "/api/bots/approvals":
+                if status == "broken" { return .json(500, "{}") }
                 let pending = status == "pending" ? card(status) : ""
                 let cards = status == "gone" ? "" : card(status)
                 return .json(200, #"{ "cards": [\#(cards)], "approvals": [\#(pending)] }"#)
