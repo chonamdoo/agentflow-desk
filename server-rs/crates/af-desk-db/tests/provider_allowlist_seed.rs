@@ -9,6 +9,7 @@ use af_desk_db::{
     AccountFailoverSettingsData, DeskDb, PROVIDER_ALLOWLIST_MAX_ENTRIES, ProviderAllowlistEntry,
     ProviderAllowlistTruncation, fair_share_provider_allowlist, read_provider_allowlist,
 };
+use af_protocol::capabilities::CapabilityId;
 use af_protocol::providers::{AllowlistEnrollment, ProviderId};
 use serde_json::{Value, json};
 
@@ -435,6 +436,110 @@ fn boot_fills_each_newly_registered_provider_once_and_respects_a_later_removal()
         assert!(!allows(&dir, provider), "{provider} was filled twice");
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn boot_never_turns_back_on_a_single_model_the_owner_turned_off() {
+    for provider in ProviderId::ALL.iter().map(|p| p.id()) {
+        let dir = temp_dir("fill-one-model");
+        let db = open_db(&dir);
+        write_settings(
+            &dir,
+            &json!({"providers":{"defaultModels":{(provider): "owner-fixed-model"}}}),
+        );
+        db.seed_initial_provider_policy_before_clients(&dir)
+            .expect("first boot");
+        remove_provider_from_allowlist(&db, &dir, provider);
+        forget_provider_was_seeded(&db, provider);
+        db.seed_initial_provider_policy_before_clients(&dir)
+            .expect("boot that first sees the provider");
+        let filled = seeded_allowlist(&dir);
+        let turned_off = ProviderAllowlistEntry {
+            provider: provider.into(),
+            model: "owner-fixed-model".into(),
+            account: "default".into(),
+        };
+        assert!(filled.contains(&turned_off), "{provider}: {filled:?}");
+
+        let kept: Vec<ProviderAllowlistEntry> = filled
+            .into_iter()
+            .filter(|entry| entry != &turned_off)
+            .collect();
+        db.patch_settings_json_for_actor(
+            &dir,
+            &json!({"providers":{"allowlist": kept}}),
+            af_desk_db::SettingsWriter::LocalOwner,
+        )
+        .expect("owner turns one model off");
+        for _ in 0..2 {
+            db.seed_initial_provider_policy_before_clients(&dir)
+                .expect("reboot");
+            assert_eq!(seeded_allowlist(&dir), kept, "{provider}");
+        }
+        assert!(allows(&dir, provider), "{provider} lost its other models");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn boot_never_turns_on_a_direct_api_runtime() {
+    let runtimes: Vec<&str> = CapabilityId::ALL
+        .iter()
+        .filter_map(|capability| capability.direct_api_runtime_id())
+        .collect();
+    assert!(!runtimes.is_empty());
+    let dir = temp_dir("fill-direct-api");
+    let db = open_db(&dir);
+    let mut default_models = serde_json::Map::new();
+    for runtime in &runtimes {
+        let id = format!("acct-{runtime}");
+        db.create_provider_account_with_key(
+            &json!({
+                "id": id,
+                "providerKind": runtime,
+                "label": "Direct",
+                "authMode": "api_key",
+                "vaultSecretRef": format!("vault:provider.{id}.apiKey"),
+                "defaultModel": "direct-model",
+            }),
+            "reg-1",
+        )
+        .expect("owner registers a direct API account");
+        default_models.insert((*runtime).to_string(), json!("direct-model"));
+    }
+    write_settings(
+        &dir,
+        &json!({"providers":{"defaultModels": default_models}}),
+    );
+    let assert_no_direct_api = |when: &str| {
+        for entry in seeded_allowlist(&dir) {
+            assert!(
+                !runtimes.contains(&entry.provider.as_str())
+                    && entry.model != "direct-model"
+                    && !entry.account.starts_with("acct-"),
+                "{when}: {entry:?}"
+            );
+        }
+        for runtime in &runtimes {
+            assert!(
+                !seed_record(&db).iter().any(|id| id == runtime),
+                "{when}: {runtime} is on the fill list"
+            );
+        }
+    };
+    db.seed_initial_provider_policy_before_clients(&dir)
+        .expect("first boot");
+    assert_no_direct_api("first boot");
+
+    for provider in ProviderId::ALL.iter().map(|p| p.id()) {
+        remove_provider_from_allowlist(&db, &dir, provider);
+        forget_provider_was_seeded(&db, provider);
+        db.seed_initial_provider_policy_before_clients(&dir)
+            .expect("boot that fills a new provider");
+        assert!(allows(&dir, provider), "{provider} was not filled");
+        assert_no_direct_api(provider);
+    }
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
