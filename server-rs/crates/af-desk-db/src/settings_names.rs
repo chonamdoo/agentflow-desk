@@ -5,7 +5,9 @@ use crate::settings::{
     BOTS_OPT_IN_BOOL_KEYS, LSP_OPT_IN_BOOL_KEYS, PROVIDERS_OPT_IN_BOOL_KEYS, SESSIONS_BOOL_KEYS,
     default_settings_json, normalize_provider_id,
 };
-use crate::settings_contract::{invalid_patch, is_disable_target, is_valid_reasoning_effort};
+use crate::settings_contract::{
+    invalid_patch, is_disable_target, is_valid_provider_account_id, is_valid_reasoning_effort,
+};
 use crate::write::is_map_delete_container;
 
 type Check = fn(&Value, &str) -> Result<(), String>;
@@ -123,6 +125,7 @@ const SETTINGS: &[(&str, Rule)] = &[
     ("projects.*.autonomy", Rule::Known),
     ("projects.*.provider", Rule::Known),
     ("projects.*.defaultProvider", Rule::Known),
+    ("projects.*.accountId", Rule::Value(account_or_null)),
     ("projects.*.model", Rule::Known),
     ("projects.*.effort", Rule::Value(effort_or_null)),
     ("providers.default", Rule::Value(provider_choice)),
@@ -141,7 +144,7 @@ const SETTINGS: &[(&str, Rule)] = &[
     ("providers.fallbacks.*", Rule::Each(model_reference)),
     (
         "providers.projects.*.*.provider",
-        Rule::Value(provider_or_null),
+        Rule::Value(provider_choice),
     ),
     ("providers.projects.*.*.accountId", Rule::Known),
     ("providers.projects.*.*.model", Rule::Known),
@@ -186,6 +189,13 @@ fn effort_or_null(value: &Value, label: &str) -> Result<(), String> {
     Err(format!(
         "{label} must be minimal, low, medium, high, xhigh, max, or null"
     ))
+}
+
+fn account_or_null(value: &Value, label: &str) -> Result<(), String> {
+    if value.is_null() || value.as_str().is_some_and(is_valid_provider_account_id) {
+        return Ok(());
+    }
+    Err(format!("{label} must be a provider account id or null"))
 }
 
 fn image_size(value: &Value, label: &str) -> Result<(), String> {
@@ -406,6 +416,7 @@ fn known_settings() -> Vec<(String, Rule)> {
         );
     for role in role_paths {
         names.push((format!("{role}.provider"), Rule::Value(provider_choice)));
+        names.push((format!("{role}.accountId"), Rule::Value(account_or_null)));
         names.push((format!("{role}.model"), Rule::Value(role_model)));
         names.push((format!("{role}.effort"), Rule::Value(effort_or_null)));
     }
@@ -516,27 +527,33 @@ fn check_fields<'a>(
     Ok(())
 }
 
+fn count_budget_id(budgets: &Value, id: &str) -> usize {
+    budgets
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.get("id").and_then(Value::as_str).map(str::trim) == Some(id))
+        .count()
+}
+
 fn check_new_budget_ids(patch: &Value, saved: &[&Value]) -> Result<(), String> {
     let Some(budgets) = patch.pointer("/usage/budgets") else {
         return Ok(());
     };
-    let saved: Vec<&Value> = saved
-        .iter()
-        .filter_map(|value| value.pointer("/usage/budgets"))
-        .collect();
-    let entries = budgets.as_array().map(Vec::as_slice).unwrap_or_default();
-    for entry in entries {
-        if !is_saved_entry(entry, &saved)
-            && entries
-                .iter()
-                .filter(|other| other.get("id") == entry.get("id"))
-                .count()
-                > 1
-        {
-            return Err(format!(
-                "duplicate usage.budgets id {}",
-                entry.get("id").unwrap_or(&Value::Null)
-            ));
+    let ids = budgets
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("id")?.as_str().map(str::trim));
+    for id in ids {
+        let already_saved = saved
+            .iter()
+            .filter_map(|value| value.pointer("/usage/budgets"))
+            .map(|budgets| count_budget_id(budgets, id))
+            .max()
+            .unwrap_or_default();
+        if count_budget_id(budgets, id) > already_saved.max(1) {
+            return Err(format!("duplicate usage.budgets id '{id}'"));
         }
     }
     Ok(())

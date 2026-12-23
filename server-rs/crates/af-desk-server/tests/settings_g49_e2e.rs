@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::write::now_millis;
 use af_desk_db::{
-    DeskDb, RecordTurnUsageInput, check_endpoint_url_against_hosts, read_http_endpoint_hosts,
-    read_settings_json,
+    DeskDb, KNOWN_PROVIDER_IDS, RecordTurnUsageInput, check_endpoint_url_against_hosts,
+    read_http_endpoint_hosts, read_settings_json,
 };
 use af_desk_server::agent_instructions::{
     TOKEN_SAVER_SECTION_HEADER, load_effective_instructions_for_session,
@@ -2249,6 +2249,13 @@ fn app_settings() -> Vec<Value> {
             "provider": "codex", "model": null, "effort": "xhigh"
         } } } }),
         json!({ "af": { "workflowDefaults": { "core-stage1": null } } }),
+        json!({ "providers": { "orchestrator": {
+            "provider": "claude", "accountId": "acc-2", "model": "m", "effort": "high"
+        } } }),
+        json!({ "providers": { "pm": {
+            "provider": "codex", "accountId": null, "model": null, "effort": null
+        } } }),
+        json!({ "providers": { "projects": { "p1": { "pm": { "provider": "auto" } } } } }),
         json!({ "providers": {
             "disabled": [],
             "autoSwitchOnLimit": false,
@@ -2280,23 +2287,23 @@ async fn unknown_names_and_out_of_range_values_are_refused_without_saving_anythi
         .await
         .expect("spawn server");
     let port = srv.port();
-
-    let (status, body) = http_req(
-        port,
-        Method::PATCH,
-        "/api/settings",
-        Some(json!({ "theme": "dark" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let saved = fs::read(&file).expect("saved settings");
-
     let budget = |id: &str, limit: f64, percent: i64| {
         json!({
             "id": id, "projectId": null, "period": "daily",
             "limitUsd": limit, "warnAtPercent": percent, "enabled": true
         })
     };
+
+    let (status, body) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "theme": "dark", "usage": { "budgets": [budget("kept", 5.0, 80)] } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let saved = fs::read(&file).expect("saved settings");
+
     let refused = [
         ("totallyUnknown", json!({ "totallyUnknown": { "x": 1 } })),
         (
@@ -2332,6 +2339,10 @@ async fn unknown_names_and_out_of_range_values_are_refused_without_saving_anythi
             json!({ "models": { "favorites": [{ "provider": "claude", "model": "m", "speed": 1 }] } }),
         ),
         (
+            "providers.agent.accountId",
+            json!({ "providers": { "agent": { "accountId": "not an account" } } }),
+        ),
+        (
             "projects.p1.effort",
             json!({ "projects": { "p1": { "effort": "fastest" } } }),
         ),
@@ -2350,6 +2361,14 @@ async fn unknown_names_and_out_of_range_values_are_refused_without_saving_anythi
         (
             "usage.budgets",
             json!({ "usage": { "budgets": [budget("b1", 5.0, 80), budget("b1", 6.0, 80)] } }),
+        ),
+        (
+            "usage.budgets",
+            json!({ "usage": { "budgets": [budget("b1", 5.0, 80), budget(" b1 ", 6.0, 80)] } }),
+        ),
+        (
+            "usage.budgets",
+            json!({ "usage": { "budgets": [budget("kept", 5.0, 80), budget("kept", 5.0, 80)] } }),
         ),
     ];
     for (name, mut patch) in refused {
@@ -2424,10 +2443,10 @@ async fn provider_settings_follow_the_registry() {
         .expect("spawn server");
     let port = srv.port();
 
-    for provider in SupportedProvider::ALL {
-        for (name, patch) in provider_settings(provider.id()) {
+    for provider in KNOWN_PROVIDER_IDS {
+        for (name, patch) in provider_settings(provider) {
             let (status, body) = http_req(port, Method::PATCH, "/api/settings", Some(patch)).await;
-            assert_eq!(status, StatusCode::OK, "{} {name}: {body}", provider.id());
+            assert_eq!(status, StatusCode::OK, "{provider} {name}: {body}");
         }
     }
     let saved = fs::read(&file).expect("saved settings");
