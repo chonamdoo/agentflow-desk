@@ -1,7 +1,7 @@
 import AgentFlowAGUI
 @testable import AgentFlowData
 import AgentFlowDesignSystem
-import AgentFlowDomain
+@testable import AgentFlowDomain
 import Foundation
 import SwiftUI
 import XCTest
