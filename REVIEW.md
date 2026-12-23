@@ -15,7 +15,7 @@ Based on Anthropic's ["How the Claude Code team does code review"](https://claud
 - Persist and sign each execution reservation before starting its process. A restart, interruption or target change never restores spent attempts.
 - Retry only a reviewer whose current response is missing or invalid. Preserve valid requests for changes and findings from the other reviewer.
 - A change to HEAD, merge base or manifest invalidates partial approvals. Keep the existing round and execution counts.
-- Any accepted `request_changes` before a target change remains unresolved for that round. Even if both reviewers approve the new target, the round resolves as `changes_requested` (or `human_review_required` in round 3). Exception: a `BLOCKING` or `MAJOR` finding that only Neon raised blocks the merge only after the merge coordinator, never the author, confirms it in the code with the cited `file:line` and either a failing input or the repository rule it breaks. If the coordinator cannot decide, it blocks. Record each cleared finding as `MINOR` with the reason; when every such finding is cleared, Neon's `request_changes` counts as an approval for that round.
+- Any accepted `request_changes` before a target change remains unresolved for that round. Even if both reviewers approve the new target, the round resolves as `changes_requested` (or `human_review_required` in round 3).
 - Exhausted execution capacity requires `infra_human_review_required`. Three completed rounds without convergence require `human_review_required`. Stop automatic progress in either case.
 - These limits govern local verification. The `af` core contracts in §15.2 and §16.3.1 remain unchanged.
 
@@ -178,3 +178,13 @@ Wait reduction without lowering the bar:
 - After a fix commit, rerun every item whose evidence the fix can affect. A fix that touches a shared contract, route, store, token, or server behavior that callers or UI consume reruns every affected item, even when the item's own files did not change.
 - Reuse an earlier item's evidence only under the evidence rules above, and record that item's `evidence_sha`.
 - Do not wait on optional external checks that are not listed in this file or in `ADR-0029`; required gates and the four items above still block.
+
+## 10. Findings Only the Secondary Reviewer Raised
+
+This section applies only when the merge coordinator merges a PR by hand after the dual review in `AGENTS.md` item 9. It does not change §1, `tools/local-verification/verify.mjs`, signed readiness, or `docs/qa/factory-readiness.md`. Those tools keep recording `changes_requested`, and a PR that needs their signed approval still needs it.
+
+- The exception covers a round where both reviewers reviewed the same current head, Opus approved, and the only blocking findings are one or more `BLOCKING` or `MAJOR` findings raised by Neon. A `request_changes` with no such finding still blocks.
+- Such a finding blocks the merge only after the merge coordinator, never the author, confirms it in the code. The confirmation cites `file:line` and either a failing input or the repository rule the change breaks. If the coordinator cannot decide, the finding blocks.
+- Record each cleared finding on the PR as `MINOR` with the reason and the head SHA. When every such finding is cleared, that head may merge. A new head needs new reviews.
+- The three-round limit does not change.
+- Removal condition: measure again, then keep or delete this section, when either reviewer model or the review prompt changes.
