@@ -283,6 +283,16 @@ fn deny_when_estopped(estop: bool) -> Result<(), DbError> {
     Ok(())
 }
 
+pub const COMPUTER_USE_ACTION_ID_PREFIX: &str = "cu-act-";
+pub const QA_MOBILE_ACTION_ID_PREFIX: &str = "qa-act-";
+
+fn bot_consumes_approval_itself(action_id: &str, action_class: &str) -> bool {
+    action_class == ActionClass::AfDelegate.as_str()
+        || [COMPUTER_USE_ACTION_ID_PREFIX, QA_MOBILE_ACTION_ID_PREFIX]
+            .iter()
+            .any(|prefix| action_id.starts_with(prefix))
+}
+
 pub struct ConsumeBotApprovalInput<'a> {
     pub bot_id: &'a str,
     pub approval_id: &'a str,
@@ -2842,6 +2852,45 @@ pub(crate) fn approve_bot_approval_only_on_tx(
     }))
 }
 
+fn approve_bot_retry_on_tx(
+    tx: &Connection,
+    input: &ConsumeBotApprovalInput<'_>,
+) -> Result<Value, DbError> {
+    if input
+        .channel
+        .is_some_and(|ch| ch.eq_ignore_ascii_case("email"))
+    {
+        return Err(DbError::Forbidden {
+            code: "email_approval_channel_forbidden",
+            message: "Approvals over email channel are forbidden".to_string(),
+        });
+    }
+    let approved = approve_bot_approval_only_on_tx(
+        tx,
+        input.bot_id,
+        input.approval_id,
+        input.actor,
+        now_millis(),
+    )?;
+    let bound = [
+        ("runId", input.run_id),
+        ("actionId", input.step_id),
+        ("payloadSha256", input.expected_payload_sha256),
+    ]
+    .iter()
+    .all(|(key, expected)| expected.is_none_or(|value| approved[*key] == value))
+        && input
+            .expected_policy_epoch
+            .is_none_or(|epoch| approved["policyEpoch"] == epoch);
+    if !bound {
+        return Err(DbError::Conflict {
+            code: "approval_already_consumed_or_mismatched",
+            message: format!("Approval {} does not match the request", input.approval_id),
+        });
+    }
+    Ok(approved)
+}
+
 impl DeskDb {
     /// Returns the current emergency-stop flag and its last update timestamp.
     pub fn get_estop(&self) -> Result<(bool, i64), DbError> {
@@ -3816,7 +3865,7 @@ impl DeskDb {
                 if input.decision != "deny" {
                     reject_unsigned_high_risk_approval_on_tx(tx, input.bot_id, input.approval_id)?;
                 }
-                Self::consume_bot_approval_on_tx(tx, &input, None, false)
+                Self::decide_bot_approval_on_tx(tx, &input, None)
             })?
         })
     }
@@ -3828,9 +3877,32 @@ impl DeskDb {
     ) -> Result<Value, DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                Self::consume_bot_approval_on_tx(tx, &input, intent_spec.as_ref(), false)
+                Self::decide_bot_approval_on_tx(tx, &input, intent_spec.as_ref())
             })?
         })
+    }
+
+    fn decide_bot_approval_on_tx(
+        tx: &Connection,
+        input: &ConsumeBotApprovalInput<'_>,
+        intent_spec: Option<&RecordToolIntentInput<'_>>,
+    ) -> Result<Result<Value, DbError>, DbError> {
+        let approval: Option<(String, String)> = tx
+            .query_row(
+                "SELECT action_id, action_class FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                [input.approval_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if intent_spec.is_none()
+            && input.decision == "approve"
+            && approval.is_some_and(|(action_id, action_class)| {
+                bot_consumes_approval_itself(&action_id, &action_class)
+            })
+        {
+            return approve_bot_retry_on_tx(tx, input).map(Ok);
+        }
+        Self::consume_bot_approval_on_tx(tx, input, intent_spec, false)
     }
 
     pub(crate) fn consume_bot_approval_on_tx(
