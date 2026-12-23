@@ -193,6 +193,19 @@ data class ProjectSessionUiState(
             messages.lastOrNull()?.role == BotChatRole.ASSISTANT
 }
 
+internal val ProjectSessionMessage.canBeQuoted: Boolean
+    get() = role == BotChatRole.ASSISTANT && !isError && userQuestion == null && displayContent.isNotBlank()
+
+internal fun quotedDraft(draft: String, answer: String): String {
+    val text = answer.trim()
+    val length = text.codePointCount(0, text.length)
+    val excerpt = if (length <= MAX_QUOTE_CHARS) text else text.substring(0, text.offsetByCodePoints(0, MAX_QUOTE_CHARS)).trimEnd() + "…"
+    val quote = excerpt.lines().filter { it.isNotBlank() }.joinToString("\n") { "> ${it.trimEnd()}" }
+    return listOf(draft.trimEnd(), quote).filter { it.isNotEmpty() }.joinToString("\n\n") + "\n\n"
+}
+
+private const val MAX_QUOTE_CHARS = 280
+
 @HiltViewModel
 class ProjectSessionViewModel internal constructor(
     private val repository: ProjectSessionRepository,
@@ -873,6 +886,15 @@ class ProjectSessionViewModel internal constructor(
             starter = nextStarter,
         )
         saveCurrentSessionDraft()
+    }
+
+    fun quoteAnswer(messageId: String) {
+        val current = mutableState.value
+        val answer = current.messages.firstOrNull { it.messageId == messageId && it.canBeQuoted } ?: return
+        editInput(quotedDraft(current.inputText, answer.displayContent))
+        mutableState.value = mutableState.value.let {
+            it.copy(starter = it.starter.copy(cursorToEndRevision = it.starter.cursorToEndRevision + 1))
+        }
     }
 
     fun addAttachment(attachment: ChatAttachmentDraft) {

@@ -214,6 +214,11 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     projectMaterialsAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
                         ?.items?.get("projects.materials")?.state == "available",
                     providers = mapProviderDirectory(snapBody.providers),
+                    sideChatAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
+                        ?.items?.get("sessions.side_chat")?.state == "available",
+                    providersWithoutReadOnly = snapBody.runner?.providers.orEmpty()
+                        .filter { it.capabilities?.readOnly == false }
+                        .mapTo(mutableSetOf()) { it.id.trim().lowercase() },
                 ),
             )
         } catch (ce: CancellationException) {

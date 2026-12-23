@@ -991,7 +991,14 @@ object DeskMappers {
             updatedAtEpochMs = updatedAtEpochMs,
             afRun = resolvedAfRun,
             linkedCardState = resolvedAfRun?.let { afRunCardStates[it] },
+            sideChatOf = sideChatSource(dto),
         )
+    }
+
+    private fun sideChatSource(dto: SessionDto): String? {
+        val origin = dto.forkedFrom as? JsonObject ?: return null
+        if ((origin["kind"] as? JsonPrimitive)?.contentOrNull != "side_chat") return null
+        return (origin["sessionId"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
     }
 
     fun mapAfRunCardStates(af: AfStateDto?): Map<String, CardState> {
@@ -1036,6 +1043,7 @@ object DeskMappers {
                 defaultProvider = project.defaultProvider?.takeIf { it.isNotBlank() },
                 defaultModel = project.defaultModel?.takeIf { it.isNotBlank() },
                 sessions = mappedSessions,
+                sideChats = mappedSessions.filter { it.sideChatOf != null }.toImmutableList(),
                 pinned = project.pinned,
                 defaultBranch = project.defaultBranch,
                 defaultEffort = project.defaultEffort,

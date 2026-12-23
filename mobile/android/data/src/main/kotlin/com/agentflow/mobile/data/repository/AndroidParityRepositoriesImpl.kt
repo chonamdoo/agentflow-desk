@@ -37,6 +37,7 @@ import com.agentflow.mobile.core.network.dto.ProjectAddRequestDto
 import com.agentflow.mobile.core.network.dto.ReviewFloorRequestDto
 import com.agentflow.mobile.core.network.dto.SessionQuestionAnswerDto
 import com.agentflow.mobile.core.network.dto.SessionQuestionResponseRequestDto
+import com.agentflow.mobile.core.network.dto.SideChatRequestDto
 import com.agentflow.mobile.core.network.dto.ToolDecisionRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
@@ -48,6 +49,7 @@ import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.ParityFailureException
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.SessionParityRepository
+import com.agentflow.mobile.domain.repository.SideChatRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import java.io.IOException
 import javax.inject.Inject
@@ -674,6 +676,27 @@ class SessionParityRepositoryImpl @Inject constructor(
             throw ParityFailureException("invalid_response", "답변 결과를 확인할 수 없습니다. 다시 불러오세요.")
         }
     }
+}
+
+@Singleton
+class SideChatRepositoryImpl @Inject constructor(
+    profiles: HostConnectionRepository,
+    registry: ActiveHostRegistry,
+    private val api: BotParityApi,
+    sessionExpiry: SessionExpiry,
+    json: Json,
+) : SideChatRepository {
+    private val guard = ParityRequestGuard(profiles, registry, sessionExpiry, json)
+
+    override suspend fun start(host: HostProfile, sessionId: String, question: String): Result<String> =
+        guard.execute(host, write = true) { binding ->
+            val receipt = guard.unwrap(
+                api.startSideChat(binding, requireCleanId(sessionId, "세션"), SideChatRequestDto(question.trim())),
+                "따로 물어보지 못했습니다",
+            )
+            receipt.sessionId.trim().takeIf { it.isNotEmpty() && it != sessionId }
+                ?: throw ParityFailureException("invalid_response", "질문을 보냈는지 확인할 수 없습니다. 다시 불러오세요.")
+        }
 }
 
 @Singleton
