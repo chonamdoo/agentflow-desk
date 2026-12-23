@@ -208,7 +208,7 @@ export const enPages = {
   "inbox.reportIncident": "Report an incident",
   "inbox.routine.runNow": "Run now",
   "inbox.routine.starting": "Starting…",
-  "inbox.routine.openBot": "Open bot",
+  "inbox.routine.botLink": "Open bot",
   "inbox.routine.started": "Routine started",
   "inbox.routine.startedHint": "See the result in the bot's run history.",
   "inbox.routine.failed": "Couldn't start the routine",

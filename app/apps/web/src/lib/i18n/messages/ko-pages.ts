@@ -206,7 +206,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "inbox.reportIncident": "장애 접수",
   "inbox.routine.runNow": "지금 실행",
   "inbox.routine.starting": "시작하는 중…",
-  "inbox.routine.openBot": "봇 열기",
+  "inbox.routine.botLink": "봇 열기",
   "inbox.routine.started": "반복 작업을 시작했습니다",
   "inbox.routine.startedHint": "결과는 봇의 실행 기록에서 볼 수 있습니다.",
   "inbox.routine.failed": "반복 작업을 시작하지 못했습니다",

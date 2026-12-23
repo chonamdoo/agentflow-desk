@@ -40,7 +40,7 @@ export function RoutineRunActions({ item, busy }: { item: InboxItem; busy: boole
       </Button>
       <Button size="sm" variant="outline" asChild>
         <Link to="/bots/$botId" params={{ botId }}>
-          <Bot /> {t("inbox.routine.openBot")}
+          <Bot /> {t("inbox.routine.botLink")}
         </Link>
       </Button>
     </>

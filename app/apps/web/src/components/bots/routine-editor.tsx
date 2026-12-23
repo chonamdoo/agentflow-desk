@@ -810,7 +810,9 @@ export function RoutineEditor({
                   </ToneBadge>
                 </div>
                 {routine.cron ? (
-                  <p className="mt-0.5 text-[11px] text-muted-foreground">{routine.cron}</p>
+                  <p className="mt-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
+                    {routine.cron}
+                  </p>
                 ) : null}
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
