@@ -3436,6 +3436,7 @@ mod tests {
                     "/nonexistent/profile".to_string(),
                 )]),
                 env_remove: vec!["CLAUDE_CODE_DISABLE_AUTO_MEMORY".to_string()],
+                login_guard: Default::default(),
             },
             dialect: super::StreamDialect::ClaudeStreamJson,
             startup_timeout: super::StartupTimeout::Standard,

@@ -6686,6 +6686,7 @@ done
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
+            login_guard: Default::default(),
         };
 
         let _ = run_agy_acp_turn(

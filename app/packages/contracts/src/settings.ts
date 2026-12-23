@@ -88,6 +88,23 @@ export const AfAttachBackoffSettings = z.object({
 });
 export type AfAttachBackoffSettings = z.infer<typeof AfAttachBackoffSettings>;
 
+export const AfProgressSettings = z.object({
+  providerBackoffDeadlineMs: z
+    .int()
+    .nonnegative()
+    .default(30 * 60_000),
+  ciDeadlineMs: z
+    .int()
+    .nonnegative()
+    .default(60 * 60_000),
+  workerTurnDeadlineMs: z
+    .int()
+    .nonnegative()
+    .default(30 * 60_000),
+  maxRetries: z.int().nonnegative().default(3),
+});
+export type AfProgressSettings = z.infer<typeof AfProgressSettings>;
+
 export function normalizeAfModelValue(model: string | null | undefined): string | null {
   if (typeof model !== "string") return null;
   const trimmed = model.trim();
@@ -491,6 +508,7 @@ const SettingsObject = z.object({
   af: z
     .object({
       attach: AfAttachBackoffSettings.prefault({}),
+      progress: AfProgressSettings.prefault({}),
       workflowDefaults: z.record(z.string(), AfWorkflowModelDefault).default({}),
     })
     .prefault({}),

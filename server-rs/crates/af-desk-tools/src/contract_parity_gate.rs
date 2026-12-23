@@ -377,6 +377,7 @@ fn collect_hand_contract_drifts(
         ("host-mode.ts", "HostResumeResponse"),
         ("host-mode.ts", "HostModeChangedPayload"),
         ("settings.ts", "AfAttachBackoffSettings"),
+        ("settings.ts", "AfProgressSettings"),
     ] {
         checked += 1;
         compare_object(generated, hand_sources, file, symbol, drifts, errors);

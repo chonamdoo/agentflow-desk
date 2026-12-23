@@ -25,6 +25,12 @@ const UTILITY_MODEL_JOB_KEYS: &[&str] = &[
 const FAILOVER_SCOPE_KEYS: &[&str] = &["bots", "sessions"];
 const OBSOLETE_FAILOVER_SCOPE_KEYS: &[&str] = &["roles", "afPreStart"];
 const NOTIFICATION_CATEGORY_KEYS: &[&str] = &["needs_you", "failure", "factory", "automation"];
+const AF_PROGRESS_KEYS: &[&str] = &[
+    "providerBackoffDeadlineMs",
+    "ciDeadlineMs",
+    "workerTurnDeadlineMs",
+    "maxRetries",
+];
 const DESKTOP_BOOL_KEYS: &[&str] = &["launchAtLogin", "closeToTray", "keepAwake", "nativeBrowser"];
 
 pub(crate) fn invalid_patch(message: impl Into<String>) -> DbError {
@@ -780,6 +786,18 @@ fn validate_af_contract(val: &Value, allow_map_null_deletes: bool) -> Result<(),
             return Err(invalid_patch(
                 "af.attach.maxStalledTurns must be an integer between 0 and 100",
             ));
+        }
+    }
+    if let Some(progress) = obj.get("progress") {
+        let p = require_object(progress, "af.progress")?;
+        for key in AF_PROGRESS_KEYS {
+            if let Some(v) = p.get(*key)
+                && !is_valid_js_nonneg_int(v)
+            {
+                return Err(invalid_patch(format!(
+                    "af.progress.{key} must be a non-negative integer"
+                )));
+            }
         }
     }
     if let Some(workflows) = obj.get("workflowDefaults") {
@@ -1650,6 +1668,19 @@ fn sanitize_af_sections(root: &mut Map<String, Value>) {
     let Some(obj) = af.as_object_mut() else {
         return;
     };
+    if let Some(progress) = obj.get_mut("progress") {
+        if let Some(p_obj) = progress.as_object_mut() {
+            for key in AF_PROGRESS_KEYS {
+                if let Some(v) = p_obj.get(*key)
+                    && !is_valid_js_nonneg_int(v)
+                {
+                    p_obj.remove(*key);
+                }
+            }
+        } else {
+            obj.remove("progress");
+        }
+    }
     if let Some(workflows) = obj.get_mut("workflowDefaults") {
         if let Some(wf_map) = workflows.as_object_mut() {
             wf_map.retain(|_, entry| {
