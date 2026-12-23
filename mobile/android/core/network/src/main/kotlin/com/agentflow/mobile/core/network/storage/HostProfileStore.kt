@@ -86,6 +86,7 @@ interface HostProfileStore {
     suspend fun saveProfiles(profiles: List<HostProfile>)
     suspend fun saveToken(profileId: String, token: String?)
     suspend fun readToken(profileId: String): String?
+    suspend fun forgetUnlistedTokens() = Unit
 }
 
 @Singleton
@@ -130,10 +131,30 @@ class EncryptedHostProfileStore @Inject constructor(
         return cipher.decrypt(encrypted)
     }
 
+    override suspend fun forgetUnlistedTokens() {
+        context.agentFlowHostStore.edit { prefs ->
+            json.withoutUnlistedTokens(prefs[profilesKey], prefs[tokensKey])?.let { prefs[tokensKey] = it }
+        }
+    }
+
     private suspend fun readEncryptedTokenMap(): Map<String, String> {
         val raw = context.agentFlowHostStore.data.first()[tokensKey] ?: return emptyMap()
         return runCatching {
             json.decodeFromString(MapSerializer(String.serializer(), String.serializer()), raw)
         }.getOrDefault(emptyMap())
     }
+}
+
+internal fun Json.withoutUnlistedTokens(rawProfiles: String?, rawTokens: String?): String? {
+    if (rawTokens == null) return null
+    val tokenMap = MapSerializer(String.serializer(), String.serializer())
+    val tokens = runCatching { decodeFromString(tokenMap, rawTokens) }.getOrNull() ?: return null
+    val profiles = if (rawProfiles == null) {
+        emptyList()
+    } else {
+        runCatching { decodeFromString(ListSerializer(HostProfile.serializer()), rawProfiles) }.getOrNull() ?: return null
+    }
+    val listed = profiles.map { it.id }.toSet()
+    val kept = tokens.filterKeys { it in listed }
+    return if (kept.size == tokens.size) null else encodeToString(tokenMap, kept)
 }

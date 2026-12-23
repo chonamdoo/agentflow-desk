@@ -88,6 +88,13 @@ class HostConnectionRepositoryImpl internal constructor(
             }
         }
         scope.launch {
+            try {
+                store.forgetUnlistedTokens()
+            } catch (_: IOException) {
+                return@launch
+            }
+        }
+        scope.launch {
             store.profilesFlow.collect { stored ->
                 val active = stored.firstOrNull { it.isActive } ?: stored.firstOrNull()
                 val token = active?.let { store.readToken(it.id) }

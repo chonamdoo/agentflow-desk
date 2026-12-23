@@ -48,6 +48,10 @@ class HostRemovalInterruptedTest {
 
         override suspend fun readToken(profileId: String): String? = savedTokens[profileId]
 
+        override suspend fun forgetUnlistedTokens() {
+            savedTokens.keys.retainAll(savedProfiles.value.map { it.id }.toSet())
+        }
+
         private fun write(change: () -> Unit) {
             if (writesLeft == 0) throw AppStopped()
             writesLeft--
@@ -125,5 +129,17 @@ class HostRemovalInterruptedTest {
 
         assertEquals(listOf("kept"), store.savedProfiles.value.map { it.id })
         assertEquals(mapOf("kept" to "token-kept"), store.savedTokens.toMap())
+    }
+
+    @Test
+    fun openingTheAppForgetsATokenLeftByAnOlderVersion() = runTest {
+        val store = StoppingStore()
+        store.savedProfiles.value = listOf(host("kept"))
+        store.savedTokens += mapOf("kept" to "token-kept", "removed" to "token-removed")
+
+        val repository = repository(store)
+
+        assertEquals(mapOf("kept" to "token-kept"), store.savedTokens.toMap())
+        assertEquals("token-kept", repository.activeBearerToken())
     }
 }
