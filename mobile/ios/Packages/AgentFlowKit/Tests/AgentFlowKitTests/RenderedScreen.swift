@@ -38,9 +38,10 @@ final class RenderedScreen {
 
     func shows(_ text: String) -> Bool {
         elements().contains { element in
-            let target = element as AnyObject
-            let words = [target.accessibilityLabel?() as String?, target.accessibilityValue?() as? String]
-            return words.contains { $0?.contains(text) == true }
+            ["accessibilityLabel", "accessibilityValue"].map(NSSelectorFromString).contains { word in
+                guard element.responds(to: word) else { return false }
+                return (element.perform(word)?.takeUnretainedValue() as? String)?.contains(text) == true
+            }
         }
     }
 
