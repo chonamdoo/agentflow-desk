@@ -8,6 +8,7 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -139,7 +140,7 @@ class CodeReviewSettingsScreenTest {
             overviews += 1
             val available = capability ?: return Result.failure(IllegalStateException("snapshot 확인 실패"))
             return Result.success(
-                ReviewConfigOverview(available, if (available) null else "disabled", projects, projects.associate { it.id to attempts }),
+                ReviewConfigOverview(available, if (available) null else "disabled", projects, projects.associate { it.id to attempts }, testProviders),
             )
         }
         override suspend fun load(host: HostProfile, projectId: String, refresh: Boolean): Result<ReviewConfigContext> {
@@ -189,20 +190,20 @@ class CodeReviewSettingsScreenTest {
     @Test
     fun aNewProviderKeepsItsServerNameAndIdAsReviewer() {
         val aurora = ReviewUnit("aurora", usable = true, loggedIn = true, accountCount = 1, accountIds = listOf("a1"))
-        val policy = ReviewPolicyDraft("rev-1", false, 3, listOf(ReviewPolicySlot("slot-1", ReviewCandidate("aurora", "a1"))))
+        val policy = ReviewPolicyDraft("rev-1", false, 3, listOf(ReviewPolicySlot("slot-1", ReviewCandidate("aurora-cli", "a1"))))
         val repo = FakeRepo(
             statuses = ArrayDeque(listOf(status(units = listOf(aurora, codex), policy = policy))),
             outcomes = ArrayDeque(listOf(ReviewSaveOutcome.Saved(status(units = listOf(aurora, codex), revision = "rev-2", policy = policy)))),
         )
         val vm = render(repo)
         scrollTo("code-review-unit-aurora")
-        composeRule.onNodeWithText("오로라").assertIsDisplayed()
+        composeRule.onNode(hasText("오로라") and hasAnyAncestor(hasTestTag("code-review-unit-aurora"))).assertIsDisplayed()
         vm.setMaxRounds(2)
         composeRule.waitForIdle()
         scrollTo("code-review-save")
         composeRule.onNodeWithTag("code-review-save").performClick()
         composeRule.waitForIdle()
-        assertEquals("aurora", repo.saves.single().slots.single().primary.provider)
+        assertEquals("aurora-cli", repo.saves.single().slots.single().primary.provider)
     }
 
     @Test

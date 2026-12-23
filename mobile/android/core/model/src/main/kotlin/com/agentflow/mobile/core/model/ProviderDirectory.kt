@@ -26,6 +26,8 @@ data class ProviderDirectory(
     fun idOf(raw: String?): ProviderId? =
         entry(raw)?.id ?: raw?.trim()?.takeIf { it.isNotEmpty() }?.let(::ProviderId)
 
+    fun keyOf(raw: String?): String = idOf(raw)?.wire?.lowercase().orEmpty()
+
     fun nameOf(raw: String?): String =
         entry(raw)?.displayName ?: raw?.trim()?.takeIf { it.isNotEmpty() } ?: UNDECIDED
 

@@ -118,7 +118,7 @@ class AccountFailoverRepositoryImpl @Inject constructor(
             return AccountQuotaResult(null, false, null, persistentListOf(), usageMeta?.fetchedAt)
         }
         val merged = statusSnapshot?.windows.orEmpty() + windows.filter {
-            providers.idOf(it.provider) == provider && it.accountId?.trim() == accountId
+            providers.keyOf(it.provider) == providers.keyOf(provider.wire) && it.accountId?.trim() == accountId
         }
         val seen = mutableSetOf<String>()
         val summaries = mutableListOf<AccountQuotaWindowSummary>()

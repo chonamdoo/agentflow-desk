@@ -357,8 +357,8 @@ internal fun CodeReviewSettingsScreen(
         item { SectionLabel("리뷰어 상태") }
         status.units.forEach { unit ->
             item(key = "unit-${unit.provider}") {
-                val badges = ReviewPolicyDrafts.lifecycleBadges(unit, state.context?.accounts.orEmpty(), state.context?.windows.orEmpty(), state.attempts)
-                DsCard(Modifier.testTag("code-review-unit-${ReviewPolicyDrafts.normalizeProvider(unit.provider)}")) {
+                val badges = ReviewPolicyDrafts.lifecycleBadges(unit, state.context?.accounts.orEmpty(), state.context?.windows.orEmpty(), state.attempts, status.providers)
+                DsCard(Modifier.testTag("code-review-unit-${status.providers.keyOf(unit.provider)}")) {
                     Text(LocalProviderDirectory.current.nameOf(unit.provider), style = MaterialTheme.typography.titleSmall, color = tokens.fg)
                     badges.forEach { badge ->
                         Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
