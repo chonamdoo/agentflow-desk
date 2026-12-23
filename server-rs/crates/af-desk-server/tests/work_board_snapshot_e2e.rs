@@ -104,6 +104,7 @@ impl Harness {
             .await
             .expect("bind");
         let port = listener.local_addr().expect("addr").port();
+        write_phones(&data_dir, port);
         let cfg = Config {
             host: "127.0.0.1".to_string(),
             port,
@@ -594,7 +595,11 @@ fn write_phones(data_dir: &std::path::Path, port: u16) {
 #[tokio::test]
 async fn work_board_hides_bots_and_runs_of_other_projects_from_a_phone_limited_to_one_project() {
     let fx = Harness::start("phone-scope").await;
-    write_phones(&fx.data_dir, fx.port);
+    for id in ["proj-a", "proj-b"] {
+        fx.db()
+            .create_project(&json!({ "id": id, "name": id, "path": fx.root.join(id) }))
+            .expect("create project");
+    }
     let mut bot_ids = Vec::new();
     for (name, slug, project) in [
         ("Mine Bot", "mine-bot", json!("proj-a")),
