@@ -121,6 +121,9 @@ class ProjectSessionSubagentViewModelAndUiTest {
         for (provider in listOf("claude", "codex", "agy", "local-llm")) {
             var messages = persistentListOf(ProjectSessionMessage("q", BotChatRole.USER, "정리해 줘"))
             val repo = object : TestProjectSessionRepository {
+                override suspend fun sendMessage(sessionId: String, text: String, selection: com.agentflow.mobile.core.model.ChatModelOption?) =
+                    Result.success("queued")
+
                 override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
                     ProjectSessionDetail(
                         session = ProjectSessionSummary(
