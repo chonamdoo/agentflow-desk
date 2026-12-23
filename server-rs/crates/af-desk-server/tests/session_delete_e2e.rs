@@ -1,0 +1,625 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use af_desk_db::DeskDb;
+use af_desk_db::rusqlite::Connection;
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::host_adopt::{OfflineBackupRestoreOptions, restore_backup_offline};
+use af_desk_server::server::{RunningServer, spawn_server};
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TOKEN: &str = "session-delete-token-0123456789abcdef";
+
+fn temp_root(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("af-session-delete-{label}-{nanos}"));
+    fs::create_dir_all(dir.join("home")).expect("create home");
+    fs::create_dir_all(dir.join("data")).expect("create data");
+    dir
+}
+
+async fn start(root: &Path) -> RunningServer {
+    let config = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: root.join("home"),
+        data_dir: Some(root.join("data")),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "session-delete-inst".to_string(),
+        attach_port: None,
+        headless_host: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    spawn_server(config, None).await.expect("spawn server")
+}
+
+async fn http(port: u16, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let bytes = body
+        .map(|v| serde_json::to_vec(&v).expect("serialize body"))
+        .unwrap_or_default();
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Full::new(bytes::Bytes::from(bytes)))
+        .expect("build request");
+    let response = sender.send_request(request).await.expect("send request");
+    let status = response.status();
+    let raw = response
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
+}
+
+fn database(root: &Path) -> Connection {
+    let conn = Connection::open(root.join("data").join("agentflow.db")).expect("open database");
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .expect("set busy timeout");
+    conn
+}
+
+fn count(root: &Path, sql: &str) -> i64 {
+    database(root)
+        .query_row(sql, [], |row| row.get(0))
+        .expect("count rows")
+}
+
+fn session_row(id: &str, parent: &str, status: &str) -> String {
+    format!(
+        "INSERT INTO sessions
+             (id, role, parent_session_id, started_by, purpose, title, work_key, scope, provider,
+              autonomy, status, cwd, resume_token, created_at, updated_at)
+         VALUES ('{id}', 'worker', {parent}, 'user', 'PURPOSE-{id}', 'TITLE-{id}', 'key-{id}',
+                 'write', 'never-seen-provider', 'standard', '{status}', '/tmp', 'RESUME-{id}',
+                 '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');"
+    )
+}
+
+fn content_rows(id: &str) -> String {
+    format!(
+        "INSERT INTO threads (session_id, id, created_at)
+             VALUES ('{id}', 'main', '2026-12-01T00:00:00Z');
+         INSERT INTO turns (session_id, id, thread_id, status, started_at)
+             VALUES ('{id}', 'turn-1', 'main', 'completed', '2026-12-01T00:00:00Z');
+         INSERT INTO items
+             (session_id, id, thread_id, turn_id, position, kind, status, data, created_at,
+              updated_at)
+             VALUES ('{id}', 'item-1', 'main', 'turn-1', 0, 'message', 'completed',
+                     '{{\"text\":\"BODY-{id}\"}}', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+         INSERT INTO item_search (session_id, item_id, text)
+             VALUES ('{id}', 'item-1', 'BODY-{id}');
+         INSERT INTO usage_ledger
+             (session_id, turn_id, thread_id, provider, model, role, source, ts, updated_at)
+             VALUES ('{id}', 'turn-1', 'main', 'never-seen-provider', 'm', 'worker', 'user',
+                     '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+         INSERT INTO approved_recall_memories
+             (memory_id, approved_by, source_session_id, source_item_id, content_revision,
+              content_sha256, target_kind, visibility_scope, approved_at, status, updated_at)
+             VALUES ('mem-{id}', 'owner', '{id}', 'item-1', 1, 'sha', 'project', 'project',
+                     '2026-12-01T00:00:00Z', 'active', '2026-12-01T00:00:00Z');
+         INSERT INTO temp_blob (id, relpath, kind, expires_ms, created_at)
+             VALUES ('blob-{id}', 'chat-attachments/sessions/{id}/note.txt', 'chat_attachment',
+                     9999999999999, 1);
+         INSERT INTO blob_pin (blob_id, kind, owner_id, created_at)
+             VALUES ('blob-{id}', 'chat_message', '{id}', 1);"
+    )
+}
+
+fn attachment_dir(root: &Path, id: &str) -> PathBuf {
+    root.join("data")
+        .join("chat-attachments")
+        .join("sessions")
+        .join(id)
+}
+
+fn seed_conversation(root: &Path, id: &str) {
+    database(root)
+        .execute_batch(&format!(
+            "{}{}",
+            session_row(id, "NULL", "idle"),
+            content_rows(id)
+        ))
+        .expect("seed conversation");
+    fs::create_dir_all(attachment_dir(root, id)).expect("attachment dir");
+    fs::write(attachment_dir(root, id).join("note.txt"), "ATTACHED").expect("attachment");
+}
+
+fn assert_content_hidden(root: &Path, id: &str) {
+    assert_eq!(
+        count(
+            root,
+            &format!(
+                "SELECT COUNT(*) FROM sessions WHERE id = '{id}' AND deleted_at IS NOT NULL
+                   AND title IS NULL AND purpose = '' AND resume_token IS NULL"
+            )
+        ),
+        1
+    );
+    for sql in [
+        format!("SELECT COUNT(*) FROM item_search WHERE session_id = '{id}'"),
+        format!("SELECT COUNT(*) FROM blob_pin WHERE owner_id = '{id}'"),
+        format!(
+            "SELECT COUNT(*) FROM approved_recall_memories
+             WHERE source_session_id = '{id}' AND status = 'active'"
+        ),
+    ] {
+        assert_eq!(count(root, &sql), 0, "{sql}");
+    }
+    assert_eq!(
+        count(
+            root,
+            &format!("SELECT COUNT(*) FROM usage_ledger WHERE session_id = '{id}'")
+        ),
+        1
+    );
+}
+
+fn finish_purge(root: &Path) {
+    let db = DeskDb::open(
+        &root.join("data").join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open desk db");
+    for _ in 0..20 {
+        if db.pending_session_purges().expect("pending").is_empty() {
+            break;
+        }
+        db.run_history_purge_batch(1000).expect("purge batch");
+    }
+    assert!(db.pending_session_purges().expect("pending").is_empty());
+    db.close().expect("close desk db");
+}
+
+fn assert_content_purged(root: &Path, id: &str) {
+    for table in ["items", "turns", "threads", "events"] {
+        assert_eq!(
+            count(
+                root,
+                &format!("SELECT COUNT(*) FROM {table} WHERE session_id = '{id}'")
+            ),
+            0,
+            "{table}"
+        );
+    }
+}
+
+async fn assert_not_reachable(port: u16, id: &str) {
+    let (status, body) = http(port, Method::GET, &format!("/api/sessions/{id}"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = http(port, Method::GET, "/api/sessions", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains(id), "{body}");
+}
+
+#[tokio::test]
+async fn deleted_conversation_stays_deleted_after_restart_and_backup_restore() {
+    let root = temp_root("restore");
+    let server = start(&root).await;
+    seed_conversation(&root, "s-gone");
+    seed_conversation(&root, "s-kept");
+
+    let (status, backup) = http(
+        server.port(),
+        Method::POST,
+        "/api/bots/backups",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{backup}");
+
+    let (status, deleted) = http(server.port(), Method::DELETE, "/api/sessions/s-gone", None).await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["ok"], true);
+    assert_eq!(deleted["purgeQueued"], true);
+    assert!(!attachment_dir(&root, "s-gone").exists());
+    assert!(attachment_dir(&root, "s-kept").join("note.txt").exists());
+    assert_content_hidden(&root, "s-gone");
+    assert_not_reachable(server.port(), "s-gone").await;
+    let (status, again) = http(server.port(), Method::DELETE, "/api/sessions/s-gone", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{again}");
+    server.shutdown().await;
+
+    finish_purge(&root);
+    assert_content_purged(&root, "s-gone");
+    assert_eq!(
+        count(
+            &root,
+            "SELECT COUNT(*) FROM items WHERE session_id = 's-kept'"
+        ),
+        1
+    );
+
+    let name = backup["fileName"].as_str().expect("fileName");
+    let mut options = OfflineBackupRestoreOptions::new(
+        root.join("data"),
+        root.join("data").join("backups").join(name),
+    );
+    options.lock_home = Some(root.join("home"));
+    options.migrations_dir = Some(af_desk_db::test_support::migrations_dir());
+    restore_backup_offline(options).expect("offline restore");
+    assert_content_hidden(&root, "s-gone");
+
+    finish_purge(&root);
+    assert_content_purged(&root, "s-gone");
+    let server = start(&root).await;
+    assert_not_reachable(server.port(), "s-gone").await;
+    let (status, kept) = http(server.port(), Method::GET, "/api/sessions/s-kept", None).await;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn conversation_with_unfinished_work_is_not_deleted() {
+    let root = temp_root("unfinished");
+    let server = start(&root).await;
+    let cases = [
+        (
+            "s-running",
+            "UPDATE sessions SET status = 'running' WHERE id = 's-running';",
+            "session_busy",
+        ),
+        (
+            "s-queued",
+            "INSERT INTO queued_messages (id, session_id, input, created_at)
+             VALUES ('q-1', 's-queued', '{}', '2026-12-01T00:00:00Z');",
+            "session_has_queued_messages",
+        ),
+        (
+            "s-approval",
+            "INSERT INTO inbox_items
+                 (id, kind, status, title, session_id, request_id, created_at, updated_at)
+             VALUES ('inbox-1', 'approval', 'open', 'ask', 's-approval', 'req-1',
+                     '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');",
+            "session_has_pending_approval",
+        ),
+        (
+            "s-bound",
+            "UPDATE sessions SET af_run = 'run-1' WHERE id = 's-bound';",
+            "session_has_af_run",
+        ),
+        ("s-parent", "", "session_has_children"),
+    ];
+    for (id, setup, _) in cases {
+        seed_conversation(&root, id);
+        database(&root).execute_batch(setup).expect("setup case");
+    }
+    database(&root)
+        .execute_batch(&session_row("s-child", "'s-parent'", "idle"))
+        .expect("seed child");
+
+    for (id, _, code) in cases {
+        let (status, body) = http(
+            server.port(),
+            Method::DELETE,
+            &format!("/api/sessions/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{id}: {body}");
+        assert_eq!(body["error"]["code"], code, "{body}");
+        assert_eq!(
+            count(
+                &root,
+                &format!("SELECT COUNT(*) FROM sessions WHERE id = '{id}' AND deleted_at IS NULL")
+            ),
+            1,
+            "{id}"
+        );
+        assert_eq!(
+            count(
+                &root,
+                &format!("SELECT COUNT(*) FROM item_search WHERE session_id = '{id}'")
+            ),
+            1,
+            "{id}"
+        );
+        assert!(attachment_dir(&root, id).join("note.txt").exists(), "{id}");
+    }
+
+    let (status, body) = http(server.port(), Method::DELETE, "/api/sessions/s-child", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = http(
+        server.port(),
+        Method::DELETE,
+        "/api/sessions/s-parent",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+async fn delete(port: u16, id: &str) -> (StatusCode, Value) {
+    http(port, Method::DELETE, &format!("/api/sessions/{id}"), None).await
+}
+
+fn change(root: &Path, sql: &str) {
+    database(root).execute_batch(sql).expect("change rows");
+}
+
+async fn refusal(port: u16, root: &Path, id: &str) -> Value {
+    let (status, body) = delete(port, id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{id}: {body}");
+    let kept = format!("SELECT COUNT(*) FROM sessions WHERE id = '{id}' AND deleted_at IS NULL");
+    assert_eq!(count(root, &kept), 1, "{id}");
+    body["error"]["code"].clone()
+}
+
+#[tokio::test]
+async fn conversation_with_open_server_work_is_not_deleted() {
+    let root = temp_root("server-work");
+    let server = start(&root).await;
+    for id in ["s-check", "s-resume", "s-pm", "s-task"] {
+        seed_conversation(&root, id);
+    }
+    change(
+        &root,
+        "UPDATE sessions SET role = 'pm', project_id = 'p-work' WHERE id = 's-pm';
+         INSERT INTO completion_check_chains
+             (id, project_id, session_id, origin_turn_id, state, commands_hash, estop_epoch,
+              origin_elevation_grant, origin_autonomy, created_at, updated_at)
+             VALUES ('chain-1', 'p-work', 's-check', 'turn-1', 'check_pending', 'h', 0, 'owner',
+                     'auto', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+         INSERT INTO session_limit_resumes
+             (session_id, failed_turn_id, resume_at, estop_epoch, provider, provenance)
+             VALUES ('s-resume', 'turn-1', '2099-01-01T00:00:00Z', 0, 'never-seen-provider',
+                     'user');
+         INSERT INTO pm_swarm_notes
+             (note_id, project_id, kind, body_json, plan_id, plan_sha, approved_at, consumed_at,
+              created_at, updated_at)
+             VALUES ('note-1', 'p-work', 'plan', '{}', 'plan-1', 'sha', '2026-12-01T00:00:00Z',
+                     '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+         INSERT INTO pm_swarm_slices
+             (slice_id, project_id, mode, state, provenance, declared_owned_paths_json, plan_id,
+              plan_sha, authorized_estop_epoch, request_id, pinned_provider, pinned_model,
+              executor, completion_kind, parent_session_id, session_id, stopped_at, stop_reason,
+              created_at, updated_at)
+             VALUES
+             ('task-1', 'p-work', 'single', 'approved', 'user', '[]', 'plan-1', 'sha', 999,
+              'plan-1:a', 'claude', 'm', 'desk_session', 'human_approval', 's-pm', NULL, NULL,
+              NULL, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+             ('task-2', 'p-work', 'single', 'approved', 'user', '[]', 'plan-1', 'sha', 999,
+              'plan-1:b', 'claude', 'm', 'desk_session', 'human_approval', 's-pm', 's-task',
+              '2026-12-01T00:00:00Z', 'user', '2026-12-01T00:00:00Z',
+              '2026-12-01T00:00:00Z');",
+    );
+
+    let port = server.port();
+    assert_eq!(
+        refusal(port, &root, "s-check").await,
+        "session_has_running_check"
+    );
+    assert_eq!(
+        refusal(port, &root, "s-resume").await,
+        "session_has_scheduled_resume"
+    );
+    assert_eq!(refusal(port, &root, "s-pm").await, "session_has_open_work");
+    assert_eq!(
+        refusal(port, &root, "s-task").await,
+        "session_has_open_work"
+    );
+
+    change(
+        &root,
+        "UPDATE completion_check_chains
+             SET state = 'reported', status = 'not_run', stopped_by = 'cancel';
+         UPDATE session_limit_resumes SET resume_at = NULL, reason = 'stopped';
+         UPDATE pm_swarm_slices SET stopped_at = '2026-12-01T00:00:00Z', stop_reason = 'user'
+             WHERE slice_id = 'task-1';",
+    );
+    assert_eq!(refusal(port, &root, "s-pm").await, "session_has_open_work");
+    assert_eq!(
+        refusal(port, &root, "s-task").await,
+        "session_has_open_work"
+    );
+    change(&root, "UPDATE pm_swarm_slices SET state = 'withdrawn';");
+    for id in ["s-check", "s-resume", "s-pm", "s-task"] {
+        let (status, body) = delete(server.port(), id).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {body}");
+    }
+    assert_eq!(
+        count(&root, "SELECT COUNT(*) FROM session_limit_resumes"),
+        0
+    );
+    assert_eq!(
+        count(&root, "SELECT COUNT(*) FROM completion_check_chains"),
+        1
+    );
+    server.shutdown().await;
+
+    let db = DeskDb::open(
+        &root.join("data").join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open desk db");
+    assert!(db.list_pm_work_parents().expect("work parents").is_empty());
+    db.close().expect("close desk db");
+    let _ = fs::remove_dir_all(root);
+}
+
+fn git(folder: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("run git");
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+async fn input_tokens(port: u16) -> Value {
+    let (status, report) = http(
+        port,
+        Method::GET,
+        "/api/usage/report?from=2026-12-01&to=2026-12-31",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    report["totals"]["inputTokens"].clone()
+}
+
+#[tokio::test]
+async fn deletion_keeps_usage_totals_run_records_and_unsaved_work() {
+    let root = temp_root("kept");
+    let server = start(&root).await;
+    seed_conversation(&root, "s-work");
+
+    let folder = root.join("work");
+    fs::create_dir_all(folder.join(".agent-flow")).expect("work folder");
+    git(&folder, &["init", "-q"]);
+    fs::write(folder.join("done.txt"), "committed").expect("write");
+    git(&folder, &["add", "done.txt"]);
+    git(&folder, &["commit", "-q", "-m", "not pushed"]);
+    fs::write(folder.join("done.txt"), "changed").expect("write");
+    fs::write(folder.join("new.txt"), "untracked").expect("write");
+    fs::write(folder.join(".agent-flow").join("events.jsonl"), "{}\n").expect("ledger");
+    let unsaved = git(&folder, &["status", "--porcelain"]);
+
+    change(
+        &root,
+        &format!(
+            "UPDATE sessions SET project_id = 'p-work', cwd = '{folder}',
+                 worktree_path = '{folder}', worktree_origin = 'desk_created'
+                 WHERE id = 's-work';
+             UPDATE usage_ledger SET input_tokens = 321 WHERE session_id = 's-work';
+             INSERT INTO automation_runs
+                 (id, automation_id, status, triggered_by, started_by, purpose, work_key, scope,
+                  session_id, started_at)
+                 VALUES ('run-1', 'auto-1', 'success', 'schedule', 'user', 'p', 'k', 'write',
+                         's-work', '2026-12-01T00:00:00Z');",
+            folder = folder.display()
+        ),
+    );
+    assert_eq!(input_tokens(server.port()).await, 321);
+
+    let (status, body) = delete(server.port(), "s-work").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["worktree"]["removed"], false);
+    assert_eq!(body["worktree"]["reason"], "kept_on_delete");
+    assert_eq!(input_tokens(server.port()).await, 321);
+    assert_eq!(
+        count(
+            &root,
+            "SELECT COUNT(*) FROM automation_runs WHERE session_id = 's-work'"
+        ),
+        1
+    );
+    server.shutdown().await;
+
+    finish_purge(&root);
+    let db = DeskDb::open(
+        &root.join("data").join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open desk db");
+    assert!(
+        !db.begin_worktree_retirement_sweep("9999-01-01T00:00:00Z")
+            .expect("sweep")
+    );
+    db.close().expect("close desk db");
+    assert_eq!(git(&folder, &["status", "--porcelain"]), unsaved);
+    assert_eq!(git(&folder, &["rev-list", "--count", "HEAD"]).trim(), "1");
+    assert_eq!(
+        fs::read_to_string(folder.join(".agent-flow").join("events.jsonl")).expect("ledger"),
+        "{}\n"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn conversation_bound_to_a_run_is_deleted_only_when_the_run_is_over() {
+    let root = temp_root("bound-run");
+    let server = start(&root).await;
+    Connection::open(root.join("data").join("projection.db"))
+        .expect("open projection")
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS projects (id TEXT, path TEXT, kit_json TEXT);
+             CREATE TABLE IF NOT EXISTS runs
+                 (project TEXT, run TEXT, origin TEXT, card_state TEXT, desired TEXT,
+                  row_json TEXT);
+             CREATE TABLE IF NOT EXISTS cards
+                 (project TEXT, key TEXT, origin TEXT, title TEXT, provider TEXT, host TEXT,
+                  request_id TEXT, run TEXT, card_state TEXT, exec_args_json TEXT);
+             CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+             INSERT INTO runs (project, run, origin, card_state, desired, row_json) VALUES
+                 ('p-run', 'run-live', 'o', 'WORKING', 'live', '{}'),
+                 ('p-run', 'run-held', 'o', 'WAITING', 'held', '{}'),
+                 ('p-run', 'run-done', 'o', 'DONE', 'done', '{}'),
+                 ('p-run', 'run-aborted', 'o', 'ABORTED', 'aborted', '{}');",
+        )
+        .expect("seed projection");
+    let cases = [
+        ("s-live", "run-live"),
+        ("s-held", "run-held"),
+        ("s-unseen", "run-unseen"),
+        ("s-done", "run-done"),
+        ("s-aborted", "run-aborted"),
+    ];
+    for (id, run) in cases {
+        seed_conversation(&root, id);
+        change(
+            &root,
+            &format!(
+                "UPDATE sessions SET project_id = 'p-run', af_run = '{run}', status = 'archived',
+                     archived_at = '2026-12-01T00:00:00Z' WHERE id = '{id}';"
+            ),
+        );
+    }
+
+    let port = server.port();
+    assert_eq!(refusal(port, &root, "s-live").await, "session_has_af_run");
+    assert_eq!(refusal(port, &root, "s-held").await, "session_has_af_run");
+    assert_eq!(refusal(port, &root, "s-unseen").await, "session_has_af_run");
+    for id in ["s-done", "s-aborted"] {
+        let (status, body) = delete(port, id).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {body}");
+    }
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
