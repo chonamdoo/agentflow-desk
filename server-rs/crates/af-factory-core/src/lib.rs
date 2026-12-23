@@ -26,7 +26,7 @@ pub use limits::{
     DEFAULT_INTAKE_BATCH_LIMIT, DEFAULT_MAIN_CI_WATCH_SECONDS, DEFAULT_MAX_CONCURRENT_BUILDS,
     DEFAULT_MAX_OPEN_PRS, DEFAULT_MAX_REVIEWABLE_FILES, DEFAULT_MAX_REVIEWABLE_LINES,
     DEFAULT_PROTECTED_PATHS, FACTORY_INTAKE_LABEL, FactoryLimits, LimitValidationError,
-    PUBLISH_MAX_ATTEMPTS, validate_limits_for_mode,
+    PUBLISH_MAX_ATTEMPTS, PostMergeWatch, validate_limits_for_mode,
 };
 pub use metrics::{
     EventRecord, FactoryMetrics, ItemCostRecord, MIN_SHA_PREFIX_LEN, MergedCommit, MetricsExtras,
