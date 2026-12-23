@@ -10,11 +10,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::contract_parity_gate;
 use crate::settings_effect_gate::{
-    CargoTargetKind, GateOptions, cargo_test_result, check_repo_with_options as check_g3_repo,
-    check_shrink_only_for, parse_pending_list_with_prefix, parse_prefixed_g_id,
-    read_safe_repo_file, run_cargo_tests, rust_test_path_matches_target, strip_rust_cfg_test,
-    validate_safe_repo_file,
+    CargoTargetKind, GateOptions, cargo_test_result,
+    check_repo_with_test_binaries as check_g3_repo, check_shrink_only_for,
+    parse_pending_list_with_prefix, parse_prefixed_g_id, read_safe_repo_file, run_cargo_tests,
+    rust_test_path_matches_target, strip_rust_cfg_test, validate_safe_repo_file,
 };
+use crate::test_binaries::TestBinaries;
 
 pub const AUDIT_MANIFEST_PATH: &str = "tools/g5-release-audit.json";
 pub const PENDING_PATH: &str = "tools/g5-release-pending.txt";
@@ -225,7 +226,15 @@ pub fn check_repo(
 }
 
 pub fn check_repo_with_options(repo_root: &Path, options: &AuditOptions) -> ReleaseAuditReport {
-    let report = audit_repo(repo_root, options);
+    check_repo_with_test_binaries(repo_root, options, None)
+}
+
+pub fn check_repo_with_test_binaries(
+    repo_root: &Path,
+    options: &AuditOptions,
+    test_binaries: Option<&TestBinaries>,
+) -> ReleaseAuditReport {
+    let report = audit_repo(repo_root, options, test_binaries);
     if options.release_mode {
         report.release_verdict()
     } else {
@@ -233,7 +242,11 @@ pub fn check_repo_with_options(repo_root: &Path, options: &AuditOptions) -> Rele
     }
 }
 
-fn audit_repo(repo_root: &Path, options: &AuditOptions) -> ReleaseAuditReport {
+fn audit_repo(
+    repo_root: &Path,
+    options: &AuditOptions,
+    test_binaries: Option<&TestBinaries>,
+) -> ReleaseAuditReport {
     let canon_root = match fs::canonicalize(repo_root) {
         Ok(p) => p,
         Err(err) => {
@@ -291,15 +304,20 @@ fn audit_repo(repo_root: &Path, options: &AuditOptions) -> ReleaseAuditReport {
         base_ref: options.base_ref.clone(),
         vitest_bin: options.vitest_bin.clone(),
     };
-    let g3 = check_g3_repo(&canon_root, &g3_opts);
+    let g3 = check_g3_repo(&canon_root, &g3_opts, test_binaries);
     if !g3.ok {
         for err in &g3.errors {
             errors.push(format!("g3 failed: {err}"));
         }
     }
 
-    let (g4_ok, executed_journey_tests) =
-        run_journey_subset(&canon_root, repo_root, &manifest.journey_tests, &mut errors);
+    let (g4_ok, executed_journey_tests) = run_journey_subset(
+        &canon_root,
+        repo_root,
+        &manifest.journey_tests,
+        test_binaries,
+        &mut errors,
+    );
 
     let (cap_gated_count, manifest_pending) = verify_non_works_items(
         &canon_root,
@@ -406,6 +424,7 @@ fn run_journey_subset(
     canon_root: &Path,
     repo_root: &Path,
     tests: &[JourneyTestEntry],
+    test_binaries: Option<&TestBinaries>,
     errors: &mut Vec<String>,
 ) -> (bool, usize) {
     if tests.is_empty() {
@@ -459,7 +478,7 @@ fn run_journey_subset(
             planned.push(Ok((entry, case)));
         }
     }
-    let results = run_cargo_tests(canon_root, &executed);
+    let results = run_cargo_tests(canon_root, &executed, test_binaries);
     for item in planned {
         match item {
             Err(message) => errors.push(message),
