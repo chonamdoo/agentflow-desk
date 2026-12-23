@@ -826,6 +826,7 @@ async fn n03_r2_boot_reconcile_voids_approvals_trigger_pause_quiet_hours_deep_dr
 
 #[tokio::test]
 async fn routine_failure_notice_reaches_the_inbox_once_after_three_real_failures() {
+    let mut checked = Vec::new();
     for provider in SupportedProvider::ALL {
         let root = temp_dir("failure-notice");
         let fake_cli = root.join("fake-provider.sh");
@@ -868,16 +869,20 @@ async fn routine_failure_notice_reaches_the_inbox_once_after_three_real_failures
             })),
         )
         .await;
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(
+                routine["error"]["code"], "capability_unavailable",
+                "{routine}"
+            );
+            server.shutdown().await;
+            let _ = fs::remove_dir_all(&root);
+            continue;
+        }
         assert!(status.is_success(), "{routine}");
 
+        let mut run_path = format!("/api/bots/{bot_id}/routines/watch/run");
         for (finished, expected) in [(1, 0), (2, 0), (3, 1), (4, 1)] {
-            let (status, run) = send_request(
-                port,
-                "POST",
-                &format!("/api/bots/{bot_id}/routines/watch/run"),
-                Some(&json!({})),
-            )
-            .await;
+            let (status, run) = send_request(port, "POST", &run_path, Some(&json!({}))).await;
             assert!(status.is_success(), "{run}");
             let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
             loop {
@@ -914,10 +919,21 @@ async fn routine_failure_notice_reaches_the_inbox_once_after_three_real_failures
                     notice["title"],
                     "반복 작업이 3번 연달아 실패했어요: 아침 점검"
                 );
+                let routine = &notice["resolution"]["routine"];
+                run_path = format!(
+                    "/api/bots/{}/routines/{}/run",
+                    routine["botId"].as_str().expect("notice botId"),
+                    routine["routineId"]
+                        .as_str()
+                        .expect("notice routineId")
+                        .replace(':', "%3A")
+                );
             }
         }
 
+        checked.push(provider.id());
         server.shutdown().await;
         let _ = fs::remove_dir_all(&root);
     }
+    assert!(checked.len() > 1, "{checked:?}");
 }

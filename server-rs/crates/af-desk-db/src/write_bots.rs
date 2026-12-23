@@ -16,7 +16,6 @@ use crate::bot_policy::{
     HIGH_RISK_APPROVAL_TTL_SEC, PolicySnapshot, RegisteredTool, ToolEnvelopeV1, ToolRoute, decide,
 };
 use crate::migrate::{DbError, DeskDb};
-use crate::read::get_inbox_item_on_conn;
 use crate::read_bots::{
     BotProviderPreference, BotSubagentConfig, BotSubagentSpec, OwnerOnlyReason,
     REWRITE_AND_EXECUTE, SINGLE_PASS, SUBAGENT_DEFAULT_MAX_CONCURRENCY, SUBAGENT_MAX_SLOTS,
@@ -30,9 +29,7 @@ use crate::settings::{is_known_provider_id, is_provider_disabled, normalize_prov
 use crate::skill_release::{SkillReleaseBinding, lookup_reserved_host_tool};
 use crate::tool_schema::{builtin_tool_input_schema, validate_args};
 use crate::types::{BotConversationResumeLease, BotMessagePhase, BotResumeRotation};
-use crate::write::{
-    append_event_on_conn, new_uuid, now_iso, now_millis, sha256_lower_hex, with_write_tx,
-};
+use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 
 pub const GENESIS_EVENT_SHA256: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
@@ -42,7 +39,6 @@ pub const MEMORY_BODY_MAX_BYTES: usize = 2048;
 pub const MEMORY_MAX_PROPOSALS_PER_RUN: i64 = 10;
 pub const MEMORY_MAX_ACTIVE_PER_BOT: i64 = 200;
 pub const MEMORY_VERIFIED_TTL_MS: i64 = 90 * 86_400_000;
-const ROUTINE_FAILURES_BEFORE_NOTICE: i64 = 3;
 
 fn valid_hex(s: &str, expected_len: usize) -> bool {
     s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -3723,7 +3719,7 @@ impl DeskDb {
                 if target_state == "FAILED"
                     && let Some(routine_id) = row.routine_id.as_deref()
                 {
-                    notify_repeated_routine_failure_on_conn(
+                    crate::routine_failure_notice::notify_on_conn(
                         tx,
                         &row.bot_id,
                         routine_id,
@@ -7405,6 +7401,7 @@ impl DeskDb {
                     "DELETE FROM bot_watch_cursors WHERE bot_id = ?1 AND routine_id = ?2",
                     params![bid, resolved_id],
                 )?;
+                crate::routine_failure_notice::start_over_on_conn(tx, &bid, &resolved_id)?;
                 tx.execute(
                     "DELETE FROM trigger_routine_state WHERE routine_id = ?1 AND (bot_id = ?2 OR bot_id IS NULL)",
                     params![resolved_id, bid],
@@ -7560,7 +7557,7 @@ impl DeskDb {
                                 estop: None,
                             },
                         )?;
-                        notify_repeated_routine_failure_on_conn(
+                        crate::routine_failure_notice::notify_on_conn(
                             tx,
                             &bot_id,
                             &routine_id,
@@ -10248,75 +10245,6 @@ fn sanitize_bot_run_error(raw: Option<&str>) -> Option<String> {
     }
 }
 
-fn notify_repeated_routine_failure_on_conn(
-    conn: &Connection,
-    bot_id: &str,
-    routine_id: &str,
-    error: Option<&str>,
-) -> Result<(), DbError> {
-    let Some((_, watermark, _, _)) = load_routine_cursor_meta_on_conn(conn, bot_id, routine_id)?
-    else {
-        return Ok(());
-    };
-    let (succeeded_at, succeeded_row): (i64, i64) = conn
-        .query_row(
-            "SELECT finished_at, rowid FROM bot_runs \
-             WHERE bot_id = ?1 AND routine_id = ?2 AND state = 'DONE' AND finished_at IS NOT NULL \
-             ORDER BY finished_at DESC, rowid DESC LIMIT 1",
-            params![bot_id, routine_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?
-        .unwrap_or((i64::MIN, i64::MIN));
-    let streak: Option<(String, i64)> = conn
-        .query_row(
-            "SELECT run_id, COUNT(*) OVER () FROM bot_runs \
-             WHERE bot_id = ?1 AND routine_id = ?2 AND state = 'FAILED' \
-               AND finished_at IS NOT NULL AND (finished_at, rowid) > (?3, ?4) \
-             ORDER BY finished_at, rowid LIMIT 1",
-            params![bot_id, routine_id, succeeded_at, succeeded_row],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((first_failed_run, failures)) =
-        streak.filter(|(_, failures)| *failures >= ROUTINE_FAILURES_BEFORE_NOTICE)
-    else {
-        return Ok(());
-    };
-    let routine_title = watermark
-        .pointer("/routineMeta/title")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|title| !title.is_empty())
-        .unwrap_or(routine_id);
-    let bot = get_bot_on_conn(conn, bot_id)?;
-    let bot_name = bot
-        .get("displayName")
-        .and_then(Value::as_str)
-        .unwrap_or(bot_id);
-    let inbox_id = format!("routine-failed:{first_failed_run}");
-    let inserted = conn.execute(
-        "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, attempts, created_at, updated_at) \
-         VALUES (?1, 'run_failed', 'open', 'high', 'failure', ?2, ?3, ?4, ?5, ?5) \
-         ON CONFLICT(id) DO NOTHING",
-        params![
-            inbox_id,
-            format!("반복 작업이 {failures}번 연달아 실패했어요: {routine_title}"),
-            format!(
-                "봇: {bot_name}\n마지막 오류: {}\n한 번 성공하기 전에는 다시 알리지 않아요.",
-                error.unwrap_or("오류 내용이 없어요.")
-            ),
-            failures,
-            now_iso()
-        ],
-    )?;
-    if inserted > 0 {
-        let item = get_inbox_item_on_conn(conn, &inbox_id)?;
-        append_event_on_conn(conn, None, "inbox.created", &json!({ "item": item }))?;
-    }
-    Ok(())
-}
-
 fn normalize_routine_overlap_policy(raw: Option<&str>) -> &'static str {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("queue") => "queue",
@@ -10351,7 +10279,7 @@ fn normalize_routine_meta_fields(meta: &mut serde_json::Map<String, Value>) {
     }
 }
 
-fn load_routine_cursor_meta_on_conn(
+pub(crate) fn load_routine_cursor_meta_on_conn(
     conn: &Connection,
     bot_id: &str,
     routine_id: &str,
@@ -12109,247 +12037,6 @@ mod bot_name_dedup_tests {
             assert_eq!(msgs[1]["phase"], phase.as_str());
             assert_eq!(msgs[1]["content"], "committed content");
         }
-
-        drop(db);
-        fs::remove_dir_all(dir).expect("cleanup temp dir");
-    }
-
-    fn routine_failure_bot(db: &DeskDb, name: &str, provider: &str) -> String {
-        let bot = db
-            .create_bot(&json!({
-                "displayName": name,
-                "role": "ops",
-                "agentHarness": provider
-            }))
-            .expect("create bot");
-        bot["botId"].as_str().expect("botId").to_string()
-    }
-
-    fn routine_failure_routine(db: &DeskDb, bot_id: &str, slug: &str, title: &str) -> String {
-        db.create_bot_routine(
-            bot_id,
-            &json!({
-                "routineId": slug,
-                "title": title,
-                "scheduleMode": "daily",
-                "timeOfDay": "09:00",
-                "paused": false
-            }),
-        )
-        .expect("create routine");
-        format!("{bot_id}:{slug}")
-    }
-
-    fn start_routine_run(db: &DeskDb, bot_id: &str, routine_id: &str) -> String {
-        let run = db
-            .create_bot_run(
-                bot_id,
-                &json!({ "domain": "custom", "routineId": routine_id }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create run");
-        assert_eq!(run["state"], "RUNNING");
-        run["runId"].as_str().expect("runId").to_string()
-    }
-
-    fn end_routine_run(db: &DeskDb, bot_id: &str, routine_id: &str, state: &str) {
-        let run_id = start_routine_run(db, bot_id, routine_id);
-        db.finish_bot_run(&run_id, state, (state == "FAILED").then_some("boom"))
-            .expect("finish run");
-    }
-
-    fn routine_failure_notices(db: &DeskDb) -> Vec<crate::models::InboxItemRecord> {
-        db.list_inbox(None, None, 50)
-            .expect("list inbox")
-            .into_iter()
-            .filter(|item| item.kind == "run_failed")
-            .collect()
-    }
-
-    #[test]
-    fn routine_failure_notice_comes_once_at_the_third_failure_in_a_row() {
-        for provider in crate::settings::KNOWN_PROVIDER_IDS
-            .iter()
-            .copied()
-            .chain(["local-llm"])
-        {
-            let (dir, db) = open_temp_db();
-            let bot_id = routine_failure_bot(&db, "점검 봇", provider);
-            let routine_id = routine_failure_routine(&db, &bot_id, "watch", "아침 점검");
-            let fail = || end_routine_run(&db, &bot_id, &routine_id, "FAILED");
-
-            fail();
-            fail();
-            assert!(routine_failure_notices(&db).is_empty(), "{provider}");
-            let seq = db.head_seq().expect("seq");
-
-            fail();
-            let notices = routine_failure_notices(&db);
-            assert_eq!(notices.len(), 1, "{provider}");
-            let notice = &notices[0];
-            assert_eq!(notice.status, "open");
-            assert_eq!(notice.notify, "failure");
-            assert_eq!(notice.attempts, 3);
-            assert_eq!(notice.title, "반복 작업이 3번 연달아 실패했어요: 아침 점검");
-            let body = notice.body.as_deref().unwrap_or_default();
-            assert!(body.contains("점검 봇") && body.contains("boom"), "{body}");
-
-            fail();
-            db.mutate_inbox_items(std::slice::from_ref(&notice.id), "dismissed", None)
-                .expect("dismiss notice");
-            fail();
-            let after = routine_failure_notices(&db);
-            assert_eq!(after.len(), 1, "{provider}");
-            assert_ne!(after[0].status, "open", "{provider}");
-            let created: Vec<_> = db
-                .list_events_after(seq, 500)
-                .expect("events")
-                .into_iter()
-                .filter(|event| event.event_type == "inbox.created")
-                .collect();
-            assert_eq!(created.len(), 1, "{provider}");
-            assert_eq!(created[0].payload["item"]["id"], json!(notice.id));
-
-            drop(db);
-            fs::remove_dir_all(dir).expect("cleanup temp dir");
-        }
-    }
-
-    #[test]
-    fn routine_failure_notice_counts_again_from_zero_after_a_success() {
-        let (dir, db) = open_temp_db();
-        let bot_id = routine_failure_bot(&db, "점검 봇", "local-llm");
-        let routine_id = routine_failure_routine(&db, &bot_id, "watch", "아침 점검");
-        let end = |states: &[&str]| {
-            for state in states {
-                end_routine_run(&db, &bot_id, &routine_id, state);
-            }
-            routine_failure_notices(&db).len()
-        };
-
-        assert_eq!(end(&["FAILED", "FAILED", "DONE", "FAILED", "FAILED"]), 0);
-        assert_eq!(end(&["FAILED"]), 1);
-        assert_eq!(end(&["DONE", "FAILED", "FAILED"]), 1);
-        assert_eq!(end(&["FAILED"]), 2);
-        assert_eq!(end(&["FAILED", "FAILED"]), 2);
-
-        drop(db);
-        fs::remove_dir_all(dir).expect("cleanup temp dir");
-    }
-
-    #[test]
-    fn routine_failure_notice_ignores_cancelled_runs() {
-        let (dir, db) = open_temp_db();
-        let bot_id = routine_failure_bot(&db, "점검 봇", "local-llm");
-        let routine_id = routine_failure_routine(&db, &bot_id, "watch", "아침 점검");
-        for state in ["FAILED", "CANCELLED", "FAILED", "CANCELLED", "CANCELLED"] {
-            end_routine_run(&db, &bot_id, &routine_id, state);
-        }
-        assert!(routine_failure_notices(&db).is_empty());
-        end_routine_run(&db, &bot_id, &routine_id, "FAILED");
-        assert_eq!(routine_failure_notices(&db).len(), 1);
-
-        drop(db);
-        fs::remove_dir_all(dir).expect("cleanup temp dir");
-    }
-
-    #[test]
-    fn routine_failure_notice_never_mixes_routines_or_bots() {
-        let (dir, db) = open_temp_db();
-        let first = routine_failure_bot(&db, "첫째 봇", "local-llm");
-        let second = routine_failure_bot(&db, "둘째 봇", "local-llm");
-        let watch = routine_failure_routine(&db, &first, "watch", "아침 점검");
-        let report = routine_failure_routine(&db, &first, "report", "저녁 보고");
-        let other = routine_failure_routine(&db, &second, "watch", "다른 봇 점검");
-
-        for _ in 0..2 {
-            end_routine_run(&db, &first, &watch, "FAILED");
-            end_routine_run(&db, &first, &report, "FAILED");
-            end_routine_run(&db, &second, &other, "FAILED");
-        }
-        assert!(routine_failure_notices(&db).is_empty());
-
-        end_routine_run(&db, &first, &report, "DONE");
-        end_routine_run(&db, &second, &other, "DONE");
-        end_routine_run(&db, &first, &watch, "FAILED");
-        let notices = routine_failure_notices(&db);
-        assert_eq!(notices.len(), 1);
-        assert!(
-            notices[0].title.ends_with("아침 점검"),
-            "{}",
-            notices[0].title
-        );
-
-        drop(db);
-        fs::remove_dir_all(dir).expect("cleanup temp dir");
-    }
-
-    #[test]
-    fn routine_failure_notice_keeps_the_count_after_a_restart() {
-        let (dir, db) = open_temp_db();
-        let bot_id = routine_failure_bot(&db, "점검 봇", "local-llm");
-        let routine_id = routine_failure_routine(&db, &bot_id, "watch", "아침 점검");
-        end_routine_run(&db, &bot_id, &routine_id, "FAILED");
-        end_routine_run(&db, &bot_id, &routine_id, "FAILED");
-        start_routine_run(&db, &bot_id, &routine_id);
-        drop(db);
-
-        let reopen = || {
-            DeskDb::open(
-                &dir.join("desk.sqlite"),
-                Some(&crate::test_support::migrations_dir()),
-            )
-            .expect("reopen db")
-        };
-        let db = reopen();
-        assert!(routine_failure_notices(&db).is_empty());
-        assert_eq!(
-            db.reconcile_orphaned_bot_routine_runs_on_boot()
-                .expect("reconcile"),
-            1
-        );
-        assert_eq!(routine_failure_notices(&db).len(), 1);
-        drop(db);
-
-        let db = reopen();
-        end_routine_run(&db, &bot_id, &routine_id, "FAILED");
-        assert_eq!(routine_failure_notices(&db).len(), 1);
-
-        drop(db);
-        fs::remove_dir_all(dir).expect("cleanup temp dir");
-    }
-
-    #[test]
-    fn routine_failure_notice_is_skipped_for_a_deleted_routine_and_a_plain_run() {
-        let (dir, db) = open_temp_db();
-        let bot_id = routine_failure_bot(&db, "점검 봇", "local-llm");
-        let routine_id = routine_failure_routine(&db, &bot_id, "watch", "아침 점검");
-        end_routine_run(&db, &bot_id, &routine_id, "FAILED");
-        end_routine_run(&db, &bot_id, &routine_id, "FAILED");
-        let last = start_routine_run(&db, &bot_id, &routine_id);
-        db.delete_bot_routine(&bot_id, &routine_id)
-            .expect("delete routine");
-        let finished = db
-            .finish_bot_run(&last, "FAILED", Some("boom"))
-            .expect("finish after delete");
-        assert_eq!(finished["state"], "FAILED");
-
-        for _ in 0..3 {
-            let run = db
-                .create_bot_run(
-                    &bot_id,
-                    &json!({ "domain": "custom" }),
-                    crate::write_usage::UsageInitiatorKind::Unknown,
-                )
-                .expect("plain run");
-            db.finish_bot_run(
-                run["runId"].as_str().expect("runId"),
-                "FAILED",
-                Some("boom"),
-            )
-            .expect("finish plain run");
-        }
-        assert!(routine_failure_notices(&db).is_empty());
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup temp dir");
