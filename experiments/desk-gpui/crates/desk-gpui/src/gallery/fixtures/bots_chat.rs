@@ -11,8 +11,8 @@ use gpui::{
 
 use crate::bots_pane::{
     BotChatMessageView, BotListItemView, BotMessagesPageUpdate, BotsPane, BotsPaneCallbacks,
-    WRITE_SCOPE_NOTICE_REPO_TREE, WRITE_SCOPE_NOTICE_UNAVAILABLE, WRITE_SCOPE_SESSION_NOTE,
-    inspector_width_px,
+    BrowserWallAnswer, WRITE_SCOPE_NOTICE_REPO_TREE, WRITE_SCOPE_NOTICE_UNAVAILABLE,
+    WRITE_SCOPE_SESSION_NOTE, inspector_width_px,
 };
 use crate::gallery::registry::{
     FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
@@ -85,9 +85,9 @@ pub const ENTRIES: &[GalleryEntry] = &[
         expect: Some(|| {
             super::sv(&[
                 "id:bots-browser-wall-card",
+                "작업 끝내기",
                 "나중에",
                 "그만두기",
-                "!text:작업 끝내기",
             ])
         }),
         min_nodes: None,
@@ -108,6 +108,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
             super::sv(&[
                 "id:bots-browser-wall-collapsed",
                 "확인 필요 · 로그인 확인 필요",
+                "!id:bots-browser-wall-finish",
                 "!id:bots-browser-wall-abort",
             ])
         }),
@@ -119,7 +120,8 @@ pub const ENTRIES: &[GalleryEntry] = &[
         class: StateClass::Blocked,
         build: |fx| {
             browser_wall(fx, |pane, cx| {
-                pane.finish_browser_wall_quit(
+                pane.answer_browser_wall(BOT_ID, BrowserWallAnswer::Abort, cx);
+                pane.settle_browser_wall(
                     BOT_ID,
                     Some(WALL_RUN_ID),
                     Err("서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.".to_string()),
@@ -133,6 +135,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         expect: Some(|| {
             super::sv(&[
                 "id:bots-browser-wall-error",
+                "id:bots-browser-wall-finish",
                 "id:bots-browser-wall-abort",
                 "그만두지 못했어요. 서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.",
             ])

@@ -14080,13 +14080,13 @@ impl DeskApp {
                 });
                 cx.notify();
             }
-            BackendMsg::BotBrowserWallQuit {
+            BackendMsg::BotBrowserWallAnswered {
                 bot_id,
                 run_id,
                 result,
             } => {
                 self.bots_pane.update(cx, |pane, cx| {
-                    pane.finish_browser_wall_quit(&bot_id, run_id.as_deref(), result, cx);
+                    pane.settle_browser_wall(&bot_id, run_id.as_deref(), result, cx);
                 });
             }
             BackendMsg::BotsBusy(busy) => {

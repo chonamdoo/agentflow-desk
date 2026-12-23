@@ -903,7 +903,7 @@ pub enum BackendMsg {
         png_bytes: Option<Vec<u8>>,
     },
     BotBrowserWall(BotBrowserWallEvent),
-    BotBrowserWallQuit {
+    BotBrowserWallAnswered {
         bot_id: String,
         run_id: Option<String>,
         result: Result<(), String>,
@@ -1280,7 +1280,7 @@ impl BackendMsg {
                 | Self::BotModelPreferencesLoaded { .. }
                 | Self::BotInstructionsSnapshotsLoaded { .. }
                 | Self::BotBrowserCapabilities { .. }
-                | Self::BotBrowserWallQuit { .. }
+                | Self::BotBrowserWallAnswered { .. }
                 | Self::McpPreviewLoaded { .. }
                 | Self::BotApprovalCardsLoaded(_)
                 | Self::BotsActionResult(_)
@@ -8122,10 +8122,10 @@ impl BackendController {
     pub fn resolve_bot_browser_wall(&self, bot_id: String, action: String, run_id: Option<String>) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
-            let _ = tx.try_send(BackendMsg::BotBrowserWallQuit {
+            let _ = tx.try_send(BackendMsg::BotBrowserWallAnswered {
                 bot_id,
                 run_id,
-                result: Err(WALL_QUIT_DISCONNECTED_KO.to_string()),
+                result: Err(WALL_DISCONNECTED_KO.to_string()),
             });
             return;
         };
@@ -8137,16 +8137,16 @@ impl BackendController {
                 .resolve_bot_browser_wall(&bot_id, &action, run_id.as_deref())
                 .await
                 .map(|_| ())
-                .map_err(|err| browser_wall_quit_error_ko(&err).to_string());
-            let quit = result.is_ok();
+                .map_err(|err| browser_wall_error_ko(&err).to_string());
+            let answered = result.is_ok();
             let _ = tx
-                .send(BackendMsg::BotBrowserWallQuit {
+                .send(BackendMsg::BotBrowserWallAnswered {
                     bot_id,
                     run_id,
                     result,
                 })
                 .await;
-            let settled = if quit {
+            let settled = if answered {
                 BackendMsg::BotsActionResult(
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                         .await,
@@ -11947,17 +11947,16 @@ fn format_archive_session_error(err: &DeskError) -> String {
     }
 }
 
-const WALL_QUIT_DISCONNECTED_KO: &str = "서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.";
+const WALL_DISCONNECTED_KO: &str = "서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.";
 
-fn browser_wall_quit_error_ko(err: &DeskError) -> &'static str {
+fn browser_wall_error_ko(err: &DeskError) -> &'static str {
     if err.api_error_code().as_deref() == Some("run_state_not_waiting_human_wall") {
         return "이미 끝났거나 취소한 일이에요.";
     }
     match err {
-        DeskError::Transport(_) | DeskError::SessionRevoked => WALL_QUIT_DISCONNECTED_KO,
-        _ if err.is_forbidden() || err.is_read_only_device() => {
-            "이 연결로는 그만둘 수 없어요. 소유자 기기에서 눌러 주세요."
-        }
+        DeskError::Transport(_) | DeskError::SessionRevoked => WALL_DISCONNECTED_KO,
+        _ if err.is_read_only_device() => "이 연결은 보기만 할 수 있어서 서버가 거절했어요.",
+        _ if err.is_forbidden() => "이 연결에는 이 일을 바꿀 권한이 없어서 서버가 거절했어요.",
         _ => "서버가 요청을 처리하지 못했어요. 잠시 뒤 다시 눌러 주세요.",
     }
 }

@@ -116,8 +116,8 @@ use crate::ui_components::{
     format_bot_model_badge, format_provider_display_name, parse_bot_call_events,
     parse_mention_segments, render_approval_reason_callout, render_bot_call_row,
     render_bot_mention_popup, render_bot_model_badge, render_mcp_preview_tray,
-    render_secondary_button, render_user_message_bubble, render_user_message_with_mentions,
-    render_wrap_chip_row, truncate_utf8_chars,
+    render_primary_button, render_secondary_button, render_user_message_bubble,
+    render_user_message_with_mentions, render_wrap_chip_row, truncate_utf8_chars,
 };
 use crate::working_card::{
     WORKING_LATE_THRESHOLD_MS, WorkingBotIdentity, WorkingCardCallbacks, WorkingCardData,
@@ -1364,11 +1364,33 @@ pub struct BotBrowserViewState {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BrowserWallCardState {
     pub collapsed: bool,
-    pub quitting: bool,
+    pub sending: Option<BrowserWallAnswer>,
     pub error: Option<String>,
 }
 
-const BROWSER_WALL_HELP: &str = "봇이 이 화면을 만나 멈췄어요. 봇은 비밀번호를 입력하거나 보안 확인을 건너뛰지 않아요. 그만두면 이 일을 취소해요.";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserWallAnswer {
+    Finish,
+    Abort,
+}
+
+impl BrowserWallAnswer {
+    fn action(self) -> &'static str {
+        match self {
+            Self::Finish => "finish",
+            Self::Abort => "abort",
+        }
+    }
+
+    fn failed_ko(self) -> &'static str {
+        match self {
+            Self::Finish => "끝내지 못했어요.",
+            Self::Abort => "그만두지 못했어요.",
+        }
+    }
+}
+
+const BROWSER_WALL_HELP: &str = "봇이 이 화면을 만나 멈췄어요. 봇은 비밀번호를 입력하거나 보안 확인을 건너뛰지 않아요. 끝내면 완료한 일로, 그만두면 취소한 일로 남아요.";
 
 fn browser_wall_kind_label(kind: &str) -> &'static str {
     match kind {
@@ -1397,29 +1419,29 @@ impl BotBrowserViewState {
         self.wall_card = BrowserWallCardState::default();
     }
 
-    fn begin_wall_quit(&mut self) -> Option<Option<String>> {
+    fn begin_wall_answer(&mut self, answer: BrowserWallAnswer) -> Option<Option<String>> {
         let wall = self.active_wall.as_ref()?;
-        if self.wall_card.quitting {
+        if self.wall_card.sending.is_some() {
             return None;
         }
-        self.wall_card.quitting = true;
+        self.wall_card.sending = Some(answer);
         self.wall_card.error = None;
         Some(wall.run_id.clone())
     }
 
-    fn finish_wall_quit(&mut self, run_id: Option<&str>, result: Result<(), String>) {
+    fn settle_wall(&mut self, run_id: Option<&str>, result: Result<(), String>) {
         let current = self
             .active_wall
             .as_ref()
             .is_some_and(|wall| wall.run_id.as_deref() == run_id);
-        if !current {
+        let Some(answer) = self.wall_card.sending.filter(|_| current) else {
             return;
-        }
+        };
         match result {
             Ok(()) => self.clear_wall(),
             Err(reason) => {
                 self.wall_card = BrowserWallCardState {
-                    error: Some(format!("그만두지 못했어요. {reason}")),
+                    error: Some(format!("{} {reason}", answer.failed_ko())),
                     ..Default::default()
                 };
             }
@@ -6198,19 +6220,28 @@ impl BotsPane {
         cx.notify();
     }
 
-    pub fn quit_browser_wall(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+    pub fn answer_browser_wall(
+        &mut self,
+        bot_id: &str,
+        answer: BrowserWallAnswer,
+        cx: &mut Context<Self>,
+    ) {
         let Some(run_id) = self
             .browser_state_by_bot
             .get_mut(bot_id)
-            .and_then(BotBrowserViewState::begin_wall_quit)
+            .and_then(|state| state.begin_wall_answer(answer))
         else {
             return;
         };
-        (self.callbacks.on_resolve_browser_wall)(bot_id.to_string(), "abort".to_string(), run_id);
+        (self.callbacks.on_resolve_browser_wall)(
+            bot_id.to_string(),
+            answer.action().to_string(),
+            run_id,
+        );
         cx.notify();
     }
 
-    pub fn finish_browser_wall_quit(
+    pub fn settle_browser_wall(
         &mut self,
         bot_id: &str,
         run_id: Option<&str>,
@@ -6218,7 +6249,7 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) {
         if let Some(entry) = self.browser_state_by_bot.get_mut(bot_id) {
-            entry.finish_wall_quit(run_id, result);
+            entry.settle_wall(run_id, result);
         }
         cx.notify();
     }
@@ -6843,7 +6874,7 @@ impl BotsPane {
         self.triangulating_room_card_ids.clear();
         self.optimistic_bot_models.clear();
         for browser in self.browser_state_by_bot.values_mut() {
-            browser.wall_card.quitting = false;
+            browser.wall_card.sending = None;
         }
         for paging in self
             .bot_paging_by_bot
@@ -17542,8 +17573,15 @@ impl BotsPane {
                 ));
         }
         let bot_later = bot_id.to_string();
-        let bot_quit = bot_id.to_string();
         let pane_later = pane_entity.clone();
+        let send = |answer: BrowserWallAnswer| {
+            let bot = bot_id.to_string();
+            let pane = pane_entity.clone();
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                pane.update(cx, |this, cx| this.answer_browser_wall(&bot, answer, cx));
+            }
+        };
+        let sending = card.sending;
 
         amber_rimmed_card(palette)
             .id("bots-browser-wall-card")
@@ -17589,8 +17627,22 @@ impl BotsPane {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(space::S2U))
+                    .child(
+                        render_primary_button(
+                            "bots-browser-wall-finish",
+                            if sending == Some(BrowserWallAnswer::Finish) {
+                                "끝내는 중…"
+                            } else {
+                                "작업 끝내기"
+                            },
+                            palette,
+                            sending.is_none(),
+                        )
+                        .on_click(send(BrowserWallAnswer::Finish)),
+                    )
                     .child(
                         render_secondary_button("bots-browser-wall-later", "나중에", palette)
                             .on_click(move |_, _, cx| {
@@ -17602,21 +17654,17 @@ impl BotsPane {
                     .child(
                         render_secondary_button(
                             "bots-browser-wall-abort",
-                            if card.quitting {
+                            if sending == Some(BrowserWallAnswer::Abort) {
                                 "그만두는 중…"
                             } else {
                                 "그만두기"
                             },
                             palette,
                         )
-                        .when(card.quitting, |button| {
+                        .when(sending.is_some(), |button| {
                             button.cursor_default().text_color(rgb(palette.fg4))
                         })
-                        .on_click(move |_, _, cx| {
-                            pane_entity.update(cx, |this, cx| {
-                                this.quit_browser_wall(&bot_quit, cx);
-                            });
-                        }),
+                        .on_click(send(BrowserWallAnswer::Abort)),
                     ),
             )
     }
@@ -22611,37 +22659,56 @@ mod tests {
     }
 
     #[test]
-    fn quitting_a_browser_wall_keeps_the_card_until_the_server_agrees() {
+    fn answering_a_browser_wall_keeps_the_card_until_the_server_agrees() {
         let mut state = BotBrowserViewState::default();
-        assert_eq!(state.begin_wall_quit(), None);
+        assert_eq!(state.begin_wall_answer(BrowserWallAnswer::Abort), None);
         state.show_wall(wall_event("run-1"));
         state.wall_card.collapsed = true;
         state.show_wall(wall_event("run-1"));
         assert!(state.wall_card.collapsed);
 
-        assert_eq!(state.begin_wall_quit(), Some(Some("run-1".to_string())));
-        assert_eq!(state.begin_wall_quit(), None);
-        assert!(state.active_wall.is_some());
+        for (answer, action, reason) in [
+            (
+                BrowserWallAnswer::Finish,
+                "finish",
+                "끝내지 못했어요. 서버가 거절했어요.",
+            ),
+            (
+                BrowserWallAnswer::Abort,
+                "abort",
+                "그만두지 못했어요. 서버가 거절했어요.",
+            ),
+        ] {
+            assert_eq!(answer.action(), action);
+            assert_eq!(
+                state.begin_wall_answer(answer),
+                Some(Some("run-1".to_string()))
+            );
+            assert_eq!(state.begin_wall_answer(BrowserWallAnswer::Finish), None);
+            assert_eq!(state.begin_wall_answer(BrowserWallAnswer::Abort), None);
+            assert_eq!(state.wall_card.sending, Some(answer));
+            assert_eq!(state.wall_card.error, None);
+            assert!(state.active_wall.is_some());
 
-        state.finish_wall_quit(Some("run-1"), Err("서버가 거절했어요.".to_string()));
-        assert!(state.active_wall.is_some());
-        assert_eq!(
-            state.wall_card,
-            BrowserWallCardState {
-                error: Some("그만두지 못했어요. 서버가 거절했어요.".to_string()),
-                ..Default::default()
-            }
-        );
+            state.settle_wall(Some("run-1"), Err("서버가 거절했어요.".to_string()));
+            assert!(state.active_wall.is_some());
+            assert_eq!(
+                state.wall_card,
+                BrowserWallCardState {
+                    error: Some(reason.to_string()),
+                    ..Default::default()
+                }
+            );
+        }
 
-        assert!(state.begin_wall_quit().is_some());
-        assert_eq!(state.wall_card.error, None);
+        assert!(state.begin_wall_answer(BrowserWallAnswer::Finish).is_some());
         state.show_wall(wall_event("run-2"));
         assert_eq!(state.wall_card, BrowserWallCardState::default());
-        state.finish_wall_quit(Some("run-1"), Ok(()));
+        state.settle_wall(Some("run-1"), Ok(()));
         assert!(state.active_wall.is_some());
 
-        assert!(state.begin_wall_quit().is_some());
-        state.finish_wall_quit(Some("run-2"), Ok(()));
+        assert!(state.begin_wall_answer(BrowserWallAnswer::Abort).is_some());
+        state.settle_wall(Some("run-2"), Ok(()));
         assert_eq!(state.active_wall, None);
         assert_eq!(state.wall_card, BrowserWallCardState::default());
     }

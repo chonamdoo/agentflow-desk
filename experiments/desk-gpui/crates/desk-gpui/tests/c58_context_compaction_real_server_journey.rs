@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::backend::{BackendController, BackendMsg, ConnectionMode};
 use crate::bench::BenchTracker;
-use crate::bots_pane::is_final_bot_view_message;
+use crate::bots_pane::{BrowserWallAnswer, is_final_bot_view_message};
 use crate::cli::Args;
 use crate::icons::DeskAssets;
 use crate::thread_pane::{
@@ -1190,17 +1190,17 @@ pub fn run() {
                 );
                 eprintln!("C58_STEP2A_WALL_LATER_SENDS_NOTHING_VERIFIED");
 
-                let quit_wall = |cx: &mut AsyncApp| {
+                let answer_wall = |answer: BrowserWallAnswer, cx: &mut AsyncApp| {
                     app_entity
                         .update(cx, |app, cx| {
                             app.bots_pane.update(cx, |pane, cx| {
-                                pane.quit_browser_wall(&bot_a, cx);
-                                pane.quit_browser_wall(&bot_a, cx);
+                                pane.answer_browser_wall(&bot_a, answer, cx);
+                                pane.answer_browser_wall(&bot_a, answer, cx);
                             });
                         })
-                        .expect("quit browser wall");
+                        .expect("answer browser wall");
                 };
-                quit_wall(cx);
+                answer_wall(BrowserWallAnswer::Abort, cx);
                 assert!(wall_card(cx).0, "the card stays until the server answers");
                 wait_for(cx, "browser wall closed", Duration::from_secs(15), |cx| {
                     !wall_card(cx).0
@@ -1235,14 +1235,14 @@ pub fn run() {
                     wall_card(cx).0
                 })
                 .await;
-                quit_wall(cx);
+                answer_wall(BrowserWallAnswer::Abort, cx);
                 wait_for(
                     cx,
                     "rejected quit keeps the card and says why",
                     Duration::from_secs(15),
                     |cx| {
                         let (shown, card) = wall_card(cx);
-                        shown && !card.quitting && card.error.is_some()
+                        shown && card.sending.is_none() && card.error.is_some()
                     },
                 )
                 .await;
@@ -1255,6 +1255,26 @@ pub fn run() {
                     Some("그만두지 못했어요. 이미 끝났거나 취소한 일이에요.")
                 );
                 eprintln!("C58_STEP2A_WALL_REJECTED_QUIT_KEEPS_CARD_VERIFIED");
+
+                seed_wall_run(&data_dir_for_app, &bot_a, "run-wall-done");
+                show_wall("run-wall-done");
+                wait_for(cx, "next browser wall card", Duration::from_secs(15), |cx| {
+                    let (shown, card) = wall_card(cx);
+                    shown && card.error.is_none()
+                })
+                .await;
+                answer_wall(BrowserWallAnswer::Finish, cx);
+                assert!(wall_card(cx).0, "the card stays until the server answers");
+                wait_for(cx, "finished browser wall", Duration::from_secs(15), |cx| {
+                    !wall_card(cx).0
+                })
+                .await;
+                assert_eq!(usage_requests.times(&wall_requests).len(), 3);
+                assert_eq!(
+                    bot_run_state(&data_dir_for_app, "run-wall-done"),
+                    "DONE"
+                );
+                eprintln!("C58_STEP2A_WALL_FINISH_COMPLETES_ONCE_VERIFIED");
 
                 let expected_conn = backend.connection_generation();
                 backend.refresh_settings_document();
