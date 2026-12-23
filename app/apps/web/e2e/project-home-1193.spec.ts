@@ -610,7 +610,7 @@ test("#2377 short home screen tightens the suggestion menu above the target row"
     });
     await page.goto(server.launchUrl);
     await page.setViewportSize({ width: 320, height: 541 });
-    await page.goto(`${server.url}/`);
+    await page.goto(`${server.url}/home`);
     const composer = page.locator(".voice-composer");
     const field = composer.locator(".message-body");
     await field.fill("/pm");
