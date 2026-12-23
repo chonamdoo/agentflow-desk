@@ -15,7 +15,8 @@ pub use af_protocol::settings::{
     AF_ATTACH_DEFAULT_BACKOFF_MS, AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS,
     AF_ATTACH_DEFAULT_MAX_FAST_EXITS, AF_ATTACH_DEFAULT_MAX_STALLED_TURNS,
     AF_ATTACH_MAX_STALLED_TURNS_LIMIT, AF_ATTACH_SAFE_INTEGER_MAX,
-    AfAttachBackoffSettings as AfAttachSettingsData, RESPONSE_STYLE_DEFAULT_PRESET,
+    AfAttachBackoffSettings as AfAttachSettingsData, AfProgressSettings as AfProgressSettingsData,
+    RESPONSE_STYLE_DEFAULT_PRESET,
     RESPONSE_STYLE_MAX_CUSTOM_CHARS as RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS,
     RESPONSE_STYLE_PRESETS,
 };
@@ -945,6 +946,27 @@ pub fn read_af_attach_settings(settings: &Value) -> AfAttachSettingsData {
         max_fast_exits,
         backoff_ms,
         max_stalled_turns,
+    }
+}
+
+pub fn read_af_progress_settings(settings: &Value) -> AfProgressSettingsData {
+    let section = settings.pointer("/af/progress");
+    let read = |key: &str| {
+        section
+            .and_then(|progress| progress.get(key))
+            .and_then(Value::as_u64)
+            .filter(|value| *value <= AF_ATTACH_SAFE_INTEGER_MAX)
+    };
+    let defaults = AfProgressSettingsData::default();
+    AfProgressSettingsData {
+        provider_backoff_deadline_ms: read("providerBackoffDeadlineMs")
+            .unwrap_or(defaults.provider_backoff_deadline_ms),
+        ci_deadline_ms: read("ciDeadlineMs").unwrap_or(defaults.ci_deadline_ms),
+        worker_turn_deadline_ms: read("workerTurnDeadlineMs")
+            .unwrap_or(defaults.worker_turn_deadline_ms),
+        max_retries: read("maxRetries")
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(defaults.max_retries),
     }
 }
 
