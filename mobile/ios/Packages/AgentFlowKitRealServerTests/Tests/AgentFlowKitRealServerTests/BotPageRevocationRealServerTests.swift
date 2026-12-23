@@ -128,7 +128,7 @@ final class BotPageRevocationRealServerTests: XCTestCase {
             defer: false
         )
         window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: sheet)
+        window.contentView = NSHostingView(rootView: sheet.environment(\.scenePhase, .active))
         window.contentView?.layoutSubtreeIfNeeded()
         return OpenPage(viewModel: viewModel, window: window)
     }
