@@ -78,6 +78,13 @@ test("Later leaves a paused bot run waiting, Stop cancels it and Finish complete
     await expect.poll(() => runState()).toBe("CANCELLED");
     expect(sent.map((body) => JSON.parse(body))).toEqual([{ action: "abort", runId: "run-wall" }]);
 
+    pauseRun("run-stopped");
+    await openBot();
+    withDb((db) => db.exec("UPDATE bot_runs SET state = 'ESTOPPED' WHERE run_id = 'run-stopped'"));
+    await page.getByTestId("bot-browser-wall-abort-btn").click();
+    await expect(page.getByTestId("bot-browser-wall-card")).toHaveCount(0);
+    expect(runState("run-stopped")).toBe("ESTOPPED");
+
     pauseRun("run-finish");
     await openBot();
     await page.getByTestId("bot-browser-wall-finish-btn").click();

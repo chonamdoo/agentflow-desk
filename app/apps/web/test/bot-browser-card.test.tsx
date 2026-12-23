@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { ScenarioPackV1 } from "@codeden/contracts/bots";
+import { QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -14,6 +15,8 @@ import type { BotCardItem } from "@/components/bots/bot-cards";
 import { BotCreateModal } from "@/components/bots/bot-create-modal";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import { toPackInstallPreview } from "@/components/bots/bots-api";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ClientProvider } from "@/lib/api";
 import { dispatchBotEvent } from "@/lib/realtime";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
@@ -356,10 +359,14 @@ describe("BB-5 Web Bot Browser UI", () => {
         botId="bot-wall-1"
         state={createEmptyBotBrowserState()}
         waitingWallRunId="run-wall-9"
+        wallError={{ runId: "run-wall-9", message: "Network down" }}
         onResolveWall={onResolveWall}
       />,
     );
     expect(screen.queryByTestId("bot-browser-card")).toBeNull();
+    expect(screen.getByTestId("bot-browser-wall-error").textContent).toBe(
+      "처리하지 못했어요. Network down",
+    );
     fireEvent.click(screen.getByTestId("bot-browser-wall-later-btn"));
     expect(screen.getByTestId("bot-browser-wall-later-note")).toBeTruthy();
 
@@ -368,6 +375,7 @@ describe("BB-5 Web Bot Browser UI", () => {
         botId="bot-wall-1"
         state={createEmptyBotBrowserState()}
         waitingWallRunId="run-wall-10"
+        wallError={{ runId: "run-wall-9", message: "Network down" }}
         onResolveWall={onResolveWall}
       />,
     );
@@ -564,6 +572,35 @@ describe("BB-5 Web Bot Browser UI", () => {
     act(() => {
       useConnectionStore.getState().setHostMode("normal");
     });
+    expect(screen.getByTestId("bot-browser-wall-card")).toBeTruthy();
+    view.rerender(
+      <ClientProvider client={view.client}>
+        <QueryClientProvider client={view.queryClient}>
+          <TooltipProvider>
+            <BotWorkspace
+              bots={[makeBotRosterItem({ botId: "bot-ws-1" })]}
+              rooms={[]}
+              needsYouCards={[approvalCard]}
+              studios={[]}
+              afProjects={[]}
+              botRuns={[
+                {
+                  runId: "run-ws-1",
+                  botId: "bot-ws-1",
+                  state: "ESTOPPED",
+                  prompt: "",
+                  summary: null,
+                  createdAt: 1,
+                  updatedAt: 2,
+                },
+              ]}
+              onDispatchTicket={onDispatchTicket}
+            />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+    expect(screen.queryByTestId("bot-browser-wall-card")).toBeNull();
     view.unmount();
     renderWithClient(
       <BotWorkspace
@@ -587,6 +624,10 @@ describe("BB-5 Web Bot Browser UI", () => {
       resolve(import.meta.dirname, "../src/components/bots/bot-browser-card.tsx"),
       "utf8",
     );
+    const wallCardSource = readFileSync(
+      resolve(import.meta.dirname, "../src/components/bots/bot-browser-wall-card.tsx"),
+      "utf8",
+    );
     const modalSource = readFileSync(
       resolve(import.meta.dirname, "../src/components/bots/bot-create-modal.tsx"),
       "utf8",
@@ -598,6 +639,7 @@ describe("BB-5 Web Bot Browser UI", () => {
 
     const forbiddenTimerRe = /\b(?:setInterval|setTimeout|setImmediate)\s*\(/;
     expect(forbiddenTimerRe.test(cardSource)).toBe(false);
+    expect(forbiddenTimerRe.test(wallCardSource)).toBe(false);
     expect(forbiddenTimerRe.test(modalSource)).toBe(false);
     expect(forbiddenTimerRe.test(workspaceSource)).toBe(false);
 
@@ -614,6 +656,7 @@ describe("BB-5 Web Bot Browser UI", () => {
     ];
     for (const pattern of forbiddenUiTokens) {
       expect(pattern.test(cardSource)).toBe(false);
+      expect(pattern.test(wallCardSource)).toBe(false);
     }
   });
 

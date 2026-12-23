@@ -6,7 +6,7 @@ import type {
 } from "@codeden/contracts";
 import { useState } from "react";
 import { serverOrigin } from "@/lib/api";
-import { BotBrowserWallCard } from "./bot-browser-wall-card";
+import { BotBrowserWallCard, type BotBrowserWallError } from "./bot-browser-wall-card";
 import {
   AF_BTN_ACTION,
   AF_BTN_SECONDARY,
@@ -57,7 +57,7 @@ export interface BotBrowserCardProps {
   readonly onApproveStep?: (approval: BotBrowserPendingApproval) => void;
   readonly onRejectStep?: (approval: BotBrowserPendingApproval) => void;
   readonly onLaterStep?: (approval: BotBrowserPendingApproval) => void;
-  readonly wallError?: string | null;
+  readonly wallError?: BotBrowserWallError | null;
   readonly onResolveWall?: (action: "finish" | "abort", runId: string | null) => void;
 }
 

@@ -9,12 +9,17 @@ const WALL_TEXT: Record<BotBrowserWallKind, { need: string; after: string; other
   interstitial: { need: "사람 확인이", after: "확인한", other: "확인이" },
 };
 
+export interface BotBrowserWallError {
+  readonly runId: string | null;
+  readonly message: string;
+}
+
 export interface BotBrowserWallCardProps {
   readonly wall: BotBrowserWallEvent | null;
   readonly waitingRunId: string | null;
   readonly thumbnailSrc: string | null;
   readonly busy: boolean;
-  readonly error: string | null;
+  readonly error: BotBrowserWallError | null;
   readonly onResolve?: (action: "finish" | "abort", runId: string | null) => void;
 }
 
@@ -100,13 +105,13 @@ export function BotBrowserWallCard({
         </div>
       ) : null}
 
-      {error ? (
+      {error && error.runId === runId ? (
         <p
           role="alert"
           data-testid="bot-browser-wall-error"
           className="mt-2.5 break-keep text-destructive"
         >
-          처리하지 못했어요. 봇은 아직 기다리고 있어요. {error}
+          처리하지 못했어요. {error.message}
         </p>
       ) : null}
 
