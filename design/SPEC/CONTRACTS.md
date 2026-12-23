@@ -1193,6 +1193,7 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
 - **다중 프로젝트 트리아지 바이트 예산 페이지네이션 (`afdesk.fleet-triage/1`, `M3`, `HD-3 (가)`, 2026-12-09).**
   - `get_all_status` / `afdesk.fleet-triage/1`은 예외 우선 순위(`conflict`/`blocked` > `needs_you` > `ready_to_merge` > `stale`/`lock_stuck`)로 정렬하고, 직렬화 페이지 크기를 바이트 예산 `<= 4,096 B`(보조 행 상한 `max_rows = 20`) 안으로 제한한다.
   - 결정론적 keyset `cursor`(필터 해시 + 정렬 키 결속; 손상·필터 불일치 커서는 거절)를 반환하며, 단일 행이 예산을 넘더라도 UTF-8 안전 절단(`truncated: true`)으로 페이지당 최소 1행 전진(forward progress)을 보장한다.
+- **PM 대화 열기의 응답.** `POST /api/orchestration/projects/:id/pm`의 응답 `seq`는 PM 대화를 새로 만들었으면 0보다 크고, 이미 있던 대화를 돌려주면 0이다.
 
 ## 19. `af-board/1`에 더하는 필드 (M1, M2)
 
@@ -4589,6 +4590,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
+
+### 2026-12-23 · #2705 (#2691) PM 대화 열기 응답의 `seq`
+
+`§18.4`에 `POST /api/orchestration/projects/:id/pm`의 응답 `seq` 뜻을 적었다. 서버 동작은 바꾸지 않았다. 휴대폰 앱은 이 값으로 새 대화와 있던 대화를 가른다.
 
 ### 2026-12-23 · #2777 휴대폰에서 세션 커밋과 푸시하기
 
