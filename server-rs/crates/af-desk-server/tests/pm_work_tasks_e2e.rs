@@ -405,6 +405,34 @@ impl Fx {
         value
     }
 
+    async fn hides(
+        &self,
+        token: &str,
+        method: Method,
+        path: &str,
+        session_id: &str,
+        body: Option<Value>,
+    ) {
+        let missing = "00000000-0000-4000-8000-000000000000";
+        let (status, denied) = self
+            .call_as(token, method.clone(), path, body.clone())
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {denied}");
+        assert_eq!(
+            denied["error"]["code"], "session_not_found",
+            "{path}: {denied}"
+        );
+        let (status, absent) = self
+            .call_as(token, method, &path.replace(session_id, missing), body)
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {absent}");
+        assert_eq!(
+            denied.to_string().replace(session_id, missing),
+            absent.to_string(),
+            "{path}"
+        );
+    }
+
     async fn turn_on(&self) {
         self.ok(
             Method::PATCH,
@@ -1462,23 +1490,39 @@ async fn stop_archive_other_projects_and_agents_are_all_refused() {
 
     let phone = fx.phone("mobile:standard", &other.project_id).await;
     let reader = fx.phone("mobile:readonly", &desk.project_id).await;
-    let (status, denied) = fx
-        .call_as(&phone, Method::GET, &desk.tasks_path(), None)
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    for (method, path) in [
+        (Method::GET, desk.tasks_path()),
+        (
+            Method::GET,
+            format!("{}/{}", desk.tasks_path(), two["id"].as_str().unwrap()),
+        ),
+        (Method::POST, desk.action(&two, "pause")),
+        (Method::POST, desk.action(&two, "resume")),
+    ] {
+        fx.hides(&phone, method, &path, &desk.pm, None).await;
+    }
     let respond = format!(
         "/api/sessions/{}/respond",
         one["sessionId"].as_str().unwrap()
     );
     let allow = json!({ "requestId": one["request"]["id"], "response": { "kind": "approval", "decision": "allow_once" } });
-    for token in [&phone, &reader] {
-        let (status, denied) = fx
-            .call_as(token, Method::POST, &respond, Some(allow.clone()))
-            .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
-        let (status, denied) = fx
-            .call_as(token, Method::POST, &desk.action(&two, "pause"), None)
-            .await;
+    let (status, denied) = fx
+        .call_as(&phone, Method::POST, &respond, Some(allow.clone()))
+        .await;
+    let code = denied["error"]["code"].as_str();
+    assert!(
+        [
+            (StatusCode::FORBIDDEN, Some("project_forbidden")),
+            (StatusCode::NOT_FOUND, Some("session_not_found")),
+        ]
+        .contains(&(status, code)),
+        "{status} {denied}"
+    );
+    for (path, body) in [
+        (&respond, Some(allow.clone())),
+        (&desk.action(&two, "pause"), None),
+    ] {
+        let (status, denied) = fx.call_as(&reader, Method::POST, path, body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
     }
     let inbox_id = one["request"]["id"].as_str().unwrap();
@@ -1607,11 +1651,13 @@ async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
         );
     }
     let stranger = fx.phone("mobile:standard", &other.project_id).await;
-    for (token, decision) in [
-        (&phone, "approve"),
-        (&phone, "reject"),
-        (&stranger, "approve"),
-        (&stranger, "reject"),
+    let owner_only = (StatusCode::FORBIDDEN, Some("owner_required"));
+    let unseen = (StatusCode::NOT_FOUND, Some("project_not_found"));
+    for (token, decision, answers) in [
+        (&phone, "approve", &[owner_only][..]),
+        (&phone, "reject", &[owner_only]),
+        (&stranger, "approve", &[owner_only, unseen]),
+        (&stranger, "reject", &[owner_only, unseen]),
     ] {
         let (status, denied) = fx
             .call_as(
@@ -1621,10 +1667,9 @@ async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
                 Some(json!({ "planSha": plan["data"]["plan_sha"] })),
             )
             .await;
-        assert_eq!(
-            (status, denied["error"]["code"].as_str()),
-            (StatusCode::FORBIDDEN, Some("owner_required")),
-            "{decision}: {denied}"
+        assert!(
+            answers.contains(&(status, denied["error"]["code"].as_str())),
+            "{decision}: {status} {denied}"
         );
     }
     let kept = fx.ok(Method::GET, &batches, None).await;
@@ -1637,10 +1682,8 @@ async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
         .call_as(&stranger, Method::GET, &conversation, None)
         .await;
     assert!(hidden.get("workTasks").is_none(), "{hidden}");
-    let (status, denied) = fx
-        .call_as(&stranger, Method::GET, &desk.tasks_path(), None)
+    fx.hides(&stranger, Method::GET, &desk.tasks_path(), &desk.pm, None)
         .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
 }
 
 #[tokio::test]
@@ -1669,16 +1712,24 @@ async fn a_fresh_conversation_goes_on_and_stops_tasks_only_when_asked() {
         desk.project_id
     );
     let stranger = fx.phone("mobile:standard", &other.project_id).await;
-    for path in [&archive, &fresh] {
+    let stop = json!({ "workTasks": "stop" });
+    fx.hides(
+        &stranger,
+        Method::POST,
+        &archive,
+        &desk.pm,
+        Some(stop.clone()),
+    )
+    .await;
+    for (path, code) in [
+        (&archive, "session_not_found"),
+        (&fresh, "project_not_found"),
+    ] {
         let (status, denied) = fx
-            .call_as(
-                &stranger,
-                Method::POST,
-                path,
-                Some(json!({ "workTasks": "stop" })),
-            )
+            .call_as(&stranger, Method::POST, path, Some(stop.clone()))
             .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {denied}");
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {denied}");
+        assert_eq!(denied["error"]["code"], code, "{path}: {denied}");
         assert!(denied.get("openCount").is_none(), "{path}: {denied}");
         fx.refused(
             Method::POST,
@@ -1857,16 +1908,26 @@ async fn putting_away_a_work_session_or_its_project_can_stop_its_tasks() {
     let archive = format!("{work}/archive");
     let removal = format!("/api/projects/{}", desk.project_id);
     let stranger = fx.phone("mobile:standard", &other.project_id).await;
+    let unseen = StatusCode::NOT_FOUND;
     let ways = [
-        (Method::POST, archive.as_str(), json!({})),
-        (Method::DELETE, removal.as_str(), json!({})),
         (
-            Method::POST,
-            "/api/af/project-remove",
-            json!({ "id": desk.project_id }),
+            (Method::POST, archive.as_str(), json!({})),
+            (unseen, "session_not_found"),
+        ),
+        (
+            (Method::DELETE, removal.as_str(), json!({})),
+            (unseen, "project_not_found"),
+        ),
+        (
+            (
+                Method::POST,
+                "/api/af/project-remove",
+                json!({ "id": desk.project_id }),
+            ),
+            (StatusCode::FORBIDDEN, "project_forbidden"),
         ),
     ];
-    for (method, path, body) in &ways {
+    for ((method, path, body), (refused, code)) in &ways {
         let with = |choice: &str| {
             let mut body = body.clone();
             body["workTasks"] = json!(choice);
@@ -1875,7 +1936,8 @@ async fn putting_away_a_work_session_or_its_project_can_stop_its_tasks() {
         let (status, denied) = fx
             .call_as(&stranger, method.clone(), path, with("stop"))
             .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {denied}");
+        assert_eq!(status, *refused, "{path}: {denied}");
+        assert_eq!(denied["error"]["code"], *code, "{path}: {denied}");
         assert!(denied.get("openCount").is_none(), "{path}: {denied}");
         fx.refused(
             method.clone(),

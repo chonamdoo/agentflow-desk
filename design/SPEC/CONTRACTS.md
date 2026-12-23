@@ -4358,7 +4358,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - `stop`을 보냈는데 멈추지 못한 작업(예: 시작 결과를 모르는 run)이 있으면 진행하지 않고 `409 work_tasks_not_stopped`를 준다. 본문은 `{"error":{"code","message"},"openCount":n}`이고 `openCount`는 멈추지 못한 작업의 수다. `workTasks` 없이 다시 부르면 그대로 진행한다.
 - 보관된 작업 세션의 작업은 `resume`이 `409 work_session_archived`다. 보관을 풀면 이어 간다. 제거된 프로젝트의 작업은 시작하지 않고 `resume`은 `409 project_archived`다. 이 거절들은 `af resume`을 부르기 전에 한다.
 - 부모 대화를 보관해도 작업의 요청은 `확인`(INBOX)에 그대로 열려 있고 답할 수 있다. 요청의 행은 작업 세션의 것이라 부모 대화의 보관과 관계없다.
-- 휴대폰이 허용 프로젝트가 아닌 곳에 `pause`, `resume`, `"workTasks":"stop"`을 보내면 `403 project_forbidden`이다. 보드를 읽기 전에 거절하고 아무것도 멈추지 않는다. `workTasks`가 없는 보관과 제거에는 이 절이 검사를 더하지 않는다.
+- 휴대폰이 허용 프로젝트가 아닌 곳에 `pause`, `resume`, `"workTasks":"stop"`을 보내면 없는 대화나 프로젝트와 같은 답(`404 session_not_found`, `404 project_not_found`)이다. `POST /api/af/project-remove`만 `403 project_forbidden`이다. 보드를 읽기 전에 거절하고 아무것도 멈추지 않는다. `workTasks`가 없는 보관과 제거에는 이 절이 검사를 더하지 않는다.
 
 ### 54.8 API와 이벤트
 

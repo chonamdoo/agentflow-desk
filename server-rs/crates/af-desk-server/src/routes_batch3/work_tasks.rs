@@ -37,25 +37,16 @@ fn owner_required(ctx: &Batch3Context<'_>) -> Reply {
     )
 }
 
-async fn check_scope(ctx: &Batch3Context<'_>, session_id: &str) -> Result<(), Reply> {
+async fn may_see(ctx: &Batch3Context<'_>, session_id: &str) -> Result<bool, Reply> {
     let scope = crate::approved_recall::recall_scope_for_request(ctx)
         .map_err(|err| err.into_response(ctx.csp_host, ctx.skip_csp))?;
     let id = session_id.to_string();
-    let allowed = run_db(ctx.db, move |db| {
+    run_db(ctx.db, move |db| {
         let session = db.get_session(&id)?;
         Ok(scope.allows(session.project_id.as_deref(), &Registry::aliases(db)?))
     })
     .await
-    .map_err(|err| db_error_response(err, &ctx.as_batch1()))?;
-    if allowed {
-        Ok(())
-    } else {
-        Err(ctx.err(
-            StatusCode::FORBIDDEN,
-            "project_forbidden",
-            "This session is not permitted to access this project.",
-        ))
-    }
+    .map_err(|err| db_error_response(err, &ctx.as_batch1()))
 }
 
 pub(crate) async fn load_snapshot(
@@ -79,6 +70,14 @@ fn not_found(ctx: &Batch3Context<'_>, code: &'static str, message: &str) -> Repl
     ctx.err(StatusCode::NOT_FOUND, code, message)
 }
 
+fn no_session(ctx: &Batch3Context<'_>, id: &str) -> Reply {
+    not_found(ctx, "session_not_found", &format!("No such session {id}"))
+}
+
+fn no_project(ctx: &Batch3Context<'_>, id: &str) -> Reply {
+    not_found(ctx, "project_not_found", &format!("No project {id}"))
+}
+
 pub(crate) async fn handle_work_tasks(
     method: &Method,
     session_id: &str,
@@ -94,8 +93,10 @@ pub(crate) async fn handle_work_tasks(
         }
         _ => return None,
     };
-    if let Err(reply) = check_scope(ctx, session_id).await {
-        return Some(reply);
+    match may_see(ctx, session_id).await {
+        Ok(true) => {}
+        Ok(false) => return Some(no_session(ctx, session_id)),
+        Err(reply) => return Some(reply),
     }
     let max_age = if *method == Method::GET {
         READ_BOARD_MAX_AGE
@@ -273,7 +274,7 @@ pub(crate) async fn stop_before_archive(
     session_id: &str,
     ctx: &Batch3Context<'_>,
 ) -> Option<Reply> {
-    stop_open_tasks(ctx, || {
+    stop_open_tasks(ctx, no_session(ctx, session_id), || {
         let session_id = session_id.to_string();
         move |db: &DeskDb| {
             Ok(match db.pm_work_task_for_session(&session_id)? {
@@ -295,7 +296,7 @@ pub(crate) async fn stop_before_fresh_start(
     project_id: &str,
     ctx: &Batch3Context<'_>,
 ) -> Option<Reply> {
-    stop_open_tasks(ctx, || {
+    stop_open_tasks(ctx, no_project(ctx, project_id), || {
         let project_id = project_id.to_string();
         move |db: &DeskDb| {
             Ok(Leaving {
@@ -312,17 +313,24 @@ pub(crate) async fn stop_before_project_removal(
     path: &str,
     ctx: &Batch3Context<'_>,
 ) -> Option<Reply> {
-    let target = if *method == Method::DELETE {
-        path.strip_prefix("/api/projects/")
-            .filter(|id| !id.is_empty() && !id.contains('/'))?
-            .to_string()
+    let (target, unseen) = if *method == Method::DELETE {
+        let id = path
+            .strip_prefix("/api/projects/")
+            .filter(|id| !id.is_empty() && !id.contains('/'))?;
+        (id.to_string(), no_project(ctx, id))
     } else if *method == Method::POST && path == "/api/af/project-remove" {
         let body = ctx.parse_json_or_empty().ok()?;
-        non_empty_body_str(&body, &["id", "project"])?.to_string()
+        let id = non_empty_body_str(&body, &["id", "project"])?.to_string();
+        let refused = ctx.err(
+            StatusCode::FORBIDDEN,
+            "project_forbidden",
+            "This session is not permitted to access this project.",
+        );
+        (id, refused)
     } else {
         return None;
     };
-    stop_open_tasks(ctx, || {
+    stop_open_tasks(ctx, unseen, || {
         move |db: &DeskDb| {
             Ok(Leaving {
                 parents: match Registry::removal_id(db, target)? {
@@ -364,7 +372,11 @@ fn tasks_not_stopped(ctx: &Batch3Context<'_>, open_count: usize) -> Reply {
     )
 }
 
-async fn stop_open_tasks<F>(ctx: &Batch3Context<'_>, find: impl FnOnce() -> F) -> Option<Reply>
+async fn stop_open_tasks<F>(
+    ctx: &Batch3Context<'_>,
+    unseen: Reply,
+    find: impl FnOnce() -> F,
+) -> Option<Reply>
 where
     F: FnOnce(&DeskDb) -> Result<Leaving, DbError> + Send + 'static,
 {
@@ -389,8 +401,10 @@ where
             Ok(_) => continue,
             Err(err) => return db_reply(err),
         }
-        if let Err(reply) = check_scope(ctx, session_id).await {
-            return Some(reply);
+        match may_see(ctx, session_id).await {
+            Ok(true) => {}
+            Ok(false) => return Some(unseen),
+            Err(reply) => return Some(reply),
         }
         match load_snapshot(ctx, session_id, Duration::ZERO).await {
             Ok(Some(snapshot)) => snapshots.push(snapshot),
