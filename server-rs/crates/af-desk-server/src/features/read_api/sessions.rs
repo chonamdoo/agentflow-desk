@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use af_desk_db::DbError;
+use af_desk_db::{DbError, DeskDb, SessionRecord};
 use af_protocol::host_mode::HostMode;
 use bytes::Bytes;
 use http::StatusCode;
@@ -48,6 +48,16 @@ async fn work_tasks_view(
     let scope = scope.clone();
     let allowed = run_db(ctx.db, move |db| Ok(scope.project_filter(db)?(&project_id))).await?;
     Ok(allowed.then(|| snapshot.to_json(chrono::Utc::now())))
+}
+
+fn with_limit_resume(
+    db: &DeskDb,
+    data_dir: &Path,
+    session: &SessionRecord,
+) -> Result<Value, DbError> {
+    let mut detail = serde_json::to_value(session)?;
+    detail["limitResume"] = crate::limit_resume::view(db, data_dir, &session.id)?;
+    Ok(detail)
 }
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
@@ -156,7 +166,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     )
                 });
                 aliases.session(&mut detail.session);
-                Ok((serde_json::to_value(&detail)?, attached_control))
+                let session = with_limit_resume(db, &data_dir, &detail.session)?;
+                let mut detail = serde_json::to_value(&detail)?;
+                detail["session"] = session;
+                Ok((detail, attached_control))
             })
             .await;
             Some(match res {
@@ -260,7 +273,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     }
                 }
                 aliases.session(&mut snapshot.session);
-                Ok((snapshot, attached_control))
+                let session = with_limit_resume(db, &data_dir, &snapshot.session)?;
+                let mut detail = serde_json::to_value(&snapshot)?;
+                detail["session"] = session;
+                Ok((detail, attached_control))
             })
             .await;
             Some(match res {
