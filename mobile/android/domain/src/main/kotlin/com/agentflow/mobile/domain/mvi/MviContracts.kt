@@ -442,7 +442,14 @@ data class BotLiveUiState(
     val detailError: String? = null,
     val activeStopTarget: BotStopTarget? = null,
     val conversationStop: BotStopState? = null,
-)
+    val historyEpoch: Int = 0,
+) {
+    val hasPendingReply: Boolean
+        get() = chatMessages.any { message ->
+            message.role == BotChatRole.ASSISTANT &&
+                (message.phase.isActiveProgress || (!message.phase.isFinal && message.isFinal == false))
+        }
+}
 
 @Immutable
 data class BotHistoryRequestBinding(

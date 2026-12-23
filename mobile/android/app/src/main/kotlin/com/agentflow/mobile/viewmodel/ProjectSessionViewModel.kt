@@ -171,6 +171,7 @@ data class ProjectSessionUiState(
     val starter: ProjectSessionStarterUiState = ProjectSessionStarterUiState(),
     val recall: ProjectSessionRecallUiState = ProjectSessionRecallUiState(),
     val subagents: SubagentUiState = SubagentUiState(),
+    val historyEpoch: Int = 0,
 ) {
     val canSubmitChoice: Boolean
         get() = !isSending &&
@@ -337,6 +338,7 @@ class ProjectSessionViewModel internal constructor(
     private var activeSendId: Long? = null
     private var interruptGeneration: Long = 0L
     private var loadGeneration: Long = 0L
+    private var freshEpoch = 0
     private var lastProgressTurnId: String? = null
     private val terminalTurnIds = ArrayDeque<String>()
     private val pendingSendsById = mutableMapOf<Long, PendingSend>()
@@ -488,6 +490,7 @@ class ProjectSessionViewModel internal constructor(
         }
         ensureRealtime(sessionId)
         if (!sameSession || !wasVisible || loadJob?.isActive != true) {
+            freshEpoch += 1
             loadInternal(sessionId, suppressFailureUi = false)
             loadWorkItemsInternal(sessionId, preserveError = false)
         }
@@ -569,6 +572,7 @@ class ProjectSessionViewModel internal constructor(
         if (!visible) {
             if (visibleSessionId == sessionId) {
                 visibleSessionId = null
+                freshEpoch += 1
                 loadGeneration += 1L
                 loadJob?.cancel()
                 loadJob = null
@@ -670,6 +674,7 @@ class ProjectSessionViewModel internal constructor(
                     }
                     is DeskRealtimeEvent.Disconnected, is DeskRealtimeEvent.PersonalAccessRevoked -> {
                         hasSeenRealtimeDisconnect = true
+                        freshEpoch += 1
                         cancelSubagentStopJobs()
                         val cleared = subagentCoordinator.clearAllControlIds()
                         mutableState.value = mutableState.value.copy(subagents = cleared)
@@ -744,6 +749,7 @@ class ProjectSessionViewModel internal constructor(
                         val isRealReconnect = event.reason != "ws_connected" || hasSeenRealtimeDisconnect
                         if (isRealReconnect) {
                             hasSeenRealtimeDisconnect = false
+                            freshEpoch += 1
                             cancelSubagentStopJobs()
                             val cleared = subagentCoordinator.clearAllControlIds()
                             mutableState.value = mutableState.value.copy(subagents = cleared)
@@ -3065,6 +3071,7 @@ class ProjectSessionViewModel internal constructor(
         }
         val nextSubagents = subagentCoordinator.reconcileSnapshot(targetSessionId, detailSubagents)
         mutableState.value = current.copy(
+            historyEpoch = freshEpoch,
             session = mergedSession,
             messages = detail.messages,
             isLoading = false,
