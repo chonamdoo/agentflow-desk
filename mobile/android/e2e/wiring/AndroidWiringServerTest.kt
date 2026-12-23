@@ -369,7 +369,7 @@ class AndroidWiringServerTest {
         }
         val before = saved()
         writeTone("핵심부터 짧게")
-        await { shown("Mac에서 바꿔 주세요.") }
+        await { shown("승인·검토 권한으로 다시 연결해 주세요.") }
         assertEquals(before, saved())
 
         compose.runOnIdle { device = owner }

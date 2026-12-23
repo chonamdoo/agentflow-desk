@@ -146,9 +146,9 @@ class AnswerToneSettingsTest {
     }
 
     @Test
-    fun aReadonlyDeviceSeesTheToneAndIsSentToTheMac() {
+    fun aReadonlyDeviceSeesTheToneAndHowToGetPermission() {
         open(writable = false)
-        awaitText("Mac에서 바꾸기")
+        awaitText("보기 전용")
         compose.onNodeWithTag("answer-tone").assertHasNoClickAction()
         assertTrue(patches.isEmpty())
     }
@@ -160,7 +160,7 @@ class AnswerToneSettingsTest {
         awaitText("쉬운 설명 · 간결체")
         pick("friendly")
         compose.onNodeWithText("저장").performClick()
-        awaitText("Mac에서 바꿔 주세요.")
+        awaitText("승인·검토 권한으로 다시 연결해 주세요.")
         patchStatus = 200
         keepsChanges = false
         compose.onNodeWithText("저장").performClick()
