@@ -7018,3 +7018,119 @@ async fn scoped_phone_device_list_hides_which_projects_other_phones_use() {
     }
     fx.stop().await;
 }
+
+#[tokio::test]
+async fn scoped_phone_bot_dashboards_open_and_change_only_for_allowed_bots() {
+    let fx = start_scope_fixture("bot-dashboards").await;
+    seed_unbound_rows(&fx).await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bots SET slug = 'slug-bravosecret' WHERE bot_id = 'bot-bravosecret'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("name the foreign bot");
+    let dashboard = |bot: &str, tail: &str| format!("/api/bots/{bot}/dashboard{tail}");
+    let decide = |title: &str| json!({"decisionItems": [{"title": title}]});
+    let titles = |reply: &Value| -> Vec<String> {
+        let items = reply["decisionItems"].as_array().expect("decision items");
+        items
+            .iter()
+            .map(|item| item["title"].as_str().expect("title").to_string())
+            .collect()
+    };
+    for bot in ["bot-alpha", "bot-free", "bot-bravosecret"] {
+        let title = format!("{bot} by the owner");
+        fx.owner("POST", &dashboard(bot, "/decisions"), decide(&title))
+            .await;
+    }
+    let stored = || -> String {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT json_array(goal, milestones_json, layout_preview_json, confirmed_layout_json, confirmed_version, \
+                 metrics_json, decision_items_json, deleted_at, revoked_at, updated_at) \
+                 FROM bot_dashboards WHERE bot_id = 'bot-bravosecret'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("stored dashboard")
+    };
+    let before = stored();
+    assert!(before.contains("bot-bravosecret by the owner"), "{before}");
+
+    let reads = [("GET", "", None), ("GET", "/diagnostics", None)];
+    let writes = [
+        ("POST", "/decisions", Some(decide("from the phone"))),
+        (
+            "POST",
+            "/starter-draft",
+            Some(json!({"prompt": "from the phone"})),
+        ),
+        (
+            "POST",
+            "/preview",
+            Some(json!({"goal": "from the phone", "milestones": [{"title": "one"}]})),
+        ),
+        (
+            "POST",
+            "/metrics",
+            Some(json!({"metrics": [{"metricId": "one", "label": "one", "value": 1}]})),
+        ),
+        (
+            "POST",
+            "/confirm",
+            Some(json!({"confirm": true, "previewSha256": "0", "requestId": "one"})),
+        ),
+        ("POST", "/delete", Some(json!({}))),
+        ("POST", "/restore", Some(json!({}))),
+        ("POST", "/revoke", Some(json!({}))),
+        ("DELETE", "", None),
+    ];
+    for (token, phone_scope, _) in restricted_phones() {
+        let writable = phone_scope == "mobile:standard";
+        let requests = reads.iter().chain(writes.iter().filter(|_| writable));
+        for (method, tail, body) in requests {
+            let missing = dashboard("bot-missing", tail);
+            let (_, _, missing) = send_json(fx.port, token, method, &missing, body.as_ref()).await;
+            for bot in ["bot-bravosecret", "slug-bravosecret"] {
+                let path = dashboard(bot, tail);
+                let context = format!("{token} {method} {path}");
+                let (status, reply, raw) =
+                    send_json(fx.port, token, method, &path, body.as_ref()).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{context}: {raw}");
+                assert_eq!(reply["error"]["code"], "bot_not_found", "{context}: {raw}");
+                assert_eq!(raw, missing.replace("bot-missing", bot), "{context}");
+                assert_eq!(stored(), before, "{context}");
+            }
+        }
+    }
+
+    let changes = STANDARD_PHONES
+        .into_iter()
+        .flat_map(|token| [(token, "bot-alpha"), (token, "bot-free")])
+        .chain([
+            (UNRESTRICTED_PHONE, "bot-alpha"),
+            (UNRESTRICTED_PHONE, "bot-free"),
+            (UNRESTRICTED_PHONE, "bot-bravosecret"),
+        ]);
+    for (at, (token, bot)) in changes.enumerate() {
+        let path = dashboard(bot, "");
+        let (_, owner, _) = fx.get(TEST_TOKEN, &path).await;
+        let (status, seen, raw) = fx.get(token, &path).await;
+        assert_eq!(status, StatusCode::OK, "{token} {path}: {raw}");
+        assert!(!titles(&seen).is_empty(), "{token} {path}: {raw}");
+        assert_eq!(titles(&seen), titles(&owner), "{token} {path}: {raw}");
+        let title = format!("change number {at}");
+        let decisions = dashboard(bot, "/decisions");
+        let (status, _, raw) =
+            send_json(fx.port, token, "POST", &decisions, Some(&decide(&title))).await;
+        assert_eq!(status, StatusCode::OK, "{token} {decisions}: {raw}");
+        let (_, after, raw) = fx.get(TEST_TOKEN, &path).await;
+        assert_eq!(titles(&after), [title], "{token} {decisions}: {raw}");
+    }
+    assert_ne!(stored(), before, "an unlimited phone changes every bot");
+    fx.stop().await;
+}
