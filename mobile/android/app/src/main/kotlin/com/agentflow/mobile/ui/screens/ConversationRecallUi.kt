@@ -77,6 +77,7 @@ import com.agentflow.mobile.core.model.RecallMemory
 import com.agentflow.mobile.core.model.RecallMemoryStatus
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.ui.components.DialogSheet
 import com.agentflow.mobile.viewmodel.ApprovedMemoriesActions
 import com.agentflow.mobile.viewmodel.ApprovedMemoriesUiState
 import com.agentflow.mobile.viewmodel.ApprovedMemoriesViewModel
@@ -850,7 +851,8 @@ private fun ApprovePersistentMemoryDialog(
     onConfirm: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
-    AlertDialog(
+    DialogSheet(
+        locked = isApproving,
         onDismissRequest = { if (!isApproving) onDismiss() },
         modifier = Modifier.testTag("recall-approve-dialog"),
         title = { Text("다음 대화에서도 사용 승인") },

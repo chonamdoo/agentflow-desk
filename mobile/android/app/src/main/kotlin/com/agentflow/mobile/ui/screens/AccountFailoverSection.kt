@@ -1,6 +1,8 @@
 package com.agentflow.mobile.ui.screens
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -14,6 +16,7 @@ import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.*
+import com.agentflow.mobile.ui.components.DialogSheet
 
 val LocalAccountFailoverComposeObserver = staticCompositionLocalOf<((String) -> Unit)?> { null }
 
@@ -64,11 +67,14 @@ fun AccountFailoverSectionPanel(
         val displayHost = hostName?.takeIf { it.isNotBlank() } ?: "연결된 컴퓨터"
         val allowPick = effectiveSwitchEnabled && account.isVerified
         val isPicked = state.selectedNewChatAccounts[account.provider] == account.id
-        AlertDialog(
+        DialogSheet(
             onDismissRequest = { selectedAccount = null },
             title = { Text("${account.provider.displayName} · ${account.displayLabel}") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                ) {
                     if (account.isApiKeyBilling) {
                         Text(
                             "API 키 과금 방식 · 구독 사용량 한도와 분리되어 집계됩니다.",
@@ -142,11 +148,14 @@ fun AccountFailoverSectionPanel(
         val issues = state.slices.flatMap { it.allAccounts }.mapNotNull { acct ->
             AccountRecoveryClassifier.classify(acct)?.let { acct to it }
         }
-        AlertDialog(
+        DialogSheet(
             onDismissRequest = { showTroubleshoot = false },
             title = { Text("연결 문제 확인") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                ) {
                     if (issues.isEmpty()) {
                         Text(
                             "현재 확인된 계정 연결 문제가 없습니다. 일시 장애 시에는 화면과 초안을 유지하며 자동 재전송하지 않습니다.",

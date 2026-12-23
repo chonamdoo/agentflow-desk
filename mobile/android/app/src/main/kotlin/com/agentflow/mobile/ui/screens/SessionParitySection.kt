@@ -32,6 +32,7 @@ import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.core.model.SessionToolApproval
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.ToolApprovalRiskLevel
+import com.agentflow.mobile.ui.components.DialogSheet
 import com.agentflow.mobile.viewmodel.SessionParityUiState
 
 @Composable
@@ -165,7 +166,7 @@ fun SessionToolApprovalsSection(
     pendingDecision?.let { (approval, decision) ->
         val isApprove = decision == "approve"
         val inputText = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
-        AlertDialog(
+        DialogSheet(
             onDismissRequest = { pendingDecision = null },
             title = { Text(if (isApprove) "도구 실행을 승인할까요?" else "도구 실행을 거절할까요?") },
             text = {

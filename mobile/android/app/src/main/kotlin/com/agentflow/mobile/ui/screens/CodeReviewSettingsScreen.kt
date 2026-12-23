@@ -52,6 +52,7 @@ import com.agentflow.mobile.core.model.ReviewFloorValue
 import com.agentflow.mobile.core.model.ReviewPolicyDrafts
 import com.agentflow.mobile.core.model.ReviewSubscriptionTier
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.ui.components.DialogSheet
 import com.agentflow.mobile.viewmodel.AfParityViewModel
 import com.agentflow.mobile.viewmodel.ReviewConfigUiState
 import com.agentflow.mobile.viewmodel.ReviewConfigViewModel
@@ -389,7 +390,7 @@ internal fun CodeReviewSettingsScreen(
         }
     }
     picker?.let { current ->
-        AlertDialog(
+        DialogSheet(
             onDismissRequest = { picker = null },
             title = { Text(current.title) },
             text = {

@@ -3,10 +3,8 @@ package com.agentflow.mobile.ui.screens
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -24,6 +22,7 @@ import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.ui.components.ChatModelPicker
+import com.agentflow.mobile.ui.components.DialogSheet
 import com.agentflow.mobile.viewmodel.newChatAccount
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 
@@ -42,7 +41,7 @@ internal fun ProjectEditor(
     selectedNewChatAccounts: Map<AccountFailoverProvider, String> = emptyMap(),
 ) {
     val id = project?.projectId.orEmpty()
-    var input by remember {
+    var initial by remember {
         mutableStateOf(when (form) {
             ProjectForm.NAME -> project?.name.orEmpty()
             ProjectForm.RENAME -> session?.title.orEmpty()
@@ -50,6 +49,7 @@ internal fun ProjectEditor(
             else -> ""
         })
     }
+    var input by remember { mutableStateOf(initial) }
     var path by remember { mutableStateOf("") }
     var model by remember { mutableStateOf<ChatModelOption?>(null) }
     var changed by remember { mutableStateOf(false) }
@@ -59,7 +59,7 @@ internal fun ProjectEditor(
     LaunchedEffect(id, retry) {
         if (form == ProjectForm.VISION) {
             failure = null
-            loadVision(id).onSuccess { input = it; loaded = true }.onFailure { failure = it.message }
+            loadVision(id).onSuccess { input = it; initial = it; loaded = true }.onFailure { failure = it.message }
         }
     }
     val valid = when (form) {
@@ -69,8 +69,10 @@ internal fun ProjectEditor(
         ProjectForm.ENV -> changed || input.trim() != project?.defaultBranch.orEmpty()
         else -> true
     }
-    AlertDialog(
-        modifier = Modifier.imePadding(),
+    DialogSheet(
+        asAlert = form == ProjectForm.ARCHIVE || form == ProjectForm.DISCONNECT,
+        locked = busy,
+        unsaved = input != initial || path.isNotEmpty() || changed,
         onDismissRequest = { if (!busy) onClose() },
         title = { Text(form.label) },
         text = {

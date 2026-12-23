@@ -4,13 +4,11 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -41,6 +39,7 @@ import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.core.model.WorkflowStepKindRecord
 import com.agentflow.mobile.domain.repository.BotFlow
 import com.agentflow.mobile.domain.repository.InstalledTool
+import com.agentflow.mobile.ui.components.DialogSheet
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -116,9 +115,9 @@ private fun FlowEditor(draft: FlowDraft, close: () -> Unit, apply: (FlowDraft) -
     var name by remember { mutableStateOf(draft.name) }
     var steps by remember { mutableStateOf(draft.steps.joinToString("\n")) }
     val lines = steps.lines().map(String::trim).filter(String::isNotEmpty)
-    AlertDialog(
+    DialogSheet(
+        unsaved = name != draft.name || steps != draft.steps.joinToString("\n"),
         onDismissRequest = close,
-        modifier = Modifier.imePadding(),
         title = { Text("작업 흐름 편집") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {

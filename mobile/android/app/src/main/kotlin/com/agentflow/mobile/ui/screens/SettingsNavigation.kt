@@ -7,13 +7,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -40,6 +38,7 @@ import com.agentflow.mobile.domain.repository.ImageEngine
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.ui.components.DialogSheet
 import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
@@ -151,7 +150,8 @@ internal fun QuietRangeDialog(prefs: DevicePrefsState, dismiss: () -> Unit, save
     fun choose(value: LocalTime, onSet: (LocalTime) -> Unit) {
         TimePickerDialog(context, { _, hour, minute -> onSet(LocalTime.of(hour, minute)) }, value.hour, value.minute, DateFormat.is24HourFormat(context)).show()
     }
-    AlertDialog(
+    DialogSheet(
+        unsaved = start != prefs.quietStart || end != prefs.quietEnd,
         onDismissRequest = dismiss,
         title = { Text("조용한 시간") },
         text = {
@@ -172,13 +172,15 @@ internal fun PreferenceDialog(
     enabled: Boolean,
     close: () -> Unit,
     save: suspend () -> Result<String>,
+    unsaved: Boolean,
     content: @Composable (Boolean) -> Unit,
 ) {
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
-    AlertDialog(
-        modifier = Modifier.imePadding(),
+    DialogSheet(
+        locked = busy,
+        unsaved = unsaved,
         onDismissRequest = { if (!busy) close() },
         title = { Text(title) },
         text = {
@@ -206,7 +208,7 @@ internal fun PreferenceDialog(
 internal fun BudgetDialog(close: () -> Unit, save: suspend (Double) -> Result<String>) {
     var amount by rememberSaveable { mutableStateOf("") }
     val value = amount.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
-    PreferenceDialog("예산 알림", value != null, close, { save(requireNotNull(value)) }) { busy ->
+    PreferenceDialog("예산 알림", value != null, close, { save(requireNotNull(value)) }, amount.isNotEmpty()) { busy ->
         Text("전체 프로젝트의 일일 알림 한도입니다. 80%부터 경고합니다. 기존 모바일 알림은 이 값으로 변경됩니다.")
         OutlinedTextField(amount, { amount = it }, Modifier.fillMaxWidth(), singleLine = true, enabled = !busy,
             label = { Text("한도 (USD)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -218,7 +220,8 @@ internal fun BudgetDialog(close: () -> Unit, save: suspend (Double) -> Result<St
 internal fun AccountDialog(close: () -> Unit, save: suspend (WorkspaceEdit.Account) -> Result<String>) {
     var provider by rememberSaveable { mutableStateOf<AccountFailoverProvider?>(null) }
     var name by rememberSaveable { mutableStateOf("") }
-    PreferenceDialog("계정 추가", provider != null && name.isNotBlank(), close, { save(WorkspaceEdit.Account(requireNotNull(provider), name)) }) { busy ->
+    PreferenceDialog("계정 추가", provider != null && name.isNotBlank(), close, { save(WorkspaceEdit.Account(requireNotNull(provider), name)) },
+        provider != null || name.isNotEmpty()) { busy ->
         Text("새 프로필은 비활성 상태로 추가됩니다. 연결된 컴퓨터에서 로그인하고 사용을 허용하세요.")
         AccountFailoverProvider.entries.forEach { option ->
             SettingsRow(option.displayName, subtitle = if (provider == option) "선택됨" else null, onClick = if (busy) null else ({ provider = option }))
@@ -238,7 +241,7 @@ internal fun ImageDialog(host: HostProfile, workspace: WorkspaceViewModel, writa
         workspace.imageEngines(host).onSuccess { engines = it }.onFailure { failure = it.message }
     }
     PreferenceDialog("이미지와 보조 모델", writable && selected != null, close,
-        { workspace.apply(host, WorkspaceEdit.Image(requireNotNull(selected))) }) { busy ->
+        { workspace.apply(host, WorkspaceEdit.Image(requireNotNull(selected))) }, selected != null) { busy ->
         when {
             failure != null -> SettingsRow(failure.orEmpty(), subtitle = "다시 시도", onClick = { retry++ })
             engines == null -> Text("이미지 모델 확인 중")

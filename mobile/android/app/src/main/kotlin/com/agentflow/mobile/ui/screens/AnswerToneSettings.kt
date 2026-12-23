@@ -81,7 +81,8 @@ private fun AnswerToneDialog(current: AnswerTone, close: () -> Unit, save: suspe
     val length = text.codePointCount(0, text.length)
     val tooLong = length > AnswerTone.MAX_CUSTOM_CHARS
     val valid = preset != AnswerTonePreset.CUSTOM || (text.isNotBlank() && !tooLong)
-    PreferenceDialog("답변 말투", valid, close, { save(AnswerTone(preset, text.trim())) }) { busy ->
+    PreferenceDialog("답변 말투", valid, close, { save(AnswerTone(preset, text.trim())) },
+        preset != current.preset || text != current.customText) { busy ->
         Text("다음 답변부터 적용돼요.")
         AnswerTonePreset.entries.forEach { option ->
             SettingsRow(
