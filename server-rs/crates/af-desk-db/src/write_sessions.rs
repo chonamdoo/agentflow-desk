@@ -5345,7 +5345,7 @@ impl DeskDb {
         let update_sql = format!(
             "UPDATE inbox_items SET status = ?2, resolution = COALESCE(?3, resolution), \
              resolved_at = ?4, updated_at = ?5 WHERE id = ?1 AND {}",
-            crate::read::row_or_session_in_allowed_projects("inbox_items", 6)
+            crate::read::inbox_in_allowed_projects(6)
         );
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -5385,7 +5385,7 @@ impl DeskDb {
                     &format!(
                         "UPDATE inbox_items SET status = 'open', attempts = attempts + 1, \
                          resolved_at = NULL, updated_at = ?2 WHERE id = ?1 AND {}",
-                        crate::read::row_or_session_in_allowed_projects("inbox_items", 3)
+                        crate::read::inbox_in_allowed_projects(3)
                     ),
                     params![iid, now, allowed],
                 )?;
