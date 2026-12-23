@@ -559,7 +559,7 @@ async fn a_phone_changes_only_what_a_phone_sent_in_a_project_it_may_use() {
     let unseen = (StatusCode::NOT_FOUND, "session_not_found");
     let owner_only = (StatusCode::FORBIDDEN, "owner_required");
     for (token, edit, other) in [(&mine, owner_only, late), (&stranger, unseen, unseen)] {
-        for path in [&own, &dropped] {
+        for path in [&own, &dropped, &owners] {
             for (method, path, (status, code)) in [
                 (Method::PATCH, path.clone(), edit),
                 (Method::DELETE, path.clone(), other),
