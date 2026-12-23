@@ -96,12 +96,12 @@ describe("api schemas", () => {
     expect(res.item.attempts).toBe(1);
     expect(roundTrip(DismissInboxRequest, { ids: ["a", "b"] }).ids).toEqual(["a", "b"]);
     expect(DismissInboxRequest.safeParse({ ids: [] }).success).toBe(false);
-    // An older server's answer still reads: no ids, nothing kept.
-    expect(roundTrip(DismissInboxResponse, { dismissed: 2 })).toEqual({
-      dismissed: 2,
-      ids: [],
-      kept: 0,
+    expect(roundTrip(DismissInboxResponse, { ok: true, updated: 2 })).toEqual({
+      ok: true,
+      updated: 2,
+      skippedAfIds: [],
     });
+    expect(DismissInboxResponse.safeParse({ dismissed: 2 }).success).toBe(false);
   });
 
   it("takes ids or a filter for a bulk dismiss, and ids for its undo (#407)", () => {
@@ -121,16 +121,14 @@ describe("api schemas", () => {
     expect(DismissInboxRequest.safeParse({ ids: ids(INBOX_BULK_MAX) }).success).toBe(true);
     expect(DismissInboxRequest.safeParse({ ids: ids(INBOX_BULK_MAX + 1) }).success).toBe(false);
 
-    const res = roundTrip(DismissInboxResponse, { dismissed: 2, ids: ["a", "b"], kept: 3 });
-    expect(res).toEqual({ dismissed: 2, ids: ["a", "b"], kept: 3 });
+    const res = { ok: true, updated: 2, skippedAfIds: ["af:p1:card-a:attach_stalled"] };
+    expect(roundTrip(DismissInboxResponse, res)).toEqual(res);
 
     expect(roundTrip(RestoreInboxRequest, { ids: ["a", "b"] }).ids).toEqual(["a", "b"]);
     expect(RestoreInboxRequest.safeParse({ ids: [] }).success).toBe(false);
     expect(RestoreInboxRequest.safeParse({ ids: ids(INBOX_BULK_MAX + 1) }).success).toBe(false);
-    expect(roundTrip(RestoreInboxResponse, { restored: 1, ids: ["a"] })).toEqual({
-      restored: 1,
-      ids: ["a"],
-    });
+    expect(roundTrip(RestoreInboxResponse, res)).toEqual(res);
+    expect(RestoreInboxResponse.safeParse({ restored: 1, ids: ["a"] }).success).toBe(false);
   });
 
   it("holds back from a bulk dismiss only the items that wait on the user (#407)", () => {
@@ -760,13 +758,10 @@ describe("af attach retry and computed inbox guards", () => {
   it("names the read-only refusal code and carries skippedAfIds on dismiss and restore", () => {
     expect(AF_INBOX_READ_ONLY_CODE).toBe("af_inbox_read_only");
     const skippedAfIds = ["af:p1:card-a:attach_stalled"];
-    expect(
-      roundTrip(DismissInboxResponse, { dismissed: 1, ids: ["i1"], kept: 0, skippedAfIds })
-        .skippedAfIds,
-    ).toEqual(skippedAfIds);
-    expect(
-      roundTrip(RestoreInboxResponse, { restored: 0, ids: [], skippedAfIds }).skippedAfIds,
-    ).toEqual(skippedAfIds);
-    expect(DismissInboxResponse.parse({ dismissed: 0 }).skippedAfIds).toBeUndefined();
+    for (const Response of [DismissInboxResponse, RestoreInboxResponse]) {
+      const res = { ok: true, updated: 1, skippedAfIds };
+      expect(roundTrip(Response, res).skippedAfIds).toEqual(skippedAfIds);
+      expect(Response.parse({ ok: true, updated: 0 }).skippedAfIds).toEqual([]);
+    }
   });
 });

@@ -58,7 +58,7 @@ import type {
   MergePrResponse,
   Notice,
   Overview,
-  ProjectStatus,
+  ProjectStatusResponse,
   ProposedSwarmBatches,
   RoleMessageResponse,
   SecretsStatus,
@@ -416,7 +416,7 @@ export interface OrchestrationApi {
     projectId: string | null,
     sessionId: string,
   ): Promise<StartFreshRoleResponse>;
-  projectStatus(projectId: string): Promise<ProjectStatus>;
+  projectStatus(projectId: string): Promise<ProjectStatusResponse>;
   overview(): Promise<Overview>;
   notices(query?: {
     projectId?: string;

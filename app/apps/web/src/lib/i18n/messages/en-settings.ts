@@ -14,6 +14,40 @@ export const enSettings = {
   "settings.desc.general": "Theme, language, and conversation behavior",
   "settings.desc.providers": "Default models, connected accounts, and CLI updates",
   "settings.desc.autonomy": "Execution permissions, approvals, and project boundaries",
+  "settings.cap.title": "What agents can do alone",
+  "settings.cap.desc":
+    "Sessions, automations and bots cannot go above this limit. A change applies from the next answer.",
+  "settings.cap.coding":
+    "This limit does not apply to coding tasks yet. They follow the project's permissions.",
+  "settings.cap.project":
+    "The limit is {level}. Sessions stay within it. Coding tasks do not yet: they follow this project's permissions.",
+  "settings.cap.lowerOnly":
+    "You can still pick a higher level. It is lowered to this limit when it runs.",
+  "settings.cap.fullWarning": "It can also delete things or do hard-to-undo work without asking.",
+  "settings.cap.noAsk": "A provider that cannot ask does not edit files instead.",
+  "settings.cap.noReadOnly": "A provider that cannot enforce read-only does not start an answer.",
+  "settings.cap.defaultTitle": "Default permissions for new sessions",
+  "settings.cap.defaultDesc":
+    "New sessions start with this. You can change it per project, session and automation.",
+  "settings.cap.recommended": "recommended",
+  "settings.risky.label": "Risky actions",
+  "settings.risky.help":
+    "Writes outside the worktree, force pushes, deleting branches, global installs, unlisted network hosts and secrets access always go to your inbox in Auto.",
+  "settings.risky.value": "Always ask",
+  "settings.cap.openTitle": "Open sessions",
+  "settings.cap.differs": "Open sessions that differ from the limit: {count}",
+  "settings.cap.namesMore": "{names} and {count} more",
+  "settings.cap.above":
+    "Saved above the limit: {count}. They stay within the limit now and return to their saved level if you raise it.",
+  "settings.cap.changeAll": "Change all",
+  "settings.cap.cancel": "Cancel",
+  "settings.cap.confirm": "All {count} will change to {level}",
+  "settings.cap.confirmRaises": "Permissions go up for {count} of them.",
+  "settings.cap.confirmChange": "Change all {count}",
+  "settings.cap.changed": "Changed to {level}: {count}",
+  "settings.cap.changedAnswering": "Still answering: {count}. They change from the next answer.",
+  "settings.cap.nextAnswer": "Applies from the next answer.",
+  "settings.cap.failed": "Could not change: {count}",
   "settings.desc.codeReview": "Parallel review policy, reviewer slots, and backup order",
   "settings.desc.github": "GitHub repository and pull request integration",
   "settings.desc.voice": "Voice input, dictation language, and local transcription",
@@ -134,7 +168,7 @@ export const enSettings = {
     'When checks fail, a trusted reviewer requests changes or a merge conflict appears on a pull request from a session you started, adds an inbox item and triggers automations set to "A session\'s pull request needs a fix". Once per commit, up to three times per pull request. The session itself gets no message.',
   "settings.general.autoRetry": "Retry after passing failures",
   "settings.general.autoRetryHelp":
-    "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets. Applies to every agent session.",
+    "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets, on the account the conversation uses at that time, as long as AgentFlow keeps running. Conversations that already stopped, or whose reset time is unknown, are not resumed. Applies to every agent session.",
   "settings.compaction.threshold": "Auto-compact threshold",
   "settings.compaction.thresholdHelp":
     "Compacts automatically when the context reaches {percent}%.",
@@ -149,6 +183,18 @@ export const enSettings = {
   "settings.compaction.idleMin": "Conversations to compact",
   "settings.compaction.idleMinHelp": "Conversations less full than this stay as they are.",
   "settings.compaction.idleMinInput": "Minimum usage of conversations to compact (40–90%)",
+  "settings.skills.title": "Skills",
+  "settings.skills.desc": "Choose what is added to a chat by itself. Applies from the next answer.",
+  "settings.skills.autoLoad": "Add matching skills automatically",
+  "settings.skills.autoLoadHelp":
+    "Picks skills that fit your request. When off, only skills you call yourself are used.",
+  "settings.skills.pinnedNote": "Skills pinned to a bot are used regardless of this setting.",
+  "settings.workflow.minApprovals": "Required approvals",
+  "settings.workflow.minApprovalsCount": "{count} reviewers",
+  "settings.workflow.minApprovalsHelp":
+    "This many different reviewers must approve before moving on. A project set to a single reviewer needs one.",
+  "settings.workflow.minApprovalsMany":
+    "You need reviewers from {count} different providers. Several models from one provider count as one. With fewer, the review step stops.",
   "settings.general.backgroundTitle": "Background work",
   "settings.general.automations": "Automations",
   "settings.general.automationsHelp":
