@@ -129,6 +129,8 @@ mod codeden_679_provider_disable;
 mod codeden_684_project_config_http;
 #[path = "../codex_multi_login_e2e.rs"]
 mod codex_multi_login_e2e;
+#[path = "../completion_checks_e2e.rs"]
+mod completion_checks_e2e;
 #[path = "../conversation_recall_cr1_e2e.rs"]
 mod conversation_recall_cr1_e2e;
 #[path = "../dark_factory_integration.rs"]
