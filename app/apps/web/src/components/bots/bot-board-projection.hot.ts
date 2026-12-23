@@ -1,10 +1,12 @@
 import type {
   BotTreeSummary,
+  UiLanguage,
   WorkBoardBucket,
   WorkBoardRow,
   WorkBoardSnapshot,
   WorkBoardStreamMessage,
 } from "@codeden/contracts";
+import { translate } from "@/lib/i18n";
 
 export interface WorkBoardProjectionState {
   readonly epoch: number;
@@ -136,9 +138,14 @@ function sortRowsDesc(rows: readonly WorkBoardRow[]): WorkBoardRow[] {
   return sorted;
 }
 
+export interface ApplyWorkBoardSnapshotOptions {
+  readonly merge?: boolean;
+}
+
 export function applyWorkBoardSnapshot(
   current: WorkBoardProjectionState,
   snapshot: WorkBoardSnapshot,
+  options?: ApplyWorkBoardSnapshotOptions,
 ): WorkBoardProjectionState {
   if (!snapshot || !Array.isArray(snapshot.rows)) {
     return current;
@@ -149,7 +156,12 @@ export function applyWorkBoardSnapshot(
   if (snapshot.epoch === current.epoch && snapshot.seq < current.seq) {
     return current;
   }
-  const sortedRows = sortRowsDesc(snapshot.rows);
+  const rowsById = new Map<string, WorkBoardRow>();
+  if (options?.merge) {
+    for (const row of current.rows) rowsById.set(row.rowId, row);
+  }
+  for (const row of snapshot.rows) rowsById.set(row.rowId, row);
+  const sortedRows = sortRowsDesc(Array.from(rowsById.values()));
   const bots = Array.isArray(snapshot.bots) ? snapshot.bots.slice() : current.bots.slice();
   getRowIndexMap(sortedRows);
   getBotIndexMap(bots);
@@ -299,13 +311,15 @@ export function projectWorkBoardBuckets(
   return out;
 }
 
-export function formatRelativeAgeFromAsOf(updatedAt: number, asOf: number): string {
-  const diffSec = Math.max(0, Math.floor((asOf - updatedAt) / 1000));
-  if (diffSec < 60) return "방금 전";
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}분 전`;
+export function formatRelativeAgeFromAsOf(
+  updatedAt: number,
+  asOf: number,
+  lang: UiLanguage = "ko",
+): string {
+  const diffMin = Math.max(0, Math.floor((asOf - updatedAt) / 60_000));
+  if (diffMin < 1) return translate(lang, "bots.board.age.now");
+  if (diffMin < 60) return translate(lang, "bots.board.age.minutes", { count: diffMin });
   const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return `${diffHour}시간 전`;
-  const diffDay = Math.floor(diffHour / 24);
-  return `${diffDay}일 전`;
+  if (diffHour < 24) return translate(lang, "bots.board.age.hours", { count: diffHour });
+  return translate(lang, "bots.board.age.days", { count: Math.floor(diffHour / 24) });
 }

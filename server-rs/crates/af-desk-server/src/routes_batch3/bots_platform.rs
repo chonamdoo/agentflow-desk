@@ -4794,6 +4794,37 @@ pub async fn handle(
             });
         }
         (&Method::GET, "/board") => {
+            if let Some(view) = q.get("view") {
+                if view != "snapshot" {
+                    return Some(ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_view",
+                        "view must be 'snapshot'",
+                    ));
+                }
+                let query = match af_desk_db::work_board::WorkBoardQuery::from_params(&q) {
+                    Ok(query) => query,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
+                let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+                    Ok(scope) => scope,
+                    Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+                };
+                let state = Arc::clone(ctx.state);
+                let res = run_db(ctx.db, move |db| {
+                    db.work_board_snapshot(
+                        &query,
+                        state.work_board_epoch,
+                        &state.work_board_seq,
+                        scope.project_filter(db)?,
+                    )
+                })
+                .await;
+                return Some(match res {
+                    Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
             let res = run_db(ctx.db, |db| {
                 let bots =
                     crate::bot_write_scope::with_effective_write_scopes(db, db.list_bots()?)?;

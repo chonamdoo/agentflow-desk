@@ -1,7 +1,12 @@
-import type { WorkBoardBucket, WorkBoardRow } from "@codeden/contracts";
-import { useState } from "react";
+import type { WorkBoardBucket, WorkBoardRow, WorkBoardSnapshot } from "@codeden/contracts";
+import { ChevronDown, ChevronRight } from "lucide-react";
+import { useCallback, useMemo, useRef, useState } from "react";
+import { CARD_STATE_SPEC } from "@/components/ui/badge";
 import { BOT_RUN_STATES, type BotRunState } from "@/components/ui/fsm";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import {
+  applyWorkBoardSnapshot,
+  createEmptyWorkBoardProjection,
   formatRelativeAgeFromAsOf,
   projectWorkBoardBuckets,
   type WorkBoardProjectionState,
@@ -13,25 +18,39 @@ import {
   BotFilterButton,
   TONE_VARS,
   ToneBadge,
+  type ToneKey,
 } from "./bot-design-tokens";
+import { BotApiError, fetchWorkBoardSnapshot } from "./bot-templates-api";
 import { StopReasonBanner } from "./stop-reason-banner";
+
+export interface WorkBoardFilter {
+  readonly bucket: WorkBoardBucket | null;
+  readonly search: string;
+}
+
+const WORK_BOARD_NO_FILTER: WorkBoardFilter = { bucket: null, search: "" };
 
 export interface WorkBoardPanelProps {
   readonly projection: WorkBoardProjectionState;
-  readonly selectedBotId?: string | null;
+  readonly filter?: WorkBoardFilter;
+  readonly filterReady?: boolean;
+  readonly onFilterChange?: (filter: WorkBoardFilter) => void;
+  readonly loading?: boolean;
+  readonly error?: string | null;
+  readonly onRetry?: () => void;
   readonly onLoadMore?: (cursor: string) => void;
   readonly onSelectBot?: (botId: string) => void;
 }
 
-const BUCKET_META: ReadonlyArray<{
-  readonly id: WorkBoardBucket;
-  readonly label: string;
-}> = [
-  { id: "needs_you", label: "확인 필요" },
-  { id: "in_progress", label: "진행 중" },
-  { id: "planned", label: "예정" },
-  { id: "closed", label: "완료" },
-  { id: "automations", label: "자동화" },
+const WORK_BOARD_MAX_ROWS = 1_000;
+const WORK_BOARD_SEARCH_WINDOW = 2_000;
+
+const BUCKETS: readonly WorkBoardBucket[] = [
+  "needs_you",
+  "in_progress",
+  "planned",
+  "closed",
+  "automations",
 ];
 
 const BOT_RUN_STATE_ORDER: readonly BotRunState[] = [
@@ -51,6 +70,28 @@ const BOT_RUN_STATE_ORDER: readonly BotRunState[] = [
   "ESTOPPED",
 ];
 
+type Translator = ReturnType<typeof useI18n>;
+
+function rowBadge(
+  row: WorkBoardRow,
+  { t, lang }: Translator,
+): { readonly label: string; readonly tone: ToneKey } {
+  if (row.truth === "af") {
+    const card = Object.entries(CARD_STATE_SPEC).find(([state]) => state === row.cardState)?.[1];
+    const cardLabel = lang === "ko" ? card?.labelKo : card?.labelEn;
+    return {
+      label: t("bots.board.projectWork", { state: cardLabel ?? t("bots.board.state.unknown") }),
+      tone: card?.tone ?? "idle",
+    };
+  }
+  const state = BOT_RUN_STATE_ORDER.find((known) => known === row.botRunState);
+  const stateTone = state && state !== "DONE" ? BOT_RUN_STATES[state].tone : "idle";
+  return {
+    label: t("bots.board.botWork", { state: t(`bots.board.state.${state ?? "unknown"}`) }),
+    tone: row.deliverableSealed ? "done" : stateTone,
+  };
+}
+
 function isHumanAuthorityRow(row: WorkBoardRow): boolean {
   if (row.bucket === "needs_you") return true;
   if (row.truth === "af")
@@ -63,9 +104,18 @@ function isHumanAuthorityRow(row: WorkBoardRow): boolean {
   );
 }
 
-function renderTruthRow(row: WorkBoardRow, asOf: number, onSelectBot?: (botId: string) => void) {
-  const ageLabel = formatRelativeAgeFromAsOf(row.updatedAt, asOf);
+function renderTruthRow(
+  row: WorkBoardRow,
+  asOf: number,
+  botName: string | undefined,
+  translator: Translator,
+  onSelectBot?: (botId: string) => void,
+) {
+  const { t, lang } = translator;
+  const ageLabel = formatRelativeAgeFromAsOf(row.updatedAt, asOf, lang);
   const humanAuthority = isHumanAuthorityRow(row);
+  const badge = rowBadge(row, translator);
+  const endedByEstop = row.bucket === "closed" && row.stopReason?.kind === "estop";
   return (
     <article
       key={row.rowId}
@@ -76,46 +126,41 @@ function renderTruthRow(row: WorkBoardRow, asOf: number, onSelectBot?: (botId: s
         data-testid={`work-board-authority-${row.rowId}`}
         className={`nb ${humanAuthority ? "human" : "auto"}`}
       >
-        {humanAuthority ? "사람 확인" : "자동 실행"}
+        {t(humanAuthority ? "bots.board.human" : "bots.board.auto")}
       </span>
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
-            {row.truth === "af" ? (
-              <ToneBadge tone="running" glyph="branch">
-                프로젝트 작업 · {row.cardState}
-              </ToneBadge>
-            ) : (
-              <ToneBadge tone={row.deliverableSealed ? "done" : "idle"} glyph="done">
-                봇 작업 · {row.botRunState}
-              </ToneBadge>
-            )}
-            {row.unread ? (
-              <span className="inline-block size-2 rounded-full bg-[var(--needs,var(--status-needs))]" />
-            ) : null}
+            <ToneBadge
+              tone={badge.tone}
+              glyph={row.truth === "af" ? "branch" : row.deliverableSealed ? "done" : undefined}
+              className="text-foreground"
+            >
+              {badge.label}
+            </ToneBadge>
           </div>
-          <p className="mt-1 truncate font-medium text-foreground">{row.title}</p>
+          <p className="mt-1 wrap-anywhere font-medium text-foreground">{row.title}</p>
         </div>
-        <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+        <span className="shrink-0 font-mono text-[length:var(--t-2xs)] text-muted-foreground tabular-nums">
           {ageLabel}
         </span>
       </div>
 
-      {row.stopReason ? <StopReasonBanner reason={row.stopReason} asOf={asOf} /> : null}
+      {row.stopReason && !endedByEstop ? (
+        <StopReasonBanner reason={row.stopReason} asOf={asOf} hideEpoch />
+      ) : null}
 
-      <div className="flex items-center justify-between gap-2 text-[10.5px] text-muted-foreground">
-        <span className="truncate font-mono">
-          {row.truth === "af"
-            ? `${row.projectId}${row.afRunId ? ` · ${row.afRunId}` : ""}`
-            : `실행 ${row.runId}`}
+      <div className="flex items-center justify-between gap-2 text-[length:var(--t-2xs)] text-muted-foreground">
+        <span className="min-w-0 wrap-anywhere">
+          {botName && botName !== row.title ? botName : null}
         </span>
         {row.botId && onSelectBot ? (
           <button
             type="button"
             onClick={() => onSelectBot(row.botId as string)}
-            className="shrink-0 font-medium text-[var(--brand-accent)] hover:underline"
+            className="shrink-0 px-[var(--s2u)] font-medium text-[var(--brand-accent)] hover:underline max-md:min-h-11"
           >
-            봇 보기
+            {t("bots.board.viewBot")}
           </button>
         ) : null}
       </div>
@@ -123,27 +168,66 @@ function renderTruthRow(row: WorkBoardRow, asOf: number, onSelectBot?: (botId: s
   );
 }
 
+function isBoardReady(
+  projection: WorkBoardProjectionState,
+  loading: boolean,
+  error: string | null,
+): boolean {
+  return projection.seq >= 0 || (!loading && !error);
+}
+
 export function WorkBoardPanel({
   projection,
-  selectedBotId,
+  filter = WORK_BOARD_NO_FILTER,
+  filterReady = true,
+  onFilterChange,
+  loading = false,
+  error = null,
+  onRetry,
   onLoadMore,
   onSelectBot,
 }: WorkBoardPanelProps) {
-  const [search, setSearch] = useState("");
-  const [activeBucket, setActiveBucket] = useState<WorkBoardBucket | "all">("all");
+  const translator = useI18n();
+  const { t, lang } = translator;
+  const q = filter.search.trim().toLowerCase();
+  const visibleRows = projection.rows.filter(
+    (row) =>
+      (!filter.bucket || row.bucket === filter.bucket) &&
+      (!q || row.title.toLowerCase().includes(q) || row.rowId.toLowerCase().includes(q)),
+  );
 
-  const q = search.trim().toLowerCase();
-  const visibleRows = projection.rows.filter((row) => {
-    if (selectedBotId && row.botId !== selectedBotId) return false;
-    if (q && !row.title.toLowerCase().includes(q) && !row.rowId.toLowerCase().includes(q)) {
-      return false;
+  const ready = isBoardReady(projection, loading, error);
+  const botNames = new Map(projection.bots.map((bot) => [bot.botId, bot.displayName]));
+  const boardTotals: Partial<Record<WorkBoardBucket, number>> = q
+    ? {}
+    : { needs_you: projection.needsYouCount, in_progress: projection.workingCount };
+  const countLabel = (loadedCount: number, bucket: WorkBoardBucket | null): string | null => {
+    const total = bucket ? boardTotals[bucket] : undefined;
+    if (!filterReady || (filter.bucket && filter.bucket !== bucket)) {
+      return total === undefined ? null : String(total);
     }
-    return true;
-  });
-
+    if (total !== undefined) {
+      return total > loadedCount ? `${loadedCount}/${total}` : String(loadedCount);
+    }
+    return projection.nextCursor ? `${loadedCount}+` : String(loadedCount);
+  };
+  const tabLabel = (bucket: WorkBoardBucket | "all", count: string | null) => {
+    const label = t(`bots.board.bucket.${bucket}`);
+    return count === null ? label : `${label} (${count})`;
+  };
+  const emptyBucketText = (bucket: WorkBoardBucket) => {
+    if (!filterReady) return t(loading ? "bots.board.loadingShort" : "bots.board.loadFailed");
+    const total = boardTotals[bucket] ?? 0;
+    if (total > 0) return t("bots.board.notLoaded", { count: total });
+    return t(projection.nextCursor ? "bots.board.noneLoaded" : "bots.board.noItems");
+  };
   const grouped = projectWorkBoardBuckets(visibleRows);
-  const bucketsToShow =
-    activeBucket === "all" ? BUCKET_META : BUCKET_META.filter((meta) => meta.id === activeBucket);
+  const buckets = BUCKETS.filter(
+    (bucket) => bucket !== "automations" || grouped.automations.length > 0,
+  );
+  const bucketsToShow = filter.bucket
+    ? buckets.filter((bucket) => bucket === filter.bucket)
+    : buckets;
 
   const runStateCounts = new Map<string, number>();
   for (const row of visibleRows) {
@@ -154,126 +238,463 @@ export function WorkBoardPanel({
 
   return (
     <section
+      aria-label={t("bots.board.title")}
       data-testid="work-board-panel"
       className={`flex flex-col gap-3 p-3.5 ${AF_SURFACE_CARD}`}
     >
-      <header className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <h3 className="text-xs font-semibold text-foreground">작업 보드</h3>
-          <ToneBadge tone="running" glyph="working">
-            진행 중 {projection.workingCount}
-          </ToneBadge>
-          <ToneBadge tone="needs" glyph="alert">
-            확인 필요 {projection.needsYouCount}
-          </ToneBadge>
-        </div>
+      <header className="flex flex-wrap items-center justify-end gap-2">
         <input
           type="search"
-          aria-label="작업 검색"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="작업 검색..."
-          className={`${AF_INPUT_CLASS} max-w-[200px]`}
+          aria-label={t("bots.board.search")}
+          value={filter.search}
+          onChange={(e) => onFilterChange?.({ ...filter, search: e.target.value })}
+          placeholder={t("bots.board.searchPlaceholder")}
+          className={`${AF_INPUT_CLASS} max-w-[200px] max-md:min-h-11`}
         />
       </header>
 
-      <div className="flex flex-wrap gap-1.5 text-[11px]">
-        <BotFilterButton active={activeBucket === "all"} onClick={() => setActiveBucket("all")}>
-          전체 ({visibleRows.length})
-        </BotFilterButton>
-        {BUCKET_META.map((meta) => (
-          <BotFilterButton
-            key={meta.id}
-            active={activeBucket === meta.id}
-            data-testid={`work-board-tab-${meta.id}`}
-            onClick={() => setActiveBucket(meta.id)}
-          >
-            {meta.label} ({grouped[meta.id].length})
-          </BotFilterButton>
-        ))}
-      </div>
+      {q ? (
+        <p data-testid="work-board-search-note" className="text-xs text-muted-foreground">
+          {t("bots.board.searchNote", { count: WORK_BOARD_SEARCH_WINDOW.toLocaleString(lang) })}
+        </p>
+      ) : null}
 
-      <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-        {bucketsToShow.map((meta) => {
-          const items = grouped[meta.id];
-          return (
-            <div
-              key={meta.id}
-              data-testid={`work-board-bucket-${meta.id}`}
-              className="lane flex flex-col gap-2"
+      {error ? (
+        <div
+          role="alert"
+          data-testid="work-board-error"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
+          <span className="min-w-0 flex-1 wrap-anywhere">{error}</span>
+          {onRetry ? (
+            <button
+              type="button"
+              data-testid="work-board-retry"
+              onClick={onRetry}
+              className={`${AF_BTN_SECONDARY} shrink-0 px-2.5 py-1 text-[length:var(--t-2xs)] max-md:min-h-11`}
             >
-              <h4 className="items-center justify-between">
-                <span>{meta.label}</span>
-                <span className="font-mono tabular-nums">{items.length}</span>
-              </h4>
-              {items.length === 0 ? (
-                <p className="py-3 text-center text-[11px] text-muted-foreground">
-                  표시할 항목이 없습니다.
-                </p>
-              ) : (
-                <div className="flex flex-col gap-2.5">
-                  {items.map((row) => renderTruthRow(row, projection.asOf, onSelectBot))}
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-
-      <details
-        data-testid="work-board-fsm-summary"
-        data-diagnostics-drawer="true"
-        className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2 text-[11px]"
-      >
-        <summary className="cursor-pointer select-none font-semibold text-muted-foreground hover:text-foreground">
-          14개 실행 상태 파이프라인 보기
-        </summary>
-        <div className="mt-2.5 overflow-x-auto">
-          <table className="dt">
-            <thead>
-              <tr>
-                <th>상태</th>
-                <th>설명</th>
-                <th className="num">건수</th>
-              </tr>
-            </thead>
-            <tbody>
-              {BOT_RUN_STATE_ORDER.map((state) => {
-                const meta = BOT_RUN_STATES[state];
-                const count = runStateCounts.get(state) ?? 0;
-                return (
-                  <tr key={state}>
-                    <td className="font-mono whitespace-nowrap">
-                      <span className="inline-flex items-center gap-1.5">
-                        <span
-                          className="size-2 shrink-0 rounded-full"
-                          style={{ background: TONE_VARS[meta.tone] }}
-                        />
-                        <span>{state}</span>
-                      </span>
-                    </td>
-                    <td className="break-keep">{meta.labelKo}</td>
-                    <td className="num">{count}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+              {t("bots.board.retry")}
+            </button>
+          ) : null}
         </div>
-      </details>
+      ) : null}
+
+      {!ready && loading && !error ? (
+        <p
+          role="status"
+          data-testid="work-board-loading"
+          className="py-4 text-center text-xs text-muted-foreground"
+        >
+          {t("bots.board.loading")}
+        </p>
+      ) : null}
+
+      {!loading && !error && !filter.bucket && visibleRows.length === 0 ? (
+        <p
+          data-testid="work-board-empty"
+          className="py-4 text-center text-xs text-muted-foreground"
+        >
+          {t("bots.board.empty")}
+        </p>
+      ) : null}
+
+      {ready ? (
+        <>
+          <div className="flex flex-wrap gap-1.5 text-[length:var(--t-2xs)]">
+            <BotFilterButton
+              active={filter.bucket === null}
+              className="max-md:min-h-11"
+              data-testid="work-board-tab-all"
+              onClick={() => onFilterChange?.({ ...filter, bucket: null })}
+            >
+              {tabLabel("all", countLabel(visibleRows.length, null))}
+            </BotFilterButton>
+            {buckets.map((bucket) => (
+              <BotFilterButton
+                key={bucket}
+                active={filter.bucket === bucket}
+                className="max-md:min-h-11"
+                data-testid={`work-board-tab-${bucket}`}
+                onClick={() => onFilterChange?.({ ...filter, bucket })}
+              >
+                {tabLabel(bucket, countLabel(grouped[bucket].length, bucket))}
+              </BotFilterButton>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+            {bucketsToShow.map((bucket) => {
+              const items = grouped[bucket];
+              return (
+                <div
+                  key={bucket}
+                  data-testid={`work-board-bucket-${bucket}`}
+                  className="lane flex flex-col gap-2"
+                >
+                  <h4 className="items-center justify-between">
+                    <span>{t(`bots.board.bucket.${bucket}`)}</span>
+                    <span className="font-mono tabular-nums">
+                      {countLabel(items.length, bucket)}
+                    </span>
+                  </h4>
+                  {items.length === 0 ? (
+                    <p className="py-3 text-center text-[length:var(--t-2xs)] text-muted-foreground">
+                      {emptyBucketText(bucket)}
+                    </p>
+                  ) : (
+                    <div className="flex flex-col gap-2.5">
+                      {items.map((row) =>
+                        renderTruthRow(
+                          row,
+                          projection.asOf,
+                          row.botId ? botNames.get(row.botId) : undefined,
+                          translator,
+                          onSelectBot,
+                        ),
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          <details
+            data-testid="work-board-fsm-summary"
+            data-diagnostics-drawer="true"
+            className="group rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2 text-[length:var(--t-2xs)]"
+          >
+            <summary className="flex min-h-11 cursor-pointer select-none items-center gap-1.5 font-semibold text-muted-foreground hover:text-foreground">
+              <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 group-open:rotate-90" />
+              {t("bots.board.stateCounts")}
+            </summary>
+            <div className="mt-2.5 overflow-x-auto">
+              <table className="dt">
+                <thead>
+                  <tr>
+                    <th>{t("bots.board.stateColumn")}</th>
+                    <th className="num">{t("bots.board.countColumn")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {BOT_RUN_STATE_ORDER.map((state) => {
+                    const meta = BOT_RUN_STATES[state];
+                    const count = runStateCounts.get(state) ?? 0;
+                    return (
+                      <tr key={state}>
+                        <td className="whitespace-nowrap">
+                          <span className="inline-flex items-center gap-1.5">
+                            <span
+                              className="size-2 shrink-0 rounded-full"
+                              style={{ background: TONE_VARS[meta.tone] }}
+                            />
+                            <span>{t(`bots.board.state.${state}`)}</span>
+                          </span>
+                        </td>
+                        <td className="num">{count}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </details>
+        </>
+      ) : null}
+
+      {!projection.nextCursor && projection.rows.length >= WORK_BOARD_MAX_ROWS ? (
+        <p
+          data-testid="work-board-limit-note"
+          className="text-center text-xs text-muted-foreground"
+        >
+          {t("bots.board.limitNote", { count: WORK_BOARD_MAX_ROWS.toLocaleString(lang) })}
+        </p>
+      ) : null}
 
       {projection.nextCursor && onLoadMore ? (
-        <div className="flex justify-center pt-1">
+        <div className="flex flex-col items-center gap-1.5 pt-1">
+          <p data-testid="work-board-loaded-note" className="text-xs text-muted-foreground">
+            {t(q || filter.bucket ? "bots.board.loadedMatchingNote" : "bots.board.loadedNote", {
+              count: projection.rows.length,
+            })}
+          </p>
           <button
             type="button"
             data-testid="work-board-load-more"
+            disabled={loading || !filterReady}
             onClick={() => onLoadMore(projection.nextCursor as string)}
-            className={`${AF_BTN_SECONDARY} px-3 py-1 text-[11px]`}
+            className={`${AF_BTN_SECONDARY} px-3 py-1 text-[length:var(--t-2xs)] disabled:opacity-60 max-md:min-h-11`}
           >
-            Show more
+            {t(loading ? "bots.board.loadingShort" : "bots.board.more")}
           </button>
         </div>
       ) : null}
     </section>
   );
+}
+
+export interface CollapsibleWorkBoardProps extends WorkBoardPanelProps {
+  readonly defaultOpen?: boolean;
+}
+
+export function CollapsibleWorkBoard({
+  defaultOpen = false,
+  ...panelProps
+}: CollapsibleWorkBoardProps) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(defaultOpen);
+  const { projection, loading = false, error = null } = panelProps;
+  const ready = isBoardReady(projection, loading, error);
+
+  return (
+    <div data-testid="work-board-collapsible" className="flex flex-col gap-2">
+      <button
+        type="button"
+        data-testid="work-board-toggle"
+        aria-expanded={open}
+        aria-controls="work-board-collapsible-body"
+        onClick={() => setOpen((prev) => !prev)}
+        className={`flex min-h-11 w-full flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-left text-xs ${AF_SURFACE_CARD}`}
+      >
+        <span className="flex flex-wrap items-center gap-2">
+          {open ? (
+            <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+          ) : (
+            <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+          )}
+          <span className="font-semibold text-foreground">{t("bots.board.title")}</span>
+          {ready ? (
+            <>
+              <ToneBadge tone="running" glyph="working" className="text-foreground">
+                {t("bots.board.bucket.in_progress")} {projection.workingCount}
+              </ToneBadge>
+              <ToneBadge tone="needs" glyph="alert" className="text-foreground">
+                {t("bots.board.bucket.needs_you")} {projection.needsYouCount}
+              </ToneBadge>
+            </>
+          ) : !error && !open ? (
+            <span className="text-[length:var(--t-2xs)] text-muted-foreground">
+              {t("bots.board.loadingShort")}
+            </span>
+          ) : null}
+          {error && !open ? (
+            <span className="text-[length:var(--t-2xs)] font-medium text-destructive">
+              {t("bots.board.loadFailedShort")}
+            </span>
+          ) : null}
+        </span>
+        <span className="text-[length:var(--t-2xs)] text-muted-foreground">
+          {t(open ? "bots.board.collapse" : "bots.board.expand")}
+        </span>
+      </button>
+      {open ? (
+        <div
+          id="work-board-collapsible-body"
+          data-testid="work-board-collapsible-body"
+          className="max-h-[50dvh] overflow-y-auto overscroll-contain scroll-thin"
+        >
+          <WorkBoardPanel {...panelProps} />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export interface UseWorkBoardSnapshotResult {
+  readonly projection: WorkBoardProjectionState;
+  readonly snapshot: WorkBoardSnapshot | null;
+  readonly filter: WorkBoardFilter;
+  readonly filterReady: boolean;
+  readonly setFilter: (filter: WorkBoardFilter) => void;
+  readonly loading: boolean;
+  readonly error: string | null;
+  readonly refresh: () => Promise<void>;
+  readonly loadMore: () => Promise<void>;
+  readonly retry: () => Promise<void>;
+  readonly stop: () => void;
+}
+
+const WORK_BOARD_PAGE_SIZE = 50;
+const WORK_BOARD_MAX_LIMIT = 200;
+const WORK_BOARD_TIMEOUT_MS = 20_000;
+const WORK_BOARD_SEARCH_DELAY_MS = 300;
+const WORK_BOARD_ERROR_KEYS: Readonly<Record<string, MessageKey>> = {
+  unauthorized: "bots.board.error.signIn",
+  sign_in_required: "bots.board.error.signIn",
+  forbidden: "bots.board.error.forbidden",
+  forbidden_origin: "bots.board.error.forbidden",
+  cursor_stale: "bots.board.error.changed",
+  invalid_view: "bots.board.error.request",
+  invalid_bucket: "bots.board.error.request",
+  invalid_limit: "bots.board.error.request",
+  invalid_cursor: "bots.board.error.request",
+  invalid_response: "bots.board.error.response",
+  internal_error: "bots.board.error.server",
+};
+
+function isKoreanOnlyMessage(message: string): boolean {
+  return /[가-힣]/.test(message) && !/[A-Za-z]/.test(message);
+}
+
+function workBoardErrorKey(err: unknown): MessageKey {
+  if (err instanceof BotApiError) {
+    const known = err.code ? WORK_BOARD_ERROR_KEYS[err.code] : undefined;
+    if (known) return known;
+    if (err.status === 401) return "bots.board.error.signIn";
+    if (err.status === 403) return "bots.board.error.forbidden";
+    if (err.status === 409) return "bots.board.error.changed";
+    if (err.status === 400) return "bots.board.error.request";
+    if (err.status >= 500) return "bots.board.error.server";
+    return "bots.board.error.refused";
+  }
+  if (err instanceof Error && err.name === "TimeoutError") return "bots.board.error.timeout";
+  if (err instanceof Error && err.name === "AbortError") return "bots.board.error.cancelled";
+  return "bots.board.error.offline";
+}
+
+function describeWorkBoardError(err: unknown, t: Translator["t"]): string {
+  if (err instanceof Error && err.name === "Error" && isKoreanOnlyMessage(err.message)) {
+    return err.message;
+  }
+  return t(workBoardErrorKey(err));
+}
+
+function isSameFilter(a: WorkBoardFilter, b: WorkBoardFilter): boolean {
+  return a.bucket === b.bucket && a.search.trim() === b.search.trim();
+}
+
+export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
+  const { t } = useI18n();
+  const [projection, setProjection] = useState<WorkBoardProjectionState>(() =>
+    createEmptyWorkBoardProjection(),
+  );
+  const [filter, setFilter] = useState(WORK_BOARD_NO_FILTER);
+  const [loadedFilter, setLoadedFilter] = useState(WORK_BOARD_NO_FILTER);
+  const [requesting, setRequesting] = useState(true);
+  const [failure, setFailure] = useState<{ readonly cause: unknown } | null>(null);
+  const queueRef = useRef({
+    filter: WORK_BOARD_NO_FILTER,
+    searchTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+    running: false,
+    refresh: false,
+    more: false,
+    moreFailed: false,
+    rowLimit: WORK_BOARD_PAGE_SIZE,
+    projection: createEmptyWorkBoardProjection(),
+  });
+
+  const drain = useCallback(async () => {
+    const queue = queueRef.current;
+    if (queue.running) return;
+    queue.running = true;
+    const growLimit = () => {
+      queue.rowLimit = Math.min(WORK_BOARD_MAX_LIMIT, queue.rowLimit + WORK_BOARD_PAGE_SIZE);
+    };
+    while (queue.refresh || queue.more) {
+      const requested = queue.filter;
+      const cursor = queue.more ? queue.projection.nextCursor : null;
+      queue.more = false;
+      if (!cursor) queue.refresh = false;
+      try {
+        const snap = await fetchWorkBoardSnapshot({
+          ...(cursor ? { cursor } : {}),
+          ...(requested.bucket ? { bucket: requested.bucket } : {}),
+          ...(requested.search ? { search: requested.search } : {}),
+          limit: cursor ? WORK_BOARD_PAGE_SIZE : queue.rowLimit,
+          signal: AbortSignal.timeout(WORK_BOARD_TIMEOUT_MS),
+        });
+        queue.projection = applyWorkBoardSnapshot(queue.projection, snap, {
+          merge: cursor !== null,
+        });
+        if (cursor) growLimit();
+        queue.moreFailed = false;
+        setProjection(queue.projection);
+        setLoadedFilter(requested);
+        setFailure(null);
+      } catch (err) {
+        if (queue.filter !== requested) continue;
+        if (cursor && err instanceof BotApiError && err.code === "cursor_stale") {
+          growLimit();
+          queue.refresh = true;
+          continue;
+        }
+        queue.moreFailed = cursor !== null;
+        setFailure({ cause: err });
+      }
+      setRequesting(queue.more);
+    }
+    queue.running = false;
+    setRequesting(false);
+  }, []);
+
+  const refresh = useCallback(() => {
+    queueRef.current.refresh = true;
+    return drain();
+  }, [drain]);
+
+  const changeFilter = useCallback(
+    (next: WorkBoardFilter) => {
+      const queue = queueRef.current;
+      setFilter(next);
+      clearTimeout(queue.searchTimer);
+      if (isSameFilter(next, queue.filter)) return;
+      const search = next.search.trim();
+      const load = () => {
+        queue.filter = { bucket: next.bucket, search };
+        queue.rowLimit = WORK_BOARD_PAGE_SIZE;
+        queue.more = false;
+        queue.moreFailed = false;
+        setFailure(null);
+        void refresh();
+      };
+      if (search === queue.filter.search) load();
+      else queue.searchTimer = setTimeout(load, WORK_BOARD_SEARCH_DELAY_MS);
+    },
+    [refresh],
+  );
+
+  const stop = useCallback(() => clearTimeout(queueRef.current.searchTimer), []);
+
+  const loadMore = useCallback(() => {
+    queueRef.current.more = true;
+    setRequesting(true);
+    setFailure(null);
+    return drain();
+  }, [drain]);
+
+  const retry = useCallback(() => {
+    if (queueRef.current.moreFailed) return loadMore();
+    setRequesting(true);
+    setFailure(null);
+    return refresh();
+  }, [loadMore, refresh]);
+
+  const snapshot = useMemo<WorkBoardSnapshot | null>(
+    () =>
+      projection.seq < 0
+        ? null
+        : {
+            ...projection,
+            kind: "snapshot",
+            bots: [...projection.bots],
+            rows: [...projection.rows],
+          },
+    [projection],
+  );
+
+  const filterReady = isSameFilter(filter, loadedFilter);
+  const error = failure ? describeWorkBoardError(failure.cause, t) : null;
+  return {
+    projection,
+    snapshot,
+    filter,
+    filterReady,
+    setFilter: changeFilter,
+    loading: requesting || (!filterReady && !error),
+    error,
+    refresh,
+    loadMore,
+    retry,
+    stop,
+  };
 }

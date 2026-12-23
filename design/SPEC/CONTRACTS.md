@@ -4356,6 +4356,27 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 `O-01`–`O-08`의 명시적 옵트인 유지, `O-09` 필수 구독 검증 보존(`CANARY_CACHE_TTL` 60초 우회 강제 검사 분리), `R-06`·`R-07` 읽기 전용 사전 탐색(`R-07`은 `§28` `personal_assist.device_query` 게이트 하에 개방)을 위해 `§28` 참조·경로 목록과 `§50`을 추가했다. `capabilities.schema`(`1`), 닫힌 사유 집합, `available` 항목 단일 필드 불변식은 바꾸지 않는다. 키별 쓰기 주체(`desktop_owner:`·`Local` vs `is_owner_approval_actor`)·거절 규칙·부모 객체 우회 차단·출시 선행 조건 강제 게이트(`409 release_prerequisite_unmet`)·우선순위(전역 끄기 → 필수 검사/출시 게이트 → 저장 설정 → 부재 시 환경변수 폴백 → 기본 꺼짐, 기존 `server-rs/crates/af-desk-server/src/capability/misc.rs:69-76`·`server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs:309-316` 역전 정렬), `GET /api/settings/feature-status`(주체·`no-store`·닫힌 `reason`), `GET /api/lsp/status` 확장 필드 5종(닫힌 `unavailableCode`·`installMode` 우선순위), `POST /api/personal-connections/device/discovery`(주체·`no-store`·상태/오류 표·`availableKinds = supportedKinds ∩ allowedKinds`)를 정의했다. 형식 모델 3종 회귀 확인(`origin/main@17bf20bd0`): `abort_model`(`개별 자식 멈춤 변이 검출: 30 / 30`, 반례 0, `결과: 기대대로`), `gates_model`(`N1=0 N1a=0 N2=0 C=0 순환=0`, `변이 검출: 5 / 5`, `결과: 기대대로`), `personal_access_model`(`design/model/personal_access_output.txt` diff 0). 새 권한 전이가 없으므로 모델 파일은 수정하지 않았다. 영향 범위는 후속 구현 PR(`af-protocol`, `af-desk-tools`, `@codeden/contracts`, `af-desk-db`, `af-desk-server`, `@codeden/web`)이다.
 
+### 2026-12-22 · #2473 봇 작업 보드 스냅숏 조회(`GET /api/bots/board?view=snapshot`)
+
+소유자 승인(2026-12-22)에 따라 `GET /api/bots/board`의 기본 응답(`{ items, bots, approvals }`)은 그대로 두고 `?view=snapshot`을 추가한다. 다른 `view` 값은 `400 invalid_view`다.
+
+- **권한:** 기본 응답과 같은 인증을 쓴다. 거절 상태와 본문도 같다. 새 `capabilities` 표지는 없다.
+- **형식:** `app/packages/contracts/src/p5-board.ts`의 `WorkBoardSnapshotSchema`(`strictObject`)다. 서버 시험과 웹 시험은 `design/fixtures/work-board/snapshot-v1.json`을 함께 쓴다.
+- **행 범위:** 보관되지 않은 봇의 `bot_runs`(`truth: "bot"`)만 싣는다. `af` 행은 `updatedAt`의 출처가 없어 1차 범위에서 뺀다.
+- **`title`:** 루틴 제목(`bot_watch_cursors`의 `routineMeta.title`)이다. 없으면 봇 이름, 이름도 비었으면 `botId`다.
+- **`unread`:** 저장된 읽음 상태가 없으므로 항상 `false`다. 화면은 읽음 여부를 표시하지 않는다.
+- **`epoch`:** 서버가 시작할 때 `desk_flags['work_board_epoch']`를 `max(저장값 + 1, 현재 시각 ms)`로 올려 저장하고, 실행 중에는 바꾸지 않는다. 조회는 DB에 쓰지 않는다. 재시작, 시계 역행, 이전 DB 복원 뒤에도 앞서 보낸 값보다 작아지지 않는다. 시계 역행과 이전 DB 복원이 함께 일어난 경우는 보장하지 않는다.
+- **`seq`·`asOf`:** DB 잠금 안에서 행을 읽기 직전에 정한다. 같은 `epoch`에서 `seq`는 응답마다 커지고, `seq`가 큰 응답이 더 새로운 상태다. 한 응답의 봇, 건수, 행은 읽기 트랜잭션 하나로 읽는다.
+- **쪽 넘김:** `(updatedAt, rowId)` 내림차순이며 한 응답의 행은 `limit`(기본 50, 1–200)개를 넘지 않는다. `nextCursor`는 `<updatedAt>:<이미 보낸 행 수>:<이미 보낸 rowId 집합의 SHA-256>:<rowId>`이며 클라이언트는 해석하지 않는다. 이미 보낸 행 수는 1–1,000이다. 보낸 행이 1,000개가 되면 `nextCursor`는 `null`이고 화면은 최근 1,000개까지만 보여준다고 알린다.
+- **쪽 사이 변경:** 서버는 커서 위쪽에 지금 있는 행의 집합을 커서의 집합과 비교한다. 새 실행이 생기거나 아직 보내지 않은 행이 위로 올라오면 `409 cursor_stale`로 거절하고 행을 싣지 않는다. 시각에 기대지 않으므로 늦게 저장된 이전 시각도 놓치지 않는다. 이미 보낸 행만 갱신됐다면 계속 넘길 수 있고, 그 행의 새 상태는 다음 첫 쪽에서 보인다.
+- **필터:** `botId`, `bucket`, `search`는 선택 값이다. 잘못된 값은 `400 invalid_bucket`·`invalid_limit`·`invalid_cursor`다. 음수 시각, 범위를 벗어난 행 수, 16진수가 아닌 해시도 `invalid_cursor`다.
+- **읽는 양:** 봇마다 최근 실행을 `이미 보낸 행 수 + limit + 1`개까지만 읽는다. 보관된 봇의 실행은 읽지 않는다. `search`는 제목을 색인으로 찾을 수 없으므로 조건에 맞는 봇의 최근 실행 2,000개 안에서만 찾는다.
+- **상태 표시:** `closed` 칸의 이름은 `종료`다. 화면은 완료, 실패, 취소, 전체 정지로 중단을 행마다 구분하고, 내부 상태값·실행 ID·`estopEpoch`를 보여주지 않는다. 끝난 실행의 `estop` 사유는 과거형으로 표시한다.
+- **웹:** 다음 쪽은 기존 행에 `rowId`로 합친다. 첫 쪽을 새로 받으면 전체를 교체해 사라진 행을 없앤다. 새로 받을 때는 이미 펼친 쪽만큼(최대 200) 요청한다. `cursor_stale`이면 한 쪽 더 큰 첫 쪽을 다시 받는다. 요청은 한 번에 하나만 보내고, 그사이 온 갱신은 끝난 뒤 한 번으로 모은다.
+- **색인:** 추가 전용 마이그레이션 `20261222060000_work_board_indexes`가 `bot_runs(bot_id, updated_at, run_id)`, `bot_runs(state, bot_id)`, `bot_deliverables(run_id)`를 더한다. 표와 열은 바꾸지 않는다.
+
+영향 범위는 `af-desk-db`(`work_board.rs`), `af-desk-server`(`routes_batch3`), `@codeden/web`(작업 보드 패널과 `routes/bots.tsx`)이다.
+
 ### 2026-12-22 · #2408 (#2407) 구독 사용량 제한 창 결합과 교차 제공자 새 작업 추천 경계
 
 계정의 최소 잔량과 초기화 시각이 서로 다른 창에서 선택되던 문제를 막고, 검증된 서로 다른 제공자 사이의 읽기 전용 새 작업 잔량 추천 계약을 §26.7·§30.4에 정했다. `limitingWindowId`·`limitingRemainingPercent`·`limitingResetsAt`·`limitingUsedPercentAt`·`earliestResetsAt`·`authGeneration` 결합 규칙, 미측정 `null`과 실측 `0%` 구분, `rate_limit_windows` 인증 세대 키 분리, 읽기 전용 `GET /api/usage/limits?headroom=new_task&projectId=<projectId>`(`recommended` 2개 이상 적격 제공자, 신선도 일반 `60`초·`agy` `300`초), `POST /api/sessions` `headroomSelection` 재검증(`409 headroom_changed`, `400 invalid_headroom_selection`) 및 추천 적용 세션 자동 재시도·재전송 차단을 추가했다. 같은 제공자 구독 계정 자동 전환·순환·합산 금지(`§26.7`, `ADR-0028`)와 `409 account_selection_required`는 그대로 유지한다. 상태 모델은 `session_failover_model`(46,198상태·108,149전이, 반례 0, 변이 21/21 검출)과 `failover_model`(929상태·1,782전이, 반례 0, 변이 14/14 검출)을 선행 갱신해 확인했다. 영향 범위는 #2407 후속 PR 02–PR 10(`af-protocol`, `@codeden/contracts`, `af-desk-db`, `af-desk-server`, `@codeden/web`)이다.

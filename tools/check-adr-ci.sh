@@ -259,6 +259,7 @@ STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "w7c_tier1_e2e"
   "w8_ux_2b_e2e"
   "wave0_integration"
+  "work_board_snapshot_e2e"
   "work_items_compaction_e2e"
   "workbench_git_ahead_behind_and_turns"
   "workbench_git_write_lease"
