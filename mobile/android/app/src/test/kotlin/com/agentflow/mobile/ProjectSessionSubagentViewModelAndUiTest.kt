@@ -38,7 +38,7 @@ import com.agentflow.mobile.domain.subagent.SubagentUiState
 import java.io.IOException
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.FinishedAnswers
-import com.agentflow.mobile.ui.projectAnswer
+import com.agentflow.mobile.ui.projectAnswers
 import com.agentflow.mobile.viewmodel.ProjectSessionSubagentActions
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
@@ -137,17 +137,17 @@ class ProjectSessionSubagentViewModelAndUiTest {
             )
             val answers = FinishedAnswers()
             fun next() = vm.state.value.let {
-                answers.next(!it.isLoading, it.historyEpoch, it.session?.isActiveTurn == true, false, projectAnswer(it.messages))
+                answers.next(!it.isLoading, it.historyEpoch, false, projectAnswers(it.messages))
             }
-            assertNull(provider, next())
+            assertEquals(provider, emptyList<Any>(), next())
             vm.openSession("sess-1", "proj")
             runCurrent()
-            assertNull(provider, next())
+            assertEquals(provider, emptyList<Any>(), next())
 
             messages = messages.add(ProjectSessionMessage("a", BotChatRole.ASSISTANT, "새 답"))
             vm.refresh()
             runCurrent()
-            assertEquals(provider, "새 답", next()?.markdown)
+            assertEquals(provider, listOf("새 답"), next().map { it.markdown })
             vm.closeSession("sess-1")
         }
     }
