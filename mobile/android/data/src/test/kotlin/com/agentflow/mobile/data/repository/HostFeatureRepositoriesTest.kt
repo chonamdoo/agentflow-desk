@@ -611,6 +611,46 @@ class HostFeatureRepositoriesTest {
     }
 
     @Test
+    fun theFirstProjectMessageOpensThePmConversationWithTheAccountThenSendsTheFiles() = runTest {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"session":{"id":"pm-1","projectId":"p1","role":"pm"},"seq":1}"""))
+            server.enqueue(MockResponse().setBody("""{"status":"running","sessionId":"pm-1"}"""))
+            server.enqueue(MockResponse().setBody("""{"session":{"id":"pm-1","projectId":"p1","role":"pm"},"seq":0}"""))
+            server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":{"code":"busy","message":"답변 중이에요"}}"""))
+            server.enqueue(MockResponse().setBody("""{"session":{"id":"pm-2","projectId":"other","role":"pm"},"seq":1}"""))
+            val registry = ActiveHostRegistry().apply { update(server.url("/").toString().trimEnd('/'), "test-token") }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, json))
+            val repo = QuickInstructionRepositoryImpl(FakeHostRepository(), api, registry)
+            val file = com.agentflow.mobile.core.model.ChatAttachmentDraft("a", "a.txt", "text/plain", "bm90ZQ==", 4L)
+
+            val opened = repo.startProjectChat(
+                "p1", "파일 봐 줘", listOf(file),
+                com.agentflow.mobile.domain.repository.NewChatAccount("claude", "acc-2"),
+            )
+            assertEquals("pm-1", opened.getOrThrow())
+            server.takeRequest().let {
+                assertEquals("/api/orchestration/projects/p1/pm", it.path)
+                assertEquals("""{"provider":"claude","accountId":"acc-2"}""", it.body.readUtf8())
+            }
+            server.takeRequest().let {
+                assertEquals("/api/sessions/pm-1/messages", it.path)
+                val body = it.body.readUtf8()
+                assertTrue(body, body.contains("파일 봐 줘") && body.contains("a.txt") && body.contains("bm90ZQ=="))
+            }
+
+            val refused = repo.startProjectChat("p1", "또", listOf(file), null)
+            assertEquals("답변 중이에요", refused.exceptionOrNull()?.message)
+            assertEquals("{}", server.takeRequest().body.readUtf8())
+            server.takeRequest()
+
+            assertTrue(repo.startProjectChat("p1", "다른 곳", listOf(file), null).isFailure)
+            server.takeRequest()
+            assertEquals(5, server.requestCount)
+        }
+    }
+
+    @Test
     fun quickInstructionRefusesReadonlyMobileSessionWithoutCallingHost() = runTest {
         val readonlyHost = FakeHostRepository().apply {
             activeProfile.value = HostProfile(
