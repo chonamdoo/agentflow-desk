@@ -899,13 +899,13 @@ export const enPages = {
   "bots.answer.blocked.providerDisabled":
     "This provider is turned off. Turn it on in provider settings.",
   "bots.answer.blocked.noChat":
-    "This harness cannot answer in chat. Choose a bot model or use another binding.",
+    "This harness cannot answer in chat. Save the binding with another harness or use another binding.",
   "bots.answer.blocked.keyNeedsAccount":
-    "A vault key alone cannot answer in chat. Link the account that holds the key or choose another auth mode.",
+    "A vault key alone cannot answer in chat. Save the binding with another auth mode. host_cli_login uses the CLI login on the server computer.",
   "bots.answer.blocked.accountMismatch":
-    "The binding uses another provider's account. Choose an account of the same provider.",
+    "The binding uses another provider's account. Save it under a new binding ID or use another binding.",
   "bots.answer.blocked.accountUnavailable":
-    "The account is turned off, archived, or missing. Turn it on in account settings or choose another account.",
+    "The account is turned off, archived, or missing. Turn it on in account settings or use another binding.",
   "bots.answer.blocked.selectionConflict":
     "The bot model and the direct API binding do not match. Make them the same.",
   "bots.answer.blocked.directApiOff":

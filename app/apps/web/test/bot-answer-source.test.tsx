@@ -103,7 +103,7 @@ describe("who answers for a bot", () => {
     const now = within(panel).getByTestId("bot-answer-now");
     expect(within(now).getByText("답할 수 있는 모델 없음")).toBeTruthy();
     expect(within(now).getByRole("alert").textContent).toBe(
-      "지금은 답할 수 없습니다. 이 하네스에는 대화에 답하는 기능이 없습니다. 봇 모델을 고르거나 다른 바인딩을 쓰세요.",
+      "지금은 답할 수 없습니다. 이 하네스에는 대화에 답하는 기능이 없습니다. 하네스를 바꿔 저장하거나 다른 바인딩을 쓰세요.",
     );
   });
 
@@ -118,7 +118,7 @@ describe("who answers for a bot", () => {
     expect(within(now).getByText("Never Seen · ns-1 · 계정 acc-ns")).toBeTruthy();
     expect(within(now).getByText("이 봇이 쓰는 바인딩(shared-1)의 모델입니다.")).toBeTruthy();
     expect(within(now).getByRole("alert").textContent).toBe(
-      "지금은 답할 수 없습니다. 계정이 꺼졌거나 보관됐거나 없습니다. 계정 설정에서 켜거나 다른 계정을 고르세요.",
+      "지금은 답할 수 없습니다. 계정이 꺼졌거나 보관됐거나 없습니다. 계정 설정에서 켜거나 다른 바인딩을 쓰세요.",
     );
   });
 
@@ -217,32 +217,32 @@ describe("answering with a binding", () => {
     [
       "ko",
       "binding_has_no_chat",
-      "이 하네스에는 대화에 답하는 기능이 없습니다. 봇 모델을 고르거나 다른 바인딩을 쓰세요.",
+      "이 하네스에는 대화에 답하는 기능이 없습니다. 하네스를 바꿔 저장하거나 다른 바인딩을 쓰세요.",
     ],
     [
       "ko",
       "binding_key_needs_account",
-      "보관함 키만으로는 대화에 답할 수 없습니다. 키를 등록한 계정을 연결하거나 다른 인증 방식을 고르세요.",
+      "보관함 키만으로는 대화에 답할 수 없습니다. 인증 방식을 바꿔 저장하세요. host_cli_login은 서버 컴퓨터의 CLI 로그인을 씁니다.",
     ],
     [
       "ko",
       "binding_account_mismatch",
-      "바인딩에 다른 프로바이더의 계정이 붙어 있습니다. 같은 프로바이더의 계정을 고르세요.",
+      "바인딩에 다른 프로바이더의 계정이 붙어 있습니다. 새 바인딩 ID로 저장하거나 다른 바인딩을 쓰세요.",
     ],
     [
       "en",
       "binding_has_no_chat",
-      "This harness cannot answer in chat. Choose a bot model or use another binding.",
+      "This harness cannot answer in chat. Save the binding with another harness or use another binding.",
     ],
     [
       "en",
       "binding_key_needs_account",
-      "A vault key alone cannot answer in chat. Link the account that holds the key or choose another auth mode.",
+      "A vault key alone cannot answer in chat. Save the binding with another auth mode. host_cli_login uses the CLI login on the server computer.",
     ],
     [
       "en",
       "binding_account_mismatch",
-      "The binding uses another provider's account. Choose an account of the same provider.",
+      "The binding uses another provider's account. Save it under a new binding ID or use another binding.",
     ],
   ] as const)(
     "shows why a binding is refused and attaches nothing (%s %s)",
@@ -357,7 +357,7 @@ describe("saving a binding other bots use", () => {
     );
     fireEvent.click(within(panel).getByTestId("binding-save-btn"));
     expect((await within(panel).findByTestId("binding-form-error")).textContent).toBe(
-      "이 하네스에는 대화에 답하는 기능이 없습니다. 봇 모델을 고르거나 다른 바인딩을 쓰세요.",
+      "이 하네스에는 대화에 답하는 기능이 없습니다. 하네스를 바꿔 저장하거나 다른 바인딩을 쓰세요.",
     );
     expect(save).toHaveBeenCalledTimes(1);
   });
