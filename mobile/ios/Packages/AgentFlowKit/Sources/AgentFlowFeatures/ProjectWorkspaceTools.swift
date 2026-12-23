@@ -198,7 +198,7 @@ struct ProjectScratchpad: View {
                         text: draft, editor: editor, notes: notes, connection: connection,
                         opened: { sessionId in
                             projects?.send(.load)
-                            opened(sessionId)
+                            if !notes.thinking.isMemoClosed(editor) { opened(sessionId) }
                         }
                     )
                     ProjectNoteEraseButton(
@@ -220,6 +220,8 @@ struct ProjectScratchpad: View {
             }
         }
         .interactiveDismissDisabled(original != draft)
+        .onAppear { notes.thinking.memoAppeared(editor) }
+        .onDisappear { notes.thinking.memoDisappeared(editor) }
         .onChange(of: notes.thinking.failure(editor)) { _, failure in
             if failure != nil { projects?.send(.load) }
         }

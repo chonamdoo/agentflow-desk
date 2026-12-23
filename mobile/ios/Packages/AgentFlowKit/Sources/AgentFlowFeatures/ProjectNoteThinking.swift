@@ -64,6 +64,7 @@ final class ProjectNoteThinking {
     @ObservationIgnored var workspace: @MainActor (ConnectionStore) -> WorkspaceClient? = { $0.state.workspace }
     private var sending: Set<Slot> = []
     private var failures: [Slot: String] = [:]
+    private var closed: Set<Slot> = []
     private static let unsaved = "메모를 이 기기에 저장하지 못했어요."
 
     func isSending(_ editor: ProjectNotes.Editor) -> Bool {
@@ -72,6 +73,18 @@ final class ProjectNoteThinking {
 
     func failure(_ editor: ProjectNotes.Editor) -> String? {
         failures[Slot(editor)]
+    }
+
+    func memoAppeared(_ editor: ProjectNotes.Editor) {
+        closed.remove(Slot(editor))
+    }
+
+    func memoDisappeared(_ editor: ProjectNotes.Editor) {
+        closed.insert(Slot(editor))
+    }
+
+    func isMemoClosed(_ editor: ProjectNotes.Editor) -> Bool {
+        closed.contains(Slot(editor))
     }
 
     func keep(_ text: String, from editor: ProjectNotes.Editor, notes: ProjectNotes, connection: ConnectionStore) {
