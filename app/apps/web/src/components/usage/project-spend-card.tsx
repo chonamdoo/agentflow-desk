@@ -25,7 +25,7 @@ export function ProjectSpendCard({ projectId }: { projectId: string }) {
         : money(spentUsd);
   return (
     <section className="card px-4 py-3.5" data-testid="project-spend">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <Coins className="size-4 text-fg4" />
         <h2 className="t-ui font-semibold text-fg">
           {t(isApiEquivalent(data.billing) ? "usage.spend.titleApi" : "usage.spend.title")}
@@ -53,8 +53,8 @@ export function ProjectSpendCard({ projectId }: { projectId: string }) {
           </div>
         ))}
         <div
-          className="chart ml-auto min-w-40 flex-1 sm:max-w-72"
-          style={{ blockSize: "40px", paddingTop: 0 }}
+          className="chart ml-auto flex-1 sm:max-w-72"
+          style={{ blockSize: "40px", minInlineSize: "min(10rem, 100%)", paddingTop: 0 }}
           role="img"
           aria-label={t("usage.spend.chart")}
         >
@@ -74,7 +74,7 @@ export function ProjectSpendCard({ projectId }: { projectId: string }) {
       {data.budgets.length > 0 && (
         <div className="mt-3 space-y-1.5 border-t border-line pt-2.5 text-2xs text-fg3">
           {data.budgets.map((b) => (
-            <div key={b.budget.id} className="flex items-center gap-2 tabular-nums">
+            <div key={b.budget.id} className="flex flex-wrap items-center gap-2 tabular-nums">
               <span>
                 {t(
                   b.budget.period === "daily"
