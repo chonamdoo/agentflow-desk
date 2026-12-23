@@ -65,6 +65,14 @@ pub enum VaultError {
     RandomFailure(String),
     #[error("vault I/O failure: {0}")]
     IoFailure(String),
+    #[error(
+        "전에 저장한 비밀 값 파일을 열 열쇠를 읽지 못해 저장하지 않았어요. 열쇠 보관함을 풀고 다시 저장해 주세요. 열쇠를 지웠다면 데이터 폴더의 {VAULT_FILE_NAME} 파일을 다른 곳으로 옮긴 뒤 저장하고, 그 안의 비밀 값은 다시 입력해 주세요."
+    )]
+    VaultFileLocked,
+    #[error(
+        "전에 저장한 비밀 값 파일을 풀지 못해 저장하지 않았어요. 열쇠 보관함이 잠겼으면 풀고, {AFDESK_VAULT_KEY_ENV} 값을 쓴다면 전과 같은 값인지 확인한 뒤 다시 저장해 주세요. 그래도 안 되면 파일이 깨진 것이니 데이터 폴더의 {VAULT_FILE_NAME} 파일을 다른 곳으로 옮긴 뒤 저장하고, 그 안의 비밀 값은 다시 입력해 주세요."
+    )]
+    VaultFileDamaged,
 }
 
 /// Zeroizing wrapper around the single 32-byte vault master key.
