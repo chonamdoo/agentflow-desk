@@ -1256,7 +1256,7 @@ fn room_members_refusal(err: &DeskError) -> String {
         Some("scope_paused") => {
             "그룹을 이끌 봇이 멈춰 있어요. 그 봇을 다시 켜거나 빼고 저장해 주세요."
         }
-        _ => return format!("참여 봇을 저장하지 못했어요. {err}"),
+        _ => return format!("그룹을 저장하지 못했어요. {err}"),
     };
     reason.to_string()
 }

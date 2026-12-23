@@ -91,6 +91,7 @@ use crate::model_picker::{
     render_model_picker_fallback_overlay, render_model_picker_popover,
     render_sized_model_picker_trigger,
 };
+use crate::room_name_edit::{ROOM_NAME_REQUIRED_MESSAGE, RoomEdit, RoomNameEdit};
 use crate::selectable_text::{
     ChatTextSelection, ContextMenuTarget, SelectableLinkClickHandler, SelectableText,
     SharedChatTextSelection, context_menu_divider, context_menu_item, context_menu_section_label,
@@ -2770,6 +2771,7 @@ pub struct BotsPane {
     room_members_editor_room_id: Option<String>,
     room_members_draft_ids: Vec<String>,
     room_members_saving: bool,
+    room_name_edit: Option<RoomNameEdit>,
     room_send_mode_by_room: HashMap<String, RoomSendModeArm>,
     room_reply_target_by_room: HashMap<String, RoomReplyTarget>,
     room_reply_picker_open: bool,
@@ -3001,6 +3003,7 @@ impl BotsPane {
             room_members_editor_room_id: None,
             room_members_draft_ids: Vec::new(),
             room_members_saving: false,
+            room_name_edit: None,
             room_send_mode_by_room: HashMap::new(),
             room_reply_target_by_room: HashMap::new(),
             room_reply_picker_open: false,
@@ -3242,6 +3245,10 @@ impl BotsPane {
 
     pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         self.theme_mode = mode;
+        if let Some(edit) = &self.room_name_edit {
+            edit.field()
+                .update(cx, |field, cx| field.set_theme(mode, cx));
+        }
         cx.notify();
     }
 
@@ -5949,6 +5956,7 @@ impl BotsPane {
             self.room_members_editor_open = true;
             self.room_members_editor_room_id = Some(room.room_id.clone());
             self.room_members_draft_ids = room.member_bot_ids();
+            self.room_name_edit = Some(RoomNameEdit::open(room, self.theme_mode, cx));
         }
         cx.notify();
     }
@@ -5958,21 +5966,32 @@ impl BotsPane {
         self.room_members_editor_room_id = None;
         self.room_members_draft_ids.clear();
         self.room_members_saving = false;
+        self.room_name_edit = None;
     }
 
     pub(crate) fn save_room_members(&mut self, room: &RoomSummary, cx: &mut Context<Self>) {
         if self.room_members_saving {
             return;
         }
-        let Some(req) = build_update_room_members_request(
-            &self.room_members_draft_ids,
-            room.coordinator_bot_id.as_deref(),
-        ) else {
+        let Some(edit) = &self.room_name_edit else {
             return;
         };
-        self.room_members_saving = true;
-        self.error_message = None;
-        (self.callbacks.on_update_room)(room.room_id.clone(), req);
+        match edit.edit(
+            &self.room_members_draft_ids,
+            room.coordinator_bot_id.as_deref(),
+            cx,
+        ) {
+            RoomEdit::Send(req) => {
+                self.room_members_saving = true;
+                self.error_message = None;
+                (self.callbacks.on_update_room)(room.room_id.clone(), req);
+            }
+            RoomEdit::Unchanged => self.close_room_members_editor(),
+            RoomEdit::NameMissing => {
+                self.set_error(Some(ROOM_NAME_REQUIRED_MESSAGE.to_string()), cx);
+            }
+            RoomEdit::NoMembers => {}
+        }
         cx.notify();
     }
 
@@ -5995,10 +6014,31 @@ impl BotsPane {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn choose_room_members(&mut self, room: &RoomSummary, members: &[&str]) {
+    pub(crate) fn choose_room_members(
+        &mut self,
+        room: &RoomSummary,
+        members: &[&str],
+        cx: &mut Context<Self>,
+    ) {
         self.room_members_editor_open = true;
         self.room_members_editor_room_id = Some(room.room_id.clone());
         self.room_members_draft_ids = members.iter().map(ToString::to_string).collect();
+        self.room_name_edit = Some(RoomNameEdit::open(room, self.theme_mode, cx));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn type_room_name(&mut self, name: &str, cx: &mut Context<Self>) {
+        if let Some(edit) = &self.room_name_edit {
+            edit.field()
+                .update(cx, |field, cx| field.set_text(name, cx));
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn typed_room_name(&self, cx: &App) -> Option<String> {
+        self.room_name_edit
+            .as_ref()
+            .map(|edit| edit.field().read(cx).text().to_string())
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -13966,6 +14006,11 @@ impl BotsPane {
             let (save_bg, save_fg) = primary_action_style(palette, can_save_members);
             let room_to_save = room.clone();
 
+            let name_row = self
+                .room_name_edit
+                .as_ref()
+                .map(|edit| edit.row(palette, cx));
+
             header = header.child(
                 div()
                     .id("room-members-editor")
@@ -13978,6 +14023,7 @@ impl BotsPane {
                     .flex()
                     .flex_col()
                     .gap(px(space::S2U))
+                    .children(name_row)
                     .child(
                         div()
                             .flex()
@@ -14049,7 +14095,7 @@ impl BotsPane {
                                             },
                                         ))
                                     })
-                                    .child("멤버 저장"),
+                                    .child("저장"),
                             ),
                     ),
             );

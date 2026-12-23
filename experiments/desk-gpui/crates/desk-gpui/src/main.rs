@@ -63,6 +63,7 @@ mod realtime_sync_regressions;
 pub(crate) mod remote_attach;
 pub(crate) mod reports_pane;
 mod review_outcomes;
+pub(crate) mod room_name_edit;
 pub(crate) mod room_outbox;
 pub(crate) mod routine_modal;
 #[cfg(feature = "test-support")]

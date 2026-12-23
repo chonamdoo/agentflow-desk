@@ -218,6 +218,18 @@ impl Room {
         let coordinator = room["coordinatorBotId"].as_str().expect("coordinator");
         (members, coordinator.to_string())
     }
+
+    fn name(&self) -> String {
+        let (status, reply) = http_json(
+            &self.address,
+            "GET",
+            &format!("/api/rooms/{}", self.id),
+            None,
+        );
+        assert_eq!(status, 200, "{reply}");
+        let room = reply.get("room").unwrap_or(&reply);
+        room["name"].as_str().expect("name").to_string()
+    }
 }
 
 fn known_room(app: &DeskApp, cx: &gpui::App, id: &str) -> Option<RoomSummary> {
@@ -235,12 +247,38 @@ impl Editor<'_> {
         self.app
             .update(self.cx, |app, cx| {
                 app.bots_pane.update(cx, |pane, cx| {
-                    pane.choose_room_members(room, members);
+                    pane.choose_room_members(room, members, cx);
                     pane.save_room_members(room, cx);
                 });
             })
             .map_err(|err| err.to_string())?;
         draw_window(self.window, self.cx)
+    }
+
+    fn save_named(
+        &mut self,
+        room: &RoomSummary,
+        members: &[&str],
+        name: &str,
+    ) -> Result<(), String> {
+        self.app
+            .update(self.cx, |app, cx| {
+                app.bots_pane.update(cx, |pane, cx| {
+                    pane.choose_room_members(room, members, cx);
+                    pane.type_room_name(name, cx);
+                    pane.save_room_members(room, cx);
+                });
+            })
+            .map_err(|err| err.to_string())?;
+        draw_window(self.window, self.cx)
+    }
+
+    fn typed_name(&mut self) -> Result<Option<String>, String> {
+        self.app
+            .read_with(self.cx, |app, cx| {
+                app.bots_pane.read(cx).typed_room_name(cx)
+            })
+            .map_err(|err| err.to_string())
     }
 
     async fn settled(&mut self, label: &str) -> Result<(Option<Vec<String>>, String), String> {
@@ -365,6 +403,65 @@ async fn refused_save(
     )
 }
 
+async fn renaming(editor: &mut Editor<'_>, room: &Room) -> Result<(), String> {
+    let [_, second, third] = room.bots.each_ref().map(String::as_str);
+    let known = editor.room_with_coordinator(&room.id, second).await?;
+    let (status, reply) =
+        room.change(json!({"memberBotIds": [third, second], "coordinatorBotId": second}));
+    same("another client reorders", status, 200).map_err(|err| format!("{err} {reply}"))?;
+    editor.save_named(&known, &[second], "  출시 팀 ")?;
+    same(
+        "a name only",
+        editor.settled("rename").await?,
+        (None, String::new()),
+    )?;
+    same("the new name", room.name().as_str(), "출시 팀")?;
+    same(
+        "the group after a new name",
+        room.saved(),
+        (ids(&[third, second]), second.to_string()),
+    )?;
+    editor.save_named(&known, &[second], "   ")?;
+    let (chosen, reason) = editor.settled("empty name").await?;
+    same("the list with an empty name", chosen, Some(ids(&[second])))?;
+    same("the reason", reason.as_str(), "그룹 이름을 적어 주세요.")?;
+    same(
+        "the name after an empty name",
+        room.name().as_str(),
+        "출시 팀",
+    )?;
+    editor.save_named(&known, &[second, third], "배포 팀")?;
+    same(
+        "a name and members",
+        editor.settled("rename and members").await?,
+        (None, String::new()),
+    )?;
+    same("both names", room.name().as_str(), "배포 팀")?;
+    same(
+        "both members",
+        room.saved(),
+        (ids(&[second, third]), second.to_string()),
+    )?;
+    editor.save_named(&known, &[second, "a-bot-that-is-gone"], "거절될 이름")?;
+    let (chosen, reason) = editor.settled("refused name").await?;
+    same(
+        "the list after a refusal",
+        chosen,
+        Some(ids(&[second, "a-bot-that-is-gone"])),
+    )?;
+    same(
+        "the reason for the refusal",
+        reason.as_str(),
+        "고른 봇 가운데 없어진 봇이 있어요. 그 봇을 빼고 다시 저장해 주세요.",
+    )?;
+    same(
+        "the typed name after a refusal",
+        editor.typed_name()?,
+        Some("거절될 이름".to_string()),
+    )?;
+    same("the name after a refusal", room.name().as_str(), "배포 팀")
+}
+
 async fn run_journey(editor: &mut Editor<'_>, room: &Room) -> Result<(), String> {
     let [first, second, third] = room.bots.each_ref().map(String::as_str);
     let (status, reply) = room.change(json!({"memberBotIds": [second, third]}));
@@ -395,6 +492,7 @@ async fn run_journey(editor: &mut Editor<'_>, room: &Room) -> Result<(), String>
             "the chosen bots after a refused save",
             refused_save(editor, room, &known).await,
         ),
+        ("a new group name", renaming(editor, room).await),
     ];
     let mut lost = 0;
     for (what, outcome) in outcomes {
