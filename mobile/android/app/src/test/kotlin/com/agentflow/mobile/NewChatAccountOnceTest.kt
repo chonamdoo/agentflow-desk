@@ -7,6 +7,7 @@ import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HomeProjectRequestInput
 import com.agentflow.mobile.core.model.HomeProjectRequestResult
+import com.agentflow.mobile.core.model.HomeProjectRequestUiState
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderAccountItem
@@ -120,7 +121,7 @@ class NewChatAccountOnceTest {
             accountRepository,
             realtime,
         )
-        private val briefing = BriefingViewModel(chats)
+        val briefing = BriefingViewModel(chats)
 
         val picked get() = settings.accountFailover.value.selectedNewChatAccounts[AccountFailoverProvider.CLAUDE]
 
@@ -186,6 +187,15 @@ class NewChatAccountOnceTest {
         answer(created = true)
         assertEquals("acc-2", picked)
         assertEquals(listOf<String?>("acc-1", "acc-2"), chats.opened)
+    }
+
+    @Test
+    fun anAnswerThatArrivesAfterTheComputerChangedOpensNothing() = phone {
+        send("claude-project")
+        briefing.resetConnection()
+        answer(created = true)
+        assertEquals(HomeProjectRequestUiState.Idle, briefing.state.value.projectRequestState)
+        assertNull(briefing.state.value.sessionId)
     }
 
     @Test

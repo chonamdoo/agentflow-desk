@@ -197,7 +197,7 @@ class DynamicHostInterceptor @Inject constructor(
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val original = chain.request()
-        val endpoint = registry.snapshot()
+        val endpoint = original.tag(ActiveHostEndpoint::class.java) ?: registry.snapshot()
         val expected = original.tag(HostBinding::class.java)
         if (expected != null && expected !== endpoint?.binding) throw java.io.IOException(HOST_BINDING_CHANGED_MESSAGE)
         val targetBase = endpoint?.baseUrl?.toHttpUrlOrNull()
