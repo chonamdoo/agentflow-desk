@@ -21,6 +21,7 @@ use crate::auth::{IngressMode, try_decode_uri_component};
 use crate::qa_browser::policy::decode_base64;
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
+use crate::routes_batch3::bot_local_import;
 use crate::routes_batch3::bots_platform::{
     default_bots_root, default_template_skills, ensure_default_skills_for_bot,
 };
@@ -320,7 +321,7 @@ fn ext_format(file_name: &str) -> &'static str {
     }
 }
 
-fn redact_secrets(raw: &str) -> (String, bool) {
+pub(super) fn redact_secrets(raw: &str) -> (String, bool) {
     let mut found = false;
     let lines: Vec<&str> = raw
         .lines()
@@ -1150,6 +1151,57 @@ fn read_safe_local_bundle(raw_path: &str) -> Result<(Vec<BundleFile>, &'static s
     ))
 }
 
+async fn handle_source_preview(
+    source_id: &str,
+    ctx: &Batch3Context<'_>,
+    b1: &Batch1Context<'_>,
+) -> Result<Response<Full<Bytes>>, Fail> {
+    if source_id != bot_local_import::SOURCE_ID {
+        return Err(bad("invalid_source", "지원하지 않는 가져오기 원본입니다."));
+    }
+    let refused = |code: &str, message: &str, skipped: &[String]| {
+        let body =
+            json!({ "ok": false, "code": code, "messageKo": message, "skippedPaths": skipped });
+        ok_no_store(ctx, StatusCode::UNPROCESSABLE_ENTITY, &body)
+    };
+    let Some(local) = bot_local_import::read_docs(ctx.db.data_dir().unwrap_or(ctx.data_dir)) else {
+        return Ok(refused(
+            "source_not_found",
+            "가져올 수 있는 원본 폴더가 없습니다.",
+            &[],
+        ));
+    };
+    if local.docs.is_empty() {
+        return Ok(refused(
+            "no_importable_metadata",
+            "비밀 정보를 빼면 가져올 수 있는 봇 파일이 없습니다.",
+            &local.skipped,
+        ));
+    }
+    let imported: Vec<&str> = local.docs.iter().map(|(path, _)| path.as_str()).collect();
+    let files = vec![BundleFile {
+        rel_path: format!("{source_id}-imported.recipe.json"),
+        bytes: bot_local_import::recipe(&local.docs).into_bytes(),
+    }];
+    let spec = ("json_recipe", None, "로컬 봇", None, false);
+    let (_, preview, wire_files, _) = persist_preview_resp(ctx, b1, files, spec).await?;
+    let body = json!({
+        "ok": true,
+        "sourceId": source_id,
+        "intentId": preview["intentId"],
+        "bundleSha256": preview["bundleSha256"],
+        "previewSha256": preview["previewSha256"],
+        "importedFiles": imported,
+        "skippedPaths": local.skipped,
+        "suggestedName": preview["pack"]["title"],
+        "suggestedSummary": preview["pack"]["summary"],
+        "suggestedInstructionsMd": preview["pack"]["instructionsMd"],
+        "files": wire_files,
+        "installPreview": preview
+    });
+    Ok(ok_no_store(ctx, StatusCode::OK, &body))
+}
+
 async fn handle_pack_commit(
     ctx: &Batch3Context<'_>,
     b1: &Batch1Context<'_>,
@@ -1300,6 +1352,9 @@ async fn post_inner(
         "/import/local/preview" => {
             require_local_owner(ctx)?;
             let body = ctx.parse_json()?;
+            if let Some(source_id) = jstr(&body, &["sourceId"]) {
+                return handle_source_preview(source_id, ctx, b1).await.map(Some);
+            }
             let raw_path = jstr(&body, &["path", "filePath"]).ok_or_else(|| {
                 bad(
                     "invalid_path",

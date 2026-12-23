@@ -50,6 +50,7 @@ use crate::room_runner::{
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch3::Batch3Context;
+use crate::routes_batch3::bot_local_import;
 use crate::routes_batch3::qa_summary_turn::{gate_unbound_proposed_action, parse_proposed_action};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -4753,9 +4754,14 @@ pub async fn handle(
             ));
         }
         (&Method::GET, "/create-options") => {
+            let data_dir = ctx.db.data_dir().unwrap_or(ctx.data_dir);
             return Some(json_response_opts(
                 StatusCode::OK,
-                &json!({ "kinds": ["primary", "specialist", "ephemeral"], "autonomyLevels": [0, 1, 2, 3] }),
+                &json!({
+                    "kinds": ["primary", "specialist", "ephemeral"],
+                    "autonomyLevels": [0, 1, 2, 3],
+                    "importCandidates": bot_local_import::candidates(data_dir)
+                }),
                 ctx.csp_host,
                 ctx.skip_csp,
             ));
