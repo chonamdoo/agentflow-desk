@@ -1359,8 +1359,8 @@ public final class AppStores {
                     } catch {
                         dispatch(.loadFailed(error.localizedDescription))
                     }
-                case .runAction(let project, let run, let action):
-                    do { dispatch(.performed(try await evidenceRepo.performAction(project: project, run: run, action: action))) } catch { dispatch(.performFailed(error.localizedDescription)) }
+                case .runAction(let project, let run, let action, let answer):
+                    do { dispatch(.performed(try await evidenceRepo.performAction(project: project, run: run, action: action, answer: answer))) } catch { dispatch(.performFailed(error.localizedDescription)) }
                 }
             }
         }
