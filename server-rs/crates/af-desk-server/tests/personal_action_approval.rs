@@ -8,12 +8,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use af_desk_db::DeskDb;
 use af_desk_db::personal_connections::actions::{
     ClaimPersonalActionInput, PersonalActionActor, PersonalActionActorKind,
 };
 use af_desk_db::personal_connections::{ReadContext, ReadPrincipal};
 use af_desk_db::write::now_millis;
+use af_desk_db::{DeskDb, KNOWN_PROVIDER_IDS};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::vault::{InMemoryKeyStore, MapEnvLookup, PersistenceMode, ServerVault};
@@ -25,7 +25,18 @@ use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
+#[path = "common/push_capture.rs"]
+mod push_capture;
+use push_capture::{CapturedPushes, capture_pushes};
+
 const TOKEN: &str = "pa13-personal-action-approval-token-0123456789";
+const UNSEEN_PROVIDER: &str = "unseen-provider";
+const PHONE_PATHS: [&str; 2] = ["/3/device/apns-personal", "/fcm/send"];
+const PRIVATE_WORDS: [&str; 3] = [
+    "private.person@example.com",
+    "Private subject line",
+    "Private body text",
+];
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn temp_root(label: &str) -> PathBuf {
@@ -2815,5 +2826,358 @@ async fn duplicate_preproposed_actions_and_confirm_repeat_edit_enforce_dedup() {
     assert_eq!(resp_ec["state"], "succeeded");
     assert_eq!(provider.write_count(), 2);
 
+    h.shutdown().await;
+}
+
+async fn register_phones(h: &TestHarness) {
+    for (device, platform) in [("dev-ios", "apns"), ("dev-android", "fcm")] {
+        let bearer = pair_mobile_device(h.port(), "mobile:standard", device).await;
+        let (st, registered) = send_http(
+            h.port(),
+            "POST",
+            "/api/mobile/push-token",
+            Some(&bearer),
+            Some(json!({ "platform": platform, "token": format!("{platform}-personal") })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{registered}");
+    }
+}
+
+fn announced(h: &TestHarness) -> Vec<Value> {
+    h.db()
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT payload FROM events WHERE type = 'bot.approval.created' ORDER BY seq",
+            )?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .expect("read events")
+        .iter()
+        .map(|raw| serde_json::from_str(raw).expect("event payload"))
+        .collect()
+}
+
+fn announcement(action: &Value, bot_id: &str, conversation_id: &str) -> Value {
+    json!({
+        "approvalId": action["approvalId"],
+        "botId": bot_id,
+        "runId": conversation_id,
+        "actionId": action["actionId"],
+    })
+}
+
+async fn assert_pushed_once_per_phone(
+    captured: &CapturedPushes,
+    announcements: &[Value],
+    names: &HashMap<String, String>,
+) {
+    let mut expected: Vec<(String, String, String)> = announcements
+        .iter()
+        .flat_map(|ev| {
+            let card = format!("apr:{}", ev["approvalId"].as_str().expect("approvalId"));
+            let bot = ev["botId"].as_str().expect("botId");
+            let text = format!("{}: 보내기 승인 필요", names[bot]);
+            PHONE_PATHS.map(|path| (path.to_string(), card.clone(), text.clone()))
+        })
+        .collect();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while captured.lock().expect("pushes").len() < expected.len()
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let pushes = captured.lock().expect("pushes").clone();
+    let mut delivered: Vec<(String, String, String)> = pushes
+        .iter()
+        .map(|(path, push)| {
+            let (card, text) = if path == "/fcm/send" {
+                (
+                    &push["message"]["data"]["cardId"],
+                    &push["message"]["notification"]["body"],
+                )
+            } else {
+                (&push["cardId"], &push["aps"]["alert"]["body"])
+            };
+            (
+                path.clone(),
+                card.as_str().expect("cardId").to_string(),
+                text.as_str().expect("text").to_string(),
+            )
+        })
+        .collect();
+    delivered.sort();
+    expected.sort();
+    assert_eq!(delivered, expected);
+    let raw = json!([pushes, announcements]).to_string();
+    for private in PRIVATE_WORDS {
+        assert!(!raw.contains(private), "{private} leaked: {raw}");
+    }
+}
+
+fn private_mail(label: &str) -> Value {
+    json!({
+        "to": [PRIVATE_WORDS[0]],
+        "cc": [],
+        "subject": PRIVATE_WORDS[1],
+        "body": format!("{} {label}", PRIVATE_WORDS[2]),
+    })
+}
+
+async fn propose_mail(h: &TestHarness, scope: &SeededScope, label: &str) -> String {
+    let (st, proposed) = owner_req(
+        h.port(),
+        "POST",
+        "/api/personal-connections/actions/propose",
+        Some(json!({
+            "connectionId": scope.gmail_conn_id,
+            "botId": scope.bot_id,
+            "conversationId": scope.conversation_id,
+            "actionKind": "mail.send",
+            "deviceScope": "owner_devices",
+            "payload": private_mail(label)
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{label}: {proposed}");
+    proposed["action"]["actionId"]
+        .as_str()
+        .expect("actionId")
+        .to_string()
+}
+
+async fn draft_mail(h: &TestHarness, scope: &SeededScope, label: &str) -> String {
+    let (st, created) = owner_req(
+        h.port(),
+        "POST",
+        "/api/personal-connections/reply-drafts",
+        Some(json!({
+            "connectionId": scope.gmail_conn_id,
+            "botId": scope.bot_id,
+            "conversationId": scope.conversation_id,
+            "actionKind": "mail.send",
+            "payload": private_mail(label)
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{label}: {created}");
+    created["draft"]["draftId"]
+        .as_str()
+        .expect("draftId")
+        .to_string()
+}
+
+async fn action_step(h: &TestHarness, action_id: &str, step: &str) -> (StatusCode, Value) {
+    owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{action_id}/{step}"),
+        Some(json!({})),
+    )
+    .await
+}
+
+async fn request_draft_send(h: &TestHarness, draft_id: &str) -> (StatusCode, Value) {
+    owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/reply-drafts/{draft_id}/request-send"),
+        Some(json!({ "deviceScope": "owner_devices" })),
+    )
+    .await
+}
+
+async fn grant_mail(h: &TestHarness, scope: &SeededScope, allow: bool) {
+    let (st, granted) = grant_action(
+        h.port(),
+        &scope.gmail_conn_id,
+        &scope.bot_id,
+        &scope.conversation_id,
+        "mail.send",
+        allow,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{granted}");
+}
+
+#[tokio::test]
+async fn personal_approvals_reach_screens_and_phones_once_for_every_provider() {
+    let h = TestHarness::start("announce-providers").await;
+    let provider = MutableSyntheticProvider::start(ProviderWriteMode::Normal).await;
+    let mut scope = seed_personal_scope(&h, provider.addr).await;
+    let (captured, push_server) = capture_pushes(&h.server, &h.root).await;
+    register_phones(&h).await;
+
+    let mut expected = Vec::new();
+    let mut names = HashMap::new();
+    for provider_id in KNOWN_PROVIDER_IDS.iter().chain(&[UNSEEN_PROVIDER]) {
+        let unseen = *provider_id == UNSEEN_PROVIDER;
+        let name = format!("Mail {provider_id}");
+        let (st, created) = owner_req(
+            h.port(),
+            "POST",
+            "/api/bots",
+            Some(json!({
+                "displayName": name,
+                "role": "engineer",
+                "agentHarness": if unseen { "claude" } else { *provider_id },
+                "model": "offline-model"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{provider_id}: {created}");
+        scope.bot_id = created["bot"]["botId"].as_str().expect("botId").to_string();
+        scope.conversation_id = format!("conv-{}", scope.bot_id);
+        h.db()
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO bot_conversations \
+                     (conversation_id, bot_id, title, created_at, updated_at) \
+                     VALUES (?1, ?2, 'Private', ?3, ?3)",
+                    af_desk_db::rusqlite::params![
+                        &scope.conversation_id,
+                        &scope.bot_id,
+                        now_millis()
+                    ],
+                )?;
+                if unseen {
+                    let renamed = conn.execute(
+                        "UPDATE desk_flags SET value = replace(value, '\"claude\"', ?1) \
+                         WHERE key = ?2 AND instr(value, '\"claude\"') > 0",
+                        [
+                            format!("\"{UNSEEN_PROVIDER}\""),
+                            format!("bot_provider_pref:{}", scope.bot_id),
+                        ],
+                    )?;
+                    assert_eq!(renamed, 1);
+                }
+                Ok(())
+            })
+            .expect("prepare the bot");
+        names.insert(scope.bot_id.clone(), name);
+        grant_mail(&h, &scope, true).await;
+
+        let action_id = propose_mail(&h, &scope, provider_id).await;
+        let draft_id = draft_mail(&h, &scope, &format!("draft {provider_id}")).await;
+        assert_eq!(announced(&h), expected, "{provider_id}: only a draft yet");
+
+        let (st, asked) = action_step(&h, &action_id, "request-approval").await;
+        assert_eq!(st, StatusCode::OK, "{provider_id}: {asked}");
+        let (st, sent) = request_draft_send(&h, &draft_id).await;
+        assert_eq!(st, StatusCode::OK, "{provider_id}: {sent}");
+        for action in [&asked["action"], &sent["action"]] {
+            assert_eq!(action["state"], "pending_approval", "{provider_id}");
+            expected.push(announcement(action, &scope.bot_id, &scope.conversation_id));
+        }
+        assert_eq!(announced(&h), expected, "{provider_id}");
+    }
+    assert_eq!(expected.len(), (KNOWN_PROVIDER_IDS.len() + 1) * 2);
+    assert_pushed_once_per_phone(&captured, &expected, &names).await;
+    assert_eq!(provider.write_count(), 0);
+
+    push_server.abort();
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn refused_unsaved_and_repeated_personal_requests_are_not_announced() {
+    let h = TestHarness::start("announce-negative").await;
+    let provider = MutableSyntheticProvider::start(ProviderWriteMode::Normal).await;
+    let scope = seed_personal_scope(&h, provider.addr).await;
+    let (captured, push_server) = capture_pushes(&h.server, &h.root).await;
+    register_phones(&h).await;
+    let names = HashMap::from([(scope.bot_id.clone(), "PA13 Action Bot".to_string())]);
+
+    grant_mail(&h, &scope, true).await;
+    let refused_action = propose_mail(&h, &scope, "refused").await;
+    let refused_draft = draft_mail(&h, &scope, "refused").await;
+    grant_mail(&h, &scope, false).await;
+    let (st, refused) = action_step(&h, &refused_action, "request-approval").await;
+    assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "action_not_proposed");
+    let (st, refused) = request_draft_send(&h, &refused_draft).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"]["code"], "personal_action_denied");
+    assert_eq!(announced(&h), Vec::<Value>::new());
+
+    grant_mail(&h, &scope, true).await;
+    let action_id = propose_mail(&h, &scope, "saved later").await;
+    let draft_id = draft_mail(&h, &scope, "saved later").await;
+    h.db()
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_approval_audit BEFORE INSERT ON personal_action_audit \
+                 WHEN NEW.event_kind = 'approval_requested' \
+                 BEGIN SELECT RAISE(ABORT, 'injected_audit_failure'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("arm the failure");
+    let (st, unsaved) = action_step(&h, &action_id, "request-approval").await;
+    assert!(st.is_server_error(), "{st}: {unsaved}");
+    let (st, unsaved) = request_draft_send(&h, &draft_id).await;
+    assert!(st.is_server_error(), "{st}: {unsaved}");
+    assert_eq!(announced(&h), Vec::<Value>::new());
+    let saved: i64 = h
+        .db()
+        .with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER fail_approval_audit;")?;
+            Ok(conn.query_row("SELECT COUNT(*) FROM bot_approvals", [], |r| r.get(0))?)
+        })
+        .expect("disarm the failure");
+    assert_eq!(saved, 0);
+
+    let (st, asked) = action_step(&h, &action_id, "request-approval").await;
+    assert_eq!(st, StatusCode::OK, "{asked}");
+    let (st, sent) = request_draft_send(&h, &draft_id).await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    let mut expected: Vec<Value> = [&asked["action"], &sent["action"]]
+        .map(|action| announcement(action, &scope.bot_id, &scope.conversation_id))
+        .into();
+    assert_eq!(announced(&h), expected);
+
+    let (st, repeated) = action_step(&h, &action_id, "request-approval").await;
+    assert_eq!(st, StatusCode::CONFLICT, "{repeated}");
+    for action in [&asked["action"], &sent["action"]] {
+        let id = action["actionId"].as_str().expect("actionId");
+        let (st, approved) = owner_req(
+            h.port(),
+            "POST",
+            &format!("/api/personal-connections/actions/{id}/approve"),
+            Some(bound_body(action)),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{approved}");
+        let (st, answered) = action_step(&h, id, "request-approval").await;
+        assert_eq!(st, StatusCode::CONFLICT, "{answered}");
+    }
+    let rejected_id = propose_mail(&h, &scope, "rejected").await;
+    let (st, rejected) = action_step(&h, &rejected_id, "reject").await;
+    assert_eq!(st, StatusCode::OK, "{rejected}");
+    let (st, answered) = action_step(&h, &rejected_id, "request-approval").await;
+    assert_eq!(st, StatusCode::CONFLICT, "{answered}");
+    assert_eq!(announced(&h), expected);
+
+    let (st, renewed) = request_draft_send(&h, &draft_id).await;
+    assert_eq!(st, StatusCode::OK, "{renewed}");
+    assert_ne!(
+        renewed["action"]["approvalId"],
+        sent["action"]["approvalId"]
+    );
+    expected.push(announcement(
+        &renewed["action"],
+        &scope.bot_id,
+        &scope.conversation_id,
+    ));
+    assert_eq!(announced(&h), expected);
+    assert_pushed_once_per_phone(&captured, &expected, &names).await;
+    assert_eq!(provider.write_count(), 0);
+
+    push_server.abort();
     h.shutdown().await;
 }

@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,17 +15,19 @@ use af_desk_server::config::{Config, HostMode};
 use af_desk_server::routes_batch3::mobile_crypto::{
     base64_decode, sign_jwt_es256, sign_jwt_rs256, verify_p256_der_signature,
 };
-use af_desk_server::routes_batch3::mobile_parity::{ApnsConfig, FcmConfig, PushConfig};
 use af_desk_server::server::{RunningServer, spawn_server};
 use af_desk_server::vault::{InMemoryKeyStore, MapEnvLookup, ServerVault};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
-use http::{Request, Response, StatusCode};
+use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Full};
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
+
+#[path = "common/push_capture.rs"]
+mod push_capture;
+use push_capture::capture_pushes;
 
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const UNSEEN_PROVIDER: &str = "unseen-provider";
@@ -764,145 +766,11 @@ fn openssl_cross_checks_p256_verify_es256_sign_and_rs256_sign() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-type CapturedPushes = Arc<Mutex<Vec<(String, Value)>>>;
-
-async fn capture_pushes(h: &TestHarness) -> (CapturedPushes, tokio::task::JoinHandle<()>) {
-    let captured: CapturedPushes = Arc::new(Mutex::new(Vec::new()));
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .expect("bind mock push");
-    let push_port = listener.local_addr().expect("addr").port();
-    let captured_srv = Arc::clone(&captured);
-    let mock_task = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let cap = Arc::clone(&captured_srv);
-            tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
-                    let cap_inner = Arc::clone(&cap);
-                    async move {
-                        let path = req.uri().path().to_string();
-                        let body = req
-                            .into_body()
-                            .collect()
-                            .await
-                            .map(|b| b.to_bytes())
-                            .unwrap_or_default();
-                        if path == "/oauth/token" {
-                            let body_json = json!({
-                                "access_token": "mock-fcm-access-token",
-                                "expires_in": 3600
-                            })
-                            .to_string();
-                            return Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from(
-                                body_json,
-                            ))));
-                        }
-                        let val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                        let gone = path == "/3/device/apns-gone-410";
-                        if let Ok(mut list) = cap_inner.lock() {
-                            list.push((path, val));
-                        }
-                        if gone {
-                            let resp = Response::builder()
-                                .status(StatusCode::GONE)
-                                .body(Full::new(Bytes::from(r#"{"reason":"Unregistered"}"#)))
-                                .expect("410 resp");
-                            return Ok(resp);
-                        }
-                        Ok(Response::new(Full::new(Bytes::from("{}"))))
-                    }
-                });
-                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
-            });
-        }
-    });
-
-    let ec_raw = h.root().join("apns_raw.pem");
-    let ec_p8 = h.root().join("apns.p8");
-    assert!(
-        Command::new("openssl")
-            .args([
-                "ecparam",
-                "-name",
-                "prime256v1",
-                "-genkey",
-                "-noout",
-                "-out"
-            ])
-            .arg(&ec_raw)
-            .status()
-            .expect("ecparam")
-            .success()
-    );
-    assert!(
-        Command::new("openssl")
-            .args(["pkcs8", "-topk8", "-nocrypt", "-in"])
-            .arg(&ec_raw)
-            .arg("-out")
-            .arg(&ec_p8)
-            .status()
-            .expect("pkcs8")
-            .success()
-    );
-
-    let rsa_key = h.root().join("fcm_rsa.pem");
-    assert!(
-        Command::new("openssl")
-            .args([
-                "genpkey",
-                "-algorithm",
-                "RSA",
-                "-pkeyopt",
-                "rsa_keygen_bits:2048",
-                "-out",
-            ])
-            .arg(&rsa_key)
-            .status()
-            .expect("rsa")
-            .success()
-    );
-    let rsa_pem = fs::read_to_string(&rsa_key).expect("rsa pem");
-    let sa_path = h.root().join("fcm-sa.json");
-    fs::write(
-        &sa_path,
-        json!({
-            "client_email": "push@agentflow.iam.gserviceaccount.com",
-            "private_key": rsa_pem,
-            "project_id": "agentflow-push-test",
-        })
-        .to_string(),
-    )
-    .expect("write sa");
-
-    h.srv.set_mobile_push_config_override(Some(PushConfig {
-        apns: Some(ApnsConfig {
-            key_path: ec_p8.display().to_string(),
-            key_id: "APNSKEY1".to_string(),
-            team_id: "TEAMID1".to_string(),
-            topic: "ai.agentflow.ios".to_string(),
-            sandbox: false,
-            base_url_override: Some(format!("http://127.0.0.1:{push_port}")),
-        }),
-        fcm: Some(FcmConfig {
-            service_account_path: sa_path.display().to_string(),
-            token_url_override: Some(format!("http://127.0.0.1:{push_port}/oauth/token")),
-            send_url_override: Some(format!("http://127.0.0.1:{push_port}/fcm/send")),
-        }),
-    }));
-
-    (captured, mock_task)
-}
-
 #[tokio::test]
 async fn mobile_push_token_lifecycle_and_live_apns_fcm_dispatch() {
     let h = TestHarness::start("push-live").await;
 
-    let (captured, mock_task) = capture_pushes(&h).await;
+    let (captured, mock_task) = capture_pushes(&h.srv, h.root()).await;
 
     let (sid_ios, tok_ios) = pair_mobile(h.port(), "dev-ios", None).await;
     let (_sid_and, tok_and) = pair_mobile(h.port(), "dev-android", None).await;
@@ -1220,7 +1088,7 @@ async fn outbound_send_approval_pushes_once_per_phone_without_the_message() {
         "connector.test.example:80",
         upstream.local_addr().expect("upstream addr"),
     );
-    let (captured, mock_task) = capture_pushes(&h).await;
+    let (captured, mock_task) = capture_pushes(&h.srv, h.root()).await;
     for (device, platform) in [("dev-ios", "apns"), ("dev-android", "fcm")] {
         let (_, bearer) = pair_mobile(h.port(), device, None).await;
         let (st, registered) = send_http(
