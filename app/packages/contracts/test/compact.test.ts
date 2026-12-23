@@ -71,9 +71,9 @@ describe("compaction contracts", () => {
   });
 
   it("round-trips the API response", () => {
-    expect(roundTrip(CompactSessionResponse, { status: "compacting" })).toEqual({
-      status: "compacting",
-    });
+    for (const status of ["idle", "queued"] as const) {
+      expect(roundTrip(CompactSessionResponse, { status })).toEqual({ status });
+    }
     expect(CompactSessionResponse.safeParse({ status: "sent" }).success).toBe(false);
   });
 });
