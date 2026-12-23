@@ -371,6 +371,8 @@ public struct InboxItemDTO: Decodable, Sendable {
         let af = resolution?.objectValue?["af"]?.objectValue
         return RunActionMapper.target(af?["body"]?.objectValue, action: af?["action"]?.objectValue)
     }
+
+    var isRunApproval: Bool { resolution?.objectValue?["af"]?.objectValue != nil }
 }
 
 public struct RuntimeApprovalResponseDTO: Encodable, Sendable {
@@ -809,7 +811,8 @@ enum DtoMapper {
             policyEpoch: 1,
             createdAt: createdAt,
             expiresAt: createdAt.addingTimeInterval(3600),
-            runAction: dto.runAction
+            runAction: dto.runAction,
+            needsRunScreen: dto.isRunApproval && dto.runAction == nil
         )
     }
 

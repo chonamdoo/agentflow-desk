@@ -4,6 +4,10 @@ import AgentFlowDomain
 import Foundation
 import XCTest
 
+private struct NoBiometrics: BiometricAuthenticator {
+    func authenticate(reason: String) async -> Result<Void, DomainError> { .failure(.biometricRequired) }
+}
+
 @MainActor
 final class RunApprovalRealServerTests: XCTestCase {
     private let run = "run-2637"
@@ -79,7 +83,11 @@ final class RunApprovalRealServerTests: XCTestCase {
         return ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
     }
 
-    private func waitForEvidence(_ repository: LiveAgentFlowRepository) async throws -> RunEvidence {
+    private func surfaces(_ phone: PairedPhone) -> LiveSurfaceRepository {
+        LiveSurfaceRepository(apiClient: phone.api, profileStore: phone.profiles, approvals: phone.repository())
+    }
+
+    private func waitForEvidence(_ repository: LiveSurfaceRepository) async throws -> RunEvidence {
         for _ in 0..<150 {
             let evidence = try await repository.fetchEvidence(
                 project: "proj-2637", run: run, state: .needsYou, title: "승인할 작업", pullRequests: []
@@ -98,7 +106,7 @@ final class RunApprovalRealServerTests: XCTestCase {
         try await LiveDesk.run { desk in
             try startBoard(desk)
             let phone = try await desk.pair(.standard)
-            let evidence = try await waitForEvidence(phone.repository())
+            let evidence = try await waitForEvidence(surfaces(phone))
             let approvals = try await phone.repository().fetchPendingApprovals()
             let approval = try XCTUnwrap(approvals.first { $0.runAction != nil })
             XCTAssertEqual(approval.runAction?.run, run)
@@ -118,18 +126,19 @@ final class RunApprovalRealServerTests: XCTestCase {
             try startBoard(desk)
             let phone = try await desk.pair(.standard)
             let repository = phone.repository()
-            let evidence = try await waitForEvidence(repository)
+            let screen = surfaces(phone)
+            let evidence = try await waitForEvidence(screen)
             let first = try XCTUnwrap(evidence.actions.first)
 
             let readonly = try await desk.pair(.readonly, shownAs: .standard)
             await assertRefused("보기만 할 수 있는 기기의 승인") {
-                _ = try await readonly.repository().performAction(
+                _ = try await surfaces(readonly).performAction(
                     project: evidence.projectId, run: evidence.runId, action: first, answer: RunActionAnswer()
                 )
             }
             _ = try await phone.profiles.selectProfile(id: phone.profile.id)
             await assertRefused("이미 바뀐 작업의 승인", codes: ["action_unavailable"]) {
-                _ = try await repository.performAction(
+                _ = try await screen.performAction(
                     project: evidence.projectId, run: evidence.runId,
                     action: RunAction(index: 0, op: "approve", label: "", actionKey: "stale"), answer: RunActionAnswer()
                 )
@@ -138,12 +147,11 @@ final class RunApprovalRealServerTests: XCTestCase {
 
             let approvals = try await repository.fetchPendingApprovals()
             let approval = try XCTUnwrap(approvals.first { $0.runAction != nil })
-            let outcome = try await repository.submitApprovalDecision(
-                approval: approval, decision: .approve, biometricAttested: false, denialReason: nil
-            )
+            let outcome = try await ResolveApprovalUseCase(repository: repository, biometrics: NoBiometrics())
+                .execute(approval: approval, decision: .approve)
             XCTAssertTrue(outcome.acceptedByServer, outcome.message)
             for action in evidence.actions.dropFirst() {
-                let result = try await repository.performAction(
+                let result = try await screen.performAction(
                     project: evidence.projectId, run: evidence.runId, action: action, answer: answer(action)
                 )
                 XCTAssertEqual(result.afExit, .completed)

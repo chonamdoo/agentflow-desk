@@ -2030,6 +2030,7 @@ public struct EvidenceReducer: MviReducer {
             )
         case .loaded(let evidence):
             next.isLoading = false
+            next.errorMessage = nil
             next.evidence = evidence
             return ReduceResult(state: next)
         case .loadFailed(let message):
@@ -2053,13 +2054,23 @@ public struct EvidenceReducer: MviReducer {
         case .performed(let result):
             next.pendingActionIndex = nil
             next.lastResult = result
-            return ReduceResult(state: next)
+            return Self.reloaded(next)
         case .performFailed(let message):
             next.pendingActionIndex = nil
             next.actionError = message
-            return ReduceResult(state: next)
+            return Self.reloaded(next)
         case .resetForConnectionChange:
             return ReduceResult(state: EvidenceState(layout: next.layout))
         }
+    }
+
+    private static func reloaded(_ state: EvidenceState) -> ReduceResult<EvidenceState, EvidenceEffect> {
+        guard let evidence = state.evidence else { return ReduceResult(state: state) }
+        var next = state
+        next.isLoading = true
+        next.errorMessage = nil
+        return ReduceResult(state: next, effects: [.fetchEvidence(
+            project: evidence.projectId, run: evidence.runId, state: state.card?.cardState ?? evidence.cardState, title: evidence.title
+        )])
     }
 }

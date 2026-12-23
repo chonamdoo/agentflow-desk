@@ -167,6 +167,7 @@ public enum UserFacingCopy {
         }
     }
 
+    public static let runApprovalNeedsRunScreen = "이 작업은 여기서 승인하거나 거절할 수 없어요. 작업 화면에서 상태를 확인해 주세요."
     public static let runApprovalHasNoReject = "작업 승인에는 거절 명령이 없어요. 그만두려면 작업 화면에서 작업을 끝내 주세요."
 
     public static func refusalMessageKo(code: String, fallback: String) -> String {

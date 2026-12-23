@@ -9,7 +9,7 @@ struct RunActionsSection: View {
     let blockedReason: String?
     let onAct: (RunAction, RunActionAnswer) -> Void
 
-    private var ready: Bool { blockedReason == nil && state.pendingActionIndex == nil }
+    private var ready: Bool { blockedReason == nil && state.pendingActionIndex == nil && !state.isLoading }
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)

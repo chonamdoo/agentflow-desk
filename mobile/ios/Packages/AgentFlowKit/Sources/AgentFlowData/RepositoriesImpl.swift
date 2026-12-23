@@ -1567,6 +1567,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 }
                 return try await approveRun(target, approvalId: approval.id)
             }
+            guard !approval.needsRunScreen else {
+                throw DomainError.serverRefused(code: "af_action_missing", message: UserFacingCopy.runApprovalNeedsRunScreen)
+            }
             let encodedId = try encodedSegment(approval.id, field: "approvalId")
             let mappedDecision: String
             switch decision {

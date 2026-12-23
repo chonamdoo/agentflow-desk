@@ -158,6 +158,13 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
         }
     }
 
+    public func performAction(
+        project: String, run: String, action: RunAction, answer: RunActionAnswer
+    ) async throws -> ActionResult {
+        try await RunActionClient(api: apiClient, profiles: profileStore)
+            .perform(project: project, run: run, action: action, answer: answer)
+    }
+
     public func fetchDevices() async throws -> DeviceDirectory {
         try await profileStore.executeIsolated { context in
             let dto: MobileDevicesDTO = try await apiClient.get(baseURL: context.profile.baseURL, path: "/api/mobile/devices", bearerToken: context.token)

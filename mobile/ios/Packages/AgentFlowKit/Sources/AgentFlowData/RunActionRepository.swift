@@ -126,13 +126,14 @@ enum RunActionMapper {
     }
 }
 
-extension LiveAgentFlowRepository {
-    public func performAction(
-        project: String, run: String, action: RunAction, answer: RunActionAnswer
-    ) async throws -> ActionResult {
-        try await profileStore.executeIsolated { context in
+struct RunActionClient: Sendable {
+    let api: AgentFlowAPIClient
+    let profiles: RemoteProfileStore
+
+    func perform(project: String, run: String, action: RunAction, answer: RunActionAnswer) async throws -> ActionResult {
+        try await profiles.executeIsolated { context in
             do {
-                let result: AfOperationResultDTO = try await apiClient.post(
+                let result: AfOperationResultDTO = try await api.post(
                     baseURL: context.profile.baseURL,
                     path: "/api/af/act",
                     body: AfActRequestDTO(project: project, run: run, action: action, answer: answer),
@@ -146,10 +147,12 @@ extension LiveAgentFlowRepository {
             }
         }
     }
+}
 
+extension LiveAgentFlowRepository {
     func approveRun(_ target: RunActionTarget, approvalId: String) async throws -> ApprovalOutcome {
         do {
-            let result = try await performAction(
+            let result = try await RunActionClient(api: apiClient, profiles: profileStore).perform(
                 project: target.project, run: target.run, action: target.action, answer: RunActionAnswer()
             )
             let accepted = result.afExit == .completed || result.afExit == .cleanupPending

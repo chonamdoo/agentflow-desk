@@ -75,6 +75,45 @@ final class RunActionTests: XCTestCase {
         )
         let plain = try JSONDecoder().decode(InboxItemDTO.self, from: Data(#"{"id":"i","kind":"approval","status":"open","title":"t"}"#.utf8))
         XCTAssertNil(DtoMapper.mapInboxApproval(plain).runAction)
+        XCTAssertFalse(DtoMapper.mapInboxApproval(plain).needsRunScreen)
+        XCTAssertTrue(DtoMapper.mapInboxApproval(plain).isExpired(at: .distantFuture))
+    }
+
+    func testARunThatWaitedLongerThanAnHourCanStillBeApproved() async throws {
+        let item = try JSONDecoder().decode(InboxItemDTO.self, from: Data(#"""
+        {"id":"af:p1:c1:approval:0","kind":"approval","status":"open","title":"승인","createdAt":"1970-01-01T00:00:00Z",
+         "resolution":{"af":{"op":"act","body":{"project":"p1","run":"r1","op":"approve","index":0,"action_key":"k"}}}}
+        """#.utf8))
+        let approval = DtoMapper.mapInboxApproval(item)
+        XCTAssertFalse(approval.isExpired(at: Date()))
+        XCTAssertFalse(approval.needsRunScreen)
+    }
+
+    func testARunApprovalWithoutARequestBodyIsSentToTheRunScreen() throws {
+        let item = try JSONDecoder().decode(InboxItemDTO.self, from: Data(#"""
+        {"id":"af:p1:c1:approval","kind":"approval","status":"open","title":"승인","resolution":{"af":{"op":"act","body":null,"run":"r1"}}}
+        """#.utf8))
+        let approval = DtoMapper.mapInboxApproval(item)
+        XCTAssertNil(approval.runAction)
+        XCTAssertTrue(approval.needsRunScreen)
+    }
+
+    func testTheRunIsReadAgainAfterAnAnswerAndAfterARefusal() {
+        let evidence = RunEvidence(
+            runId: "r1", projectId: "p1", title: "t", cardState: .needsYou,
+            diffFiles: [], visualItems: [], pullRequest: nil, actions: []
+        )
+        let read = EvidenceEffect.fetchEvidence(project: "p1", run: "r1", state: .needsYou, title: "t")
+        let sent = EvidenceState(evidence: evidence, pendingActionIndex: 0)
+        let done = EvidenceReducer().reduce(state: sent, intent: .performed(ActionResult(exitCode: 0, stderr: "")))
+        XCTAssertEqual(done.effects, [read])
+        XCTAssertTrue(done.state.isLoading)
+        XCTAssertNotNil(done.state.lastResult)
+        let refused = EvidenceReducer().reduce(state: sent, intent: .performFailed("작업 상태가 바뀌었어요"))
+        XCTAssertEqual(refused.effects, [read])
+        let loaded = EvidenceReducer().reduce(state: refused.state, intent: .loaded(evidence))
+        XCTAssertFalse(loaded.state.isLoading)
+        XCTAssertEqual(loaded.state.actionError, "작업 상태가 바뀌었어요")
     }
 
     func testARefusalIsKeptApartFromLoadingErrorsAndAReadonlyDeviceIsTold() {
