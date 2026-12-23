@@ -3433,14 +3433,19 @@ mod tests {
     }
 
     #[test]
-    fn a_fork_never_stores_more_than_the_level_that_was_checked() {
+    fn a_fork_checks_and_stores_the_same_permission() {
         let (_dir, db) = temp_db();
         let settings = json!({});
         let providers = crate::providers::SupportedProvider::ALL
             .iter()
             .map(|provider| provider.id())
             .chain(["acme-local"]);
-        let mut raised = Vec::new();
+        let actors = [
+            ElevationGrant::Owner,
+            ElevationGrant::MobileStandard,
+            ElevationGrant::BotOrSessionToken,
+        ];
+        let mut different = Vec::new();
         for provider in providers {
             for saved in ["read_only", "supervised", "auto", "full"] {
                 let (source, _) = db
@@ -3461,29 +3466,25 @@ mod tests {
                     json!({ "autonomy": "not-a-level" }),
                     json!({ "autonomy": "workspace_auto" }),
                 ] {
-                    let (input, _) = build_fork_session_autonomy_input(
-                        &db,
-                        &settings,
-                        &source,
-                        &body,
-                        &body,
-                        "agent",
-                        ElevationGrant::Owner,
-                    );
-                    let (checked, _) = effective_autonomy(&input);
                     let (fork, _) = db
                         .fork_session(&source.id, &body, af_desk_db::UsageInitiatorKind::Unknown)
                         .expect("fork");
                     let stored = AutonomyLevel::from_str_lossy(Some(&fork.autonomy));
-                    if stored > Some(checked) {
-                        raised.push(format!(
-                            "{provider} {saved} {body}: {checked:?} -> {stored:?}"
-                        ));
+                    for actor in actors {
+                        let (input, _) = build_fork_session_autonomy_input(
+                            &db, &settings, &source, &body, &body, "agent", actor,
+                        );
+                        if stored != Some(input.requested) {
+                            different.push(format!(
+                                "{provider} {saved} {body} {actor:?}: {:?} -> {stored:?}",
+                                input.requested
+                            ));
+                        }
                     }
                 }
             }
         }
-        assert!(raised.is_empty(), "{raised:#?}");
+        assert!(different.is_empty(), "{different:#?}");
     }
 
     #[test]
