@@ -1,9 +1,4 @@
-import {
-  isFactoryMode,
-  isSideChatSession,
-  type Session,
-  type UiLanguage,
-} from "@codeden/contracts";
+import { isFactoryMode, type Session, type UiLanguage } from "@codeden/contracts";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import {
   Activity,
@@ -360,7 +355,7 @@ export function CommandPalette() {
           </CommandGroup>
           <CommandGroup heading={t("palette.groupSessions")}>
             {data?.sessions
-              .filter((s) => s.role === "agent" && !isSideChatSession(s))
+              .filter((s) => s.role === "agent")
               .map((s) => (
                 <Row
                   key={s.id}

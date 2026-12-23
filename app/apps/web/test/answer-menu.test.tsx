@@ -115,7 +115,7 @@ describe("answer menu", () => {
     expect(quoteAnswer("가".repeat(5_000), "").length).toBeLessThan(2_010);
   });
 
-  it("asks on the side from that answer and keeps it out of the chat list", async () => {
+  it("asks on the side from that answer and lists it with the other chats", async () => {
     const { client, session } = await setup();
     const start = vi.spyOn(client, "startSideChat");
     renderWithClient(answer(session, "turn-1"), client, { withRouter: true });
@@ -128,9 +128,7 @@ describe("answer menu", () => {
     const opened = useLayoutStore.getState().sideChat?.sessionId as string;
     const listed = (await client.getSnapshot()).sessions;
     expect(listed.some((s) => s.id === opened)).toBe(true);
-    expect(activeSessions(listed, session.projectId as string).map((s) => s.id)).not.toContain(
-      opened,
-    );
+    expect(activeSessions(listed, session.projectId as string).map((s) => s.id)).toContain(opened);
   });
 
   it("opens the side chat that has no question yet instead of making another", async () => {
@@ -178,6 +176,35 @@ describe("asking on the side from the input tools", () => {
     expect(entry.getAttribute("aria-disabled")).toBe("true");
     fireEvent.click(entry);
     expect(start).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["registered and can only read", true, "false"],
+    ["registered and cannot only read", false, "true"],
+    ["not registered", undefined, "false"],
+  ] as const)("goes by the capability for an unknown AI that is %s", async (_name, can, closed) => {
+    const { client, session } = await setup();
+    const unknown = { ...session, provider: "acme" };
+    const base = await client.getSnapshot();
+    const [first] = base.runner.providers;
+    const added =
+      can === undefined || !first
+        ? []
+        : [{ ...first, id: "acme", capabilities: { ...first.capabilities, readOnly: can } }];
+    renderWithClient(
+      <SessionComposer session={unknown} running={false} />,
+      {
+        ...client,
+        getSnapshot: async () => ({
+          ...base,
+          runner: { ...base.runner, providers: [...base.runner.providers, ...added] },
+        }),
+      },
+      { withRouter: true },
+    );
+    await openMenu("입력 도구");
+    const entry = await item(/잠깐 물어보기/);
+    await waitFor(() => expect(entry.getAttribute("aria-disabled") ?? "false").toBe(closed));
   });
 
   it("stays hidden where the side panel can't show it", async () => {
