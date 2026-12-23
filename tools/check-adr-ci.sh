@@ -302,6 +302,7 @@ SERVER_TEST_TARGETS=(
   "setup_status_auth_invalidation_e2e"
   "mcp_filesystem_risk_tier_e2e"
   "git_dir_isolation"
+  "git_status_provider_dirs_e2e"
   "af_op_permissions_e2e"
   "pr_merge_permissions_e2e"
   "af_start_model_selection"
@@ -394,6 +395,15 @@ SERVER_LIB_TEST_FILTERS=(
   "worktree_retirement"
   "worktree_removal"
   "retire_by_identity"
+  "every_registered_provider_declares_guardable_dirs_and_credential_env_vars"
+  "every_provider_settings_dir_is_protected_and_lookalikes_stay_allowed"
+  "every_provider_settings_dir_is_hidden_and_lookalikes_stay_visible"
+  "skill_probe_child_keeps_plain_env_and_drops_every_provider_credential"
+  "session_isolation_denies_every_other_provider_settings_dir_but_not_its_own"
+  "default_policy_refuses_a_turn_without_other_provider_dirs"
+  "external_mcp_env_cannot_redirect_any_provider_profile_dir"
+  "hard_deny_blocks_every_provider_credential_file_only"
+  "protected_scope_blocks_every_registered_provider_settings_dir_under_home"
 )
 
 G1_SERVER_PKGS=(

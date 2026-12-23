@@ -1686,6 +1686,11 @@ async fn macos_live_agy_acp_initialize_and_session_new_succeed_under_production_
         skill_mcp_config_path: None,
         staged_skills_dir_name: Some("skills-readonly".to_string()),
         allowed_loopback_ports: vec![],
+        denied_home_dirs: SupportedProvider::ALL
+            .into_iter()
+            .filter(|provider| *provider != SupportedProvider::Agy)
+            .flat_map(|provider| provider.descriptor().settings_dirs())
+            .collect(),
     };
     let prod_policy = collect_default_read_policy_for(
         &fx.repo,
@@ -1694,6 +1699,7 @@ async fn macos_live_agy_acp_initialize_and_session_new_succeed_under_production_
         &env_entries,
         None,
         false,
+        &turn_inputs.denied_home_dirs,
     )
     .expect("build production read policy");
     let cfg = AgyPmSandboxConfig {

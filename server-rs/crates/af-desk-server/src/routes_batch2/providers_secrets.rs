@@ -4967,6 +4967,8 @@ fn build_login_command_payload(
                 "profileDir": dir,
             }))
         }
+        #[cfg(test)]
+        ProfileDirEnv::Custom(_) => None,
     }
 }
 
