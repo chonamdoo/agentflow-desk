@@ -111,7 +111,7 @@ struct CompactionSettings: View {
             }
             if !canWrite {
                 Divider()
-                label("보기 전용", "이 기기는 보기만 할 수 있어요. 바꾸려면 표준 권한으로 다시 연결해 주세요.", palette: palette)
+                label("보기 전용", "이 기기는 보기만 할 수 있어요. 바꾸려면 승인·검토 권한으로 다시 연결해 주세요.", palette: palette)
                     .padding(AgentFlowSpace.u3)
                     .accessibilityElement(children: .combine)
                     .accessibilityIdentifier("compaction-read-only")
