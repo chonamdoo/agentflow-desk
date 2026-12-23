@@ -10,7 +10,7 @@ use super::install::{LspLanguage, StrictOfflineRejectSource};
 use super::jsonrpc::ReadQueryKind;
 use super::process::SystemRssSampler;
 use super::{BinarySpec, LspManager, LspManagerConfig, LspReadRequest};
-use crate::worktree_identity::{WorktreeIdentity, WorktreeProbe};
+use af_desk_base::worktree_identity::{WorktreeIdentity, WorktreeProbe};
 
 const GATED_LSP_PY: &str = r#"import json, os, sys, time
 

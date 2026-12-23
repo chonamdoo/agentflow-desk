@@ -18,20 +18,19 @@ use super::evidence::{
 use super::install::LspLanguage;
 use super::path_guard::CanonicalWorktreeRoot;
 use super::{LspManager, LspReadRequest};
-use crate::capability::{State, lsp_bridge_state_for_turn};
-use crate::providers::{IsolationScope, ResolvedPermission, SupportedProvider};
-use crate::readonly_brief_mcp::{
+use crate::settings::lsp_bridge_enabled_for_turn;
+use af_desk_base::http_response::json_response_opts;
+use af_desk_base::mcp_loopback::{
     MCP_PATH, McpResponse, PROTOCOL_VERSIONS, TempMcpConfigFile, accept_connections,
-    handle_mcp_request,
+    cleanup_stale_tmp_mcp_files_with_prefix, handle_mcp_request,
 };
-use crate::routes_wave0::json_response_opts;
 
 pub const LSP_BRIDGE_SERVER_NAME: &str = "afdesk_lsp";
 pub const LSP_BRIDGE_TOKEN_ENV_VAR: &str = "AFDESK_LSP_BRIDGE_TOKEN";
 pub const LSP_BRIDGE_MCP_FILE_PREFIX: &str = "afdesk-lsp-bridge-mcp";
 
 pub fn cleanup_stale_lsp_bridge_mcp_files(data_dir: &Path) -> usize {
-    crate::work_items::cleanup_stale_tmp_mcp_files_with_prefix(data_dir, LSP_BRIDGE_MCP_FILE_PREFIX)
+    cleanup_stale_tmp_mcp_files_with_prefix(data_dir, LSP_BRIDGE_MCP_FILE_PREFIX)
 }
 
 pub const LSP_TOOL_DEFINITION: &str = "lsp_definition";
@@ -111,33 +110,28 @@ struct BoundLspBridgeTurn {
     port: u16,
 }
 
-pub struct SessionLspBridgeInput<'a> {
+pub struct LspBridgeTurnInput<'a> {
     pub manager: &'a Arc<LspManager>,
     pub data_dir: &'a Path,
     pub settings: Option<&'a Value>,
     pub session_id: &'a str,
     pub project_id: Option<&'a str>,
     pub worktree_root: &'a Path,
-    pub provider: SupportedProvider,
-    pub isolation: IsolationScope,
-    pub permission: ResolvedPermission,
+    pub permission_allows_bridge: bool,
+    pub write_mcp_config_file: bool,
 }
 
-pub async fn maybe_prepare_session_lsp_bridge_mcp(
-    input: SessionLspBridgeInput<'_>,
+pub async fn maybe_prepare_lsp_bridge_mcp(
+    input: LspBridgeTurnInput<'_>,
 ) -> Option<ActiveLspBridgeMcp> {
-    if !matches!(input.isolation, IsolationScope::Session) {
+    if !input.permission_allows_bridge {
         return None;
     }
-    if !input.permission.allows_lsp_bridge(input.isolation) {
-        return None;
-    }
-    if lsp_bridge_state_for_turn(
+    if !lsp_bridge_enabled_for_turn(
         Some(input.data_dir),
         input.settings,
         input.manager.is_disabled() || input.manager.is_policy_disabled(),
-    ) != State::Available
-    {
+    ) {
         return None;
     }
     if input.manager.is_disabled()
@@ -160,21 +154,20 @@ pub async fn maybe_prepare_session_lsp_bridge_mcp(
         Uuid::new_v4().simple()
     );
     let url = format!("http://127.0.0.1:{port}{MCP_PATH}");
-    let claude_config_guard = match input.provider {
-        SupportedProvider::Claude => {
-            let tmp_dir = input.data_dir.join("tmp");
-            TempMcpConfigFile::create_with_prefix(
-                &tmp_dir,
-                LSP_BRIDGE_MCP_FILE_PREFIX,
-                LSP_BRIDGE_SERVER_NAME,
-                &url,
-                &token,
-            )
-            .ok()
-        }
-        SupportedProvider::Codex | SupportedProvider::Agy => None,
+    let claude_config_guard = if input.write_mcp_config_file {
+        let tmp_dir = input.data_dir.join("tmp");
+        TempMcpConfigFile::create_with_prefix(
+            &tmp_dir,
+            LSP_BRIDGE_MCP_FILE_PREFIX,
+            LSP_BRIDGE_SERVER_NAME,
+            &url,
+            &token,
+        )
+        .ok()
+    } else {
+        None
     };
-    if matches!(input.provider, SupportedProvider::Claude) && claude_config_guard.is_none() {
+    if input.write_mcp_config_file && claude_config_guard.is_none() {
         return None;
     }
     let mcp_config_path = claude_config_guard
@@ -659,9 +652,8 @@ fn bridge_tool_schemas(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lsp_manager::install::StrictOfflineRejectSource;
-    use crate::lsp_manager::{LspManagerConfig, SystemRssSampler};
-    use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+    use crate::install::StrictOfflineRejectSource;
+    use crate::{LspManagerConfig, SystemRssSampler};
     use http_body_util::BodyExt;
     use tokio::sync::watch;
 
@@ -690,21 +682,15 @@ mod tests {
             rx,
             None,
         );
-        let permission = ResolvedPermission::from_parts(
-            ToolProfile::WriteWorker,
-            TurnPermissionPolicy::WorkspaceAutoEdit,
-            false,
-        );
-        let active = maybe_prepare_session_lsp_bridge_mcp(SessionLspBridgeInput {
+        let active = maybe_prepare_lsp_bridge_mcp(LspBridgeTurnInput {
             manager: &manager,
             data_dir: &data_dir,
             settings: None,
             session_id: "sess-o02",
             project_id: None,
             worktree_root: &worktree,
-            provider: SupportedProvider::Codex,
-            isolation: IsolationScope::Session,
-            permission,
+            permission_allows_bridge: true,
+            write_mcp_config_file: false,
         })
         .await
         .expect("bridge attached when enabled");
@@ -761,16 +747,15 @@ mod tests {
         assert_eq!(off_json["error"]["data"]["code"], "lsp_disabled");
         assert_eq!(off_json["error"]["data"]["status"], "disabled_fallback");
 
-        let denied_attach = maybe_prepare_session_lsp_bridge_mcp(SessionLspBridgeInput {
+        let denied_attach = maybe_prepare_lsp_bridge_mcp(LspBridgeTurnInput {
             manager: &manager,
             data_dir: &data_dir,
             settings: None,
             session_id: "sess-o02-2",
             project_id: None,
             worktree_root: &worktree,
-            provider: SupportedProvider::Codex,
-            isolation: IsolationScope::Session,
-            permission,
+            permission_allows_bridge: true,
+            write_mcp_config_file: false,
         })
         .await;
         assert!(denied_attach.is_none());

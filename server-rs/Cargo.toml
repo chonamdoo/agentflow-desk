@@ -15,10 +15,12 @@ members = [
     "crates/af-tamper-verdict",
     "crates/af-skills-mcp",
     "crates/af-skills-sync",
+    "crates/af-desk-base",
     "crates/af-desk-db",
     "crates/af-desk-server",
     "crates/af-desk-tools",
     "crates/af-journey-runner",
+    "crates/af-lsp-manager",
     "crates/af-qa-node",
 ]
 exclude = ["crates/af-test-support-guard"]
@@ -49,6 +51,14 @@ strip = "symbols"
 panic = "unwind"
 
 [profile.release.package.af-desk-server]
+opt-level = "z"
+strip = "symbols"
+
+[profile.release.package.af-desk-base]
+opt-level = "z"
+strip = "symbols"
+
+[profile.release.package.af-lsp-manager]
 opt-level = "z"
 strip = "symbols"
 

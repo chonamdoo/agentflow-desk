@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub use af_desk_base::child_env::scrub_child_command_env;
 pub use af_vault::keystore::{
     EnvLookup, InMemoryKeyStore, KeySource, KeyStoreBackendKind, KeyStoreError,
     KeystoreProbeStatus, MapEnvLookup, MasterKeyStore, ProcessEnvLookup, UnavailableKeyStore,
@@ -111,11 +112,6 @@ impl ServerVault {
     pub fn probe_os_keystore(&self) -> KeystoreProbeStatus {
         self.inner.probe_os_keystore()
     }
-}
-
-/// Strips `AFDESK_VAULT_KEY` from a `tokio::process::Command` child environment.
-pub fn scrub_child_command_env(cmd: &mut tokio::process::Command) {
-    cmd.env_remove(AFDESK_VAULT_KEY_ENV);
 }
 
 /// Strips `AFDESK_VAULT_KEY` from a `std::process::Command` child environment.

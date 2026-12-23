@@ -22,7 +22,7 @@ use url::{Host, Url};
 use uuid::Uuid;
 
 use super::LspError;
-use crate::vault::scrub_child_command_env;
+use af_desk_base::child_env::scrub_child_command_env;
 
 const INTENT_TTL_MS: u64 = 15 * 60 * 1000;
 const MAX_PENDING_INTENTS: usize = 64;
@@ -464,7 +464,7 @@ fn probe_binary_compatibility(
     let Ok(mut child) = cmd.spawn() else {
         return Err("binary_probe_spawn_failed".to_string());
     };
-    let mut pgid_guard = crate::providers::drivers::ProcessGroupGuard::new(
+    let mut pgid_guard = af_desk_base::process_group::ProcessGroupGuard::new(
         Some(child.id()),
         Duration::from_millis(200),
     );
@@ -1391,7 +1391,7 @@ impl RuntimePolicyArtifactSource {
         let runtime_disabled = self
             .disabled_override
             .unwrap_or_else(super::is_lsp_disabled);
-        crate::capability::misc::lsp_direct_download_status(
+        crate::settings::lsp_direct_download_status(
             Some(&self.data_dir),
             None,
             runtime_disabled,
@@ -1561,7 +1561,7 @@ impl InstallArtifactSource for VerifiedHttpsArtifactSource {
 
 async fn reap_download_child(child: &mut tokio::process::Child, pid: Option<u32>) {
     let pgid = pid.filter(|&p| p > 1);
-    crate::providers::drivers::reap_child_process_group(pgid, Duration::from_millis(500)).await;
+    af_desk_base::process_group::reap_child_process_group(pgid, Duration::from_millis(500)).await;
     let _ = child.kill().await;
     let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
 }

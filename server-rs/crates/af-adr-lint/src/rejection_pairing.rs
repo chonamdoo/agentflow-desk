@@ -4,9 +4,11 @@ use std::path::Path;
 use crate::Violation;
 use crate::diff::{DiffSource, FileDiff, FileStatus, load_source_tree_rs_files};
 use crate::lexer::{ByteRange, Language, LexedFile, lex_source};
-use crate::text::{first_added_in_span, is_word_end, is_word_start};
+use crate::text::{
+    DESK_SERVER_SRC_PREFIXES, desk_server_src_relative, first_added_in_span, is_word_end,
+    is_word_start,
+};
 
-const DESK_SERVER_SRC_PREFIX: &str = "server-rs/crates/af-desk-server/src/";
 const DESK_SERVER_TESTS_PREFIX: &str = "server-rs/crates/af-desk-server/tests/";
 
 const FOUR_XX_VARIANTS: [&str; 29] = [
@@ -124,14 +126,16 @@ fn normalize_path(path: &str) -> String {
 }
 
 fn is_desk_server_src(path: &str) -> bool {
-    path.starts_with(DESK_SERVER_SRC_PREFIX) && path.ends_with(".rs")
+    desk_server_src_relative(path).is_some() && path.ends_with(".rs")
 }
 
 fn is_desk_server_src_test_file(path: &str) -> bool {
     is_desk_server_src(path)
-        && (path.ends_with("/tests.rs")
-            || path[DESK_SERVER_SRC_PREFIX.len()..].contains("/tests/")
-            || path[DESK_SERVER_SRC_PREFIX.len()..].starts_with("tests/"))
+        && desk_server_src_relative(path).is_some_and(|relative| {
+            path.ends_with("/tests.rs")
+                || relative.contains("/tests/")
+                || relative.starts_with("tests/")
+        })
 }
 
 fn is_desk_server_prod_src(path: &str) -> bool {
@@ -379,12 +383,14 @@ fn collect_tested_codes(
             "server-rs/crates/af-desk-server/tests",
             false,
         ));
-        sources.extend(load_source_tree_rs_files(
-            root,
-            source,
-            "server-rs/crates/af-desk-server/src",
-            true,
-        ));
+        for prefix in DESK_SERVER_SRC_PREFIXES {
+            sources.extend(load_source_tree_rs_files(
+                root,
+                source,
+                prefix.trim_end_matches('/'),
+                true,
+            ));
+        }
     }
 
     if let Some(extra) = extra_files {

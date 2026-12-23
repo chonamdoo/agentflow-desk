@@ -1,0 +1,34 @@
+[package]
+name = "af-lsp-manager"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+af-desk-base = { path = "../af-desk-base" }
+af-desk-db = { path = "../af-desk-db" }
+af-protocol = { path = "../af-protocol" }
+af-redact = { path = "../af-redact" }
+bytes = "1"
+futures-util = { version = "0.3", features = ["sink", "std"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "v5"] }
+
+[dev-dependencies]
+af-desk-db = { path = "../af-desk-db", features = ["test-support"] }
+tokio = { version = "1", features = ["test-util"] }

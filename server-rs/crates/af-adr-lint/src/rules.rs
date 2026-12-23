@@ -15,7 +15,9 @@ use crate::spacing_values::{
     check_android_direct_spacing_values, check_ios_direct_spacing_values,
     check_web_css_direct_spacing_values, check_web_direct_spacing_values,
 };
-use crate::text::{first_added_in_span, is_word_end, is_word_start, split_top_level};
+use crate::text::{
+    desk_server_src_relative, first_added_in_span, is_word_end, is_word_start, split_top_level,
+};
 
 mod doc_refs;
 mod g1_pending;
@@ -1731,7 +1733,7 @@ fn check_no_full_auto_or_allow_always(
     added_lines: &BTreeSet<usize>,
     violations: &mut Vec<Violation>,
 ) {
-    if !path.starts_with("server-rs/crates/af-desk-server/src/") || is_test_path(path) {
+    if desk_server_src_relative(path).is_none() || is_test_path(path) {
         return;
     }
 
@@ -2180,7 +2182,7 @@ fn check_provider_registry(
     added_lines: &BTreeSet<usize>,
     violations: &mut Vec<Violation>,
 ) {
-    if !path.starts_with("server-rs/crates/af-desk-server/src/")
+    if desk_server_src_relative(path).is_none()
         || path.starts_with("server-rs/crates/af-desk-server/src/providers/")
         || path == "server-rs/crates/af-desk-server/src/model_discovery.rs"
         || is_test_path(path)

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod bridge;
 pub mod evidence;
 pub mod impact;
@@ -7,7 +9,10 @@ pub mod path_guard;
 pub mod process;
 pub mod proposal_card;
 pub mod routes;
+pub mod settings;
 pub mod swarm_advisory;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 #[cfg(test)]
 mod retire_tests;
@@ -21,6 +26,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use af_desk_base::estop::read_estop_fail_closed;
+use af_desk_base::settings_flags::resolve_explicit_bool_setting;
 use af_desk_db::DeskDb;
 use af_protocol::lsp_document::LspDocumentIdentity;
 use http::StatusCode;
@@ -29,7 +36,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, OnceCell, RwLock, watch};
 use tokio::task::JoinHandle;
 
-use crate::worktree_identity::{DirectoryId, PathBinding, WorktreeIdentity, WorktreeProbe};
+use af_desk_base::worktree_identity::{DirectoryId, PathBinding, WorktreeIdentity, WorktreeProbe};
 use evidence::{AdvertisedLspCapabilities, LSP_EVIDENCE_SOURCE, LspCapabilityOp};
 use impact::{PreEditImpact, PreEditImpactInput, summarize_pre_edit_impact};
 use install::{
@@ -49,7 +56,7 @@ use process::{
 
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
 pub const LSP_OFF_ENV: &str = "AFDESK_LSP_OFF";
-pub const UNSHIP_TRIGGER: &str = "Remove server-rs/crates/af-desk-server/src/lsp_manager/ and its wiring in lib.rs, auth.rs, server.rs, and af-desk-db/src/lsp_install_intents.rs once all three providers expose host-bounded read-only LSP inside Class A isolation or 3-6 month / 200-turn measurements show negligible utility. Behavior after removal must equal AFDESK_B_OFF=1 or AFDESK_LSP_OFF=1.";
+pub const UNSHIP_TRIGGER: &str = "Remove server-rs/crates/af-lsp-manager/ and its wiring in af-desk-server (lsp_manager.rs, auth.rs, server.rs) and af-desk-db/src/lsp_install_intents.rs once all three providers expose host-bounded read-only LSP inside Class A isolation or 3-6 month / 200-turn measurements show negligible utility. Behavior after removal must equal AFDESK_B_OFF=1 or AFDESK_LSP_OFF=1.";
 
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_REAPER_INTERVAL: Duration = Duration::from_secs(15);
@@ -708,10 +715,7 @@ impl LspManager {
     pub fn is_disabled(&self) -> bool {
         match self.config.disabled_override {
             Some(forced) => forced,
-            None => {
-                is_lsp_disabled()
-                    || !crate::capability::misc::lsp_opt_in_enabled(Some(&self.data_dir), None)
-            }
+            None => is_lsp_disabled() || !settings::lsp_opt_in_enabled(Some(&self.data_dir), None),
         }
     }
 
@@ -719,11 +723,8 @@ impl LspManager {
         if self.is_disabled() || self.is_policy_disabled() {
             return true;
         }
-        crate::capability::misc::resolve_explicit_bool_setting(
-            Some(&self.data_dir),
-            None,
-            "/lsp/bridgeEnabled",
-        ) == Some(false)
+        resolve_explicit_bool_setting(Some(&self.data_dir), None, "/lsp/bridgeEnabled")
+            == Some(false)
     }
 
     pub fn is_direct_download_enabled(&self) -> bool {
@@ -731,7 +732,7 @@ impl LspManager {
             .config
             .disabled_override
             .unwrap_or_else(is_lsp_disabled);
-        crate::capability::misc::lsp_direct_download_status(
+        settings::lsp_direct_download_status(
             Some(&self.data_dir),
             None,
             runtime_disabled,
@@ -765,9 +766,7 @@ impl LspManager {
     }
 
     pub fn check_estop_active(&self) -> bool {
-        self.db
-            .as_deref()
-            .is_some_and(crate::policy_shadow::read_estop_fail_closed)
+        self.db.as_deref().is_some_and(read_estop_fail_closed)
     }
 
     pub async fn status(&self) -> LspManagerStatus {
@@ -855,8 +854,8 @@ impl LspManager {
         let policy_disabled = self.is_policy_disabled();
         let estop_active = self.check_estop_active();
         let manager_enabled = !disabled && !policy_disabled && !estop_active;
-        let class_b_off = crate::capability::misc::is_lsp_class_b_off();
-        let lsp_off = crate::capability::misc::is_lsp_off_flag();
+        let class_b_off = settings::is_lsp_class_b_off();
+        let lsp_off = settings::is_lsp_off_flag();
         let direct_download_enabled = manager_enabled && self.is_direct_download_enabled();
         let servers = if !manager_enabled {
             LspLanguage::all()

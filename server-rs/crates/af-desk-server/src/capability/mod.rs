@@ -3,7 +3,6 @@ mod channels;
 mod github;
 pub(crate) mod misc;
 pub use misc::UNSHIP_TRIGGER as LSP_CAPABILITY_UNSHIP_TRIGGER;
-pub(crate) use misc::lsp_bridge_state_for_turn;
 mod mobile;
 mod sessions;
 mod studio;

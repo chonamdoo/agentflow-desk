@@ -17,17 +17,17 @@
 
 | 항목 | 확인한 사실 | 근거 |
 |---|---|---|
-| `lsp.manager` / `lsp.bridge` (`O-01`, `O-02`) | `AFDESK_LSP_ENABLED=1` 또는 `settings.lsp.enabled == true`로 옵트인하며, `AFDESK_B_OFF=1`·`AFDESK_LSP_OFF=1`이면 꺼진다. 현재 `lsp_opt_in_enabled`는 `AFDESK_LSP_ENABLED=1`이면 저장된 `false`를 읽기 전에 `true`를 반환한다 | `server-rs/crates/af-desk-server/src/capability/misc.rs:42-108`, `server-rs/crates/af-desk-server/src/capability/misc.rs:69-76`, `server-rs/crates/af-desk-server/src/capability/misc.rs:301-319` |
-| `AFDESK_LSP_DIRECT_DOWNLOAD` (`O-08`) | 값이 `1`이 아니면 `StrictOfflineRejectSource`로 외부 다운로드를 거절한다 | `server-rs/crates/af-desk-server/src/lsp_manager/install.rs:32`, `server-rs/crates/af-desk-server/src/lsp_manager/install.rs:1237`, `server-rs/crates/af-desk-server/src/lsp_manager/install.rs:1262-1269` |
+| `lsp.manager` / `lsp.bridge` (`O-01`, `O-02`) | `AFDESK_LSP_ENABLED=1` 또는 `settings.lsp.enabled == true`로 옵트인하며, `AFDESK_B_OFF=1`·`AFDESK_LSP_OFF=1`이면 꺼진다. 현재 `lsp_opt_in_enabled`는 `AFDESK_LSP_ENABLED=1`이면 저장된 `false`를 읽기 전에 `true`를 반환한다 | `server-rs/crates/af-lsp-manager/src/settings.rs:9-48`, `server-rs/crates/af-lsp-manager/src/settings.rs:25-27`, `server-rs/crates/af-desk-server/src/capability/misc.rs:168-186` |
+| `AFDESK_LSP_DIRECT_DOWNLOAD` (`O-08`) | 값이 `1`이 아니면 `StrictOfflineRejectSource`로 외부 다운로드를 거절한다 | `server-rs/crates/af-lsp-manager/src/install.rs:32`, `server-rs/crates/af-lsp-manager/src/install.rs:1237`, `server-rs/crates/af-lsp-manager/src/install.rs:1262-1269` |
 | `sessions.conversation_quote` (`O-03`) | `settings.sessions.conversationQuote == true`가 아니면 `disabled`다 | `server-rs/crates/af-desk-server/src/capability/sessions.rs:3-31`, `server-rs/crates/af-desk-server/src/capability/sessions.rs:98` |
 | `sessions.approved_recall` (`O-04`) | `settings.sessions.approvedRecall == true`가 아니면 `disabled`다. 현재 코드는 `§28`·`§34` 선행 조건을 별도로 강제하지 않는다 | `server-rs/crates/af-desk-server/src/capability/sessions.rs:34-55`, `server-rs/crates/af-desk-server/src/capability/sessions.rs:106` |
 | `bots.memory_restore_review` (`O-05`) | `settings.bots.memoryRestoreReview == true`가 아니면 `disabled`다 | `server-rs/crates/af-desk-server/src/capability/bots.rs:6-26`, `server-rs/crates/af-desk-server/src/capability/bots.rs:118` |
-| `providers.multi_account_login` (`O-06`) | 현재 `AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE` 환경변수로만 제어한다 | `server-rs/crates/af-desk-server/src/capability/misc.rs:340-344`, `server-rs/crates/af-desk-server/src/capability/misc.rs:359-371` |
-| `providers.agy_read_only` (`O-07`) | 설정·환경변수 옵트인 외에 `/usr/bin/sandbox-exec` 실행 가능 여부를 검사한다. 현재 `agy_pm_sandbox_support_for_opt_in`은 `Some(false)`여도 환경변수 확인으로 내려간다 | `server-rs/crates/af-desk-server/src/capability/misc.rs:32-40`, `server-rs/crates/af-desk-server/src/capability/misc.rs:266-270`, `server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs:13`, `server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs:224-230`, `server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs:281-316` |
+| `providers.multi_account_login` (`O-06`) | 현재 `AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE` 환경변수로만 제어한다 | `server-rs/crates/af-desk-server/src/capability/misc.rs:207-211`, `server-rs/crates/af-desk-server/src/capability/misc.rs:226-238` |
+| `providers.agy_read_only` (`O-07`) | 설정·환경변수 옵트인 외에 `/usr/bin/sandbox-exec` 실행 가능 여부를 검사한다. 현재 `agy_pm_sandbox_support_for_opt_in`은 `Some(false)`여도 환경변수 확인으로 내려간다 | `server-rs/crates/af-desk-server/src/capability/misc.rs:38-46`, `server-rs/crates/af-desk-server/src/capability/misc.rs:133-137`, `server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs:13`, `server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs:224-230`, `server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs:281-316` |
 | `AFDESK_CLAUDE_LIVE_PREFLIGHT` (`O-09`) | 일반 비테스트 실행에서는 이미 `true`를 반환하며(`AFDESK_TEST != "1"` 및 격리 bin dir 미설정), 환경변수 `1`은 저장된 기록이 없고 테스트/격리 환경이라 원래 건너뛸 때만 사전 검사를 강제한다. 카나리 검증 캐시 TTL은 `60초`다 | `server-rs/crates/af-desk-server/src/providers/claude_auth.rs:29-30`, `server-rs/crates/af-desk-server/src/providers/claude_auth.rs:1019`, `server-rs/crates/af-desk-server/src/providers/claude_auth.rs:2058-2073` |
-| LSP 플랫폼 제약 (`R-06`) | 비-macOS `sourcekit-lsp` 설치 미리보기는 `501 unsupported_platform`으로 거절한다. 반면 한 프로브 경로는 `override_binary` 검사를 플랫폼 검사보다 먼저 수행한다 | `server-rs/crates/af-desk-server/src/lsp_manager/install.rs:698-726`, `server-rs/crates/af-desk-server/src/lsp_manager/install.rs:1939-1945` |
+| LSP 플랫폼 제약 (`R-06`) | 비-macOS `sourcekit-lsp` 설치 미리보기는 `501 unsupported_platform`으로 거절한다. 반면 한 프로브 경로는 `override_binary` 검사를 플랫폼 검사보다 먼저 수행한다 | `server-rs/crates/af-lsp-manager/src/install.rs:698-726`, `server-rs/crates/af-lsp-manager/src/install.rs:1939-1945` |
 | 기기 조회 제약 (`R-07`) | `QueryKind`는 `calendar_busy`·`contact_selected` 두 값이며 미지원 기기는 `501 unsupported_device`로 거절한다. `§28`은 `/api/personal-connections/device/*`를 `personal_assist.device_query` 아래에 둔다 | `server-rs/crates/af-desk-server/src/personal_connections/device.rs:50-63`, `server-rs/crates/af-desk-server/src/personal_connections/device.rs:349`, `server-rs/crates/af-desk-server/src/personal_connections/device.rs:1080-1088` |
-| `PATCH /api/settings` 현행 권한 범위 | 현재 소유자 검사는 `providers` 일부 키(`agyReadOnlySandbox`, `allowlist`, `defaultModels`, `blackboxModels`, `httpEndpointHosts`, `cliAutoUpdate`), `mobile`, `autonomy`, `projects.*.autonomy`만 막는다. `lsp.*`·`sessions.*`·`bots.*`는 아직 소유자 검사 밖이고 `mobile:standard`는 auth 계층에서 `/api/settings`가 열려 있다 | `server-rs/crates/af-desk-server/src/routes_batch2/projects_settings.rs:463-496`, `server-rs/crates/af-desk-server/src/auth.rs:1129-1150` |
+| `PATCH /api/settings` 현행 권한 범위 | 현재 소유자 검사는 `providers` 일부 키(`agyReadOnlySandbox`, `allowlist`, `defaultModels`, `blackboxModels`, `httpEndpointHosts`, `cliAutoUpdate`), `mobile`, `autonomy`, `projects.*.autonomy`만 막는다. `lsp.*`·`sessions.*`·`bots.*`는 아직 소유자 검사 밖이고 `mobile:standard`는 auth 계층에서 `/api/settings`가 열려 있다 | `server-rs/crates/af-desk-server/src/routes_batch2/projects_settings.rs:463-496`, `server-rs/crates/af-desk-server/src/auth.rs:1053-1074` |
 | 기능 표지 스냅샷 제약 | `t1_snapshot_capabilities_list_every_capability_id`는 `available` 항목의 필드 수가 정확히 1개(`state`)인지 검증한다 | `server-rs/crates/af-desk-server/tests/capability_contract.rs:604-620` |
 
 ## 2. 결정: 기능별 롤아웃 정책
@@ -78,7 +78,7 @@
 
 **의도된 우선순위 역전(정렬 대상 2곳):** 후속 구현은 현재 긍정 환경변수가 저장된 `false`를 이기는 두 경로를 모두 3순위가 4순위를 덮도록 수정한다.
 
-- `lsp_opt_in_enabled`(`server-rs/crates/af-desk-server/src/capability/misc.rs:69-76`): 현재 `AFDESK_LSP_ENABLED=1`이면 설정 파일을 읽기 전에 `true`를 돌려준다. 수정 후에는 `lsp.enabled: false`가 저장돼 있으면 실효값이 `false`다.
+- `lsp_opt_in_enabled`(`server-rs/crates/af-lsp-manager/src/settings.rs:25-27`): 현재 `AFDESK_LSP_ENABLED=1`이면 설정 파일을 읽기 전에 `true`를 돌려준다. 수정 후에는 `lsp.enabled: false`가 저장돼 있으면 실효값이 `false`다.
 - `agy_pm_sandbox_support_for_opt_in`(`server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs:309-316`): 현재 `Some(false)`여도 환경변수로 내려간다. 수정 후에는 `providers.agyReadOnlySandbox: false`가 저장돼 있으면 실효값이 `false`다.
 
 ### 2.4 기능 표지 스키마 불변과 탐색 분리
@@ -108,7 +108,7 @@
 |---|---|---|
 | 설정 우선순위 검증, 키별 쓰기 주체 검사, 출시 선행 조건 강제 게이트, `O-09` 필수 신원·과금 검증, `O-07` 샌드박스 미지원 시 fail-closed 거절(Unship 시 원래 `CAPABILITY_UNAVAILABLE_CODE` 거절 복원), `R-06`/`R-07` 직접 호출 `501` fail-closed | A (영구) | 없음 |
 | `O-07` macOS Seatbelt 래퍼와 프로브(`server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs`) | B (삭제 가능) | `docs/adr/0002-deletable-harness-working-bots-and-rust-core.md:47` 및 `server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs:15` 조건(업스트림 `agy` CLI가 OS Seatbelt 래퍼 없이 파일시스템·네트워크 격리를 강제하는 네이티브 read-only 권한 잠금을 제공) 충족 시 단일 diff로 삭제 |
-| `O-01`·`O-02` LSP 수퍼바이저 및 `afdesk_lsp` 브리지 | B (삭제 가능) | `server-rs/crates/af-desk-server/src/lsp_manager/mod.rs:50-52`와 `ADR-0023` §2.5 조건(3프로바이더의 Class A 격리 내 네이티브 읽기 전용 LSP 지원 또는 3~6개월 또는 200턴 이상 실측 효용 미미) 충족 시 단일 diff로 삭제 |
+| `O-01`·`O-02` LSP 수퍼바이저 및 `afdesk_lsp` 브리지 | B (삭제 가능) | `server-rs/crates/af-lsp-manager/src/lib.rs:57-59`와 `ADR-0023` §2.5 조건(3프로바이더의 Class A 격리 내 네이티브 읽기 전용 LSP 지원 또는 3~6개월 또는 200턴 이상 실측 효용 미미) 충족 시 단일 diff로 삭제 |
 | `AFDESK_B_OFF`·`AFDESK_LSP_OFF` 끄기 분기 및 레거시 환경변수 폴백 | B (삭제 가능) | 소유자 설정 마이그레이션과 해당 기능의 Class B 해제가 끝나면 폴백 분기만 제거한다. 제거 뒤에도 기본 꺼짐과 필수 A 보안 검사는 유지한다 |
 
 ## 4. 대안 비교

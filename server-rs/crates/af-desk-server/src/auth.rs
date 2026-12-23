@@ -5,18 +5,24 @@ use std::time::Instant;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use http::header::{
-    ACCEPT, ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_ORIGIN, AUTHORIZATION,
-    CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, REFERRER_POLICY, SET_COOKIE,
+    ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE,
     UPGRADE,
 };
 use http::request::Parts;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
-use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 
 use crate::routes_wave0::json_error_opts;
+
+use af_desk_base::http_response::is_wildcard_origin_value;
+pub use af_desk_base::http_response::{
+    enforce_cors_credentials_guard, has_wildcard_cors_with_credentials, is_valid_csp_host,
+    strip_invalid_cors_wildcard_credentials, ui_content_security_policy, with_csp_header,
+};
+pub use af_desk_base::ingress::IngressMode;
+pub use af_desk_base::tokens::tokens_equal;
 
 const FORBIDDEN_LOCAL_PROXY_HEADERS: &[&str] = &[
     "tailscale-user-login",
@@ -206,76 +212,6 @@ pub fn is_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
-pub fn is_valid_csp_host(host: &str) -> bool {
-    !host.is_empty()
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'[' | b']' | b':'))
-}
-
-pub fn ui_content_security_policy(host: Option<&str>) -> String {
-    let sockets = match host {
-        Some(h) if is_valid_csp_host(h) => format!(" ws://{h} wss://{h}"),
-        _ => String::new(),
-    };
-    format!(
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self'{sockets}; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
-    )
-}
-
-fn is_wildcard_origin_value(raw: &str) -> bool {
-    raw.split(',').any(|part| part.trim() == "*")
-}
-
-pub fn has_wildcard_cors_with_credentials(headers: &HeaderMap) -> bool {
-    let has_wildcard_origin = headers
-        .get_all(ACCESS_CONTROL_ALLOW_ORIGIN)
-        .iter()
-        .any(|val| val.to_str().ok().is_some_and(is_wildcard_origin_value));
-    if !has_wildcard_origin {
-        return false;
-    }
-    headers
-        .get_all(ACCESS_CONTROL_ALLOW_CREDENTIALS)
-        .iter()
-        .any(|val| {
-            val.to_str()
-                .ok()
-                .is_some_and(|s| s.trim().eq_ignore_ascii_case("true"))
-        })
-}
-
-pub fn strip_invalid_cors_wildcard_credentials(headers: &mut HeaderMap) -> bool {
-    if !has_wildcard_cors_with_credentials(headers) {
-        return false;
-    }
-    headers.remove(ACCESS_CONTROL_ALLOW_CREDENTIALS);
-    headers.remove(ACCESS_CONTROL_ALLOW_ORIGIN);
-    true
-}
-
-pub fn enforce_cors_credentials_guard<B>(mut response: Response<B>) -> Response<B> {
-    strip_invalid_cors_wildcard_credentials(response.headers_mut());
-    response
-}
-
-pub fn with_csp_header<B>(mut response: Response<B>, raw_host: Option<&str>) -> Response<B> {
-    strip_invalid_cors_wildcard_credentials(response.headers_mut());
-    let csp_name = HeaderName::from_static("content-security-policy");
-    if !response.headers().contains_key(&csp_name) {
-        let csp = ui_content_security_policy(raw_host);
-        if let Ok(val) = HeaderValue::from_str(&csp) {
-            response.headers_mut().insert(csp_name, val);
-        }
-    }
-    if !response.headers().contains_key(REFERRER_POLICY) {
-        response
-            .headers_mut()
-            .insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    }
-    response
-}
-
 pub fn has_non_empty_upgrade_bytes(val: &[u8]) -> bool {
     val.iter().any(|b| !b.is_ascii_whitespace())
 }
@@ -333,18 +269,6 @@ pub fn joined_host_header(headers: &HeaderMap) -> Option<String> {
 pub type WsTicketVerifier<'a> = &'a dyn Fn(&str) -> bool;
 pub type CdsBearerVerifier<'a> = &'a dyn Fn(&str, &str) -> Option<String>;
 pub type AttachCookieVerifier<'a> = &'a dyn Fn(&str) -> Option<VerifiedAttachSession>;
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum IngressMode {
-    #[default]
-    Local,
-    SshAttach {
-        attach_port: u16,
-    },
-    TailscaleServe {
-        host: String,
-    },
-}
 
 #[derive(Default, Clone, Copy)]
 pub struct AuthVerifiers<'a> {
@@ -1687,15 +1611,6 @@ pub(crate) fn hex_val(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
-}
-
-pub fn tokens_equal(candidate: &str, expected: &str) -> bool {
-    let a = candidate.as_bytes();
-    let b = expected.as_bytes();
-    if a.is_empty() || a.len() != b.len() {
-        return false;
-    }
-    bool::from(a.ct_eq(b))
 }
 
 pub fn forbidden_network_response() -> Response<Full<Bytes>> {

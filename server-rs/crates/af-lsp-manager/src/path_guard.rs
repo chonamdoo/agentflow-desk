@@ -4,7 +4,7 @@ use http::StatusCode;
 use url::Url;
 
 use super::LspError;
-use crate::swarm_scope_core::PROTECTED_ROOT_DIRS;
+use af_desk_base::swarm_scope_core::PROTECTED_ROOT_DIRS;
 
 const EXTRA_PROTECTED_SEGMENTS: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube", ".npmrc", ".netrc"];
 
@@ -284,7 +284,7 @@ pub(crate) fn has_protected_pattern_segment(pattern: &str) -> bool {
                 .chain(EXTRA_PROTECTED_SEGMENTS.iter())
                 .chain([".env", ".env.local"].iter())
             {
-                if crate::swarm_scope_core::glob_matches(&lower, target) {
+                if af_desk_base::swarm_scope_core::glob_matches(&lower, target) {
                     return true;
                 }
             }

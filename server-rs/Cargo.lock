@@ -65,6 +65,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "af-desk-base"
+version = "0.1.0"
+dependencies = [
+ "af-desk-db",
+ "af-protocol",
+ "af-vault",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "serde",
+ "serde_json",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "af-desk-db"
 version = "0.1.0"
 dependencies = [
@@ -88,9 +109,11 @@ version = "0.1.0"
 dependencies = [
  "af-adr-lint",
  "af-arch-lint",
+ "af-desk-base",
  "af-desk-db",
  "af-factory-core",
  "af-journey-runner",
+ "af-lsp-manager",
  "af-policy",
  "af-protocol",
  "af-redact",
@@ -187,6 +210,29 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "url",
+]
+
+[[package]]
+name = "af-lsp-manager"
+version = "0.1.0"
+dependencies = [
+ "af-desk-base",
+ "af-desk-db",
+ "af-protocol",
+ "af-redact",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]

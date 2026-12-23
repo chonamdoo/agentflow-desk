@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
 
+pub use af_desk_base::process_group::interpret_kill_probe;
+
 const DESK_SERVER_LOCK_FILENAME: &str = "desk.server.lock";
 const LEGACY_TS_HOME_MARKERS: &[&str] = &[
     "server.json",
@@ -493,13 +495,6 @@ fn parse_lock_pid(raw: &str) -> Option<u32> {
         return None;
     }
     Some(pid)
-}
-
-pub fn interpret_kill_probe(success: bool, stderr: &str) -> bool {
-    if success {
-        return true;
-    }
-    !stderr.to_ascii_lowercase().contains("no such process")
 }
 
 #[cfg(unix)]

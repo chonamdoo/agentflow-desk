@@ -1,5 +1,17 @@
 use std::collections::BTreeSet;
 
+pub(crate) const DESK_SERVER_SRC_PREFIXES: [&str; 3] = [
+    "server-rs/crates/af-desk-server/src/",
+    "server-rs/crates/af-lsp-manager/src/",
+    "server-rs/crates/af-desk-base/src/",
+];
+
+pub(crate) fn desk_server_src_relative(path: &str) -> Option<&str> {
+    DESK_SERVER_SRC_PREFIXES
+        .iter()
+        .find_map(|prefix| path.strip_prefix(prefix))
+}
+
 pub fn is_word_start(bytes: &[u8], pos: usize) -> bool {
     pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_')
 }

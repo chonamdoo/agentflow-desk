@@ -16,24 +16,27 @@ use af_desk_db::{DbError, DeskDb, ProjectRecord};
 use af_skill_bundle::qa_summary::QaRequestSummary;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use http::header::{ALLOW, AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
-use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use hyper::body::{Body as _, Incoming};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use http::header::CONTENT_TYPE;
+use http::{Request, Response, StatusCode};
+use http_body_util::Full;
+use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, oneshot};
-use tokio::task::{JoinHandle, JoinSet};
-use uuid::Uuid;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
-use crate::auth::tokens_equal;
 use crate::orchestration::pm_mcp::SharedReadBudget;
 use crate::providers::{ReadOnlyMcpAttachment, SupportedProvider, TurnExecutionEvidenceSink};
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::af_cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
 use crate::routes_batch4::mcp_endpoint::redact_mcp_output;
+
+pub use af_desk_base::mcp_loopback::TempMcpConfigFile;
+pub(crate) use af_desk_base::mcp_loopback::{
+    MCP_PATH, McpResponse, PROTOCOL_VERSIONS, accept_connections, handle_mcp_request,
+    status_response,
+};
 
 /// Canonical MCP server name for the per-turn read-only project brief server.
 pub const READONLY_BRIEF_SERVER_NAME: &str = "afdesk_ro";
@@ -86,16 +89,8 @@ pub const DEFAULT_BRIEF_STALE_AFTER_SECS: i64 = 24 * 60 * 60;
 /// Default B-class per-turn call cap for `afdesk_ro`.
 pub const MAX_READONLY_CALLS_PER_TURN: usize = 6;
 
-pub(crate) const MCP_PATH: &str = "/mcp";
-const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
-pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
-pub(crate) const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const MAX_INCOMPLETE_ITEMS_LIMIT: usize = 20;
 const MAX_PROJECT_ID_LEN: usize = 128;
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(10);
-pub(crate) const PROTOCOL_VERSIONS: [&str; 2] = ["2025-06-18", "2025-11-25"];
 pub(crate) const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 const JSONRPC_PARSE_ERROR: i64 = -32700;
 const JSONRPC_INVALID_REQUEST: i64 = -32600;
@@ -671,78 +666,6 @@ impl ProjectBriefBackend for RoleProjectBriefBackend {
     }
 }
 
-/// RAII handle for a Desk-generated `0600` Claude `--mcp-config` file that deletes itself on drop.
-#[derive(Debug)]
-pub struct TempMcpConfigFile {
-    path: PathBuf,
-}
-
-impl TempMcpConfigFile {
-    /// Creates a `0600` temporary MCP config JSON file pointing to `server_name`, `url`, and `token`.
-    pub fn create(dir: &Path, server_name: &str, url: &str, token: &str) -> std::io::Result<Self> {
-        Self::create_with_prefix(dir, "afdesk-ro-mcp", server_name, url, token)
-    }
-
-    /// Creates a `0600` temporary MCP config JSON file with a custom filename prefix.
-    pub fn create_with_prefix(
-        dir: &Path,
-        file_prefix: &str,
-        server_name: &str,
-        url: &str,
-        token: &str,
-    ) -> std::io::Result<Self> {
-        let payload = json!({
-            "mcpServers": {
-                server_name: {
-                    "type": "http",
-                    "url": url,
-                    "headers": {
-                        "Authorization": format!("Bearer {token}"),
-                    },
-                },
-            },
-        });
-        Self::create_json_with_prefix(dir, file_prefix, &payload)
-    }
-
-    /// Creates a `0600` temporary MCP config JSON file from an arbitrary JSON payload.
-    pub fn create_json_with_prefix(
-        dir: &Path,
-        file_prefix: &str,
-        payload: &Value,
-    ) -> std::io::Result<Self> {
-        std::fs::create_dir_all(dir)?;
-        let file_name = format!("{file_prefix}-{}.json", Uuid::new_v4());
-        let path = dir.join(file_name);
-        let bytes = serde_json::to_vec(payload)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&path)?;
-        use std::io::Write as _;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        Ok(Self { path })
-    }
-
-    /// Returns the filesystem path of the temporary MCP config file.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempMcpConfigFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
 /// Turn-scoped call budget and audit collector shared across all passes of a single turn.
 #[derive(Clone, Debug)]
 pub struct TurnReadOnlyCallBudget {
@@ -1258,43 +1181,6 @@ pub(crate) fn random_bearer_token() -> std::io::Result<String> {
     Ok(token)
 }
 
-pub(crate) async fn accept_connections<S, H, Fut>(listener: TcpListener, shared: Arc<S>, handler: H)
-where
-    S: Send + Sync + 'static,
-    H: Fn(Request<Incoming>, Arc<S>) -> Fut + Copy + Send + Sync + 'static,
-    Fut: Future<Output = Result<McpResponse, Infallible>> + Send + 'static,
-{
-    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
-    let mut connections = JoinSet::new();
-    loop {
-        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
-            return;
-        };
-        let stream = loop {
-            tokio::select! {
-                accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => break stream,
-                    Err(_) => tokio::time::sleep(ACCEPT_RETRY_DELAY).await,
-                },
-                Some(_) = connections.join_next(), if !connections.is_empty() => {}
-            }
-        };
-        let shared = Arc::clone(&shared);
-        connections.spawn(async move {
-            let service =
-                hyper::service::service_fn(move |request| handler(request, Arc::clone(&shared)));
-            let _ = hyper::server::conn::http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(HEADER_READ_TIMEOUT)
-                .serve_connection(TokioIo::new(stream), service)
-                .await;
-            drop(permit);
-        });
-    }
-}
-
-pub(crate) type McpResponse = Response<Full<Bytes>>;
-
 async fn handle_request(
     request: Request<Incoming>,
     shared: Arc<ReadOnlyShared>,
@@ -1307,98 +1193,6 @@ async fn handle_request(
         |body: Bytes| async move { state.respond(&body).await },
     )
     .await
-}
-
-pub(crate) async fn handle_mcp_request<R, Fut>(
-    request: Request<Incoming>,
-    port: u16,
-    token: &str,
-    respond: R,
-) -> Result<McpResponse, Infallible>
-where
-    R: FnOnce(Bytes) -> Fut,
-    Fut: Future<Output = McpResponse>,
-{
-    if let Err(status) = admit_request(&request, port, token) {
-        if status != StatusCode::PAYLOAD_TOO_LARGE {
-            discard_body(request.into_body()).await;
-        }
-        let mut rejection = status_response(status);
-        if status == StatusCode::METHOD_NOT_ALLOWED {
-            rejection
-                .headers_mut()
-                .insert(ALLOW, http::HeaderValue::from_static("POST"));
-        }
-        return Ok(rejection);
-    }
-    let limited = Limited::new(request.into_body(), MAX_REQUEST_BODY_BYTES).collect();
-    let body = match tokio::time::timeout(BODY_READ_TIMEOUT, limited).await {
-        Err(_) => return Ok(status_response(StatusCode::REQUEST_TIMEOUT)),
-        Ok(Ok(collected)) => collected.to_bytes(),
-        Ok(Err(err)) if err.downcast_ref::<LengthLimitError>().is_some() => {
-            return Ok(status_response(StatusCode::PAYLOAD_TOO_LARGE));
-        }
-        Ok(Err(_)) => return Ok(status_response(StatusCode::BAD_REQUEST)),
-    };
-    Ok(respond(body).await)
-}
-
-async fn discard_body(body: Incoming) {
-    let mut limited = Limited::new(body, MAX_REQUEST_BODY_BYTES);
-    let drain = async { while let Some(Ok(_)) = limited.frame().await {} };
-    let _ = tokio::time::timeout(BODY_READ_TIMEOUT, drain).await;
-}
-
-pub(crate) fn is_loopback_host(host: &str, port: u16) -> bool {
-    let Some((name, host_port)) = host.rsplit_once(':') else {
-        return false;
-    };
-    host_port.parse::<u16>() == Ok(port)
-        && (name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost"))
-}
-
-fn admit_request(request: &Request<Incoming>, port: u16, token: &str) -> Result<(), StatusCode> {
-    if request.uri().path() != MCP_PATH {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let headers = request.headers();
-    let mut hosts = headers.get_all(HOST).iter();
-    let host = hosts.next().and_then(|value| value.to_str().ok());
-    let single_loopback_host =
-        hosts.next().is_none() && host.is_some_and(|host| is_loopback_host(host, port));
-    if !single_loopback_host || headers.contains_key(ORIGIN) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let bearer = headers
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    if !bearer.is_some_and(|candidate| tokens_equal(candidate, token)) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    if request.method() != Method::POST {
-        return Err(StatusCode::METHOD_NOT_ALLOWED);
-    }
-    let unsupported_version = headers
-        .get(MCP_PROTOCOL_VERSION_HEADER)
-        .is_some_and(|value| {
-            !value
-                .to_str()
-                .is_ok_and(|version| PROTOCOL_VERSIONS.contains(&version))
-        });
-    if unsupported_version {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    if request.body().size_hint().lower() > MAX_REQUEST_BODY_BYTES as u64 {
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
-    }
-    Ok(())
-}
-
-pub(crate) fn status_response(status: StatusCode) -> McpResponse {
-    let mut response = Response::new(Full::new(Bytes::new()));
-    *response.status_mut() = status;
-    response
 }
 
 pub(crate) fn json_response(status: StatusCode, body: &Value) -> McpResponse {
@@ -2705,6 +2499,7 @@ impl ReadOnlyShared {
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
+    use uuid::Uuid;
 
     use super::*;
 

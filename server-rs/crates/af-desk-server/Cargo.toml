@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 workspace = true
 
 [features]
-test-support = ["af-test-support-guard/enabled-by-af-desk-server"]
+test-support = ["af-test-support-guard/enabled-by-af-desk-server", "af-lsp-manager/test-support"]
 skills-sync = ["dep:af-skills-sync"]
 
 [dependencies]
@@ -18,8 +18,10 @@ af-review-gate = { path = "../af-review-gate" }
 af-policy = { path = "../af-policy" }
 af-adr-lint = { path = "../af-adr-lint" }
 af-arch-lint = { path = "../af-arch-lint" }
+af-desk-base = { path = "../af-desk-base" }
 af-desk-db = { path = "../af-desk-db" }
 af-factory-core = { path = "../af-factory-core" }
+af-lsp-manager = { path = "../af-lsp-manager" }
 af-protocol = { path = "../af-protocol" }
 af-redact = { path = "../af-redact" }
 af-vault = { path = "../af-vault" }

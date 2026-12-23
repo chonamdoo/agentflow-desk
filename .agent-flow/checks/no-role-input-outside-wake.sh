@@ -13,6 +13,11 @@ import sys
 
 root, rule = sys.argv[1], sys.argv[2]
 src_rel = "server-rs/crates/af-desk-server/src"
+scan_rels = (
+    src_rel,
+    "server-rs/crates/af-lsp-manager/src",
+    "server-rs/crates/af-desk-base/src",
+)
 allowed = src_rel + "/orchestration/role_wake.rs"
 role_tokens = (
     "ensure_role_session_with_enabled_provider(",
@@ -183,9 +188,8 @@ def find_all(code, token):
 
 
 violations = []
-base = os.path.join(root, src_rel)
-if os.path.isdir(base):
-    for dirpath, dirnames, filenames in os.walk(base):
+for scan_rel in scan_rels:
+    for dirpath, dirnames, filenames in os.walk(os.path.join(root, scan_rel)):
         dirnames[:] = sorted(d for d in dirnames if d != "tests")
         for name in sorted(filenames):
             if not name.endswith(".rs"):

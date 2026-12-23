@@ -438,7 +438,7 @@ pub async fn handle(
         };
         let payload = af_protocol::feature_discovery::FeatureStatusResponse {
             schema: af_protocol::feature_discovery::FEATURE_STATUS_SCHEMA,
-            lsp_direct_download: crate::capability::misc::lsp_direct_download_status(
+            lsp_direct_download: crate::lsp_manager::settings::lsp_direct_download_status(
                 Some(ctx.data_dir),
                 Some(&settings),
                 lsp_runtime_disabled,

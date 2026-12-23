@@ -13,6 +13,11 @@ import sys
 
 root, rule = sys.argv[1], sys.argv[2]
 src_rel = "server-rs/crates/af-desk-server/src"
+scan_rels = (
+    src_rel,
+    "server-rs/crates/af-lsp-manager/src",
+    "server-rs/crates/af-desk-base/src",
+)
 exempt_files = {
     src_rel + "/providers/drivers.rs",
     src_rel + "/agy_acp.rs",
@@ -334,9 +339,8 @@ def collect_gates(body, fn_start):
 
 
 violations = []
-base = os.path.join(root, src_rel)
-if os.path.isdir(base):
-    for dirpath, dirnames, filenames in os.walk(base):
+for scan_rel in scan_rels:
+    for dirpath, dirnames, filenames in os.walk(os.path.join(root, scan_rel)):
         dirnames[:] = sorted(d for d in dirnames if d != "tests")
         for name in sorted(filenames):
             if not name.endswith(".rs"):

@@ -7,7 +7,7 @@ use crate::diff::{FileDiff, FileStatus};
 use crate::lexer::{Language, LexedFile, lex_source};
 use crate::repo_guards::{RepoGuardRule, walk_dir_skipping};
 use crate::rules::is_test_path;
-use crate::text::{is_word_end, is_word_start};
+use crate::text::{desk_server_src_relative, is_word_end, is_word_start};
 
 pub const NOT_BUILT_ZERO_RULE: &str = "ADR-0027-NOT-BUILT-ZERO";
 pub const G1_PENDING_ZERO_RULE: &str = "ADR-0029-G1-PENDING-ZERO";
@@ -400,7 +400,7 @@ fn first_user_facing_ui_or_route_line(
             && path.ends_with(".rs")
             && !path.ends_with("/tests.rs")
             && !path.contains("/tests/"))
-        || (path.starts_with("server-rs/crates/af-desk-server/src/")
+        || (desk_server_src_relative(path).is_some()
             && !path.starts_with("server-rs/crates/af-desk-server/src/capability/")
             && path.ends_with(".rs")
             && !path.ends_with("/tests.rs")

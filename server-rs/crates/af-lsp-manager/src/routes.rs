@@ -22,10 +22,9 @@ use super::proposal_card::{
 };
 use super::swarm_advisory::{SwarmAdvisoryRequest, evaluate_swarm_advisory};
 use super::{CanonicalWorktreeRoot, LspError, LspManager, LspReadRequest};
-use crate::auth::IngressMode;
-use crate::boot_hold::boot_hold_response;
-use crate::config::HostMode;
-use crate::routes_wave0::{json_error_opts, json_response_opts};
+use af_desk_base::http_response::{boot_hold_response, json_error_opts, json_response_opts};
+use af_desk_base::ingress::IngressMode;
+use af_protocol::host_mode::HostMode;
 
 pub struct LspRouteContext<'a> {
     pub manager: &'a Arc<LspManager>,

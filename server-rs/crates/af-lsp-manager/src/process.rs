@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::LspError;
 use super::path_guard::CanonicalWorktreeRoot;
-use crate::providers::drivers::{is_safe_child_pgid, reap_child_process_group};
+use af_desk_base::process_group::{is_safe_child_pgid, reap_child_process_group};
 
 const EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const REAP_GRACE_TIMEOUT: Duration = Duration::from_millis(500);

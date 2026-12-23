@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::LspError;
 use super::install::{InstallLifecycleState, PendingInstallIntent, is_local_desktop_owner_actor};
-use crate::auth::IngressMode;
+use af_desk_base::ingress::IngressMode;
 
 pub const AF_LSP_INSTALL_PROPOSAL_TEMPLATE_ID: &str = "af.lsp.install_proposal";
 pub const LSP_ACTION_APPROVE: &str = "lsp.install.approve";
@@ -315,7 +315,7 @@ mod tests {
     use af_protocol::a2ui_express::{A2UI_WIRE_VERSION, A2UiRejectionCode};
 
     use super::*;
-    use crate::lsp_manager::install::{InstallSourceSpec, LspLanguage, RequiredPermissions};
+    use crate::install::{InstallSourceSpec, LspLanguage, RequiredPermissions};
 
     const SAMPLE_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 

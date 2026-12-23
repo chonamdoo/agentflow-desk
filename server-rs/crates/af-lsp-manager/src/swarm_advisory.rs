@@ -15,7 +15,7 @@ use super::path_guard::{
     CanonicalWorktreeRoot, has_protected_pattern_segment, has_protected_segment,
 };
 use super::{LspError, LspManager, LspReadRequest};
-use crate::swarm_scope_core::{
+use af_desk_base::swarm_scope_core::{
     DEFAULT_STERILE_GIT_TIMEOUT, ScopeGitError, detect_worktree_dirty_paths_with_timeout,
     find_protected_root_hit, glob_matches, list_tracked_files_at_oid_with_timeout,
     normalize_concrete_path, normalize_scope_pattern, overlaps_on_tracked_tree,
@@ -23,7 +23,7 @@ use crate::swarm_scope_core::{
 };
 
 pub const SWARM_ADVISORY_SCHEMA: &str = "afdesk.lsp.swarm-advisory/1";
-pub const UNSHIP_TRIGGER: &str = "Remove server-rs/crates/af-desk-server/src/lsp_manager/swarm_advisory.rs and its POST /api/lsp/swarm-advisory route once Class A swarm scope engine provides cross-symbol conflict analysis natively or 3-6 month measurements show negligible review-conflict reduction. Behavior after removal must equal AFDESK_B_OFF=1 or AFDESK_LSP_OFF=1.";
+pub const UNSHIP_TRIGGER: &str = "Remove server-rs/crates/af-lsp-manager/src/swarm_advisory.rs and its POST /api/lsp/swarm-advisory route once Class A swarm scope engine provides cross-symbol conflict analysis natively or 3-6 month measurements show negligible review-conflict reduction. Behavior after removal must equal AFDESK_B_OFF=1 or AFDESK_LSP_OFF=1.";
 
 const MAX_ADVISORY_TASKS: usize = 16;
 const MAX_TASK_ID_LEN: usize = 128;
@@ -313,7 +313,7 @@ fn read_base_file_text_with_timeout(
     timeout: Duration,
 ) -> Result<String, &'static str> {
     let spec = format!("{base_oid}:{rel_path}");
-    let mut cmd = crate::git_env::git_std_command();
+    let mut cmd = af_desk_base::git_env::git_std_command();
     super::process::apply_safe_std_child_env(&mut cmd, None);
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")

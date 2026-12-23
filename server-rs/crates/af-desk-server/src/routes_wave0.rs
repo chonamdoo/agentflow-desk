@@ -7,15 +7,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::CONTENT_TYPE;
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
 
-use crate::auth::{enforce_cors_credentials_guard, with_csp_header};
 use crate::config::HostMode;
+
+pub use af_desk_base::http_response::{
+    ErrorBody, ErrorEnvelope, json_error_opts, json_response_opts,
+};
 
 const RESUME_WAIT_BUDGET: Duration = Duration::from_millis(14_500);
 const RESUME_KILL_BUDGET: Duration = Duration::from_millis(500);
@@ -33,23 +35,6 @@ pub struct HealthResponse {
 }
 
 pub use af_protocol::host_mode::{HostResumeResponse, HostStatusResponse};
-
-#[derive(Debug, Serialize)]
-pub struct ErrorBody<'a> {
-    pub code: &'a str,
-    pub message: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub capability: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<&'a str>,
-    #[serde(rename = "botId", skip_serializing_if = "Option::is_none")]
-    pub bot_id: Option<&'a str>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ErrorEnvelope<'a> {
-    pub error: ErrorBody<'a>,
-}
 
 #[derive(Debug, Clone)]
 pub struct ResumeError {
@@ -420,50 +405,6 @@ pub async fn try_handle_wave0(
     }
 
     None
-}
-
-pub fn json_response_opts<T: Serialize>(
-    status: StatusCode,
-    payload: &T,
-    csp_host: Option<&str>,
-    skip_csp: bool,
-) -> Response<Full<Bytes>> {
-    let encoded = serde_json::to_vec(payload).unwrap_or_else(|_| {
-        b"{\"error\":{\"code\":\"internal\",\"message\":\"Serialization error\"}}".to_vec()
-    });
-    let resp = Response::builder()
-        .status(status)
-        .header(CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(encoded)))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
-    if skip_csp {
-        enforce_cors_credentials_guard(resp)
-    } else {
-        with_csp_header(resp, csp_host)
-    }
-}
-
-pub fn json_error_opts(
-    status: StatusCode,
-    code: &str,
-    message: &str,
-    csp_host: Option<&str>,
-    skip_csp: bool,
-) -> Response<Full<Bytes>> {
-    json_response_opts(
-        status,
-        &ErrorEnvelope {
-            error: ErrorBody {
-                code,
-                message,
-                capability: None,
-                reason: None,
-                bot_id: None,
-            },
-        },
-        csp_host,
-        skip_csp,
-    )
 }
 
 pub fn json_error_for_bot_opts(

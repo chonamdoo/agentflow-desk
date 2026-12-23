@@ -26,11 +26,13 @@ use crate::mcp_contract::ToolAnnotations;
 use crate::prompt_compaction::LiveOpenItemRef;
 use crate::providers::{SessionWorkItemsMcpAttachment, SupportedProvider};
 use crate::readonly_brief_mcp::TempMcpConfigFile;
+
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::json_response_opts;
 use crate::self_improvement::report_mcp::ReportMcpServer;
 use crate::session_runner::CliUsageSnapshot;
+pub use af_desk_base::mcp_loopback::cleanup_stale_tmp_mcp_files_with_prefix;
 
 /// Environment variable disabling Class B work-item auto-reinjection while keeping Class A API/DB/UI active.
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
@@ -101,35 +103,6 @@ impl Drop for ActiveSessionWorkItemsMcp {
             let _ = self.db.revoke_mcp_token(&self.token);
         }
     }
-}
-
-/// Removes stale `<file_prefix>-*.json` temporary config files left in `<data_dir>/tmp`.
-pub fn cleanup_stale_tmp_mcp_files_with_prefix(data_dir: &Path, file_prefix: &str) -> usize {
-    let tmp_dir = data_dir.join("tmp");
-    let Ok(entries) = std::fs::read_dir(&tmp_dir) else {
-        return 0;
-    };
-    let prefix = format!("{file_prefix}-");
-    let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if !name.starts_with(&prefix) || !name.ends_with(".json") {
-            continue;
-        }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_file() {
-            continue;
-        }
-        if std::fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
 }
 
 /// Removes stale `afdesk-work-items-mcp-*.json` temporary config files left in `<data_dir>/tmp`.

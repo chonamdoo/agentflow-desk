@@ -1,3 +1,9 @@
+use af_desk_base::settings_flags::{resolve_bool_setting_with_env, resolve_explicit_bool_setting};
+
+use crate::lsp_manager::is_lsp_disabled;
+use crate::lsp_manager::settings::{
+    lsp_bridge_enabled_for_turn, lsp_feature_enabled, lsp_opt_in_enabled,
+};
 use crate::providers::agy_sandbox_profile::{AgyPmSandboxSupport, AgyPmSandboxUnsupportedReason};
 
 use super::{
@@ -39,155 +45,19 @@ fn providers_agy_read_only(probe: &ProbeCtx<'_>) -> State {
     })
 }
 
-pub(crate) const LSP_ENABLED_ENV: &str = "AFDESK_LSP_ENABLED";
-pub(crate) const LSP_DIRECT_DOWNLOAD_ENV: &str = "AFDESK_LSP_DIRECT_DOWNLOAD";
-pub const UNSHIP_TRIGGER: &str = "Remove lsp.manager and lsp.bridge capability gates when server-rs/crates/af-desk-server/src/lsp_manager/ is unshipped under ADR-0002 §2.3.";
-
-fn parse_env_opt_in_flag(raw: Option<&str>) -> bool {
-    raw.map(str::trim) == Some("1")
-}
-
-pub(crate) fn is_lsp_class_b_off() -> bool {
-    crate::mcp_schema_compat::is_class_b_off_value(
-        std::env::var(crate::mcp_schema_compat::CLASS_B_OFF_ENV)
-            .ok()
-            .as_deref(),
-    )
-}
-
-pub(crate) fn is_lsp_off_flag() -> bool {
-    parse_env_opt_in_flag(std::env::var("AFDESK_LSP_OFF").ok().as_deref())
-}
-
-fn is_lsp_env_disabled() -> bool {
-    is_lsp_class_b_off() || is_lsp_off_flag()
-}
+pub use crate::lsp_manager::settings::UNSHIP_TRIGGER;
 
 pub(crate) const MULTI_ACCOUNT_LOGIN_PREREQUISITES_VERIFIED: bool = true;
-
-pub(crate) fn resolve_explicit_bool_setting(
-    data_dir: Option<&std::path::Path>,
-    settings: Option<&serde_json::Value>,
-    pointer: &str,
-) -> Option<bool> {
-    if let Some(s) = settings {
-        return s.pointer(pointer).and_then(serde_json::Value::as_bool);
-    }
-    let dir = data_dir?;
-    match af_desk_db::settings::try_read_settings_json(dir) {
-        Ok(s) => s.pointer(pointer).and_then(serde_json::Value::as_bool),
-        Err(_) => Some(false),
-    }
-}
-
-pub(crate) fn resolve_bool_setting_with_env_raw(
-    explicit: Option<bool>,
-    env_raw: Option<&str>,
-) -> (bool, af_protocol::feature_discovery::FeatureSettingSource) {
-    use af_protocol::feature_discovery::FeatureSettingSource;
-    if let Some(val) = explicit {
-        return (val, FeatureSettingSource::Settings);
-    }
-    if let Some(raw) = env_raw {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return (trimmed == "1", FeatureSettingSource::Environment);
-        }
-    }
-    (false, FeatureSettingSource::Default)
-}
-
-pub(crate) fn resolve_bool_setting_with_env(
-    data_dir: Option<&std::path::Path>,
-    settings: Option<&serde_json::Value>,
-    pointer: &str,
-    env_var: &str,
-) -> (bool, af_protocol::feature_discovery::FeatureSettingSource) {
-    let explicit = resolve_explicit_bool_setting(data_dir, settings, pointer);
-    let env_raw = std::env::var(env_var).ok();
-    resolve_bool_setting_with_env_raw(explicit, env_raw.as_deref())
-}
 
 pub(crate) fn lsp_capability_state_for(
     opt_in: bool,
     disabled: bool,
     policy_disabled: bool,
 ) -> State {
-    if !opt_in || disabled || policy_disabled {
+    if !lsp_feature_enabled(opt_in, disabled, policy_disabled) {
         return State::Unavailable(Reason::Disabled);
     }
     State::Available
-}
-
-pub(crate) fn lsp_opt_in_enabled(
-    data_dir: Option<&std::path::Path>,
-    settings: Option<&serde_json::Value>,
-) -> bool {
-    resolve_bool_setting_with_env(data_dir, settings, "/lsp/enabled", LSP_ENABLED_ENV).0
-}
-
-pub(crate) fn lsp_bridge_opt_in_enabled(
-    data_dir: Option<&std::path::Path>,
-    settings: Option<&serde_json::Value>,
-    manager_opt_in: bool,
-) -> bool {
-    match resolve_explicit_bool_setting(data_dir, settings, "/lsp/bridgeEnabled") {
-        Some(false) => false,
-        Some(true) | None => manager_opt_in,
-    }
-}
-
-pub(crate) fn lsp_direct_download_status(
-    data_dir: Option<&std::path::Path>,
-    settings: Option<&serde_json::Value>,
-    runtime_disabled: bool,
-    policy_disabled: bool,
-) -> af_protocol::feature_discovery::FeatureSettingStatus {
-    use af_protocol::feature_discovery::{FeatureSettingReason, FeatureSettingStatus};
-    let (requested, source) = resolve_bool_setting_with_env(
-        data_dir,
-        settings,
-        "/lsp/directDownload",
-        LSP_DIRECT_DOWNLOAD_ENV,
-    );
-    if is_lsp_class_b_off() {
-        return FeatureSettingStatus {
-            requested,
-            effective: false,
-            source,
-            reason: Some(FeatureSettingReason::ClassBOff),
-        };
-    }
-    if is_lsp_off_flag() {
-        return FeatureSettingStatus {
-            requested,
-            effective: false,
-            source,
-            reason: Some(FeatureSettingReason::LspOff),
-        };
-    }
-    if runtime_disabled || policy_disabled || !lsp_opt_in_enabled(data_dir, settings) {
-        return FeatureSettingStatus {
-            requested,
-            effective: false,
-            source,
-            reason: Some(FeatureSettingReason::Disabled),
-        };
-    }
-    if !requested {
-        return FeatureSettingStatus {
-            requested: false,
-            effective: false,
-            source,
-            reason: Some(FeatureSettingReason::Disabled),
-        };
-    }
-    FeatureSettingStatus {
-        requested: true,
-        effective: true,
-        source,
-        reason: None,
-    }
 }
 
 pub(crate) const CLAUDE_LIVE_PREFLIGHT_ENV: &str = "AFDESK_CLAUDE_LIVE_PREFLIGHT";
@@ -215,23 +85,20 @@ pub(crate) fn lsp_bridge_state_for_turn(
     settings: Option<&serde_json::Value>,
     runtime_disabled: bool,
 ) -> State {
-    let manager_opt_in = lsp_opt_in_enabled(data_dir, settings);
-    let bridge_opt_in = lsp_bridge_opt_in_enabled(data_dir, settings, manager_opt_in);
-    lsp_capability_state_for(bridge_opt_in, runtime_disabled, false)
+    if !lsp_bridge_enabled_for_turn(data_dir, settings, runtime_disabled) {
+        return State::Unavailable(Reason::Disabled);
+    }
+    State::Available
 }
 
 fn lsp_manager_state(probe: &ProbeCtx<'_>) -> State {
     let opt_in = lsp_opt_in_enabled(probe.data_dir, probe.settings);
-    let runtime_disabled = probe
-        .lsp_runtime_disabled
-        .unwrap_or_else(is_lsp_env_disabled);
+    let runtime_disabled = probe.lsp_runtime_disabled.unwrap_or_else(is_lsp_disabled);
     lsp_capability_state_for(opt_in, runtime_disabled, false)
 }
 
 fn lsp_bridge_state(probe: &ProbeCtx<'_>) -> State {
-    let runtime_disabled = probe
-        .lsp_runtime_disabled
-        .unwrap_or_else(is_lsp_env_disabled);
+    let runtime_disabled = probe.lsp_runtime_disabled.unwrap_or_else(is_lsp_disabled);
     lsp_bridge_state_for_turn(probe.data_dir, probe.settings, runtime_disabled)
 }
 
@@ -596,6 +463,8 @@ fn af_effort_max_state(probe: &ProbeCtx<'_>) -> State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lsp_manager::settings::{lsp_bridge_opt_in_enabled, lsp_direct_download_status};
+    use af_desk_base::settings_flags::resolve_bool_setting_with_env_raw;
 
     #[test]
     fn agy_pm_sandbox_capability_state_maps_all_support_variants() {

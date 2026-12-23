@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub use af_desk_base::{git_env, swarm_scope_core, worktree_identity};
+
 pub mod account_auth_runtime;
 pub mod account_failover;
 pub mod agent_instructions;
@@ -32,7 +34,6 @@ pub mod event_hub;
 pub mod factory;
 pub mod features;
 pub mod file_line_check;
-pub mod git_env;
 pub mod hill_climb_runs;
 pub mod host_adopt;
 pub mod host_cli;
@@ -93,7 +94,6 @@ pub mod starter_issues;
 pub mod static_web;
 pub mod storage_maintenance_task;
 pub mod subagent_control;
-pub mod swarm_scope_core;
 pub mod tailscale_serve;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -106,5 +106,4 @@ mod visual_choice;
 pub mod work_items;
 pub mod workflow_runtime;
 pub mod workspace_isolation;
-pub mod worktree_identity;
 pub mod worktree_retirement;

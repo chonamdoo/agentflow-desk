@@ -25,6 +25,8 @@ use hyper::Response;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+pub use af_desk_base::estop::read_estop_fail_closed;
+
 pub const POLICY_SHADOW_MISMATCH_EVENT_TYPE: &str = "policy.shadow_mismatch";
 pub use af_desk_db::{DefaultProviderKind, resolve_default_provider_for_kind};
 
@@ -1475,13 +1477,6 @@ pub fn resolve_session_body_write_targets_on_db(
         .and_then(Value::as_str);
     let cwd = body.get("cwd").and_then(Value::as_str);
     resolve_write_targets_input_on_db(db, project_id, worktree_path, cwd, autonomy)
-}
-
-pub fn read_estop_fail_closed(db: &DeskDb) -> bool {
-    match db.get_estop_state() {
-        Ok((active, _, _)) => active,
-        Err(_) => true,
-    }
 }
 
 pub fn read_automations_globally_paused(settings: &Value) -> bool {
