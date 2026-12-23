@@ -5,7 +5,7 @@ import SwiftUI
 struct BotPageWatch: ViewModifier {
     private struct ExpiryKey: Equatable {
         let deadline: BotPageDeadline?
-        let phase: ScenePhase
+        let isActive: Bool
     }
 
     private static let closingCodes: Set<String> = [
@@ -18,6 +18,9 @@ struct BotPageWatch: ViewModifier {
     let onUnauthorized: (@MainActor () -> Void)?
 
     @Environment(\.scenePhase) private var scenePhase
+    @State private var returns = 0
+
+    private var isActive: Bool { scenePhase == .active }
 
     private var shown: BotPageBundleResponse? {
         viewModel.selectedPageBundle?.page.pageId == pageId ? viewModel.selectedPageBundle : nil
@@ -33,10 +36,12 @@ struct BotPageWatch: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .task(id: shown != nil) { await listen() }
-            .task(id: ExpiryKey(deadline: shown?.deadline, phase: scenePhase)) { await expire() }
+            .task(id: isActive && shown != nil) { await listen() }
+            .task(id: ExpiryKey(deadline: shown?.deadline, isActive: isActive)) { await expire() }
+            .task(id: returns) { if returns > 0 { await recheck() } }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { Task { await recheck() } }
+                closeIfExpired()
+                if phase == .active { returns &+= 1 }
             }
     }
 
@@ -45,8 +50,12 @@ struct BotPageWatch: ViewModifier {
         viewModel.hidePageBundle(pageId: pageId, reason: BotDashboardMemoryPolicy.userFacingError(refusal))
     }
 
+    private func closeIfExpired() {
+        if let left = shown?.deadline?.remaining(), left <= .zero { hide(code: "page_expired") }
+    }
+
     private func expire() async {
-        while !Task.isCancelled, let deadline = shown?.deadline {
+        while isActive, !Task.isCancelled, let deadline = shown?.deadline {
             let left = deadline.remaining()
             if left <= .zero { return hide(code: "page_expired") }
             try? await Task.sleep(for: min(left, BotPageDeadline.recheckInterval))
@@ -54,13 +63,13 @@ struct BotPageWatch: ViewModifier {
     }
 
     private func listen() async {
-        guard shown != nil, let source = client as? any BotPageSignalSource else { return }
+        guard isActive, shown != nil, let source = client as? any BotPageSignalSource else { return }
         for await signal in source.pageSignals() {
             switch signal {
             case .reconnected:
                 await recheck()
-            case .changed(let changed, let revoked):
-                guard changed == pageId else { continue }
+            case .changed(let botId, let changed, let revoked):
+                guard changed == pageId, botId == shown?.page.botId else { continue }
                 if revoked { hide(code: "page_revoked") } else { await recheck() }
             }
         }
@@ -81,11 +90,14 @@ extension BotDashboardMemoryViewModel {
         fetch: @MainActor (String) async throws -> BotPageBundleResponse
     ) async {
         guard let current = selectedPageBundle, current.page.pageId == pageId else { return }
+        let check = beginPageCheck()
         do {
             let latest = try await fetch(current.page.botId)
-            refreshPageBundle(latest)
+            guard !Task.isCancelled else { return }
+            refreshPageBundle(latest, for: check)
         } catch {
-            guard BotPageWatch.closesOpenPage(error), selectedPageBundle?.page.pageId == pageId else { return }
+            guard !Task.isCancelled, BotPageWatch.closesOpenPage(error), isSameOpening(check),
+                  selectedPageBundle?.page.pageId == pageId else { return }
             if case DomainError.unauthorized = error { onUnauthorized?() }
             hidePageBundle(pageId: pageId, reason: BotDashboardMemoryPolicy.userFacingError(error))
         }
