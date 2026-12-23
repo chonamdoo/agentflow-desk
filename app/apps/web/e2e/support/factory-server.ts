@@ -6,28 +6,28 @@ import { type E2eServer, startE2eServer } from "./server";
 
 const host = "0190a1b2-c3d4-7e5f-8a9b-0000000000aa";
 
-const SIGNED_IN_GH = `#!/bin/sh
+const signedInGh = (issuesFile: string) => `#!/bin/sh
 case "$1 $2" in
   "api user") echo '{"login":"owner"}' ;;
+  "issue list") cat '${issuesFile}' ;;
   *) echo '[]' ;;
 esac
 `;
 
-export async function startFactoryServer(
-  extraEnv: (base: string) => Record<string, string> = () => ({}),
-) {
+export async function startFactoryServer(issues: readonly object[] = []) {
   return startE2eServer({
     legacyFixture: true,
     env: (base, env) => {
       writeFileSync(join(base, "af-state", "cost.json"), JSON.stringify({ usd: 0 }));
       const gh = join(base, "signed-in-gh");
       mkdirSync(gh);
-      writeFileSync(join(gh, "gh"), SIGNED_IN_GH, { mode: 0o755 });
+      const issuesFile = join(gh, "issues.json");
+      writeFileSync(issuesFile, JSON.stringify(issues));
+      writeFileSync(join(gh, "gh"), signedInGh(issuesFile), { mode: 0o755 });
       return {
         ...env,
         AF_STUB_HOST_ID: host,
         AFDESK_TEST_GH_BIN: join(gh, "gh"),
-        ...extraEnv(base),
       };
     },
   });

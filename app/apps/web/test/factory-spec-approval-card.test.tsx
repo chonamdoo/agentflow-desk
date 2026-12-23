@@ -1,7 +1,9 @@
 import { FactoryItem } from "@codeden/contracts";
 import { screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
-import { SpecApprovalCard } from "@/components/factory/spec-approval";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { InboxSpecDecision, SpecApprovalCard } from "@/components/factory/spec-approval";
+import { createMockClient } from "@/lib/api/mock";
+import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
 /**
@@ -91,5 +93,62 @@ describe("the spec card after a request for changes (#365)", () => {
     expect(card()).toMatch(/decided not to build it/i);
     expect(card()).toMatch(/out of scope/i);
     expect(card()).toContain("Also offer JSON");
+  });
+});
+
+describe("the decision on an inbox spec", () => {
+  afterEach(() => useConnectionStore.setState({ viewOnly: false }));
+
+  const show = (read: () => Promise<FactoryItem>) => {
+    const client = createMockClient();
+    vi.spyOn(client.factory, "item").mockImplementation(async () => ({
+      item: await read(),
+      cost: null,
+    }));
+    renderWithClient(<InboxSpecDecision projectId="p-app" itemId="item-1" />, client);
+  };
+  const pending = item({
+    specApproval: {
+      state: "pending",
+      requestedAt: asked,
+      decidedAt: null,
+      by: null,
+      feedback: null,
+      rounds: 0,
+      sentAt: null,
+    },
+  });
+
+  it("offers both answers while the spec waits", async () => {
+    show(async () => pending);
+    const approve = await screen.findByRole("button", { name: "Approve spec" });
+    expect((approve as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.queryByText(/view only/)).toBeNull();
+  });
+
+  it("locks the answers and says why on a view-only connection", async () => {
+    useConnectionStore.setState({ viewOnly: true });
+    show(async () => pending);
+    for (const name of ["Approve spec", "Request changes"]) {
+      const button = await screen.findByRole("button", { name });
+      expect((button as HTMLButtonElement).disabled).toBe(true);
+    }
+    expect(screen.getByText(/This connection is view only/)).toBeTruthy();
+  });
+
+  it("shows the answer instead of the buttons once it was given elsewhere", async () => {
+    show(async () => item({}));
+    expect((await screen.findByTestId("spec-outcome")).textContent).toContain("Also offer JSON");
+    expect(screen.queryByRole("button", { name: "Approve spec" })).toBeNull();
+  });
+
+  it("says why when the spec can't be read", async () => {
+    show(async () => {
+      throw new Error("Factory item item-1 not found");
+    });
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "Factory item item-1 not found",
+    );
+    expect(screen.queryByRole("button")).toBeNull();
   });
 });
