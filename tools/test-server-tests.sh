@@ -124,7 +124,7 @@ select_tests() {
     -e 's/test\(~([^()]*)\)/index(name,"\1")/g' \
     -e 's/ & / \&\& /g' -e 's/ \| / || /g' -e 's/not \(/!(/g')"
   awk -v packages="$packages" -v targets="$targets" "{ pkg = \$1; kind = \$2; bin = \$3; name = \$4 }
-    { built = targets == \"\" || pkg != \"af-desk-server\" \
+    { built = targets == \"\" \
         || (kind == \"lib\" && index(targets, \" --lib \")) \
         || (kind == \"bin\" && index(targets, \" --bins \")) \
         || (kind == \"test\" && index(targets, \" \" bin \" \")) }
@@ -141,7 +141,8 @@ case "$command" in
     echo "metadata $args" >> "$FAKE_DIR/calls"
     step metadata
     [ -z "${FAKE_FAIL_METADATA:-}" ] || exit 101
-    printf '{"target_directory":"%s"}\n' "$CARGO_TARGET_DIR"
+    printf '{"target_directory":"%s","packages":%s}\n' "$CARGO_TARGET_DIR" \
+      "$(cat "$FAKE_DIR/packages" 2>/dev/null || echo '[]')"
     finished metadata
     ;;
   nextest)
@@ -163,6 +164,23 @@ case "$command" in
               printf '%s\n%s\n' "$CARGO_TARGET_DIR" "$args"
             fi
             finished "build-$group"
+            ;;
+          *"--binaries-metadata"*)
+            metadata="" binaries="" previous=""
+            for arg in "$@"; do
+              case "$previous" in
+                --cargo-metadata) metadata="$arg" ;;
+                --binaries-metadata) binaries="$arg" ;;
+              esac
+              previous="$arg"
+            done
+            [ -s "$metadata" ] && [ -s "$binaries" ] || exit 96
+            group="${binaries##*/}"
+            group="${group%.binaries.json}"
+            echo "nextest warm $group $args" >> "$FAKE_DIR/calls"
+            step "warm-$group"
+            [ "${FAKE_FAIL_WARM:-}" != "$group" ] || exit 101
+            finished "warm-$group"
             ;;
           *)
             echo "nextest list $args" >> "$FAKE_DIR/calls"
@@ -233,6 +251,12 @@ case "$command" in
     output="${output:-$CARGO_TARGET_DIR}"
     mkdir -p "$output"
     echo "$name" > "$output/$name"
+    [ "$label" != plain ] || cat > "$output/$name" <<'BIN'
+#!/bin/sh
+echo "begin exec-plain" >> "$FAKE_DIR/timeline"
+echo "ran $0 $*" >> "$FAKE_DIR/calls"
+echo "end exec-plain" >> "$FAKE_DIR/timeline"
+BIN
     chmod +x "$output/$name"
     printf '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"%s"},"executable":"%s"}\n' "$name" "$output/$name"
     finished "$label"
@@ -245,7 +269,9 @@ case "$command" in
         case "$args" in
           *"--features synthetic-provider"* | *"--features extra"*)
             echo "listdir $pkg $CARGO_TARGET_DIR" >> "$FAKE_DIR/calls"
+            step "list-feature-$pkg"
             cat "$FAKE_DIR/feature-$pkg"
+            finished "list-feature-$pkg"
             ;;
           *) cat "$FAKE_DIR/cargo-$pkg" ;;
         esac
@@ -409,6 +435,47 @@ UNIVERSE
 
 add_ssot_line() {
   printf 'TEST|server-rs/Cargo.toml|%s\n' "$1" >> "$FAKE_DIR/ssot"
+}
+
+db_fixtures() {
+  local crate="$FAKE_REPO/server-rs/crates/af-desk-db" name
+  reset_fixtures
+  mkdir -p "$crate/tests/suite"
+  for name in ledger lonely rooms; do
+    : > "$crate/tests/$name.rs"
+  done
+  printf '#[path = "../%s.rs"]\nmod %s;\n' ledger ledger rooms rooms > "$crate/tests/suite/all.rs"
+  add_ssot_line "af-desk-db|flags:--lib+--test+ledger+--test+lonely+--test+rooms"
+  cat >> "$FAKE_DIR/universe" <<'UNIVERSE'
+af-desk-db lib - db_lib_test
+af-desk-db test all ledger::ledger_test
+af-desk-db test all rooms::rooms_test
+af-desk-db test ledger ledger_test
+af-desk-db test lonely lonely_test
+af-desk-db test rooms rooms_test
+UNIVERSE
+  {
+    artifact lib af_desk_db af_desk_db-30
+    artifact test ledger ledger-31
+    artifact test lonely lonely-32
+    artifact test rooms rooms-33
+    printf '     Running unittests src/lib.rs (t/debug/deps/af_desk_db-30)\ndb_lib_test: test\n'
+    printf '     Running tests/ledger.rs (t/debug/deps/ledger-31)\nledger_test: test\n'
+    printf '     Running tests/lonely.rs (t/debug/deps/lonely-32)\nlonely_test: test\n'
+    printf '     Running tests/rooms.rs (t/debug/deps/rooms-33)\nrooms_test: test\n'
+  } > "$FAKE_DIR/cargo-af-desk-db"
+  packages_from_universe
+  jq -c '. + [{name: "af-elsewhere", targets: [{kind: ["test"], name: "elsewhere"}]}]
+    | map(if .name == "af-skills-sync"
+      then .targets += [{kind: ["test"], name: "needs_extra", "required-features": ["extra"]}]
+      else . end)' "$FAKE_DIR/packages" > "$FAKE_DIR/packages.next"
+  mv "$FAKE_DIR/packages.next" "$FAKE_DIR/packages"
+}
+
+packages_from_universe() {
+  awk '$2 == "test" { print $1, $3 }' "$FAKE_DIR/universe" | LC_ALL=C sort -u | jq -R -s -c '
+    split("\n") | map(select(length > 0) | split(" ")) | group_by(.[0])
+    | map({name: .[0][0], targets: map({kind: ["test"], name: .[1]})})' > "$FAKE_DIR/packages"
 }
 
 feature_fixtures() {
@@ -622,6 +689,11 @@ for SHELL_BIN in "${shells[@]}"; do
   has "$CALLS" "/server.binaries.json -E $server_expr --profile server $tail_args"
   has "$CALLS" "/other.binaries.json -E $other_expr & not $nested_expr --profile other $tail_args"
   has "$CALLS" "/other.binaries.json -E $other_expr & $nested_expr --profile nested $tail_args"
+  warm_tail="--message-format oneline --color never"
+  has "$CALLS" "/server.binaries.json -E $server_expr $warm_tail"
+  has "$CALLS" "/other.binaries.json -E $other_expr $warm_tail"
+  [ "$(grep -cE '^nextest warm (server|other) list --cargo-metadata [^ ]*/cargo\.json --binaries-metadata ' "$CALLS")" = 2 ] \
+    || fail "each build must be run once before the tests, from the lists the tests use"
   threads_are 12 6 1
   has "$OUT" "==> 시험 스레드: server=12 other=6 nested=1 (CPU 18)"
   test_binaries_are nested "$BOTH_LISTS"
@@ -657,8 +729,12 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   before build-server build-other
   before build-other run-other
   before build-other run-nested
-  before plain run-other
-  before plain run-nested
+  for group in server other nested; do
+    before plain "run-$group"
+    before exec-plain "run-$group"
+    before warm-server "run-$group"
+    before warm-other "run-$group"
+  done
   has "$CALLS" "--message-format=json-render-diagnostics --target-dir $TMP_DIR/target/plain"
   [ "$(grep -c -- '--target-dir' "$CALLS")" = 1 ] || fail "only the plain server build has its own --target-dir"
   grep -qxF -- "targetdir server $TMP_DIR/target" "$CALLS" || fail "server group target dir"
@@ -686,6 +762,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   has "$CALLS" "bin-exists other"
   copied="$(sed -n 's/^env other AFDESK=\([^ ]*\) .*/\1/p' "$CALLS")"
   has "$CALLS" "env other AFDESK=$copied AF_DESK=$copied"
+  called "ran $copied --help"
   case "$copied" in
     "$TMP_DIR/scratch/"*) ;;
     *) fail "server binary not copied outside target: $copied" ;;
@@ -708,6 +785,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   reset_fixtures
   run_ok AFDESK_SERVER_BIN=/given/a "${run[@]}" run
   lacks "$CALLS" "--bin af-desk-server"
+  lacks "$FAKE_DIR/timeline" "exec-plain"
   has "$CALLS" "env other AFDESK=/given/a AF_DESK=/given/a"
 
   CASE="given AF_DESK_SERVER_BIN is used"
@@ -736,20 +814,23 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
 
   CASE="steps overlap"
   reset_fixtures
-  run_ok FAKE_MEET="plain:build-server build-server:plain run-server:build-other run-server:run-other run-server:run-nested run-other:run-nested run-nested:run-other" "${run[@]}" run
+  run_ok FAKE_MEET="plain:build-server build-server:plain warm-server:build-other build-other:warm-server run-server:run-other run-server:run-nested run-other:run-server run-other:run-nested run-nested:run-other" "${run[@]}" run
   lacks "$CALLS" "no overlap"
   [ "$(ran_groups)" = "nested other server " ] || fail "groups: $(ran_groups)"
 
-  for slow in plain build-server build-other; do
+  for slow in plain build-server build-other warm-server warm-other; do
     CASE="slow $slow is waited for"
     reset_fixtures
     run_ok FAKE_SLOW="$slow" "${run[@]}" run
-    before plain run-other
-    before plain run-nested
-    before build-server run-server
+    for group in server other nested; do
+      before plain "run-$group"
+      before exec-plain "run-$group"
+      before warm-server "run-$group"
+      before warm-other "run-$group"
+    done
+    before build-server warm-server
     before build-server build-other
-    before build-other run-other
-    before build-other run-nested
+    before build-other warm-other
     test_binaries_are nested "$BOTH_LISTS"
   done
 
@@ -780,6 +861,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
     run_blocked "$broken=server" "${run[@]}" run
     has "$OUT" "FAIL: 단계 server_build: fail"
     has "$OUT" "FAIL: 단계 server: skipped"
+    lacks "$CALLS" "nextest warm server"
     [ "$(ran_groups)" = "nested other " ] || fail "groups: $(ran_groups)"
     test_binaries_are nested "other.binaries.json=ready"
 
@@ -789,7 +871,17 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
     has "$OUT" "FAIL: 단계 other_build: fail"
     has "$OUT" "FAIL: 단계 other: skipped"
     has "$OUT" "FAIL: 단계 nested: skipped"
+    lacks "$CALLS" "nextest warm other"
     [ "$(ran_groups)" = "server " ] || fail "groups: $(ran_groups)"
+  done
+
+  for group in server other; do
+    CASE="$group test executables cannot be run before the tests"
+    reset_fixtures
+    run_blocked FAKE_FAIL_WARM="$group" "${run[@]}" run
+    has "$OUT" "FAIL: nextest 묶음 $group 의 시험 실행 파일을 미리 실행하지 못했습니다."
+    has "$OUT" "FAIL: 단계 ${group}_warm: fail"
+    [ "$(ran_groups)" = "nested other server " ] || fail "groups: $(ran_groups)"
   done
 
   CASE="cargo metadata fails"
@@ -804,6 +896,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
     run_blocked "$broken=af-desk-server" "${run[@]}" run
     has "$OUT" "기능 없는 af-desk-server 실행 파일"
     has "$OUT" "FAIL: 단계 plain: fail"
+    lacks "$FAKE_DIR/timeline" "exec-plain"
     [ "$(ran_groups)" = "nested other server " ] || fail "groups: $(ran_groups)"
     for group in server other nested; do
       has "$CALLS" "env $group AFDESK= AF_DESK="
@@ -970,9 +1063,11 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   interrupted INT 130 "plain build-server"
   [ -z "$(ran_groups)" ] || fail "tests ran after interrupt: $(ran_groups)"
 
-  CASE="interrupt while tests and a build run"
-  interrupted INT 130 "run-server build-other"
-  [ "$(ran_groups)" = "server " ] || fail "groups: $(ran_groups)"
+  for hang in "warm-server build-other" warm-other; do
+    CASE="interrupt while running: $hang"
+    interrupted INT 130 "$hang"
+    [ -z "$(ran_groups)" ] || fail "tests ran after interrupt: $(ran_groups)"
+  done
 
   for stop in TERM=143 HUP=129; do
     CASE="${stop%%=*} while all groups run"
@@ -1209,7 +1304,16 @@ af-skills-sync sync_matrix matrix_test'
   run_ok "${run[@]}" run
   called "$SERVER_FEATURE_CALL"
   called "$PROTOCOL_FEATURE_CALL"
-  [ "$(grep -c '^test ' "$CALLS")" = 2 ] || fail "each feature line must run once"
+  [ "$(grep -c '^test --no-fail-fast ' "$CALLS")" = 2 ] || fail "each feature line must run once"
+  warm_head="test --locked --manifest-path server-rs/Cargo.toml -p"
+  called "$warm_head af-desk-server --features test-support --features synthetic-provider --test gated -- --list"
+  called "$warm_head af-protocol --features extra --lib -- --list"
+  [ "$(grep -c '^test ' "$CALLS")" = 4 ] || fail "each feature line is run once before the tests and once as a test"
+  for pkg in af-desk-server af-protocol; do
+    called "listdir $pkg $TMP_DIR/target/nested"
+    before "list-feature-$pkg" run-server
+    before "list-feature-$pkg" run-nested
+  done
   has "$CALLS" "nextest build server $base $server_select $list_args"
   has "$CALLS" "nextest build other $base $other_select $list_args"
   has "$CALLS" "/server.binaries.json -E $server_expr --profile server $tail_args"
@@ -1305,6 +1409,60 @@ af-protocol lib one::extra_test [features: extra]' ] || fail "feature tests miss
   run_blocked FAKE_FAIL_LIST=af-protocol "${run[@]}" list
   has "$OUT" "cargo test --list 가 실패했습니다 (af-protocol)"
 
+  CASE="database files in the merged list run once from all, the rest as their own binaries"
+  db_fixtures
+  run_ok "${run[@]}" run
+  db_build="nextest build other list --locked --manifest-path server-rs/Cargo.toml -p af-protocol -p af-review-gate -p af-desk-tools -p af-skills-sync -p af-desk-db --lib --bins"
+  for name in all feature_map_cli list_pages lonely prebuilt_test_binaries release_audit_gate settings_effect_gate sync_identity sync_matrix; do
+    db_build="$db_build --test $name"
+  done
+  called "$db_build --list-type binaries-only --message-format json"
+  has "$CALLS" "(kind(test) & binary(=all) & test(/^(ledger|rooms)::/))"
+  [ "$(grep -E '^(nested|other) af-desk-db' "$RAN" | LC_ALL=C sort)" = 'other af-desk-db db_lib_test
+other af-desk-db::all ledger::ledger_test
+other af-desk-db::all rooms::rooms_test
+other af-desk-db::lonely lonely_test' ] || fail "database tests are lost or run twice"
+  [ "$(wc -l < "$RAN" | tr -d ' ')" = 20 ] || fail "tests of other packages changed"
+
+  CASE="list names merged database tests by their file"
+  db_fixtures
+  run_ok "${run[@]}" list
+  [ "$(grep '^af-desk-db ' "$OUT")" = 'af-desk-db ledger ledger_test
+af-desk-db lib db_lib_test
+af-desk-db lonely lonely_test
+af-desk-db rooms rooms_test' ] || fail "database list differs"
+
+  CASE="verify compares merged database tests with cargo test"
+  db_fixtures
+  run_ok "${run[@]}" verify
+  has "$OUT" "cargo 19건, 추가 1건"
+
+  CASE="a merged database test that is not built is a difference"
+  db_fixtures
+  drop_tests 'ledger::ledger_test'
+  run_blocked "${run[@]}" verify
+  has "$OUT" "af-desk-db ledger ledger_test"
+
+  CASE="the package list cannot be read while listing"
+  db_fixtures
+  run_blocked FAKE_FAIL_METADATA=1 "${run[@]}" list
+  has "$OUT" "cargo nextest list 가 실패했습니다 (other)"
+
+  CASE="the database merged list points to a missing file"
+  db_fixtures
+  rm "$FAKE_REPO/server-rs/crates/af-desk-db/tests/ledger.rs"
+  run_blocked "${run[@]}" run
+  has "$OUT" "server-rs/crates/af-desk-db/tests/suite/all.rs 가 없는 시험 파일을 가리킵니다"
+  lacks "$CALLS" "nextest run"
+
+  CASE="merged database source re-runs itself with --exact"
+  db_fixtures
+  echo 'let args = ["--exact", "name"];' > "$FAKE_REPO/server-rs/crates/af-desk-db/tests/ledger.rs"
+  run_blocked "${run[@]}" run
+  has "$OUT" "af-desk-db/tests/ledger.rs"
+  lacks "$CALLS" "nextest run"
+  rm -rf "$FAKE_REPO/server-rs/crates/af-desk-db"
+
   CASE="live SSOT and live merged list select every server test once"
   reset_fixtures
   real="$REPO_ROOT/$SERVER_CRATE_REL"
@@ -1328,8 +1486,31 @@ af-protocol lib one::extra_test [features: extra]' ] || fail "feature tests miss
     fi
   done
   [ "$total" -gt 0 ] || fail "live SSOT names no server test file"
+  db="$REPO_ROOT/server-rs/crates/af-desk-db"
+  mkdir -p "$FAKE_REPO/server-rs/crates/af-desk-db"
+  cp -R "$db/tests" "$FAKE_REPO/server-rs/crates/af-desk-db/"
+  for file in "$db"/tests/*.rs; do
+    name="${file##*/}"
+    name="${name%.rs}"
+    grep -qxF -- "mod $name;" "$db/tests/suite/all.rs" || grep -qF -- '"--exact"' "$file" \
+      || fail "database test file is not in tests/suite/all.rs: $name"
+  done
+  db_names="$(awk -F '|' '$1 == "TEST" && $3 == "af-desk-db" {
+    count = split($4, flag, "+")
+    for (i = 1; i < count; i++) if (flag[i] == "--test") print flag[i + 1]
+  }' "$FAKE_DIR/ssot" | LC_ALL=C sort -u)"
+  db_total=0
+  for name in $db_names; do
+    db_total=$((db_total + 1))
+    echo "af-desk-db test $name live_db_test" >> "$FAKE_DIR/universe"
+    ! grep -qxF -- "mod $name;" "$db/tests/suite/all.rs" \
+      || echo "af-desk-db test all $name::live_db_test" >> "$FAKE_DIR/universe"
+  done
+  [ "$db_total" -gt 0 ] || fail "live SSOT names no database test file"
+  packages_from_universe
   run_ok "${run[@]}" run
   [ "$(grep -cE '( |::)live_test$' "$RAN")" = "$total" ] || fail "live server tests lost or run twice"
+  [ "$(grep -cE '( |::)live_db_test$' "$RAN")" = "$db_total" ] || fail "live database tests lost or run twice"
   awk -F '|' '$1 == "TEST" && $2 == "server-rs/Cargo.toml" {
     spec = substr($4, 7)
     count = split(spec, flag, "+")
@@ -1358,6 +1539,7 @@ af-protocol lib one::extra_test [features: extra]' ] || fail "feature tests miss
   done
   has "$CALLS" "nextest run server "
   has "$CALLS" "nextest run other "
+  rm -rf "$FAKE_REPO/server-rs/crates/af-desk-db"
 
   echo "ok: $SHELL_BIN"
 done

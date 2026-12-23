@@ -187,8 +187,9 @@ bash tools/server-tests.sh verify
 
 - 인수가 없으면(`run`) `server`(`af-desk-server`), `other`(나머지 패키지), `nested` 세 묶음을 겹쳐 실행합니다. 결과는 `server-rs/target/nextest/default/`의 `junit-<묶음>.xml`에 남습니다. 묶음마다 같은 이름의 nextest profile을 씁니다.
   - 처음에 `server` 시험 실행 파일과 기능 없는 `af-desk-server`를 함께 빌드합니다. 뒤의 것은 `target/plain`에 만듭니다.
-  - `server` 빌드가 끝나면 `server` 시험과 `other` 빌드를 함께 시작합니다.
-  - `other` 빌드와 기능 없는 `af-desk-server`가 준비되면 `other`와 `nested`를 함께 시작합니다.
+  - `server` 빌드가 끝나면 `other` 빌드를 시작합니다. 새 실행 파일은 시험 전에 한 번씩 미리 실행합니다(`server_warm`, `other_warm` 단계). 시험 실행 파일은 `cargo nextest list`로, `target/plain`의 서버는 `--help`로 실행합니다. 기능 줄은 `cargo test -- --list`로 빌드하고 실행합니다.
+  - 빌드와 미리 실행이 모두 끝나면 `server`, `other`, `nested` 시험을 함께 시작합니다. 빌드가 실패한 묶음만 건너뜁니다.
+  - 미리 실행하는 까닭: macOS는 처음 실행하는 파일을 검사합니다. 새 시험 실행 파일 여러 개를 검사하는 동안에는 시험이 새로 만든 가짜 스크립트도 10초 넘게 기다릴 수 있고, 그러면 시험이 시간 초과로 실패합니다.
   - 각 단계의 로그는 그 단계가 끝날 때 한 번에 출력합니다. 한 단계가 실패해도 나머지는 끝까지 실행하고 종료값은 0이 아닙니다. 중단하면 하위 프로세스를 모두 멈춥니다.
 - 시험 스레드 수는 `server`가 CPU 수의 2/3, `other`가 CPU 수의 1/3(둘 다 내림, 최소 1), `nested`가 1입니다. CPU 18개면 12, 6, 1입니다. CPU 수는 `getconf _NPROCESSORS_ONLN`으로 얻고, 얻지 못하면 4로 계산하고 까닭을 출력합니다. `SERVER_TEST_THREADS_SERVER`, `SERVER_TEST_THREADS_OTHER`, `SERVER_TEST_THREADS_NESTED`에 1 이상의 정수를 넣으면 그 값을 씁니다. 묶음이 동시에 돌므로 부하는 세 값의 합에 따라 커집니다. `run`은 시작할 때 쓰는 값을 출력합니다.
 - `nested`에는 이미 만든 시험 실행 파일 목록(`server.binaries.json`, `other.binaries.json`)을 `AFDESK_TEST_BINARIES`에 `:`로 이어 넘깁니다. `server` 빌드가 실패하면 `other.binaries.json`만 넘깁니다.
@@ -197,7 +198,7 @@ bash tools/server-tests.sh verify
 - `run`은 시험 전에 `desk-skills`, `af-journey-runner`, `qa-node`를 만들어 임시 폴더에 복사하고 `AFDESK_DESK_SKILLS_BIN`, `AFDESK_JOURNEY_RUNNER_BIN`, `AFDESK_QA_NODE_BIN`으로 시험에 넘깁니다. 이미 값이 있으면 그 파일을 씁니다.
 - 시험 중에 `cargo`를 부르는 `settings_effect_gate`와 `release_audit_gate`는 `nested`에서 실행합니다. 시험이 쓰는 실행 파일이 새로 필요하면 `tools/server-tests.sh`의 `TEST_BINS`에 추가하고 시험은 환경 변수로 받으세요.
 - `af-desk-server`에 `test-support` 말고 다른 기능을 켜는 시험 줄(다른 패키지는 `--features`가 있는 줄)은 다른 시험과 기능이 섞이지 않게 `nested` 뒤에서 `cargo test`로 한 줄씩 따로 돌립니다. 실행한 시험이 0건이면 실패하고, `list`와 `verify`에도 `[features: …]`로 나옵니다.
-- `af-desk-server`의 통합 시험 파일은 `server-rs/crates/af-desk-server/tests/suite/all.rs`에 적은 대로 실행 파일 하나(`all`)에 합쳐 빌드합니다. 목록에 없는 파일은 따로 빌드합니다. 새 시험 파일은 목록에도 넣으세요. `cargo test --test <파일>`은 그대로 씁니다.
+- `af-desk-server`와 `af-desk-db`의 통합 시험 파일은 각 크레이트의 `tests/suite/all.rs`에 적은 대로 실행 파일 하나(`all`)에 합쳐 빌드합니다. 목록에 없는 파일은 따로 빌드합니다. 새 시험 파일은 목록에도 넣으세요. `cargo test --test <파일>`은 그대로 씁니다.
 - 자기 실행 파일을 `--exact`로 다시 부르는 시험은 목록에 넣지 않습니다. 합치면 시험 이름 앞에 파일 이름이 붙어 0건을 실행하고 통과합니다. 목록에 있으면 실행기가 멈춥니다. 하위 파일이 `crate::`로 그 시험 파일의 항목을 부르는 시험도 넣지 않습니다. 합치면 컴파일되지 않습니다. `cargo test`는 `all`을 직접 고르지 않습니다. 하지만 `settings-effect-gate`와 `release-audit-gate`는 `suite/all.rs`가 있으면 환경 변수와 상관없이 `--test all`을 빌드합니다. CI의 게이트 단계도 그렇습니다. 그래서 합친 파일 하나에 컴파일 오류가 있으면, 합친 파일을 대상으로 하는 두 게이트의 설정 시험이 함께 실패합니다.
 - `list`는 고른 시험을 `패키지 실행파일 시험이름` 형식으로 출력합니다. 합친 시험은 실행파일 자리에 원래 파일 이름을 씁니다.
 - `verify`는 `cargo test -- --list`와 nextest가 고른 시험 집합이 다르거나, 한 시험을 두 묶음이 고르면 실패합니다. 문서 시험(doctest)은 nextest가 실행하지 않으므로 생기면 여기서 차이로 잡힙니다.

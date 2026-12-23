@@ -7,7 +7,6 @@ SERVER_PKG="af-desk-server"
 SERVER_FEATURE="test-support"
 SERVER_CRATE="server-rs/crates/$SERVER_PKG"
 MERGED_BIN="all"
-MERGED_FILE="$SERVER_CRATE/tests/suite/$MERGED_BIN.rs"
 NAME_PATTERN='^[A-Za-z0-9_:-]+$'
 NESTED_CARGO_PKG="af-desk-tools"
 NESTED_CARGO_BINARIES=(release_audit_gate settings_effect_gate prebuilt_test_binaries)
@@ -53,7 +52,7 @@ case "$TARGET_DIR" in
 esac
 PLAIN_TARGET_DIR="$TARGET_DIR/plain"
 NESTED_TARGET_DIR="$TARGET_DIR/nested"
-JOBS=(prepare plain server_build server other_build other nested)
+JOBS=(prepare plain server_build server_warm other_build other_warm server other nested)
 for job in "${JOBS[@]}"; do
   printf -v "STATE_$job" '%s' pending
   printf -v "GROUP_$job" '%s' ""
@@ -111,6 +110,8 @@ SERVER_PKGS=()
 SERVER_TARGETS=()
 SERVER_EXPR=""
 MERGED_NAMES=" "
+SUITE_PKGS=" "
+OTHER_SUITES=""
 OTHER_PKGS=()
 OTHER_EXPR=""
 NESTED_EXPR=""
@@ -138,10 +139,11 @@ add_server_target() {
   esac
 }
 
-load_merged() {
-  local names gated guarded name file
+load_suite() {
+  local pkg="$1" crate="server-rs/crates/$1" names guarded name file
+  local merged="server-rs/crates/$1/tests/suite/$MERGED_BIN.rs"
   local -a sources=()
-  [ -f "$MERGED_FILE" ] || die "합친 시험 목록이 없습니다: $MERGED_FILE"
+  [ -f "$merged" ] || die "합친 시험 목록이 없습니다: $merged"
   names="$(awk '
     function bad() { print "FAIL: " FILENAME ":" NR ": " $0 > "/dev/stderr"; failed = 1; exit 1 }
     /^$/ { if (path != "") bad(); next }
@@ -165,17 +167,30 @@ load_merged() {
     }
     { bad() }
     END { if (failed || path != "") exit 1 }
-  ' "$MERGED_FILE")" || die "$MERGED_FILE 의 줄 형식이 다릅니다. '#[path = \"../<이름>.rs\"]' 다음 줄에 'mod <이름>;' 을 씁니다."
+  ' "$merged")" || die "$merged 의 줄 형식이 다릅니다. '#[path = \"../<이름>.rs\"]' 다음 줄에 'mod <이름>;' 을 씁니다."
 
   for name in $names; do
-    file="$SERVER_CRATE/tests/$name.rs"
-    [ -f "$file" ] || die "$MERGED_FILE 가 없는 시험 파일을 가리킵니다: $file"
+    file="$crate/tests/$name.rs"
+    [ -f "$file" ] || die "$merged 가 없는 시험 파일을 가리킵니다: $file"
     sources+=("$file")
-    MERGED_NAMES="$MERGED_NAMES$name "
+    MERGED_NAMES="$MERGED_NAMES$pkg/$name "
   done
 
-  guarded="$(grep -lF -- '"--exact"' ${sources[@]+"${sources[@]}"} "$SERVER_CRATE"/tests/*/*.rs || true)"
-  [ -z "$guarded" ] || die "자기 실행 파일을 --exact 로 다시 부르는 파일은 합치면 0건이 통과로 보입니다. $MERGED_FILE 에서 빼세요: $guarded"
+  guarded="$(grep -lF -- '"--exact"' ${sources[@]+"${sources[@]}"} "$crate"/tests/*/*.rs || true)"
+  [ -z "$guarded" ] || die "자기 실행 파일을 --exact 로 다시 부르는 파일은 합치면 0건이 통과로 보입니다. $merged 에서 빼세요: $guarded"
+  SUITE_PKGS="$SUITE_PKGS$pkg "
+}
+
+load_package_suite() {
+  [ -f "server-rs/crates/$1/tests/suite/$MERGED_BIN.rs" ] || return 0
+  case "$SUITE_PKGS" in *" $1 "*) return 0 ;; esac
+  load_suite "$1"
+  OTHER_SUITES=1
+}
+
+load_merged() {
+  local gated name file
+  load_suite "$SERVER_PKG"
 
   gated=" $(awk '
     function flush() { if (in_test && gated) print name; name = ""; gated = 0 }
@@ -191,7 +206,7 @@ load_merged() {
     name="${file##*/}"
     name="${name%.rs}"
     case "$MERGED_NAMES$gated" in
-      *" $name "*) ;;
+      *" $SERVER_PKG/$name "* | *" $name "*) ;;
       *) add_server_target "$name" ;;
     esac
   done
@@ -202,6 +217,7 @@ add_line() {
   local -a flags=() cargo_flags=() kinds=() filters=() tests=() merged=() separate=() extra=()
   local i=0 flag after_dashes=0 has_feature=0 expr selected pattern
   checked_name "$pkg"
+  [ "$pkg" = "$SERVER_PKG" ] || load_package_suite "$pkg"
   case "$spec" in
     flags:*) spec="${spec#flags:}" ;;
     *) die "SSOT 줄의 형식을 모릅니다: $pkg $spec" ;;
@@ -223,16 +239,13 @@ add_line() {
           i=$((i + 1))
           checked_name "${flags[$i]:-}"
           cargo_flags+=("$flag" "${flags[$i]}")
-          if [ "$pkg" = "$SERVER_PKG" ] && [ "$flag" = "--test" ]; then
-            case "$MERGED_NAMES" in
-              *" ${flags[$i]} "*) merged+=("${flags[$i]}") ;;
-              *)
-                separate+=("${flags[$i]}")
-                kinds+=("(kind(test) & binary(=${flags[$i]}))")
-                ;;
-            esac
+          if [ "$flag" = "--test" ] && [[ "$MERGED_NAMES" == *" $pkg/${flags[$i]} "* ]]; then
+            merged+=("${flags[$i]}")
           else
             kinds+=("(kind(${flag#--}) & binary(=${flags[$i]}))")
+            if [ "$pkg" = "$SERVER_PKG" ] && [ "$flag" = "--test" ]; then
+              separate+=("${flags[$i]}")
+            fi
           fi
           ;;
         --features)
@@ -319,10 +332,30 @@ load_nested() {
   NESTED_EXPR="package(=$NESTED_CARGO_PKG) & kind(test) & ($names)"
 }
 
+select_other_targets() {
+  local metadata="$WORK_DIR/cargo.json" names name
+  [ -s "$metadata" ] \
+    || cargo metadata --format-version 1 --locked --manifest-path "$MANIFEST" > "$metadata" \
+    || return 1
+  names="$(jq -r --arg packages " ${OTHER_PKGS[*]} " --arg merged "$MERGED_NAMES" '
+    [.packages[] | .name as $pkg | select($packages | contains(" \($pkg) ")) | .targets[]
+      | select(.kind == ["test"] and ((.["required-features"] // []) | length) == 0)
+      | .name as $name | select($merged | contains(" \($pkg)/\($name) ") | not) | $name] | unique[]
+  ' "$metadata")" || return 1
+  [ -n "$names" ] || return 1
+  SELECT+=(--lib --bins)
+  for name in $names; do
+    SELECT+=(--test "$name")
+  done
+}
+
 group_select() {
   case "$1" in
     server) SELECT=("${SERVER_PKGS[@]}" --features "$SERVER_PKG/$SERVER_FEATURE" "${SERVER_TARGETS[@]}") ;;
-    *) SELECT=("${OTHER_PKGS[@]}") ;;
+    *)
+      SELECT=("${OTHER_PKGS[@]}")
+      [ -z "$OTHER_SUITES" ] || select_other_targets || return 1
+      ;;
   esac
 }
 
@@ -337,7 +370,7 @@ group_expr() {
 nextest_group() {
   local group="$1" action="$2"
   shift 2
-  group_select "$group"
+  group_select "$group" || return 1
   cargo nextest "$action" --locked --manifest-path "$MANIFEST" "${SELECT[@]}" -E "$(group_expr "$group")" "$@"
 }
 
@@ -346,13 +379,13 @@ nextest_names() {
   nextest_group "$group" list --message-format oneline --color never > "$raw" \
     || die "cargo nextest list 가 실패했습니다 ($group)."
   [ -s "$raw" ] || die "nextest 가 고른 시험이 0건입니다 ($group)."
-  awk -v server="$SERVER_PKG" -v suite="$MERGED_BIN" '{
+  awk -v suites="$SUITE_PKGS" -v suite="$MERGED_BIN" '{
     id = $1
     name = substr($0, length(id) + 2)
     at = index(id, "::")
     pkg = at ? substr(id, 1, at - 1) : id
     target = at ? substr(id, at + 2) : "lib"
-    if (pkg == server && target == suite) {
+    if (target == suite && index(suites, " " pkg " ")) {
       at = index(name, "::")
       if (!at) { print "FAIL: 파일 이름이 없는 합친 시험: " name > "/dev/stderr"; exit 1 }
       target = substr(name, 1, at - 1)
@@ -520,10 +553,21 @@ use_plain_server_bin() {
 
 build_group() {
   local group="$1" built="$WORK_DIR/$1.binaries.json"
-  group_select "$group"
+  group_select "$group" || return 1
   cargo nextest list --locked --manifest-path "$MANIFEST" "${SELECT[@]}" \
     --list-type binaries-only --message-format json > "$built" || return 1
   [ -s "$built" ] || { echo "FAIL: nextest 묶음 $group 의 시험 실행 파일 목록이 비었습니다." >&2; return 1; }
+}
+
+warm_group() {
+  cargo nextest list --cargo-metadata "$WORK_DIR/cargo.json" \
+    --binaries-metadata "$WORK_DIR/$1.binaries.json" -E "$2" \
+    --message-format oneline --color never > /dev/null \
+    || { echo "FAIL: nextest 묶음 $1 의 시험 실행 파일을 미리 실행하지 못했습니다." >&2; return 1; }
+}
+
+run_once() {
+  "$1" --help > /dev/null 2>&1 < /dev/null || true
 }
 
 test_group() {
@@ -547,10 +591,15 @@ job_prepare() {
 job_plain() {
   build_bin "$SERVER_PKG" "$SERVER_PKG" --target-dir "$PLAIN_TARGET_DIR" \
     || { echo "FAIL: 기능 없는 $SERVER_PKG 실행 파일을 준비하지 못했습니다." >&2; return 1; }
+  run_once "$WORK_DIR/$SERVER_PKG"
 }
 
 job_server_build() {
   build_group server
+}
+
+job_server_warm() {
+  warm_group server "$(group_expr server)"
 }
 
 job_server() {
@@ -559,6 +608,18 @@ job_server() {
 
 job_other_build() {
   build_group other
+}
+
+job_other_warm() {
+  local index=0
+  local -a args=()
+  warm_group other "($OTHER_EXPR)"
+  while [ "$index" -lt "${#FEATURE_PKGS[@]}" ]; do
+    read -r -a args <<< "${FEATURE_FLAGS[$index]}"
+    CARGO_TARGET_DIR="$NESTED_TARGET_DIR" cargo test --locked --manifest-path "$MANIFEST" \
+      -p "${FEATURE_PKGS[$index]}" "${args[@]}" -- --list > /dev/null
+    index=$((index + 1))
+  done
 }
 
 job_other() {
@@ -614,6 +675,14 @@ job_nested() {
   return "$rc"
 }
 
+first_runs_done() {
+  local job state
+  for job in plain server_warm other_warm; do
+    state="STATE_$job"
+    case "${!state}" in pending | running) return 1 ;; esac
+  done
+}
+
 job_gate() {
   GATE=wait
   case "$1" in
@@ -621,9 +690,21 @@ job_gate() {
     server_build)
       case "$STATE_prepare" in ok) GATE=start ;; esac
       ;;
-    server)
+    server_warm)
       case "$STATE_server_build" in
         ok) GATE=start ;;
+        fail | skipped) GATE=skip ;;
+      esac
+      ;;
+    other_warm)
+      case "$STATE_other_build" in
+        ok) GATE=start ;;
+        fail | skipped) GATE=skip ;;
+      esac
+      ;;
+    server)
+      case "$STATE_server_build" in
+        ok) if first_runs_done; then GATE=start; fi ;;
         fail | skipped) GATE=skip ;;
       esac
       ;;
@@ -632,7 +713,7 @@ job_gate() {
       ;;
     other | nested)
       case "$STATE_other_build" in
-        ok) case "$STATE_plain" in ok | fail | given) GATE=start ;; esac ;;
+        ok) if first_runs_done; then GATE=start; fi ;;
         fail | skipped) GATE=skip ;;
       esac
       ;;
