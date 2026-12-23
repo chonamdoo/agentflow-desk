@@ -1656,7 +1656,7 @@ private fun RoomComposerBar(
                 isRunning && selectedSendMode == RoomSendMode.QUEUE -> "현재 작업이 끝나면 보낼 메시지"
                 isRunning -> "멈추고 새 지시 보내기 (@봇 멘션)"
                 isCompleted -> "후속 메시지를 보내 이어가기 (@봇 멘션)"
-                else -> "그룹에 메시지 보내기, @로 봇 멘션"
+                else -> "그룹에 할 말을 입력하세요…"
             },
             canSend = canSend,
             enabled = enabled,
