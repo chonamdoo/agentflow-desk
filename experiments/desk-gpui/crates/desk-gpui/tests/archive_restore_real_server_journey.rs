@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use desk_protocol::{DeskClient, DeskConfig, HostMode};
+use desk_protocol::{DeskClient, DeskConfig, HostMode, SessionStatus};
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, AsyncApp, Bounds, Entity, Keystroke, Pixels,
     WindowBounds, WindowOptions, point, px, size,
@@ -35,6 +35,7 @@ const UNSEEN: &str = "처음 보는 도우미와 나눈 대화";
 const UNSEEN_PROVIDER: &str = "later-provider";
 const REPLACED: &str = "폴더가 바뀐 대화";
 const READING: &str = "읽다가 이어 쓸 대화";
+const CLEANED: &str = "폴더가 정리된 대화";
 const FOLDER_REPLACED: &str = "작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요.";
 const VIEW_ONLY: &str = "보기 전용으로 연결돼 있어서 되돌릴 수 없어요.";
 
@@ -64,6 +65,7 @@ struct World {
     unseen: String,
     replaced: String,
     reading: String,
+    cleaned: String,
     current: String,
 }
 
@@ -251,7 +253,7 @@ fn view_only_token(base_url: &str, owner_token: &str) -> String {
 }
 
 fn build_world(root: &Path, ui_tx: async_channel::Sender<BackendMsg>) -> Result<World, String> {
-    let token = "archive-restore-owner".to_string();
+    let token = "archive-restore-owner-token-0123456789abcdef".to_string();
     let (base_url, server) = start_server(root, &token);
     let runtime = Arc::new(tokio::runtime::Runtime::new().map_err(|err| err.to_string())?);
     let owner = DeskConfig::new(&base_url, &token)
@@ -295,7 +297,46 @@ fn build_world(root: &Path, ui_tx: async_channel::Sender<BackendMsg>) -> Result<
     let unseen = conversation(UNSEEN, None);
     let replaced = conversation(REPLACED, Some(&folder));
     let reading = conversation(READING, None);
-    for id in [&spring, &unseen, &replaced, &reading] {
+    let rested = |id: &str| -> Result<PathBuf, String> {
+        let started = Instant::now();
+        loop {
+            let session = runtime
+                .block_on(owner.get_session_snapshot(id, None))
+                .map_err(|err| err.to_string())?
+                .session;
+            if !matches!(
+                session.status,
+                SessionStatus::Created
+                    | SessionStatus::Queued
+                    | SessionStatus::Starting
+                    | SessionStatus::Running
+            ) {
+                return Ok(PathBuf::from(session.worktree_path.unwrap_or_default()));
+            }
+            check(started.elapsed() < WAIT, "a turn did not end")?;
+            std::thread::sleep(TICK);
+        }
+    };
+    let source = conversation("이어 줄 대화", None);
+    http_post_json(
+        &base_url,
+        &token,
+        &format!("/api/sessions/{source}/messages"),
+        &json!({ "text": "모집 문구를 봐 주세요" }),
+    );
+    rested(&source)?;
+    let cleaned = created_id(&http_post_json(
+        &base_url,
+        &token,
+        &format!("/api/sessions/{source}/handoff"),
+        &json!({ "provider": "claude", "title": CLEANED, "note": "이어서 봐 주세요" }),
+    ));
+    let cleaned_folder = rested(&cleaned)?;
+    check(
+        cleaned_folder.is_dir(),
+        "the server must make a folder for the conversation that goes on",
+    )?;
+    for id in [&spring, &unseen, &replaced, &reading, &cleaned] {
         runtime
             .block_on(owner.archive_session(id, false))
             .map_err(|err| err.to_string())?;
@@ -305,8 +346,8 @@ fn build_world(root: &Path, ui_tx: async_channel::Sender<BackendMsg>) -> Result<
         current = conversation(&format!("요즘 대화 {number}"), None);
     }
     check(
-        folder.exists(),
-        "the server must keep a folder it did not make",
+        folder.exists() && !cleaned_folder.exists(),
+        "the server must clean only the folder it made",
     )?;
     std::fs::rename(&folder, root.join("moved-work-folder")).map_err(|err| err.to_string())?;
     std::fs::create_dir(&folder).map_err(|err| err.to_string())?;
@@ -328,6 +369,7 @@ fn build_world(root: &Path, ui_tx: async_channel::Sender<BackendMsg>) -> Result<
         unseen,
         replaced,
         reading,
+        cleaned,
         current,
     })
 }
@@ -529,7 +571,7 @@ async fn a_restored_conversation_shows_in_the_list_at_once(
     stage: &mut Stage<'_>,
     world: &World,
 ) -> Result<(), String> {
-    stage.open_archive(4).await?;
+    stage.open_archive(5).await?;
     stage.update(|app, cx| {
         app.task_pane.update(cx, |pane, cx| {
             pane.toggle_project_collapse(&world.project, cx);
@@ -547,7 +589,7 @@ async fn a_restored_conversation_shows_in_the_list_at_once(
     stage.press(RESTORE, 2)?;
     stage
         .until("the restored conversation in the list", |app, cx| {
-            app.global_search_modal.read(cx).directory_count() == Some(3)
+            app.global_search_modal.read(cx).directory_count() == Some(4)
                 && listed(app, cx, &world.spring)
         })
         .await?;
@@ -619,12 +661,34 @@ async fn a_provider_the_app_has_not_seen_restores_the_same_way(
     stage.press(RESTORE, 1)?;
     stage
         .until("the conversation of the unseen provider", |app, cx| {
-            app.global_search_modal.read(cx).directory_count() == Some(2)
+            app.global_search_modal.read(cx).directory_count() == Some(3)
                 && listed(app, cx, &world.unseen)
         })
         .await?;
     check(
         !world.archived(&world.unseen)?,
+        "the server must restore it",
+    )
+}
+
+async fn a_conversation_whose_folder_was_cleaned_can_be_restored(
+    stage: &mut Stage<'_>,
+    world: &World,
+) -> Result<(), String> {
+    let line = stage.choose(CLEANED)?;
+    check(
+        line.contains("작업 폴더는 정리됨"),
+        &format!("the row must say that the folder is gone: {line}"),
+    )?;
+    stage.press(RESTORE, 1)?;
+    stage
+        .until("the conversation whose folder was cleaned", |app, cx| {
+            app.global_search_modal.read(cx).directory_count() == Some(2)
+                && listed(app, cx, &world.cleaned)
+        })
+        .await?;
+    check(
+        !world.archived(&world.cleaned)?,
         "the server must restore it",
     )
 }
@@ -766,6 +830,7 @@ async fn walk(stage: &mut Stage<'_>, world: &World) -> Result<(), String> {
     stage.connect(world, &world.token).await?;
     a_restored_conversation_shows_in_the_list_at_once(stage, world).await?;
     a_provider_the_app_has_not_seen_restores_the_same_way(stage, world).await?;
+    a_conversation_whose_folder_was_cleaned_can_be_restored(stage, world).await?;
     a_refused_restore_keeps_the_row_and_says_why(stage, world).await?;
     an_opened_conversation_is_read_only_until_it_is_restored(stage, world).await?;
     a_view_only_connection_says_why(stage, world).await?;
