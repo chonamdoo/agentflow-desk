@@ -1,12 +1,14 @@
 package com.agentflow.mobile
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -36,6 +38,7 @@ import com.agentflow.mobile.domain.repository.ReviewConfigOverview
 import com.agentflow.mobile.domain.repository.ReviewConfigRepository
 import com.agentflow.mobile.domain.repository.ReviewProjectOption
 import com.agentflow.mobile.domain.repository.ReviewSaveOutcome
+import com.agentflow.mobile.ui.components.LocalProviderDirectory
 import com.agentflow.mobile.ui.screens.CodeReviewSettingsRoute
 import com.agentflow.mobile.ui.screens.CodeReviewSettingsScreen
 import com.agentflow.mobile.ui.screens.SettingsArea
@@ -137,7 +140,7 @@ class CodeReviewSettingsScreenTest {
             overviews += 1
             val available = capability ?: return Result.failure(IllegalStateException("snapshot 확인 실패"))
             return Result.success(
-                ReviewConfigOverview(available, if (available) null else "disabled", projects, projects.associate { it.id to attempts }),
+                ReviewConfigOverview(available, if (available) null else "disabled", projects, projects.associate { it.id to attempts }, testProviders),
             )
         }
         override suspend fun load(host: HostProfile, projectId: String, refresh: Boolean): Result<ReviewConfigContext> {
@@ -160,7 +163,9 @@ class CodeReviewSettingsScreenTest {
         composeRule.setContent {
             AgentFlowTheme {
                 val state by vm.state.collectAsState()
-                CodeReviewSettingsScreen(state, vm, connected = true, onBack = {}, onOpenPairing = {})
+                CompositionLocalProvider(LocalProviderDirectory provides testProviders) {
+                    CodeReviewSettingsScreen(state, vm, connected = true, onBack = {}, onOpenPairing = {})
+                }
             }
         }
         composeRule.waitForIdle()
@@ -180,6 +185,25 @@ class CodeReviewSettingsScreenTest {
         composeRule.onNodeWithText("코드 리뷰").performClick()
         assertEquals(SettingsPage.REVIEW, opened)
         assertEquals(SettingsArea.WORKSPACE, SettingsPage.REVIEW.area)
+    }
+
+    @Test
+    fun aNewProviderKeepsItsServerNameAndIdAsReviewer() {
+        val aurora = ReviewUnit("aurora", usable = true, loggedIn = true, accountCount = 1, accountIds = listOf("a1"))
+        val policy = ReviewPolicyDraft("rev-1", false, 3, listOf(ReviewPolicySlot("slot-1", ReviewCandidate("aurora-cli", "a1"))))
+        val repo = FakeRepo(
+            statuses = ArrayDeque(listOf(status(units = listOf(aurora, codex), policy = policy))),
+            outcomes = ArrayDeque(listOf(ReviewSaveOutcome.Saved(status(units = listOf(aurora, codex), revision = "rev-2", policy = policy)))),
+        )
+        val vm = render(repo)
+        scrollTo("code-review-unit-aurora")
+        composeRule.onNode(hasText("오로라") and hasAnyAncestor(hasTestTag("code-review-unit-aurora"))).assertIsDisplayed()
+        vm.setMaxRounds(2)
+        composeRule.waitForIdle()
+        scrollTo("code-review-save")
+        composeRule.onNodeWithTag("code-review-save").performClick()
+        composeRule.waitForIdle()
+        assertEquals("aurora-cli", repo.saves.single().slots.single().primary.provider)
     }
 
     @Test
