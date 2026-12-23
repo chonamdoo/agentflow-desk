@@ -1359,6 +1359,10 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "agents.guides.confirmUnread":
     "바뀔 내용을 확인하지 못했어요. 설치한 모든 도구의 전역 지침 파일을 통째로 바꿔요. 공통 지침과 답변 말투만 남아요.",
   "agents.guides.confirmClean": "도구 {count}개의 전역 지침 파일에서 이 앱이 넣은 지침만 빼요.",
+  "agents.guides.confirmRest":
+    "확인하지 못한 도구({names})도 설치돼 있으면 통째로 바꿔요. 이 도구의 바뀔 내용은 미리 볼 수 없어요.",
+  "agents.guides.confirmRestClean":
+    "확인하지 못한 도구({names})도 설치돼 있으면 이 앱이 넣은 지침만 빼요. 이 도구의 바뀔 내용은 미리 볼 수 없어요.",
   "agents.guides.backup":
     "원래 파일은 같은 폴더에 .bak 파일로 남겨요. 프로젝트 폴더의 지침은 바꾸지 않아요.",
   "agents.guides.apply": "바꾸기",

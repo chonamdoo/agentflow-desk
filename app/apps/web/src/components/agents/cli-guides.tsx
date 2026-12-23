@@ -1,7 +1,8 @@
-import {
-  type AgentConfigCliDiffItem,
+import type {
+  AgentConfigCliDiffItem,
   AgentConfigProvider,
-  type ResponseStyleSettings,
+  ResponseStyleSettings,
+  SnapshotProviderDescriptor,
 } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
@@ -17,7 +18,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { ApiRequestError, useClient } from "@/lib/api";
+import { ApiRequestError, type CodeDenClient, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { PROVIDER_LABELS } from "./agent-config-labels";
@@ -38,7 +39,21 @@ const OUTCOMES = ["synced", "cleaned", "unchanged", "skipped", "error"] as const
 const addsNothing = (style: ResponseStyleSettings | undefined) =>
   style?.preset === "none" || (style?.preset === "custom" && !style.customText.trim());
 
-const labelOf = (root: string) => PROVIDER_LABELS[root as AgentConfigProvider] ?? root;
+const NO_PROVIDERS: SnapshotProviderDescriptor[] = [];
+
+async function readGuides(client: CodeDenClient) {
+  const common = async () => {
+    const { files } = await client.agentConfig.list({});
+    const file = files.find((f) => f.root === "agentflow");
+    if (!file?.exists) return "";
+    return (await client.agentConfig.read({ root: file.root, path: file.path })).content;
+  };
+  const [{ items }, text] = await Promise.all([
+    client.agentConfig.cliDiff(),
+    common().catch(() => null),
+  ]);
+  return { items, blank: text !== null && !text.trim() };
+}
 
 function stateOf(item: AgentConfigCliDiffItem | undefined, empty: boolean) {
   if (!item) return "unknown";
@@ -47,30 +62,33 @@ function stateOf(item: AgentConfigCliDiffItem | undefined, empty: boolean) {
   return item.exists ? "differs" : "missing";
 }
 
-export function CliGuides({
-  commonEmpty,
-  onSynced,
-}: {
-  commonEmpty: boolean;
-  onSynced: () => void;
-}) {
+export function CliGuides({ onSynced }: { onSynced: () => void }) {
   const client = useClient();
   const queryClient = useQueryClient();
   const { t } = useI18n();
   const [asking, setAsking] = useState(false);
   const style = useSnapshotData((s) => s.settings.responseStyle, undefined);
   const diff = useQuery({
-    queryKey: CLI_GUIDES_KEY,
-    queryFn: () => client.agentConfig.cliDiff(),
+    queryKey: [...CLI_GUIDES_KEY, style],
+    queryFn: () => readGuides(client),
     refetchOnMount: "always",
+    refetchOnWindowFocus: "always",
   });
+  const providers = useSnapshotData((s) => s.providers, undefined) ?? NO_PROVIDERS;
+  const labelOf = (root: string) =>
+    providers.find((p) => p.id === root)?.displayName ??
+    PROVIDER_LABELS[root as AgentConfigProvider] ??
+    root;
   const items = diff.data?.items ?? [];
   const changed = items.filter((item) => item.changed);
-  const empty = commonEmpty && addsNothing(style);
+  const known = providers.filter((p) => p.cliSyncSupported).map((p) => p.id);
+  const unchecked = known.filter((id) => !items.some((item) => item.root === id));
+  const empty = diff.data?.blank === true && addsNothing(style);
   const unread = diff.isError;
+  const everyTool = unread || unchecked.length > 0;
   const sync = useMutation({
     mutationFn: () =>
-      client.agentConfig.syncCli(unread ? {} : { targets: changed.map((item) => item.root) }),
+      client.agentConfig.syncCli(everyTool ? {} : { targets: changed.map((item) => item.root) }),
     onSettled: () => {
       setAsking(false);
       void queryClient.invalidateQueries({ queryKey: CLI_GUIDES_KEY });
@@ -79,21 +97,24 @@ export function CliGuides({
   });
   const action = t(empty && !unread ? "agents.guides.clean" : "agents.guides.run");
   const idle =
-    !diff.data || unread
+    !diff.data || unread || changed.length > 0
       ? null
-      : items.length === 0
-        ? "none"
-        : changed.length > 0
-          ? null
-          : empty
-            ? "empty"
-            : "allSame";
+      : empty
+        ? "empty"
+        : items.length > 0
+          ? "allSame"
+          : unchecked.length > 0
+            ? null
+            : "none";
+  const rows =
+    idle === "empty" ? unchecked : [...new Set([...known, ...items.map((item) => item.root)])];
+  const canSync = everyTool || changed.length > 0;
 
   return (
     <div data-testid="cli-guides" className="space-y-2 border-b border-line px-3.5 py-2.5">
       <div className="flex items-center justify-between gap-2">
         <span className="text-2xs font-semibold text-fg3">{t("agents.guides.title")}</span>
-        {(unread || changed.length > 0) && (
+        {!diff.isPending && canSync && (
           <Button
             type="button"
             size="sm"
@@ -101,6 +122,7 @@ export function CliGuides({
             data-testid="agent-config-sync-cli-btn"
             onClick={() => {
               sync.reset();
+              void diff.refetch();
               setAsking(true);
             }}
           >
@@ -119,34 +141,28 @@ export function CliGuides({
           </Button>
         </div>
       )}
-      {diff.data && !unread && idle !== "none" && idle !== "empty" && (
+      {diff.data && !unread && rows.length > 0 && (
         <ul className="space-y-1.5">
-          {[...new Set([...AgentConfigProvider.options, ...items.map((i) => i.root)])].map(
-            (root) => {
-              const item = items.find((candidate) => candidate.root === root);
-              const state = stateOf(item, empty);
-              return (
-                <li
-                  key={root}
-                  data-testid={`cli-guide-${root}`}
-                  className="flex items-center gap-2"
-                >
-                  <ProviderMark provider={root} />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-xs text-fg">{labelOf(root)}</span>
-                    <span className="block text-2xs text-fg4">
-                      {!item
-                        ? t("agents.guides.unknownWhy")
-                        : item.changed
-                          ? t("agents.guides.lines", { add: item.additions, del: item.deletions })
-                          : item.path}
-                    </span>
+          {rows.map((root) => {
+            const item = items.find((candidate) => candidate.root === root);
+            const state = stateOf(item, empty);
+            return (
+              <li key={root} data-testid={`cli-guide-${root}`} className="flex items-center gap-2">
+                <ProviderMark provider={root} />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-xs text-fg">{labelOf(root)}</span>
+                  <span className="block text-2xs text-fg4">
+                    {!item
+                      ? t("agents.guides.unknownWhy")
+                      : item.changed
+                        ? t("agents.guides.lines", { add: item.additions, del: item.deletions })
+                        : item.path}
                   </span>
-                  <Chip tone={TONES[state]}>{t(`agents.guides.${state}`)}</Chip>
-                </li>
-              );
-            },
-          )}
+                </span>
+                <Chip tone={TONES[state]}>{t(`agents.guides.${state}`)}</Chip>
+              </li>
+            );
+          })}
         </ul>
       )}
       {idle && (
@@ -195,12 +211,23 @@ export function CliGuides({
           <DialogHeader>
             <DialogTitle>{action}</DialogTitle>
             <DialogDescription>
-              {unread
-                ? t("agents.guides.confirmUnread")
-                : t(empty ? "agents.guides.confirmClean" : "agents.guides.confirm", {
+              {[
+                unread && t("agents.guides.confirmUnread"),
+                !unread &&
+                  changed.length > 0 &&
+                  t(empty ? "agents.guides.confirmClean" : "agents.guides.confirm", {
                     count: changed.length,
-                  })}{" "}
-              {t("agents.guides.backup")}
+                  }),
+                !unread &&
+                  unchecked.length > 0 &&
+                  t(empty ? "agents.guides.confirmRestClean" : "agents.guides.confirmRest", {
+                    names: unchecked.map(labelOf).join(", "),
+                  }),
+                !canSync && idle && t(`agents.guides.${idle}`),
+                t("agents.guides.backup"),
+              ]
+                .filter(Boolean)
+                .join(" ")}
             </DialogDescription>
           </DialogHeader>
           <div className="max-h-[55dvh] space-y-3 overflow-y-auto scroll-thin">
@@ -230,7 +257,7 @@ export function CliGuides({
             <Button
               type="button"
               data-testid="agent-config-sync-cli-confirm-btn"
-              disabled={sync.isPending || (!unread && changed.length === 0)}
+              disabled={sync.isPending || diff.isFetching || !canSync}
               onClick={() => sync.mutate()}
             >
               {t(sync.isPending ? "agents.guides.applying" : "agents.guides.apply")}

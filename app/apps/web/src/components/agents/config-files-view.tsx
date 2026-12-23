@@ -154,10 +154,6 @@ export function ConfigFilesView({
         )}
         {!phone && kinds.includes("memory") && (
           <CliGuides
-            commonEmpty={
-              files.data !== undefined &&
-              !files.data.files.some((f) => f.root === "agentflow" && f.exists && f.sizeBytes > 0)
-            }
             onSynced={() => {
               refresh();
               void queryClient.invalidateQueries({ queryKey: ["agent-config-file"] });

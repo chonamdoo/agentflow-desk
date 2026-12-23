@@ -1365,6 +1365,10 @@ export const enPages = {
     "What changes could not be checked. Replaces the whole global instructions file of every installed tool. Only the common instructions and the reply style remain.",
   "agents.guides.confirmClean":
     "Takes out only what this app put into the global instructions file. Tools: {count}.",
+  "agents.guides.confirmRest":
+    "Tools that could not be checked ({names}) are replaced too if they are installed. What changes in them cannot be shown first.",
+  "agents.guides.confirmRestClean":
+    "Tools that could not be checked ({names}) are cleaned the same way if they are installed. What changes in them cannot be shown first.",
   "agents.guides.backup":
     "The original stays in the same folder as a .bak file. Instructions in project folders do not change.",
   "agents.guides.apply": "Replace",
