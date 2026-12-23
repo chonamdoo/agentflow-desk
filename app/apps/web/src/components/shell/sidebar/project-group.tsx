@@ -343,13 +343,16 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
         void queryClient.invalidateQueries({ queryKey: snapshotKey });
         setConfirming(false);
         const { worktree } = archived;
-        const description =
+        const kept =
           worktree.status === "skipped_external" || worktree.status === "kept_changes"
-            ? worktree.message ||
-              (worktree.unpushed
-                ? undefined
-                : describeWorktreePreservationReason(worktree.status, worktree.reason, t))
+            ? describeWorktreePreservationReason(worktree.status, worktree.reason, t)
             : undefined;
+        const detail = worktree.message?.trim();
+        let description = kept;
+        if (kept && detail && !worktree.reason) description = detail;
+        if (kept && detail && worktree.reason === "unsafe_worktree") {
+          description = `${kept} ${detail}`;
+        }
         toast.success(t("sidebar.archiveChatDone"), {
           description,
           action: {

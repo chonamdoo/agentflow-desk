@@ -1,4 +1,4 @@
-import type { Project, Session, Snapshot } from "@codeden/contracts";
+import type { ArchiveSessionResponse, Project, Session, Snapshot } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
@@ -473,17 +473,44 @@ describe("ProjectGroup sidebar narrow layout", () => {
 
   it.each([
     [
-      "shows the server's sentence for a kept folder",
-      { message: "Pull request acme/demo#7 is still open, so the worktree was kept" },
-      "Pull request acme/demo#7 is still open, so the worktree was kept",
+      "adds the server's sentence when its own cannot name the cause",
+      { message: "The worktree contains submodules, so it was kept" },
+      "안전상 워크트리 폴더를 보존했습니다. The worktree contains submodules, so it was kept",
     ],
     [
-      "shows the server's sentence for unpushed work",
+      "does the same when unpushed work is listed",
       {
         message: "The worktree has commits that were not pushed, so it was kept",
         unpushed: { current: "feat/x", uncommitted: 0, branches: [], stashes: 0 },
       },
-      "The worktree has commits that were not pushed, so it was kept",
+      "안전상 워크트리 폴더를 보존했습니다. The worktree has commits that were not pushed, so it was kept",
+    ],
+    [
+      "keeps the translated sentence for a cause it can name",
+      {
+        reason: "dirty_files",
+        message: "The worktree has uncommitted or untracked changes, so it was kept",
+      },
+      "커밋되지 않은 변경이나 추적되지 않은 파일이 있어 삭제할 수 없습니다.",
+    ],
+    [
+      "keeps the translated sentence for a folder registered elsewhere",
+      {
+        status: "skipped_external",
+        reason: "external_origin",
+        message: "This worktree was registered externally and was kept.",
+      },
+      "외부에서 등록한 폴더를 보존했습니다.",
+    ],
+    [
+      "shows the server's sentence when there is no cause code",
+      { reason: null, message: "The worktree was moved back to its original path" },
+      "The worktree was moved back to its original path",
+    ],
+    [
+      "keeps its own sentence when the server gives a blank one",
+      { message: "  " },
+      "안전상 워크트리 폴더를 보존했습니다.",
     ],
     [
       "keeps its own sentence when the server gives none",
@@ -510,7 +537,11 @@ describe("ProjectGroup sidebar narrow layout", () => {
     });
     const archiveSession = vi.fn(async () => ({
       session: { ...session, archivedAt: "2026-11-27T07:00:00Z" },
-      worktree: { status: "kept_changes" as const, reason: "unsafe_worktree" as const, ...answer },
+      worktree: {
+        status: "kept_changes",
+        reason: "unsafe_worktree",
+        ...answer,
+      } as ArchiveSessionResponse["worktree"],
     }));
     const success = vi.spyOn(toast, "success");
     const client: CodeDenClient = {

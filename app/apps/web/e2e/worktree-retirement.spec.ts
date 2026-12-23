@@ -334,3 +334,54 @@ test.describe("external worktree preservation and manual removal (#2327)", () =>
     }
   });
 });
+
+test.describe("archiving from the sidebar says why the folder stayed (#2596)", () => {
+  test("keeps the translated sentence for a folder registered elsewhere", async ({ page }) => {
+    const repo = env("CODEDEN_E2E_REPO");
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    await api(page, "POST", "/setup/complete");
+    const project = await ensureProjectId(page);
+    const ext = createExternalWorktree(repo, "sidebar");
+
+    try {
+      const started = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
+        projectId: project,
+        role: "agent",
+        provider: "codex",
+        purpose: `Sidebar external worktree ${Date.now()}`,
+        workKey: `task:e2e-ext-sidebar-${Date.now()}`,
+        worktreePath: ext.path,
+      });
+      expect(started.status).toBe("started");
+
+      await page.evaluate((id) => {
+        const state = { expandedProjects: { [id]: true } };
+        localStorage.setItem("codeden.layout", JSON.stringify({ state, version: 0 }));
+      }, project);
+      await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}`);
+      const group = page.locator("aside").first().locator(`[data-project-id="${project}"]`);
+      await group.getByTestId(`sidebar-project-task-${started.sessionId}`).hover();
+      await group.getByTestId(`sidebar-project-task-delete-${started.sessionId}`).click();
+
+      const answer = page.waitForResponse((res) =>
+        res.url().includes(`/sessions/${started.sessionId}/archive`),
+      );
+      await page.getByTestId("confirm-task-delete-btn").click();
+      const body = (await (await answer).json()) as {
+        worktree: { status: string; reason: string; message: string };
+      };
+      expect(body.worktree.status).toBe("skipped_external");
+      expect(body.worktree.reason).toBe("external_origin");
+
+      const toast = page.locator("[data-sonner-toast]");
+      await expect(toast).toContainText(
+        /외부에서 등록한 폴더를 보존했습니다\.|The externally registered folder was kept\./,
+      );
+      await expect(toast).not.toContainText(body.worktree.message);
+      await expect(toast).toHaveCSS("opacity", "1");
+      await page.screenshot({ path: test.info().outputPath("sidebar-kept-folder.png") });
+    } finally {
+      cleanupExternalWorktree(repo, ext.path, ext.branch);
+    }
+  });
+});
