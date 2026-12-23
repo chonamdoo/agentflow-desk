@@ -222,6 +222,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "inbox.group.triage": "분류 결정",
   "inbox.group.automation_result": "자동화 결과",
   "inbox.group.message": "메시지",
+  "inbox.group.other": "기타 알림",
   "channels.title": "채널",
   "channels.meta": "{connected}/4 연결됨 · {paired}개 페어링 · 대기 티켓 {tickets}개",
   "channels.refresh": "새로고침",

@@ -23,6 +23,7 @@ import {
   INBOX_KIND_SPEC,
   InboxEntry,
   inboxEntryId,
+  inboxKindMeta,
 } from "@/components/inbox/inbox-entry";
 import { ConflictCard } from "@/components/project/conflict-card";
 import { AuthoritySummary } from "@/components/ui/authority";
@@ -232,12 +233,12 @@ function InboxInspector({
 }) {
   const project = useProject(item?.projectId);
   const { t } = useI18n();
-  const kindCounts = new Map<InboxItemKind, number>();
+  const kindCounts = new Map<InboxItem["kind"], number>();
   for (const entry of openItems) {
     kindCounts.set(entry.kind, (kindCounts.get(entry.kind) ?? 0) + 1);
   }
 
-  const spec = item ? INBOX_KIND_SPEC[item.kind] : null;
+  const spec = item ? inboxKindMeta(item.kind) : null;
   const isAf = item ? isAfInboxItem(item) : false;
   const afPayload = item
     ? (item.resolution as unknown as { af?: Record<string, unknown> })?.af
@@ -250,7 +251,7 @@ function InboxInspector({
           {
             key: "kind",
             label: t("inbox.kvKind"),
-            value: <span className="mono">{spec.label}</span>,
+            value: spec.known ? <span className="mono">{spec.label}</span> : t("inbox.badgeNotice"),
           },
           {
             key: "source",
@@ -265,8 +266,12 @@ function InboxInspector({
           { key: "status", label: t("inbox.kvStatus"), value: item.status },
           { key: "priority", label: t("inbox.kvPriority"), value: item.priority },
           { key: "created", label: t("inbox.kvOpened"), value: ago(item.createdAt) },
-          { key: "opens", label: t("inbox.kvOpensOn"), value: spec.opensOn },
-          { key: "resolves", label: t("inbox.kvResolvesVia"), value: spec.resolvesVia },
+          ...(spec.known
+            ? [
+                { key: "opens", label: t("inbox.kvOpensOn"), value: spec.opensOn },
+                { key: "resolves", label: t("inbox.kvResolvesVia"), value: spec.resolvesVia },
+              ]
+            : []),
           ...(op
             ? [
                 {
@@ -358,9 +363,11 @@ function InboxInspector({
               ground="s1"
             />
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-              <Badge tone={spec.tone} icon={spec.icon}>
-                {spec.label}
-              </Badge>
+              {spec.known && (
+                <Badge tone={spec.tone} icon={spec.icon}>
+                  {spec.label}
+                </Badge>
+              )}
               <span
                 className="badge plain"
                 style={{ "--tone": "var(--idle)" } as React.CSSProperties}
