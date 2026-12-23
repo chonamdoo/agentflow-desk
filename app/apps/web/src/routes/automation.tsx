@@ -13,7 +13,7 @@ import {
   toUpdateRequest,
 } from "@/components/automations/draft";
 import { ExportMenu } from "@/components/automations/export-menu";
-import { ACTION_LABEL, describeTrigger } from "@/components/automations/meta";
+import { describeTrigger } from "@/components/automations/meta";
 import { RunConflictCard } from "@/components/automations/run-conflict";
 import { RunsTable } from "@/components/automations/runs-table";
 import { ScheduleCard } from "@/components/automations/schedule-card";
@@ -90,7 +90,7 @@ export function AutomationPage({
       } else {
         setPrecheckError(e.message);
       }
-      toast.error("Couldn't save", { description: e.message });
+      toast.error(t("automations.new.saveFailed"), { description: e.message });
     },
   });
 
@@ -134,7 +134,7 @@ export function AutomationPage({
             <OriginBadges item={item} />
           </span>
         }
-        meta={`${describeTrigger(a.trigger)} · ${ACTION_LABEL[a.action.type]}`}
+        meta={`${describeTrigger(a.trigger)} · ${t(`automations.action.${a.action.type}`)}`}
         actions={
           <>
             <DetailActions item={item} projectId={projectId} />
@@ -159,7 +159,7 @@ export function AutomationPage({
                   title={problems.join(" ")}
                   onClick={() => save.mutate(draft)}
                 >
-                  <Save /> {save.isPending ? "Saving…" : "Save"}
+                  <Save /> {t(save.isPending ? "automations.new.saving" : "automations.new.save")}
                 </Button>
               </>
             )}

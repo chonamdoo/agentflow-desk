@@ -8,6 +8,17 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.send.unconfirmed":
     "메시지가 나갔는지 확인하지 못했어요. 봇에게 다시 요청하기 전에 {channel}에서 먼저 확인해 주세요. ({reason})",
   "bots.send.closed": "이미 처리된 승인이에요. 이번에는 아무것도 보내지 않았어요.",
+  "bots.say.label": "말로 적기",
+  "bots.say.placeholder": "예: 평일 오전 9시 30분 PR 요약",
+  "bots.say.fill": "칸 채우기",
+  "bots.say.filling": "채우는 중",
+  "bots.say.help":
+    "적은 말로 아래 칸을 채워요. 시각이 없으면 09:00, 되풀이하는 날이 없으면 매일로 채워요. 한 번만 하는 예약은 없어요.",
+  "bots.say.filled": "아래 칸을 채웠어요. 확인한 뒤 추가하세요.",
+  "bots.say.repeats": "한 번이 아니라 매일 {time}에 되풀이하게 채웠어요.",
+  "bots.say.deep":
+    "깊게 봐 달라고 적어서 모델을 두 번 써요. 먼저 요청을 다듬고, 그다음에 실행해요.",
+  "bots.say.failed": "예약 문장을 읽지 못했어요. 다시 누르거나 아래 칸을 직접 채우세요.",
   "bots.pauseTitle": "이 봇 멈추기",
   "bots.pauseScope": "{name}에만 적용합니다. 다른 봇과 예약 설정은 그대로 유지됩니다.",
   "bots.pauseAction": "멈추기",
@@ -439,6 +450,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.levelFullUnattended":
     "사람이 보지 않을 때도 묻지 않고 모두 실행해요. 믿을 수 있는 일에만 쓰세요.",
   "composer.levelFullImport": "켜기 전에 프롬프트를 확인하세요.",
+  "composer.capLowers": "실행할 때 {level}으로 낮춰요.",
+  "composer.capNote": "상한이 {level}이에요. 설정의 권한에서 바꿀 수 있어요.",
   "composer.noReadOnly": "이 제공자는 읽기 전용을 보장할 수 없어요.",
   "composer.plan": "계획",
   "composer.planMode": "계획 모드",
@@ -672,6 +685,19 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "project.startSession": "새 작업 시작",
   "project.automations": "자동화",
   "project.manageAutomations": "관리, 실행 기록 및 템플릿 →",
+  "usage.spend.title": "비용",
+  "usage.spend.titleApi": "API로 환산한 비용",
+  "usage.spend.mostly": "주로 {model}",
+  "usage.spend.report": "전체 보고서",
+  "usage.spend.today": "오늘",
+  "usage.spend.week": "7일",
+  "usage.spend.month": "이번 달",
+  "usage.spend.chart": "최근 14일의 하루 비용",
+  "usage.spend.budgetDaily": "하루 예산",
+  "usage.spend.budgetMonthly": "한 달 예산",
+  "factory.digest.ready": "{day} 요약을 만들었어요",
+  "factory.digest.title": "{day} 요약:",
+  "factory.digest.counts": "완료 {shipped}개, 거절 {rejected}개, 대기 {waiting}개",
   "reports.title": "사용량 및 비용",
   "reports.exportCsv": "CSV 내보내기",
   "reports.field.provider": "프로바이더",
@@ -857,6 +883,42 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "authRetry.sent": "요청을 다시 보냈어요.",
   "authRetry.retry": "이 요청만 다시 시도",
   "authRetry.changed": "원래 요청을 확인할 수 없어요. 대화를 확인해 주세요.",
+  "limit.title": "{account}의 사용 한도가 찼어요",
+  "limit.plainTitle": "사용 한도가 찼어요",
+  "limit.windowTitle": "{account}의 {window} 한도가 찼어요",
+  "limit.outlook.resumes":
+    "{when}에 다시 쓸 수 있어요. AgentFlow를 켜 두면 보통 한도가 풀린 뒤 이 대화를 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요.",
+  "limit.outlook.manual":
+    "{when}에 다시 쓸 수 있어요. 그 뒤에 직접 다시 보내 주세요. 지금 설정을 켜도 이미 멈춘 대화는 이어지지 않아요.",
+  "limit.outlook.unsure":
+    "{when}에 다시 쓸 수 있어요. 그때 대화가 이어지지 않으면 직접 다시 보내 주세요.",
+  "limit.outlook.passed":
+    "한도가 풀릴 시각이 지났어요. 대화가 이어지지 않으면 직접 다시 보내 주세요.",
+  "limit.outlook.unknown": "언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요.",
+  "limit.outlook.other":
+    "봇이 쓰는 계정의 한도일 수 있어서 언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요.",
+  "limit.otherAccount":
+    "기다리지 않으려면 다른 계정으로 새 대화를 시작하세요. 이전 대화 내용은 넘어가지 않고 여기에 그대로 남아요.",
+  "limit.pick": "새 대화에 쓸 계정",
+  "limit.noQuota": "한도 정보 없음",
+  "limit.start": "새 대화 시작하기",
+  "limit.retry": "다시 시도하기",
+  "limit.settings": "한도 설정",
+  "limit.started": "다른 계정으로 새 대화를 시작했어요",
+  "limit.startedHint":
+    "이전 대화 내용은 넘어가지 않았어요. 이전 대화는 그대로 남아 있고, 바뀐 파일은 같은 폴더에 있어요.",
+  "limit.startError": "새 대화를 시작하지 못했어요",
+  "limit.otherAccountHere":
+    "기다리지 않으려면 이 대화의 계정을 바꾸세요. 대화는 여기서 이어지고, 멈춘 요청은 바꾼 뒤에 직접 다시 보내야 해요.",
+  "limit.pickHere": "이 대화에서 쓸 계정",
+  "limit.switch": "이 계정으로 바꾸기",
+  "limit.switched": "이 대화의 계정을 바꿨어요",
+  "limit.switchedOutlook":
+    "이 대화의 계정을 바꿨어요: {account}. 멈춘 요청은 직접 다시 보내 주세요.",
+  "limit.switchedResumes":
+    "이 대화의 계정을 바꿨어요: {account}. 지금 이어 가려면 직접 다시 보내 주세요. 보내지 않으면 보통 한도가 풀린 뒤 바꾼 계정으로 이어서 해요.",
+  "limit.unconfirmed": "계정이 바뀌었는지 확인하지 못했어요. 입력창 위에서 다시 확인해 주세요.",
+  "limit.switchError": "계정을 바꾸지 못했어요",
   "setup.fix.upgrade": "업그레이드",
   "setup.fix.configure": "설정",
   "setup.details": "문제 해결 정보",
