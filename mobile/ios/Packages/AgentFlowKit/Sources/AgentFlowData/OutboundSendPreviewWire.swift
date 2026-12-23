@@ -76,7 +76,7 @@ struct OutboundSendPreviewWire {
         index += 1
         while let byte = current {
             index += 1
-            if byte == Character("\\").asciiValue { index += 1 }
+            if byte == Character("\\").asciiValue, index < bytes.count { index += 1 }
             if byte == Character("\"").asciiValue { return }
         }
     }

@@ -29,7 +29,8 @@ enum OutboundSendWire {
         if let delivery = root?["delivery"].flatMap(fields) {
             let answeredBefore = code == closedCode
             let message = answeredBefore ? nil : text(error, "message")
-            let reason = message ?? text(delivery, "reason") ?? text(delivery, "reasonCode") ?? (answeredBefore ? nil : code)
+            let known = text(delivery, "reasonCode").flatMap { deliveryReasons[$0] }
+            let reason = known ?? message ?? text(delivery, "reason") ?? text(delivery, "reasonCode") ?? (answeredBefore ? nil : code)
             switch text(delivery, "state") {
             case "sent":
                 return .sent(deliveredAt: text(delivery, "deliveredAt"))
@@ -51,6 +52,7 @@ enum OutboundSendWire {
             return statusCode >= 500 ? .unknown(reason: reason) : .refused(reason: reason)
         }
         if code == closedCode { return .notSent(reason: closedReason) }
+        if code == expiredCode { return .notSent(reason: expiredReason) }
         let reason = refusalReason(code: code, message: message)
         if neverLeftCodes.contains(code) || code.hasPrefix("egress_") { return .notSent(reason: reason) }
         if statusCode >= 500 { return .unknown(reason: reason) }
@@ -77,6 +79,13 @@ enum OutboundSendWire {
     private static let neverLeftCodes: Set<String> = ["upstream_resolve_failed", "ssrf_blocked"]
     private static let closedCode = "approval_already_consumed"
     private static let closedReason = "이미 끝났거나 거절된 요청이라 보내기를 시작하지 않았습니다."
+    private static let expiredCode = "approval_expired"
+    private static let expiredReason = "유효 시간이 지나 보내지 않았습니다. 새 요청이 필요해요."
+    private static let deliveryReasons = [
+        "approval_closed": closedReason,
+        "result_not_recorded": "보내기를 시작했지만 결과가 기록되지 않았습니다.",
+        "gate_closed_before_dispatch": "보내기 직전에 보낼 수 없게 되어 보내지 않았습니다."
+    ]
     private static let sendReasons = [
         "mobile_readonly": "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다.",
         "forbidden": "이 기기의 권한으로는 할 수 없습니다. 컴퓨터에서 권한을 확인해 주세요.",
