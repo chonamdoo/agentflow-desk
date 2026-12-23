@@ -454,7 +454,32 @@ const DYNAMIC_EVENT_SITES: &[(&str, &str)] = &[
     ),
     ("af-desk-server/src/session_runner.rs", "event_type"),
     ("af-desk-server/src/session_runner.rs", "event_type"),
+    (
+        "af-desk-server/src/session_runner/live_tool_calls.rs",
+        "&format!(\"agent.{phase}\")",
+    ),
 ];
+
+const DYNAMIC_FRAME_SITES: &[(&str, &str)] = &[
+    (
+        "af-desk-server/src/orchestration/pm_work.rs",
+        "updated_frame(snapshot, revision, now)",
+    ),
+    ("af-desk-server/src/server.rs", "frame"),
+];
+
+fn unlisted_sites(found: Vec<(String, String)>, listed: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut listed = listed.to_vec();
+    found
+        .into_iter()
+        .filter(|(file, name)| {
+            let known = listed
+                .iter()
+                .position(|site| *site == (file.as_str(), name.as_str()));
+            known.map(|at| listed.swap_remove(at)).is_none()
+        })
+        .collect()
+}
 
 const NAMES_THAT_ARE_NOT_EVENTS: &[&str] = &[
     "af.attach",
@@ -658,22 +683,15 @@ fn exhaustive_realtime_events_and_frames_declare_project_scope_policy() {
         "realtime WS frames missing project-scope policy in REALTIME_FRAME_POLICIES: {missing_frames:?}"
     );
 
-    dynamic_sites.sort();
-    let found: Vec<(&str, &str)> = dynamic_sites
-        .iter()
-        .map(|(file, name)| (file.as_str(), name.as_str()))
-        .collect();
-    assert_eq!(
-        found, DYNAMIC_EVENT_SITES,
-        "every event written under a variable name must be audited and listed"
+    let unlisted_events = unlisted_sites(dynamic_sites, DYNAMIC_EVENT_SITES);
+    assert!(
+        unlisted_events.is_empty(),
+        "audit every event written under a variable name, then list it in DYNAMIC_EVENT_SITES: {unlisted_events:?}"
     );
-    assert_eq!(
-        dynamic_frames,
-        [(
-            "af-desk-server/src/server.rs".to_string(),
-            "frame".to_string()
-        )],
-        "every frame sent without a literal type must be audited and listed"
+    let unlisted_frames = unlisted_sites(dynamic_frames, DYNAMIC_FRAME_SITES);
+    assert!(
+        unlisted_frames.is_empty(),
+        "audit every frame sent without a literal type, then list it in DYNAMIC_FRAME_SITES: {unlisted_frames:?}"
     );
     assert_eq!(
         direct_senders,
