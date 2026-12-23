@@ -173,13 +173,29 @@ class SessionGitPanelTest {
         git.failure = "Git이 커밋을 거절했어요.\nhook: missing ticket"
         show()
         tag("git-message").performTextInput("m")
-        status = Result.failure(IllegalStateException("서버가 쉬고 있어요"))
+        val commit = CompletableDeferred<Unit>().also { git.gate = it }
         tag("git-commit").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("commit m null"), git.sent)
+        status = Result.failure(IllegalStateException("서버가 쉬고 있어요"))
+        commit.complete(Unit)
         compose.waitForIdle()
         sees("커밋하지 못했어요")
         sees("hook: missing ticket")
         sees("서버가 쉬고 있어요")
         tag("git-commit").assertIsNotEnabled()
+        assertEquals("m", work.state.value.message)
+    }
+
+    @Test
+    fun anUnreadableFileListIsNotCalledAChangedOneAndNothingIsSent() {
+        show()
+        tag("git-message").performTextInput("m")
+        status = Result.failure(IllegalStateException("서버가 쉬고 있어요"))
+        tag("git-commit").performClick()
+        compose.waitForIdle()
+        sees("바뀐 파일을 다시 읽지 못해 보내지 않았어요.")
+        assertTrue(git.sent.isEmpty())
         assertEquals("m", work.state.value.message)
     }
 

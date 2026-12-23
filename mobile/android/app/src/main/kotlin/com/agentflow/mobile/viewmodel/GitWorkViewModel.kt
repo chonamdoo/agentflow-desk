@@ -102,8 +102,9 @@ internal class SessionGitWork(
         val paths = if (everything) null else included.filterNot { it.isStagedRemoval }.map { it.path }
         val count = if (everything && status.truncated) "모든 변경" else "파일 ${included.size}개"
         perform(GitStep.COMMIT, setOf(GitPart.STATUS, GitPart.DIFF), "커밋하지 못했어요") {
-            val sent = if (everything && isOutdated(status)) {
-                Result.failure(IllegalStateException("그사이 바뀐 파일이 달라져 보내지 않았어요. 새로 읽은 목록을 보고 다시 눌러 주세요."))
+            val stale = if (everything) whyListIsStale(status) else null
+            val sent = if (stale != null) {
+                Result.failure(IllegalStateException(stale))
             } else {
                 git.commit(host, session, current.message.trim(), paths)
             }
@@ -114,8 +115,14 @@ internal class SessionGitWork(
         }
     }
 
-    private suspend fun isOutdated(shown: ProjectRecord.Git): Boolean =
-        (readStatus().getOrNull() as? ProjectRecord.Git)?.files != shown.files
+    private suspend fun whyListIsStale(shown: ProjectRecord.Git): String? {
+        val latest = readStatus().getOrNull() as? ProjectRecord.Git
+        return when {
+            latest == null -> "바뀐 파일을 다시 읽지 못해 보내지 않았어요. 연결을 확인하고 다시 눌러 주세요."
+            latest.files != shown.files -> "그사이 바뀐 파일이 달라져 보내지 않았어요. 새로 읽은 목록을 보고 다시 눌러 주세요."
+            else -> null
+        }
+    }
 
     fun push(target: String) {
         val current = mutable.value
