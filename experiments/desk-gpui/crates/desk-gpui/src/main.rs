@@ -77,6 +77,7 @@ pub(crate) mod settings_pane;
 mod setup_recovery;
 pub(crate) mod setup_view;
 pub(crate) mod studios_think_pane;
+mod start_conversation;
 mod subscription_rail;
 pub(crate) mod surface_state;
 #[cfg(feature = "test-support")]
@@ -228,6 +229,9 @@ use crate::settings_pane::{SettingsPane, SettingsPaneCallbacks, SettingsPanePast
 use crate::setup_view::{
     SetupAction, SetupRoleModelPreview, SetupViewState, open_command_in_external_terminal,
     render_setup_body, should_auto_enter_setup,
+};
+use crate::start_conversation::{
+    StartConversation, WorkspaceEmptyState, workspace_empty_subtitle,
 };
 use crate::studios_think_pane::{StudiosThinkCallbacks, StudiosThinkPane};
 use crate::surface_state::SurfaceState;
@@ -2709,9 +2713,7 @@ pub struct DeskApp {
     startup_legacy_bot_sync_checked: HashSet<String>,
     bots_estop: bool,
     initial_session_loaded: bool,
-    opening_last_conversation: bool,
-    last_conversation_id: Option<String>,
-    auto_opened_session_id: Option<String>,
+    start_conversation: StartConversation,
     server_error: Option<String>,
     is_standalone_server: bool,
 }
@@ -5466,11 +5468,7 @@ impl DeskApp {
         });
 
         let bench_enabled = bench.lock().expect("bench").has_output_path();
-        let center_mode = if bench_enabled {
-            CenterMode::Home
-        } else {
-            CenterMode::WorkspaceEmpty
-        };
+        let center_mode = StartConversation::first_screen(bench_enabled);
         let thread_gen = Arc::new(AtomicU64::new(0));
         let initial_show_diff = args.bench_report.is_some();
         let initial_generation = backend.connection_generation();
@@ -5740,9 +5738,7 @@ impl DeskApp {
             startup_legacy_bot_sync_checked: HashSet::new(),
             bots_estop: false,
             initial_session_loaded: args.session_id.is_some(),
-            opening_last_conversation: !bench_enabled,
-            last_conversation_id: None,
-            auto_opened_session_id: None,
+            start_conversation: StartConversation::new(bench_enabled),
             server_error: initial_server_error.clone(),
             is_standalone_server: initial_is_standalone,
         };
@@ -7063,40 +7059,6 @@ impl DeskApp {
         self.sync_sidebar_projects(cx);
         self.sync_thread_pending_approvals(cx);
         self.sync_sidebar_selection(cx);
-    }
-
-    fn open_last_conversation(&mut self, cx: &mut Context<Self>) {
-        let session_slot = self.session_slot.clone();
-        if let Some(sid) = self.last_conversation_id.clone() {
-            self.select_session(sid, cx);
-        } else if let Some(pid) = self.projects.first().map(|p| p.id.clone()) {
-            self.handle_backend_msg(BackendMsg::SelectProject(pid), &session_slot, cx);
-        } else {
-            self.enter_workspace_empty(&session_slot, cx);
-            cx.notify();
-        }
-    }
-
-    fn open_startup_conversation(&mut self, cx: &mut Context<Self>) {
-        self.opening_last_conversation = false;
-        let mode = self.center_mode;
-        if matches!(mode, CenterMode::Home | CenterMode::Project) {
-            return;
-        }
-        let requested = self.args.session_id.clone().filter(|sid| {
-            self.active_session_id.as_ref() == Some(sid) && self.sessions_meta.contains_key(sid)
-        });
-        match requested {
-            Some(sid) => self.select_session(sid, cx),
-            None => self.open_last_conversation(cx),
-        }
-        self.auto_opened_session_id = self.active_session_id.clone();
-        if mode == CenterMode::WorkspaceEmpty {
-            self.schedule_workspace_focus();
-        } else {
-            self.center_mode = mode;
-            self.sync_sidebar_selection(cx);
-        }
     }
 
     fn refresh_health_studio_if_open(&mut self, cx: &mut Context<Self>) {
@@ -9119,9 +9081,7 @@ impl DeskApp {
                     }
                 );
                 let is_remote = connection_mode.is_remote();
-                self.opening_last_conversation |= !self.bench_enabled
-                    && self.connection_mode.remote_destination()
-                        != connection_mode.remote_destination();
+                self.reopen_after_moving_to(&connection_mode);
                 self.connection_mode = connection_mode;
                 self.apply_verified_draft_scope(generation, false, cx);
                 self.surface_state.on_heartbeat_ok(current_hms());
@@ -14825,9 +14785,7 @@ impl DeskApp {
                 self.setup_state.loading = false;
                 match res {
                     Ok((status, scope)) => {
-                        let on_auto_opened = self.center_mode == CenterMode::Project
-                            && self.active_session_id == self.auto_opened_session_id;
-                        let user_navigated_away = !on_auto_opened
+                        let user_navigated_away = !self.shows_auto_opened_conversation()
                             && !matches!(
                                 self.center_mode,
                                 CenterMode::Home | CenterMode::WorkspaceEmpty
@@ -16538,10 +16496,7 @@ impl DeskApp {
         self.sync_new_session_modal_runtime(cx);
 
         self.projects = project_overviews;
-        self.last_conversation_id = state
-            .snapshot
-            .as_ref()
-            .and_then(|snap| last_project_conversation(&self.projects, &snap.sessions));
+        self.remember_last_conversation(state.snapshot.as_ref());
         cap_af_compositions_cache(&mut self.af_compositions_by_project, &self.projects);
         let valid_session_ids: HashSet<String> = sessions.iter().map(|s| s.id.clone()).collect();
         self.status_bar_session_usage_cache
@@ -16921,10 +16876,7 @@ impl DeskApp {
         });
         self.sync_thread_model_picker(cx);
 
-        if state.snapshot.is_some() && self.opening_last_conversation {
-            self.open_startup_conversation(cx);
-        }
-
+        self.open_startup_conversation(state.snapshot.is_some(), cx);
         if state.snapshot.is_some() {
             if !self.task_ready_scheduled {
                 self.task_ready_scheduled = true;
@@ -19630,17 +19582,7 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let state = if self.opening_last_conversation {
-            if self.server_error.is_some() {
-                WorkspaceEmptyState::WaitingForServer
-            } else {
-                WorkspaceEmptyState::Opening
-            }
-        } else if self.projects.is_empty() {
-            WorkspaceEmptyState::NoProjects
-        } else {
-            WorkspaceEmptyState::PickProject
-        };
+        let state = self.workspace_empty_state();
         let ui_tx = self.backend.ui_tx.clone();
         let app = cx.entity();
         render_workspace_empty_surface(
@@ -23398,23 +23340,6 @@ pub(crate) fn should_enter_workspace_empty_on_project_remove(
             || (was_pending_remove && active_project_id.is_none()))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WorkspaceEmptyState {
-    Opening,
-    WaitingForServer,
-    NoProjects,
-    PickProject,
-}
-
-pub(crate) fn workspace_empty_subtitle(state: WorkspaceEmptyState) -> &'static str {
-    match state {
-        WorkspaceEmptyState::Opening => "마지막 대화를 여는 중이에요.",
-        WorkspaceEmptyState::WaitingForServer => "서버에 연결하면 마지막 대화를 열어요.",
-        WorkspaceEmptyState::NoProjects => "시작하려면 프로젝트를 추가하세요.",
-        WorkspaceEmptyState::PickProject => "시작하려면 사이드바에서 프로젝트를 선택하세요.",
-    }
-}
-
 pub(crate) fn workspace_empty_shortcut_rows(
     has_projects: bool,
 ) -> Vec<(&'static str, Vec<&'static str>)> {
@@ -25459,22 +25384,6 @@ fn sidebar_task_sort_tier(task: &ProjectTaskItem) -> u8 {
     }
 }
 
-pub(crate) fn last_project_conversation(
-    projects: &[ProjectOverview],
-    sessions: &[desk_protocol::Session],
-) -> Option<String> {
-    projects
-        .iter()
-        .filter_map(|project| project.primary_session_id.as_deref())
-        .filter_map(|sid| sessions.iter().find(|session| session.id == sid))
-        .max_by(|a, b| {
-            a.updated_at
-                .cmp(&b.updated_at)
-                .then_with(|| a.created_at.cmp(&b.created_at))
-        })
-        .map(|session| session.id.clone())
-}
-
 pub(crate) fn next_session_for_project(
     projects: &[ProjectOverview],
     project_id: &str,
@@ -26651,46 +26560,6 @@ mod tests {
         assert_eq!(sidebar_ids, vec!["card-working", "s-pm"]);
         assert_eq!(projects[0].tasks.len(), 8);
         assert!(projects[0].tasks.iter().any(|t| t.id == "card-cancelled"));
-    }
-
-    #[test]
-    fn last_conversation_is_the_newest_visible_conversation_of_any_project() {
-        let session = |id: &str, updated_at: &str| -> desk_protocol::Session {
-            serde_json::from_value(serde_json::json!({
-                "id": id,
-                "status": "idle",
-                "createdAt": "2026-12-01T00:00:00.000Z",
-                "updatedAt": updated_at,
-            }))
-            .expect("session")
-        };
-        let project = |id: &str, primary: Option<&str>| ProjectOverview {
-            id: id.to_string(),
-            name: id.to_string(),
-            branch: None,
-            is_af_managed: false,
-            held: false,
-            working_count: 0,
-            merge_ready_count: 0,
-            pending_confirm_count: 0,
-            primary_session_id: primary.map(str::to_string),
-            tasks: Vec::new(),
-        };
-        let sessions = [
-            session("older", "2026-12-20T00:00:00.000Z"),
-            session("newest", "2026-12-22T00:00:00.000Z"),
-            session("home", "2026-12-23T00:00:00.000Z"),
-        ];
-        let projects = [
-            project("p-empty", None),
-            project("p-old", Some("older")),
-            project("p-new", Some("newest")),
-        ];
-        assert_eq!(
-            last_project_conversation(&projects, &sessions).as_deref(),
-            Some("newest")
-        );
-        assert_eq!(last_project_conversation(&projects[..1], &sessions), None);
     }
 
     #[test]

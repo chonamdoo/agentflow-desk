@@ -120,14 +120,14 @@ async fn open_app(
     let app = slot.lock().expect("slot").take().expect("app");
     app.read_with(cx, |app, _| {
         assert!(
-            app.opening_last_conversation && app.center_mode == CenterMode::WorkspaceEmpty,
+            app.start_conversation.opening && app.center_mode == CenterMode::WorkspaceEmpty,
             "the app must not start on Home"
         );
     })
     .expect("read first frame");
     backend.connect_client(client);
     wait_for(cx, "startup conversation decided", WAIT, |cx| {
-        app.read_with(cx, |app, _| !app.opening_last_conversation)
+        app.read_with(cx, |app, _| !app.start_conversation.opening)
             .unwrap_or(false)
     })
     .await;
