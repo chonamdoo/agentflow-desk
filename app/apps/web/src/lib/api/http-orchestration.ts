@@ -146,6 +146,8 @@ const SwarmBatchListResponseSchema = z.object({
   batches: z.array(SwarmBatchDetailSchema),
 });
 
+const SwarmBatchRevisionSchema = z.object({ batchId: z.string(), planSha: z.string().min(1) });
+
 const SwarmBatchRetrySliceOutcomeSchema = z.object({
   sliceId: z.string(),
   state: z.string(),
@@ -325,6 +327,13 @@ export function httpOrchestrationApi(http: Fetcher): OrchestrationApi {
         `/projects/${enc(projectId)}/swarm/batches/${enc(batchId)}/${decision}`,
         { planSha, ...shown },
         (v) => SwarmBatchDecision.parse(v),
+      ),
+    reviseBatch: (projectId, batchId, planSha, slices) =>
+      http.call(
+        "PATCH",
+        `/projects/${enc(projectId)}/swarm/batches/${enc(batchId)}`,
+        { planSha, slices },
+        (v) => SwarmBatchRevisionSchema.parse(v),
       ),
     retryBatch: (projectId, batchId, planSha, sliceRefs) => {
       const cleanedRefs = sliceRefs.map((ref) => ref.trim());

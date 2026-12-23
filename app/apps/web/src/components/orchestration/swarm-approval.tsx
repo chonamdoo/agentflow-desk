@@ -1,10 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RotateCcw } from "lucide-react";
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { Badge, Button, type DsStatusTone, Well } from "@/components/ui/design-system";
 import { useClient } from "@/lib/api";
 import type {
+  RevisedSwarmSlice,
   SwarmBatchDetail,
   SwarmBatchSliceDetail,
   SwarmBatchSliceStatus,
@@ -19,13 +20,23 @@ import {
   settleSwarmBatchesRefresh,
   swarmBatchesQueryKey,
 } from "@/lib/swarm-batch-events";
+import { cn } from "@/lib/utils";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
+import { PlanEdited, PlanEditForm, type SliceDraft, toDraft } from "./plan-edit";
 import {
   PlanWorkflow,
   planRefusalToast,
   type ShownWorkflows,
   shownWorkflows,
 } from "./plan-workflow";
+
+const CARD_CLASS =
+  "mb-2 space-y-2.5 rounded-[var(--r-xl)] border border-line bg-s1 p-3 text-sm text-fg";
+
+interface PlanEdit {
+  readonly planSha: string;
+  readonly drafts: readonly SliceDraft[] | null;
+}
 
 const VISIBLE_BATCH_STATES = new Set<SwarmBatchState>([
   "proposed",
@@ -133,6 +144,14 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
   const cache = useQueryClient();
   const inFlightBatchesRef = useRef<Set<string>>(new Set());
   const actionLocked = useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal");
+  const [edits, setEdits] = useState<ReadonlyMap<string, PlanEdit>>(new Map());
+  const setEdit = (batchId: string, edit: PlanEdit | null) =>
+    setEdits((current) => {
+      const next = new Map(current);
+      if (edit) next.set(batchId, edit);
+      else next.delete(batchId);
+      return next;
+    });
 
   const batchesQuery = useQuery({
     queryKey: swarmBatchesQueryKey(projectId, updatedAt),
@@ -230,10 +249,32 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
     onSettled: (_data, _error, { scopeProjectId, batchId }) => settleBatch(scopeProjectId, batchId),
   });
 
+  const revise = useMutation({
+    networkMode: "always",
+    retry: false,
+    mutationFn: ({
+      scopeProjectId,
+      batchId,
+      planSha,
+      slices,
+    }: {
+      scopeProjectId: string;
+      batchId: string;
+      planSha: string;
+      slices: readonly RevisedSwarmSlice[];
+    }) => {
+      if (isClientDisconnected()) return Promise.reject(createOfflineApiError(lang));
+      return orchestration.reviseBatch(scopeProjectId, batchId, planSha, slices);
+    },
+    onSuccess: ({ planSha }, { batchId }) => setEdit(batchId, { planSha, drafts: null }),
+    onSettled: (_data, _error, { scopeProjectId, batchId }) => settleBatch(scopeProjectId, batchId),
+  });
+
   const refreshFailed = batchesQuery.isError;
   const isBusy =
     decide.isPending ||
     retry.isPending ||
+    revise.isPending ||
     batchesQuery.isFetching ||
     batchesQuery.isPlaceholderData ||
     refreshFailed;
@@ -246,6 +287,16 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
     const shown: ShownWorkflows = action === "approve" ? shownWorkflows(batch.slices) : [];
     inFlightBatchesRef.current.add(batchId);
     decide.mutate({ scopeProjectId: projectId, batchId, planSha, action, shown });
+  };
+
+  const handleRevise = async (
+    batchId: string,
+    planSha: string,
+    slices: readonly RevisedSwarmSlice[],
+  ) => {
+    if (!canAct()) return;
+    inFlightBatchesRef.current.add(batchId);
+    await revise.mutateAsync({ scopeProjectId: projectId, batchId, planSha, slices });
   };
 
   const handleRetry = (batch: SwarmBatchDetail, sliceRefs: readonly string[]) => {
@@ -281,10 +332,16 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
     VISIBLE_BATCH_STATES.has(batch.state),
   );
   if (!visibleBatches.length) return loadErrorNotice;
+  const formOpen = visibleBatches.some(
+    (batch) => batch.state === "proposed" && edits.get(batch.batchId)?.drafts,
+  );
 
   return (
     <section
-      className="mx-auto max-h-72 w-full max-w-[46rem] overflow-auto px-4"
+      className={cn(
+        "mx-auto w-full max-w-[46rem] overflow-auto px-4",
+        formOpen ? "max-h-[50dvh]" : "max-h-72",
+      )}
       data-testid="swarm-batches-panel"
     >
       {loadErrorNotice}
@@ -296,13 +353,44 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
           ? null
           : scopeWarningReason(batch, t("role.swarmScopeConflictFallback"));
         const bulkRetryRefs = isProposed ? [] : knownFailedRetryRefs(batch);
+        const edit = isProposed ? edits.get(batch.batchId) : undefined;
+        const startEdit = () => {
+          if (!canAct()) return;
+          setEdit(batch.batchId, { planSha: batch.planSha, drafts: batch.slices.map(toDraft) });
+        };
+        const endEdit = () => setEdit(batch.batchId, null);
+
+        if (edit) {
+          return (
+            <article
+              key={batch.batchId}
+              data-testid={`swarm-batch-${batch.batchId}`}
+              data-batch-state={batch.state}
+              className={CARD_CLASS}
+            >
+              {edit.drafts ? (
+                <PlanEditForm
+                  drafts={edit.drafts}
+                  stale={batch.planSha !== edit.planSha}
+                  locked={isBusy || actionLocked}
+                  saving={revise.isPending && revise.variables.batchId === batch.batchId}
+                  onChange={(drafts) => setEdit(batch.batchId, { ...edit, drafts })}
+                  onSave={(slices) => handleRevise(batch.batchId, edit.planSha, slices)}
+                  onClose={endEdit}
+                />
+              ) : (
+                <PlanEdited locked={isBusy || actionLocked} onView={endEdit} onEdit={startEdit} />
+              )}
+            </article>
+          );
+        }
 
         return (
           <article
             key={batch.planSha + batch.batchId}
             data-testid={`swarm-batch-${batch.batchId}`}
             data-batch-state={batch.state}
-            className="mb-2 space-y-2.5 rounded-[var(--r-xl)] border border-line bg-s1 p-3 text-sm text-fg"
+            className={CARD_CLASS}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
@@ -452,6 +540,15 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
                     {t(action === "approve" ? "role.swarmApprove" : "role.swarmReject")}
                   </Button>
                 ))}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  data-testid="swarm-batch-edit"
+                  disabled={isBusy || actionLocked}
+                  onClick={startEdit}
+                >
+                  {t("role.swarmEdit")}
+                </Button>
               </div>
             )}
 

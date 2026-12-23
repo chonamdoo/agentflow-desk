@@ -7,7 +7,7 @@ import {
 } from "node:http";
 import { type AddressInfo, connect as netConnect, type Socket } from "node:net";
 import { join } from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 import { withClaudeDiscovery } from "./support/claude-discovery";
 import { startE2eServer } from "./support/server";
 
@@ -719,6 +719,198 @@ test("concurrent cross-tab approval during initial fetch converges without re-ex
     await proxy?.close().catch(() => {});
     await racingTab?.close().catch(() => {});
     await settledTab?.close().catch(() => {});
+    await server.stop();
+  }
+});
+
+async function proposePlan(
+  page: Page,
+  server: Awaited<ReturnType<typeof startE2eServer>>,
+  name: string,
+) {
+  const headers = { authorization: `Bearer ${server.token}` };
+  await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
+  const created = await page.request.post(`${server.url}/api/projects`, {
+    headers,
+    data: { name, path: server.repo },
+  });
+  expect(created.ok()).toBeTruthy();
+  const { id } = (await created.json()).project;
+  writeFileSync(
+    join(server.afStateDir, "board.json"),
+    JSON.stringify({
+      schema: "af-board/1",
+      projects: [
+        {
+          id,
+          path: server.repo,
+          kit: { version: "0.2.0", capabilities: ["run"], differs_from_machine: false },
+          board: { cards: [], runs: [], requests: [] },
+        },
+      ],
+    }),
+  );
+  const role = await page.request.post(`${server.url}/api/orchestration/projects/${id}/pm`, {
+    headers,
+    data: { provider: "claude" },
+  });
+  expect(role.ok()).toBeTruthy();
+  await page.goto(server.launchUrl);
+  await page.goto(`${server.url}/projects/${id}/pm`);
+  const composer = page.getByRole("combobox", { name: /^(Message|메시지)$/ });
+  await composer.fill("Plan two independent changes");
+  await composer.press("Enter");
+  await expect(page.getByTestId("swarm-batch-edit")).toBeEnabled();
+  const readPlan = async () => {
+    const listed = await page.request.get(`${server.url}/api/projects/${id}/swarm/batches`, {
+      headers: { authorization: `Bearer ${server.token}` },
+    });
+    const [batch] = (await listed.json()).batches;
+    if (!batch) throw new Error("Expected proposed swarm batch");
+    return batch;
+  };
+  return { id, readPlan };
+}
+
+test("owner edits the plan, the edit survives a restart, and only the edited plan starts", async ({
+  page,
+}) => {
+  const server = await startE2eServer({ useAfStub: true, env: planningProvider() });
+  try {
+    const { id, readPlan } = await proposePlan(page, server, "Swarm edit");
+    const old = await readPlan();
+
+    await page.getByTestId("swarm-batch-edit").click();
+    const form = page.getByTestId("swarm-edit-form");
+    await expect(page.getByTestId("swarm-batch-approve")).toHaveCount(0);
+    await form.getByLabel(/^(할 일|Task)$/).fill("Rewrite the alpha report");
+    await form.getByLabel(/^(맡은 폴더|Assigned folders)$/).fill("reports");
+    await form.getByRole("button", { name: /^(제공자와 모델|Provider and model)/ }).click();
+    const picker = page.getByTestId("model-picker");
+    await picker.getByRole("option", { name: /^Discovered Claude/ }).click();
+    await picker.getByRole("radio", { name: /Max/ }).click();
+    await page.getByTestId("swarm-edit-slice-beta").getByRole("button").first().click();
+    await form.getByLabel(/^(맡은 폴더|Assigned folders)$/).fill("reports/beta");
+    await form.getByLabel(/^(끝나는 조건|Done when)$/).fill("npm run check");
+    await page.getByTestId("swarm-edit-save").click();
+
+    await expect(page.getByTestId("swarm-edit-problem")).toContainText(
+      /폴더가 다른 작업과 겹치거나|overlap/,
+    );
+    await expect(form.getByLabel(/^(끝나는 조건|Done when)$/)).toHaveValue("npm run check");
+    expect((await readPlan()).planSha).toBe(old.planSha);
+
+    await form.getByLabel(/^(맡은 폴더|Assigned folders)$/).fill("beta");
+    await page.getByTestId("swarm-edit-save").click();
+    await expect(page.getByTestId("swarm-edit-saved")).toBeVisible();
+    const edited = await readPlan();
+    expect(edited.planSha).not.toBe(old.planSha);
+    expect(readAfStartCalls(server.afStateDir)).toHaveLength(0);
+
+    const oldApproval = await page.request.post(
+      `${server.url}/api/projects/${id}/swarm/batches/${old.batchId}/approve`,
+      {
+        headers: { authorization: `Bearer ${server.token}` },
+        data: { planSha: old.planSha },
+      },
+    );
+    expect(oldApproval.status()).toBe(409);
+    expect((await oldApproval.json()).error.code).toBe("plan_sha_mismatch");
+    expect(readAfStartCalls(server.afStateDir)).toHaveLength(0);
+
+    await server.restart();
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/projects/${id}/pm`);
+    const alpha = page.getByTestId("swarm-slice-alpha");
+    await expect(alpha).toContainText("Rewrite the alpha report");
+    await expect(alpha).toContainText("claude / claude-fable-5-2 max");
+    await expect(page.getByTestId("swarm-slice-beta")).toContainText("npm run check");
+
+    const decision = page.waitForResponse((r) => r.url().endsWith("/approve"));
+    await page.getByTestId("swarm-batch-approve").click();
+    const response = await decision;
+    expect(response.request().postDataJSON()).toEqual({ planSha: edited.planSha });
+    expect(response.ok(), `HTTP ${response.status()}`).toBeTruthy();
+    await expect.poll(() => readAfStartCalls(server.afStateDir).length).toBe(2);
+    const starts = readAfStartCalls(server.afStateDir);
+    const alphaStart = starts.find((line) => line.includes("Rewrite the alpha report"));
+    expect(alphaStart).toContain("claude-fable-5-2");
+    expect(alphaStart).toContain('"max"');
+    expect(starts.join("\n")).not.toContain("Update alpha reporting");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("owner keeps a half-written edit when the PM changes the plan first", async ({ page }) => {
+  const server = await startE2eServer({ useAfStub: true, env: planningProvider() });
+  try {
+    const { id, readPlan } = await proposePlan(page, server, "Swarm edit race");
+    await page.getByTestId("swarm-batch-edit").click();
+    const task = page.getByTestId("swarm-edit-form").getByLabel(/^(할 일|Task)$/);
+    await task.fill("My unfinished words");
+
+    const { batchId, planSha, slices } = await readPlan();
+    const elsewhere = await page.request.patch(
+      `${server.url}/api/projects/${id}/swarm/batches/${batchId}`,
+      {
+        headers: { authorization: `Bearer ${server.token}` },
+        data: {
+          planSha,
+          slices: slices.map((slice: Record<string, unknown>) => ({
+            ref: slice.ref,
+            task: `Changed elsewhere ${slice.ref}`,
+            ownedPaths: slice.ownedPaths,
+            acceptanceCommand: slice.acceptanceCommand,
+            provider: slice.provider,
+            model: slice.model,
+            effort: slice.effort,
+          })),
+        },
+      },
+    );
+    expect(elsewhere.ok(), await elsewhere.text()).toBeTruthy();
+
+    await expect(page.getByTestId("swarm-edit-problem")).toContainText(
+      /그사이 계획이 바뀌어서|changed/,
+    );
+    await expect(page.getByTestId("swarm-edit-save")).toBeDisabled();
+    await expect(task).toHaveValue("My unfinished words");
+    await page.getByTestId("swarm-edit-cancel").click();
+    await expect(page.getByTestId("swarm-slice-alpha")).toContainText("Changed elsewhere alpha");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("owner edits a plan with a workflow and the edited plan keeps it", async ({ page }) => {
+  const server = await startE2eServer({
+    useAfStub: true,
+    env: planningProvider(["alpha", "beta"], { alpha: "bugfix" }),
+  });
+  try {
+    const { readPlan } = await proposePlan(page, server, "Swarm edit workflow");
+    await page.getByTestId("swarm-batch-edit").click();
+    await expect(page.getByTestId("swarm-slice-workflow-alpha")).toContainText("버그 수정");
+    await page
+      .getByTestId("swarm-edit-form")
+      .getByLabel(/^(할 일|Task)$/)
+      .fill("Fix the alpha total");
+    await page.getByTestId("swarm-edit-save").click();
+    await page.getByTestId("swarm-edit-view").click();
+    await expect(page.getByTestId("swarm-slice-workflow-alpha")).toContainText("버그 수정");
+
+    const { planSha } = await readPlan();
+    const decision = page.waitForResponse((r) => r.url().endsWith("/approve"));
+    await page.getByTestId("swarm-batch-approve").click();
+    const response = await decision;
+    expect(response.request().postDataJSON()).toEqual({ planSha, compositionsShown: true });
+    expect(response.ok(), `HTTP ${response.status()}`).toBeTruthy();
+    await expect.poll(() => readAfStartCalls(server.afStateDir).length).toBe(2);
+    expect(
+      readAfStartCalls(server.afStateDir).find((line) => line.includes("Fix the alpha total")),
+    ).toMatch(/"--composition","bugfix"/);
+  } finally {
     await server.stop();
   }
 });

@@ -357,6 +357,21 @@ export interface SwarmBatchListResponse {
   batches: SwarmBatchDetail[];
 }
 
+export interface RevisedSwarmSlice {
+  ref: string;
+  task: string;
+  ownedPaths: string[];
+  acceptanceCommand: string;
+  provider: string;
+  model: string;
+  effort: string | null;
+}
+
+export interface SwarmBatchRevision {
+  batchId: string;
+  planSha: string;
+}
+
 export interface SwarmBatchRetrySliceOutcome {
   sliceId: string;
   state: string;
@@ -388,6 +403,12 @@ export interface OrchestrationApi {
     decision: "approve" | "reject",
     shown?: { readonly compositionsShown: true },
   ): Promise<SwarmBatchDecision>;
+  reviseBatch(
+    projectId: string,
+    batchId: string,
+    planSha: string,
+    slices: readonly RevisedSwarmSlice[],
+  ): Promise<SwarmBatchRevision>;
   retryBatch(
     projectId: string,
     batchId: string,
