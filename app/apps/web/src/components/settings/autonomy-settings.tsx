@@ -5,7 +5,7 @@ import { AUTONOMY, AUTONOMY_LEVELS } from "@/components/thread/autonomy";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { applyLevels, type LevelOutcome } from "@/lib/apply-level";
-import { levelsWithin, withinCap } from "@/lib/autonomy-cap";
+import { useCapNote } from "@/lib/autonomy-cap";
 import { useI18n } from "@/lib/i18n";
 import {
   type LevelChange,
@@ -32,7 +32,7 @@ export function AutonomySettings() {
         <LevelCards
           testId="owner-cap-cards"
           label={t("settings.cap.title")}
-          levels={AUTONOMY_LEVELS}
+          cap="full"
           value={cap}
           onPick={(level) => update({ autonomy: { ownerCap: level } })}
         />
@@ -56,10 +56,14 @@ export function AutonomySettings() {
         <LevelCards
           testId="autonomy-cards"
           label={t("settings.cap.defaultTitle")}
-          levels={levelsWithin(cap)}
-          value={withinCap(settings.autonomy.default, cap)}
+          cap={cap}
+          value={settings.autonomy.default}
           onPick={(level) => update({ autonomy: { default: level } })}
+          recommended="auto"
         />
+        <SettingRow label={t("settings.risky.label")} help={t("settings.risky.help")}>
+          <span className="t-ui text-foreground">{t("settings.risky.value")}</span>
+        </SettingRow>
       </SettingsSection>
     </>
   );
@@ -68,26 +72,30 @@ export function AutonomySettings() {
 function LevelCards({
   testId,
   label,
-  levels,
+  cap,
   value,
   onPick,
+  recommended,
 }: {
   testId: string;
   label: string;
-  levels: readonly AutonomyLevel[];
+  cap: AutonomyLevel;
   value: AutonomyLevel;
   onPick: (level: AutonomyLevel) => void;
+  recommended?: AutonomyLevel;
 }) {
   const { t } = useI18n();
+  const capNote = useCapNote(cap);
   return (
     <fieldset
       aria-label={label}
       className="grid gap-[var(--s3u)] p-[var(--s4u)] sm:grid-cols-2"
       data-testid={testId}
     >
-      {levels.map((level) => {
+      {AUTONOMY_LEVELS.map((level) => {
         const { icon: Icon, tone } = AUTONOMY[level];
         const active = value === level;
+        const lowered = capNote(level);
         return (
           <Button
             key={level}
@@ -109,10 +117,17 @@ function LevelCards({
               <span className="t-ui flex-1 font-semibold text-foreground">
                 {t(`composer.level.${level}`)}
               </span>
+              {level === recommended && (
+                <span className="chip t-3xs py-[var(--s0_5u)] px-[var(--s2u)]">
+                  {t("settings.cap.recommended")}
+                </span>
+              )}
             </span>
             <span className="t-2xs ink3 mt-[var(--s2u)] block leading-relaxed">
-              {t(`settings.cap.level.${level}`)}
+              {t(`composer.levelHint.${level}`)}
             </span>
+            {lowered && <span className="t-2xs ink3 block leading-relaxed">{lowered}</span>}
+            <code className="t-3xs ink4 mono mt-[var(--s2u)] block">{level}</code>
           </Button>
         );
       })}

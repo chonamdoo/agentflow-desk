@@ -91,7 +91,10 @@ test("the permission limit set on screen reaches the provider the session starts
     const cap = page.getByTestId("owner-cap-cards");
     await expect(page.getByTestId("owner-cap-warning")).toBeVisible({ timeout: 15_000 });
     await cap.getByRole("button", { name: /^승인 후 실행/ }).click();
-    await expect(page.getByTestId("autonomy-cards").getByRole("button")).toHaveCount(2);
+    await expect(page.getByTestId("autonomy-cards").getByRole("button")).toHaveCount(4);
+    await expect(
+      page.getByTestId("autonomy-cards").getByText("실행할 때 승인 후 실행으로 낮춰요."),
+    ).toHaveCount(2);
     const sessions = page.getByTestId("settings-open-sessions");
     await expect(sessions).toContainText("1개는 상한보다 높게 저장돼 있어요");
 
@@ -101,10 +104,14 @@ test("the permission limit set on screen reaches the provider the session starts
 
     await page.goto(`${server.url}/sessions/${free}`);
     const picker = page.locator('[data-composer-picker="permissions"]').first();
-    await expect(picker).toContainText("승인 후 실행");
+    await expect(picker).toContainText("전체 허용");
     await picker.click();
-    await expect(page.getByTestId("permissions-menu").getByRole("menuitem")).toHaveCount(2);
-    await page.keyboard.press("Escape");
+    const levels = page.getByTestId("permissions-menu").getByRole("menuitem");
+    await expect(levels).toHaveCount(4);
+    await expect(levels.nth(3)).toContainText("실행할 때 승인 후 실행으로 낮춰요.");
+    await levels.nth(2).click();
+    await expect.poll(async () => (await session(free)).autonomy).toBe("auto");
+    expect(await turn("상한보다 높게 고른 뒤")).toContain("--permission-prompt-tool");
 
     await page.goto(`${server.url}/settings/autonomy`);
     await sessions.getByRole("button", { name: "모두 바꾸기" }).click();

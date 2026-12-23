@@ -1,7 +1,7 @@
 import type { AutonomyLevel } from "@codeden/contracts";
 import { AlertTriangle } from "lucide-react";
-import { AUTONOMY } from "@/components/thread/autonomy";
-import { levelsWithin, useOwnerCap, withinCap } from "@/lib/autonomy-cap";
+import { AUTONOMY, AUTONOMY_LEVELS } from "@/components/thread/autonomy";
+import { useCapNote, useUnattendedCap } from "@/lib/autonomy-cap";
 import { cn } from "@/lib/utils";
 
 /**
@@ -20,8 +20,7 @@ export function PermissionsField({
   disabled?: boolean;
   readOnlySupported?: boolean;
 }) {
-  const cap = useOwnerCap();
-  const shown = withinCap(value, cap);
+  const capNote = useCapNote(useUnattendedCap());
   return (
     <div className="space-y-2">
       <fieldset
@@ -29,10 +28,11 @@ export function PermissionsField({
         className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4"
         data-testid="permissions-field"
       >
-        {levelsWithin(cap).map((level) => {
+        {AUTONOMY_LEVELS.map((level) => {
           const o = AUTONOMY[level];
           const unavailable = level === "read_only" && !readOnlySupported;
-          const selected = level === shown;
+          const lowered = capNote(level);
+          const selected = level === value;
           return (
             <button
               key={level}
@@ -48,11 +48,12 @@ export function PermissionsField({
               <span className="t-3xs leading-snug ink3">
                 {unavailable ? "This provider can't enforce read-only." : o.description}
               </span>
+              {lowered && <span className="t-3xs leading-snug ink3">{lowered}</span>}
             </button>
           );
         })}
       </fieldset>
-      {shown === "full" && (
+      {value === "full" && (
         <p className="flex items-start gap-1.5 text-2xs text-status-waiting">
           <AlertTriangle className="mt-px size-3.5 shrink-0" />
           Full never asks before acting, even unattended. Use it only for work you trust.

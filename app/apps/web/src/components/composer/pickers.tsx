@@ -2,7 +2,7 @@ import type { AutonomyLevel } from "@codeden/contracts";
 import { Check, ChevronDown, ClipboardList } from "lucide-react";
 import { useId } from "react";
 import { useTapTooltip } from "@/components/common/tap-tooltip";
-import { AUTONOMY } from "@/components/thread/autonomy";
+import { AUTONOMY, AUTONOMY_LEVELS } from "@/components/thread/autonomy";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -12,7 +12,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { levelsWithin, useOwnerCap, withinCap } from "@/lib/autonomy-cap";
+import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { TRIGGER_CLASS } from "./model-picker/trigger";
@@ -134,8 +134,8 @@ export function AutonomyPicker({
 }) {
   const { t } = useI18n();
   const cap = useOwnerCap();
-  const shown = withinCap(value, cap);
-  const a = AUTONOMY[shown];
+  const capNote = useCapNote(cap);
+  const a = AUTONOMY[value];
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -148,7 +148,7 @@ export function AutonomyPicker({
           disabled={disabled}
         >
           <a.icon className={cn("size-3.5", a.tone)} />
-          {t(`composer.level.${shown}`)}
+          {t(`composer.level.${value}`)}
           <ChevronDown className="size-4" aria-hidden />
         </Button>
       </DropdownMenuTrigger>
@@ -156,9 +156,10 @@ export function AutonomyPicker({
         <DropdownMenuLabel className="text-2xs">
           {heading ?? t("composer.sessionPermissions")}
         </DropdownMenuLabel>
-        {levelsWithin(cap).map((level) => {
+        {AUTONOMY_LEVELS.map((level) => {
           const o = AUTONOMY[level];
           const unavailable = level === "read_only" && !readOnlySupported;
+          const lowered = capNote(level);
           return (
             <DropdownMenuItem
               key={level}
@@ -172,8 +173,9 @@ export function AutonomyPicker({
                 <span className="block text-2xs text-muted-foreground">
                   {unavailable ? t("composer.noReadOnly") : t(`composer.levelHint.${level}`)}
                 </span>
+                {lowered && <span className="block text-2xs text-muted-foreground">{lowered}</span>}
               </span>
-              {level === shown && <Check className="mt-0.5 size-3.5" />}
+              {level === value && <Check className="mt-0.5 size-3.5" />}
             </DropdownMenuItem>
           );
         })}

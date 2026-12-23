@@ -17,21 +17,23 @@ export const enSettings = {
   "settings.cap.title": "What agents can do alone",
   "settings.cap.desc":
     "Sessions, automations and bots cannot go above this limit. A change applies from the next answer.",
-  "settings.cap.level.read_only": "Only looks at files and screens.",
-  "settings.cap.level.supervised": "Asks before editing files or running commands.",
-  "settings.cap.level.auto": "Edits files in the working folder without asking.",
-  "settings.cap.level.full": "Runs everything without asking.",
   "settings.cap.coding":
     "This limit does not apply to coding tasks yet. They follow the project's permissions.",
   "settings.cap.project":
     "The limit is {level}. Sessions stay within it. Coding tasks do not yet: they follow this project's permissions.",
-  "settings.cap.lowerOnly": "A session can only be set lower than this.",
+  "settings.cap.lowerOnly":
+    "You can still pick a higher level. It is lowered to this limit when it runs.",
   "settings.cap.fullWarning": "It can also delete things or do hard-to-undo work without asking.",
   "settings.cap.noAsk": "A provider that cannot ask does not edit files instead.",
   "settings.cap.noReadOnly": "A provider that cannot enforce read-only does not start an answer.",
   "settings.cap.defaultTitle": "Default permissions for new sessions",
   "settings.cap.defaultDesc":
     "New sessions start with this. You can change it per project, session and automation.",
+  "settings.cap.recommended": "recommended",
+  "settings.risky.label": "Risky actions",
+  "settings.risky.help":
+    "Writes outside the worktree, force pushes, deleting branches, global installs, unlisted network hosts and secrets access always go to your inbox in Auto.",
+  "settings.risky.value": "Always ask",
   "settings.cap.openTitle": "Open sessions",
   "settings.cap.differs": "Open sessions that differ from the limit: {count}",
   "settings.cap.namesMore": "{names} and {count} more",
@@ -78,6 +80,32 @@ export const enSettings = {
   "settings.nav.codeReview": "Code review",
   "settings.nav.github": "GitHub",
   "settings.nav.voice": "Voice",
+  "models.title": "Models in the picker",
+  "models.desc":
+    "Models you turn off are only hidden from the picker. Chats and schedules that already use one keep it.",
+  "models.shown": "{shown} of {total} shown",
+  "models.none": "No models loaded. Refresh to ask again.",
+  "models.show": "Show {name} in the picker",
+  "models.refresh": "Refresh",
+  "models.refreshNamed": "Refresh {name}'s models",
+  "models.refreshAll": "Refresh every provider's models",
+  "models.refreshing": "Refreshing models…",
+  "models.refreshed": "Refreshed {name}'s models.",
+  "models.refreshFailed": "Couldn't refresh {name}'s models",
+  "models.customTitle": "Custom models",
+  "models.customDesc":
+    "Add the id of a model the list doesn't show yet. It is sent as is; if the provider doesn't know it, the turn fails with its error. Effort levels follow the default model.",
+  "models.customCount": "{count} custom",
+  "models.customNone": "None yet",
+  "models.customId": "Model id",
+  "models.customIdFor": "{name} custom model id",
+  "models.customLabel": "Label (optional)",
+  "models.customLabelFor": "{name} custom model label",
+  "models.customAdd": "Add",
+  "models.customRemove": "Remove {name}",
+  "models.customNoId": "Enter a model id",
+  "models.customDuplicate": "{id} is already a custom model",
+  "models.customListed": "{name} already lists {id}",
   "settings.providers.mediaModels": "Image and utility models",
   "settings.providers.mediaModelsHelp": "Models for image generation and summaries",
   "settings.providers.modelSettings": "Model settings",
@@ -165,15 +193,24 @@ export const enSettings = {
   "settings.responseStyle.desc":
     "Choose the shared response tone applied across Claude · Codex · Antigravity alongside common instructions (INSTRUCTIONS.md).",
   "settings.responseStyle.presetLabel": "Style preset",
+  "settings.responseStyle.inUse": "This is the style in use.",
+  "settings.responseStyle.exampleLabel": "Sounds like this",
+  "settings.responseStyle.exampleHelp": "A written example. Real answers will vary.",
   "settings.responseStyle.preset.default.label": "Plain & concise",
   "settings.responseStyle.preset.default.desc":
     "Default · Explains clearly in plain language (ELI5) with short sentences (ASD-STE100).",
+  "settings.responseStyle.preset.default.example":
+    "The sign-up page now shows the application period. All 4 checks passed.",
   "settings.responseStyle.preset.concise.label": "Practical & brief",
   "settings.responseStyle.preset.concise.desc":
     "Answers briefly with only the conclusion, evidence, and next action.",
+  "settings.responseStyle.preset.concise.example":
+    "Added the application period to the sign-up page. 4 checks passed.",
   "settings.responseStyle.preset.friendly.label": "Friendly & collaborative",
   "settings.responseStyle.preset.friendly.desc":
     "Uses a warm, collaborative tone that explains context and options together.",
+  "settings.responseStyle.preset.friendly.example":
+    "The application period is now at the top of the sign-up page. After the deadline, the button turns off and says why. All 4 checks passed. Shall I update the notice next?",
   "settings.responseStyle.preset.custom.label": "Custom",
   "settings.responseStyle.preset.custom.desc":
     "Applies your custom tone rules across Claude · Codex · Antigravity.",
@@ -550,7 +587,7 @@ export const enSettings = {
   "settings.network.tsNotConnectedBadge": "Not connected",
   "settings.network.tsPairDevice": "Pair a mobile device",
   "settings.network.tsPairDeviceHelp":
-    "Scan the QR code in AgentFlow Mobile within 2 minutes. Each code can only be used once.",
+    "Scan the QR code in AgentFlow Mobile within 5 minutes. Each code can only be used once.",
   "settings.network.tsScopeAria": "Pairing access scope",
   "settings.network.tsScopeStandard": "Standard access",
   "settings.network.tsScopeReadonly": "Read-only",
@@ -561,6 +598,10 @@ export const enSettings = {
   "settings.network.tsCopyUriToast": "Pairing URI copied",
   "settings.network.tsCopyMobileLink": "Copy mobile link",
   "settings.network.tsCopyMobileLinkToast": "Mobile deep link copied",
+  "settings.network.tsExpiresAt": "Works once, until {time}.",
+  "settings.network.tsExpired": "This QR code no longer works.",
+  "settings.network.tsRenew": "Make a new one",
+  "settings.network.tsRecheck": "Check again",
   "settings.network.tsHide": "Hide",
   "settings.network.tsPairedDevices": "Paired mobile devices ({count})",
   "settings.network.tsNoPairedDevices": "No mobile devices paired.",
@@ -569,7 +610,7 @@ export const enSettings = {
   "settings.network.tsOnToast": "Tailscale mobile pairing is on",
   "settings.network.tsOffToast": "Tailscale mobile pairing is off",
   "settings.network.tsChangeError": "Tailscale mobile not changed",
-  "settings.network.tsQrToast": "Pairing QR generated (valid for 2 minutes)",
+  "settings.network.tsQrToast": "Pairing QR generated (valid for 5 minutes)",
   "settings.network.tsQrError": "Could not generate pairing QR",
   "settings.network.tsState.disabled": "Off",
   "settings.network.tsState.checking": "Checking…",

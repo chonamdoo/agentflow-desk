@@ -1,13 +1,25 @@
-import { type AutonomyLevel, type Session, Settings, type Snapshot } from "@codeden/contracts";
+import {
+  type AutonomyLevel,
+  type Project,
+  type Session,
+  Settings,
+  type Snapshot,
+} from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { PermissionsField } from "@/components/automations/permissions-field";
 import { AutonomyPicker } from "@/components/composer/pickers";
+import { ProjectGithub } from "@/components/github/project-github";
 import { AutonomySettings } from "@/components/settings/autonomy-settings";
 import { createMockClient } from "@/lib/api/mock";
-import { levelsWithin, withinCap } from "@/lib/autonomy-cap";
+import { projects as fixtureProjects } from "@/lib/api/mock/fixtures/world";
 import { renderWithClient } from "./utils";
 
-async function setup(ownerCap: AutonomyLevel, levels: AutonomyLevel[] = []) {
+async function setup(
+  ownerCap: AutonomyLevel,
+  levels: AutonomyLevel[] = [],
+  unattendedCap: AutonomyLevel = "full",
+) {
   const base = createMockClient();
   const snapshot = await base.getSnapshot();
   const template = snapshot.sessions.find((s) => s.role === "agent") as Session;
@@ -22,7 +34,7 @@ async function setup(ownerCap: AutonomyLevel, levels: AutonomyLevel[] = []) {
   let current: Snapshot = {
     ...snapshot,
     sessions,
-    settings: { ...snapshot.settings, autonomy: { default: "auto", ownerCap } },
+    settings: { ...snapshot.settings, autonomy: { default: "auto", ownerCap, unattendedCap } },
   };
   const updateSession = vi.fn(async (id: string, patch: { autonomy?: AutonomyLevel }) => {
     const found = current.sessions.find((s) => s.id === id) as Session;
@@ -51,35 +63,101 @@ describe("the owner's permission limit", () => {
   it("reads a missing or empty limit as Full, the server's default", () => {
     expect(Settings.parse({}).autonomy.ownerCap).toBe("full");
     expect(Settings.parse({ autonomy: { ownerCap: null } }).autonomy.ownerCap).toBe("full");
-    expect(withinCap("full", "supervised")).toBe("supervised");
-    expect(withinCap("read_only", "supervised")).toBe("read_only");
-    expect(levelsWithin("auto")).toEqual(["read_only", "supervised", "auto"]);
+    expect(Settings.parse({}).autonomy.unattendedCap).toBe("full");
   });
 
-  it("saves the limit and never offers a default above it", async () => {
+  it("saves the limit and keeps every default level on offer, saying what is lowered", async () => {
     const client = await setup("full");
     renderWithClient(<AutonomySettings />, client);
     await screen.findByTestId("owner-cap-warning");
     fireEvent.click(
       within(screen.getByTestId("owner-cap-cards")).getByRole("button", { name: /Supervised/ }),
     );
-    await waitFor(() => expect(levelsIn("autonomy-cards")).toHaveLength(2));
+    const cards = screen.getByTestId("autonomy-cards");
+    await waitFor(() =>
+      expect(within(cards).getAllByText("Lowered to Supervised when it runs.")).toHaveLength(2),
+    );
     expect(client.updateSettings).toHaveBeenCalledWith({ autonomy: { ownerCap: "supervised" } });
     expect(levelsIn("autonomy-cards")).toEqual([
       ["read_only", "false"],
-      ["supervised", "true"],
+      ["supervised", "false"],
+      ["auto", "true"],
+      ["full", "false"],
     ]);
     expect(screen.queryByTestId("owner-cap-warning")).toBeNull();
+    fireEvent.click(within(cards).getByRole("button", { name: /^Full/ }));
+    await waitFor(() =>
+      expect(client.updateSettings).toHaveBeenLastCalledWith({ autonomy: { default: "full" } }),
+    );
   });
 
-  it("shows a session no higher than the limit and offers nothing above it", async () => {
+  it("keeps the recommended mark and the risky actions line", async () => {
+    renderWithClient(<AutonomySettings />, await setup("full"));
+    const cards = await screen.findByTestId("autonomy-cards");
+    expect(within(cards).getByRole("button", { name: /^Auto/ }).textContent).toContain(
+      "recommended",
+    );
+    expect(within(cards).getAllByText("recommended")).toHaveLength(1);
+    expect(screen.getByText("Risky actions")).toBeTruthy();
+    expect(screen.getByText("Always ask")).toBeTruthy();
+  });
+
+  it("shows a session's saved level and lets a level above the limit be picked", async () => {
+    const onChange = vi.fn();
     const client = await setup("supervised");
-    renderWithClient(<AutonomyPicker value="full" onChange={() => {}} />, client);
+    renderWithClient(<AutonomyPicker value="full" onChange={onChange} />, client);
     const trigger = await screen.findByRole("button", { name: "Permissions" });
-    await waitFor(() => expect(trigger.textContent).toContain("Supervised"));
+    expect(trigger.textContent).toContain("Full");
     fireEvent.keyDown(trigger, { key: "Enter" });
-    expect(await screen.findAllByRole("menuitem")).toHaveLength(2);
+    const items = await screen.findAllByRole("menuitem");
+    await waitFor(() =>
+      expect(items.map((item) => item.textContent?.includes("Lowered to Supervised"))).toEqual([
+        false,
+        false,
+        true,
+        true,
+      ]),
+    );
     expect(screen.getByTestId("permissions-cap").textContent).toContain("Supervised");
+    fireEvent.click(items[2] as HTMLElement);
+    expect(onChange).toHaveBeenCalledWith("auto");
+  });
+
+  it("names the lower of the two limits on an automation", async () => {
+    const onChange = vi.fn();
+    const client = await setup("auto", [], "supervised");
+    renderWithClient(<PermissionsField value="full" onChange={onChange} />, client);
+    const field = screen.getByTestId("permissions-field");
+    await waitFor(() =>
+      expect(within(field).getAllByText("Lowered to Supervised when it runs.")).toHaveLength(2),
+    );
+    expect(within(field).getByRole("button", { name: /^Full/ })).toHaveProperty(
+      "ariaPressed",
+      "true",
+    );
+    fireEvent.click(within(field).getByRole("button", { name: /^Auto/ }));
+    expect(onChange).toHaveBeenCalledWith("auto");
+  });
+});
+
+describe("starting work on an issue above the limit", () => {
+  it("sends the level that was picked and leaves lowering it to the server", async () => {
+    const client = await setup("supervised");
+    const startSession = vi.fn(async () => ({ status: "skipped" as const }));
+    client.startSession = startSession;
+    const project = fixtureProjects.find((p) => p.id === "p-storefront") as Project;
+    const { issues } = await client.github.issues(project.id, "open");
+    const issue = issues.find((i) => i.sessionIds.length === 0);
+    renderWithClient(<ProjectGithub project={project} />, client, { withRouter: true });
+    fireEvent.click(await screen.findByTestId(`issue-start-${issue?.number}`));
+    const levels = await screen.findByTestId<HTMLSelectElement>("issue-start-permission");
+    expect(Array.from(levels.options).map((o) => o.value)).toContain("full");
+    fireEvent.change(levels, { target: { value: "full" } });
+    expect(levels.selectedOptions[0]?.textContent).toContain("Lowered to Supervised when it runs.");
+    fireEvent.click(screen.getByTestId("issue-start-confirm"));
+    await waitFor(() =>
+      expect(startSession).toHaveBeenCalledWith(expect.objectContaining({ autonomy: "full" })),
+    );
   });
 });
 
@@ -107,7 +185,7 @@ describe("changing every open session", () => {
   it("stays away when every session already matches", async () => {
     const client = await setup("auto", ["auto"]);
     renderWithClient(<AutonomySettings />, client);
-    await waitFor(() => expect(levelsIn("autonomy-cards")).toHaveLength(3));
+    await waitFor(() => expect(levelsIn("autonomy-cards")).toHaveLength(4));
     expect(screen.queryByTestId("settings-open-sessions")).toBeNull();
   });
 });
