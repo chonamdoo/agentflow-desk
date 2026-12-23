@@ -22,7 +22,9 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.ProjectBot
 import com.agentflow.mobile.domain.repository.ProjectGithubCount
+import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.viewmodel.ProjectOverviewViewModel
+import java.time.OffsetDateTime
 import kotlinx.coroutines.launch
 
 internal class ProjectOverviewFigures(
@@ -127,9 +129,15 @@ private fun countedText(count: ProjectGithubCount.Counted): Pair<String, String?
     val note = listOfNotNull(
         "일부만 가져온 목록입니다.".takeIf { count.atLeast },
         "마지막 가져오기 실패".takeIf { count.syncFailed },
+        count.syncedAt?.let(::fetchedAge),
     ).joinToString(" ").ifEmpty { null }
     return value to note
 }
+
+private fun fetchedAge(syncedAt: String): String? = runCatching {
+    val fetched = OffsetDateTime.parse(syncedAt).toInstant().toEpochMilli()
+    "${UiFormat.relativeAgo(System.currentTimeMillis(), fetched)} 확인"
+}.getOrNull()
 
 private fun botStateLabel(state: String): String? = when (state.lowercase()) {
     "active" -> "활성"

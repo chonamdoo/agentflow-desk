@@ -86,6 +86,7 @@ class ProjectOverviewRepositoryImpl @Inject constructor(
             open = rows.count { it.state in openStates },
             atLeast = !synced || rows.size >= GITHUB_SYNC_WINDOW,
             syncFailed = failure != null,
+            syncedAt = sync?.lastSyncAt,
         )
     }
 }
