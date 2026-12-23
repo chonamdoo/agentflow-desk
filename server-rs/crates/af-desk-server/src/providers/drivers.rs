@@ -535,6 +535,7 @@ pub(crate) struct TurnExecutionControl {
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     pub(crate) live_progress: Option<LiveProgressStreamConfig>,
     pub(crate) subagent_control: Option<crate::subagent_control::ClaudeControlChannelReceiver>,
+    pub(crate) chat_id: Option<String>,
 }
 
 pub(crate) async fn run_turn_with_live_progress<F>(
@@ -558,6 +559,7 @@ where
             tool_approval,
             live_progress,
             subagent_control: None,
+            chat_id: None,
         },
         on_progress,
     )
@@ -601,6 +603,7 @@ where
         tool_approval,
         live_progress,
         subagent_control,
+        chat_id,
     } = exec_control;
     match transport {
         TurnTransport::OneShotCli {
@@ -701,6 +704,7 @@ where
                     sandbox_host: Some(&cli.sandbox_host),
                     clear_inherited_env: cli.clear_inherited_env,
                     auth_records,
+                    chat_id,
                 },
                 on_progress,
             )
