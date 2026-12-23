@@ -125,8 +125,9 @@ async function openDevice(
     });
     return release;
   };
-  expect(device.boundHost).toBe(new URL(server.url).host);
-  const traffic = await proxyPageTraffic(server.url, {
+  const directHost = `127.0.0.1:${new URL(server.url).port}`;
+  expect(device.boundHost).toBe(directHost);
+  const traffic = await proxyPageTraffic(`http://${directHost}`, {
     onUpgrade: async () => {
       await socketGate;
       return undefined;
