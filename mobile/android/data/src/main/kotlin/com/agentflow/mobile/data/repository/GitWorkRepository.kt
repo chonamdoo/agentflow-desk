@@ -96,13 +96,19 @@ class GitWorkRepository @Inject constructor(
 
     private suspend fun <T> request(host: HostProfile, write: Boolean, call: suspend (HostBinding) -> T): Result<T> {
         val endpoint = registry.snapshot()
-        if (endpoint == null || endpoint.baseUrl != host.baseUrl || profiles.activeProfile.value != host) {
+        if (endpoint == null || endpoint.baseUrl != host.baseUrl || endpoint.hostId != host.id ||
+            endpoint.pairedAtEpochMs != host.pairedAtEpochMs || profiles.activeProfile.value != host
+        ) {
             return Result.failure(Refused("연결을 확인하고 다시 시도해 주세요."))
         }
         if (sessionExpiry.isExpired(host)) return Result.failure(UnauthorizedSessionException())
         if (write && !MobileScope.isMobileOwner(host.scope)) return Result.failure(Refused("보기만 권한으로 연결돼 있어 할 수 없어요."))
         return try {
-            Result.success(call(endpoint.binding))
+            val result = call(endpoint.binding)
+            if (!write && (registry.snapshot() !== endpoint || profiles.activeProfile.value != host)) {
+                throw Refused("연결된 기기가 바뀌었어요. 새로 고쳐 주세요.")
+            }
+            Result.success(result)
         } catch (error: UnauthorizedSessionException) {
             if (registry.snapshot() === endpoint && profiles.activeProfile.value == host) sessionExpiry.expire(host)
             Result.failure(error)
