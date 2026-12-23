@@ -134,7 +134,7 @@ class UsageLimitSettingsTest {
         open()
         awaitText("한도가 풀리면 이어서 하기")
         switch.performClick()
-        awaitText("Mac에서 바꿔 주세요.")
+        awaitText("승인·검토 권한으로 다시 연결해 주세요.")
         switch.assertIsOn()
         patchStatus = 200
         keepsChanges = false
@@ -146,11 +146,11 @@ class UsageLimitSettingsTest {
     }
 
     @Test
-    fun aReadonlyDeviceSeesTheValueAndIsSentToTheMac() {
+    fun aReadonlyDeviceSeesTheValueAndHowToGetPermission() {
         open(writable = false)
-        awaitText("Mac에서 바꾸기")
+        awaitText("보기 전용")
         switch.assertIsOn().assertIsNotEnabled()
-        compose.onNodeWithText("Mac의 설정에서 켜요.", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("컴퓨터의 AgentFlow 설정에서 켜면", substring = true).assertIsDisplayed()
         assertTrue(patches.isEmpty())
     }
 
