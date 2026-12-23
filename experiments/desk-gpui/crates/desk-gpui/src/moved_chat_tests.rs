@@ -56,4 +56,9 @@ fn a_link_waits_for_its_own_computer_and_goes_quiet_when_the_chat_leaves_the_lis
     assert_eq!(chats.reachable(&chat("mac", "A")), Some("B"));
     chats.record(chat("mac", "C"), "B");
     assert!(!chats.awaits(&mac, "B"));
+    chats.list(Some(&mac), ["A"].into_iter());
+    chats.list(Some(&studio), ["B", "E"].into_iter());
+    assert_eq!(chats.reachable(&chat("mac", "A")), None);
+    chats.record(chat("mac", "D"), "E");
+    assert!(chats.awaits(&mac, "E"));
 }

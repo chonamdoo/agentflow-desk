@@ -18,7 +18,7 @@ pub(crate) type OpenMovedChat = Arc<dyn Fn(String) + Send + Sync>;
 pub(super) struct MovedChats {
     newest: BTreeMap<Origin, String>,
     unlisted: BTreeSet<Origin>,
-    listed: HashSet<String>,
+    listed: BTreeMap<Arc<str>, HashSet<String>>,
     pub(super) sent_elsewhere: BTreeSet<u64>,
     open: Option<OpenMovedChat>,
 }
@@ -42,19 +42,26 @@ impl MovedChats {
     }
 
     fn record(&mut self, origin: Origin, to: &str) {
-        if !self.listed.contains(to) {
+        if !self.has(&origin.server, to) {
             self.unlisted.insert(chat_on(&origin.server, to));
         }
         self.newest.insert(origin, to.to_owned());
     }
 
     fn list<'a>(&mut self, server: Option<&Arc<str>>, ids: impl Iterator<Item = &'a str>) {
-        self.listed = ids.map(str::to_owned).collect();
-        let listed = &self.listed;
+        let Some(server) = server else {
+            return;
+        };
+        let listed: HashSet<String> = ids.map(str::to_owned).collect();
         self.unlisted.retain(|origin| {
-            Some(&origin.server) != server
+            origin.server != *server
                 || !matches!(&origin.chat, Chat::Existing(id) if listed.contains(id.as_ref()))
         });
+        self.listed.insert(Arc::clone(server), listed);
+    }
+
+    fn has(&self, server: &Arc<str>, id: &str) -> bool {
+        self.listed.get(server).is_some_and(|ids| ids.contains(id))
     }
 
     fn awaits(&self, server: &Arc<str>, id: &str) -> bool {
@@ -63,7 +70,7 @@ impl MovedChats {
 
     fn reachable(&self, origin: &Origin) -> Option<&str> {
         self.target(origin)
-            .filter(|to| self.listed.contains(*to) || self.awaits(&origin.server, to))
+            .filter(|to| self.has(&origin.server, to) || self.awaits(&origin.server, to))
     }
 
     fn target(&self, origin: &Origin) -> Option<&str> {
