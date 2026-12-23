@@ -3,8 +3,10 @@ package com.agentflow.mobile.e2e
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.AfActionAnswer
@@ -126,7 +128,7 @@ class WorkApprovalServerTest : WiringServerCase() {
                         run = target.runId,
                         op = action.op,
                         index = action.index,
-                        actionKey = action.actionKey,
+                        actionKey = requireNotNull(action.actionKey),
                         choice = answer.choice?.label,
                         choiceKey = answer.choice?.choiceKey,
                         text = answer.text,
@@ -159,8 +161,8 @@ class WorkApprovalServerTest : WiringServerCase() {
             val shown by state.collectAsState()
             AgentFlowTheme {
                 LazyColumn {
-                    workActions(target.actions, shown, null) { action, _ ->
-                        val outcome = runBlocking { repository(token, phone).act(target, action, answerFor(action)).getOrThrow() }
+                    workActions(target.actions, shown, null) { action, answer ->
+                        val outcome = runBlocking { repository(token, phone).act(target, action, answer).getOrThrow() }
                         state.value = ActionButtonReducer.outcome(outcome)
                     }
                 }
@@ -173,8 +175,11 @@ class WorkApprovalServerTest : WiringServerCase() {
         compose.onNodeWithText("안전한 길 / \"A\"").performClick()
         compose.waitForIdle()
         assertTrue(state.value.toString(), state.value is ActionButtonState.Accepted)
-        val written = runBlocking { repository(token, phone).act(target, target.actions.last(), answerFor(target.actions.last())).getOrThrow() }
-        assertTrue(written.detail, written.accepted)
+        state.value = ActionButtonReducer.onSnapshot(state.value)
+        compose.onNodeWithTag("work-action-text-2").performTextInput("새 이름")
+        compose.onNodeWithText("답변 보내기").performClick()
+        compose.waitForIdle()
+        assertTrue(state.value.toString(), state.value is ActionButtonState.Accepted)
         assertEquals(expectedActs, acts())
     }
 

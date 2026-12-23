@@ -49,7 +49,7 @@ class WorkActionMapperTest {
     }
 
     @Test
-    fun theIndexStaysTheServersPositionWhenOtherActionsAreSkipped() {
+    fun anActionThisAppCannotSendStaysInTheListWithoutAKey() {
         val actions = map(
             """[
               7,
@@ -62,7 +62,12 @@ class WorkActionMapperTest {
               ]}
             ]""",
         )
-        val decide = actions.single()
+        assertEquals(listOf(1, 2), actions.map { it.index })
+        assertEquals("머지", actions.first().label)
+        assertNull(actions.first().actionKey)
+        assertTrue(!actions.first().isSendable)
+        val decide = actions.last()
+        assertTrue(decide.isSendable)
         assertEquals(2, decide.index)
         assertEquals("고르기", decide.label)
         assertEquals("어느 쪽?", decide.question)

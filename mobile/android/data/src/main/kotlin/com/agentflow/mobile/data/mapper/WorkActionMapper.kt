@@ -19,12 +19,11 @@ object WorkActionMapper {
     fun map(actions: List<JsonElement>): List<AfActionRef> = actions.mapIndexedNotNull { index, element ->
         val action = element as? JsonObject ?: return@mapIndexedNotNull null
         val op = action.filledText("op") ?: return@mapIndexedNotNull null
-        val key = actionKey(action) ?: return@mapIndexedNotNull null
         AfActionRef(
             index = index,
             op = op,
             label = label(action) ?: return@mapIndexedNotNull null,
-            actionKey = key,
+            actionKey = actionKey(action),
             question = action.filledText("question"),
             choices = (action["choices"] as? JsonArray).orEmpty().mapNotNull(::choice),
             takesText = action.filledText("input") == TEXT_INPUT,

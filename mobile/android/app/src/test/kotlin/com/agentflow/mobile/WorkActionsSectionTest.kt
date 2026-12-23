@@ -4,10 +4,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -91,7 +93,36 @@ class WorkActionsSectionTest {
 
         reason = workActionsBlockedReason(MobileScope.MOBILE_STANDARD.wire, offline = true)
         compose.onNodeWithText("연결이 끊겨 지금은 실행할 수 없어요. 다시 연결되면 할 수 있어요.").assertIsDisplayed()
+        reason = workActionsBlockedReason(MobileScope.MOBILE_READONLY.wire, offline = false, authExpired = true)
+        compose.onNodeWithText("기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.").assertIsDisplayed()
         reason = workActionsBlockedReason(MobileScope.MOBILE_STANDARD.wire, offline = false)
         compose.onNodeWithText("승인").assertIsEnabled()
+    }
+
+    @Test
+    fun aNewQuestionInTheSamePlaceStartsEmpty() {
+        var actions by mutableStateOf(listOf(write.copy(index = 0)))
+        compose.setContent {
+            AgentFlowTheme { LazyColumn { workActions(actions, ActionButtonState.Idle, null) { _, _ -> } } }
+        }
+        compose.onNodeWithTag("work-action-text-0").performTextInput("새 이름")
+        actions = emptyList()
+        compose.waitForIdle()
+        actions = listOf(write.copy(index = 0, actionKey = "k-next", question = "다음 이름은?"))
+        compose.onNodeWithText("다음 이름은?").assertIsDisplayed()
+        compose.onAllNodesWithText("새 이름").assertCountEquals(0)
+        compose.onNodeWithText("답변 보내기").assertIsNotEnabled()
+    }
+
+    @Test
+    fun anActionThisAppDoesNotKnowKeepsItsButtonAndSaysWhy() {
+        val unknown = AfActionRef(0, "never-seen-op", "새 조치", null)
+        val empty = AfActionRef(1, "decide", "고르기", "k-empty", question = "어느 쪽?")
+        compose.setContent {
+            AgentFlowTheme { LazyColumn { workActions(listOf(unknown, empty), ActionButtonState.Idle, null) { _, _ -> } } }
+        }
+        compose.onNodeWithText("새 조치").assertIsNotEnabled()
+        compose.onNodeWithText("고르기").assertIsNotEnabled()
+        compose.onAllNodesWithText("이 앱이 모르는 조치라 보낼 수 없어요. 앱과 컴퓨터를 최신 버전으로 맞춰 주세요.").assertCountEquals(2)
     }
 }

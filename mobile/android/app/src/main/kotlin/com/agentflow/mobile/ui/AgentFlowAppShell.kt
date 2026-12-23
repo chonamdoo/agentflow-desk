@@ -41,6 +41,7 @@ import com.agentflow.mobile.core.model.NotificationProjection
 import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaResumeAnchor
+import com.agentflow.mobile.domain.mvi.ActionButtonState
 import com.agentflow.mobile.domain.mvi.ConnectionUiEffect
 import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
 import com.agentflow.mobile.domain.mvi.HomeUiState
@@ -365,6 +366,9 @@ fun AgentFlowAppShell(
                 )
             }
         }
+    }
+    LaunchedEffect(evidenceState.action) {
+        if (evidenceState.action is ActionButtonState.Refused) homeViewModel.refresh()
     }
     LaunchedEffect(evidenceViewModel) {
         evidenceViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
@@ -1225,7 +1229,7 @@ fun AgentFlowAppShell(
                         onUnlock = ::requestUnlock,
                         onSetMode = evidenceViewModel::setMode,
                         onAct = { action, answer -> target?.let { evidenceViewModel.act(it, action, answer) } },
-                        workActionsBlocked = workActionsBlockedReason(actionScope, homeState.isHostOffline),
+                        workActionsBlocked = workActionsBlockedReason(actionScope, homeState.isHostOffline, homeState.authExpired),
                         onLoadImage = evidenceViewModel::loadImage,
                         onRetry = { target?.let(evidenceViewModel::load) },
                         onBack = ::pop,

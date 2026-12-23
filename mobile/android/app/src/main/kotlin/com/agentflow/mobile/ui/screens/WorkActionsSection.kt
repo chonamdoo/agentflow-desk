@@ -28,7 +28,8 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.ActionButtonState
 
-internal fun workActionsBlockedReason(scope: String, offline: Boolean): String? = when {
+internal fun workActionsBlockedReason(scope: String, offline: Boolean, authExpired: Boolean = false): String? = when {
+    authExpired -> "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요."
     offline -> "연결이 끊겨 지금은 실행할 수 없어요. 다시 연결되면 할 수 있어요."
     !MobileScope.isMobileOwner(scope) -> "이 기기는 보기만 할 수 있어요. 실행하려면 승인·검토 권한으로 다시 연결해 주세요."
     else -> null
@@ -41,7 +42,7 @@ internal fun LazyListScope.workActions(
     onAct: (AfActionRef, AfActionAnswer) -> Unit,
 ) {
     if (actions.isEmpty()) return
-    items(actions, key = { "work-action-${it.index}" }) { action ->
+    items(actions, key = { "work-action-${it.index}-${it.actionKey}" }) { action ->
         WorkAction(action, state, blockedReason == null, onAct)
     }
     item(key = "work-actions-status") {
@@ -73,6 +74,14 @@ private fun WorkAction(
             Text(it, style = MaterialTheme.typography.bodyLarge, color = AgentFlowTokens.colors.fg)
         }
         when {
+            !action.isSendable -> {
+                PrimaryActionButton(action.label, {}, Modifier.fillMaxWidth(), enabled = false)
+                Text(
+                    "이 앱이 모르는 조치라 보낼 수 없어요. 앱과 컴퓨터를 최신 버전으로 맞춰 주세요.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AgentFlowTokens.colors.fg3,
+                )
+            }
             action.takesText -> TextAnswer(action, ready) { onAct(action, AfActionAnswer(text = it)) }
             action.op == "decide" -> action.choices.forEach { choice ->
                 SecondaryActionButton(
