@@ -173,10 +173,7 @@ final class HostedScreen {
     }
 
     func shows(_ text: String) -> Bool {
-        elements().contains {
-            let element = $0 as AnyObject
-            return element.accessibilityLabel?() == text || element.accessibilityValue?() as? String == text
-        }
+        texts().contains(text)
     }
 
     func identifiers() -> [String] {
