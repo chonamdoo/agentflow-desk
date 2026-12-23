@@ -36,6 +36,14 @@ final class RenderedScreen {
         elements().first { ($0 as AnyObject).accessibilityIdentifier?() == id }
     }
 
+    func shows(_ text: String) -> Bool {
+        elements().contains { element in
+            let target = element as AnyObject
+            let words = [target.accessibilityLabel?() as String?, target.accessibilityValue?() as? String]
+            return words.contains { $0?.contains(text) == true }
+        }
+    }
+
     func isEnabled(_ id: String) -> Bool {
         (element(id) as AnyObject?)?.isAccessibilityEnabled?() ?? false
     }
