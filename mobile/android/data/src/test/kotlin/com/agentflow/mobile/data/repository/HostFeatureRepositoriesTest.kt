@@ -618,6 +618,7 @@ class HostFeatureRepositoriesTest {
 
     @Test
     fun theFirstProjectMessageOpensThePmConversationWithTheAccountThenSendsTheFiles() = runTest {
+        val json = NetworkModule.provideJson()
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setBody("""{"session":{"id":"pm-1","projectId":"p1","role":"pm"},"seq":1}"""))
             server.enqueue(MockResponse().setBody("""{"status":"running","sessionId":"pm-1"}"""))
@@ -653,6 +654,37 @@ class HostFeatureRepositoriesTest {
             assertTrue(repo.startProjectChat("p1", "다른 곳", listOf(file), null).isFailure)
             server.takeRequest()
             assertEquals(5, server.requestCount)
+        }
+    }
+
+    @Test
+    fun anUnreadableSeqDoesNotStopTheFirstMessageAndKeepsThePickedAccount() = runTest {
+        val json = NetworkModule.provideJson()
+        MockWebServer().use { server ->
+            val registry = ActiveHostRegistry().apply { update(server.url("/").toString().trimEnd('/'), "test-token") }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, json))
+            val repo = QuickInstructionRepositoryImpl(FakeHostRepository(), api, registry)
+            val cases = listOf(
+                ""","seq":7""" to 1,
+                ""","seq":0""" to 0,
+                "" to 0,
+                ""","seq":null""" to 0,
+                ""","seq":"abc"""" to 0,
+                ""","seq":1.5""" to 0,
+            )
+
+            cases.forEach { (seq, releases) ->
+                server.enqueue(MockResponse().setBody("""{"session":{"id":"pm-1","projectId":"p1","role":"pm"}$seq}"""))
+                server.enqueue(MockResponse().setBody("""{"status":"running","sessionId":"pm-1"}"""))
+                var released = 0
+
+                val opened = repo.startProjectChat("p1", "말", emptyList(), null) { released++ }
+
+                assertEquals(seq, "pm-1", opened.getOrThrow())
+                assertEquals(seq, releases, released)
+            }
+            assertEquals(cases.size * 2, server.requestCount)
         }
     }
 
