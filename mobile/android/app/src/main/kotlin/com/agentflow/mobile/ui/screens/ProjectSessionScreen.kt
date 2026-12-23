@@ -359,6 +359,11 @@ fun ProjectSessionScreen(
                     onChoiceSubmit = if (canSendRole && index == state.messages.lastIndex && state.canSubmitChoice) onChoiceSelected else null,
                 )
             }
+            state.continuedSessionId?.let { next ->
+                item(key = "continued-conversation") {
+                    ContinuedConversationCard { onOpenExistingSession?.invoke(next, state.projectName) }
+                }
+            }
             if (state.isSending) {
                 item(key = "uploading-turn-indicator") {
                     var uploadSeconds by remember(state.sessionId, state.sendingAttachmentCount) {

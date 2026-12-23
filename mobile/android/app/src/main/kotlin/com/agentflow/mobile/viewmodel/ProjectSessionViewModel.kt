@@ -168,6 +168,7 @@ data class ProjectSessionUiState(
     val isConnectionLost: Boolean = false,
     val submittedChoiceMessageId: String? = null,
     val followSessionId: String? = null,
+    val continuedSessionId: String? = null,
     val workItems: SessionWorkItemsUiState = SessionWorkItemsUiState(),
     val starter: ProjectSessionStarterUiState = ProjectSessionStarterUiState(),
     val recall: ProjectSessionRecallUiState = ProjectSessionRecallUiState(),
@@ -343,6 +344,7 @@ class ProjectSessionViewModel internal constructor(
     private val pendingSendsById = mutableMapOf<Long, PendingSend>()
     private var screenSessionId: String? = null
     private var followedSessionId: String? = null
+    private val movedSessions = MovedSessions()
     private val draftsBySessionId = mutableMapOf<String, ComposerDraftSnapshot>()
 
     fun resetConnection() {
@@ -492,6 +494,9 @@ class ProjectSessionViewModel internal constructor(
                 subagents = resetSubagents,
             )
         }
+        mutableState.value = mutableState.value.copy(
+            continuedSessionId = movedSessions.target(hostRepository?.activeProfile?.value, sessionId),
+        )
         ensureRealtime(sessionId)
         if (!sameSession || !wasVisible || loadJob?.isActive != true) {
             val followed = followedSessionId == sessionId
@@ -2798,6 +2803,13 @@ class ProjectSessionViewModel internal constructor(
             )
                 .onSuccess { sent ->
                     val pending = pendingSendsById.remove(sendId) ?: return@onSuccess
+                    val next = sent.sessionId?.takeIf { it.isNotBlank() && it != pending.sessionId }
+                    if (next != null) {
+                        movedSessions.record(originatingHost, pending.sessionId, next)
+                        if (mutableState.value.sessionId == pending.sessionId) {
+                            mutableState.value = mutableState.value.copy(continuedSessionId = next)
+                        }
+                    }
                     val latest = mutableState.value
                     if (latest.sessionId == pending.sessionId && activeSendId == sendId) {
                         activeSendId = null
@@ -2839,7 +2851,6 @@ class ProjectSessionViewModel internal constructor(
                             },
                         )
                         saveCurrentSessionDraft()
-                        val next = sent.sessionId?.takeIf { it.isNotBlank() && it != pending.sessionId }
                         if (next != null && screenSessionId == pending.sessionId) {
                             followedSessionId = next
                             mutableState.value = mutableState.value.copy(followSessionId = next)
