@@ -860,6 +860,10 @@ where
             let path = dir.join(name);
             match judge_candidate(&dir, &path, candidate) {
                 Verdict::Executable => {
+                    #[cfg(any(test, feature = "test-support"))]
+                    if crate::providers::test_cli_block::blocks(bin_name, &path) {
+                        continue;
+                    }
                     probe.executable = Some(path);
                     return probe;
                 }

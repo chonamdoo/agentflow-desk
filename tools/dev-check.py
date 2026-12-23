@@ -726,7 +726,8 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
         if record and fingerprint(task, args, tools) != key:
             record = None
         extra = gpui_observe_args(stack, env) if gpui_observe_required(task, args) else server_test_features(task, args)
-        code, rss, cpu = execute(command + extra + args, ROOT / directory if directory else None, env)
+        guard = ["bash", str(Path(__file__).resolve().parent / "cli-guard.sh")] if task == "server" else []
+        code, rss, cpu = execute(guard + command + extra + args, ROOT / directory if directory else None, env)
         if record and code == 0 and fingerprint(task, args, tools) == key:
             mark(record)
     report(task=task, lane=lane, cached=False, shared=shared, pressure=level, exit=code,

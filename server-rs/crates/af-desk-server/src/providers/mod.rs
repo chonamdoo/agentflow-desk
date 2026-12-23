@@ -12,6 +12,8 @@ pub mod codex_auth;
 pub mod contract;
 pub mod drivers;
 pub mod live_progress;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_cli_block;
 
 use std::collections::BTreeMap;
 use std::future::Future;

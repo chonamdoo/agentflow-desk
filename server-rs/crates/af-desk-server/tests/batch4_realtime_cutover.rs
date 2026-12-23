@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::providers::SupportedProvider;
 use af_desk_server::server::spawn_server;
 use futures_util::{SinkExt, StreamExt};
 use http::{Method, Request, StatusCode};
@@ -662,7 +663,19 @@ async fn g4_real_interactive_pty_ws_session() {
     }
 
     let vault_key_sentinel = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+    let fake_bin = temp.join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("fake bin");
+    for provider in SupportedProvider::ALL {
+        let fake_cli = fake_bin.join(provider.descriptor().binary_name);
+        fs::write(&fake_cli, "#!/bin/sh\nexit 1\n").expect("write fake cli");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
+        }
+    }
+    let inherited_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+    let path_env = format!("{}:{inherited_path}", fake_bin.display());
     let mut cmd =
         af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
     cmd.env_clear()

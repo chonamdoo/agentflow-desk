@@ -2623,6 +2623,10 @@ fn read_tools_lock_provider_path(
         })?;
     let provider_path = PathBuf::from(provider_path_str);
     verify_locked_executable(&provider_path)?;
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::providers::test_cli_block::blocks(provider.descriptor().binary_name, &provider_path) {
+        crate::providers::test_cli_block::abort_run(provider.descriptor().binary_name);
+    }
     Ok(provider_path)
 }
 

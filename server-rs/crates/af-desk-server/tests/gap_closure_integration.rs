@@ -374,6 +374,24 @@ async fn gap_closure_bots_channels_usage_workbench_studios_qa_and_factory() {
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
+    let fake_af = data_dir.join("fake-af.sh");
+    fs::write(
+        &fake_af,
+        r#"#!/bin/sh
+case "$1 ${2-}" in
+  "status --board") printf '%s\n' '{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}' ;;
+  cost*) printf '%s\n' '{"format":"af-cost/1","currency":"USD","by":"run","summary":{"calls":0,"usd":0.0,"known_usd":0.0,"usd_missing":0},"calls":[],"groups":[]}' ;;
+  *) exit 99 ;;
+esac
+"#,
+    )
+    .expect("write fake af");
+    fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+    fs::write(
+        data_dir.join("tools.lock.json"),
+        json!({ "schema": 1, "af": { "path": fake_af.display().to_string() } }).to_string(),
+    )
+    .expect("write tools lock");
     let srv = spawn_server_without_af_projector(config.clone(), None)
         .await
         .expect("spawn server");

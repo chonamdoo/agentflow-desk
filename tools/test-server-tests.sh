@@ -10,6 +10,8 @@ REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 RUNNER="${SERVER_TESTS_UNDER_TEST:-$SCRIPT_DIR/server-tests.sh}"
 CONFIG="${SERVER_TESTS_CONFIG_UNDER_TEST:-$REPO_ROOT/server-rs/.config/nextest.toml}"
 
+bash "$SCRIPT_DIR/test-cli-guard.sh"
+
 RAW_TMP_BASE="${TMPDIR:-/tmp}"
 TMP_DIR="$(CDPATH= cd -- "$(mktemp -d "${RAW_TMP_BASE%/}/af-test-server-tests.XXXXXX")" && pwd -P)"
 leftover() {
@@ -49,6 +51,7 @@ for entry in "${HELPER_BINS[@]}"; do
 done
 mkdir -p "$FAKE_REPO/tools" "$FAKE_BIN" "$TMP_DIR/target" "$TMP_DIR/scratch"
 cp "$RUNNER" "$FAKE_REPO/tools/server-tests.sh"
+cp "$SCRIPT_DIR/cli-guard.sh" "$FAKE_REPO/tools/cli-guard.sh"
 git init -q "$FAKE_REPO"
 git -C "$FAKE_REPO" config core.excludesFile /dev/null
 git -C "$FAKE_REPO" config core.hooksPath /dev/null
@@ -337,6 +340,8 @@ merged_list() {
 server_layout() {
   local name
   rm -rf "$FAKE_CRATE"
+  mkdir -p "$FAKE_CRATE/src/providers"
+  printf '        binary_name: "claude",\n' > "$FAKE_CRATE/src/providers/claude.rs"
   mkdir -p "$FAKE_CRATE/tests/suite" "$FAKE_CRATE/tests/common"
   printf '[[test]]\nname = "gated"\nrequired-features = ["extra-feature"]\n\n[[test]]\nname = "all"\npath = "tests/suite/all.rs"\ntest = false\n' \
     > "$FAKE_CRATE/Cargo.toml"
@@ -1614,6 +1619,8 @@ af-desk-db rooms rooms_test' ] || fail "database list differs"
   rm -rf "$FAKE_CRATE"
   mkdir -p "$FAKE_CRATE"
   cp -R "$real/Cargo.toml" "$real/tests" "$FAKE_CRATE/"
+  mkdir -p "$FAKE_CRATE/src"
+  cp -R "$real/src/providers" "$FAKE_CRATE/src/"
   bash "$REPO_ROOT/tools/check-adr-ci.sh" --print-ssot > "$FAKE_DIR/ssot"
   drop_tests '^af-desk-server test '
   names="$(awk -F '|' '$1 == "TEST" && $2 == "server-rs/Cargo.toml" && $3 == "af-desk-server" {

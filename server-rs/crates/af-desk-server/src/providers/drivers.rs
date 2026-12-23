@@ -331,8 +331,12 @@ impl ProviderCli {
         #[cfg(not(any(test, feature = "test-support")))]
         let home_dir = resolve_user_home_dir(data_dir);
         let env_path = std::env::var("PATH").ok();
+        #[cfg(any(test, feature = "test-support"))]
+        crate::providers::test_cli_block::forget_blocked();
         let binary = resolve_test_or_system_binary(state, bin_name, &home_dir, env_path.as_deref())
             .ok_or_else(|| {
+                #[cfg(any(test, feature = "test-support"))]
+                crate::providers::test_cli_block::abort_if_blocked(bin_name);
                 CliTurnError::new(
                     "binary_not_found",
                     format!(

@@ -1171,6 +1171,14 @@ mod c18_grounding_and_replay {
     {
         let root = TempDirGuard::new("replay");
         let (port, data_dir, srv) = spawn_test_server(root.path()).await;
+        let fake_cli = root.path().join("fake-room-cli");
+        fs::write(&fake_cli, "#!/bin/sh\nexit 1\n").expect("write fake cli");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        srv.set_test_provider_bin(Some(fake_cli));
 
         let (st, bot_created) = http_req(
             port,

@@ -75,6 +75,7 @@ signal_groups() {
 }
 
 cleanup() {
+  local code=$?
   local waited=0 limit="${SERVER_TESTS_STOP_SECONDS:-30}" job group
   local -a groups=()
   trap '' INT TERM HUP
@@ -94,14 +95,19 @@ cleanup() {
     sleep 0.2
     waited=$((waited + 1))
   done
+  cli_guard_report || [ "$code" -ne 0 ] || code=1
+  cli_guard_leave
   rm -rf "$WORK_DIR"
+  exit "$code"
 }
 
+. "$REPO_ROOT/tools/cli-guard.sh"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/af-server-tests.XXXXXX")"
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+cli_guard_enter "$REPO_ROOT" "$WORK_DIR/cli-guard" || die "실제 CLI를 막지 못했습니다."
 
 LINE_PKGS=()
 LINE_CARGO_FLAGS=()

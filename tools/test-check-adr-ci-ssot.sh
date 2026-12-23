@@ -503,6 +503,9 @@ build_sandbox() {
     "$box/tests/journeys-redlist"
 
   cp "$CI_SCRIPT" "$box/tools/check-adr-ci.sh"
+  cp "$REPO_ROOT/tools/cli-guard.sh" "$box/tools/cli-guard.sh"
+  mkdir -p "$box/server-rs/crates/af-desk-server/src/providers"
+  printf '        binary_name: "claude",\n' > "$box/server-rs/crates/af-desk-server/src/providers/claude.rs"
   : > "$box/tracked-py.txt"
   for dev_py in "${DEV_PYTHON_FILES[@]}"; do
     : > "$box/$dev_py"

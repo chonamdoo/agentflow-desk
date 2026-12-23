@@ -608,7 +608,7 @@ EOF
 }
 
 desk_server_test() {
-  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${DESK_SERVER_TEST_FEATURES[@]}" "$@"
+  bash "$REPO_ROOT/tools/cli-guard.sh" cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${DESK_SERVER_TEST_FEATURES[@]}" "$@"
 }
 
 run_stage_4() {

@@ -5403,6 +5403,14 @@ async fn webhook_replay_rate_estop_and_taint() {
 async fn webhook_crash_after_commit_recovers_once() {
     let data_root = temp_data_dir("wh-crash-recover");
     let h = Harness::start_with_dir(data_root.clone(), true).await;
+    let fake_cli = data_root.join("fake-wake-cli");
+    fs::write(&fake_cli, "#!/bin/sh\nexit 1\n").expect("write fake cli");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    h.server.set_test_provider_bin(Some(fake_cli.clone()));
     let db = Arc::new(h.db());
     let now = af_desk_db::write::now_millis();
     db.with_conn(|conn| {
@@ -5491,6 +5499,7 @@ async fn webhook_crash_after_commit_recovers_once() {
     drop(db_rec);
 
     let h2 = Harness::start_with_dir(data_root, true).await;
+    h2.server.set_test_provider_bin(Some(fake_cli));
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let db2 = h2.db();
     let status: String = db2

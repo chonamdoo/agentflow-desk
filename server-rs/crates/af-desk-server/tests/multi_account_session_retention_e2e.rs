@@ -798,6 +798,7 @@ async fn multi_account_login_gate_concurrent_guard_and_new_session_switch() {
 #[tokio::test]
 async fn mobile_section_7_6_403_layers_and_readonly_defense_in_depth() {
     let fx = ServerFx::start("mobile-76", &[]).await;
+    write_exec(&fx.sub("bin").join("claude"), "#!/bin/sh\nexit 0\n");
     fx.create_account("acc-mob-1", "claude", "Mob 1").await;
     fx.create_account("acc-mob-2", "claude", "Mob 2").await;
     let pid_a = fx.create_project("Mobile Allowed", "proj-a").await;
