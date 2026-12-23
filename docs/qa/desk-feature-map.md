@@ -196,7 +196,7 @@
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
-| GPUI (알림) | `settings-notif-toasts`, `settings-notif-browser`, `settings-notif-sound` | 설정의 `알림과 음성` 탭 | 새 승인이나 질문이 오면 켠 알림만 한 번씩 나온다. 앱을 켤 때 이미 있던 항목은 알리지 않는다. 시스템 알림은 창이 비활성일 때만 나오고, 켤 때 macOS 권한을 묻는다. 권한이 없으면 이유가 보인다. |
+| GPUI (알림) | `settings-notif-toasts`, `settings-notif-browser`, `settings-notif-sound` | 설정의 `알림과 음성` 탭 | 새 승인이나 질문이 오면 켠 알림만 한 번씩 나온다. 앱을 켤 때 이미 있던 항목은 알리지 않는다. 시스템 알림은 창이 비활성일 때만 나오고, 승인과 질문은 제목만 보인다. 알림을 켤 때 macOS 권한을 묻는다. 권한이 없으면 이유가 보인다. |
 | GPUI (음성) | `settings-voice-lang-cycle`, `settings-voice-ra-enabled`, `settings-voice-ra-summary`, `settings-voice-ra-full`, `settings-voice-ra-unfocused` | 설정의 `알림과 음성` 탭 | 받아쓰기는 고른 언어로 시작한다. 읽어주기를 켜면 끝난 대화의 마지막 답변을 한 번 읽는다. 끄면 읽던 음성이 바로 멈춘다. 받아쓰기 엔진과 로컬 모델에는 `웹 전용` 표시가 있다. |
 | GPUI (후속 제안) | `thread-followup-0`, `settings-followups-enabled`, `settings-followups-send` | 마지막 답변에 후속 제안이 저장된 대화 | 입력창 위의 제안을 누르면 초안 뒤에 채워진다. 즉시 전송을 켰으면 한 번 전송된다. 연결이 끊기면 보내지 않고 이유가 보인다. |
 | GPUI (웹 화면 언어) | `settings-lang-ko`, `settings-lang-en` | 설정의 일반 탭 | 설명이 웹 화면에만 적용된다고 알린다. 값을 바꿔도 Mac 앱은 한국어로 남는다. |

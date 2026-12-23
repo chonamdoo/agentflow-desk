@@ -774,16 +774,16 @@ async fn fresh_pm(
     })
 }
 
-async fn store_approval(
+async fn store_request(
     cx: &mut AsyncApp,
     screen: &Screen<'_>,
     server: &Server<'_>,
-    id: &str,
+    [id, kind, title]: [&str; 3],
     session: &str,
 ) -> Result<(), String> {
     server.sql(&format!(
-        "INSERT INTO inbox_items (id,kind,status,notify,title,session_id,created_at,updated_at) \
-         SELECT '{id}','approval','open','needs_you','배포를 승인해 주세요',id,created_at,updated_at \
+        "INSERT INTO inbox_items (id,kind,status,notify,title,body,session_id,created_at,updated_at) \
+         SELECT '{id}','{kind}','open','needs_you','{title}','요청 본문',id,created_at,updated_at \
          FROM sessions WHERE id='{session}'"
     ))?;
     screen.relay.set_cut(true);
@@ -857,7 +857,8 @@ async fn notifications(
         "the system permission was not asked".into()
     })?;
 
-    store_approval(cx, screen, server, "ask-1", session).await?;
+    let approval = |id| [id, "approval", "배포를 승인해 주세요"];
+    store_request(cx, screen, server, approval("ask-1"), session).await?;
     screen
         .wait(cx, "attention toast", |cx| {
             screen.shows(cx, Target::Id("attention-open-attention:ask-1"))
@@ -881,6 +882,27 @@ async fn notifications(
         })
         .await?;
 
+    let asked = "어느 방식으로 배포할까요?";
+    let question = ["ask-3", "question", asked];
+    store_request(cx, screen, server, question, session).await?;
+    let toast = Target::Id("attention-open-attention:ask-3");
+    screen
+        .wait(cx, "question toast", |cx| screen.shows(cx, toast))
+        .await?;
+    let notified: Vec<_> = cues
+        .take()
+        .into_iter()
+        .filter_map(|cue| match cue {
+            Cue::Notify(notice) => Some(notice.body),
+            _ => None,
+        })
+        .collect();
+    screen.click(cx, toast).await?;
+    server.sql("DELETE FROM inbox_items WHERE id='ask-3'")?;
+    expect(notified == [asked], || {
+        format!("a question notification said {notified:?}")
+    })?;
+
     settings_tab(cx, screen, SettingsTab::Media).await?;
     click_setting(cx, screen, server, "settings-notif-toasts", |doc| {
         !doc.notifications.toasts
@@ -898,7 +920,7 @@ async fn notifications(
         .timer(Duration::from_millis(3_100))
         .await;
     cues.take();
-    store_approval(cx, screen, server, "ask-2", session).await?;
+    store_request(cx, screen, server, approval("ask-2"), session).await?;
     screen.settle(cx).await?;
     let heard = cues.take();
     expect(heard.is_empty(), || {

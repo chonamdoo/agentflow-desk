@@ -195,11 +195,10 @@ impl Attention {
                     cues.chime = true;
                 }
                 if settings.browser && !focused {
-                    let mut notice = toast.notice();
-                    if item.kind == InboxItemKind::Question {
-                        notice.body = "앱에서 질문을 확인해 주세요.".to_string();
-                    }
-                    cues.notices.push(notice);
+                    cues.notices.push(SystemNotice {
+                        body: item.title.clone(),
+                        ..toast.notice()
+                    });
                 }
                 if settings.toasts {
                     self.toasts.push(toast);
@@ -480,12 +479,39 @@ mod tests {
     }
 
     #[test]
-    fn a_question_text_stays_out_of_the_system_notification() {
-        let mut attention = seeded();
-        let items = [item("secret", "question", "needs_you", "open")];
-        let cues = attention.sync(&items, &all_on(), false, 10_000);
-        assert!(!cues.notices[0].body.contains("secret"));
-        assert!(!cues.notices[0].title.contains("secret"));
+    fn a_question_notification_shows_only_the_title_for_every_provider() {
+        for provider in ["claude", "codex", "agy", "provider-not-known-yet"] {
+            for title in ["어느 방식으로 배포할까요?", ""] {
+                let question: InboxItem = serde_json::from_value(serde_json::json!({
+                    "id": "ask",
+                    "kind": "question",
+                    "status": "open",
+                    "notify": "needs_you",
+                    "title": title,
+                    "body": "질문 본문",
+                    "provider": provider,
+                    "sessionId": "sess-1",
+                    "questions": [{
+                        "id": "q1",
+                        "question": "질문 본문",
+                        "header": "배포",
+                        "options": [{ "label": "선택지 하나", "description": "설명" }]
+                    }]
+                }))
+                .expect("question");
+                assert_eq!(question.questions.len(), 1);
+                let cues = seeded().sync(&[question], &all_on(), false, 10_000);
+                assert_eq!(
+                    cues.notices,
+                    vec![SystemNotice {
+                        id: "attention:ask".into(),
+                        title: "에이전트가 답을 기다립니다".into(),
+                        body: title.into(),
+                    }],
+                    "{provider}"
+                );
+            }
+        }
     }
 
     #[test]
