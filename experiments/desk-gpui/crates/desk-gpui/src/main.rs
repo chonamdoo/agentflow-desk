@@ -23749,7 +23749,10 @@ impl Render for DeskApp {
         {
             focus.focus(window);
         }
-        if self.pending_settings_focus && self.center_mode == CenterMode::Settings {
+        if self.pending_settings_focus
+            && self.center_mode == CenterMode::Settings
+            && !self.root_modal_open()
+        {
             self.pending_settings_focus = false;
             self.settings_focus.focus(window);
         }
