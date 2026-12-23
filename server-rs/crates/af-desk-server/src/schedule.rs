@@ -5341,6 +5341,244 @@ mod tests {
         assert_eq!(delayed["relativeMinutes"], 30);
     }
 
+    fn schedule_reading(text: &str) -> String {
+        let now = ts_ms("2026-12-04T00:10:00+09:00");
+        parse_natural_language_schedule(text, 540, now).map_or_else(
+            |_| "refused".to_string(),
+            |parsed| match parsed["relativeMinutes"].as_i64() {
+                Some(minutes) => format!("delayed {minutes}"),
+                None => parsed["cron"].as_str().unwrap_or_default().to_string(),
+            },
+        )
+    }
+
+    #[test]
+    fn parse_natural_language_schedule_keeps_the_readings_it_already_had_right() {
+        let korean_times = [
+            ("9시", "0 9"),
+            ("9시 30분", "30 9"),
+            ("오후 2시 30분", "30 14"),
+            ("아침 9시", "0 9"),
+        ];
+        let korean_tasks = [
+            "PR 요약",
+            "오늘까지 해야 할 일 알려 줘",
+            "내일까지 보내야 할 메일 정리",
+            "한 번 확인해 줘",
+            "매시간 집계 정리",
+            "월말 정산 준비",
+            "3일 뒤 만료되는 계정 확인",
+            "하루 뒤 만료될 계정 확인",
+        ];
+        let english_times = [
+            ("9am", "0 9"),
+            ("9 am", "0 9"),
+            ("9:30am", "30 9"),
+            ("9:30 pm", "30 21"),
+        ];
+        let english_tasks = [
+            "check build",
+            "review the hourly report",
+            "send today's report",
+            "list certificates expiring in 30 days",
+            "write standup notes",
+        ];
+        let mut cases = Vec::new();
+        for (time, at) in korean_times {
+            let and = if time.ends_with('시') { "와" } else { "과" };
+            for task in korean_tasks {
+                cases.push((format!("매일 {time} {task}"), format!("{at} * * *")));
+                cases.push((format!("매주 월요일 {time} {task}"), format!("{at} * * 1")));
+                cases.push((format!("평일 {time} {task}"), format!("{at} * * 1-5")));
+                cases.push((
+                    format!("월요일 {time}{and} 목요일 {time} {task}"),
+                    format!("{at} * * 1,4"),
+                ));
+                cases.push((format!("매월 15일 {time} {task}"), format!("{at} 15 * *")));
+            }
+        }
+        for (time, at) in english_times {
+            for task in english_tasks {
+                cases.push((format!("every day at {time} {task}"), format!("{at} * * *")));
+                cases.push((
+                    format!("every monday at {time} {task}"),
+                    format!("{at} * * 1"),
+                ));
+                cases.push((
+                    format!("every weekday at {time} {task}"),
+                    format!("{at} * * 1-5"),
+                ));
+                cases.push((
+                    format!("monday at {time} and thursday at {time} {task}"),
+                    format!("{at} * * 1,4"),
+                ));
+            }
+        }
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter_map(|(text, want)| {
+                let got = schedule_reading(text);
+                (got != *want).then(|| format!("{text}: want {want}, got {got}"))
+            })
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{} readings changed\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    #[test]
+    fn parse_natural_language_schedule_reads_the_reviewed_sentences() {
+        let cases = [
+            (
+                "월요일 9시 30분과 목요일 9시 30분 회의",
+                "30 9 * * 1,4",
+                "30 9 * * 1,4",
+            ),
+            (
+                "monday at 9 am and thursday at 9 am sync",
+                "0 9 * * 1,4",
+                "0 9 * * 1,4",
+            ),
+            (
+                "hourly metrics report every monday at 9am",
+                "0 9 * * 1",
+                "0 9 * * 1",
+            ),
+            ("매시간 매출 집계 매일 9시 정리", "0 9 * * *", "0 9 * * *"),
+            ("send the hourly report at 9am", "0 9 * * *", "0 9 * * *"),
+            (
+                "daily standup every weekday at 9am",
+                "0 9 * * 1-5",
+                "0 9 * * 1-5",
+            ),
+            (
+                "daily standup every monday at 9am",
+                "0 9 * * 1",
+                "0 9 * * 1",
+            ),
+            ("매일 9시 평일만 실행해 줘", "0 9 * * 1-5", "0 9 * * 1-5"),
+            ("매일 9시 주말 제외하고 점검", "0 9 * * *", "0 9 * * 1-5"),
+            (
+                "every day at 9am except weekends",
+                "0 9 * * *",
+                "0 9 * * 1-5",
+            ),
+            (
+                "매일 9시 30분에 한 번 확인해 줘",
+                "30 9 * * *",
+                "30 9 * * *",
+            ),
+            (
+                "매주 월요일 오후 2시 30분에 한번 점검",
+                "30 14 * * 1",
+                "30 14 * * 1",
+            ),
+            (
+                "매일 9시 오늘까지 해야 할 일 알려 줘",
+                "0 9 * * *",
+                "0 9 * * *",
+            ),
+            (
+                "매주 월요일 9시 내일까지 해야 할 일 정리",
+                "0 9 * * 1",
+                "0 9 * * 1",
+            ),
+            (
+                "매일 9시 오늘까지 보내야 할 메일 정리",
+                "0 9 * * *",
+                "0 9 * * *",
+            ),
+            ("9시 하루 뒤 만료될 계정 확인", "0 9 * * *", "0 9 * * *"),
+            (
+                "at 9am list certificates expiring in 30 days",
+                "0 9 * * *",
+                "0 9 * * *",
+            ),
+            ("매 30분 서버 확인", "0 9 * * *", "refused"),
+            ("every half hour check the server", "0 9 * * *", "refused"),
+            ("every 30m check", "0 9 * * *", "refused"),
+            (
+                "every 30 minutes on weekdays check",
+                "*/30 * * * *",
+                "*/30 * * * 1,2,3,4,5",
+            ),
+            ("내일 오후 3시 평일 매출 요약", "0 15 * * 1-5", "refused"),
+            ("12월 25일 9시 평일 일정 확인", "0 9 * * 1-5", "refused"),
+            (
+                "tomorrow at 3pm check the weekday report",
+                "0 15 * * 1-5",
+                "refused",
+            ),
+            ("30분 뒤에 서버 평일 매출 확인", "delayed 30", "refused"),
+            (
+                "in 30 minutes check the weekday dashboard",
+                "delayed 30",
+                "refused",
+            ),
+            ("30분 뒤 끝나는 작업 매일 확인", "delayed 30", "0 9 * * *"),
+            ("30분 뒤에 매일 공휴일 제외 점검", "delayed 30", "refused"),
+            ("30분 뒤에 매일 월요일 제외 점검", "delayed 30", "refused"),
+            ("30분 뒤에 매일 12월 25일까지 점검", "delayed 30", "refused"),
+            ("30분 뒤에 매일 격주로 점검", "delayed 30", "refused"),
+            ("30분 뒤에 매일 평일 점검", "delayed 30", "refused"),
+            ("30분 뒤에 매일 2시간마다 점검", "delayed 30", "refused"),
+            ("월, 수, 금마다 9시 점검", "0 9 * * *", "0 9 * * 1,3,5"),
+            ("매주 월, 수, 금마다 9시 점검", "0 9 * * 1", "0 9 * * 1,3,5"),
+            ("월, 수, 금에 9시 점검", "0 9 * * *", "0 9 * * 1,3,5"),
+            ("월, 수, 금과 일 9시 점검", "0 9 * * *", "0 9 * * 0,1,3,5"),
+            ("주말 30분마다 서버 확인", "*/30 * * * *", "*/30 * * * 0,6"),
+            ("월요일 30분마다 서버 확인", "*/30 * * * *", "*/30 * * * 1"),
+            ("화목 30분마다 서버 확인", "*/30 * * * *", "*/30 * * * 2,4"),
+            (
+                "monday every 30 minutes check",
+                "*/30 * * * *",
+                "*/30 * * * 1",
+            ),
+            (
+                "매주 월요일 9시 2시간마다 갱신되는 지표 확인",
+                "0 */2 * * *",
+                "0 9 * * 1",
+            ),
+            (
+                "every day at 9am check reports updated every 15 minutes",
+                "*/15 * * * *",
+                "0 9 * * *",
+            ),
+            ("9시 발주중인 품목 확인", "0 9 * * 1-5", "0 9 * * *"),
+            ("9시 외주중인 디자인 검토", "0 9 * * 1-5", "0 9 * * *"),
+            ("9시 천장에 매달린 센서 점검", "0 9 1 * *", "0 9 * * *"),
+            ("매주말 10시 청소", "0 10 * * 1", "0 10 * * 0,6"),
+            ("every day at 9am until december 25", "0 9 * * *", "refused"),
+            (
+                "from december 25 every day at 9am check",
+                "0 9 * * *",
+                "refused",
+            ),
+            ("월요일부터 매일 9시 점검", "0 9 * * 1", "refused"),
+            ("금요일까지 매일 9시 점검", "0 9 * * 5", "refused"),
+            ("금요일까지 9시 점검", "0 9 * * 5", "refused"),
+            ("매시, 30분 서버 확인", "0 9 * * *", "30 * * * *"),
+            ("60분마다 10분 보고 정리", "0 9 * * *", "0 * * * *"),
+            ("매월 1일 · 15일 9시 정산", "0 9 1 * *", "0 9 1,15 * *"),
+        ];
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter_map(|(text, before, want)| {
+                let got = schedule_reading(text);
+                (got != *want).then(|| format!("{text}: want {want}, got {got}, was {before}"))
+            })
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{} readings wrong\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
     #[tokio::test]
     async fn routine_level_deep_drill_executes_two_pass_even_on_single_pass_bot() {
         use std::fs;
