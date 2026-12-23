@@ -18,6 +18,7 @@ pub(crate) mod personal_oauth;
 pub(crate) mod qa_evidence_contract;
 pub mod qa_summary_turn;
 pub mod room_summary;
+pub(crate) mod session_delete;
 pub mod sessions_inbox_orch;
 pub mod studios_smalls;
 pub mod studios_workbench_factory;
