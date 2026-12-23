@@ -14,12 +14,12 @@ import {
   AmbientStatusFooter,
   AmbientTopBar,
   formatTodayUsageCost,
-  localTzOffsetMinutes,
   msUntilNextLocalMidnight,
 } from "@/components/shell/ambient-bar";
 import { resolveShellRoute } from "@/components/shell/shell-routes";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { localTzOffsetMinutes } from "@/components/usage/format";
 import { mockUsageApi } from "@/components/usage/mock-data";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";

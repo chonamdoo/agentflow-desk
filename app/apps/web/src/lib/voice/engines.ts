@@ -111,7 +111,7 @@ export function resetBrowserSttAvailability(): boolean {
 }
 
 export const BROWSER_STT_UNAVAILABLE =
-  "Browser speech recognition isn't available here. Choose Local (Whisper) in Settings > Voice.";
+  "Browser speech recognition isn't available here. Choose a cloud engine in Settings > Voice, or set up Local (Whisper) there.";
 
 export function createBrowserStt(): SpeechToText {
   const Ctor = recognitionCtor();

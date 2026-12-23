@@ -736,7 +736,8 @@ async fn af_cli_effort_max() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{dup}");
 
-    for bad_argv in [
+    h.clear_log();
+    for argv in [
         json!(["--effort", "reviewer=max"]),
         json!(["--effort=reviewer=max"]),
     ] {
@@ -748,13 +749,40 @@ async fn af_cli_effort_max() {
                 "project": h.repo_dir.display().to_string(),
                 "provider": "claude",
                 "model": "claude-opus-5-5",
-                "argv": bad_argv,
-                "task": "bad argv role"
+                "argv": argv,
+                "task": "argv effort"
             })),
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_arg_role}");
+        assert_eq!(bad_arg_role["error"]["code"], "invalid_request");
     }
+    assert!(!h.read_log().iter().any(|l| l.starts_with("start ")));
+
+    h.clear_log();
+    let (st, prefixed_ok) = http_req(
+        port,
+        Method::POST,
+        "/api/af/start",
+        Some(json!({
+            "project": h.repo_dir.display().to_string(),
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "effort": "worker=max",
+            "task": "prefixed effort role"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{prefixed_ok}");
+    let prefixed_line = h
+        .read_log()
+        .into_iter()
+        .find(|l| l.starts_with("start "))
+        .expect("prefixed start call");
+    assert!(
+        prefixed_line.contains("--effort worker=max"),
+        "{prefixed_line}"
+    );
 
     h.clear_log();
     let (st, eq_ok) = http_req(
@@ -822,6 +850,31 @@ async fn af_cli_effort_max() {
     assert!(
         start_line.contains("--effort max") && !start_line.contains("--effort worker=max"),
         "{start_line}"
+    );
+    h_plain.clear_log();
+    let (st, prefixed_plain) = http_req(
+        h_plain.server.port(),
+        Method::POST,
+        "/api/af/start",
+        Some(json!({
+            "project": h_plain.repo_dir.display().to_string(),
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "effort": "worker=max",
+            "task": "prefixed plain effort"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{prefixed_plain}");
+    let prefixed_plain_line = h_plain
+        .read_log()
+        .into_iter()
+        .find(|l| l.starts_with("start "))
+        .expect("prefixed plain start call");
+    assert!(
+        prefixed_plain_line.contains("--effort max")
+            && !prefixed_plain_line.contains("--effort worker=max"),
+        "{prefixed_plain_line}"
     );
     h_plain.clear_log();
     let (st, eq_plain) = http_req(

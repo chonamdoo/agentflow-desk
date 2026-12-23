@@ -1,6 +1,6 @@
 import type { AfProjectState, HostMode, Snapshot } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
 import { HostDisconnectBanner, HostModeBanner } from "@/components/shell/host-mode-banner";
 import { createHttpClient } from "@/lib/api/http-client";
@@ -8,6 +8,7 @@ import { createMockClient } from "@/lib/api/mock";
 import { startHostHeartbeat } from "@/lib/host-connection";
 import { applyDomainEvent } from "@/lib/snapshot-reducer";
 import { useConnectionStore } from "@/stores/connection";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 const PROJECT_ID = "proj-host";
@@ -49,6 +50,7 @@ async function snapshotWithMode(hostMode: HostMode): Promise<Snapshot> {
   };
 }
 
+beforeEach(() => act(() => useLocaleStore.getState().setLanguage("ko")));
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -91,7 +93,11 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
 
     const banner = await screen.findByTestId("host-mode-banner");
     expect(banner.getAttribute("data-mode")).toBe("boot-hold");
-    expect(banner.textContent).toContain("재개");
+    expect(banner.textContent).toContain("다시 시작");
+    fireEvent.click(within(banner).getByRole("button", { name: "멈춘 채로 두기" }));
+    expect(banner.textContent).toContain("멈춰 있어요");
+    expect(banner.textContent).not.toContain("새 작업, 봇, 예약은");
+    expect(resumeSpy).not.toHaveBeenCalled();
 
     const newTaskBtn = screen.getByTestId<HTMLButtonElement>("af-action-new-task");
     expect(newTaskBtn.disabled).toBe(true);
@@ -137,9 +143,48 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
       expect(useConnectionStore.getState().hostInstanceId).toBe("inst-ro");
     });
     expect(screen.queryByTestId("host-mode-resume-button")).toBeNull();
+    expect(banner.textContent).toContain("이 서버는 앱에서 다시 시작할 수 없어요");
   });
 
-  it("renders quarantine banner as read-only with agentflow host adopt guidance and no resume button", async () => {
+  it.each([
+    [502, "host_resume_failed", "다시 시작하는 명령이 실패했어요"],
+    [500, "host_resume_unavailable", "이 서버는 앱에서 다시 시작할 수 없어요"],
+    [409, "host_resume_forbidden", "이미 다시 시작하는 중이거나 멈춰 있지 않아요"],
+    [503, "something_new", "서버가 503번 오류로 답했어요"],
+    [500, "toString", "서버가 500번 오류로 답했어요"],
+    [0, "", "서버의 답을 받지 못했어요"],
+  ])("tells a %i %s refusal without the raw server answer", async (status, code, text) => {
+    const snap = await snapshotWithMode("boot-hold");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(snap);
+        if (url.endsWith("/api/host/status")) {
+          return Response.json({
+            mode: "boot-hold",
+            headlessHost: true,
+            canResume: true,
+            instanceId: "inst-1",
+          });
+        }
+        if (status === 0) throw new TypeError("Network unreachable");
+        return Response.json(
+          { error: { code, message: "Command failed: /bin/sh -c secret" } },
+          { status },
+        );
+      }),
+    );
+
+    renderWithClient(<HostModeBanner />, createHttpClient("http://desk"));
+    const banner = await screen.findByTestId("host-mode-banner");
+    fireEvent.click(await within(banner).findByTestId("host-mode-resume-button"));
+    await waitFor(() => expect(banner.textContent).toContain(text));
+    expect(banner.textContent).toContain("컴퓨터를 다시 켠 뒤 멈춰 있어요");
+    expect(document.body.textContent).not.toContain("secret");
+    expect(screen.getByTestId<HTMLButtonElement>("host-mode-resume-button").disabled).toBe(false);
+  });
+
+  it("renders quarantine banner as read-only with af-desk-host host adopt guidance and no resume button", async () => {
     const snap = await snapshotWithMode("quarantine");
     vi.stubGlobal(
       "fetch",
@@ -167,15 +212,23 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
 
     const banner = await screen.findByTestId("host-mode-banner");
     expect(banner.getAttribute("data-mode")).toBe("quarantine");
-    expect(banner.textContent).toContain("읽기 전용");
-    expect(banner.textContent).toContain("agentflow host adopt");
+    expect(banner.textContent).toContain("읽기만 할 수 있어요");
+    expect(banner.textContent).toContain(
+      "원래 컴퓨터를 없애고, 그 컴퓨터의 GitHub 로그인과 Tailscale 연결도 끊으세요",
+    );
+    expect(banner.textContent).toContain("AgentFlow 서버를 멈추고");
+    expect(
+      within(banner)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual(["af-desk-host host adopt --original-retired <원래 컴퓨터 번호>"]);
     expect(screen.queryByTestId("host-mode-resume-button")).toBeNull();
     expect(screen.getByTestId<HTMLButtonElement>("af-action-new-task").disabled).toBe(true);
     const workingCard = within(screen.getByTestId("af-card-card:1"));
     expect(workingCard.getByTestId<HTMLButtonElement>("af-action-abort").disabled).toBe(true);
   });
 
-  it("renders adopting banner as read-only with agentflow host adopt guidance and no resume button", async () => {
+  it("renders adopting banner as read-only with af-desk-host host adopt guidance and no resume button", async () => {
     const snap = await snapshotWithMode("adopting");
     vi.stubGlobal(
       "fetch",
@@ -203,7 +256,12 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
 
     const banner = await screen.findByTestId("host-mode-banner");
     expect(banner.getAttribute("data-mode")).toBe("adopting");
-    expect(banner.textContent).toContain("agentflow host adopt");
+    expect(banner.textContent).toContain("AgentFlow 서버를 멈춘 채로");
+    expect(
+      within(banner)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual(["af hold --global --pause", "af-desk-host host adopt --commit"]);
     expect(screen.queryByTestId("host-mode-resume-button")).toBeNull();
     expect(screen.getByTestId<HTMLButtonElement>("af-action-new-task").disabled).toBe(true);
   });
