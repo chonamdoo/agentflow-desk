@@ -185,8 +185,9 @@ bash tools/server-tests.sh list
 bash tools/server-tests.sh verify
 ```
 
-- 인수가 없으면(`run`) `server`(`af-desk-server`), `other`(나머지 패키지), `server-nested`, `nested` 순서로 실행합니다. 결과는 `server-rs/target/nextest/default/`의 `junit-<묶음>.xml`에 남습니다.
-- 시험 중에 공유 `target`에서 `cargo`로 빌드하는 시험 파일은 `server-nested`와 `nested`에서 한 번에 하나씩 실행합니다. 이런 시험 파일을 새로 만들면 `tools/server-tests.sh`의 `NESTED_CARGO_BINARIES`에 추가하세요.
+- 인수가 없으면(`run`) `server`(`af-desk-server`), `other`(나머지 패키지), `nested` 순서로 실행합니다. 결과는 `server-rs/target/nextest/default/`의 `junit-<묶음>.xml`에 남습니다.
+- `run`은 시험 전에 `desk-skills`, `af-journey-runner`, `qa-node`를 만들어 임시 폴더에 복사하고 `AFDESK_DESK_SKILLS_BIN`, `AFDESK_JOURNEY_RUNNER_BIN`, `AFDESK_QA_NODE_BIN`으로 시험에 넘깁니다. 이미 값이 있으면 그 파일을 씁니다.
+- 시험 중에 공유 `target`에서 `cargo`를 부르는 `settings_effect_gate`와 `release_audit_gate`는 `nested`에서 한 번에 하나씩 실행합니다. 시험이 쓰는 실행 파일이 새로 필요하면 `tools/server-tests.sh`의 `TEST_BINS`에 추가하고 시험은 환경 변수로 받으세요.
 - `list`는 고른 시험을 `패키지 실행파일 시험이름` 형식으로 출력합니다.
 - `verify`는 `cargo test -- --list`와 nextest가 고른 시험 집합이 다르거나, 한 시험을 두 묶음이 고르면 실패합니다. 문서 시험(doctest)은 nextest가 실행하지 않으므로 생기면 여기서 차이로 잡힙니다.
 - 실행기를 고치면 `bash tools/test-server-tests.sh`로 확인합니다. 가짜 `cargo`를 써서 빌드하지 않습니다.

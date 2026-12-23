@@ -17,13 +17,21 @@ OUT="$TMP_DIR/out"
 CALLS="$FAKE_DIR/calls"
 RAN="$FAKE_DIR/ran"
 NESTED_BINARIES=(
-  "af-desk-server qa_codemode_mcp_e2e"
-  "af-desk-server qa_node_report_evidence_real_node_e2e"
   "af-desk-tools release_audit_gate"
   "af-desk-tools settings_effect_gate"
-  "af-skills-sync sync_identity"
-  "af-skills-sync sync_matrix"
 )
+HELPER_BINS=(
+  "af-skills-mcp desk-skills AFDESK_DESK_SKILLS_BIN af-skills-sync/tests/common/mod.rs"
+  "af-journey-runner af-journey-runner AFDESK_JOURNEY_RUNNER_BIN af-desk-server/tests/qa_codemode_mcp_e2e.rs"
+  "af-qa-node qa-node AFDESK_QA_NODE_BIN af-desk-server/tests/qa_node_report_evidence_real_node_e2e.rs"
+)
+for entry in "${HELPER_BINS[@]}"; do
+  read -r pkg binary variable helper <<< "$entry"
+  for needle in "\"$variable\"" "\"$pkg\"" "\"$binary\""; do
+    grep -qF -- "$needle" "$REPO_ROOT/server-rs/crates/$helper" \
+      || { echo "FAIL: test helper $helper does not mention $needle" >&2; exit 1; }
+  done
+done
 mkdir -p "$FAKE_REPO/tools" "$FAKE_BIN" "$TMP_DIR/target" "$TMP_DIR/scratch"
 cp "$RUNNER" "$FAKE_REPO/tools/server-tests.sh"
 for entry in "${NESTED_BINARIES[@]}"; do
@@ -48,7 +56,7 @@ group=other
 case "$args" in *"--features af-desk-server/test-support"*) group=server ;; esac
 serial=""
 case "$args" in *"--test-threads 1"*) serial=1 ;; esac
-[ -z "$serial" ] || { [ "$group" = server ] && group=server-nested || group=nested; }
+[ -z "$serial" ] || group=nested
 
 select_tests() {
   local expr="" packages=" " previous="" arg condition
@@ -92,6 +100,12 @@ case "$command" in
         select_tests "$@" | sed "s/^/$group /" >> "$FAKE_DIR/ran"
         echo "env $group AFDESK=${AFDESK_SERVER_BIN:-} AF_DESK=${AF_DESK_SERVER_BIN:-}" >> "$FAKE_DIR/calls"
         [ -z "${AFDESK_SERVER_BIN:-}" ] || [ ! -f "$AFDESK_SERVER_BIN" ] || echo "bin-exists $group" >> "$FAKE_DIR/calls"
+        for variable in AFDESK_DESK_SKILLS_BIN AFDESK_JOURNEY_RUNNER_BIN AFDESK_QA_NODE_BIN; do
+          value="${!variable:-}"
+          holds=""
+          [ ! -x "$value" ] || holds="$(cat "$value")"
+          echo "helper $group $variable=$value holds=$holds" >> "$FAKE_DIR/calls"
+        done
         mkdir -p "$CARGO_TARGET_DIR/nextest/default"
         echo "$group" > "$CARGO_TARGET_DIR/nextest/default/junit.xml"
         [ "${FAKE_FAIL_GROUP:-}" != "$group" ] || exit 100
@@ -100,9 +114,12 @@ case "$command" in
     ;;
   build)
     echo "build $args" >> "$FAKE_DIR/calls"
-    [ -z "${FAKE_FAIL_BUILD:-}" ] || exit 101
-    echo "binary" > "$CARGO_TARGET_DIR/af-desk-server"
-    printf '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"af-desk-server"},"executable":"%s"}\n' "$CARGO_TARGET_DIR/af-desk-server"
+    name="$(printf '%s\n' "$args" | sed -n 's/.* --bin \([^ ]*\).*/\1/p')"
+    [ "${FAKE_FAIL_BUILD:-}" != "$name" ] || exit 101
+    [ "${FAKE_NO_ARTIFACT:-}" != "$name" ] || exit 0
+    echo "$name" > "$CARGO_TARGET_DIR/$name"
+    chmod +x "$CARGO_TARGET_DIR/$name"
+    printf '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"%s"},"executable":"%s"}\n' "$name" "$CARGO_TARGET_DIR/$name"
     ;;
   test)
     echo "test $args" >> "$FAKE_DIR/calls"
@@ -217,6 +234,7 @@ fail() {
 runner() {
   local rc=0
   env -u AFDESK_SERVER_BIN -u AF_DESK_SERVER_BIN \
+    -u AFDESK_DESK_SKILLS_BIN -u AFDESK_JOURNEY_RUNNER_BIN -u AFDESK_QA_NODE_BIN \
     PATH="$FAKE_BIN:$PATH" FAKE_DIR="$FAKE_DIR" CARGO_TARGET_DIR="$TMP_DIR/target" TMPDIR="$TMP_DIR/scratch" \
     "$@" > "$OUT" 2>&1 || rc=$?
   return "$rc"
@@ -284,39 +302,52 @@ for SHELL_BIN in "${shells[@]}"; do
   reset_fixtures
   run_ok "${run[@]}"
   server_args="-p af-desk-server --features af-desk-server/test-support -E"
-  server_expr="((package(=af-desk-server) & ((kind(test) & binary(=alpha)) | (kind(bin) & binary(=desk-doctor)) | (kind(test) & binary(=qa_codemode_mcp_e2e)) | (kind(test) & binary(=qa_node_report_evidence_real_node_e2e)))) | (package(=af-desk-server) & (kind(lib)) & (test(~one::) | test(~two))))"
-  server_nested="((package(=af-desk-server) & kind(test) & binary(=qa_codemode_mcp_e2e)) | (package(=af-desk-server) & kind(test) & binary(=qa_node_report_evidence_real_node_e2e)))"
+  server_expr="(package(=af-desk-server) & ((kind(test) & binary(=alpha)) | (kind(bin) & binary(=desk-doctor)) | (kind(test) & binary(=qa_codemode_mcp_e2e)) | (kind(test) & binary(=qa_node_report_evidence_real_node_e2e)))) | (package(=af-desk-server) & (kind(lib)) & (test(~one::) | test(~two)))"
   other_args="-p af-protocol -p af-review-gate -p af-desk-tools -p af-skills-sync -E"
   other_expr="((package(=af-protocol)) | (package(=af-review-gate) & (kind(lib) | kind(bin))) | (package(=af-desk-tools)) | (package(=af-skills-sync) & ((kind(test) & binary(=list_pages)) | (kind(test) & binary(=sync_identity)) | (kind(test) & binary(=sync_matrix)))))"
-  other_nested="((package(=af-desk-tools) & kind(test) & binary(=release_audit_gate)) | (package(=af-desk-tools) & kind(test) & binary(=settings_effect_gate)) | (package(=af-skills-sync) & kind(test) & binary(=sync_identity)) | (package(=af-skills-sync) & kind(test) & binary(=sync_matrix)))"
+  nested_expr="(package(=af-desk-tools) & kind(test) & (binary(=release_audit_gate) | binary(=settings_effect_gate)))"
   base="run --locked --manifest-path server-rs/Cargo.toml"
   tail_args="--profile default --retries 0 --no-tests fail"
-  has "$CALLS" "nextest run server $base $server_args $server_expr & not $server_nested $tail_args"
-  has "$CALLS" "nextest run other $base $other_args $other_expr & not $other_nested $tail_args"
-  has "$CALLS" "nextest run server-nested $base $server_args $server_expr & $server_nested $tail_args --test-threads 1"
-  has "$CALLS" "nextest run nested $base $other_args $other_expr & $other_nested $tail_args --test-threads 1"
-  [ "$(grep -c -- '--test-threads' "$CALLS")" = 2 ] || fail "only nested groups may be serial"
+  has "$CALLS" "nextest run server $base $server_args $server_expr $tail_args"
+  has "$CALLS" "nextest run other $base $other_args $other_expr & not $nested_expr $tail_args"
+  has "$CALLS" "nextest run nested $base $other_args $other_expr & $nested_expr $tail_args --test-threads 1"
+  [ "$(grep -c -- '--test-threads' "$CALLS")" = 1 ] || fail "only the nested group may be serial"
   [ "$(ran_in server)" = 'af-desk-server one::lib_test
 af-desk-server::alpha a_test
-af-desk-server::bin/desk-doctor doctor_test' ] || fail "server group: $(ran_in server)"
+af-desk-server::bin/desk-doctor doctor_test
+af-desk-server::qa_codemode_mcp_e2e codemode_test
+af-desk-server::qa_node_report_evidence_real_node_e2e node_test' ] || fail "server group: $(ran_in server)"
   [ "$(ran_in other)" = 'af-desk-tools::feature_map_cli map_test
 af-protocol z_test
 af-review-gate gate_test
 af-review-gate::bin/af-review-gate gate_test
-af-skills-sync::list_pages pages_test' ] || fail "other group: $(ran_in other)"
-  [ "$(ran_in server-nested)" = 'af-desk-server::qa_codemode_mcp_e2e codemode_test
-af-desk-server::qa_node_report_evidence_real_node_e2e node_test' ] || fail "server-nested group: $(ran_in server-nested)"
-  [ "$(ran_in nested)" = 'af-desk-tools::release_audit_gate audit_test
-af-desk-tools::settings_effect_gate effect_test
+af-skills-sync::list_pages pages_test
 af-skills-sync::sync_identity identity_test
-af-skills-sync::sync_matrix matrix_test' ] || fail "nested group: $(ran_in nested)"
+af-skills-sync::sync_matrix matrix_test' ] || fail "other group: $(ran_in other)"
+  [ "$(ran_in nested)" = 'af-desk-tools::release_audit_gate audit_test
+af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_in nested)"
   [ "$(wc -l < "$RAN" | tr -d ' ')" = 14 ] || fail "tests lost or run twice"
   [ "$(cut -d' ' -f2- "$RAN" | LC_ALL=C sort -u | wc -l | tr -d ' ')" = 14 ] || fail "tests lost or run twice"
   lacks "$CALLS" "desk-protocol"
   has "$CALLS" "build --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --bin af-desk-server"
   lacks "$CALLS" "build --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --bin af-desk-server --features"
-  order="$(awk '/^nextest run / { print $3 } /^build / { print "build" }' "$CALLS" | tr '\n' ' ')"
-  [ "$order" = "server build other server-nested nested " ] || fail "call order: $order"
+  order="$(awk '/^nextest run / { print $3 }
+    /^build / { for (i = 1; i < NF; i++) if ($i == "--bin") print "build:" $(i + 1) }' "$CALLS" | tr '\n' ' ')"
+  [ "$order" = "build:desk-skills build:af-journey-runner build:qa-node server build:af-desk-server other nested " ] \
+    || fail "call order: $order"
+  for entry in "${HELPER_BINS[@]}"; do
+    read -r pkg binary variable helper <<< "$entry"
+    grep -qxF -- "build --locked --manifest-path server-rs/Cargo.toml -p $pkg --bin $binary --message-format=json-render-diagnostics" "$CALLS" \
+      || fail "helper binary $binary is not built on its own"
+    for group in server other nested; do
+      value="$(sed -n "s/^helper $group $variable=\([^ ]*\) holds=$binary\$/\1/p" "$CALLS")"
+      case "$value" in
+        "$TMP_DIR/scratch/"*"/$binary") ;;
+        *) fail "$group does not get a copied $binary through $variable" ;;
+      esac
+      [ ! -e "$value" ] || fail "temporary $binary left behind"
+    done
+  done
   has "$CALLS" "env server AFDESK= AF_DESK="
   has "$CALLS" "bin-exists other"
   copied="$(sed -n 's/^env other AFDESK=\([^ ]*\) .*/\1/p' "$CALLS")"
@@ -327,35 +358,53 @@ af-skills-sync::sync_matrix matrix_test' ] || fail "nested group: $(ran_in neste
   esac
   [ ! -e "$copied" ] || fail "temporary server binary left behind"
   [ -z "$(ls -A "$TMP_DIR/scratch")" ] || fail "temporary folder left behind"
-  for group in server other server-nested nested; do
+  for group in server other nested; do
     [ "$(cat "$TMP_DIR/target/nextest/default/junit-$group.xml")" = "$group" ] || fail "$group junit lost"
   done
 
   CASE="given AFDESK_SERVER_BIN is used"
   reset_fixtures
   run_ok AFDESK_SERVER_BIN=/given/a "${run[@]}" run
-  lacks "$CALLS" "build "
+  lacks "$CALLS" "--bin af-desk-server"
   has "$CALLS" "env other AFDESK=/given/a AF_DESK=/given/a"
 
   CASE="given AF_DESK_SERVER_BIN is used"
   reset_fixtures
   run_ok AF_DESK_SERVER_BIN=/given/b "${run[@]}" run
-  lacks "$CALLS" "build "
+  lacks "$CALLS" "--bin af-desk-server"
   has "$CALLS" "env other AFDESK=/given/b AF_DESK=/given/b"
 
-  for group in server other server-nested nested; do
+  for entry in "${HELPER_BINS[@]}"; do
+    read -r pkg binary variable helper <<< "$entry"
+    CASE="given $variable is used"
+    reset_fixtures
+    run_ok "$variable=/given/$binary" "${run[@]}" run
+    lacks "$CALLS" "--bin $binary "
+    has "$CALLS" "helper server $variable=/given/$binary "
+    [ "$(grep -c '^build ' "$CALLS")" = 3 ] || fail "other binaries must still be built"
+
+    for broken in FAKE_FAIL_BUILD FAKE_NO_ARTIFACT; do
+      CASE="$binary build gives nothing ($broken)"
+      reset_fixtures
+      run_blocked "$broken=$binary" "${run[@]}" run
+      has "$OUT" "$pkg $binary"
+      lacks "$CALLS" "nextest run"
+    done
+  done
+
+  for group in server other nested; do
     CASE="$group group fails"
     reset_fixtures
     run_blocked FAKE_FAIL_GROUP="$group" "${run[@]}" run
     has "$OUT" "nextest 묶음 $group 종료값 100"
-    for later in server other server-nested nested; do
+    for later in server other nested; do
       has "$CALLS" "nextest run $later "
     done
   done
 
   CASE="server binary build fails"
   reset_fixtures
-  run_blocked FAKE_FAIL_BUILD=1 "${run[@]}" run
+  run_blocked FAKE_FAIL_BUILD=af-desk-server "${run[@]}" run
   has "$CALLS" "nextest run other "
   has "$CALLS" "nextest run nested "
 
@@ -414,12 +463,12 @@ af-skills-sync list_pages pages_test
 af-skills-sync sync_identity identity_test
 af-skills-sync sync_matrix matrix_test'
   [ "$(cat "$OUT")" = "$expected" ] || fail "list output differs"
+  lacks "$CALLS" "build "
 
   for case_spec in \
-    'server=^af-desk-server (test alpha|bin|lib) ' \
-    'server-nested=^af-desk-server test qa_' \
-    'other=^af-(protocol|review-gate) |test (feature_map_cli|list_pages) ' \
-    'nested=test (release_audit_gate|settings_effect_gate|sync_identity|sync_matrix) '; do
+    'server=^af-desk-server ' \
+    'other=^af-(protocol|review-gate|skills-sync) |test feature_map_cli ' \
+    'nested=test (release_audit_gate|settings_effect_gate) '; do
     CASE="list selects nothing in ${case_spec%%=*}"
     reset_fixtures
     drop_tests "${case_spec#*=}"
@@ -432,6 +481,7 @@ af-skills-sync sync_matrix matrix_test'
   run_ok "${run[@]}" verify
   has "$OUT" "OK"
   has "$OUT" "14건"
+  lacks "$CALLS" "build "
   has "$CALLS" "test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test alpha --bin desk-doctor --test qa_codemode_mcp_e2e --test qa_node_report_evidence_real_node_e2e --message-format=json-render-diagnostics -- --list"
   has "$CALLS" "test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --lib --message-format=json-render-diagnostics -- --list one:: two"
 
@@ -493,12 +543,15 @@ af-skills-sync sync_matrix matrix_test'
   reset_fixtures
   bash "$REPO_ROOT/tools/check-adr-ci.sh" --print-ssot > "$FAKE_DIR/ssot"
   run_ok "${run[@]}" run
-  for entry in "${NESTED_BINARIES[@]}"; do
-    read -r pkg binary <<< "$entry"
-    group=nested
-    [ "$pkg" != af-desk-server ] || group=server-nested
-    [ "$(awk -v id="$pkg::$binary" '$2 == id { print $1 }' "$RAN")" = "$group" ] \
-      || fail "live SSOT does not run $pkg $binary only in $group"
+  for expected_place in \
+    nested=af-desk-tools::release_audit_gate \
+    nested=af-desk-tools::settings_effect_gate \
+    server=af-desk-server::qa_codemode_mcp_e2e \
+    server=af-desk-server::qa_node_report_evidence_real_node_e2e \
+    other=af-skills-sync::sync_identity \
+    other=af-skills-sync::sync_matrix; do
+    [ "$(awk -v id="${expected_place#*=}" '$2 == id { print $1 }' "$RAN")" = "${expected_place%%=*}" ] \
+      || fail "live SSOT does not run ${expected_place#*=} only in ${expected_place%%=*}"
   done
   has "$CALLS" "nextest run server "
   has "$CALLS" "nextest run other "

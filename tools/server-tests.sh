@@ -6,13 +6,12 @@ MANIFEST="server-rs/Cargo.toml"
 SERVER_PKG="af-desk-server"
 SERVER_FEATURE="test-support"
 NAME_PATTERN='^[A-Za-z0-9_:-]+$'
-NESTED_CARGO_BINARIES=(
-  "af-desk-server qa_codemode_mcp_e2e"
-  "af-desk-server qa_node_report_evidence_real_node_e2e"
-  "af-desk-tools release_audit_gate"
-  "af-desk-tools settings_effect_gate"
-  "af-skills-sync sync_identity"
-  "af-skills-sync sync_matrix"
+NESTED_CARGO_PKG="af-desk-tools"
+NESTED_CARGO_BINARIES=(release_audit_gate settings_effect_gate)
+TEST_BINS=(
+  "af-skills-mcp desk-skills AFDESK_DESK_SKILLS_BIN"
+  "af-journey-runner af-journey-runner AFDESK_JOURNEY_RUNNER_BIN"
+  "af-qa-node qa-node AFDESK_QA_NODE_BIN"
 )
 
 die() {
@@ -50,8 +49,7 @@ SERVER_PKGS=()
 SERVER_EXPR=""
 OTHER_PKGS=()
 OTHER_EXPR=""
-SERVER_NESTED_EXPR=""
-OTHER_NESTED_EXPR=""
+NESTED_EXPR=""
 
 checked_name() {
   [[ "$1" =~ $NAME_PATTERN ]] || die "SSOT 플래그 값이 잘못됐습니다: '$1'"
@@ -140,31 +138,23 @@ load_ssot() {
 }
 
 load_nested() {
-  local entry pkg binary expr
-  for entry in "${NESTED_CARGO_BINARIES[@]}"; do
-    read -r pkg binary <<< "$entry"
-    [ -f "server-rs/crates/$pkg/tests/$binary.rs" ] \
-      || die "cargo 를 부르는 시험 파일이 없습니다: $pkg $binary"
-    expr="(package(=$pkg) & kind(test) & binary(=$binary))"
-    if [ "$pkg" = "$SERVER_PKG" ]; then
-      SERVER_NESTED_EXPR="${SERVER_NESTED_EXPR:+$SERVER_NESTED_EXPR | }$expr"
-    else
-      OTHER_NESTED_EXPR="${OTHER_NESTED_EXPR:+$OTHER_NESTED_EXPR | }$expr"
-    fi
+  local binary names=""
+  for binary in "${NESTED_CARGO_BINARIES[@]}"; do
+    [ -f "server-rs/crates/$NESTED_CARGO_PKG/tests/$binary.rs" ] \
+      || die "cargo 를 부르는 시험 파일이 없습니다: $NESTED_CARGO_PKG $binary"
+    names="${names:+$names | }binary(=$binary)"
   done
+  NESTED_EXPR="package(=$NESTED_CARGO_PKG) & kind(test) & ($names)"
 }
 
 nextest_group() {
   local group="$1" action="$2"
   shift 2
-  local -a server=("${SERVER_PKGS[@]}" --features "$SERVER_PKG/$SERVER_FEATURE" -E)
-  local -a other=("${OTHER_PKGS[@]}" -E)
   local -a args=()
   case "$group" in
-    server) args=("${server[@]}" "($SERVER_EXPR) & not ($SERVER_NESTED_EXPR)") ;;
-    server-nested) args=("${server[@]}" "($SERVER_EXPR) & ($SERVER_NESTED_EXPR)") ;;
-    other) args=("${other[@]}" "($OTHER_EXPR) & not ($OTHER_NESTED_EXPR)") ;;
-    nested) args=("${other[@]}" "($OTHER_EXPR) & ($OTHER_NESTED_EXPR)") ;;
+    server) args=("${SERVER_PKGS[@]}" --features "$SERVER_PKG/$SERVER_FEATURE" -E "$SERVER_EXPR") ;;
+    other) args=("${OTHER_PKGS[@]}" -E "($OTHER_EXPR) & not ($NESTED_EXPR)") ;;
+    nested) args=("${OTHER_PKGS[@]}" -E "($OTHER_EXPR) & ($NESTED_EXPR)") ;;
   esac
   cargo nextest "$action" --locked --manifest-path "$MANIFEST" "${args[@]}" "$@"
 }
@@ -231,7 +221,7 @@ cargo_names() {
 collect_nextest() {
   local group
   : > "$WORK_DIR/nextest.raw"
-  for group in server other server-nested nested; do
+  for group in server other nested; do
     nextest_names "$group" >> "$WORK_DIR/nextest.raw"
   done
   LC_ALL=C sort -u "$WORK_DIR/nextest.raw" > "$WORK_DIR/nextest.names"
@@ -268,18 +258,32 @@ verify_sets() {
   echo "OK: 고른 시험 집합이 같습니다 ($((server_count + other_count))건)."
 }
 
-build_server_bin() {
-  local built
-  built="$(cargo build --locked --manifest-path "$MANIFEST" -p "$SERVER_PKG" --bin "$SERVER_PKG" \
+build_bin() {
+  local pkg="$1" name="$2" built
+  built="$(cargo build --locked --manifest-path "$MANIFEST" -p "$pkg" --bin "$name" \
     --message-format=json-render-diagnostics \
-    | jq -r --arg name "$SERVER_PKG" '
+    | jq -r --arg name "$name" '
         select(.reason == "compiler-artifact" and .target.name == $name
           and .target.kind == ["bin"] and .executable != null)
         | .executable')" || return 1
   [ -n "$built" ] || return 1
-  cp "$built" "$WORK_DIR/$SERVER_PKG" || return 1
+  cp "$built" "$WORK_DIR/$name" || return 1
+}
+
+build_server_bin() {
+  build_bin "$SERVER_PKG" "$SERVER_PKG" || return 1
   export AFDESK_SERVER_BIN="$WORK_DIR/$SERVER_PKG"
   export AF_DESK_SERVER_BIN="$WORK_DIR/$SERVER_PKG"
+}
+
+provide_test_bins() {
+  local entry pkg name variable
+  for entry in "${TEST_BINS[@]}"; do
+    read -r pkg name variable <<< "$entry"
+    [ -z "${!variable:-}" ] || continue
+    build_bin "$pkg" "$name" || die "시험이 쓰는 실행 파일을 준비하지 못했습니다: $pkg $name"
+    export "$variable=$WORK_DIR/$name"
+  done
 }
 
 provide_server_bin() {
@@ -295,7 +299,7 @@ provide_server_bin() {
 run_group() {
   local group="$1" report_dir="${CARGO_TARGET_DIR:-server-rs/target}/nextest/default" rc=0
   local -a serial=()
-  case "$group" in *nested) serial=(--test-threads 1) ;; esac
+  [ "$group" != "nested" ] || serial=(--test-threads 1)
   rm -f "$report_dir/junit.xml" "$report_dir/junit-$group.xml"
   echo "==> nextest run ($group)"
   nextest_group "$group" run --profile default --retries 0 --no-tests fail \
@@ -307,13 +311,13 @@ run_group() {
 
 run_all() {
   local status=0
+  provide_test_bins
   run_group server || status=1
   if ! provide_server_bin; then
     echo "FAIL: 기능 없는 $SERVER_PKG 실행 파일을 준비하지 못했습니다." >&2
     status=1
   fi
   run_group other || status=1
-  run_group server-nested || status=1
   run_group nested || status=1
   return "$status"
 }
