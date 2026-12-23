@@ -1,0 +1,130 @@
+package com.agentflow.mobile.data.mapper
+
+import com.agentflow.mobile.core.model.CompletionCheckFailure
+import com.agentflow.mobile.core.model.ProjectSessionDetail
+import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
+import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
+import kotlinx.serialization.json.Json
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CompletionCheckMapperTest {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private fun row(position: Int, turnId: String, item: String) =
+        """{"sessionId":"s-1","threadId":"th-1","turnId":"$turnId","position":$position,"item":$item,
+            "createdAt":"2026-12-22T04:00:0$position.000Z","updatedAt":"2026-12-22T04:00:0$position.000Z"}"""
+
+    private fun turn(id: String, kind: String?) =
+        """{"sessionId":"s-1","id":"$id","threadId":"th-1","status":"completed","startedAt":"2026-12-22T04:00:00.000Z",
+            "completedAt":null,"error":null,"forkPoint":null,"kind":${kind?.let { "\"$it\"" }}}"""
+
+    private fun userMessage(id: String, text: String, origin: String? = null) =
+        """{"id":"$id","kind":"user_message","status":"completed","clientMessageId":"c-$id",
+            "input":{"text":"$text","attachments":[]${origin?.let { ",\"origin\":\"$it\"" }.orEmpty()}}}"""
+
+    private fun answer(id: String, text: String) = """{"id":"$id","kind":"assistant_message","status":"completed","text":"$text"}"""
+
+    private fun check(
+        state: String = "retry_running",
+        autoTurnIds: String = """["t-2"]""",
+        id: String = "cc_1",
+    ) = """{"id":"$id","kind":"completion_check","chainId":"$id","sessionId":"s-1","projectId":"proj-1","originTurnId":"t-1",
+            "state":"$state","status":null,"reason":null,"stoppedBy":null,"stopDetail":null,"returnedCount":1,"maxReturns":3,
+            "commandsHash":"aaaa","failures":[{"index":0,"command":"pnpm test","exitCode":1,"timedOut":false,"logTailBytes":8192},
+            {"index":1,"command":"sleep 900","exitCode":null,"timedOut":true,"logTailBytes":0}],
+            "autoTurnIds":$autoTurnIds,"updatedAt":"2026-12-22T04:00:00Z"}"""
+
+    private fun detail(items: List<String>, turns: List<String> = emptyList()): ProjectSessionDetail {
+        val body = """{"session":{"id":"s-1","projectId":"proj-1","title":"대화","status":"idle","provider":"local-llm"},
+            "threads":[],"turns":[${turns.joinToString(",")}],"items":[${items.joinToString(",")}],"queuedMessages":[]}"""
+        return DeskMappers.mapSessionDetail(json.decodeFromString(SessionDetailResponseDto.serializer(), body), "s-1")
+    }
+
+    @Test
+    fun aStoredCheckIsReadApartFromTheMessages() {
+        val detail = detail(
+            listOf(
+                row(1, "t-1", userMessage("u-1", "고쳐 줘")),
+                row(2, "t-1", answer("a-1", "고쳤어요")),
+                row(3, "t-1", check()),
+                row(4, "t-2", userMessage("u-2", "실패 로그", origin = "completion_check")),
+                row(5, "t-2", answer("a-2", "다시 고쳤어요")),
+            ),
+        )
+        assertEquals(listOf("u-1", "a-1", "a-2"), detail.messages.map { it.messageId })
+        val check = detail.completionChecks.single()
+        assertEquals("cc_1", check.id)
+        assertEquals("retry_running", check.state)
+        assertNull(check.status)
+        assertNull(check.reason)
+        assertEquals(1, check.returnedCount)
+        assertEquals(3, check.maxReturns)
+        assertEquals(listOf("t-2"), check.autoTurnIds)
+        assertEquals("a-1", check.afterMessageId)
+        assertEquals(
+            listOf(CompletionCheckFailure("pnpm test", 1, false), CompletionCheckFailure("sleep 900", null, true)),
+            check.failures,
+        )
+    }
+
+    @Test
+    fun anAutomaticMessageIsRecognizedByEachServerMarkAlone() {
+        val message = userMessage("u-2", "실패 로그")
+        val marks = mapOf(
+            "origin" to detail(listOf(row(1, "t-2", userMessage("u-2", "실패 로그", origin = "completion_check")))),
+            "turn kind" to detail(listOf(row(1, "t-2", message)), listOf(turn("t-2", "completion_check"))),
+            "autoTurnIds" to detail(listOf(row(1, "t-2", message), row(2, "t-1", check()))),
+        )
+        marks.forEach { (mark, detail) -> assertTrue(mark, detail.messages.isEmpty()) }
+    }
+
+    @Test
+    fun aPersonsMessageIsNeverHiddenByItsWords() {
+        val detail = detail(
+            listOf(
+                row(1, "t-1", userMessage("u-1", "completion_check 실패 로그")),
+                row(2, "t-3", userMessage("u-3", "실패 로그", origin = "phone")),
+                row(3, "t-1", check(autoTurnIds = "[]")),
+            ),
+            listOf(turn("t-1", null), turn("t-3", "work")),
+        )
+        assertEquals(listOf("u-1", "u-3"), detail.messages.map { it.messageId })
+    }
+
+    @Test
+    fun theSameIdReplacesTheEarlierValue() {
+        val detail = detail(listOf(row(1, "t-1", check("check_running")), row(2, "t-1", check("retry_running"))))
+        assertEquals(listOf("retry_running"), detail.completionChecks.map { it.state })
+        assertNull(detail.completionChecks.single().afterMessageId)
+    }
+
+    @Test
+    fun missingFieldsDoNotBreakTheConversation() {
+        val detail = detail(
+            listOf(
+                row(1, "t-1", userMessage("u-1", "안녕")),
+                row(2, "t-1", """{"id":"cc_2","kind":"completion_check","failures":[{}, 3],"autoTurnIds":null}"""),
+            ),
+        )
+        assertEquals(listOf("u-1"), detail.messages.map { it.messageId })
+        val check = detail.completionChecks.single()
+        assertNull(check.state)
+        assertNull(check.returnedCount)
+        assertTrue(check.failures.isEmpty())
+    }
+
+    @Test
+    fun onlyAnAvailableCapabilityOpensTheResults() {
+        fun available(body: String) =
+            CompletionCheckMapper.isAvailable(json.decodeFromString(CapabilitiesSnapshotDto.serializer(), body))
+        assertTrue(available("""{"schema":1,"items":{"sessions.completion_checks":{"state":"available"}}}"""))
+        assertFalse(available("""{"schema":1,"items":{"sessions.completion_checks":{"state":"unavailable","reason":"disabled"}}}"""))
+        assertFalse(available("""{"schema":1,"items":{}}"""))
+        assertFalse(available("""{"schema":2,"items":{"sessions.completion_checks":{"state":"available"}}}"""))
+        assertFalse(CompletionCheckMapper.isAvailable(null))
+    }
+}

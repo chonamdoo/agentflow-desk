@@ -1,0 +1,27 @@
+package com.agentflow.mobile.core.model
+
+import androidx.compose.runtime.Immutable
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
+
+@Immutable
+data class CompletionCheckFailure(
+    val command: String,
+    val exitCode: Int? = null,
+    val timedOut: Boolean = false,
+)
+
+@Immutable
+data class CompletionCheck(
+    val id: String,
+    val state: String? = null,
+    val status: String? = null,
+    val reason: String? = null,
+    val stoppedBy: String? = null,
+    val stopDetail: String? = null,
+    val returnedCount: Int? = null,
+    val maxReturns: Int? = null,
+    val failures: ImmutableList<CompletionCheckFailure> = persistentListOf(),
+    val autoTurnIds: ImmutableList<String> = persistentListOf(),
+    val afterMessageId: String? = null,
+)
