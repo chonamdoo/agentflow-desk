@@ -82,7 +82,7 @@ use crate::qa_browser::QaBrowserManager;
 use crate::routes_batch1::{AfAttachReadView, Batch1Context, try_handle_batch1};
 use crate::routes_batch2::automations_github_qa::{QaContext, handle_local_qa};
 use crate::routes_batch2::{Batch2Context, Batch2State, try_handle_batch2};
-use crate::routes_batch3::work_tasks::settle_before_project_removal;
+use crate::routes_batch3::work_tasks::stop_before_project_removal;
 use crate::routes_batch3::{Batch3Context, Batch3State, try_handle_batch3_with_headers};
 use crate::routes_batch4::{
     Batch4HttpContext, Batch4HttpOutcome, Batch4WsParams, NativeWsFuture, ReadyzContext,
@@ -4561,7 +4561,7 @@ async fn dispatch_authenticated(
             body: &body_bytes,
         };
         if let Some(resp) =
-            settle_before_project_removal(&parts.method, &decoded_path, &batch3_ctx).await
+            stop_before_project_removal(&parts.method, &decoded_path, &batch3_ctx).await
         {
             return Ok(finalize_local_response(
                 attach_cookie(resp, set_cookie),

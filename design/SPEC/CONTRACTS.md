@@ -4353,13 +4353,12 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - 사용자가 작업 세션에 직접 말하면 멈춤이 풀린다. PM의 다음 턴 문맥에 그 말과 작업 상태가 들어간다.
 - 서버를 다시 켜면 `approved`인 작업은 남아서 계속 기다린다. 끊긴 턴은 `server_restarted`로 멈추고 자동으로 다시 돌리지 않는다. 시작한 작업에 세션을 하나 더 만들지 않는다. 표지가 꺼져 있으면 `approved`는 지금처럼 `withdrawn`이 된다.
 - 자리는 `af` run과 함께 센다(§16.7, 전체 8, 프로바이더 6). 턴이 도는 작업 세션만 자리를 차지한다. 사람을 기다리는 동안은 비운다.
-- 부모 대화를 보관할 때 끝나지 않은 작업이 있으면 `409 work_tasks_active`와 작업 목록을 준다. `workTasks`에 `keep`(작업은 계속) 또는 `stop`(모두 멈춤)을 골라 다시 부른다. `POST /api/orchestration/projects/:id/pm/start-fresh`도 지금 PM 대화를 보관하므로 같은 규칙을 따른다.
-- `stop`은 멈출 수 있는 작업을 모두 멈춘다. 멈추지 못한 작업(예: 시작 결과를 모르는 run)이 있으면 보관하지 않고 그 작업만 담아 `409 work_tasks_active`를 준다. 사람이 `keep`으로 보관할 수 있다.
-- 작업 세션 자신의 `archive`와 프로젝트 제거(`DELETE /api/projects/:id`, `POST /api/af/project-remove`)도 끝나지 않은 작업이 있으면 `409 work_tasks_active`다. 작업 세션이면 그 작업만, 프로젝트면 보관된 부모 대화의 작업까지 담는다. 계속할 자리가 없어지므로 `stop`만 받는다. `keep`은 `400 invalid_work_tasks`다. 멈추지 못한 작업이 있으면 제거하지 않는다.
-- `409 work_tasks_active`의 본문은 `{"error":{"code","message"},"tasks":[…]}`다. `tasks`의 한 줄은 §54.8 목록의 한 줄에 `parentSessionId`(부모 대화)와 `parentArchived`(부모 대화가 보관됐는지, 참/거짓)를 더한 것이다. 두 필드는 이 응답에만 있다.
+- 끝나지 않은 작업이 있어도 보관과 제거를 거절하지 않는다. 대화 보관(`POST /api/sessions/:id/archive`), PM 새로 시작(`POST /api/orchestration/projects/:id/pm/start-fresh`), 프로젝트 제거(`DELETE /api/projects/:id`, `POST /api/af/project-remove`)는 `workTasks`를 보내지 않으면 작업을 보지 않고 바로 진행한다. 부모 대화가 보관돼도 작업은 계속된다.
+- 같은 요청의 본문에 `"workTasks":"stop"`을 넣으면 멈출 수 있는 작업을 모두 멈춘 뒤 진행한다. 작업 세션을 보관하면 그 작업만, 프로젝트를 제거하면 보관된 부모 대화의 작업까지 멈춘다. 다른 값은 `400 invalid_work_tasks`다.
+- `stop`을 보냈는데 멈추지 못한 작업(예: 시작 결과를 모르는 run)이 있으면 진행하지 않고 `409 work_tasks_not_stopped`를 준다. 본문은 `{"error":{"code","message"},"openCount":n}`이고 `openCount`는 멈추지 못한 작업의 수다. `workTasks` 없이 다시 부르면 그대로 진행한다.
 - 보관된 작업 세션의 작업은 `resume`이 `409 work_session_archived`다. 보관을 풀면 이어 간다. 제거된 프로젝트의 작업은 시작하지 않고 `resume`은 `409 project_archived`다. 이 거절들은 `af resume`을 부르기 전에 한다.
-- `keep`으로 보관해도 작업의 요청은 `확인`(INBOX)에 그대로 열려 있고 답할 수 있다. 요청의 행은 작업 세션의 것이라 부모 대화의 보관과 관계없다.
-- 휴대폰은 허용 프로젝트가 아니면 위 경로 모두 `403 project_forbidden`이다. 보드를 읽기 전에 거절한다. 작업 목록을 주지 않고 아무것도 멈추지 않는다.
+- 부모 대화를 보관해도 작업의 요청은 `확인`(INBOX)에 그대로 열려 있고 답할 수 있다. 요청의 행은 작업 세션의 것이라 부모 대화의 보관과 관계없다.
+- 휴대폰이 허용 프로젝트가 아닌 곳에 `pause`, `resume`, `"workTasks":"stop"`을 보내면 `403 project_forbidden`이다. 보드를 읽기 전에 거절하고 아무것도 멈추지 않는다. `workTasks`가 없는 보관과 제거에는 이 절이 검사를 더하지 않는다.
 
 ### 54.8 API와 이벤트
 
@@ -4421,7 +4420,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ### 2026-12-23 · #2631 PM 작업 세션과 승인한 계획의 시작 근거
 
-`§54`를 추가했다. PM이 나눈 작업마다 세션을 하나 열고, 검사 명령이 없는 작업은 사람만 완료로 만든다. 소유자가 승인한 `plan_sha`와 `estop_epoch`가 맞는 시작은 사람이 시작한 것으로 본다. 약관 확인을 마쳐도 무인 시작이 막힌 프로바이더는 승인한 작업까지 `owner_start_required`로 거절되기 때문이다. `AF_HUMAN_SURFACE`를 붙이지 않고 근거를 따로 넘긴다. 표지를 붙이면 병합과 승인까지 되는 사람 주체가 자식 프로세스로 넘어갈 수 있다. 닿는 절은 `§7.1`, `§18.4`, `§20.3`, `§28`, `§50.1`, `§53.3`, `§53.4`, `§53.8`, `§53.9`다. `§16.7`과 `§30.5`는 바꾸지 않았다. 저장소에 파일을 쓰는 작업 세션, 승인한 작업의 자동 이어 가기, 프로바이더 제한(`#2630`)은 이 변경에 없다. `§54.8`에 `request.content`와 `result`의 모양, 네 클라이언트가 함께 읽는 견본을 적었다. 1라운드 리뷰(PR `#2747`)를 반영해 `§54.6`에 커넥터 종류마다 받는 값과 보내지 못한 승인의 무효를, `§54.7`에 새로 시작·멈추지 못한 작업·막힌 휴대폰의 규칙을 적었다. 2라운드를 반영해 `§54.6`에 `gmail` 제목 필수와 발송 직전 정지 확인을, `§54.7`에 새 보드로 판정, 작업 세션 보관과 프로젝트 제거의 규칙, `keep` 뒤의 요청, `409` 본문의 `parentSessionId`와 `parentArchived`를 적었다. 3라운드를 반영해 `§54.4`에 `run_blocked`와 `cancelled`를, `§54.5`에 같은 답의 재전송을, `§54.7`에 `af resume`과 보드 읽기 전의 거절을 적었다(소유자 승인 2026-12-23). 표지는 기본 꺼짐이라 제품 동작은 바뀌지 않는다. 모델은 `pm_work_tasks_model`(작업 세션 594,448상태·2,805,002전이·변이 33/33, 시작 근거 1,408상태·3,138전이·변이 9/9, 반례 0)이다. 닿는 패키지는 `af-desk-db`, `af-desk-server`, `af-protocol`, `app/packages/contracts`, `app/apps/web`, `experiments/desk-gpui`, `mobile/android`, `mobile/ios`, 코어(`#2606`)다.
+`§54`를 추가했다. PM이 나눈 작업마다 세션을 하나 열고, 검사 명령이 없는 작업은 사람만 완료로 만든다. 소유자가 승인한 `plan_sha`와 `estop_epoch`가 맞는 시작은 사람이 시작한 것으로 본다. 약관 확인을 마쳐도 무인 시작이 막힌 프로바이더는 승인한 작업까지 `owner_start_required`로 거절되기 때문이다. `AF_HUMAN_SURFACE`를 붙이지 않고 근거를 따로 넘긴다. 표지를 붙이면 병합과 승인까지 되는 사람 주체가 자식 프로세스로 넘어갈 수 있다. 닿는 절은 `§7.1`, `§18.4`, `§20.3`, `§28`, `§50.1`, `§53.3`, `§53.4`, `§53.8`, `§53.9`다. `§16.7`과 `§30.5`는 바꾸지 않았다. 저장소에 파일을 쓰는 작업 세션, 승인한 작업의 자동 이어 가기, 프로바이더 제한(`#2630`)은 이 변경에 없다. `§54.8`에 `request.content`와 `result`의 모양, 네 클라이언트가 함께 읽는 견본을 적었다. 1라운드 리뷰(PR `#2747`)를 반영해 `§54.6`에 커넥터 종류마다 받는 값과 보내지 못한 승인의 무효를, `§54.7`에 새로 시작·멈추지 못한 작업·막힌 휴대폰의 규칙을 적었다. 2라운드를 반영해 `§54.6`에 `gmail` 제목 필수와 발송 직전 정지 확인을, `§54.7`에 새 보드로 판정, 작업 세션 보관과 프로젝트 제거의 규칙, `keep` 뒤의 요청, `409` 본문의 `parentSessionId`와 `parentArchived`를 적었다. 3라운드를 반영해 `§54.4`에 `run_blocked`와 `cancelled`를, `§54.5`에 같은 답의 재전송을, `§54.7`에 `af resume`과 보드 읽기 전의 거절을 적었다(소유자 승인 2026-12-23). 그 뒤 소유자 지시로 `§54.7`에서 남은 작업 때문에 보관과 제거를 거절하던 `409 work_tasks_active`와 `keep`을 뺐다. 예전처럼 바로 진행하고, `stop`을 보낸 때만 `409 work_tasks_not_stopped`가 있다. 표지는 기본 꺼짐이라 제품 동작은 바뀌지 않는다. 모델은 `pm_work_tasks_model`(작업 세션 594,448상태·2,805,002전이·변이 33/33, 시작 근거 1,408상태·3,138전이·변이 9/9, 반례 0)이다. 닿는 패키지는 `af-desk-db`, `af-desk-server`, `af-protocol`, `app/packages/contracts`, `app/apps/web`, `experiments/desk-gpui`, `mobile/android`, `mobile/ios`, 코어(`#2606`)다.
 
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
 

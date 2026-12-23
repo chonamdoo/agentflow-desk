@@ -3720,7 +3720,7 @@ pub async fn handle(
             if (action == "archive" || action == "unarchive") && *method == Method::POST {
                 let archive = action == "archive";
                 if archive
-                    && let Some(reply) = super::work_tasks::settle_before_archive(&sid, ctx).await
+                    && let Some(reply) = super::work_tasks::stop_before_archive(&sid, ctx).await
                 {
                     return Some(reply);
                 }
@@ -5214,7 +5214,7 @@ async fn handle_orchestration(
             let force_new = tail == "pm/start-fresh";
             if force_new {
                 if let Some(reply) =
-                    super::work_tasks::settle_before_fresh_start(&project_id, ctx).await
+                    super::work_tasks::stop_before_fresh_start(&project_id, ctx).await
                 {
                     return Some(reply);
                 }

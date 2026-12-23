@@ -253,20 +253,13 @@ async fn change_run_pause(
     Ok(())
 }
 
-pub(crate) enum ArchiveChoice {
-    Ask,
-    Keep,
-    Stop,
-}
-
-pub(crate) fn archive_choice(body: &Value) -> Result<ArchiveChoice, DbError> {
+fn stop_requested(body: &Value) -> Result<bool, DbError> {
     match body.get("workTasks").map(Value::as_str) {
-        None => Ok(ArchiveChoice::Ask),
-        Some(Some("keep")) => Ok(ArchiveChoice::Keep),
-        Some(Some("stop")) => Ok(ArchiveChoice::Stop),
+        None => Ok(false),
+        Some(Some("stop")) => Ok(true),
         Some(_) => Err(DbError::InvalidInput {
             code: "invalid_work_tasks",
-            message: "workTasks must be keep or stop".to_string(),
+            message: "workTasks must be stop".to_string(),
         }),
     }
 }
@@ -274,26 +267,23 @@ pub(crate) fn archive_choice(body: &Value) -> Result<ArchiveChoice, DbError> {
 struct Leaving {
     parents: Vec<String>,
     only_task: Option<String>,
-    may_keep: bool,
 }
 
-pub(crate) async fn settle_before_archive(
+pub(crate) async fn stop_before_archive(
     session_id: &str,
     ctx: &Batch3Context<'_>,
 ) -> Option<Reply> {
-    settle_open_tasks(ctx, || {
+    stop_open_tasks(ctx, || {
         let session_id = session_id.to_string();
         move |db: &DeskDb| {
             Ok(match db.pm_work_task_for_session(&session_id)? {
                 Some(task) => Leaving {
                     parents: vec![task.parent_session_id],
                     only_task: Some(task.slice.slice_id),
-                    may_keep: false,
                 },
                 None => Leaving {
                     parents: vec![session_id],
                     only_task: None,
-                    may_keep: true,
                 },
             })
         }
@@ -301,24 +291,23 @@ pub(crate) async fn settle_before_archive(
     .await
 }
 
-pub(crate) async fn settle_before_fresh_start(
+pub(crate) async fn stop_before_fresh_start(
     project_id: &str,
     ctx: &Batch3Context<'_>,
 ) -> Option<Reply> {
-    settle_open_tasks(ctx, || {
+    stop_open_tasks(ctx, || {
         let project_id = project_id.to_string();
         move |db: &DeskDb| {
             Ok(Leaving {
                 parents: work_parents(db, &project_id, false)?,
                 only_task: None,
-                may_keep: true,
             })
         }
     })
     .await
 }
 
-pub(crate) async fn settle_before_project_removal(
+pub(crate) async fn stop_before_project_removal(
     method: &Method,
     path: &str,
     ctx: &Batch3Context<'_>,
@@ -333,7 +322,7 @@ pub(crate) async fn settle_before_project_removal(
     } else {
         return None;
     };
-    settle_open_tasks(ctx, || {
+    stop_open_tasks(ctx, || {
         move |db: &DeskDb| {
             Ok(Leaving {
                 parents: match Registry::removal_id(db, target)? {
@@ -341,7 +330,6 @@ pub(crate) async fn settle_before_project_removal(
                     None => Vec::new(),
                 },
                 only_task: None,
-                may_keep: false,
             })
         }
     })
@@ -361,22 +349,22 @@ fn work_parents(db: &DeskDb, project_id: &str, archived: bool) -> Result<Vec<Str
     Ok(parents)
 }
 
-fn tasks_active(ctx: &Batch3Context<'_>, tasks: &[Value]) -> Reply {
+fn tasks_not_stopped(ctx: &Batch3Context<'_>, open_count: usize) -> Reply {
     json_response_opts(
         StatusCode::CONFLICT,
         &json!({
             "error": {
-                "code": "work_tasks_active",
-                "message": "Some work tasks of this conversation are not finished",
+                "code": "work_tasks_not_stopped",
+                "message": "Some work tasks could not be stopped. Send the request again without workTasks to go on",
             },
-            "tasks": tasks,
+            "openCount": open_count,
         }),
         ctx.csp_host,
         ctx.skip_csp,
     )
 }
 
-async fn settle_open_tasks<F>(ctx: &Batch3Context<'_>, find: impl FnOnce() -> F) -> Option<Reply>
+async fn stop_open_tasks<F>(ctx: &Batch3Context<'_>, find: impl FnOnce() -> F) -> Option<Reply>
 where
     F: FnOnce(&DeskDb) -> Result<Leaving, DbError> + Send + 'static,
 {
@@ -384,97 +372,60 @@ where
         return None;
     }
     let db_reply = |err| Some(db_error_response(err, &ctx.as_batch1()));
-    let body = match ctx.parse_json_or_empty() {
-        Ok(body) => body,
-        Err(reply) => return Some(*reply),
-    };
-    let choice = match archive_choice(&body) {
-        Ok(choice) => choice,
+    match stop_requested(&ctx.parse_json_or_empty().ok()?) {
+        Ok(true) => {}
+        Ok(false) => return None,
         Err(err) => return db_reply(err),
-    };
+    }
     let leaving = match run_db(ctx.db, find()).await {
         Ok(leaving) => leaving,
         Err(err) => return db_reply(err),
     };
     let mut snapshots = Vec::new();
-    let mut archived = Vec::new();
     for session_id in &leaving.parents {
         let id = session_id.clone();
-        let session = match run_db(ctx.db, move |db| db.get_session(&id)).await {
-            Ok(session) => session,
+        match run_db(ctx.db, move |db| db.get_session(&id)).await {
+            Ok(session) if holds_work_tasks(&session) => {}
+            Ok(_) => continue,
             Err(err) => return db_reply(err),
-        };
-        if !holds_work_tasks(&session) {
-            continue;
         }
         if let Err(reply) = check_scope(ctx, session_id).await {
             return Some(reply);
         }
         match load_snapshot(ctx, session_id, Duration::ZERO).await {
             Ok(Some(snapshot)) => snapshots.push(snapshot),
-            Ok(None) => continue,
+            Ok(None) => {}
             Err(err) => return db_reply(err),
         }
-        archived.push(session.archived_at.is_some());
     }
-    let now = chrono::Utc::now();
-    let open: Vec<(&PmWorkTask, Option<Value>)> = snapshots
+    let only_task = leaving.only_task.as_deref();
+    let open: Vec<&PmWorkTask> = snapshots
         .iter()
-        .zip(archived)
-        .flat_map(|(snapshot, parent_archived)| {
+        .flat_map(|snapshot| {
             snapshot
                 .tasks
                 .iter()
-                .filter(|task| {
-                    leaving
-                        .only_task
-                        .as_ref()
-                        .is_none_or(|only| *only == task.slice.slice_id)
-                })
-                .filter(|task| snapshot.is_unfinished(task))
-                .map(move |task| {
-                    let view = snapshot.one_task_json(&task.slice.slice_id, now);
-                    let view = view.map(|mut view| {
-                        view["parentSessionId"] = json!(task.parent_session_id);
-                        view["parentArchived"] = json!(parent_archived);
-                        view
-                    });
-                    (task, view)
-                })
+                .filter(move |task| snapshot.is_unfinished(task))
         })
+        .filter(|task| only_task.is_none_or(|only| only == task.slice.slice_id))
+        .filter(|task| !task.is_paused_by_user() || task.has_active_turn())
         .collect();
     if open.is_empty() {
         return None;
     }
-    match choice {
-        ArchiveChoice::Keep if leaving.may_keep => None,
-        ArchiveChoice::Keep => db_reply(DbError::InvalidInput {
-            code: "invalid_work_tasks",
-            message: "These work tasks cannot continue here. Use stop".to_string(),
-        }),
-        ArchiveChoice::Ask => {
-            let tasks: Vec<Value> = open.into_iter().filter_map(|(_, view)| view).collect();
-            Some(tasks_active(ctx, &tasks))
-        }
-        ArchiveChoice::Stop => {
-            if !may_answer(ctx.actor) {
-                return Some(owner_required(ctx));
-            }
-            let mut still_open = Vec::new();
-            for (task, view) in open {
-                if task.is_paused_by_user() && !task.has_active_turn() {
-                    continue;
-                }
-                match change_pause(ctx, task, true).await {
-                    Ok(()) => {}
-                    Err(DbError::Conflict { .. }) => still_open.extend(view),
-                    Err(err) => return db_reply(err),
-                }
-            }
-            ctx.state.work_tasks().nudge();
-            (!still_open.is_empty()).then(|| tasks_active(ctx, &still_open))
+    if !may_answer(ctx.actor) {
+        return Some(owner_required(ctx));
+    }
+    let mut still_open = 0;
+    for task in open {
+        match change_pause(ctx, task, true).await {
+            Ok(()) => {}
+            Err(DbError::Conflict { .. }) => still_open += 1,
+            Err(err) => return db_reply(err),
         }
     }
+    ctx.state.work_tasks().nudge();
+    (still_open > 0).then(|| tasks_not_stopped(ctx, still_open))
 }
 
 #[cfg(test)]
@@ -774,7 +725,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stopping_all_reaches_every_task_and_names_the_ones_it_could_not_stop() {
+    async fn stopping_all_reaches_every_task_and_counts_the_ones_it_could_not_stop() {
         let checks = NewPmWorkTask {
             completion: WorkCompletion::Checks,
             ..planned("a-page")
@@ -795,20 +746,17 @@ mod tests {
         for _ in 0..2 {
             let (status, left) = bench.call(OWNER, Method::POST, &archive, Some(&stop)).await;
             assert_eq!(status, StatusCode::CONFLICT, "{left}");
-            assert_eq!(left["error"]["code"], "work_tasks_active", "{left}");
-            let names: Vec<&str> = left["tasks"]
-                .as_array()
-                .expect("tasks")
-                .iter()
-                .filter_map(|task| task["ref"].as_str())
-                .collect();
-            assert_eq!(names, ["a-page"], "{left}");
+            assert_eq!(left["error"]["code"], "work_tasks_not_stopped", "{left}");
+            assert_eq!(left["openCount"], 1, "{left}");
+            assert_eq!(
+                bench.detail("a-page").await["task"]["reason"],
+                "start_unknown"
+            );
             for name in ["b-copy", "c-mail"] {
                 assert_eq!(bench.detail(name).await["task"]["reason"], "user", "{name}");
             }
         }
-        let keep = json!({ "workTasks": "keep" });
-        let (status, reply) = bench.call(OWNER, Method::POST, &archive, Some(&keep)).await;
+        let (status, reply) = bench.call(OWNER, Method::POST, &archive, None).await;
         assert_eq!(status, StatusCode::OK, "{reply}");
     }
 
@@ -1072,15 +1020,10 @@ mod tests {
             details.insert(key.to_string(), bench.detail(name).await);
         }
 
-        let archive = format!("/api/sessions/{}/archive", bench.pm);
-        let (status, blocked) = bench.call(OWNER, Method::POST, &archive, None).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
-
         let mut served = json!({
             "list": list,
             "event": event,
             "details": details,
-            "archiveBlocked": blocked,
         });
         for task in served["list"]["tasks"].as_array().expect("tasks") {
             if let Some(id) = task["request"]["id"].as_str() {
@@ -1152,7 +1095,7 @@ mod tests {
         };
 
         let archive = format!("/api/sessions/{}/archive", bench.pm);
-        let body = json!({});
+        let body = json!({ "workTasks": "stop" });
         let (status, denied) = bench
             .call("mobile:standard", Method::POST, &archive, Some(&body))
             .await;
@@ -1160,23 +1103,29 @@ mod tests {
             matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
             "{status}: {denied}"
         );
-        assert!(denied.get("tasks").is_none(), "{denied}");
+        assert!(denied.get("openCount").is_none(), "{denied}");
         assert_eq!(board_reads(), 0);
 
         let (status, blocked) = bench.call(OWNER, Method::POST, &archive, Some(&body)).await;
         assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
-        assert_eq!(blocked["error"]["code"], "work_tasks_active", "{blocked}");
+        assert_eq!(
+            blocked["error"]["code"], "work_tasks_not_stopped",
+            "{blocked}"
+        );
+        assert_eq!(board_reads(), 1);
+
+        let (status, archived) = bench.call(OWNER, Method::POST, &archive, None).await;
+        assert_eq!(status, StatusCode::OK, "{archived}");
         assert_eq!(board_reads(), 1);
     }
 
     #[test]
-    fn archive_choice_accepts_only_the_two_answers() {
-        assert!(matches!(archive_choice(&json!({})), Ok(ArchiveChoice::Ask)));
-        let choice = |value: Value| archive_choice(&json!({ "workTasks": value }));
-        assert!(matches!(choice(json!("keep")), Ok(ArchiveChoice::Keep)));
-        assert!(matches!(choice(json!("stop")), Ok(ArchiveChoice::Stop)));
-        for wrong in [json!("later"), json!(true), Value::Null] {
-            assert!(choice(wrong).is_err());
+    fn only_stop_is_accepted_and_nothing_means_go_on() {
+        assert!(matches!(stop_requested(&json!({})), Ok(false)));
+        let asked = |value: Value| stop_requested(&json!({ "workTasks": value }));
+        assert!(matches!(asked(json!("stop")), Ok(true)));
+        for wrong in [json!("keep"), json!("later"), json!(true), Value::Null] {
+            assert!(asked(wrong).is_err());
         }
     }
 }
