@@ -119,6 +119,12 @@ export const FactoryLimits = z.object({
    * are listed as ignored and only taken on when you, or the PM at your request, let one in.
    */
   trustedAuthors: z.array(GithubLogin).max(200).default([]),
+  /**
+   * "Approve specs before building" (software factory only): new work waits in the queue until a
+   * person approves it or asks for changes. A dark factory never waits on a person, so it is
+   * saved as off there. Off (the default): the builder starts at once.
+   */
+  specApproval: z.boolean().default(false),
 });
 export type FactoryLimits = z.infer<typeof FactoryLimits>;
 

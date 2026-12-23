@@ -60,6 +60,7 @@ import { useConnectionStore } from "@/stores/connection";
 import { useUiStore } from "@/stores/ui";
 import { ProjectTitleMenu } from "./project-title-menu";
 import { resolveShellRouteTitle, useShellRoute } from "./shell-routes";
+import { useConfirmCount } from "./sidebar/sidebar-bots";
 
 const BOTS_STATUS_KEY = ["shell", "bots-status"] as const;
 const REMAINING_WARN_THRESHOLD = 20;
@@ -113,7 +114,7 @@ export function AmbientTopBar({
   });
 
   const estopActive = localEstopOverride ?? botsStatus.data?.estop ?? false;
-  const openInbox = snapshot?.inbox.filter((i) => i.status === "open") ?? [];
+  const confirmCount = useConfirmCount();
   const runningCount =
     snapshot?.sessions.filter(
       (s) => !s.archivedAt && s.role === "agent" && statusTone[s.status] === "running",
@@ -266,14 +267,14 @@ export function AmbientTopBar({
             </Popover>
           )}
 
-          {openInbox.length > 0 && (
+          {confirmCount > 0 && (
             <Link
               to="/inbox"
               data-testid="ambient-needs-you"
               className="ds-press inline-flex shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[var(--warn-line)] bg-[var(--warn-bg)] px-[var(--s2_5u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] font-semibold text-[var(--warn)] tabular-nums"
             >
               <AlertCircle className="size-3 shrink-0" />
-              <span>{t("ambient.needsYou", { count: openInbox.length })}</span>
+              <span>{t("ambient.needsYou", { count: confirmCount })}</span>
             </Link>
           )}
 
@@ -732,7 +733,7 @@ export function AmbientStatusFooter({
     [rateLimits.data, rateLimits.isError, lang, nowMs],
   );
 
-  const openInboxCount = snapshot?.inbox.filter((i) => i.status === "open").length ?? 0;
+  const openInboxCount = useConfirmCount();
   const activeAgentSessions =
     snapshot?.sessions.filter(
       (s) => !s.archivedAt && s.role === "agent" && statusTone[s.status] === "running",

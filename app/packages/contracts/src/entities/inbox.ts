@@ -19,7 +19,7 @@ export const InboxItemKind = z.enum([
   "cleanup_failed",
   /**
    * A software factory feature's spec waiting for the user's approval before it is built
-   * (§10.1, `FactoryTuning.specApproval`); resolved once they approve it or ask for changes.
+   * (§10.1, `FactoryLimits.specApproval`); resolved once they approve it or ask for changes.
    */
   "spec_approval",
   /**
