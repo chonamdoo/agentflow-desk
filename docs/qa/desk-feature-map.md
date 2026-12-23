@@ -231,6 +231,14 @@
 |---|---|---|---|
 | Web | `testid:device-ask`, `testid:device-ask-phone`, `testid:device-ask-bot`, `testid:device-ask-prepare` | 로컬 소유자 세션(`!remote`). 서버가 `personal_assist.device_query` 표지를 알려 줄 때만 보인다. 표지가 꺼져 있으면 질문마다 `켜기`만 보이고 조회 경로를 부르지 않는다. 휴대폰이 없으면 연결 화면으로 가는 단추만 보인다 (`device-ask.tsx`) | 휴대폰과 봇을 고르고 질문마다 `켜기`를 누르면 `PUT /api/personal-connections/device-permission`으로 저장한다. 휴대폰이 준비되기 전에는 `testid:device-ask-prepare` 안내만 보이고 `물어보기`는 보이지 않는다. 준비되면 `물어보기`가 `POST /api/personal-connections/device/query`를 한 번 보낸다. 답은 화면에만 보이고 휴대폰·봇을 바꾸거나 `지우기`를 누르면 사라진다. 거절·시간 초과·꺼짐은 서로 다른 글로 보인다. |
 
+### 6.6 사용 한도에 걸린 대화 이어 가기 (#2765)
+
+사용 한도로 멈춘 대화에서 다시 쓸 시각을 보고, 같은 프로바이더의 다른 계정으로 이어 가는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web | `testid:usage-limit-card`, `testid:usage-limit-outlook` | 마지막 턴이 `usage_limit_reached`로 실패한 대화(`/sessions/:id`). 계정 고르기는 같은 프로바이더의 확인된 다른 계정이 있을 때만 보인다 (`usage-limit-card.tsx`) | 계정을 고르고 단추를 누르면 `POST /api/sessions/:id/switch-account`를 부른다. 여러 계정 로그인(`providers.multi_account_login`)이 꺼져 있으면 같은 대화의 계정이 바뀌고 `다시 시도하기`가 나온다. 켜져 있으면 새 대화가 열리고 이전 대화는 그대로 남는다. `@봇`을 부른 턴처럼 누구의 한도인지 모르면 계정 이름, 계정 고르기, `다시 시도하기`가 없다. |
+
 ---
 
 ## 7. 시장 조사 봇·스킬·MCP 마켓플레이스 (Market Research Bot + Skills)
@@ -451,6 +459,7 @@
 | 앱 상단 미등록 저장소 배너 | `testid:af-unregistered-scope-register` | 미등록 저장소에 살아 있는 범위가 있을 때 배너 표시. 경로 있는 항목에만 표시, 그 경로 등록 중 비활성 | 테스트용 경로의 "등록"을 누른다. "저장소가 등록되었습니다." 또는 "저장소 등록 실패" 토스트가 뜬다. |
 | 이슈 시작 창 모델·권한 | `testid:issue-start-model`, `testid:issue-start-permission` | 모델 목록은 쓸 수 있는 프로바이더가 있을 때만, 없으면 "No provider ready" 글자. 고른 프로바이더가 읽기 전용을 지원하지 않으면 권한 목록에서 읽기 전용 제외 | 모델과 권한을 고른다. 고른 값이 목록에 보인다. |
 | 이슈 시작 창 시작 | `testid:issue-start-confirm` | 충돌 카드 표시, 프로바이더 없음, 요청 중이면 비활성 | "Start session"을 누른다. 요청 중 "Starting…"으로 바뀐다. 세션 번호를 받으면 창이 닫히고 세션 화면으로 이동, 건너뜀이면 창만 닫힘, 충돌이면 충돌 카드, 실패면 "Couldn't start the session" 토스트가 보인다. |
+| 설정 권한 상한 | `testid:owner-cap-cards`, `testid:owner-cap-warning`, `testid:settings-open-sessions`, `testid:autonomy-cards` | `/settings/autonomy` 로컬 소유자 세션. `testid:settings-open-sessions`는 상한과 권한이 다른 열린 대화가 있을 때만 표시. `testid:owner-cap-warning`은 상한이 "전체 허용"일 때만 표시 | 상한을 "승인 후 실행"으로 바꾼다. 기본 권한 카드 네 개가 그대로 보이고, 상한보다 높은 카드에 "실행할 때 승인 후 실행으로 낮춰요"가 보인다. 다음 답변의 프로바이더 실행 인자가 낮아진다. "모두 바꾸기"를 누르면 바뀔 개수와 권한이 높아지는 개수가 뜨고, "N개 모두 바꾸기"를 눌러야 바뀐다. 코딩 작업에는 아직 상한이 적용되지 않는다는 안내가 보인다. |
 | 사이드바 대화 보관 | `testid:confirm-task-delete-btn` | 테스트 대화 줄 보관함 아이콘으로 "대화 보관" 창 열림. 보관 처리 중 "보관하기"와 "취소" 비활성, 창 닫기 불가 | 창 문구를 확인하고 "보관하기"를 누른다. "대화를 보관했어요" 토스트가 뜨고 창이 닫힌다. 토스트의 "보관함 열기"를 누르면 프로젝트의 보관됨 목록이 열리고 `Unarchive`로 되돌릴 수 있다. 실패하면 "대화를 보관하지 못했어요" 토스트가 뜬다. |
 | 봇 검사 패널 내장 브라우저 | `testid:settings-browser-read-toggle`, `testid:settings-browser-interact-toggle` | 테스트 봇 선택. 전체 봇 멈춤, 보기 전용, 시작 확인 중, 그 봇 권한 저장 중이면 비활성. "페이지 조작 (매번 확인)"은 "내장 브라우저"가 꺼져 있으면 비활성 | 토글을 누른다. 켜짐과 꺼짐이 바로 바뀌고, "내장 브라우저"를 끄면 페이지 조작도 꺼진다. 저장이 거부되면 원래 표시로 돌아가고 오류 문구가 보인다. |
 | 작업 보드 패널 바닥 (컴포넌트 단독) | `testid:work-board-load-more` | 컴포넌트 단독 렌더링에서만 확인 가능. 제품 화면에는 `onLoadMore`를 넘기는 호출처가 없어 실제 앱 조작으로 도달할 수 없음. `nextCursor`와 `onLoadMore`가 모두 주어질 때만 표시. 비활성 조건 없음 | "Show more"를 누른다. `onLoadMore` 처리기가 `nextCursor` 값으로 호출된다. |
@@ -579,6 +588,7 @@
 | 봇 가져오기 패널 | `testid:import-approve-btn` | 안전 요약 표시. 차단 항목, 차단된 미리보기, 추가 중이면 비활성 | "승인"을 누른다. 넘길 파일이 없으면 고르기 창이 닫히고 설치 확인 창이 열린다. 파일이 있으면 추가를 요청한다. 성공하면 패널이 닫히고 실패하면 오류 문구가 남는다. |
 | 봇 설치 확인 창 | `testid:pack-hash-expand-toggle` | "상세 검증 정보 보기" 펼침 | "해시 전체 보기"를 누른다. 두 SHA-256 값이 줄바꿈되어 다 보이고 버튼이 "해시 접기"로 바뀐다. 다시 누르면 잘려 보인다. |
 | 에이전트 화면 "MCP 서버" 탭 | `testid:agents-mcp-subtab-manual` | 처음에는 "마켓플레이스" 선택 | "설치됨 · 수동 설정"을 누른다. 그 칩이 강조되고 마켓플레이스 대신 수동 설정 화면이 보인다. 상단 범위 선택이 그대로 쓰인다. |
+| MCP 서버 추가 창, 프로바이더 선택 | `testid:mcp-provider-choice` | "설치됨 · 수동 설정"에서 "Add server"를 누른 상태 | 서버가 보낸 프로바이더가 서버의 순서대로 모두 보인다. 하나를 골라 저장하면 그 프로바이더 id로 저장되고 새로고침 뒤에도 남는다. 서버가 모르는 프로바이더의 항목은 목록에 그 id로 보인다. 삭제하거나 수정 창에서 "Review & save"를 누르면 `Unsupported MCP provider`가 뜬다. 목록에서 시험을 누르면 `No MCP server named`가 뜬다. |
 | MCP 설치 창, 설정 단계 | `testid:mcp-install-preview-btn` | 마켓플레이스 항목의 설치 창 열림. 자격 증명 칸에는 가짜 값만 입력 | "1단계 · 실행 미리보기"를 누른다. 에이전트나 필수 값이 빠지면 오류 문구가 뜬다. 다 채우면 "실행 내용 및 권한 확인" 단계로 넘어간다. 생성 중에는 비활성이다. |
 | MCP 설치 창, 확인 단계 | `testid:mcp-owner-confirm-checkbox`, `testid:mcp-preview-test-btn` | 확인 단계. 시험용 서버만 사용 | 상자를 체크하지 않고 "연결 테스트"를 누르면 체크하라는 오류가 뜬다. 체크 후 누르면 연결을 시도한다. 도구 수, 도구 0개 경고, 실패 단계 중 하나가 보인다. |
 | MCP 설치 창, 확인 단계 | `testid:mcp-install-confirm-btn` | 미리보기 있음, 상자 체크, 필수 값 채움. 테스트 없이도 켜짐 | "2단계 · 설치 확정"을 누른다. 테스트 중, 설치 중, 테스트 실패면 꺼져 있다. 성공하면 창이 닫힌다. 요청이 만료되거나 충돌하면 설정 단계로 돌아가 오류가 뜬다. |

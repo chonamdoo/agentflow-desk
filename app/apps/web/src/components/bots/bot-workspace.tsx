@@ -1969,7 +1969,12 @@ export function BotWorkspace({
         : (optimisticWriteModeByBotId[activeBot.botId] ?? activeBot.writeMode)) ?? "read_only")
     : "read_only";
 
-  const writeScopeLine = describeWriteScope(activeBot?.effectiveWriteScope);
+  const readOnlyProviders = (
+    useOptionalSnapshotData((s) => s.providers, undefined) ?? []
+  ).flatMap((p) =>
+    p.capabilities?.readOnly && p.enabled !== false ? [p.displayName || p.id] : [],
+  );
+  const writeScopeLine = describeWriteScope(activeBot?.effectiveWriteScope, readOnlyProviders);
 
   const handleSelectWriteMode = useCallback(
     (botId: string, writeMode: BotWriteMode) => {
@@ -5353,37 +5358,22 @@ export function BotWorkspace({
               const roomWorkingItemsResolved: readonly WorkingRoomItem[] =
                 roomWorkingItems && roomWorkingItems.length > 0
                   ? roomWorkingItems.map(({ onStop: _onStop, ...item }) => item)
-                  : activeRoom.activeChainStatus === "running" && activeRoomMembers.length > 0
-                    ? (() => {
-                        const participants = activeRoomMembers
-                          .map((member) => botsById.get(member.botId))
-                          .filter((bot): bot is BotRosterItem => bot !== undefined);
-                        const hasActive = participants.some(
-                          (b) =>
-                            b.status === "thinking" ||
-                            b.status === "browsing" ||
-                            b.status === "delegating",
-                        );
-                        return participants.map((participant, idx) => {
-                          const isBotActive =
-                            participant.status === "thinking" ||
-                            participant.status === "browsing" ||
-                            participant.status === "delegating" ||
-                            (!hasActive && idx === 0);
-                          return {
-                            id: participant.botId,
-                            bot: { id: participant.botId, name: participant.name },
-                            stage: participant.status === "browsing" ? "reading" : "thinking",
-                            status:
-                              participant.status === "paused"
-                                ? "stopped"
-                                : isBotActive
-                                  ? "running"
-                                  : "waiting",
-                            startedAt: roomStartedAt,
-                          } satisfies WorkingRoomItem;
-                        });
-                      })()
+                  : activeRoom.activeChainStatus === "running" && activeRoom.turnOwner
+                    ? activeRoomMembers
+                        .map((member) => botsById.get(member.botId))
+                        .filter((bot): bot is BotRosterItem => bot !== undefined)
+                        .map((participant) => ({
+                          id: participant.botId,
+                          bot: { id: participant.botId, name: participant.name },
+                          stage: "thinking",
+                          status:
+                            participant.status === "paused"
+                              ? "stopped"
+                              : participant.botId === activeRoom.turnOwner
+                                ? "running"
+                                : "waiting",
+                          startedAt: roomStartedAt,
+                        }))
                     : [];
               const hasActiveRoomWorkingItem = roomWorkingItemsResolved.some(
                 (item) => item.status === "running" || item.status === "late",
@@ -5417,6 +5407,14 @@ export function BotWorkspace({
                       <p className="mt-0.5 text-[11.5px] text-muted-foreground">
                         참여 봇 {activeRoom.memberCount}명 · {activeRoomMeta.label}
                       </p>
+                      {roomAudience ? (
+                        <p
+                          data-testid="room-audience"
+                          className="mt-0.5 text-[length:var(--t-2xs)] text-muted-foreground wrap-anywhere"
+                        >
+                          {t("bots.roomAudienceLabel", { members: roomAudience })}
+                        </p>
+                      ) : null}
                       {activeRoom.replyProgress && (
                         <RoomReplySummary progress={activeRoom.replyProgress} />
                       )}
@@ -6231,19 +6229,6 @@ export function BotWorkspace({
                                   onAttach={() => roomFileInputRef.current?.click()}
                                 />
                               )}
-                              {roomAudience ? (
-                                <div className="order-first flex min-w-0 basis-full @sm:order-none @sm:max-w-1/2 @sm:basis-auto">
-                                  <span
-                                    data-testid="room-audience-pill"
-                                    className="inline-flex max-w-full min-w-0 items-center rounded-2xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1 text-[length:var(--t-2xs)] font-medium text-[var(--fg3,var(--muted-foreground))]"
-                                    title={roomAudience}
-                                  >
-                                    <span className="max-h-24 min-w-0 overflow-y-auto wrap-anywhere">
-                                      {t("bots.roomAudienceLabel", { members: roomAudience })}
-                                    </span>
-                                  </span>
-                                </div>
-                              ) : null}
                               <div className="relative min-w-24 flex-1">
                                 <button
                                   ref={roomReplyTriggerRef}
