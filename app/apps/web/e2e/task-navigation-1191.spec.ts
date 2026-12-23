@@ -11,6 +11,7 @@ import {
 import { join } from "node:path";
 import { Snapshot } from "@codeden/contracts";
 import { expect, type Page, test } from "@playwright/test";
+import { requestedAfWrites } from "./support/af-calls";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 interface AfInvokerCallRecord {
@@ -939,9 +940,7 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await closeDialogCleanly(page, "pr-detail-dialog");
 
     expect(apiWrites).toEqual([]);
-    const newAfWrites = readAfCalls()
-      .slice(afBeforeCount)
-      .filter((call) => call.kind === "write");
+    const newAfWrites = requestedAfWrites(readAfCalls().slice(afBeforeCount));
     expect(newAfWrites).toEqual([]);
     const newGhWrites = readGhCalls()
       .slice(ghBeforeCount)
@@ -1086,9 +1085,7 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await expect(page.getByTestId("af-card-list")).toHaveCount(0);
 
     expect(apiWrites).toEqual([]);
-    const newAfWrites = readAfCalls()
-      .slice(afBeforeCount)
-      .filter((call) => call.kind === "write");
+    const newAfWrites = requestedAfWrites(readAfCalls().slice(afBeforeCount));
     expect(newAfWrites).toEqual([]);
     const newGhWrites = readGhCalls()
       .slice(ghBeforeCount)
@@ -1298,9 +1295,7 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     expect(snapshotGets.length).toBeGreaterThanOrEqual(2);
     expect(apiWrites).toEqual([]);
 
-    const newAfWrites = readAfCalls()
-      .slice(afBeforeCount)
-      .filter((call) => call.kind === "write");
+    const newAfWrites = requestedAfWrites(readAfCalls().slice(afBeforeCount));
     expect(newAfWrites).toEqual([]);
 
     const newGhWrites = readGhCalls()
