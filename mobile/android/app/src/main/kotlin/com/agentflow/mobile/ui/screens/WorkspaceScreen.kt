@@ -136,8 +136,9 @@ internal fun WorkspaceScreen(
         coroutine.launch {
             try {
                 val result = if (change is WorkspaceEdit.Add && onAddProjectAf != null) {
+                    val names = readProjectNames()
                     workspace.outliveScreen {
-                        addNamedProject(change.name, readProjectNames, { onAddProjectAf(change.path) }) { id, name ->
+                        addNamedProject(change.name, { names }, { onAddProjectAf(change.path) }) { id, name ->
                             workspace.apply(host, WorkspaceEdit.Name(id, name))
                         }
                     }
