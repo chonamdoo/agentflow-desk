@@ -105,6 +105,20 @@ final class SessionWorkTests: XCTestCase {
         }
     }
 
+    func testSeparateEditsStaySeparateRows() throws {
+        for provider in providers {
+            let mapped = try messages([
+                question,
+                #"{"kind":"assistant_message","id":"a1","text":"끝","fileEvidence":{"truncated":false,"files":[{"path":"a.swift","action":"edit","state":"applied","patchTruncated":false},{"path":"a.swift","action":"edit","state":"failed","patchTruncated":false},{"path":"b.swift","action":"edit","state":"proposed","patchTruncated":false},{"path":"b.swift","action":"edit","state":"applied","patchTruncated":false},{"path":"c.swift","action":"edit","state":"applied","patch":"+one","patchTruncated":false},{"path":"c.swift","action":"edit","state":"applied","patch":"+one","patchTruncated":false}]}}"#
+            ], provider: provider)
+            let work = try XCTUnwrap(mapped.last?.work)
+            let context = provider ?? "none"
+            XCTAssertEqual(work.map(\.id), (0..<6).map { "a1:file:\($0)" }, context)
+            XCTAssertEqual(work.map(\.status), ["적용됨", "실패", "제안됨", "적용됨", "적용됨", "적용됨"], context)
+            XCTAssertEqual(work.filter(\.isFailed).count, 1, context)
+        }
+    }
+
     func testOneEditStoredAsProposedAndAppliedIsOneRow() throws {
         for provider in providers {
             let mapped = try messages([

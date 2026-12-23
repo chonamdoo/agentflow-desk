@@ -112,7 +112,7 @@ enum SessionWorkMapper {
         guard let evidence = item["fileEvidence"]?.objectValue else { return [] }
         let files = evidence["files"]?.arrayValue ?? []
         var rows: [SessionWorkRow] = []
-        var shown: [[String]: Int] = [:]
+        var proposed: [[String]: Int] = [:]
         for (index, raw) in files.enumerated() {
             guard let file = raw.objectValue, let path = nonBlank(file["path"]?.stringValue) else { continue }
             let action: String = file["action"]?.stringValue ?? ""
@@ -122,7 +122,7 @@ enum SessionWorkMapper {
             let pieces: [String] = [path, patch, cut]
             let detail = pieces.filter { !trimmed($0).isEmpty }.joined(separator: "\n\n")
             let key: [String] = [path, action, patch, cut]
-            let earlier = shown[key]
+            let earlier = proposed.removeValue(forKey: key)
             let row = SessionWorkRow(
                 id: earlier.map { rows[$0].id } ?? "\(itemId):file:\(index)",
                 title: actionLabel(action),
@@ -134,9 +134,9 @@ enum SessionWorkMapper {
             if let earlier {
                 rows[earlier] = row
             } else {
-                shown[key] = rows.count
                 rows.append(row)
             }
+            if state == "proposed", !trimmed(patch).isEmpty { proposed[key] = earlier ?? rows.count - 1 }
         }
         if evidence["truncated"]?.boolValue == true {
             rows.append(SessionWorkRow(id: "\(itemId):file:more", title: "파일 기록 일부만 표시", isNote: true))
