@@ -194,6 +194,12 @@ data class BotDashboardDecisionItem(
 )
 
 @Immutable
+data class BotDashboardDecisionList(
+    val items: List<BotDashboardDecisionItem>,
+    val version: String?,
+)
+
+@Immutable
 data class BotDashboardMilestoneDraft(
     val milestoneId: String,
     val title: String,
@@ -240,6 +246,7 @@ sealed interface BotDashboardSnapshot {
         val confirmedBy: String?,
         val metrics: List<BotDashboardMetric>,
         val decisionItems: List<BotDashboardDecisionItem>,
+        val decisionsVersion: String? = null,
         val pendingApprovalsCount: Long,
         val staleAfterSec: Long,
         val lastDataUpdatedAt: Long?,
