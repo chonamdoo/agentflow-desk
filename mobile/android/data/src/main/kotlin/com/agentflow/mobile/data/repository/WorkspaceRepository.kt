@@ -74,11 +74,11 @@ class WorkspaceRepository @Inject constructor(
         }
     }
 
-    private fun <T> Response<T>.refusingReplacedFolder(): Response<T> {
-        if (code() == 409 && parseApiError(errorBody()?.string().orEmpty())?.code == "worktree_identity_mismatch") {
-            throw Rejected("작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요.")
-        }
-        return this
+    private fun <T> Response<T>.explainingRestoreRefusal(): Response<T> {
+        if (code() != 409) return this
+        val refusal = parseApiError(errorBody()?.string().orEmpty())
+        if (refusal?.code == "worktree_identity_mismatch") throw Rejected("작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요.")
+        throw Rejected(refusal?.message?.takeIf { it.isNotBlank() } ?: "항목이 바뀌었습니다. 목록을 새로 고치세요.")
     }
 
     private fun <T> Response<T>.value(): T {
@@ -282,7 +282,7 @@ class WorkspaceRepository @Inject constructor(
             is WorkspaceEdit.Rename -> api.rename(binding, change.session, buildJsonObject { put("title", change.title.trim()) }).value().id
             is WorkspaceEdit.Archive -> {
                 val result = if (change.restore) {
-                    api.restoreSession(binding, change.session).refusingReplacedFolder()
+                    api.restoreSession(binding, change.session).explainingRestoreRefusal()
                 } else {
                     api.archiveSession(binding, change.session)
                 }

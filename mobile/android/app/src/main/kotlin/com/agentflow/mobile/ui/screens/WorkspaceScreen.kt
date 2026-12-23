@@ -110,7 +110,7 @@ internal fun WorkspaceScreen(
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var revision by remember { mutableStateOf(0) }
-    var restored by remember(host.id) { mutableStateOf<String?>(null) }
+    var restored by remember(host.id) { mutableStateOf<ProjectSessionSummary?>(null) }
     val coroutine = rememberCoroutineScope()
     val project = snapshot.projects.find { it.projectId == selected }
     fun open(id: String?) {
@@ -140,7 +140,7 @@ internal fun WorkspaceScreen(
                 }
                 result.onSuccess { id ->
                     show(null)
-                    restored = restoring?.title
+                    restored = restoring
                     revision++
                     onRefresh()
                     when (change) {
@@ -344,7 +344,9 @@ internal fun WorkspaceScreen(
                                 }
                             }
                             ProjectTab.ARCHIVE -> item {
-                                restored?.let { NoticeBox("보관을 해제했어요", "$it 대화를 되돌렸어요. 대화 목록에서 열 수 있어요.") }
+                                restored?.takeIf { it.projectId == project.projectId }?.let {
+                                    NoticeBox("보관을 해제했어요", "${it.title} 대화를 되돌렸어요. 대화 목록에서 열 수 있어요.")
+                                }
                                 key(revision) {
                                     ArchiveList(
                                         host = host,
