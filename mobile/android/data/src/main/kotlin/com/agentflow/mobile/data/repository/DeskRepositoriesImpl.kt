@@ -211,7 +211,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     ),
                     orchestratorSessionId = snapBody.roleSessions?.orchestrator,
                     hostMode = HostMode.fromWire(snapBody.hostMode),
-                    projects = DeskMappers.mapRegisteredProjects(snapBody.projects, snapBody.sessions, snapBody.af),
+                    projects = DeskMappers.mapRegisteredProjects(snapBody.projects, snapBody.sessions, snapBody.af, workTasksAvailable),
                     approvalFeedState = approvalFeedState,
                     parallelReviewAvailable = parallelReviewAvailable,
                     projectMaterialsAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }

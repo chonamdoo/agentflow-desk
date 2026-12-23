@@ -2,6 +2,7 @@ package com.agentflow.mobile
 
 import android.Manifest
 import android.app.NotificationManager
+import android.content.Intent
 import android.net.Uri
 import android.webkit.WebResourceRequest
 import androidx.compose.ui.test.assertIsDisplayed
@@ -23,6 +24,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ActivityScenario
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.NotificationDeepLinkParser
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.WorkDocument
 import com.agentflow.mobile.core.model.WorkDocumentFormat
@@ -357,7 +359,7 @@ class WorkTasksShellTest {
             listOf("""{"requestId":"wreq-1","response":{"kind":"answer","answers":{"answer":["친근하게"]}}}"""),
             bodies.toList(),
         )
-        assertEquals(LastChat("p", "s-pm"), DevicePrefs(RuntimeEnvironment.getApplication()).lastChat("desk"))
+        assertEquals(LastChat("p", "s-copy"), DevicePrefs(RuntimeEnvironment.getApplication()).lastChat("desk"))
         composeRule.onNodeWithTag("work-task-back-to-pm").performScrollTo().performClick()
         composeRule.waitUntil(10_000) {
             composeRule.waitForIdle()
@@ -623,6 +625,23 @@ class WorkTasksShellTest {
         composeRule.onNodeWithTag("archive-tasks").assertDoesNotExist()
         assertEquals(emptyList<String>(), bodies.toList())
         assertFalse(archived)
+    }
+
+    @Test
+    fun aLinkToATaskConversationOpensIt() {
+        val app = RuntimeEnvironment.getApplication()
+        val link = NotificationDeepLinkParser.toSessionUri(sessionId = "s-copy", requiresBiometric = false)
+        scenario = ActivityScenario.launch(Intent(Intent.ACTION_VIEW, Uri.parse(link), app, MainActivity::class.java))
+        awaitText("PM 대화로 돌아가기")
+        composeRule.onNodeWithTag("assigned-work-task").assertIsDisplayed()
+    }
+
+    @Test
+    fun theLastTaskConversationOpensAgain() {
+        DevicePrefs(RuntimeEnvironment.getApplication()).setLastChat("desk", LastChat("p", "s-copy"))
+        scenario = ActivityScenario.launch(MainActivity::class.java)
+        awaitText("PM 대화로 돌아가기")
+        composeRule.onNodeWithTag("assigned-work-task").assertIsDisplayed()
     }
 
     @Test

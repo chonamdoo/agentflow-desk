@@ -953,7 +953,7 @@ fun AgentFlowAppShell(
                 entry<AppDestination.ProjectSession> { key ->
                     val cachedMatch = remember(snapshot?.projects, key.sessionId) {
                         snapshot?.projects.orEmpty().firstNotNullOfOrNull { project ->
-                            project.sessions.firstOrNull { it.sessionId == key.sessionId }?.let { project to it }
+                            project.allSessions.firstOrNull { it.sessionId == key.sessionId }?.let { project to it }
                         }
                     }
                     LaunchedEffect(key.sessionId) {

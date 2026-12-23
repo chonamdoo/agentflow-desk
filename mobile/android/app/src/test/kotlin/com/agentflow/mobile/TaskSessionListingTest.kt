@@ -12,14 +12,20 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class TaskSessionListingTest {
-    private val projects = DeskMappers.mapRegisteredProjects(
+    private val pm = SessionDto(id = "s-pm", projectId = "p", title = "봄 모집 준비", role = "pm")
+    private val task = SessionDto(id = "s-copy", projectId = "p", title = "모집 문구", purpose = "work_task", parentSessionId = "s-pm")
+    private val side = SessionDto(id = "s-side", projectId = "p", title = "옆에서 물음", parentSessionId = "s-pm")
+
+    private fun projectsOf(vararg sessions: SessionDto, workTasksAvailable: Boolean = true) = DeskMappers.mapRegisteredProjects(
         listOf(ProjectDto(id = "p", name = "reading-club")),
-        listOf(
-            SessionDto(id = "s-pm", projectId = "p", title = "봄 모집 준비", role = "pm"),
-            SessionDto(id = "s-side", projectId = "p", title = "옆에서 물음", parentSessionId = "s-pm"),
-            SessionDto(id = "s-copy", projectId = "p", title = "모집 문구", purpose = "work_task", parentSessionId = "s-pm"),
-        ),
+        sessions.toList(),
+        workTasksAvailable = workTasksAvailable,
     )
+
+    private val projects = projectsOf(pm, side, task)
+
+    private fun listed(vararg sessions: SessionDto, workTasksAvailable: Boolean = true) =
+        projectsOf(*sessions, workTasksAvailable = workTasksAvailable).single().activeProjectSessions().map { it.sessionId }.toSet()
 
     @Test
     fun aTaskConversationIsKeptOutOfEveryConversationList() {
@@ -42,5 +48,19 @@ class TaskSessionListingTest {
 
         assertEquals(listOf("s-pm"), rows.map { it.session.sessionId })
         assertEquals("말투를 어떻게 할까요?", rows.single().note)
+    }
+
+    @Test
+    fun aTaskConversationStaysListedWhenTheServerHasNoTaskList() {
+        assertEquals(setOf("s-pm", "s-copy"), listed(pm, task, workTasksAvailable = false))
+    }
+
+    @Test
+    fun aTaskConversationWithoutAReachablePmConversationStaysListed() {
+        assertEquals(setOf("s-pm", "s-copy"), listed(pm, task.copy(parentSessionId = null)))
+        assertEquals(setOf("s-copy"), listed(task))
+        assertEquals(setOf("s-copy"), listed(pm.copy(status = "archived"), task))
+        assertEquals(setOf("s-copy"), listed(pm.copy(archivedAt = "2026-12-23T00:00:00Z"), task))
+        assertEquals(setOf("s-pm", "s-copy"), listed(pm.copy(role = "agent"), task))
     }
 }

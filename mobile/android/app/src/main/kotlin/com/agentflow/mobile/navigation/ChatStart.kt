@@ -11,10 +11,10 @@ internal data class ChatStart(val project: RegisteredProject, val session: Proje
 
 internal fun resolveChatStart(projects: List<RegisteredProject>, last: LastChat?): ChatStart? {
     val lastProject = projects.firstOrNull { it.projectId == last?.projectId }
-    val sessions = (lastProject?.let(::listOf) ?: projects).flatMap { project ->
-        project.activeProjectSessions().map { ChatStart(project, it) }
-    }
-    return sessions.firstOrNull { it.session?.sessionId == last?.sessionId }
-        ?: sessions.filter { it.session?.sideChatOf == null }.maxByOrNull { it.session?.updatedAtEpochMs ?: 0L }
+    val scope = lastProject?.let(::listOf) ?: projects
+    val sessions = scope.flatMap { project -> project.activeProjectSessions().map { ChatStart(project, it) } }
+    val tasks = scope.flatMap { project -> project.taskSessions.map { ChatStart(project, it) } }
+    return (sessions + tasks).firstOrNull { it.session?.sessionId == last?.sessionId }
+        ?: sessions.filter { it.session?.sideChatOf == null && it.session?.parentSessionId == null }.maxByOrNull { it.session?.updatedAtEpochMs ?: 0L }
         ?: (lastProject ?: projects.firstOrNull())?.let { ChatStart(it, null) }
 }

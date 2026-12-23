@@ -1044,13 +1044,19 @@ object DeskMappers {
         projects: List<ProjectDto>,
         sessions: List<SessionDto>,
         af: AfStateDto? = null,
+        workTasksAvailable: Boolean = false,
     ): List<RegisteredProject> {
         val afRunCardStates = mapAfRunCardStates(af)
         val activeProjects = projects.filter { it.archivedAt.isNullOrBlank() }
         val activeSessions = sessions.filter {
             it.archivedAt.isNullOrBlank() && !it.status.equals("archived", ignoreCase = true) && !it.projectId.isNullOrBlank()
         }
-        val (taskDtos, listedDtos) = activeSessions.partition { it.purpose == WORK_TASK_PURPOSE }
+        val projectIds = activeProjects.mapTo(mutableSetOf()) { it.id }
+        val pmSessionIds = activeSessions.filter { it.role == "pm" && it.projectId?.trim() in projectIds }
+            .mapTo(mutableSetOf()) { it.id }
+        val (taskDtos, listedDtos) = activeSessions.partition {
+            workTasksAvailable && it.purpose == WORK_TASK_PURPOSE && it.parentSessionId in pmSessionIds
+        }
         val sessionsByProject = listedDtos.groupBy { it.projectId!!.trim() }
         val tasksByProject = taskDtos.groupBy { it.projectId!!.trim() }
         return activeProjects.map { project ->
