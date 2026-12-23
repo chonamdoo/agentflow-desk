@@ -19001,49 +19001,6 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn resolve_effective_session_cwd_explains_a_folder_it_cannot_locate() {
-        let base =
-            std::env::temp_dir().join(format!("af-runner-lost-{}", af_desk_db::write::new_uuid()));
-        let data_dir = base.join("data");
-        let plain = base.join("plain");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        std::fs::create_dir_all(&plain).unwrap();
-        std::os::unix::fs::symlink(base.join("loop-b"), base.join("loop-a")).unwrap();
-        std::os::unix::fs::symlink(base.join("loop-a"), base.join("loop-b")).unwrap();
-        let db = std::sync::Arc::new(
-            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
-                .unwrap(),
-        );
-        let (mut session, _) = db
-            .create_session(
-                &json!({ "provider": "codex", "role": "worker", "cwd": plain }),
-                af_desk_db::UsageInitiatorKind::Unknown,
-            )
-            .unwrap();
-        assert_eq!(
-            super::resolve_effective_session_cwd(&db, &data_dir, &session).await,
-            Ok(plain.to_string_lossy().to_string())
-        );
-        let mut lost = vec![base.join("loop-a")];
-        if cfg!(target_os = "macos") {
-            use std::os::unix::fs::MetadataExt;
-            let meta = std::fs::metadata(&plain).unwrap();
-            lost.push(format!("/.vol/{}/{}", meta.dev(), meta.ino()).into());
-        }
-        for folder in lost {
-            session.cwd = folder.to_string_lossy().to_string();
-            let (code, message) = super::resolve_effective_session_cwd(&db, &data_dir, &session)
-                .await
-                .expect_err("a folder without a known location must not be replaced");
-            assert_eq!(code, "invalid_session_cwd");
-            assert!(message.contains("다시 골라"), "{message}");
-        }
-        assert!(!data_dir.join("scratch").exists());
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
     #[tokio::test]
     async fn resolve_effective_session_cwd_falls_back_when_removed_worktree_subdir_still_exists_on_disk()
      {
@@ -19118,6 +19075,49 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         .to_string();
         assert_eq!(resolved_unscoped, expected_scratch);
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolve_effective_session_cwd_explains_a_folder_it_cannot_locate() {
+        let base =
+            std::env::temp_dir().join(format!("af-runner-lost-{}", af_desk_db::write::new_uuid()));
+        let data_dir = base.join("data");
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        std::os::unix::fs::symlink(base.join("loop-b"), base.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink(base.join("loop-a"), base.join("loop-b")).unwrap();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .unwrap(),
+        );
+        let (mut session, _) = db
+            .create_session(
+                &json!({ "provider": "codex", "role": "worker", "cwd": plain }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
+        assert_eq!(
+            super::resolve_effective_session_cwd(&db, &data_dir, &session).await,
+            Ok(plain.to_string_lossy().to_string())
+        );
+        let mut lost = vec![base.join("loop-a")];
+        if cfg!(target_os = "macos") {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(&plain).unwrap();
+            lost.push(format!("/.vol/{}/{}", meta.dev(), meta.ino()).into());
+        }
+        for folder in lost {
+            session.cwd = folder.to_string_lossy().to_string();
+            let (code, message) = super::resolve_effective_session_cwd(&db, &data_dir, &session)
+                .await
+                .expect_err("a folder without a known location must not be replaced");
+            assert_eq!(code, "invalid_session_cwd");
+            assert!(message.contains("다시 골라"), "{message}");
+        }
+        assert!(!data_dir.join("scratch").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 
