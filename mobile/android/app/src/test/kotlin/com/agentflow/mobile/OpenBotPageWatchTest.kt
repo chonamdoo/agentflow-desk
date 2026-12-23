@@ -109,4 +109,112 @@ class OpenBotPageWatchTest {
         assertNull(vm.state.value.selectedPageBundle)
         assertEquals("만료된 자료라 화면에서 지웠습니다.", vm.state.value.pagesError)
     }
+
+    @Test
+    fun aLateOlderCheckDoesNotReplaceTheNewerText() = runTest(dispatcher) {
+        val desk = BotPageDesk()
+        val vm = opened(desk)
+        desk.body = "옛 답"
+        val held = desk.holdNext()
+        vm.recheckOpenPage()
+        advanceUntilIdle()
+        desk.body = "새 본문"
+        desk.changed()
+        advanceUntilIdle()
+        assertEquals("새 본문", vm.shownBody())
+        held.complete(Unit)
+        advanceUntilIdle()
+        assertEquals("새 본문", vm.shownBody())
+        vm.closePageBundle()
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun anAnswerForAClosedAndReopenedPageIsDropped() = runTest(dispatcher) {
+        val desk = BotPageDesk()
+        val vm = opened(desk)
+        desk.body = "닫기 전 답"
+        val held = desk.holdNext()
+        vm.recheckOpenPage()
+        advanceUntilIdle()
+        vm.closePageBundle()
+        desk.body = "다시 연 본문"
+        vm.openPageBundle("p1")
+        advanceUntilIdle()
+        held.complete(Unit)
+        advanceUntilIdle()
+        assertEquals("다시 연 본문", vm.shownBody())
+        vm.closePageBundle()
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun aRefusalForAClosedAndReopenedPageIsDropped() = runTest(dispatcher) {
+        val desk = BotPageDesk()
+        val vm = opened(desk)
+        desk.refusal = ParityFailureException("page_not_found", "없음", httpStatus = 410, isGone = true)
+        val held = desk.holdNext()
+        vm.recheckOpenPage()
+        advanceUntilIdle()
+        vm.closePageBundle()
+        desk.refusal = null
+        vm.openPageBundle("p1")
+        advanceUntilIdle()
+        held.complete(Unit)
+        advanceUntilIdle()
+        assertEquals("처음 본문", vm.shownBody())
+        assertNull(vm.state.value.pagesError)
+        vm.closePageBundle()
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun aRevocationStillClosesThePageWhenANewerCheckSucceededFirst() = runTest(dispatcher) {
+        val desk = BotPageDesk()
+        val vm = opened(desk)
+        desk.revoke()
+        val held = desk.holdNext()
+        vm.recheckOpenPage()
+        advanceUntilIdle()
+        desk.refusal = null
+        desk.changed()
+        advanceUntilIdle()
+        held.complete(Unit)
+        advanceUntilIdle()
+        assertNull(vm.state.value.selectedPageBundle)
+        assertEquals("철회된 자료라 화면에서 지웠습니다.", vm.state.value.pagesError)
+    }
+
+    @Test
+    fun aScreenThatIsNotShownHoldsNoConnectionAndReconnectsWhenShownAgain() = runTest(dispatcher) {
+        val desk = BotPageDesk()
+        val vm = opened(desk)
+        assertEquals(1, desk.events.subscriptionCount.value)
+        vm.pageVisible(false)
+        advanceUntilIdle()
+        assertEquals(0, desk.events.subscriptionCount.value)
+        vm.pageVisible(true)
+        advanceUntilIdle()
+        assertEquals(1, desk.events.subscriptionCount.value)
+        vm.closePageBundle()
+        advanceUntilIdle()
+        assertEquals(0, desk.events.subscriptionCount.value)
+    }
+
+    @Test
+    fun aPageOpenedWhileTheScreenIsAwayConnectsOnlyOnReturn() = runTest(dispatcher) {
+        val desk = BotPageDesk()
+        val vm = BotParityViewModel(desk, desk)
+        vm.bind(botPageHost, "b1")
+        advanceUntilIdle()
+        vm.pageVisible(false)
+        vm.openPageBundle("p1")
+        advanceUntilIdle()
+        assertEquals(0, desk.events.subscriptionCount.value)
+        vm.pageVisible(true)
+        advanceUntilIdle()
+        assertEquals(1, desk.events.subscriptionCount.value)
+        vm.closePageBundle()
+        advanceUntilIdle()
+    }
 }

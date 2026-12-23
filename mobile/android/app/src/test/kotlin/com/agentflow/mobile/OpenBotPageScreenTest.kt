@@ -1,5 +1,6 @@
 package com.agentflow.mobile
 
+import android.os.SystemClock
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -26,6 +27,8 @@ import com.agentflow.mobile.ui.screens.PageClock
 import com.agentflow.mobile.ui.screens.pageTimeLeftMs
 import com.agentflow.mobile.viewmodel.BotParityViewModel
 import com.agentflow.mobile.viewmodel.markedNow
+import java.time.Duration
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -33,6 +36,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h1400dp-xhdpi")
@@ -111,11 +115,17 @@ class OpenBotPageScreenTest {
         assertEquals(emptyList<String>(), expired)
     }
 
-    private fun openViewer(desk: BotPageDesk, beforeOpening: () -> Unit = {}): BotParityViewModel {
+    private fun openViewer(
+        desk: BotPageDesk,
+        screen: LifecycleOwner? = null,
+        beforeOpening: () -> Unit = {},
+    ): BotParityViewModel {
         val viewModel = BotParityViewModel(desk, desk)
         compose.setContent {
             val state by viewModel.state.collectAsState()
-            AgentFlowTheme(darkTheme = false) {
+            val shownOn = screen ?: LocalLifecycleOwner.current
+            CompositionLocalProvider(LocalLifecycleOwner provides shownOn) {
+              AgentFlowTheme(darkTheme = false) {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     BotParitySection(
                         state = state,
@@ -126,6 +136,7 @@ class OpenBotPageScreenTest {
                         onConfirmDashboard = {},
                         onPageExpired = viewModel::expireOpenPage,
                         onRecheckPage = viewModel::recheckOpenPage,
+                        onPageVisible = viewModel::pageVisible,
                         onEditMemoryDraft = {},
                         onSaveMemoryDraft = {},
                         onApproveMemory = {},
@@ -133,6 +144,7 @@ class OpenBotPageScreenTest {
                         onToggleChecklistItem = { _, _, _ -> },
                     )
                 }
+              }
             }
         }
         compose.runOnIdle { viewModel.bind(botPageHost, "b1") }
@@ -176,6 +188,39 @@ class OpenBotPageScreenTest {
         compose.waitUntil(5_000) { viewModel.state.value.pagesError != null }
         compose.onNodeWithText("처음 본문").assertDoesNotExist()
         compose.onNodeWithText("만료된 자료라 화면에서 지웠습니다.").assertExists()
+    }
+
+    @Test
+    fun aPageThatIsNotOnScreenHoldsNoConnection() {
+        val desk = BotPageDesk()
+        owner.registry.currentState = Lifecycle.State.RESUMED
+        openViewer(desk, screen = owner)
+        compose.waitUntil(5_000) { desk.events.subscriptionCount.value == 1 }
+        move(Lifecycle.State.CREATED)
+        compose.waitUntil(5_000) { desk.events.subscriptionCount.value == 0 }
+        move(Lifecycle.State.RESUMED)
+        compose.waitUntil(5_000) { desk.events.subscriptionCount.value == 1 }
+    }
+
+    @Test
+    fun aSlowFirstAnswerDoesNotStretchTheDeadline() {
+        val desk = BotPageDesk().apply {
+            expiresAt = System.currentTimeMillis() + 600_000L
+            serverLifetimeMs = 600_000L
+        }
+        lateinit var held: CompletableDeferred<Unit>
+        var askedMonotonicMs = 0L
+        val viewModel = openViewer(desk) {
+            held = desk.holdNext()
+            askedMonotonicMs = SystemClock.elapsedRealtime()
+        }
+        compose.runOnIdle {
+            ShadowSystemClock.advanceBy(Duration.ofMinutes(5))
+            held.complete(Unit)
+        }
+        compose.waitUntil(5_000) { viewModel.state.value.selectedPageBundle != null }
+        val deadline = requireNotNull(viewModel.state.value.selectedPageBundle?.deadline)
+        assertTrue(deadline.markedMonotonicMs - askedMonotonicMs < 60_000L)
     }
 
     @Test
