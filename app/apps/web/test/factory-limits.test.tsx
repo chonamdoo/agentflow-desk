@@ -85,6 +85,36 @@ describe("factory settings in the autonomy dialog", () => {
     }
   });
 
+  it.each([
+    ["software_factory", true],
+    ["dark_factory", false],
+  ] as const)("saves spec approval with the limits in %s as %s", async (mode, expected) => {
+    const success = vi.spyOn(toast, "success").mockReturnValue("t");
+    const client = createMockClient();
+    const save = vi.spyOn(client.factory, "setMode");
+    const project: Project = {
+      ...storefront,
+      autonomyMode: mode,
+      factoryLimits: { ...storefront.factoryLimits, specApproval: mode === "dark_factory" },
+    };
+    try {
+      renderWithClient(<AutonomyDialog project={project} open onOpenChange={vi.fn()} />, client, {
+        withRouter: true,
+      });
+      const button = await screen.findByRole("button", { name: "Save settings" });
+      const approval = screen.queryByRole("switch", { name: "Approve specs before building" });
+      expect(approval !== null).toBe(expected);
+      if (approval) fireEvent.click(approval);
+      await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+      fireEvent.click(button);
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+      expect(save.mock.calls[0]?.[1].limits?.specApproval).toBe(expected);
+      expect(save.mock.calls[0]?.[1].tuning ?? {}).not.toHaveProperty("specApproval");
+    } finally {
+      success.mockRestore();
+    }
+  });
+
   it("shows the size limits, saves an empty box as no limit and keeps valid trusted authors", async () => {
     const success = vi.spyOn(toast, "success").mockImplementation(() => "t");
     const client = createMockClient();
