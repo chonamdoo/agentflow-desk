@@ -148,7 +148,7 @@ final class CompactionSettingsTests: XCTestCase {
         XCTAssertEqual(model.policy?.autoPercent, 50)
     }
 
-    func testTheComposerOnlyCompactsNow() async throws {
+    func testTheComposerKeepsThePerConversationThresholdAndCompactsNow() async throws {
         let desk = try await ScreenActionDesk()
         let usage = ComposerUsage(
             usageStatus: "observed", usedTokens: 10, remainingTokens: 90, contextWindowTokens: 100, usedPercent: 10,
@@ -164,7 +164,8 @@ final class CompactionSettingsTests: XCTestCase {
         for (canMutate, busy, enabled) in [(true, false, true), (false, false, false), (true, true, false)] {
             let screen = panel("s1", canMutate: canMutate, busy: busy)
             XCTAssertEqual(screen.isEnabled(compact), enabled, "\(canMutate) \(busy)")
-            XCTAssertNil(screen.element("context-compaction-threshold-field"))
+            XCTAssertNotNil(screen.element("context-compaction-threshold-field"))
+            XCTAssertEqual(screen.isEnabled("context-compaction-provider-button"), canMutate, "\(canMutate) \(busy)")
             screen.close()
         }
         let bot = panel("bot:b1")
