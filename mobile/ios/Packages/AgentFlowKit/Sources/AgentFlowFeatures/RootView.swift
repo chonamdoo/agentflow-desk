@@ -63,10 +63,8 @@ public struct RootView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable private var router: AppRouter
     @State private var projectNotes = ProjectNotes()
-    @State private var drawerPresented = false
-    @State private var drawerSearching = false
-    @State private var switchingProject = false
-    private let lastChats = LastChatStore()
+    @State private var projectDrawerPresented = false
+    @State private var projectDrawerSearch = false
     @State private var keyboardVisible = false
     @AppStorage("desk.appearance") private var appearance = "system"
     private let stores: AppStores
@@ -136,258 +134,14 @@ public struct RootView: View {
 
     private func openProjectSession(_ projectId: String, _ projectName: String, _ sessionId: String) {
         let project = stores.projects.state.projects.first { $0.id == projectId }
-        let title = project?.sessions.first { $0.id == sessionId }?.title ?? "\(projectName) PM"
-        if router.selectedTab == .home {
-            router.showChat(.session(projectId: projectId, sessionId: sessionId, projectName: projectName, title: title))
-        } else {
-            router.push(.projectSession(projectId: projectId, sessionId: sessionId, projectName: projectName, initialTitle: title))
-        }
-    }
-
-    private var needsChat: Bool {
-        guard stores.connection.state.activeProfile != nil, !stores.projects.state.projects.isEmpty else { return false }
-        let draft = stores.orchestrator.state
-        return router.chat == .unopened
-            || (router.chat == .newChat && draft.selectedProjectId == nil && !draft.needsTargetReselection)
-    }
-
-    private var currentChat: LastChat? {
-        if let opened = router.openedSession { return opened }
-        switch router.chat {
-        case .unopened: return nil
-        case .newChat: return stores.orchestrator.state.selectedProjectId.map { LastChat(projectId: $0, sessionId: nil) }
-        case .session(let projectId, let sessionId, _, _): return LastChat(projectId: projectId, sessionId: sessionId)
-        }
-    }
-
-    private func chatRoot(_ start: ChatStart) -> ChatRoot {
-        if let session = start.session {
-            return .session(
-                projectId: start.project.id, sessionId: session.id, projectName: start.project.name, title: session.title
+        let session = project?.sessions.first { $0.id == sessionId }
+        router.push(
+            .projectSession(
+                projectId: projectId,
+                sessionId: sessionId,
+                projectName: projectName,
+                initialTitle: session?.title ?? "\(projectName) PM"
             )
-        }
-        if !stores.orchestrator.state.isSending {
-            stores.orchestrator.send(.dismissProjectRequestCard)
-            stores.orchestrator.send(.selectProjectTarget(id: start.project.id, name: start.project.name))
-        }
-        return .newChat
-    }
-
-    private func openLastChat() {
-        guard needsChat, let profile = stores.connection.state.activeProfile,
-              let start = ChatStart.resolve(stores.projects.state.projects, last: lastChats.chat(on: profile.id)) else { return }
-        router.chat = chatRoot(start)
-    }
-
-    private func startNewChat(_ project: ProjectSummary) {
-        guard stores.projects.state.projects.contains(where: { $0.id == project.id }) else { return }
-        router.showChat(chatRoot(ChatStart(project: project, session: nil)))
-    }
-
-    private func switchProject(_ project: ProjectSummary?) {
-        guard let project, let start = ChatStart.resolve([project], last: nil) else { return }
-        router.showChat(chatRoot(start))
-    }
-
-    private func openDeliveredChat() {
-        guard router.chat == .newChat,
-              case .delivered(_, let projectId, let projectName, let sessionId, _) = stores.orchestrator.state.projectRequestState
-        else { return }
-        stores.orchestrator.send(.dismissProjectRequestCard)
-        stores.projects.send(.load)
-        let project = stores.projects.state.projects.first { $0.id == projectId }
-        router.chat = .session(
-            projectId: projectId,
-            sessionId: sessionId,
-            projectName: projectName,
-            title: project?.sessions.first { $0.id == sessionId }?.title ?? "\(projectName) PM"
-        )
-    }
-
-    private func newSession(_ project: ProjectSummary) {
-        router.push(.newProjectSession(projectId: project.id, projectName: project.name))
-    }
-
-    private var chatStatus: HomeConnectionPillState {
-        .resolve(stores.connection.state, pendingConfirmations: stores.board.state.titleCount)
-    }
-
-    private func openChatStatus() {
-        switch chatStatus.action {
-        case .pair: router.isPairingPresented = true
-        case .openConfirmations: router.selectedTab = .confirmations
-        case .openSettings: router.push(.deviceSettings)
-        }
-    }
-
-    private func workspaceDrawer(currentProjectId: String?, onTarget: @escaping (ProjectSummary) -> Void) -> WorkspaceDrawer {
-        WorkspaceDrawer(
-            quickAccessPresented: $drawerPresented,
-            searching: $drawerSearching,
-            onTarget: onTarget,
-            orchestrator: stores.orchestrator,
-            currentProjectId: currentProjectId,
-            connection: stores.connection,
-            projects: stores.projects,
-            appUpdates: stores.appUpdates,
-            unreadCount: stores.notifications.state.unreadCount,
-            qaPendingCount: stores.qa.state.awaitingApprovalCount,
-            estopActive: stores.halt.state.estop.active,
-            onOpenConfirmations: { router.selectedTab = .confirmations },
-            onOpenProjects: openProjects,
-            onOpenWork: { router.push(.projectWork(projectId: $0)) },
-            onOpenWorkflow: { router.push(.workflowSettings) },
-            onOpenConnections: { router.push(.connectionSettings) },
-            onOpenDiagnostics: { router.push(.healthStudio) },
-            onOpenProjectSession: openProjectSession,
-            onOpenQa: { router.push(.qaList) },
-            onOpenNotifications: { router.push(.notifications) },
-            onOpenHalt: { router.push(.halt) },
-            onOpenSettings: { router.push(.settings) },
-            onNewSession: newSession,
-            onOpenBots: openBots,
-            onOpenSchedules: { router.push(.schedules) },
-            onOpenUsage: { router.push(.usage) },
-            onOpenAppUpdates: { router.push(.appUpdates) },
-            onPair: { router.isPairingPresented = true }
-        )
-    }
-
-    private func chatHeader(title: String, subtitle: String?, canSwitch: Bool) -> some View {
-        VStack(spacing: 0) {
-            HomeTopChrome(
-                title: title,
-                subtitle: subtitle,
-                pillState: chatStatus,
-                hasAttentionDot: stores.notifications.state.unreadCount > 0 || stores.qa.state.awaitingApprovalCount > 0,
-                estopActive: stores.halt.state.estop.active,
-                onOpenDrawer: { drawerPresented = true },
-                onTapPill: openChatStatus,
-                onChooseProject: canSwitch ? { switchingProject = true } : nil
-            )
-            if stores.appUpdates.state.showsHomeNotice,
-               let version = stores.appUpdates.state.availableSnapshot?.latestVersion {
-                AppUpdateNoticeBanner(version: version) { router.push(.appUpdates) }
-                    .padding(.horizontal, AgentFlowSpace.u3)
-                    .padding(.bottom, AgentFlowSpace.u1)
-            }
-        }
-    }
-
-    private func conversationTitles(
-        _ sessionId: String, projectName: String, fallback: String
-    ) -> (title: String, subtitle: String?) {
-        let opened = stores.projectSession.state
-        if opened.sessionId == sessionId, opened.isUnavailable { return ("프로젝트 대화", nil) }
-        let title = sessionTitle(sessionId, fallback: fallback)
-        return projectName.isEmpty ? (title, nil) : (projectName, title)
-    }
-
-    private func sessionTitle(_ sessionId: String, fallback: String) -> String {
-        let live = stores.projectSession.state.session
-        let title = live?.id == sessionId ? live?.title : cachedSession(sessionId)?.title
-        return title.flatMap { $0.isEmpty ? nil : $0 } ?? fallback
-    }
-
-    private func cachedSession(_ sessionId: String) -> ProjectSessionSummary? {
-        stores.projects.state.projects.flatMap(\.sessions).first { $0.id == sessionId }
-    }
-
-    private func sessionView(projectId: String, sessionId: String, projectName: String, title: String) -> some View {
-        let connection = stores.connection.state
-        return ProjectSessionView(
-            sessionId: sessionId,
-            projectName: projectName,
-            initialTitle: title,
-            store: stores.projectSession,
-            modelRepository: stores.composerModelRepository,
-            realtimeClient: stores.roomRealtimeClient,
-            cachedSession: stores.projects.state.projects
-                .filter { projectId.isEmpty || $0.id == projectId }
-                .flatMap(\.sessions)
-                .first { $0.id == sessionId },
-            sessionScope: connection.activeProfile?.scope,
-            estopActive: stores.halt.state.estop.active,
-            hostMode: stores.hostMode.state.status?.mode,
-            hostId: connection.activeProfile?.id,
-            projectId: projectId.isEmpty ? nil : projectId,
-            workItemsAuthContextKey: "\(connection.activeProfile?.id ?? "offline"):\(connection.pairedGeneration):\(connection.activeProfile?.scope.rawValue ?? "none"):\(connection.shouldPollInForeground ? "1" : "0")",
-            workItemsRepository: connection.workspace?.workItemsRepository(),
-            projectsStore: stores.projects,
-            connectionStore: stores.connection,
-            recallClient: connection.workspace?.conversationRecallClient()
-        )
-    }
-
-    @ViewBuilder
-    private var chatTab: some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
-        switch router.chat {
-        case .session(let projectId, let sessionId, let projectName, let title):
-            let titles = conversationTitles(sessionId, projectName: projectName, fallback: title)
-            sessionView(projectId: projectId, sessionId: sessionId, projectName: projectName, title: title)
-                .id(sessionId)
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    chatHeader(title: titles.title, subtitle: titles.subtitle, canSwitch: true)
-                        .background(palette.bg)
-                }
-                .modifier(workspaceDrawer(currentProjectId: projectId, onTarget: startNewChat))
-                #if os(iOS)
-                .toolbar(.hidden, for: .navigationBar)
-                #endif
-        case .unopened where stores.connection.state.activeProfile != nil:
-            ChatOpeningView(
-                state: stores.projects.state,
-                onRetry: { stores.projects.send(.load) },
-                onOpenProjects: openProjects
-            )
-            .safeAreaInset(edge: .top, spacing: 0) {
-                chatHeader(title: "AgentFlow", subtitle: nil, canSwitch: false)
-                    .background(palette.homeCanvas)
-            }
-            .modifier(workspaceDrawer(currentProjectId: nil, onTarget: startNewChat))
-            #if os(iOS)
-            .toolbar(.hidden, for: .navigationBar)
-            #endif
-        case .newChat, .unopened:
-            briefing
-        }
-    }
-
-    private var briefing: some View {
-        BriefingView(
-            board: stores.board,
-            orchestrator: stores.orchestrator,
-            bots: stores.bots,
-            hostMode: stores.hostMode.state.status?.mode,
-            connection: stores.connection,
-            projects: stores.projects,
-            modelRepository: stores.composerModelRepository,
-            appUpdates: stores.appUpdates,
-            unreadCount: stores.notifications.state.unreadCount,
-            qaPendingCount: stores.qa.state.awaitingApprovalCount,
-            estopActive: stores.halt.state.estop.active,
-            onOpenCard: open,
-            onOpenConfirmations: { router.selectedTab = .confirmations },
-            onOpenProjects: openProjects,
-            onOpenWork: { projectId in
-                router.push(.projectWork(projectId: projectId))
-            },
-            onOpenWorkflow: { router.push(.workflowSettings) },
-            onOpenConnections: { router.push(.connectionSettings) },
-            onOpenDiagnostics: { router.push(.healthStudio) },
-            onOpenProjectSession: openProjectSession,
-            onOpenQa: { router.push(.qaList) },
-            onOpenNotifications: { router.push(.notifications) },
-            onOpenHalt: { router.push(.halt) },
-            onOpenSettings: { router.push(.settings) },
-            onOpenDeviceSettings: { router.push(.deviceSettings) },
-            onNewSession: newSession,
-            onOpenBots: openBots,
-            onOpenSchedules: { router.push(.schedules) },
-            onOpenUsage: { router.push(.usage) },
-            onOpenAppUpdates: { router.push(.appUpdates) },
-            onPair: { router.isPairingPresented = true }
         )
     }
 
@@ -407,7 +161,6 @@ public struct RootView: View {
             qaPendingCount: stores.qa.state.awaitingApprovalCount,
             estopActive: stores.halt.state.estop.active,
             unreadCount: stores.notifications.state.unreadCount,
-            notifications: stores.notifications.state.items,
             onOpen: open,
             onOpenSession: { session, project in
                 router.push(
@@ -421,9 +174,10 @@ public struct RootView: View {
             },
             onAttachMaterialToHome: stores.halt.state.estop.active ? nil : { project, draft in
                 guard !stores.halt.state.estop.active, stores.connection.state.canEditWorkspace else { return }
-                selection.wrappedValue = nil
-                startNewChat(project)
+                stores.orchestrator.send(.selectProjectTarget(id: project.id, name: project.name))
                 stores.orchestrator.send(.attachMaterial(draft))
+                selection.wrappedValue = nil
+                router.selectedTab = .home
             },
             onNewSession: { project in
                 router.push(
@@ -434,15 +188,9 @@ public struct RootView: View {
                 )
             },
             onOpenQa: { router.push(.qaList) },
-            onOpenDrawer: { drawerPresented = true },
+            onOpenDrawer: { projectDrawerPresented = true },
             onPair: { router.isPairingPresented = true }
         )
-    }
-
-    private var usesHomeCanvas: Bool {
-        guard router.selectedTab == .home else { return false }
-        if case .session = router.chat { return false }
-        return true
     }
 
     private func shell(layout: AgentFlowTabLayout) -> some View {
@@ -455,7 +203,42 @@ public struct RootView: View {
                 switch router.selectedTab {
                 case .home:
                     NavigationStack(path: $router.homePath) {
-                        chatTab
+                        BriefingView(
+                            board: stores.board,
+                            orchestrator: stores.orchestrator,
+                            bots: stores.bots,
+                            hostMode: stores.hostMode.state.status?.mode,
+                            connection: stores.connection,
+                            projects: stores.projects,
+                            modelRepository: stores.composerModelRepository,
+                            appUpdates: stores.appUpdates,
+                            unreadCount: stores.notifications.state.unreadCount,
+                            qaPendingCount: stores.qa.state.awaitingApprovalCount,
+                            estopActive: stores.halt.state.estop.active,
+                            onOpenCard: open,
+                            onOpenConfirmations: { router.selectedTab = .confirmations },
+                            onOpenProjects: openProjects,
+                            onOpenWork: { projectId in
+                                router.push(.projectWork(projectId: projectId))
+                            },
+                            onOpenWorkflow: { router.push(.workflowSettings) },
+                            onOpenConnections: { router.push(.connectionSettings) },
+                            onOpenDiagnostics: { router.push(.healthStudio) },
+                            onOpenProjectSession: openProjectSession,
+                            onOpenQa: { router.push(.qaList) },
+                            onOpenNotifications: { router.push(.notifications) },
+                            onOpenHalt: { router.push(.halt) },
+                            onOpenSettings: { router.push(.settings) },
+                            onOpenDeviceSettings: { router.push(.deviceSettings) },
+                            onNewSession: { project in
+                                router.push(.newProjectSession(projectId: project.id, projectName: project.name))
+                            },
+                            onOpenBots: openBots,
+                            onOpenSchedules: { router.push(.schedules) },
+                            onOpenUsage: { router.push(.usage) },
+                            onOpenAppUpdates: { router.push(.appUpdates) },
+                            onPair: { router.isPairingPresented = true }
+                        )
                         .navigationDestination(for: AppRoute.self, destination: destination)
                     }
                 case .confirmations:
@@ -476,11 +259,44 @@ public struct RootView: View {
                 case .projects:
                     NavigationStack(path: $router.projectsPath) {
                         projectsView(selection: $router.projectDetailId, work: false, layout: layout)
-                            .modifier(workspaceDrawer(currentProjectId: nil) { project in
-                                guard stores.projects.state.projects.contains(where: { $0.id == project.id }) else { return }
-                                router.projectDetailId = project.id
-                                stores.projects.send(.selectProject(project.id))
-                            })
+                            .modifier(WorkspaceDrawer(
+                                quickAccessPresented: $projectDrawerPresented,
+                                searching: $projectDrawerSearch,
+                                onTarget: { project in
+                                    guard stores.projects.state.projects.contains(where: { $0.id == project.id }) else { return }
+                                    router.projectDetailId = project.id
+                                    stores.projects.send(.selectProject(project.id))
+                                },
+                                orchestrator: stores.orchestrator,
+                                usesHomeTarget: false,
+                                connection: stores.connection,
+                                projects: stores.projects,
+                                appUpdates: stores.appUpdates,
+                                unreadCount: stores.notifications.state.unreadCount,
+                                qaPendingCount: stores.qa.state.awaitingApprovalCount,
+                                estopActive: stores.halt.state.estop.active,
+                                onOpenConfirmations: { router.selectedTab = .confirmations },
+                                onOpenProjects: openProjects,
+                                onOpenWork: { projectId in
+                                    router.push(.projectWork(projectId: projectId))
+                                },
+                                onOpenWorkflow: { router.push(.workflowSettings) },
+                                onOpenConnections: { router.push(.connectionSettings) },
+                                onOpenDiagnostics: { router.push(.healthStudio) },
+                                onOpenProjectSession: openProjectSession,
+                                onOpenQa: { router.push(.qaList) },
+                                onOpenNotifications: { router.push(.notifications) },
+                                onOpenHalt: { router.push(.halt) },
+                                onOpenSettings: { router.push(.settings) },
+                                onNewSession: { project in
+                                    router.push(.newProjectSession(projectId: project.id, projectName: project.name))
+                                },
+                                onOpenBots: openBots,
+                                onOpenSchedules: { router.push(.schedules) },
+                                onOpenUsage: { router.push(.usage) },
+                                onOpenAppUpdates: { router.push(.appUpdates) },
+                                onPair: { router.isPairingPresented = true }
+                            ))
                             .navigationDestination(for: AppRoute.self, destination: destination)
                     }
                 case .bots:
@@ -491,35 +307,19 @@ public struct RootView: View {
 
             if visibility == .tabs {
                 AgentFlowTabBar(
-                    selection: router.selectedTab,
+                    selection: router.selectedTab == .home && stores.orchestrator.state.selectedProjectId != nil ? .projects : router.selectedTab,
                     layout: layout,
                     confirmationsBadgeCount: stores.board.state.titleCount
-                ) { router.selectedTab = $0 }
+                ) { tab in
+                    if tab == .home, stores.orchestrator.state.selectedProjectId != nil,
+                       !stores.orchestrator.state.isSending {
+                        stores.orchestrator.send(.selectProjectTarget(id: nil, name: nil))
+                    }
+                    router.selectedTab = tab
+                }
             }
         }
-        .screenBackground(palette, surface: usesHomeCanvas ? palette.homeCanvas : palette.bg, regions: .all)
-        .onChange(of: needsChat, initial: true) { _, _ in openLastChat() }
-        .onChange(of: stores.orchestrator.state.projectRequestState) { _, _ in openDeliveredChat() }
-        .onChange(of: currentChat) { _, chat in
-            guard let chat, let profile = stores.connection.state.activeProfile else { return }
-            lastChats.remember(chat, on: profile.id)
-        }
-        .onChange(of: router.openedSession) { _, opened in
-            guard let opened, router.selectedTab != .home,
-                  let project = stores.projects.state.projects.first(where: { $0.id == opened.projectId }),
-                  let session = project.sessions.first(where: { $0.id == opened.sessionId }) else { return }
-            router.chat = chatRoot(ChatStart(project: project, session: session))
-        }
-        .sheet(isPresented: $switchingProject) {
-            ProjectChooser(
-                store: stores.projects,
-                connection: stores.connection,
-                selected: currentChat?.projectId,
-                title: "프로젝트 바꾸기",
-                allowsAll: false,
-                choose: switchProject
-            )
-        }
+        .screenBackground(palette, surface: router.selectedTab == .home ? palette.homeCanvas : palette.bg, regions: .all)
         .onChange(of: stores.projects.state.projects.map(\.id)) { _, ids in
             router.reconcileProjects(Set(ids))
         }
@@ -577,8 +377,7 @@ public struct RootView: View {
             openPendingAppLink()
         }
         .onChange(of: router.linkNavigationEpoch) { _, _ in
-            drawerPresented = false
-            switchingProject = false
+            projectDrawerPresented = false
             #if canImport(UIKit)
             for scene in UIApplication.shared.connectedScenes {
                 guard let windowScene = scene as? UIWindowScene else { continue }
@@ -787,22 +586,29 @@ public struct RootView: View {
                 work: true
             )
         case .projectSession(let projectId, let sessionId, let projectName, let initialTitle):
-            let titles = conversationTitles(sessionId, projectName: projectName, fallback: initialTitle)
-            sessionView(projectId: projectId, sessionId: sessionId, projectName: projectName, title: initialTitle)
-                .toolbar {
-                    ToolbarItem(placement: .principal) {
-                        ConversationTitle(
-                            title: titles.title,
-                            subtitle: titles.subtitle,
-                            onSwitchProject: { switchingProject = true }
-                        )
-                    }
-                    ToolbarItem(placement: .primaryAction) {
-                        ConversationStatusButton(
-                            pillState: chatStatus, estopActive: stores.halt.state.estop.active, action: openChatStatus
-                        )
-                    }
-                }
+            let cached = stores.projects.state.projects
+                .filter { projectId.isEmpty || $0.id == projectId }
+                .flatMap(\.sessions)
+                .first { $0.id == sessionId }
+            ProjectSessionView(
+                sessionId: sessionId,
+                projectName: projectName,
+                initialTitle: initialTitle,
+                store: stores.projectSession,
+                modelRepository: stores.composerModelRepository,
+                realtimeClient: stores.roomRealtimeClient,
+                cachedSession: cached,
+                sessionScope: stores.connection.state.activeProfile?.scope,
+                estopActive: stores.halt.state.estop.active,
+                hostMode: stores.hostMode.state.status?.mode,
+                hostId: stores.connection.state.activeProfile?.id,
+                projectId: projectId.isEmpty ? nil : projectId,
+                workItemsAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none"):\(stores.connection.state.shouldPollInForeground ? "1" : "0")",
+                workItemsRepository: stores.connection.state.workspace?.workItemsRepository(),
+                projectsStore: stores.projects,
+                connectionStore: stores.connection,
+                recallClient: stores.connection.state.workspace?.conversationRecallClient()
+            )
         case .newProjectSession(let projectId, let projectName):
             NewProjectSessionView(
                 projectId: projectId,
@@ -818,12 +624,6 @@ public struct RootView: View {
                 onManageMemories: { router.push(.settings) },
                 onCreatedSession: { created in
                     stores.projects.send(.load)
-                    if router.homePath.last == .newProjectSession(projectId: projectId, projectName: projectName), router.selectedTab == .home {
-                        router.showChat(.session(
-                            projectId: projectId, sessionId: created.id, projectName: projectName, title: created.title
-                        ))
-                        return
-                    }
                     router.replace(
                         .newProjectSession(projectId: projectId, projectName: projectName),
                         with: .projectSession(

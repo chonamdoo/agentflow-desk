@@ -108,54 +108,33 @@ public struct ProjectSessionView: View {
     }
 
     public var body: some View {
-        if store.state.sessionId == sessionId, store.state.isUnavailable {
-            unavailable
-        } else {
-            conversation
-        }
-    }
-
-    private var unavailable: some View {
-        ScrollView {
-            EmptyStateCard(
-                title: "볼 수 없는 대화예요",
-                detail: "이 휴대폰에서 볼 수 없거나 없어진 대화예요.",
-                actionTitle: "다시 확인",
-                action: { store.send(.forceRefresh) }
-            )
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("conversation-unavailable")
-            .padding(AgentFlowSpace.u4)
-        }
-        .refreshable { store.send(.forceRefresh) }
-        .screenBackground(AgentFlowPalette.resolved(for: colorScheme))
-        .navigationTitle("프로젝트 대화")
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
-    }
-
-    private var conversation: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = store.state
         let session = state.session ?? cachedSession
         let resolvedTitle = session?.title.isEmpty == false ? session!.title : initialTitle
 
-        return ScrollView {
+        ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                AgentFlowWrapLayout(spacing: AgentFlowLegacySpace.v7) {
-                    StatusPill(
-                        text: session?.statusLabelKo ?? "대기",
-                        tone: session?.statusTone ?? .idle
-                    )
-                    if let linkedCardState = session?.linkedCardState {
-                        CardStateBadge(state: linkedCardState)
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                    if !projectName.isEmpty {
+                        Text(projectName)
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg3)
                     }
-                    if let provider = session?.provider {
-                        KindTag(ComposerModelFormatters.providerDisplayName(provider))
-                    }
-                    if let model = session?.model {
-                        KindTag(model)
+                    AgentFlowWrapLayout(spacing: AgentFlowLegacySpace.v7) {
+                        StatusPill(
+                            text: session?.statusLabelKo ?? "대기",
+                            tone: session?.statusTone ?? .idle
+                        )
+                        if let linkedCardState = session?.linkedCardState {
+                            CardStateBadge(state: linkedCardState)
+                        }
+                        if let provider = session?.provider {
+                            KindTag(ComposerModelFormatters.providerDisplayName(provider))
+                        }
+                        if let model = session?.model {
+                            KindTag(model)
+                        }
                     }
                 }
 
@@ -601,7 +580,7 @@ public struct ProjectSessionView: View {
                         set: { store.send(.updateComposer($0)) }
                     ),
                     voiceContext: [sessionId, state.sessionId, projectId, hostId],
-                    placeholder: "메시지 또는 작업을 입력하세요…",
+                    placeholder: "프로젝트 대화에 메시지 보내기",
                     compactPlaceholder: "메시지 입력",
                     isSending: state.isSending || isVerifyingQuotes,
                     canSend: canSend && !isVerifyingQuotes,

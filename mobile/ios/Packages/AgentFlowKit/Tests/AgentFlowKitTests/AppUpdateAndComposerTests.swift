@@ -73,7 +73,7 @@ final class AppUpdateAndComposerTests: XCTestCase {
             let items = HomeComposerStateHelper.quickActions(isConnected: connected)
             let primary = items.filter(\.isComposerShortcut)
             let secondary = items.filter { !$0.isComposerShortcut }
-            XCTAssertEqual(primary.map(\.id), connected ? ["home-tool-bots"] : ["pair-device"])
+            XCTAssertEqual(primary.map(\.id), connected ? ["home-tool-bots", "home-tool-choose-project"] : ["pair-device"])
             XCTAssertEqual((primary + secondary).map(\.id).sorted(), items.map(\.id).sorted())
             XCTAssertTrue(secondary.contains { $0.destination == .openProjects })
         }
@@ -906,13 +906,15 @@ final class AppUpdateAndComposerTests: XCTestCase {
     }
 
     @MainActor
-    func testComposerVoiceToolbarMakesRoomForLargeStatusText() {
+    func testComposerVoiceToolbarMakesRoomForLargeStatusAndStopText() {
         for finishing in [false, true] {
             let toolbar = ComposerVoiceToolbar(
                 finishing: finishing,
                 running: true,
+                stopping: false,
                 onCancel: {},
-                onFinish: { _ in }
+                onFinish: { _ in },
+                onStop: {}
             )
             .frame(width: 280)
             let normal = NSHostingView(rootView: toolbar.environment(\.dynamicTypeSize, .large)).fittingSize

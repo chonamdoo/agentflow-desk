@@ -1014,6 +1014,15 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.stopFailed(Self.roomErrorMessage(error), roomId: roomId))
                     }
+                case .postStopBot(let roomId, let botId):
+                    do {
+                        let room = try await botRepo.stopRoom(roomId: roomId, botId: botId)
+                        dispatch(.roomStopped(room, roomId: roomId))
+                        updateRoomList(room)
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.stopFailed(Self.roomErrorMessage(error), roomId: roomId))
+                    }
                 case .postCommitCard(let roomId, let cardId, let actionKind, let optionId, let params):
                     do {
                         let result = try await botRepo.commitRoomCard(
@@ -1913,11 +1922,7 @@ public final class AppStores {
                             dispatch(.clearSubagentControls)
                         }
                         notifyIfUnauthorized(error)
-                        if (error as? DomainError)?.isConversationUnavailable == true {
-                            dispatch(.conversationUnavailable(generation: generation))
-                        } else {
-                            dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
-                        }
+                        dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
                     }
                 }
             case .postMessage(let sessionId, let text, let sendToken, let model, let attachments):

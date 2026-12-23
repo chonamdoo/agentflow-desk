@@ -1428,7 +1428,7 @@ public struct BotLiveRunView: View {
                 UnifiedChatComposer(
                     text: $draft,
                     voiceContext: [botId, activeConversationId, hostId, dashboardAuthContextKey],
-                    placeholder: "\(botName)에게 메시지 입력…",
+                    placeholder: "\(botName)에게 말하기",
                     compactPlaceholder: "봇과 대화",
                     isSending: sending,
                     canSend: canSend,

@@ -285,7 +285,6 @@ public enum AgentFlowRadius {
     public static let xl: CGFloat = GeneratedAgentFlowRadius.xl
     public static let xl2: CGFloat = GeneratedAgentFlowRadius.xl2
     public static let pill: CGFloat = GeneratedAgentFlowRadius.pill
-    public static let checkbox: CGFloat = 6
 }
 
 public enum AgentFlowLegacyRadius {

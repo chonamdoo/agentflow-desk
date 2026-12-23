@@ -139,16 +139,15 @@ public struct SessionQuestionCard: View {
         palette: AgentFlowPalette
     ) -> some View {
         let isSelected = draft.selected[question.id]?.contains(option.id) == true
+        let symbol = question.multiSelect
+            ? (isSelected ? "checkmark.square.fill" : "square")
+            : (isSelected ? "largecircle.fill.circle" : "circle")
         return Button {
             send(.toggleQuestionOption(requestId: item.requestId, questionId: question.id, optionId: option.id))
         } label: {
             HStack(alignment: .top, spacing: AgentFlowSpace.u2_5) {
-                if question.multiSelect {
-                    SurfaceCheckbox(isOn: isSelected)
-                } else {
-                    Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
-                        .foregroundStyle(isSelected ? palette.needs : palette.fg3)
-                }
+                Image(systemName: symbol)
+                    .foregroundStyle(isSelected ? palette.needs : palette.fg3)
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                     Text(option.label)
                         .font(AgentFlowFont.ui)

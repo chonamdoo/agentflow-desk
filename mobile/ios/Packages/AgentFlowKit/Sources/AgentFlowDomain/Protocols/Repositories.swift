@@ -39,19 +39,6 @@ public enum DomainError: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? { userFacingMessageKo }
 
-    public var isConversationUnavailable: Bool {
-        if case .serverRefused(let code, _) = self, ["session_not_found", "project_not_found"].contains(code) { return true }
-        return isPermissionRefusal
-    }
-
-    public var isPermissionRefusal: Bool {
-        switch self {
-        case .serverRefused(let code, _): ["project_forbidden", "forbidden", "http_403", "mobile_scope_denied"].contains(code)
-        case .networkFailure(let message): message == "HTTP 403"
-        default: false
-        }
-    }
-
     public var userFacingMessageKo: String {
         switch self {
         case .noActiveProfile:
@@ -233,6 +220,7 @@ public protocol BotRepository: Sendable {
         materialRef: MaterialRef?
     ) async throws -> RoomSummary
     func stopRoom(roomId: String) async throws -> RoomSummary
+    func stopRoom(roomId: String, botId: String?) async throws -> RoomSummary
     func commitRoomCard(
         roomId: String,
         cardId: String,
@@ -589,6 +577,13 @@ public extension BotRepository {
 
     func stopRoom(roomId: String) async throws -> RoomSummary {
         throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화를 멈출 수 없습니다.")
+    }
+
+    func stopRoom(roomId: String, botId: String?) async throws -> RoomSummary {
+        if let clean = botId?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
+            throw DomainError.invalidInput("개별 봇 중단 기능을 지원하지 않는 저장소입니다.")
+        }
+        return try await stopRoom(roomId: roomId)
     }
 
     func commitRoomCard(

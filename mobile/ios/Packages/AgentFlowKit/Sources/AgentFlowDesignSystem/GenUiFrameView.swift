@@ -504,8 +504,9 @@ public struct GenUiFrameView: View {
                                 }
                             }
                         }
-                        .toggleStyle(SurfaceCheckboxStyle())
+                        .tint(palette.done)
                         .disabled(!checklistSupported || checklistReadonly || checklistBusy)
+                        .frame(minHeight: 44)
                         .accessibilityIdentifier("bot-checklist-item-\(block.id)-\(option.id)")
                     }
                     if let checklistError, !checklistError.isEmpty {
@@ -534,7 +535,7 @@ public struct GenUiFrameView: View {
                                 Text(option.subtitle).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                             }
                         }
-                        .toggleStyle(SurfaceCheckboxStyle())
+                        .tint(palette.fg)
                     }
                 }
             }
