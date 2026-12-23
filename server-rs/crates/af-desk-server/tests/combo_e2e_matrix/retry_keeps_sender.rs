@@ -639,6 +639,59 @@ async fn a_phone_handles_waiting_messages_only_in_conversations_and_only_from_pe
 }
 
 #[tokio::test]
+async fn a_phone_waits_until_the_sender_of_a_new_message_is_recorded() {
+    let chat = Chat::open("phone-early", SupportedProvider::ALL[0], Some("one")).await;
+    let state = chat.harness.server().state();
+    let lock = state.batch3_state.session_lock(&chat.sid);
+    let held = Arc::clone(&lock).lock_owned().await;
+    let others = Arc::strong_count(&lock);
+    let queued = chat.append("two", TurnOrigin::Owner);
+    let turn = queued["turnId"].as_str().expect("turn");
+    let path = format!("/api/sessions/{}/queue/turn-{turn}", chat.sid);
+    tokio::join!(
+        chat.call(&chat.phone, Method::DELETE, &path, json!({})),
+        async {
+            until_waiting(&lock, others).await;
+            park_queued_turn_provenance_db(
+                &chat.db,
+                &chat.sid,
+                turn,
+                TurnProvenance::for_actor("desktop_owner:local"),
+            )
+            .expect("park");
+            drop(held);
+        },
+    );
+    chat.harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_phone_handles_waiting_messages_of_an_unseen_provider_the_same_way() {
+    let chat = Chat::open("phone-unseen", SupportedProvider::ALL[0], Some("one")).await;
+    chat.queue(SANDBOX_TOKEN, "two").await;
+    let two = waiting_path(&chat.harness, &chat.sid, "two").await;
+    chat.db
+        .with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE sessions SET provider = 'unseen-local-llm' WHERE id = ?1",
+                [&chat.sid],
+            )?;
+            assert_eq!(changed, 1);
+            Ok(())
+        })
+        .expect("unseen provider");
+    let edit = json!({ "text": "edited" });
+    let (status, refused) = call_as(&chat.harness, &chat.phone, Method::PATCH, &two, edit).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"]["code"], "owner_required", "{refused}");
+    let deleted = chat
+        .call(&chat.phone, Method::DELETE, &two, json!({}))
+        .await;
+    assert_eq!(deleted["messages"], json!([]), "{deleted}");
+    chat.harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_phone_sends_what_the_computer_queued_in_a_pm_conversation() {
     let mut sent = 0;
     for provider in SupportedProvider::ALL {

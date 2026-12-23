@@ -164,11 +164,11 @@ pub(super) async fn send_now(
     message_id: &str,
     turn_id: &str,
 ) -> Response<Full<Bytes>> {
+    let lock = ctx.state.session_lock(&sid);
+    let _guard = lock.lock().await;
     if let Some(denied) = refuse_unless_owner_or_phone(ctx, &sid, turn_id).await {
         return denied;
     }
-    let lock = ctx.state.session_lock(&sid);
-    let _guard = lock.lock().await;
     if delivery_has(ctx, &sid, turn_id) {
         return already_sent(ctx);
     }
@@ -267,6 +267,8 @@ pub(super) async fn change(
     turn_id: &str,
     method: &Method,
 ) -> Response<Full<Bytes>> {
+    let lock = ctx.state.session_lock(&sid);
+    let _guard = lock.lock().await;
     if let Some(denied) = refuse_unless_owner_or_phone(ctx, &sid, turn_id).await {
         return denied;
     }
@@ -298,8 +300,6 @@ pub(super) async fn change(
     } else {
         None
     };
-    let lock = ctx.state.session_lock(&sid);
-    let _guard = lock.lock().await;
     if delivery_has(ctx, &sid, turn_id) {
         return already_sent(ctx);
     }
