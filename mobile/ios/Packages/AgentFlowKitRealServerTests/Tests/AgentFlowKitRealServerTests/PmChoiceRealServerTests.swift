@@ -71,42 +71,49 @@ final class PmChoiceRealServerTests: XCTestCase {
             }
         }
 
-        let projectDir = server.rootDir.appendingPathComponent("pm-choice", isDirectory: true)
-        try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
-        try "# pm\n".write(to: projectDir.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
-        _ = try await post("/api/setup/complete")
-        _ = try await post("/api/providers/claude/refresh-models")
-        let created = try await SessionDefaultModelRealServerTests.postJSON(
-            url: server.baseURL.appendingPathComponent("/api/projects"),
-            token: server.token,
-            body: ["source": ["type": "local", "path": projectDir.path]]
-        )
-        let projectId = try XCTUnwrap((created["project"] as? [String: Any])?["id"] as? String)
+        var caughtError: Error?
+        do {
+            let projectDir = server.rootDir.appendingPathComponent("pm-choice", isDirectory: true)
+            try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+            try "# pm\n".write(to: projectDir.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+            _ = try await post("/api/setup/complete")
+            _ = try await post("/api/providers/claude/refresh-models")
+            let created = try await SessionDefaultModelRealServerTests.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/projects"),
+                token: server.token,
+                body: ["source": ["type": "local", "path": projectDir.path]]
+            )
+            let projectId = try XCTUnwrap((created["project"] as? [String: Any])?["id"] as? String)
 
-        @MainActor func manager() async throws -> ProjectSessionSummary {
-            let projects = try await repo.fetchProjects()
-            let project = try XCTUnwrap(projects.first { $0.id == projectId })
-            return try XCTUnwrap(project.visibleManager(fallback: nil))
+            @MainActor func manager() async throws -> ProjectSessionSummary {
+                let projects = try await repo.fetchProjects()
+                let project = try XCTUnwrap(projects.first { $0.id == projectId })
+                return try XCTUnwrap(project.visibleManager(fallback: nil))
+            }
+
+            let pmPath = "/api/orchestration/projects/\(projectId)/pm"
+            let first = try await post(pmPath)
+            let old = try XCTUnwrap((first["session"] as? [String: Any])?["id"] as? String)
+            try await talk(to: old)
+            let second = try await post(pmPath + "/start-fresh")
+            let new = try XCTUnwrap((second["session"] as? [String: Any])?["id"] as? String)
+            XCTAssertNotEqual(old, new)
+            try await talk(to: new)
+            _ = try await post("/api/sessions/\(old)/unarchive")
+            try await talk(to: old)
+
+            let shown = try await manager()
+            XCTAssertEqual(shown.id, new)
+            XCTAssertNotNil(shown.createdAt)
+
+            _ = try await post("/api/sessions/\(new)/archive")
+            let afterArchive = try await manager()
+            XCTAssertEqual(afterArchive.id, old)
+        } catch {
+            caughtError = error
         }
-
-        let pmPath = "/api/orchestration/projects/\(projectId)/pm"
-        let first = try await post(pmPath)
-        let old = try XCTUnwrap((first["session"] as? [String: Any])?["id"] as? String)
-        try await talk(to: old)
-        let second = try await post(pmPath + "/start-fresh")
-        let new = try XCTUnwrap((second["session"] as? [String: Any])?["id"] as? String)
-        XCTAssertNotEqual(old, new)
-        try await talk(to: new)
-        _ = try await post("/api/sessions/\(old)/unarchive")
-        try await talk(to: old)
-
-        let shown = try await manager()
-        XCTAssertEqual(shown.id, new)
-        XCTAssertNotNil(shown.createdAt)
-
-        _ = try await post("/api/sessions/\(new)/archive")
-        let afterArchive = try await manager()
-        XCTAssertEqual(afterArchive.id, old)
+        try? await profileStore.deleteProfile(id: profile.id)
+        if let caughtError { throw caughtError }
     }
 }
 #endif
