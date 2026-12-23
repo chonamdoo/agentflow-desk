@@ -8,10 +8,7 @@ use af_desk_db::rusqlite::{Connection, OptionalExtension, params};
 use af_desk_db::write::append_event_on_conn;
 use af_desk_db::write_sessions::sync_item_search_by_id_on_conn;
 use af_desk_db::{DbError, DeskDb};
-use af_redact::{
-    RedactedText, SecretVerdict, inspect_chat_markdown_for_persistence, is_sensitive_key,
-    redacted_marker, scan_secret_spans, sha256_hex,
-};
+use af_redact::{RedactedText, is_sensitive_key, redacted_marker, scan_secret_spans, sha256_hex};
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
@@ -20,6 +17,7 @@ use crate::providers::live_progress::NormalizedItemStatus;
 use crate::providers::tool_calls::{FileChange, NormalizedToolCall, ToolAction};
 use crate::routes_batch1::run_db;
 
+use super::bracket_fallback::only_brackets_are_wrong;
 use super::known_secrets::KnownSecrets;
 use super::{
     LivePersistOutcome, LiveProgressDrainReport, LiveTurnProgressProjector,
@@ -227,16 +225,7 @@ fn redact_text(known: &KnownSecrets, raw: &str) -> String {
         }
     }
     masked.push_str(&raw[copied..]);
-    let brackets_can_explain_it = match inspect_chat_markdown_for_persistence(&masked) {
-        SecretVerdict::Clean => true,
-        SecretVerdict::Indeterminate { reason } => reason == "json_parse_error",
-        SecretVerdict::Sensitive { .. } => false,
-    };
-    let without_openers = masked
-        .replace(['{', '['], " ")
-        .replace(" REDACTED sha256:", "[REDACTED sha256:");
-    if brackets_can_explain_it && RedactedText::redact(&without_openers).as_str() == without_openers
-    {
+    if only_brackets_are_wrong(known, raw, &masked) {
         masked
     } else {
         redacted
@@ -279,7 +268,6 @@ fn tool_call_item(
     known: &KnownSecrets,
 ) -> Map<String, Value> {
     let running = !call.status.is_terminal();
-    let from_end = running || call.dropped_output_bytes > 0;
     let limit = if running {
         RUNNING_OUTPUT_CHARS
     } else {
@@ -292,25 +280,24 @@ fn tool_call_item(
             output
         }
     });
-    let window = shown_output.map(|output| redaction_window(output, from_end));
+    let window = shown_output.map(|output| redaction_window(output, running));
     let mut item = redact_fields(known, &raw_fields(call, cwd, window));
 
     let title = shorten(text_of(&item, "title"), TITLE_CHARS);
     item.insert("title".to_string(), Value::String(title));
-    let output = text_of(&item, "output").to_string();
+    let redacted_output = text_of(&item, "output").to_string();
     item.remove("output");
+    let output = if running {
+        known.without_started_value(&redacted_output)
+    } else {
+        &redacted_output
+    };
     if let (Some(all), Some(window)) = (shown_output, window)
         && !output.is_empty()
     {
         item.insert(
             "output".to_string(),
-            output_preview(
-                &output,
-                limit,
-                from_end,
-                window.len() < all.len() || call.dropped_output_bytes > 0,
-                all.len() + call.dropped_output_bytes,
-            ),
+            output_preview(output, limit, running, window.len() < all.len(), all.len()),
         );
     }
     let shown = item
@@ -664,7 +651,6 @@ mod tests {
             title: "Title".to_string(),
             input: None,
             output: None,
-            dropped_output_bytes: 0,
             error: None,
             duration_ms: None,
             action,
@@ -1246,72 +1232,6 @@ mod tests {
         let output = shown[0]["output"]["text"].as_str().expect("output");
         assert!(output.starts_with("before [REDACTED sha256:"), "{output}");
         assert!(output.ends_with("] after\n"), "{output}");
-    }
-
-    #[tokio::test]
-    async fn an_output_whose_start_was_dropped_is_shown_from_its_end() {
-        let label = ["RSA PRIVATE", " KEY-----\n"].concat();
-        let body: String = (0..40)
-            .map(|line| format!("NOTAREALKEY{line:02}{}\n", "x".repeat(51)))
-            .collect();
-        let line = "0123456789 가\n";
-        let raw = [
-            line.repeat(40_000),
-            format!("-----BEGIN {label}{body}-----END {label}"),
-            line.repeat((512 * 1024 - body.len() / 2) / line.len()),
-        ]
-        .concat();
-        let tail: String = raw
-            .chars()
-            .skip(raw.chars().count() - ENDED_OUTPUT_CHARS)
-            .collect();
-        for (exit_code, status) in [(0, "completed"), (1, "failed")] {
-            let mut parser = LiveProgressParser::new(StreamDialect::CodexJsonl);
-            let item = |event: &str, more: Value| {
-                let mut item = json!({ "id": "1", "type": "command_execution", "command": "x" });
-                item["exit_code"] = more;
-                json!({ "type": event, "item": item })
-            };
-            let events: Vec<NormalizedProgressEvent> = [
-                item("item.started", Value::Null),
-                json!({
-                    "method": "item/commandExecution/outputDelta",
-                    "params": { "itemId": "1", "delta": raw },
-                }),
-                item("item.completed", json!(exit_code)),
-            ]
-            .iter()
-            .flat_map(|frame| parser.observe_value(frame))
-            .collect();
-            let Some(NormalizedProgressEvent::ToolCall(last)) = events.last() else {
-                panic!("expected a tool call: {status}");
-            };
-            let kept = last.output.as_deref().expect("kept output");
-            assert!(!kept.contains("-----BEGIN ") && kept.contains("NOTAREALKEY39"));
-
-            let fixture = Fixture::new("dropped");
-            let mut projector = fixture.projector();
-            fixture.apply(&mut projector, events).await;
-            let rows = fixture.rows();
-            assert_eq!(rows.len(), 1, "{status}");
-            let row = &rows[0].1;
-            assert_eq!(row["status"], status);
-            assert_eq!(row["output"]["text"], tail, "{status}");
-            assert_eq!(row["output"]["truncated"], true);
-            assert_eq!(row["output"]["totalBytes"], raw.len());
-            assert!(!row.to_string().contains("NOTAREALKEY"), "{status}");
-            let told: i64 = fixture
-                .db
-                .with_conn(|conn| {
-                    Ok(conn.query_row(
-                        "SELECT COUNT(*) FROM events WHERE instr(payload, 'NOTAREALKEY') > 0",
-                        [],
-                        |row| row.get(0),
-                    )?)
-                })
-                .expect("events");
-            assert_eq!(told, 0, "{status}");
-        }
     }
 
     #[tokio::test]

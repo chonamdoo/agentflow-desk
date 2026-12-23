@@ -713,6 +713,7 @@ impl ServerState {
         let batch3_state = Arc::new(Batch3State {
             personal_workflow_server,
             room_devices: Arc::downgrade(&batch2_state),
+            server_token: Some(auth.token.clone()),
             report_mcp_host: local_mcp_active.then(|| {
                 Arc::new(crate::self_improvement::report_mcp::ReportMcpHost {
                     realtime: Arc::clone(&batch4_state),

@@ -613,12 +613,6 @@ fn split_secret_scripts(sample: &SplitSecret) -> SignalScripts {
     let split = ended("call-1", &sample.command, &whole, 0);
     let edge = ended("call-2", "cat big.txt", &sample.edge, 0);
     let pause = "sleep 2\n";
-    let piece = |text: &str| {
-        json!({
-            "method": "item/commandExecution/outputDelta",
-            "params": { "itemId": "call-1", "delta": text },
-        })
-    };
     let edge_only = scripts_for(&[edge], 1, "");
     SignalScripts {
         acp: [
@@ -628,8 +622,7 @@ fn split_secret_scripts(sample: &SplitSecret) -> SignalScripts {
         ]
         .join(pause),
         codex: [
-            print_lines(&[codex_item(&split, "item.started"), piece(&sample.first)]),
-            print_lines(&[piece(&sample.second)]),
+            print_lines(&[codex_item(&split, "item.started")]),
             print_lines(&[codex_item(&split, "item.completed")]) + &edge_only.codex,
         ]
         .join(pause),
@@ -700,13 +693,13 @@ async fn assert_a_split_secret_reaches_nobody(name: &str, secret: &str, stored: 
     let (half, other_half) = secret.split_at(16);
     let sample = SplitSecret {
         command: format!("./deploy.sh {secret} --verbose"),
-        first: format!("첫 줄 first line\nbefore-visible 가 {half}"),
-        second: format!("{other_half} after-visible\nlast line"),
+        first: format!("첫 줄 first line 끝\nbefore-visible 가 {half}"),
+        second: format!("{other_half} after-visible 끝\nlast line"),
         edge: format!("{} {secret} cut-away", "나".repeat(15_989)),
     };
     let hidden = [half, &secret[..10], other_half];
-    let before = "첫 줄 first line\nbefore-visible 가 ";
-    let after = " after-visible\nlast line";
+    let before = "첫 줄 first line 끝\nbefore-visible 가 ";
+    let after = " after-visible 끝\nlast line";
     for provider in SupportedProvider::ALL {
         let label = provider.id();
         let harness = SandboxHarness::start(&format!("tool-{name}-{label}")).await;
@@ -762,14 +755,17 @@ async fn assert_a_split_secret_reaches_nobody(name: &str, secret: &str, stored: 
                 .filter(|item| item["status"] == "in_progress")
                 .filter_map(|item| item["output"]["text"].as_str())
                 .collect();
-            if provider == SupportedProvider::Claude {
+            if matches!(
+                provider,
+                SupportedProvider::Claude | SupportedProvider::Codex
+            ) {
                 assert!(running.is_empty(), "{label}: {running:?}");
             } else {
-                assert_eq!(running.first(), Some(&"첫 줄 first line\n"), "{label}");
+                assert_eq!(running.first(), Some(&"첫 줄 first line 끝\n"), "{label}");
                 assert_only_the_secret_is_hidden(
                     running.last().expect("running output"),
                     before,
-                    " after-visible\n",
+                    " after-visible 끝\n",
                 );
             }
         }

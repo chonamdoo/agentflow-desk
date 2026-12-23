@@ -11,7 +11,7 @@ use super::tool_calls::{
     without_shell_wrapper,
 };
 
-const MAX_KEPT_RUNNING_OUTPUT_BYTES: usize = 1024 * 1024;
+const USER_REFUSALS: [&str; 2] = ["The user doesn't want to", "Tool call denied by user"];
 
 #[derive(Default)]
 pub(super) struct StreamToolCalls {
@@ -93,7 +93,6 @@ impl StreamToolCalls {
             && let Some(earlier) = self.open.get_mut(&call.call_id)
         {
             call.output = earlier.output.take();
-            call.dropped_output_bytes = earlier.dropped_output_bytes;
         }
         let status =
             parse_item_status_for_event(event_type, item.get("status").and_then(Value::as_str));
@@ -105,32 +104,6 @@ impl StreamToolCalls {
             },
         );
         Some(self.report(call))
-    }
-
-    pub(super) fn codex_output(&mut self, params: &Value) -> Option<NormalizedProgressEvent> {
-        let call_id = params
-            .get("itemId")
-            .or_else(|| params.get("item_id"))
-            .and_then(value_to_id)?;
-        let piece = params.get("delta").and_then(Value::as_str)?;
-        let call = self.open.get_mut(&call_id)?;
-        let output = call.output.get_or_insert_default();
-        output.push_str(piece);
-        if output.len() > MAX_KEPT_RUNNING_OUTPUT_BYTES {
-            let mut half = output.len() - MAX_KEPT_RUNNING_OUTPUT_BYTES / 2;
-            while !output.is_char_boundary(half) {
-                half += 1;
-            }
-            let cut = output[half..]
-                .find('\n')
-                .filter(|offset| *offset < MAX_KEPT_RUNNING_OUTPUT_BYTES / 4)
-                .map_or(half, |offset| half + offset + 1);
-            output.drain(..cut);
-            call.dropped_output_bytes += cut;
-        }
-        piece
-            .contains('\n')
-            .then(|| NormalizedProgressEvent::ToolCall(Box::new(call.clone())))
     }
 
     fn report(&mut self, call: NormalizedToolCall) -> NormalizedProgressEvent {
@@ -153,10 +126,10 @@ fn reported_exit_code(text: &str) -> Option<i64> {
 }
 
 fn says_refused(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    ["denied", "declined", "rejected", "doesn't want"]
+    let text = text.trim_start();
+    USER_REFUSALS
         .iter()
-        .any(|phrase| lower.contains(phrase))
+        .any(|opening| text.starts_with(opening))
 }
 
 fn edited_file(details: &Value, planned: &[FileChange]) -> Option<FileChange> {
@@ -288,8 +261,7 @@ fn codex_call(call_id: String, item: &Value) -> Option<NormalizedToolCall> {
         | "dynamicToolCall" => {
             let function = item.get("function").unwrap_or(item);
             let name = text_at(item, &["name", "tool", "toolName"])
-                .or_else(|| text_at(function, &["name"]))
-                .filter(|name| !is_shown_as_another_item(name))?;
+                .or_else(|| text_at(function, &["name"]))?;
             let input = ["input", "arguments", "args"]
                 .iter()
                 .find_map(|key| item.get(*key).or_else(|| function.get(*key)))
@@ -668,69 +640,5 @@ mod tests {
         assert_eq!(changes[1].change, FileChangeKind::Rename);
         assert_eq!(changes[1].previous_path.as_deref(), Some("b"));
         assert_eq!(calls[2].error.as_deref(), Some("no such page"));
-    }
-
-    #[test]
-    fn codex_output_pieces_add_up_and_keep_only_the_recent_part() {
-        let piece = |text: &str| {
-            json!({
-                "method": "item/commandExecution/outputDelta",
-                "params": { "itemId": "1", "delta": text },
-            })
-        };
-        let start = codex(
-            "item.started",
-            json!({ "id": "1", "type": "command_execution", "command": "x", "status": "in_progress" }),
-        );
-        let end = codex(
-            "item.completed",
-            json!({ "id": "1", "type": "command_execution", "command": "x", "status": "completed", "exit_code": 0 }),
-        );
-        let calls = tool_calls(
-            StreamDialect::CodexJsonl,
-            &[
-                piece("before the call\n"),
-                start.clone(),
-                piece("one\ntw"),
-                piece("o"),
-                piece(" more\n"),
-                end.clone(),
-            ],
-        );
-        let outputs: Vec<Option<&str>> = calls.iter().map(|call| call.output.as_deref()).collect();
-        assert_eq!(
-            outputs,
-            [
-                None,
-                Some("one\ntw"),
-                Some("one\ntwo more\n"),
-                Some("one\ntwo more\n"),
-            ]
-        );
-
-        let line = "가나다라 0123456789\n";
-        let block = line.repeat(20_000);
-        let calls = tool_calls(
-            StreamDialect::CodexJsonl,
-            &[
-                start.clone(),
-                piece(&block),
-                piece(&block),
-                piece(&block),
-                end.clone(),
-            ],
-        );
-        let last = calls.last().expect("ended call");
-        let kept = last.output.as_deref().expect("kept output");
-        assert!(kept.len() <= MAX_KEPT_RUNNING_OUTPUT_BYTES);
-        assert!(kept.starts_with(line) && kept.ends_with(line));
-        assert_eq!(kept.len() + last.dropped_output_bytes, block.len() * 3);
-
-        let wide = format!("{}\nlast\n", "z".repeat(1_100_000));
-        let calls = tool_calls(StreamDialect::CodexJsonl, &[start, piece(&wide), end]);
-        let last = calls.last().expect("ended call");
-        let kept = last.output.as_deref().expect("kept output");
-        assert!(kept.len() >= MAX_KEPT_RUNNING_OUTPUT_BYTES / 4);
-        assert_eq!(kept.len() + last.dropped_output_bytes, wide.len());
     }
 }

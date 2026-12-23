@@ -9,7 +9,7 @@ use super::acp_todos::is_steps_tool;
 use super::live_progress::{NormalizedProgressEvent, parse_item_status_for_event, value_to_id};
 use super::tool_calls::{
     FileChange, FileChangeKind, NormalizedToolCall, ToolAction, describe_named_tool, edit_title,
-    file_name, is_shown_as_another_item, join_blocks, run_title, server_tool, text_at, text_blocks,
+    file_name, join_blocks, run_title, server_tool, text_at, text_blocks,
 };
 
 pub(crate) struct AcpToolCallReader {
@@ -39,10 +39,7 @@ impl AcpToolCallReader {
             .calls
             .entry(call_id.clone())
             .or_insert_with(|| Some(Value::Object(Map::new())));
-        if shown_as_another_item
-            || is_steps_tool(update)
-            || text_at(update, &["name"]).is_some_and(|name| is_shown_as_another_item(&name))
-        {
+        if shown_as_another_item || is_steps_tool(update) {
             *known = None;
         }
         let Some(merged) = known else {

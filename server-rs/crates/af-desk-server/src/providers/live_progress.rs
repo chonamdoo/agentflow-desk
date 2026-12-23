@@ -299,14 +299,6 @@ impl LiveProgressParser {
             return;
         }
 
-        if event_type == "item/commandExecution/outputDelta" {
-            out.extend(
-                self.tool_calls
-                    .codex_output(val.get("params").unwrap_or(val)),
-            );
-            return;
-        }
-
         if !matches!(
             event_type,
             "item.started" | "item.updated" | "item.completed"

@@ -68,6 +68,7 @@ pub use crate::providers::drivers::{
     is_safe_child_pgid,
 };
 
+mod bracket_fallback;
 mod known_secrets;
 mod live_tool_calls;
 
@@ -7242,6 +7243,7 @@ async fn run_gated_session_turn_attempt(
             .ok()
             .flatten()
     };
+    let known_secrets = KnownSecrets::for_turn(ctx.state, ctx.data_dir, transport).await;
     let (live_subagent_control, subagent_control_rx, _turn_control_cleanup) =
         build_live_subagent_control(
             &ctx.state.subagent_control,
@@ -7257,10 +7259,7 @@ async fn run_gated_session_turn_attempt(
         ctx.session_id.to_string(),
         ctx.thread_id.to_string(),
         ctx.turn_id.to_string(),
-        LiveToolCalls::new(
-            cli.cwd.clone(),
-            KnownSecrets::for_turn(ctx.state, ctx.data_dir, transport),
-        ),
+        LiveToolCalls::new(cli.cwd.clone(), known_secrets),
         live_subagent_control,
     );
     let outcome = {
@@ -12047,6 +12046,7 @@ async fn execute_session_failover_attempt(
             });
         let (fut_cli, fut_transport) = ctx.role_extras.exec_target(ctx.cli, &transport);
         let initial_todos = load_latest_session_todos(ctx.db, &attempt_session.id).await;
+        let known_secrets = KnownSecrets::for_turn(ctx.state, ctx.data_dir, &fut_transport).await;
         let (fo_subagent_control, fo_subagent_control_rx, _fo_turn_control_cleanup) =
             build_live_subagent_control(
                 &ctx.state.subagent_control,
@@ -12062,10 +12062,7 @@ async fn execute_session_failover_attempt(
             attempt_session.id.clone(),
             ctx.thread_id.to_string(),
             ctx.turn_id.to_string(),
-            LiveToolCalls::new(
-                fut_cli.cwd.clone(),
-                KnownSecrets::for_turn(ctx.state, ctx.data_dir, &fut_transport),
-            ),
+            LiveToolCalls::new(fut_cli.cwd.clone(), known_secrets),
             fo_subagent_control,
         );
         let outcome = {

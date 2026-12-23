@@ -1,8 +1,12 @@
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use af_redact::{is_sensitive_key, is_sensitive_key_value, redacted_marker};
 use af_vault::Zeroizing;
+use af_vault::keychain_file::KeychainOnlyFile;
+use af_vault::keystore::MasterKeyStore;
 use serde_json::Value;
 
 use crate::bot_chat_runner::read_vault_secret_keys;
@@ -10,6 +14,7 @@ use crate::providers::TurnTransport;
 use crate::routes_batch3::Batch3State;
 
 const SHORTEST_VALUE_BYTES: usize = 8;
+const KEYCHAIN_WAIT: Duration = Duration::from_secs(5);
 const OTHER_SECRET_FIELDS: [&str; 3] = ["access", "refresh", "webhookurl"];
 const PLAIN_HEADERS: [&str; 4] = [
     "accept",
@@ -32,7 +37,7 @@ impl KnownSecrets {
         known
     }
 
-    pub(super) fn for_turn(
+    pub(super) async fn for_turn(
         state: &Batch3State,
         data_dir: &Path,
         transport: &TurnTransport,
@@ -58,10 +63,36 @@ impl KnownSecrets {
                 }
             }
         }
-        if let Some(host) = &state.report_mcp_host {
-            known.add(&host.install_token);
+        if let Some(token) = &state.server_token {
+            known.add(token);
+        }
+        let keystore = state.direct_api.keystore();
+        for key in direct_api_keys(data_dir, keystore, KEYCHAIN_WAIT).await {
+            known.add(&key);
         }
         known
+    }
+
+    pub(super) fn without_started_value<'a>(&self, text: &'a str) -> &'a str {
+        let (joined, breaks) = without_line_breaks(text);
+        let held = self
+            .0
+            .iter()
+            .filter_map(|secret| {
+                secret
+                    .char_indices()
+                    .rev()
+                    .map(|(end, _)| end)
+                    .find(|end| *end > 0 && joined.ends_with(&secret[..*end]))
+            })
+            .max();
+        match held {
+            Some(held) => {
+                let start = joined.len() - held;
+                &text[..start + breaks.partition_point(|at| *at <= start)]
+            }
+            None => text,
+        }
     }
 
     pub(super) fn hide<'a>(&self, text: &'a str) -> Cow<'a, str> {
@@ -171,6 +202,23 @@ impl KnownSecrets {
     }
 }
 
+async fn direct_api_keys(
+    data_dir: &Path,
+    keystore: Arc<dyn MasterKeyStore>,
+    wait: Duration,
+) -> Vec<Zeroizing<String>> {
+    let file = KeychainOnlyFile::new(data_dir, keystore);
+    let read = tokio::task::spawn_blocking(move || file.values());
+    let failure = match tokio::time::timeout(wait, read).await {
+        Ok(Ok(Ok(keys))) => return keys,
+        Ok(Ok(Err(error))) => error.to_string(),
+        Ok(Err(error)) => error.to_string(),
+        Err(elapsed) => elapsed.to_string(),
+    };
+    eprintln!("Direct API keys are not hidden by value in this turn's tool records: {failure}");
+    Vec::new()
+}
+
 fn without_line_breaks(text: &str) -> (Cow<'_, str>, Vec<usize>) {
     if !text.contains(['\n', '\r']) {
         return (Cow::Borrowed(text), Vec::new());
@@ -190,12 +238,11 @@ fn without_line_breaks(text: &str) -> (Cow<'_, str>, Vec<usize>) {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, mpsc};
 
     use af_vault::VaultMasterKey;
-    use af_vault::keychain_file::KeychainOnlyFile;
-    use af_vault::keystore::{KeyStoreBackendKind, KeyStoreError, MasterKeyStore};
+    use af_vault::keystore::{KeyStoreBackendKind, KeyStoreError};
     use serde_json::json;
 
     use super::*;
@@ -268,8 +315,8 @@ mod tests {
         assert!(shown.ends_with("] 뒤"), "{shown}");
     }
 
-    #[test]
-    fn a_secret_from_every_place_the_server_keeps_one_is_found_by_its_value() {
+    #[tokio::test]
+    async fn a_secret_from_every_place_the_server_keeps_one_is_found_by_its_value() {
         let vault = ServerVault::new_for_runtime(None);
         for (key, stored) in [
             ("mcp.install.FIELD", "plain-violet-lantern".to_string()),
@@ -326,7 +373,7 @@ mod tests {
             ("ANY_SERVICE_TOKEN", "env-violet-lantern"),
             ("ANY_MODE", "visible-mode"),
         ]);
-        let known = KnownSecrets::for_turn(&state, &dir, &transport);
+        let known = KnownSecrets::for_turn(&state, &dir, &transport).await;
         std::fs::remove_dir_all(&dir).expect("remove temp dir");
         for secret in [
             "env-violet-lantern",
@@ -356,36 +403,79 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_registered_direct_api_key_is_found_by_its_value() {
+    #[tokio::test]
+    async fn a_registered_direct_api_key_is_found_by_its_value() {
         let state = Batch3State::default();
         let dir = data_dir();
         register_direct_api_key(&state, &dir, "violetharborlanternbreeze");
-        let known = KnownSecrets::for_turn(&state, &dir, &cli_turn(&[]));
+        let known = KnownSecrets::for_turn(&state, &dir, &cli_turn(&[])).await;
         std::fs::remove_dir_all(&dir).expect("remove temp dir");
         assert_hidden(&known, "violetharborlanternbreeze");
     }
 
-    #[test]
-    fn the_keychain_is_not_asked_without_a_registered_key() {
+    #[tokio::test]
+    async fn the_keychain_is_not_asked_without_a_registered_key() {
         let state = Batch3State::default();
         let keystore = Arc::new(RefusingKeyStore::default());
         state.direct_api.set_keystore(keystore.clone());
         let dir = data_dir();
-        KnownSecrets::for_turn(&state, &dir, &cli_turn(&[]));
+        KnownSecrets::for_turn(&state, &dir, &cli_turn(&[])).await;
         std::fs::remove_dir_all(&dir).expect("remove temp dir");
         assert_eq!(keystore.0.load(Ordering::SeqCst), 0);
     }
 
-    #[test]
-    fn an_unreadable_keychain_leaves_the_other_secrets_hidden() {
+    struct SilentKeyStore(Mutex<mpsc::Receiver<()>>);
+
+    impl MasterKeyStore for SilentKeyStore {
+        fn load_master_key(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<VaultMasterKey>, KeyStoreError> {
+            let _ = self.0.lock().map(|prompt| prompt.recv());
+            Ok(None)
+        }
+
+        fn store_master_key(
+            &self,
+            _: &str,
+            _: &str,
+            _: &VaultMasterKey,
+        ) -> Result<(), KeyStoreError> {
+            Ok(())
+        }
+
+        fn delete_master_key(&self, _: &str, _: &str) -> Result<(), KeyStoreError> {
+            Ok(())
+        }
+
+        fn backend_kind(&self) -> KeyStoreBackendKind {
+            KeyStoreBackendKind::InMemoryFake
+        }
+    }
+
+    #[tokio::test]
+    async fn a_keychain_that_never_answers_does_not_hold_the_turn() {
+        let state = Batch3State::default();
+        let dir = data_dir();
+        register_direct_api_key(&state, &dir, "violetharborlanternbreeze");
+        let (answer, prompt) = mpsc::channel();
+        let keystore = Arc::new(SilentKeyStore(Mutex::new(prompt)));
+        let keys = direct_api_keys(&dir, keystore, Duration::from_millis(50)).await;
+        drop(answer);
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
+        assert!(keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_keychain_leaves_the_other_secrets_hidden() {
         let state = Batch3State::default();
         let dir = data_dir();
         register_direct_api_key(&state, &dir, "violetharborlanternbreeze");
         let keystore = Arc::new(RefusingKeyStore::default());
         state.direct_api.set_keystore(keystore.clone());
         let transport = cli_turn(&[("ANY_SERVICE_TOKEN", "env-violet-lantern")]);
-        let known = KnownSecrets::for_turn(&state, &dir, &transport);
+        let known = KnownSecrets::for_turn(&state, &dir, &transport).await;
         std::fs::remove_dir_all(&dir).expect("remove temp dir");
         assert_eq!(keystore.0.load(Ordering::SeqCst), 1);
         assert_hidden(&known, "env-violet-lantern");
