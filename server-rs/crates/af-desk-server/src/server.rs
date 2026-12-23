@@ -1086,7 +1086,10 @@ impl ServerState {
         } else {
             None
         };
-        let af_cli_probe = Arc::new(AfCliCapabilityProbe::new(data_dir.clone()));
+        let af_cli_probe = Arc::new(
+            AfCliCapabilityProbe::new(data_dir.clone())
+                .with_publish_isolation(publish_credential.is_some()),
+        );
         Ok(Self {
             config,
             auth,

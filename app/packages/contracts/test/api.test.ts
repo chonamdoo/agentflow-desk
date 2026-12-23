@@ -25,6 +25,7 @@ import {
   ListSessionsQuery,
   LoginCommandResponse,
   LoginToolId,
+  ProviderInfo,
   REVIEW_FOCUS_MAX,
   RefreshModelsResponse,
   ReorderProjectsRequest,
@@ -222,31 +223,14 @@ describe("api schemas", () => {
 
   it("round-trips a model refresh response", () => {
     const res = roundTrip(RefreshModelsResponse, {
-      providers: [
-        {
-          id: "claude",
-          displayName: "Claude Code",
-          capabilities: {
-            resume: true,
-            steer: true,
-            interrupt: true,
-            approvals: true,
-            userQuestions: true,
-            subagents: true,
-            rollback: false,
-            fork: false,
-            images: true,
-            planMode: true,
-            reasoningEffort: true,
-            mcp: true,
-            skills: true,
-          },
-          models: [{ id: "fable", resolvedId: "claude-fable-5-2", label: "Fable 5.2" }],
-        },
-      ],
+      id: "claude",
+      models: [{ id: "fable", resolvedId: "claude-fable-5-2", label: "Fable 5.2", efforts: [] }],
+      status: "live",
+      error: null,
+      fetchedAt: "2026-12-23T00:00:00.000Z",
     });
-    expect(res.providers[0]?.models[0]).toMatchObject({ resolvedId: "claude-fable-5-2" });
-    expect(RefreshModelsResponse.safeParse({}).success).toBe(false);
+    expect(res.models[0]).toMatchObject({ resolvedId: "claude-fable-5-2" });
+    expect(RefreshModelsResponse.safeParse({ providers: [] }).success).toBe(false);
   });
 
   it("parses §31 broken copies with closed codes and tolerates unknown or missing codes", () => {
@@ -394,41 +378,37 @@ describe("api schemas", () => {
     expect(LoginCommandResponse.safeParse({ tool: "rm", command: "rm", args: [] }).success).toBe(
       false,
     );
-    const info = roundTrip(RefreshModelsResponse, {
-      providers: [
+    const info = roundTrip(ProviderInfo, {
+      id: "opencode",
+      displayName: "OpenCode",
+      capabilities: {
+        resume: true,
+        steer: true,
+        interrupt: true,
+        approvals: true,
+        userQuestions: true,
+        subagents: true,
+        rollback: false,
+        fork: false,
+        images: true,
+        planMode: false,
+        reasoningEffort: true,
+        mcp: true,
+        skills: false,
+        liveAutonomy: true,
+        readOnly: true,
+      },
+      models: [
         {
-          id: "opencode",
-          displayName: "OpenCode",
-          capabilities: {
-            resume: true,
-            steer: true,
-            interrupt: true,
-            approvals: true,
-            userQuestions: true,
-            subagents: true,
-            rollback: false,
-            fork: false,
-            images: true,
-            planMode: false,
-            reasoningEffort: true,
-            mcp: true,
-            skills: false,
-            liveAutonomy: true,
-            readOnly: true,
-          },
-          models: [
-            {
-              id: "lmstudio/openai/gpt-oss-20b",
-              label: "GPT OSS 20B",
-              description: "LM Studio",
-              efforts: ["low", "medium", "high"],
-              contextWindow: 131072,
-            },
-          ],
+          id: "lmstudio/openai/gpt-oss-20b",
+          label: "GPT OSS 20B",
+          description: "LM Studio",
+          efforts: ["low", "medium", "high"],
+          contextWindow: 131072,
         },
       ],
     });
-    expect(info.providers[0]?.models[0]?.id).toBe("lmstudio/openai/gpt-oss-20b");
+    expect(info.models[0]?.id).toBe("lmstudio/openai/gpt-oss-20b");
   });
 
   it("accepts every start outcome", () => {
