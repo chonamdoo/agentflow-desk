@@ -148,6 +148,7 @@ CI가 도는 시험의 집합은 `bash tools/check-adr-ci.sh --print-ssot`의 `T
 | `G1` UI 숨김·비활성화 증명에 사용하는 GPUI 화면 갤러리(`ADR-0026`) | **Class B (삭제 가능 하네스)** | [`ADR-0026`](0026-gpui-screen-gallery-and-layout-gate.md) §3–§4를 따른다. 갤러리가 Unship되더라도 G1 관문 자체(Class A)는 유지하며, UI 숨김·비활성화 증명은 단위·컴포넌트 시험으로 계속 강제한다 |
 | `G1`·`G3` 축소 전용 허용목록 파일의 항목 목록 | **임시 (이행기)** | 유령 기능 해소 완료 시 0건으로 비운다. 단, "허용목록 추가 금지·미등록 항목 0건" 규칙 자체는 Class A 영구 검사로 유지한다 |
 | CI에서 돌지 않는 시험 축소 전용 목록 파일의 항목 (`tools/ci-unrun-tests-pending.txt`) | **임시 (이행기)** | 목록의 모든 시험이 CI 단계에 붙으면 0줄로 비운다. `unrun-tests-shrink-only` 규칙 자체는 Class A 영구 검사로 유지한다 |
+| 서버 시험 속도 유지 검사 `server-test-speed`(`server_test_speed.rs`, 목록 `tools/server-test-binaries-pending.txt`·`tools/test-cargo-calls-pending.txt`)와 실행기 시간 요약(`tools/server-test-times.sh`) | **Class B (삭제 가능 보완)** | 끄기: `SERVER_TEST_SPEED_ENFORCEMENT`를 `Off`, 시간 요약은 `SERVER_TESTS_TIMES=off`. 차단 전환: 같은 값을 `Block`(대기 서버 묶음 `server-b`·`server-cd`·`server-e`가 병합되고 경고가 0건인 뒤). 삭제: 새 시험 파일이 자동으로 합친 실행 파일에 들어가고 시험의 `cargo` 호출이 0건이면 규칙·목록·요약을 한 diff로 지운다 |
 
 ### 로컬 실행 우선과 향후 CI 배선
 
