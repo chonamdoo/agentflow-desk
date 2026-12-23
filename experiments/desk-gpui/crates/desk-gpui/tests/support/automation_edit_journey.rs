@@ -176,7 +176,7 @@ impl Screen<'_> {
         }
     }
 
-    async fn open(&self, cx: &mut AsyncApp, id: &str) {
+    async fn list(&self, cx: &mut AsyncApp, id: &str) {
         self.pane
             .update(cx, |pane, cx| pane.reload(cx))
             .expect("reload automations");
@@ -184,6 +184,10 @@ impl Screen<'_> {
             pane.automations.len() == 1 && pane.automations[0].id == id
         })
         .await;
+    }
+
+    async fn open(&self, cx: &mut AsyncApp, id: &str) {
+        self.list(cx, id).await;
         self.act(cx, |pane, _, cx| {
             let listed = pane.automations[0].clone();
             pane.open_edit_editor(&listed, cx);
@@ -661,6 +665,7 @@ async fn late_answers_leave_the_open_editor_alone(screen: &Screen<'_>, cx: &mut 
 
 async fn clash_while_loading_is_reported(screen: &Screen<'_>, cx: &mut AsyncApp) {
     let seeded = screen.seed(cron_trigger(), session_action());
+    screen.list(cx, &seeded.id).await;
     let mut action = session_action();
     action["prompt"] = json!("theirs");
     let mut theirs = screen.change_elsewhere(
