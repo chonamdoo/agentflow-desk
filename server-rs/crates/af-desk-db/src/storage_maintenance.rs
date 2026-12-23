@@ -594,6 +594,116 @@ pub fn read_live_memory_restore_snapshot(
     Ok(snapshot)
 }
 
+struct HistoryPurgeRecord {
+    kind: String,
+    owner_id: String,
+    cursor_seq: i64,
+    requested_ms: i64,
+    done: i64,
+    finished_ms: Option<i64>,
+}
+
+fn read_history_purges(conn: &Connection) -> Result<Vec<HistoryPurgeRecord>, DbError> {
+    if !table_exists(conn, "history_purge")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT kind, owner_id, cursor_seq, requested_ms, done, finished_ms FROM history_purge",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(HistoryPurgeRecord {
+                kind: r.get(0)?,
+                owner_id: r.get(1)?,
+                cursor_seq: r.get(2)?,
+                requested_ms: r.get(3)?,
+                done: r.get(4)?,
+                finished_ms: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn read_live_history_purges(live_db_path: &Path) -> Result<Vec<HistoryPurgeRecord>, DbError> {
+    let conn = Connection::open_with_flags(live_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    read_history_purges(&conn)
+}
+
+fn reapply_staged_history_purges(
+    staged_db_path: &Path,
+    live_purges: &[HistoryPurgeRecord],
+) -> Result<(), DbError> {
+    let conn = Connection::open(staged_db_path)?;
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = DELETE;",
+    )?;
+    with_write_tx(&conn, |tx| {
+        for rec in live_purges {
+            tx.execute(
+                "INSERT INTO history_purge (kind, owner_id, cursor_seq, requested_ms, done, finished_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(kind, owner_id) DO NOTHING",
+                params![
+                    rec.kind,
+                    rec.owner_id,
+                    rec.cursor_seq,
+                    rec.requested_ms,
+                    rec.done,
+                    rec.finished_ms
+                ],
+            )?;
+        }
+        for rec in read_history_purges(tx)? {
+            hide_purged_history_on_conn(tx, &rec.kind, &rec.owner_id, rec.requested_ms)?;
+            tx.execute(
+                "UPDATE history_purge SET cursor_seq = -1, done = 0, finished_ms = NULL
+                 WHERE kind = ?1 AND owner_id = ?2
+                   AND EXISTS (
+                       SELECT 1 FROM p4_room_messages WHERE ?1 = 'room' AND room_id = ?2
+                       UNION ALL
+                       SELECT 1 FROM bot_chat_messages
+                       WHERE ?1 = 'bot_conversation' AND conversation_id = ?2
+                   )",
+                params![rec.kind, rec.owner_id],
+            )?;
+            tombstone_conversation_refs_on_conn(tx, &rec.kind, &rec.owner_id)?;
+        }
+        Ok(())
+    })
+}
+
+fn hide_purged_history_on_conn(
+    conn: &Connection,
+    kind: &str,
+    owner_id: &str,
+    now: i64,
+) -> Result<(), DbError> {
+    if kind == "room" {
+        conn.execute(
+            "UPDATE p4_rooms
+             SET state = 'ARCHIVED', turn_owner = NULL, archived_at = COALESCE(archived_at, ?1), updated_at = ?1
+             WHERE room_id = ?2",
+            params![now, owner_id],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE bot_conversations
+             SET archived_at = COALESCE(archived_at, ?1), updated_at = ?1
+             WHERE conversation_id = ?2",
+            params![now, owner_id],
+        )?;
+    }
+    conn.execute(
+        "DELETE FROM blob_pin WHERE kind = 'chat_message' AND owner_id = ?1",
+        [owner_id],
+    )?;
+    Ok(())
+}
+
 pub fn reconcile_staged_memory_tombstones(
     staged_db_path: &Path,
     live_snapshot: &MemoryRestoreSnapshot,
@@ -1138,6 +1248,7 @@ fn prepare_staged_backup_file<T>(
     migrations_dir: Option<&Path>,
     staged_path: &Path,
     live_memory_snapshot: &MemoryRestoreSnapshot,
+    live_purges: &[HistoryPurgeRecord],
     sanitize_staged: impl FnOnce(&Path, &Path) -> Result<T, DbError>,
 ) -> Result<(T, MemoryTombstoneSanitizationReport), DbError> {
     cleanup_sqlite_staging_files(staged_path);
@@ -1194,6 +1305,7 @@ fn prepare_staged_backup_file<T>(
         }
         let outcome = sanitize_staged(db_path, staged_path)?;
         let memory_report = reconcile_staged_memory_tombstones(staged_path, live_memory_snapshot)?;
+        reapply_staged_history_purges(staged_path, live_purges)?;
         verify_sqlite_snapshot_readonly(staged_path, false)?;
         fsync_file(staged_path)?;
         Ok((outcome, memory_report))
@@ -1257,6 +1369,12 @@ pub fn restore_offline_verified_backup_staged<T>(
         MemoryRestoreSnapshot::default()
     };
 
+    let live_purges = if db_path.is_file() {
+        read_live_history_purges(db_path)?
+    } else {
+        Vec::new()
+    };
+
     let file_name = db_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -1273,6 +1391,7 @@ pub fn restore_offline_verified_backup_staged<T>(
         migrations_dir,
         &staged_path,
         &live_memory_snapshot,
+        &live_purges,
         sanitize_staged,
     )?;
 
@@ -1760,25 +1879,7 @@ impl DeskDb {
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                if kind == "room" {
-                    tx.execute(
-                        "UPDATE p4_rooms
-                         SET state = 'ARCHIVED', turn_owner = NULL, archived_at = COALESCE(archived_at, ?1), updated_at = ?1
-                         WHERE room_id = ?2",
-                        params![now, owner_id],
-                    )?;
-                } else {
-                    tx.execute(
-                        "UPDATE bot_conversations
-                         SET archived_at = COALESCE(archived_at, ?1), updated_at = ?1
-                         WHERE conversation_id = ?2",
-                        params![now, owner_id],
-                    )?;
-                }
-                tx.execute(
-                    "DELETE FROM blob_pin WHERE kind = 'chat_message' AND owner_id = ?1",
-                    [owner_id],
-                )?;
+                hide_purged_history_on_conn(tx, kind, owner_id, now)?;
                 tx.execute(
                     "INSERT INTO history_purge (kind, owner_id, cursor_seq, requested_ms, done, finished_ms)
                      VALUES (?1, ?2, -1, ?3, 0, NULL)
