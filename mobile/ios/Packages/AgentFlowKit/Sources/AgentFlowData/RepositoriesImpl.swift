@@ -1561,6 +1561,15 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             guard decision != .approve || biometricAttested else { throw DomainError.biometricRequired }
             return try await submitToolDecision(approval, decision: decision, reason: Self.cleanedReason(denialReason))
         case .decisionInbox:
+            if let target = approval.runAction {
+                guard decision == .approve else {
+                    throw DomainError.serverRefused(code: "af_reject_unsupported", message: UserFacingCopy.runApprovalHasNoReject)
+                }
+                return try await approveRun(target, approvalId: approval.id)
+            }
+            guard !approval.needsRunScreen else {
+                throw DomainError.serverRefused(code: "af_action_missing", message: UserFacingCopy.runApprovalNeedsRunScreen)
+            }
             let encodedId = try encodedSegment(approval.id, field: "approvalId")
             let mappedDecision: String
             switch decision {

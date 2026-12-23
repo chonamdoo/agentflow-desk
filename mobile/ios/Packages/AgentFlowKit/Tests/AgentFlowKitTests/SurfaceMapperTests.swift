@@ -69,8 +69,8 @@ final class SurfaceMapperTests: XCTestCase {
         XCTAssertEqual(snapshot.pullRequests, [RunPullRequest(run: "run_a", sha: "9f2a18c4d1", url: "https://x/pr/142", merged: false)])
 
         // Only server-listed approve-style actions become `af act` buttons; argv is never built here.
-        let actions = SurfaceMapper.actions(from: state.projects?.first?.runs?.first)
-        XCTAssertEqual(actions.map(\.label), ["병합 승인"])
+        let actions = RunActionMapper.map(state.projects?.first?.runs?.first?.actions ?? [])
+        XCTAssertEqual(actions.map(\.label), ["병합 승인", "decide"])
         XCTAssertEqual(actions.first?.index, 0)
         XCTAssertEqual(actions.first?.op, "approve")
     }

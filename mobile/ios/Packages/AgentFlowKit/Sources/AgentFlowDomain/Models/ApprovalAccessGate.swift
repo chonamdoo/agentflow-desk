@@ -8,6 +8,7 @@ public struct ApprovalDraftKey: Sendable, Hashable {
     public let host: String
     public let requestId: String
     public let payloadSha256: String
+    public let actionKey: String?
 
     public init(approval: ApprovalRequest) {
         host = approval.sessionTool.map {
@@ -15,6 +16,7 @@ public struct ApprovalDraftKey: Sendable, Hashable {
         } ?? ""
         requestId = approval.id
         payloadSha256 = approval.payloadSha256
+        actionKey = approval.runAction?.action.actionKey
     }
 }
 
