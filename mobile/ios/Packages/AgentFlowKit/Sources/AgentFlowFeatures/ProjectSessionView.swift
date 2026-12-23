@@ -69,6 +69,14 @@ public struct ProjectSessionView: View {
     @State private var showRecallSearch = false
     @State private var isVerifyingQuotes = false
 
+    private var openedSession: ProjectSessionSummary? {
+        (store.state.sessionId == sessionId ? store.state.session : nil) ?? cachedSession
+    }
+
+    private var isArchived: Bool {
+        openedSession?.isArchived == true
+    }
+
     private var canCompose: Bool {
         sessionScope != .readonly
             && !estopActive
@@ -117,7 +125,7 @@ public struct ProjectSessionView: View {
                             estopActive: estopActive,
                             hostMode: hostMode,
                             isConnected: hostId != nil
-                        ),
+                        ) && !isArchived,
                         refreshTrigger: workItemsRefreshToken,
                         repository: workItemsRepository
                     )
@@ -172,7 +180,9 @@ public struct ProjectSessionView: View {
                 } else if state.messages.isEmpty && state.errorMessage == nil {
                     EmptyStateCard(
                         title: "아직 대화 내용이 없습니다",
-                        detail: "아래 입력창에서 메시지를 보내 대화를 이어갈 수 있습니다."
+                        detail: isArchived
+                            ? "주고받은 말 없이 보관한 대화예요."
+                            : "아래 입력창에서 메시지를 보내 대화를 이어갈 수 있습니다."
                     )
                 }
 
@@ -465,12 +475,14 @@ public struct ProjectSessionView: View {
         let trimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         let canSend = canCompose && !state.isSending && (!trimmed.isEmpty || !state.attachments.isEmpty)
 
-        if !canCompose {
+        if !canCompose || isArchived {
             let notice = estopActive
                 ? "전체 정지 중에는 메시지를 보낼 수 없습니다."
                 : (hostMode == .quarantine || hostMode == .adopting
                     ? "호스트 점검 중에는 메시지를 보낼 수 없습니다."
-                    : "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다.")
+                    : (canCompose
+                        ? "보관한 대화라 읽기만 할 수 있어요. 이어서 쓰려면 보관을 해제하세요."
+                        : "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다."))
             VStack(spacing: 0) {
                 Rectangle().fill(palette.line2).frame(height: 0.5)
                 Text(notice)
@@ -479,6 +491,7 @@ public struct ProjectSessionView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, AgentFlowSpace.u4)
                     .padding(.vertical, AgentFlowSpace.u3)
+                    .accessibilityIdentifier("project-composer-notice")
             }
             .background(palette.s2, ignoresSafeAreaEdges: .bottom)
         } else {

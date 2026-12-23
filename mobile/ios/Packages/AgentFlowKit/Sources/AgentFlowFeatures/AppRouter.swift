@@ -71,6 +71,7 @@ public final class AppRouter {
         didSet { if selectedTab == .confirmations && oldValue != confirmationsPath { presentationID = UUID() } }
     }
     var projectDetailId: String?
+    var openedFromArchive: [String: ProjectSessionSummary] = [:]
     public var projectsPath: [AppRoute] = [] {
         didSet { if selectedTab == .projects && oldValue != projectsPath { presentationID = UUID() } }
     }
