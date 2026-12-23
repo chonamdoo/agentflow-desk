@@ -214,6 +214,10 @@ class WorkspaceRepository @Inject constructor(
         }
     }
 
+    override suspend fun archiveSession(host: HostProfile, session: String) = request(host, write = true) { binding ->
+        api.archiveSession(binding, session).value().toSessionArchive()
+    }
+
     override suspend fun edit(host: HostProfile, change: WorkspaceEdit) = request(host, write = true) { binding ->
         when (change) {
             is WorkspaceEdit.Add -> api.create(binding, buildJsonObject {
