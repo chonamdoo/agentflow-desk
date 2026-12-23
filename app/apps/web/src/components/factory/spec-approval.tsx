@@ -3,6 +3,7 @@ import {
   type FactorySpecDecisionRequest,
   SPEC_FEEDBACK_MAX,
   type SpecApproval,
+  specChangesUnsent,
 } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, MessageSquareWarning, PencilLine } from "lucide-react";
@@ -43,16 +44,19 @@ export function SpecDecision({
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
+  const { t } = useI18n();
   const [asking, setAsking] = useState(false);
   const [feedback, setFeedback] = useState("");
   const decide = useMutation({
     mutationFn: (req: FactorySpecDecisionRequest) =>
       client.factory.decideSpec(projectId, itemId, { ...req, version }),
-    onSuccess: (_item, req) => {
+    onSuccess: (item, req) => {
       toast.success(
         req.decision === "approve"
           ? "Spec approved: the agent builds it next"
-          : "Changes requested: the agent revises the spec",
+          : specChangesUnsent(item)
+            ? t("factory.spec.changesSaved")
+            : "Changes requested: the agent revises the spec",
       );
       setAsking(false);
       setFeedback("");
@@ -64,7 +68,6 @@ export function SpecDecision({
       void queryClient.invalidateQueries({ queryKey: factoryKeys.all });
     },
   });
-  const { t } = useI18n();
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const locked = decide.isPending || viewOnly;
   const size = compact ? "sm" : "default";
@@ -97,7 +100,7 @@ export function SpecDecision({
             value={feedback}
             onChange={(e) => setFeedback(e.target.value)}
             maxLength={SPEC_FEEDBACK_MAX}
-            placeholder="What should change? The agent revises its analysis and asks you again."
+            placeholder={t("factory.spec.changesPlaceholder")}
             aria-label="What to change in the spec"
             className="min-h-20 text-[13px]"
             autoFocus
@@ -127,15 +130,19 @@ const NOT_BUILT: Record<string, string> = {
  * once it stopped, what the revision decided (or that it stopped before one was submitted).
  */
 function ChangesRequested({ item, spec }: { item: FactoryItem; spec: SpecApproval }) {
+  const { t } = useI18n();
   const asked = `Changes requested${spec.decidedAt ? ` ${ago(spec.decidedAt)}` : ""}`;
   const inv = item.investigation;
   const notBuilt = inv?.kind === "analysis" && inv.outcome !== "implement";
-  const text =
-    item.stage === "building"
+  const text = specChangesUnsent(item)
+    ? t("factory.spec.changesSaved")
+    : item.stage === "building"
       ? `${asked}: the agent revises its analysis, then asks you again.`
-      : notBuilt
-        ? `${asked}. The revised analysis decided not to build it: ${NOT_BUILT[inv.outcome] ?? inv.outcome}.`
-        : `${asked}. The item stopped before the agent submitted a revised spec.`;
+      : item.stage === "backlog"
+        ? t("factory.spec.asksAgain")
+        : notBuilt
+          ? `${asked}. The revised analysis decided not to build it: ${NOT_BUILT[inv.outcome] ?? inv.outcome}.`
+          : `${asked}. The item stopped before the agent submitted a revised spec.`;
   return (
     <p className="flex items-start gap-2">
       <MessageSquareWarning className="mt-0.5 size-3.5 shrink-0 text-status-waiting" />
@@ -175,7 +182,7 @@ function specWaits(item: FactoryItem): boolean {
 export function InboxSpecDecision({ projectId, itemId }: { projectId: string; itemId: string }) {
   const { t } = useI18n();
   const { data, error } = useFactoryItem(projectId, itemId);
-  if (error)
+  if (!data && error)
     return (
       <p role="alert" className="text-[length:var(--t-ui)] text-destructive">
         {t("factory.spec.loadFailed")} {error.message}
@@ -212,8 +219,7 @@ export function SpecApprovalCard({ item, projectId }: { item: FactoryItem; proje
             <span className="text-muted-foreground">
               {" "}
               (submitted {ago(spec.requestedAt)}). Read the analysis and the acceptance criteria
-              above. Approve it and the agent builds it; ask for changes and it revises the spec
-              first.
+              above. Approve it and the agent builds it; ask for changes and it isn't built yet.
             </span>
           </p>
           {spec.feedback && (

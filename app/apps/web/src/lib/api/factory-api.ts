@@ -4,6 +4,7 @@ import {
   FactoryDigest,
   type FactoryDismissRequest,
   type FactoryFileFollowUpRequest,
+  FactoryFollowUp,
   type FactoryItem,
   FactoryItemResponse,
   FactoryItemStage,
@@ -271,6 +272,10 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
     rawIssue.number > 0
       ? rawIssue.number
       : null;
+  const repo =
+    rawIssue && typeof rawIssue.repo === "string" && /^[\w.-]+\/[\w.-]+$/.test(rawIssue.repo)
+      ? rawIssue.repo
+      : "local";
   const issue =
     issueNumber !== null && rawIssue
       ? {
@@ -278,7 +283,7 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
           url:
             typeof rawIssue.url === "string" && /^https?:\/\//.test(rawIssue.url)
               ? rawIssue.url
-              : `https://github.com/local/issues/${issueNumber}`,
+              : `https://github.com/${repo}/issues/${issueNumber}`,
         }
       : null;
   const title =
@@ -303,6 +308,7 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
     stage,
     step: rawStage === "ready" ? "merge" : undefined,
     trust,
+    author: rawIssue && typeof rawIssue.author === "string" ? rawIssue.author : null,
     source: workKey.startsWith("issue:") || workKey.startsWith("issue-") ? "issue" : "discovery",
     reason: typeof stateObj.reason === "string" ? stateObj.reason : null,
     note: typeof stateObj.note === "string" ? stateObj.note : null,
@@ -322,6 +328,7 @@ function adaptFactoryItemResponse(raw: unknown): FactoryItemResponse {
   const pr = GitHubPrRef.safeParse(isRecord(openPr) ? { ...openPr, state: "open" } : null);
   const type = WorkType.safeParse(state.work_type);
   const spotCheck = SpotCheck.safeParse(state.spotCheck);
+  const followUps = z.array(FactoryFollowUp).safeParse(state.followUps);
   return FactoryItemResponse.parse({
     item: {
       ...work,
@@ -332,6 +339,7 @@ function adaptFactoryItemResponse(raw: unknown): FactoryItemResponse {
       type: type.success ? type.data : null,
       specApproval: adaptSpecApproval(state.specApproval, raw.updatedAt),
       spotCheck: spotCheck.success ? spotCheck.data : null,
+      followUps: followUps.success ? followUps.data : [],
       pr: pr.success ? pr.data : null,
       builderSessionId: null,
       builderProvider: null,

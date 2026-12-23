@@ -1,5 +1,5 @@
 import { FactoryItem } from "@codeden/contracts";
-import { screen } from "@testing-library/react";
+import { act, fireEvent, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { InboxSpecDecision, SpecApprovalCard } from "@/components/factory/spec-approval";
 import { createMockClient } from "@/lib/api/mock";
@@ -74,6 +74,21 @@ describe("the spec card after a request for changes (#365)", () => {
     expect(card()).toMatch(/the agent revises its analysis/);
   });
 
+  it("says the request was only saved until the agent gets it", () => {
+    const spec = item({}).specApproval;
+    const specApproval = spec && { ...spec, sentAt: null };
+    const { unmount } = renderWithClient(
+      <SpecApprovalCard item={item({ specApproval })} projectId="p-app" />,
+    );
+    expect(card()).toContain("It isn't sent to the agent automatically yet.");
+    expect(card()).not.toMatch(/revises its analysis/);
+    unmount();
+    renderWithClient(
+      <SpecApprovalCard item={item({ specApproval, stage: "backlog" })} projectId="p-app" />,
+    );
+    expect(card()).toContain("It asks for your approval again when its turn comes.");
+  });
+
   it("shows the final decision once the revised analysis decided not to build it", () => {
     const stopped = item({
       stage: "rejected",
@@ -105,7 +120,7 @@ describe("the decision on an inbox spec", () => {
       item: await read(),
       cost: null,
     }));
-    renderWithClient(<InboxSpecDecision projectId="p-app" itemId="item-1" />, client);
+    return renderWithClient(<InboxSpecDecision projectId="p-app" itemId="item-1" />, client);
   };
   const pending = item({
     specApproval: {
@@ -140,6 +155,23 @@ describe("the decision on an inbox spec", () => {
     show(async () => item({}));
     expect((await screen.findByTestId("spec-outcome")).textContent).toContain("Also offer JSON");
     expect(screen.queryByRole("button", { name: "Approve spec" })).toBeNull();
+  });
+
+  it("keeps what you were writing when a later read fails", async () => {
+    let down = false;
+    const { queryClient } = show(async () => {
+      if (down) throw new Error("offline");
+      return pending;
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Request changes" }));
+    const words = screen.getByLabelText<HTMLTextAreaElement>("What to change in the spec");
+    fireEvent.change(words, { target: { value: "Also offer JSON" } });
+    down = true;
+    await act(() => queryClient.refetchQueries());
+    expect(queryClient.getQueryCache().getAll()[0]?.state.error?.message).toBe("offline");
+    expect(screen.getByLabelText<HTMLTextAreaElement>("What to change in the spec").value).toBe(
+      "Also offer JSON",
+    );
   });
 
   it("says why when the spec can't be read", async () => {

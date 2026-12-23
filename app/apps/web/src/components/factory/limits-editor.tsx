@@ -173,8 +173,8 @@ export function LimitsEditor({
           <span>
             Approve specs before building
             <span className="block text-3xs text-muted-foreground">
-              New work waits until you approve it or ask for changes, so a misunderstood request
-              doesn't turn into a build. Off: the agent starts at once.
+              New work waits until you approve it, so a misunderstood request doesn't turn into a
+              build. Off: the agent starts at once.
             </span>
           </span>
         </div>

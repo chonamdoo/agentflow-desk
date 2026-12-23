@@ -155,12 +155,26 @@ describe("a work item as the server sends it", () => {
       title: "feat: import the tasks",
       stage: "building",
       type: "feature",
+      issue: { number: 12, url: "https://github.com/acme/app/issues/12" },
+      author: "owner",
       specApproval: { state: "approved", by: "user", rounds: 0 },
     };
     await expect(api.item("p1", "item-1")).resolves.toMatchObject({ item: expected });
     await expect(api.decideSpec("p1", "item-1", { decision: "approve" })).resolves.toMatchObject(
       expected,
     );
+  });
+
+  it("keeps the follow-ups the server sends", async () => {
+    const issue = { number: 42, url: "https://github.com/acme/app/issues/42" };
+    const followUps = [{ title: "Add a test", severity: "low", issue }];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(Response.json({ ...sent, item: { ...sent.item, followUps } })),
+    );
+    await expect(api.fileFollowUp("p1", "item-1", 0)).resolves.toMatchObject({
+      followUps: [{ title: "Add a test", issue }],
+    });
   });
 
   it("rejects an answer without an item", async () => {

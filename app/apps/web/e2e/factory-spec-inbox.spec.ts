@@ -65,8 +65,21 @@ test("a spec approved or sent back from the inbox is saved and the card changes"
     await card(11).getByRole("button", { name: "Request changes" }).click();
     await card(11).getByLabel("What to change in the spec").fill("Also offer JSON");
     await card(11).getByRole("button", { name: "Send to the agent" }).click();
-    await expect(page.getByText("Changes requested: the agent revises the spec")).toBeVisible();
+    const saved = "It isn't sent to the agent automatically yet.";
+    await expect(page.getByText(saved).first()).toBeVisible();
     expect(await spec(11)).toMatchObject({ feedback: "Also offer JSON", rounds: 1 });
+
+    const item11 = itemId(11);
+    await send("POST", "/factory/tick", {});
+    expect(await spec(11)).toMatchObject({ state: "changes_requested" });
+    await page.goto(`${server.url}/projects/${project.id}/factory/${item11}`);
+    await expect(page.getByTestId("spec-approval")).toContainText(saved);
+    await page.getByTestId("factory-retry").click();
+    await expect(page.getByTestId("factory-retry")).toHaveCount(0);
+    await send("POST", "/factory/tick", {});
+    expect(await spec(11)).toMatchObject({ state: "pending", feedback: "Also offer JSON" });
+    await page.goto(`${server.url}/inbox`);
+    await expect(card(11).getByRole("button", { name: "Approve spec" })).toBeEnabled();
 
     await page.goto(`${server.url}/projects/${project.id}/factory/${itemId(12)}`);
     await expect(page.getByTestId("spec-approval")).toContainText("Approved by you");
