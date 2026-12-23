@@ -600,6 +600,19 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "agents.tab.skills": "스킬",
   "agents.tab.subagents": "서브에이전트",
   "agents.tab.mcp": "MCP 서버",
+  "af.attach.noScope":
+    "실행 범위가 없어 워커를 붙일 수 없습니다. 실행 범위를 초기화한 뒤 새로 시작해 주세요.",
+  "af.attach.unsupported": "자동 연결을 지원하지 않는 프로바이더입니다.",
+  "af.attach.needsPerson": "비대화형 권한 방식이 없어 대화형 세션이 필요합니다.",
+  "af.attach.needsPersonNext":
+    "다음에 할 일: 컴퓨터에서 이 작업을 직접 이어 하거나, 작업을 맡긴 프로젝트나 봇의 권한을 확인해 주세요. 바꾼 권한은 새로 시작한 작업부터 적용됩니다.",
+  "af.attach.providerNotLocked": "프로바이더 잠금 목록에 없어 워커를 붙일 수 없습니다.",
+  "af.attach.backedOff": "빠른 종료가 반복되어 잠시 쉬는 중입니다",
+  "af.attach.exits": "{count}회",
+  "af.attach.retryAt": "재시도 예정: {time}",
+  "af.attach.stalled": "진전 없는 턴이 이어져 연결이 멈췄습니다",
+  "af.attach.turns": "{count}턴",
+  "af.attach.other": "붙이지 못함",
   "agents.mcp.savedOnly":
     "여기에 저장한 외부 MCP 서버는 참고용이에요. AgentFlow의 대화와 봇에는 자동으로 연결되지 않아요. 마켓플레이스에서 설치한 서버는 따로 관리해요.",
   "agents.mcp.empty": "추가한 서버가 여기에 보여요.",

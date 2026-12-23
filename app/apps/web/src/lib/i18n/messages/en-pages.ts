@@ -606,6 +606,21 @@ export const enPages = {
   "agents.tab.skills": "Skills",
   "agents.tab.subagents": "Subagents",
   "agents.tab.mcp": "MCP servers",
+  "af.attach.noScope":
+    "This task has no run scope, so no worker can join it. Reset the run scope, then start it again.",
+  "af.attach.unsupported": "This provider can't be connected automatically.",
+  "af.attach.needsPerson":
+    "This task has no permission to run on its own, so it needs an interactive session.",
+  "af.attach.needsPersonNext":
+    "Next: continue this task yourself on the computer, or check the permission of the project or bot that started it. A changed permission applies to tasks you start after that.",
+  "af.attach.providerNotLocked":
+    "This provider isn't in the provider lock list, so no worker can join.",
+  "af.attach.backedOff": "Resting after repeated quick exits",
+  "af.attach.exits": "exits: {count}",
+  "af.attach.retryAt": "retry: {time}",
+  "af.attach.stalled": "The connection stopped after turns without progress",
+  "af.attach.turns": "turns: {count}",
+  "af.attach.other": "Couldn't connect",
   "agents.mcp.savedOnly":
     "External MCP servers saved here are for reference. AgentFlow doesn't connect them to chats or bots automatically. Servers installed from the Marketplace are managed separately.",
   "agents.mcp.empty": "Servers you add show up here.",
