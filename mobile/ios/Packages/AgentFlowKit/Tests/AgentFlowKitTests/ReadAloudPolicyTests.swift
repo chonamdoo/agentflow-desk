@@ -89,14 +89,9 @@ final class ReadAloudPolicyTests: XCTestCase {
         XCTAssertEqual(ReadAloudText.spoken("앞이에요.\n~~~\nrm -rf x\n~~~\n뒤예요."), "앞이에요. 뒤예요.")
     }
 
-    func testALongAnswerKeepsTheFirstTwoSentences() {
-        let long = "첫 문장이에요. 둘째 문장이에요. " + String(repeating: "뒤에 이어지는 설명이에요. ", count: 30)
-        XCTAssertEqual(ReadAloudText.spoken(long), "첫 문장이에요. 둘째 문장이에요.")
-    }
-
-    func testALongSentenceIsCutAtASpace() {
-        let spoken = ReadAloudText.spoken(String(repeating: "가나다라 ", count: 60))
-        XCTAssertEqual(spoken.count, 219)
-        XCTAssertTrue(spoken.hasSuffix("가나다라"))
+    func testALongAnswerIsReadToTheEnd() {
+        let long = String(repeating: "이어지는 설명이에요. ", count: 600) + "마지막 문장이에요."
+        XCTAssertGreaterThan(long.count, 5_000)
+        XCTAssertEqual(ReadAloudText.spoken(long), long)
     }
 }
