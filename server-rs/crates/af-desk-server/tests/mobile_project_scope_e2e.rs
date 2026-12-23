@@ -1502,6 +1502,15 @@ async fn project_scoped_mobile_ws_drops_foreign_events_and_frames_across_aliases
         "projectId": "pub-alpha",
         "batchId": "batch-alpha-ok"
     }));
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, created_at, updated_at) \
+             VALUES ('inbox-free', 'info', 'open', 'normal', 'needs_you', 'FREE_DB_INBOX', ?1, ?1)",
+            [SEED_NOW],
+        )?;
+        Ok(())
+    })
+    .expect("seed projectless inbox item");
     state.batch4_state.publish_frame(json!({
         "type": "inbox",
         "items": [
@@ -1569,6 +1578,10 @@ async fn project_scoped_mobile_ws_drops_foreign_events_and_frames_across_aliases
         assert!(
             live.contains("ALPHA_AF_INBOX"),
             "{name} missing alpha inbox frame: {live}"
+        );
+        assert!(
+            live.contains("FREE_DB_INBOX"),
+            "{name} missing projectless inbox item: {live}"
         );
         assert!(
             !live.contains("qa-ev-bravo-secret"),
@@ -3831,6 +3844,7 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
         .id
     };
     let shared = automation("Shared", json!({}));
+    let shared_foreign = automation("Shared names bravo", json!({"botId": "bot-bravosecret"}));
     let bound = automation("Bound alpha", json!({"projectId": "proj-alpha"}));
     db.with_conn(|conn| {
         for (run, owner, project) in [
@@ -3845,11 +3859,30 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
                 [run, owner.as_str(), project, SEED_NOW],
             )?;
         }
+        for (runner, project, session) in [
+            ("runner-loose-project", Some("proj-bravosecret"), None),
+            ("runner-loose-session", None, Some(fx.bravo_session.as_str())),
+            ("runner-free", None, None),
+        ] {
+            conn.execute(
+                "INSERT INTO runners (id, backend, is_home, runner_id, project_id, session_id, state, created_at) \
+                 VALUES (?1, 'local', 0, ?1, ?2, ?3, 'connected', ?4)",
+                af_desk_db::rusqlite::params![runner, project, session, SEED_NOW],
+            )?;
+        }
         Ok(())
     })
     .expect("seed runs");
     let mut problems = Vec::new();
+    let (_, _, all) = fx.get(TEST_TOKEN, "/api/automations").await;
+    assert!(all.contains(&shared_foreign), "{all}");
     for (token, scope, projects) in restricted_phones() {
+        let (_, _, automations) = fx.get(token, "/api/automations").await;
+        if !automations.contains(&shared) || automations.contains(&shared_foreign) {
+            problems.push(format!(
+                "{scope} {projects:?} automations: {automations:.300}"
+            ));
+        }
         let (_, _, list) = fx.get(token, "/api/automations/runs").await;
         for (run, visible) in [
             ("autorun-only-alpha", true),
@@ -4076,6 +4109,43 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
             false,
         ),
         ("bot.chat.message", None, json!({"botId": "bot-free"}), true),
+        (
+            "bot.chat.message",
+            None,
+            json!({"botId": "bot-alpha", "projectId": "proj-bravosecret"}),
+            false,
+        ),
+        (
+            "session.updated",
+            Some(free),
+            json!({"sessionId": free, "linkedProjectId": "proj-bravosecret"}),
+            false,
+        ),
+        (
+            "automation.guard.denied",
+            None,
+            json!({"automationId": shared, "skippedRunId": "autorun-only-bravo"}),
+            false,
+        ),
+        (
+            "automation.guard.decision",
+            None,
+            json!({"automationId": shared_foreign}),
+            false,
+        ),
+        (
+            "runner.connected",
+            None,
+            json!({"id": "runner-loose-project"}),
+            false,
+        ),
+        (
+            "runner.connected",
+            None,
+            json!({"id": "runner-loose-session"}),
+            false,
+        ),
+        ("runner.connected", None, json!({"id": "runner-free"}), true),
     ]);
     for (tag, visible) in [("alpha", true), ("bravosecret", false)] {
         events.extend([
@@ -4396,18 +4466,20 @@ fn seed_projectless_items(fx: &ScopeFixture) {
         )?;
         conn.execute(
             "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
-             VALUES ('conv-free', 'bot-free', 'free', 1, 1)",
+             VALUES ('conv-free', 'bot-free', 'free', 1, 1), ('conv-alpha', 'bot-alpha', 'alpha', 1, 1)",
             [],
         )?;
-        for (seq, tag, project) in [
-            (1, "free", None),
-            (2, "alpha", Some("proj-alpha")),
-            (3, "bravosecret", Some("proj-bravosecret")),
+        for (seq, bot, id, project) in [
+            (1, "free", "msg-free", None),
+            (2, "free", "msg-alpha", Some("proj-alpha")),
+            (3, "free", "msg-bravosecret", Some("proj-bravosecret")),
+            (1, "alpha", "msg-own-alpha", None),
+            (2, "alpha", "msg-own-bravosecret", Some("proj-bravosecret")),
         ] {
             conn.execute(
                 "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, linked_project_id, created_at) \
-                 VALUES (?1, 'conv-free', 'bot-free', ?2, 'assistant', ?1, ?3, ?2)",
-                af_desk_db::rusqlite::params![format!("msg-{tag}"), seq, project],
+                 VALUES (?1, 'conv-' || ?4, 'bot-' || ?4, ?2, 'assistant', ?1, ?3, ?2)",
+                af_desk_db::rusqlite::params![id, seq, project, bot],
             )?;
         }
         Ok(())
@@ -4415,17 +4487,64 @@ fn seed_projectless_items(fx: &ScopeFixture) {
     .expect("seed projectless items");
 }
 
+fn seed_projectless_work(fx: &ScopeFixture, session: &str) {
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let sha = sha256_lower_hex(b"free");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET af_run = 'run-free', status = 'interrupted' WHERE id = ?1",
+            [session],
+        )?;
+        conn.execute(
+            "INSERT INTO usage_ledger (session_id, turn_id, thread_id, provider, model, role, source, input_tokens, ts, updated_at) \
+             VALUES (?1, 'turn-1', 'thread-1', 'claude', 'model-free', 'coding', 'chat', 7, ?2, ?2)",
+            [session, SEED_NOW],
+        )?;
+        conn.execute(
+            "INSERT INTO notices (id, type, target, notice, created_at) VALUES ('notice-free', 'info', 'pm', '{}', ?1)",
+            [SEED_NOW],
+        )?;
+        conn.execute(
+            "INSERT INTO workflow_runs (workflow_run_id, workflow_id, definition_sha256, bot_id, status, step_count, state_json, state_sha256, created_at, updated_at) \
+             VALUES ('workflow-free', 'workflow-free', ?1, 'bot-free', 'PENDING', 1, '{}', ?1, 1, 1)",
+            [sha.as_str()],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_watch_cursors (watch_id, bot_id, routine_id, baseline_recorded, watermark_json, updated_at) \
+             VALUES ('watch-free', 'bot-free', 'watch-free', 0, '{}', 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed projectless work");
+    db.create_bot_approval("bot-free", "run-free", "action-free", "send", None)
+        .expect("seed projectless approval");
+}
+
 #[tokio::test]
 async fn scoped_phone_uses_projectless_resources_and_loses_only_their_foreign_items() {
     let fx = start_scope_fixture("unbound").await;
     let free = seed_unbound_rows(&fx).await;
     seed_projectless_items(&fx);
+    seed_projectless_work(&fx, &free);
     let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let usage = "/api/usage/breakdown?from=2026-12-01&to=2026-12-31&groupBy=model";
     let reads = [
+        ("/api/bots/board".to_string(), "\"action-free\""),
+        ("/api/bots/workflows".to_string(), "\"workflow-free\""),
+        ("/api/bots/watches".to_string(), "\"watch-free\""),
+        ("/api/orchestration/notices".to_string(), "\"notice-free\""),
+        ("/api/harness-progress".to_string(), "\"run-free\""),
+        ("/api/sessions/resumable".to_string(), free.as_str()),
+        (usage.to_string(), "model-free"),
         ("/api/bots".to_string(), "\"bot-free\""),
         ("/api/bots/bot-free".to_string(), "\"bot-free\""),
         ("/api/bots/bot-free/messages".to_string(), "\"msg-free\""),
         ("/api/bots/bot-free/messages".to_string(), "\"msg-alpha\""),
+        (
+            "/api/bots/bot-alpha/messages?conversationId=conv-alpha".to_string(),
+            "\"msg-own-alpha\"",
+        ),
         ("/api/bots/rooms".to_string(), "\"room-free\""),
         ("/api/bots/rooms".to_string(), "\"room-partly\""),
         ("/api/bots/rooms/room-free".to_string(), "\"room-free\""),
@@ -4919,11 +5038,11 @@ async fn scoped_phone_qa_browser_sessions_stay_inside_the_allowed_projects() {
 async fn scoped_phone_shared_screens_drop_only_foreign_rows() {
     let fx = start_scope_fixture("shared-screens").await;
     seed_scoped_rows(&fx);
-    seed_unbound_rows(&fx).await;
+    let free = seed_unbound_rows(&fx).await;
     seed_projectless_items(&fx);
     let db = Arc::clone(fx.state.db.as_ref().expect("db"));
     db.with_conn(|conn| {
-        for session in [&fx.alpha_session, &fx.bravo_session] {
+        for session in [&fx.alpha_session, &fx.bravo_session, &free] {
             conn.execute(
                 "UPDATE sessions SET provider = 'codex', resume_token = id, status = 'running' WHERE id = ?1",
                 [session.as_str()],
@@ -5002,7 +5121,7 @@ async fn scoped_phone_shared_screens_drop_only_foreign_rows() {
             }
         }
         let (_, history, raw) = fx.get(token, "/api/providers/codex/history").await;
-        if recorded(&history) != Some(if restricted { 1 } else { 2 }) {
+        if recorded(&history) != Some(if restricted { 2 } else { 3 }) {
             problems.push(format!("{token} history: {raw:.300}"));
         }
         for provider in af_desk_server::providers::SupportedProvider::ALL
@@ -5993,5 +6112,123 @@ async fn scoped_phone_shared_writes_reach_only_allowed_projects() {
         send_json(fx.port, UNRESTRICTED_PHONE, "POST", path, Some(&body)).await;
     assert_eq!(status, StatusCode::OK, "{raw}");
     assert_eq!(reply["count"], 2, "{raw}");
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn scoped_phone_cannot_tell_foreign_from_missing_work_when_starts_are_refused() {
+    let fx = start_scope_fixture("held").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let own_automation = automation_id(&db, "Automation alpha");
+    let foreign_automation = automation_id(&db, "Automation bravosecret");
+    let projects = ("proj-alpha", "proj-bravosecret", "project_not_found");
+    let sessions = (
+        fx.alpha_session.as_str(),
+        fx.bravo_session.as_str(),
+        "session_not_found",
+    );
+    let bots = ("bot-alpha", "bot-bravosecret", "bot_not_found");
+    let rooms = ("room-alpha", "room-bravosecret", "room_not_found");
+    let automations = (
+        own_automation.as_str(),
+        foreign_automation.as_str(),
+        "automation_not_found",
+    );
+    let approve = "/api/projects/{id}/swarm/batches/batch-1/approve";
+    let retry = "/api/projects/{id}/swarm/batches/batch-1/retry";
+    let starts = [
+        (approve, json!({}), projects),
+        (retry, json!({}), projects),
+        ("/api/projects/{id}/factory/tick", json!({}), projects),
+        (
+            "/api/sessions",
+            json!({"provider": "claude", "projectId": "{id}"}),
+            projects,
+        ),
+        ("/api/sessions/{id}/fork", json!({}), sessions),
+        ("/api/sessions/{id}/compact", json!({}), sessions),
+        (
+            "/api/sessions/{id}/queue/message-1/send-now",
+            json!({}),
+            sessions,
+        ),
+        ("/api/bots/{id}/messages", json!({"content": "hi"}), bots),
+        ("/api/bots/workflows", json!({"botId": "{id}"}), bots),
+        (
+            "/api/bots/rooms/{id}/messages",
+            json!({"content": "hi"}),
+            rooms,
+        ),
+        ("/api/automations/{id}/run", json!({}), automations),
+    ];
+    let port = fx.port;
+    let send = |token: &'static str, path: &str, body: &Value, id: &str| {
+        let path = path.replace("{id}", id);
+        let body: Value =
+            serde_json::from_str(&body.to_string().replace("{id}", id)).expect("body");
+        async move { send_json(port, token, "POST", &path, Some(&body)).await }
+    };
+    let refused = |answer: &(StatusCode, Value, String)| {
+        let code = answer.1["error"]["code"].as_str().unwrap_or_default();
+        (answer.0, code.to_string())
+    };
+    let before = stored_work(&fx);
+    let mut problems = Vec::new();
+    for (mode, starts, expected) in [
+        (
+            HostMode::BootHold,
+            &starts[..],
+            (StatusCode::CONFLICT, "host_boot_hold"),
+        ),
+        (
+            HostMode::Normal,
+            &starts[..2],
+            (StatusCode::FORBIDDEN, "owner_required"),
+        ),
+    ] {
+        fx.state.host_state.mark_resumed(mode);
+        let expected = (expected.0, expected.1.to_string());
+        for &(path, ref body, (own, foreign, not_found)) in starts {
+            for token in STANDARD_PHONES {
+                let context = format!("{token} {mode:?} POST {path} {body}");
+                let allowed = send(token, path, body, own).await;
+                if refused(&allowed) != expected {
+                    problems.push(format!("{context} {own}: {} {}", allowed.0, allowed.2));
+                }
+                let hidden = send(token, path, body, foreign).await;
+                let missing = send(token, path, body, "missing-2616").await;
+                let not_found = (StatusCode::NOT_FOUND, not_found.to_string());
+                if refused(&hidden) != not_found
+                    || refused(&missing) != not_found
+                    || hidden.2.replace(foreign, "") != missing.2.replace("missing-2616", "")
+                {
+                    problems.push(format!(
+                        "{context}: foreign {} {} missing {} {}",
+                        hidden.0, hidden.2, missing.0, missing.2
+                    ));
+                }
+            }
+            for id in [own, foreign, "missing-2616"] {
+                let phone = send(UNRESTRICTED_PHONE, path, body, id).await;
+                if refused(&phone) != expected {
+                    problems.push(format!(
+                        "unlimited phone {mode:?} POST {path} {id}: {} {}",
+                        phone.0, phone.2
+                    ));
+                }
+                if mode == HostMode::BootHold {
+                    let owner = send(TEST_TOKEN, path, body, id).await;
+                    assert_eq!(owner, phone, "{path} {id}");
+                }
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert_eq!(stored_work(&fx), before);
+    let path = "/api/bots/hill-climb-runs";
+    let scoped = send_json(port, STANDARD_PHONES[0], "POST", path, Some(&json!({}))).await;
+    let unlimited = send_json(port, UNRESTRICTED_PHONE, "POST", path, Some(&json!({}))).await;
+    assert_eq!(scoped, unlimited, "a fixed path keeps its own errors");
+    assert_eq!(scoped.0, StatusCode::FORBIDDEN, "{}", scoped.2);
     fx.stop().await;
 }
