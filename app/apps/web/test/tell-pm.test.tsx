@@ -89,6 +89,18 @@ afterEach(() => {
 });
 
 describe("handing an answer to the PM", () => {
+  it.each(["claude", "codex", "agy", "acme"])(
+    "offers the same hand-over in a %s chat",
+    async (provider) => {
+      const { client, session, send } = await setup();
+      const chat = { ...session, provider };
+      await showMenu(withSession(client, chat), chat);
+      fireEvent.click(screen.getByRole("menuitem", { name: "새 작업으로 맡기기" }));
+      await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+      expect(send.mock.calls[0]?.slice(0, 2)).toEqual(["pm", session.projectId]);
+    },
+  );
+
   it("sends the whole answer with the chat it came from, once", async () => {
     const { client, session, send } = await setup();
     const long = `${"가".repeat(3_000)}\n끝`;
