@@ -16,6 +16,7 @@ import {
 } from "@/components/orchestration/home-project-request-controller";
 import { Button } from "@/components/ui/button";
 import { type SendMode, useClient } from "@/lib/api";
+import { ApiRequestError } from "@/lib/api/http";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import {
@@ -35,6 +36,8 @@ import {
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
 import { useTranscriptsStore } from "@/stores/transcripts";
+import { useUiStore } from "@/stores/ui";
+import { AccountUnavailableNotice } from "./account-unavailable";
 import {
   ComposerBox,
   canSendDraft,
@@ -365,6 +368,10 @@ export function SessionComposer({
   const updatingOptions = useIsMutating({ mutationKey: ["session-options", session.id] }) > 0;
   const recovery = useAccountRecovery(session.id);
   const accountLocked = switchingAccount || recovery.data === true;
+  const blockedAccount = useUiStore((s) => s.accountBlocked[session.id]);
+  const setAccountBlocked = useUiStore((s) => s.setAccountBlocked);
+  const accountGone =
+    blockedAccount !== undefined && blockedAccount === (session.accountId ?? null);
   const homeMentions = useComposerStore(
     (s) => session.role === "orchestrator" && !getDraft(s, session.id).recipient,
   );
@@ -458,16 +465,21 @@ export function SessionComposer({
       },
     ) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
+      setAccountBlocked(targetSessionId, undefined);
       if (deferClear) {
         clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
       }
       if (sendMode === "steer") toast(t("composer.sentToRunningTurn"));
       delivered?.(targetProjectId);
     },
-    onError: (e, { epoch, deferClear }, restore) => {
+    onError: (e, { epoch, deferClear, sessionId: targetSessionId, targetSession }, restore) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
       if (!deferClear) restore?.(e);
       onSendErrorRef.current?.(e);
+      if (e instanceof ApiRequestError && e.code === "account_unavailable") {
+        setAccountBlocked(targetSessionId, targetSession.accountId ?? null);
+        return;
+      }
       toast.error(t("role.sendError"), { description: e.message });
     },
     onSettled: (_d, _e, { sessionId: targetSessionId }) => {
@@ -758,6 +770,11 @@ export function SessionComposer({
                   계정 다시 확인
                 </Button>
               </div>
+            </>
+          ) : accountGone ? (
+            <>
+              {pinnedBanner}
+              <AccountUnavailableNotice sessionId={session.id} />
             </>
           ) : (
             pinnedBanner

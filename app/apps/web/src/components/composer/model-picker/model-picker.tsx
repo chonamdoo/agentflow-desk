@@ -76,6 +76,7 @@ export interface ModelPickerProps {
   emptyState?: { message: string; hideConnectShortcut?: boolean };
   /** Extra actions under the picker, e.g. "Use the project default". */
   footer?: (close: () => void) => ReactNode;
+  openRequest?: number;
   /** Open with the model picker shortcut (one picker per screen should set this). */
   shortcut?: boolean;
   align?: "start" | "end";
@@ -105,6 +106,7 @@ export function ModelPicker({
   emptyState,
   footer,
   shortcut: listen,
+  openRequest = 0,
   align = "start",
   triggerVariant,
 }: ModelPickerProps) {
@@ -238,6 +240,12 @@ export function ModelPicker({
     }
     setOpen(next);
   };
+
+  const [seenRequest, setSeenRequest] = useState(openRequest);
+  if (openRequest !== seenRequest) {
+    setSeenRequest(openRequest);
+    if (openRequest && !disabled) openPicker(true);
+  }
 
   const commit = (next: ModelChoice) => {
     setOptimistic(next);

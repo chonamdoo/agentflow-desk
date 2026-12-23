@@ -47,7 +47,7 @@ const CARD_KINDS = new Set<Item["kind"]>([
   "error",
 ]);
 
-const OWN_CARD_ERRORS = new Set(["auth_required", "usage_limit_reached"]);
+const OWN_CARD_ERRORS = new Set(["account_unavailable", "auth_required", "usage_limit_reached"]);
 
 /** True for a hook run that failed or blocked something: it gets a row of its own. */
 export function hookStandsOut(run: HookRun): boolean {

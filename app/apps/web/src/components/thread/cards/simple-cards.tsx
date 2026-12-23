@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
+import { AccountUnavailableNotice } from "@/components/composer/account-unavailable";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { effectiveAccountDisplayName, providerAccountsKey } from "@/lib/api/provider-accounts-api";
@@ -392,6 +393,13 @@ export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
         sessionId={sessionId}
         retryTurnId={retryTurnId}
       />
+    );
+  }
+  if (item.error.code === "account_unavailable") {
+    return (
+      <div className="rounded-xl border border-status-failed/30 bg-status-failed/[0.06]">
+        <AccountUnavailableNotice sessionId={sessionId} />
+      </div>
     );
   }
   if (item.error.code === "usage_limit_reached") {

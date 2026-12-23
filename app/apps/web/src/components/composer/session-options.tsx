@@ -78,6 +78,9 @@ export function SessionOptions({
   const providerInfo = providers.find((p) => p.id === session.provider);
   const liveAutonomy = providerInfo?.capabilities.liveAutonomy ?? false;
   const setHandoff = useUiStore((s) => s.setHandoff);
+  const pickerRequest = useUiStore((s) =>
+    s.accountPickerRequest?.sessionId === session.id ? s.accountPickerRequest.n : 0,
+  );
   const handoffBlocked = useHandoffBlocked(session);
   const role = session.role;
   const roleChat = role === "orchestrator" || role === "pm";
@@ -216,6 +219,7 @@ export function SessionOptions({
           },
         }}
         shortcut
+        openRequest={pickerRequest}
         onChange={(next) => {
           const patch: UpdateSessionRequest = {};
           if (next.model !== session.model) patch.model = next.model;
