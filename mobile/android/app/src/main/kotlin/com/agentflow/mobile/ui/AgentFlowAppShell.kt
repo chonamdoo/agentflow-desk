@@ -967,12 +967,14 @@ fun AgentFlowAppShell(
                         projectSessionState.isConnectionLost ||
                         (!homeState.authExpired && HomeBriefingHelpers.isConnectivityError(projectSessionState.errorMessage))
                     ReadFinishedAnswers(
+                        screen = key.sessionId,
                         conversation = key.sessionId,
-                        loaded = sessionSynced && !projectSessionState.isLoading && projectSessionState.errorMessage == null,
-                        active = projectSessionState.session?.isActiveTurn == true || projectSessionState.turnStartedAtEpochMs != null,
-                        answer = latestAnswer(projectSessionState.messages, { it.role }) { message ->
-                            SpokenAnswer(message.messageId, message.displayContent).takeIf { !message.isError }
-                        },
+                        loaded = sessionSynced && !projectSessionState.isLoading,
+                        loadEpoch = projectSessionState.historyEpoch,
+                        active = projectSessionState.session?.isActiveTurn == true ||
+                            projectSessionState.turnStartedAtEpochMs != null,
+                        stopped = projectSessionState.isInterrupting,
+                        answer = projectAnswer(projectSessionState.messages),
                         prefs = prefs,
                         speaker = speaker,
                     )
@@ -1383,11 +1385,13 @@ fun AgentFlowAppShell(
                         }
                     }
                     ReadFinishedAnswers(
-                        conversation = "${key.botId}/${botLiveState.conversationId}",
-                        loaded = botLiveState.bot?.botId == key.botId && botLiveState.conversationId != null &&
-                            !botLiveState.isLoadingHistory && botLiveState.historyError == null,
+                        screen = key.botId,
+                        conversation = botLiveState.conversationId,
+                        loaded = botLiveState.bot?.botId == key.botId && !botLiveState.isLoadingHistory,
+                        loadEpoch = botLiveState.historyEpoch,
                         active = botLiveState.hasPendingReply,
-                        answer = latestAnswer(botLiveState.chatMessages, { it.role }) { SpokenAnswer(it.messageId, it.content) },
+                        stopped = botLiveState.conversationStop?.phase?.isInProgress == true,
+                        answer = botAnswer(botLiveState.chatMessages),
                         prefs = prefs,
                         speaker = speaker,
                     )

@@ -1,5 +1,6 @@
 package com.agentflow.mobile
 
+import android.os.Looper
 import android.speech.tts.TextToSpeech
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
@@ -12,7 +13,6 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
-import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
@@ -23,6 +23,7 @@ import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.LastChat
 import java.security.Security
+import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.runBlocking
 import okhttp3.WebSocketListener
@@ -182,9 +183,8 @@ class ChatStartShellTest {
     private fun reload(turn: String) {
         openTurn = turn
         val before = requests.count { it == "GET /api/sessions/s-old" }
-        scenario?.moveToState(Lifecycle.State.CREATED)
-        scenario?.moveToState(Lifecycle.State.RESUMED)
         composeRule.waitUntil(30_000) {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(6))
             composeRule.waitForIdle()
             requests.count { it == "GET /api/sessions/s-old" } > before
         }
