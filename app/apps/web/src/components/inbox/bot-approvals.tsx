@@ -7,14 +7,14 @@ import {
 } from "@/components/bots/bot-cards";
 import { dispatchCardTicket } from "@/components/bots/bots-api";
 import { SectionLabel } from "@/components/common/bits";
-import { useShellBotsStatus } from "@/components/shell/bots-status";
+import { LIVE_BOTS_STATUS, useBotsStatus } from "@/components/shell/bots-status";
 import { SIDEBAR_BOTS_QUERY_KEY } from "@/components/shell/sidebar/sidebar-bots";
 import { useI18n } from "@/lib/i18n";
 
 export function InboxBotApprovals({ cards }: { readonly cards: readonly BotCardItem[] }) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
-  const estopActive = useShellBotsStatus().data?.estop ?? false;
+  const estopActive = useBotsStatus(LIVE_BOTS_STATUS, 15_000).data?.estop ?? false;
   const [errors, setErrors] = useState<Readonly<Record<string, string>>>({});
   const sending = useRef(new Set<string>());
 

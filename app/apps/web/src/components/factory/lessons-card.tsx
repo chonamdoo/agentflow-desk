@@ -78,11 +78,11 @@ function LessonRow({ projectId, lesson }: { projectId: string; lesson: FactoryLe
           ) : (
             "from a review"
           )}
-          {lesson.times > 1 && ` · recorded ${lesson.times}×`} · {ago(lesson.lastSeenAt)}
+          {lesson.times > 1 && ` · recorded ${lesson.times}×`} · {ago(lesson.lastSeenAt, "en")}
           {waiting && (
             <span className="text-status-waiting" data-testid="factory-lesson-waiting">
               {" "}
-              · new: in briefs {until(inBriefs.toISOString())}
+              · new: in briefs {until(inBriefs.toISOString(), "en")}
             </span>
           )}
         </span>

@@ -177,7 +177,7 @@ Within each, what waited longest goes first. **Reviews, fixes and rebases come b
 
 **The build queue's order:** a fix for a failing check on the default branch (and a revert) first, then the issues you and trusted authors filed, then the issues the scout filed. Within each, by priority, then oldest first. An item whose issue names files that an open factory pull request changes waits behind items that don't.
 
-**PRs open at most** (the open pull request, or work-in-progress, limit: by default the same as Agents at once). With this many factory pull requests open, no new build starts and the scout files nothing; free agents go to reviews, fixes and rebases until one merges or closes. Builds that haven't opened their pull request yet count too. A fix for the default branch still starts. Pull requests of failed or escalated work, which wait for you, don't count.
+**PRs open at most** (the open pull request, or work-in-progress, limit: 2 by default). With this many factory pull requests open, no new build starts and the scout files nothing; free agents go to reviews, fixes and rebases until one merges or closes. Only work being verified or ready to merge counts. A build that is still running counts toward **Agents at once** instead. A fix for the default branch waits like any other build. Pull requests of failed or escalated work, which wait for you, don't count.
 
 **Auto-merges per day** (5) also limits builds: with auto-merge on, today's merges plus trusted work being built or verified stay under it.
 
@@ -214,7 +214,7 @@ With no provider available at all, the review waits, and the item says until whe
 ### Revise rounds and stopped work
 
 - **After 2 revise rounds** the item stops with its pull request still open, and counts toward the [pause](#what-the-header-says).
-- **Too large** is different: a revise round can't shrink work without cutting scope, so it skips revise rounds and doesn't count toward the pause. The project manager (PM) splits it into smaller issues, or allows it when it can't be split.
+- **Too large** is different: a revise round can't shrink work without cutting scope, so it skips revise rounds and doesn't count toward the pause. It stops and waits for you.
 - **A reviewer whose checkout can't run the tests** says so instead of blaming the code. It gets the CI result and reviews again; if it happens a second time, a fresh reviewer takes over in a clean worktree.
 
 ### Automatic re-review and Retry
@@ -258,7 +258,7 @@ The **Needs you** lane in the Factory view, and the header's **need you** count,
 
 Your **inbox** also gets: specs to approve, pull requests ready for you, escalations, a paused loop (except for the budget), a regression (and a revert that can't merge), and work that's **stuck**: still conflicting after its one rebuild, refused by GitHub three times, waiting on CI that can never run (GitHub Actions off, or no workflow), or at its **per-item spend cap**.
 
-**The factory handles by itself:** merge conflicts and rebases, pull requests behind the default branch, infrastructure failures, re-reviews after new commits, CI that never started, issues closed on GitHub, and changes that are too large (the PM's call).
+**The factory handles by itself:** merge conflicts and rebases, pull requests behind the default branch, infrastructure failures, re-reviews after new commits, CI that never started, and issues closed on GitHub.
 
 ## The two modes, side by side
 
@@ -271,7 +271,7 @@ Your **inbox** also gets: specs to approve, pull requests ready for you, escalat
 
 ### Software factory
 
-You stay in the loop: work comes from issues you (and the people you trust) file, and with auto-merge off you merge every pull request. The PM hears about work that's ready, escalated or stuck. It retries stopped work, splits a change that's too large or allows it, and asks you when it's unsure. It lets in an untrusted author's issue only when you ask it to.
+You stay in the loop: work comes from issues you (and the people you trust) file, and with auto-merge off you merge every pull request. The PM hears about work that's ready, escalated or stuck. It retries stopped work and asks you when it's unsure. A change that's too large stops and waits for you. It lets in an untrusted author's issue only when you ask it to.
 
 ### Dark factory
 
@@ -314,7 +314,7 @@ The limits that shape the loop:
 | Daily budget (USD and/or tokens) | Required. The loop pauses until the next day when it's spent |
 | Per-item cap (USD and/or tokens) | Off. An item that spends it stops and waits for you |
 | Agents at once | 2 |
-| PRs open at most | Same as Agents at once |
+| PRs open at most | 2 |
 | Auto-merges per day | 5 |
 | Pause after failures | 3 in a row |
 | Revise rounds | 2 |
