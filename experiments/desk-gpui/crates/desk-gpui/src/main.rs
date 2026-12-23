@@ -76,8 +76,8 @@ pub(crate) mod settings_code_review;
 pub(crate) mod settings_pane;
 mod setup_recovery;
 pub(crate) mod setup_view;
-pub(crate) mod studios_think_pane;
 mod start_conversation;
+pub(crate) mod studios_think_pane;
 mod subscription_rail;
 pub(crate) mod surface_state;
 #[cfg(feature = "test-support")]
@@ -230,9 +230,7 @@ use crate::setup_view::{
     SetupAction, SetupRoleModelPreview, SetupViewState, open_command_in_external_terminal,
     render_setup_body, should_auto_enter_setup,
 };
-use crate::start_conversation::{
-    StartConversation, WorkspaceEmptyState, workspace_empty_subtitle,
-};
+use crate::start_conversation::{StartConversation, WorkspaceEmptyState, workspace_empty_subtitle};
 use crate::studios_think_pane::{StudiosThinkCallbacks, StudiosThinkPane};
 use crate::surface_state::SurfaceState;
 use crate::task_pane::{
@@ -16496,7 +16494,7 @@ impl DeskApp {
         self.sync_new_session_modal_runtime(cx);
 
         self.projects = project_overviews;
-        self.remember_last_conversation(state.snapshot.as_ref());
+        self.remember_newest_conversations(state.snapshot.as_ref());
         cap_af_compositions_cache(&mut self.af_compositions_by_project, &self.projects);
         let valid_session_ids: HashSet<String> = sessions.iter().map(|s| s.id.clone()).collect();
         self.status_bar_session_usage_cache
@@ -23780,7 +23778,7 @@ impl Render for DeskApp {
         }
         if self.pending_thread_focus && !starter_modal_open {
             self.pending_thread_focus = false;
-            if self.center_mode != CenterMode::Bots {
+            if matches!(self.center_mode, CenterMode::Home | CenterMode::Project) {
                 self.thread_pane
                     .update(cx, |pane, cx| pane.focus_composer(window, cx));
             }

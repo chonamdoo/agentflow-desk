@@ -17,11 +17,13 @@ use super::c58_context_compaction_real_server_journey::{
     Journey, http_json, init_git_repo, make_temp_dir, seed_settings_with_fake_claude,
     start_isolated_server, wait_for, write_fake_c58_cli,
 };
-use crate::backend::{BackendController, ConnectionMode};
+use crate::backend::{BackendController, BackendMsg, ConnectionMode};
 use crate::bench::BenchTracker;
 use crate::cli::Args;
 use crate::icons::DeskAssets;
-use crate::{CenterMode, DeskApp, build_app_keybindings, platform_titlebar_options};
+use crate::{
+    CenterMode, DeskApp, PendingDeleteConfirm, build_app_keybindings, platform_titlebar_options,
+};
 
 const TOKEN: &str = "last-conversation-journey-token-0123456789";
 const WAIT: Duration = Duration::from_secs(15);
@@ -150,6 +152,38 @@ fn assert_viewing(cx: &mut AsyncApp, app: &Entity<DeskApp>, project: &str, sessi
     .expect("read opened conversation");
 }
 
+fn open_late(
+    cx: &mut AsyncApp,
+    app: &Entity<DeskApp>,
+    look: impl FnOnce(&mut DeskApp, &mut gpui::Context<DeskApp>),
+) -> CenterMode {
+    app.update(cx, |app, cx| {
+        look(app, cx);
+        app.pending_thread_focus = false;
+        app.start_conversation.opening = true;
+        app.open_startup_conversation(true, cx);
+        assert!(
+            !app.start_conversation.opening && !app.pending_thread_focus,
+            "a conversation that opens late must not take the cursor"
+        );
+        app.center_mode
+    })
+    .expect("open the first conversation late")
+}
+
+fn archive_then_open_last(cx: &mut AsyncApp, app: &Entity<DeskApp>, project: &str, session: &str) {
+    app.update(cx, |app, cx| {
+        app.pending_delete_confirm = Some(PendingDeleteConfirm::Task {
+            project_id: project.to_string(),
+            session_id: session.to_string(),
+            task_title: session.to_string(),
+        });
+        app.confirm_pending_delete(cx);
+        app.open_last_conversation(cx);
+    })
+    .expect("archive a conversation and open the last one at once");
+}
+
 fn press(cx: &mut AsyncApp, window: AnyWindowHandle, key: &str) {
     let key = Keystroke::parse(key).expect("keystroke");
     window
@@ -196,6 +230,15 @@ async fn verify(cx: &mut AsyncApp, runtime: &Arc<Runtime>, base_url: &str, root:
     let (window, app) = open_app(cx, runtime, base_url, None).await;
     assert_viewing(cx, &app, &beta, Some(&latest));
     eprintln!("LAST_CONVERSATION_LATEST_VERIFIED");
+    let mode = open_late(cx, &app, |app, _| {
+        app.center_mode = CenterMode::WorkspaceEmpty;
+        app.show_global_search_modal = true;
+    });
+    assert_eq!(mode, CenterMode::Project);
+    app.update(cx, |app, _| app.show_global_search_modal = false)
+        .expect("close the search");
+    assert_viewing(cx, &app, &beta, Some(&latest));
+    eprintln!("LAST_CONVERSATION_KEEPS_THE_CURSOR_VERIFIED");
 
     press(cx, window, "secondary-shift-p");
     let picker = app
@@ -233,6 +276,35 @@ async fn verify(cx: &mut AsyncApp, runtime: &Arc<Runtime>, base_url: &str, root:
     assert_viewing(cx, &app, &alpha, Some(&older));
     close(cx, window);
     eprintln!("LAST_CONVERSATION_REQUESTED_SESSION_VERIFIED");
+
+    let (window, app) = open_app(cx, runtime, base_url, None).await;
+    assert_viewing(cx, &app, &beta, Some(&latest));
+    archive_then_open_last(cx, &app, &beta, &latest);
+    assert_viewing(cx, &app, &alpha, Some(&older));
+    eprintln!("LAST_CONVERSATION_AFTER_ARCHIVE_VERIFIED");
+
+    archive_then_open_last(cx, &app, &alpha, &older);
+    let mode = open_late(cx, &app, |app, cx| app.navigate_to_settings(None, cx));
+    assert_eq!(mode, CenterMode::Settings);
+    app.update(cx, |app, cx| {
+        app.center_mode = CenterMode::Project;
+        assert!(app.active_session_id.is_none() && app.shows_auto_opened_conversation());
+        let opened = app.active_project_id.clone();
+        let other = [&alpha, &beta]
+            .into_iter()
+            .find(|id| opened.as_deref() != Some(id.as_str()))
+            .expect("the other empty project")
+            .clone();
+        let slot = app.session_slot.clone();
+        app.handle_backend_msg(BackendMsg::SelectProject(other), &slot, cx);
+        assert!(
+            app.active_session_id.is_none() && !app.shows_auto_opened_conversation(),
+            "another empty project is the person's own choice"
+        );
+    })
+    .expect("choose another empty project");
+    close(cx, window);
+    eprintln!("LAST_CONVERSATION_OWN_CHOICE_VERIFIED");
 }
 
 pub fn run() {
