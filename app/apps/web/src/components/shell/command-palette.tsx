@@ -271,7 +271,7 @@ export function CommandPalette() {
                 testId="palette-next-waiting"
                 icon={<AlertCircle className="text-[var(--needs,var(--status-waiting))]" />}
                 label={t("palette.nextWaiting")}
-                hint={`${oldestWaiting.title} · ${ago(oldestWaiting.createdAt)}`}
+                hint={`${oldestWaiting.title} · ${ago(oldestWaiting.createdAt, lang)}`}
                 value={`next item needing attention waiting inbox ${oldestWaiting.title}`}
                 keys="inbox"
                 onSelect={run(() => navigate({ to: "/inbox", search: { item: oldestWaiting.id } }))}

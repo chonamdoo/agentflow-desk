@@ -428,7 +428,7 @@ test("e810 web shell v2: 0 bottom tabs on phone conversation/session/update rout
     await actions.click();
     await page.getByTestId("ambient-estop-btn").click();
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByTestId("ambient-estop-step2")).toBeDisabled();
+    await expect(dialog.getByTestId("ambient-estop-step2")).toHaveCount(0);
     await page.getByTestId("ambient-estop-step1").click();
     await page.getByTestId("ambient-estop-step2").click();
     await expect(status).toBeHidden();
