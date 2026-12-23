@@ -524,6 +524,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "project.holdPaused": "자동 작업을 일시 정지하고 잠갔어요.",
   "project.holdStopped": "작업 종료를 요청하고 자동 작업을 잠갔어요.",
   "project.holdFailed": "자동 작업 잠금을 변경하지 못했어요.",
+  "project.mergeUnconfirmed": "병합됐는지 확인하지 못했어요",
   "project.newSession": "새 작업 시작",
   "project.settingsBtn": "설정",
   "project.schedules": "예약",
