@@ -166,6 +166,24 @@ final class ArchivedConversationTests: XCTestCase {
         XCTAssertNil(screen.element("project-composer-field"))
     }
 
+    func testEveryProvidersArchivedConversationOpensEvenWhenTheProviderIsNewOrMissing() async throws {
+        let connection = try await connect()
+        let providers = [#""claude""#, #""codex""#, #""agy""#, #""never-seen-provider""#, "null"]
+        let rows = providers.enumerated().map { index, provider in
+            #"{"id":"s-\#(index)","projectId":"p","title":"대화 \#(index)","status":"archived","role":"pm","provider":\#(provider),"archivedAt":"2026-12-23T00:00:00Z"}"#
+        }
+        ArchiveDeskProtocol.reply("GET /api/sessions", "[\(rows.joined(separator: ","))]")
+        var opened: [String] = []
+        let screen = archive(connection) { opened.append($0) }
+        defer { screen.close() }
+        await appeared("archived-open-s-0", on: screen)
+        for index in providers.indices {
+            XCTAssertTrue(screen.press("archived-open-s-\(index)"), providers[index])
+            XCTAssertTrue(screen.isEnabled("archived-restore-s-\(index)"), providers[index])
+        }
+        XCTAssertEqual(opened, providers.indices.map { "s-\($0)" })
+    }
+
     func testAReadonlyPhoneCanOnlyReadAnArchivedConversation() async throws {
         let connection = try await connect(scope: .readonly)
         ArchiveDeskProtocol.reply("GET /api/sessions", "[\(archivedPm)]")
