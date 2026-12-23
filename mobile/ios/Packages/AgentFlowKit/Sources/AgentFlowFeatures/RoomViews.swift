@@ -705,7 +705,10 @@ public struct RoomDetailView: View {
                                 elapsedSeconds: elapsed,
                                 silenceSeconds: silence
                             ),
-                            isInRoom: true
+                            isInRoom: true,
+                            onStop: canMutate && !state.isStopping
+                                ? { store.send(.stopBot(botId: progress.botId)) }
+                                : nil
                         )
                     }
                 } else if let since = state.awaitingReplySince {

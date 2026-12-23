@@ -554,8 +554,10 @@ struct UnifiedChatComposer: View {
                     ComposerVoiceToolbar(
                         finishing: voiceController.isFinishing || voiceController.pendingSend != nil,
                         running: isRunning || isStopping,
+                        stopping: isStopping,
                         onCancel: { voiceController.stopListening() },
-                        onFinish: { send in voiceController.finishDictation(send: send && !isRunning && !isStopping) }
+                        onFinish: { send in voiceController.finishDictation(send: send && !isRunning && !isStopping) },
+                        onStop: onStop
                     )
                     .frame(minHeight: rowHeight)
                 } else {

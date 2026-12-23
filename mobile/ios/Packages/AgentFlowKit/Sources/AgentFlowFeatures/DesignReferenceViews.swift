@@ -245,7 +245,8 @@ public struct WorkingCardReferenceView: View {
                         WorkingStep(id: "s2", kind: .file, label: "파일 3개 읽음", detail: "src/auth/login.tsx · +2", status: .done),
                         WorkingStep(id: "s3", kind: .command, label: "명령 1개 실행 중", detail: "swift test --filter WorkingCardTests", status: .running)
                     ]
-                )
+                ),
+                onStop: {}
             )
 
             WorkingCardView(
@@ -260,7 +261,8 @@ public struct WorkingCardReferenceView: View {
                         WorkingStep(id: "p2", kind: .file, label: "파일 3개 읽음", detail: "src/auth/login.tsx · +2", status: .done),
                         WorkingStep(id: "p3", kind: .command, label: "명령 1개 실행 중", detail: "swift test --filter WorkingCardTests", status: .running)
                     ]
-                )
+                ),
+                onStop: {}
             )
 
             SectionHeading(text: "다섯 단계")
@@ -273,7 +275,8 @@ public struct WorkingCardReferenceView: View {
                     state: .running,
                     elapsedSeconds: 1,
                     steps: [WorkingStep(id: "t1", kind: .thinking, label: "무엇을 할지 고르는 중", status: .running)]
-                )
+                ),
+                onStop: {}
             )
 
             WorkingCardView(
@@ -290,7 +293,8 @@ public struct WorkingCardReferenceView: View {
                         WorkingStep(id: "w3", kind: .command, label: "명령 1개 실행함", detail: "종료 코드 0 · 1.2초", status: .done)
                     ],
                     streamingText: "비밀번호 보기 버튼이 안 먹는 원인을 찾았습니다. 눌렀을 때 상태는 바뀌는데 입력칸의 종류를 같이 바꾸지 않아서 화면에는 변화가 없었습니다. 고치려면"
-                )
+                ),
+                onStop: {}
             )
 
             WorkingCardView(
@@ -323,7 +327,8 @@ public struct WorkingCardReferenceView: View {
                     elapsedSeconds: 42,
                     steps: [WorkingStep(id: "l1", kind: .command, label: "명령 1개 실행 중", detail: "swift test --filter WorkingCardTests", status: .running)],
                     note: .lateSilence(seconds: 20)
-                )
+                ),
+                onStop: {}
             )
 
             WorkingCardView(
@@ -394,7 +399,9 @@ public struct WorkingCardReferenceView: View {
                         elapsedSeconds: 0,
                         steps: [WorkingStep(id: "r4", kind: .thinking, label: "차례를 기다리는 중", status: .skipped)]
                     )
-                ]
+                ],
+                onStopAll: {},
+                onStopEntry: { _ in }
             )
         }
     }

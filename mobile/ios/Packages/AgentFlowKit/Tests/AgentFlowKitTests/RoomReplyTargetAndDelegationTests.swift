@@ -1883,7 +1883,7 @@ private struct NarrowRoomComposerHarness: View {
     var body: some View {
         UnifiedChatComposer(
             text: $text,
-            placeholder: "그룹에 할 말을 입력하세요…",
+            placeholder: "그룹에 메시지 보내기, @로 봇 멘션",
             isSending: false,
             canSend: !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             isRunning: isRunning,
@@ -1912,7 +1912,7 @@ private struct NarrowBotComposerStopHarness: View {
     var body: some View {
         UnifiedChatComposer(
             text: $text,
-            placeholder: "기획자에게 메시지 입력…",
+            placeholder: "기획자에게 말하기",
             isSending: false,
             canSend: false,
             isRunning: isRunning,

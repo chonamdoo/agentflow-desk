@@ -906,13 +906,15 @@ final class AppUpdateAndComposerTests: XCTestCase {
     }
 
     @MainActor
-    func testComposerVoiceToolbarMakesRoomForLargeStatusText() {
+    func testComposerVoiceToolbarMakesRoomForLargeStatusAndStopText() {
         for finishing in [false, true] {
             let toolbar = ComposerVoiceToolbar(
                 finishing: finishing,
                 running: true,
+                stopping: false,
                 onCancel: {},
-                onFinish: { _ in }
+                onFinish: { _ in },
+                onStop: {}
             )
             .frame(width: 280)
             let normal = NSHostingView(rootView: toolbar.environment(\.dynamicTypeSize, .large)).fittingSize
