@@ -790,16 +790,11 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
                 Err(err) => return db_error_response(err, &b1),
             };
             (PathBuf::from(proj.path), &[], ConfigWriteRoot::Project)
-        } else if let Some((provider, cr)) = SupportedProvider::by_config_root(root_kind) {
-            let root_enum = match provider {
-                SupportedProvider::Claude => ConfigWriteRoot::Claude,
-                SupportedProvider::Codex => ConfigWriteRoot::Codex,
-                SupportedProvider::Agy => ConfigWriteRoot::Agy,
-            };
+        } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_kind) {
             (
                 PathBuf::from(&home).join(cr.dir),
                 cr.blocked_files,
-                root_enum,
+                cr.write_root,
             )
         } else {
             return json_error_opts(

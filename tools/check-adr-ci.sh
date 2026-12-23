@@ -296,11 +296,13 @@ SERVER_TEST_TARGETS=(
   "oncall_repro_class_b_off_claim_e2e"
   "qa_node_report_evidence_real_node_e2e"
   "af_projection_recovery_e2e"
+  "projection_hot_journal_e2e"
   "response_style_redelivery_e2e"
   "turn_error_retryable_e2e"
   "setup_status_auth_invalidation_e2e"
   "mcp_filesystem_risk_tier_e2e"
   "git_dir_isolation"
+  "git_status_provider_dirs_e2e"
   "af_op_permissions_e2e"
   "pr_merge_permissions_e2e"
   "af_start_model_selection"
@@ -393,6 +395,15 @@ SERVER_LIB_TEST_FILTERS=(
   "worktree_retirement"
   "worktree_removal"
   "retire_by_identity"
+  "every_registered_provider_declares_guardable_dirs_and_credential_env_vars"
+  "every_provider_settings_dir_is_protected_and_lookalikes_stay_allowed"
+  "every_provider_settings_dir_is_hidden_and_lookalikes_stay_visible"
+  "skill_probe_child_keeps_plain_env_and_drops_every_provider_credential"
+  "session_isolation_denies_every_other_provider_settings_dir_but_not_its_own"
+  "default_policy_refuses_a_turn_without_other_provider_dirs"
+  "external_mcp_env_cannot_redirect_any_provider_profile_dir"
+  "hard_deny_blocks_every_provider_credential_file_only"
+  "protected_scope_blocks_every_registered_provider_settings_dir_under_home"
 )
 
 G1_SERVER_PKGS=(
@@ -456,6 +467,7 @@ build_ci_test_args() {
     SERVER_TEST_ARGS+=(--test "$target")
   done
   SERVER_LIB_TEST_ARGS=(--lib -- "${SERVER_LIB_TEST_FILTERS[@]}")
+  FOURTH_PROVIDER_TEST_ARGS=(--features synthetic-provider --test fourth_provider_e2e)
   STAGE10_JOURNEY_RUNNER_E2E_ARGS=()
   for target in "${STAGE10_JOURNEY_RUNNER_E2E_TARGETS[@]}"; do
     STAGE10_JOURNEY_RUNNER_E2E_ARGS+=(--test "$target")
@@ -478,6 +490,7 @@ build_ci_test_args() {
   ci_test_run "$SERVER_MANIFEST_REL" "$ADR_LINT_PKG"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${SERVER_TEST_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${SERVER_LIB_TEST_ARGS[@]}"
+  ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${FOURTH_PROVIDER_TEST_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" --test "$PINNED_AF_TEST_TARGET"
   for spec in "${STAGE10_CARGO_TEST_SPECS[@]}"; do
     IFS='|' read -r pkg extra_flags <<< "$spec"
@@ -672,6 +685,7 @@ run_stage_8() {
   done
   desk_server_test "${SERVER_TEST_ARGS[@]}"
   desk_server_test "${SERVER_LIB_TEST_ARGS[@]}"
+  desk_server_test "${FOURTH_PROVIDER_TEST_ARGS[@]}"
 }
 
 run_stage_9() {
