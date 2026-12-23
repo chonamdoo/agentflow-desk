@@ -302,6 +302,7 @@ SERVER_TEST_TARGETS=(
   "git_dir_isolation"
   "git_status_provider_dirs_e2e"
   "af_op_permissions_e2e"
+  "pr_merge_permissions_e2e"
   "af_start_model_selection"
   "af_cli_dynamic_capabilities_e2e"
   "usage_af_run_breakdown_e2e"
