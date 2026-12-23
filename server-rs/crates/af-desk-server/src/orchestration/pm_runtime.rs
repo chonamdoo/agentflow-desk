@@ -501,10 +501,11 @@ fn lookup_card<'a>(board: &'a BoardSnapshot, project_id: &str, id: &str) -> Card
 pub(super) fn diff_summary_lines(
     project_root: &Path,
     worktree: &Path,
+    run_id: &str,
 ) -> Result<Vec<String>, String> {
     let head = resolve_head_oid_with_timeout(project_root, DEFAULT_STERILE_GIT_TIMEOUT)
         .map_err(|err| err.to_string())?;
-    let dirty = scan_run_changes(worktree, &head, None)?;
+    let dirty = scan_run_changes(worktree, run_id, &head, None)?;
     let mut lines = vec![format!(
         "- {WORKER_DIGEST_LABEL} changed paths: {} committed, {} uncommitted, {} total",
         dirty.committed.len(),
@@ -812,7 +813,10 @@ impl DeskPmBackend {
             if let Some(worktree) = run.worktree.as_deref().filter(|w| !w.is_empty()) {
                 let root = project_root.clone();
                 let tree = PathBuf::from(worktree);
-                match tokio::task::spawn_blocking(move || diff_summary_lines(&root, &tree)).await {
+                let run_id = run.run.clone();
+                match tokio::task::spawn_blocking(move || diff_summary_lines(&root, &tree, &run_id))
+                    .await
+                {
                     Ok(Ok(diff)) => lines.extend(diff),
                     Ok(Err(reason)) => {
                         lines.push(format!(

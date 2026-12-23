@@ -294,6 +294,7 @@ fn changed_from_every_fork(
 
 pub(super) fn scan_run_changes(
     worktree: &Path,
+    run_id: &str,
     project_head: &str,
     merged_from: Option<&str>,
 ) -> Result<WorktreeDirtyPaths, String> {
@@ -302,6 +303,7 @@ pub(super) fn scan_run_changes(
     }
     let forks = resolve_run_fork_points_with_timeout(
         worktree,
+        run_id,
         project_head,
         merged_from,
         DEFAULT_STERILE_GIT_TIMEOUT,
@@ -345,7 +347,7 @@ pub fn measure_run_path_conflicts(
     let mut runs = Vec::with_capacity(worktrees.len());
     let mut unmeasured = BTreeSet::new();
     for (run_id, worktree) in worktrees.iter().filter(|(_, path)| path.is_dir()) {
-        match scan_run_changes(worktree, &project_head, origin_default.as_deref()) {
+        match scan_run_changes(worktree, run_id, &project_head, origin_default.as_deref()) {
             Ok(paths) => runs.push(ActiveRunScopeSnapshot {
                 run_id: run_id.clone(),
                 slice_id: None,
@@ -382,7 +384,7 @@ fn measure_scope(project_root: &Path, entries: Vec<ScopeEntry>) -> ScopeMeasurem
             degraded.insert(format!("declared_scope_unparseable:{}", entry.slice_id));
         }
         let dirty_paths = match (&entry.worktree, &project_head) {
-            (Some(worktree), Some(head)) => match scan_run_changes(worktree, head, None) {
+            (Some(worktree), Some(head)) => match scan_run_changes(worktree, &label, head, None) {
                 Ok(dirty) => dirty.all_paths,
                 Err(err) => {
                     degraded.insert(format!("worktree_scan_failed:{label}:{err}"));
@@ -1109,7 +1111,7 @@ mod tests {
         }
     }
 
-    fn board_with_run(run: &str, worktree: &Path) -> BoardSnapshot {
+    fn board_with_run(run: &str, worktree: &Path, provider: &str) -> BoardSnapshot {
         BoardSnapshot {
             projects: vec![BoardProject {
                 id: "p1".to_string(),
@@ -1118,6 +1120,7 @@ mod tests {
                     desired: Some("live".to_string()),
                     card_state: Some("WORKING".to_string()),
                     worktree: Some(worktree.display().to_string()),
+                    provider: Some(provider.to_string()),
                     ..crate::features::af_cli::attach_plan::BoardRun::default()
                 }],
                 ..BoardProject::default()
@@ -1125,14 +1128,18 @@ mod tests {
         }
     }
 
-    async fn measure_run_a(repo: &TempRepo, worktree: &Path) -> ProjectBoardScopeMeasurement {
+    async fn measure_run_a(
+        repo: &TempRepo,
+        worktree: &Path,
+        provider: &str,
+    ) -> ProjectBoardScopeMeasurement {
         let db = test_db();
         add_slice(&db, "sa", "[\"crates/a/**\"]", "submitted", Some("run-a"));
         compute_project_scope_status_for_board(
             &db,
             "p1",
             &repo.main_dir,
-            Some(&board_with_run("run-a", worktree)),
+            Some(&board_with_run("run-a", worktree, provider)),
             &BTreeSet::new(),
         )
         .await
@@ -1150,13 +1157,19 @@ mod tests {
         git(&repo.main_dir, &["commit", "-q", "-am", "main moves on"]);
         repo.base_oid = git(&repo.main_dir, &["rev-parse", "HEAD"]);
         git(&repo.main_dir, &["checkout", "-q", "old-feature"]);
-        let worktree = repo.add_worktree("wt-a");
+        let worktree = repo.add_worktree("int-run-a");
         (repo, worktree)
+    }
+
+    fn reattach(repo: &TempRepo, worktree: &Path, branch: &str) {
+        let path = worktree.to_str().expect("worktree path");
+        git(&repo.main_dir, &["worktree", "remove", "--force", path]);
+        git(&repo.main_dir, &["worktree", "add", "-q", path, branch]);
     }
 
     async fn assert_b_is_reported(repo: &TempRepo, worktree: &Path, case: &str) {
         let path = "crates/b/src/lib.rs";
-        let measured = measure_run_a(repo, worktree).await;
+        let measured = measure_run_a(repo, worktree, "never-seen-cli").await;
         assert!(
             measured.status.scope_drift.iter().any(|d| d.path == path),
             "{case}: {:?}",
@@ -1169,7 +1182,7 @@ mod tests {
                 .any(|lease| lease.patterns.iter().any(|p| p == path)),
             "{case}"
         );
-        let summary = diff_summary_lines(&repo.main_dir, worktree).expect("summary");
+        let summary = diff_summary_lines(&repo.main_dir, worktree, "run-a").expect("summary");
         assert!(
             summary.iter().any(|line| line.ends_with(path)),
             "{case}: {summary:?}"
@@ -1179,16 +1192,24 @@ mod tests {
     #[tokio::test]
     async fn a_project_folder_on_an_older_branch_does_not_blame_a_run_for_older_commits() {
         let (repo, worktree) = run_started_while_the_project_is_on_an_older_branch();
-        let measured = measure_run_a(&repo, &worktree).await;
-        assert!(
-            measured.status.scope_drift.is_empty(),
-            "{:?}",
-            measured.status
-        );
-        assert!(!measured.status.completion_withheld);
-        assert!(live_dirty_leases(&measured.dirty_by_run).is_empty());
+        for provider in af_desk_db::settings::KNOWN_PROVIDER_IDS
+            .iter()
+            .chain(&["never-seen-cli"])
+        {
+            let measured = measure_run_a(&repo, &worktree, provider).await;
+            assert!(
+                measured.status.scope_drift.is_empty(),
+                "{provider}: {:?}",
+                measured.status
+            );
+            assert!(!measured.status.completion_withheld, "{provider}");
+            assert!(
+                live_dirty_leases(&measured.dirty_by_run).is_empty(),
+                "{provider}"
+            );
+        }
         assert_eq!(
-            diff_summary_lines(&repo.main_dir, &worktree)
+            diff_summary_lines(&repo.main_dir, &worktree, "run-a")
                 .expect("summary")
                 .len(),
             1
@@ -1205,10 +1226,10 @@ mod tests {
         git(&worktree, &["commit", "-q", "-am", "outside"]);
         assert_b_is_reported(&repo, &worktree, "committed").await;
 
-        git(
-            &worktree,
-            &["checkout", "-q", "-b", "renamed-by-the-worker"],
-        );
+        reattach(&repo, &worktree, "int-run-a");
+        assert_b_is_reported(&repo, &worktree, "on a re-attached worktree").await;
+
+        git(&worktree, &["checkout", "-q", "-b", "branch-of-the-worker"]);
         assert_b_is_reported(&repo, &worktree, "on a new branch").await;
 
         let head = git(&worktree, &["rev-parse", "HEAD"]);
@@ -1226,19 +1247,39 @@ mod tests {
         );
         assert_b_is_reported(&repo, &worktree, "on the remote").await;
 
-        let entries = git(&worktree, &["reflog", "show", "--format=%H", "HEAD"])
+        git(
+            &worktree,
+            &["branch", "-m", "int-run-a", "renamed-by-the-worker"],
+        );
+        assert_b_is_reported(&repo, &worktree, "run branch renamed").await;
+        git(
+            &worktree,
+            &["branch", "-m", "renamed-by-the-worker", "int-run-a"],
+        );
+
+        let entries = git(&worktree, &["reflog", "show", "--format=%H", "int-run-a"])
             .lines()
             .count();
-        for index in (1..entries).rev() {
-            git(
-                &worktree,
-                &["reflog", "delete", &format!("HEAD@{{{index}}}")],
-            );
-        }
+        let oldest = format!("int-run-a@{{{}}}", entries - 1);
+        git(&worktree, &["reflog", "delete", &oldest]);
         assert_b_is_reported(&repo, &worktree, "oldest history removed").await;
 
         git(&worktree, &["reflog", "expire", "--expire=now", "--all"]);
         assert_b_is_reported(&repo, &worktree, "history removed").await;
+    }
+
+    #[tokio::test]
+    async fn commits_already_on_a_reused_worktree_are_still_reported() {
+        let repo = TempRepo::init();
+        let worktree = repo.add_worktree("feature-a");
+        fs::write(
+            worktree.join("crates/b/src/lib.rs"),
+            "pub fn feature() {}\n",
+        )
+        .expect("edit feature");
+        git(&worktree, &["commit", "-q", "-am", "feature work"]);
+        reattach(&repo, &worktree, "feature-a");
+        assert_b_is_reported(&repo, &worktree, "reused").await;
     }
 
     #[test]

@@ -1157,30 +1157,30 @@ fn optional_git_lines(
     }
 }
 
-fn worktree_created_at(
+fn created_oid_of_first_log_line(line: &str) -> Option<String> {
+    let mut fields = line.split(' ');
+    let previous = fields.next()?;
+    let created = fields.next().filter(|oid| validate_base_oid(oid).is_ok())?;
+    (previous.len() == created.len() && previous.bytes().all(|byte| byte == b'0'))
+        .then(|| created.to_string())
+}
+
+fn run_branch_created_at(
     worktree: &Path,
+    run_id: &str,
     timeout: Duration,
 ) -> Result<Option<String>, ScopeGitError> {
+    let log_name = format!("logs/refs/heads/int-{run_id}");
     let Some(log) =
-        optional_git_lines(worktree, "rev-parse", &["--git-path", "logs/HEAD"], timeout)?.pop()
+        optional_git_lines(worktree, "rev-parse", &["--git-path", &log_name], timeout)?.pop()
     else {
         return Ok(None);
     };
-    let first = std::fs::File::open(worktree.join(log))
+    let first = fs::File::open(worktree.join(log))
         .ok()
         .and_then(|file| std::io::BufReader::new(file).lines().next())
         .and_then(Result::ok);
     Ok(first.as_deref().and_then(created_oid_of_first_log_line))
-}
-
-fn created_oid_of_first_log_line(line: &str) -> Option<String> {
-    let mut fields = line.split(' ');
-    let previous = fields.next().filter(|oid| !oid.is_empty())?;
-    let created = fields.next()?;
-    previous
-        .bytes()
-        .all(|byte| byte == b'0')
-        .then(|| created.to_string())
 }
 
 pub fn resolve_origin_default_oid_with_timeout(
@@ -1198,11 +1198,12 @@ pub fn resolve_origin_default_oid_with_timeout(
 
 pub fn resolve_run_fork_points_with_timeout(
     worktree: &Path,
+    run_id: &str,
     project_head: &str,
     merged_from: Option<&str>,
     timeout: Duration,
 ) -> Result<Vec<String>, ScopeGitError> {
-    let created_at = worktree_created_at(worktree, timeout)?;
+    let created_at = run_branch_created_at(worktree, run_id, timeout)?;
     let mut forks = BTreeSet::new();
     for reference in [created_at.as_deref(), Some(project_head), merged_from]
         .into_iter()
