@@ -71,6 +71,14 @@ fn disable_non_test_providers(data_dir: &Path) {
 }
 
 async fn spawn_test_server(root: &Path, isolate_setup_path: Option<PathBuf>) -> RunningServer {
+    spawn_test_server_in(root, isolate_setup_path, HostMode::Normal).await
+}
+
+async fn spawn_test_server_in(
+    root: &Path,
+    isolate_setup_path: Option<PathBuf>,
+    host_mode: HostMode,
+) -> RunningServer {
     let lock_home = root.join("lock");
     let data_dir = root.join("data");
     let home_dir = root.join("home");
@@ -95,7 +103,7 @@ async fn spawn_test_server(root: &Path, isolate_setup_path: Option<PathBuf>) -> 
         instance_id: format!("conformance-{}", TEMP_SEQ.fetch_add(1, Ordering::Relaxed)),
         attach_port: None,
         headless_host: true,
-        host_mode: HostMode::Normal,
+        host_mode,
         resume_cmd: None,
     };
     let discovery_bin = isolate_setup_path.clone().unwrap_or(empty_bin);
@@ -2779,3 +2787,6 @@ async fn provider_disable_path_divergence_red_list_on_legacy_settings() {
 
 #[path = "property/routes.rs"]
 mod property_routes;
+
+#[path = "support/limit_resume.rs"]
+mod limit_resume;

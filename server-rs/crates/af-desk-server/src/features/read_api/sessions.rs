@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use af_desk_db::DbError;
+use af_desk_db::{DbError, DeskDb, SessionRecord};
 use bytes::Bytes;
 use http::StatusCode;
 use http::header::{CACHE_CONTROL, HeaderValue};
@@ -19,6 +19,17 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 use super::registry::Registry;
 
 const MAX_READ_FILE_BYTES: usize = 1024 * 1024;
+
+fn with_limit_resume(
+    db: &DeskDb,
+    data_dir: &Path,
+    session: &SessionRecord,
+) -> Result<Value, DbError> {
+    let is_auto_retry_on = crate::limit_resume::is_auto_retry_on(data_dir);
+    let mut detail = serde_json::to_value(session)?;
+    detail["limitResume"] = db.limit_resume_view(session, is_auto_retry_on)?;
+    Ok(detail)
+}
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
     if path == "/sessions" {
@@ -117,7 +128,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 aliases.session(&mut session);
                 Ok((
                     json!({
-                        "session": session,
+                        "session": with_limit_resume(db, &data_dir, &session)?,
                         "threads": threads,
                         "turns": turns,
                         "items": items,
@@ -223,7 +234,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     }
                 }
                 aliases.session(&mut snapshot.session);
-                Ok((snapshot, attached_control))
+                let session = with_limit_resume(db, &data_dir, &snapshot.session)?;
+                let mut detail = serde_json::to_value(&snapshot)?;
+                detail["session"] = session;
+                Ok((detail, attached_control))
             })
             .await;
             Some(match res {
