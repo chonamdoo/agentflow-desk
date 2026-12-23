@@ -177,6 +177,19 @@ python3 tools/dev-check.py changed main
 - 명령 앞에 `--wait 60`을 넣으면 최대 대기 시간을 60초로 지정합니다. 기본은 1,800초입니다. 대기가 만료되면 `waiting_for`를 기록하고 75로 종료합니다. 실행을 시작한 명령에는 시간 제한을 걸지 않습니다.
 - 표준 오류의 `af-dev-check` JSON에 대기·실행 시간(초), 종료 코드, 재사용 여부(`cached`), `wait4`가 보고한 CPU 시간(`cpu_s`, 사용자+시스템 초)과 최대 RSS(바이트)를 남깁니다. RSS는 별도 데몬을 포함한 전체 시스템 메모리 합계와 다릅니다. 실행기는 명령 인수나 환경값을 기록하지 않습니다. 잠금 시험은 `python3 tools/test-dev-check.py`로 실행합니다.
 
+서버 Rust 시험은 `cargo nextest`로 여러 시험 실행 파일을 동시에 돌릴 수 있습니다. `cargo install --locked cargo-nextest`로 설치하고 `jq`가 있어야 합니다. 시험 목록은 `tools/check-adr-ci.sh --print-ssot`에서만 읽으며, CI 게이트는 계속 `cargo test`를 씁니다. 실행기는 자동으로 잠금을 잡지 않으므로 다른 빌드·시험 없이 단독으로 실행하세요.
+
+```sh
+bash tools/server-tests.sh
+bash tools/server-tests.sh list
+bash tools/server-tests.sh verify
+```
+
+- 인수가 없으면(`run`) `af-desk-server`와 나머지 패키지를 두 번에 나눠 실행합니다. 결과는 `server-rs/target/nextest/default/junit-server.xml`과 `junit-other.xml`에 남습니다.
+- `list`는 고른 시험을 `패키지 실행파일 시험이름` 형식으로 출력합니다.
+- `verify`는 `cargo test -- --list`와 nextest가 고른 시험 집합이 다르면 실패합니다. 문서 시험(doctest)은 nextest가 실행하지 않으므로 생기면 여기서 차이로 잡힙니다.
+- 실행기를 고치면 `bash tools/test-server-tests.sh`로 확인합니다. 가짜 `cargo`를 써서 빌드하지 않습니다.
+
 <a id="reclaim-merged"></a>
 
 #### 병합 뒤 산출물 보존과 작업 공간 회수
