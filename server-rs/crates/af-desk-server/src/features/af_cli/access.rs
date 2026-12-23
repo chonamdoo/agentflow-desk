@@ -1,3 +1,5 @@
+use std::path::{Component, Path, PathBuf};
+
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -207,7 +209,31 @@ async fn check_phone(
             ctx,
         ));
     }
+    let leaves_project = matches!(route, "start" | "pm-start")
+        && ["spec", "route"]
+            .iter()
+            .filter_map(|field| non_empty_body_str(body, &[*field]))
+            .any(|file| !stays_inside(&root, file));
+    if leaves_project {
+        return Err(project_forbidden(ctx));
+    }
     Ok(())
+}
+
+fn stays_inside(root: &Path, file: &str) -> bool {
+    let target: PathBuf = root.join(file).components().collect();
+    if let Ok(real) = target.canonicalize() {
+        return real.starts_with(root);
+    }
+    let climbs = target
+        .components()
+        .any(|part| matches!(part, Component::ParentDir));
+    !climbs
+        && target
+            .ancestors()
+            .find(|path| path.symlink_metadata().is_ok())
+            .and_then(|path| path.canonicalize().ok())
+            .is_some_and(|real| real.starts_with(root))
 }
 
 async fn require_allowed_run(
