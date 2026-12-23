@@ -186,9 +186,9 @@ final class BotParityTests: XCTestCase {
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!, pngStub)
             } else if path == "/api/bots/bot-1/browser/wall/resolve" {
                 let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
-                XCTAssertEqual(body["action"] as? String, "abort")
+                XCTAssertEqual(body["action"] as? String, "finish")
                 XCTAssertEqual(body["runId"] as? String, "run-1")
-                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"ok":true,"botId":"bot-1","action":"abort","runId":"run-1","runState":"CANCELLED"}"#.utf8))
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"ok":true,"botId":"bot-1","action":"finish","runId":"run-1","runState":"DONE"}"#.utf8))
             }
             throw URLError(.badURL)
         }
@@ -204,7 +204,7 @@ final class BotParityTests: XCTestCase {
         let bytes = try await repo.fetchBrowserScreenshot(botId: "bot-1", artifactId: "art-9")
         XCTAssertEqual(bytes, pngStub)
 
-        try await repo.resolveBrowserWall(botId: "bot-1", action: "abort", runId: "run-1")
+        try await repo.resolveBrowserWall(botId: "bot-1", action: "finish", runId: "run-1")
         let paths = ParityMockURLProtocol.requests().compactMap { $0.url?.path }
         XCTAssertEqual(paths, ["/api/bots/bot-1", "/api/bots/bot-1/browser/screenshots/art-9", "/api/bots/bot-1/browser/wall/resolve"])
     }

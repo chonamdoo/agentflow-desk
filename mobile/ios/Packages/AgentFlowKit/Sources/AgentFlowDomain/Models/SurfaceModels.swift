@@ -45,7 +45,6 @@ public struct NotificationItem: Identifiable, Sendable, Equatable, Hashable {
     /// The server's own `kind` when this app does not know it; shown instead of being hidden.
     public let rawKind: String?
     public let isApproval: Bool
-    public let needsYou: Bool
     public let sessionId: String?
     public let projectId: String?
 
@@ -57,12 +56,10 @@ public struct NotificationItem: Identifiable, Sendable, Equatable, Hashable {
         createdAt: Date?,
         rawKind: String? = nil,
         isApproval: Bool = false,
-        needsYou: Bool = false,
         sessionId: String? = nil,
         projectId: String? = nil
     ) {
         self.isApproval = isApproval
-        self.needsYou = needsYou
         self.sessionId = sessionId
         self.projectId = projectId
         self.rawKind = rawKind

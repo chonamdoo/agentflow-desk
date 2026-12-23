@@ -2142,7 +2142,7 @@ public struct OrchestratorReducer: MviReducer {
                 next.pendingStarterPrompt = nil
             } else {
                 next.needsTargetReselection = true
-                next.errorMessage = "선택한 프로젝트가 목록에 없습니다. 위쪽 제목에서 프로젝트를 다시 선택하세요."
+                next.errorMessage = "선택한 프로젝트가 목록에 없습니다. 받는 곳을 다시 선택하세요."
             }
             return ReduceResult(state: next)
 
@@ -2298,7 +2298,7 @@ public struct OrchestratorReducer: MviReducer {
             guard !next.isSending else { return ReduceResult(state: next) }
             if next.needsTargetReselection {
                 next.errorKind = .send
-                next.errorMessage = "선택한 프로젝트가 목록에 없습니다. 위쪽 제목에서 프로젝트를 다시 선택하세요."
+                next.errorMessage = "선택한 프로젝트가 목록에 없습니다. 받는 곳을 다시 선택하세요."
                 return ReduceResult(state: next)
             }
             let rawText = next.composerText
@@ -2996,7 +2996,6 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var activeSendDefaultReset: Bool
     public var confirmedChoiceCount: Int
     public var errorMessage: String?
-    public var isUnavailable: Bool
 
     public init(
         sessionId: String = "",
@@ -3037,8 +3036,7 @@ public struct ProjectSessionState: Sendable, Equatable {
         activeSendIsChoice: Bool = false,
         activeSendDefaultReset: Bool = false,
         confirmedChoiceCount: Int = 0,
-        errorMessage: String? = nil,
-        isUnavailable: Bool = false
+        errorMessage: String? = nil
     ) {
         self.sessionId = sessionId
         self.projectName = projectName
@@ -3079,7 +3077,6 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.activeSendDefaultReset = activeSendDefaultReset
         self.confirmedChoiceCount = confirmedChoiceCount
         self.errorMessage = errorMessage
-        self.isUnavailable = isUnavailable
     }
 
     public var isTurnInFlight: Bool {
@@ -3130,7 +3127,6 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case realtimeResync
     case loaded(ProjectSessionDetail, generation: Int)
     case loadFailed(String, generation: Int)
-    case conversationUnavailable(generation: Int)
     case selectModel(ComposerModel?)
     case updateComposer(String)
     case updateAttachments([ChatAttachmentDraft])
@@ -3305,7 +3301,6 @@ public struct ProjectSessionReducer: MviReducer {
                 next.liveProgressLabel = nil
                 next.turnStartedAt = nil
                 next.livenessGuard = ProgressLivenessGuard()
-                next.isUnavailable = false
             } else {
                 if !projectName.isEmpty { next.projectName = projectName }
                 if next.session == nil, let cachedSession { next.session = cachedSession }
@@ -3356,7 +3351,6 @@ public struct ProjectSessionReducer: MviReducer {
             next.isFetching = false
             next.isLoading = false
             next.isOffline = false
-            next.isUnavailable = false
             next.errorMessage = nil
             let sameAfRun = next.session?.afRun != nil && next.session?.afRun == detail.session.afRun
             let resolvedCardState: CardState?
@@ -3417,23 +3411,6 @@ public struct ProjectSessionReducer: MviReducer {
                 return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId, generation: next.loadGeneration)])
             }
             return ReduceResult(state: next)
-
-        case .conversationUnavailable(let generation):
-            guard generation == next.loadGeneration else {
-                return ReduceResult(state: next)
-            }
-            return ReduceResult(state: ProjectSessionState(
-                sessionId: next.sessionId,
-                composerText: next.composerText,
-                attachments: next.attachments,
-                attachedMaterial: next.attachedMaterial,
-                draftsBySessionId: next.draftsBySessionId,
-                pendingSubmissionsBySessionId: next.pendingSubmissionsBySessionId,
-                loadGeneration: next.loadGeneration,
-                nextSendToken: next.nextSendToken,
-                confirmedChoiceCount: next.confirmedChoiceCount,
-                isUnavailable: true
-            ))
 
         case .loadFailed(let message, let generation):
             guard generation == next.loadGeneration else {

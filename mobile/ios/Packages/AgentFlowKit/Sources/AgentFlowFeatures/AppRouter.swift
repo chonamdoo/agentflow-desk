@@ -71,7 +71,6 @@ public final class AppRouter {
         didSet { if selectedTab == .confirmations && oldValue != confirmationsPath { presentationID = UUID() } }
     }
     var projectDetailId: String?
-    var chat: ChatRoot = .unopened
     public var projectsPath: [AppRoute] = [] {
         didSet { if selectedTab == .projects && oldValue != projectsPath { presentationID = UUID() } }
     }
@@ -130,21 +129,8 @@ public final class AppRouter {
         }
     }
 
-    var openedSession: LastChat? {
-        guard case .projectSession(let projectId, let sessionId, _, _) = self[keyPath: selectedPath].last,
-              !projectId.isEmpty else { return nil }
-        return LastChat(projectId: projectId, sessionId: sessionId)
-    }
-
-    func showChat(_ next: ChatRoot) {
-        chat = next
-        homePath = []
-        selectedTab = .home
-    }
-
     func leavePreviousComputer() {
         projectDetailId = nil
-        chat = .unopened
         homePath.removeAll { !$0.isSettings }
         confirmationsPath.removeAll { !$0.isSettings }
         projectsPath.removeAll { !$0.isSettings }
@@ -154,9 +140,6 @@ public final class AppRouter {
     func reconcileProjects(_ ids: Set<String>) {
         if let projectDetailId, !ids.contains(projectDetailId) {
             self.projectDetailId = nil
-        }
-        if case .session(let projectId, _, _, _) = chat, !ids.contains(projectId) {
-            chat = .unopened
         }
         homePath = reconciled(homePath, available: ids)
         projectsPath = reconciled(projectsPath, available: ids)

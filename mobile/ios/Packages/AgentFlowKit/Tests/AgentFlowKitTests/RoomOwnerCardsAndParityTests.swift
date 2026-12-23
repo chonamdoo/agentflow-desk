@@ -236,8 +236,8 @@ final class RoomOwnerCardsAndParityTests: XCTestCase {
             [.postMessage(roomId: "room-1", content: "방향 수정해 주세요", turnSeq: 2, targetBotId: nil, attachments: [], sendMode: .stopAndSend, resume: false)]
         )
 
-        let stopRes = reducer.reduce(state: state, intent: .stopRoom)
-        XCTAssertEqual(stopRes.effects, [.postStop(roomId: "room-1")])
+        let stopBotRes = reducer.reduce(state: state, intent: .stopBot(botId: "bot-a"))
+        XCTAssertEqual(stopBotRes.effects, [.postStopBot(roomId: "room-1", botId: "bot-a")])
 
         let firstCommit = reducer.reduce(
             state: state,
@@ -360,8 +360,8 @@ final class RoomOwnerCardsAndParityTests: XCTestCase {
                 let json = #"{"roomId":"room-1","name":"기획 룸","mode":"coordinator","state":"TURN_ACTIVE","maxHops":6,"members":["bot-a","bot-b"]}"#
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
             }
-            if path == "/api/bots/rooms/room-1/stop" {
-                XCTAssertTrue(body.isEmpty)
+            if path == "/api/bots/rooms/room-1/halt" {
+                XCTAssertEqual(body["botId"] as? String, "bot-a")
                 let json = #"{"roomId":"room-1","name":"기획 룸","mode":"coordinator","state":"HALTED","maxHops":6,"members":["bot-a","bot-b"]}"#
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
             }
@@ -398,7 +398,7 @@ final class RoomOwnerCardsAndParityTests: XCTestCase {
             sendMode: nil,
             resume: true
         )
-        _ = try await repo.stopRoom(roomId: "room-1")
+        _ = try await repo.stopRoom(roomId: "room-1", botId: "bot-a")
         let commitResult = try await repo.commitRoomCard(
             roomId: "room-1",
             cardId: "card-1",
