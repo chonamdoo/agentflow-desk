@@ -247,6 +247,7 @@ fun SettingsScreen(
                 SettingsRow("앱 정보", onClick = { page = SettingsPage.ABOUT })
                 if (host != null && reachable) {
                     AnswerToneSettings(host, workspace, writable)
+                    CompactionSettings(host, workspace, writable)
                 }
                 if (host != null && writable && reachable) {
                     ReplyStyleSettings(host)

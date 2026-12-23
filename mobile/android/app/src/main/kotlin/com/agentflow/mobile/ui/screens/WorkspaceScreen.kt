@@ -49,6 +49,7 @@ import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.PermissionLevel
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.WorkTaskBoard
@@ -395,7 +396,7 @@ internal fun WorkspaceScreen(
                                 SectionLabel("새 세션 기본값")
                                 SettingsRow("기본 브랜치", subtitle = project.defaultBranch ?: "자동")
                                 SettingsRow("기본 모델", subtitle = listOfNotNull(project.defaultProvider, project.defaultModel, project.defaultEffort).joinToString(" · ").ifBlank { "기본값" })
-                                SettingsRow("실행 권한", subtitle = project.autonomy ?: "기본값", locked = true)
+                                SettingsRow("실행 권한", subtitle = PermissionLevel.labelKo(project.autonomy) ?: "기본값", locked = true)
                                 TextButton({ show(ProjectForm.ENV) }, enabled = writable && !busy) { Text("환경 편집") }
                             }
                             ProjectTab.GIT -> item {
