@@ -83,6 +83,7 @@ sudo afdesk-hostctl status --json
 - The return is automatic only when both releases have the same migrations **and** the database schema did not change. Otherwise the deploy halts, because the previous release may not read the new database.
 - From a halt, deploy a fixed release, or run `rollback --restore-db`. **`--restore-db` discards everything written after the backup.** The restored host starts in `boot-hold`: check it, then run `resume`.
 - After a release is confirmed, its backup is gone and `--restore-db` is refused. Use `RESTORE-DRILL.md` for older data.
+- The deploy unit calls `deploy-recover --only <deploy id>` when it ends. It touches only the deploy that this unit started, so a refused command changes nothing. Run `deploy-recover` without arguments by hand.
 - Running turns are cut off by a deploy, like in any restart. No mobile notification is sent while the server is down.
 
 **First switch of an existing VM.** `deploy` answers `layout_not_initialized` until `provision.sh` has moved the installed server into a first release. With zero active runs, run `provision.sh`: it stops the server, moves the files, and starts the server from the new path. It refuses when a run is active. If the server is not running, pass `--server-version <version>`, because the version cannot be read. The first release has no known commit, so the first `deploy` cannot tell whether the bundle is newer. Check that yourself.

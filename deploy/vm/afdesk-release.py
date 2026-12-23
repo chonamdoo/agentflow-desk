@@ -2,6 +2,7 @@
 import argparse
 import datetime
 import fcntl
+import gzip
 import hashlib
 import http.client
 import json
@@ -41,6 +42,8 @@ VERSION = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+]{0,63}")
 RELEASE = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+]{0,63}-[0-9a-f]{8}")
 BACKUP = re.compile(r"[0-9A-Za-z-]{1,64}\.db")
 DEPLOY_ID = re.compile(r"[0-9A-Za-z-]{1,60}")
+LOCK_OWNER = re.compile(rb"([1-9][0-9]{0,9})\s*")
+MAX_PID = 2**31 - 1
 PROBES_TO_CONFIRM = 3
 SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
 
@@ -118,10 +121,17 @@ def replace_link(path, target):
     fsync_path(parent)
 
 
+def open_regular(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise HostError(f"not a regular file: {path}")
+    return os.fdopen(fd, "rb")
+
+
 def sha256_file(path):
     digest = hashlib.sha256()
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd, "rb") as fh:
+    with open_regular(path) as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
@@ -334,7 +344,7 @@ def check_record(record):
 
 
 class Host:
-    def __init__(self, test_root, serial, hostctl):
+    def __init__(self, test_root, serial, hostctl=""):
         root = os.path.realpath(test_root) if test_root else ""
         settings = {}
         if root and os.path.exists(f"{root}/release-test.json"):
@@ -529,14 +539,16 @@ class Host:
 
     def lock_owner_alive(self):
         try:
-            with open(f"{self.desk_home}/desk.server.lock", encoding="utf-8") as fh:
-                owner = fh.readline().strip()
+            with open_regular(f"{self.desk_home}/desk.server.lock") as fh:
+                owner = LOCK_OWNER.fullmatch(fh.read(64))
         except FileNotFoundError:
             return False
-        if not owner.isdigit() or int(owner) == 0:
+        except OSError as err:
+            raise HostError(f"desk.server.lock: {err}") from err
+        if not owner or int(owner[1]) > MAX_PID:
             raise HostError("desk.server.lock has no readable owner")
         try:
-            os.kill(int(owner), 0)
+            os.kill(int(owner[1]), 0)
         except ProcessLookupError:
             return False
         except PermissionError:
@@ -930,14 +942,23 @@ class Host:
         )
         self.step_done()
 
-    def recover(self, boot):
-        code = self.recover_record(boot)
+    def recover(self, boot, only=""):
+        code = self.recover_record(boot, only)
         ended = self.record is None or self.record["phase"] == "settled"
         return EXIT_OK if ended else code
 
-    def recover_record(self, boot):
+    def owns_record(self, deploy_id):
+        try:
+            record = self.read_record()
+        except RecordUnreadable:
+            return False
+        return record is not None and record["deployId"] == deploy_id
+
+    def recover_record(self, boot, only):
         self.boot = boot
         self.lock()
+        if only and not self.owns_record(only):
+            return EXIT_OK
         if not boot and self.shutting_down():
             self.say("the host is shutting down; the next boot recovers the deploy")
             return EXIT_REFUSED
@@ -1031,7 +1052,7 @@ class Host:
             "--wait", "--pipe", "--collect", "--quiet",
             "--property=KillMode=control-group",
             "--property=TimeoutStopSec=900",
-            f"--property=ExecStopPost=-{self.hostctl} deploy-recover",
+            f"--property=ExecStopPost=-{self.hostctl} deploy-recover --only {deploy_id}",
             "--", *tool, action, "--id", deploy_id, *options,
         ]
         try:
@@ -1154,6 +1175,12 @@ def write_manifest(tree, manifest):
         fh.write("\n")
 
 
+def plain_entry(entry):
+    entry.mtime = entry.uid = entry.gid = 0
+    entry.uname = entry.gname = ""
+    return entry
+
+
 def pack(args):
     if args.git_sha and not GIT_SHA.fullmatch(args.git_sha):
         raise Refused("release_invalid", "gitSha")
@@ -1168,9 +1195,13 @@ def pack(args):
     )
     seal_tree(args.tree)
     if args.bundle:
-        with tarfile.open(args.bundle, "x:gz") as archive:
+        with (
+            open(args.bundle, "xb") as out,
+            gzip.GzipFile(filename="", mode="wb", fileobj=out, mtime=0) as packed,
+            tarfile.open(fileobj=packed, mode="w", format=tarfile.PAX_FORMAT) as archive,
+        ):
             for name in sorted(os.listdir(args.tree)):
-                archive.add(f"{args.tree}/{name}", arcname=name)
+                archive.add(f"{args.tree}/{name}", arcname=name, filter=plain_entry)
         print(sha256_file(args.bundle))
     return EXIT_OK
 
@@ -1190,7 +1221,9 @@ def parse_args(argv):
         command = commands.add_parser(name)
         command.add_argument("--restore-db", action="store_true")
         command.add_argument("--id", default="")
-    commands.add_parser("recover").add_argument("--boot", action="store_true")
+    recover = commands.add_parser("recover")
+    recover.add_argument("--boot", action="store_true")
+    recover.add_argument("--only", default="")
     commands.add_parser("resume")
     commands.add_parser("status")
     layout = commands.add_parser("init-layout")
@@ -1231,7 +1264,7 @@ def run(args):
     if args.command == "rollback":
         return host.rollback(args.restore_db, args.id or new_deploy_id())
     if args.command == "recover":
-        return host.recover(args.boot)
+        return host.recover(args.boot, args.only)
     if args.command == "resume":
         return host.resume()
     if args.command == "init-layout":

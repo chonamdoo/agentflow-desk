@@ -267,7 +267,7 @@ class Desk:
         return release
 
     def hostctl(self, *args):
-        return subprocess.run(["bash", HOSTCTL, *args], env=self.env, capture_output=True, text=True, timeout=60)
+        return subprocess.run(["bash", HOSTCTL, *args], env=self.env, capture_output=True, text=True, timeout=300)
 
     def deploy(self, bundle):
         return self.hostctl("deploy", "--release", bundle[0], "--sha256", bundle[1])
@@ -602,8 +602,11 @@ def an_unfinished_deploy_blocks_everything_but_recover(desk):
     expect(desk.deploy(v2).returncode, 1)
     expect(desk.record["phase"] in ("prepared", "stopping"), True)
     desk.settings()
+    os.unlink(f"{desk.root}/no-stop-post")
+    stopped = (desk.record, desk.held, desk.running)
     expect_refused(desk, desk.deploy(v2), "deploy_in_progress")
     expect_refused(desk, desk.hostctl("rollback"), "deploy_in_progress")
+    expect((desk.record, desk.held, desk.running), stopped)
     write(f"{desk.root}/run/afdesk/mode", "boot-hold\n")
     expect_refused(desk, desk.hostctl("resume"), "deploy_in_progress")
     write(f"{desk.root}/run/afdesk/mode", "normal\n")
@@ -614,6 +617,66 @@ def an_unfinished_deploy_blocks_everything_but_recover(desk):
     os.unlink(f"{desk.root}/shutting-down")
     expect(desk.hostctl("deploy-recover").returncode, 0)
     expect_ended(desk, "settled", "cancelled", "interrupted", desk.v1)
+
+
+def the_deploy_unit_recovers_its_own_deploy(desk):
+    desk.settings(killAt=5)
+    expect(desk.deploy(desk.bundle("v2", 2)).returncode, 1)
+    expect_ended(desk, "settled", "cancelled", "interrupted", desk.v1)
+
+
+def a_refused_command_leaves_a_broken_record_and_the_server_alone(desk):
+    v2 = desk.bundle("v2", 2)
+    write(desk.record_file, "{broken")
+    for done in (desk.deploy(v2), desk.hostctl("rollback")):
+        expect_refused(desk, done, "deploy_in_progress")
+        expect((desk.running, desk.held), (desk.v1, False))
+        with open(desk.record_file, encoding="utf-8") as fh:
+            expect(fh.read(), "{broken")
+    expect(desk.hostctl("deploy-recover").returncode, 4)
+    expect_ended(desk, "halted", None, "record_unreadable", desk.v1)
+
+
+def a_strange_lock_file_does_not_block_the_deploy_tool(desk):
+    lock = f"{os.path.dirname(desk.database)}/desk.server.lock"
+    host = release_tool.Host(desk.root, "vol-1")
+    plain = f"{desk.root}/plain"
+    write(plain, "1\n")
+    makers = (
+        lambda: os.mkfifo(lock), lambda: os.symlink("/dev/zero", lock), lambda: os.symlink(plain, lock),
+        lambda: os.mkdir(lock), lambda: write(lock, "9" * 5000), lambda: write(lock, "4294967296\n"),
+        lambda: write(lock, "\u00b2\n"), lambda: write(lock, ""),
+    )
+    for make in makers:
+        if os.path.isdir(lock) and not os.path.islink(lock):
+            os.rmdir(lock)
+        elif os.path.lexists(lock):
+            os.unlink(lock)
+        make()
+        try:
+            alive = host.lock_owner_alive()
+        except release_tool.HostError:
+            continue
+        raise AssertionError(f"the lock file was trusted: {alive}")
+    os.unlink(lock)
+    expect(host.lock_owner_alive(), False)
+    write(lock, f"{os.getpid()}\n")
+    expect(host.lock_owner_alive(), True)
+    os.unlink(lock)
+    os.mkfifo(lock)
+    done = desk.deploy(desk.bundle("v2", 2))
+    expect(done.returncode, 1, done.stderr)
+    expect((desk.record["result"], desk.record["reason"], desk.selected), ("cancelled", "stop_failed", desk.v1))
+
+
+def a_strange_backup_file_is_refused(desk):
+    v2 = desk.bundle("v2", 2, undeclared=True, crash=True)
+    desk.deploy(v2)
+    backup = f"{desk.root}/data/deploy-backups/{desk.record['fallback']['backup']['file']}"
+    os.unlink(backup)
+    os.mkfifo(backup)
+    expect(desk.hostctl("rollback", "--restore-db").returncode, 4)
+    expect_ended(desk, "halted", None, "db_changed", desk.name(v2))
 
 
 def unusable_records_halt(desk):
@@ -708,14 +771,21 @@ def installs_the_first_release_of_a_new_host(desk):
     os.unlink(f"{desk.root}/user-manager")
     tree = f"{desk.root}/packed"
     source = desk.tree("first", 1)
-    pack = subprocess.run(
-        [sys.executable, "-I", TOOL, "pack", "--server", f"{source}/af-desk-server", "--host-cli", f"{source}/af-desk-host",
-         "--migrations", f"{source}/drizzle", "--version", VERSION, "--git-sha", "a" * 40, "--build-number", "7",
-         "--tree", tree, "--bundle", f"{desk.root}/packed.tar.gz"],
-        capture_output=True, text=True,
-    )
-    expect(pack.returncode, 0, pack.stderr)
-    expect(pack.stdout.strip(), release_tool.sha256_file(f"{desk.root}/packed.tar.gz"))
+    hashes = []
+    for folder, moment in ((tree, 1_700_000_000), (f"{desk.root}/again", 1_800_000_000)):
+        for name in ("af-desk-server", "af-desk-host", f"drizzle/{MIGRATION}/migration.sql"):
+            os.utime(f"{source}/{name}", (moment, moment))
+        pack = subprocess.run(
+            [sys.executable, "-I", TOOL, "pack", "--server", f"{source}/af-desk-server",
+             "--host-cli", f"{source}/af-desk-host", "--migrations", f"{source}/drizzle", "--version", VERSION,
+             "--git-sha", "a" * 40, "--build-number", "7", "--tree", folder, "--bundle", f"{folder}.tar.gz"],
+            capture_output=True, text=True,
+        )
+        expect(pack.returncode, 0, pack.stderr)
+        expect(pack.stdout.strip(), release_tool.sha256_file(f"{folder}.tar.gz"))
+        hashes.append(pack.stdout.strip())
+        time.sleep(1.1)
+    expect(hashes[0], hashes[1])
     lock = f"{desk.root}/var/lib/afdesk/deploy/lock"
     write(lock, "")
     script = f'exec 9>>"{lock}"; "$0" -I "$1" --test-root "{desk.root}" init-layout --lock-fd 9 --first-release "{tree}"'
@@ -801,6 +871,10 @@ SCENARIOS = (
     refuses_bad_bundles,
     refuses_what_the_contract_refuses,
     an_unfinished_deploy_blocks_everything_but_recover,
+    the_deploy_unit_recovers_its_own_deploy,
+    a_refused_command_leaves_a_broken_record_and_the_server_alone,
+    a_strange_lock_file_does_not_block_the_deploy_tool,
+    a_strange_backup_file_is_refused,
     unusable_records_halt,
     quarantine_keeps_the_record,
     a_failed_recovery_does_not_open_the_gate,

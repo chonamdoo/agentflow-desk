@@ -87,6 +87,6 @@ deploy/vm/gcp/restore-volume.sh --dry-run --mode new-instance --snapshot <snap-n
 1. Check out a commit that is on the first-parent history of `origin/main`, in a full clone. Any other commit is refused.
 2. Run with `--dry-run` first. It makes no cloud call.
 3. The command opens the IAP SSH firewall rule, builds, deploys, deletes the rule, and then runs `firewall-zero-ingress.sh --check`. If the command is killed before it deletes the rule, delete it by hand and run the check again.
-4. The exit code is the one from `afdesk-hostctl deploy`: `3` means the previous release is running again, `4` means the server is stopped and waits for a person.
+4. The exit code is the one from `afdesk-hostctl deploy`: `3` means the previous release is running again, `4` means the server is stopped and waits for a person. `5` means the deploy succeeded but the firewall rule could not be deleted or checked: delete the rule by hand and run the check again. When both fail, the exit code is the one from the deploy and the output has a `FAIL:` line about the rule.
 
 Use `--init-layout` once, on a VM that was installed before releases existed. It runs `provision.sh` before the deploy. `provision.sh` refuses when a run is active.

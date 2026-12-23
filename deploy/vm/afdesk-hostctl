@@ -374,11 +374,11 @@ cmd_rollback() {
 }
 
 cmd_deploy_recover() {
-  if [ "$#" -ne 0 ]; then
-    echo "Usage: afdesk-hostctl deploy-recover" >&2
+  if [ "$#" -ne 0 ] && { [ "$#" -ne 2 ] || [ "$1" != "--only" ] || [ -z "$2" ]; }; then
+    echo "Usage: afdesk-hostctl deploy-recover [--only <deploy-id>]" >&2
     exit 2
   fi
-  release_tool recover
+  release_tool recover "$@"
 }
 
 cmd_adopt_begin() {

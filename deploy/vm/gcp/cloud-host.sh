@@ -325,14 +325,19 @@ RELEASE_VERSION=""
 
 remove_iap_rule() {
   if [ "$IAP_CREATED" -eq 1 ]; then
-    gcloud compute firewall-rules delete "$IAP_RULE_NAME" --project="$PROJECT" --quiet
+    gcloud compute firewall-rules delete "$IAP_RULE_NAME" --project="$PROJECT" --quiet || return 1
     IAP_CREATED=0
   fi
 }
 
 cleanup_remote_session() {
+  local code=$?
   [ -z "$STAGE_DIR" ] || rm -rf "$STAGE_DIR"
-  remove_iap_rule
+  if ! remove_iap_rule; then
+    echo "FAIL: $IAP_RULE_NAME was not deleted; delete it by hand" >&2
+    [ "$code" -ne 0 ] || code=1
+  fi
+  exit "$code"
 }
 
 open_iap_session() {
@@ -469,9 +474,15 @@ REMOTE_EOF
     --project="$PROJECT" --zone="$ZONE" --tunnel-through-iap --quiet \
     --command="sudo env RUST_VERSION='${RUST_VERSION}' RELEASE_VERSION='${RELEASE_VERSION}' RELEASE_SHA='${RELEASE_SHA}' BUILD_NUMBER=$BUILD_NUMBER INIT_LAYOUT=$INIT_LAYOUT bash -s" ||
     DEPLOY_CODE=$?
-  remove_iap_rule
-  bash "$SCRIPT_DIR/firewall-zero-ingress.sh" --check --project "$PROJECT" --network "$NETWORK" --tag "$NETWORK_TAG" --include-ipv6
   echo "afdesk-hostctl deploy exit code: $DEPLOY_CODE"
+  FIREWALL_CLOSED=1
+  remove_iap_rule || FIREWALL_CLOSED=0
+  bash "$SCRIPT_DIR/firewall-zero-ingress.sh" --check --project "$PROJECT" --network "$NETWORK" --tag "$NETWORK_TAG" --include-ipv6 ||
+    FIREWALL_CLOSED=0
+  if [ "$FIREWALL_CLOSED" -eq 0 ]; then
+    echo "FAIL: cannot prove that $IAP_RULE_NAME is gone; delete it by hand and run firewall-zero-ingress.sh --check" >&2
+    [ "$DEPLOY_CODE" -ne 0 ] || DEPLOY_CODE=5
+  fi
   exit "$DEPLOY_CODE"
 fi
 

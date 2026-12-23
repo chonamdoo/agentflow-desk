@@ -650,7 +650,8 @@ cat > "$MOCK_BIN_DEPLOY/gcloud" <<EOF
 set -euo pipefail
 printf '%s\n' "\$*" >> "$MOCK_LOG"
 case "\$*" in
-  *"compute firewall-rules list "*) cat "$TMP_DIR/fw-good-v6.json" ;;
+  *"compute firewall-rules list "*) [ "\${FAKE_FIREWALL:-}" != audit ] || exit 9; cat "$TMP_DIR/fw-good-v6.json" ;;
+  *"compute firewall-rules delete "*) [ "\${FAKE_FIREWALL:-}" != delete ] || exit 9 ;;
   *"compute scp "*) tar -tzf "\$3" > "$TMP_DIR/deploy-files.txt" ;;
   *"compute ssh "*"sudo -n true"*) ;;
   *"compute ssh "*) cat > "$TMP_DIR/deploy-remote.sh"; exit "\${FAKE_DEPLOY_CODE:-0}" ;;
@@ -660,7 +661,7 @@ chmod +x "$MOCK_BIN_DEPLOY/gcloud"
 
 run_cloud_deploy() {
   : > "$MOCK_LOG"
-  env PATH="$MOCK_BIN_DEPLOY:$PATH" FAKE_DEPLOY_CODE="$1" bash "$DEPLOY_REPO/deploy/vm/gcp/cloud-host.sh" \
+  env PATH="$MOCK_BIN_DEPLOY:$PATH" FAKE_DEPLOY_CODE="$1" FAKE_FIREWALL="${2:-}" bash "$DEPLOY_REPO/deploy/vm/gcp/cloud-host.sh" \
     deploy --project test-proj --desk-home "$TMP_DIR/desk-home-deploy"
 }
 
@@ -676,6 +677,17 @@ for code in 0 1 3 4; do
     pass "mocked gcloud: cloud-host.sh deploy returns $code and closes the IAP rule"
   else
     fail "mocked gcloud: cloud-host.sh deploy returns $code and closes the IAP rule (rc=$rc open=$opened ssh=$handed delete=$closed audit=$audited)"
+  fi
+done
+for case in 0:audit:5 0:delete:5 3:audit:3 4:delete:4; do
+  IFS=: read -r code broken wanted <<< "$case"
+  rc=0
+  run_cloud_deploy "$code" "$broken" > "$TMP_DIR/deploy-out.txt" 2>&1 || rc=$?
+  if [ "$rc" -eq "$wanted" ] && grep -q "^afdesk-hostctl deploy exit code: $code$" "$TMP_DIR/deploy-out.txt" && \
+     grep -q '^FAIL: .*afdesk-bootstrap-iap-ssh' "$TMP_DIR/deploy-out.txt" && grep -q 'firewall-rules list ' "$MOCK_LOG"; then
+    pass "mocked gcloud: a failed firewall $broken does not hide deploy result $code"
+  else
+    fail "mocked gcloud: a failed firewall $broken does not hide deploy result $code (rc=$rc)"
   fi
 done
 if bash -n "$TMP_DIR/deploy-remote.sh" && \
