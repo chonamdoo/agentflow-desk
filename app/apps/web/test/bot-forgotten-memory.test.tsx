@@ -108,6 +108,12 @@ describe("forgotten memory kept in backups", () => {
     expect(screen.getByRole("status").textContent).toContain("1 backups could not be read");
   });
 
+  it("does not say there is nothing to restore when no backup could be read", async () => {
+    await openSection({ backups: { "backup-bad.db": "backup_memory_unreadable" } });
+    expect(await screen.findByText(/1 backups could not be read/)).toBeTruthy();
+    expect(screen.queryByText("Backups hold no forgotten memory to restore.")).toBeNull();
+  });
+
   it("explains why the list is missing instead of showing an empty one", async () => {
     await openSection({ backups: { "backup-ok.db": "local_confirmation_required" } });
     const alert = await screen.findByRole("alert");

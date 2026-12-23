@@ -112,9 +112,11 @@ function ForgottenList({ botId, noteCount, locked, onRestored }: BotForgottenMem
         </p>
       ) : null}
       {notes.length === 0 ? (
-        <p className="text-muted-foreground">
-          {t(backups === 0 ? "bots.forgotten.noBackup" : "bots.forgotten.empty")}
-        </p>
+        backups > 0 && unreadable === backups ? null : (
+          <p className="text-muted-foreground">
+            {t(backups === 0 ? "bots.forgotten.noBackup" : "bots.forgotten.empty")}
+          </p>
+        )
       ) : (
         <ul className="divide-y divide-[var(--line)]" data-testid="bot-forgotten-list">
           {notes.map((note) => {
