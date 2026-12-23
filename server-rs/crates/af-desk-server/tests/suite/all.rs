@@ -187,6 +187,8 @@ mod host_cli;
 mod incidents_c36_e2e;
 #[path = "../leader_ro_pm_e2e.rs"]
 mod leader_ro_pm_e2e;
+#[path = "../login_dirs_read_deny_e2e.rs"]
+mod login_dirs_read_deny_e2e;
 #[path = "../lsp_manager_ls1_e2e.rs"]
 mod lsp_manager_ls1_e2e;
 #[path = "../lsp_manager_ls3_e2e.rs"]
