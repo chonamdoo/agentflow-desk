@@ -3766,7 +3766,62 @@ fn normalized_session_path_eq(a: &str, b: &str) -> bool {
     !na.is_empty() && na == nb
 }
 
+fn real_project_folder(registered: &str) -> PathBuf {
+    let registered = PathBuf::from(registered.trim());
+    if !registered.is_absolute()
+        || registered
+            .components()
+            .any(|part| part == Component::ParentDir)
+        || verify_dir_no_symlinks_from_root(&registered)
+    {
+        return registered;
+    }
+    std::fs::canonicalize(&registered).unwrap_or(registered)
+}
+
+fn inside_real_project_folder(cwd: &str, registered: &str) -> String {
+    let real = real_project_folder(registered);
+    match Path::new(cwd).strip_prefix(registered.trim()) {
+        Ok(inside) if real != Path::new(registered.trim()) => real
+            .components()
+            .chain(inside.components())
+            .collect::<PathBuf>()
+            .to_string_lossy()
+            .into_owned(),
+        _ => cwd.to_string(),
+    }
+}
+
+async fn at_real_project_folder(
+    db: &Arc<DeskDb>,
+    session: &SessionRecord,
+    folder: String,
+) -> String {
+    let Some(pid) = session
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    else {
+        return folder;
+    };
+    match run_db(db, move |d| d.get_project(&pid)).await {
+        Ok(project) => inside_real_project_folder(&folder, &project.path),
+        Err(_) => folder,
+    }
+}
+
 pub(crate) async fn resolve_effective_session_cwd(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session: &SessionRecord,
+) -> Result<String, (&'static str, String)> {
+    let cwd = resolve_recorded_session_cwd(db, data_dir, session).await?;
+    Ok(at_real_project_folder(db, session, cwd).await)
+}
+
+async fn resolve_recorded_session_cwd(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session: &SessionRecord,
@@ -3901,6 +3956,15 @@ pub(crate) async fn resolve_session_read_workspace_dir(
     data_dir: &Path,
     session: &SessionRecord,
 ) -> Result<String, (&'static str, String)> {
+    let folder = resolve_recorded_read_workspace_dir(db, data_dir, session).await?;
+    Ok(at_real_project_folder(db, session, folder).await)
+}
+
+async fn resolve_recorded_read_workspace_dir(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session: &SessionRecord,
+) -> Result<String, (&'static str, String)> {
     let raw_worktree = session
         .worktree_path
         .as_deref()
@@ -3946,7 +4010,7 @@ pub(crate) async fn resolve_session_read_workspace_dir(
             Some(&project.path),
         ));
     }
-    resolve_effective_session_cwd(db, data_dir, session).await
+    resolve_recorded_session_cwd(db, data_dir, session).await
 }
 
 #[derive(Debug, Default)]
@@ -4099,11 +4163,11 @@ async fn resolve_session_project_metadata(
             no_comment_policy: false,
         };
     };
-    let proj_path = PathBuf::from(&project.path);
+    let proj_path = real_project_folder(&project.path);
     let project_path = (project.archived_at.is_none()
         && !is_placeholder_session_cwd(&project.path))
     .then(|| proj_path.clone());
-    let clean_proj_root = normalize_non_traversing_path(&project.path);
+    let clean_proj_root = normalize_non_traversing_path(&proj_path.to_string_lossy());
     let clean_worktree_root = worktree_path
         .and_then(normalize_non_traversing_path)
         .filter(|wt| verify_dir_no_symlinks_from_root(wt));
@@ -4863,7 +4927,7 @@ async fn prepare_session_turn_context_with_options(
                     .await
                     .ok()
                     .filter(|p| p.archived_at.is_none() && !is_placeholder_session_cwd(&p.path))
-                    .map(|p| PathBuf::from(p.path))
+                    .map(|p| real_project_folder(&p.path))
             }
             None => None,
         };
@@ -19876,6 +19940,247 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .await
             .expect_err("missing worktree must fail closed");
         assert_eq!(err.0, "worktree_missing");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_folders_without_links_keep_their_registered_spelling() {
+        let base = std::env::temp_dir().join(format!(
+            "af-runner-plain-project-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let project = base.join("app");
+        std::fs::create_dir_all(project.join("packages/ui")).unwrap();
+        let registered = project.to_string_lossy().to_string();
+
+        for inside in ["", "/", "/packages/ui", "/packages/ui/", "/missing"] {
+            let cwd = format!("{registered}{inside}");
+            assert_eq!(super::inside_real_project_folder(&cwd, &registered), cwd);
+        }
+        for registered in ["", ".", "app", "/af-no-such-folder/app"] {
+            assert_eq!(
+                super::real_project_folder(registered),
+                std::path::Path::new(registered)
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_folder_with_parent_steps_is_not_resolved() {
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "af-runner-parent-project-{}",
+                af_desk_db::write::new_uuid()
+            ));
+        let data_dir = base.join("data");
+        for dir in ["data", "dir-a", "dir-b", "dir-c"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink(base.join("dir-c"), base.join("linked")).unwrap();
+
+        for folder in ["dir-a/../dir-b", "dir-a/../linked"] {
+            let db = std::sync::Arc::new(
+                af_desk_db::DeskDb::open_in_memory(Some(
+                    &af_desk_db::test_support::migrations_dir(),
+                ))
+                .unwrap(),
+            );
+            let registered = base.join(folder);
+            let (project, _) = db
+                .create_project(&json!({
+                    "name": "parent-steps",
+                    "path": registered.to_string_lossy()
+                }))
+                .unwrap();
+            assert_eq!(std::path::Path::new(&project.path), registered);
+            let (mut session, _) = db
+                .create_session(
+                    &json!({
+                        "projectId": project.id,
+                        "provider": "claude",
+                        "role": "worker",
+                        "cwd": registered.to_string_lossy()
+                    }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
+                .unwrap();
+            session.cwd = ".".to_string();
+
+            let resolved = super::resolve_effective_session_cwd(&db, &data_dir, &session)
+                .await
+                .unwrap();
+            assert_eq!(std::path::Path::new(&resolved), registered, "{folder}");
+            let metadata = super::resolve_session_project_metadata(
+                &db,
+                &data_dir,
+                session.project_id.as_deref(),
+                session.worktree_path.as_deref(),
+                &resolved,
+            )
+            .await;
+            assert_eq!(metadata.project_path, Some(registered), "{folder}");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linked_project_folder_runs_at_its_real_location_and_links_inside_stay_links() {
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "af-runner-linked-project-{}",
+                af_desk_db::write::new_uuid()
+            ));
+        let data_dir = base.join("data");
+        let real = base.join("disk/app");
+        let elsewhere = base.join("elsewhere");
+        for dir in [
+            &data_dir,
+            &elsewhere,
+            &real.join("packages/ui"),
+            &real.join("worktrees/task"),
+            &real.join(".agent-flow"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(real.join(".agent-flow/INSTRUCTIONS.md"), "rule\n").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, real.join("link-out")).unwrap();
+        let linked_folder = base.join("app");
+        std::os::unix::fs::symlink(&real, &linked_folder).unwrap();
+        let linked_parent = base.join("linked-disk");
+        std::os::unix::fs::symlink(base.join("disk"), &linked_parent).unwrap();
+
+        for registered in [linked_folder, linked_parent.join("app")] {
+            let db = std::sync::Arc::new(
+                af_desk_db::DeskDb::open_in_memory(Some(
+                    &af_desk_db::test_support::migrations_dir(),
+                ))
+                .unwrap(),
+            );
+            let (project, _) = db
+                .create_project(&json!({
+                    "name": "linked",
+                    "path": registered.to_string_lossy()
+                }))
+                .unwrap();
+            assert_eq!(std::path::Path::new(&project.path), registered);
+            let (session, _) = db
+                .create_session(
+                    &json!({
+                        "projectId": project.id,
+                        "provider": "codex",
+                        "role": "worker",
+                        "cwd": registered.to_string_lossy()
+                    }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
+                .unwrap();
+
+            for provider in ["claude", "codex", "agy", "local-llm"] {
+                for (cwd, worktree, runs_in, skills_from) in [
+                    (registered.clone(), None, real.clone(), real.clone()),
+                    (".".into(), None, real.clone(), real.clone()),
+                    (
+                        registered.join("packages/ui"),
+                        None,
+                        real.join("packages/ui"),
+                        real.join("packages/ui"),
+                    ),
+                    (
+                        registered.join("link-out"),
+                        None,
+                        real.join("link-out"),
+                        real.clone(),
+                    ),
+                    (elsewhere.clone(), None, elsewhere.clone(), real.clone()),
+                    (
+                        registered.join("worktrees/task"),
+                        Some(registered.join("worktrees/task")),
+                        real.join("worktrees/task"),
+                        real.join("worktrees/task"),
+                    ),
+                    (
+                        elsewhere.clone(),
+                        Some(elsewhere.clone()),
+                        elsewhere.clone(),
+                        elsewhere.clone(),
+                    ),
+                ] {
+                    let mut session = session.clone();
+                    session.provider = provider.to_string();
+                    session.cwd = cwd.to_string_lossy().to_string();
+                    session.worktree_path = worktree.map(|path| path.to_string_lossy().to_string());
+                    let resolved = super::resolve_effective_session_cwd(&db, &data_dir, &session)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        std::path::Path::new(&resolved),
+                        runs_in,
+                        "{provider} {cwd:?}"
+                    );
+                    let read_from =
+                        super::resolve_session_read_workspace_dir(&db, &data_dir, &session)
+                            .await
+                            .unwrap();
+                    assert_eq!(
+                        std::path::Path::new(&read_from),
+                        runs_in,
+                        "{provider} {cwd:?}"
+                    );
+
+                    let metadata = super::resolve_session_project_metadata(
+                        &db,
+                        &data_dir,
+                        session.project_id.as_deref(),
+                        session.worktree_path.as_deref(),
+                        &resolved,
+                    )
+                    .await;
+                    assert_eq!(
+                        metadata.project_path.as_ref(),
+                        Some(&real),
+                        "{provider} {cwd:?}"
+                    );
+                    assert_eq!(
+                        metadata.instructions_dir.as_ref(),
+                        Some(&real),
+                        "{provider} {cwd:?}"
+                    );
+                    assert_eq!(
+                        metadata.skill_scan_dir,
+                        Some(skills_from),
+                        "{provider} {cwd:?}"
+                    );
+                }
+            }
+
+            let mut pm = session.clone();
+            pm.role = "pm".to_string();
+            let leader = crate::workspace_isolation::ensure_leader_project_workspace_dir(
+                &data_dir,
+                &project.id,
+            )
+            .unwrap();
+            assert_eq!(
+                super::resolve_effective_session_cwd(&db, &data_dir, &pm)
+                    .await
+                    .unwrap(),
+                leader.to_string_lossy()
+            );
+            assert_eq!(
+                super::resolve_session_read_workspace_dir(&db, &data_dir, &pm)
+                    .await
+                    .unwrap(),
+                real.to_string_lossy()
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }
