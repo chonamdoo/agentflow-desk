@@ -5699,6 +5699,59 @@ async fn scoped_phone_inbox_writes_treat_foreign_items_as_missing() {
 }
 
 #[tokio::test]
+async fn scoped_phone_bulk_inbox_writes_change_only_allowed_items_in_the_matching_state() {
+    let fx = start_scope_fixture("inbox-bulk-state").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    db.with_conn(|conn| {
+        for (id, project, status) in [
+            ("inbox-alpha-done", "proj-alpha", "resolved"),
+            ("inbox-bravosecret-gone", "proj-bravosecret", "dismissed"),
+        ] {
+            conn.execute(
+                "INSERT INTO inbox_items (id, kind, status, priority, notify, title, project_id, created_at, updated_at) \
+                 VALUES (?1, 'info', ?2, 'normal', 'needs_you', ?1, ?3, '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')",
+                [id, status, project],
+            )?;
+        }
+        Ok(())
+    })
+    .expect("seed closed inbox items");
+    let status_of = |id: &str| inbox_row(&db, id)["status"].clone();
+
+    for (action, ids, alpha_after) in [
+        (
+            "dismiss",
+            ["inbox-alpha", "inbox-alpha-done", "inbox-bravosecret"],
+            "dismissed",
+        ),
+        (
+            "restore",
+            ["inbox-alpha", "inbox-alpha-done", "inbox-bravosecret-gone"],
+            "open",
+        ),
+    ] {
+        let (status, reply, raw) = send_json(
+            fx.port,
+            "cds_2616_alpha_std",
+            "POST",
+            &format!("/api/inbox/{action}"),
+            Some(&json!({ "ids": ids })),
+        )
+        .await;
+        assert_eq!(
+            (status, &reply["updated"]),
+            (StatusCode::OK, &json!(1)),
+            "{action}: {raw}"
+        );
+        assert_eq!(status_of("inbox-alpha"), alpha_after, "{action}");
+        assert_eq!(status_of("inbox-alpha-done"), "resolved", "{action}");
+        assert_eq!(status_of("inbox-bravosecret"), "open", "{action}");
+        assert_eq!(status_of("inbox-bravosecret-gone"), "dismissed", "{action}");
+    }
+    fx.stop().await;
+}
+
+#[tokio::test]
 async fn scoped_phone_browser_socket_treats_foreign_sessions_as_missing() {
     let fx = start_scope_fixture("browser-socket").await;
     for token in ["cds_2616_alpha_std", "cds_2616_pub_alpha_std"] {
