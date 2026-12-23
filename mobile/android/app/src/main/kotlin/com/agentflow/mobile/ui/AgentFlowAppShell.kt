@@ -145,6 +145,7 @@ import com.agentflow.mobile.ui.screens.WorkTasksUi
 import com.agentflow.mobile.ui.screens.lastQuestionId
 import com.agentflow.mobile.ui.screens.workActionsBlockedReason
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
+import com.agentflow.mobile.viewmodel.ProjectOverviewViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
@@ -206,6 +207,7 @@ fun AgentFlowAppShell(
     val afParityViewModel: AfParityViewModel = hiltViewModel()
     val sideChatViewModel: SideChatViewModel = hiltViewModel()
     val sideAnswersViewModel: SessionParityViewModel = hiltViewModel(key = "side-chat")
+    val projectOverviewViewModel: ProjectOverviewViewModel = hiltViewModel()
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
 
@@ -967,6 +969,7 @@ fun AgentFlowAppShell(
                             scope = actionScope,
                             workspace = workspace,
                             gitWork = gitWork,
+                            readProjectNames = afParityViewModel::projectNamesAwait,
                             onRefresh = homeViewModel::refresh,
                             onSearch = { push(AppDestination.Search) },
                             onRequest = { id ->
@@ -983,6 +986,7 @@ fun AgentFlowAppShell(
                             waits = { waitsForSend(it, briefingState.isSending, briefingState.selectedProjectId) },
                             onAddProjectAf = afParityViewModel::addProjectAwait,
                             loadWorkTasks = workTasksViewModel::readBoard,
+                            overview = projectOverviewViewModel,
                         )
                     }
                 }

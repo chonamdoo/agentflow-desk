@@ -13,6 +13,7 @@ import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.LastChat
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Mutex
 
 @HiltViewModel
@@ -31,6 +32,8 @@ class WorkspaceViewModel @Inject constructor(
     internal fun forgetNotesOutside(host: HostProfile?) {
         editors.keys.filter { it.first != host }.forEach { editors.remove(it)?.clear() }
     }
+
+    internal suspend fun <T> outliveScreen(work: suspend () -> T): T = viewModelScope.async { work() }.await()
 
     fun pins(host: HostProfile) = prefs.pinnedSessions(host.id)
 
