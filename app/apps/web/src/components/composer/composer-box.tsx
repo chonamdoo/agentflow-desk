@@ -91,7 +91,6 @@ export function ComposerBox({
   newConversation = false,
   combobox,
   menu,
-  aboveBox,
   pinnedBanner,
   hasOverflow = false,
   contextSession,
@@ -116,7 +115,6 @@ export function ComposerBox({
   newConversation?: boolean;
   combobox?: { listId: string; open: boolean; activeId?: string };
   menu?: ReactNode;
-  aboveBox?: ReactNode;
   pinnedBanner?: ReactNode;
   hasOverflow?: boolean;
   contextSession?: Session;
@@ -325,7 +323,6 @@ export function ComposerBox({
     <div className="message-dock voice-composer">
       <div className="relative">
         {!activeVoice && menu}
-        {aboveBox ? <div className="message-above">{aboveBox}</div> : null}
         {pinnedBanner ? (
           <div
             data-testid="composer-pinned-banner"
