@@ -15,10 +15,17 @@ struct PairedPhone: Sendable {
 }
 
 @MainActor
-struct LiveDesk {
+final class LiveDesk {
     let baseURL: URL
     let token: String
     let homeDir: URL
+    private var phones: [PairedPhone] = []
+
+    init(baseURL: URL, token: String, homeDir: URL) {
+        self.baseURL = baseURL
+        self.token = token
+        self.homeDir = homeDir
+    }
 
     static func run(_ body: @MainActor (LiveDesk) async throws -> Void) async throws {
         guard let bin = ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]?
@@ -36,10 +43,19 @@ struct LiveDesk {
             try await desk.call("POST", "/api/setup/complete")
             try await body(desk)
         } catch {
+            await desk.forgetPhones()
             await server.stop()
             throw error
         }
+        await desk.forgetPhones()
         await server.stop()
+    }
+
+    private func forgetPhones() async {
+        for phone in phones.reversed() {
+            do { try await phone.profiles.deleteProfile(id: phone.profile.id) } catch { XCTFail("짝지은 기기를 지우지 못했습니다: \(error)") }
+        }
+        phones = []
     }
 
     @discardableResult
@@ -70,7 +86,9 @@ struct LiveDesk {
         )
         try await profiles.saveProfile(profile, bearerToken: try XCTUnwrap(exchanged["sessionToken"] as? String))
         _ = try await profiles.selectProfile(id: profile.id)
-        return PairedPhone(api: api, profiles: profiles, profile: profile)
+        let phone = PairedPhone(api: api, profiles: profiles, profile: profile)
+        phones.append(phone)
+        return phone
     }
 
     func makeBot(_ slug: String) async throws -> String {
@@ -103,12 +121,17 @@ struct LiveDesk {
 
 @MainActor
 func assertRefused(
-    _ message: String, file: StaticString = #filePath, line: UInt = #line,
+    _ message: String, codes: Set<String> = ["forbidden", "mobile_readonly"],
+    file: StaticString = #filePath, line: UInt = #line,
     _ operation: @MainActor () async throws -> Void
 ) async {
     do {
         try await operation()
         XCTFail("서버가 받아들였습니다: \(message)", file: file, line: line)
-    } catch {}
+    } catch DomainError.serverRefused(let code, let reason) {
+        XCTAssertTrue(codes.contains(code), "\(message): \(code) \(reason)", file: file, line: line)
+    } catch {
+        XCTFail("서버의 거절이 아닌 오류입니다: \(message): \(error)", file: file, line: line)
+    }
 }
 #endif

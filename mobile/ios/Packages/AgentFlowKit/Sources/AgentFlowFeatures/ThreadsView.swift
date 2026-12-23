@@ -593,6 +593,7 @@ public struct BotLiveRunView: View {
     private let estopActive: Bool
     private let hostMode: HostMode?
     private let browserCapabilities: BotBrowserCapabilities
+    private let browserWallRequest: BrowserWallRequest?
     private let routines: [BotRoutineSummary]
     private let routineBusyIds: Set<String>
     private let routineError: String?
@@ -729,6 +730,7 @@ public struct BotLiveRunView: View {
         estopActive: Bool = false,
         hostMode: HostMode? = nil,
         browserCapabilities: BotBrowserCapabilities = BotBrowserCapabilities(),
+        browserWallRequest: BrowserWallRequest? = nil,
         routines: [BotRoutineSummary] = [],
         routineBusyIds: Set<String> = [],
         routineError: String? = nil,
@@ -826,6 +828,7 @@ public struct BotLiveRunView: View {
         self.estopActive = estopActive
         self.hostMode = hostMode
         self.browserCapabilities = browserCapabilities
+        self.browserWallRequest = browserWallRequest
         self.routines = routines
         self.routineBusyIds = routineBusyIds
         self.routineError = routineError
@@ -1072,6 +1075,7 @@ public struct BotLiveRunView: View {
                         botId: botId,
                         activity: mergedBrowserActivity,
                         canResolveWall: MobileBotActionGate.canResolveBrowserWall(scope: sessionScope, estopActive: estopActive),
+                        wallRequest: browserWallRequest,
                         loadScreenshot: onLoadScreenshot,
                         onResolveWall: onResolveBrowserWall
                     )
