@@ -2,6 +2,7 @@ import {
   type LoopbackProxy,
   type ProxyHttpContext,
   type ProxyHttpHook,
+  type ProxyUpgradeHook,
   type ServerMessageHook,
   startLoopbackProxy,
 } from "./loopback-proxy";
@@ -45,13 +46,13 @@ async function failTestOnAssertion(hook: ProxyHttpHook, ctx: ProxyHttpContext) {
 
 export async function proxyPageTraffic(
   target: string | (() => string),
-  onServerMessage?: ServerMessageHook,
+  hooks: { onServerMessage?: ServerMessageHook; onUpgrade?: ProxyUpgradeHook } = {},
 ): Promise<PageTraffic> {
   const rules = new Set<PageRule>();
   const proxy = await startLoopbackProxy({
     target,
     keepAlive: false,
-    onServerMessage,
+    ...hooks,
     onRequest: (ctx) => {
       if (!fromPage(ctx)) return undefined;
       const rule = [...rules]
@@ -78,7 +79,7 @@ export async function proxyServer(
   server: E2eServer,
   onServerMessage?: ServerMessageHook,
 ): Promise<ProxiedServer> {
-  const traffic = await proxyPageTraffic(() => server.url, onServerMessage);
+  const traffic = await proxyPageTraffic(() => server.url, { onServerMessage });
   const proxied: ProxiedServer = {
     ...server,
     ...traffic,
