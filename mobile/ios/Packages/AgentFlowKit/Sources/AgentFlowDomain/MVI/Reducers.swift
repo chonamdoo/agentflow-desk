@@ -3021,6 +3021,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var isInterrupting: Bool
     public var isAwaitingReply: Bool
     public var awaitingReplyBaselineCount: Int?
+    public var awaitingReplyBaselineMessageId: String?
     public var awaitingReplyIdlePolls: Int
     public var sendingAttachmentCount: Int
     public var liveProgressLabel: String?
@@ -3030,6 +3031,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var nextSendToken: Int
     public var activeSendIsChoice: Bool
     public var activeSendDefaultReset: Bool
+    public var sessionsSendingElsewhere: Set<String> = []
     public var confirmedChoiceCount: Int
     public var errorMessage: String?
     public var isUnavailable: Bool
@@ -3122,6 +3124,14 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.isUnavailable = isUnavailable
     }
 
+    public var sessionsSendingHere: Set<String> {
+        Set(pendingSubmissionsBySessionId.keys).union(isSending ? [sessionId] : [])
+    }
+
+    public var isSendBusy: Bool {
+        isSending || sessionsSendingElsewhere.contains(sessionId)
+    }
+
     public var isTurnInFlight: Bool {
         (session?.isActiveTurn ?? false)
             || isAwaitingReply
@@ -3170,6 +3180,9 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case updateAttachments([ChatAttachmentDraft])
     case attachMaterial(AttachedMaterialDraft)
     case clearAttachedMaterial
+    case adoptDraft(sessionId: String, draft: ComposerDraftSnapshot)
+    case reconcileSentDraft(sessionId: String, submission: PendingComposerSubmission)
+    case adoptSendingElsewhere(Set<String>)
     case dismissMaterialRefusal
     case attachQuote(AttachedQuoteDraft)
     case removeQuote(sessionId: String, itemId: String)
@@ -3438,7 +3451,8 @@ public struct ProjectSessionReducer: MviReducer {
                 }
             } else if next.isAwaitingReply {
                 let baseline = next.awaitingReplyBaselineCount ?? 0
-                let hasNewNonUserReply = detail.messages.count > baseline
+                let movedPastSend = next.awaitingReplyBaselineMessageId.map { detail.messages.last?.id != $0 } ?? false
+                let hasNewNonUserReply = (detail.messages.count > baseline || movedPastSend)
                     && (detail.messages.last?.role != .user || detail.messages.last?.isError == true)
                 let reachedGraceLimit = (next.awaitingReplyIdlePolls + 1) >= ProjectSessionState.maxAwaitingReplyIdlePolls
                 if detail.session.isTerminalStatus || hasNewNonUserReply || reachedGraceLimit {
@@ -3548,6 +3562,29 @@ public struct ProjectSessionReducer: MviReducer {
             }
             return ReduceResult(state: next)
 
+        case .adoptDraft(let sessionId, let draft):
+            guard !sessionId.isEmpty else { return ReduceResult(state: next) }
+            if next.sessionId == sessionId {
+                next.composerText = draft.text
+                next.attachments = draft.attachments
+                next.attachedMaterial = draft.attachedMaterial
+                if draft.attachedMaterial == nil { next.materialSendRefusal = nil }
+            }
+            if draft.hasDraftState {
+                next.draftsBySessionId[sessionId] = draft
+            } else {
+                next.draftsBySessionId.removeValue(forKey: sessionId)
+            }
+            return ReduceResult(state: next)
+
+        case .adoptSendingElsewhere(let sessionIds):
+            next.sessionsSendingElsewhere = sessionIds
+            return ReduceResult(state: next)
+
+        case .reconcileSentDraft(let sessionId, let submission):
+            Self.removeSentContent(submission, in: &next, sessionId: sessionId)
+            return ReduceResult(state: next)
+
         case .dismissMaterialRefusal:
             next.materialSendRefusal = nil
             next.errorMessage = nil
@@ -3592,7 +3629,7 @@ public struct ProjectSessionReducer: MviReducer {
         case .sendMessage:
             let rawText = next.composerText
             let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !next.sessionId.isEmpty, (!trimmed.isEmpty || !next.attachments.isEmpty), !next.isSending else {
+            guard !next.sessionId.isEmpty, (!trimmed.isEmpty || !next.attachments.isEmpty), !next.isSendBusy else {
                 return ReduceResult(state: next)
             }
             next.nextSendToken += 1
@@ -3660,7 +3697,7 @@ public struct ProjectSessionReducer: MviReducer {
             let currentlyAttached = Set(next.attachedQuotes.map(\.ref))
             let consentedQuotes = verifiedQuoteRefs.filter { currentlyAttached.contains($0) }
             let canonicalQuotes = ConversationRecallPolicy.canonicalizeQuoteRefs(consentedQuotes)
-            guard !next.sessionId.isEmpty, (!trimmed.isEmpty || !next.attachments.isEmpty), !next.isSending else {
+            guard !next.sessionId.isEmpty, (!trimmed.isEmpty || !next.attachments.isEmpty), !next.isSendBusy else {
                 return ReduceResult(state: next)
             }
             next.nextSendToken += 1
@@ -3723,7 +3760,7 @@ public struct ProjectSessionReducer: MviReducer {
 
         case .submitChoice(let text):
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !next.sessionId.isEmpty, !trimmed.isEmpty, !next.isSending, !next.isTurnInFlight else {
+            guard !next.sessionId.isEmpty, !trimmed.isEmpty, !next.isSendBusy, !next.isTurnInFlight else {
                 return ReduceResult(state: next)
             }
             next.nextSendToken += 1
@@ -3780,6 +3817,7 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.isAwaitingReply = true
             next.awaitingReplyBaselineCount = next.messages.count
+            next.awaitingReplyBaselineMessageId = next.messages.last?.id
             next.awaitingReplyIdlePolls = 0
             next.turnStartedAt = Date()
             next.liveProgressLabel = nil
@@ -4009,6 +4047,15 @@ public struct ProjectSessionReducer: MviReducer {
         ) else {
             return nil
         }
+        removeSentContent(pending, in: &state, sessionId: sessionId)
+        return pending
+    }
+
+    private static func removeSentContent(
+        _ pending: PendingComposerSubmission,
+        in state: inout ProjectSessionState,
+        sessionId: String
+    ) {
         if state.sessionId == sessionId {
             let reconciled = pending.reconciling(
                 ComposerDraftSnapshot(
@@ -4036,7 +4083,6 @@ public struct ProjectSessionReducer: MviReducer {
                 state.draftsBySessionId.removeValue(forKey: sessionId)
             }
         }
-        return pending
     }
 
     @discardableResult
