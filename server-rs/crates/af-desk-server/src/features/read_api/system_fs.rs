@@ -6,6 +6,7 @@ use af_desk_db::{
     ArtifactRecord, DbError, DeskDb, is_provider_disabled, normalize_provider_id,
     read_disabled_providers, read_settings_json,
 };
+use af_protocol::image_engines::ImageEngine;
 use bytes::Bytes;
 use chrono::{DateTime, Local};
 use http::StatusCode;
@@ -481,33 +482,33 @@ async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> 
     let engines = [
         ImageEngineDescriptor {
             id: SupportedProvider::Codex.id(),
-            label: "Codex",
+            label: ImageEngine::CLI.label(),
             available: codex_avail,
             reason: codex_reason,
             requires_api_key: false,
             reference_images: true,
             exact_size: false,
-            default_model: "gpt-image-1",
+            default_model: ImageEngine::CLI.default_model(),
         },
         ImageEngineDescriptor {
-            id: "gemini",
-            label: "Gemini",
+            id: ImageEngine::Gemini.id(),
+            label: ImageEngine::Gemini.label(),
             available: gemini_avail,
             reason: gemini_reason,
             requires_api_key: true,
             reference_images: true,
             exact_size: false,
-            default_model: "gemini-2.5-flash-image",
+            default_model: ImageEngine::Gemini.default_model(),
         },
         ImageEngineDescriptor {
-            id: "openai",
-            label: "OpenAI Images",
+            id: ImageEngine::OpenAi.id(),
+            label: ImageEngine::OpenAi.label(),
             available: openai_avail,
             reason: openai_reason,
             requires_api_key: true,
             reference_images: true,
             exact_size: true,
-            default_model: "gpt-image-1",
+            default_model: ImageEngine::OpenAi.default_model(),
         },
     ];
 
@@ -517,10 +518,7 @@ async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> 
             "engine": Value::Null,
             "reason": "이미지 생성이 꺼져 있습니다",
         })
-    } else if normalized_engine == SupportedProvider::Codex.id()
-        || normalized_engine == "gemini"
-        || normalized_engine == "openai"
-    {
+    } else if ImageEngine::from_id(&normalized_engine).is_some() {
         if let Some(eng) = engines.iter().find(|e| e.id == normalized_engine) {
             if eng.available {
                 json!({ "engine": eng.id })
