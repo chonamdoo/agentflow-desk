@@ -15,6 +15,7 @@ use af_desk_db::{
     normalize_provider_id, read_sessions_settings, read_settings_json,
     resolve_session_cwd_from_project, worktree_path_covers_cwd,
 };
+use af_protocol::policy::resolve_path_for_policy_strict;
 use af_redact::redact_sensitive_text_untruncated;
 use af_skill_bundle::auto_resolve::{
     AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT, requests_behavior_qa,
@@ -3742,12 +3743,17 @@ pub(crate) async fn resolve_agy_env_for_session(
 
 fn is_unsafe_unscoped_session_cwd(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if is_placeholder_session_cwd(trimmed) || trimmed == "/" {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    is_placeholder_session_cwd(trimmed)
+        || is_home_or_root_folder(Path::new(trimmed), home.as_deref())
+}
+
+pub(crate) fn is_home_or_root_folder(folder: &Path, home: Option<&Path>) -> bool {
+    let Some(folder) = resolve_path_for_policy_strict(folder) else {
         return true;
-    }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .is_some_and(|home| Path::new(trimmed) == home.as_path())
+    };
+    folder == Path::new("/")
+        || home.and_then(resolve_path_for_policy_strict).as_ref() == Some(&folder)
 }
 
 fn normalize_session_path_str(raw: &str) -> &str {
@@ -3897,6 +3903,17 @@ async fn resolve_recorded_session_cwd(
         && raw_worktree.is_some_and(|wt| {
             worktree_path_covers_cwd(wt, &session.cwd) || !Path::new(session.cwd.trim()).is_dir()
         });
+    if !cwd_points_to_removed_worktree
+        && !has_project
+        && !is_placeholder_session_cwd(&session.cwd)
+        && resolve_path_for_policy_strict(Path::new(session.cwd.trim())).is_none()
+    {
+        return Err((
+            "invalid_session_cwd",
+            "이 세션 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 폴더를 다시 골라 주세요."
+                .to_string(),
+        ));
+    }
     if !cwd_points_to_removed_worktree
         && ((has_project && !is_placeholder_session_cwd(&session.cwd))
             || (!has_project && !is_unsafe_unscoped_session_cwd(&session.cwd)))
@@ -20196,6 +20213,49 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         .to_string();
         assert_eq!(resolved_unscoped, expected_scratch);
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolve_effective_session_cwd_explains_a_folder_it_cannot_locate() {
+        let base =
+            std::env::temp_dir().join(format!("af-runner-lost-{}", af_desk_db::write::new_uuid()));
+        let data_dir = base.join("data");
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        std::os::unix::fs::symlink(base.join("loop-b"), base.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink(base.join("loop-a"), base.join("loop-b")).unwrap();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .unwrap(),
+        );
+        let (mut session, _) = db
+            .create_session(
+                &json!({ "provider": "codex", "role": "worker", "cwd": plain }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
+        assert_eq!(
+            super::resolve_effective_session_cwd(&db, &data_dir, &session).await,
+            Ok(plain.to_string_lossy().to_string())
+        );
+        let mut lost = vec![base.join("loop-a")];
+        if cfg!(target_os = "macos") {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(&plain).unwrap();
+            lost.push(format!("/.vol/{}/{}", meta.dev(), meta.ino()).into());
+        }
+        for folder in lost {
+            session.cwd = folder.to_string_lossy().to_string();
+            let (code, message) = super::resolve_effective_session_cwd(&db, &data_dir, &session)
+                .await
+                .expect_err("a folder without a known location must not be replaced");
+            assert_eq!(code, "invalid_session_cwd");
+            assert!(message.contains("다시 골라"), "{message}");
+        }
+        assert!(!data_dir.join("scratch").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 
