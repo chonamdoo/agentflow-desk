@@ -2635,6 +2635,7 @@ pub struct DeskApp {
     ensured_orchestrator: bool,
     project_target_epochs: HashMap<String, String>,
     home_mode_active_slot: Arc<AtomicBool>,
+    opened_home_session: Option<(String, bool)>,
     home_project_target_slot:
         Arc<Mutex<Option<ui_components::home_project_request::HomeProjectTarget>>>,
     home_project_request_state: ui_components::home_project_request::HomeProjectRequestUiState,
@@ -5654,6 +5655,7 @@ impl DeskApp {
             ensured_orchestrator: false,
             project_target_epochs: HashMap::new(),
             home_mode_active_slot,
+            opened_home_session: None,
             home_project_target_slot,
             home_project_request_state:
                 ui_components::home_project_request::HomeProjectRequestUiState::Idle,
@@ -5945,7 +5947,7 @@ impl DeskApp {
                 })
             })
             .or_else(|| {
-                if self.center_mode == CenterMode::Home {
+                if self.center_mode == CenterMode::Home && !self.holds_opened_session() {
                     self.resumable_sessions.first()
                 } else {
                     None
@@ -16617,7 +16619,26 @@ impl DeskApp {
             });
         }
 
+        if self
+            .opened_home_session
+            .as_ref()
+            .is_some_and(|(id, _)| Some(id) != self.active_session_id.as_ref())
+        {
+            self.opened_home_session = None;
+        }
+        let awaiting_opened_session =
+            self.opened_home_session
+                .as_mut()
+                .is_some_and(|(id, listed)| {
+                    *listed |= state
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|snap| snap.sessions.iter().any(|s| s.id == *id));
+                    !*listed
+                });
+
         if let Some(active_sid) = self.active_session_id.clone()
+            && !awaiting_opened_session
             && !sessions.iter().any(|s| s.id == active_sid)
             && !self
                 .thread_pane
@@ -16665,7 +16686,9 @@ impl DeskApp {
             && !self.new_task_draft_mode
             && !preserve_cli_session
         {
-            if self.active_session_id.as_deref() != self.orchestrator_session_id.as_deref() {
+            if !self.holds_opened_session()
+                && self.active_session_id.as_deref() != self.orchestrator_session_id.as_deref()
+            {
                 if let Some(orch_sid) = self.orchestrator_session_id.clone() {
                     self.active_session_id = Some(orch_sid.clone());
                     *session_slot.lock().expect("sid") = Some(orch_sid.clone());
@@ -17993,7 +18016,7 @@ impl DeskApp {
                     .id("header-status-pill"),
             );
 
-        if in_home && !compact {
+        if in_home && !compact && !self.holds_opened_session() {
             left = left.child(
                 div()
                     .min_w_0()
@@ -18674,6 +18697,7 @@ impl DeskApp {
         cx: &App,
     ) -> project_home_confirm::PreSendReadiness {
         if self.center_mode == CenterMode::Home
+            && !self.holds_opened_session()
             && matches!(
                 self.home_project_request_state,
                 ui_components::home_project_request::HomeProjectRequestUiState::Ambiguous { .. }
@@ -18682,7 +18706,9 @@ impl DeskApp {
             return project_home_confirm::PreSendReadiness::ResolvePreviousRequest;
         }
         let summary = match self.center_mode {
-            CenterMode::Home => self.current_home_target_summary(cx),
+            CenterMode::Home if !self.holds_opened_session() => {
+                self.current_home_target_summary(cx)
+            }
             CenterMode::Project => {
                 if let Some(current_project) = self.active_project() {
                     project_home_confirm::build_project_target_summary(
@@ -18762,6 +18788,7 @@ impl DeskApp {
     fn can_change_home_target(&self, cx: &App) -> bool {
         let pane = self.thread_pane.read(cx);
         self.center_mode == CenterMode::Home
+            && !self.holds_opened_session()
             && !pane.sending()
             && self.home_project_request_state.can_change_target(
                 pane.composer.is_composing()
@@ -19051,7 +19078,7 @@ impl DeskApp {
             && !self.has_active_thread_question_dock();
         empty_chat
             && match self.center_mode {
-                CenterMode::Home => !self.new_task_draft_mode,
+                CenterMode::Home => !self.new_task_draft_mode && !self.holds_opened_session(),
                 CenterMode::Project => {
                     self.project_tab == ProjectTab::Chat
                         && !self
@@ -19067,7 +19094,10 @@ impl DeskApp {
         &self,
         cx: &App,
     ) -> Option<ui_components::home_project_request::ParsedHomeProjectDirective> {
-        if self.center_mode != CenterMode::Home || self.new_task_draft_mode {
+        if self.center_mode != CenterMode::Home
+            || self.new_task_draft_mode
+            || self.holds_opened_session()
+        {
             return None;
         }
         let pane = self.thread_pane.read(cx);
@@ -19429,6 +19459,8 @@ impl DeskApp {
             },
         );
 
+        let pre_send_bar = (!self.holds_opened_session()).then_some(pre_send_bar);
+
         let confirm_tx = self.backend.ui_tx.clone();
         let dismiss_tx = self.backend.ui_tx.clone();
         let open_tx = self.backend.ui_tx.clone();
@@ -19536,7 +19568,7 @@ impl DeskApp {
                     .track_scroll(&self.home_starter_scroll)
                     .child(upper_scroll),
             );
-            return col.child(pre_send_bar).child(
+            return col.children(pre_send_bar).child(
                 div()
                     .flex_shrink_0()
                     .w_full()
@@ -19559,12 +19591,12 @@ impl DeskApp {
                             .w_full()
                             .flex()
                             .flex_col()
-                            .child(pre_send_bar)
+                            .children(pre_send_bar)
                             .child(status_wrap),
                     ),
             );
         } else {
-            col = col.child(pre_send_bar);
+            col = col.children(pre_send_bar);
         }
 
         col.child(
@@ -19668,6 +19700,10 @@ impl DeskApp {
             self.center_mode = CenterMode::Home;
             self.last_workspace_mode = CenterMode::Home;
         }
+        let listed = self.task_pane.read(cx).sessions.iter().any(|s| s.id == sid);
+        self.opened_home_session = (self.center_mode == CenterMode::Home
+            && self.orchestrator_session_id.as_deref() != Some(sid.as_str()))
+        .then_some((sid, listed));
         self.sync_swarm_submit_guard();
         self.settle_thread_draft_owner(None, cx);
         self.sync_pre_send_readiness_slot(cx);
@@ -19682,6 +19718,15 @@ impl DeskApp {
         self.refresh_thread_slash_commands(cx);
         self.sync_status_bar_usage(true);
         cx.notify();
+    }
+
+    fn holds_opened_session(&self) -> bool {
+        self.center_mode == CenterMode::Home
+            && !self.new_task_draft_mode
+            && self
+                .opened_home_session
+                .as_ref()
+                .is_some_and(|(id, _)| Some(id) == self.active_session_id.as_ref())
     }
 
     fn view_archived_session(&mut self, pid: &str, sid: &str, cx: &mut Context<Self>) {
@@ -22412,7 +22457,9 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         self.home_mode_active_slot.store(
-            self.center_mode == CenterMode::Home && !self.new_task_draft_mode,
+            self.center_mode == CenterMode::Home
+                && !self.new_task_draft_mode
+                && !self.holds_opened_session(),
             Ordering::Release,
         );
         self.sync_pre_send_readiness_slot(cx);

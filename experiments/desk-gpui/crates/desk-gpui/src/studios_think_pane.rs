@@ -187,7 +187,7 @@ pub struct StudiosThinkPane {
     busy: bool,
     error_message: Option<String>,
     status_message: Option<String>,
-    think_prompt: ComposerBuffer,
+    pub(crate) think_prompt: ComposerBuffer,
     studio_name: ComposerBuffer,
     studio_category: ComposerBuffer,
     recipe_title: ComposerBuffer,
@@ -381,7 +381,7 @@ impl StudiosThinkPane {
         cx.notify();
     }
 
-    fn start_think(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn start_think(&mut self, cx: &mut Context<Self>) {
         let text = self.think_prompt.text().trim().to_string();
         if text.is_empty() {
             self.error_message = Some("탐색할 질문이나 주제를 입력해 주세요.".to_string());
