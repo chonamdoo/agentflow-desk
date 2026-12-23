@@ -3,6 +3,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use futures_util::future::join_all;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -97,16 +98,11 @@ async fn reports_failing_provider(paths: &RunnerPaths) -> Result<(), String> {
 }
 
 pub async fn harness_rejects_unstubbed_binary(paths: &RunnerPaths) -> Result<(), String> {
-    let [first, second, third] = SESSION_PROVIDERS;
-    let (first, second, third, failing) = tokio::join!(
-        rejects_unstubbed_provider(paths, first),
-        rejects_unstubbed_provider(paths, second),
-        rejects_unstubbed_provider(paths, third),
-        reports_failing_provider(paths),
-    );
-    first?;
-    second?;
-    third?;
+    let providers = SESSION_PROVIDERS
+        .into_iter()
+        .map(|provider| rejects_unstubbed_provider(paths, provider));
+    let (rejected, failing) = tokio::join!(join_all(providers), reports_failing_provider(paths));
+    rejected.into_iter().collect::<Result<(), String>>()?;
     failing
 }
 

@@ -186,7 +186,7 @@ bash tools/server-tests.sh verify
 ```
 
 - 인수가 없으면(`run`) `server`(`af-desk-server`), `other`(나머지 패키지), `nested` 세 묶음을 겹쳐 실행합니다. 결과는 `server-rs/target/nextest/default/`의 `junit-<묶음>.xml`에 남습니다. 묶음마다 같은 이름의 nextest profile을 씁니다.
-  - 첫 빌드 전에 `target`, `target/plain`, `target/nested`의 `debug/deps`에서 파일 상태가 바뀐 지(ctime) 60분이 넘은 `*.rcgu.o`를 지우고 지운 개수를 출력합니다. 수정 시각이 옛것인 파일도 hard link로 새로 가져오면 ctime이 새로 바뀌어 남습니다. macOS는 새 실행 파일을 처음 실행할 때 그 폴더의 파일 목록을 읽어, 파일이 많으면 느립니다. 지우지 못하면 경고만 합니다. `list`와 `verify`는 지우지 않습니다.
+  - 첫 빌드 전에 `target`, `target/plain`, `target/nested`의 `debug/deps`에서 파일 상태가 바뀐 지(ctime) 60분이 넘은 `*.rcgu.o`를 지우고 지운 개수를 출력합니다. 수정 시각이 옛것인 파일도 hard link로 새로 가져오면 ctime이 새로 바뀌어 남습니다. macOS는 새 실행 파일을 처음 실행할 때 그 폴더의 파일 목록을 읽어, 파일이 많으면 느립니다. 지우지 못하면 경고를 내고, 지운 개수 뒤에 다 지우지 못한 폴더 수를 붙입니다. 실행은 계속합니다. `list`와 `verify`는 지우지 않습니다.
   - 처음에 `server` 시험 실행 파일과 기능 없는 `af-desk-server`를 함께 빌드합니다. 뒤의 것은 `target/plain`에 만듭니다.
   - `server` 빌드가 끝나면 `other` 빌드를 시작합니다. 새 실행 파일은 시험 전에 한 번씩 미리 실행합니다(`server_warm`, `other_warm` 단계). 시험 실행 파일은 `cargo nextest list`로, `target/plain`의 서버는 `--help`로 실행합니다. 기능 줄은 `cargo test -- --list`로 빌드하고 실행합니다.
   - `server` 시험은 `server` 빌드와 `server_warm`이 끝나면 시작합니다. `other`, `nested` 시험은 `other` 빌드, `target/plain` 빌드, `server_warm`, `other_warm`이 모두 끝나면 시작합니다. 빌드가 실패한 묶음만 건너뜁니다.

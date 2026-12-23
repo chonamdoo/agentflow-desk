@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use af_journey_runner::fake_cli::{FakeProviderSpec, InvocationRecord, SUPPORTED_PROVIDERS};
+use af_journey_runner::fake_cli::{
+    FakeProviderSpec, InvocationRecord, SESSION_PROVIDERS, SUPPORTED_PROVIDERS,
+};
 use af_journey_runner::sandbox::{OutOfProcessSandbox, RunnerPaths, SandboxLaunchConfig};
 use af_journey_runner::self_test::run_class_a_self_tests;
 use http::{Method, StatusCode};
@@ -222,19 +224,16 @@ fn cli_run_executes_every_class_a_self_test_and_fails_closed() {
         (out, std::fs::read_to_string(&log).unwrap_or_default())
     };
 
-    let labels = [
-        "unstubbed-claude",
-        "unstubbed-codex",
-        "unstubbed-agy",
-        "fail",
-        "env-sanitized",
-        "loopback",
-    ];
+    let labels: Vec<String> = SESSION_PROVIDERS
+        .iter()
+        .map(|provider| format!("unstubbed-{provider}"))
+        .chain(["fail", "env-sanitized", "loopback"].map(String::from))
+        .collect();
     let (out, started) = run_with("all-pass", None);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "stderr={stderr}");
     assert!(stderr.contains("no matching journeys"), "stderr={stderr}");
-    for label in labels {
+    for label in &labels {
         let marker = format!("af-j-l1-{label}-");
         assert!(
             started.contains(&marker),
@@ -243,7 +242,7 @@ fn cli_run_executes_every_class_a_self_test_and_fails_closed() {
     }
     assert_eq!(started.lines().count(), labels.len(), "{started}");
 
-    for label in ["fail", "env-sanitized", "loopback"] {
+    for label in &labels {
         let (out, _) = run_with(label, Some(label));
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{label}: stderr={stderr}");

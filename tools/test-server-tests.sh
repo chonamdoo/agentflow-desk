@@ -19,7 +19,7 @@ leftover() {
     kill -KILL "$pid" 2>/dev/null || true
   done < "$TMP_DIR/fake/hung"
 }
-trap 'leftover; rm -rf "$TMP_DIR"' EXIT
+trap 'leftover; chmod -R u+rwx "$TMP_DIR"; rm -rf "$TMP_DIR"' EXIT
 
 FAKE_REPO="$TMP_DIR/repo"
 FAKE_DIR="$TMP_DIR/fake"
@@ -316,6 +316,14 @@ for arg in "$@"; do
 done
 [ "$aged" -eq 1 ] || { echo "fake find: -cmin +60 is missing: $*" >&2; exit 97; }
 echo "find-cmin $1" >> "$FAKE_DIR/calls"
+case " ${FAKE_HANG:-} " in
+  *" prune "*)
+    sleep 300 &
+    echo "$$" >> "$FAKE_DIR/hung"
+    echo "$!" >> "$FAKE_DIR/hung"
+    wait
+    ;;
+esac
 exec /usr/bin/find "${args[@]}"
 SH
 chmod +x "$FAKE_BIN/find"
@@ -604,7 +612,7 @@ interrupted() {
     sleep 0.1
     waited=$((waited + 1))
   done
-  kill "-$signal" -- "-$job"
+  kill "-$signal" -- "${SIGNAL_SCOPE--}$job"
   waited=0
   while kill -0 "$job" 2>/dev/null; do
     if [ "$waited" -ge 100 ]; then
@@ -691,7 +699,7 @@ OBJECT_TARGETS=("$TMP_DIR/target" "$TMP_DIR/target/plain" "$TMP_DIR/target/neste
 clear_objects() {
   local target
   for target in "${OBJECT_TARGETS[@]}"; do
-    chmod -R u+w "$target/debug" 2>/dev/null || true
+    chmod -R u+rwx "$target/debug" 2>/dev/null || true
     rm -rf "$target/debug"
   done
   rm -rf "$TMP_DIR/elsewhere" "$TMP_DIR/target/release"
@@ -726,6 +734,11 @@ objects_kept() {
     [ -L "$target/debug/deps/link.rcgu.o" ] || fail "pruning deleted a symlink in $target"
   done
   [ -f "$TMP_DIR/target/release/deps/old.rcgu.o" ] || fail "pruning left debug/deps"
+}
+
+prune_fixtures() {
+  reset_fixtures
+  object_fixtures
 }
 
 for SHELL_BIN in "${shells[@]}"; do
@@ -909,8 +922,23 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
     chmod a-w "$TMP_DIR/target/debug/deps"
     run_ok "${run[@]}" run
     has "$OUT" "경고: 오래된 *.rcgu.o 를 다 지우지 못했습니다: $TMP_DIR/target/debug/deps"
-    has "$OUT" "오래된 *.rcgu.o 삭제: 2개"
+    has "$OUT" "오래된 *.rcgu.o 삭제: 2개 (다 지우지 못한 폴더 1개)"
     [ "$(ran_groups)" = "nested other server " ] || fail "groups: $(ran_groups)"
+
+    CASE="an unreadable folder does not lower the count of the other folders"
+    reset_fixtures
+    object_fixtures
+    chmod 000 "$TMP_DIR/target/debug/deps"
+    run_ok "${run[@]}" run
+    has "$OUT" "오래된 *.rcgu.o 삭제: 2개 (다 지우지 못한 폴더 1개)"
+
+    CASE="an unreadable folder alone counts as nothing deleted"
+    reset_fixtures
+    clear_objects
+    mkdir -p "$TMP_DIR/target/debug/deps"
+    chmod 000 "$TMP_DIR/target/debug/deps"
+    run_ok "${run[@]}" run
+    has "$OUT" "오래된 *.rcgu.o 삭제: 0개 (다 지우지 못한 폴더 1개)"
   fi
   clear_objects
 
@@ -1202,6 +1230,17 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   run_blocked "${run[@]}" run
   stopped_before_builds
   rm -rf "$FAKE_REPO/unborn"
+
+  for stop in INT=130 TERM=143 HUP=129; do
+    CASE="${stop%%=*} to the runner alone while old objects are deleted"
+    SETUP=prune_fixtures
+    SIGNAL_SCOPE=""
+    interrupted "${stop%%=*}" "${stop#*=}" "prune prune prune"
+    unset SIGNAL_SCOPE
+    SETUP=reset_fixtures
+    lacks "$CALLS" "metadata"
+  done
+  clear_objects
 
   CASE="interrupt during the first builds"
   interrupted INT 130 "plain build-server"

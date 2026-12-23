@@ -802,33 +802,46 @@ work_tree_hash() (
 
 prune_objects() (
   trap - EXIT INT TERM HUP
+  trap '' TTIN TTOU
   target="$1"
-  errors="$2"
+  result="$2"
   dir="$target/debug/deps"
   [ "$target" = "$TARGET_DIR" ] || [ ! -L "$target" ] || return 0
   [ -d "$dir" ] && [ ! -L "$target/debug" ] || return 0
   rc=0
-  find "$dir" -maxdepth 1 -type f -name '*.rcgu.o' -cmin +60 -print -delete 2> "$errors" || rc=$?
-  if [ "$rc" -ne 0 ] || [ -s "$errors" ]; then
-    echo "경고: 오래된 *.rcgu.o 를 다 지우지 못했습니다: $dir" >&2
-    sed -n '1,3p' "$errors" >&2
+  find "$dir" -maxdepth 1 -type f -name '*.rcgu.o' -cmin +60 -print -delete \
+    > "$result.found" 2> "$result.errors" || rc=$?
+  if [ "$rc" -eq 0 ] && [ ! -s "$result.errors" ]; then
+    mv "$result.found" "$result.deleted"
+    return 0
   fi
+  : > "$result.failed"
+  while IFS= read -r file; do
+    [ -e "$file" ] || printf '%s\n' "$file"
+  done < "$result.found" > "$result.deleted"
+  echo "경고: 오래된 *.rcgu.o 를 다 지우지 못했습니다: $dir" >&2
+  sed -n '1,3p' "$result.errors" >&2
 )
 
 prune_old_objects() {
-  local target pid index=0 matched failed
+  local target pid file index=0 count failed=0 note=""
   local -a pids=()
+  set -m
   for target in "$TARGET_DIR" "$PLAIN_TARGET_DIR" "$NESTED_TARGET_DIR"; do
-    prune_objects "$target" "$WORK_DIR/unpruned.$index" > "$WORK_DIR/pruned.$index" &
+    prune_objects "$target" "$WORK_DIR/prune.$index" < /dev/null &
     pids+=("$!")
     index=$((index + 1))
   done
+  set +m
   for pid in "${pids[@]}"; do
     wait "$pid" || true
   done
-  matched="$(cat "$WORK_DIR"/pruned.* | wc -l)"
-  failed="$(cat /dev/null "$WORK_DIR"/unpruned.* 2>/dev/null | wc -l)" || true
-  echo "==> [+${SECONDS}s] 오래된 *.rcgu.o 삭제: $((matched - failed))개"
+  count="$(cat /dev/null "$WORK_DIR"/prune.*.deleted 2>/dev/null | wc -l)" || true
+  for file in "$WORK_DIR"/prune.*.failed; do
+    [ ! -f "$file" ] || failed=$((failed + 1))
+  done
+  [ "$failed" -eq 0 ] || note=" (다 지우지 못한 폴더 ${failed}개)"
+  echo "==> [+${SECONDS}s] 오래된 *.rcgu.o 삭제: $((count))개$note"
 }
 
 run_all() {
