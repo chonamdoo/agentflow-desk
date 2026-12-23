@@ -38,9 +38,9 @@ enum ProjectOpenCountReader {
     static func reason(_ error: Error, _ kind: ProjectOpenKind) -> String {
         let unreadable = "서버 응답 형식을 확인할 수 없습니다. 다시 불러오세요."
         switch error as? DomainError {
-        case .transportFailure:
+        case .transportFailure?:
             return offline
-        case .networkFailure(let message):
+        case .networkFailure(let message)?:
             guard message.hasPrefix("HTTP ") else { return unreadable }
             return "\(kind == .issues ? "이슈를" : "PR을") 읽지 못했습니다 (\(message))"
         case let failure?:
