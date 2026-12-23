@@ -1,4 +1,6 @@
-import type { Session } from "@codeden/contracts";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { AssistantMessageItem, type Session } from "@codeden/contracts";
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionComposer } from "@/components/composer/composer";
@@ -156,6 +158,94 @@ describe("answer menu", () => {
     renderWithClient(answer(session), client, { withRouter: true });
     await screen.findByText(/첫 줄/);
     expect(screen.queryByRole("button", { name: "답변 더 보기" })).toBeNull();
+  });
+});
+
+const decisionAnswer = () => {
+  const fixture = JSON.parse(
+    readFileSync(
+      resolve(
+        import.meta.dirname,
+        "../../../../design/fixtures/decision-cards/core-a2ui/01-grounding-choice-list.json",
+      ),
+      "utf8",
+    ),
+  ) as { assistantText: string; expected: { genuiBlocks: Record<string, object>[] } };
+  const [first] = fixture.expected.genuiBlocks;
+  return AssistantMessageItem.parse({
+    id: "a1",
+    status: "completed",
+    kind: "assistant_message",
+    text: fixture.assistantText,
+    genuiBlocks: [{ ...first, blockId: "a1:0", a2ui: { surfaceId: "a1:0", ...first?.a2ui } }],
+  });
+};
+
+const slowSideChat = (client: CodeDenClient) => {
+  const gate = Promise.withResolvers<void>();
+  const create = client.startSideChat.bind(client);
+  const start = vi.spyOn(client, "startSideChat").mockImplementation(async (id, input) => {
+    await gate.promise;
+    return create(id, input);
+  });
+  return { start, answer: () => gate.resolve() };
+};
+
+describe("answer menu while things are slow or old", () => {
+  it("leaves the chat on screen alone when the side chat arrives late", async () => {
+    const { client, session } = await setup();
+    const { start, answer: arrive } = slowSideChat(client);
+    renderWithClient(answer(session, "turn-1"), client, { withRouter: true });
+    await openMenu("답변 더 보기");
+    fireEvent.click(await item("하던 일은 두고 잠깐 물어보기"));
+    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+    act(() => useLayoutStore.getState().setActiveRightSessionId("another"));
+    await act(async () => {
+      arrive();
+      await start.mock.results[0]?.value;
+    });
+    expect(useLayoutStore.getState().activeRightSessionId).toBe("another");
+    expect(useLayoutStore.getState().sideChat).toBeNull();
+  });
+
+  it("keeps both doors shut until the first request answers", async () => {
+    const { client, session } = await setup();
+    const { start, answer: arrive } = slowSideChat(client);
+    renderWithClient(answer(session, "turn-1"), client, { withRouter: true });
+    await openMenu("답변 더 보기");
+    fireEvent.click(await item("하던 일은 두고 잠깐 물어보기"));
+    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+    await openMenu("답변 더 보기");
+    expect((await item("하던 일은 두고 잠깐 물어보기")).getAttribute("aria-disabled")).toBe("true");
+    await act(async () => arrive());
+  });
+
+  it("does not quote into a composer that an earlier turn hides", async () => {
+    const { client, session } = await setup();
+    renderWithClient(answer(session, "turn-old"), client, { withRouter: true });
+    await openMenu("답변 더 보기");
+    const quote = await item(/이 답변으로 이어 묻기/);
+    expect(quote.getAttribute("aria-disabled")).toBe("true");
+    expect(quote.textContent).toContain("최신 대화로 돌아가면 쓸 수 있어요.");
+  });
+
+  it("quotes what is on screen, not the card source", async () => {
+    const { client, session } = await setup();
+    renderWithClient(
+      <AssistantMessage
+        item={decisionAnswer()}
+        streaming={false}
+        sessionId={session.id}
+        menuTurnId="turn-1"
+      />,
+      client,
+      { withRouter: true },
+    );
+    await openMenu("답변 더 보기");
+    fireEvent.click(await item(/이 답변으로 이어 묻기/));
+    const quoted = getDraft(useComposerStore.getState(), session.id).text;
+    expect(quoted).toContain("> ");
+    expect(quoted).not.toContain("a2ui");
   });
 });
 
