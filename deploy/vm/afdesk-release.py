@@ -681,6 +681,10 @@ class Host:
         if free <= size * 2:
             raise Refused("insufficient_space", f"{free} bytes free, the database has {size}")
 
+    def require_serial(self):
+        if not self.serial:
+            raise Refused("data_volume_unreadable", "the data volume serial is empty")
+
     def require_layout(self):
         selected = self.selected()
         if selected is None:
@@ -774,6 +778,7 @@ class Host:
     def deploy(self, bundle, expected, deploy_id):
         self.lock()
         selected = self.require_layout()
+        self.require_serial()
         previous = self.require_ended()
         halted = bool(previous) and previous["phase"] == "halted"
         if self.mode() != "normal":
@@ -889,12 +894,14 @@ class Host:
                 self.stop_server()
                 return self.halt("return_failed")
         self.write_record(phase="settled", result="rolled_back", verified=verified)
+        self.drop_backups()
         self.say(f"returned to {release} (verified={verified})")
         return EXIT_RETURNED if self.record["kind"] == "deploy" else EXIT_OK
 
     def rollback(self, restore_db, deploy_id):
         self.lock()
         selected = self.require_layout()
+        self.require_serial()
         previous = self.require_ended()
         halted = bool(previous) and previous["phase"] == "halted"
         allowed = ("normal", "boot-hold") if halted else ("normal",)
@@ -977,8 +984,7 @@ class Host:
                 self.release_hold()
                 self.start_server()
             return EXIT_OK
-        if not self.serial:
-            raise Refused("data_volume_unreadable", "the data volume serial is empty")
+        self.require_serial()
         if self.record["dataVolumeSerial"] != self.serial:
             return self.halt_unusable("data_volume_changed")
         if phase == "halted":

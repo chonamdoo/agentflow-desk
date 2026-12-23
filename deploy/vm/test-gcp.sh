@@ -102,12 +102,12 @@ assert_grep "deploy/vm/README.md includes GCP Seoul section" 'asia-northeast3' "
 assert_grep "deploy/vm/README.md includes UD2 API-key checklist" 'UD2 API-key' "$SCRIPT_DIR/README.md"
 
 DRY_VM=$(env -u GCP_PROJECT PATH=/usr/bin:/bin bash "$GCP_DIR/create-vm.sh" --dry-run)
-if printf '%s\n' "$DRY_VM" | grep -q 'asia-northeast3-a' && \
-   printf '%s\n' "$DRY_VM" | grep -q 'ubuntu-2404-lts-amd64' && \
-   printf '%s\n' "$DRY_VM" | grep -q 'device-name=afdesk-data' && \
-   printf '%s\n' "$DRY_VM" | grep -q -- '--no-service-account' && \
-   printf '%s\n' "$DRY_VM" | grep -q -- '--no-scopes' && \
-   printf '%s\n' "$DRY_VM" | grep -q 'agentflow-desk-role=data-volume'; then
+if grep -q 'asia-northeast3-a' <<< "$DRY_VM" && \
+   grep -q 'ubuntu-2404-lts-amd64' <<< "$DRY_VM" && \
+   grep -q 'device-name=afdesk-data' <<< "$DRY_VM" && \
+   grep -q -- '--no-service-account' <<< "$DRY_VM" && \
+   grep -q -- '--no-scopes' <<< "$DRY_VM" && \
+   grep -q 'agentflow-desk-role=data-volume' <<< "$DRY_VM"; then
   pass "create-vm.sh --dry-run (default Seoul amd64 + afdesk-data + zero SA)"
 else
   fail "create-vm.sh --dry-run (default Seoul amd64 + afdesk-data + zero SA)"
@@ -619,9 +619,9 @@ else
 fi
 
 DRY_DEPLOY=$(bash "$GCP_DIR/cloud-host.sh" deploy --project test-proj --dry-run)
-if printf '%s\n' "$DRY_DEPLOY" | grep -q 'afdesk-hostctl deploy --release' && \
-   printf '%s\n' "$DRY_DEPLOY" | grep -q '35.235.240.0/20' && \
-   printf '%s\n' "$DRY_DEPLOY" | grep -q 'firewall-zero-ingress.sh --check --project test-proj'; then
+if grep -q 'afdesk-hostctl deploy --release' <<< "$DRY_DEPLOY" && \
+   grep -q '35.235.240.0/20' <<< "$DRY_DEPLOY" && \
+   grep -q 'firewall-zero-ingress.sh --check --project test-proj' <<< "$DRY_DEPLOY"; then
   pass "cloud-host.sh deploy --dry-run prints the IAP window and the hostctl command"
 else
   fail "cloud-host.sh deploy --dry-run"

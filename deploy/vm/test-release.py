@@ -390,6 +390,7 @@ def returns_when_the_new_release_does_not_start(desk):
     expect(done.returncode, 3, done.stderr)
     expect_ended(desk, "settled", "rolled_back", "not_confirmed", desk.v1)
     expect(desk.record["verified"], True)
+    expect(os.listdir(f"{desk.root}/data/deploy-backups"), [])
     with urlopen(desk) as answer:
         expect(answer.status, 200)
     with open(f"{desk.root}/systemctl.log") as log:
@@ -593,6 +594,23 @@ def refuses_what_the_contract_refuses(desk):
     expect_refused(desk, desk.deploy(v2), "layout_not_initialized")
     for args in (["deploy"], ["deploy", "--release", "x"], ["rollback", "--force"], ["deploy-recover", "x"]):
         expect(desk.hostctl(*args).returncode, 2)
+
+
+def refuses_when_the_data_volume_has_no_serial(desk):
+    write(f"{desk.root}/mock-serial", "")
+    expect_refused(desk, desk.deploy(desk.bundle("v2", 2)), "data_volume_unreadable")
+    expect_untouched(desk)
+    write(f"{desk.root}/mock-serial", "vol-1")
+    v2 = desk.bundle("v2", 2, undeclared=True, crash=True)
+    expect(desk.deploy(v2).returncode, 4)
+    before = desk.record
+    write(f"{desk.root}/mock-serial", "")
+    expect_refused(desk, desk.hostctl("rollback", "--restore-db"), "data_volume_unreadable")
+    expect(desk.record, before)
+    write(f"{desk.root}/mock-serial", "vol-1")
+    expect(desk.hostctl("rollback", "--restore-db").returncode, 0)
+    expect_ended(desk, "settled", "rolled_back", None, desk.v1)
+    expect(os.listdir(f"{desk.root}/data/deploy-backups"), [])
 
 
 def an_unfinished_deploy_blocks_everything_but_recover(desk):
@@ -870,6 +888,7 @@ SCENARIOS = (
     cancels_when_the_server_does_not_stop,
     refuses_bad_bundles,
     refuses_what_the_contract_refuses,
+    refuses_when_the_data_volume_has_no_serial,
     an_unfinished_deploy_blocks_everything_but_recover,
     the_deploy_unit_recovers_its_own_deploy,
     a_refused_command_leaves_a_broken_record_and_the_server_alone,

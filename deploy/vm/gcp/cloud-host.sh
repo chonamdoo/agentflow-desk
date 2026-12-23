@@ -57,7 +57,8 @@ Commands:
   deploy     Build this main commit on the VM and hand it to afdesk-hostctl deploy.
              Opens the temporary IAP SSH rule and removes it at the end. Exit code:
              0 confirmed, 1 refused or cancelled, 3 returned to the previous
-             release, 4 halted.
+             release, 4 halted, 5 confirmed but the firewall rule could not be
+             deleted or checked: delete it by hand.
   register   Write or update a cloud host profile in <desk-home>/cloud-hosts.json.
   start      Start a stopped GCP VM (resumes compute; /data volume stays bound).
   stop       Stop a running GCP VM ($0 compute while idle; /data preserved).
