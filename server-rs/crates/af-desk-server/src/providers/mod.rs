@@ -1,6 +1,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 pub(crate) mod acp_todos;
+pub(crate) mod acp_tool_calls;
 pub mod agy;
 pub mod agy_model_discovery;
 pub mod agy_sandbox_profile;
@@ -15,8 +16,10 @@ pub mod contract;
 pub mod drivers;
 pub mod live_progress;
 pub mod login_dirs;
+mod stream_tool_calls;
 #[cfg(feature = "synthetic-provider")]
 pub mod synthetic;
+pub(crate) mod tool_calls;
 
 use std::collections::BTreeMap;
 use std::future::Future;
