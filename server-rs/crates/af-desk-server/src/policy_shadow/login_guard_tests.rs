@@ -16,8 +16,9 @@ use super::{
 use crate::config::{Config, HostMode};
 use crate::features::read_api::system_fs::is_forbidden_config_relative_path;
 use crate::providers::tests::LOCAL_DESCRIPTOR;
-use crate::providers::{ProviderDescriptor, registered_descriptors};
-use crate::server::spawn_server;
+use crate::providers::{ProviderDescriptor, SupportedProvider, registered_descriptors};
+use crate::server::{RunningServer, spawn_server};
+use crate::session_runner::is_home_or_root_folder;
 
 const CHILD_ROOT_ENV: &str = "AF_LOGIN_GUARD_CHILD_ROOT";
 const CHILD_FINISHED_FILE: &str = "child-finished";
@@ -306,11 +307,8 @@ async fn probe_spelled_folders(port: u16, home: &Path, root: &Path) {
     }
 }
 
-async fn probe_running_server(root: &Path) {
-    let home = Path::new(&std::env::var("HOME").expect("HOME")).to_path_buf();
-    let repo = root.join("repo");
-    fs::create_dir_all(repo.join(".git")).expect("mkdir repo");
-    let server = spawn_server(
+async fn spawn_guarded_server(root: &Path) -> RunningServer {
+    spawn_server(
         Config {
             host: "127.0.0.1".to_string(),
             port: 0,
@@ -332,7 +330,14 @@ async fn probe_running_server(root: &Path) {
         None,
     )
     .await
-    .expect("spawn server");
+    .expect("spawn server")
+}
+
+async fn probe_running_server(root: &Path) {
+    let home = Path::new(&std::env::var("HOME").expect("HOME")).to_path_buf();
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir repo");
+    let server = spawn_guarded_server(root).await;
     let port = server.port();
 
     let (status, bot) = call(
@@ -883,6 +888,180 @@ fn links_to_plain_folders_stay_open() {
             root,
             home_name
         ));
+    });
+}
+
+#[test]
+fn home_and_root_folders_are_recognized_in_every_spelling() {
+    with_plain_home(|root| {
+        let home = root.join("home");
+        let links = root.join("links");
+        fs::create_dir_all(&links).expect("mkdir links");
+        fs::create_dir_all(root.join("home-notes")).expect("mkdir sibling");
+        for (name, target) in [
+            ("home", home.clone()),
+            ("home-again", links.join("home")),
+            ("root", PathBuf::from("/")),
+            ("repo", home.join("repo")),
+            ("repo-again", links.join("repo")),
+        ] {
+            std::os::unix::fs::symlink(target, links.join(name)).expect("symlink");
+        }
+        let mut home_names = every_spelling(&home);
+        home_names.extend(every_spelling(&links.join("home")));
+        let mut home_folders = home_names.clone();
+        home_folders.extend([links.join("home-again"), home.join("repo/..")]);
+        #[cfg(target_os = "macos")]
+        home_folders.push(spelled_by_inode(&home));
+        let mut plain_folders = vec![root.join("home-notes"), root.join("missing/repo")];
+        for folder in [
+            home.join("repo"),
+            links.join("repo-again"),
+            links.join("home/repo"),
+        ] {
+            plain_folders.extend(every_spelling(&folder));
+        }
+        for home_name in &home_names {
+            for folder in &home_folders {
+                assert!(
+                    is_home_or_root_folder(folder, Some(home_name)),
+                    "HOME={} {}",
+                    home_name.display(),
+                    folder.display()
+                );
+            }
+            for folder in &plain_folders {
+                assert!(
+                    !is_home_or_root_folder(folder, Some(home_name)),
+                    "HOME={} {}",
+                    home_name.display(),
+                    folder.display()
+                );
+            }
+        }
+        for folder in [Path::new("/"), &links.join("root")] {
+            assert!(is_home_or_root_folder(folder, None), "{}", folder.display());
+        }
+        assert!(!is_home_or_root_folder(&home, None));
+    });
+}
+
+const SESSION_RUNS_FILE: &str = "session-runs";
+
+async fn session_run_folders(port: u16, root: &Path, provider: &str, cwd: &Path) -> Vec<PathBuf> {
+    let runs = root.join(SESSION_RUNS_FILE);
+    fs::write(&runs, "").expect("clear runs");
+    let (status, created) = call(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": provider,
+            "role": "worker",
+            "text": "home folder",
+            "cwd": cwd
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{provider} {}: {created}",
+        cwd.display()
+    );
+    let created: Value = serde_json::from_str(&created).expect("session json");
+    let session_id = created["session"]["id"].as_str().expect("session id");
+    let snapshot_path = format!("/api/sessions/{session_id}/snapshot");
+    for _ in 0..400 {
+        let (status, snapshot) = call(port, Method::GET, &snapshot_path, None).await;
+        assert_eq!(status, StatusCode::OK, "{snapshot}");
+        let snapshot: Value = serde_json::from_str(&snapshot).expect("snapshot json");
+        if matches!(
+            snapshot["turns"][0]["status"].as_str(),
+            Some("completed" | "failed")
+        ) {
+            return fs::read_to_string(&runs)
+                .expect("read runs")
+                .lines()
+                .map(PathBuf::from)
+                .collect();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("{provider} turn stayed open for {}", cwd.display());
+}
+
+async fn probe_home_sessions(root: &Path) {
+    let home = resolved_folder(&root.join("home"));
+    let repo = home.join("repo");
+    let links = root.join("links");
+    let mut home_folders = every_spelling(&home);
+    home_folders.extend([links.join("home"), links.join("home-again")]);
+    let server = spawn_guarded_server(root).await;
+    let port = server.port();
+    let mut plain_runs = Vec::new();
+    for provider in SupportedProvider::ALL.map(SupportedProvider::id) {
+        for cwd in &home_folders {
+            let runs = session_run_folders(port, root, provider, cwd).await;
+            assert!(
+                !runs.is_empty()
+                    && runs
+                        .iter()
+                        .all(|run| run.parent().is_some_and(|dir| dir.ends_with("scratch"))),
+                "{provider} {}: {runs:?}",
+                cwd.display()
+            );
+        }
+        plain_runs
+            .extend(session_run_folders(port, root, provider, &links.join("repo-again")).await);
+    }
+    assert!(
+        !plain_runs.is_empty() && plain_runs.iter().all(|run| *run == repo),
+        "{plain_runs:?}"
+    );
+    server.shutdown().await;
+}
+
+#[test]
+fn every_provider_keeps_sessions_out_of_the_home_folder() {
+    if let Some(root) = std::env::var_os(PROFILE_ENV_ROOT) {
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(probe_home_sessions(Path::new(&root)));
+        return;
+    }
+    with_plain_home(|root| {
+        use std::os::unix::fs::PermissionsExt;
+        let home = root.join("home");
+        let links = root.join("links");
+        for dir in [&links, &root.join("lock")] {
+            fs::create_dir_all(dir).expect("mkdir");
+        }
+        for (name, target) in [
+            ("home", home.clone()),
+            ("home-again", links.join("home")),
+            ("repo", home.join("repo")),
+            ("repo-again", links.join("repo")),
+        ] {
+            std::os::unix::fs::symlink(target, links.join(name)).expect("symlink");
+        }
+        let provider = root.join("fake-provider");
+        fs::write(
+            &provider,
+            format!(
+                "#!/bin/sh\npwd -P >> '{}'\n",
+                root.join(SESSION_RUNS_FILE).display()
+            ),
+        )
+        .expect("write provider");
+        fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).expect("chmod provider");
+        run_profile_env_child(
+            "every_provider_keeps_sessions_out_of_the_home_folder",
+            root,
+            &home,
+            "AFDESK_TEST_PROVIDER_BIN",
+            &provider,
+        );
     });
 }
 
