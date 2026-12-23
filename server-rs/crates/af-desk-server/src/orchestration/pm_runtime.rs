@@ -24,6 +24,7 @@ use super::pm_mcp::{
     WORKER_DIGEST_LABEL, start_pm_mcp_server,
 };
 use super::role_wake::{RoleTarget, TurnWake};
+use super::run_start::run_start_commits;
 use super::scope_runtime::{
     active_leases_from_slices_excluding_runs, compute_project_scope_status_for_board,
     live_dirty_leases, plan_slices_scope_check_for_project_at_oid, scan_run_changes,
@@ -501,11 +502,11 @@ fn lookup_card<'a>(board: &'a BoardSnapshot, project_id: &str, id: &str) -> Card
 pub(super) fn diff_summary_lines(
     project_root: &Path,
     worktree: &Path,
-    run_id: &str,
+    started_at: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let head = resolve_head_oid_with_timeout(project_root, DEFAULT_STERILE_GIT_TIMEOUT)
         .map_err(|err| err.to_string())?;
-    let dirty = scan_run_changes(worktree, run_id, &head, None)?;
+    let dirty = scan_run_changes(worktree, started_at, &head, None)?;
     let mut lines = vec![format!(
         "- {WORKER_DIGEST_LABEL} changed paths: {} committed, {} uncommitted, {} total",
         dirty.committed.len(),
@@ -683,6 +684,7 @@ impl DeskPmBackend {
         let excluded = BTreeSet::new();
         let status = match compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             project_root,
             board.as_ref(),
@@ -813,9 +815,15 @@ impl DeskPmBackend {
             if let Some(worktree) = run.worktree.as_deref().filter(|w| !w.is_empty()) {
                 let root = project_root.clone();
                 let tree = PathBuf::from(worktree);
-                let run_id = run.run.clone();
-                match tokio::task::spawn_blocking(move || diff_summary_lines(&root, &tree, &run_id))
-                    .await
+                let started_at =
+                    run_start_commits(&self.data_dir, vec![(root.clone(), run.run.clone())])
+                        .await
+                        .into_values()
+                        .next();
+                match tokio::task::spawn_blocking(move || {
+                    diff_summary_lines(&root, &tree, started_at.as_deref())
+                })
+                .await
                 {
                     Ok(Ok(diff)) => lines.extend(diff),
                     Ok(Err(reason)) => {
@@ -885,6 +893,7 @@ impl DeskPmBackend {
         let board = self.read_board(&root).await.ok();
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             board.as_ref(),
@@ -1263,6 +1272,7 @@ impl DeskPmBackend {
         let board = self.read_board(&root).await.ok();
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             board.as_ref(),
@@ -1437,6 +1447,7 @@ impl DeskPmBackend {
         }
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             board.as_ref(),
@@ -1560,6 +1571,7 @@ impl DeskPmBackend {
         };
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             board.as_ref(),
@@ -1763,6 +1775,7 @@ impl DeskPmBackend {
         }
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             Some(&board),

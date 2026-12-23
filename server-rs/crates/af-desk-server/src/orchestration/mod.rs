@@ -11,6 +11,7 @@ pub mod home_binding;
 pub mod pm_mcp;
 pub mod pm_runtime;
 pub mod role_wake;
+pub mod run_start;
 pub mod scope_runtime;
 pub mod transport;
 

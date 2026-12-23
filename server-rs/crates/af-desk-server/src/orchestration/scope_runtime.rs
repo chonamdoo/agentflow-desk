@@ -7,6 +7,7 @@ use std::time::Duration;
 use af_desk_db::{DbError, DeskDb, PmSwarmSlice, SliceState, slice_ref_for_plan};
 use serde::Serialize;
 
+use super::run_start::{ProjectRun, run_start_commits};
 use crate::features::af_cli::attach_plan::{BoardProject, BoardSnapshot, parse_all_board_snapshot};
 use crate::features::af_cli::cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
 use crate::routes_batch1::run_db;
@@ -237,6 +238,7 @@ struct ScopeEntry {
     run_id: Option<String>,
     declared: Option<Vec<String>>,
     worktree: Option<PathBuf>,
+    started_at: Option<String>,
 }
 
 struct ScopeMeasurement {
@@ -294,7 +296,7 @@ fn changed_from_every_fork(
 
 pub(super) fn scan_run_changes(
     worktree: &Path,
-    run_id: &str,
+    started_at: Option<&str>,
     project_head: &str,
     merged_from: Option<&str>,
 ) -> Result<WorktreeDirtyPaths, String> {
@@ -303,7 +305,7 @@ pub(super) fn scan_run_changes(
     }
     let forks = resolve_run_fork_points_with_timeout(
         worktree,
-        run_id,
+        started_at,
         project_head,
         merged_from,
         DEFAULT_STERILE_GIT_TIMEOUT,
@@ -332,6 +334,7 @@ pub struct RunPathConflicts {
 pub fn measure_run_path_conflicts(
     project_root: &Path,
     worktrees: &BTreeMap<String, PathBuf>,
+    started_at: &BTreeMap<String, String>,
 ) -> RunPathConflicts {
     let Ok(project_head) = resolve_head_oid_with_timeout(project_root, DEFAULT_STERILE_GIT_TIMEOUT)
     else {
@@ -347,7 +350,12 @@ pub fn measure_run_path_conflicts(
     let mut runs = Vec::with_capacity(worktrees.len());
     let mut unmeasured = BTreeSet::new();
     for (run_id, worktree) in worktrees.iter().filter(|(_, path)| path.is_dir()) {
-        match scan_run_changes(worktree, run_id, &project_head, origin_default.as_deref()) {
+        match scan_run_changes(
+            worktree,
+            started_at.get(run_id).map(String::as_str),
+            &project_head,
+            origin_default.as_deref(),
+        ) {
             Ok(paths) => runs.push(ActiveRunScopeSnapshot {
                 run_id: run_id.clone(),
                 slice_id: None,
@@ -384,13 +392,15 @@ fn measure_scope(project_root: &Path, entries: Vec<ScopeEntry>) -> ScopeMeasurem
             degraded.insert(format!("declared_scope_unparseable:{}", entry.slice_id));
         }
         let dirty_paths = match (&entry.worktree, &project_head) {
-            (Some(worktree), Some(head)) => match scan_run_changes(worktree, &label, head, None) {
-                Ok(dirty) => dirty.all_paths,
-                Err(err) => {
-                    degraded.insert(format!("worktree_scan_failed:{label}:{err}"));
-                    Vec::new()
+            (Some(worktree), Some(head)) => {
+                match scan_run_changes(worktree, entry.started_at.as_deref(), head, None) {
+                    Ok(dirty) => dirty.all_paths,
+                    Err(err) => {
+                        degraded.insert(format!("worktree_scan_failed:{label}:{err}"));
+                        Vec::new()
+                    }
                 }
-            },
+            }
             (Some(_), None) => {
                 degraded.insert(format!("worktree_scan_skipped:{label}"));
                 Vec::new()
@@ -473,6 +483,7 @@ pub async fn compute_project_scope_status_with(
                 .af_run_id
                 .as_ref()
                 .and_then(|run| worktrees.get(run).cloned()),
+            started_at: None,
         })
         .collect();
 
@@ -518,6 +529,7 @@ pub async fn compute_project_scope_status_with(
 
 pub async fn compute_project_scope_status_for_board(
     db: &Arc<DeskDb>,
+    data_dir: &Path,
     project_id: &str,
     project_root: &Path,
     board: Option<&BoardSnapshot>,
@@ -570,6 +582,15 @@ pub async fn compute_project_scope_status_for_board(
         }
     }
 
+    let project_run = |run: &String| -> ProjectRun { (project_root.to_path_buf(), run.clone()) };
+    let runs = active
+        .iter()
+        .filter_map(|slice| slice.af_run_id.as_ref())
+        .filter(|run| worktrees.contains_key(*run))
+        .map(project_run)
+        .collect();
+    let started_at = run_start_commits(data_dir, runs).await;
+
     let entries: Vec<ScopeEntry> = active
         .iter()
         .map(|slice| ScopeEntry {
@@ -580,6 +601,10 @@ pub async fn compute_project_scope_status_for_board(
                 .af_run_id
                 .as_ref()
                 .and_then(|run| worktrees.get(run).cloned()),
+            started_at: slice
+                .af_run_id
+                .as_ref()
+                .and_then(|run| started_at.get(&project_run(run)).cloned()),
         })
         .collect();
 
@@ -687,6 +712,7 @@ pub async fn plan_slices_scope_check_for_project_at_oid(
 mod tests {
     use super::*;
     use crate::orchestration::pm_runtime::diff_summary_lines;
+    use crate::orchestration::run_start::fake_retro;
     use crate::swarm_scope_core::ScopeDriftKind;
     use af_desk_db::{NewPmSwarmSlice, SliceMode, SliceProvenance};
     use std::fs;
@@ -753,6 +779,7 @@ mod tests {
             git(&main_dir, &["add", "."]);
             git(&main_dir, &["commit", "-m", "init"]);
             let base_oid = git(&main_dir, &["rev-parse", "HEAD"]);
+            fake_retro::install(&root);
             Self {
                 root,
                 main_dir,
@@ -1137,6 +1164,7 @@ mod tests {
         add_slice(&db, "sa", "[\"crates/a/**\"]", "submitted", Some("run-a"));
         compute_project_scope_status_for_board(
             &db,
+            &repo.root,
             "p1",
             &repo.main_dir,
             Some(&board_with_run("run-a", worktree, provider)),
@@ -1156,6 +1184,7 @@ mod tests {
         .expect("advance main");
         git(&repo.main_dir, &["commit", "-q", "-am", "main moves on"]);
         repo.base_oid = git(&repo.main_dir, &["rev-parse", "HEAD"]);
+        fake_retro::answer_base(&repo.root, &repo.base_oid);
         git(&repo.main_dir, &["checkout", "-q", "old-feature"]);
         let worktree = repo.add_worktree("int-run-a");
         (repo, worktree)
@@ -1165,6 +1194,31 @@ mod tests {
         let path = worktree.to_str().expect("worktree path");
         git(&repo.main_dir, &["worktree", "remove", "--force", path]);
         git(&repo.main_dir, &["worktree", "add", "-q", path, branch]);
+    }
+
+    fn recreate_the_run_branch(repo: &TempRepo, worktree: &Path) -> PathBuf {
+        let head = git(worktree, &["rev-parse", "HEAD"]);
+        git(worktree, &["checkout", "-q", "--detach"]);
+        git(worktree, &["branch", "-D", "int-run-a"]);
+        git(worktree, &["branch", "int-run-a"]);
+        let log = repo.main_dir.join(".git/logs/refs/heads/int-run-a");
+        let first = fs::read_to_string(&log).expect("read log");
+        assert!(
+            first.starts_with(&format!("{} {head} ", "0".repeat(40))),
+            "{first}"
+        );
+        log
+    }
+
+    async fn summary_of_run_a(repo: &TempRepo, worktree: &Path) -> Vec<String> {
+        let run = (repo.main_dir.clone(), "run-a".to_string());
+        let started_at = run_start_commits(&repo.root, vec![run.clone()]).await;
+        diff_summary_lines(
+            &repo.main_dir,
+            worktree,
+            started_at.get(&run).map(String::as_str),
+        )
+        .expect("summary")
     }
 
     async fn assert_b_is_reported(repo: &TempRepo, worktree: &Path, case: &str) {
@@ -1182,7 +1236,7 @@ mod tests {
                 .any(|lease| lease.patterns.iter().any(|p| p == path)),
             "{case}"
         );
-        let summary = diff_summary_lines(&repo.main_dir, worktree, "run-a").expect("summary");
+        let summary = summary_of_run_a(repo, worktree).await;
         assert!(
             summary.iter().any(|line| line.ends_with(path)),
             "{case}: {summary:?}"
@@ -1208,12 +1262,8 @@ mod tests {
                 "{provider}"
             );
         }
-        assert_eq!(
-            diff_summary_lines(&repo.main_dir, &worktree, "run-a")
-                .expect("summary")
-                .len(),
-            1
-        );
+        assert_eq!(summary_of_run_a(&repo, &worktree).await.len(), 1);
+        assert_eq!(fake_retro::calls(&repo.root), ["retro --run run-a --json"]);
     }
 
     #[tokio::test]
@@ -1266,20 +1316,68 @@ mod tests {
 
         git(&worktree, &["reflog", "expire", "--expire=now", "--all"]);
         assert_b_is_reported(&repo, &worktree, "history removed").await;
+
+        let log = recreate_the_run_branch(&repo, &worktree);
+        assert_b_is_reported(&repo, &worktree, "run branch made again").await;
+
+        let head = git(&worktree, &["rev-parse", "HEAD"]);
+        fs::write(
+            &log,
+            format!("{} {head} t <t@t> 0 +0000\tforged\n", "0".repeat(40)),
+        )
+        .expect("forge log");
+        assert_b_is_reported(&repo, &worktree, "first record forged").await;
+    }
+
+    #[tokio::test]
+    async fn an_unusable_start_commit_does_not_hide_a_committed_trespass() {
+        let one_run = |run: &str, base: &str| {
+            format!("echo '{{\"runs\":[{{\"run\":\"{run}\",\"base_sha\":\"{base}\"}}]}}'")
+        };
+        for answer in [
+            "exit 2".to_string(),
+            "exec sleep 30".to_string(),
+            "echo broken".to_string(),
+            "echo '{\"runs\":[]}'".to_string(),
+            one_run("run-a", "unknown"),
+            one_run("run-a", "HEAD"),
+            one_run("run-b", &"1".repeat(40)),
+            one_run("run-a", &"1".repeat(40)),
+        ] {
+            let (repo, worktree) = run_started_while_the_project_is_on_an_older_branch();
+            fake_retro::answer(&repo.root, &answer);
+            fs::write(
+                worktree.join("crates/b/src/lib.rs"),
+                "pub fn trespass() {}\n",
+            )
+            .expect("edit outside");
+            git(&worktree, &["commit", "-q", "-am", "outside"]);
+            recreate_the_run_branch(&repo, &worktree);
+            assert_b_is_reported(&repo, &worktree, &answer).await;
+        }
     }
 
     #[tokio::test]
     async fn commits_already_on_a_reused_worktree_are_still_reported() {
-        let repo = TempRepo::init();
-        let worktree = repo.add_worktree("feature-a");
-        fs::write(
-            worktree.join("crates/b/src/lib.rs"),
-            "pub fn feature() {}\n",
-        )
-        .expect("edit feature");
-        git(&worktree, &["commit", "-q", "-am", "feature work"]);
-        reattach(&repo, &worktree, "feature-a");
-        assert_b_is_reported(&repo, &worktree, "reused").await;
+        for branch in ["feature-a", "int-run-of-before"] {
+            for start_is_readable in [true, false] {
+                let repo = TempRepo::init();
+                let worktree = repo.add_worktree(branch);
+                fs::write(
+                    worktree.join("crates/b/src/lib.rs"),
+                    "pub fn feature() {}\n",
+                )
+                .expect("edit feature");
+                git(&worktree, &["commit", "-q", "-am", "feature work"]);
+                reattach(&repo, &worktree, branch);
+                if start_is_readable {
+                    let base = git(&worktree, &["merge-base", "HEAD", "refs/heads/main"]);
+                    fake_retro::answer_base(&repo.root, &base);
+                }
+                let case = format!("{branch}, start readable: {start_is_readable}");
+                assert_b_is_reported(&repo, &worktree, &case).await;
+            }
+        }
     }
 
     #[test]
@@ -1348,6 +1446,7 @@ mod tests {
         };
         let measured = compute_project_scope_status_for_board(
             &db,
+            &repo.root,
             "p1",
             &repo.main_dir,
             Some(&board),
