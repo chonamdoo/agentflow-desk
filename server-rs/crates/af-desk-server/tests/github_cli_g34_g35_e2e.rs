@@ -57,6 +57,16 @@ fn spawn_test_server_with_env(
     token: &str,
     extra_env: &[(&str, &str)],
 ) -> (u16, PathBuf, ChildGuard) {
+    spawn_test_server_at(root, gh_bin, token, extra_env, 0)
+}
+
+fn spawn_test_server_at(
+    root: &Path,
+    gh_bin: &Path,
+    token: &str,
+    extra_env: &[(&str, &str)],
+    port: u16,
+) -> (u16, PathBuf, ChildGuard) {
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
     let home_dir = root.join("home");
@@ -73,7 +83,7 @@ fn spawn_test_server_with_env(
         "--host",
         "127.0.0.1",
         "--port",
-        "0",
+        &port.to_string(),
         "--token-file",
         tok_file.to_str().expect("tok utf8"),
         "--lock-home",
@@ -905,6 +915,104 @@ exit 1
 
     drop(_guard);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn pr_diff_stays_in_the_phone_project_scope_and_never_signs_the_app_out() {
+    let root = unique_temp_dir("diff-scope");
+    let logged_out = root.join("logged-out");
+    let fake_gh = write_fake_gh(
+        &root,
+        "fake-gh",
+        &format!(
+            r#"#!/bin/sh
+if [ -f "{flag}" ]; then
+  echo 'not logged into any GitHub hosts. Run gh auth login' >&2
+  exit 4
+fi
+case "$1 $2" in
+  "issue list") printf '[]\n' ;;
+  "pr list") printf '[{{"number":7,"title":"Fix pipeline","state":"OPEN","isDraft":false,"url":"https://github.com/acme/demo/pull/7","headRefName":"feat/fix-7","baseRefName":"main","headRefOid":"{sha}","statusCheckRollup":[],"author":{{"login":"octocat"}},"reviewDecision":"APPROVED","mergeable":"MERGEABLE","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-03T00:00:00Z","mergedAt":null,"closedAt":null}}]\n' ;;
+  "api repos/acme/demo/pulls/7") printf '{{"changed_files":0,"head":{{"sha":"{sha}"}}}}\n' ;;
+  "api repos/acme/demo/pulls/7/files?per_page=100&page=1") printf '[]\n' ;;
+  *) echo "unexpected args: $@" >&2; exit 1 ;;
+esac
+"#,
+            flag = logged_out.display(),
+            sha = LIVE_HEAD_SHA
+        ),
+    );
+    let repo_dir = root.join("repo-demo");
+    fs::create_dir_all(repo_dir.join(".git")).expect("repo dir");
+    fs::write(
+        repo_dir.join(".git/config"),
+        "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = git@github.com:acme/demo.git\n",
+    )
+    .expect("write git config");
+
+    let token = "test-gh-token-0123456789abcdef0123456789";
+    let (port, data_dir, guard) = spawn_test_server(&root, &fake_gh, token);
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+    let (proj, _) = db
+        .create_project(&json!({ "name": "Demo", "path": repo_dir.to_str().expect("utf8") }))
+        .expect("create project");
+    let (st, synced) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{}/github/sync", proj.id),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{synced}");
+    drop(db);
+    drop(guard);
+
+    let inside = "cds_2878_phone_inside_0123456789abcdef01234567";
+    let outside = "cds_2878_phone_outside_0123456789abcdef0123456";
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("reserve port")
+        .local_addr()
+        .expect("addr")
+        .port();
+    let device = |id: &str, raw: &str, project: &str| {
+        json!({
+            "id": id,
+            "tokenHash": af_desk_db::write::sha256_lower_hex(raw.as_bytes()),
+            "label": id,
+            "scope": "mobile:standard",
+            "boundHost": format!("127.0.0.1:{port}"),
+            "expiresAt": "2099-01-01T00:00:00Z",
+            "projectIds": [project]
+        })
+    };
+    fs::write(
+        data_dir.join("remote-access.json"),
+        json!({ "devices": [
+            device("phone-inside", inside, &proj.id),
+            device("phone-outside", outside, "another-project")
+        ] })
+        .to_string(),
+    )
+    .expect("write devices");
+    let (port, _, _guard) = spawn_test_server_at(&root, &fake_gh, token, &[], port);
+
+    let path = format!("/api/prs/{}:7/diff", proj.id);
+    let (st, allowed) = http_req(port, inside, Method::GET, &path, None).await;
+    assert_eq!(st, StatusCode::OK, "{allowed}");
+    for denied_path in [
+        path.clone(),
+        format!("/api/prs/7/diff?projectId={}", proj.id),
+    ] {
+        let (st, denied) = http_req(port, outside, Method::GET, &denied_path, None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{denied}");
+        assert_eq!(denied["error"]["code"], "pr_not_found");
+    }
+
+    fs::write(&logged_out, "").expect("flag");
+    let (st, signed_out) = http_req(port, token, Method::GET, &path, None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{signed_out}");
+    assert_eq!(signed_out["error"]["code"], "gh_unauthenticated");
 }
 
 fn git_in(repo: &Path, args: &[&str]) -> String {
