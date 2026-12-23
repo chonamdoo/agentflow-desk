@@ -88,6 +88,7 @@ class ProjectNameServerTest : WiringServerCase() {
                     onRefresh = {}, onSearch = {}, onRequest = {}, onSession = { _, _ -> }, onEvidence = {},
                     onModels = { Result.success(emptyList()) }, onBack = {}, onOpenDrawer = {}, onAllWork = {},
                     onAddProjectAf = adder::addProjectAwait,
+                    readProjectNames = adder::projectNamesAwait,
                 )
             }
         }
@@ -107,5 +108,49 @@ class ProjectNameServerTest : WiringServerCase() {
         }
         assertEquals("이 기기에는 권한이 없습니다.", refused.exceptionOrNull()?.message)
         assertEquals("광고 문구", load().projects.single { it.projectId == "proj-named" }.name)
+    }
+
+    @Test
+    fun aProjectTheScreenHasNotSeenKeepsItsStoredName() {
+        lockFakeAf()
+        val folder = File(root, "work/plain-folder").apply { mkdirs() }
+        val ownerToken = pairedToken(MobileScope.MOBILE_STANDARD)
+        val owner = Device(ownerToken, MobileScope.MOBILE_STANDARD.wire)
+        val wire = wireFor(owner, ownerToken)
+        fun load(): DeskSnapshot = runBlocking { owner.snapshots.fetchSnapshot().getOrThrow() }
+        val adder = AfParityViewModel(wire.projects).apply { bind(owner.host) }
+        val workspace = WorkspaceViewModel(wire.workspace, DevicePrefs(RuntimeEnvironment.getApplication()))
+        val stale = load()
+        assertTrue(stale.projects.none { it.projectId == "proj-named" })
+        runBlocking {
+            wire.projects.addProject(owner.host, folder.absolutePath).getOrThrow()
+            wire.workspace.edit(owner.host, WorkspaceEdit.Name("proj-named", "컴퓨터에서 지은 이름")).getOrThrow()
+        }
+        var selected by mutableStateOf<String?>(null)
+        compose.setContent {
+            AgentFlowTheme {
+                WorkspaceScreen(
+                    host = owner.host, snapshot = stale, splitProjects = false,
+                    selected = selected, onSelectProject = { selected = it },
+                    online = true, scope = owner.host.scope, workspace = workspace,
+                    onRefresh = {}, onSearch = {}, onRequest = {}, onSession = { _, _ -> }, onEvidence = {},
+                    onModels = { Result.success(emptyList()) }, onBack = {}, onOpenDrawer = {}, onAllWork = {},
+                    onAddProjectAf = adder::addProjectAwait,
+                    readProjectNames = adder::projectNamesAwait,
+                )
+            }
+        }
+        compose.onNodeWithText("필터 및 작업").performClick()
+        compose.onNodeWithText("프로젝트 추가").performClick()
+        compose.onNodeWithText("프로젝트 이름").performTextInput("휴대폰에서 적은 이름")
+        compose.onNodeWithText("연결된 컴퓨터의 폴더 절대 경로").performTextInput(folder.absolutePath)
+        compose.onNodeWithText("추가").performClick()
+
+        await { selected == "proj-named" }
+        assertEquals("컴퓨터에서 지은 이름", load().projects.single { it.projectId == "proj-named" }.name)
+
+        call("DELETE", "/api/projects/proj-named")
+        assertTrue(load().projects.none { it.projectId == "proj-named" })
+        assertEquals("컴퓨터에서 지은 이름", runBlocking { adder.projectNamesAwait().getOrThrow() }["proj-named"])
     }
 }

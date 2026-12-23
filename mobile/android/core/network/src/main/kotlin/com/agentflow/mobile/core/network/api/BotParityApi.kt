@@ -22,6 +22,7 @@ import com.agentflow.mobile.core.network.dto.MemoryReceiptDto
 import com.agentflow.mobile.core.network.dto.MemoryUpdateRequestDto
 import com.agentflow.mobile.core.network.dto.ProjectAddReceiptDto
 import com.agentflow.mobile.core.network.dto.ProjectAddRequestDto
+import com.agentflow.mobile.core.network.dto.ProjectDto
 import com.agentflow.mobile.core.network.dto.ReviewFloorReceiptDto
 import com.agentflow.mobile.core.network.dto.ReviewFloorRequestDto
 import com.agentflow.mobile.core.network.dto.SessionQuestionReceiptDto
@@ -210,6 +211,9 @@ interface BotParityApi {
         @Tag host: HostBinding,
         @Body request: ReviewFloorRequestDto,
     ): Response<ReviewFloorReceiptDto>
+
+    @GET("/api/projects?archived=true")
+    suspend fun projectsWithArchived(@Tag host: HostBinding): Response<List<ProjectDto>>
 
     @POST("/api/af/project-add")
     suspend fun projectAdd(

@@ -799,6 +799,7 @@ fun AgentFlowAppShell(
                             onModels = projectSessionViewModel::loadModels,
                             onBack = ::pop,
                             onAllWork = { push(AppDestination.Projects(ProjectStart.CHANGES)) },
+                            readProjectNames = afParityViewModel::projectNamesAwait,
                             selectedNewChatAccounts = if (allowEdit && accountFailoverState.allowConversationAccountSwitch) {
                                 accountFailoverState.selectedNewChatAccounts
                             } else {

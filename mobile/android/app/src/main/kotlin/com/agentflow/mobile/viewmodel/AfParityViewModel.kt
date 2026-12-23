@@ -127,6 +127,11 @@ class AfParityViewModel @Inject constructor(
         }
     }
 
+    suspend fun projectNamesAwait(): Result<Map<String, String>> {
+        val host = boundHost ?: return Result.failure(IllegalStateException("연결된 호스트가 없습니다."))
+        return repository.projectNames(host)
+    }
+
     suspend fun addProjectAwait(path: String): Result<String> {
         val host = boundHost ?: return Result.failure(IllegalStateException("연결된 호스트가 없습니다."))
         if (!_state.value.writable) return Result.failure(IllegalStateException("읽기 전용 연결입니다."))

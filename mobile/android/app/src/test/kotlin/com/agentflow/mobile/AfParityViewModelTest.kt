@@ -56,6 +56,7 @@ class AfParityViewModelTest {
                         ReviewFloorOutcome.Rejected("kit_too_old", "upgrade kit")
                     },
                 )
+            override suspend fun projectNames(host: HostProfile): Result<Map<String, String>> = error("unused")
             override suspend fun addProject(host: HostProfile, path: String): Result<ProjectAddReceipt> =
                 Result.success(ProjectAddReceipt(0, "", "", false, "p1", path, "Repo", true))
         }
@@ -78,6 +79,7 @@ class AfParityViewModelTest {
         val repo = object : AfParityRepository {
             override suspend fun setReviewFloor(host: HostProfile, projectId: String, floor: ReviewFloorValue, confirm: Boolean): Result<ReviewFloorOutcome> =
                 error("unused")
+            override suspend fun projectNames(host: HostProfile): Result<Map<String, String>> = error("unused")
             override suspend fun addProject(host: HostProfile, path: String): Result<ProjectAddReceipt> =
                 Result.success(ProjectAddReceipt(0, "", "", false, "proj-42", path, "App", true))
         }

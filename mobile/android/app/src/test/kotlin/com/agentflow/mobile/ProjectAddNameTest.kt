@@ -64,6 +64,7 @@ class ProjectAddNameTest {
     private val addedPaths = mutableListOf<String>()
     private var projects by mutableStateOf(listOf(RegisteredProject("old", "책방")))
     private var selected by mutableStateOf<String?>(null)
+    private var serverProjects: Result<Map<String, String>> = Result.success(mapOf("old" to "책방"))
 
     private fun add(returnedId: String, name: String) {
         val host = HostProfile(id = "h", displayName = "컴퓨터", baseUrl = "http://127.0.0.1:1", transportKind = TailscaleTransportKind.LAN_FALLBACK)
@@ -89,6 +90,7 @@ class ProjectAddNameTest {
                         addedPaths += path
                         Result.success(returnedId)
                     },
+                    readProjectNames = { serverProjects },
                 )
             }
         }
@@ -119,6 +121,30 @@ class ProjectAddNameTest {
         assertEquals("new", selected)
         compose.onNodeWithText("프로젝트는 추가했습니다", substring = true).assertIsDisplayed()
         compose.onNodeWithText("이 기기에는 권한이 없습니다.", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun aFolderTheScreenDoesNotKnowYetKeepsTheNameTheServerHas() {
+        serverProjects = Result.success(mapOf("old" to "책방", "pc" to "컴퓨터에서 지은 이름"))
+
+        add("pc", "휴대폰에서 적은 이름")
+
+        assertEquals(listOf("/work/folder"), addedPaths)
+        assertEquals(emptyList<WorkspaceEdit>(), edits.saved)
+        compose.onNodeWithText("'컴퓨터에서 지은 이름' 이름을 그대로 둡니다", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun anUnreadableProjectListAddsNothingAndKeepsWhatWasTyped() {
+        serverProjects = Result.failure(IllegalStateException("서버에 연결할 수 없습니다."))
+
+        add("new", "광고 문구")
+
+        assertEquals(emptyList<String>(), addedPaths)
+        assertEquals(emptyList<WorkspaceEdit>(), edits.saved)
+        compose.onNodeWithText("프로젝트를 추가하지 않았습니다", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("광고 문구").assertIsDisplayed()
+        compose.onNodeWithText("/work/folder").assertIsDisplayed()
     }
 
     @Test

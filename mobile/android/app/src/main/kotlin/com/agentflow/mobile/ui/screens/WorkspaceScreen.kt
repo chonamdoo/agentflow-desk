@@ -95,6 +95,9 @@ internal fun WorkspaceScreen(
     onBack: () -> Unit,
     onOpenDrawer: (ProjectDrawer) -> Unit,
     onAllWork: () -> Unit,
+    readProjectNames: suspend () -> Result<Map<String, String>> = {
+        Result.failure(IllegalStateException("이 화면에 목록 읽기가 연결되지 않았습니다."))
+    },
     selectedNewChatAccounts: Map<AccountFailoverProvider, String> = emptyMap(),
     onAddProjectAf: (suspend (String) -> Result<String>)? = null,
 ) {
@@ -132,7 +135,7 @@ internal fun WorkspaceScreen(
         coroutine.launch {
             try {
                 val result = if (change is WorkspaceEdit.Add && onAddProjectAf != null) {
-                    addNamedProject(change.name, snapshot.projects, { onAddProjectAf(change.path) }) { id, name ->
+                    addNamedProject(change.name, readProjectNames, { onAddProjectAf(change.path) }) { id, name ->
                         workspace.apply(host, WorkspaceEdit.Name(id, name))
                     }
                 } else {
