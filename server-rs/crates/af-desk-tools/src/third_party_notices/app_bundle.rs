@@ -1,21 +1,28 @@
-use std::collections::BTreeSet;
+mod license_texts;
+mod parts;
+mod web_source;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
+use self::license_texts::LicenseTexts;
 use super::{
     AGENTFLOW_NOTICE_HEADING, CollectOptions, NOTICES_TITLE, NOTICES_TITLE_RULE, NoticeRow,
     ToolRunner, UPSTREAM_NOTICE_HEADING, collect_cargo_rows, collect_npm_rows,
-    format_package_lines, read_cargo_metadata, read_npm_licenses,
+    format_package_lines, parse_cargo_metadata, parse_npm_licenses,
     resolve_default_agentflow_dir_with, resolve_path, trim_js,
 };
 
-const INTRO: &str = "Generated while building this app from cargo metadata, pnpm licenses and the image and font files it ships.";
+const INTRO: &str = "Generated while building this app from cargo metadata, pnpm licenses and the image and font files it ships. License texts are copied from the sources of those parts.";
 const FONT_EXTENSIONS: [&str; 5] = ["ttf", "otf", "ttc", "woff", "woff2"];
 const IMAGE_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "icns"];
 const SOURCE_EXTENSIONS: [&str; 6] = ["ts", "tsx", "js", "jsx", "mjs", "css"];
+const MARKUP_EXTENSIONS: [&str; 2] = ["tsx", "jsx"];
+const STYLE_EXTENSIONS: [&str; 1] = ["css"];
 const THIRD_PARTY_MARK_DIR: &str = "brands";
 const CREDITS_FILE: &str = "credits.json";
 
@@ -24,12 +31,26 @@ pub(super) struct BundleOptions {
     require_licenses: bool,
     without_agentflow: bool,
     without_web: bool,
+    target: Option<String>,
+    binaries: Vec<String>,
     cargo_manifests: Vec<PathBuf>,
     dep_infos: Vec<PathBuf>,
     assets: Vec<PathBuf>,
     own_assets: Vec<PathBuf>,
     notice_files: Vec<PathBuf>,
-    license_comment_dirs: Vec<PathBuf>,
+    web_sources: Vec<PathBuf>,
+    web_runtime_packages: Vec<String>,
+}
+
+fn flag_value<'a>(
+    flag: &str,
+    inline: Option<&'a str>,
+    remaining: &mut std::slice::Iter<'a, String>,
+) -> Result<&'a str, String> {
+    inline
+        .or_else(|| remaining.next().map(String::as_str))
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{flag} requires a value"))
 }
 
 pub(super) fn split_args(args: &[String]) -> Result<(Option<BundleOptions>, Vec<String>), String> {
@@ -41,33 +62,116 @@ pub(super) fn split_args(args: &[String]) -> Result<(Option<BundleOptions>, Vec<
             Some((flag, value)) => (flag, Some(value)),
             None => (arg.as_str(), None),
         };
+        let mut value = || flag_value(flag, inline, &mut remaining);
         match flag {
             "--require-licenses" if inline.is_none() => options.require_licenses = true,
             "--without-agentflow" if inline.is_none() => options.without_agentflow = true,
             "--without-web" if inline.is_none() => options.without_web = true,
-            _ => {
-                let list = match flag {
-                    "--cargo-manifest" => &mut options.cargo_manifests,
-                    "--dep-info" => &mut options.dep_infos,
-                    "--asset" => &mut options.assets,
-                    "--own-assets" => &mut options.own_assets,
-                    "--notice-file" => &mut options.notice_files,
-                    "--license-comments" => &mut options.license_comment_dirs,
-                    _ => {
-                        rest.push(arg.clone());
-                        continue;
-                    }
-                };
-                let value = inline.or_else(|| remaining.next().map(String::as_str));
-                match value.filter(|value| !value.is_empty()) {
-                    Some(value) => list.push(PathBuf::from(value)),
-                    None => return Err(format!("{flag} requires a path argument")),
-                }
-            }
+            "--target" => options.target = Some(value()?.to_string()),
+            "--binary" => options.binaries.push(value()?.to_string()),
+            "--web-runtime-package" => options.web_runtime_packages.push(value()?.to_string()),
+            "--cargo-manifest" => options.cargo_manifests.push(value()?.into()),
+            "--dep-info" => options.dep_infos.push(value()?.into()),
+            "--asset" => options.assets.push(value()?.into()),
+            "--own-assets" => options.own_assets.push(value()?.into()),
+            "--notice-file" => options.notice_files.push(value()?.into()),
+            "--web-source" => options.web_sources.push(value()?.into()),
+            _ => rest.push(arg.clone()),
         }
     }
     let used = options != BundleOptions::default();
     Ok((used.then_some(options), rest))
+}
+
+#[derive(Default)]
+struct WebSources {
+    imported: BTreeSet<String>,
+    marks: Vec<(PathBuf, String, Vec<String>)>,
+    comments: Vec<(PathBuf, String)>,
+}
+
+fn read_web_sources(dirs: &[PathBuf], cwd: &Path) -> Result<WebSources, String> {
+    let mut files = BTreeSet::new();
+    for dir in dirs {
+        collect_files(&resolve_path(cwd, dir), &mut files)?;
+    }
+    let mut found = WebSources::default();
+    for file in files {
+        if !has_extension(&file, &SOURCE_EXTENSIONS) {
+            continue;
+        }
+        let source = read_text(&file, "source")?;
+        let blocks = web_source::license_comment_blocks(&source);
+        if has_extension(&file, &STYLE_EXTENSIONS) {
+            found
+                .imported
+                .extend(web_source::imported_packages(&source));
+        }
+        if has_extension(&file, &MARKUP_EXTENSIONS) {
+            for id in web_source::inline_marks(&source) {
+                found
+                    .marks
+                    .push((file.clone(), id.to_string(), blocks.clone()));
+            }
+        }
+        found
+            .comments
+            .extend(blocks.into_iter().map(|block| (file.clone(), block)));
+    }
+    Ok(found)
+}
+
+struct Collected {
+    sections: Vec<String>,
+    unknown: Vec<String>,
+    texts: LicenseTexts,
+}
+
+impl Collected {
+    fn add_packages(&mut self, kind: &str, heading: &str, rows: &[NoticeRow], sources: &Sources) {
+        self.unknown.extend(unknown_packages(kind, rows));
+        for row in rows {
+            let part = format!("{kind}:{}@{}", row.name, row.version);
+            let added = match sources.get(&(row.name.clone(), row.version.clone())) {
+                Some((root, declared)) => {
+                    self.texts
+                        .add(&part, &row.license, root, declared.as_deref())
+                }
+                None => Err(format!("{part} (source not reported)")),
+            };
+            if let Err(problem) = added {
+                self.unknown.push(problem);
+            }
+        }
+        push_section(
+            &mut self.sections,
+            &format!("{heading} ({})", rows.len()),
+            format_package_lines(rows),
+        );
+    }
+}
+
+type Sources = BTreeMap<(String, String), (PathBuf, Option<PathBuf>)>;
+
+fn cargo_sources(packages: &[Value]) -> Sources {
+    packages
+        .iter()
+        .filter(|package| {
+            package
+                .get("source")
+                .is_some_and(|source| !source.is_null())
+        })
+        .filter_map(|package| {
+            let name = package.get("name").and_then(Value::as_str)?;
+            let version = package.get("version").and_then(Value::as_str)?;
+            let manifest = Path::new(package.get("manifest_path").and_then(Value::as_str)?);
+            let declared = text_field(package, "license_file").map(PathBuf::from);
+            Some((
+                (name.to_string(), version.to_string()),
+                (manifest.parent()?.to_path_buf(), declared),
+            ))
+        })
+        .collect()
 }
 
 pub(super) fn collect(
@@ -88,18 +192,25 @@ pub(super) fn collect(
                 .map_err(|err| format!("unknown license, cannot bundle: af ({err})"))?,
         })
     };
-    let mut unknown = Vec::new();
-    let mut sections = vec![
-        NOTICES_TITLE.to_string(),
-        NOTICES_TITLE_RULE.to_string(),
-        String::new(),
-        INTRO.to_string(),
-        String::new(),
-    ];
+    let has_cargo_parts = agentflow_root.is_some() || !bundle.cargo_manifests.is_empty();
+    if has_cargo_parts && bundle.binaries.is_empty() {
+        return Err("name every bundled program with --binary".to_string());
+    }
+    let mut collected = Collected {
+        sections: vec![
+            NOTICES_TITLE.to_string(),
+            NOTICES_TITLE_RULE.to_string(),
+            String::new(),
+            INTRO.to_string(),
+            String::new(),
+        ],
+        unknown: Vec::new(),
+        texts: LicenseTexts::default(),
+    };
 
     let upstream = read_text(&app_root.join("LICENSE"), "upstream LICENSE")?;
     push_section(
-        &mut sections,
+        &mut collected.sections,
         UPSTREAM_NOTICE_HEADING,
         [trim_js(&upstream).to_string()],
     );
@@ -107,7 +218,7 @@ pub(super) fn collect(
         let license = read_text(&core.join("LICENSE"), "agentFlow LICENSE")
             .map_err(|err| format!("unknown license, cannot bundle: af ({err})"))?;
         push_section(
-            &mut sections,
+            &mut collected.sections,
             AGENTFLOW_NOTICE_HEADING,
             [trim_js(&license).to_string()],
         );
@@ -116,37 +227,74 @@ pub(super) fn collect(
         let path = resolve_path(cwd, notice);
         let text = read_text(&path, "notice file")?;
         push_section(
-            &mut sections,
+            &mut collected.sections,
             &display_path(&path, &repo_root),
             [trim_js(&text).to_string()],
         );
     }
 
+    let web = read_web_sources(&bundle.web_sources, cwd)?;
     if !bundle.without_web {
-        let rows = collect_npm_rows(&read_npm_licenses(runner, &app_root)?);
-        unknown.extend(unknown_packages("npm", &rows));
-        push_packages(&mut sections, "JavaScript / Node Packages", &rows);
+        let all = parse_npm_licenses(&runner.pnpm_licenses_json(&app_root)?)?;
+        let production = parse_npm_licenses(&runner.pnpm_prod_licenses_json(&app_root)?)?;
+        let also: BTreeSet<String> = web
+            .imported
+            .iter()
+            .chain(&bundle.web_runtime_packages)
+            .cloned()
+            .collect();
+        let (selected, missing) = parts::npm_shipment(&all, &production, &also);
+        collected.unknown.extend(
+            missing
+                .iter()
+                .map(|name| format!("npm:{name} (not listed by pnpm licenses)")),
+        );
+        let sources: Sources = parts::npm_sources(&selected)
+            .into_iter()
+            .map(|(key, root)| (key, (root, None)))
+            .collect();
+        collected.add_packages(
+            "npm",
+            "JavaScript / Node Packages",
+            &collect_npm_rows(&selected),
+            &sources,
+        );
     }
-    if let Some(core) = &agentflow_root {
-        let metadata = read_cargo_metadata(runner, &core.join("Cargo.toml"))?;
-        let rows = collect_cargo_rows(&metadata);
-        unknown.extend(unknown_packages("cargo", &rows));
-        push_packages(&mut sections, "Rust Crates (agentFlow / af)", &rows);
-    }
-    let mut packages = Vec::new();
+
+    let binaries: BTreeSet<&str> = bundle.binaries.iter().map(String::as_str).collect();
+    let mut programs: BTreeSet<String> = BTreeSet::new();
+    let mut shipped_from = |manifest: &Path| -> Result<Vec<Value>, String> {
+        let raw = runner.cargo_target_metadata_json(manifest, bundle.target.as_deref())?;
+        let shipment = parts::cargo_shipment(&parse_cargo_metadata(&raw)?, &binaries)?;
+        programs.extend(shipment.programs);
+        Ok(shipment.packages)
+    };
+    let core_packages = match &agentflow_root {
+        Some(core) => Some(shipped_from(&core.join("Cargo.toml"))?),
+        None => None,
+    };
+    let mut app_packages = Vec::new();
     for manifest in &bundle.cargo_manifests {
-        let metadata = read_cargo_metadata(runner, &resolve_path(cwd, manifest))?;
-        if let Some(found) = metadata.get("packages").and_then(Value::as_array) {
-            packages.extend(found.iter().cloned());
-        }
+        app_packages.extend(shipped_from(&resolve_path(cwd, manifest))?);
     }
-    if !bundle.cargo_manifests.is_empty() {
-        let rows = collect_cargo_rows(&json!({ "packages": packages }));
-        unknown.extend(unknown_packages("cargo", &rows));
-        push_packages(
-            &mut sections,
-            "Rust Crates (Mac app and bundled tools)",
-            &rows,
+    let app_packages = (!bundle.cargo_manifests.is_empty()).then_some(app_packages);
+    for (heading, packages) in [
+        ("Rust Crates (agentFlow / af)", core_packages),
+        ("Rust Crates (Mac app and bundled tools)", app_packages),
+    ] {
+        let Some(packages) = packages else {
+            continue;
+        };
+        let sources = cargo_sources(&packages);
+        let rows = collect_cargo_rows(&serde_json::json!({ "packages": packages }));
+        collected.add_packages("cargo", heading, &rows, &sources);
+    }
+    if has_cargo_parts {
+        collected.unknown.extend(
+            binaries
+                .iter()
+                .filter(|name| !programs.contains(**name))
+                .map(|name| format!("program:{name}")),
         );
     }
 
@@ -158,41 +306,52 @@ pub(super) fn collect(
     let mut asset_lines = Vec::new();
     for asset in shipped_assets(bundle, cwd)? {
         let name = display_path(&asset, &repo_root);
-        let license = match asset_license(&asset, &own_roots)? {
-            Some(license) => license,
-            None => {
-                unknown.push(format!("asset:{name}"));
-                "(Unknown)".to_string()
-            }
+        let license = asset_license(&asset, &own_roots)?;
+        asset_lines.push(asset_line(&mut collected.unknown, name, license));
+    }
+    for (file, id, blocks) in &web.marks {
+        let name = format!("{}#{id}", display_path(file, &repo_root));
+        let license = match credited(file, id)? {
+            Some(Some(credit)) => Some(credit),
+            _ => web_source::names_mark(blocks, id)
+                .then(|| "(license notice in the same file)".to_string()),
         };
-        asset_lines.push(format!("- {name} {license}"));
+        asset_lines.push(asset_line(&mut collected.unknown, name, license));
     }
     push_section(
-        &mut sections,
+        &mut collected.sections,
         &format!("Images and Fonts ({})", asset_lines.len()),
         asset_lines,
     );
 
-    for dir in &bundle.license_comment_dirs {
-        let mut files = BTreeSet::new();
-        collect_files(&resolve_path(cwd, dir), &mut files)?;
-        for file in files {
-            if !has_extension(&file, &SOURCE_EXTENSIONS) {
-                continue;
-            }
-            for block in license_comment_blocks(&read_text(&file, "source")?) {
-                push_section(&mut sections, &display_path(&file, &repo_root), [block]);
-            }
-        }
+    for (file, block) in &web.comments {
+        push_section(
+            &mut collected.sections,
+            &display_path(file, &repo_root),
+            [block.clone()],
+        );
     }
+    collected.texts.push_into(&mut collected.sections);
 
-    if bundle.require_licenses && !unknown.is_empty() {
+    let mut reported = BTreeSet::new();
+    collected
+        .unknown
+        .retain(|problem| reported.insert(problem.clone()));
+    if bundle.require_licenses && !collected.unknown.is_empty() {
         return Err(format!(
             "unknown license, cannot bundle: {}",
-            unknown.join(", ")
+            collected.unknown.join(", ")
         ));
     }
-    Ok(sections.join("\n"))
+    Ok(collected.sections.join("\n"))
+}
+
+fn asset_line(unknown: &mut Vec<String>, name: String, license: Option<String>) -> String {
+    let license = license.unwrap_or_else(|| {
+        unknown.push(format!("asset:{name}"));
+        "(Unknown)".to_string()
+    });
+    format!("- {name} {license}")
 }
 
 fn push_section(sections: &mut Vec<String>, heading: &str, body: impl IntoIterator<Item = String>) {
@@ -200,14 +359,6 @@ fn push_section(sections: &mut Vec<String>, heading: &str, body: impl IntoIterat
     sections.push("-".repeat(heading.chars().count()));
     sections.extend(body);
     sections.push(String::new());
-}
-
-fn push_packages(sections: &mut Vec<String>, heading: &str, rows: &[NoticeRow]) {
-    push_section(
-        sections,
-        &format!("{heading} ({})", rows.len()),
-        format_package_lines(rows),
-    );
 }
 
 fn unknown_packages(kind: &str, rows: &[NoticeRow]) -> Vec<String> {
@@ -311,21 +462,28 @@ fn credit_line(entry: &Value) -> Option<String> {
     Some(format!("({license}) - {owner}{source}"))
 }
 
-fn asset_license(asset: &Path, own_roots: &[PathBuf]) -> Result<Option<String>, String> {
-    let Some(dir) = asset.parent() else {
+fn credited(path: &Path, key: &str) -> Result<Option<Option<String>>, String> {
+    let Some(credits_path) = path.parent().map(|dir| dir.join(CREDITS_FILE)) else {
         return Ok(None);
     };
-    let credits_path = dir.join(CREDITS_FILE);
-    if credits_path.is_file() {
-        let credits: Value = serde_json::from_str(&read_text(&credits_path, "credits")?)
-            .map_err(|err| format!("invalid credits JSON at {}: {err}", credits_path.display()))?;
-        return Ok(asset
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .and_then(|stem| credit_line(credits.get(stem)?)));
+    if !credits_path.is_file() {
+        return Ok(None);
+    }
+    let credits: Value = serde_json::from_str(&read_text(&credits_path, "credits")?)
+        .map_err(|err| format!("invalid credits JSON at {}: {err}", credits_path.display()))?;
+    Ok(Some(credits.get(key).and_then(credit_line)))
+}
+
+fn asset_license(asset: &Path, own_roots: &[PathBuf]) -> Result<Option<String>, String> {
+    let stem = asset
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default();
+    if let Some(credit) = credited(asset, stem)? {
+        return Ok(credit);
     }
     let needs_credit = has_extension(asset, &FONT_EXTENSIONS)
-        || dir.file_name() == Some(OsStr::new(THIRD_PARTY_MARK_DIR));
+        || asset.parent().and_then(Path::file_name) == Some(OsStr::new(THIRD_PARTY_MARK_DIR));
     let own = !needs_credit && own_roots.iter().any(|root| asset.starts_with(root));
     Ok(own.then(|| "(project artwork)".to_string()))
 }
@@ -343,26 +501,4 @@ fn display_path(path: &Path, repo_root: &Path) -> String {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default(),
     }
-}
-
-fn license_comment_blocks(source: &str) -> Vec<String> {
-    let mut blocks = Vec::new();
-    let mut open: Option<Vec<&str>> = None;
-    for line in source.lines() {
-        if open.is_none() && line.trim_start().starts_with("/*") {
-            open = Some(Vec::new());
-        }
-        let Some(lines) = open.as_mut() else {
-            continue;
-        };
-        lines.push(line);
-        if line.contains("*/") {
-            let block = lines.join("\n");
-            if block.contains("@license") {
-                blocks.push(block);
-            }
-            open = None;
-        }
-    }
-    blocks
 }

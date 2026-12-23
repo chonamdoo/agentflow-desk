@@ -24,8 +24,14 @@ if [ -d "$APP_DIR/Contents/Helpers/AgentFlowComputerUse.app" ]; then
   fi
 fi
 
+case "$(uname -m)" in
+  x86_64) TARGET=x86_64-apple-darwin ;;
+  *) TARGET=aarch64-apple-darwin ;;
+esac
+
 set -- \
   --require-licenses \
+  --target "$TARGET" \
   --app-root "$WEB_APP_ROOT" \
   --out "$RESOURCES_DIR/THIRD_PARTY_NOTICES.txt" \
   --cargo-manifest "$REPO_ROOT/experiments/desk-gpui/Cargo.toml" \
@@ -37,8 +43,15 @@ set -- \
   --asset "$REPO_ROOT/design/ui/agentflow/icons/macos/AgentFlow.icns" \
   --dep-info "$REPO_ROOT/experiments/desk-gpui/target/release/desk-gpui.d"
 
-for bundled in "$RESOURCES_DIR/bin/"*; do
-  DEP_INFO="$REPO_ROOT/server-rs/target/release/$(basename -- "$bundled").d"
+for program in "$APP_DIR/Contents/MacOS/"* "$RESOURCES_DIR/bin/"*; do
+  if [ ! -f "$program" ] || [ -L "$program" ]; then
+    continue
+  fi
+  NAME="$(basename -- "$program")"
+  if [ "$NAME" != af-dictation ]; then
+    set -- "$@" --binary "$NAME"
+  fi
+  DEP_INFO="$REPO_ROOT/server-rs/target/release/$NAME.d"
   if [ -f "$DEP_INFO" ]; then
     set -- "$@" --dep-info "$DEP_INFO"
   fi
@@ -52,7 +65,10 @@ if [ -d "$RESOURCES_DIR/web" ]; then
   do
     set -- "$@" --asset "$web_assets" --own-assets "$web_assets"
   done
-  set -- "$@" --license-comments "$WEB_APP_ROOT/apps/web/src"
+  set -- "$@" \
+    --web-source "$WEB_APP_ROOT/apps/web/src" \
+    --web-runtime-package vite \
+    --web-runtime-package rolldown
 else
   set -- "$@" --without-web
 fi
