@@ -21,7 +21,7 @@ public struct NewChatAccountOverride: Equatable, Sendable {
             if let provider = providers.id(for: defaultProvider), let accountId = selected[provider] {
                 return NewChatAccountOverride(provider: defaultProvider, accountId: accountId)
             }
-            if providers.entries.isEmpty, !selected.isEmpty { return nil }
+            if !providers.isReceived, !selected.isEmpty { return nil }
         } else if selected.count == 1, let only = selected.first {
             return NewChatAccountOverride(provider: only.key.wire, accountId: only.value)
         }

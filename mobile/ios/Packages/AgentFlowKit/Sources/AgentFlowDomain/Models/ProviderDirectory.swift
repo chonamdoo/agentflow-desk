@@ -20,8 +20,10 @@ public struct ProviderDirectory: Hashable, Sendable {
     public static let noLoginNotice = "이 프로바이더는 로그인 계정을 쓰지 않습니다."
 
     public let entries: [ProviderEntry]
+    public let isReceived: Bool
 
-    public init(_ entries: [ProviderEntry] = []) {
+    public init(_ entries: [ProviderEntry] = [], isReceived: Bool? = nil) {
+        self.isReceived = isReceived ?? !entries.isEmpty
         var seen = Set<ProviderId>()
         self.entries = entries.filter { seen.insert($0.id).inserted }
     }
