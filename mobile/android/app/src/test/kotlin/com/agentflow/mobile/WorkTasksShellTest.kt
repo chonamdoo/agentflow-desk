@@ -40,6 +40,8 @@ import com.agentflow.mobile.ui.screens.lockedPage
 import com.agentflow.mobile.ui.screens.lockedWebView
 import java.security.Security
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -84,6 +86,7 @@ class WorkTasksShellTest {
     @Volatile private var plansStatus = 200
     @Volatile private var tasksStatus = 200
     @Volatile private var dropTasks = false
+    @Volatile private var holdTasks: CountDownLatch? = null
     @Volatile private var noTasks = false
     @Volatile private var alreadyDone = false
     @Volatile private var archived = false
@@ -186,6 +189,7 @@ class WorkTasksShellTest {
                 val path = request.path.orEmpty().substringBefore('?')
                 requests += "${request.method} $path"
                 val detail = sessions[path.removePrefix("/api/sessions/")]
+                if (path == "/api/sessions/s-pm/work-tasks") holdTasks?.await(10, TimeUnit.SECONDS)
                 return when {
                     path == "/api/snapshot" -> MockResponse().setBody(
                         """{"seq":1,"projects":[{"id":"p","name":"reading-club"}],"sessions":[${(if (archived) sessions - "s-pm" else sessions).values.joinToString(",")}],
@@ -618,7 +622,7 @@ class WorkTasksShellTest {
         composeRule.onNodeWithTag("archive-tasks-stop").assertExists()
         assertEquals(emptyList<String>(), bodies.toList())
         composeRule.onNodeWithTag("archive-tasks-keep").performScrollTo().performClick()
-        awaitText("작업은 멈추지 않았어요.")
+        awaitText("끝나지 않은 작업이 있었다면 계속해요.")
         assertEquals(listOf("{}"), bodies.toList())
     }
 
@@ -649,7 +653,7 @@ class WorkTasksShellTest {
     }
 
     @Test
-    fun readingTheListAgainAndFindingNothingFinishesTheConfirmedArchive() {
+    fun readingTheListAgainAndFindingNothingAsksToConfirmAgain() {
         tasksStatus = 500
         confirmArchive()
         awaitText("작업 목록을 읽지 못했어요")
@@ -657,9 +661,47 @@ class WorkTasksShellTest {
         archiveBoard = true
         allFinished = true
         composeRule.onNodeWithTag("work-tasks-retry").performScrollTo().performClick()
-        awaitArchiveRequest()
+        awaitText("대화를 보관하면")
         composeRule.onNodeWithTag("archive-tasks").assertDoesNotExist()
+        assertEquals(emptyList<String>(), bodies.toList())
+        composeRule.onNode(hasText("보관") and hasAnyAncestor(isDialog())).performClick()
+        awaitArchiveRequest()
         assertEquals(listOf("{}"), bodies.toList())
+    }
+
+    @Test
+    fun cancellingWhileReadingAgainDropsTheLateAnswer() {
+        tasksStatus = 500
+        confirmArchive()
+        awaitText("작업 목록을 읽지 못했어요")
+        tasksStatus = 200
+        archiveBoard = true
+        allFinished = true
+        val held = CountDownLatch(1)
+        holdTasks = held
+        composeRule.onNodeWithTag("work-tasks-retry").performScrollTo().performClick()
+        composeRule.waitUntil(10_000) { requests.count { it == "GET /api/sessions/s-pm/work-tasks" } == 2 }
+        composeRule.onNodeWithTag("work-tasks-retry").assertIsNotEnabled()
+        composeRule.onNodeWithTag("archive-tasks-cancel").performScrollTo().assertIsEnabled().assertTextContains("취소").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("archive-tasks").assertDoesNotExist()
+        held.countDown()
+        Thread.sleep(1_000)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("archive-tasks").assertDoesNotExist()
+        composeRule.onNodeWithText("대화를 보관하면", substring = true).assertDoesNotExist()
+        assertEquals(emptyList<String>(), bodies.toList())
+    }
+
+    @Test
+    fun stoppingWithoutAReadListDoesNotSayThatEveryTaskStopped() {
+        tasksStatus = 500
+        stopFails = false
+        confirmArchive()
+        awaitText("작업 목록을 읽지 못했어요")
+        composeRule.onNodeWithTag("archive-tasks-stop").performScrollTo().performClick()
+        awaitText("끝나지 않은 작업이 있었다면 멈췄어요.")
+        composeRule.onNodeWithText("작업을 모두 멈췄어요", substring = true).assertDoesNotExist()
     }
 
     @Test

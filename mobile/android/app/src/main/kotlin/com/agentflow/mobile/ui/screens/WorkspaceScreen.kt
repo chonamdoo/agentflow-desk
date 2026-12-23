@@ -121,6 +121,7 @@ internal fun WorkspaceScreen(
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var archiveStep by remember(host.id) { mutableStateOf<ArchiveStep?>(null) }
+    var reading by remember(host.id) { mutableStateOf<Any?>(null) }
     var revision by remember { mutableStateOf(0) }
     var restored by remember(host.id) { mutableStateOf<ProjectSessionSummary?>(null) }
     val coroutine = rememberCoroutineScope()
@@ -136,6 +137,7 @@ internal fun WorkspaceScreen(
         target = session
         form = next
         archiveStep = null
+        reading = null
         error = null
         restored = null
     }
@@ -145,6 +147,7 @@ internal fun WorkspaceScreen(
     fun apply(change: WorkspaceEdit, restoring: ProjectSessionSummary? = null) {
         if (busy || !writable) return
         busy = true
+        reading = null
         error = null
         restored = null
         val accountUsed = holdNewChatAccounts()
@@ -192,17 +195,21 @@ internal fun WorkspaceScreen(
         }
     }
     fun rereadTasks(ask: ArchiveStep.Ask) {
-        if (busy) return
-        busy = true
+        if (busy || reading != null) return
+        val token = Any()
+        reading = token
         error = null
         coroutine.launch {
             val found = openTasks(ask.session)
-            busy = false
-            when {
-                ask.notStopped != null ->
-                    archiveStep = ask.read(found.map { tasks -> tasks.filter { it.status != WorkTaskStatus.PAUSED } })
-                found.getOrNull()?.isEmpty() == true -> apply(WorkspaceEdit.Archive(ask.session, restore = false))
-                else -> archiveStep = ask.read(found)
+            if (reading !== token) return@launch
+            reading = null
+            if (found.getOrNull()?.isEmpty() == true) {
+                val session = snapshot.projects.flatMap { it.allSessions }.find { it.sessionId == ask.session }
+                show(session?.let { ProjectForm.ARCHIVE }, session)
+            } else {
+                archiveStep = ask.read(
+                    if (ask.notStopped == null) found else found.map { tasks -> tasks.filter { it.status != WorkTaskStatus.PAUSED } },
+                )
             }
         }
     }
@@ -462,6 +469,7 @@ internal fun WorkspaceScreen(
                 else -> "이 기기는 보기만 할 수 있어요. 보관하려면 승인·검토 권한으로 다시 연결해 주세요."
             },
             busy = busy,
+            rereading = reading != null,
             error = error,
             onChoose = { ask, choice -> apply(WorkspaceEdit.Archive(ask.session, restore = false, openTasks = choice)) },
             onReload = ::rereadTasks,

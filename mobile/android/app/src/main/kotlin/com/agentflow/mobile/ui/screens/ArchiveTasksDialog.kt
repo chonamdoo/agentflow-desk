@@ -75,10 +75,10 @@ internal sealed interface ArchiveStep {
 
         fun finished(choice: OpenTasksChoice) = Done(
             when {
-                choice == OpenTasksChoice.STOP && unread -> "작업을 모두 멈췄어요. 바뀐 파일은 남아 있어요."
+                choice == OpenTasksChoice.STOP && unread -> "끝나지 않은 작업이 있었다면 멈췄어요. 바뀐 파일은 남아 있어요."
                 choice == OpenTasksChoice.STOP -> "작업 ${tasks.size}개를 모두 멈췄어요. 바뀐 파일은 남아 있어요."
                 notStopped != null -> "확인하지 못한 작업 ${notStopped}개는 그대로 뒀어요."
-                unread -> "작업은 멈추지 않았어요. 확인할 일이 생기면 확인 화면에 나와요."
+                unread -> "끝나지 않은 작업이 있었다면 계속해요. 확인할 일이 생기면 확인 화면에 나와요."
                 else -> "작업 ${tasks.size}개는 계속하고 있어요. 확인할 일이 생기면 확인 화면에 나와요."
             },
         )
@@ -106,6 +106,7 @@ internal fun ArchiveTasksSheet(
     step: ArchiveStep,
     blockedReason: String?,
     busy: Boolean,
+    rereading: Boolean,
     error: String?,
     onChoose: (ArchiveStep.Ask, OpenTasksChoice) -> Unit,
     onReload: (ArchiveStep.Ask) -> Unit,
@@ -132,7 +133,7 @@ internal fun ArchiveTasksSheet(
             when (step) {
                 is ArchiveStep.Ask -> {
                     Text(step.body)
-                    WorkTasksUnavailable(step.refused, step.loadError, { onReload(step) }, enabled = !busy)
+                    WorkTasksUnavailable(step.refused, step.loadError, { onReload(step) }, enabled = !busy && !rereading)
                     step.tasks.forEach { OpenTaskRow(it) }
                     error?.let { NoticeBox("보관하지 못했어요", it, tone = NoticeTone.WARN) }
                     blockedReason?.let { NoticeBox("지금은 보관할 수 없어요", it, tone = NoticeTone.WARN) }

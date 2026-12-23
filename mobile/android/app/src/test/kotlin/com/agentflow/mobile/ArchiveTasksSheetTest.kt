@@ -29,6 +29,7 @@ class ArchiveTasksSheetTest {
                     step = ArchiveStep.Ask("s-pm", emptyList()),
                     blockedReason = "연결이 끊겨 보관할 수 없어요.",
                     busy = false,
+                    rereading = false,
                     error = null,
                     onChoose = { _, _ -> },
                     onReload = {},
