@@ -135,6 +135,20 @@ export const enSettings = {
   "settings.general.autoRetry": "Retry after passing failures",
   "settings.general.autoRetryHelp":
     "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets. Applies to every agent session.",
+  "settings.compaction.threshold": "Auto-compact threshold",
+  "settings.compaction.thresholdHelp":
+    "Compacts automatically when the context reaches {percent}%.",
+  "settings.compaction.thresholdDelegated":
+    "Currently follows each provider's default compaction threshold.",
+  "settings.compaction.thresholdInput": "Global auto-compact threshold (%)",
+  "settings.compaction.apply": "Apply",
+  "settings.compaction.reset": "Reset",
+  "settings.compaction.idle": "Compact idle conversations early",
+  "settings.compaction.idleHelp":
+    "When you return to a long conversation after more than an hour, only a summary and the recent messages are sent instead of everything. The AI may need to read files again. Currently applies only to Claude conversations that used a one-hour cache.",
+  "settings.compaction.idleMin": "Conversations to compact",
+  "settings.compaction.idleMinHelp": "Conversations less full than this stay as they are.",
+  "settings.compaction.idleMinInput": "Minimum usage of conversations to compact (40–90%)",
   "settings.general.backgroundTitle": "Background work",
   "settings.general.automations": "Automations",
   "settings.general.automationsHelp":
@@ -572,6 +586,32 @@ export const enSettings = {
   "settings.network.tsPairedDevices": "Paired mobile devices ({count})",
   "settings.network.tsNoPairedDevices": "No mobile devices paired.",
   "settings.network.tsDeviceMeta": "Tailscale · seen {seen} · paired {paired}",
+  "settings.qaNodes.title": "Device test computers",
+  "settings.qaNodes.desc":
+    "These computers run phone app tests for you. A disconnected computer gets no new tests. To use it again, make a new connect command.",
+  "settings.qaNodes.commandHelp":
+    "Makes a command to run on the computer that will do the testing. That computer needs the qa-node and app-qa programs first. It works once, for 5 minutes.",
+  "settings.qaNodes.projects": "Projects to test",
+  "settings.qaNodes.projectsHelp":
+    "It only gets tests for the projects you pick. To add one later, disconnect it and make a new command.",
+  "settings.qaNodes.projectsRequired": "Pick at least one project to make the command.",
+  "settings.qaNodes.projectsNone": "There are no projects yet. Add a project first.",
+  "settings.qaNodes.othersAbove":
+    "Only the devices shown above are connected. The button below signs all of them out.",
+  "settings.qaNodes.makeCommand": "Make a connect command",
+  "settings.qaNodes.commandToast": "Connect command made (valid for 5 minutes)",
+  "settings.qaNodes.commandError": "Could not make the connect command",
+  "settings.qaNodes.commandHeading": "Run this on the test computer and leave it running",
+  "settings.qaNodes.commandExpired": "This connect command no longer works.",
+  "settings.qaNodes.copyCommand": "Copy command",
+  "settings.qaNodes.commandCopied": "Connect command copied",
+  "settings.qaNodes.count": "Connected computers: {count}",
+  "settings.qaNodes.seen": "last connected {seen}",
+  "settings.qaNodes.disconnect": "Disconnect",
+  "settings.qaNodes.disconnectNamed": "Disconnect {name}",
+  "settings.qaNodes.done": "Disconnected {name}.",
+  "settings.qaNodes.error": "Not disconnected",
+  "settings.qaNodes.stillConnected": "The computer is still connected. Try again.",
   "settings.network.tsRevoke": "Revoke",
   "settings.network.tsOnToast": "Tailscale mobile pairing is on",
   "settings.network.tsOffToast": "Tailscale mobile pairing is off",

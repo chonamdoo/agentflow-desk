@@ -31,6 +31,7 @@ import {
 import { ConnectWizardModal } from "@/components/channels/connect-wizard-modal";
 import { ConnectorCards } from "@/components/channels/connector-cards";
 import { ConnectorCatalog } from "@/components/channels/connector-catalog";
+import { DeviceAsk } from "@/components/channels/device-ask";
 import { EmailSocialCards } from "@/components/channels/email-social-cards";
 import { InboundInspectorPanel } from "@/components/channels/inbound-inspector-panel";
 import { PairingsPanel } from "@/components/channels/pairings-panel";
@@ -230,6 +231,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
         {activeTab === "connectors" ? (
           <div className="flex flex-col gap-6">
             <PersonalManager blocked={gateState?.blocked !== false} />
+            <DeviceAsk />
             <ConnectorCards
               disconnectLocked={disconnectLocked}
               connectors={connectors}
