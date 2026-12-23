@@ -3727,6 +3727,10 @@ pub async fn handle(
                         return Some(db_error_response(err, &b1));
                     }
                 };
+                if archive {
+                    crate::completion_checks::abort_running_checks_if_stopped(ctx.db, ctx.state)
+                        .await;
+                }
                 let worktree_result = match worktree {
                     ArchivedWorktree::None => WorktreeRemovalOutcome::none(),
                     ArchivedWorktree::Skipped { reason, message } => {

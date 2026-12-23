@@ -1725,7 +1725,11 @@ async fn sessions_that_other_runners_own_never_get_a_check() {
         ),
         ("bot", edit(|s| s.started_by = json!({ "kind": "bot" }))),
         ("plan mode", edit(|s| s.plan_mode = true)),
-        ("other role", edit(|s| s.role = "worker".to_string())),
+        ("project chat role", edit(|s| s.role = "pm".to_string())),
+        (
+            "home chat role",
+            edit(|s| s.role = "orchestrator".to_string()),
+        ),
     ];
     let finish = |session: SessionRecord| {
         let (env, turn, thread, repo) = (&env, &turn, &thread, &chat.repo);
@@ -1741,9 +1745,70 @@ async fn sessions_that_other_runners_own_never_get_a_check() {
         finish(session).await;
         assert!(chat.chains(&sid).is_empty(), "{who}");
     }
-    finish(base.clone()).await;
+    let started_by_automation = edit(|s| s.role = "worker".to_string());
+    chat.db
+        .with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO automation_runs (id, automation_id, status, triggered_by, started_by, purpose, work_key, scope, session_id, started_at) \
+                 VALUES ('run-owned', 'auto-owned', 'running', 'manual', '{\"kind\":\"user\"}', 'owned', 'auto:owned', '{}', ?1, '2026-12-23T00:00:00Z')",
+                [&sid],
+            )?;
+            Ok(())
+        })
+        .expect("automation run");
+    assert!(
+        on_turn_start(
+            &env.db,
+            &env.state,
+            &env.data_dir,
+            &started_by_automation,
+            &chat.repo
+        )
+        .await
+        .is_none()
+    );
+    finish(started_by_automation.clone()).await;
+    assert!(chat.chains(&sid).is_empty(), "automation run");
+    chat.db
+        .with_write_tx(|tx| {
+            tx.execute("DELETE FROM automation_runs WHERE id = 'run-owned'", [])?;
+            Ok(())
+        })
+        .expect("remove automation run");
+    finish(started_by_automation).await;
     assert_eq!(chat.chains(&sid).len(), 1);
     chat.reported(&sid, 1).await;
+    chat.stop().await;
+}
+
+#[tokio::test]
+async fn a_chat_with_the_worker_role_gets_the_same_check() {
+    let chat = Chat::start(
+        "ios-chat",
+        json!([CHECK_PASSES_WHEN_FIXED]),
+        WORK_FIXES_ON_SECOND_TURN,
+    )
+    .await;
+    let created = chat
+        .call(
+            Method::POST,
+            "/api/sessions",
+            json!({
+                "projectId": chat.project,
+                "role": "worker",
+                "input": { "text": "edit the code" },
+                "provider": "claude",
+                "clientMessageId": "ios-1",
+                "requestId": "ios-1",
+            }),
+        )
+        .await;
+    let session = created["sessionId"].as_str().expect("session id");
+    let chains = chat.reported(session, 1).await;
+    chat.turns_settled(session).await;
+    assert_eq!(chains[0].status.as_deref(), Some(STATUS_PASSED));
+    assert_eq!(chains[0].returned_count, 1);
+    assert_eq!(chat.provider_calls(), 2);
     chat.stop().await;
 }
 
@@ -1791,13 +1856,14 @@ enum LiveStop {
     ProjectKillSwitch,
     ProviderDisabled,
     ApprovalRemoved,
+    Archive,
 }
 
 impl LiveStop {
     fn stopped_by(self) -> &'static str {
         match self {
             Self::UserMessage => STOP_USER_MESSAGE,
-            Self::Interrupt => STOP_CANCEL,
+            Self::Interrupt | Self::Archive => STOP_CANCEL,
             Self::Estop => STOP_ESTOP,
             Self::ProjectPatch | Self::ProjectKillSwitch => STOP_PROJECT_PAUSED,
             Self::ProviderDisabled => STOP_PROVIDER_DISABLED,
@@ -1835,6 +1901,11 @@ impl LiveStop {
                 json!({ "providers": { "disabled": ["claude"] } }),
             ),
             Self::ApprovalRemoved => (Method::DELETE, chat.checks_path(), json!({})),
+            Self::Archive => (
+                Method::POST,
+                format!("/api/sessions/{session}/archive"),
+                json!({}),
+            ),
         };
         chat.call(method, &path, body).await;
     }
@@ -1955,6 +2026,11 @@ fn assert_no_oneshot_panic() {
     assert!(panics.is_empty(), "{panics:?}");
 }
 
+#[tokio::test]
+async fn live_archive_reaps_the_check_before_the_chain_closes() {
+    assert_live_stop(LiveStop::Archive).await;
+}
+
 const WORK_IS_SLOW_ON_SECOND_TURN: &str = "case \"$calls\" in 1) touch \"$REPO/first.txt\" ;; 2) touch \"$ROOT/retry-started\"; sleep 1; touch \"$REPO/second.txt\" ;; *) touch \"$REPO/ok.txt\" ;; esac";
 
 async fn stop_during_retry_turn(stop: LiveStop) -> (Chat, String) {
@@ -1994,6 +2070,19 @@ async fn an_interrupt_during_a_retry_turn_ends_the_chain() {
     assert_eq!(chains[0].stopped_by.as_deref(), Some(STOP_CANCEL));
     assert_eq!(chat.provider_calls(), 2);
     assert_eq!(chat.chains(&session).len(), 1);
+    chat.stop().await;
+}
+
+#[tokio::test]
+async fn an_archive_during_a_retry_turn_ends_the_chain() {
+    let (chat, session) = stop_during_retry_turn(LiveStop::Archive).await;
+    let chains = chat.reported(&session, 1).await;
+    chat.turns_settled(&session).await;
+    assert_eq!(chains[0].stopped_by.as_deref(), Some(STOP_CANCEL));
+    assert_eq!(chat.provider_calls(), 2);
+    assert_eq!(chat.chains(&session).len(), 1);
+    let record = chat.db.get_session(&session).expect("session");
+    assert_eq!(record.status, "archived");
     chat.stop().await;
 }
 

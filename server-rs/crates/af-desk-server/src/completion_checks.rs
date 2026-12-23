@@ -308,10 +308,10 @@ pub fn is_remote_project(project: &ProjectRecord) -> bool {
     project.execution.backend.trim() != "local"
 }
 
-fn is_eligible_coding_session(session: &SessionRecord) -> bool {
+fn is_eligible_coding_session(db: &DeskDb, session: &SessionRecord) -> bool {
     !session.is_af_bound()
         && session.automation_run_id.is_none()
-        && session.role == "agent"
+        && matches!(session.role.as_str(), "agent" | "worker")
         && !session.plan_mode
         && !session.autonomy.eq_ignore_ascii_case("read_only")
         && !session.id.starts_with("bot:")
@@ -323,6 +323,7 @@ fn is_eligible_coding_session(session: &SessionRecord) -> bool {
             session.started_by.get("kind").and_then(Value::as_str),
             Some("automation" | "workflow" | "routine" | "bot" | "pm" | "orchestrator")
         )
+        && !db.is_automation_run_session(&session.id).unwrap_or(true)
 }
 
 fn decode_project_id(
@@ -873,7 +874,7 @@ pub async fn on_turn_start(
     session: &SessionRecord,
     cwd: &Path,
 ) -> Option<Result<String, String>> {
-    if !is_feature_enabled(state) || !is_eligible_coding_session(session) {
+    if !is_feature_enabled(state) || !is_eligible_coding_session(db, session) {
         return None;
     }
     let pid = session.project_id.as_deref()?;
@@ -1099,7 +1100,7 @@ pub async fn on_turn_completed(ctx: TurnCompletedContext<'_>) {
         .is_completion_check_turn(&ctx.session.id, ctx.turn_id)
         .unwrap_or(true)
         || !is_feature_enabled(ctx.state)
-        || !is_eligible_coding_session(ctx.session)
+        || !is_eligible_coding_session(ctx.db, ctx.session)
     {
         return;
     }
