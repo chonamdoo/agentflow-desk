@@ -1,13 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use af_desk_db::factory::FactoryItemStateRow;
 use af_desk_db::models::ProjectRecord;
 use af_factory_core::{
-    ChangedFile, FactoryLimits, GatePolicy, HumanReason, ItemEvent, MergeCommitFacts,
+    ChangedFile, Deployment, FactoryLimits, GatePolicy, HumanReason, ItemEvent, MergeCommitFacts,
     MergeEvidence, PostMergeRecord, PullRequestFacts, RevertCheck, RevertComparison, RevertFacts,
-    RevertPrRecord, SignalSource, SignalVerdict, TreeListing, build_protected_path_policy,
-    check_revert_conditions, compare_revert, judge_ci,
+    RevertPrRecord, SignalSource, TreeListing, build_protected_path_policy,
+    check_revert_conditions, compare_revert, judge_ci, judge_deployments, newest_deployment,
 };
 
 use super::post_merge_watch::{CI_RUN_LIMIT, belongs_to_repository, skip_stale};
@@ -157,6 +157,51 @@ fn protected_policy(project: &ProjectRecord, limits: &FactoryLimits) -> Option<G
 }
 
 impl FactorySupervisor {
+    pub(super) async fn read_deployments(
+        &self,
+        ctx: &mut PassWorkCtx<'_>,
+        repo: &RepoRef,
+        sha: &str,
+        environments: &[String],
+    ) -> Result<Option<Vec<Deployment>>, String> {
+        if environments.is_empty() {
+            return Ok(None);
+        }
+        let port = self.ports.github.deployments();
+        let listed = self.read_github(ctx, port.deployments(repo, sha)).await?;
+        let Ok(mut deployments) = listed else {
+            return Ok(None);
+        };
+        let newest: BTreeSet<u64> = environments
+            .iter()
+            .filter_map(|environment| newest_deployment(environment, &deployments))
+            .map(|deployment| deployment.id)
+            .collect();
+        for deployment in &mut deployments {
+            if newest.contains(&deployment.id) {
+                let statuses = port.deployment_statuses(repo, deployment.id);
+                deployment.statuses = self.read_github(ctx, statuses).await?.ok();
+            }
+        }
+        Ok(Some(deployments))
+    }
+
+    pub(super) async fn environments_have_no_deployment(
+        &self,
+        ctx: &mut PassWorkCtx<'_>,
+        repo: &RepoRef,
+        environments: &[String],
+    ) -> Result<bool, String> {
+        let port = self.ports.github.deployments();
+        for environment in environments {
+            let found = port.environment_has_deployment(repo, environment);
+            if !matches!(self.read_github(ctx, found).await?, Ok(false)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) async fn advance_failed_watch(
         &self,
         ctx: &mut PassWorkCtx<'_>,
@@ -423,13 +468,22 @@ impl FactorySupervisor {
         let reverts = self.ports.github.reverts();
 
         let reading = self.read_merge(ctx, &mut false, merge, None).await?;
-        let previous_runs = match reading.first_parent() {
+        let parent = reading.first_parent();
+        let previous_runs = match &parent {
             Some(parent) if failed_signals.contains(&SignalSource::Ci) => {
                 let runs = self
                     .ports
                     .github
-                    .commit_runs(merge.repo, &parent, CI_RUN_LIMIT);
+                    .commit_runs(merge.repo, parent, CI_RUN_LIMIT);
                 self.read_github(ctx, runs).await?.ok()
+            }
+            _ => None,
+        };
+        let environments = limits.post_merge_watch.environments.as_slice();
+        let previous_deployments = match &parent {
+            Some(parent) if failed_signals.contains(&SignalSource::Deployment) => {
+                self.read_deployments(ctx, merge.repo, parent, environments)
+                    .await?
             }
             _ => None,
         };
@@ -452,7 +506,7 @@ impl FactorySupervisor {
             same_repository,
             failed_signals,
             previous_ci: judge_ci(previous_runs.as_deref(), CI_RUN_LIMIT),
-            previous_deployment: SignalVerdict::Unknown,
+            previous_deployment: judge_deployments(environments, previous_deployments.as_deref()),
             merge_sha: merge.sha,
             base_tip_sha: base_tip.as_deref(),
             evidence: reading.evidence(),
