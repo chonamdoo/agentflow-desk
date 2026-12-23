@@ -41,6 +41,8 @@ async fn decide(data_dir: &Path, provider: &str, usage: Option<RecordedUsage>) -
         Ok(())
     })
     .expect("insert session");
+    db.set_session_resume_account_id("s-1", "resume-1", None)
+        .expect("record resume account");
     if let Some(usage) = usage {
         db.record_turn_usage(RecordTurnUsageInput {
             session_id: "s-1".to_string(),

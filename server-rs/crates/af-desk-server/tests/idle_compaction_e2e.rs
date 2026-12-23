@@ -853,7 +853,18 @@ async fn host_login_choice_is_not_reported_as_an_account_change() {
     desk.set_compaction(json!({ "idleCompactEnabled": true }))
         .await;
     let sid = desk.new_session().await;
-    desk.add_account("acc-active").await;
+    desk.ok(
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "acc-active",
+            "providerKind": "claude",
+            "label": "acc-active",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir"
+        })),
+    )
+    .await;
     desk.say_with_host_login(&sid, "tokens-120000 long", 1)
         .await;
     desk.age(&sid, 61 * MINUTE_MS);
