@@ -13,6 +13,7 @@ use tokio::sync::watch;
 use crate::disk_guard::{DiskGuard, StorageGate};
 use crate::event_hub::Batch4State;
 use crate::routes_batch1::run_db;
+use crate::routes_batch3::session_delete::remove_deleted_session_files;
 
 const STORAGE_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -48,6 +49,11 @@ pub async fn run_storage_maintenance_tick(
         .unwrap_or(false);
     report.estop_active = estop_active;
 
+    if let Ok(sessions) = run_db(db, |d| d.pending_session_purges()).await {
+        for session_id in sessions {
+            remove_deleted_session_files(data_dir, &session_id);
+        }
+    }
     if let Ok(purge) = run_db(db, |d| d.run_history_purge_batch(MAINTENANCE_BATCH_ROWS)).await {
         report.purged_rows = purge.deleted_rows;
     }

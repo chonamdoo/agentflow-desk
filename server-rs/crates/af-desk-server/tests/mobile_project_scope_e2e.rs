@@ -7388,3 +7388,67 @@ async fn scoped_phone_bot_dashboards_open_and_change_only_for_allowed_bots() {
     assert_ne!(stored(), before, "an unlimited phone changes every bot");
     fx.stop().await;
 }
+
+#[tokio::test]
+async fn scoped_phone_deletes_no_conversation_outside_its_projects() {
+    let fx = start_scope_fixture("delete-conversation").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let plain = |project: &str, title: &str| {
+        db.create_session(
+            &json!({
+                "provider": "claude",
+                "projectId": project,
+                "cwd": fx.root.to_string_lossy(),
+                "title": title
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create session")
+        .0
+        .id
+    };
+    let foreign = plain("proj-bravosecret", "Bravo Secret Deletable");
+    let own = plain("proj-alpha", "Alpha Deletable");
+    let kept = |id: &str| {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COALESCE(title, ''), \
+                 (SELECT COUNT(*) FROM history_purge WHERE owner_id = ?1) \
+                 FROM sessions WHERE id = ?1",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )?)
+        })
+        .expect("session row")
+    };
+
+    let path = format!("/api/sessions/{foreign}");
+    for (token, scope, projects) in restricted_phones() {
+        let context = format!("{scope} {projects:?}");
+        let (status, body, raw) = send_json(fx.port, token, "DELETE", &path, None).await;
+        let (missing_status, missing, _) =
+            send_json(fx.port, token, "DELETE", "/api/sessions/missing-2977", None).await;
+        let expected = if scope == "mobile:standard" {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!(status, expected, "{context}: {raw}");
+        assert_eq!(status, missing_status, "{context}: {raw}");
+        assert_eq!(body["error"]["code"], missing["error"]["code"], "{context}");
+        assert!(!raw.contains("Bravo Secret"), "{context}: {raw}");
+    }
+    assert_eq!(kept(&foreign), ("Bravo Secret Deletable".to_string(), 0));
+
+    let (status, _, raw) = send_json(
+        fx.port,
+        "cds_2616_alpha_std",
+        "DELETE",
+        &format!("/api/sessions/{own}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(kept(&own), (String::new(), 1));
+    fx.stop().await;
+}
