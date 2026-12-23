@@ -377,26 +377,34 @@ async fn a_message_left_after_unarchiving_still_belongs_to_its_sender() {
             let case = format!("{} from phone: {from_phone}", provider.id());
             let chat = Chat::open("unarchived", provider, Some("one")).await;
             let (sender, _) = chat.senders(from_phone);
-            chat.queue(sender, "two").await;
+            for text in ["two", "three"] {
+                chat.queue(sender, text).await;
+            }
             for action in ["archive", "unarchive"] {
                 let path = format!("/api/sessions/{}/{action}", chat.sid);
                 chat.call(SANDBOX_TOKEN, Method::POST, &path, json!({}))
                     .await;
             }
-            let two = waiting_path(&chat.harness, &chat.sid, "two").await;
-            let edit = json!({ "text": "two edited" });
-            let (status, answered) =
-                call_as(&chat.harness, &chat.phone, Method::PATCH, &two, edit).await;
+            let three = waiting_path(&chat.harness, &chat.sid, "three").await;
+            let (status, answered) = call_as(
+                &chat.harness,
+                &chat.phone,
+                Method::DELETE,
+                &three,
+                json!({}),
+            )
+            .await;
             assert_eq!(status.is_success(), from_phone, "{case}: {answered}");
             if !from_phone {
                 assert_eq!(answered["error"]["code"], "owner_required", "{case}");
+                chat.delete(SANDBOX_TOKEN, "three").await;
             }
+            let two = waiting_path(&chat.harness, &chat.sid, "two").await;
             let sent = chat.send_now(&two).await;
             assert_eq!(sent["status"], "steered", "{case}: {sent}");
-            let text = if from_phone { "two edited" } else { "two" };
             assert_eq!(
-                chat.answers().await.last(),
-                Some(&answer(text, "completed", "reply-2")),
+                chat.answers().await.get(1),
+                Some(&answer("two", "completed", "reply-2")),
                 "{case}"
             );
             assert_eq!(chat.full_access(), [true, !from_phone], "{case}");
