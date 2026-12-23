@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use af_desk_db::mobile_push::MobilePushTokenRecord;
+use af_desk_db::personal_connections::actions::{
+    PERSONAL_APPROVAL_ID_PREFIX, PersonalActionActor, PersonalActionActorKind, device_scope_allows,
+};
 use bytes::Bytes;
 use chrono::{SecondsFormat, Utc};
 use http::{Method, StatusCode};
@@ -759,6 +762,35 @@ impl MobileParityState {
     }
 }
 
+async fn phones_for_approval(
+    db: &Arc<DeskDb>,
+    b2: &Batch2State,
+    approval_id: &str,
+) -> HashSet<String> {
+    if !approval_id.starts_with(PERSONAL_APPROVAL_ID_PREFIX) {
+        return b2.live_mobile_device_ids();
+    }
+    let personal_id = approval_id.to_string();
+    let Ok(Some(scope)) = run_db(db, move |conn_db| {
+        conn_db.personal_approval_device_scope(&personal_id)
+    })
+    .await
+    else {
+        return HashSet::new();
+    };
+    b2.live_standard_mobile_device_ids()
+        .into_iter()
+        .filter(|session_id| {
+            let phone = PersonalActionActor {
+                kind: PersonalActionActorKind::MobileStandard,
+                actor: format!("mobile:standard:{session_id}"),
+                device_id: format!("mobile:{session_id}"),
+            };
+            device_scope_allows(&scope, &phone)
+        })
+        .collect()
+}
+
 pub fn spawn_push_dispatcher(
     db: Arc<DeskDb>,
     b2: Arc<Batch2State>,
@@ -794,7 +826,7 @@ pub fn spawn_push_dispatcher(
                             {
                                 let cfg = parity.push_config();
                                 if cfg.is_any_configured() {
-                                    let live = b2.live_mobile_device_ids();
+                                    let live = phones_for_approval(&db, &b2, approval_id).await;
                                     let action_class = event
                                         .payload
                                         .get("actionClass")

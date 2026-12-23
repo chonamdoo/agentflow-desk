@@ -576,6 +576,8 @@ fn normalize_email_list(
     Ok(set.into_iter().collect())
 }
 
+pub const PERSONAL_APPROVAL_ID_PREFIX: &str = "pa_appr_";
+
 pub fn validate_device_scope(scope: &str) -> Result<String, DbError> {
     let trimmed = scope.trim();
     if trimmed == "local_only" || trimmed == "owner_devices" {
@@ -2265,6 +2267,21 @@ impl DeskDb {
         })
     }
 
+    pub fn personal_approval_device_scope(
+        &self,
+        approval_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT device_scope FROM personal_action_approvals WHERE approval_id = ?1",
+                [approval_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(DbError::from)
+        })
+    }
+
     pub fn request_personal_action_approval(
         &self,
         owner: &str,
@@ -2346,7 +2363,7 @@ impl DeskDb {
                 Some(&rec.action_id),
                 rec.confirm_repeat,
             )?;
-            let approval_id = format!("pa_appr_{}", new_uuid());
+            let approval_id = format!("{PERSONAL_APPROVAL_ID_PREFIX}{}", new_uuid());
             tx.execute(
                 "INSERT INTO bot_approvals \
                  (approval_id, bot_id, run_id, action_id, action_class, reversible, tainted, \
@@ -3483,7 +3500,7 @@ pub(super) fn propose_and_request_approval_on_tx(
     let now = now_millis();
     let expires_at = now + ttl;
     let action_id = format!("pa_act_{}", new_uuid());
-    let approval_id = format!("pa_appr_{}", new_uuid());
+    let approval_id = format!("{PERSONAL_APPROVAL_ID_PREFIX}{}", new_uuid());
     let effect_id = format!("pa_eff_{}", new_uuid());
 
     let live = check_live_action_permission(

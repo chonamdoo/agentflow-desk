@@ -2848,6 +2848,15 @@ async fn register_phones(h: &TestHarness) -> Pushes {
 }
 
 fn announced(h: &TestHarness) -> Vec<Value> {
+    let events = created_events(h);
+    let raw = json!(events).to_string();
+    for private in PRIVATE_WORDS {
+        assert!(!raw.contains(private), "{private} leaked: {raw}");
+    }
+    events
+}
+
+fn created_events(h: &TestHarness) -> Vec<Value> {
     h.db()
         .with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -2878,13 +2887,28 @@ async fn assert_pushed_once_per_phone(
     announcements: &[Value],
     names: &HashMap<String, String>,
 ) {
-    let mut expected: Vec<(String, String, String)> = announcements
+    let expected: Vec<(&str, &Value)> = announcements
         .iter()
-        .flat_map(|ev| {
-            let card = format!("apr:{}", ev["approvalId"].as_str().expect("approvalId"));
-            let bot = ev["botId"].as_str().expect("botId");
-            let text = format!("{}: 보내기 승인 필요", names[bot]);
-            PHONE_PATHS.map(|path| (path.to_string(), card.clone(), text.clone()))
+        .flat_map(|announcement| PHONE_PATHS.map(|path| (path, announcement)))
+        .collect();
+    assert_pushed(captured, &expected, names).await;
+}
+
+async fn assert_pushed(
+    captured: &Pushes,
+    expected: &[(&str, &Value)],
+    names: &HashMap<String, String>,
+) {
+    let mut expected: Vec<(String, String, String)> = expected
+        .iter()
+        .map(|(path, announcement)| {
+            let approval_id = announcement["approvalId"].as_str().expect("approvalId");
+            let bot = announcement["botId"].as_str().expect("botId");
+            (
+                (*path).to_string(),
+                format!("apr:{approval_id}"),
+                format!("{}: 보내기 승인 필요", names[bot]),
+            )
         })
         .collect();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -2917,7 +2941,7 @@ async fn assert_pushed_once_per_phone(
     delivered.sort();
     expected.sort();
     assert_eq!(delivered, expected);
-    let raw = json!([pushes, announcements]).to_string();
+    let raw = json!(pushes).to_string();
     for private in PRIVATE_WORDS {
         assert!(!raw.contains(private), "{private} leaked: {raw}");
     }
@@ -2933,6 +2957,15 @@ fn private_mail(label: &str) -> Value {
 }
 
 async fn propose_mail(h: &TestHarness, scope: &SeededScope, label: &str) -> String {
+    propose_mail_for(h, scope, label, "owner_devices").await
+}
+
+async fn propose_mail_for(
+    h: &TestHarness,
+    scope: &SeededScope,
+    label: &str,
+    device_scope: &str,
+) -> String {
     let (st, proposed) = owner_req(
         h.port(),
         "POST",
@@ -2942,7 +2975,7 @@ async fn propose_mail(h: &TestHarness, scope: &SeededScope, label: &str) -> Stri
             "botId": scope.bot_id,
             "conversationId": scope.conversation_id,
             "actionKind": "mail.send",
-            "deviceScope": "owner_devices",
+            "deviceScope": device_scope,
             "payload": private_mail(label)
         })),
     )
@@ -2986,11 +3019,19 @@ async fn action_step(h: &TestHarness, action_id: &str, step: &str) -> (StatusCod
 }
 
 async fn request_draft_send(h: &TestHarness, draft_id: &str) -> (StatusCode, Value) {
+    request_draft_send_for(h, draft_id, "owner_devices").await
+}
+
+async fn request_draft_send_for(
+    h: &TestHarness,
+    draft_id: &str,
+    device_scope: &str,
+) -> (StatusCode, Value) {
     owner_req(
         h.port(),
         "POST",
         &format!("/api/personal-connections/reply-drafts/{draft_id}/request-send"),
-        Some(json!({ "deviceScope": "owner_devices" })),
+        Some(json!({ "deviceScope": device_scope })),
     )
     .await
 }
@@ -3177,6 +3218,70 @@ async fn refused_unsaved_and_repeated_personal_requests_are_not_announced() {
     assert_eq!(announced(&h), expected);
     assert_pushed_once_per_phone(&captured, &expected, &names).await;
     assert_eq!(provider.write_count(), 0);
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn personal_approval_pushes_only_reach_phones_that_may_decide() {
+    let h = TestHarness::start("announce-device-scope").await;
+    let provider = MutableSyntheticProvider::start(ProviderWriteMode::Normal).await;
+    let scope = seed_personal_scope(&h, provider.addr).await;
+    let captured = register_phones(&h).await;
+    let names = HashMap::from([(scope.bot_id.clone(), "PA13 Action Bot".to_string())]);
+    let ios = h
+        .db()
+        .list_mobile_push_tokens()
+        .expect("push tokens")
+        .into_iter()
+        .find(|entry| entry.platform == "apns")
+        .expect("ios phone")
+        .device_id;
+
+    pair_mobile_device(h.port(), "mobile:readonly", "dev-readonly").await;
+    let (st, listed) = owner_req(h.port(), "GET", "/api/mobile/devices", None).await;
+    assert_eq!(st, StatusCode::OK, "{listed}");
+    let readonly = listed["devices"]
+        .as_array()
+        .expect("devices")
+        .iter()
+        .find(|device| device["scope"] == "mobile:readonly")
+        .and_then(|device| device["id"].as_str())
+        .expect("readonly phone")
+        .to_string();
+    h.db()
+        .upsert_mobile_push_token(&readonly, "apns", "apns-readonly")
+        .expect("readonly push token");
+
+    grant_mail(&h, &scope, true).await;
+    let ios_only = format!("device:{ios}");
+    let mut announcements = Vec::new();
+    for (device_scope, paths) in [
+        ("local_only", Vec::new()),
+        (ios_only.as_str(), vec![PHONE_PATHS[0]]),
+        ("owner_devices", PHONE_PATHS.to_vec()),
+    ] {
+        let action_id = propose_mail_for(&h, &scope, device_scope, device_scope).await;
+        let (st, asked) = action_step(&h, &action_id, "request-approval").await;
+        assert_eq!(st, StatusCode::OK, "{device_scope}: {asked}");
+        let draft_id = draft_mail(&h, &scope, &format!("draft {device_scope}")).await;
+        let (st, sent) = request_draft_send_for(&h, &draft_id, device_scope).await;
+        assert_eq!(st, StatusCode::OK, "{device_scope}: {sent}");
+        for action in [&asked["action"], &sent["action"]] {
+            announcements.push((
+                paths.clone(),
+                announcement(action, &scope.bot_id, &scope.conversation_id),
+            ));
+        }
+    }
+
+    let on_screens: Vec<Value> = announcements.iter().map(|(_, ev)| ev.clone()).collect();
+    assert_eq!(announced(&h), on_screens);
+    let expected: Vec<(&str, &Value)> = announcements
+        .iter()
+        .flat_map(|(paths, ev)| paths.iter().map(move |path| (*path, ev)))
+        .collect();
+    assert_pushed(&captured, &expected, &names).await;
 
     h.shutdown().await;
 }
