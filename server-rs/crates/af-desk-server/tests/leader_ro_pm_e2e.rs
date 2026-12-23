@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use af_desk_db::{DeskDb, resolve_leader_project_workspace_path};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::event_hub::Batch4State;
-use af_desk_server::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE;
+use af_desk_server::providers::agy_read_only_unavailable_message;
 use af_desk_server::routes_batch3::Batch3State;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::session_runner::{SpawnTurnParams, spawn_session_turn};
@@ -625,7 +625,8 @@ sys.exit(1)
         "{detail}"
     );
     assert_eq!(
-        detail["turns"][0]["error"]["message"], AGY_READ_ONLY_UNAVAILABLE_MESSAGE,
+        detail["turns"][0]["error"]["message"],
+        agy_read_only_unavailable_message(),
         "{detail}"
     );
     assert!(
