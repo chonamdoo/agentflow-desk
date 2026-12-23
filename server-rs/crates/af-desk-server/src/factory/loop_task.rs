@@ -46,9 +46,9 @@ use crate::factory::vision::{
     resolve_start_protected_paths,
 };
 use crate::features::af_cli::attach::AfAttachSupervisor;
-use crate::features::af_cli::coding_worker::{
-    RunProvider, configured_provider, observed_run_provider, select_coding_worker,
-    unrecorded_run_notice,
+use crate::features::af_cli::coding_worker::{configured_provider, select_coding_worker};
+use crate::features::af_cli::unrecorded_run::{
+    RunProvider, observed_run_provider, unrecorded_run_notice,
 };
 use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
