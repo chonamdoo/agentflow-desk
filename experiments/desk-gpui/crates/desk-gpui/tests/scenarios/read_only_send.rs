@@ -343,7 +343,11 @@ fn press_enter(window: &mut gpui::Window, cx: &mut App) {
     window.dispatch_keystroke(Keystroke::parse("enter").expect("enter"), cx);
 }
 
-async fn sent(cx: &mut AsyncApp, win: &LiveGpuiWindow, before: u64) -> Result<(), String> {
+pub(super) async fn sent(
+    cx: &mut AsyncApp,
+    win: &LiveGpuiWindow,
+    before: u64,
+) -> Result<(), String> {
     let mut seen = String::new();
     wait_for_condition(cx, LIMIT, "owner send finished", |cx| {
         win.app
@@ -368,7 +372,10 @@ async fn sent(cx: &mut AsyncApp, win: &LiveGpuiWindow, before: u64) -> Result<()
     .map_err(|e| format!("{e}: {seen}"))
 }
 
-fn sends_started(cx: &mut AsyncApp, win: &LiveGpuiWindow) -> Result<(u64, bool), String> {
+pub(super) fn sends_started(
+    cx: &mut AsyncApp,
+    win: &LiveGpuiWindow,
+) -> Result<(u64, bool), String> {
     win.app
         .read_with(cx, |app, cx| app.bots_pane.read(cx).sends_started())
         .map_err(|e| e.to_string())

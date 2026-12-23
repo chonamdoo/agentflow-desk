@@ -3729,6 +3729,7 @@ impl DeskApp {
         let backend_for_export = backend.clone();
         let backend_for_subagent_stop = backend.clone();
         let dictation_owner = cx.weak_entity();
+        let bot_dictation_owner = dictation_owner.clone();
         let thread_pane = cx.new(|cx| {
             let mut pane = ThreadPane::new(
                 cx,
@@ -4643,6 +4644,7 @@ impl DeskApp {
             pane.on_remove_bot_tone = Some(Arc::new(move |bot_id| {
                 backend_for_tone_remove.remove_bot_tone_file(bot_id);
             }));
+            pane.dictation_owner = Some(bot_dictation_owner);
             pane
         });
 
@@ -5812,6 +5814,8 @@ impl DeskApp {
             cx.observe_self(|app, cx| {
                 app.thread_pane
                     .update(cx, |pane, _| pane.sync_dictation_scope(app));
+                app.bots_pane
+                    .update(cx, |pane, _| pane.sync_dictation_place(app));
                 app.settle_thread_draft_owner(None, cx);
             }),
         ];
@@ -17739,6 +17743,8 @@ impl DeskApp {
         if !toasts_on && self.attention.hide_toasts() {
             cx.notify();
         }
+        self.bots_pane
+            .update(cx, |pane, _| pane.dictation_language = language.clone());
         self.thread_pane.update(cx, |pane, cx| {
             pane.dictation_language = language;
             if pane.followups_settings != followups {
