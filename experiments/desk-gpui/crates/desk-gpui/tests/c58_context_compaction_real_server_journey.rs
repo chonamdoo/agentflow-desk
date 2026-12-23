@@ -1641,6 +1641,7 @@ pub fn run() {
                     .expect("policy unlocked after reconnect");
                 eprintln!("C58_STEP6_READONLY_REVOKE_AND_RESTART_PERSISTENCE_VERIFIED");
                 auto_context.survives_restart(cx, &base_url_after).await;
+                auto_context.refuse_view_only(cx, &base_url_after).await;
 
                 journey.cleanup();
                 journey_completed_app.store(true, Ordering::SeqCst);

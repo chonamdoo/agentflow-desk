@@ -218,6 +218,72 @@ impl Screen<'_> {
         eprintln!("AUTO_CONTEXT_SURVIVES_RESTART");
     }
 
+    pub(super) async fn refuse_view_only(&self, cx: &mut AsyncApp, base_url: &str) {
+        let (_, token, bound) = pair_device(base_url, self.token, "mobile:readonly", "view only");
+        let client = DeskClient::new(DeskConfig::new(&bound, &token).expect("view only config"))
+            .expect("view only client");
+        let backend = self
+            .app
+            .read_with(cx, |app, _| Arc::clone(&app.backend))
+            .expect("backend");
+        let before = backend.connection_generation();
+        backend.connect_client(client);
+        wait_for(cx, "settings on the view only connection", WAIT, |cx| {
+            let now = backend.connection_generation();
+            now > before
+                && self
+                    .app
+                    .read_with(cx, |app, _| {
+                        app.settings_document_connection.load(Ordering::Acquire) == now
+                    })
+                    .unwrap_or(false)
+                && self.shown(cx) == (true, true, false)
+        })
+        .await;
+
+        for choice in [AutoContext::Quote, AutoContext::Recall, AutoContext::Skills] {
+            self.app
+                .update(cx, |app, cx| {
+                    app.settings_pane.update(cx, |pane, _| pane.notice = None);
+                })
+                .expect("clear the notice");
+            self.press(cx, choice);
+            assert_ne!(self.shown(cx), (true, true, false), "{choice:?}");
+            wait_for(cx, "view only switch refused", WAIT, |cx| {
+                let refused = self
+                    .app
+                    .read_with(cx, |app, cx| {
+                        let notice = &app.settings_pane.read(cx).notice;
+                        notice.as_ref().is_some_and(|(_, failed)| *failed)
+                    })
+                    .unwrap_or(false);
+                refused && self.shown(cx) == (true, true, false)
+            })
+            .await;
+            assert_eq!(self.saved(base_url), (true, true, false), "{choice:?}");
+        }
+
+        self.open_new_schedule(cx).await;
+        let empty = self.form(cx);
+        let words = self.read_words(cx, WORDS).await;
+        assert!(words.is_err(), "view only must not read words: {words:?}");
+        assert_eq!(self.form(cx), empty);
+        self.enter(cx, RoutineField::Title, Some("view only PR"));
+        wait_for(cx, "view only schedule refused", WAIT, |cx| {
+            self.app
+                .read_with(cx, |app, cx| {
+                    app.show_routine_modal
+                        && app.routine_modal.read(cx).state.error_message.is_some()
+                })
+                .unwrap_or(false)
+        })
+        .await;
+        let routines = self.routines(base_url);
+        assert_eq!(routines.len(), 1, "{routines:?}");
+        assert_ne!(routines[0]["title"], "view only PR");
+        eprintln!("AUTO_CONTEXT_REFUSED_ON_VIEW_ONLY");
+    }
+
     fn assert_one_schedule(&self, base_url: &str, title: &str) {
         let routines = self.routines(base_url);
         assert_eq!(routines.len(), 1, "{routines:?}");
