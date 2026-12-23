@@ -13,7 +13,7 @@ struct MovedSessionCard: View {
                 Text("새 대화에서 이어졌어요")
                     .font(AgentFlowFont.ui.weight(.semibold))
                     .foregroundStyle(palette.fg)
-                Text("마지막에 보낸 말은 새 대화에서 답하고 있어요. 여기 있던 대화와 쓰던 글은 그대로 남아 있어요.")
+                Text("마지막에 보낸 말은 새 대화로 이어졌어요. 여기 있던 대화와 쓰던 글은 그대로 남아 있어요.")
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg2)
                 Button("열기") { open?(destination) }
