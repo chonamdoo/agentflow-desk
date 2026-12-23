@@ -159,7 +159,7 @@ function AnswerConfirmDialog({
         </>
       }
     >
-      <p className="text-[length:var(--t-ui)] text-fg3">
+      <p data-testid="bot-answer-confirm-summary" className="text-[length:var(--t-ui)] text-fg3">
         {pending.changes.length === 0
           ? t("bots.answer.noChange")
           : t("bots.answer.changesIntro", { count: pending.changes.length })}
