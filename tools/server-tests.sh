@@ -423,6 +423,8 @@ run_group() {
 run_all() {
   local status=0
   provide_test_bins
+  mkdir -m 700 "$WORK_DIR/db-template"
+  export AFDESK_TEST_DB_TEMPLATE_DIR="$WORK_DIR/db-template"
   run_group server || status=1
   if ! provide_server_bin; then
     echo "FAIL: 기능 없는 $SERVER_PKG 실행 파일을 준비하지 못했습니다." >&2
