@@ -4,7 +4,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
@@ -101,15 +100,22 @@ class BotDecisionServerTest : WiringServerCase() {
         compose.onNodeWithTag(confirm).assertDoesNotExist()
 
         save(
-            BotDashboardDecisionDraft("dec-1", "가격", "회의", "open"),
-            BotDashboardDecisionDraft("dec-1", "날짜", "회의", "open"),
+            BotDashboardDecisionDraft(title = "가격", reason = "회의", status = "open"),
+            BotDashboardDecisionDraft(title = "날짜", reason = "회의", status = "open"),
         )
+        val storedNumbers = "SELECT json_extract(decision_items_json, '\$[0].itemId') || ',' || " +
+            "json_extract(decision_items_json, '\$[1].itemId') FROM bot_dashboards WHERE bot_id = '$botId';"
+        sqlite(
+            "UPDATE bot_dashboards SET decision_items_json = " +
+                "json_set(decision_items_json, '\$[0].itemId', 'dec-1', '\$[1].itemId', 'dec-1') WHERE bot_id = '$botId';",
+        )
+        assertEquals("dec-1,dec-1", sqlite(storedNumbers))
         ownerVm.refreshAll()
         await {
             val shown = (ownerVm.state.value.dashboard as? BotDashboardSnapshot.Active)?.decisionItems.orEmpty()
-            !ownerVm.state.value.loading && shown.map { it.itemId } == listOf("dec-1", "dec-1")
+            !ownerVm.state.value.loading && shown.map { it.itemId } == listOf("dec-1", "dec-2")
         }
-        compose.onAllNodesWithTag("bot-decision-confirm-dec-1")[1].performClick()
+        compose.onNodeWithTag("bot-decision-confirm-dec-2").performClick()
         await { stored().any { it.status == "resolved" } && !ownerVm.state.value.mutatingDashboard }
         assertEquals(listOf("가격" to "open", "날짜" to "resolved"), stored().map { it.title to it.status })
     }

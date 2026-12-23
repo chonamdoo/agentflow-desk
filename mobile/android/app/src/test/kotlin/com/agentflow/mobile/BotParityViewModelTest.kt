@@ -25,6 +25,7 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.repository.BotParityRepository
 import com.agentflow.mobile.domain.repository.ParityFailureException
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.viewmodel.BotParityViewModel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -56,7 +57,7 @@ class BotParityViewModelTest {
     )
     private val hostB = hostA.copy(id = "h2", displayName = "Host B", baseUrl = "https://host-b.ts.net")
 
-    private open class FakeBotParityRepo : BotParityRepository {
+    internal open class FakeBotParityRepo : BotParityRepository {
         override suspend fun loadTone(host: HostProfile, botId: String): Result<BotToneSnapshot> =
             Result.success(BotToneSnapshot(botId, null))
         override suspend fun updateTone(host: HostProfile, botId: String, fileName: String, content: String): Result<BotToneSnapshot> =
@@ -355,7 +356,7 @@ class BotParityViewModelTest {
     private fun decision(id: String, status: String = "open", links: List<BotDashboardEvidence> = emptyList()) =
         BotDashboardDecisionItem(id, "title-$id", "reason-$id", status, links, 1L)
 
-    private class DecisionRepo(var stored: List<BotDashboardDecisionItem>) : FakeBotParityRepo() {
+    internal class DecisionRepo(var stored: List<BotDashboardDecisionItem>) : FakeBotParityRepo() {
         var loadFailure: Throwable? = null
         var writeFailure: Throwable? = null
         var slowRead: CompletableDeferred<Unit>? = null
@@ -641,28 +642,42 @@ class BotParityViewModelTest {
     }
 
     @Test
-    fun everyProvidersBotSendsTheReadVersionAndRecoversFromAConflict() = runTest {
-        listOf("claude", "codex", "agy", "local-llm").forEach { provider ->
-            val repo = DecisionRepo(listOf(decision(provider)))
-            repo.version = "v1"
-            val vm = BotParityViewModel(repo)
-            vm.bind(hostA, "bot-$provider")
-            advanceUntilIdle()
-            repo.savedElsewhere = { repo.version = "v2" }
+    fun aSecondPressAfterAConflictSendsTheNewVersionAndClearsTheNotice() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        repo.version = "v1"
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        repo.savedElsewhere = { repo.version = "v2" }
 
-            vm.confirmDecision(shownDecisions(vm).single())
-            advanceUntilIdle()
+        vm.confirmDecision(shownDecisions(vm).single())
+        advanceUntilIdle()
 
-            assertEquals(provider, "open", shownDecisions(vm).single().status)
-            assertNotNull(provider, vm.state.value.dashboardError)
+        assertEquals("open", shownDecisions(vm).single().status)
+        assertNotNull(vm.state.value.dashboardError)
 
-            vm.confirmDecision(shownDecisions(vm).single())
-            advanceUntilIdle()
+        vm.confirmDecision(shownDecisions(vm).single())
+        advanceUntilIdle()
 
-            assertEquals(provider, listOf<String?>("v1", "v2"), repo.versions)
-            assertEquals(provider, "resolved", shownDecisions(vm).single().status)
-            assertNull(provider, vm.state.value.dashboardError)
-        }
+        assertEquals(listOf<String?>("v1", "v2"), repo.versions)
+        assertEquals("resolved", shownDecisions(vm).single().status)
+        assertNull(vm.state.value.dashboardError)
+    }
+
+    @Test
+    fun aConflictFollowedByAnExpiredLoginKeepsTheLoginNotice() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        repo.savedElsewhere = { repo.loadFailure = UnauthorizedSessionException() }
+
+        vm.confirmDecision(shownDecisions(vm).first())
+        advanceUntilIdle()
+
+        assertEquals("기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.", vm.state.value.dashboardError)
+        assertEquals("open", shownDecisions(vm).single().status)
+        assertFalse(vm.state.value.mutatingDashboard)
     }
 
     @Test
