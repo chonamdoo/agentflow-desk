@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use crate::channel_pairings::{CHANNEL_PROVIDERS, PairedChannelRecord, ct_eq_hex_64};
 use crate::migrate::{DbError, DeskDb};
+use crate::skill_script_approvals::is_skill_script_action;
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 
 pub const DEFAULT_CHANNEL_TICKET_TTL_MS: i64 = 15 * 60_000;
@@ -1562,13 +1563,16 @@ impl DeskDb {
                          WHERE approval_id = ?1 AND status = 'waiting'",
                         params![&rec.approval_id, now],
                     );
-                    if let Some(run_id) = tx
+                    let denied: Option<(String, String)> = tx
                         .query_row(
-                            "SELECT run_id FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                            "SELECT run_id, action_id FROM bot_approvals \
+                             WHERE approval_id = ?1 LIMIT 1",
                             [&rec.approval_id],
-                            |r| r.get::<_, String>(0),
+                            |r| Ok((r.get(0)?, r.get(1)?)),
                         )
-                        .optional()?
+                        .optional()?;
+                    if let Some((run_id, _)) =
+                        denied.filter(|(_, action_id)| !is_skill_script_action(action_id))
                     {
                         let _ = tx.execute(
                             "UPDATE bot_runs SET state = 'CANCELLED', updated_at = ?2, finished_at = ?2 \
