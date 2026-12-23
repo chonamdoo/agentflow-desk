@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   AF_BUILTIN_COMPOSITION_SEEDS,
   type AfCompositionListResponse,
@@ -5,6 +7,7 @@ import {
   type ProviderInfo,
 } from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
 import {
@@ -15,6 +18,21 @@ import {
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { renderWithClient } from "./utils";
+
+interface StartRefusalSample {
+  readonly name: string;
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly shows: string | null;
+}
+
+const startRefusalSamples: readonly StartRefusalSample[] = JSON.parse(
+  readFileSync(
+    resolve(import.meta.dirname, "../../../../design/fixtures/af-start-refusals.json"),
+    "utf8",
+  ),
+);
 
 function makeListResponse(
   customs: AfCompositionListResponse["customs"] = [],
@@ -321,6 +339,62 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
     fireEvent.click(upgradeBtn);
     await waitFor(() => expect(installCalls).toEqual([{ project: "proj-1" }]));
   });
+
+  it.each(startRefusalSamples)(
+    "keeps the dialog open and explains a start the core refused: $name",
+    async ({ exitCode, stdout, stderr, shows }) => {
+      const baseSnapshot = await createMockClient().getSnapshot();
+      const snapshot = {
+        ...baseSnapshot,
+        af: {
+          projects: [{ id: "proj-1", path: "/repos/proj-1", runs: [], cards: [] }],
+          cards: [],
+          runs: [],
+        },
+      };
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+          if (url.includes("/api/af/compositions")) return Response.json(makeListResponse());
+          return Response.json({ code: exitCode, stdout, stderr, timedOut: false });
+        }),
+      );
+      const failureToast = vi.spyOn(toast, "error");
+      const successToast = vi.spyOn(toast, "success");
+
+      renderWithClient(<AfCardList projectId="proj-1" />, createHttpClient("http://desk"));
+      fireEvent.click(await screen.findByTestId("af-action-new-task"));
+      fireEvent.change(screen.getByTestId("af-task-title-input"), { target: { value: "Task 1" } });
+      fireEvent.change(screen.getByTestId("af-task-desc-input"), { target: { value: "Desc 1" } });
+      await waitFor(() =>
+        expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(
+          false,
+        ),
+      );
+      fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+
+      const notice = await screen.findByTestId("af-start-refusal-notice");
+      const diagnostics = within(notice).getByTestId<HTMLDetailsElement>(
+        "af-start-refusal-diagnostics",
+      );
+      expect(diagnostics.open).toBe(false);
+      expect(diagnostics.textContent).toContain(stderr.trim());
+
+      const raw = stderr.trim();
+      const visible = (notice.textContent ?? "").replace(diagnostics.textContent ?? "", "");
+      const toastText = String(failureToast.mock.calls[0]?.[1]?.description);
+      if (shows === null) {
+        expect(visible).toContain(raw);
+        expect(toastText).toContain(raw);
+      } else {
+        expect(visible).toContain(shows);
+        expect(visible).not.toContain(raw);
+        expect(toastText).toBe(shows);
+      }
+      expect(successToast).not.toHaveBeenCalled();
+    },
+  );
 
   it("auto-applies workflow defaults on open and workflow switch, shows badges, and preserves manual overrides", async () => {
     const customSelector = ".agent-flow/compositions/fast-flow.yaml";

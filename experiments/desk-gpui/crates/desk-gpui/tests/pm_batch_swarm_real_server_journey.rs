@@ -329,6 +329,23 @@ elif "afdesk_pm" in servers and scenario == "propose_question_slices":
         },
     ]
     pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": slices})])
+elif "afdesk_pm" in servers and scenario == "propose_workflow_slices":
+    slices = [
+        {
+            "ref": ref,
+            "task": task,
+            "ownedPaths": ["src/flow_%s/**" % ref],
+            "acceptanceCommand": "cargo test %s" % ref,
+            "provider": "claude",
+            "model": "claude-sonnet-4-5",
+            "effort": "medium",
+        }
+        for ref, task in [("w1", "결제 오류 원인 조사"), ("w2", "환불 안내 추가")]
+    ]
+    slices[0]["composition"] = "figure-out"
+    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": slices})])
+elif "afdesk_pm" in servers and scenario == "read_fleet_status":
+    pm.append(["fleet", pm_tool("get_project_status", {"filter": "fleet"})])
 
 record = {
     "argv": argv,
@@ -899,6 +916,11 @@ fn init_temp_git_repo(repo_dir: &Path) -> String {
     std::fs::write(repo_dir.join("src/q_api/mod.rs"), "pub fn q_api() {}\n").expect("write q_api");
     std::fs::write(repo_dir.join("src/q_config/mod.rs"), "pub fn q_cfg() {}\n")
         .expect("write q_cfg");
+    for name in ["w1", "w2"] {
+        let dir = repo_dir.join(format!("src/flow_{name}"));
+        std::fs::create_dir_all(&dir).expect("create workflow plan dir");
+        std::fs::write(dir.join("mod.rs"), "pub fn flow() {}\n").expect("write workflow plan file");
+    }
     for args in [
         vec!["init", "-b", "main"],
         vec!["config", "user.email", "test@example.com"],
@@ -1343,14 +1365,14 @@ fn assert_ok_plan_envelope(record: &Value) -> Value {
     env["data"].clone()
 }
 
-fn propose_three_slice_plan_for_scenario(
+fn run_pm_scenario(
     runtime: &tokio::runtime::Runtime,
     client: &DeskClient,
     logs_dir: &Path,
     pm_session_id: &str,
     scenario: &str,
     prompt: &str,
-) -> (String, String) {
+) {
     clear_call_records(logs_dir);
     std::fs::write(logs_dir.join("scenario"), scenario).expect("write scenario");
     let prev_turns = runtime
@@ -1360,14 +1382,55 @@ fn propose_three_slice_plan_for_scenario(
         .len();
     runtime
         .block_on(client.send_session_message(pm_session_id, prompt, WhenBusy::Queue))
-        .expect("send PM message to propose plan");
+        .expect("send PM message");
     runtime.block_on(wait_session_idle(client, pm_session_id, prev_turns + 1));
+}
+
+fn wait_until_server_counts_no_live_run(
+    runtime: &tokio::runtime::Runtime,
+    client: &DeskClient,
+    logs_dir: &Path,
+    pm_session_id: &str,
+) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        run_pm_scenario(
+            runtime,
+            client,
+            logs_dir,
+            pm_session_id,
+            "read_fleet_status",
+            "read how many runs the server counts",
+        );
+        let record = read_pm_tool_record(logs_dir, "fleet");
+        let row = &record["pm"][0][1]["result"]["structuredContent"]["data"]["rows"][0];
+        if row["state"] == "healthy" && row["summary"] == "live runs 0, queued 0" {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the server still counts live runs: {record}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn propose_plan_for_scenario(
+    runtime: &tokio::runtime::Runtime,
+    client: &DeskClient,
+    logs_dir: &Path,
+    pm_session_id: &str,
+    scenario: &str,
+    prompt: &str,
+    slice_count: usize,
+) -> (String, String) {
+    run_pm_scenario(runtime, client, logs_dir, pm_session_id, scenario, prompt);
     let record = read_plan_record(logs_dir);
     let plan = assert_ok_plan_envelope(&record);
     let accepted_len = plan["accepted"].as_array().expect("accepted").len();
     assert_eq!(
         accepted_len,
-        3,
+        slice_count,
         "plan_slices ({scenario}) rejected slices: {}",
         format_plan_rejection_diagnostics(&plan)
     );
@@ -1375,6 +1438,25 @@ fn propose_three_slice_plan_for_scenario(
     let plan_id = plan["plan_id"].as_str().expect("plan_id").to_string();
     let plan_sha = plan["plan_sha"].as_str().expect("plan_sha").to_string();
     (plan_id, plan_sha)
+}
+
+fn propose_three_slice_plan_for_scenario(
+    runtime: &tokio::runtime::Runtime,
+    client: &DeskClient,
+    logs_dir: &Path,
+    pm_session_id: &str,
+    scenario: &str,
+    prompt: &str,
+) -> (String, String) {
+    propose_plan_for_scenario(
+        runtime,
+        client,
+        logs_dir,
+        pm_session_id,
+        scenario,
+        prompt,
+        3,
+    )
 }
 
 fn propose_three_slice_plan(
@@ -1545,6 +1627,24 @@ fn write_board_state_with_projects(
         "state_root": data_dir.display().to_string(),
         "projects": projects
     });
+    publish_board(board_file, board_seq_file, &payload);
+}
+
+fn finish_live_runs(board_file: &Path, board_seq_file: &Path) {
+    let raw = std::fs::read_to_string(board_file).expect("read board json");
+    let mut board: Value = serde_json::from_str(&raw).expect("parse board json");
+    for project in board["projects"].as_array_mut().expect("board projects") {
+        for run in project["board"]["runs"].as_array_mut().expect("board runs") {
+            if run["desired"] == "live" {
+                run["desired"] = json!("done");
+                run["card_state"] = json!("done");
+            }
+        }
+    }
+    publish_board(board_file, board_seq_file, &board);
+}
+
+fn publish_board(board_file: &Path, board_seq_file: &Path, payload: &Value) {
     let tmp_path = board_file.with_extension("json.tmp");
     std::fs::write(&tmp_path, payload.to_string()).expect("write temp board json");
     std::fs::rename(&tmp_path, board_file).expect("rename board json");
@@ -5683,6 +5783,131 @@ async fn run_swarm_third_task_question_journey(
         );
     assert_eq!(read_log_lines(&ctx.start_log).len(), 7);
     assert_eq!(read_act_records(&ctx.act_log).len(), 6);
+    approve_a_plan_with_a_workflow(cx, &ctx).await;
+}
+
+async fn approve_a_plan_with_a_workflow(
+    cx: &mut gpui::AsyncApp,
+    ctx: &SwarmQuestionJourneyContext,
+) {
+    let started_before = read_log_lines(&ctx.start_log).len();
+    finish_live_runs(&ctx.board_file, &ctx.board_seq_file);
+    let runtime = Arc::clone(&ctx.runtime);
+    let config = DeskConfig::new(ctx.base_url.clone(), ctx.token.clone())
+        .expect("workflow plan client config");
+    let logs_dir = ctx.logs_dir.clone();
+    let pm_session_id = ctx.pm_session_id.clone();
+    let (batch_id, plan_sha) = cx
+        .background_executor()
+        .spawn(async move {
+            let client = DeskClient::new(config).expect("workflow plan client");
+            wait_until_server_counts_no_live_run(&runtime, &client, &logs_dir, &pm_session_id);
+            propose_plan_for_scenario(
+                &runtime,
+                &client,
+                &logs_dir,
+                &pm_session_id,
+                "propose_workflow_slices",
+                "propose a batch that names a workflow",
+                2,
+            )
+        })
+        .await;
+
+    ctx.app_entity
+        .update(cx, |app, cx| {
+            let (project_id, generation, epoch) = app
+                .swarm_batches_state
+                .begin_refresh_active()
+                .expect("begin refresh for the workflow plan");
+            app.backend
+                .load_swarm_batches(project_id, generation, epoch);
+            cx.notify();
+        })
+        .expect("refresh plans in DeskApp");
+    wait_for_ui(cx, "DeskApp shows the plan that names a workflow", |cx| {
+        ctx.app_entity
+            .read_with(cx, |app, _| {
+                !app.swarm_batches_state.is_loading()
+                    && app
+                        .swarm_batches_state
+                        .visible_batches()
+                        .iter()
+                        .any(|batch| {
+                            batch.batch_id == batch_id && batch.state == SwarmBatchState::Proposed
+                        })
+            })
+            .unwrap_or(false)
+    })
+    .await;
+
+    ctx.app_entity
+        .update(cx, |app, cx| {
+            app.swarm_batches_state.select_batch(&batch_id);
+            cx.notify();
+        })
+        .expect("select the workflow plan");
+    ctx.any_win
+        .update(cx, |_, window, cx| window.draw(cx).clear())
+        .expect("draw the workflow plan");
+    ctx.app_entity
+        .update(cx, |app, cx| {
+            let guard = app.swarm_action_guard();
+            let shown = app
+                .swarm_batches_state
+                .present_visible_batches(&app.swarm_inbox_snapshot, guard);
+            let plan = shown
+                .iter()
+                .find(|plan| plan.batch_id == batch_id)
+                .expect("workflow plan card");
+            let named: Vec<Option<&str>> = plan
+                .slices
+                .iter()
+                .map(|slice| {
+                    slice
+                        .workflow
+                        .as_ref()
+                        .map(|workflow| workflow.name.as_str())
+                })
+                .collect();
+            assert_eq!(
+                named,
+                [Some("작업 흐름: 조사 보고서 · 보고서로 끝남"), None]
+            );
+            assert!(plan.can_approve);
+            app.decide_swarm_plan(&batch_id, &plan_sha, SwarmBatchDecisionAction::Approve, cx);
+        })
+        .expect("approve the workflow plan from DeskApp");
+    wait_for_ui(
+        cx,
+        "the server answered the approval sent by DeskApp",
+        |cx| {
+            ctx.app_entity
+                .read_with(cx, |app, _| !app.swarm_batches_state.has_in_flight())
+                .unwrap_or(false)
+        },
+    )
+    .await;
+    ctx.app_entity
+        .read_with(cx, |app, _| {
+            let notice = app.swarm_batches_state.action_notice();
+            assert!(
+                notice.is_some_and(|notice| !notice.is_error),
+                "approving a plan with a workflow was refused: {:?}",
+                notice.map(|notice| &notice.message)
+            );
+        })
+        .expect("read the approval notice");
+    let started = read_log_lines(&ctx.start_log).split_off(started_before);
+    let arguments_for = |task: &str| {
+        started
+            .iter()
+            .find(|line| line.contains(task))
+            .unwrap_or_else(|| panic!("no start for {task}: {started:?}"))
+    };
+    assert_eq!(started.len(), 2, "{started:?}");
+    assert!(arguments_for("결제 오류 원인 조사").contains(" --composition figure-out "));
+    assert!(!arguments_for("환불 안내 추가").contains("--composition"));
 }
 
 pub fn run() {
@@ -7263,6 +7488,7 @@ pub fn run() {
                             req.plan_sha,
                             req.action,
                             req.generation,
+                            req.compositions_shown,
                         );
                         cx.notify();
                     })
@@ -7555,7 +7781,7 @@ pub fn run() {
                     drop(guard.take());
                 }
                 println!(
-                    "pm_batch_real_server_journey: PASSED reject_zero_starts=true approve_once=true producer_question=true selective_retry=true stale_project_discard=true desk_app_pm_panel=true swarm_question_keep=true swarm_question_change=true swarm_question_custom=true swarm_question_multi=true unlinked_controls_preserved=true af_run_forgery_rejected=true batch_completed=true"
+                    "pm_batch_real_server_journey: PASSED reject_zero_starts=true approve_once=true producer_question=true selective_retry=true stale_project_discard=true desk_app_pm_panel=true swarm_question_keep=true swarm_question_change=true swarm_question_custom=true swarm_question_multi=true unlinked_controls_preserved=true af_run_forgery_rejected=true batch_completed=true plan_workflow_approved=true"
                 );
                 cx.update(|cx| cx.quit()).ok();
                 std::process::exit(0);
