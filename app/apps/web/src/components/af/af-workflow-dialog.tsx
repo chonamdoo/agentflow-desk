@@ -58,6 +58,7 @@ import { isCapabilityAvailable } from "@/lib/capabilities";
 import { snapshotKey, useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { buildBuiltinCompositionItems, useAfKitUpgrade } from "./af-composition-helpers";
+import { AfMinApprovalsField } from "./af-min-approvals-field";
 import {
   evaluateAfStartProviderBlock,
   isAfCodingProviderId,
@@ -1364,18 +1365,16 @@ export function AfWorkflowDialog({
 
                           {selectedStage.kind === "review" && (
                             <div className="space-y-2">
-                              <div className="space-y-1">
-                                <div className="text-[11px] font-medium text-[var(--fg3)]">
-                                  최소 승인 수
-                                </div>
-                                <div
-                                  id="af-inspector-min-approvals"
-                                  data-testid="af-inspector-min-approvals"
-                                  className="flex h-7 items-center rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)] px-2.5 text-xs text-[var(--fg2)]"
-                                >
-                                  {selectedStage.minApprovals ?? DEFAULT_REVIEW_MIN_APPROVALS}
-                                </div>
-                              </div>
+                              <AfMinApprovalsField
+                                value={selectedStage.minApprovals}
+                                disabled={draft.readOnly}
+                                onChange={(minApprovals) =>
+                                  updateStage(selectedStage.name, (stage) => ({
+                                    ...stage,
+                                    minApprovals,
+                                  }))
+                                }
+                              />
                               <AfReviewPanel
                                 projectId={projectId}
                                 status={reviewStatus}

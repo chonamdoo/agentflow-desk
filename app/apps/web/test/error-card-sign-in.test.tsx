@@ -41,6 +41,7 @@ const claudeCheck = (overrides: Partial<SetupCheck>): SetupCheck =>
   }) as SetupCheck;
 
 vi.mock("@/lib/api", () => ({
+  isMockMode: false,
   useClient: () => ({
     sendMessage: live.sent,
     loginCommand: live.loginCommand,

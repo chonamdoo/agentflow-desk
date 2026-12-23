@@ -196,6 +196,12 @@ export const CreateProjectResponse = z.object({
 });
 export type CreateProjectResponse = z.infer<typeof CreateProjectResponse>;
 
+export const ProjectStatusResponse = z.object({
+  project: Project,
+  sessions: z.array(Session),
+});
+export type ProjectStatusResponse = z.infer<typeof ProjectStatusResponse>;
+
 /** `PATCH /api/projects/:id`. */
 export const UpdateProjectRequest = z.object({
   name: z.string().trim().min(1).max(100).optional(),
@@ -767,15 +773,10 @@ export const DismissInboxRequest = z
   });
 export type DismissInboxRequest = z.infer<typeof DismissInboxRequest>;
 
-/**
- * What a bulk dismiss did: how many items it dismissed and which (for Undo), and how many open
- * items in its scope it left because they wait on the user.
- */
 export const DismissInboxResponse = z.object({
-  dismissed: z.int().nonnegative(),
-  ids: z.array(Id).default([]),
-  kept: z.int().nonnegative().default(0),
-  skippedAfIds: z.array(Id).optional(),
+  ok: z.literal(true),
+  updated: z.int().nonnegative(),
+  skippedAfIds: z.array(Id).default([]),
 });
 export type DismissInboxResponse = z.infer<typeof DismissInboxResponse>;
 
@@ -787,11 +788,10 @@ export type DismissInboxResponse = z.infer<typeof DismissInboxResponse>;
 export const RestoreInboxRequest = z.object({ ids: z.array(Id).min(1).max(INBOX_BULK_MAX) });
 export type RestoreInboxRequest = z.infer<typeof RestoreInboxRequest>;
 
-/** How many items a restore reopened, and which. */
 export const RestoreInboxResponse = z.object({
-  restored: z.int().nonnegative(),
-  ids: z.array(Id),
-  skippedAfIds: z.array(Id).optional(),
+  ok: z.literal(true),
+  updated: z.int().nonnegative(),
+  skippedAfIds: z.array(Id).default([]),
 });
 export type RestoreInboxResponse = z.infer<typeof RestoreInboxResponse>;
 
