@@ -81,6 +81,7 @@
 |---|---|---|---|
 | Web (봇 역할·지침·말투) | `testid:bot-c10-global-settings-link`, `testid:bot-c10-role-input`, `testid:bot-c10-instructions-input`, `testid:bot-c10-persona-save-btn`, `testid:bot-c10-tone-filename`, `testid:bot-c10-tone-content`, `testid:bot-c10-tone-save-btn`, `testid:bot-c10-tone-delete-btn` | `/bots`에서 1:1 봇 선택, E-Stop 해제 (`bot-c10-persona-panel.tsx`) | 사용자 공통 지침 분리 안내에서 `testid:bot-c10-global-settings-link`로 `/settings`로 이동한다. `testid:bot-c10-role-input`과 `testid:bot-c10-instructions-input`을 수정해 `testid:bot-c10-persona-save-btn`으로 저장하면 서버 응답 일치 검증 후 다음 턴부터 적용됨을 표시한다. `testid:bot-c10-tone-filename`과 `testid:bot-c10-tone-content`를 입력해 `testid:bot-c10-tone-save-btn`으로 저장(빈 본문 차단)하고, 활성 말투가 있을 때 `testid:bot-c10-tone-delete-btn`으로 제거한다. |
 | Web (봇 아바타) | `testid:edit-bot-avatar` | `/bots/$botId`에서 봇 인스펙터를 연다. 잠금 상태에서는 버튼이 비활성화된다. | ‘아바타 변경’을 눌러 ‘봇 프로필 편집’ 창을 연다. 아바타 16개 중 현재 아바타가 선택되어 있고 ‘적용’은 비활성이다. 다른 아바타를 고른 뒤 ‘취소’하면 저장 요청 없이 닫히고 포커스가 버튼으로 돌아온다. ‘적용’하면 헤더·인스펙터·사이드바 아바타가 바뀌고 새로고침 뒤에도 유지된다. 저장에 실패하면 창에 오류를 보이고 기존 아바타를 유지한다. |
+| Web (봇의 잊은 기억 되살리기) | `testid:bot-forgotten-memory`, `testid:bot-forgotten-list` | 설정의 `잊은 기억 복구 검토` 켬, 이 컴퓨터에서 연 소유자 화면, 백업 뒤에 잊은 기억(`bot-forgotten-memory.tsx`) | 봇 설정 패널의 메모리 칸에서 `testid:bot-forgotten-memory`를 펼친다. `testid:bot-forgotten-list`에 이 봇의 잊은 기억만 나온다. `되살리기`를 누르면 그 기억만 메모리 목록에 돌아오고 나머지는 잊은 상태로 남는다. 설정이 꺼져 있으면 칸이 보이지 않는다. |
 | Web (봇 고정 스킬) | `testid:bot-skills-refresh-btn`, `testid:bot-skill-zip-input`, `testid:bot-skill-id-input`, `testid:bot-skill-import-btn` | 봇 인스펙터 고정 스킬 섹션(`bot-pinned-skills-section.tsx`) | `testid:bot-skills-refresh-btn`으로 서버의 명시적 고정 스킬 목록을 다시 조회한다. `testid:bot-skill-zip-input`으로 `.zip` 스킬 번들을 고르고 교체 시 선택적으로 `testid:bot-skill-id-input`에 기존 ID를 입력한 뒤 `testid:bot-skill-import-btn`으로 등록·고정한다(파일 미선택 또는 잠금 시 비활성, 등록·교체 시 이전 정책 승인 세대는 자동 무효화된다). |
 
 ---
@@ -596,8 +597,8 @@
 | 명령 팔레트 열기 | `testid:ambient-palette-trigger`, `testid:sidebar-search-btn` | 상단 바는 md 이상 너비에서만 나오고, 휴대폰 화면과 설정 화면에는 없다. | 상단 바 "검색"이나 사이드바 필터 칸의 돋보기를 누른다. 명령 팔레트가 열린다. |
 | 상단 바 확인 필요 알약 | `testid:ambient-needs-you` | 상단 바 표시 중, 열린 받은편지함 항목 1개 이상. | "확인 필요 · N"을 누른다. 받은편지함으로 이동한다. |
 | 사이드바 봇 추가 | `testid:sidebar-add-bot-btn` | 사이드바 봇 구역 머리의 "+"(툴팁 "봇 추가"). | 누른다. 봇 화면으로 이동하고 봇 만들기 창이 열린다. |
-| 전체 봇 멈춤 해제 1단계 | `testid:ambient-estop-step1` | 범위는 모든 봇이다. 멈춤이 켜져 있으면 상단 바에 "전체 봇 멈춤됨"이 보인다. "..." 메뉴의 "전체 봇 다시 켜기"로 창을 연다. 꺼져 있으면 단계 버튼 없이 "취소"와 "전체 봇 멈춤"만 있다. | "1단계 — 멈춤 해제 의도 확인"을 누른다. 문구가 "1단계 확인됨 — 해제 의도 검증 완료"로 바뀐다. 다시 누르면 확인이 풀린다. |
-| 전체 봇 멈춤 해제 2단계 | `testid:ambient-estop-step2` | 1단계 확인 전과 요청 처리 중에는 비활성이다. | "2단계 — 전체 봇 다시 켜기"를 누른다. 성공하면 창이 닫히고 "전체 봇 멈춤이 해제되었습니다" 알림이 뜬다. 실패하면 "전체 봇 멈춤을 해제할 수 없습니다" 알림이 뜨고 창은 남는다. |
+| 전체 봇 멈춤 해제, 첫 확인 | `testid:ambient-estop-step1` | 범위는 봇, 예약, 팩토리, 직접 시작한 대화다. 멈춤이 켜져 있으면 상단 바에 "전체 봇 멈춤됨"이 보인다. 상단 바 "..." 메뉴의 "전체 봇 다시 켜기"나 설정의 "열기"로 창을 연다. 봇 화면의 단추는 창 없이 바로 멈추고 바로 다시 켠다. 멈춤이 꺼져 있으면 창에 "취소"와 "전체 봇 멈춤"만 있고 초점은 "취소"에 있다. | "전체 봇 다시 켜기"를 누른다. "다시 켜면 기다리던 작업이 바로 시작될 수 있어요."가 보이고 버튼이 "다시 켜기"로 바뀐다. 초점은 "취소"로 간다. |
+| 전체 봇 멈춤 해제, 마지막 확인 | `testid:ambient-estop-step2` | 첫 확인을 누른 뒤에만 나온다. 요청 처리 중에는 비활성이다. | "다시 켜기"를 누른다. 성공하면 창이 닫히고 "전체 봇을 다시 켰어요" 알림이 뜬다. 실패하면 창이 남고 창 안에 오류 문구가 보인다. |
 | 상태 바 한도 표시 전환 | `testid:statusbar-quota-mode` | 하단 상태 바는 md 이상 너비에서 나오고 설정·PM 화면에는 없다. 세션 화면이거나 알릴 상태가 있을 때만 보인다. 제공자 한도 정보가 있어야 한다. | "잔여"나 "사용됨"을 누른다. 문구와 한도 막대 퍼센트가 잔여와 사용 사이에서 바뀐다. |
 | 상태 바 계정 전환 알약 | `testid:statusbar-failover-pill` | 한도 정보가 있고, 앱을 연 뒤 계정 전환 이벤트를 받았을 때만 나온다. | "전환됨: A → B"를 누른다. 설정 화면으로 이동한다. |
 | 상태 바 확인 링크 | `testid:statusbar-needs-you` | 상태 바 표시 중이면 항상 있다. | "확인 N"을 누른다. 받은편지함으로 이동한다. 개수가 0이면 흐린 색이다. |

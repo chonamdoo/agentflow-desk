@@ -157,6 +157,7 @@ export type PostBotRoomMessageResult =
 
 export interface BotsStatusPayload {
   readonly estop: boolean;
+  readonly updatedAt?: number;
   readonly estopEpoch?: number;
   readonly policyEpoch?: number;
   readonly guaranteeGrade?: GuaranteeGradeBadgeInfo;
@@ -487,6 +488,14 @@ export function mapBotStateToStatus(state: string | null | undefined): BotRoster
     return "paused";
   }
   return "idle";
+}
+
+export async function countBotsTurnedOn(): Promise<number> {
+  const res = await fetch(`${serverOrigin}/api/bots`, { credentials: "include" });
+  if (!res.ok) throw new Error(await readApiErrorMessage(res, "Failed to load bots"));
+  const { bots = [] } = (await res.json()) as { bots?: BotApiSummaryRow[] };
+  return filterActiveApiBots(bots).filter((bot) => mapBotStateToStatus(bot.state) !== "paused")
+    .length;
 }
 
 function mapReceiptStatus(state: string): "sealed" | "pending_signoff" | "failed" {
