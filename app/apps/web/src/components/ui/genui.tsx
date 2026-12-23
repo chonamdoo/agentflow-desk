@@ -949,7 +949,6 @@ function GenUiFormRenderer({
                   onChange={(event) =>
                     change(event.target.checked ? "true" : "false", event.target.checked)
                   }
-                  className="size-4 shrink-0 accent-primary"
                 />
                 <span className="min-w-0 break-words">{liveLabel}</span>
               </label>

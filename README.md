@@ -219,6 +219,40 @@ python3 tools/reclaim-merged.py --pr 1716 --apply
 - 시험은 `python3 tools/test-reclaim-merged.py`로 실행합니다.
 
 
+<a id="local-dictation"></a>
+
+### 이 컴퓨터에서 음성을 글로 바꾸기
+
+음성 입력의 `로컬 (Whisper)` 엔진은 `whisper-cli`를 직접 설치하고 위치와 SHA-256을 알려 줘야 켜집니다. AgentFlow는 `whisper-cli`를 내려받거나 설치하지 않습니다. 준비하지 않아도 브라우저 엔진과 클라우드 엔진은 쓸 수 있습니다.
+
+1. `whisper-cli`를 준비합니다. Homebrew에서는 `brew install whisper-cpp`로 설치합니다. 직접 빌드하려면 다음 명령을 씁니다.
+
+   ```sh
+   git clone --depth 1 --branch v1.7.4 https://github.com/ggml-org/whisper.cpp
+   cmake -S whisper.cpp -B whisper.cpp/build -DBUILD_SHARED_LIBS=OFF
+   cmake --build whisper.cpp/build --target whisper-cli
+   ```
+
+2. 두 환경 변수를 함께 정합니다. 직접 빌드했다면 `BIN`에 `$PWD/whisper.cpp/build/bin/whisper-cli`를 넣습니다.
+
+   ```sh
+   export AFDESK_WHISPER_CLI_BIN="$(command -v whisper-cli)"
+   export AFDESK_WHISPER_CLI_SHA256="$(shasum -a 256 "$AFDESK_WHISPER_CLI_BIN" | cut -d ' ' -f 1)"
+   ```
+
+3. 실행 중인 AgentFlow를 완전히 끄고 **같은 터미널에서** 다시 켭니다. 응용 프로그램 폴더에서 열면 이 값이 전달되지 않습니다.
+
+   ```sh
+   /Applications/AgentFlow.app/Contents/MacOS/desk-gpui
+   ```
+
+4. 설정의 `알림 · 음성`에서 음성 입력 엔진을 `로컬 (Whisper)`로 바꿉니다. 모델을 고르고 `Download`를 누릅니다. 모델은 Hugging Face에서 한 번만 받으며 크기는 32~190MB입니다. 받은 뒤 `Test`로 확인합니다.
+
+켜지지 않으면 다음을 확인합니다.
+
+- 두 값 중 하나만 있으면 켜지지 않습니다. SHA-256은 16진수 64자여야 합니다.
+- `whisper-cli`를 업데이트하면 SHA-256이 달라집니다. 2번부터 다시 합니다.
+
 ## 주요 기능 (v0.7.14)
 
 | 영역 | 동작과 범위 |
