@@ -133,15 +133,24 @@ export const enSettings = {
   "settings.responseStyle.desc":
     "Choose the shared response tone applied across Claude · Codex · Antigravity alongside common instructions (INSTRUCTIONS.md).",
   "settings.responseStyle.presetLabel": "Style preset",
+  "settings.responseStyle.inUse": "This is the style in use.",
+  "settings.responseStyle.exampleLabel": "Sounds like this",
+  "settings.responseStyle.exampleHelp": "A written example. Real answers will vary.",
   "settings.responseStyle.preset.default.label": "Plain & concise",
   "settings.responseStyle.preset.default.desc":
     "Default · Explains clearly in plain language (ELI5) with short sentences (ASD-STE100).",
+  "settings.responseStyle.preset.default.example":
+    "The sign-up page now shows the application period. All 4 checks passed.",
   "settings.responseStyle.preset.concise.label": "Practical & brief",
   "settings.responseStyle.preset.concise.desc":
     "Answers briefly with only the conclusion, evidence, and next action.",
+  "settings.responseStyle.preset.concise.example":
+    "Added the application period to the sign-up page. 4 checks passed.",
   "settings.responseStyle.preset.friendly.label": "Friendly & collaborative",
   "settings.responseStyle.preset.friendly.desc":
     "Uses a warm, collaborative tone that explains context and options together.",
+  "settings.responseStyle.preset.friendly.example":
+    "The application period is now at the top of the sign-up page. After the deadline, the button turns off and says why. All 4 checks passed. Shall I update the notice next?",
   "settings.responseStyle.preset.custom.label": "Custom",
   "settings.responseStyle.preset.custom.desc":
     "Applies your custom tone rules across Claude · Codex · Antigravity.",
@@ -518,7 +527,7 @@ export const enSettings = {
   "settings.network.tsNotConnectedBadge": "Not connected",
   "settings.network.tsPairDevice": "Pair a mobile device",
   "settings.network.tsPairDeviceHelp":
-    "Scan the QR code in AgentFlow Mobile within 2 minutes. Each code can only be used once.",
+    "Scan the QR code in AgentFlow Mobile within 5 minutes. Each code can only be used once.",
   "settings.network.tsScopeAria": "Pairing access scope",
   "settings.network.tsScopeStandard": "Standard access",
   "settings.network.tsScopeReadonly": "Read-only",
@@ -529,6 +538,10 @@ export const enSettings = {
   "settings.network.tsCopyUriToast": "Pairing URI copied",
   "settings.network.tsCopyMobileLink": "Copy mobile link",
   "settings.network.tsCopyMobileLinkToast": "Mobile deep link copied",
+  "settings.network.tsExpiresAt": "Works once, until {time}.",
+  "settings.network.tsExpired": "This QR code no longer works.",
+  "settings.network.tsRenew": "Make a new one",
+  "settings.network.tsRecheck": "Check again",
   "settings.network.tsHide": "Hide",
   "settings.network.tsPairedDevices": "Paired mobile devices ({count})",
   "settings.network.tsNoPairedDevices": "No mobile devices paired.",
@@ -537,7 +550,7 @@ export const enSettings = {
   "settings.network.tsOnToast": "Tailscale mobile pairing is on",
   "settings.network.tsOffToast": "Tailscale mobile pairing is off",
   "settings.network.tsChangeError": "Tailscale mobile not changed",
-  "settings.network.tsQrToast": "Pairing QR generated (valid for 2 minutes)",
+  "settings.network.tsQrToast": "Pairing QR generated (valid for 5 minutes)",
   "settings.network.tsQrError": "Could not generate pairing QR",
   "settings.network.tsState.disabled": "Off",
   "settings.network.tsState.checking": "Checking…",

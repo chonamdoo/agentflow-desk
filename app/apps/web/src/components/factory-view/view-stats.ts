@@ -1,6 +1,6 @@
-import { type FactoryStatus, spendTodayUsd } from "@codeden/contracts";
+import { type FactoryStatus, spendTodayTokens, spendTodayUsd } from "@codeden/contracts";
 import { SPEND_UNVERIFIED, START_THROTTLE_TITLE } from "@/components/factory/start-throttle-notice";
-import { plural, usd } from "@/lib/format";
+import { compact, plural, usd } from "@/lib/format";
 
 /**
  * The Factory view's stats strip: six figures, each with an optional small bar. Where the
@@ -48,7 +48,10 @@ export function mergePathNote(stats: FactoryStatus["stats"]): string | undefined
 
 export function viewStats(f: FactoryStatus): StatTile[] {
   const budgetUsd = f.limits.dailyBudget.usd;
+  const budgetTokens = f.limits.dailyBudget.tokens;
   const spendUsd = spendTodayUsd(f.spendToday);
+  const spendTokens = spendTodayTokens(f.spendToday);
+  const useTokenSpend = !budgetUsd && Boolean(budgetTokens) && spendTokens !== null;
   const open = openPrs(f);
   const queued = open.filter((p) => p.queuePosition !== null).length;
   const forYou = open.filter((p) => p.state === "waiting_for_you" || p.state === "stuck").length;
@@ -60,24 +63,45 @@ export function viewStats(f: FactoryStatus): StatTile[] {
           id: "spend",
           label: "Spend today",
           value: SPEND_UNVERIFIED,
-          detail: budgetUsd ? `of ${usd(budgetUsd)}` : "no budget set",
+          detail: budgetUsd
+            ? `of ${usd(budgetUsd)}`
+            : budgetTokens
+              ? `of ${compact(budgetTokens)} tokens`
+              : "no budget set",
           note: START_THROTTLE_TITLE,
           alert: true,
         }
       : {
           id: "spend",
           label: "Spend today",
-          value: usd(spendUsd),
-          detail: budgetUsd ? `of ${usd(budgetUsd)}` : "no budget set",
-          bar: { value: spendUsd, max: budgetUsd ?? 0, warn: true },
+          value: useTokenSpend ? compact(spendTokens) : usd(spendUsd),
+          detail: budgetUsd
+            ? `of ${usd(budgetUsd)}`
+            : useTokenSpend && budgetTokens
+              ? `of ${compact(budgetTokens)} tokens`
+              : "no budget set",
+          bar: {
+            value: useTokenSpend ? spendTokens : spendUsd,
+            max: budgetUsd ?? (useTokenSpend ? (budgetTokens ?? 0) : 0),
+            warn: true,
+          },
         },
-    {
-      id: "merges",
-      label: "Merges today",
-      value: String(stats.mergedToday),
-      detail: "you merge them",
-      ...(paths ? { note: paths } : {}),
-    },
+    f.limits.autoMerge
+      ? {
+          id: "merges",
+          label: "Merges today",
+          value: String(f.mergesToday),
+          detail: `of ${f.limits.maxMergesPerDay} a day`,
+          bar: { value: f.mergesToday, max: f.limits.maxMergesPerDay, warn: false },
+          ...(paths ? { note: paths } : {}),
+        }
+      : {
+          id: "merges",
+          label: "Merges today",
+          value: String(stats.mergedToday),
+          detail: "auto-merge off",
+          ...(paths ? { note: paths } : {}),
+        },
     {
       id: "agents",
       label: "Agents working",

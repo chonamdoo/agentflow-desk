@@ -19,27 +19,27 @@ describe("number fields in the factory settings", () => {
       createMockClient(),
       { withRouter: true },
     );
-    const openPrs = (await screen.findByLabelText("PRs open at most")) as HTMLInputElement;
-    await waitFor(() => expect(openPrs.value).toBe("2"));
-    return openPrs;
+    const backlog = (await screen.findByLabelText("Review when fewer than")) as HTMLInputElement;
+    await waitFor(() => expect(backlog.value).toBe("2"));
+    return backlog;
   }
 
   it("can be cleared while editing", async () => {
-    const openPrs = await openSettings();
+    const backlog = await openSettings();
 
     // Backspace over the only digit.
-    fireEvent.change(openPrs, { target: { value: "" } });
-    expect(openPrs.value).toBe("");
+    fireEvent.change(backlog, { target: { value: "" } });
+    expect(backlog.value).toBe("");
   });
 
   it("never keeps a leading zero", async () => {
     await openSettings();
-    const files = screen.getByLabelText("Most files to review") as HTMLInputElement;
+    const areas = screen.getByLabelText("Review areas per round") as HTMLInputElement;
 
     // The field shows "0" (as it does once cleared); the caret sits after it and the user types 2.
-    fireEvent.change(files, { target: { value: "0" } });
-    fireEvent.change(files, { target: { value: "02" } });
-    fireEvent.blur(files);
-    expect(files.value).toBe("2");
+    fireEvent.change(areas, { target: { value: "0" } });
+    fireEvent.change(areas, { target: { value: "02" } });
+    fireEvent.blur(areas);
+    expect(areas.value).toBe("2");
   });
 });

@@ -200,6 +200,13 @@ export const enPages = {
   "inbox.resolved": "Resolved {ago}",
   "inbox.group.approval": "Approvals",
   "inbox.group.question": "Questions",
+  "factory.spec.viewOnly": "This connection is view only. Decide in the app on the computer.",
+  "factory.spec.loadFailed": "Couldn't read the spec.",
+  "factory.spec.notWaiting": "This item has no spec waiting for approval.",
+  "factory.spec.asksAgain": "It asks for your approval again when its turn comes.",
+  "factory.spec.changesPlaceholder": "What should change?",
+  "factory.spec.changesSaved":
+    "Your request is saved. It isn't sent to the agent automatically yet. Retry on the item page asks for your approval again.",
   "inbox.group.spec_approval": "Specs to approve",
   "inbox.group.setup_change": "Setup changes",
   "inbox.group.pr_review": "Pull requests ready",
@@ -379,8 +386,9 @@ export const enPages = {
   "project.modeRoles.manual": "Finds work: You · Merges: You",
   "project.modeRoles.assisted": "Finds work: You, the PM, automations · Merges: You",
   "project.modeRoles.software_factory":
-    "Finds work: You and trusted authors on GitHub · Merges: You",
-  "project.modeRoles.dark_factory": "Finds work: The scout, you and trusted authors · Merges: You",
+    "Finds work: You and trusted authors on GitHub · Merges: You (or AgentFlow, with auto-merge)",
+  "project.modeRoles.dark_factory":
+    "Finds work: The scout, you and trusted authors · Merges: You (or AgentFlow, with auto-merge)",
   "project.modeGitHub": "A GitHub project",
   "project.modeNoRemote":
     "— this folder has no GitHub remote, so there are no issues or PRs to merge",
@@ -665,6 +673,8 @@ export const enPages = {
   "composer.sideChatStartError": "Couldn't start side chat",
   "composer.sideChatNoAttachments": "Side chats don't support attachments yet",
   "composer.sideChatPlaceholder": "Ask a follow-up in this side chat…",
+  "childThread.talkElsewhere":
+    "You can't message a helper directly. Say what to change in the main chat.",
   "sideChat.title": "Side chat",
   "sideChat.plural": "Side chats",
   "sideChat.readOnly": "Read-only side chat",
@@ -1301,6 +1311,7 @@ export const enPages = {
   "bots.dashboard.addMetric": "Record metric",
   "bots.dashboard.decisions": "Decisions",
   "bots.dashboard.addDecision": "Record decision",
+  "bots.dashboard.decisionsFull": "You can save up to 64 decisions.",
   "bots.memory.searchPlaceholder": "Search memory",
   "bots.memory.includeInactive": "Include inactive",
   "bots.memory.add": "Add memory",

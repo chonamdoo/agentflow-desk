@@ -237,20 +237,17 @@ describe("the Factory view's figures (#181)", () => {
     const t = byId(f);
     expect(t.spend).toMatchObject({ value: "$12", detail: "of $20" });
     expect(t.spend?.bar).toEqual({ value: 12, max: 20, warn: true });
-    expect(t.merges).toMatchObject({
-      value: String(f.stats.mergedToday),
-      detail: "you merge them",
-    });
+    expect(t.merges).toMatchObject({ value: "2", detail: "of 5 a day" });
     expect(t.agents).toMatchObject({ value: "2", detail: "of 2" });
     // Merged and superseded PRs aren't open.
     expect(openPrs(f)).toHaveLength(4);
     expect(t.prs).toMatchObject({ value: "4", detail: "2 for you" });
   });
 
-  it("counts merges without a cap, and shows spend in dollars even with a token budget", () => {
+  it("counts merges without a cap when auto-merge is off, and spend in tokens without dollars", () => {
     const t = byId(
       status({
-        limits: FactoryLimits.parse({ dailyBudget: { tokens: 2_000_000 } }),
+        limits: FactoryLimits.parse({ dailyBudget: { tokens: 2_000_000 }, autoMerge: false }),
         stats: {
           mergedToday: 4,
           failedToday: 1,
@@ -263,12 +260,12 @@ describe("the Factory view's figures (#181)", () => {
         },
       }),
     );
-    expect(t.merges).toMatchObject({ value: "4", detail: "you merge them" });
+    expect(t.merges).toMatchObject({ value: "4", detail: "auto-merge off" });
     expect(t.merges?.bar).toBeUndefined();
     // No merge went through the queue's fast or strict path yet: no breakdown.
     expect(t.merges?.note).toBeUndefined();
     expect(t.failures?.note).toBeUndefined();
-    expect(t.spend).toMatchObject({ value: "$12", detail: "no budget set" });
+    expect(t.spend).toMatchObject({ value: "900K", detail: "of 2M tokens" });
     expect(t.failures).toMatchObject({ value: "1 · 0", alert: true });
     expect(t.median).toMatchObject({ value: "2h 30m", detail: "median of 6 merges, 7 days" });
   });

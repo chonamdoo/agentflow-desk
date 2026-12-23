@@ -79,11 +79,11 @@ export const BotApprovalCreatedPayload = z
     botId: z.string().min(1).max(128),
     runId: z.string().min(1).max(128),
     actionId: z.string().min(1).max(128).optional(),
-    actionClass: ActionClassSchema,
+    actionClass: ActionClassSchema.optional(),
     reversible: z.boolean().optional(),
     tainted: z.boolean().optional(),
-    policyEpoch: z.int().min(1),
-    expiresAt: Timestamp,
+    policyEpoch: z.int().min(1).optional(),
+    expiresAt: Timestamp.optional(),
   })
   .strict();
 export type BotApprovalCreatedPayload = z.infer<typeof BotApprovalCreatedPayload>;
@@ -688,6 +688,11 @@ function normalizeLegacyEventEnvelope(raw: unknown): unknown {
         active: active !== undefined ? active : estop,
       },
     };
+  }
+
+  if (env.type === "bot.approval.created") {
+    const { actor: _actor, ...rest } = body;
+    return { ...env, type: "bot.approval_created", payload: rest };
   }
 
   if (

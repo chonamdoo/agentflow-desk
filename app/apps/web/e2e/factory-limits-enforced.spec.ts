@@ -37,7 +37,7 @@ else console.log("[]");
 test("limits saved in the settings change what the factory lets through", async ({ page }) => {
   test.setTimeout(150_000);
   let ghDir = "";
-  const server = await startFactoryServer((base) => {
+  const server = await startFactoryServer([], (base) => {
     ghDir = join(base, "gh");
     mkdirSync(ghDir);
     writeFileSync(join(ghDir, "gh.cjs"), FAKE_GH);
@@ -169,14 +169,16 @@ test("limits saved in the settings change what the factory lets through", async 
     await save({
       "Daily budget (USD)": "5",
       "Per-item cap (USD)": "2",
-      "Most lines to review": "20",
+      "Largest change (lines)": "20",
       "PRs open at most": "1",
     });
-    await expect(page.getByTestId("factory-panel")).toContainText("up to 20 lines and 50 files");
+    await expect(page.getByTestId("factory-panel")).toContainText(
+      "up to 20 changed lines and 50 files",
+    );
     checking(71, oneFile);
     await expect.poll(() => item(71)).toEqual(["held", "too_large"]);
 
-    await save({ "Most lines to review": "40" });
+    await save({ "Largest change (lines)": "40" });
     checking(72, oneFile);
     await expect.poll(() => item(72)).toEqual(["verifying", "ci"]);
 
@@ -191,7 +193,7 @@ test("limits saved in the settings change what the factory lets through", async 
     await save({ "PRs open at most": "2" });
     await expect.poll(async () => (await item(73))[0]).toBe("building");
 
-    await save({ "Most lines to review": "40", "Most files to review": "1" });
+    await save({ "Largest change (lines)": "40", "Most files changed": "1" });
     checking(74, twoFiles);
     await expect.poll(() => item(74)).toEqual(["held", "too_large"]);
   } finally {

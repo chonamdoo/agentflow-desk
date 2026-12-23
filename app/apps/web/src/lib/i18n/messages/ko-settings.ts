@@ -136,15 +136,24 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.responseStyle.desc":
     "Claude · Codex · Antigravity에 공통 적용할 답변 말투를 선택합니다. 공통 지침(INSTRUCTIONS.md)과 함께 동작합니다.",
   "settings.responseStyle.presetLabel": "말투 프리셋",
+  "settings.responseStyle.inUse": "지금 이 말투를 쓰고 있어요.",
+  "settings.responseStyle.exampleLabel": "이렇게 답해요",
+  "settings.responseStyle.exampleHelp": "미리 적어 둔 예문이에요. 실제 답변은 조금씩 달라요.",
   "settings.responseStyle.preset.default.label": "쉬운 설명 · 간결체",
   "settings.responseStyle.preset.default.desc":
     "기본 · 쉬운 말(ELI5)과 간결한 문장(ASD-STE100)으로 답변합니다.",
+  "settings.responseStyle.preset.default.example":
+    "신청 화면에 모집 기간을 넣었어요. 검사 4개도 모두 통과했어요.",
   "settings.responseStyle.preset.concise.label": "실용 · 핵심형",
   "settings.responseStyle.preset.concise.desc":
     "결론·근거·다음 행동만 군더더기 없이 짧게 답변합니다.",
+  "settings.responseStyle.preset.concise.example":
+    "신청 화면에 모집 기간을 추가했습니다. 검사 4개를 통과했습니다.",
   "settings.responseStyle.preset.friendly.label": "친근 · 협업형",
   "settings.responseStyle.preset.friendly.desc":
     "부드럽고 협력적인 말투로 맥락과 선택지를 함께 안내합니다.",
+  "settings.responseStyle.preset.friendly.example":
+    "신청 화면 위쪽에 모집 기간을 넣었어요. 마감일이 지나면 신청 버튼을 끄고 이유를 보여 줘요. 검사 4개를 모두 통과했어요. 이어서 안내 글도 고칠까요?",
   "settings.responseStyle.preset.custom.label": "직접 입력",
   "settings.responseStyle.preset.custom.desc":
     "직접 적은 말투 규칙을 Claude · Codex · Antigravity에 공통 적용합니다.",
@@ -518,7 +527,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.tsNotConnectedBadge": "연결 안 됨",
   "settings.network.tsPairDevice": "모바일 기기 페어링",
   "settings.network.tsPairDeviceHelp":
-    "2분 안에 AgentFlow Mobile에서 QR 코드를 스캔하세요. 각 코드는 한 번만 사용할 수 있습니다.",
+    "휴대폰의 AgentFlow Mobile에서 QR 코드를 읽으세요. 5분 동안 한 번만 쓸 수 있어요.",
   "settings.network.tsScopeAria": "페어링 접근 권한",
   "settings.network.tsScopeStandard": "표준 접근",
   "settings.network.tsScopeReadonly": "읽기 전용",
@@ -529,6 +538,10 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.tsCopyUriToast": "페어링 URI가 복사되었습니다",
   "settings.network.tsCopyMobileLink": "모바일 링크 복사",
   "settings.network.tsCopyMobileLinkToast": "모바일 딥링크가 복사되었습니다",
+  "settings.network.tsExpiresAt": "{time}까지 한 번만 쓸 수 있어요.",
+  "settings.network.tsExpired": "이 QR 코드는 이제 쓸 수 없어요.",
+  "settings.network.tsRenew": "새로 만들기",
+  "settings.network.tsRecheck": "다시 확인",
   "settings.network.tsHide": "숨기기",
   "settings.network.tsPairedDevices": "페어링된 모바일 기기 ({count})",
   "settings.network.tsNoPairedDevices": "페어링된 모바일 기기가 없습니다.",
@@ -537,7 +550,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.tsOnToast": "Tailscale 모바일 페어링이 켜졌습니다",
   "settings.network.tsOffToast": "Tailscale 모바일 페어링이 꺼졌습니다",
   "settings.network.tsChangeError": "Tailscale 모바일 설정을 변경하지 못했습니다",
-  "settings.network.tsQrToast": "페어링 QR이 생성되었습니다 (2분간 유효)",
+  "settings.network.tsQrToast": "페어링 QR을 만들었어요. 5분 동안 쓸 수 있어요",
   "settings.network.tsQrError": "페어링 QR을 생성하지 못했습니다",
   "settings.network.tsState.disabled": "꺼짐",
   "settings.network.tsState.checking": "확인 중…",

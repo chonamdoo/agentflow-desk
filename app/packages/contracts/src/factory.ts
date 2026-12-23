@@ -129,6 +129,9 @@ export const FactoryLimits = z.object({
   maxReviewableLines: z.int().nonnegative().default(1000),
   maxReviewableFiles: z.int().nonnegative().default(50),
 });
+export type FactoryLimits = z.infer<typeof FactoryLimits>;
+
+export const NO_SIZE_LIMIT = 4_294_967_295;
 
 const PositiveNumber = z.number().positive();
 const PositiveInt = z.int().positive();
@@ -153,7 +156,6 @@ export function fromServerLimitNames(raw: unknown): unknown {
   count("pauseAfterConsecutiveFailures", limits.consecutiveFailureLimit);
   return limits;
 }
-export type FactoryLimits = z.infer<typeof FactoryLimits>;
 
 /**
  * State of a project's factory loop. `draining`: the kill switch's "Finish current work, then

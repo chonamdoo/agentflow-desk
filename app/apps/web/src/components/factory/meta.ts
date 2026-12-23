@@ -158,6 +158,8 @@ export function stepLabel(step: PipelineStep, type: WorkType | null): string {
   }
 }
 
+// ---------------------------------------------------------------- plain-language hints
+
 const LANE_INTRO = "Each issue is sorted into a lane by type, and each lane has its own steps.";
 
 /** What a lane of the pipeline diagram is (the "?" by the lane's name). */
