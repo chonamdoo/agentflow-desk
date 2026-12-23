@@ -9,9 +9,11 @@ pub mod claude_auth;
 pub mod claude_isolation;
 pub mod codex;
 pub mod codex_auth;
+mod codex_login_dirs;
 pub mod contract;
 pub mod drivers;
 pub mod live_progress;
+pub mod login_dirs;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -75,6 +77,16 @@ macro_rules! supported_providers {
             pub const fn supports_individual_logout(self) -> bool {
                 matches!(self, SupportedProvider::Claude | SupportedProvider::Codex)
                     || self.multi_account_capabilities().individual_logout
+            }
+
+            pub(crate) fn deny_login_dirs(
+                self,
+                args: &mut Vec<String>,
+                run: &login_dirs::LoginDenyRun<'_>,
+            ) -> bool {
+                match self {
+                    $(SupportedProvider::$variant => $adapter.deny_login_dirs(args, run)),+
+                }
             }
 
             pub fn min_usage_fetch_interval_secs(self) -> u64 {
@@ -1112,6 +1124,7 @@ pub struct ConfigRootSpec {
 pub struct LoginStoreSpec {
     pub home_dirs: &'static [&'static str],
     pub files: &'static [&'static str],
+    pub data_dirs: &'static [&'static str],
 }
 
 /// Environment variable bindings for isolated profiles, subscription auth, and API keys.
@@ -1496,6 +1509,14 @@ pub trait ProviderAdapter:
     const MULTI_ACCOUNT_CAPABILITIES: MultiAccountCapabilities =
         MultiAccountCapabilities::DEFAULT_DISABLED;
     const DESCRIPTOR: ProviderDescriptor;
+
+    fn deny_login_dirs(
+        &self,
+        _args: &mut Vec<String>,
+        _run: &login_dirs::LoginDenyRun<'_>,
+    ) -> bool {
+        false
+    }
 
     fn min_usage_fetch_interval_secs(&self) -> u64 {
         if matches!(
@@ -2504,6 +2525,7 @@ pub struct ProcessSpec {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub env_remove: Vec<String>,
+    pub login_guard: login_dirs::LoginDirGuard,
 }
 
 /// Output stream dialect parsed by `drivers::run_one_shot`.
@@ -2658,6 +2680,7 @@ pub(crate) mod tests {
         login_store: Some(LoginStoreSpec {
             home_dirs: &[".synthetic-store", ".config/synthetic"],
             files: &["synthetic-store.json"],
+            data_dirs: &["synthetic-gated"],
         }),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::Custom("SYNTHETIC_HOME"),

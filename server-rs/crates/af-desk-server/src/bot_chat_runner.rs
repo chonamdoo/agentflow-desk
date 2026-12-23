@@ -282,6 +282,7 @@ fn legacy_readonly_subagent_invocation(
         args,
         env: BTreeMap::new(),
         env_remove: Vec::new(),
+        login_guard: Default::default(),
     }
 }
 
@@ -12515,6 +12516,7 @@ done
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
+            login_guard: Default::default(),
         };
         let output = run_legacy_readonly_subagent_one_shot(
             &cli,

@@ -32,6 +32,7 @@ use crate::providers::codex::{
 use crate::providers::live_progress::{
     LiveProgressParser, NormalizedProgressEvent, NormalizedTodoEntry,
 };
+use crate::providers::login_dirs::{LoginDenyRun, LoginDirGuard, LoginDirs};
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, ClaudeControlStdioSpec, ProcessSpec,
     ProviderError, StartupTimeout, StreamDialect, SupportedProvider, TurnExecutionEvidence,
@@ -369,9 +370,41 @@ impl ProviderCli {
         })
     }
 
+    fn guarded_program(&self, spec: &ProcessSpec) -> Command {
+        let mut args = spec.args.clone();
+        let mut wrapper = None;
+        if let Some(data_dir) = self.sandbox_host.data_dir.as_deref()
+            && spec.login_guard != LoginDirGuard::Unguarded
+        {
+            let dirs = LoginDirs::for_turn(data_dir, &spec.env);
+            let run = LoginDenyRun {
+                dirs: &dirs,
+                env: &spec.env,
+                env_remove: &spec.env_remove,
+                inherits_env: !self.clear_inherited_env,
+            };
+            let denied_by_cli = matches!(
+                spec.login_guard,
+                LoginDirGuard::Cli(provider) if provider.deny_login_dirs(&mut args, &run)
+            );
+            if !denied_by_cli {
+                wrapper = dirs.wrapper_command();
+            }
+        }
+        let mut cmd = match wrapper {
+            Some((program, wrapper_args)) => {
+                let mut cmd = Command::new(program);
+                cmd.args(wrapper_args).arg(&self.binary);
+                cmd
+            }
+            None => Command::new(&self.binary),
+        };
+        cmd.args(args);
+        cmd
+    }
+
     pub(crate) fn command_from_spec(&self, spec: &ProcessSpec) -> Command {
-        let mut cmd = Command::new(&self.binary);
-        cmd.args(&spec.args);
+        let mut cmd = self.guarded_program(spec);
         #[cfg(any(test, feature = "test-support"))]
         let strip_prefixes: &[String] = match self.test_exec_env.as_ref() {
             Some(exec_env) => {
@@ -3586,6 +3619,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
+            login_guard: Default::default(),
         };
         let evidence_sink: TurnExecutionEvidenceSink = Arc::new(std::sync::Mutex::new(
             TurnExecutionEvidence::for_turn(false),
@@ -3820,6 +3854,7 @@ done
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
+            login_guard: Default::default(),
         };
         let output = run_one_shot(
             &cli,
@@ -4159,6 +4194,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             args: Vec::new(),
             env: spec_env,
             env_remove: Vec::new(),
+            login_guard: Default::default(),
         };
         let out = cli.command_from_spec(&spec).output().await.expect("run");
         assert!(out.status.success());
@@ -4363,6 +4399,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
+            login_guard: Default::default(),
         }
     }
 

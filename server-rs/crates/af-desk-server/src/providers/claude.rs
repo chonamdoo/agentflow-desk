@@ -16,6 +16,7 @@ use crate::providers::drivers::{
     frame_prompt, is_safe_effort_token, isolated_bin_dir_from_env, json_f64, json_i64,
     json_object_has_error_signal, non_empty_trimmed, parse_json_values_fwd,
 };
+use crate::providers::login_dirs::LoginDirGuard;
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, ClaudeControlStdioSpec,
     CliSyncSpec, CliUpdateSpec, ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel,
@@ -340,6 +341,7 @@ mod auto_mode_fallback {
                 args,
                 env: spawn.env.clone(),
                 env_remove: spawn.env_remove.clone(),
+                login_guard: spawn.login_guard,
             },
             dialect: *dialect,
             startup_timeout: *startup_timeout,
@@ -1131,6 +1133,14 @@ impl ProviderAdapter for ClaudeAdapter {
             install_methods: crate::provider_update::CLAUDE_INSTALL_METHODS,
         },
     };
+
+    fn deny_login_dirs(
+        &self,
+        args: &mut Vec<String>,
+        run: &crate::providers::login_dirs::LoginDenyRun<'_>,
+    ) -> bool {
+        crate::providers::claude_isolation::deny_login_dirs(args, run.dirs)
+    }
 }
 
 const CLAUDE_READ_ONLY_SESSION_TOOLS: &str = "Read,Grep,Glob";
@@ -1738,6 +1748,11 @@ impl ClaudeAdapter {
                 args,
                 env,
                 env_remove,
+                login_guard: LoginDirGuard::for_turn(
+                    SupportedProvider::Claude,
+                    request.isolation,
+                    isolation_plan.is_some(),
+                ),
             },
             dialect: StreamDialect::ClaudeStreamJson,
             startup_timeout: Self::DESCRIPTOR.turn.startup_timeout,
@@ -2609,6 +2624,7 @@ mod tests {
                 ],
                 env: BTreeMap::new(),
                 env_remove: Vec::new(),
+                login_guard: Default::default(),
             },
             dialect: StreamDialect::ClaudeStreamJson,
             startup_timeout: StartupTimeout::Standard,

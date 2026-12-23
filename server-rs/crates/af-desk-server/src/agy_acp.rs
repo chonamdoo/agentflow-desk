@@ -26,6 +26,7 @@ use crate::chat_attachments::{
     MAX_SINGLE_ATTACHMENT_BYTES, SavedChatAttachment, collect_attachment_parent_dirs, encode_base64,
 };
 use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
+use crate::providers::login_dirs::LoginDirs;
 use crate::providers::{
     ExternalMcpAttachment, ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment,
     SkillMcpAttachment, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
@@ -73,7 +74,6 @@ const SESSION_CLOSE_GRACE: Duration = Duration::from_secs(2);
 const CHILD_EXIT_GRACE: Duration = Duration::from_secs(2);
 const STDERR_COLLECT_GRACE: Duration = Duration::from_millis(500);
 const REVIEW_SETTINGS_FILE: &str = "settings.json";
-const REVIEW_SETTINGS_JSON: &str = "{\"toolPermission\":\"request-review\"}";
 const GEMINI_DIR_FLAG: &str = "--gemini-dir";
 const APP_DATA_DIR_FLAG: &str = "--app-data-dir";
 const PLAN_MODE_ID: &str = "plan";
@@ -1953,6 +1953,7 @@ struct TurnState<F> {
     permission_policy: TurnPermissionPolicy,
     cwd: Option<PathBuf>,
     readable_dirs: Vec<PathBuf>,
+    login_dirs: Option<LoginDirs>,
     has_attachments: bool,
     has_web_url: bool,
     routing: Option<RoutingAttachment>,
@@ -2011,6 +2012,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             permission_policy: default_policy_for_profile(tool_profile),
             cwd: None,
             readable_dirs: Vec::new(),
+            login_dirs: None,
             has_attachments: false,
             has_web_url: false,
             routing: None,
@@ -2274,6 +2276,19 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             .is_some_and(|ext| ext.matches_readonly_tool(server, tool))
     }
 
+    fn touches_closed_login_dir(&self, params: &Value) -> bool {
+        let Some(login_dirs) = &self.login_dirs else {
+            return false;
+        };
+        let base_cwd = self.cwd.as_deref().unwrap_or(Path::new("/"));
+        let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+        extract_acp_tool_call_paths(tool_call).iter().any(|target| {
+            login_dirs.blocks(&base_cwd.join(target))
+                || resolve_path_for_containment(target, base_cwd)
+                    .is_some_and(|resolved| login_dirs.blocks(&resolved))
+        })
+    }
+
     fn is_readable_dir_read_permission(&self, params: &Value) -> bool {
         if self.tool_profile == ToolProfile::NoTools
             || self.permission_policy == TurnPermissionPolicy::UnattendedReject
@@ -2475,6 +2490,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             self.last_permission_denied_by_user = false;
         }
         if supervised_request
+            && !self.touches_closed_login_dir(params)
             && !self.is_routing_permission(params)
             && !self.is_role_or_brief_mcp_permission(params)
             && !self.is_session_work_items_mcp_permission(params)
@@ -2554,6 +2570,8 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     } else {
                         select_permission(params, &REJECT_ONCE_ONLY)
                     }
+                } else if self.touches_closed_login_dir(params) {
+                    select_permission(params, &REJECT_ONCE_ONLY)
                 } else if self.is_routing_permission(params)
                     || self.is_role_or_brief_mcp_permission(params)
                     || self.is_session_work_items_mcp_permission(params)
@@ -4327,6 +4345,32 @@ fn needs_server_review_home(policy: TurnPermissionPolicy) -> bool {
     )
 }
 
+fn review_login_dirs(data_dir: &Path, profile: Option<&Path>) -> LoginDirs {
+    let dirs = LoginDirs::for_data_dir(data_dir);
+    match profile {
+        Some(profile) => {
+            let dirs = dirs.with_own(profile);
+            match crate::agy_account::isolated_acp_home(profile) {
+                Some(home) => dirs.with_own(&home),
+                None => dirs,
+            }
+        }
+        None => dirs.with_own(&data_dir.join(REVIEW_HOME_DIR).join(REVIEW_APP_DATA_DIR)),
+    }
+}
+
+fn review_settings(login_dirs: &LoginDirs) -> Value {
+    let denied: Vec<String> = login_dirs
+        .closed()
+        .iter()
+        .map(|dir| format!("read_file({})", dir.display()))
+        .collect();
+    json!({
+        "toolPermission": "request-review",
+        "permissions": { "deny": denied },
+    })
+}
+
 fn prepare_review_home(data_dir: &Path, profile: Option<&Path>) -> std::io::Result<PathBuf> {
     if !data_dir.is_absolute() {
         return Err(std::io::Error::new(
@@ -4367,8 +4411,11 @@ fn prepare_review_home(data_dir: &Path, profile: Option<&Path>) -> std::io::Resu
         "{REVIEW_SETTINGS_FILE}.{}.tmp",
         uuid::Uuid::new_v4()
     ));
-    let written = std::fs::write(&staged, REVIEW_SETTINGS_JSON)
-        .and_then(|()| std::fs::rename(&staged, app_dir.join(REVIEW_SETTINGS_FILE)));
+    let written = std::fs::write(
+        &staged,
+        review_settings(&review_login_dirs(data_dir, profile)).to_string(),
+    )
+    .and_then(|()| std::fs::rename(&staged, app_dir.join(REVIEW_SETTINGS_FILE)));
     if let Err(err) = written {
         let _ = std::fs::remove_file(&staged);
         return Err(err);
@@ -4716,6 +4763,11 @@ where
         }
     }
     state.readable_dirs = readable_dirs;
+    state.login_dirs = request
+        .sandbox_host
+        .and_then(|host| host.data_dir.as_deref())
+        .filter(|_| needs_server_review_home(request.plan.permission_policy))
+        .map(|data_dir| review_login_dirs(data_dir, profile.as_deref()));
     state.has_attachments = !request.plan.attachments.is_empty()
         && !matches!(request.plan.routing, Some(RoutingToolset::Boxing));
     state.has_web_url = request.plan.web_url;
@@ -6525,7 +6577,18 @@ done
                 .expect("review settings"),
             )
             .expect("settings json");
-            assert_eq!(settings, json!({ "toolPermission": "request-review" }));
+            let data_root = std::fs::canonicalize(&data_dir).expect("canonical data dir");
+            assert_eq!(
+                settings,
+                json!({
+                    "toolPermission": "request-review",
+                    "permissions": { "deny": [
+                        format!("read_file({})", data_root.join("vault").display()),
+                        format!("read_file({})", data_root.join("profiles").display()),
+                        format!("read_file({})", data_root.join("synthetic-gated").display()),
+                    ] },
+                })
+            );
             std::fs::remove_dir_all(dir).expect("cleanup");
             std::fs::remove_dir_all(data_dir).expect("cleanup data");
         }
