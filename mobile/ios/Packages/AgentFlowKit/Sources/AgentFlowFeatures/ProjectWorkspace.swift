@@ -431,8 +431,8 @@ private struct EnvironmentEditor: View {
     let project: ProjectSummary
     let store: ProjectsStore
     let connection: ConnectionStore
-    @State private var models: [ComposerModel] = []
-    @State private var model: ComposerModel?
+    @State private var catalog: ProjectModelCatalog?
+    @State private var model: ProjectModelCatalog.Choice?
     @State private var effort: String?
     @State private var action = WorkspaceAction()
     @State private var loading = true
@@ -447,22 +447,7 @@ private struct EnvironmentEditor: View {
                     Toggle("작업 공간 기본값 사용", isOn: $reset)
                     if !reset {
                         if loading { ProgressView() }
-                        else if models.isEmpty { Text("이 프로젝트 대화에서 사용할 수 있는 모델 목록이 없습니다.") }
-                        else {
-                            Picker("모델", selection: $model) {
-                                Text("모델 선택").tag(Optional<ComposerModel>.none)
-                                ForEach(models, id: \.self) { item in
-                                    Text("\(item.providerLabel ?? item.provider) · \(item.label)").tag(Optional(item))
-                                }
-                            }
-                            .onChange(of: model) { _, _ in effort = nil }
-                            if let model, !model.efforts.isEmpty {
-                                Picker("추론 강도", selection: $effort) {
-                                    Text("기본값").tag(Optional<String>.none)
-                                    ForEach(model.efforts, id: \.self) { Text($0).tag(Optional($0)) }
-                                }
-                            }
-                        }
+                        else { ProjectDefaultModelRows(catalog: catalog, choice: $model, effort: $effort) }
                     }
                 }
                 if let failure = action.failure { RefusalNoticeBanner(title: "환경 설정을 확인하세요", detail: failure) }
@@ -484,12 +469,12 @@ private struct EnvironmentEditor: View {
             .task(id: WorkspaceRequest(connection.state)) {
                 let request = WorkspaceRequest(connection.state)
                 defer { if request.accepts(connection) { loading = false } }
-                guard let session = project.sessions.first, let client = connection.state.workspace else { return }
+                guard let client = connection.state.workspace else { return }
                 do {
-                    let available = try await client.models(session.id)
+                    let loaded = try await client.projectModelCatalog()
                     guard request.accepts(connection) else { return }
-                    var seen = Set<[String]>()
-                    models = available.filter { seen.insert([$0.provider, $0.model]).inserted }
+                    catalog = loaded
+                    model = loaded.keeping(model)
                 } catch {
                     guard request.accepts(connection, error: error) else { return }
                     action.failure = (error as? DomainError)?.userFacingMessageKo ?? "모델을 불러올 수 없습니다."
