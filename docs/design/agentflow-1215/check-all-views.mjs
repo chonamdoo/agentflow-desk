@@ -68,15 +68,25 @@ try {
   assert.deepEqual(new Set(setup), new Set(Object.keys(setupStates).map(s => "setup-" + s)));
   assert.deepEqual(new Set(flows), new Set(["project-flow", "group-flow", "delivery"]));
   const counts = await Promise.all(Object.entries(sizes).map(async ([device, [width, height]]) => {
-    const p = await browser.newPage({ offline: true, viewport: {width, height} });
-    p.setDefaultTimeout(15000);
-    p.on("pageerror", e => errors.push([device, p.url(), e.message]));
+    const open = async () => {
+      const page = await browser.newPage({ offline: true, viewport: {width, height} });
+      page.setDefaultTimeout(15000);
+      page.on("pageerror", e => errors.push([device, page.url(), e.message]));
+      return page;
+    };
+    const main = await open();
+    const held = await open();
+    await held.addInitScript(() => {
+      const start = window.setTimeout.bind(window);
+      window.setTimeout = (run, wait, ...rest) => wait >= 1000 ? 0 : start(run, wait, ...rest);
+    });
     const views = screens.filter(s => s.views[device]);
     assert.equal(new Set(views.map(v => v.id)).size, views.length);
     const byKind = {base: 0, setup: 0, flow: 0};
     const routes = new Map(views.map(s => [s.id, s.views[device][0]]));
     for (const id of [...added, ...routes.keys()]) {
       const step = setup.includes(id) ? id.slice(6) : null;
+      const p = step === "boot" ? held : main;
       const kind = routes.get(id) ?? (step ? "new" : id);
       for (const mode of ["light", "dark"]) {
         const label = [device, id, mode].join(" ");
@@ -100,10 +110,12 @@ try {
         const actual = await frame.locator(surface).first().evaluate(el => {
           const style = getComputedStyle(el);
           return [style.backgroundColor, style.color, style.getPropertyValue("--af-ring").trim(),
-            document.documentElement.scrollWidth - innerWidth, Boolean(document.body.innerText.trim())];
+            document.documentElement.scrollWidth - innerWidth, Boolean(document.body.innerText.trim()),
+            document.body.innerText.match(/.*(?:\bundefined\b|\bNaN\b|\[object Object\]).*/)?.[0] ?? ""];
         });
         assert.deepEqual(actual.slice(0, 4), [rgb(colors.bg), rgb(colors.fg), colors.ring, 0], label);
         if (!step) assert.equal(actual[4], true, label);
+        assert.equal(actual[5], "", label);
         if (id.startsWith("g-")) assert.equal(await frame.locator('.afg:is([data-page="' + id.slice(2) + '"],[data-page="panel-' + id.slice(2) + '"])').count(), 1, label + " opened another screen");
         assert.deepEqual(await frame.locator("button.af-switch:visible").evaluateAll((switches) => switches.flatMap((el) => {
           const track = el.getBoundingClientRect(), knob = el.firstElementChild.getBoundingClientRect();
@@ -118,7 +130,7 @@ try {
         assert.deepEqual(await frame.locator("body").evaluate(() => [innerWidth,innerHeight]), [width,height], label);
       }
     }
-    await p.close();
+    await Promise.all([main.close(), held.close()]);
     console.log(device, byKind);
     return byKind;
   }));
