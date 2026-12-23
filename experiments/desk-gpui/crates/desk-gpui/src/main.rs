@@ -16403,6 +16403,11 @@ impl DeskApp {
                 pane.set_registry(snap_registry.clone());
                 pane.set_snapshot_context(report_projects, report_sessions, cx);
             });
+            if let Some(snap) = &state.snapshot {
+                let recent = studios_think_pane::recent_think_sessions(&snap.sessions);
+                self.studios_think_pane
+                    .update(cx, |pane, cx| pane.set_recent_sessions(recent, cx));
+            }
             let starter_project_meta: HashMap<String, StarterProjectMeta> = state
                 .snapshot
                 .as_ref()

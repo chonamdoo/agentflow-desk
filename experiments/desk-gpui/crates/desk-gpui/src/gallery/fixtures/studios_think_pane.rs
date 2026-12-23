@@ -1,19 +1,24 @@
 use std::sync::Arc;
 
-use desk_protocol::{StudioDeliverableRecord, StudioRecipeRecord, StudioRecord};
+use desk_protocol::{Session, StudioDeliverableRecord, StudioRecipeRecord, StudioRecord};
 use gpui::{AppContext, IntoElement};
 use serde_json::json;
 
 use super::{gallery_entries, rt, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
-use crate::studios_think_pane::{StudiosThinkCallbacks, StudiosThinkPane, StudiosThinkTab};
+use crate::studios_think_pane::{
+    StudiosThinkCallbacks, StudiosThinkPane, StudiosThinkTab, recent_think_sessions,
+};
 
-const SOURCES: &[&str] = &["studios_think_pane.rs"];
+const SOURCES: &[&str] = &["studios_think_pane.rs", "think_recent.rs"];
+const LONG_THINK_TITLE: &str =
+    "여러 팀이 함께 쓰는 배포 절차를 어떤 순서로 바꿔야 멈추는 시간이 가장 짧을지 비교하기";
 const LONG_STUDIO_ID: &str =
     "studio-release-verification-architecture-audit-20261207-long-identifier";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(StudiosThink, SOURCES;
     "typical", Typical, typical, || sv(&["생각 스튜디오", "스튜디오", "레시피", "결과물 보관함", "세션 시작 →"]), None;
+    "recent", Dense, recent, || sv(&["세션 시작 →", "최근 생각 정리", LONG_THINK_TITLE, "출시 순서 정하기", "아이디어"]), None;
     "empty", Empty, empty, || sv(&["생각 스튜디오", "생성된 스튜디오가 없습니다."]), None;
     "dense", Dense, dense, || sv(&["제품 전략 스튜디오", "아키텍처 비교표", "검수 서명 완료"]), None;
     "long-text", LongText, long_text, || sv(&["스튜디오", &format!("선택 스튜디오 산출물 ({LONG_STUDIO_ID})")]), None;
@@ -78,6 +83,29 @@ fn build_pane(
 fn typical(fx: &mut FixtureCx) -> GalleryView {
     build_pane(fx, |p, cx| {
         p.set_tab(StudiosThinkTab::Think, cx);
+    })
+}
+
+fn recent(fx: &mut FixtureCx) -> GalleryView {
+    let sessions: Vec<Session> = [
+        ("think-1", "출시 순서 정하기", "ideation"),
+        ("think-2", "회의에서 나온 질문", "general"),
+        ("think-3", LONG_THINK_TITLE, "doc"),
+    ]
+    .into_iter()
+    .map(|(id, title, mode)| {
+        serde_json::from_value(json!({
+            "id": id,
+            "title": title,
+            "sessionMode": mode,
+            "status": "idle"
+        }))
+        .unwrap()
+    })
+    .collect();
+    build_pane(fx, move |p, cx| {
+        p.set_tab(StudiosThinkTab::Think, cx);
+        p.set_recent_sessions(recent_think_sessions(&sessions), cx);
     })
 }
 
