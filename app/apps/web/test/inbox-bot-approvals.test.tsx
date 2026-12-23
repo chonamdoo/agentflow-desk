@@ -229,9 +229,11 @@ it("keeps the reason of an unconfirmed send after its card is gone", async () =>
   renderWithClient(<Approvals />);
   fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
   await waitFor(() => expect(screen.queryByRole("article")).toBeNull());
-  expect(screen.getByRole("alert").textContent).toBe(
-    `Copy editor · publish_post: ${t("bots.send.unconfirmed", { channel: "Slack" })}`,
-  );
+  const unconfirmed = t("bots.send.unconfirmed", {
+    channel: "Slack",
+    reason: "Failed to reach AgentFlow server",
+  });
+  expect(screen.getByRole("alert").textContent).toBe(`Copy editor · publish_post: ${unconfirmed}`);
   fireEvent.click(screen.getByRole("button", { name: t("inbox.botDecisionDismiss") }));
   expect(screen.queryByRole("alert")).toBeNull();
 });
