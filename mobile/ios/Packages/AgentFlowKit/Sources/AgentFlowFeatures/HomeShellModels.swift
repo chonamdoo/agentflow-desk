@@ -475,14 +475,16 @@ public struct HomeQuickAccessItem: Identifiable, Sendable, Equatable {
         self.badgeTone = badgeTone
     }
 
-    static let navigation: [HomeQuickAccessAction] = [.recent, .projects, .bots, .approvals]
+    static let navigation: [HomeQuickAccessAction] = [.approvals, .projects, .bots]
     static let tools: [HomeQuickAccessAction] = [.workflow, .schedules, .connections, .changes, .diagnostics, .newTask]
+    static let more: [HomeQuickAccessAction] = [.notifications, .qa, .halt, .pair]
 
     public static func items(
         unreadCount: Int,
         qaPendingCount: Int,
         estopActive: Bool,
-        activeHostLabel: String?
+        activeHostLabel: String?,
+        confirmationCount: Int = 0
     ) -> [HomeQuickAccessItem] {
         [
             HomeQuickAccessItem(
@@ -507,7 +509,9 @@ public struct HomeQuickAccessItem: Identifiable, Sendable, Equatable {
                 id: .approvals,
                 title: "확인함",
                 subtitle: "실행 전 확인할 요청",
-                systemImage: "checkmark.circle"
+                systemImage: "checkmark.circle",
+                badgeText: confirmationCount > 0 ? "\(confirmationCount)" : nil,
+                badgeTone: confirmationCount > 0 ? .needs : nil
             ),
             HomeQuickAccessItem(
                 id: .workflow,

@@ -42,6 +42,8 @@ struct WorkspaceDrawer: ViewModifier {
     @State private var choosingFor: ProjectAction?
     @State private var pendingOpenUpdatesAfterQuickAccess = false
     @State private var pendingQuickAccessAction: HomeQuickAccessAction?
+    @State private var pendingTalk: WorkspaceMenuTalk?
+    @Environment(\.workspaceMenuFeed) private var feed
 
     func body(content: Content) -> some View {
         let state = orchestrator.state
@@ -57,13 +59,14 @@ struct WorkspaceDrawer: ViewModifier {
                 }
             }
             .accessibilityHidden(quickAccessPresented)
-            .mobileDrawer(isPresented: $quickAccessPresented, onDismiss: executePendingQuickAccess) {
+            .sideDrawer(isPresented: $quickAccessPresented, onDismiss: executePendingQuickAccess) {
                 HomeQuickAccessSheet(
                     items: HomeQuickAccessItem.items(
                         unreadCount: unreadCount,
                         qaPendingCount: qaPendingCount,
                         estopActive: estopActive,
-                        activeHostLabel: connection.state.activeProfile?.label
+                        activeHostLabel: connection.state.activeProfile?.label,
+                        confirmationCount: feed.confirmationCount
                     ),
                     activeHostLabel: connection.state.activeProfile?.label,
                     onSelect: { action in
@@ -85,7 +88,12 @@ struct WorkspaceDrawer: ViewModifier {
                         quickAccessPresented = false
                     },
                     selectedAccount: state.selectedModel?.isDefaultReset == true ? nil : state.selectedModel?.accountId,
-                    workspaceAvailable: connection.state.activeProfile != nil && projects != nil
+                    workspaceAvailable: connection.state.activeProfile != nil && projects != nil,
+                    talks: WorkspaceMenuTalk.talks(projects?.state.projects ?? [], notifications: feed.notifications),
+                    onOpenTalk: { talk in
+                        pendingTalk = talk
+                        quickAccessPresented = false
+                    }
                 )
             }
             .sheet(item: $choosingFor) { action in
@@ -127,6 +135,7 @@ struct WorkspaceDrawer: ViewModifier {
             .onChange(of: DirectoryScope(connection.state)) { _, _ in
                 quickAccessPresented = false
                 pendingQuickAccessAction = nil
+                pendingTalk = nil
                 pendingOpenUpdatesAfterQuickAccess = false
                 choosingFor = nil
                 showingRecent = false
@@ -145,6 +154,11 @@ struct WorkspaceDrawer: ViewModifier {
         if pendingOpenUpdatesAfterQuickAccess {
             pendingOpenUpdatesAfterQuickAccess = false
             onOpenAppUpdates()
+            return
+        }
+        if let talk = pendingTalk {
+            pendingTalk = nil
+            onOpenProjectSession(talk.projectId, talk.projectName, talk.sessionId)
             return
         }
         guard let action = pendingQuickAccessAction else { return }

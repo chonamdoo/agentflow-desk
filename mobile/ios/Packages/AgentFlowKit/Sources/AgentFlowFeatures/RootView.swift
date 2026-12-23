@@ -64,6 +64,7 @@ public struct RootView: View {
     @Bindable private var router: AppRouter
     @State private var projectNotes = ProjectNotes()
     @State private var drawerPresented = false
+    @State private var menuPush = WorkspaceMenuPush()
     @State private var drawerSearching = false
     @State private var switchingProject = false
     private let lastChats = LastChatStore()
@@ -78,8 +79,15 @@ public struct RootView: View {
 
     public var body: some View {
         GeometryReader { geometry in
-            shell(layout: AgentFlowTabLayout(windowWidth: geometry.size.width))
+            let layout = AgentFlowTabLayout(windowWidth: geometry.size.width)
+            shell(layout: layout)
+                .offset(x: menuPush.offset(in: geometry.size.width, layout: layout))
         }
+        .environment(menuPush)
+        .environment(\.workspaceMenuFeed, WorkspaceMenuFeed(
+            confirmationCount: stores.board.state.titleCount,
+            notifications: stores.notifications.state.items
+        ))
         .padding(.top, controlsInset)
         #if os(iOS)
         .background {
