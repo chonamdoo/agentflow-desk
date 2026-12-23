@@ -575,6 +575,9 @@ pub fn run() {
                         assert_eq!(open.len(), 1, "one result opens at a time: {rows:?}");
                         assert_eq!(open[0].child_thread_id, first_child);
                         assert!(open[0].result.is_some());
+                        let crumb = coord.active_return_breadcrumb().expect("way back");
+                        assert_eq!(crumb.child_thread_id, first_child);
+                        assert_eq!(crumb.parent_title, "C22 부모 세션");
                         assert!(rows.iter().all(|row| row.line.contains("걸렸어요")), "{rows:?}");
                         assert_eq!(coord.side_effect_count(), 0);
                         assert_eq!(
@@ -586,13 +589,15 @@ pub fn run() {
                 app_entity
                     .update(cx, |app, cx| {
                         app.thread_pane.update(cx, |pane, _| {
-                            pane.toggle_subagent_result(&first_child);
+                            pane.return_to_subagent_parent();
                         });
                     })
-                    .expect("close the result");
+                    .expect("go back to the parent");
                 app_entity
                     .read_with(cx, |app, cx| {
                         let pane = app.thread_pane.read(cx);
+                        let coord = pane.subagent_coordinator().expect("coordinator");
+                        assert!(coord.active_return_breadcrumb().is_none());
                         assert!(pane.subagent_row_models().iter().all(|row| !row.expanded));
                     })
                     .expect("result closed");

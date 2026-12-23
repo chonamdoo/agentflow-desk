@@ -3477,6 +3477,12 @@ impl ThreadPane {
         }
     }
 
+    pub fn return_to_subagent_parent(&mut self) {
+        if let Some(coord) = self.subagents.as_mut() {
+            coord.return_to_parent();
+        }
+    }
+
     pub fn toggle_subagent_result(&mut self, child_thread_id: &str) {
         let Some(coord) = self.subagents.as_mut() else {
             return;
@@ -3533,6 +3539,7 @@ impl ThreadPane {
         let rows = crate::working_card::build_subagent_panel_models(coord, &ctx, now_ms);
         let weak_toggle = cx.entity().downgrade();
         let weak_stop = weak_toggle.clone();
+        let weak_return = weak_toggle.clone();
         let callbacks = crate::working_card::SubagentPanelCallbacks {
             on_toggle_result: Some(Arc::new(move |cid: String, cx: &mut App| {
                 let _ = weak_toggle.update(cx, |pane, cx| {
@@ -3546,9 +3553,18 @@ impl ThreadPane {
                     cx.notify();
                 });
             })),
+            on_return_parent: Some(Arc::new(move |cx: &mut App| {
+                let _ = weak_return.update(cx, |pane, cx| {
+                    pane.return_to_subagent_parent();
+                    cx.notify();
+                });
+            })),
         };
         Some(crate::working_card::render_subagent_panel(
-            &rows, &callbacks, palette,
+            &rows,
+            coord.active_return_breadcrumb().as_ref(),
+            &callbacks,
+            palette,
         ))
     }
 

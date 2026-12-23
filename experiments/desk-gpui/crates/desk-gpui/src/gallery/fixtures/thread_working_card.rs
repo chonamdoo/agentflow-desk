@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use desk_protocol::ItemStatus;
+use desk_protocol::{ItemStatus, SubagentReturnBreadcrumb};
 use gpui::{IntoElement, ParentElement, Styled, div, px};
 
 use crate::gallery::registry::{
@@ -78,6 +78,8 @@ fn expected_helpers() -> Vec<String> {
         "저장 위치 찾기",
         "2분째 · src/apply/seats.ts 읽기",
         "멈추기",
+        "부모 · 독서 모임 신청",
+        "부모 대화로 돌아가기",
         "마감일을 다루는 시험은 아직 없어요.",
         "접기",
         "결과 보기",
@@ -121,12 +123,20 @@ fn helpers(fx: &mut FixtureCx) -> GalleryView {
         tests,
         long,
     ];
+    let open = SubagentReturnBreadcrumb {
+        session_id: SESSION_ID.to_string(),
+        parent_thread_id: "thread-demo".to_string(),
+        parent_title: "독서 모임 신청".to_string(),
+        child_thread_id: rows[1].child_thread_id.clone(),
+        child_title: rows[1].title.clone(),
+    };
     Box::new(move || {
         div()
             .size_full()
             .p(px(space::S6U))
             .child(render_subagent_panel(
                 &rows,
+                Some(&open),
                 &SubagentPanelCallbacks::default(),
                 palette,
             ))

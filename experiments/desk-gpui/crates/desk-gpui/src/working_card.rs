@@ -5,7 +5,8 @@ use crate::ui_components::{render_column_tight_clamped, render_secondary_button}
 use std::sync::Arc;
 
 use desk_protocol::{
-    ItemStatus, SubagentChildProjection, SubagentControlCoordinator, SubagentStopContext,
+    ItemStatus, SubagentChildProjection, SubagentControlCoordinator, SubagentReturnBreadcrumb,
+    SubagentStopContext,
 };
 use gpui::{
     Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Rgba, SharedString,
@@ -1545,10 +1546,13 @@ pub fn render_working_room_observed(
 }
 
 pub type SubagentChildHandler = Arc<dyn Fn(String, &mut gpui::App)>;
+pub type SubagentParentHandler = Arc<dyn Fn(&mut gpui::App)>;
+
 #[derive(Clone, Default)]
 pub struct SubagentPanelCallbacks {
     pub on_toggle_result: Option<SubagentChildHandler>,
     pub on_stop_child: Option<SubagentChildHandler>,
+    pub on_return_parent: Option<SubagentParentHandler>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1641,7 +1645,7 @@ pub fn build_subagent_row_model(
             subagent_status_badge(child.status)
         },
         line,
-        expanded: expanded && result.is_some(),
+        expanded,
         result,
         tool_lines: child
             .tool_calls
@@ -1687,8 +1691,52 @@ fn subagent_text(palette: &ThemePalette) -> Div {
         .text_color(rgb(palette.fg2))
 }
 
+fn render_subagent_return_banner(
+    breadcrumb: &SubagentReturnBreadcrumb,
+    callbacks: &SubagentPanelCallbacks,
+    palette: &ThemePalette,
+) -> Div {
+    let back = callbacks.on_return_parent.clone();
+    div()
+        .w_full()
+        .p(px(space::S3U))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s2))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(space::S2U))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .child(subagent_text(palette).child(format!("부모 · {}", breadcrumb.parent_title)))
+                .child(
+                    subagent_text(palette)
+                        .text_color(rgb(palette.fg))
+                        .child(breadcrumb.child_title.clone()),
+                ),
+        )
+        .child(
+            render_secondary_button(
+                "subagent-return-parent-btn",
+                "부모 대화로 돌아가기",
+                palette,
+            )
+            .tab_index(0)
+            .flex_shrink_0()
+            .on_click(move |_, _, cx| {
+                if let Some(back) = &back {
+                    back(cx);
+                }
+            }),
+        )
+}
+
 fn render_subagent_result(row: &SubagentRowRenderModel, palette: &ThemePalette) -> Option<Div> {
-    let result = row.result.clone().filter(|_| row.expanded)?;
+    if !row.expanded || (row.result.is_none() && row.tool_lines.is_empty()) {
+        return None;
+    }
     Some(
         div()
             .w_full()
@@ -1699,11 +1747,11 @@ fn render_subagent_result(row: &SubagentRowRenderModel, palette: &ThemePalette) 
             .flex()
             .flex_col()
             .gap(px(space::S1U))
-            .child(
+            .children(row.result.clone().map(|result| {
                 subagent_text(palette)
                     .text_color(rgb(palette.fg))
-                    .child(result),
-            )
+                    .child(result)
+            }))
             .children(
                 row.tool_lines
                     .iter()
@@ -1768,8 +1816,11 @@ fn render_subagent_row(
                 .gap(px(space::S3U))
                 .child(
                     div()
+                        .id(("subagent-open-child", ix))
                         .min_w_0()
                         .flex_1()
+                        .cursor_pointer()
+                        .on_click(act(&callbacks.on_toggle_result))
                         .child(title)
                         .children(line.map(|line| subagent_text(palette).child(line))),
                 )
@@ -1781,6 +1832,7 @@ fn render_subagent_row(
 
 pub fn render_subagent_panel(
     rows: &[SubagentRowRenderModel],
+    breadcrumb: Option<&SubagentReturnBreadcrumb>,
     callbacks: &SubagentPanelCallbacks,
     palette: &ThemePalette,
 ) -> Div {
@@ -1809,6 +1861,7 @@ pub fn render_subagent_panel(
             subagent_text(palette)
                 .child("이 작업이 스스로 나눈 일이에요. 끝나면 결과만 이 작업으로 돌아와요."),
         )
+        .children(breadcrumb.map(|open| render_subagent_return_banner(open, callbacks, palette)))
         .children(
             rows.iter()
                 .enumerate()
@@ -2578,15 +2631,17 @@ mod tests {
         let open = build_subagent_row_model(&finished, &ctx, false, true, now_ms);
         assert_eq!(open.line, "1분도 안 걸렸어요");
         assert!(open.expanded);
-        finished.summary = None;
-        assert!(!build_subagent_row_model(&finished, &ctx, false, true, now_ms).expanded);
 
-        coord.open_child("thr-ctrl").expect("open child");
+        let crumb = coord.open_child("thr-ctrl").expect("open child");
         let running = build_subagent_panel_models(&coord, &ctx, now_ms);
-        assert!(!running[1].expanded, "a running helper has no result yet");
+        assert!(running[1].expanded && running[1].shows_stop_button);
+        assert!(running[1].result.is_none() && !running[1].tool_lines.is_empty());
+        assert!(render_subagent_result(&running[1], &DARK_PALETTE).is_some());
+        assert!(render_subagent_result(&running[0], &DARK_PALETTE).is_none());
         let callbacks = SubagentPanelCallbacks::default();
         for palette in [&DARK_PALETTE, &LIGHT_PALETTE] {
-            let mut panel = render_subagent_panel(&[open.clone()], &callbacks, palette);
+            let mut panel =
+                render_subagent_panel(&[open.clone()], Some(&crumb), &callbacks, palette);
             let style = panel.style();
             assert_eq!(style.overflow.x, Some(gpui::Overflow::Hidden));
             assert_eq!(style.overflow.y, Some(gpui::Overflow::Hidden));
