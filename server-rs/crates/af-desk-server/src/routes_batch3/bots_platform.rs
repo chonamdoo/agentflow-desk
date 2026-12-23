@@ -4595,31 +4595,31 @@ fn parse_health_summary_days(raw: Option<&str>) -> Result<u32, String> {
     Ok(parsed)
 }
 
+fn exec_host_option(row: &Value) -> Value {
+    let local = row["kind"] == "local";
+    let state = match row["state"].as_str() {
+        Some("ready") if !local => "server_required",
+        Some(state) => state,
+        None => "unreachable",
+    };
+    json!({
+        "hostId": row["hostId"],
+        "kind": row["kind"],
+        "label": row["label"],
+        "address": row["address"],
+        "state": state,
+        "selectable": local && state == "ready"
+    })
+}
+
 fn create_option_hosts(rows: &[Value]) -> Vec<Value> {
-    let mut hosts: Vec<Value> = rows
-        .iter()
-        .map(|row| {
-            let local = row["kind"] == "local";
-            let state = match row["state"].as_str() {
-                Some("ready") if !local => "server_required",
-                Some(state) => state,
-                None => "unreachable",
-            };
-            json!({
-                "hostId": row["hostId"],
-                "kind": row["kind"],
-                "label": row["label"],
-                "address": row["address"],
-                "state": state,
-                "selectable": local && state == "ready"
-            })
-        })
-        .collect();
+    let mut hosts: Vec<Value> = rows.iter().map(exec_host_option).collect();
     if !hosts.iter().any(|host| host["hostId"] == "local") {
         let local = json!({
             "hostId": "local",
             "kind": "local",
-            "label": "Local",
+            "label": "로컬 Mac (macOS)",
+            "address": "127.0.0.1",
             "state": "ready",
             "selectable": true
         });
@@ -4833,7 +4833,11 @@ pub async fn handle(
             };
             let res = run_db(ctx.db, move |db| db.upsert_exec_host(&body)).await;
             return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp),
+                Ok(mut v) => {
+                    let host = exec_host_option(&v);
+                    v["host"] = host;
+                    json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }

@@ -982,7 +982,14 @@ async fn local_folder_import_lists_previews_and_installs_without_secrets() {
     );
     assert_eq!(
         options["hosts"],
-        json!([{ "hostId": "local", "kind": "local", "label": "Local", "state": "ready", "selectable": true }])
+        json!([{
+            "hostId": "local",
+            "kind": "local",
+            "label": "로컬 Mac (macOS)",
+            "address": "127.0.0.1",
+            "state": "ready",
+            "selectable": true
+        }])
     );
     let (st, host) = req_json(
         p,
@@ -992,6 +999,8 @@ async fn local_folder_import_lists_previews_and_installs_without_secrets() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{host}");
+    assert_eq!(host["host"]["label"], "빌드 머신", "{host}");
+    assert_eq!(host["host"]["selectable"], false);
     let (st, options) = req_json(p, "GET", "/api/bots/create-options", None).await;
     assert_eq!(st, StatusCode::OK, "{options}");
     assert_eq!(
@@ -1021,7 +1030,8 @@ async fn local_folder_import_lists_previews_and_installs_without_secrets() {
     fs::write(
         dir.join("soul.md"),
         format!(
-            "# 정리 도우미\n짧게 요약해요.\n출력 예시: {{\"ok\": true}}\n{{\"ok\": true}}\n토큰: {secret}\n"
+            "# 정리 도우미\n{}출력 예시: {{\"ok\": true}}\n{{\"ok\": true}}\n토큰: {secret}\n",
+            "짧게 요약해요.\n".repeat(2000)
         ),
     )
     .expect("soul");
@@ -1043,6 +1053,7 @@ async fn local_folder_import_lists_previews_and_installs_without_secrets() {
     .expect("skill");
     fs::write(dir.join("skills/vault/SKILL.md"), "# 금고\n").expect("denied");
     fs::write(dir.join("auth.json"), "{}").expect("auth");
+    fs::write(dir.join("recipe.json"), "{ 깨진 글").expect("broken");
     fs::write(h.root.join("outside.md"), "# 바깥\n").expect("outside");
     std::os::unix::fs::symlink(h.root.join("outside.md"), dir.join("persona.md")).expect("link");
 
@@ -1069,7 +1080,8 @@ async fn local_folder_import_lists_previews_and_installs_without_secrets() {
             "auth.json",
             "persona.md",
             "sessions/",
-            "skills/vault/SKILL.md"
+            "skills/vault/SKILL.md",
+            "recipe.json"
         ])
     );
     assert_eq!(preview["suggestedName"], "정리 도우미");
@@ -1123,17 +1135,53 @@ async fn local_folder_import_lists_previews_and_installs_without_secrets() {
     .await;
     assert!(st.is_success(), "{committed}");
 
+    fs::write(
+        dir.join("bot.md"),
+        "---\nname: 번역 봇\n---\n짧게 번역해요.\n",
+    )
+    .expect("header");
+    let (st, renamed) = req_json(
+        p,
+        "POST",
+        "/api/bots/import/local/preview",
+        Some(source.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["suggestedName"], "번역 봇");
+    assert!(
+        !renamed["suggestedInstructionsMd"]
+            .to_string()
+            .contains("name:")
+    );
+
     let body_line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj";
     fs::write(
         dir.join("readme.md"),
         format!("-----BEGIN PRIVATE KEY-----\n{body_line}\n-----END PRIVATE KEY-----\n"),
     )
     .expect("key");
-    let (st, blocked) = req_json(p, "POST", "/api/bots/import/local/preview", Some(source)).await;
+    let (st, blocked) = req_json(
+        p,
+        "POST",
+        "/api/bots/import/local/preview",
+        Some(source.clone()),
+    )
+    .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{blocked}");
     assert_eq!(blocked["ok"], false);
     assert_eq!(blocked["code"], "security_blockers_detected");
     assert!(!blocked.to_string().contains(body_line), "{blocked}");
+
+    fs::remove_file(dir.join("readme.md")).expect("remove key");
+    let escaped = format!(
+        "{{\"instructions\":\"-----BEGIN\\u0020PRIVATE KEY-----\\n{body_line}\\n-----END PRIVATE KEY-----\"}}"
+    );
+    fs::write(dir.join("recipe.json"), escaped).expect("escaped key");
+    let (st, escaped) = req_json(p, "POST", "/api/bots/import/local/preview", Some(source)).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{escaped}");
+    assert_eq!(escaped["code"], "security_blockers_detected");
+    assert!(!escaped.to_string().contains(body_line), "{escaped}");
 
     let (st, unknown) = req_json(
         p,

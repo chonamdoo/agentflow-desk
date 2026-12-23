@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::bot_templates::{redact_secrets, scan_blockers};
+use super::bot_templates::{redact_secrets, scan_blockers, unquote_yaml};
 
 pub(crate) const SOURCE_ID: &str = "local_markdown";
 const SOURCE_DIR: &str = "bot-imports";
@@ -94,56 +94,115 @@ pub(crate) fn read_docs(data_dir: &Path) -> Option<LocalDocs> {
 pub(crate) fn blockers(docs: &[(String, String)]) -> Vec<Value> {
     let mut findings = Vec::new();
     for (rel_path, text) in docs {
-        scan_blockers(rel_path, text, &mut findings);
-        let has_private_key = text.lines().any(|line| {
-            let low = line.to_ascii_lowercase();
-            low.contains("-----begin ") && low.contains("private key")
-        });
-        if has_private_key {
-            findings.push(json!({
-                "code": "private_key_material",
-                "severity": "blocker",
-                "locator": rel_path
-            }));
+        let parsed = serde_json::from_str::<Value>(text).ok();
+        let mut views = vec![text.as_str()];
+        if let Some(parsed) = &parsed {
+            collect_strings(parsed, &mut views);
         }
-        findings.dedup();
+        let mut found = Vec::new();
+        for view in views {
+            scan_blockers(rel_path, view, &mut found);
+            let has_private_key = view.lines().any(|line| {
+                let low = line.to_ascii_lowercase();
+                low.contains("-----begin ") && low.contains("private key")
+            });
+            if has_private_key {
+                found.push(json!({
+                    "code": "private_key_material",
+                    "severity": "blocker",
+                    "locator": rel_path
+                }));
+            }
+        }
+        for finding in found {
+            if !findings.contains(&finding) {
+                findings.push(finding);
+            }
+        }
     }
     findings
 }
 
-pub(crate) fn bundle(docs: &[(String, String)]) -> String {
+fn collect_strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+    match value {
+        Value::String(text) => out.push(text),
+        Value::Array(items) => items.iter().for_each(|item| collect_strings(item, out)),
+        Value::Object(map) => map.values().for_each(|item| collect_strings(item, out)),
+        _ => {}
+    }
+}
+
+pub(crate) struct Bundle {
+    pub(crate) text: String,
+    pub(crate) used: Vec<String>,
+    pub(crate) unused: Vec<String>,
+}
+
+pub(crate) fn bundle(docs: &[(String, String)]) -> Bundle {
     let (mut name, mut summary, mut chunks) = (None::<String>, None::<String>, Vec::new());
+    let (mut used, mut unused) = (Vec::new(), Vec::new());
     for (rel_path, text) in docs {
         if rel_path.to_ascii_lowercase().ends_with(".json") {
-            let Ok(meta) = serde_json::from_str::<Value>(text) else {
-                continue;
-            };
+            let meta = serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
             let pick = |keys: &[&str]| {
                 keys.iter()
                     .filter_map(|key| meta[*key].as_str().map(str::trim))
                     .find(|value| !value.is_empty())
                     .map(|value| redact_secrets(value).0)
             };
-            name = pick(&["name"]).or(name);
-            summary = pick(&["description", "role"]).or(summary);
-            chunks.extend(pick(&["soulTemplate", "instructions"]));
+            let title = pick(&["name", "displayName", "title"]);
+            let about = pick(&["description", "role", "summary"]);
+            let body = pick(&[
+                "soulTemplate",
+                "instructions",
+                "instructionsMd",
+                "systemPrompt",
+            ]);
+            if title.is_none() && about.is_none() && body.is_none() {
+                unused.push(rel_path.clone());
+                continue;
+            }
+            name = title.or(name);
+            summary = about.or(summary);
+            chunks.extend(body);
         } else {
             let text = redact_secrets(text).0;
-            name = name.or_else(|| {
-                text.lines()
-                    .find_map(|line| line.strip_prefix("# "))
-                    .map(|heading| heading.trim().to_string())
-                    .filter(|heading| !heading.is_empty())
-            });
-            chunks.push(text.trim().to_string());
+            let (header, body) = split_header(&text);
+            name = name
+                .or_else(|| header_value(header, &["name", "title", "displayName"]))
+                .or_else(|| {
+                    body.lines()
+                        .find_map(|line| line.strip_prefix("# "))
+                        .map(|heading| heading.trim().to_string())
+                        .filter(|heading| !heading.is_empty())
+                });
+            summary = summary.or_else(|| header_value(header, &["description", "role", "summary"]));
+            chunks.push(body.trim().to_string());
         }
+        used.push(rel_path.clone());
     }
     let name: String = one_line(name.as_deref().unwrap_or(LABEL), 80);
     let summary =
         summary.unwrap_or_else(|| format!("{LABEL} 폴더의 안전한 파일만 가져온 봇입니다."));
     let summary = one_line(&summary, 280);
-    let instructions: String = chunks.join("\n\n").chars().take(16_000).collect();
-    format!("---\nname: {name}\ndescription: {summary}\n---\n{instructions}\n")
+    let instructions = chunks.join("\n\n");
+    let text = format!("---\nname: {name}\ndescription: {summary}\n---\n{instructions}\n");
+    Bundle { text, used, unused }
+}
+
+fn split_header(text: &str) -> (&str, &str) {
+    text.strip_prefix("---\n")
+        .and_then(|after| after.split_once("\n---"))
+        .unwrap_or(("", text))
+}
+
+fn header_value(header: &str, keys: &[&str]) -> Option<String> {
+    header
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(key, _)| keys.contains(&key.trim()))
+        .map(|(_, value)| unquote_yaml(value))
+        .find(|value| !value.is_empty())
 }
 
 fn one_line(value: &str, limit: usize) -> String {

@@ -367,7 +367,7 @@ pub(super) fn scan_blockers(rel_path: &str, text: &str, findings: &mut Vec<Value
     }
 }
 
-fn unquote_yaml(raw: &str) -> String {
+pub(super) fn unquote_yaml(raw: &str) -> String {
     let t = raw.trim();
     if t.len() >= 2
         && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
@@ -1171,49 +1171,57 @@ async fn handle_source_preview(
             &[],
         ));
     };
-    if local.docs.is_empty() {
+    let blocked = |findings: &[Value], skipped: &[String]| {
+        let listed: Vec<String> = findings
+            .iter()
+            .map(|finding| {
+                format!(
+                    "{}: {}",
+                    finding["code"].as_str().unwrap_or("blocker"),
+                    finding["locator"].as_str().unwrap_or("")
+                )
+            })
+            .collect();
+        let message = format!(
+            "보안 차단 항목이 감지되어 설치할 수 없습니다. ({})",
+            listed.join(", ")
+        );
+        refused("security_blockers_detected", &message, skipped)
+    };
+    let findings = bot_local_import::blockers(&local.docs);
+    if !findings.is_empty() {
+        return Ok(blocked(&findings, &local.skipped));
+    }
+    let bundle = bot_local_import::bundle(&local.docs);
+    let mut skipped = local.skipped;
+    skipped.extend(bundle.unused);
+    if bundle.used.is_empty() {
         return Ok(refused(
             "no_importable_metadata",
             "비밀 정보를 빼면 가져올 수 있는 봇 파일이 없습니다.",
-            &local.skipped,
+            &skipped,
         ));
     }
-    let blockers: Vec<String> = bot_local_import::blockers(&local.docs)
-        .iter()
-        .map(|finding| {
-            format!(
-                "{}: {}",
-                finding["code"].as_str().unwrap_or("blocker"),
-                finding["locator"].as_str().unwrap_or("")
-            )
-        })
-        .collect();
-    if !blockers.is_empty() {
-        let message = format!(
-            "보안 차단 항목이 감지되어 설치할 수 없습니다. ({})",
-            blockers.join(", ")
-        );
-        return Ok(refused(
-            "security_blockers_detected",
-            &message,
-            &local.skipped,
-        ));
-    }
-    let imported: Vec<&str> = local.docs.iter().map(|(path, _)| path.as_str()).collect();
     let files = vec![BundleFile {
         rel_path: format!("{source_id}-imported.md"),
-        bytes: bot_local_import::bundle(&local.docs).into_bytes(),
+        bytes: bundle.text.into_bytes(),
     }];
     let spec = ("bot_md", None, "로컬 봇", None, false);
     let (_, preview, wire_files, _) = persist_preview_resp(ctx, b1, files, spec).await?;
+    if preview["hasBlockers"] == true {
+        let findings = preview["findings"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        return Ok(blocked(findings, &skipped));
+    }
     let body = json!({
         "ok": true,
         "sourceId": source_id,
         "intentId": preview["intentId"],
         "bundleSha256": preview["bundleSha256"],
         "previewSha256": preview["previewSha256"],
-        "importedFiles": imported,
-        "skippedPaths": local.skipped,
+        "importedFiles": bundle.used,
+        "skippedPaths": skipped,
         "suggestedName": preview["pack"]["title"],
         "suggestedSummary": preview["pack"]["summary"],
         "suggestedInstructionsMd": preview["pack"]["instructionsMd"],
