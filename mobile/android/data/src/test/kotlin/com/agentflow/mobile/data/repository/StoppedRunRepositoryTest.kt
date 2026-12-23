@@ -6,6 +6,8 @@ import com.agentflow.mobile.core.model.ApprovalDecision
 import com.agentflow.mobile.core.model.ApprovalFeedState
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
+import com.agentflow.mobile.core.model.BoardFilter
+import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BriefingSummary
 import com.agentflow.mobile.core.model.DeskSnapshot
@@ -150,6 +152,7 @@ class StoppedRunRepositoryTest {
         assertEquals(listOf(false, true, true), items.map { it.stoppedRun })
         assertEquals(listOf(false, false, true), items.map { it.isStoppedRunWithoutRecord })
         assertEquals(ActionClass.WRITE_EXTERNAL, items.last().descriptor.actionClass)
+        assertEquals(3, BoardProjection.project(snapshot.boardCards, BoardFilter.ALL).titleCount)
         val row = snapshot.boardCards.single { it.approvalId == "needs_you:r1" }
         assertEquals("처음 보는 봇", row.title)
         assertNull(row.kindTag)
