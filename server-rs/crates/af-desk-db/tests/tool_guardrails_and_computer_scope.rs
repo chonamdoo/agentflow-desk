@@ -846,11 +846,13 @@ fn two_step_approval_rejects_pending_allows_approved_once_and_blocks_replay() {
     let approval_id = gate["approvalId"].as_str().expect("approvalId");
     let payload_sha = gate["payloadSha256"].as_str().expect("payloadSha256");
     let policy_epoch = gate["policyEpoch"].as_i64().expect("policyEpoch");
+    let action_class = gate["actionClass"].as_str().expect("actionClass");
 
     let pending_err = db
         .consume_approved_bot_approval_once(
             "bot-2step",
             approval_id,
+            action_class,
             payload_sha,
             policy_epoch,
             "bot-runtime",
@@ -881,6 +883,7 @@ fn two_step_approval_rejects_pending_allows_approved_once_and_blocks_replay() {
         .consume_approved_bot_approval_once(
             "bot-2step",
             approval_id,
+            action_class,
             &bad_sha,
             policy_epoch,
             "bot-runtime",
@@ -891,10 +894,26 @@ fn two_step_approval_rejects_pending_allows_approved_once_and_blocks_replay() {
         other => panic!("expected approval_payload_mismatch, got {other:?}"),
     }
 
+    let class_err = db
+        .consume_approved_bot_approval_once(
+            "bot-2step",
+            approval_id,
+            "financial",
+            payload_sha,
+            policy_epoch,
+            "bot-runtime",
+        )
+        .unwrap_err();
+    match class_err {
+        DbError::Conflict { code, .. } => assert_eq!(code, "approval_action_class_mismatch"),
+        other => panic!("expected approval_action_class_mismatch, got {other:?}"),
+    }
+
     let consumed = db
         .consume_approved_bot_approval_once(
             "bot-2step",
             approval_id,
+            action_class,
             payload_sha,
             policy_epoch,
             "bot-runtime",
@@ -908,6 +927,7 @@ fn two_step_approval_rejects_pending_allows_approved_once_and_blocks_replay() {
         .consume_approved_bot_approval_once(
             "bot-2step",
             approval_id,
+            action_class,
             payload_sha,
             policy_epoch,
             "bot-runtime",
@@ -1002,6 +1022,7 @@ fn consume_rejects_tampered_pending_action_binding_columns() {
         let approval_id = res["approvalId"].as_str().expect("approvalId");
         let payload_sha = res["payloadSha256"].as_str().expect("payloadSha256");
         let policy_epoch = res["policyEpoch"].as_i64().expect("policyEpoch");
+        let action_class = res["actionClass"].as_str().expect("actionClass");
         db.approve_bot_approval_only(bot_id, approval_id, "local-human")
             .expect("approve");
         db.with_conn(|conn| {
@@ -1013,6 +1034,7 @@ fn consume_rejects_tampered_pending_action_binding_columns() {
             .consume_approved_bot_approval_once(
                 bot_id,
                 approval_id,
+                action_class,
                 payload_sha,
                 policy_epoch,
                 "bot-runtime",

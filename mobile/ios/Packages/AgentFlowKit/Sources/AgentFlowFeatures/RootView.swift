@@ -155,6 +155,7 @@ public struct RootView: View {
         if let opened = router.openedSession { return opened }
         switch router.chat {
         case .unopened: return nil
+        case .overall: return nil
         case .newChat: return stores.orchestrator.state.selectedProjectId.map { LastChat(projectId: $0, sessionId: nil) }
         case .session(let projectId, let sessionId, _, _): return LastChat(projectId: projectId, sessionId: sessionId)
         }
@@ -184,8 +185,16 @@ public struct RootView: View {
         router.showChat(chatRoot(ChatStart(project: project, session: nil)))
     }
 
+    private func openOverallChat() {
+        guard !stores.orchestrator.state.isSending else { return }
+        stores.orchestrator.send(.dismissProjectRequestCard)
+        stores.orchestrator.send(.selectProjectTarget(id: nil, name: nil))
+        router.showChat(.overall)
+    }
+
     private func switchProject(_ project: ProjectSummary?) {
-        guard let project, let start = ChatStart.resolve([project], last: nil) else { return }
+        guard let project else { return openOverallChat() }
+        guard let start = ChatStart.resolve([project], last: nil) else { return }
         router.showChat(chatRoot(start))
     }
 
@@ -347,7 +356,7 @@ public struct RootView: View {
             #if os(iOS)
             .toolbar(.hidden, for: .navigationBar)
             #endif
-        case .newChat, .unopened:
+        case .newChat, .overall, .unopened:
             briefing
         }
     }
@@ -365,6 +374,8 @@ public struct RootView: View {
             unreadCount: stores.notifications.state.unreadCount,
             qaPendingCount: stores.qa.state.awaitingApprovalCount,
             estopActive: stores.halt.state.estop.active,
+            newChatAccounts: newChatAccounts,
+            onTarget: { router.chat = $0 == nil ? .overall : .newChat },
             onOpenCard: open,
             onOpenConfirmations: { router.selectedTab = .confirmations },
             onOpenProjects: openProjects,
@@ -387,6 +398,11 @@ public struct RootView: View {
             onOpenAppUpdates: { router.push(.appUpdates) },
             onPair: { router.isPairingPresented = true }
         )
+    }
+
+    private var newChatAccounts: [AccountFailoverProvider: String] {
+        let settings = stores.accountFailover.state.settingsSlice
+        return stores.connection.state.canEditWorkspace && settings.allowConversationAccountSwitch ? settings.selectedNewChatAccounts : [:]
     }
 
     private func openBots() {
@@ -514,7 +530,9 @@ public struct RootView: View {
                 connection: stores.connection,
                 selected: currentChat?.projectId,
                 title: "프로젝트 바꾸기",
-                allowsAll: false,
+                allTitle: HomeStartCopy.overallChat,
+                allDetail: HomeStartCopy.overallChatDetail,
+                allSelected: router.chat == .overall,
                 choose: switchProject
             )
         }
@@ -810,9 +828,7 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
-                selectedNewChatAccounts: stores.connection.state.canEditWorkspace && stores.accountFailover.state.settingsSlice.allowConversationAccountSwitch
-                    ? stores.accountFailover.state.settingsSlice.selectedNewChatAccounts
-                    : [:],
+                selectedNewChatAccounts: newChatAccounts,
                 onManageMemories: { router.push(.settings) },
                 onCreatedSession: { created in
                     stores.projects.send(.load)

@@ -19,6 +19,12 @@ final class PhoneActionsRealServerTests: XCTestCase {
         }
     }
 
+    private static func storeWithoutComputers(api: AgentFlowAPIClient) async throws -> RemoteProfileStore {
+        let store = RemoteProfileStore(tokenStore: RealServerTokenStore(), apiClient: api)
+        for leftover in await store.loadProfiles() { try await store.deleteProfile(id: leftover.id) }
+        return store
+    }
+
     private struct Desk: Sendable {
         let baseURL: URL
         let token: String
@@ -83,7 +89,12 @@ final class PhoneActionsRealServerTests: XCTestCase {
             deviceName: "iOS \(scope.rawValue)"
         )
         let api = phone?.api ?? AgentFlowAPIClient(connectionIdStore: RealtimeConnectionIdStore())
-        let profiles = phone?.profiles ?? RemoteProfileStore(tokenStore: RealServerTokenStore(), apiClient: api)
+        let profiles: RemoteProfileStore
+        if let phone {
+            profiles = phone.profiles
+        } else {
+            profiles = try await Self.storeWithoutComputers(api: api)
+        }
         let profile = RemoteHostProfile(
             id: "\(scope.rawValue)-\(server.baseURL.absoluteString)",
             label: scope.rawValue,
@@ -328,7 +339,7 @@ final class PhoneActionsRealServerTests: XCTestCase {
         }
     }
 
-    func testStoppingARoomEndsItsTurnAndLeavesOtherBotsWorking() async throws {
+    func testStoppingOneBotInARoomEndsOnlyItsTurn() async throws {
         try await withServer { server in
             _ = try await owner(server, "POST", "/api/setup/complete", [:])
             try await createBots(["writer", "editor"], on: server)
@@ -348,13 +359,15 @@ final class PhoneActionsRealServerTests: XCTestCase {
             let running = try await repository.fetchRoomDetail(roomId: "r-stop")
             XCTAssertEqual(running.turnOwner, "writer")
 
-            let viewerStop = try await status(server, "POST", "/api/bots/rooms/r-stop/stop", token: viewer.token, [:])
+            let viewerStop = try await status(server, "POST", "/api/bots/rooms/r-stop/halt", token: viewer.token, ["botId": "writer"])
             XCTAssertEqual(viewerStop, 403)
+            let otherBot = try await refusalCode { _ = try await repository.stopRoom(roomId: "r-stop", botId: "editor") }
+            XCTAssertEqual(otherBot, "bot_not_turn_owner")
             let untouched = try await repository.fetchRoomDetail(roomId: "r-stop")
             XCTAssertEqual(untouched.turnOwner, "writer")
             XCTAssertEqual(untouched.state, running.state)
 
-            let stopped = try await repository.stopRoom(roomId: "r-stop")
+            let stopped = try await repository.stopRoom(roomId: "r-stop", botId: "writer")
             XCTAssertNotEqual(stopped.state, running.state)
             try Data().write(to: server.releaseFile)
             _ = try await repository.sendBotChatMessage(botId: "editor", prompt: "이어서 답해줘", materialRef: nil)
@@ -364,6 +377,8 @@ final class PhoneActionsRealServerTests: XCTestCase {
             let reread = try await repository.fetchRoomDetail(roomId: "r-stop")
             XCTAssertEqual(reread.state, stopped.state)
             XCTAssertFalse(reread.messages.contains { $0.content.contains("HOLD_COMPLETED") })
+            let again = try await refusalCode { _ = try await repository.stopRoom(roomId: "r-stop", botId: "writer") }
+            XCTAssertEqual(again, "bot_not_turn_owner")
         }
     }
 
@@ -585,9 +600,9 @@ final class PhoneActionsRealServerTests: XCTestCase {
             coldRouter.homePath = [.botThread(botId: "linked", botName: "봇 대화", runId: nil)]
             try await wait("봇 목록보다 먼저 연 봇 화면의 이름") {
                 coldStores.bots.state.bots.contains { $0.id == "linked" }
-                    && self.labels(in: coldWindow).contains("\(botName)에게 말하기")
+                    && self.labels(in: coldWindow).contains("\(botName)에게 메시지 입력…")
             }
-            XCTAssertFalse(labels(in: coldWindow).contains("봇 대화에게 말하기"))
+            XCTAssertFalse(labels(in: coldWindow).contains("봇 대화에게 메시지 입력…"))
         }
     }
 

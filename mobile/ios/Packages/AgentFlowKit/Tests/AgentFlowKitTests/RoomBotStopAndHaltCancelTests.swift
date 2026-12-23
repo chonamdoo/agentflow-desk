@@ -11,8 +11,8 @@ private struct SilentRoomRealtimeClient: RoomRealtimeClient {
 }
 
 @MainActor
-final class RoomStopAndHaltCancelTests: XCTestCase {
-    private let stop = "POST /api/bots/rooms/r1/stop"
+final class RoomBotStopAndHaltCancelTests: XCTestCase {
+    private let halt = "POST /api/bots/rooms/r1/halt"
     private let room = RoomSummary(id: "r1", name: "회의", mode: "normal", state: "ACTIVE", memberCount: 2, maxHops: 8, turnOwner: "b1", members: ["b1", "b2"])
 
     private func makeStore(_ desk: ScreenActionDesk) -> RoomDetailStore {
@@ -20,10 +20,10 @@ final class RoomStopAndHaltCancelTests: XCTestCase {
             initialState: RoomDetailState(roomId: "r1", room: room),
             reducer: RoomDetailReducer()
         ) { effect, dispatch in
-            guard case .postStop(let roomId) = effect else { return }
+            guard case .postStopBot(let roomId, let botId) = effect else { return }
             Task {
                 do {
-                    dispatch(.roomStopped(try await desk.repository.stopRoom(roomId: roomId), roomId: roomId))
+                    dispatch(.roomStopped(try await desk.repository.stopRoom(roomId: roomId, botId: botId), roomId: roomId))
                 } catch {
                     dispatch(.stopFailed(error.localizedDescription, roomId: roomId))
                 }
@@ -50,47 +50,44 @@ final class RoomStopAndHaltCancelTests: XCTestCase {
         )
     }
 
-    func testRoomStopsOnlyFromTheEmptyComposer() async throws {
+    func testWorkingCardStopsOnlyThatBot() async throws {
         let desk = try await ScreenActionDesk()
-        desk.server.reply(stop, #"{"room":{"roomId":"r1","name":"회의","mode":"normal","state":"IDLE","members":["b1","b2"]}}"#)
+        desk.server.reply(halt, #"{"room":{"roomId":"r1","name":"회의","mode":"normal","state":"IDLE","members":["b1","b2"]}}"#)
         let store = makeStore(desk)
         XCTAssertEqual(store.state.liveProgress?.botId, "b1")
         let screen = screen(store)
         defer { screen.close() }
 
-        XCTAssertNil(screen.element("working-card-stop"))
-        XCTAssertNil(screen.element("room-composer-send"))
-        store.send(.updateComposer("이어서 할 말"))
-        await waitForScreen("보내기 단추") { screen.element("room-composer-send") != nil }
-        XCTAssertNil(screen.element("composer-stop-button"))
-        store.send(.updateComposer(""))
-        await waitForScreen("멈추기 단추") { screen.element("composer-stop-button") != nil }
-        XCTAssertTrue(screen.press("composer-stop-button"))
-        await waitForScreen("그룹 정지") { store.state.liveProgress == nil && !store.state.isStopping }
-        XCTAssertEqual(desk.server.requests(stop).count, 1)
-        XCTAssertTrue(desk.server.requests("POST /api/bots/rooms/r1/halt").isEmpty)
+        XCTAssertTrue(screen.press("working-card-stop"))
+        await waitForScreen("봇 정지") { store.state.liveProgress == nil && !store.state.isStopping }
+        let sent = desk.server.requests(halt)
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(
+            try JSONSerialization.jsonObject(with: Data(XCTUnwrap(sent.first).body.utf8)) as? NSDictionary,
+            ["botId": "b1"]
+        )
+        XCTAssertTrue(desk.server.requests("POST /api/bots/rooms/r1/stop").isEmpty)
     }
 
     func testReadonlyAndHaltedPhonesHaveNoStopAndServerRefusalAllowsRetry() async throws {
         let desk = try await ScreenActionDesk()
-        desk.server.reply(stop, status: 409, #"{"error":{"code":"room_not_active","message":"멈출 대화가 없습니다"}}"#)
+        desk.server.reply(halt, status: 409, #"{"error":{"code":"bot_not_turn_owner","message":"지금 말하는 봇이 아닙니다"}}"#)
         let store = makeStore(desk)
         for (scope, estop) in [(MobileScope.readonly, false), (.standard, true)] {
             let blocked = screen(store, scope: scope, estopActive: estop)
-            XCTAssertNil(blocked.element("composer-stop-button"))
-            XCTAssertFalse(blocked.press("room-composer-send"))
+            XCTAssertFalse(blocked.press("working-card-stop"))
             blocked.close()
         }
-        XCTAssertTrue(desk.server.requests(stop).isEmpty)
+        XCTAssertTrue(desk.server.requests(halt).isEmpty)
 
         let screen = screen(store)
         defer { screen.close() }
-        XCTAssertTrue(screen.press("composer-stop-button"))
+        XCTAssertTrue(screen.press("working-card-stop"))
         await waitForScreen("정지 거절") { store.state.errorMessage != nil }
         XCTAssertFalse(store.state.isStopping)
         XCTAssertNotNil(store.state.liveProgress)
-        XCTAssertTrue(screen.press("composer-stop-button"))
-        await waitForScreen("다시 요청") { desk.server.requests(stop).count == 2 }
+        XCTAssertTrue(screen.press("working-card-stop"))
+        await waitForScreen("다시 요청") { desk.server.requests(halt).count == 2 }
     }
 
     func testFirstReleaseStepCanBeCancelledBeforeBiometrics() {

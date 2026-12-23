@@ -809,6 +809,16 @@ public struct SendRoomMessageRequestDTO: Codable, Sendable {
     }
 }
 
+public struct StopRoomRequestDTO: Encodable, Sendable {
+    public let reason: String?
+    public let botId: String?
+
+    public init(reason: String? = nil, botId: String? = nil) {
+        self.reason = reason
+        self.botId = botId
+    }
+}
+
 public struct CommitRoomCardRequestDTO: Encodable, Sendable {
     public let actionKind: String
     public let optionId: String?

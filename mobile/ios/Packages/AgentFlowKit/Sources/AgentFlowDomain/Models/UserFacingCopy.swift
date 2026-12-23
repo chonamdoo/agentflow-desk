@@ -147,7 +147,7 @@ public enum UserFacingCopy {
 
     public static func refusalMessageKo(code: String, fallback: String) -> String {
         switch code {
-        case "desktop_owner_required":
+        case "desktop_owner_required", "owner_approval_required":
             return "이 요청은 데스크톱에서 직접 확인해야 합니다."
         case "biometric_verification_required":
             return "모바일에서 승인하려면 Face ID 확인이 필요합니다."

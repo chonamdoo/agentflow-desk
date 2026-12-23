@@ -1093,7 +1093,7 @@ final class MobileParityV024Tests: XCTestCase {
         )
         let projectComposer = UnifiedChatComposer(
             text: Binding(get: { text }, set: { text = $0 }),
-            placeholder: "메시지 또는 작업을 입력하세요…",
+            placeholder: "프로젝트 대화에 메시지 보내기",
             isSending: false,
             canSend: true,
             isFocused: $focused,
@@ -1109,7 +1109,7 @@ final class MobileParityV024Tests: XCTestCase {
         )
         let botComposer = UnifiedChatComposer(
             text: Binding(get: { text }, set: { text = $0 }),
-            placeholder: "리서처에게 메시지 입력…",
+            placeholder: "리서처에게 말하기",
             isSending: true,
             canSend: false,
             isFocused: $focused,
