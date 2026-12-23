@@ -74,6 +74,7 @@ fn setup_minimal_audit_repo(root: &Path, test_attr: &str, assert_body: &str, inc
     }
     for rel in [
         "app/packages/contracts/src/checks.ts",
+        "app/packages/contracts/src/feature-discovery.ts",
         "app/packages/contracts/src/input.ts",
         "app/packages/contracts/src/settings.ts",
     ] {
