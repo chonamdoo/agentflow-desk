@@ -919,6 +919,7 @@ async fn a_checks_run_holds_until_the_board_says_it_ended() {
     let server = start(&root).await;
     let ids = [
         "s-pm-live",
+        "s-pm-paused",
         "s-pm-done",
         "s-pm-aborted",
         "s-pm-failed",
@@ -966,8 +967,14 @@ async fn a_checks_run_holds_until_the_board_says_it_ended() {
             ),
         );
     }
+    change(
+        &root,
+        "UPDATE pm_swarm_slices SET stopped_at = '2026-12-01T00:00:00Z', stop_reason = 'user'
+             WHERE slice_id = 'task-s-pm-paused';",
+    );
     let board = [
         ("task-s-pm-live", "WORKING", "live"),
+        ("task-s-pm-paused", "WORKING", "live"),
         ("task-s-pm-done", "DONE", "done"),
         ("task-s-pm-aborted", "ABORTED", "aborted"),
         ("task-s-pm-failed", "FAILED", "live"),
@@ -979,7 +986,15 @@ async fn a_checks_run_holds_until_the_board_says_it_ended() {
         refusal(port, &root, "s-pm-live").await,
         "session_has_running_work"
     );
-    for id in &ids[1..] {
+    let (status, body) = delete(port, "s-pm-paused").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "session_has_open_work", "{body}");
+    assert_eq!(
+        body["error"]["message"],
+        "끝나지 않은 작업이 있어 지울 수 없어요. 결과를 승인해 끝내면 지울 수 있어요. 지금은 보관할 수 있어요.",
+        "{body}"
+    );
+    for id in &ids[2..] {
         let (status, body) = delete(port, id).await;
         assert_eq!(status, StatusCode::OK, "{id}: {body}");
     }

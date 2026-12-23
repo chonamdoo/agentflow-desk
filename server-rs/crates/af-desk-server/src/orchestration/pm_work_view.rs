@@ -169,7 +169,10 @@ impl WorkSnapshot {
             own_task.is_none_or(|own| own == task.slice.slice_id) && self.is_unfinished(task)
         });
         let first = holding.next()?;
-        if first.runs_in_session() || holding.any(PmWorkTask::runs_in_session) {
+        let answers = |task: &PmWorkTask| {
+            task.runs_in_session() || self.standing(task).status == WorkStatus::Paused
+        };
+        if answers(first) || holding.any(answers) {
             Some(DeleteHold::Answer)
         } else {
             Some(DeleteHold::Run)

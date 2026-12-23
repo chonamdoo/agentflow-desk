@@ -315,6 +315,11 @@ fn only_work_that_can_still_continue_holds_a_delete() {
     ] {
         assert_eq!(checked(status), None, "{status:?}");
     }
+    let mut paused_check = snapshot(vec![paused(task("checks", WorkCompletion::Checks))]);
+    paused_check
+        .runs
+        .insert("slice-checks".to_string(), run(RunStatus::Running));
+    assert_eq!(paused_check.delete_hold(None), answer);
 
     let both = snapshot(vec![
         task("checks", WorkCompletion::Checks),
