@@ -29,6 +29,9 @@ const BLOCKING_HOOKS: [&str; 5] = [
 const ADDS: &str = r#"[ ! -f "$ROOT/rows" ] || printf ',' >> "$ROOT/rows"
     printf '{"id":"%s","path":"%s","board":{"cards":[],"runs":[]}}' "$name" "$3" >> "$ROOT/rows"
     printf '{"project":{"id":"%s","path":"%s"}}\n' "$name" "$3""#;
+const MACOS_GIT_STUB: &str = "echo 'xcrun: error: invalid active developer path (/Library/Developer/CommandLineTools)' >&2; exit 1";
+const MACOS_GIT_STUB_ASKING_TO_INSTALL: &str =
+    "echo 'xcode-select: note: No developer tools were found, requesting install.' >&2; exit 1";
 const REFUSES: &str = "echo 'af: refused' >&2; exit 2";
 const REFUSES_AFTER_RECORDING: &str = r#"mkdir "$3/.git/agent-flow"
     echo '{}' > "$3/.git/agent-flow/project-pending.json"
@@ -413,12 +416,18 @@ async fn a_failure_removes_only_the_folder_this_request_made() {
     };
 
     install_af(&server.root, ADDS);
-    let failed = create(server.port, body.clone()).await;
-    assert_eq!(
-        refusal(&failed),
-        (StatusCode::SERVICE_UNAVAILABLE, "git_not_found")
-    );
-    assert_only_the_neighbor_is_left();
+    for git in ["", MACOS_GIT_STUB, MACOS_GIT_STUB_ASKING_TO_INSTALL] {
+        if !git.is_empty() {
+            install_git(&server.root, git);
+        }
+        let failed = create(server.port, body.clone()).await;
+        assert_eq!(
+            refusal(&failed),
+            (StatusCode::SERVICE_UNAVAILABLE, "git_not_found"),
+            "{git}"
+        );
+        assert_only_the_neighbor_is_left();
+    }
 
     install_git(
         &server.root,

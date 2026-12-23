@@ -18,6 +18,7 @@ use crate::routes_wave0::json_error_opts;
 const PROJECT_ADD: &str = "/af/project-add";
 const MAX_NAME_BYTES: usize = 255;
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+const MACOS_WITHOUT_DEVELOPER_TOOLS: [&str; 2] = ["xcrun: error:", "xcode-select:"];
 const REGISTRATION_FILES: [&str; 2] = ["project.json", "project-pending.json"];
 const INIT: [&str; 5] = [
     "-c",
@@ -148,6 +149,15 @@ fn unavailable(path: &Path, err: &std::io::Error) -> Failure {
     )
 }
 
+fn git_not_found() -> Failure {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "git_not_found",
+        "이 컴퓨터에 Git이 없어 프로젝트를 만들 수 없어요. Git을 설치한 뒤 다시 시도해 주세요."
+            .to_string(),
+    )
+}
+
 async fn run_git(folder: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<(), Failure> {
     let mut cmd = crate::git_env::git_tokio_command();
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
@@ -165,17 +175,16 @@ async fn run_git(folder: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<(
     let reason = match tokio::time::timeout(GIT_TIMEOUT, output).await {
         Ok(Ok(out)) if out.status.success() => return Ok(()),
         Ok(Ok(out)) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        Ok(Err(err)) if err.kind() == ErrorKind::NotFound => {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "git_not_found",
-                "이 컴퓨터에 Git이 없어 프로젝트를 만들 수 없어요. Git을 설치한 뒤 다시 시도해 주세요."
-                    .to_string(),
-            ));
-        }
+        Ok(Err(err)) if err.kind() == ErrorKind::NotFound => return Err(git_not_found()),
         Ok(Err(err)) => err.to_string(),
         Err(_) => format!("{}초 안에 끝나지 않았어요", GIT_TIMEOUT.as_secs()),
     };
+    if MACOS_WITHOUT_DEVELOPER_TOOLS
+        .iter()
+        .any(|sign| reason.starts_with(sign))
+    {
+        return Err(git_not_found());
+    }
     Err((
         StatusCode::BAD_GATEWAY,
         "git_init_failed",
