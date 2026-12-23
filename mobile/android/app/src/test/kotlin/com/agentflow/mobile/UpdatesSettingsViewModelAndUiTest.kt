@@ -348,6 +348,53 @@ class UpdatesSettingsViewModelAndUiTest {
         }
     }
 
+    @Test
+    fun theAlertSettingSaysNothingArrivesWhileTheAppIsClosed() {
+        val workspaceVm = WorkspaceViewModel(FakeWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+        composeRule.setContent {
+            AgentFlowTheme {
+                SettingsScreen(
+                    host = null,
+                    serverVersion = null,
+                    reachable = true,
+                    prefs = DevicePrefsState(),
+                    onNotifications = {},
+                    onReadAloud = {},
+                    onQuietHours = {},
+                    onQuietRange = { _, _ -> },
+                    onDisplayMode = {},
+                    onFollowUps = {},
+                    onProjects = {},
+                    onSchedules = {},
+                    onBots = {},
+                    writable = true,
+                    workspace = workspaceVm,
+                    onOpenScope = {},
+                    onOpenUsage = {},
+                    onOpenIncidents = {},
+                    onOpenReference = {},
+                    onOpenPairing = {},
+                    onSignOut = {},
+                    devices = Loadable.Idle,
+                    nowMs = 1_700_000_000_000L,
+                    onLoadDevices = {},
+                    onRevokeCurrentDevice = {},
+                    onRegisterBiometric = {},
+                    onBack = {},
+                    updatesState = UpdatesUiState(),
+                    onRefreshUpdates = {},
+                    onRequestProviderCliUpdate = {},
+                )
+            }
+        }
+
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("알림 · 음성"))
+        composeRule.onNodeWithText("알림 · 음성").performClick()
+        val pushOff = "승인이 필요할 때만 알립니다. 앱이 화면에 떠 있지 않으면 알림이 오지 않습니다"
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(pushOff))
+        composeRule.onNodeWithText(pushOff).assertIsDisplayed()
+    }
+
     private class FakeWorkspace : Workspace {
         var edits = 0
         var note: suspend (ProjectQuery.Note) -> Result<ProjectRecord> = { Result.success(ProjectRecord.Note("")) }

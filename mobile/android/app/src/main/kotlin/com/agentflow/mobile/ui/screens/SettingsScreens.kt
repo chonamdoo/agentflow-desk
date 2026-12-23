@@ -79,6 +79,7 @@ import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.navigation.SettingsStart
 import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.prefs.DisplayMode
+import com.agentflow.mobile.push.approvalAlertWording
 import com.agentflow.mobile.ui.BiometricAuthGate
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.LocalMobileMenu
@@ -273,7 +274,7 @@ fun SettingsScreen(
                 Column(modifier = Modifier.padding(horizontal = AgentFlowLegacySpacing.dp15)) {
                     SettingsRow(
                         title = "알림",
-                        subtitle = "승인이 필요할 때만 보냅니다",
+                        subtitle = approvalAlertWording(),
                         trailing = {
                             DsSwitch(prefs.notificationsEnabled, { on ->
                                 if (on && Build.VERSION.SDK_INT >= 33) permission.launch(Manifest.permission.POST_NOTIFICATIONS) else onNotifications(on)
