@@ -129,7 +129,8 @@ internal fun ComposerTools(
     val scope = source?.let { ComposerUsageScope(it.hostId, it.baseUrl, it.pairedAt, sessionId) }
     var open by remember(menu?.host, scope) { mutableStateOf(false) }
     val reading = if (source != null) rememberComposerReading(source, sessionId, busy) else null
-    if (attach == null && voice == null && additionalActions == null && reading == null && menu == null) return
+    val compact = LocalComposerCompact.current
+    if (attach == null && voice == null && additionalActions == null && reading == null && menu == null && compact == null) return
     PlusActionButton { open = true }
     if (!open) return
     val dismiss = { open = false }
@@ -153,6 +154,8 @@ internal fun ComposerTools(
             HorizontalDivider(color = AgentFlowTokens.colors.line)
             if (source != null && reading != null) {
                 ComposerContextButton(source, sessionId, busy, state = reading)
+            } else {
+                compact?.invoke()
             }
             if (menu != null) {
                 MobileActionRow("실행 권한", DsIcons.Shield) { dismiss(); menu.onScope() }

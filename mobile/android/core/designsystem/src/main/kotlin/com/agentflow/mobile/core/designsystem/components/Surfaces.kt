@@ -27,12 +27,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Badge
@@ -47,9 +49,8 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.SnackbarVisuals
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
@@ -59,6 +60,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
@@ -585,20 +587,33 @@ fun DsSwitch(
     enabled: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
-    Switch(
-        checked = checked,
-        onCheckedChange = onCheckedChange,
-        modifier = modifier,
-        enabled = enabled,
-        colors = SwitchDefaults.colors(
-            checkedThumbColor = tokens.actionInk,
-            checkedTrackColor = tokens.action,
-            checkedBorderColor = tokens.action,
-            uncheckedThumbColor = tokens.fg,
-            uncheckedTrackColor = tokens.s3,
-            uncheckedBorderColor = tokens.line2,
-        ),
+    val thumbStart by animateDpAsState(
+        if (checked) DsSwitchMetrics.trackWidth - DsSwitchMetrics.thumb - DsSwitchMetrics.inset else DsSwitchMetrics.inset,
+        label = "switch thumb",
     )
+    val toggle = if (onCheckedChange == null) {
+        Modifier
+    } else {
+        Modifier.minimumInteractiveComponentSize().toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
+    }
+    Box(modifier.then(toggle), contentAlignment = Alignment.Center) {
+        Box(
+            Modifier
+                .alpha(if (enabled) 1f else AgentFlowOpacity.DISABLED)
+                .size(DsSwitchMetrics.trackWidth, DsSwitchMetrics.trackHeight)
+                .background(if (checked) tokens.action else tokens.line2, CircleShape),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Box(Modifier.offset(x = thumbStart).size(DsSwitchMetrics.thumb).background(tokens.s1, CircleShape))
+        }
+    }
+}
+
+private object DsSwitchMetrics {
+    val trackWidth = AgentFlowLegacySpacing.dp44
+    val trackHeight = 26.dp
+    val thumb = 20.dp
+    val inset = AgentFlowLegacySpacing.dp3
 }
 
 @Composable

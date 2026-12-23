@@ -12,7 +12,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
@@ -48,6 +50,8 @@ internal data class ComposerUsageSource(
 )
 
 internal val LocalComposerUsage = compositionLocalOf<ComposerUsageSource?> { null }
+
+internal val LocalComposerCompact = compositionLocalOf<(@Composable () -> Unit)?> { null }
 
 @Composable
 internal fun rememberComposerReading(source: ComposerUsageSource, id: String, busy: Boolean): ComposerUsageState {
@@ -124,6 +128,7 @@ internal fun ComposerContextButton(
                     .widthIn(max = AgentFlowComponentSize.composerPanel)
                     .fillMaxWidth()
                     .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(AgentFlowSpacing.s4u),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
@@ -135,6 +140,7 @@ internal fun ComposerContextButton(
                 Text("전체 토큰  " + (current.capacity?.let(format::format) ?: "—"), color = colors.fg2)
                 Text("모델  " + (current.model ?: "미확인"), color = colors.fg2)
                 Text("조기 압축 주체  " + compactionOwnerLabel(current.compactionOwner), color = colors.fg2)
+                LocalComposerCompact.current?.invoke()
             }
         }
     }

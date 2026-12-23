@@ -10,6 +10,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
@@ -450,6 +451,57 @@ class UpdatesSettingsViewModelAndUiTest {
         val pushOff = "승인이 필요할 때만 알립니다. 앱이 꺼져 있으면 알림이 오지 않습니다"
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(pushOff))
         composeRule.onNodeWithText(pushOff).assertIsDisplayed()
+    }
+
+    @Test
+    fun theCompactionRowsStayInGeneralSettingsWhenTheComputerCannotBeReached() {
+        val host = hostProfile("mobile:standard")
+        val workspaceVm = WorkspaceViewModel(FakeWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+
+        composeRule.setContent {
+            AgentFlowTheme {
+                SettingsScreen(
+                    host = host,
+                    serverVersion = null,
+                    reachable = false,
+                    prefs = DevicePrefsState(),
+                    onNotifications = {},
+                    onReadAloud = {},
+                    onReadAloudScope = {},
+                    onQuietHours = {},
+                    onQuietRange = { _, _ -> },
+                    onDisplayMode = {},
+                    onFollowUps = {},
+                    onProjects = {},
+                    onSchedules = {},
+                    onBots = {},
+                    writable = true,
+                    workspace = workspaceVm,
+                    onOpenScope = {},
+                    onOpenUsage = {},
+                    onOpenIncidents = {},
+                    onOpenReference = {},
+                    onOpenPairing = {},
+                    onSignOut = {},
+                    devices = Loadable.Idle,
+                    nowMs = 1_700_000_000_000L,
+                    onLoadDevices = {},
+                    onRevokeCurrentDevice = {},
+                    onRegisterBiometric = {},
+                    onBack = {},
+                    updatesState = UpdatesUiState(),
+                    onRefreshUpdates = {},
+                    onRequestProviderCliUpdate = {},
+                )
+            }
+        }
+
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("일반"))
+        composeRule.onNodeWithText("일반").performClick()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("연결 확인 필요"))
+        composeRule.onNodeWithTag("compaction-settings").assertExists()
+        composeRule.onNodeWithText("연결 확인 필요").assertIsDisplayed()
+        composeRule.onNodeWithTag("compaction-auto").assertHasNoClickAction()
     }
 
     @Test

@@ -52,22 +52,22 @@ fun SessionCompactAction(
     var confirming by remember { mutableStateOf(false) }
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
         SecondaryActionButton(
-            label = if (isCompacting) "세션 압축 중" else "세션 압축",
+            label = if (isCompacting) "압축 중" else "지금 압축",
             onClick = { confirming = true },
             enabled = enabled && !isCompacting,
             modifier = Modifier.testTag("project-session-compact-button"),
         )
         noticeMessage?.let { msg ->
-            NoticeBox("세션 압축 완료", msg, emphasized = false)
+            NoticeBox("압축했어요", msg, emphasized = false)
         }
         errorMessage?.let { err ->
-            NoticeBox("세션 압축 실패", err, tone = NoticeTone.DANGER)
+            NoticeBox("압축하지 못했어요", err, tone = NoticeTone.DANGER)
         }
     }
     if (confirming) {
         AlertDialog(
             onDismissRequest = { confirming = false },
-            title = { Text("이 세션을 압축할까요?") },
+            title = { Text("이 대화를 압축할까요?") },
             text = {
                 Text("실행 중이거나 대기 중인 턴을 중단하고 재개 토큰을 제거합니다. 진행 중인 작업이 있을 수 있습니다.")
             },
