@@ -5371,6 +5371,16 @@ pub async fn handle(
             let patch_actor = ctx.actor.to_string();
             let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
+                let mut body = body;
+                if let Some(Value::String(id)) = body.get_mut("projectId")
+                    && !id.trim().is_empty()
+                    && db.get_project(id.trim()).is_err()
+                {
+                    let mut stored = id.trim().to_string();
+                    crate::features::read_api::registry::Registry::aliases(db)?
+                        .storage_id(&mut stored);
+                    *id = stored;
+                }
                 let updated = db.update_bot_with_actor(&bot_id, &body, &patch_actor, is_owner)?;
                 crate::bot_write_scope::with_effective_write_scope(db, updated)
             })

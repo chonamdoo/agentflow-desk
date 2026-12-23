@@ -396,9 +396,14 @@ fn names_folder(key: &str) -> bool {
     matches!(key.as_str(), "cwd" | "worktree" | "directory") || key.ends_with("path")
 }
 
-fn handler_checks_body_project(path: &str) -> bool {
-    path.strip_prefix("/api/prs/")
-        .is_some_and(|rest| rest.ends_with("/merge"))
+fn field_checked_by_handler(path: &str, body: &Value) -> Option<&'static str> {
+    let merge = path
+        .strip_prefix("/api/prs/")
+        .is_some_and(|rest| rest.ends_with("/merge"));
+    if merge && body["projectId"].is_string() {
+        return Some("projectId");
+    }
+    (path == "/api/projects/order" && body["projectIds"].is_array()).then_some("projectIds")
 }
 
 fn handler_checks_named_owners(path: &str) -> bool {
@@ -428,11 +433,10 @@ pub(crate) fn foreign_write_refusal(
         starts_held,
     };
     let mut body = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
-    if handler_checks_body_project(path)
+    if let Some(field) = field_checked_by_handler(path, &body)
         && let Some(fields) = body.as_object_mut()
-        && fields.get("projectId").is_some_and(Value::is_string)
     {
-        fields.remove("projectId");
+        fields.remove(field);
     }
     let mut check = WriteCheck::Allowed;
     if let Some(named) = NamedItem::from_path(path) {
