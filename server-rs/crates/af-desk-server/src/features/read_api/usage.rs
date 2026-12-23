@@ -1,6 +1,10 @@
+use std::path::Path;
+
+use af_desk_db::budget_periods::BudgetPeriods;
+use af_desk_db::settings::read_usage_settings_json;
 use af_desk_db::{AfRunUsageRow, AfTaskUsageRow, DbError, TokenCountsSummary, UsageBucket};
 use bytes::Bytes;
-use chrono::{Duration, FixedOffset, Utc};
+use chrono::{DateTime, Duration, FixedOffset, Utc};
 use http::StatusCode;
 use http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http_body_util::Full;
@@ -340,9 +344,18 @@ pub async fn handle(
             Ok(v) => v,
             Err(err) => return Some(db_error_response(err, ctx)),
         };
+        let asked = q
+            .get("tzOffsetMinutes")
+            .is_some_and(|raw| !raw.trim().is_empty());
         let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            db.usage_budgets_with_tz(Some(&data_dir), tz_offset)
+            let aliases = super::registry::Registry::aliases(db)?;
+            let storage_ids = aliases.storage_ids();
+            if asked {
+                return db.usage_budgets_with_tz(Some(&data_dir), tz_offset, storage_ids);
+            }
+            let periods = budget_periods_in(&data_dir, Utc::now())?;
+            db.usage_budgets_in(Some(&data_dir), &periods, storage_ids)
         })
         .await;
         return Some(match res {
@@ -575,6 +588,14 @@ fn af_task_bucket_json(row: &AfTaskUsageRow) -> Value {
             "cacheHitRate": row.cache_hit_rate,
         },
     })
+}
+
+pub(crate) fn budget_periods_in(
+    data_dir: &Path,
+    now: DateTime<Utc>,
+) -> Result<BudgetPeriods, DbError> {
+    let settings = read_usage_settings_json(data_dir);
+    crate::schedule::budget_periods(settings.get("timezone").and_then(Value::as_str), now)
 }
 
 pub(crate) fn parse_tz_offset_query(

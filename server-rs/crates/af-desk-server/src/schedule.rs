@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use af_desk_db::DeskDb;
 use af_desk_db::UsageInitiatorKind;
+use af_desk_db::budget_periods::BudgetPeriods;
 use af_desk_db::migrate::DbError;
 use af_desk_db::worktree_claims::WorktreeRetireState;
 use af_desk_db::write::now_millis;
@@ -317,6 +318,17 @@ fn last_day_of_month(year: i32, month: u32) -> Option<u32> {
     NaiveDate::from_ymd_opt(ny, nm, 1)?
         .pred_opt()
         .map(|d| d.day())
+}
+
+pub(crate) fn budget_periods(
+    tz_name: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<BudgetPeriods, DbError> {
+    match CronTimezone::resolve(tz_name) {
+        CronTimezone::Iana(tz) => BudgetPeriods::at(&tz, now),
+        CronTimezone::Local => BudgetPeriods::at(&chrono::Local, now),
+        CronTimezone::Fixed(offset) => BudgetPeriods::at(&offset, now),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -6470,5 +6482,48 @@ mod tests {
             )
         );
         assert_eq!(hourly_count, 5);
+    }
+
+    #[test]
+    fn budget_days_follow_the_zone_across_midnight_and_clock_changes() {
+        let utc = |raw: &str| {
+            DateTime::parse_from_rfc3339(raw)
+                .expect("time")
+                .with_timezone(&chrono::Utc)
+        };
+        let seoul = |raw: &str| super::budget_periods(Some("Asia/Seoul"), utc(raw)).expect("seoul");
+        let eight = seoul("2026-11-10T08:00:00+09:00");
+        assert_eq!(eight.day.to_string(), "2026-11-10");
+        assert_eq!(eight.day_start, utc("2026-11-10T00:00:00+09:00"));
+        assert_eq!(eight.month_start, utc("2026-11-01T00:00:00+09:00"));
+        assert_eq!(seoul("2026-11-10T09:00:00+09:00"), eight);
+        assert_eq!(seoul("2026-11-10T23:59:59+09:00"), eight);
+        assert_eq!(
+            seoul("2026-11-11T00:00:00+09:00").day_start,
+            eight.next_day_start
+        );
+        assert_eq!(
+            seoul("2026-11-30T23:59:59+09:00").month.to_string(),
+            "2026-11-01"
+        );
+        assert_eq!(
+            seoul("2026-12-01T00:00:00+09:00").month.to_string(),
+            "2026-12-01"
+        );
+
+        let new_york =
+            |raw: &str| super::budget_periods(Some("America/New_York"), utc(raw)).expect("ny");
+        let spring = new_york("2026-03-08T12:00:00-04:00");
+        assert_eq!(spring.day_start, utc("2026-03-08T00:00:00-05:00"));
+        assert_eq!(spring.next_day_start, utc("2026-03-09T00:00:00-04:00"));
+        assert_eq!(spring.month_start, utc("2026-03-01T00:00:00-05:00"));
+        let autumn = new_york("2026-11-01T12:00:00-05:00");
+        assert_eq!(autumn.day_start, utc("2026-11-01T00:00:00-04:00"));
+        assert_eq!(autumn.next_day_start, utc("2026-11-02T00:00:00-05:00"));
+
+        let no_midnight =
+            super::budget_periods(Some("America/Santiago"), utc("2026-09-06T12:00:00-03:00"))
+                .expect("santiago");
+        assert_eq!(no_midnight.day_start, utc("2026-09-06T01:00:00-03:00"));
     }
 }

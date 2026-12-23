@@ -6794,7 +6794,9 @@ pub(crate) async fn persist_usage_snapshot(
     .await
     {
         eprintln!("Failed to persist turn usage: {err}");
+        return;
     }
+    crate::budget_alerts::check(db).await;
 }
 
 fn normalize_optional_model(raw: Option<&str>) -> Option<String> {

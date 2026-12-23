@@ -651,6 +651,7 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
+        crate::budget_alerts::check(ctx.db).await;
         let b1 = ctx.as_batch1();
         let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| Ok(db.usage_settings(Some(&data_dir)))).await;
