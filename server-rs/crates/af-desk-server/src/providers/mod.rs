@@ -3721,7 +3721,7 @@ pub(crate) mod tests {
                             ),
                             "{cell}"
                         );
-                        assert_ne!(err.message(), AGY_READ_ONLY_UNAVAILABLE_MESSAGE);
+                        assert_ne!(err.message(), agy_read_only_unavailable_message());
                     } else {
                         assert!(verdict.is_ok(), "{cell}");
                     }
