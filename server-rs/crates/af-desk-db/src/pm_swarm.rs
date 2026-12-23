@@ -185,7 +185,7 @@ pub struct ConsumedHomeBinding {
     pub estop_epoch: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HomeRelay {
     pub home_session: String,
     pub home_turn: String,
