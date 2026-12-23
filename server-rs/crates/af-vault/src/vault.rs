@@ -81,7 +81,7 @@ impl VaultLoadReport {
     }
 }
 
-type StoredSecrets = (BTreeMap<String, Zeroizing<String>>, KeySource);
+type StoredSecrets = BTreeMap<String, Zeroizing<String>>;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum VaultFile {
