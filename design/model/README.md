@@ -579,7 +579,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 
 | 모델 | 규칙 | 상태 | 제품에서 일어나는 일 |
 |---|---|---|---|
-| `swarm_board_model` | `G2`, `FL-L1` | 없음 | `select_next_admission`·`burst_cap`·`select_next_pm_admission`이 `#[cfg(test)]` 전용이다. 제품은 `check_attach`에서 보류와, 마지막 조회 때의 실행 수로 센 정원만 검사한다(#2579). |
+| `swarm_board_model` | `G2`, `FL-L1` | 없음 | `select_next_admission`·`burst_cap`·`select_next_pm_admission`이 `#[cfg(test)]` 전용이다. 제품의 PM 시작은 `reserve_pm_start`에서 보류와 정원만 검사하고, 어느 프로젝트를 먼저 시작할지는 정하지 않는다. 정원을 세는 방법은 아래 `G1` 줄에 있다(#2579). |
 | `swarm_board_model` | `G1` | 일부 | PM 시작은 `reserve_pm_start`가 마지막 조회 때의 실행 수와 아직 조회에 나타나지 않은 PM 시작을 더해 전역·프로바이더 정원과 비교한다. 다음은 지켜지지 않는다. (1) 워커 붙이기는 정원을 보지 않는다. 답을 받은 run은 바로 이어지므로 그동안 정원을 넘을 수 있다. 정원 때문에 붙이기를 미루지 않는 것이 `5e0e359c5`의 동작이다. (2) 아직 한 번도 조회하지 않은 프로젝트도 정상으로 보고 0으로 센다. (3) 읽지 못한(stale) 프로젝트는 `host_live_children`으로 세야 하지만 제품 코드가 이 값을 채우지 않아 0으로 센다. 변이 `stale_counts_as_zero`와 같다. (2)와 (3)을 막으면 되던 시작이 거절되므로 그대로 둔다(#2579). |
 | `swarm_board_model` | `G5` | 일부 | 전체 정지로 생긴 보류 중에는 `admit_pm_slice`가 `hold_gate_denial`로 PM 슬라이스 입장을 거절한다. drain 확인 뒤 해제는 실행되지 않는다. `HoldMode::Cancel`을 만드는 곳과 `mark_project_drained`·`clear_global_hold`가 시험 전용이다. 제품은 전체 정지를 따라가는 일시정지 보류만 쓰고, drain 확인 없이 푼다(#2579). |
 | `review_gate_model` | `I3`, `I9` | 없음 | 실제 검토 경로(`tools/local-verification/verify.mjs` → `verify_change` → `review_pair`)는 `judge`에 빈 `RoundState`를 넘긴다. 이전 라운드의 반려 횟수와 지적을 보지 못한다. `apply_round_event`는 `af-review-gate` CLI에서만 불리고, 이 하위 명령을 부르는 서버·스크립트·CI가 없다(#2597). |

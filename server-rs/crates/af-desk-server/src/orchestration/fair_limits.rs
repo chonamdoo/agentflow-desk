@@ -247,6 +247,12 @@ pub struct InFlightReservation {
     /// True once the start ended and may have left a run behind.
     #[serde(default)]
     pub settled: bool,
+    /// True once a board snapshot showed the run of the ended start.
+    #[serde(default)]
+    pub shown: bool,
+    /// Callers that hold this start; the slot returns when the last one drops it.
+    #[serde(default)]
+    pub holders: usize,
 }
 
 impl InFlightReservation {
@@ -654,6 +660,8 @@ impl FairScheduler {
                     admit_seq,
                     board_ids: BTreeSet::new(),
                     settled: false,
+                    shown: false,
+                    holders: 1,
                 },
             );
         }
@@ -754,6 +762,7 @@ impl FairScheduler {
             }
             let same_provider = start.provider == provider;
             match start.live_slot(snapshots) {
+                None if start.shown => {}
                 None => {
                     global_used += 1;
                     provider_used += usize::from(same_provider);
@@ -784,23 +793,34 @@ impl FairScheduler {
         AttachDecision::Allowed
     }
 
-    /// Hands settled starts that the board now shows over to the snapshot, runs `check_start`, and records the start; the flag is false when another caller already holds the same request.
+    /// Hands settled starts that the board now shows under their provider over to the snapshot, runs `check_start`, and records the start or one more holder of it.
     pub fn reserve_start(
         &mut self,
         hold_gate: &GlobalHoldGate,
         snapshots: &[ProjectCapacitySnapshot],
         project_id: &str,
         request: &QueuedAdmission,
-    ) -> (AttachDecision, bool) {
-        self.in_flight_reservations
-            .retain(|_, start| !start.settled || start.live_slot(snapshots).is_none());
+    ) -> AttachDecision {
+        self.in_flight_reservations.retain(|_, start| {
+            if !start.settled {
+                return true;
+            }
+            if let Some(run) = start.live_slot(snapshots) {
+                start.shown = true;
+                return run.provider != start.provider;
+            }
+            !start.shown
+                || snapshots
+                    .iter()
+                    .any(|p| p.project_id == start.project_id && p.health.is_degraded())
+        });
         let decision = self.check_start(hold_gate, snapshots, project_id, request);
-        if decision != AttachDecision::Allowed
-            || self
-                .in_flight_reservations
-                .contains_key(&request.request_id)
-        {
-            return (decision, false);
+        if decision != AttachDecision::Allowed {
+            return decision;
+        }
+        if let Some(start) = self.in_flight_reservations.get_mut(&request.request_id) {
+            start.holders += 1;
+            return decision;
         }
         self.next_admit_seq = self.next_admit_seq.saturating_add(1);
         self.in_flight_reservations.insert(
@@ -812,9 +832,11 @@ impl FairScheduler {
                 admit_seq: self.next_admit_seq,
                 board_ids: BTreeSet::new(),
                 settled: false,
+                shown: false,
+                holders: 1,
             },
         );
-        (decision, true)
+        decision
     }
 
     /// Records the identifier under which the board will report the start.
@@ -832,17 +854,22 @@ impl FairScheduler {
         }
     }
 
-    /// Drops a start that never reached the board.
+    /// Drops one holder of a start, and the start itself when no holder is left and it never reached the board.
     pub fn abandon_start(&mut self, request_id: &str) {
-        self.in_flight_reservations
-            .retain(|id, start| id != request_id || start.settled);
+        self.in_flight_reservations.retain(|id, start| {
+            if id != request_id {
+                return true;
+            }
+            start.holders = start.holders.saturating_sub(1);
+            start.settled || start.holders > 0
+        });
     }
 
     /// Lists ended starts that no board snapshot has shown yet.
     pub fn settled_starts(&self) -> Vec<InFlightReservation> {
         self.in_flight_reservations
             .values()
-            .filter(|start| start.settled)
+            .filter(|start| start.settled && !start.shown)
             .cloned()
             .collect()
     }

@@ -136,7 +136,10 @@ pub fn reserve_pm_start(
             return (AttachDecision::Allowed, false);
         }
         let gate = rt.fleet.with_projector(|p| p.hold_gate().clone());
-        scheduler.reserve_start(&gate, &snapshots(), project_id, request)
+        (
+            scheduler.reserve_start(&gate, &snapshots(), project_id, request),
+            true,
+        )
     });
     match decision {
         AttachDecision::Allowed => (

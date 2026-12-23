@@ -2409,23 +2409,24 @@ impl PmMcpBackend for DeskPmBackend {
     ) -> BoxBackendFuture<'_, (PmAdmissionVerdict, Option<StartPermit>)> {
         Box::pin(async move {
             let rt = self.state.orchestration();
-            let submitted = self.tracked_slice_runs(&request.project_id).await;
+            let mut submitted = self.tracked_slice_runs(&request.project_id).await;
             let start = QueuedAdmission {
                 request_id: request.request_id,
                 provider: request.provider,
             };
-            let reserve = || {
+            let reserve = |submitted: &BTreeMap<String, BTreeMap<String, String>>| {
                 reserve_pm_start(rt, &request.project_id, &start, || {
-                    capacity_snapshots_from_fleet(rt, &submitted)
+                    capacity_snapshots_from_fleet(rt, submitted)
                 })
             };
-            let (mut verdict, mut permit) = reserve();
+            let (mut verdict, mut permit) = reserve(&submitted);
             if is_host_wide_full(&verdict) {
                 let timeout = rt.fleet.with_projector(|p| p.config().project_timeout);
                 let fetcher =
                     AfBoardFetcher::new(Arc::clone(&self.db), self.data_dir.clone(), timeout);
                 if release_ended_starts(rt, &fetcher, timeout).await {
-                    (verdict, permit) = reserve();
+                    submitted = self.tracked_slice_runs(&request.project_id).await;
+                    (verdict, permit) = reserve(&submitted);
                 }
             }
             (admission_to_pm(verdict), permit)
@@ -3257,15 +3258,16 @@ mod tests {
     }
 
     #[test]
-    fn failed_start_returns_its_slot_at_once_and_a_repeated_request_does_not_take_it() {
+    fn failed_start_returns_its_slot_only_after_every_holder_of_the_request_is_gone() {
         let rt = capped_runtime(1, 0, 0);
         let (first, permit) = start(&rt, "p1", "q1", OTHER);
         assert!(first.is_allowed());
         let (repeated, repeated_permit) = start(&rt, "p1", "q1", OTHER);
         assert!(repeated.is_allowed());
-        assert!(repeated_permit.is_none());
         assert!(!start(&rt, "p2", "q2", OTHER).0.is_allowed());
         drop(permit);
+        assert!(!start(&rt, "p2", "q2", OTHER).0.is_allowed());
+        drop(repeated_permit);
         assert!(start(&rt, "p2", "q2", OTHER).0.is_allowed());
     }
 
@@ -3294,6 +3296,31 @@ mod tests {
         assert!(!start(&rt, "p2", "q2", OTHER).0.is_allowed());
         poll(&rt, "p1", &[]);
         assert!(start(&rt, "p2", "q2", OTHER).0.is_allowed());
+    }
+
+    #[test]
+    fn ended_start_keeps_its_provider_while_the_board_cannot_name_one() {
+        for provider in every_provider() {
+            let rt = capped_runtime(2, 1, 0);
+            let (_, permit) = start(&rt, "p1", "q1", &provider);
+            rt.fair
+                .with_scheduler(|scheduler| scheduler.settle_start("q1", None));
+            drop(permit);
+            poll(&rt, "p1", &[("r-1", "q1")]);
+            for _ in 0..2 {
+                assert_eq!(
+                    start(&rt, "p2", "q2", &provider).0,
+                    AdmissionVerdict::Denied(GateDenyReason::ProviderCapacityFull {
+                        provider: provider.clone(),
+                        used: 1,
+                        cap: 1
+                    })
+                );
+            }
+            assert!(start(&rt, "p2", "q3", OTHER).0.is_allowed());
+            poll(&rt, "p1", &[]);
+            assert!(start(&rt, "p2", "q2", &provider).0.is_allowed());
+        }
     }
 
     #[test]
